@@ -90,3 +90,14 @@ def test_draft_cache_copy_refuses_a_repeated_loader_anchor(monkeypatch):
     monkeypatch.setattr(patch, "BASE_SHA256", sha256(raw).hexdigest())
     with pytest.raises(ValueError, match="expected exactly one draft dtype copy and load_eagle_model"):
         patch.patched_source(raw)
+
+
+def test_draft_cache_record_names_affected_build_and_workarounds():
+    record = (Path(__file__).resolve().parents[1] /
+              "docs/measurements/draft-cache-copy-candidate-2026-10-02.md").read_text(encoding="utf-8")
+    assert "fd4a1512628ad17944095263c1fe89598710a3ce" in record
+    assert "sha256:f8dbe1a0" in record
+    assert "CacheConfig._apply_block_size_default" in record
+    assert "8bcc6c1" in record
+    assert "speculative_config.kv_cache_dtype" in record
+    assert "--block-size 64" in record
