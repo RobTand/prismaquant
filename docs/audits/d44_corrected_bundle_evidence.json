@@ -1,0 +1,6 @@
+{
+  "publication": "https://github.com/RobTand/prismaquant/pull/2489",
+  "witness": "The TL3b CPU test box has a read-only shared evidence store. Its TrustLadder PR triage archive for prismaquant contains pr-2489.json.",
+  "excerpt": "The immutable artifact is corrected-de90c563e2.bundle with SHA-256 33e890ddea0624fe22ee2c27bac143178c6f58aa1f4d7ff1fa113537feb23aa7.",
+  "limit": "The archive records the published digest. The search did not recover the original bundle bytes."
+}

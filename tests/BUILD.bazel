@@ -43653,6 +43653,17 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_d44_corrected_bundle_evidence_lib",
+    srcs = [
+        "test_d44_corrected_bundle_evidence.py",
+    ],
+    data = [
+        "//:docs/audits/d44_corrected_bundle_evidence.json",
+        "test_d44_corrected_bundle_evidence.py",
+    ],
+)
+
 pq_py_test(
     name = "test_joint_aura_validation_reuse",
     path = "tests/test_joint_aura_validation_reuse.py",
@@ -57794,6 +57805,16 @@ pq_py_test(
         "tessera_metadata_fixture.py",
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_d44_corrected_bundle_evidence",
+    path = "tests/test_d44_corrected_bundle_evidence.py",
+    library = ":test_d44_corrected_bundle_evidence_lib",
+    deps = [
+        ":conftest",
     ],
     timeout = "moderate",
 )
