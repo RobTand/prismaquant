@@ -56912,6 +56912,7 @@ pq_py_library(
     data = [
         "//:docs/README.md",
         "//:docs/design/pending_gpu_1921.md",
+        "//:docs/measurements/vision-dependency-1921.md",
         "test_pending_gpu_1921_doc.py",
     ],
 )
