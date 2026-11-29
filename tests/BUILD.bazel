@@ -5648,6 +5648,7 @@ pq_py_library(
         "test_glm53_draft_cache_copy.py",
     ],
     data = [
+        "//:docs/measurements/draft-cache-copy-candidate-2026-10-02.md",
         "//:prismaquant/serving_runtime_patches/glm53_draft_cache_copy/patch_draft_cache_copy.py",
         "test_glm53_draft_cache_copy.py",
     ],
