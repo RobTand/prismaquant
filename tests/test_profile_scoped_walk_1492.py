@@ -57,6 +57,20 @@ def test_render_sample_cpu_check_record():
             assert not {node.tag for node in case} & {"error", "failure", "skipped"}, case.attrib
 
 
+def test_render_sample_record_limits_validation_to_cpu_fixtures():
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    record = json.loads((root / "docs/measurements/2876-render-sample-cpu-checks.json").read_text())
+    assert record["validation"] == {
+        "scope": "local render-only CPU fixtures",
+        "gpu_required": False,
+        "served_required": False,
+        "if_required": {"runner": "PrismaBuild", "scope": "original measurement scope"},
+    }
+
+
 def _mountstats(monkeypatch, fields):
     rows = {"/mnt/shared": {"bytes": None, "ops": {} if fields is None else {"READ": fields}}}
     monkeypatch.setattr(io_spans, "read_mountstats", lambda _path=None: rows)
