@@ -9,6 +9,54 @@ from prismaquant import io_spans, tessera_joint_aura as bridge
 from tools import profile_stage_b_head as head
 
 
+def test_render_sample_cpu_check_record():
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from xml.etree import ElementTree
+
+    root = Path(__file__).resolve().parents[1]
+    record = json.loads((root / "docs/measurements/2876-render-sample-cpu-checks.json").read_text())
+    files = record["files"]
+    assert record["exit_code"] == 0
+    assert record["environment"]["device"] == "cpu"
+    assert record["fleet_inputs_required"] is record["submissions_required"] is False
+    assert files.keys() == {
+        "tests/test_profile_scoped_walk_1492.py",
+        "tests/test_head_walk_io_concurrency_1492.py",
+        "tests/test_io_site_freeze.py",
+        "tests/test_duplication_baseline.py",
+        "tests/test_profile_render_sample.py",
+        "tests/test_tessera_joint_aura.py",
+    }
+    selectors = []
+    for path, result in files.items():
+        assert result["passed"] > 0, f"No pass result for {path}."
+        assert not result.keys() - {"passed", "selected_tests"}
+        if "selected_tests" in result:
+            assert len(set(result["selected_tests"])) == result["passed"]
+            selectors.extend(f"{path}::{name}" for name in result["selected_tests"])
+        else:
+            selectors.append(path)
+
+    if "TL3B_OUT" in os.environ:
+        report = Path(os.environ["TL3B_OUT"]).resolve() / "2876-cpu-replay.xml"
+        with TemporaryDirectory(dir="/tmp") as scratch:
+            subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", *selectors,
+                 "-k", "not test_render_sample_cpu_check_record", "-o", "junit_family=legacy",
+                 f"--basetemp={scratch}/pytest", f"--junitxml={report}"],
+                cwd=root, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, check=True,
+            )
+        cases = list(ElementTree.parse(report).iter("testcase"))
+        assert {case.get("file") for case in cases} == files.keys()
+        for case in cases:
+            assert not {node.tag for node in case} & {"error", "failure", "skipped"}, case.attrib
+
+
 def _mountstats(monkeypatch, fields):
     rows = {"/mnt/shared": {"bytes": None, "ops": {} if fields is None else {"READ": fields}}}
     monkeypatch.setattr(io_spans, "read_mountstats", lambda _path=None: rows)
@@ -994,3 +1042,4 @@ def test_render_sample_reports_a_stop_without_waiting(render_sample, tmp_path, r
     assert report["payload_files"] == report["payload_bytes"] == 0
     if reason == "read-guard":
         assert report["mean_ms"] == 50
+
