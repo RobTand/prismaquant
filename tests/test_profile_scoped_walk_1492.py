@@ -896,3 +896,101 @@ def test_render_sample_refuses_a_file_changed_during_hashing(render_sample, monk
     with pytest.raises(ValueError, match="render changed"):
         run()
     assert opened == paths[:1]
+
+
+@pytest.mark.parametrize("reason", ["deadline", "read-guard", "SIGTERM"])
+def test_render_sample_reports_a_stop_without_waiting(render_sample, tmp_path, reason):
+    import json
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    _, manifest, paths, _ = render_sample
+    assert manifest is not None, "The tool has no render sample reader."
+    manifest = manifest | {"cells": manifest["cells"][:1]}
+    sample_path = tmp_path / "sample.json"
+    sample_path.write_text(json.dumps(manifest))
+    script = textwrap.dedent("""
+        import json, os, signal, sys, threading
+        from contextlib import contextmanager
+        from pathlib import Path
+        from unittest.mock import Mock
+
+        from prismaquant import io_spans, tessera_joint_aura as bridge
+        from tools import profile_stage_b_head as head
+
+        reason, sample, render, mount = sys.argv[1:]
+        entered, hold = threading.Event(), threading.Event()
+        fdopen = os.fdopen
+        render_stat = os.stat(render)
+        inputs = json.loads(Path(sample).read_text())["inputs"]
+
+        def load_plan(*args, **kwargs):
+            if reason == "deadline":
+                entered.set()
+                hold.wait()
+            return {"inputs": inputs}
+
+        class ControlledDeadline(io_spans.PeriodicSampler):
+            def __init__(self, tick, *, interval_s, name, tick_first=True):
+                super().__init__(tick, interval_s=interval_s, name=name, tick_first=tick_first)
+                if name == "render-sample-deadline":
+                    assert not tick_first
+                    self._stop.wait = self.wait_until_due
+
+            def wait_until_due(self, timeout):
+                assert timeout == 2
+                entered.wait()
+                return False
+
+        counts = iter([(0, 0)] * 3 + [(20, 1000)])
+
+        def read_mountstats():
+            if reason != "read-guard":
+                return {}
+            ops, ms = next(counts)
+            if ops:
+                entered.wait()
+            return {mount: {"bytes": None, "ops": {"READ": [ops, 0, 0, 0, 0, 0, ms, 0]}}}
+
+        def block_read(size):
+            entered.set()
+            if reason == "SIGTERM":
+                os.kill(os.getpid(), signal.SIGTERM)
+            hold.wait()
+
+        @contextmanager
+        def open_payload(*args, **kwargs):
+            with fdopen(*args, **kwargs) as handle:
+                if os.path.samestat(os.fstat(handle.fileno()), render_stat):
+                    yield Mock(wraps=handle, read=block_read)
+                else:
+                    yield handle
+
+        bridge.load_joint_anchor_plan = load_plan
+        io_spans.read_mountstats = read_mountstats
+        os.fdopen = open_payload
+        if reason == "deadline":
+            io_spans.PeriodicSampler = ControlledDeadline
+        sys.exit(head.main([
+            "--mode", "render-sample", "--plan", sample, "--plan-sha256", "0" * 64,
+            "--sample-manifest", sample, "--storage-mount", mount, "--unit-scope", "0:2",
+            "--head-walk-workers", "1", "--file-hash-workers", "2", "--deadline-s",
+            "2" if reason == "deadline" else "120", "--guard-interval-s", "0.01",
+            "--trials", "1", "--max-trials", "1", "--max-files", "1", "--max-bytes", "3",
+        ]))
+    """)
+    done = subprocess.run([sys.executable, "-c", script, reason, str(sample_path), str(paths[0]),
+                           str(tmp_path)], cwd=Path(head.__file__).resolve().parents[1],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 75, done.stderr
+    line, = done.stdout.splitlines()
+    prefix, record = line.split(" ", 1)
+    assert prefix == "STAGE_B_HEAD_PROFILE_STOPPED"
+    report = json.loads(record)
+    assert report["mode"] == "render-sample"
+    assert report["reason"] == reason
+    assert report["payload_files"] == report["payload_bytes"] == 0
+    if reason == "read-guard":
+        assert report["mean_ms"] == 50
