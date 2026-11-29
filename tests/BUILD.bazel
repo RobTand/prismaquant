@@ -3844,6 +3844,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_pq2514_record_lib",
+    srcs = [
+        "test_pq2514_record.py",
+    ],
+    data = [
+        "//:docs/measurements/pq2514-fleet-conformance.md",
+        "test_model_profile_conformance.py",
+    ],
+)
+
+pq_py_library(
     name = "test_tools_hash_routing_1680_lib",
     srcs = [
         "test_tools_hash_routing_1680.py",
@@ -51679,6 +51690,16 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
+)
+
+pq_py_test(
+    name = "test_pq2514_record",
+    path = "tests/test_pq2514_record.py",
+    library = ":test_pq2514_record_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
