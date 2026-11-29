@@ -3764,6 +3764,9 @@ The remaining index/shard-resolution variants, RTN-screen tie rules, MX 448
 literals and per-model layer-index grammars stay census-listed as distinct;
 this slice does not complete the epic.
 
+See the [current six-family domain-numeric census](design/domain_numerics_remaining_sites_1303.md)
+for current owners, retained contracts, and the qualification still owed for #1303.
+
 Re-stamped 2026-10-02 (PQ #2096, Refs #1842, B32 lane-boundary repair): core
 profiles declare the generic per-Linear activation precision fact
 (`ModelProfile.linear_requires_unquantized_activations`). The existing Tessera
