@@ -1,6 +1,8 @@
 {
   "issue": 2876,
-  "tested_commit": "78f359d92af8291d6886422da74574d91f0ee635",
+  "tested_commit": "55339f4e689476c73bb96893c2d691dbaabb2a0b",
+  "base_commit": "2b26f1c3785c059e860ee93abcbc80ceb5e4177c",
+  "excluded_test_filter": "not test_render_sample_cpu_check_record",
   "host": "sparky",
   "environment": {
     "python": "3.12.3",
@@ -12,7 +14,7 @@
   },
   "exit_code": 0,
   "files": {
-    "tests/test_profile_scoped_walk_1492.py": {"passed": 72},
+    "tests/test_profile_scoped_walk_1492.py": {"passed": 73},
     "tests/test_head_walk_io_concurrency_1492.py": {"passed": 14},
     "tests/test_io_site_freeze.py": {"passed": 2},
     "tests/test_duplication_baseline.py": {"passed": 20},
@@ -28,8 +30,12 @@
   },
   "fleet_inputs_required": false,
   "submissions_required": false,
-  "gpu_validation": "Not required for the local render-only fixture check.",
-  "served_validation": "Not required for the local render-only fixture check.",
+  "validation": {
+    "scope": "local render-only CPU fixtures",
+    "gpu_required": false,
+    "served_required": false,
+    "if_required": {"runner": "PrismaBuild", "scope": "original measurement scope"}
+  },
   "evidence_limits": [
     "The CPU check does not qualify serving or numerical results.",
     "The CPU check does not measure production renders.",
