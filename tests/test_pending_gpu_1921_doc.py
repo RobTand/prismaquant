@@ -72,3 +72,10 @@ def test_docs_index_exposes_the_pending_qualification_record():
     assert re.search(r"qualif|evidence", entry, re.IGNORECASE), (
         "Explain that this is a qualification/evidence index"
     )
+
+
+def test_vision_dependency_note_records_the_missing_arm_and_rows():
+    note = (ROOT / "docs/measurements/vision-dependency-1921.md").read_text(encoding="utf-8")
+    assert "Missing arm: PrismaQuant qualification" in note
+    assert re.findall(r"^([4-7])\. ", note, re.MULTILINE) == list("4567")
+
