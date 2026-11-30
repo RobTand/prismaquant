@@ -1,5 +1,6 @@
 """The real export endpoint binds selected units to their priced v5 scope."""
 from dataclasses import asdict, dataclass, replace
+from functools import cache
 import hashlib
 import json
 from pathlib import Path
@@ -82,23 +83,30 @@ def _payload():
     }
 
 
+@cache
+def _source_header(names, width=64):
+    size = width * width * 2
+    header = json.dumps({
+        name + ".weight": {"dtype": "BF16", "shape": [width, width],
+                            "data_offsets": [index * size, (index + 1) * size]}
+        for index, name in enumerate(names)
+    }).encode()
+    return struct.pack("<Q", len(header)) + header
+
+
+CONTRACT_JSON = json.dumps(_payload())
+
+
 @pytest.fixture
 def case(tmp_path, monkeypatch):
     model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text(json.dumps({
-        "model_type": "qwen3", "architectures": ["Qwen3MoeForCausalLM"],
-        "num_experts": 2,
+        "model_type": "qwen3", "architectures": ["Qwen3MoeForCausalLM"], "num_experts": 2,
     }))
-    # The endpoint reads headers only; no weight materialization is needed.
-    header = json.dumps({
-        name + ".weight": {"dtype": "BF16", "shape": [64, 64],
-                            "data_offsets": [index * 8192, (index + 1) * 8192]}
-        for index, name in enumerate((DENSE, EXPERT))
-    }).encode()
-    (model / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+    (model / "model.safetensors").write_bytes(_source_header((DENSE, EXPERT)))
     contract = tmp_path / "contract.json"
-    contract.write_text(json.dumps(_payload()))
+    contract.write_text(CONTRACT_JSON)
     monkeypatch.setattr(export, "packaged_contract_path", lambda: contract)
     assignment = tmp_path / "layer_config.json"
     payload = {
@@ -440,13 +448,7 @@ def _fused_block(receipt):
 def _with_qkv(case, formats, *, receipt=None):
     """Give the fixture a q/k/v fused module at ``formats``; ``receipt=None``
     publishes no ``fused_module`` block at all."""
-    names = (DENSE, EXPERT, *QKV)
-    header = json.dumps({
-        name + ".weight": {"dtype": "BF16", "shape": [64, 64],
-                           "data_offsets": [index * 8192, (index + 1) * 8192]}
-        for index, name in enumerate(names)
-    }).encode()
-    (case.model / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+    (case.model / "model.safetensors").write_bytes(_source_header((DENSE, EXPERT, *QKV)))
     for name, fmt in zip(QKV, formats):
         if fmt == "BF16":
             case.payload[name] = {"bits": 16, "group_size": 0, "data_type": "float",
@@ -553,9 +555,7 @@ def test_glm_attention_export_refuses_a_rung_without_a_cell(case, leaf, family, 
         "text_config": {"num_hidden_layers": 4, "num_nextn_predict_layers": 0,
                         "layer_types": ["linear_attention"] * 3 + ["deepseek_sparse_attention"]},
     }))
-    header = json.dumps({name + ".weight": {
-        "dtype": "BF16", "shape": [256, 256], "data_offsets": [0, 131072]}}).encode()
-    (case.model / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+    (case.model / "model.safetensors").write_bytes(_source_header((name,), width=256))
     del case.payload[DENSE], case.payload[EXPERT]
     case.payload[name] = {"data_type": "tessera", "bits": 4, "tessera_format": f"{family}_R{rung}"}
     _scope(case)["by_unit"] = {name: _context()}
