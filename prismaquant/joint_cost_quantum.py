@@ -25,6 +25,7 @@ cache, no cross-layer state, no writes outside
 """
 from __future__ import annotations
 
+from sys import modules as _modules
 import argparse
 import json
 import os
@@ -36,8 +37,6 @@ from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-
-import torch
 
 from .digests import DIRECT_ASCII_SPACED_STRICT, INSERTION_ASCII_SPACED_LAX, bytes_sha256hex
 from .joint_campaign_ledger import (LAYER_QUANTUM_SCHEMA as QUANTUM_RECORD_SCHEMA,
@@ -107,6 +106,20 @@ from .tessera_joint_aura import restores_activation_scale_env
 from .joint_run_progress import log_progress
 from .joint_served_activation import (activate_policy, bind_joint_served_quantizer,
     joint_activation_maxima, operator_policy_record)
+
+
+_this = _modules[__name__]
+
+
+def __getattr__(name):
+    if name != "torch":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import torch
+    return globals().setdefault(name, torch)
+
+
+def __dir__():
+    return sorted(globals().keys() | {"torch"})
 
 #: Exit codes (§6.2/§6.4): 3 is the identity refusal -- nothing written; 4 is
 #: the clean gap (status.json says gapped; PB retries the sealed action key).
@@ -978,6 +991,7 @@ def _install_with_settlement(runner, layer: int, *, operator_windows,
 def _settle_sources(runner, layers) -> None:
     """Wait for the prefetches of ``layers``; refuse any other in flight."""
     settle = getattr(runner.context, "settle_prefetched_layers", None)
+    torch = _this.torch
     if callable(settle):
         settle(tuple(layers))
     elif torch.device(runner.device).type == "cuda":
@@ -1496,6 +1510,7 @@ def derive_layer_spill_bound(prepared_inputs: Mapping, *, execution: Mapping,
                                      sorted(render_formats), render_formats)
     execution = dict(execution)
     capture_batch = normalize_replay_regime(replay_regime)["capture_batch"]
+    torch = _this.torch
     try:
         geometry = spill_geometry(
             sealed_spill_targets(shapes, profile), window_names,
@@ -1622,6 +1637,7 @@ def build_quantum_source_runner(config, *, offload_folder,
     from .stage_inputs import source_prefetch as _source_prefetch
     from .tessera_joint_aura import _planned_source_window
 
+    torch = _this.torch
     device = torch.device("cuda")
     if getattr(source_authentication, "is_qualified_original_material", False):
         source_authentication.require_material_device(device)
@@ -1785,6 +1801,7 @@ def run_layer_quantum_core(
         raise QuantumIdentityRefused(str(exc)) from exc
     incoming_mode = execution.get("checkpoint_incoming_mode", sealed_incoming_mode)
     checkpoint_streaming = incoming_mode is not None
+    torch = _this.torch
     if checkpoint_streaming:
         from .residency_map import ENV_VAR as residency_map_env
         from .staged_tier_policy import active_policy

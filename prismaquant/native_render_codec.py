@@ -9,10 +9,10 @@ import math
 import os
 from collections import Counter
 from dataclasses import dataclass
+from sys import modules as _modules
 from typing import Callable, Mapping, Sequence
 
 import torch
-from compressed_tensors.quantization.utils.mxfp_utils import generate_mx_scales
 
 from . import nvfp4_activation_contract as _nvfp4_activation_contract
 from .format_registry import _mx_rounded_amax_power2
@@ -20,14 +20,22 @@ from .fp8_dynamic import fp8_dynamic_weight_qdq
 from .mx_formats import e8m0_to_scale, mxfp8_e4m3_qdq
 from .native_render_levers import NativeRenderLevers
 
-# `compressed_tensors.compressors.nvfp4.helpers.pack_fp4_to_uint8` and is
-# verified byte-identical in tests. We pack indices directly rather than call
-# that helper because (a) it takes a FLOAT tensor and runs its own argmin
-# codebook assignment + clamping, whereas our scale-rule / JSO / four-over-six
-# `_round_to_codebook` path already produces the indices; and (b) importing the
-# library's package __init__ pulls in transformers internals that are not
-# stable across the transformers 4.x -> 5.x break.
-# ---------------------------------------------------------------------------
+
+_this = _modules[__name__]
+_CT_NAMES = {"generate_mx_scales"}
+
+
+def __getattr__(name):
+    if name not in _CT_NAMES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from compressed_tensors.quantization.utils.mxfp_utils import generate_mx_scales
+    return globals().setdefault(name, generate_mx_scales)
+
+
+def __dir__():
+    return sorted(globals().keys() | _CT_NAMES)
+
+
 NVFP4_MAX = _nvfp4_activation_contract.FP4_E2M1_MAX
 FP8_E4M3_MAX = _nvfp4_activation_contract.FP8_E4M3_MAX
 NVFP4_SCALE_RULE_ENV = "PRISMAQUANT_NVFP4_SCALE_RULE"
@@ -1637,9 +1645,9 @@ def _mx_base_exponent_from_amax(
     element_max: float,
 ) -> torch.Tensor:
     if math.isclose(float(element_max), MXFP4_E2M1_MAX, rel_tol=0.0, abs_tol=1e-6):
-        return generate_mx_scales(amax, num_bits=4).to(torch.float32) - 127.0
+        return _this.generate_mx_scales(amax, num_bits=4).to(torch.float32) - 127.0
     if math.isclose(float(element_max), MXFP8_E4M3_MAX, rel_tol=0.0, abs_tol=1e-6):
-        return generate_mx_scales(amax, num_bits=8).to(torch.float32) - 127.0
+        return _this.generate_mx_scales(amax, num_bits=8).to(torch.float32) - 127.0
 
     # compressed-tensors only exposes MX scale generation for FP4 E2M1 and
     # FP8 E4M3. Keep the local fallback for research-only FP8_E5M2.
@@ -3366,3 +3374,6 @@ def quantize_2d_nvfp4_group_batched(
                 [float(input_scale)], dtype=torch.float32),
         })
     return out
+
+
+__all__ = [name for name in __dir__() if not name.startswith("_")]

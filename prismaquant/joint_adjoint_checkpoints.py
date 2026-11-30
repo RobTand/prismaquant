@@ -15,6 +15,7 @@ existing activation artifact owner's exact-entry writer/reader pair
 """
 from __future__ import annotations
 
+from sys import modules as _modules
 import json
 import mmap
 import os
@@ -25,8 +26,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from pathlib import Path
-
-import torch
 
 from .cost_stage_checkpoint import (
     atomic_write_bytes,
@@ -89,6 +88,20 @@ from .joint_adjoint_slices import (  # noqa: F401 -- re-exported: one spelling
     verify_adjoint_slice,
     write_band_receipt,
 )
+
+
+_this = _modules[__name__]
+
+
+def __getattr__(name):
+    if name != "torch":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import torch
+    return globals().setdefault(name, torch)
+
+
+def __dir__():
+    return sorted(globals().keys() | {"torch"})
 
 QUANTUM_COUNTERS_SCHEMA = "prismaquant.joint_layer_quantum.counters.v1"
 QUANTUM_STATUS_SCHEMA = "prismaquant.joint_layer_quantum.status.v1"
@@ -173,7 +186,7 @@ def adjoint_receipt_path(space: str | os.PathLike) -> Path:
 
 
 def write_checkpoint_cotangent_entry(
-    checkpoint_dir: Path, *, probe_index: int, batch_index: int, tensor: torch.Tensor,
+    checkpoint_dir: Path, *, probe_index: int, batch_index: int, tensor: _this.torch.Tensor,
     session: dict, max_file_bytes: int | None = None, writer_identities=None,
     writer_directories=None,
 ) -> dict:
@@ -810,6 +823,7 @@ def _shared_state_envelope_estimate(value) -> int:
     The estimate only admits the serialization attempt against the remaining
     envelope; the reservation commits the exact dumped lengths.
     """
+    torch = _this.torch
     if isinstance(value, torch.Tensor):
         if value.is_meta or value.layout != torch.strided:
             raise TypeError(
@@ -954,6 +968,7 @@ def _checkpoint_tensor_spec(value, owner):
         # Refuse stale/foreign descriptors before reserving or creating files.
         owner._entry_identity(value)
         return value.tensor_bytes, list(value.shape), value.dtype
+    torch = _this.torch
     if (not isinstance(value, torch.Tensor) or value.layout != torch.strided
             or value.is_meta):
         raise TypeError(
@@ -1889,6 +1904,7 @@ def _validated_checkpoint_stream_plane(record):
     plane = checkpoint_cotangent_plane(record)
     session = checkpoint_entry_session(record)
     referenced = checkpoint_is_referenced(record)
+    torch = _this.torch
     for (probe, batch), row in plane.items():
         shape = row.get("shape")
         dtype = getattr(torch, str(row.get("dtype")).removeprefix("torch."), None)
@@ -2208,6 +2224,7 @@ def _chain_free_floor(min_free_gib, layer, where):
 
 
 def _chain_rng_state(device):
+    torch = _this.torch
     return (torch.get_rng_state(),
             torch.cuda.get_rng_state(device)
             if torch.device(device).type == "cuda" else None)
@@ -2215,6 +2232,7 @@ def _chain_rng_state(device):
 
 def _chain_rng_fence(saved, device):
     cpu_rng, cuda_rng = saved
+    torch = _this.torch
     if not torch.equal(cpu_rng, torch.get_rng_state()) or (
             cuda_rng is not None
             and not torch.equal(cuda_rng, torch.cuda.get_rng_state(device))):
@@ -2226,6 +2244,7 @@ def _stack_to_device(tensors, *, device, dtype=None):
     if len(tensors) == 1:
         tensor = tensors[0]
         return tensor.to(device) if dtype is None else tensor.to(device=device, dtype=dtype)
+    torch = _this.torch
     stacked = torch.cat(tensors, dim=0)
     return stacked.to(device) if dtype is None else stacked.to(device=device, dtype=dtype)
 
@@ -2260,6 +2279,7 @@ def _chain_group_batch(runner, batches, indices, cache):
 
     key = tuple(indices)
     group = cache.get(key)
+    torch = _this.torch
     if group is None:
         with torch.no_grad():
             ids = torch.cat([batches[index].input_ids for index in indices], dim=0)
@@ -2282,6 +2302,7 @@ def _stage_to_device(tensors, *, device, dtype=None):
     non-contiguous or non-host tensor, and every non-CUDA device take the
     blocking path unchanged, so any conversion runs where it always ran.
     """
+    torch = _this.torch
     target = torch.device(device)
     source = tensors[0].dtype
     if (target.type != "cuda" or (dtype is not None and dtype != source)
@@ -2365,6 +2386,7 @@ class PlaneHostStaging:
                         f"the incoming stream's row {key!r} is "
                         f"{tuple(incoming.layout(key))!r}; the scratch's slot "
                         f"is {(tuple(shape), stored)!r}")
+        torch = _this.torch
         compute = torch.empty((), dtype=dtype).element_size()
         entry = 0
         for key in keys:
@@ -2415,6 +2437,7 @@ class PlaneHostStaging:
     def _view(self, shape, dtype):
         if self._buffer is None:
             raise RuntimeError("Stage B plane staging is not held")
+        torch = _this.torch
         nbytes = torch.Size(shape).numel() * torch.empty((), dtype=dtype).element_size()
         if nbytes > self.capacity_bytes:
             raise RuntimeError(f"Stage B plane staging needs {nbytes} bytes; its pass "
@@ -2482,6 +2505,7 @@ class PlaneHostStaging:
             raise RuntimeError("Stage B capture split its cotangent into the wrong rows")
         start = 0
         stored = []
+        torch = _this.torch
         if not self.copies_out:
             for key, count in zip(keys, rows):
                 part = gradient.narrow(0, start, count)
@@ -2551,6 +2575,7 @@ class _RollPipeline:
             raise ValueError("reusable chain roll rows require a consumer that cannot keep them")
         self._roll = roll
         self._on_durable = on_durable
+        torch = _this.torch
         self._device = torch.device(device)
         self._cuda = self._device.type == "cuda"
         if self._cuda and self._retained_copy_owners:
@@ -2643,6 +2668,7 @@ class _RollPipeline:
               or count > self._host_layout[2]):
             raise RuntimeError("reusable chain roll layout exceeds its first group")
         bank = self._next_host_bank
+        torch = _this.torch
         if self._host_banks[bank] is None:
             self._host_banks[bank] = [
                 torch.empty(shape, dtype=gradient.dtype, pin_memory=True)
@@ -2661,6 +2687,7 @@ class _RollPipeline:
         rows = (self._reusable_rows(gradient, indices)
                 if self._reuse_host_buffers else [])
         bank = 1 - self._next_host_bank if self._reuse_host_buffers else None
+        torch = _this.torch
         stream = (torch.cuda.current_stream(self._device)
                   if self._reuse_host_buffers else None)
         if bank is not None:
@@ -2717,6 +2744,7 @@ class _RollPipeline:
                 raise
         if len(step) == 5:
             self._host_bank_streams[step[4]] = None
+        torch = _this.torch
         for position, index in enumerate(indices):
             row = rows[position]
             if copied is not None and self._keep:
@@ -2796,6 +2824,7 @@ def _roll_one(runner, item, *, layer, probe_index, cotangents, entries,
     device, dtype = runner.device, runner.dtype
     batch_index, batch, boundary_cpu, incoming_cpu = item
     owner = cotangents[probe_index][batch_index]
+    torch = _this.torch
     try:
         _chain_free_floor(min_free_gib, layer, f"probe {probe_index}")
         saved = _chain_rng_state(device)
@@ -2838,6 +2867,7 @@ def _roll_group(runner, group, *, batches, layer, probe_index, cotangents,
     _require_per_sample_state(
         runner, batches, layer, [cotangents[probe_index][index] for index in indices],
         indices, where="batched render-free chain")
+    torch = _this.torch
     try:
         _chain_free_floor(min_free_gib, layer, f"probe {probe_index}")
         saved = _chain_rng_state(device)
@@ -2883,6 +2913,7 @@ def _render_free_fused_passes(
         storage, batches, int(layer), incoming_entries, batch_size=batch_size)
     groups = {}
     backwards = 0
+    torch = _this.torch
     with prefetched_fused_boundary_windows(
             storage, batches, int(layer), incoming=incoming_entries,
             window_batches=window, then=then,
@@ -3000,6 +3031,7 @@ class KernelTimeProfiler:
     def __enter__(self):
         if not self._measure:
             return self
+        torch = _this.torch
         try:
             self._profile = torch.profiler.profile(
                 activities=[torch.profiler.ProfilerActivity.CUDA])
