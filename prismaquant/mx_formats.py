@@ -13,17 +13,29 @@ load-bearing rather than cosmetic — see ``mxfp8_ue8m0_shared_exponent``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from sys import modules as _modules
 
 import torch
-from compressed_tensors.compressors.mx_utils import (
-    compress_mx_scale,
-    decompress_mx_scale,
-)
-from compressed_tensors.quantization.lifecycle.forward import quantize
-from compressed_tensors.quantization.quant_scheme import MXFP8
-from compressed_tensors.quantization.utils.helpers import calculate_qparams
 
 from prismaquant.fp8_dynamic import fp8_dynamic_activation_qdq_vllm
+
+
+_this = _modules[__name__]
+_CT_NAMES = {"MXFP8", "calculate_qparams", "compress_mx_scale", "decompress_mx_scale", "quantize"}
+
+
+def __getattr__(name):
+    if name not in _CT_NAMES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from compressed_tensors.compressors.mx_utils import compress_mx_scale, decompress_mx_scale
+    from compressed_tensors.quantization.lifecycle.forward import quantize
+    from compressed_tensors.quantization.quant_scheme import MXFP8
+    from compressed_tensors.quantization.utils.helpers import calculate_qparams
+    return globals().setdefault(name, locals()[name])
+
+
+def __dir__():
+    return sorted(globals().keys() | _CT_NAMES)
 
 
 @dataclass(frozen=True)
@@ -40,7 +52,7 @@ def e8m0_to_scale(
 ) -> torch.Tensor:
     """Decode compressed-tensors E8M0 scale bytes to float32 powers of two."""
     target_device = device if device is not None else e8m0_uint8.device
-    return decompress_mx_scale(e8m0_uint8.to(device=target_device)).to(
+    return _this.decompress_mx_scale(e8m0_uint8.to(device=target_device)).to(
         device=target_device,
         dtype=torch.float32,
     )
@@ -80,20 +92,20 @@ def mxfp8_e4m3_qdq(
 
     rows = values.to(torch.float32).reshape(-1, cols)
     grouped = rows.reshape(rows.shape[0], cols // group_size, group_size)
-    args = MXFP8["weights"]
-    scale, zero_point = calculate_qparams(
+    args = _this.MXFP8["weights"]
+    scale, zero_point = _this.calculate_qparams(
         grouped.amin(dim=-1),
         grouped.amax(dim=-1),
         args,
     )
-    quant_rows = quantize(
+    quant_rows = _this.quantize(
         rows,
         scale,
         zero_point,
         args,
         dtype=torch.float8_e4m3fn,
     )
-    e8m0 = compress_mx_scale(scale, torch.uint8)
+    e8m0 = _this.compress_mx_scale(scale, torch.uint8)
     scale_f = e8m0_to_scale(e8m0, device=values.device)
     dequant = (
         quant_rows.reshape_as(grouped).to(torch.float32)
@@ -275,3 +287,6 @@ def mxfp8_ue8m0_activation_qdq(
     between the two sides has an obvious place to land.
     """
     return mxfp8_ue8m0_qdq(activation, group_size=group_size)
+
+
+__all__ = [name for name in __dir__() if not name.startswith("_")]

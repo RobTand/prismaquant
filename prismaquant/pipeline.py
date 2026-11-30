@@ -499,10 +499,6 @@ def assignment_kl_measurement(
     *, draw_digest: str | None, cache_path: str | Path, record: bool = False,
 ) -> tuple[float, float] | None:
     """Read only a measurement bound to these assignment, draw and result bytes."""
-    from prismaquant.footprint import assignment_serialization_sha256
-    from prismaquant.layer_config import canonicalize_assignment
-    from prismaquant.schemas import validate_layer_config_payload
-
     path = Path(record_path)
     if not path.is_file():
         return None
@@ -520,6 +516,11 @@ def assignment_kl_measurement(
         draw_digest = measured_draw
     if measured_draw != draw_digest:
         return None
+
+    from prismaquant.footprint import assignment_serialization_sha256
+    from prismaquant.layer_config import canonicalize_assignment
+    from prismaquant.schemas import validate_layer_config_payload
+
     assignment_bytes = Path(assignment_path).read_bytes()
     assignment_payload = json.loads(assignment_bytes)
     validate_layer_config_payload(assignment_payload, str(assignment_path))

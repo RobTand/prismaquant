@@ -112,9 +112,9 @@ def test_missing_imported_execution_fails_node_parity(tmp_path):
     outputs.mkdir(parents=True)
     (outputs / 'inventory.json').write_text(json.dumps({
         'file': definition, 'nodes': {definition + '::' + name: 'passed'}}))
+    expected = bazel_parity.hosted_nodes([report])
     with pytest.raises(RuntimeError, match='missing from Bazel: ' + collecting):
-        bazel_parity.compare_receipts(bazel_parity.hosted_nodes([report]),
-                                     bazel_parity.bazel_nodes(tmp_path / 'testlogs'))
+        bazel_parity.compare_receipts(expected, bazel_parity.bazel_nodes(tmp_path / 'testlogs'))
     # The collecting module's execution is distinct even though JUnit names
     # the same definition file. Restoring exactly that execution repairs parity.
     imported = tmp_path / 'testlogs/tests/imported/test.outputs'
@@ -122,8 +122,7 @@ def test_missing_imported_execution_fails_node_parity(tmp_path):
     (imported / 'inventory.json').write_text(json.dumps({
         'file': collecting, 'nodes': {collecting + '::' + name: 'passed'}}))
     assert bazel_parity.compare_receipts(
-        bazel_parity.hosted_nodes([report]),
-        bazel_parity.bazel_nodes(tmp_path / 'testlogs')) == {'nodes': 2, 'files': 2}
+        expected, bazel_parity.bazel_nodes(tmp_path / 'testlogs')) == {'nodes': 2, 'files': 2}
 
 
 def test_receipt_parity_refuses_two_empty_node_inventories():

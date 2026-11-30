@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+from importlib.metadata import version
 
 import pytest
 
@@ -17,7 +18,11 @@ from prismaquant.model_profiles.glm5_next import Glm5NextProfile
 from prismaquant.perturbed_x_cache import activation_cache_filename
 from prismaquant.tessera_calibration_forward import capture_activation_statistics
 from prismaquant.tessera_hessian import calibration_identity, token_ids_sha256
-from test_glm_attention_census import KDA_LEAVES, MLA_LEAVES, _contract, _prefix, _runtime
+
+
+KDA_LEAVES = ("q_proj", "k_proj", "v_proj", "b_proj", "forget_gate.f_a_proj",
+              "forget_gate.f_b_proj", "g_a_proj", "g_b_proj", "o_proj")
+MLA_LEAVES = ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj")
 
 
 class _KDA(torch.nn.Module):
@@ -104,16 +109,22 @@ def test_full_draw_attention_measurement_and_publication(tmp_path):
         n_samples=512, seqlen=512)
     model = _ProjectionPath().eval()
     targets = {name: module for name, module in model.named_modules() if isinstance(module, torch.nn.Linear)}
-    assert set(targets) == {_prefix(i) + leaf for i in range(4)
+    assert set(targets) == {f"model.language_model.layers.{i}.self_attn.{leaf}" for i in range(4)
                             for leaf in (KDA_LEAVES if i < 2 else MLA_LEAVES)}
     units = {name: list(module.weight.shape) for name, module in targets.items()}
 
-    # Independent reference pass: record ALL inputs once, then do full FP64 Grams.
-    # No collector callback, row_consumer, per-batch Gram, or capped-row oracle.
+    # Use an independent full-draw forward for the FP64 Gram and maximum.
+    # Keep only the input prefix that the assertions compare.
     reference = {}
+    expected_h = {}
+    expected_max = {}
     def record(name):
         def hook(_module, args):
-            reference[name] = args[0].detach().reshape(-1, args[0].shape[-1]).clone()
+            x = args[0].detach().flatten(0, -2)
+            full = x.double()
+            expected_h[name] = full.T @ full
+            expected_max[name] = x.abs().max().item()
+            reference[name] = x.shape, x[:257].clone()
         return hook
     handles = [module.register_forward_pre_hook(record(name)) for name, module in targets.items()]
     try:
@@ -123,17 +134,15 @@ def test_full_draw_attention_measurement_and_publication(tmp_path):
         for handle in handles:
             handle.remove()
     assert set(reference) == set(units)
-    expected_h = {name: x.double().T @ x.double() for name, x in reference.items()}
-    expected_max = {name: x.abs().max().item() for name, x in reference.items()}
     model.batches.clear()
     rows, hessians, counts, maxima = capture_activation_statistics(
         model, targets, ids.split(16), max_rows=257, device="cpu", want_hessian=True)
     assert set(rows) == set(hessians) == set(counts) == set(maxima) == set(units)
-    for name, x in reference.items():
-        assert x.shape == (262144, units[name][1])
+    for name, (shape, prefix) in reference.items():
+        assert shape == (262144, units[name][1])
         assert counts[name] == 262144
         assert rows[name].shape == (257, units[name][1])
-        torch.testing.assert_close(rows[name], x[:257], rtol=1e-6, atol=1e-7)
+        torch.testing.assert_close(rows[name], prefix, rtol=1e-6, atol=1e-7)
         torch.testing.assert_close(hessians[name].double(), expected_h[name],
                                    rtol=torch.finfo(torch.float32).eps * counts[name] ** 0.5, atol=1e-3)
         assert maxima[name] == pytest.approx(expected_max[name], rel=3e-6, abs=1e-7)
@@ -143,14 +152,19 @@ def test_full_draw_attention_measurement_and_publication(tmp_path):
     source.mkdir()
     (source / "config.json").write_text("{}")
     save_file(model.state_dict(), str(source / "model.safetensors"))
-    contract = _contract()
+    transformers_version = version("transformers")
+    contract = {"schema": "prismaquant.pretrained_initialization.v1",
+                "scope": "checkpoint_missing_state", "status": "completed",
+                "transformers_version": transformers_version}
+    runtime = dict(torch=torch.__version__, cuda=torch.version.cuda,
+                   transformers=transformers_version)
     first = next(iter(targets))
     body = tc.calibration_census(
         {"body": ids.numel()}, {"body": expected_max[first]},
         args=argparse.Namespace(model=str(source), nsamples=512, seqlen=512, seed=0, layer_stride=1),
         groups={"u:body": ["body"]}, dense_targets=["body"], expert_targets=[],
         shapes={"body": units[first]}, identity=calibration, model_load_contract=contract,
-        attention_implementation="eager", capture_runtime=_runtime())
+        attention_implementation="eager", capture_runtime=dict(runtime))
     assert len(model.batches) == 32
     assert all(batch.shape == (16, body["seqlen"]) for batch in model.batches)
     observed = torch.cat(model.batches)
@@ -174,7 +188,7 @@ def test_full_draw_attention_measurement_and_publication(tmp_path):
     census = glm_mtp_capture.attention_census(
         base_census=body, base_census_ref=ref, units=units, counts=counts, max_abs=maxima,
         groups={f"u:{name}": [name] for name in units}, model_load_contract=contract,
-        attention_implementation="eager", capture_runtime=_runtime(),
+        attention_implementation="eager", capture_runtime=runtime,
         pinned_roster=tc.pinned_roster_block(lift, roster))
     tc.require_census_draw(census, calibration, where="full immutable attention draw")
     assert census["calibration_input"] == calibration["calibration_input"]

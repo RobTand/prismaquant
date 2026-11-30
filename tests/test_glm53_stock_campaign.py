@@ -6,6 +6,8 @@ These CPU checks do not measure AURA, served quality or full-model behavior.
 """
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import cache
 import pickle
 
 import pytest
@@ -27,9 +29,18 @@ from tests.native_source_contract_fixtures import (
 )
 
 
+@pytest.fixture(scope="module")
+def campaign_template(tmp_path_factory):
+    root = tmp_path_factory.mktemp("glm-stock")
+    # Build the checkpoint after the first test's policy fixtures run.
+    return cache(lambda: coherent_glm_campaign(root))
+
+
 @pytest.fixture
-def campaign_inputs(tmp_path):
-    return coherent_glm_campaign(tmp_path)
+def campaign_inputs(campaign_template):
+    probe, checkpoint, harvest, expert = deepcopy(campaign_template())
+    return dict(probe_census=probe, checkpoint_census=checkpoint,
+                harvest=harvest, expert_payload=expert)
 
 
 def _censuses():
@@ -100,7 +111,6 @@ def test_dense_plan_partition_and_refusals():
 
 
 def test_dense_plan_cap_keeps_the_first_unit_and_marks_only_a_narrowed_plan_partial():
-    from copy import deepcopy
     probe, checkpoint = _censuses()
     before = deepcopy((probe, checkpoint))
     full = build_dense_plan(probe, checkpoint)
@@ -124,13 +134,7 @@ def test_dense_plan_filter_marks_partial():
 
 
 def test_campaign_prices_and_merges_three_provenances(campaign_inputs):
-    probe, checkpoint, harvest, expert = campaign_inputs
-    payload = run_campaign_from_artifacts(
-        probe_census=probe,
-        checkpoint_census=checkpoint,
-        harvest=harvest,
-        expert_payload=expert,
-    )
+    payload = run_campaign_from_artifacts(**campaign_inputs)
     report = payload["provenance"]["merge_report"]
     assert report["anchored_units"] == 2
     assert report["empirical_units"] == 1
@@ -162,69 +166,42 @@ def test_campaign_prices_and_merges_three_provenances(campaign_inputs):
 
 
 def test_campaign_refuses_filtered_harvest(campaign_inputs):
-    probe, checkpoint, harvest, expert = campaign_inputs
-    harvest["plan_scope"] = "filtered"
+    campaign_inputs["harvest"]["plan_scope"] = "filtered"
     with pytest.raises(Glm53StockError, match="plan_scope"):
-        run_campaign_from_artifacts(
-            probe_census=probe,
-            checkpoint_census=checkpoint,
-            harvest=harvest,
-            expert_payload=expert,
-        )
+        run_campaign_from_artifacts(**campaign_inputs)
 
 
 def test_campaign_refuses_plan_drift(campaign_inputs):
-    probe, checkpoint, harvest, expert = campaign_inputs
-    harvest["plan"].popitem()
+    campaign_inputs["harvest"]["plan"].popitem()
     with pytest.raises(Glm53StockError, match="plan differs"):
-        run_campaign_from_artifacts(
-            probe_census=probe,
-            checkpoint_census=checkpoint,
-            harvest=harvest,
-            expert_payload=expert,
-        )
+        run_campaign_from_artifacts(**campaign_inputs)
 
 
 def test_campaign_refuses_rtn_fallback_rows(campaign_inputs):
-    probe, checkpoint, harvest, expert = campaign_inputs
+    harvest = campaign_inputs["harvest"]
     harvest["aura_payload"]["provenance"]["dw_rtn_fallback_rows"] = 1
     with pytest.raises(Glm53StockError, match="RTN-fallback"):
-        run_campaign_from_artifacts(
-            probe_census=probe,
-            checkpoint_census=checkpoint,
-            harvest=harvest,
-            expert_payload=expert,
-        )
+        run_campaign_from_artifacts(**campaign_inputs)
 
 
 def test_campaign_refuses_missing_empirical_unit(campaign_inputs):
-    probe, checkpoint, harvest, expert = campaign_inputs
-    expert["costs"] = {
+    harvest = campaign_inputs["harvest"]
+    campaign_inputs["expert_payload"]["costs"] = {
         "model.language_model.layers.99.mlp.experts.gate_up_proj": {
             "NVFP4": {"predicted_dloss": 1e-2, "source_binding": harvest["source_binding"]},
         },
     }
     with pytest.raises(Exception, match="empirical"):
-        run_campaign_from_artifacts(
-            probe_census=probe,
-            checkpoint_census=checkpoint,
-            harvest=harvest,
-            expert_payload=expert,
-        )
+        run_campaign_from_artifacts(**campaign_inputs)
 
 
 def test_campaign_refuses_foreign_calibration(campaign_inputs):
-    probe, checkpoint, harvest, expert = campaign_inputs
+    harvest = campaign_inputs["harvest"]
     arm = dict(harvest["arm_identity"])
     arm["calibration"] = dict(arm["calibration"], probe_calib_hash="0" * 32)
     harvest["arm_identity"] = arm
     with pytest.raises(Glm53StockError, match="calib"):
-        run_campaign_from_artifacts(
-            probe_census=probe,
-            checkpoint_census=checkpoint,
-            harvest=harvest,
-            expert_payload=expert,
-        )
+        run_campaign_from_artifacts(**campaign_inputs)
 
 
 def test_arm_identity_refuses_calibration_mismatch():

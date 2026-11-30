@@ -6,11 +6,12 @@ import pytest
 from prismaquant import stage_a_chain_resume as resume_mod, stage_a_retirement as retire
 from prismaquant.stage_a_chain_resume import chain_state_path
 from prismaquant.stage_a_produced_output import read_produced_selection
-from test_stage_a_retirement_1073 import scientific_case, snapshot, _offline_tier_policy
+from test_stage_a_retirement_1073 import scientific_case_factory, snapshot, _offline_tier_policy
 
 
-def forward_case(tmp_path, monkeypatch):
-    case = scientific_case(tmp_path, monkeypatch)
+@pytest.fixture
+def forward_case(tmp_path, monkeypatch, scientific_case_factory):
+    case = scientific_case_factory(tmp_path, monkeypatch)
     state = json.loads(chain_state_path(case.space).read_text())
     owned = retire._owned_forward_paths(state, space=case.space, session=case.pub.session)
     verified = read_produced_selection(case.selected)
@@ -30,8 +31,8 @@ def rewrite_forward_records(case, mutate):
         {k: v for k, v in state.items() if k != 'chain_state_sha256'})))
 
 
-def test_unbound_forward_origin_batch_is_reclaimed_exactly(tmp_path, monkeypatch):
-    case, groups, paths = forward_case(tmp_path, monkeypatch)
+def test_unbound_forward_origin_batch_is_reclaimed_exactly(forward_case):
+    case, groups, paths = forward_case
     before = snapshot(case.root)
     report = retire.apply_retirement(case.plan)
     assert set(group['batch_id'] for group in groups) <= set(report['batches'])
@@ -41,8 +42,8 @@ def test_unbound_forward_origin_batch_is_reclaimed_exactly(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize('name', ['seed.json', 'forward-capsule.json'])
-def test_forward_path_binding_refuses_before_any_unlink(tmp_path, monkeypatch, name):
-    case, _, paths = forward_case(tmp_path, monkeypatch)
+def test_forward_path_binding_refuses_before_any_unlink(forward_case, name):
+    case, _, paths = forward_case
     binding = case.bindings / name
     binding.write_text(json.dumps({'forward_inputs': [{'path': sorted(paths)[0]}]}))
     before = snapshot(case.root)
@@ -52,8 +53,8 @@ def test_forward_path_binding_refuses_before_any_unlink(tmp_path, monkeypatch, n
     assert not retire.retirement_record_path(case.space).exists()
 
 
-def test_foreign_forward_records_do_not_admit_unlink(tmp_path, monkeypatch):
-    case, groups, paths = forward_case(tmp_path, monkeypatch)
+def test_foreign_forward_records_do_not_admit_unlink(forward_case):
+    case, groups, paths = forward_case
     def foreign(rows):
         for entries in rows.values():
             for entry in entries:
@@ -68,8 +69,8 @@ def test_foreign_forward_records_do_not_admit_unlink(tmp_path, monkeypatch):
     assert {p: Path(p).read_bytes() for p in paths} == before
 
 
-def test_preexisting_retirement_record_never_adds_forward_targets(tmp_path, monkeypatch):
-    case, groups, paths = forward_case(tmp_path, monkeypatch)
+def test_preexisting_retirement_record_never_adds_forward_targets(forward_case, monkeypatch):
+    case, groups, paths = forward_case
     # A valid state may omit forward references. Seal its smaller target set.
     state_path = chain_state_path(case.space)
     state = json.loads(state_path.read_text())
@@ -88,8 +89,8 @@ def test_preexisting_retirement_record_never_adds_forward_targets(tmp_path, monk
 
 
 @pytest.mark.parametrize('field', ['escaping-path', 'wrong-kind', 'missing-session'])
-def test_malformed_owned_forward_refuses_before_unlink(tmp_path, monkeypatch, field):
-    case, _, _ = forward_case(tmp_path, monkeypatch)
+def test_malformed_owned_forward_refuses_before_unlink(forward_case, tmp_path, field):
+    case, _, _ = forward_case
     def malformed(rows):
         entry = next(iter(rows.values()))[0]
         if field == 'escaping-path':
@@ -106,8 +107,8 @@ def test_malformed_owned_forward_refuses_before_unlink(tmp_path, monkeypatch, fi
     assert not retire.retirement_record_path(case.space).exists()
 
 
-def test_changed_forward_origin_refuses_before_unlink(tmp_path, monkeypatch):
-    case, _, paths = forward_case(tmp_path, monkeypatch)
+def test_changed_forward_origin_refuses_before_unlink(forward_case):
+    case, _, paths = forward_case
     path = Path(sorted(paths)[0]); path.chmod(0o600)
     path.write_bytes(path.read_bytes() + b'changed')
     before = snapshot(case.root)
@@ -117,8 +118,8 @@ def test_changed_forward_origin_refuses_before_unlink(tmp_path, monkeypatch):
     assert not retire.retirement_record_path(case.space).exists()
 
 
-def test_mixed_forward_and_unsealed_tail_batch_refuses(tmp_path, monkeypatch):
-    case, groups, _ = forward_case(tmp_path, monkeypatch)
+def test_mixed_forward_and_unsealed_tail_batch_refuses(forward_case):
+    case, groups, _ = forward_case
     removed = groups[0]['entries'][0]['path']
     def remove_one(rows):
         for boundary, entries in rows.items():
@@ -131,8 +132,8 @@ def test_mixed_forward_and_unsealed_tail_batch_refuses(tmp_path, monkeypatch):
     assert not retire.retirement_record_path(case.space).exists()
 
 
-def test_interrupted_forward_unlink_reuses_sealed_targets(tmp_path, monkeypatch):
-    case, _, paths = forward_case(tmp_path, monkeypatch)
+def test_interrupted_forward_unlink_reuses_sealed_targets(forward_case, monkeypatch):
+    case, _, paths = forward_case
     original = retire.unlink_owned
     removed = []
     def interrupt(path, *args, **kwargs):

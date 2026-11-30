@@ -19,6 +19,7 @@ kernel's behaviour, or the state object's shape -- rather than the recorded
 result.  A fixture edited into the shape the check wants proves the fixture.
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -266,23 +267,29 @@ def test_input_mutation_by_the_original_call_is_observed():
 # Coverage of the arguments.  All ten, whole, before and after.
 # --------------------------------------------------------------------------
 
-def test_every_one_of_the_ten_arguments_is_hashed_whole():
+@pytest.fixture(scope="module")
+def replay_snapshot():
     model, ext, _, _ = _make(_deterministic, repeats=2, required_rows=ROWS)
     model(torch.zeros(1))
-    record = replay_mod.uninstall(model, ext)
+    return json.dumps(replay_mod.uninstall(model, ext))
+
+
+@pytest.fixture
+def record(replay_snapshot):
+    return json.loads(replay_snapshot)
+
+
+def test_every_one_of_the_ten_arguments_is_hashed_whole(record):
     assert list(record["inputs_before"]) == list(replay_mod.ARGUMENT_NAMES)
     for name, entry in record["inputs_before"].items():
         assert entry["hashed"] is True, name
         assert len(entry["sha256"]) == 64, name
 
 
-def test_the_pointer_tables_say_what_their_hash_does_not_cover():
+def test_the_pointer_tables_say_what_their_hash_does_not_cover(record):
     """Equal hashes mean the same device addresses were passed.  The bytes at
     those addresses are never read here, and a reader must not have to know
     the ABI to know that."""
-    model, ext, _, _ = _make(_deterministic, repeats=2, required_rows=ROWS)
-    model(torch.zeros(1))
-    record = replay_mod.uninstall(model, ext)
     assert record["pointed_to_weight_bytes_hashed"] is False
     for name in ("down_ptrs", "down_svh_ptrs"):
         entry = record["inputs_before"][name]
@@ -313,10 +320,7 @@ def test_a_mutated_argument_is_reported_whatever_its_dtype():
                 != record["inputs_after"][name]["sha256"]), name
 
 
-def test_stable_inputs_are_reported_stable():
-    model, ext, _, _ = _make(_deterministic, repeats=2, required_rows=ROWS)
-    model(torch.zeros(1))
-    record = replay_mod.uninstall(model, ext)
+def test_stable_inputs_are_reported_stable(record):
     assert record["inputs_stable"] is True
 
 
@@ -346,10 +350,8 @@ def test_a_kernel_that_returns_the_same_bytes_reports_one_digest():
         assert entry["vs_first_replay"]["bitwise_identical"] is True
 
 
-def test_an_all_identical_result_is_not_reported_as_a_determinism_verdict():
-    model, ext, _, _ = _make(_deterministic, repeats=2, required_rows=ROWS)
-    model(torch.zeros(1))
-    text = replay_mod.uninstall(model, ext)["interpretation"]
+def test_an_all_identical_result_is_not_reported_as_a_determinism_verdict(record):
+    text = record["interpretation"]
     assert "not a determinism verdict" in text
     assert "names no cause" in text
     assert "bounds nothing else" in text
@@ -357,10 +359,7 @@ def test_an_all_identical_result_is_not_reported_as_a_determinism_verdict():
     assert "inputs_stable" in text
 
 
-def test_a_clean_run_supports_the_same_input_reading():
-    model, ext, _, _ = _make(_deterministic, repeats=2, required_rows=ROWS)
-    model(torch.zeros(1))
-    record = replay_mod.uninstall(model, ext)
+def test_a_clean_run_supports_the_same_input_reading(record):
     assert record["same_input_inference_supported"] is True
 
 

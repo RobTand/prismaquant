@@ -19,6 +19,7 @@ claims no versioned fused contract.
 """
 from __future__ import annotations
 
+from sys import modules as _modules
 from .name_projection import fused_dense_group, fused_sibling_group_key
 
 from collections.abc import Callable, Iterable, Mapping
@@ -31,7 +32,19 @@ import re
 import struct
 from typing import Any
 
-import torch
+
+_this = _modules[__name__]
+
+
+def __getattr__(name):
+    if name != "torch":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import torch
+    return globals().setdefault(name, torch)
+
+
+def __dir__():
+    return sorted(globals().keys() | {"torch"})
 
 
 NVFP4_ACTIVATION_CONTRACT_KEY = "nvfp4_w4a4"
@@ -704,7 +717,7 @@ def input_global_scale_from_max_abs(
     return result
 
 
-def input_global_scale_tensor(value: float) -> torch.Tensor:
+def input_global_scale_tensor(value: float) -> _this.torch.Tensor:
     """Canonical compressed-tensors scalar representation: F32 shape ``[1]``."""
 
     rounded = struct.unpack("<f", struct.pack("<f", float(value)))[0]
@@ -712,6 +725,7 @@ def input_global_scale_tensor(value: float) -> torch.Tensor:
         raise ValueError(
             f"input_global_scale must be finite and > 0, got {value!r}"
         )
+    torch = _this.torch
     return torch.tensor([rounded], dtype=torch.float32)
 
 
@@ -852,7 +866,7 @@ def _activation_cache_candidates(targets: Iterable[str]) -> set[str]:
 def load_activation_cache_samples(
     cache_dir: str | Path,
     targets: Iterable[str],
-) -> dict[str, torch.Tensor]:
+) -> dict[str, _this.torch.Tensor]:
     """Load only relevant input samples from the existing probe cache."""
 
     from prismaquant.measure_quant_cost import ActivationIndex
@@ -864,7 +878,8 @@ def load_activation_cache_samples(
         )
     candidates = _activation_cache_candidates(targets)
     index = ActivationIndex(root, sorted(candidates))
-    values: dict[str, torch.Tensor] = {}
+    values: dict[str, _this.torch.Tensor] = {}
+    torch = _this.torch
     for name in sorted(candidates):
         if name not in index:
             continue
@@ -885,9 +900,9 @@ def load_activation_cache_samples(
 
 
 def select_mse_grid_input_global_scale(
-    activation_samples: Iterable[torch.Tensor],
+    activation_samples: Iterable[_this.torch.Tensor],
     *,
-    device: str | torch.device | None = None,
+    device: str | _this.torch.device | None = None,
 ) -> float:
     """Pick a deterministic static G on the serve-QDQ MSE objective.
 
@@ -898,6 +913,7 @@ def select_mse_grid_input_global_scale(
     aggressive clipping).
     """
 
+    torch = _this.torch
     samples = [
         tensor.detach().reshape(-1, tensor.shape[-1]).float()
         for tensor in activation_samples
@@ -954,7 +970,7 @@ def calibrated_input_global_scales(
     profile=None,
     supplemental_max_abs: Mapping[str, float] | None = None,
     supplemental_activations: Mapping[str, Any] | None = None,
-    calibration_device: str | torch.device | None = None,
+    calibration_device: str | _this.torch.device | None = None,
 ) -> dict[str, float]:
     """Resolve complete target coverage and return fused-coherent scalars."""
 
@@ -978,7 +994,7 @@ def calibrated_input_global_scales_with_sources(
     profile=None,
     supplemental_max_abs: Mapping[str, float] | None = None,
     supplemental_activations: Mapping[str, Any] | None = None,
-    calibration_device: str | torch.device | None = None,
+    calibration_device: str | _this.torch.device | None = None,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """Resolve coverage and return ``(scales, calibration source per target)``.
 
@@ -994,8 +1010,9 @@ def calibrated_input_global_scales_with_sources(
     """
 
     requested = tuple(sorted({str(target) for target in targets}))
-    supplemental_samples: dict[str, torch.Tensor] = {}
+    supplemental_samples: dict[str, _this.torch.Tensor] = {}
     supplemental_sample_sources: dict[str, str] = {}
+    torch = _this.torch
     for name, raw_sample in (supplemental_activations or {}).items():
         sample = raw_sample
         source = CALIBRATION_SOURCE_SUPPLEMENTAL_MODULE_INPUT
@@ -1034,7 +1051,7 @@ def calibrated_input_global_scales_with_sources(
             activation_cache_dir,
             members,
         )
-        resolved_samples: dict[str, torch.Tensor] = {}
+        resolved_samples: dict[str, _this.torch.Tensor] = {}
         resolved_max_abs: dict[str, float] = {}
         for target in members:
             if target in supplemental_samples:
@@ -1460,9 +1477,9 @@ def build_execution_contract(
 
 
 def nvfp4_activation_qdq_served(
-    x: torch.Tensor,
+    x: _this.torch.Tensor,
     input_global_scale: float,
-) -> torch.Tensor:
+) -> _this.torch.Tensor:
     """Serve-faithful static-G NVFP4 activation QDQ oracle.
 
     vLLM stores each 16-value block scale as UE4M3 and converts activation
@@ -1494,6 +1511,7 @@ def nvfp4_activation_qdq_served(
     used_scale = stored_scale / g
 
     nonzero_scale = stored_scale != 0
+    torch = _this.torch
     safe_scale = torch.where(
         nonzero_scale,
         used_scale,
@@ -1508,7 +1526,7 @@ def nvfp4_activation_qdq_served(
     return output.reshape(original_shape).to(original_dtype)
 
 
-def nvfp4_group_stored_scale(grouped: torch.Tensor, g) -> torch.Tensor:
+def nvfp4_group_stored_scale(grouped: _this.torch.Tensor, g) -> _this.torch.Tensor:
     """The UE4M3 scale byte the runtime stores for each group, as ``e4m3``.
 
     The first half of the quantiser, split out so the attestation preflight
@@ -1524,7 +1542,7 @@ def nvfp4_group_stored_scale(grouped: torch.Tensor, g) -> torch.Tensor:
     return nvfp4_stored_scale_from_amax(grouped.abs().amax(dim=-1, keepdim=True), g)
 
 
-def nvfp4_stored_scale_from_amax(amax: torch.Tensor, g) -> torch.Tensor:
+def nvfp4_stored_scale_from_amax(amax: _this.torch.Tensor, g) -> _this.torch.Tensor:
     """THE scale rule: ``e4m3(min(amax / 6 * G, 448))`` for a group maximum.
 
     :func:`nvfp4_group_stored_scale` is this rule applied to a grouped
@@ -1534,11 +1552,12 @@ def nvfp4_stored_scale_from_amax(amax: torch.Tensor, g) -> torch.Tensor:
     function, so the priced scale rule and the attested one cannot become two
     objects (RobTand/prismaquant#1211).
     """
+    torch = _this.torch
     return (amax / FP4_E2M1_MAX * g).clamp(max=FP8_E4M3_MAX).to(
         torch.float8_e4m3fn)
 
 
-def _e2m1_positive_table(device) -> torch.Tensor:
+def _e2m1_positive_table(device) -> _this.torch.Tensor:
     """The eight positive E2M1 magnitudes, device-resident.
 
     The registry already owns device-resident format constants; its sorted
@@ -1547,15 +1566,16 @@ def _e2m1_positive_table(device) -> torch.Tensor:
     """
     from .format_registry import _CODEBOOKS, _codebook_on_device
 
+    torch = _this.torch
     return _codebook_on_device(
         _CODEBOOKS["fp4_e2m1"], device=device, dtype=torch.float32,
     )[-len(_E2M1_POSITIVE):]
 
 
 def nvfp4_e2m1_normalize(
-    values: torch.Tensor,
-    used_scale: torch.Tensor,
-) -> torch.Tensor:
+    values: _this.torch.Tensor,
+    used_scale: _this.torch.Tensor,
+) -> _this.torch.Tensor:
     """``values / used_scale``, clamped to the grid, in the served order.
 
     Split out of :func:`nvfp4_activation_qdq_served` so the attestation
@@ -1567,7 +1587,7 @@ def nvfp4_e2m1_normalize(
     return (values / used_scale).clamp(-FP4_E2M1_MAX, FP4_E2M1_MAX)
 
 
-def nvfp4_e2m1_magnitude_index(normalized: torch.Tensor) -> torch.Tensor:
+def nvfp4_e2m1_magnitude_index(normalized: _this.torch.Tensor) -> _this.torch.Tensor:
     """The positive-E2M1 index 0..7 a normalised value rounds to.
 
     THE tie-break, in one place.  Positive E2M1 encodings are indices 0..7; on
@@ -1582,6 +1602,7 @@ def nvfp4_e2m1_magnitude_index(normalized: torch.Tensor) -> torch.Tensor:
     """
     positive = _e2m1_positive_table(normalized.device)
     magnitude = normalized.abs().contiguous()
+    torch = _this.torch
     upper_index = torch.bucketize(magnitude, positive).clamp_max(
         positive.numel() - 1
     )
@@ -1609,7 +1630,7 @@ def nvfp4_e2m1_magnitude_index(normalized: torch.Tensor) -> torch.Tensor:
 E2M1_CODE_LAYOUT = "sign_bit_3_magnitude_index_bits_0_2"
 
 
-def nvfp4_e2m1_code(normalized: torch.Tensor) -> torch.Tensor:
+def nvfp4_e2m1_code(normalized: _this.torch.Tensor) -> _this.torch.Tensor:
     """The 4-bit code under :data:`E2M1_CODE_LAYOUT`.
 
     ``torch.signbit`` rather than a comparison against zero, so a negative
@@ -1618,6 +1639,7 @@ def nvfp4_e2m1_code(normalized: torch.Tensor) -> torch.Tensor:
     this distinction is inert for the GEMM and visible only here.
     """
     index = nvfp4_e2m1_magnitude_index(normalized)
+    torch = _this.torch
     return index | (torch.signbit(normalized).to(index.dtype) << 3)
 
 
@@ -1701,10 +1723,10 @@ def require_matching_input_global_scale(
 
 
 def _nvfp4_dequantize_registered_codes(
-    codes: torch.Tensor,
-    stored_scale: torch.Tensor,
+    codes: _this.torch.Tensor,
+    stored_scale: _this.torch.Tensor,
     input_global_scale: float,
-) -> torch.Tensor:
+) -> _this.torch.Tensor:
     """``rounded * used_scale`` for codes the operator produced.
 
     Split out of the operator leg so the ARITHMETIC is testable without a GPU and
@@ -1725,6 +1747,7 @@ def _nvfp4_dequantize_registered_codes(
     # ``index_select`` wants a long index: converting here is what keeps the
     # leg usable on a real [M, K] activation instead of only on a fixture that
     # already happened to hand it int64.
+    torch = _this.torch
     codes = codes.to(torch.long)
     if codes.ndim < 2 or codes.shape[-1] % FP4_GROUP_SIZE:
         raise ValueError(
@@ -1754,9 +1777,9 @@ def _nvfp4_dequantize_registered_codes(
 
 
 def _nvfp4_registered_stored_plane(
-    rows: torch.Tensor,
+    rows: _this.torch.Tensor,
     input_global_scale: float,
-) -> torch.Tensor:
+) -> _this.torch.Tensor:
     """The kernel's own block-scale derivation for the operator leg.
 
     The operator is handed bf16 rows, but the block scale it stores is
@@ -1778,14 +1801,15 @@ def _nvfp4_registered_stored_plane(
 #: expression the leg used per call, so the value is the same float32; only the
 #: first call at each G pays the pageable copy and its stream wait.  A process
 #: meets one G per priced unit, so the table is bounded by the unit roster.
-_SERVED_GLOBAL_SCALES: dict[tuple[torch.device, float], torch.Tensor] = {}
+_SERVED_GLOBAL_SCALES: dict[tuple[_this.torch.device, float], _this.torch.Tensor] = {}
 _SERVED_DEQUANT_KERNELS = None
 
 
-def _served_global_scale(g: float, device: torch.device) -> torch.Tensor:
+def _served_global_scale(g: float, device: _this.torch.device) -> _this.torch.Tensor:
     """The cached ``float32[1]`` device scalar the operator reads G from."""
     key = (device, g)
     scale = _SERVED_GLOBAL_SCALES.get(key)
+    torch = _this.torch
     if scale is None:
         scale = torch.tensor([g], dtype=torch.float32, device=device)
         _SERVED_GLOBAL_SCALES[key] = scale
@@ -1823,9 +1847,9 @@ def _served_dequant_kernels():
 
 
 def _nvfp4_activation_qdq_registered_op(
-    x: torch.Tensor,
+    x: _this.torch.Tensor,
     input_global_scale: float,
-) -> torch.Tensor:
+) -> _this.torch.Tensor:
     """The served operator's own decisions, dequantised the contract's way.
 
     The codes come from the operator, so the rounding decision is the runtime's
@@ -1891,6 +1915,7 @@ def _nvfp4_activation_qdq_registered_op(
         # (``... .to(original_dtype)``).
         return x.new_empty(original_shape)
     kernels = _served_dequant_kernels()
+    torch = _this.torch
     rows = x.reshape(-1, x.shape[-1]).contiguous().to(torch.bfloat16)
     packed, _scale_plane = torch.ops._C.scaled_fp4_quant(
         rows, _served_global_scale(g, rows.device), True)
@@ -1904,9 +1929,9 @@ def _nvfp4_activation_qdq_registered_op(
 
 
 def _nvfp4_activation_qdq_registered_op_unfused(
-    x: torch.Tensor,
+    x: _this.torch.Tensor,
     input_global_scale: float,
-) -> torch.Tensor:
+) -> _this.torch.Tensor:
     """The pre-#1211 Torch composition of the registered-operator leg.
 
     Kept verbatim as the oracle the fused leg is tested bit-identical against
@@ -1933,6 +1958,7 @@ def _nvfp4_activation_qdq_registered_op_unfused(
         # contract, which is the answer the non-empty path returns too
         # (``... .to(original_dtype)``).
         return x.new_empty(original_shape)
+    torch = _this.torch
     rows = x.reshape(-1, x.shape[-1]).contiguous().to(torch.bfloat16)
     packed, _scale_plane = torch.ops._C.scaled_fp4_quant(
         rows,
@@ -2018,6 +2044,7 @@ class ServedQuantizerUnboundError(RuntimeError):
 
 def _served_quantizer_platform() -> str | None:
     """``sm_<major><minor>``, the spelling ``native_platform`` builds."""
+    torch = _this.torch
     try:
         if not torch.cuda.is_available():
             return None
@@ -2034,6 +2061,7 @@ def _register_served_quantizer_op() -> bool:
     (``vllm._custom_ops`` registers the ``_C`` namespace) and it happens here and
     nowhere else: no hot path imports, probes or hashes anything.
     """
+    torch = _this.torch
     if callable(getattr(torch.ops._C, SERVED_QUANTIZER_OP, None)):
         return True
     import vllm._custom_ops  # noqa: F401  -- registers torch.ops._C
@@ -2060,6 +2088,7 @@ def resolve_served_quantizer_identity(
     global _RESOLVED_SERVED_QUANTIZER
 
     resolved = _RESOLVED_SERVED_QUANTIZER
+    torch = _this.torch
     if resolved is None:
         registered = False
         try:
@@ -2439,9 +2468,9 @@ class StaticActivationContract:
 
     def quantize_dequantize(
         self,
-        x: torch.Tensor,
+        x: _this.torch.Tensor,
         input_global_scale: float,
-    ) -> torch.Tensor:
+    ) -> _this.torch.Tensor:
         """The served arithmetic at G.  No pre-clip: the clamp lives in G.
 
         Which arithmetic that is comes from the binding, never from import

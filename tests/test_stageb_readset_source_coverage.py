@@ -24,6 +24,7 @@ from test_quantum_executable_readset import (
     _exec_argv, _exec_campaign, _exec_receipt,
 )
 from test_stagea_readset_source_coverage import _write_shard
+import regenerate_joint_quanta as regen
 
 #: The checkpoint's names. The fixture has no config, so the loader's profile
 #: is the text-only default, which maps them to ``model.layers.N`` live:
@@ -85,8 +86,14 @@ def _build(record, receipt, parent, **kwargs):
         render_prerequisite=RENDER_PREREQ, **kwargs)
 
 
-def test_chain_and_own_source_phases_cover_every_reader_tensor(tmp_path):
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
+@pytest.fixture(scope="module")
+def bound_inputs(tmp_path_factory):
+    seed = _bound_inputs(tmp_path_factory.mktemp("stageb-inputs"))
+    return lambda: copy.deepcopy(seed)
+
+
+def test_chain_and_own_source_phases_cover_every_reader_tensor(tmp_path, bound_inputs):
+    record, receipt, parent, _ = bound_inputs()
     model, spans = _source_model(tmp_path)
     parent = _with_source_paths(parent, model)
     before = copy.deepcopy((record, receipt, parent))
@@ -110,14 +117,14 @@ def test_chain_and_own_source_phases_cover_every_reader_tensor(tmp_path):
 
 
 @pytest.mark.parametrize("bad_spans", [{}, {2: []}, {2: [], 3: []}])
-def test_incomplete_reader_spans_refuse(tmp_path, bad_spans):
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
+def test_incomplete_reader_spans_refuse(bound_inputs, bad_spans):
+    record, receipt, parent, _ = bound_inputs()
     with pytest.raises(ValueError, match="no source spans"):
         _build(record, receipt, parent, layer_source_spans=bad_spans)
 
 
-def test_binder_keeps_tiling_and_rejects_a_rehashed_missing_tensor(tmp_path):
-    record, receipt, parent, kwargs = _bound_inputs(tmp_path)
+def test_binder_keeps_tiling_and_rejects_a_rehashed_missing_tensor(tmp_path, bound_inputs):
+    record, receipt, parent, kwargs = bound_inputs()
     model, spans = _source_model(tmp_path)
     parent = _with_source_paths(parent, model)
     manifest = _build(record, receipt, parent, layer_source_spans=spans)
@@ -141,8 +148,8 @@ def test_binder_keeps_tiling_and_rejects_a_rehashed_missing_tensor(tmp_path):
         jl.bind_quantum_executable(record, receipt, parent, **kwargs)
 
 
-def test_tensor_straddling_two_entries_gets_one_covering_entry(tmp_path):
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
+def test_tensor_straddling_two_entries_gets_one_covering_entry(bound_inputs):
+    record, receipt, parent, _ = bound_inputs()
     path = parent["entries"][4]["path"]
     # The phase covers [0,200) and [200,300). The reader cannot stitch the
     # staged files together, so their union must not satisfy this tensor.
@@ -159,8 +166,8 @@ def test_tensor_straddling_two_entries_gets_one_covering_entry(tmp_path):
         _phase_entries(manifest, "chain-003-source")
 
 
-def test_neighbour_source_phase_does_not_cover_own_small_tensor(tmp_path):
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
+def test_neighbour_source_phase_does_not_cover_own_small_tensor(bound_inputs):
+    record, receipt, parent, _ = bound_inputs()
     path = parent["entries"][4]["path"]
     spans = {2: [(parent["entries"][3]["path"], 10, 190), (path, 30, 46)],
              3: [(path, 50, 190)]}
@@ -173,8 +180,8 @@ def test_neighbour_source_phase_does_not_cover_own_small_tensor(tmp_path):
         _phase_entries(manifest, "own-002-source"), spans[2])
 
 
-def test_completion_refuses_a_conflicting_existing_start(tmp_path):
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
+def test_completion_refuses_a_conflicting_existing_start(bound_inputs):
+    record, receipt, parent, _ = bound_inputs()
     spans = {2: [(parent["entries"][3]["path"], 0, 250)],
              3: [(parent["entries"][4]["path"], 10, 190)]}
     with pytest.raises(ValueError, match="refusing to repeat"):
@@ -197,18 +204,24 @@ def _cli_fixture(tmp_path):
     return campaign, receipt_path, spans
 
 
-def test_cli_completes_in_new_generation_preserving_prior_tiling(tmp_path):
-    import regenerate_joint_quanta as regen
-    campaign, receipt_path, spans = _cli_fixture(tmp_path)
+@pytest.fixture(scope="module")
+def cli_inputs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("stageb-cli-inputs")
+    campaign, receipt_path, spans = _cli_fixture(root)
+    base = _exec_argv(root, campaign)
+    executable = base + ["--adjoint-receipt", str(receipt_path), "--executable-readsets"]
+    return base, executable, spans, root / "model"
+
+
+def test_cli_completes_in_new_generation_preserving_prior_tiling(tmp_path, cli_inputs):
+    base, executable, spans, model = cli_inputs
+    plan = streaming_source_plan(str(model), layers_prefix=PREFIX, layers=range(4))
     original = tmp_path / "original-records"
-    base = _exec_argv(tmp_path, campaign)
     assert regen.main(base + ["--records-out", str(original)]) == 0
     old = {p.name: p.read_bytes() for p in original.glob("*.json")}
     new = tmp_path / "metadata-generation"
-    args = base + ["--metadata-root", str(new),
-                   "--compare-existing", str(original),
-                   "--adjoint-receipt", str(receipt_path),
-                   "--executable-readsets", "--source-layers-prefix", PREFIX]
+    args = executable + ["--metadata-root", str(new),
+                         "--compare-existing", str(original), "--source-layers-prefix", PREFIX]
     assert regen.main(args + ["--check-only"]) == 0
     assert not new.exists()
     assert regen.main(args) == 0
@@ -230,8 +243,6 @@ def test_cli_completes_in_new_generation_preserving_prior_tiling(tmp_path):
             assert not jl.uncovered_source_spans(_phase_entries(manifest, name), spans[layer])
         # PQ #1095: the head phase stages the resident head, and the bound
         # record carries the selection the loader compares with its own.
-        plan = streaming_source_plan(str(tmp_path / "model"), layers_prefix=PREFIX,
-                                     layers=range(4))
         assert plan["head_tensors"] == HEAD_TENSORS
         assert not jl.uncovered_source_spans(_phase_entries(manifest, "head"),
                                              plan["head_spans"])
@@ -245,25 +256,22 @@ def test_cli_completes_in_new_generation_preserving_prior_tiling(tmp_path):
     assert regen.main(args) == 0
 
 
-def test_cli_wrong_reader_prefix_refuses_without_publication(tmp_path, capsys):
-    import regenerate_joint_quanta as regen
-    campaign, receipt_path, _ = _cli_fixture(tmp_path)
+def _assert_prefix_refusal(tmp_path, capsys, cli_inputs, prefix, message):
+    _, executable, _, _ = cli_inputs
     new = tmp_path / "bad-generation"
-    assert regen.main(_exec_argv(tmp_path, campaign) + [
-        "--metadata-root", str(new), "--adjoint-receipt", str(receipt_path),
-        "--executable-readsets", "--source-layers-prefix", "wrong.layers."]) == 3
-    assert "is not the live layers prefix 'model.layers.'" in capsys.readouterr().err
+    assert regen.main(executable + [
+        "--metadata-root", str(new), "--source-layers-prefix", prefix]) == 3
+    assert message in capsys.readouterr().err
     assert not new.exists()
 
 
-def test_cli_refuses_the_checkpoint_prefix_where_the_loader_renames(tmp_path, capsys):
+def test_cli_wrong_reader_prefix_refuses_without_publication(tmp_path, capsys, cli_inputs):
+    _assert_prefix_refusal(tmp_path, capsys, cli_inputs, "wrong.layers.",
+                           "is not the live layers prefix 'model.layers.'")
+
+
+def test_cli_refuses_the_checkpoint_prefix_where_the_loader_renames(tmp_path, capsys, cli_inputs):
     # A text-only profile names the layers model.layers.N; the checkpoint's
     # model.language_model.layers. prefix is a parallel enumeration.
-    import regenerate_joint_quanta as regen
-    campaign, receipt_path, _ = _cli_fixture(tmp_path)
-    new = tmp_path / "bad-generation"
-    assert regen.main(_exec_argv(tmp_path, campaign) + [
-        "--metadata-root", str(new), "--adjoint-receipt", str(receipt_path),
-        "--executable-readsets", "--source-layers-prefix", CKPT_PREFIX]) == 3
-    assert "is not the live layers prefix" in capsys.readouterr().err
-    assert not new.exists()
+    _assert_prefix_refusal(tmp_path, capsys, cli_inputs, CKPT_PREFIX,
+                           "is not the live layers prefix")

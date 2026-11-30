@@ -1,15 +1,13 @@
 """A campaign merge must preserve the journal's existing trust boundary."""
 from __future__ import annotations
-from prismaquant import tessera_campaign_table as campaign_table
 
+from copy import deepcopy
 import json
 import pickle
-from pathlib import Path
-import sys
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from prismaquant import tessera_campaign_table as campaign_table
 
 
 def _journal(tmp_path, row_id="row", states=None, *, qname="a", **identity_fields):
@@ -27,6 +25,22 @@ def _journal(tmp_path, row_id="row", states=None, *, qname="a", **identity_field
     return row, manifest, unit_path(parts, next(iter(states)))
 
 
+@pytest.fixture(scope="module")
+def journal_files(tmp_path_factory):
+    row, manifest, shard = _journal(tmp_path_factory.mktemp("journal"))
+    return tuple((path.relative_to(row), path.read_bytes()) for path in (manifest, shard))
+
+
+@pytest.fixture
+def journal(tmp_path, journal_files):
+    row = tmp_path / "row"
+    manifest, shard = (row / name for name, _ in journal_files)
+    shard.parent.mkdir(parents=True)
+    for name, data in journal_files:
+        (row / name).write_bytes(data)
+    return row, manifest, shard
+
+
 POLICY = {"schema": "prismaquant.tessera_campaign_family_restriction.v1",
           "dense": ["TESSERA_BF16_K1", "TESSERA_E4M3_K1"],
           "routed_moe": ["TESSERA_E4M3_K1"]}
@@ -41,14 +55,7 @@ def _restricted_row(tmp_path, row_id, qname, structure, policy=POLICY):
 
 
 def test_merge_checkpoint_unions_a_dense_row_and_a_routed_row(tmp_path):
-    """The journal side of the restriction is per-selection, so it reconciles.
-
-    A dense row and a routed row of one campaign carry different
-    ``structure_by_unit`` maps by construction. Requiring the whole
-    ``family_restriction`` to be equal refuses every census that fans dense
-    and routed units onto separate rows (RobTand/prismaquant#487).
-    """
-
+    """Rows of one campaign carry different structure maps (PQ #487)."""
     rows = {"row-0000": str(_restricted_row(tmp_path, "row-0000", "a", "dense")),
             "row-0001": str(_restricted_row(tmp_path, "row-0001", "b", "routed_moe"))}
     merged = campaign_table.merge_checkpoint(rows, tmp_path / "merged" / "cost.anchors.json")
@@ -59,8 +66,6 @@ def test_merge_checkpoint_unions_a_dense_row_and_a_routed_row(tmp_path):
 
 
 def test_merge_checkpoint_refuses_a_conflicting_restricted_structure(tmp_path):
-    """The union is not an overwrite: one unit, two structures, is a refusal."""
-
     first = _restricted_row(tmp_path, "row-0000", "a", "dense")
     second = _restricted_row(tmp_path, "row-0001", "b", "routed_moe")
     manifest = second / "cost.anchors.json"
@@ -73,8 +78,6 @@ def test_merge_checkpoint_refuses_a_conflicting_restricted_structure(tmp_path):
 
 
 def test_merge_checkpoint_refuses_a_restricted_row_beside_an_unrestricted_one(tmp_path):
-    """A restriction the other row never carried is a different campaign."""
-
     rows = {"row-0000": str(_restricted_row(tmp_path, "row-0000", "a", "dense")),
             "row-0001": str(_restricted_row(tmp_path, "row-0001", "b", None,
                                             policy=None))}
@@ -83,8 +86,6 @@ def test_merge_checkpoint_refuses_a_restricted_row_beside_an_unrestricted_one(tm
 
 
 def test_merge_checkpoint_refuses_two_policies(tmp_path):
-    """Policy is the campaign-wide half and still has to be equal."""
-
     other = {**POLICY, "dense": ["TESSERA_E4M3_K1"]}
     rows = {"row-0000": str(_restricted_row(tmp_path, "row-0000", "a", "dense")),
             "row-0001": str(_restricted_row(tmp_path, "row-0001", "b", "routed_moe",
@@ -100,9 +101,8 @@ def test_merge_checkpoint_refuses_two_policies(tmp_path):
     ("stage", "another-stage"),
     ("schema", "another-schema"),
 ])
-def test_merge_refuses_a_shard_the_journal_itself_refuses(tmp_path, field, value):
-
-    row, _, shard = _journal(tmp_path)
+def test_merge_refuses_a_shard_the_journal_itself_refuses(tmp_path, journal, field, value):
+    row, _, shard = journal
     envelope = pickle.loads(shard.read_bytes())
     envelope[field] = value
     shard.write_bytes(pickle.dumps(envelope))
@@ -112,9 +112,8 @@ def test_merge_refuses_a_shard_the_journal_itself_refuses(tmp_path, field, value
     assert not out.exists()
 
 
-def test_merge_refuses_a_manifest_with_a_wrong_identity_digest(tmp_path):
-
-    row, manifest, _ = _journal(tmp_path)
+def test_merge_refuses_a_manifest_with_a_wrong_identity_digest(tmp_path, journal):
+    row, manifest, _ = journal
     value = json.loads(manifest.read_text())
     value["identity_sha256"] = "0" * 64
     manifest.write_text(json.dumps(value))
@@ -122,9 +121,8 @@ def test_merge_refuses_a_manifest_with_a_wrong_identity_digest(tmp_path):
         campaign_table.merge_checkpoint({"row-0000": str(row)}, tmp_path / "merged.json")
 
 
-def test_merge_refuses_a_manifest_that_drops_an_identity_unit(tmp_path):
-
-    row, manifest, _ = _journal(tmp_path)
+def test_merge_refuses_a_manifest_that_drops_an_identity_unit(tmp_path, journal):
+    row, manifest, _ = journal
     value = json.loads(manifest.read_text())
     value["units"] = []
     manifest.write_text(json.dumps(value))
@@ -142,17 +140,19 @@ def _resume_merged(out, merged):
     return states
 
 
-def test_valid_merged_journal_resumes_through_the_owned_reader(tmp_path):
-    row, _, _ = _journal(tmp_path)
+def test_valid_merged_journal_resumes_through_the_owned_reader(tmp_path, journal):
+    row, _, _ = journal
     out = tmp_path / "merged" / "cost.anchors.json"
     merged = campaign_table.merge_checkpoint({"row-0000": str(row)}, out)
     assert _resume_merged(out, merged) == {"a": {"measured": {"rung": 1.0}}}
 
 
 def _anchor_rows(name, family, points):
-    from test_tessera_stack_sample_cost import _anchor
-
-    return [_anchor(name, family, f"{family}_R{rate}", rate, loss) for rate, loss in points]
+    return [campaign_table.CampaignAnchor(
+        qname=name, family=family, format_name=f"{family}_R{rate}", body_rate_q256=rate,
+        dloss=float(loss), dloss_stderr=0.0, memory_bytes=1024, bits_per_param=4.0,
+        activation_contract="bfloat16", activation_quantized=False,
+        wire_bytes=1100, seconds=1.0, hessian_applied=True) for rate, loss in points]
 
 
 def test_authenticated_row_journal_union_prices_like_one_campaign(tmp_path):
@@ -214,9 +214,38 @@ def test_refusal_order_does_not_depend_on_anchor_insertion_order():
     assert payload(["b", "a"])["non_interpolable"] == payload(["a", "b"])["non_interpolable"]
 
 
-def test_merge_accepts_stack_incomplete_rung_refusal_without_family():
-    from test_tessera_campaign_fanout import _payloads
+def _payloads():
+    groups = {"u:a": ["a"], "u:b": ["b"]}
+    scope = dict(dense_targets=["a", "b"], expert_targets=[], dense_all=["a", "b"],
+                 pinned=[], declared_stacks={}, packed_in_scope={}, packed_outside_layer_stride={},
+                 anchor_groups=groups, calibration_census=dict(
+                     counts={"a": 16384, "b": 16384}, token_count=16384, token_count_min=16384))
+    return {f"row-{index:04d}": {
+        "schema": "prismaquant.tessera_campaign_cost.v1",
+        "currency": "output_mse_under_route_activation_contract",
+        "costs": {unit: {"E4M3_R512": {"output_mse": 1.5, "output_mse_measured": True,
+            "hessian_identity": dict(supplied=True, text_sha="ids", token_count=16384,
+                text_sha256="corpus", fit_ids_sha256="ids", fit_tokens=16384,
+                capture_sha256="shard-digest", kwarg=["hessian"], applied=True)}}},
+        "formats": ["E4M3_R512"], "non_interpolable": [],
+        "leave_one_anchor_out": {unit: {"e4m3": {"max_abs_log2_error": 0.1}}},
+        "menu_sizes": {unit: 4}, "anchor_counts": {unit: {"e4m3": 3}},
+        "provenance": dict(
+            menu_mode="research", tp_degree=1, model="m", nsamples=32,
+            seqlen=512, max_act_rows=512, layer_stride=1000, anchors_round_one=3,
+            max_rounds=0, anchor_budget=12, loo_gate=0.25, max_artifact_bpp=8.0,
+            cost_mode="render-score", rounds_run=2, stopped_early=False, wall_seconds=10.0,
+            surfaces={unit: {"e4m3": {"anchors": 3}}}, anchor_groups={f"u:{unit}": [unit]},
+            seed_checkpoint=None, unit_selection=dict(schema="prismaquant.tessera_campaign_units.v1",
+                selected=True, groups=[dict(key=f"u:{unit}", members=[unit])]),
+            campaign_scope=deepcopy(scope),
+            activation_static_scales=dict(policy="p", path=None, units={"a": 1.0, "b": 2.0}),
+            hessian=dict(supplied=True, calibration_identity={"text_sha256": "corpus"},
+                         capture_sha256="shard-digest")),
+    } for index, unit in enumerate(("a", "b"))}
 
+
+def test_merge_accepts_stack_incomplete_rung_refusal_without_family():
     payloads = _payloads()
     refusal = {"qname": "a", "format_name": "TESSERA_BF16_K1_R1792",
                "reason": "stack_rung_incomplete_over_sample", "missing_experts": [2]}
@@ -225,13 +254,11 @@ def test_merge_accepts_stack_incomplete_rung_refusal_without_family():
     assert merged["non_interpolable"] == [refusal]
 
 
-def test_merge_carries_the_union_of_identity_migration_records(tmp_path):
-    from test_tessera_campaign_fanout import _payloads
-
+def test_merge_carries_the_union_of_identity_migration_records(tmp_path, journal):
     record = {"schema": "prismaquant.identity_migration.v1", "proof_bundle_sha256": "p" * 64,
               "old_pins": {"prismaquant_source_sha256": "a" * 64}, "new_pins": {"prismaquant_source_sha256": "b" * 64},
               "old_identity_sha256": "row-specific", "shards": 3}
-    row, manifest, _ = _journal(tmp_path)
+    row, manifest, _ = journal
     data = json.loads(manifest.read_text())
     data["identity_migration"] = [record]
     manifest.write_text(json.dumps(data))

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import io
 import json
 import os
 import re
@@ -429,10 +430,9 @@ def _blob(row, arm):
     return L.read_range(os.path.join(root, loc["shard"]), off, n)
 
 
-def _source_tensor(qname):
-    idx = json.loads((SOURCE / "model.safetensors.index.json").read_text())["weight_map"]
+def _source_tensor(qname, weight_map):
     name = qname + ".weight"
-    path = SOURCE / idx[name]
+    path = SOURCE / weight_map[name]
     with open(path, "rb") as f:
         n = struct.unpack("<Q", f.read(8))[0]
         meta = json.loads(f.read(n))[name]
@@ -544,7 +544,9 @@ def test_hash_gate_on_a_real_shape_layer_copies_only_verified_bytes():
     decode = _decoder()
     m = M()
     base = "model.language_model.layers.5.mlp.experts.0"
-    srcs = {role: _source_tensor(f"{base}.{role}") for role in ("gate_proj", "up_proj", "down_proj")}
+    weight_map = json.loads((SOURCE / "model.safetensors.index.json").read_text())["weight_map"]
+    srcs = {role: _source_tensor(f"{base}.{role}", weight_map)
+            for role in ("gate_proj", "up_proj", "down_proj")}
     I, H = srcs["gate_proj"].shape
 
     class Ex(torch.nn.Module):
@@ -598,8 +600,9 @@ def test_lawfit_manifest_is_exactly_the_preregistered_pick():
     m = M()
     assert m["schema"] == "surrogate-diag.g3.unit_manifest.v2"
     assert m["lawfit_csv_sha256"] == LAWFIT_CSV_SHA
-    assert hashlib.sha256(LAWFIT_CSV.read_bytes()).hexdigest() == LAWFIT_CSV_SHA
-    pick = {r["qname"]: r["format"] for r in csv.DictReader(LAWFIT_CSV.open(newline=""))}
+    raw = LAWFIT_CSV.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == LAWFIT_CSV_SHA
+    pick = {r["qname"]: r["format"] for r in csv.DictReader(io.StringIO(raw.decode(), newline=""))}
     assert len(pick) == len(m["rows"]) == 36423
     roots = {"t8r": 0, "a8": 0, "wirecache": 0}
     for r in m["rows"]:

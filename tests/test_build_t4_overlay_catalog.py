@@ -11,6 +11,7 @@ CPU-only; the fixture is one routed unit in ``tmp_path``.
 """
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import pickle
@@ -115,8 +116,10 @@ def _workspace(workspace, row_dir, formats, maxima, *, expert_wires=True):
     return workspace / "cost.pkl", plan
 
 
-def _legacy_fixture(root):
+@pytest.fixture(scope="module")
+def legacy_seed(tmp_path_factory):
     """The R13 layout under a ``--census-base`` of ``root / 'base'``."""
+    root = tmp_path_factory.mktemp("legacy-overlay")
     prepared, maxima, ref_dir = _original(root)
     base = root / "base"
     rel = builder.LEGACY_WORKSPACE_COST.relative_to(builder.BASE)
@@ -124,7 +127,13 @@ def _legacy_fixture(root):
     _write(base / builder.REFERENCE_PLAN.relative_to(builder.BASE),
            json.dumps({"rows": [{"dir": str(ref_dir), "members": [QNAME]}]}).encode())
     proof = _write(root / "proof.json", b'{"fixture": "proof"}\n')
-    return SimpleNamespace(prepared=prepared, base=base, proof=proof, maxima=maxima, ref_dir=ref_dir)
+    return SimpleNamespace(prepared=prepared, base=base, proof=proof, maxima=maxima)
+
+
+@pytest.fixture
+def legacy_inputs(legacy_seed):
+    return copy.deepcopy(legacy_seed)
+
 
 
 def _run(module, monkeypatch, *argv):
@@ -149,34 +158,32 @@ def _pre1432_builder():
     return module
 
 
-def test_the_no_flag_build_writes_the_bytes_the_pre_1432_builder_wrote(tmp_path, monkeypatch):
-    fx = _legacy_fixture(tmp_path)
-    old = _legacy(_pre1432_builder(), fx, monkeypatch, tmp_path / "old-catalog.json")
-    new = _legacy(builder, fx, monkeypatch, tmp_path / "new-catalog.json")
+def test_the_no_flag_build_writes_the_bytes_the_pre_1432_builder_wrote(tmp_path, monkeypatch, legacy_inputs):
+    old = _legacy(_pre1432_builder(), legacy_inputs, monkeypatch, tmp_path / "old-catalog.json")
+    new = _legacy(builder, legacy_inputs, monkeypatch, tmp_path / "new-catalog.json")
     assert new == old
     catalog = json.loads(new)
     assert catalog["schema"] == CATALOG_SCHEMA_V1 and catalog["format"] == R896
     assert catalog_view(catalog)["formats"] == (R896,)
 
 
-def _carry_and_workspace(tmp_path, monkeypatch, *extra):
+def _carry_and_workspace(tmp_path, monkeypatch, fx):
     """The legacy catalog carried, plus a proofless workspace of two new formats."""
-    fx = _legacy_fixture(tmp_path)
     legacy_path = tmp_path / "r13-catalog.json"
     legacy_raw = _legacy(builder, fx, monkeypatch, legacy_path)
     carried = {"path": str(legacy_path), "sha256": sha(legacy_raw)}
     cost, plan = _workspace(tmp_path / "gamut" / "merged", tmp_path / "gamut-row", [R768, E4M3],
                             fx.maxima, expert_wires=False)
-    reference = tmp_path / "base" / builder.REFERENCE_PLAN.relative_to(builder.BASE)
+    reference = fx.base / builder.REFERENCE_PLAN.relative_to(builder.BASE)
     out = tmp_path / "gamut-catalog.json"
     _run(builder, monkeypatch, "--out", str(out), "--prepared", str(fx.prepared),
          "--carry", carried["path"], carried["sha256"], "--workspace", str(cost), str(plan),
-         "--reference-plan", str(reference), "--no-proof", *extra)
+         "--reference-plan", str(reference), "--no-proof")
     return json.loads(legacy_raw), carried, json.loads(out.read_bytes()), out
 
 
-def test_a_carry_and_workspace_build_writes_one_v2_catalog(tmp_path, monkeypatch):
-    legacy, carried, catalog, out = _carry_and_workspace(tmp_path, monkeypatch)
+def test_a_carry_and_workspace_build_writes_one_v2_catalog(tmp_path, monkeypatch, legacy_inputs):
+    legacy, carried, catalog, out = _carry_and_workspace(tmp_path, monkeypatch, legacy_inputs)
     view = catalog_view(catalog)
     assert catalog["schema"] == CATALOG_SCHEMA_V2
     assert view["formats"] == (R768, R896, E4M3)
@@ -195,11 +202,11 @@ def test_a_carry_and_workspace_build_writes_one_v2_catalog(tmp_path, monkeypatch
         assert cell["catalog_source_adoption"]["reference_pair"] == [QNAME, OLDFMT]
 
 
-def test_a_rebinding_of_the_carried_catalog_still_admits_its_cells(tmp_path, monkeypatch):
+def test_a_rebinding_of_the_carried_catalog_still_admits_its_cells(tmp_path, monkeypatch, legacy_inputs):
     """R13's rebinding binds the carried catalog; the v2 catalog declares it
     in ``carried_from``, so the assembler reads the carried cells' results
     through it and the new cells' results directly."""
-    legacy, carried, catalog, out = _carry_and_workspace(tmp_path, monkeypatch)
+    legacy, carried, catalog, out = _carry_and_workspace(tmp_path, monkeypatch, legacy_inputs)
     cell = legacy["cells"][0]
     row = {"qname": QNAME, "format": R896, "result_sha256": "0" * 64, "previous_cell_sha256": "0" * 64,
            "cell_sha256": "0" * 64, "previous_anchor": cell["anchor"]}
@@ -211,23 +218,21 @@ def test_a_rebinding_of_the_carried_catalog_still_admits_its_cells(tmp_path, mon
     assert set(rows) == {(QNAME, R896)}
 
 
-def test_a_workspace_build_names_its_proof_or_declares_none(tmp_path, monkeypatch, capsys):
-    fx = _legacy_fixture(tmp_path)
-    cost, plan = _workspace(tmp_path / "gamut" / "merged", tmp_path / "gamut-row", [R768], fx.maxima)
+def test_a_workspace_build_names_its_proof_or_declares_none(tmp_path, monkeypatch, capsys, legacy_inputs):
+    cost, plan = _workspace(tmp_path / "gamut" / "merged", tmp_path / "gamut-row", [R768], legacy_inputs.maxima)
     with pytest.raises(SystemExit):
-        _run(builder, monkeypatch, "--out", str(tmp_path / "x.json"), "--prepared", str(fx.prepared),
+        _run(builder, monkeypatch, "--out", str(tmp_path / "x.json"), "--prepared", str(legacy_inputs.prepared),
              "--workspace", str(cost), str(plan))
     assert "--no-proof" in capsys.readouterr().err
     assert not (tmp_path / "x.json").exists()
 
 
-def test_a_carried_catalog_of_another_original_refuses(tmp_path, monkeypatch):
-    fx = _legacy_fixture(tmp_path)
+def test_a_carried_catalog_of_another_original_refuses(tmp_path, monkeypatch, legacy_inputs):
     legacy_path = tmp_path / "r13-catalog.json"
-    legacy = json.loads(_legacy(builder, fx, monkeypatch, legacy_path))
+    legacy = json.loads(_legacy(builder, legacy_inputs, monkeypatch, legacy_path))
     legacy["old_prepared"] = {"path": "/elsewhere/prepared.json", "sha256": "0" * 64}
     foreign = _write(tmp_path / "foreign-catalog.json", json.dumps(legacy).encode())
     with pytest.raises(AssertionError, match="extends another prepared"):
-        _run(builder, monkeypatch, "--out", str(tmp_path / "y.json"), "--prepared", str(fx.prepared),
+        _run(builder, monkeypatch, "--out", str(tmp_path / "y.json"), "--prepared", str(legacy_inputs.prepared),
              "--carry", foreign["path"], foreign["sha256"])
     assert not (tmp_path / "y.json").exists()

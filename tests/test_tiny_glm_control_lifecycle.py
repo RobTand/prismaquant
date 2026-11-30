@@ -2,7 +2,6 @@
 import contextlib
 import hashlib
 import json
-from pathlib import Path
 
 import pytest
 import torch
@@ -16,8 +15,18 @@ from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts, B
 from produced_native_fixtures import selected_publications
 
 
+@pytest.fixture(scope='module')
+def input_payloads():
+    ids = torch.arange(128).reshape(4, 32)
+    payloads = {'model.safetensors': save({'w': torch.tensor([2.0])}),
+        'tokens.safetensors': save({'calibration_ids': ids}), 'config.json': b'{}',
+        'source.json': json.dumps({'model_identity': {'content_sha256': 'b' * 64},
+            'tokens_sha256': hashlib.sha256(ids.numpy().tobytes()).hexdigest()}).encode()}
+    return tuple((name, raw, hashlib.sha256(raw).hexdigest()) for name, raw in payloads.items())
+
+
 @pytest.mark.parametrize('outcome', ['success', 'capture-error', 'late-error'])
-def test_main_uses_capture_owner_finalization_and_preserves_failure(tmp_path, monkeypatch, outcome):
+def test_main_uses_capture_owner_finalization_and_preserves_failure(tmp_path, monkeypatch, outcome, input_payloads):
     output = tmp_path / 'result'
     record = tmp_path / 'record'; record.mkdir()
     declaration = build_boundary_template(output_prefix=output,
@@ -31,17 +40,14 @@ def test_main_uses_capture_owner_finalization_and_preserves_failure(tmp_path, mo
     publication = BoundaryProducedPublication(declaration=declaration, binding=binding, producer=producer)
     selected_publications(monkeypatch)
     monkeypatch.setattr(BoundaryProducedPublication, 'bind_from_admitted_owner', classmethod(lambda cls: publication))
-    ids = torch.arange(128).reshape(4, 32)
     inputs = tmp_path / 'inputs'; inputs.mkdir()
-    payloads = {'model.safetensors': save({'w': torch.tensor([2.0])}),
-        'tokens.safetensors': save({'calibration_ids': ids}), 'config.json': b'{}',
-        'source.json': json.dumps({'model_identity': {'content_sha256': 'b' * 64},
-            'tokens_sha256': hashlib.sha256(ids.numpy().tobytes()).hexdigest()}).encode()}
     entries = []
-    for name, raw in payloads.items():
+    for name, raw, digest in input_payloads:
         path = inputs / name; path.write_bytes(raw)
-        entries.append({'path': str(path), 'sha256': hashlib.sha256(raw).hexdigest()})
-    manifest = tmp_path / 'manifest.json'; manifest.write_text(json.dumps({'entries': entries}))
+        entries.append({'path': str(path), 'sha256': digest})
+    manifest = tmp_path / 'manifest.json'
+    manifest_bytes = json.dumps({'entries': entries}).encode()
+    manifest.write_bytes(manifest_bytes)
     monkeypatch.setattr(control, 'activate_staged_tier_policy', lambda _: None)
     monkeypatch.setattr(control, 'bind_residency_manifest', lambda _: None)
     monkeypatch.setattr(control, 'read_staged_whole_file', lambda path, *a, **k: path.read_bytes())
@@ -83,7 +89,7 @@ def test_main_uses_capture_owner_finalization_and_preserves_failure(tmp_path, mo
             raise original
         return {'scope': 'not measured'}
     monkeypatch.setattr(control, 'statistics', statistics)
-    arguments = ['--manifest', str(manifest), '--manifest-sha256', hashlib.sha256(manifest.read_bytes()).hexdigest(),
+    arguments = ['--manifest', str(manifest), '--manifest-sha256', hashlib.sha256(manifest_bytes).hexdigest(),
         '--output', str(output), '--device', 'cpu', '--only-dtype', 'float32',
         '--produced-declaration', binding['path'], '--produced-declaration-sha256', binding['sha256']]
     if outcome == 'success':

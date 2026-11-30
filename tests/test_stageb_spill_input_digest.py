@@ -26,8 +26,8 @@ def digests():
 def _reference(digest, tensor):
     """The digest in Python integers, from its definition."""
     words = spill_mod._storage_order(tensor.cpu()).view(torch.int16).tolist()
-    word_keys = digest.word_keys.cpu().tolist()
-    segment_keys = digest.segment_keys.cpu().tolist()
+    word_keys = digest.word_keys[:, :min(len(words), SEGMENT)].cpu().tolist()
+    segment_keys = digest.segment_keys[:, :(len(words) + SEGMENT - 1) // SEGMENT].cpu().tolist()
     result = []
     for k, r in zip(word_keys, segment_keys):
         total = 0

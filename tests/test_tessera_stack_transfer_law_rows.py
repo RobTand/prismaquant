@@ -109,7 +109,7 @@ def _stacks(*modules, **plan):
     return anchors, samples
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def payload():
     """Two two-tier stacks, so each can be predicted by a law that held it out."""
     return _payload(*_stacks(MODULE_A, MODULE_B))

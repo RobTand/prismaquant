@@ -10,10 +10,14 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
+from torch.nn import functional as F
 
 from prismaquant import expert_empirical_cost as ec
 from prismaquant.kl_fisher import forward_kl_per_token
+from prismaquant.model_profiles.deepseek_v4 import DeepseekV4Profile
 from prismaquant.streaming_model import StreamingContext
+from prismaquant.vendored.dsv4_probe_experts import DeepseekV4ExpertMLP_PerExpert
 
 
 def _raw(value):
@@ -62,16 +66,59 @@ def _record_owner(monkeypatch, module):
     return calls
 
 
+class _PackedExperts(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.gate_up_proj = nn.Parameter(torch.randn(2, 32, 16))
+        self.down_proj = nn.Parameter(torch.randn(2, 16, 16))
+
+    def forward(self, x, expert_id):
+        gate, up = F.linear(x, self.gate_up_proj[expert_id]).chunk(2, dim=-1)
+        return F.linear(F.silu(gate) * up, self.down_proj[expert_id])
+
+
+class _TinyCausal(nn.Module):
+    def __init__(self, unpacked):
+        super().__init__()
+        self.embed = nn.Embedding(32, 16)
+        self.head = nn.Linear(16, 32, bias=False)
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([nn.Module()])
+        mlp = self.model.layers[0].mlp = nn.Module()
+        if unpacked:
+            mlp.experts = nn.ModuleList([
+                DeepseekV4ExpertMLP_PerExpert(16, 32, float("inf"), nn.SiLU()) for _ in range(2)
+            ])
+        else:
+            mlp.gate = nn.Linear(16, 2, bias=False)
+            mlp.experts = _PackedExperts()
+
+    def forward(self, input_ids):
+        hidden = self.embed(input_ids)
+        mlp = self.model.layers[0].mlp
+        packed = isinstance(mlp.experts, _PackedExperts)
+        routes = mlp.gate(hidden).argmax(-1) if packed else input_ids.remainder(2)
+        out = torch.zeros_like(hidden)
+        for i in range(2):
+            selected = routes == i
+            x = hidden[selected]
+            out[selected] = mlp.experts(x, i) if packed else mlp.experts[i](x)
+        return SimpleNamespace(logits=self.head(out if packed else hidden + out))
+
+
+@pytest.fixture
+def expert_case(unpacked):
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(1303)
+        model = _TinyCausal(unpacked).eval()
+    return model, DeepseekV4Profile() if unpacked else None
+
+
 @pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize("unpacked", [False, True])
-def test_expert_consumers_route_the_metric_and_restore_weights(monkeypatch, batch_size, unpacked):
-    from test_expert_empirical_cost import TinyCausal, _Dsv4PerExpertCausal
-    from prismaquant.model_profiles.deepseek_v4 import DeepseekV4Profile
-
+def test_expert_consumers_route_the_metric_and_restore_weights(monkeypatch, batch_size, expert_case):
     monkeypatch.setenv("PRISMAQUANT_EXPERT_CALIB_BATCH", str(batch_size))
-    torch.manual_seed(1303)
-    model = (_Dsv4PerExpertCausal() if unpacked else TinyCausal()).eval()
-    profile = DeepseekV4Profile() if unpacked else None
+    model, profile = expert_case
     calib = (torch.arange(3 * 5).reshape(3, 5) * 7) % 32
     before = {name: param.detach().clone() for name, param in model.named_parameters()}
     calls = _record_owner(monkeypatch, ec)
@@ -88,11 +135,8 @@ def test_expert_consumers_route_the_metric_and_restore_weights(monkeypatch, batc
 
 
 @pytest.mark.parametrize("unpacked", [False, True])
-def test_expert_consumer_restores_weights_when_metric_refuses(monkeypatch, unpacked):
-    from test_expert_empirical_cost import TinyCausal, _Dsv4PerExpertCausal
-    from prismaquant.model_profiles.deepseek_v4 import DeepseekV4Profile
-
-    model = (_Dsv4PerExpertCausal() if unpacked else TinyCausal()).eval()
+def test_expert_consumer_restores_weights_when_metric_refuses(monkeypatch, expert_case):
+    model, profile = expert_case
     before = {name: param.detach().clone() for name, param in model.named_parameters()}
 
     def refuse(*args):
@@ -101,8 +145,7 @@ def test_expert_consumer_restores_weights_when_metric_refuses(monkeypatch, unpac
     monkeypatch.setattr(ec, "forward_kl_per_token", refuse, raising=False)
     with pytest.raises(RuntimeError, match="metric owner refused"):
         ec.measure_expert_unit_costs(
-            model, DeepseekV4Profile() if unpacked else None,
-            torch.arange(10).reshape(2, 5), ["NVFP4"], progress=False,
+            model, profile, torch.arange(10).reshape(2, 5), ["NVFP4"], progress=False,
         )
     for name, param in model.named_parameters():
         assert _raw(param) == _raw(before[name])

@@ -15,9 +15,11 @@ The rung *is* a rate; the flat ladder was a bug in three places (tessera
 """
 from copy import deepcopy
 from fractions import Fraction
+from functools import cache
 
 import pytest
 
+from prismaquant import tessera_formats
 from prismaquant.tessera_allocator import build_tessera_allocator_candidate
 from prismaquant.tessera_footprint import (
     TESSERA_TENSOR_PAYLOAD_SCHEMA,
@@ -25,11 +27,15 @@ from prismaquant.tessera_footprint import (
     validate_tessera_tensor_payload_breakdown,
 )
 from prismaquant.tessera_formats import (
+    Q256_UNIT,
     TesseraFormatError,
     artifact_bpp,
     enumerate_grid_space,
+    family_q256_bounds,
+    family_rate_cap,
     get_tessera_family,
     realisable_rungs,
+    recipe_from_wire_names,
     scale_plane_name,
     tessera_wire_recipe,
 )
@@ -37,6 +43,14 @@ from tessera.grammar import forest_plane_bytes
 from tessera.manifest import BodyKind
 
 SHAPE = (4096, 4096)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def reuse_scalar_grids():
+    """Build each immutable scalar grid once across arities."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tessera_formats, "lloyd_max_grid", cache(tessera_formats.lloyd_max_grid))
+        yield
 
 
 def _side_bpp(out, shape=None):
@@ -63,8 +77,6 @@ def _forest_bpp(family, rung, shape, wire=None):
     this rather than restated; the size comes from Tessera's own
     ``forest_plane_bytes`` and never from a formula written here (#126).
     """
-    from prismaquant.tessera_formats import family_rate_cap
-
     spec = get_tessera_family(family)
     wire = tessera_wire_recipe(spec, rung) if wire is None else wire
     if BodyKind(wire.body) is not BodyKind.TCQ:
@@ -115,7 +127,6 @@ def test_the_measured_ladder_prices_at_its_published_bpp(family, q256, bpp):
     out = tessera_tensor_payload_breakdown(
         SHAPE, family=spec, body_rate_q256=q256, span=1, scale_plane="s6b",
     )
-    from prismaquant.tessera_formats import recipe_from_wire_names
     forest = _forest_bpp(family, q256, SHAPE, recipe_from_wire_names(1, "s6b"))
     assert Fraction(*out["exact_bpw_rational"]) - forest - _side_bpp(out) == Fraction(
         int(bpp * 256), 256)
@@ -468,10 +479,6 @@ def _rungs_under(spec, wire):
     combination that stops being expressible shrinks the sweep visibly instead
     of being swallowed.
     """
-    from prismaquant.tessera_formats import (
-        BodyKind, Q256_UNIT, family_q256_bounds,
-    )
-
     lo, hi = family_q256_bounds(spec, wire)
     if BodyKind(wire.body) is BodyKind.WINDOW:
         hi = min(hi, wire.window_bits * Q256_UNIT // spec.arity)
@@ -479,17 +486,15 @@ def _rungs_under(spec, wire):
     return (lo, (lo + hi) // 2, hi)
 
 
-def _families_and_wires(grammar):
+@pytest.fixture(scope="module")
+def family_wire_cases(wire_recipes):
     """Every menu family crossed with the grammar wires and its own wires."""
-    from prismaquant.tessera_formats import (
-        realisable_rungs, scale_plane_name, tessera_wire_recipe,
-    )
     from prismaquant.tessera_menu import menu_families
 
-    families = list(menu_families())
+    families = menu_families()
     reps = []
     for spec in families:
-        for label, wire in grammar:
+        for label, wire in wire_recipes:
             reps.append((spec, label, wire))
         own = {}
         for rung in realisable_rungs(spec):
@@ -505,25 +510,23 @@ def _families_and_wires(grammar):
     # would otherwise shrink the sweep without changing an assertion.
     assert len(families) >= 2, [f.name for f in families]
     assert {spec.name for spec, _, _ in reps} == {f.name for f in families}
-    assert len(reps) > len(families) * len(grammar), len(reps)
-    return families, reps
+    assert len(reps) > len(families) * len(wire_recipes), len(reps)
+    return tuple(reps)
 
 
-
-def _wire_recipes():
-    from prismaquant.tessera_formats import recipe_from_wire_names, tessera_wire_recipe
-
-    return [
+@pytest.fixture(scope="module")
+def wire_recipes():
+    return (
         ("the exporter's default", tessera_wire_recipe("TESSERA_E2M1_K2")),
         ("span 1 / s6b (minor 0)", recipe_from_wire_names(1, "s6b")),
         ("tcq / channel (minor 3)", recipe_from_wire_names(2, "channel")),
         ("window L=8 / lut16 (minor 2)", recipe_from_wire_names(1, "lut16", "window", 8)),
         ("window L=8 / channel", recipe_from_wire_names(1, "channel", "window", 8)),
-    ]
+    )
 
 
 @pytest.mark.parametrize("shape", RECIPE_SHAPES)
-def test_the_footprint_prices_the_recipe_the_calculator_prices(shape):
+def test_the_footprint_prices_the_recipe_the_calculator_prices(shape, family_wire_cases):
     """Three accountants, one number, across the whole grammar.
 
     ``tessera.calculator.terminal_rate`` is the authority; PrismaQuant's
@@ -535,12 +538,8 @@ def test_the_footprint_prices_the_recipe_the_calculator_prices(shape):
     """
     from tessera.calculator import terminal_rate
 
-    from prismaquant.tessera_formats import (
-        artifact_bpp, family_q256_bounds, family_rate_cap, scale_plane_name,
-    )
-
     rows, columns = shape
-    families, reps = _families_and_wires(_wire_recipes())
+    reps = family_wire_cases
     checked = 0
     for spec, label, wire in reps:
         plane = scale_plane_name(wire.scale_plane)
@@ -642,7 +641,7 @@ def test_footprint_reader_refuses_an_unknown_wire_body_without_changes():
     assert payload == before
 
 
-def test_a_window_or_channel_footprint_revalidates_as_itself():
+def test_a_window_or_channel_footprint_revalidates_as_itself(wire_recipes):
     """A recorded footprint carries the recipe it priced, not the default.
 
     ``validate_tessera_tensor_payload_breakdown`` re-derives the arithmetic
@@ -652,9 +651,7 @@ def test_a_window_or_channel_footprint_revalidates_as_itself():
     revalidation, which is the shape of the failure the recipe fields exist to
     prevent: a report that is refused for naming the truth.
     """
-    from prismaquant.tessera_formats import recipe_from_wire_names
-
-    for _label, wire in _wire_recipes():
+    for _label, wire in wire_recipes:
         breakdown = tessera_tensor_payload_breakdown(
             (2048, 4096), family="TESSERA_E4M3_K1", body_rate_q256=1024,
             recipe=wire)

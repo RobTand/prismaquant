@@ -23,13 +23,6 @@ from nvfp4_served_qdq_fixtures import cpu_kernels
 from prismaquant import nvfp4_activation_contract as owner
 
 
-@pytest.fixture(autouse=True)
-def _fresh_process_binding():
-    owner._reset_served_quantizer_identity_for_tests()
-    yield
-    owner._reset_served_quantizer_identity_for_tests()
-
-
 def _registers(monkeypatch):
     """Everything a box that CAN price these rows reports, and nothing more.
 

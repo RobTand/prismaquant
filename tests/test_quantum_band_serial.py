@@ -17,6 +17,7 @@ This fixture shares no KV state, so its owner states are all empty. A
 separate round trip gives each ``(probe, sample)`` its own accumulator and
 checks that the consumer reads each one back at its own coordinate.
 """
+from functools import cache
 from pathlib import Path
 import hashlib
 import json
@@ -58,6 +59,7 @@ from test_streamed_cost_checkpoints import _model_identity
 LAYERS, STRIDE = 5, 3
 #: Band boundary -> its layers, top first (the order a band runs serially).
 BANDS = {5: [4, 3], 3: [2, 1, 0]}
+_implementation_sha256 = cache(aura_provenance.producer_package_sha256)
 
 
 def _tensor_digest(tensor):
@@ -75,12 +77,12 @@ def _state_digest(state):
 
 
 def _campaign(tmp_path, monkeypatch, *, fusion=False):
+    monkeypatch.setattr(aura_provenance, "producer_package_sha256", _implementation_sha256)
     single_root = tmp_path / "single"
     single = _single_run(single_root, monkeypatch,
                          checkpoint=single_root / "checkpoints", layers=LAYERS)
     output_root = tmp_path / "campaign"
     runner_a, _ = _stage_a(tmp_path, monkeypatch, layers=LAYERS)
-    runner_a.context.settle_prefetch_layers = lambda layers: None
     execution = _execution(tmp_path)
     if fusion:
         # A fused window holds each batch's boundary and all four probes'

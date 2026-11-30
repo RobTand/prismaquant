@@ -1,25 +1,9 @@
 """A legacy family claim cannot attest a newly supplied runtime context.
 
-The v4 table here is a FIXTURE, down-converted from the installed contract by
-``conftest.down_convert_lane_table``. Until 2026-09-04 this file read the installed
-contract directly and asserted it was v4 -- true when it was written, false the
-day Tessera shipped ``tessera.lane-eligibility.v6``. A test about a legacy
-grammar has to own its legacy table; reading whichever grammar happens to be
-installed is how a fixture becomes a version assertion nobody meant to make.
-
-The 2026-09-19 re-pins taught the second half of the same lesson: owning the
-SCHEMA is not owning the TABLE. The contract's cell population drifts with
-the pin too, and the v31 re-pin withdrew the dense ``TESSERA_E4M3_K1`` cells
-this file's residency-only lookup exercises (Tessera #538 closing PQ #699),
-so a schema-faithful down-conversion of the newer contract silently left
-that lookup no cell to name and the v4-behavior test reading "unattested" --
-a content assertion nobody meant to make either. The fixture therefore also
-re-addresses the installed scopes onto the structure under test
-(``conftest.project_lane_cells_onto_structures``, the same projection the
-allocator and scope-endpoint fixtures use): every ``(platform, family,
-regime)`` scope keeps its own published rungs, flags and launches, so the
-v4-era dense E4M3 rung exists in the table again exactly as it did when the
-grammar was live, while every admission fact stays the pin's real one.
+Convert the installed table to the v4 schema and keep only the default image's cells.
+Project those cells onto the dense structure so the legacy E4M3 rung remains
+available after a re-pin withdraws dense cells (Tessera #538, PQ #699).
+The projection keeps the published rungs, flags and launches for each scope.
 """
 import json
 
@@ -37,29 +21,41 @@ NAME = "TESSERA_E4M3_K1_R1024"
 FAMILY = "TESSERA_E4M3_K1"
 
 
-@pytest.fixture
-def legacy(monkeypatch):
+@pytest.fixture(scope="module")
+def legacy_bytes():
     payload = down_convert_lane_table(
         project_lane_cells_onto_structures(
-            # v4 has no image axis, so two images' cells of one scope would
-            # overlap; keep the default image's roster (contract v38).
             lane_cells_on_one_image(
                 json.loads(contract.contract_path().read_text(encoding="utf-8"))),
             ("dense",)),
         "tessera.lane-eligibility.v4")
     assert payload["lane_eligibility"]["schema"] == "tessera.lane-eligibility.v4"
-    parsed = contract._parse(payload, commit="fixture", sha="fixture", path="fixture")
-    table = lane._parse_table(payload["lane_eligibility"], payload["formats"],
-                              "fixture", "fixture", "fixture",
-                              native_extensions=payload["native_extensions"])
-    formats = {row["family"]: row for row in payload["formats"]}
-    install_metadata(monkeypatch, payload)
+    return json.dumps(payload).encode()
 
-    context = lane.ServingContext(
+
+@pytest.fixture
+def legacy(legacy_bytes):
+    return json.loads(legacy_bytes)
+
+
+@pytest.fixture
+def context(legacy):
+    return lane.ServingContext(
         platform="sm_121", structure="dense", residency="resident",
-        runtime_image=payload["versions"]["default_serve_image"],
+        runtime_image=legacy["versions"]["default_serve_image"],
         execution_mode="eager")
-    return parsed, table, context
+
+
+@pytest.fixture
+def parsed(legacy):
+    return contract._parse(legacy, commit="fixture", sha="fixture", path="fixture")
+
+
+@pytest.fixture
+def table(legacy):
+    return lane._parse_table(legacy["lane_eligibility"], legacy["formats"],
+                             "fixture", "fixture", "fixture",
+                             native_extensions=legacy["native_extensions"])
 
 
 def _facts():
@@ -69,22 +65,21 @@ def _facts():
         in_features=1024, out_features=1024)
 
 
-def test_legacy_development_lookup_keeps_its_context_free_behavior(legacy):
-    parsed, _, _ = legacy
+def test_legacy_development_lookup_keeps_its_context_free_behavior(parsed):
     assert parsed.native_cells(FAMILY, 1024)
 
 
-def test_legacy_development_cannot_attest_even_a_global_image_context(legacy):
-    parsed, _, context = legacy
+def test_legacy_development_cannot_attest_even_a_global_image_context(parsed, context):
     assert parsed.native_cells(FAMILY, 1024, serving_context=context) == ()
 
 
-def test_legacy_released_lookup_keeps_its_context_free_behavior(legacy):
+def test_legacy_released_lookup_keeps_its_context_free_behavior(legacy, monkeypatch):
+    install_metadata(monkeypatch, legacy)
     assert (render.tessera_lane_admission(NAME)).admitted
 
 
-def test_legacy_renderer_cannot_attach_unreviewed_scope_to_backed_route(legacy):
-    _, _, context = legacy
+def test_legacy_renderer_cannot_attach_unreviewed_scope_to_backed_route(legacy, context, monkeypatch):
+    install_metadata(monkeypatch, legacy)
     assert render.tessera_attesting_cells(NAME, serving_context=context) == ()
     verdict = render.tessera_lane_admission(NAME, serving_context=context)
     admitted, reason = verdict.admitted, verdict.reason
@@ -94,8 +89,7 @@ def test_legacy_renderer_cannot_attach_unreviewed_scope_to_backed_route(legacy):
 
 
 @pytest.mark.parametrize("axes", ["image", "execution", "both"])
-def test_legacy_generic_resolver_refuses_new_runtime_axes(legacy, axes):
-    _, table, context = legacy
+def test_legacy_generic_resolver_refuses_new_runtime_axes(table, context, axes):
     extra = {}
     if axes in {"image", "both"}:
         extra["runtime_image"] = context.runtime_image
@@ -107,8 +101,7 @@ def test_legacy_generic_resolver_refuses_new_runtime_axes(legacy, axes):
     assert "runtime scope" in result.unattested_reason
 
 
-def test_legacy_generic_residency_only_lookup_keeps_v4_behavior(legacy):
-    _, table, context = legacy
+def test_legacy_generic_residency_only_lookup_keeps_v4_behavior(table, context):
     result = lane.resolve_unit_route(_facts(), table, platform=context.platform,
                                     residency=context.residency)
     assert result.route_status == lane.ROUTE_STATUS_BACKED_WITH_SERVE_FLAG

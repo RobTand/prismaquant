@@ -126,6 +126,11 @@ def _write_source(directory, name, payload):
     return target
 
 
+def _cycling_bytes(size, start=0):
+    cycle = bytes(range(start, 256)) + bytes(range(start))
+    return (cycle * ((size + 255) // 256))[:size]
+
+
 def test_the_ordinary_path_routes_through_the_shared_owner(tmp_path, monkeypatch):
     """The full-capture fallback must call the shared owner once (PQ #2636)."""
     assert hasattr(calibration_cache, "file_digest_sha256hex")
@@ -167,8 +172,7 @@ def test_the_routed_digest_matches_the_stdlib_stream(tmp_path):
     assert sha256(_write_source(tmp_path, "abc.bin", b"abc")) == (
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     for index, size in enumerate((1, 255, 4096, 65537, 200000)):
-        payload = bytes((index + offset) % 256 for offset in range(size))
-        target = _write_source(tmp_path, f"source_{index}.bin", payload)
+        target = _write_source(tmp_path, f"source_{index}.bin", _cycling_bytes(size, index))
         expected = hashlib.file_digest(open(target, "rb"), "sha256").hexdigest()
         assert sha256(target) == expected
         with open(target, "rb") as handle:
@@ -205,7 +209,7 @@ class _ReadTracer:
 
 def test_the_owner_reads_one_stream_from_the_position_to_eof(tmp_path):
     """The owner keeps a single ordered stream and hashes only the tail."""
-    payload = bytes(offset % 256 for offset in range(300000))
+    payload = _cycling_bytes(300_000)
     target = _write_source(tmp_path, "source.bin", payload)
     with open(target, "rb") as handle:
         handle.seek(100)

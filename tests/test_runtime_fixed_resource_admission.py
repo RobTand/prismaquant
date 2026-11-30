@@ -13,6 +13,10 @@ partition, the fixed member roster the partition does not name -- are asserted a
 one test that says so, never dressed up as checks.
 """
 import copy
+from functools import cache
+import hashlib
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -21,11 +25,9 @@ from prismaquant.measured_runtime_prices import (
     RuntimePriceError, RuntimeResources, parse_runtime_context,
 )
 from prismaquant.runtime_provenance import admit_fixed_resources
-from test_full_engine_resource_report import (
-    CLOSED_CANDIDATE_SCRATCH, CLOSED_FIXED_SCRATCH, CLOSED_UNITS, closed_report, written,
-)
 
 PREFIX = "no qualified recomputable full-engine resource partition: "
+CAPTURE_SHA = "c" * 64
 SOURCE_SHA = "c" * 64
 CALIBRATION_SHA = "d" * 64
 CONFIGURATION_SHA = "a" * 64
@@ -41,6 +43,10 @@ RELATION = {"runs": {"engine": {"sha256": RUNTIME_MANIFEST_SHA},
             "configuration_sha256": CONFIGURATION_SHA}
 
 ROW_RESIDENT_BYTES = 1600
+CLOSED_UNITS = ("unit.a", "unit.b")
+CLOSED_FIXED_SCRATCH = 5000
+CLOSED_CANDIDATE_SCRATCH = {"unit.a": 1500, "unit.b": 1300}
+REPORT = Path(__file__).with_name("fixtures") / "full_engine_resource_report.synthetic.json"
 
 
 def context_payload(**overrides):
@@ -61,23 +67,84 @@ def context_payload(**overrides):
     return payload
 
 
-def agreeing_report():
-    """The arithmetic fixture, re-identified as this table's own measurement.
-
-    It keeps its `fixture_provenance`, so every baseline below carries the
-    gate's synthetic refusal; a constant refusal masks nothing, because the
-    tests compare against that same baseline.
-    """
-    report = closed_report()
-    identity = dict(report["identity"]["run"])
+@cache
+def agreeing_report_bytes():
+    """Fill the synthetic report envelope with the admission arithmetic fixture."""
+    report = json.loads(REPORT.read_bytes())
+    identity = report["identity"]["run"]
     identity.update(model_sha256=SOURCE_SHA, configuration_sha256=CONFIGURATION_SHA,
                     runtime_manifest_sha256=RUNTIME_MANIFEST_SHA, device_uuid=GPU_IDENTITY)
-    report["identity"]["run"] = identity
-    report["partition"]["identity"] = dict(identity)
-    report["reference"]["selected_rows"] = [{"unit": unit, "format": "NVFP4"}
-                                            for unit in CLOSED_UNITS]
-    report["workload"]["calibration"] = {"sha256": CALIBRATION_SHA}
-    return report
+    report["identity"].update(capture_sha256=CAPTURE_SHA,
+                              fixture_provenance="synthetic CPU-only arithmetic fixture")
+    report["reference"].update(canonical_census={"units": list(CLOSED_UNITS)},
+                               runtime_binding={"member_formats": {}},
+                               selected_rows=[{"unit": unit, "format": "NVFP4"}
+                                              for unit in CLOSED_UNITS])
+    report["workload"].update(calibration={"sha256": CALIBRATION_SHA},
+                              prompt_ids=[0, 1], sampling={"greedy": True})
+    allocations, membership = [], []
+    # Address, interval, bytes, scope, owner, lifetime and unit.
+    rows = [(1000, 1, None, 4096, "outside_units", "fixed", "resident", None),
+            (1100, 2, None, 2048, "outside_units", "kv", "resident", None),
+            (2000, 10, 14, 1000, "inside_unit", "fixed", "scratch", "unit.a"),
+            (3000, 12, 20, 2000, "inside_unit", "fixed", "scratch", "unit.a"),
+            (4000, 14, 18, 3000, "inside_unit", "fixed", "scratch", "unit.a"),
+            (5000, 11, 13, 700, "inside_unit", "candidate", "scratch", "unit.a"),
+            (6000, 12, 16, 800, "inside_unit", "candidate", "scratch", "unit.a"),
+            (7000, 30, 34, 1200, "inside_unit", "candidate", "scratch", "unit.b"),
+            (8000, 34, 38, 1300, "inside_unit", "candidate", "scratch", "unit.b"),
+            (9000, 12, 40, 500, "escapes_unit", "candidate", "activation", "unit.a"),
+            (9100, 31, 36, 900, "escapes_unit", "candidate", "activation", "unit.b"),
+            (9200, 15, None, 1600, "inside_unit", "candidate", "resident", "unit.b")]
+    for index, (address, begin, end, size, scope, owner, lifetime, unit) in enumerate(rows):
+        extent = dict(allocation_id=f"0:{address}:1", allocate_index=begin,
+                      free_completed_index=end, bytes=size)
+        allocations.append(dict(extent, address=address, allocator_block_bytes_observed=[size],
+                                free_requested_index=None if end is None else end - 1,
+                                generation=1, lifetime_scope=scope, observed_categories=[owner],
+                                observed_owners=[f"owner.{index}"], scope_stack=[] if unit is None else [unit],
+                                unit_invocation=None if unit is None else f"{unit}:0"))
+        membership.append(dict(extent, lifetime_class=lifetime, owner_class=owner, unit=unit))
+    observations = report["observations"]
+    observations.update(capture_sha256=CAPTURE_SHA, checkpoints=[], external_native_peak_bytes=2048,
+                        torch_allocations=allocations, torch_observed_live_peak_bytes=14044)
+    observations["cuda_argument_domains"].update(
+        handled_api_keys=["cudaMalloc"], scope="observed pinned-host lifetimes", status="observed")
+    partition = report["partition"]
+    partition.update(capture_sha256=CAPTURE_SHA, identity=dict(identity), membership=membership,
+                     unclassified_allocations=[], units=list(CLOSED_UNITS))
+    for name, domain in partition["domains"].items():
+        evidence = {"history_join": ["unattributed_external_records"],
+                    "external_closure": ["external_native_peak_bytes"]}.get(name, [])
+        domain.update(state="closed" if evidence else "open", evidence=evidence,
+                      reason=None if evidence else "no implemented check")
+    # The fixed peak is 2000 + 3000 after the free at index 14. The whole
+    # live peak is 14044 at index 15. Frees at the same index settle first.
+    for claim in (partition, report["derived"]):
+        claim["terms"].update(fixed_scratch=CLOSED_FIXED_SCRATCH,
+                              candidate_scratch=CLOSED_CANDIDATE_SCRATCH)
+        claim["scope"].update(unclassified_allocation_count=0,
+                              unavailable_terms=sorted(k for k, v in claim["terms"].items() if v is None))
+        claim["non_step_transient_peak_bytes"] = 0
+    return json.dumps(report, sort_keys=True, allow_nan=False).encode()
+
+
+def agreeing_report():
+    return json.loads(agreeing_report_bytes())
+
+
+def written(tmp_path, report, name):
+    raw = report if isinstance(report, bytes) else json.dumps(report, sort_keys=True, allow_nan=False).encode()
+    path = tmp_path / name
+    path.write_bytes(raw)
+    return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def receipt_table(tmp_path, claim, **coordinates):
+    receipt = written(tmp_path, {"full_model_resources": claim}, "fixed.json")
+    return SimpleNamespace(source_path=str(tmp_path / "table.json"),
+                           fixed_resources_receipt_path=receipt["path"],
+                           fixed_resources_receipt_sha256=receipt["sha256"], **coordinates)
 
 
 def agreeing_resources(**overrides):
@@ -92,13 +159,12 @@ def agreeing_resources(**overrides):
 def build_table(tmp_path, report, *, context=None, rows=None, fixed_resources=None,
                 fixed_assignment=None):
     reference = written(tmp_path, report, "report.json")
-    receipt = written(tmp_path, {"full_model_resources": reference}, "fixed.json")
     if rows is None:
         rows = [(unit, "NVFP4") for unit in CLOSED_UNITS]
-    return SimpleNamespace(
-        source_path=str(tmp_path / "table.json"),
-        fixed_resources_receipt_path=receipt["path"],
-        fixed_resources_receipt_sha256=receipt["sha256"],
+    if fixed_assignment is None:
+        fixed_assignment = {"model.embed_tokens": "BF16"}
+    return receipt_table(
+        tmp_path, reference,
         context=parse_runtime_context(context or context_payload()),
         rows=tuple(SimpleNamespace(unit=unit, fmt=fmt,
                                    resources=RuntimeResources(
@@ -107,12 +173,12 @@ def build_table(tmp_path, report, *, context=None, rows=None, fixed_resources=No
                                        activation_bytes=500, kv_bytes=0))
                    for unit, fmt in rows),
         fixed_resources=fixed_resources or agreeing_resources(),
-        fixed_assignment=fixed_assignment or {"model.embed_tokens": "BF16"})
+        fixed_assignment=fixed_assignment)
 
 
 def refusals(tmp_path, report=None, *, relation=None, **table_kwargs):
     """Run the gate and return every refusal it named, in order."""
-    table = build_table(tmp_path, agreeing_report() if report is None else report,
+    table = build_table(tmp_path, agreeing_report_bytes() if report is None else report,
                         **table_kwargs)
     with pytest.raises(RuntimePriceError) as caught:
         admit_fixed_resources(table, RELATION if relation is None else relation)
@@ -121,13 +187,19 @@ def refusals(tmp_path, report=None, *, relation=None, **table_kwargs):
     return message.removeprefix(PREFIX).split("; ")
 
 
-def added(tmp_path, mutate, **table_kwargs):
-    """The refusals a report mutation adds, and nothing the baseline carries."""
-    baseline = refusals(tmp_path)
-    report = agreeing_report()
-    mutate(report)
-    return [reason for reason in refusals(tmp_path, report, **table_kwargs)
-            if reason not in baseline]
+@pytest.fixture(scope="module")
+def baseline(tmp_path_factory):
+    return tuple(refusals(tmp_path_factory.mktemp("fixed_resource_baseline")))
+
+
+@pytest.fixture
+def added(tmp_path, baseline):
+    """Return the refusals a report mutation adds."""
+    def compare(mutate):
+        report = agreeing_report()
+        mutate(report)
+        return [reason for reason in refusals(tmp_path, report) if reason not in baseline]
+    return compare
 
 
 # --------------------------------------------------------------------------
@@ -150,12 +222,11 @@ def test_the_table_is_checked_against_the_recomputation_and_not_against_derived(
     assert any(f"derived term fixed_scratch is {wrong}" in reason for reason in reasons)
 
 
-def test_the_one_recomputable_term_agrees_on_the_baseline(tmp_path):
+def test_the_one_recomputable_term_agrees_on_the_baseline(baseline):
     """Without it the disagreement test above could pass on a gate that
     refuses every table, agreeing or not."""
-    reasons = refusals(tmp_path)
-    assert not [reason for reason in reasons if "peak_scratch_bytes" in reason]
-    assert not [reason for reason in reasons if "recomputed fixed_scratch" in reason]
+    assert not [reason for reason in baseline if "peak_scratch_bytes" in reason]
+    assert not [reason for reason in baseline if "recomputed fixed_scratch" in reason]
 
 
 @pytest.mark.parametrize("declared", [0, CLOSED_FIXED_SCRATCH - 1, CLOSED_FIXED_SCRATCH + 1,
@@ -171,14 +242,13 @@ def test_a_declared_fixed_scratch_that_differs_refuses(tmp_path, declared):
 @pytest.mark.parametrize("term,field", [("fixed_resident", "resident_bytes"),
                                         ("fixed_activation", "activation_bytes"),
                                         ("fixed_kv", "kv_bytes")])
-def test_an_unrecomputable_term_blocks_rather_than_disagreeing(tmp_path, term, field):
+def test_an_unrecomputable_term_blocks_rather_than_disagreeing(baseline, term, field):
     """Absence of evidence is not a disagreement. A null term compared as a
     number would read `None != 8192` as a producer error and hide that the
     schema version simply cannot express it."""
-    reasons = refusals(tmp_path)
     value = getattr(agreeing_resources(), field)
-    assert f"no {term} is recomputable, so this table's fixed {field} ({value}) has no evidence" in reasons
-    assert not [reason for reason in reasons if f"recomputed {term} is" in reason]
+    assert f"no {term} is recomputable, so this table's fixed {field} ({value}) has no evidence" in baseline
+    assert not [reason for reason in baseline if f"recomputed {term} is" in reason]
 
 
 # --------------------------------------------------------------------------
@@ -187,31 +257,31 @@ def test_an_unrecomputable_term_blocks_rather_than_disagreeing(tmp_path, term, f
 
 @pytest.mark.parametrize("key", ["model_sha256", "configuration_sha256",
                                  "runtime_manifest_sha256"])
-def test_a_stale_source_configuration_or_runtime_refuses(tmp_path, key):
+def test_a_stale_source_configuration_or_runtime_refuses(added, key):
     def mutate(report):
         report["identity"]["run"][key] = "9" * 64
         report["partition"]["identity"][key] = "9" * 64
-    assert added(tmp_path, mutate) == [f"stale {key}: the report was measured on other bytes"]
+    assert added(mutate) == [f"stale {key}: the report was measured on other bytes"]
 
 
-def test_a_foreign_device_refuses(tmp_path):
+def test_a_foreign_device_refuses(added):
     def mutate(report):
         report["identity"]["run"]["device_uuid"] = "another-gpu"
         report["partition"]["identity"]["device_uuid"] = "another-gpu"
-    assert added(tmp_path, mutate) == ["stale device_uuid: the report was measured on other bytes"]
+    assert added(mutate) == ["stale device_uuid: the report was measured on other bytes"]
 
 
-def test_a_stale_calibration_refuses(tmp_path):
+def test_a_stale_calibration_refuses(added):
     def mutate(report):
         report["workload"]["calibration"] = {"sha256": "9" * 64}
-    assert added(tmp_path, mutate) == ["the workload names another calibration than this table's"]
+    assert added(mutate) == ["the workload names another calibration than this table's"]
 
 
-def test_a_workload_without_a_calibration_identity_refuses(tmp_path):
+def test_a_workload_without_a_calibration_identity_refuses(added):
     def mutate(report):
         report["workload"]["calibration"] = None
     assert (f"the workload names no calibration, so this table's calibration "
-            f"{CALIBRATION_SHA} is bound to nothing") in added(tmp_path, mutate)
+            f"{CALIBRATION_SHA} is bound to nothing") in added(mutate)
 
 
 def test_a_relation_that_names_another_full_engine_run_refuses(tmp_path):
@@ -224,7 +294,7 @@ def test_a_relation_that_names_another_full_engine_run_refuses(tmp_path):
 
 
 def test_admission_requires_the_loaded_relation(tmp_path):
-    table = build_table(tmp_path, agreeing_report())
+    table = build_table(tmp_path, agreeing_report_bytes())
     with pytest.raises(RuntimePriceError, match="requires the loaded runtime relation"):
         admit_fixed_resources(table, {})
 
@@ -244,8 +314,7 @@ def test_admission_requires_the_loaded_relation(tmp_path):
     ({"batch_size": 4},
      "the table's batch size is 4, and a recomputed partition covers only one request"),
 ])
-def test_an_unsupported_boundary_refuses(tmp_path, overrides, expected):
-    baseline = refusals(tmp_path)
+def test_an_unsupported_boundary_refuses(tmp_path, baseline, overrides, expected):
     assert expected not in baseline
     assert expected in refusals(tmp_path, context=context_payload(**overrides))
 
@@ -267,73 +336,73 @@ def test_a_second_priced_format_for_one_unit_is_the_boundary_question(tmp_path):
             "scratch term may be compared to a priced row") in reasons
 
 
-def test_a_census_that_omits_a_priced_unit_refuses(tmp_path):
+def test_a_census_that_omits_a_priced_unit_refuses(added):
     def mutate(report):
         report["reference"]["canonical_census"]["units"] = ["unit.a"]
     assert ("the canonical census names units ['unit.a'] where this table prices "
-            "['unit.a', 'unit.b']") in added(tmp_path, mutate)
+            "['unit.a', 'unit.b']") in added(mutate)
 
 
-def test_a_selected_row_omitted_for_a_census_unit_refuses(tmp_path):
+def test_a_selected_row_omitted_for_a_census_unit_refuses(added):
     def mutate(report):
         report["reference"]["selected_rows"] = [{"unit": "unit.a", "format": "NVFP4"}]
     assert ("the selected rows cover units ['unit.a'] where the census names "
-            "['unit.a', 'unit.b']") in added(tmp_path, mutate)
+            "['unit.a', 'unit.b']") in added(mutate)
 
 
-def test_two_selected_rows_for_one_unit_refuse(tmp_path):
+def test_two_selected_rows_for_one_unit_refuse(added):
     def mutate(report):
         report["reference"]["selected_rows"].append({"unit": "unit.a", "format": "FP8_DYNAMIC"})
     assert ("unit 'unit.a' carries more than one selected row, so the report measures no "
-            "single complete assignment") in added(tmp_path, mutate)
+            "single complete assignment") in added(mutate)
 
 
-def test_a_selected_row_that_names_no_format_refuses(tmp_path):
+def test_a_selected_row_that_names_no_format_refuses(added):
     """What the producer emits today, which is why no selected row binds to a
     priced table row yet."""
     def mutate(report):
         report["reference"]["selected_rows"] = [{"unit": unit} for unit in CLOSED_UNITS]
-    assert added(tmp_path, mutate) == [
+    assert added(mutate) == [
         f"the selected row for unit {unit!r} names no format, so it binds to no priced table row"
         for unit in CLOSED_UNITS]
 
 
-def test_a_selected_row_this_table_does_not_price_refuses(tmp_path):
+def test_a_selected_row_this_table_does_not_price_refuses(added):
     def mutate(report):
         report["reference"]["selected_rows"][0]["format"] = "MXFP4"
-    assert added(tmp_path, mutate) == [
+    assert added(mutate) == [
         "selected row ('unit.a', 'MXFP4') is not a row this table prices"]
 
 
 @pytest.mark.parametrize("row", [{"unit": "unit.a", "format": "NVFP4", "bytes": 1},
                                  {"format": "NVFP4"}, "unit.a"])
-def test_a_selected_row_that_is_not_a_closed_reference_refuses(tmp_path, row):
+def test_a_selected_row_that_is_not_a_closed_reference_refuses(added, row):
     def mutate(report):
         report["reference"]["selected_rows"][0] = row
-    assert "selected row 0 is not a unit-and-format reference" in added(tmp_path, mutate)
+    assert "selected row 0 is not a unit-and-format reference" in added(mutate)
 
 
-def test_a_reference_without_a_canonical_census_refuses(tmp_path):
+def test_a_reference_without_a_canonical_census_refuses(added):
     def mutate(report):
         report["reference"]["canonical_census"] = None
     assert ("the reference carries no canonical census naming its units, so it partitions no "
-            "model roster") in added(tmp_path, mutate)
+            "model roster") in added(mutate)
 
 
 # --------------------------------------------------------------------------
 # A synthetic capture admits nothing.
 # --------------------------------------------------------------------------
 
-def test_a_synthetic_capture_refuses_on_this_gate_s_own_authority(tmp_path):
+def test_a_synthetic_capture_refuses_on_this_gate_s_own_authority(tmp_path, baseline):
     """`fixture_provenance` travels from capture to ledger to `identity`, so a
     synthetic artifact can never read as a measurement. Clearing it removes
     this refusal and no other, which is what makes it a check rather than a
     restatement of the fixture's own comment."""
-    provenance = agreeing_report()["identity"]["fixture_provenance"]
+    report = agreeing_report()
+    provenance = report["identity"]["fixture_provenance"]
     expected = (f"the report declares fixture provenance {provenance!r}, and a synthetic "
                 "capture admits no measured table")
-    assert expected in refusals(tmp_path)
-    report = agreeing_report()
+    assert expected in baseline
     report["identity"]["fixture_provenance"] = None
     assert expected not in refusals(tmp_path, report)
 
@@ -344,32 +413,18 @@ def test_the_receipt_must_reference_a_report_rather_than_claim_a_result(tmp_path
     for claim in ({}, {"resident_bytes": 0}, {"status": "qualified_complete"},
                   {"path": "report.json"}, {"path": "report.json", "sha256": "a" * 64,
                                             "admitted": True}, "report.json", 0):
-        receipt = written(tmp_path, {"full_model_resources": claim}, "fixed.json")
-        table = SimpleNamespace(source_path=str(tmp_path / "table.json"),
-                                fixed_resources_receipt_path=receipt["path"],
-                                fixed_resources_receipt_sha256=receipt["sha256"])
         with pytest.raises(RuntimePriceError, match="must reference one recomputable"):
-            admit_fixed_resources(table, RELATION)
+            admit_fixed_resources(receipt_table(tmp_path, claim), RELATION)
 
 
 def test_a_receipt_with_no_resources_keeps_the_incomplete_refusal(tmp_path):
-    receipt = written(tmp_path, {"full_model_resources": None}, "fixed.json")
-    table = SimpleNamespace(source_path=str(tmp_path / "table.json"),
-                            fixed_resources_receipt_path=receipt["path"],
-                            fixed_resources_receipt_sha256=receipt["sha256"])
     with pytest.raises(RuntimePriceError, match="producer admission is incomplete"):
-        admit_fixed_resources(table, RELATION)
+        admit_fixed_resources(receipt_table(tmp_path, None), RELATION)
 
 
 def test_a_tampered_report_that_keeps_the_receipt_s_hash_refuses(tmp_path):
-    reference = written(tmp_path, agreeing_report(), "report.json")
-    receipt = written(tmp_path, {"full_model_resources": reference}, "fixed.json")
+    table = build_table(tmp_path, agreeing_report_bytes(), rows=(), fixed_assignment={})
     (tmp_path / "report.json").write_bytes(b'{"schema": "tessera.full_engine_resource_report.v1"}')
-    table = SimpleNamespace(source_path=str(tmp_path / "table.json"),
-                            fixed_resources_receipt_path=receipt["path"],
-                            fixed_resources_receipt_sha256=receipt["sha256"],
-                            context=parse_runtime_context(context_payload()),
-                            rows=(), fixed_resources=agreeing_resources(), fixed_assignment={})
     with pytest.raises(RuntimePriceError, match="artifact SHA-256"):
         admit_fixed_resources(table, RELATION)
 
@@ -379,8 +434,7 @@ def test_a_tampered_report_that_keeps_the_receipt_s_hash_refuses(tmp_path):
 # no input lifts them, which is exactly why nothing here pretends otherwise.
 # --------------------------------------------------------------------------
 
-def test_the_gate_names_what_the_producer_still_owes(tmp_path):
-    reasons = refusals(tmp_path)
+def test_the_gate_names_what_the_producer_still_owes(baseline):
     owed = ["the capture observes no timing_captures, so the fixed prefill and decode charge "
             "has no evidence",
             "the capture observes no owner_views, so the fixed member roster and each "
@@ -395,10 +449,10 @@ def test_the_gate_names_what_the_producer_still_owes(tmp_path):
             "the partition names no fixed member, so this table's fixed_assignment binds to no "
             "observed allocation"]
     for reason in owed:
-        assert reason in reasons
+        assert reason in baseline
 
 
-def test_the_gate_names_the_placement_obligation_it_cannot_recompute(tmp_path):
+def test_the_gate_names_the_placement_obligation_it_cannot_recompute(baseline):
     """A placement has to satisfy `max(scalar_budget_bytes,
     non_step_transient_peak_bytes)`. `fixed_resident` depends on
     `worker_startup`, which closes only on a startup observation this capture
@@ -406,14 +460,13 @@ def test_the_gate_names_the_placement_obligation_it_cannot_recompute(tmp_path):
     with it. The gate says so rather than admitting against the half it does
     have."""
     assert ("no placement obligation is recomputable, so this table's fixed resources are "
-            "admitted against no device extent") in refusals(tmp_path)
+            "admitted against no device extent") in baseline
 
 
-def test_an_unpriceable_off_step_peak_adds_its_own_refusal(tmp_path):
+def test_an_unpriceable_off_step_peak_adds_its_own_refusal(baseline, added):
     """The off-step side needs the same join a scratch term needs. When it goes
     null the gate names that side, not only the obligation built over it, so a
     reader can tell which half is missing."""
-    baseline = refusals(tmp_path)
     assert not [reason for reason in baseline if "off-step transient peak" in reason]
 
     def mutate(report):
@@ -424,36 +477,33 @@ def test_an_unpriceable_off_step_peak_adds_its_own_refusal(tmp_path):
         report["partition"]["domains"]["external_closure"] = {
             "state": "open", "evidence": [], "reason": "no disjoint observed charge"}
     assert ("no off-step transient peak is recomputable, so this report prices nothing the "
-            "engine holds while no engine step is running") in added(tmp_path, mutate)
+            "engine holds while no engine step is running") in added(mutate)
 
 
-def test_the_absent_timing_partition_leaves_the_prefill_charge_unevidenced(tmp_path):
+def test_the_absent_timing_partition_leaves_the_prefill_charge_unevidenced(baseline):
     """The prefill axis the measured table exists to serve. `evaluate_measured_
     assignment` sums `fixed_resources.prefill_ms` into the operator-sum budget
     `--slo-prefill-p95-ttft-ms` gates, and this schema version emits no timing
     observation at all, so a perfect capture still admits no prefill charge."""
     resources = agreeing_resources()
-    reasons = refusals(tmp_path)
     for field in ("prefill_ms", "decode_ms"):
         assert (f"the report carries no timing partition, so this table's fixed {field} "
-                f"({getattr(resources, field)}) has no evidence") in reasons
+                f"({getattr(resources, field)}) has no evidence") in baseline
 
 
-def test_no_candidate_row_resident_charge_is_expressible(tmp_path):
-    reasons = refusals(tmp_path)
+def test_no_candidate_row_resident_charge_is_expressible(baseline):
     assert ("no candidate_resident is recomputable, so no priced row's resident bytes has "
-            "evidence") in reasons
-    assert not [reason for reason in reasons if "resident bytes 1600" in reason]
+            "evidence") in baseline
+    assert not [reason for reason in baseline if "resident bytes 1600" in reason]
 
 
-def test_the_gate_returns_no_admission_token(tmp_path):
+def test_the_gate_returns_no_admission_token(baseline):
     """The loader sets `fixed_resources_admitted` only because this raised nothing;
     there is no success value for a caller to read, mistake for a proof, or
     carry past the gate."""
     import ast
-    from pathlib import Path
     import prismaquant.runtime_provenance as module
-    assert refusals(tmp_path)
+    assert baseline
     tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
     gate = next(node for node in tree.body
                 if isinstance(node, ast.FunctionDef) and node.name == "admit_fixed_resources")

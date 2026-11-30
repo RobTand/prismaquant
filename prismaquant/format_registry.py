@@ -1,48 +1,18 @@
-"""format_registry.py — extensible quantization format catalog.
+"""Quantization format metadata and deferred reference quantizers.
 
-A FormatSpec describes everything the pipeline needs to treat a format
-uniformly:
-
-  - name                    canonical identifier
-  - weight_bits             weight element width
-  - group_size              per-group scale granularity; 0 = per-channel
-  - weight_element_dtype    torch dtype used on disk
-  - scale_bits              bits consumed by per-group scales
-  - scale_dtype_name        human-readable scale dtype
-  - effective_bits          total bits/param (weight + scale amortized)
-  - autoround_config()      dict AutoRound consumes via --layer_config
-  - quantize_dequantize(w)  apply RTN in-place (for closed-loop MSE)
-  - min_capability_sm       minimum SM arch (useful for hardware filter)
-  - static_activation_contract
-                            the served static-scale activation contract
-                            (which quantiser, which per-unit G rule), or None
-
-Users register new formats with @register_format. New hardware formats
-(e.g. a future MX variant or Ada W4A8) can be added without touching
-core code.
+Register formats with register_format(). FormatSpec defines byte accounting,
+the AutoRound configuration, the reference quantizers, and hardware limits.
 """
 from __future__ import annotations
 
 import math
+import os as _os
 from fractions import Fraction
 from dataclasses import dataclass, field
+from functools import cache as _cache
+from sys import modules as _modules
 from typing import Callable, Iterable
 
-import torch
-from compressed_tensors.quantization.utils.mxfp_utils import generate_mx_scales
-
-from prismaquant.fp8_dynamic import (
-    fp8_dynamic_activation_qdq_vllm,
-    fp8_dynamic_weight_qdq,
-)
-from prismaquant.gguf_formats import make_gguf_qdq
-from prismaquant.mx_formats import (
-    e8m0_to_scale,
-    mxfp8_e4m3_activation_qdq_vllm,
-    mxfp8_e4m3_weight_qdq,
-    mxfp8_ue8m0_activation_qdq,
-    mxfp8_ue8m0_weight_qdq,
-)
 from prismaquant.nvfp4_activation_contract import (
     NVFP4_SERVED_ACTIVATION_CONTRACT,
     StaticActivationContract,
@@ -53,6 +23,44 @@ from prismaquant.schemas import (  # noqa: F401 -- re-exported for old import pa
     RetiredFormatError,
     refuse_retired_codebook_format,
 )
+
+
+_registry = _modules[__name__]
+_FP8_EXPORTS = {"fp8_dynamic_activation_qdq_vllm", "fp8_dynamic_weight_qdq"}
+_MX_EXPORTS = {
+    "e8m0_to_scale", "mxfp8_e4m3_activation_qdq_vllm", "mxfp8_e4m3_weight_qdq",
+    "mxfp8_ue8m0_activation_qdq", "mxfp8_ue8m0_weight_qdq",
+}
+_LAZY_NAMES = _FP8_EXPORTS | _MX_EXPORTS | {
+    "torch", "generate_mx_scales", "make_gguf_qdq", "_CODEBOOKS",
+}
+
+
+def __getattr__(name):
+    if name == "torch":
+        import torch
+        value = torch
+    elif name == "generate_mx_scales":
+        from compressed_tensors.quantization.utils.mxfp_utils import generate_mx_scales
+        value = generate_mx_scales
+    elif name == "make_gguf_qdq":
+        from .gguf_formats import make_gguf_qdq
+        value = make_gguf_qdq
+    elif name in _FP8_EXPORTS:
+        from . import fp8_dynamic
+        value = getattr(fp8_dynamic, name)
+    elif name in _MX_EXPORTS:
+        from . import mx_formats
+        value = getattr(mx_formats, name)
+    elif name == "_CODEBOOKS":
+        value = _build_codebooks()
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return globals().setdefault(name, value)
+
+
+def __dir__():
+    return sorted(globals().keys() | _LAZY_NAMES)
 
 
 def act_bits_quantize_input(act_bits: "int | None") -> bool:
@@ -87,12 +95,12 @@ class FormatSpec:
     # The autoround layer_config dict. Leave as callable for lazy config.
     autoround_config: Callable[[], dict] = field(default=lambda: {})
     # RTN quantize+dequantize, returns the rounded tensor (same shape+dtype).
-    quantize_dequantize: Callable[[torch.Tensor], torch.Tensor] = field(default=lambda x: x)
+    quantize_dequantize: Callable[[_registry.torch.Tensor], _registry.torch.Tensor] = field(default=lambda x: x)
     # Optional activation RTN path. Formats with A16 / BF16 activations should
     # leave this as identity; W4A4/W8A8 style formats should provide the
     # matching activation-side quantizer so functional-cost measurement reflects
     # the actual serving bucket rather than weight-only error.
-    activation_quantize_dequantize: Callable[[torch.Tensor], torch.Tensor] = field(
+    activation_quantize_dequantize: Callable[[_registry.torch.Tensor], _registry.torch.Tensor] = field(
         default=lambda x: x
     )
     # Whether a newly produced menu or assignment may name this format.
@@ -384,9 +392,10 @@ def aliases_for(name: str) -> tuple[str, ...]:
 # -----------------------------------------------------------------------
 # Helpers for RTN quantization reference impls.
 
-def _rtn_uniform_int(w: torch.Tensor, bits: int, group_size: int,
-                     symmetric: bool = True) -> torch.Tensor:
+def _rtn_uniform_int(w: _registry.torch.Tensor, bits: int, group_size: int,
+                     symmetric: bool = True) -> _registry.torch.Tensor:
     """Round-to-nearest uniform-integer quantizer with optional group scaling."""
+    torch = _registry.torch
     orig_shape = w.shape
     out_f, in_f = w.shape[-2], w.shape[-1]
     w2 = w.reshape(-1, in_f).float()
@@ -412,15 +421,9 @@ def _rtn_uniform_int(w: torch.Tensor, bits: int, group_size: int,
     return w_rec.reshape(orig_shape).to(w.dtype)
 
 
-def _mx_rounded_amax_power2(amax: torch.Tensor) -> torch.Tensor:
-    """Round a block amax to the MX scale power-of-two grid.
-
-    This is compressed-tensors' rule: MXFP4/MXFP8 E8M0 scales come from the
-    block amax rounded to a power of two with the FP4 mantissa-aware bit-mask,
-    then offset by the element format's exponent. The render and the exporter
-    (``export_native_compressed``) share this one copy, so the stored scales
-    stay byte-identical to what the served consumer derives (#1394).
-    """
+def _mx_rounded_amax_power2(amax: _registry.torch.Tensor) -> _registry.torch.Tensor:
+    """Round the block maximum with the FP4 mantissa mask."""
+    torch = _registry.torch
     x = amax.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny)
     raw = x.view(torch.int32).to(torch.int64)
     val_to_add = 1 << (23 - 1 - 1)
@@ -430,27 +433,18 @@ def _mx_rounded_amax_power2(amax: torch.Tensor) -> torch.Tensor:
 
 
 def _snap_scale_e8m0(
-    scale: torch.Tensor,
+    scale: _registry.torch.Tensor,
     *,
-    element_max: torch.Tensor,
+    element_max: _registry.torch.Tensor,
     num_bits: int | None = None,
-) -> torch.Tensor:
-    """Snap a real-valued per-group scale to the served MX E8M0 grid.
-
-    The OCP MX spec encodes the per-block scale as an 8-bit E8M0 value:
-    unsigned, exponent-only, range 2^(-127) to 2^127. Representable
-    values are exactly powers of two. compressed-tensors derives MXFP4/MXFP8
-    weight scales by rounding the block amax to a power of two, then
-    subtracting the element-format exponent offset.
-
-    For NV (non-MX) formats, scales are FP8 and effectively continuous;
-    no snapping is applied.
-    """
+) -> _registry.torch.Tensor:
+    """Snap a per-group scale to the served MX E8M0 grid."""
+    torch = _registry.torch
     element_max_f = element_max.to(device=scale.device, dtype=torch.float32)
     amax = scale.to(torch.float32) * element_max_f
     if num_bits in {4, 8}:
-        e8m0 = generate_mx_scales(amax, num_bits=num_bits).to(torch.uint8)
-        return e8m0_to_scale(e8m0, device=scale.device)
+        e8m0 = _registry.generate_mx_scales(amax, num_bits=num_bits).to(torch.uint8)
+        return _registry.e8m0_to_scale(e8m0, device=scale.device)
 
     # compressed-tensors only defines MX scale generation for FP4 E2M1 and
     # FP8 E4M3. Keep the local fallback for research-only FP6/E5M2 variants.
@@ -462,137 +456,49 @@ def _snap_scale_e8m0(
     return torch.pow(2.0, snapped_exp)
 
 
-def _rtn_fp_codebook(w: torch.Tensor, codebook: torch.Tensor,
-                     group_size: int, mx_scale: bool = False,
-                     mx_num_bits: int | None = None) -> torch.Tensor:
-    """Round to nearest value in a small FP codebook, with per-group scaling.
-
-    Vectorized via torch.bucketize on the sorted codebook. For each scaled
-    weight value x, we binary-search the codebook to find the two bracketing
-    entries and pick the closer one. O(N log K) instead of the O(N * K)
-    pairwise-distance approach, with 0 extra-dim allocations.
-
-    When `mx_scale=True`, the per-group scale is snapped to the nearest
-    power of two (E8M0). This matches the OCP MX serving path; without
-    it, RTN error for MX formats is slightly under-estimated.
-    """
-    orig_shape = w.shape
-    in_f = w.shape[-1]
-    w2 = w.reshape(-1, in_f).float()
-    if group_size > 0 and group_size < in_f:
-        w2 = w2.reshape(-1, in_f // group_size, group_size)
-    else:
-        w2 = w2.unsqueeze(1)
-
-    cb = _codebook_on_device(
-        codebook,
-        device=w2.device,
-        dtype=torch.float32,
-    )
-    cmax = cb.abs().max()
-    max_abs = w2.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
-    scale = max_abs / cmax
-    if mx_scale:
-        scale = _snap_scale_e8m0(
-            scale,
-            element_max=cmax,
-            num_bits=mx_num_bits,
-        )
-    x = w2 / scale                                    # shape (..., group)
-
-    # Bucketize returns the insertion index: cb[idx-1] <= x < cb[idx].
-    idx = torch.bucketize(x.contiguous(), cb)
-    idx_lo = (idx - 1).clamp_min(0)
-    idx_hi = idx.clamp_max(cb.numel() - 1)
-    lo = cb[idx_lo]
-    hi = cb[idx_hi]
-    choose_hi = (hi - x).abs() < (x - lo).abs()
-    q = torch.where(choose_hi, hi, lo)
-
-    w_rec = q * scale
-    return w_rec.reshape(orig_shape).to(w.dtype)
+def _fp_values(exponents, mantissas, bias, maximum=math.inf):
+    values = {0.0}
+    for exponent in range(exponents):
+        for mantissa in range(mantissas):
+            fraction = mantissa / mantissas
+            value = ((1 + fraction) * 2 ** (exponent - bias)
+                     if exponent else fraction * 2 ** (1 - bias))
+            if value <= maximum:
+                values.update((-value, value))
+    return sorted(values)
 
 
-# FP codebooks
-def _e2m1_codebook() -> torch.Tensor:
-    # 4-bit: 1 sign + 2 exp + 1 mantissa.  Values: 0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6
-    vals = _E2M1_POSITIVE
-    signed = [0.0] + [+v for v in vals[1:]] + [-v for v in vals[1:]]
-    return torch.tensor(sorted(set(signed)), dtype=torch.float32)
+def _e2m1_codebook(*, device=None) -> _registry.torch.Tensor:
+    torch = _registry.torch
+    values = set(_E2M1_POSITIVE)
+    return torch.tensor(sorted(values | {-value for value in values}),
+                        dtype=torch.float32, device=device)
 
 
-def _e3m2_codebook() -> torch.Tensor:
-    # 6-bit FP e3m2: 1s + 3 exp + 2 mantissa. 64 codes.
-    codes = set([0.0])
-    for exp in range(8):
-        for m in range(4):
-            if exp == 0:
-                val = (m / 4) * (2 ** -2)
-            else:
-                val = (1 + m / 4) * (2 ** (exp - 3))
-            codes.add(+val); codes.add(-val)
-    return torch.tensor(sorted(codes), dtype=torch.float32)
+def _build_codebooks():
+    torch = _registry.torch
+    values = {
+        "fp6_e3m2": _fp_values(8, 4, 3),
+        "fp6_e2m3": _fp_values(4, 8, 1),
+        "fp8_e4m3": _fp_values(16, 8, 7, 448.0),
+        "fp8_e5m2": _fp_values(31, 4, 15),
+    }
+    codebooks = {"fp4_e2m1": _e2m1_codebook(device="cpu")}
+    codebooks.update((name, torch.tensor(grid, dtype=torch.float32, device="cpu"))
+                     for name, grid in values.items())
+    return codebooks
 
 
-def _e2m3_codebook() -> torch.Tensor:
-    # 6-bit FP e2m3: 1s + 2 exp + 3 mantissa. 64 codes.
-    codes = set([0.0])
-    for exp in range(4):
-        for m in range(8):
-            if exp == 0:
-                val = (m / 8) * (2 ** 0)
-            else:
-                val = (1 + m / 8) * (2 ** (exp - 1))
-            codes.add(+val); codes.add(-val)
-    return torch.tensor(sorted(codes), dtype=torch.float32)
-
-
-def _e4m3_codebook() -> torch.Tensor:
-    # 8-bit FP e4m3 (no inf). 256 codes, covering ±448.
-    # We compute it analytically from the OCP FP8 spec (nan reserved).
-    codes = set([0.0])
-    for exp in range(16):
-        for m in range(8):
-            if exp == 0:
-                val = (m / 8) * (2 ** -6)  # subnormals
-            else:
-                val = (1 + m / 8) * (2 ** (exp - 7))
-            codes.add(+val); codes.add(-val)
-    # Clip to ±448 per spec (remove overflowing exponents)
-    return torch.tensor(sorted(c for c in codes if abs(c) <= 448.0),
-                        dtype=torch.float32)
-
-
-def _e5m2_codebook() -> torch.Tensor:
-    # 8-bit FP e5m2. Wider range, less mantissa precision.
-    codes = set([0.0])
-    for exp in range(31):
-        for m in range(4):
-            if exp == 0:
-                val = (m / 4) * (2 ** -14)
-            else:
-                val = (1 + m / 4) * (2 ** (exp - 15))
-            codes.add(+val); codes.add(-val)
-    return torch.tensor(sorted(codes), dtype=torch.float32)
-
-
-_CODEBOOKS = {
-    "fp4_e2m1": _e2m1_codebook(),
-    "fp6_e3m2": _e3m2_codebook(),
-    "fp6_e2m3": _e2m3_codebook(),
-    "fp8_e4m3": _e4m3_codebook(),
-    "fp8_e5m2": _e5m2_codebook(),
-}
-
-_CODEBOOK_DEVICE_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
+_CODEBOOK_DEVICE_CACHE: dict[tuple[int, str, _registry.torch.dtype], _registry.torch.Tensor] = {}
 
 
 def _codebook_on_device(
-    codebook: torch.Tensor,
+    codebook: _registry.torch.Tensor,
     *,
-    device: torch.device,
-    dtype: torch.dtype,
-) -> torch.Tensor:
+    device: _registry.torch.device,
+    dtype: _registry.torch.dtype,
+) -> _registry.torch.Tensor:
+    torch = _registry.torch
     if codebook.device == device and codebook.dtype == dtype:
         return codebook.contiguous()
     key = (id(codebook), str(device), dtype)
@@ -620,42 +526,18 @@ def _codebook_on_device(
 
 
 def _make_rtn(codebook_name: str, group_size: int, mx_scale: bool = False):
-    """Return a closure that runs RTN through ``codebook`` at ``group_size``.
-
-    The hot path is wrapped in ``torch.compile`` (mode='reduce-overhead',
-    dynamic=False) by default — micro-benchmark on Blackwell + cu130 +
-    torch 2.11 shows ~10x speedup on per-Linear activation RTN
-    (12 ms eager → 1.2 ms compiled).  Compiled-vs-eager is MSE-identical
-    but NOT bit-identical: at exact codebook midpoints Inductor fusion
-    can flip the tie (~0.036% of bf16 elements pick the other equidistant
-    code), so screens that require bit-reproducibility across the
-    compiled/eager boundary must pin one path.  This matters most on the
-    polish hot path where the closure is called once per Linear per
-    forward, ~497 calls per measurement on 27B, several hundred
-    measurements per polish pass.
-
-    Set ``PRISMAQUANT_DISABLE_RTN_COMPILE=1`` to fall back to eager —
-    only useful if torch.compile fails on a particular tensor shape
-    or kernel mismatch, which has not been observed but might surface
-    on older torch / non-Blackwell hardware.
-
-    The codebook device-resolution is kept *outside* the compiled
-    function: dynamo cannot trace ``codebook.pin_memory()`` (NYI in
-    the Inductor backend), and compiling around it would force a
-    graph break on every call.  Instead the closure resolves the
-    device-resident codebook eagerly, then passes it as a positional
-    argument to the compiled inner.
-    """
-    cb_cpu = _CODEBOOKS[codebook_name]
+    """Defer RTN setup until the first tensor. Keep device copies outside Dynamo."""
     mx_num_bits = {"fp4_e2m1": 4, "fp8_e4m3": 8}.get(codebook_name)
+    # Keep per-token RTN eager. Its compiled specialization can reuse a
+    # grouped specialization and divide by zero on Torch 2.9.
+    compile_rtn = group_size != 0 and _os.environ.get(
+        "PRISMAQUANT_DISABLE_RTN_COMPILE", "",
+    ).strip().lower() not in {"1", "true", "yes", "on"}
 
-    # Inner function takes a pre-resolved on-device codebook so the
-    # compile can trace cleanly.  Functionally equivalent to
-    # _rtn_fp_codebook except we skip the device-resolution call
-    # (caller already did it).
     def _inner_eager(
-        w: torch.Tensor, cb: torch.Tensor,
-    ) -> torch.Tensor:
+        w: _registry.torch.Tensor, cb: _registry.torch.Tensor,
+    ) -> _registry.torch.Tensor:
+        torch = _registry.torch
         orig_shape = w.shape
         in_f = w.shape[-1]
         w2 = w.reshape(-1, in_f).float()
@@ -683,68 +565,53 @@ def _make_rtn(codebook_name: str, group_size: int, mx_scale: bool = False):
         w_rec = q * scale
         return w_rec.reshape(orig_shape).to(w.dtype)
 
-    import os as _os
-    if group_size == 0:
-        # The compiled closure captures group_size.  On torch 2.9/NVIDIA
-        # 25.10, compiling grouped RTN first (for NV/MX) and then compiling
-        # this per-token/plain-FP8 variant can make Dynamo reuse the wrong
-        # specialization and raise division-by-zero inside Inductor.  Keep
-        # plain FP8 eager so activation-aware render scores cannot silently
-        # degrade to raw weight/output MSE.
-        _inner = _inner_eager
-    elif _os.environ.get(
-        "PRISMAQUANT_DISABLE_RTN_COMPILE", "",
-    ).strip().lower() in {"1", "true", "yes", "on"}:
-        _inner = _inner_eager
-    else:
-        # ``dynamic=True`` produces one compiled kernel that handles
-        # every (batch, hidden) shape via symbolic shape specialization.
-        # ``dynamic=False`` would per-shape-recompile and quickly hit
-        # dynamo's default recompile_limit=8, after which every new
-        # shape silently falls back to eager.  At polish time we see
-        # 30+ unique Linear input shapes on a single 27B model, so the
-        # symbolic-shape kernel is the right trade-off (slightly less
-        # aggressive optimization in exchange for no recompile thrash).
-        # Raise the recompile limit defensively in case dynamic
-        # specialization still triggers a recompile path.
+    @_cache
+    def prepare():
+        cb_cpu = _registry._CODEBOOKS[codebook_name]
+        if not compile_rtn:
+            return cb_cpu, _inner_eager
+        torch = _registry.torch
+        if mx_scale and mx_num_bits in {4, 8}:
+            # Resolve MX imports before Dynamo traces the quantizer.
+            from .mx_formats import decompress_mx_scale  # noqa: F401
+            _registry.generate_mx_scales
+            _registry.e8m0_to_scale
         try:
             torch._dynamo.config.recompile_limit = max(
-                int(getattr(torch._dynamo.config, "recompile_limit", 8)),
-                256,
+                int(getattr(torch._dynamo.config, "recompile_limit", 8)), 256,
             )
         except Exception:
             pass
-        _inner = torch.compile(_inner_eager, dynamic=True)
+        return cb_cpu, torch.compile(_inner_eager, dynamic=True)
 
-    def f(w: torch.Tensor) -> torch.Tensor:
-        cb = _codebook_on_device(
-            cb_cpu, device=w.device, dtype=torch.float32,
-        )
-        return _inner(w, cb)
+    def f(w: _registry.torch.Tensor) -> _registry.torch.Tensor:
+        cb_cpu, inner = prepare()
+        cb = _codebook_on_device(cb_cpu, device=w.device, dtype=_registry.torch.float32)
+        return inner(w, cb)
 
     return f
 
 
-def _mxfp8_e4m3_activation_vllm_rtn(x: torch.Tensor) -> torch.Tensor:
+def _mxfp8_e4m3_activation_vllm_rtn(x: _registry.torch.Tensor) -> _registry.torch.Tensor:
     """Match vLLM/compressed-tensors dynamic MXFP8 activation quantization."""
-    return mxfp8_e4m3_activation_qdq_vllm(x).dequant.to(x.dtype)
+    return _registry.mxfp8_e4m3_activation_qdq_vllm(x).dequant.to(x.dtype)
 
 
-def _mxfp8_e4m3_weight_rtn(w: torch.Tensor) -> torch.Tensor:
+def _mxfp8_e4m3_weight_rtn(w: _registry.torch.Tensor) -> _registry.torch.Tensor:
     """Renderer-side MXFP8_E4M3 weight RTN matching exported metadata."""
-    return mxfp8_e4m3_weight_qdq(w).dequant.to(w.dtype)
+    return _registry.mxfp8_e4m3_weight_qdq(w).dequant.to(w.dtype)
 
 
-def _mxfp8_ue8m0_weight_rtn(w: torch.Tensor) -> torch.Tensor:
+def _mxfp8_ue8m0_weight_rtn(w: _registry.torch.Tensor) -> _registry.torch.Tensor:
     """MXFP8_UE8M0_G32 weight RTN — the saturating-ceil shared-exponent rule.
 
     Same codec the streaming exporter writes, so emulation and shipped bytes
     are one rendering (see ``mx_formats.mxfp8_ue8m0_shared_exponent``).
     """
-    return mxfp8_ue8m0_weight_qdq(w).dequant.to(w.dtype)
+    return _registry.mxfp8_ue8m0_weight_qdq(w).dequant.to(w.dtype)
 
 
-def _mxfp8_ue8m0_activation_rtn(x: torch.Tensor) -> torch.Tensor:
+def _mxfp8_ue8m0_activation_rtn(x: _registry.torch.Tensor) -> _registry.torch.Tensor:
     """MXFP8_UE8M0_G32 ACTIVATION RTN — dynamic per-32 E8M0, same ceil rule.
 
     Mirrors the A side the retired Gridbook lane executed (its
@@ -755,18 +622,19 @@ def _mxfp8_ue8m0_activation_rtn(x: torch.Tensor) -> torch.Tensor:
     ``allocator_candidates`` prices it accordingly -- see the format comment
     below.
     """
-    return mxfp8_ue8m0_activation_qdq(x).dequant.to(x.dtype)
+    return _registry.mxfp8_ue8m0_activation_qdq(x).dequant.to(x.dtype)
 
 
 def _make_plain_fp8_weight_rtn(
-    element_dtype: torch.dtype,
+    element_dtype: _registry.torch.dtype | str,
     element_max: float,
 ):
     """Plain FP8 per-output-channel weight QDQ."""
-    def f(w: torch.Tensor) -> torch.Tensor:
-        return fp8_dynamic_weight_qdq(
+    def f(w: _registry.torch.Tensor) -> _registry.torch.Tensor:
+        return _registry.fp8_dynamic_weight_qdq(
             w,
-            element_dtype=element_dtype,
+            element_dtype=getattr(_registry.torch, element_dtype)
+            if isinstance(element_dtype, str) else element_dtype,
             element_max=element_max,
         ).dequant.to(w.dtype)
 
@@ -774,15 +642,16 @@ def _make_plain_fp8_weight_rtn(
 
 
 def _make_plain_fp8_activation_vllm_rtn(
-    element_dtype: torch.dtype,
+    element_dtype: _registry.torch.dtype | str,
     element_max: float,
 ):
     """vLLM dynamic per-token FP8 activation QDQ."""
 
-    def f(x: torch.Tensor) -> torch.Tensor:
-        return fp8_dynamic_activation_qdq_vllm(
+    def f(x: _registry.torch.Tensor) -> _registry.torch.Tensor:
+        return _registry.fp8_dynamic_activation_qdq_vllm(
             x,
-            element_dtype=element_dtype,
+            element_dtype=getattr(_registry.torch, element_dtype)
+            if isinstance(element_dtype, str) else element_dtype,
             element_max=element_max,
         ).dequant.to(x.dtype)
 
@@ -850,24 +719,11 @@ def registry_rtn_levers():
     return NativeRenderLevers.resolve()
 
 
-def _nvfp4_export_aligned_rtn(x: torch.Tensor) -> torch.Tensor:
-    """NVFP4 WEIGHT RTN matching the export/compressed-tensors convention.
-
-    Routes through the export codec so registry weight emulation and the
-    shipped bytes share one rendering (the resident-vs-served mismatch
-    class). Last dims that are not a multiple of the group size are
-    zero-padded then sliced back — zeros cannot perturb a max-abs group
-    scale, so padding is exact for the real columns.
-
-    WEIGHTS ONLY: the export codec derives a per-tensor global scale from
-    the tensor it is given; for activations that would make the emulation
-    batch-dependent, while serve-time activation quantization uses a
-    STATIC input_global_scale fit at calibration. Activation emulation
-    stays on the per-group dynamic RTN (see the registration below) until
-    a static-scale-aware emulation exists.
-    """
+def _nvfp4_export_aligned_rtn(x: _registry.torch.Tensor) -> _registry.torch.Tensor:
+    """Use the export codec for NVFP4 weights. Pad the last dimension to 16."""
     from . import native_render_codec as _native_render_codec
 
+    torch = _registry.torch
     orig_shape = x.shape
     in_features = int(orig_shape[-1])
     flat = x.reshape(-1, in_features).to(torch.float32)
@@ -950,74 +806,11 @@ register_format(FormatSpec(
     activation_quantize_dequantize=lambda x: x,
 ))
 
-# MXFP8_UE8M0_G32 — MX-FP8 with the saturating-ceil shared-exponent rule and
-# a native ``float8_e8m0fnu`` scale plane.  Built for the Gridbook lane, which
-# was retired 2026-09-02 (archive/gridbook_lane_2026-09-02/); the format stays
-# registered and priceable, but no exporter writes it and no live serving
-# profile admits it (docs/ARCHITECTURE.md, D34).
-#
-# WHY THIS IS NOT JUST ``MXFP8_E4M3``. It has the same element grid (E4M3),
-# the same group (32 along K) and the same 8.25 bpw, so the obvious question
-# is why the registry carries two. Three reasons, in the order that matters:
-#
-#   * SCALE RULE. MXFP8_E4M3 defers to compressed-tensors, which is the right
-#     authority for the stock vLLM lane it ships on. That rule rounds the
-#     group amax to a power of two, which can scale a group UP and knock the
-#     smallest normals off the E4M3 subnormal ladder. This format instead
-#     picks the smallest non-clipping exponent, which is what buys the
-#     exactness property below. See ``mx_formats.mxfp8_ue8m0_shared_exponent``.
-#   * SCALE DTYPE. The stock lane serializes E8M0 as ``uint8``; this one
-#     serializes ``float8_e8m0fnu``, the spelling DeepSeek-V4 already uses for
-#     its own block scales and the one the retired Gridbook consumer read.
-#   * LANE. It rides its own wire id, not the compressed-tensors scheme.  The
-#     lane that served it is retired (2026-09-02); no sanctioned lane
-#     (compressed-tensors, GGUF, Tessera) executes these bytes.
-#
-# That is the same "different on-disk contract, therefore a different format"
-# call FP8_BLOCK_UE8M0_SOURCE made against FP8_SOURCE, and the reason the
-# ``MXFP8 -> MXFP8_E4M3`` alias above is deliberately left alone: historical
-# artifacts and launchers spelled the stock compressed-tensors rung ``MXFP8``,
-# and quietly repointing that name at a rung with a different codec, a
-# different scale plane and a different serving lane would reinterpret every
-# persisted assignment that uses it.
-#
-# EXACT ON BLOCK-FP8 SOURCES, ON THE WEIGHT PLANE. Any tensor whose stored
-# form is E4M3 codes times a shared power of two — the DeepSeek
-# ``fp8_e4m3_ue8m0_block128`` body convention — re-encodes here with ZERO
-# weight error: the ceil rule never picks an exponent above the block's own, so
-# every element is an E4M3 code scaled down by a power of two, which is exactly
-# representable. 128 = 4*32, so a 32-wide chunk never straddles a block
-# boundary and the scale map is pure replication. This is a property of the
-# rule, not a measurement, and tests/test_mxfp8_ue8m0.py pins it.
-#
-# Read that claim precisely: it is ``weight_mse == 0.0``, NOT ``output_mse ==
-# 0.0``. The lane below quantizes activations, so a weight-lossless unit still
-# has real A-side error — which is exactly why ``cost_entry_is_bit_exact``
-# refuses to short-circuit a W·A· format on a zero weight_mse.
-#
-# RE-QUANTIZATION, NOT PASSTHROUGH. Unlike the ``*_SOURCE`` family this is
-# legal on ANY source dtype: it has a real encoder, so it is deliberately
-# absent from SOURCE_PASSTHROUGH_CONTRACTS and is not source-gated.
-#
-# W8A8, WITH THE A SIDE MEASURED. The A-side contract priced here is the one
-# the Gridbook lane executed until its retirement on 2026-09-02
-# (``Mxfp8DenseLinearMethod``, archive/gridbook_lane_2026-09-02/): activations
-# quantized dynamically to MXFP8 per 32 reduction-axis elements, using the
-# SAME saturating-ceil rule as the weights — no static global scale to fit,
-# unlike NVFP4's ``nv_fp4_with_static_gs``. Declaring that here is not
-# bookkeeping: ``act_bits=8`` is what makes the cost stage apply
-# ``activation_quantize_dequantize`` before measuring ``output_mse``, so a
-# measured row carries genuine W8A8 error. Declaring A16 instead would price
-# an activation path that contract did not take, and on a block-FP8 source
-# (weight_mse exactly 0.0) would hand the DP a free zero-cost rung.
-#
-# SCOPE OF THAT CONTRACT (principle 14). It is the retired lane's executed
-# contract, not a live runtime's: since 2026-09-02 no sanctioned lane executes
-# this format at any unit kind, so the row is priced but never exportable.
-# Should a lane ever back it, its executed A-side contract must be read from
-# that runtime's packaged contract table, not from this comment.
-#
-# effective_bits = 8 + 8/32 = 8.25 bpw exactly.
+# MXFP8_UE8M0_G32 uses the saturating-ceil rule. It preserves E4M3 weights
+# with block-128 power-of-two source scales because each 32-element group
+# lies in one source block. It still quantizes activations for W8A8 pricing.
+# The retired Gridbook lane used this E8M0 wire. No active lane admits it.
+# MXFP8 continues to resolve to MXFP8_E4M3 for persisted assignments.
 register_format(FormatSpec(
     name="MXFP8_UE8M0_G32",
     weight_bits=8, group_size=32, scale_bits=8,
@@ -1045,10 +838,10 @@ register_format(FormatSpec(
     act_group_size=0, family="fp", min_capability_sm=90,
     autoround_config=lambda: _plain_fp8_autoround("fp8_e4m3", 8),
     quantize_dequantize=_make_plain_fp8_weight_rtn(
-        torch.float8_e4m3fn, 448.0,
+        "float8_e4m3fn", 448.0,
     ),
     activation_quantize_dequantize=_make_plain_fp8_activation_vllm_rtn(
-        torch.float8_e4m3fn, 448.0,
+        "float8_e4m3fn", 448.0,
     ),
 ))
 register_format(FormatSpec(
@@ -1058,10 +851,10 @@ register_format(FormatSpec(
     act_group_size=0, family="fp", min_capability_sm=90,
     autoround_config=lambda: _plain_fp8_autoround("fp8_e5m2", 8),
     quantize_dequantize=_make_plain_fp8_weight_rtn(
-        torch.float8_e5m2, 57344.0,
+        "float8_e5m2", 57344.0,
     ),
     activation_quantize_dequantize=_make_plain_fp8_activation_vllm_rtn(
-        torch.float8_e5m2, 57344.0,
+        "float8_e5m2", 57344.0,
     ),
 ))
 
@@ -1244,6 +1037,10 @@ def _gguf_autoround(name: str, bits: int, gsize: int):
 
 def _make_gguf_spec(name: str, weight_bits: int, group_size: int,
                     scale_bits: int) -> FormatSpec:
+    @_cache
+    def quantizer():
+        return _registry.make_gguf_qdq(name)
+
     return FormatSpec(
         name=name,
         weight_bits=weight_bits, group_size=group_size,
@@ -1255,7 +1052,7 @@ def _make_gguf_spec(name: str, weight_bits: int, group_size: int,
             lambda name=name, weight_bits=weight_bits, group_size=group_size:
             _gguf_autoround(name, weight_bits, group_size)
         ),
-        quantize_dequantize=make_gguf_qdq(name),
+        quantize_dequantize=lambda w: quantizer()(w),
         activation_quantize_dequantize=(
             lambda x: _rtn_uniform_int(x, 8, 32, symmetric=True)
         ),
@@ -1533,3 +1330,6 @@ def get_format(name: str) -> FormatSpec:
         raise KeyError(f"Unknown format '{name}'. Available: "
                        f"{sorted((*REGISTRY.keys(), *FORMAT_ALIASES.keys()))}")
     return REGISTRY[canonical]
+
+
+__all__ = [name for name in __dir__() if not name.startswith("_")]

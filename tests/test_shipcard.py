@@ -11,6 +11,7 @@ import hashlib
 import json
 import pathlib
 from functools import lru_cache
+from unittest.mock import patch
 
 import pytest
 
@@ -100,41 +101,36 @@ _GOLD_METRICS = {
 }
 
 
-def _fill_all(path, model_sha, *, spec=False, passed=True):
+def _slot_records(model_dir, model_sha):
     for slot in REQUIRED_SLOTS:
         if slot == "ship_gate":
-            fill_slot(path, slot, _ship_gate_record(
-                model_sha, passed=passed, source=str(path.parent)))
-            continue
-        if slot == "native_export.graph":
+            record = _ship_gate_record(model_sha, source=str(model_dir))
+        elif slot == "native_export.graph":
             from tests.graph_receipt_fixtures import graph_fixture
 
-            record, _ = graph_fixture(path.parent, model_sha=model_sha)
-            record["passed"] = passed
-            fill_slot(path, slot, record)
-            continue
-        if slot.startswith("native_export."):
-            # A passing smoke stamps what it ran and what it generated; the
-            # exception path stamps no generation evidence. Both shapes must
-            # replay through `_verify_native_export_record`.
+            record, _ = graph_fixture(model_dir, model_sha=model_sha)
+        elif slot.startswith("native_export."):
             arm = slot.split(".")[1]
-            metrics = {"arm": arm, "enforce_eager": arm == "eager"}
-            if passed:
-                metrics.update(
-                    {"generated_chars": 128, "max_new_tokens": 16})
-            fill_slot(path, slot, make_record(
-                slot=slot, tool="validate_native_export.py", passed=passed,
-                model_sha=model_sha, metrics=metrics,
-                detail=f"{arm} smoke", git_commit=_FAKE_COMMIT))
-            continue
-        is_gold = slot in GOLD_SLOTS
-        fill_slot(path, slot, make_record(
-            slot=slot, tool="test", passed=passed, model_sha=model_sha,
-            spec_decode_detected=(spec if is_gold else None),
-            metrics=(_GOLD_METRICS.get(slot) if is_gold else None),
-            serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
-            git_commit=(_FAKE_COMMIT if is_gold else None),
-        ))
+            record = make_record(
+                slot=slot, tool="validate_native_export.py", passed=True,
+                model_sha=model_sha, detail=f"{arm} smoke", git_commit=_FAKE_COMMIT,
+                metrics={"arm": arm, "enforce_eager": arm == "eager",
+                         "generated_chars": 128, "max_new_tokens": 16})
+        else:
+            is_gold = slot in GOLD_SLOTS
+            record = make_record(
+                slot=slot, tool="test", passed=True, model_sha=model_sha,
+                spec_decode_detected=False if is_gold else None,
+                metrics=_GOLD_METRICS.get(slot) if is_gold else None,
+                serve_fingerprint=_FAKE_FINGERPRINT if is_gold else None,
+                git_commit=_FAKE_COMMIT if is_gold else None)
+        yield slot, record
+
+
+def _fill_all(path, model_sha):
+    card = load_shipcard(path)
+    card["slots"].update(_slot_records(path.parent, model_sha))
+    write_shipcard(path, card)
 
 
 _REFUSED_URL = "http://127.0.0.1:1"
@@ -142,26 +138,20 @@ _REFUSED_URL = "http://127.0.0.1:1"
 
 @lru_cache(maxsize=1)
 def _producer_check_names() -> frozenset:
-    """The ship-gate ledger's key set, derived from the producer that owns it.
-
-    Each check constructor names its own CheckResult without needing a live
-    server: against a refused localhost port every probe fails fast and
-    returns its (failing) verdict, whose name is what `run_validation` files
-    under. A sixth check added to the producer appears here on its own; a
-    roster restated from today's five names would not.
-    """
+    """Get the ledger keys from the validator with a refused HTTP request."""
     from prismaquant import validate_quantized_model as vqm
 
-    return frozenset({
-        vqm.check_serve_ready(_REFUSED_URL).name,
-        vqm.check_generation_sanity(
-            _REFUSED_URL, "probe", DEFAULT_MIN_GEN_LEN).name,
-        vqm.check_perplexity(
-            _REFUSED_URL, "probe",
-            DEFAULT_MAX_PPL, DEFAULT_MAX_P99_NLL, DEFAULT_MAX_MEAN_NLL).name,
-        vqm.check_mtp_acceptance(_REFUSED_URL, DEFAULT_MIN_MTP_ACCEPT_P0).name,
-        vqm.check_boundary_behavior(_REFUSED_URL, "probe").name,
-    })
+    with patch.object(vqm.urllib.request, "urlopen", side_effect=ConnectionRefusedError):
+        return frozenset({
+            vqm.check_serve_ready(_REFUSED_URL).name,
+            vqm.check_generation_sanity(
+                _REFUSED_URL, "probe", DEFAULT_MIN_GEN_LEN).name,
+            vqm.check_perplexity(
+                _REFUSED_URL, "probe",
+                DEFAULT_MAX_PPL, DEFAULT_MAX_P99_NLL, DEFAULT_MAX_MEAN_NLL).name,
+            vqm.check_mtp_acceptance(_REFUSED_URL, DEFAULT_MIN_MTP_ACCEPT_P0).name,
+            vqm.check_boundary_behavior(_REFUSED_URL, "probe").name,
+        })
 
 
 def _ship_gate_record(model_sha, *, passed=True, source="artifact",
@@ -415,7 +405,8 @@ def _gold_problems(model_dir, path, slot):
 def test_full_card_verifies(tmp_path):
     model_dir = _artifact(tmp_path)
     path = _open_card(tmp_path, model_dir)
-    _fill_all(path, compute_model_sha(model_dir))
+    for slot, record in _slot_records(model_dir, compute_model_sha(model_dir)):
+        fill_slot(path, slot, record)
     assert verify(load_shipcard(path), model_dir=model_dir) == []
 
 

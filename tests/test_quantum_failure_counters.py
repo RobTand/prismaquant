@@ -134,6 +134,13 @@ def test_success_counters_carry_their_outcome(tmp_path):
     assert document["outcome"] == {"status": "gapped"}
 
 
+@pytest.fixture(scope="module")
+def producer_digest():
+    from prismaquant.aura_provenance import producer_package_sha256
+
+    return producer_package_sha256()
+
+
 @pytest.fixture
 def failing_head(tmp_path, monkeypatch):
     """``run_layer_quantum`` failing in its no-slice head intake."""
@@ -163,54 +170,56 @@ def failing_head(tmp_path, monkeypatch):
     prepared = tmp_path / "prepared.json"
     prepared.write_text(json.dumps({"formats_by_qname": {}}))
     record = _record(tmp_path, counters=str(tmp_path / "layer-044" / "counters.json"))
-    threads = torch.get_num_threads()
-    precision = torch.get_float32_matmul_precision()
-    tf32 = torch.backends.cuda.matmul.allow_tf32
+
+    threads, precision = torch.get_num_threads(), torch.get_float32_matmul_precision()
+    matmul = torch.backends.cuda.matmul
+    tf32, bf16 = matmul.allow_tf32, matmul.allow_bf16_reduced_precision_reduction
     try:
         yield SimpleNamespace(record=record, prepared=prepared, sampler=sampler,
                               quantum=quantum)
     finally:
         torch.set_num_threads(threads)
         torch.set_float32_matmul_precision(precision)
-        torch.backends.cuda.matmul.allow_tf32 = tf32
+        matmul.allow_tf32, matmul.allow_bf16_reduced_precision_reduction = tf32, bf16
 
 
-def test_a_quantum_that_fails_in_its_head_writes_its_counters(failing_head, tmp_path):
-    run = failing_head
-    config = {"model": "fixture", "inputs": {},
-              "execution": {"production_act_scales": "0"}}
+def _run_failing_head(run, tmp_path, monkeypatch, producer_digest, **kwargs):
+    import prismaquant.aura_provenance as provenance
+
+    monkeypatch.setattr(provenance, "producer_package_sha256", lambda: producer_digest)
+    run.quantum.run_layer_quantum(
+        {"model": "fixture", "inputs": {}, "execution": {"production_act_scales": "0"}},
+        record=run.record, adjoint_slice={}, plan_sha256="c" * 64,
+        prepared={"path": str(run.prepared),
+                  "sha256": hashlib.sha256(run.prepared.read_bytes()).hexdigest()},
+        output_root=tmp_path, **kwargs)
+
+
+def test_a_quantum_that_fails_in_its_head_writes_its_counters(
+        failing_head, tmp_path, monkeypatch, producer_digest):
     with pytest.raises(_Stop, match="head intake refused"):
-        run.quantum.run_layer_quantum(
-            config, record=run.record, adjoint_slice={}, plan_sha256="c" * 64,
-            prepared={"path": str(run.prepared),
-                      "sha256": hashlib.sha256(run.prepared.read_bytes()).hexdigest()},
-            output_root=tmp_path)
-    document = json.loads(Path(run.record["output_space"]["counters"]).read_text())
+        _run_failing_head(failing_head, tmp_path, monkeypatch, producer_digest)
+    space = failing_head.record["output_space"]
+    document = json.loads(Path(space["counters"]).read_text())
     assert document["outcome"]["status"] == "failed"
     assert document["outcome"]["error_type"] == "_Stop"
     assert document["outcome"]["open_spans"] == ["head"]
     (head,) = document["io_spans"]
     assert (head["span"], head["outcome"]) == ("head", "interrupted")
     assert head["proc_io"] is not None
-    assert run.sampler.stopped == 1
+    assert failing_head.sampler.stopped == 1
     # Only the counters: the success path owns status.json and cost.pkl.
-    written = sorted(p.name for p in Path(run.record["output_space"]["root"]).iterdir())
+    written = sorted(p.name for p in Path(space["root"]).iterdir())
     assert "status.json" not in written and "cost.pkl" not in written
 
 
-def test_failure_counters_carry_the_dispatcher_grace_stamps(failing_head, tmp_path):
+def test_failure_counters_carry_the_dispatcher_grace_stamps(
+        failing_head, tmp_path, monkeypatch, producer_digest):
     """The load-phase grace a row ran under is in its counters, pass or fail."""
-    run = failing_head
     stamp = {"schema": "prismaquant.load_phase_grace.v1", "phase": "checkpoint-load",
              "mode": "derived", "grace_s": 846}
-    config = {"model": "fixture", "inputs": {},
-              "execution": {"production_act_scales": "0"}}
     with pytest.raises(_Stop):
-        run.quantum.run_layer_quantum(
-            config, record=run.record, adjoint_slice={}, plan_sha256="c" * 64,
-            prepared={"path": str(run.prepared),
-                      "sha256": hashlib.sha256(run.prepared.read_bytes()).hexdigest()},
-            output_root=tmp_path, progress_grace=[stamp])
-    document = json.loads(Path(run.record["output_space"]["counters"]).read_text())
+        _run_failing_head(failing_head, tmp_path, monkeypatch, producer_digest, progress_grace=[stamp])
+    document = json.loads(Path(failing_head.record["output_space"]["counters"]).read_text())
     assert document["progress_grace"] == [stamp]
     assert document["outcome"]["status"] == "failed"

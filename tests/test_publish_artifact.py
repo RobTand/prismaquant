@@ -27,6 +27,7 @@ if not (pathlib.Path(__file__).resolve().parents[1] / "tools").is_dir():
 from prismaquant.shipcard import (
     GOLD_SLOTS,
     REQUIRED_SLOTS,
+    assert_weight_stat_attestation,
     open_shipcard,
     compute_model_sha,
     fill_slot,
@@ -44,11 +45,6 @@ from prismaquant.validate_quantized_model import (
     DEFAULT_BOUNDARY_REPS,
     DEFAULT_BOUNDARY_TEMPERATURE,
     DEFAULT_MAX_BOUNDARY_DEFECTS,
-    DEFAULT_MAX_MEAN_NLL,
-    DEFAULT_MAX_P99_NLL,
-    DEFAULT_MAX_PPL,
-    DEFAULT_MIN_GEN_LEN,
-    DEFAULT_MIN_MTP_ACCEPT_P0,
 )
 from graph_lane_fixtures import synthetic_graph_lane
 
@@ -65,14 +61,13 @@ def _license_card(model_dir):
     )
 
 
-def _artifact(tmp_path, name="exported"):
+def _artifact(tmp_path, name="exported", *, build=None):
     model_dir = tmp_path / name
     model_dir.mkdir()
     _license_card(model_dir)
     (model_dir / "config.json").write_text('{"model_type": "qwen3"}')
     (model_dir / "model-00001-of-00001.safetensors").write_bytes(b"weights")
-    card = open_shipcard(model_dir, build={"achieved_bpp": {"value": 4.75}})
-    write_shipcard(model_dir / "shipcard.json", card)
+    open_shipcard(model_dir, build={"achieved_bpp": {"value": 4.75}, **(build or {})})
     return model_dir
 
 
@@ -96,39 +91,23 @@ _GOLD_METRICS = {
 }
 
 
-#: What a real ship-gate verdict carries. Thresholds come from the
-#: producer's own DEFAULT_* constants; the ledger's key set is derived from
-#: the producer that owns it (see `_producer_check_names`), never restated
-#: here, so a check the producer renames or adds moves this fixture with it.
-_REFUSED_URL = "http://127.0.0.1:1"
-
-
-def _producer_check_names() -> frozenset:
-    """The ship-gate ledger's key set, derived from the producer that owns it.
-
-    Each check constructor names its own CheckResult without needing a live
-    server: against a refused localhost port every probe fails fast and
-    returns its (failing) verdict, whose name is what `run_validation` files
-    under (the same shape as tests/test_shipcard.py::_producer_check_names,
-    issue #171). Deliberately uncached, so a producer change is picked up
-    without an invalidation step.
-    """
+def _producer_report():
+    """Get the check names and default thresholds from the ship-gate producer."""
     from prismaquant import validate_quantized_model as vqm
 
-    return frozenset({
-        vqm.check_serve_ready(_REFUSED_URL).name,
-        vqm.check_generation_sanity(
-            _REFUSED_URL, "probe", DEFAULT_MIN_GEN_LEN).name,
-        vqm.check_perplexity(
-            _REFUSED_URL, "probe",
-            DEFAULT_MAX_PPL, DEFAULT_MAX_P99_NLL, DEFAULT_MAX_MEAN_NLL).name,
-        vqm.check_mtp_acceptance(_REFUSED_URL, DEFAULT_MIN_MTP_ACCEPT_P0).name,
-        vqm.check_boundary_behavior(_REFUSED_URL, "probe").name,
-    })
+    def serve(request, **kwargs):
+        if isinstance(request, str) and request.endswith("/health"):
+            return contextlib.nullcontext(types.SimpleNamespace(status=200))
+        raise ConnectionRefusedError(request)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(vqm.urllib.request, "urlopen", serve)
+        return vqm.run_validation("http://fixture.invalid", "probe")
 
 
 def _ship_gate_record(model_sha, *, source, passed=True):
-    ledger = {name: {"passed": True} for name in _producer_check_names()}
+    report = _producer_report()
+    ledger = {check.name: {"passed": True} for check in report.checks}
     if "perplexity" in ledger:
         ledger["perplexity"] = {
             "passed": True,
@@ -164,19 +143,7 @@ def _ship_gate_record(model_sha, *, source, passed=True):
         extra={
             "base_url": "http://127.0.0.1:8000",
             "served_model_name": "probe-artifact",
-            "thresholds": {
-                "max_ppl": DEFAULT_MAX_PPL,
-                "max_mean_nll": DEFAULT_MAX_MEAN_NLL,
-                "max_p99_nll": DEFAULT_MAX_P99_NLL,
-                "min_gen_len": DEFAULT_MIN_GEN_LEN,
-                "min_mtp_accept_p0": DEFAULT_MIN_MTP_ACCEPT_P0,
-                "max_boundary_defects": DEFAULT_MAX_BOUNDARY_DEFECTS,
-                "boundary_temperature": DEFAULT_BOUNDARY_TEMPERATURE,
-                "boundary_max_tokens": DEFAULT_BOUNDARY_MAX_TOKENS,
-                "boundary_reps": DEFAULT_BOUNDARY_REPS,
-                "bos_token": None,
-                "add_special_tokens": True,
-            },
+            "thresholds": report.thresholds,
             "model_sha_source": source,
         },
     )
@@ -198,34 +165,34 @@ def _native_record(slot, model_sha, *, passed=True):
 
 def _close_all_slots(model_dir, *, passed=True, spec=False):
     path = model_dir / "shipcard.json"
+    card = load_shipcard(path)
+    slots = card["slots"]
+    assert set(REQUIRED_SLOTS) <= slots.keys()
+    if card.get("weight_stat_attestation") is not None:
+        assert_weight_stat_attestation(card, model_dir)
     sha = compute_model_sha(model_dir)
     for slot in REQUIRED_SLOTS:
         if slot == "ship_gate":
-            fill_slot(path, slot, _ship_gate_record(
-                sha, source=str(model_dir), passed=passed))
-            continue
-        if slot == "native_export.graph":
+            record = _ship_gate_record(sha, source=str(model_dir), passed=passed)
+        elif slot == "native_export.graph":
             from tests.graph_receipt_fixtures import graph_fixture
 
-            record, _ = graph_fixture(model_dir)
+            record, _ = graph_fixture(model_dir, model_sha=sha)
             record["passed"] = passed
-            fill_slot(path, slot, record)
-            continue
-        if slot.startswith("native_export."):
-            fill_slot(path, slot, _native_record(slot, sha, passed=passed))
-            continue
-        is_gold = slot in GOLD_SLOTS
-        fill_slot(path, slot, make_record(
-            slot=slot,
-            tool="test",
-            passed=passed,
-            model_sha=sha,
-            spec_decode_detected=(spec if is_gold else None),
-            metrics=(_GOLD_METRICS.get(slot) if is_gold else None),
-            serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
-            git_commit=(_FAKE_COMMIT if is_gold else None),
-        ))
-    return path
+        elif slot.startswith("native_export."):
+            record = _native_record(slot, sha, passed=passed)
+        else:
+            is_gold = slot in GOLD_SLOTS
+            record = make_record(
+                slot=slot, tool="test", passed=passed, model_sha=sha,
+                spec_decode_detected=(spec if is_gold else None),
+                metrics=(_GOLD_METRICS.get(slot) if is_gold else None),
+                serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
+                git_commit=(_FAKE_COMMIT if is_gold else None),
+            )
+        slots[slot] = record
+        card["updated"] = record["filled_at"]
+    return write_shipcard(path, card)
 
 
 def _argv(model_dir, *extra):
@@ -565,9 +532,7 @@ def test_research_stamped_card_is_refused_and_only_force_overrides(
     only sanctioned path past the refusal is the recorded
     ``--force-unverified`` override.
     """
-    model_dir = _artifact(tmp_path, name="research-exported")
-    card = open_shipcard(model_dir, overwrite=True, build={
-        "achieved_bpp": {"value": 4.75},
+    model_dir = _artifact(tmp_path, name="research-exported", build={
         "research_only": True,
         "certifies_placement": False,
         "prefill_frontier_replay": {
@@ -575,7 +540,6 @@ def test_research_stamped_card_is_refused_and_only_force_overrides(
             "frontier_digest": "0" * 64,
         },
     })
-    write_shipcard(model_dir / "shipcard.json", card)
     _close_all_slots(model_dir)
 
     assert publish_cli(_argv(model_dir)) == 1

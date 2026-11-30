@@ -33,7 +33,6 @@ import os
 import pickle
 import re
 import shutil
-import time
 from pathlib import Path
 
 import pytest
@@ -269,20 +268,19 @@ def rendered(tmp_path_factory):
     }
 
 
-def _export_globals(rendered, cache, monkeypatch):
+def _bind_export_cache(cache, monkeypatch):
     monkeypatch.setattr(enc, "_PRODUCTION_WEIGHT_CACHE", cache)
     monkeypatch.setattr(enc, "_RENDER_LEVERS", NativeRenderLevers())
     monkeypatch.setattr(enc, "_INPUT_GLOBAL_SCALES", None)
-    model, profile = rendered["model"], rendered["profile"]
-    options = enc._export_render_options()
-    layer = enc._compute_layer_joint_nvfp4(
-        model.get_submodule(LAYER), LAYER, rendered["assignment"], profile,
-        levers=options,
+
+
+def _export_layer_globals(rendered, cache, monkeypatch):
+    _bind_export_cache(cache, monkeypatch)
+    return enc._compute_layer_joint_nvfp4(
+        rendered["model"].get_submodule(LAYER), LAYER,
+        rendered["assignment"], rendered["profile"],
+        levers=enc._export_render_options(),
     )
-    whole = enc._compute_nvfp4_joint_global(
-        model, rendered["assignment"], profile=profile, levers=options,
-    )
-    return options, layer, whole
 
 
 def test_fixture_separates_the_joint_mse_and_static_6_globals(rendered):
@@ -300,7 +298,7 @@ def test_fixture_separates_the_two_fused_groups(rendered, monkeypatch):
     # Each group shares one joint global, and the two differ by a factor that
     # is not a power of two, so a witness keyed or valued from the other group
     # is a different value and re-packs to different bytes.
-    _options, layer, _whole = _export_globals(
+    layer = _export_layer_globals(
         rendered, rendered["resident"], monkeypatch)
     attention = {float(layer[f"{LAYER}.self_attn.{leaf}"])
                  for leaf in ("q_proj", "k_proj", "v_proj")}
@@ -314,7 +312,12 @@ def test_builders_render_fused_siblings_on_the_export_joint_global(
     rendered, builder, monkeypatch,
 ):
     cache = rendered[builder]
-    options, layer, whole = _export_globals(rendered, cache, monkeypatch)
+    layer = _export_layer_globals(rendered, cache, monkeypatch)
+    options = enc._export_render_options()
+    whole = enc._compute_nvfp4_joint_global(
+        rendered["model"], rendered["assignment"], profile=rendered["profile"],
+        levers=options,
+    )
     assert options == NativeRenderLevers.from_record(cache.levers)
     assert set(layer) == FUSED and set(whole) == FUSED
     fill_globals = rendered[f"{builder}_globals"]
@@ -333,7 +336,7 @@ def test_export_repack_reproduces_the_cached_fused_render(
     rendered, builder, monkeypatch,
 ):
     cache = rendered[builder]
-    _options, layer, _whole = _export_globals(rendered, cache, monkeypatch)
+    layer = _export_layer_globals(rendered, cache, monkeypatch)
     for name in sorted(FUSED):
         cached = cache.get(name, "NVFP4")
         packed = enc._pack_production_cached_2d(
@@ -450,7 +453,7 @@ def test_each_fill_witnesses_exactly_its_fused_nvfp4_globals(
     rendered, builder, monkeypatch,
 ):
     cache = rendered[builder]
-    _options, layer, _whole = _export_globals(rendered, cache, monkeypatch)
+    layer = _export_layer_globals(rendered, cache, monkeypatch)
     witnesses = nvfp4_joint_global_witnesses(cache.metadata, where="test")
     # Unfused NVFP4 entries (o_proj, down_proj) render on their own global
     # and carry no witness. These fills keep their renders in memory, so the
@@ -476,13 +479,13 @@ def test_disk_fills_bind_each_witness_to_the_shard_they_published(
         shard = cache_weight_filename(name, fmt)
         assert witness.shard == PublishedShard(
             shard, file_stat_signature((cache_dir / shard).lstat()))
-    _options, layer, _whole = _export_globals(rendered, cache, monkeypatch)
+    layer = _export_layer_globals(rendered, cache, monkeypatch)
     _assert_exports_bit_exact(cache, layer, FUSED)
 
 
 def test_export_refuses_legacy_streamed_joint_mse_caches(rendered, monkeypatch):
     cache = _without_witness(rendered["streamed"])
-    _options, globals_by_name, _whole = _export_globals(rendered, cache, monkeypatch)
+    globals_by_name = _export_layer_globals(rendered, cache, monkeypatch)
     assert cache.metadata["streaming"] is True
     for name in sorted(FUSED):
         with pytest.raises(RuntimeError, match=UNWITNESSED):
@@ -494,7 +497,7 @@ def test_export_refuses_legacy_resident_joint_mse_caches(rendered, monkeypatch):
     # recipe; its caches carry no recipe record this exporter accepts, and a
     # resident record alone does not show which producer rendered an entry.
     cache = _without_witness(rendered["resident"])
-    _options, globals_by_name, _whole = _export_globals(rendered, cache, monkeypatch)
+    globals_by_name = _export_layer_globals(rendered, cache, monkeypatch)
     name = sorted(FUSED)[0]
     with pytest.raises(RuntimeError, match=UNWITNESSED):
         _pack_fused(name, globals_by_name[name])
@@ -516,7 +519,7 @@ def test_streamed_export_refusal_scopes_repair_to_the_cache_producer(
         mode = shard.stat().st_mode & 0o777
         shard.chmod(0o600 if mode != 0o600 else 0o644)
     assert shard.read_bytes() == before
-    _options, globals_by_name, _whole = _export_globals(rendered, cache, monkeypatch)
+    globals_by_name = _export_layer_globals(rendered, cache, monkeypatch)
     with pytest.raises(RuntimeError, match=UNBOUND) as refusal:
         _pack_fused(name, globals_by_name[name])
     message = str(refusal.value)
@@ -539,7 +542,7 @@ def test_export_refuses_a_witness_of_another_global(rendered, monkeypatch):
             nvfp4_joint_global_witness_section(witnesses)
         ),
     }
-    _options, globals_by_name, _whole = _export_globals(rendered, cache, monkeypatch)
+    globals_by_name = _export_layer_globals(rendered, cache, monkeypatch)
     with pytest.raises(RuntimeError, match="rendered on fused joint global"):
         _pack_fused(name, globals_by_name[name])
 
@@ -559,7 +562,7 @@ def test_export_refuses_a_v1_witness_that_names_no_shard(rendered, monkeypatch):
             },
         },
     }
-    _options, globals_by_name, _whole = _export_globals(rendered, cache, monkeypatch)
+    globals_by_name = _export_layer_globals(rendered, cache, monkeypatch)
     name = sorted(FUSED)[0]
     with pytest.raises(ValueError, match="schema v1.*fresh --cache-dir"):
         _pack_fused(name, globals_by_name[name])
@@ -619,7 +622,7 @@ def test_fused_export_and_resume_accept_the_same_shard_on_another_nfs_mount(
             json.dumps(section))
         cache = _resident_fill(rendered, cache_dir)
         assert nvfp4_joint_global_witnesses(cache.metadata, where="test") == witnesses
-    _options, globals_by_name, _whole = _export_globals(rendered, cache, monkeypatch)
+    globals_by_name = _export_layer_globals(rendered, cache, monkeypatch)
     _assert_exports_bit_exact(cache, globals_by_name, FUSED)
 
 
@@ -712,7 +715,7 @@ def test_fused_witness_refuses_file_identity_drift_across_nfs_mounts(
 
 def test_legacy_caches_still_pack_unfused_entries(rendered, monkeypatch):
     cache = _without_witness(rendered["streamed"])
-    _export_globals(rendered, cache, monkeypatch)
+    _bind_export_cache(cache, monkeypatch)
     for name in (f"{LAYER}.self_attn.o_proj", f"{LAYER}.mlp.down_proj"):
         packed = enc._pack_production_cached_2d(
             name, "NVFP4", device=torch.device("cpu"))
@@ -726,7 +729,7 @@ def test_match_render_scale_opt_out_does_not_consult_the_witness(
     # PRISMAQUANT_NVFP4_EXPORT_MATCH_RENDER_SCALE=0 re-derives under the
     # exporter's own recipe by design and claims no render parity.
     cache = _without_witness(rendered["streamed"])
-    _options, globals_by_name, _whole = _export_globals(rendered, cache, monkeypatch)
+    globals_by_name = _export_layer_globals(rendered, cache, monkeypatch)
     monkeypatch.setattr(
         enc, "_RENDER_LEVERS",
         NativeRenderLevers(nvfp4_export_match_render_scale=False))
@@ -737,10 +740,10 @@ def test_match_render_scale_opt_out_does_not_consult_the_witness(
 @pytest.mark.parametrize("builder", ["resident", "streamed"])
 def test_witness_survives_the_cache_pickle(rendered, builder, monkeypatch):
     cache = pickle.loads(pickle.dumps(rendered[builder]))
-    _options, layer, _whole = _export_globals(rendered, cache, monkeypatch)
+    layer = _export_layer_globals(rendered, cache, monkeypatch)
     _assert_exports_bit_exact(cache, layer, FUSED)
     legacy = pickle.loads(pickle.dumps(_without_witness(rendered[builder])))
-    _export_globals(rendered, legacy, monkeypatch)
+    _bind_export_cache(legacy, monkeypatch)
     with pytest.raises(RuntimeError, match=UNWITNESSED):
         _pack_fused(sorted(FUSED)[0], layer[sorted(FUSED)[0]])
 
@@ -756,7 +759,7 @@ def test_resident_resume_keeps_the_witnesses_its_fill_published(
     witnesses = nvfp4_joint_global_witnesses(resumed.metadata, where="test")
     assert witnesses == nvfp4_joint_global_witnesses(first.metadata, where="test")
     assert set(witnesses) == {(name, "NVFP4") for name in FUSED}
-    _options, layer, _whole = _export_globals(rendered, resumed, monkeypatch)
+    layer = _export_layer_globals(rendered, resumed, monkeypatch)
     _assert_exports_bit_exact(resumed, layer, FUSED)
 
 
@@ -786,13 +789,13 @@ def test_resident_resume_warns_about_a_resumed_shard_without_a_witness(
     assert "Remove only the affected shards" in warning
     assert set(nvfp4_joint_global_witnesses(resumed.metadata, where="test")) == {
         (name, "NVFP4") for name in FUSED - {missing_name}}
-    _options, layer, _whole = _export_globals(rendered, resumed, monkeypatch)
+    layer = _export_layer_globals(rendered, resumed, monkeypatch)
     with pytest.raises(RuntimeError, match=UNWITNESSED):
         _pack_fused(missing_name, layer[missing_name])
 
     missing_shard.unlink()
     repaired = _resident_fill(rendered, cache_dir)
-    _options, layer, _whole = _export_globals(rendered, repaired, monkeypatch)
+    layer = _export_layer_globals(rendered, repaired, monkeypatch)
     _assert_exports_bit_exact(repaired, layer, FUSED)
 
 
@@ -834,7 +837,7 @@ def test_resume_device_guidance_accounts_for_witness_sidecar_rewrites(
         for name in FUSED - {renewed}:
             (cache_dir / cache_weight_filename(name, "NVFP4")).unlink()
         rechecked = _resident_fill(rendered, cache_dir)
-    _options, layer, _whole = _export_globals(rendered, rechecked, monkeypatch)
+    layer = _export_layer_globals(rendered, rechecked, monkeypatch)
     _assert_exports_bit_exact(rechecked, layer, FUSED)
 
 
@@ -851,7 +854,7 @@ def test_resident_resume_witnesses_only_the_shard_it_renders(
     resumed = _resident_fill(rendered, cache_dir)
     assert set(nvfp4_joint_global_witnesses(resumed.metadata, where="test")) == {
         (renewed, "NVFP4")}
-    _options, layer, _whole = _export_globals(rendered, resumed, monkeypatch)
+    layer = _export_layer_globals(rendered, resumed, monkeypatch)
     assert _pack_fused(renewed, layer[renewed]) is not None
     for name in sorted(FUSED - {renewed}):
         with pytest.raises(RuntimeError, match=UNWITNESSED):
@@ -900,7 +903,7 @@ def test_resident_resume_adopts_no_witness_for_shards_another_build_overwrote(
         len(overwritten)) in capsys.readouterr().out
     assert set(nvfp4_joint_global_witnesses(resumed.metadata, where="resumed")) == {
         (name, "NVFP4") for name in FUSED - overwritten}
-    _options, layer, _whole = _export_globals(rendered, resumed, monkeypatch)
+    layer = _export_layer_globals(rendered, resumed, monkeypatch)
     for name in sorted(overwritten):
         assert float(layer[name]) == first_witnesses[(name, "NVFP4")].joint_global
         with pytest.raises(RuntimeError, match=UNWITNESSED):
@@ -927,11 +930,11 @@ def test_export_refuses_a_shard_changed_after_its_fill_witnessed_it(
         # A byte-identical copy renamed over the shard is another file.
         _replace_by_copy(shard)
     else:
-        # The same file rewritten in place. The file identity resolves time to
-        # one kernel timestamp tick, so let one pass after the publish.
-        time.sleep(0.05)
+        # Set a different mtime after the in-place rewrite.
+        published = shard.stat()
         torch.save(cache.get(f"{LAYER}.mlp.up_proj", "NVFP4"), shard)
-    _options, layer, _whole = _export_globals(rendered, cache, monkeypatch)
+        os.utime(shard, ns=(published.st_atime_ns, published.st_mtime_ns - 10**9))
+    layer = _export_layer_globals(rendered, cache, monkeypatch)
     with pytest.raises(RuntimeError, match=UNBOUND):
         _pack_fused(name, layer[name])
     _assert_exports_bit_exact(cache, layer, FUSED - {name})
@@ -948,7 +951,7 @@ def test_export_checks_the_witness_after_reading_the_entry(
     # The resident bytes are still the witnessed render, but once the shard is
     # replaced the cache can no longer show it, so the export refuses.
     _replace_by_copy(cache_dir / cache_weight_filename(name, "NVFP4"))
-    _options, layer, _whole = _export_globals(rendered, cache, monkeypatch)
+    layer = _export_layer_globals(rendered, cache, monkeypatch)
     with pytest.raises(RuntimeError, match=UNBOUND):
         _pack_fused(name, layer[name])
 
@@ -973,7 +976,7 @@ def test_export_refuses_a_shard_replaced_between_check_and_load(
             os.replace(staged, shard)
         return real_load(self, value, key)
 
-    _options, layer, _whole = _export_globals(rendered, cache, monkeypatch)
+    layer = _export_layer_globals(rendered, cache, monkeypatch)
     monkeypatch.setattr(
         ProductionWeightCache, "_load_file_tensor", replaced_just_before_the_read)
     with pytest.raises(RuntimeError, match=UNBOUND):
@@ -992,7 +995,7 @@ def test_witnesses_follow_a_moved_cache_directory_but_not_a_copy(
     built.rename(moved)
     cache = pickle.loads(pickled)
     cache.relocate(moved)
-    _options, layer, _whole = _export_globals(rendered, cache, monkeypatch)
+    layer = _export_layer_globals(rendered, cache, monkeypatch)
     _assert_exports_bit_exact(cache, layer, FUSED)
 
     # A copy has the same bytes and preserved mtimes but other files, so no
@@ -1001,7 +1004,7 @@ def test_witnesses_follow_a_moved_cache_directory_but_not_a_copy(
     shutil.copytree(moved, copied)
     cache = pickle.loads(pickled)
     cache.relocate(copied)
-    _export_globals(rendered, cache, monkeypatch)
+    _bind_export_cache(cache, monkeypatch)
     for name in sorted(FUSED):
         with pytest.raises(RuntimeError, match=UNBOUND):
             _pack_fused(name, layer[name])
@@ -1010,7 +1013,7 @@ def test_witnesses_follow_a_moved_cache_directory_but_not_a_copy(
     assert "resume adopts no fused NVFP4 joint-global witness for 5" in (
         capsys.readouterr().out)
     assert nvfp4_joint_global_witnesses(resumed.metadata, where="resumed") == {}
-    _export_globals(rendered, resumed, monkeypatch)
+    _bind_export_cache(resumed, monkeypatch)
     for name in sorted(FUSED):
         with pytest.raises(RuntimeError, match=UNWITNESSED):
             _pack_fused(name, layer[name])
@@ -1170,11 +1173,8 @@ def test_streaming_exporter_ships_witnessed_fused_renders_and_refuses_a_replaced
         max_act_rows=4096, recache_profile=rendered["profile"],
         progress=False, cache_dir=cache_dir,
     ))
-    monkeypatch.setattr(enc, "_RENDER_LEVERS", NativeRenderLevers())
-    monkeypatch.setattr(enc, "_INPUT_GLOBAL_SCALES", None)
-
     cache = pickle.loads(pickled)
-    monkeypatch.setattr(enc, "_PRODUCTION_WEIGHT_CACHE", cache)
+    _bind_export_cache(cache, monkeypatch)
     emitted = _streaming_export(rendered, source, device, monkeypatch)
     witnesses = nvfp4_joint_global_witnesses(cache.metadata, where="test")
     for name in sorted(FUSED):

@@ -31,7 +31,7 @@ import shutil
 import pytest
 import torch
 
-from prismaquant import glm_kda_capture_kernel as capture
+from prismaquant import aura_provenance, glm_kda_capture_kernel as capture
 from prismaquant import joint_cost_quantum as quantum_module
 from prismaquant.cost_stage_checkpoint import canonical_json_bytes
 from prismaquant.joint_cost_quantum import quantum_runtime_execution
@@ -69,7 +69,7 @@ class _KdaAttention(torch.nn.Module):
 _KdaAttention.__module__, _KdaAttention.__name__ = capture.KDA_ATTENTION_CLASS
 
 
-def _layers(*kda):
+def _runner(*kda):
     layers = []
     for has_kda in kda:
         layer = torch.nn.Module()
@@ -77,11 +77,6 @@ def _layers(*kda):
         if has_kda:
             layer.attention = _KdaAttention()
         layers.append(layer)
-    return layers
-
-
-def _runner(*kda):
-    layers = _layers(*kda)
     return SimpleNamespace(layers=layers, num_layers=len(layers))
 
 
@@ -93,25 +88,9 @@ def _set(monkeypatch, setting):
 
 
 def _launcher_kernel(runner, adjoint_handoff):
-    """The kernel ``run_layer_quantum`` hands ``quantum_runtime_execution``.
-
-    Read from this process's environment, as the launcher reads it. Before PQ
-    #1252 the launcher passed the setting itself, unset being the fallback;
-    that branch lets these tests run, red, on a checkout without the default.
-    """
-    launch = getattr(quantum_module, "launch_kda_capture_kernel", None)
-    if launch is None:
-        return capture.kda_capture_kernel_from_environment(os.environ)
-    return launch(capture.kda_capture_kernel_setting(os.environ), runner=runner,
-                  adjoint_handoff=adjoint_handoff)
-
-
-def _consumer_mode(setting):
-    """The mode a consumer launched with ``setting`` loads its handoff in."""
-    mode = getattr(capture, "consumer_handoff_mode", None)
-    if mode is None:  # before PQ #1252: the setting, unset being the fallback
-        return setting
-    return mode(setting)
+    return quantum_module.launch_kda_capture_kernel(
+        capture.kda_capture_kernel_setting(os.environ), runner=runner,
+        adjoint_handoff=adjoint_handoff)
 
 
 def _launched(monkeypatch, setting, runner, adjoint_handoff=None):
@@ -161,9 +140,9 @@ def test_an_unset_consumer_follows_its_producers_mode(monkeypatch, capsys):
     assert _launched(monkeypatch, None, kda, kernel_producer) == KERNEL
     # The consumer's handoff check: unset follows either mode; an explicit one
     # refuses the other mode and names the setting that binds it.
-    follow = _consumer_mode(None)
-    assert _consumer_mode("fallback") is None
-    assert _consumer_mode(KERNEL) == KERNEL
+    follow = capture.consumer_handoff_mode(None)
+    assert capture.consumer_handoff_mode("fallback") is None
+    assert capture.consumer_handoff_mode(KERNEL) == KERNEL
     for producer in (fallback_producer, kernel_producer):
         assert handoff_kernel_refusal(producer["producer"], follow) is None
     refusal = handoff_kernel_refusal(fallback_producer["producer"], KERNEL)
@@ -200,7 +179,7 @@ def _bind(handoff, setting):
     def bind(record, adjoint_slice):
         return load_quantum_handoff(handoff["path"], handoff["sha256"], record=record,
                                     adjoint_slice=adjoint_slice,
-                                    kda_capture_kernel=_consumer_mode(setting))
+                                    kda_capture_kernel=capture.consumer_handoff_mode(setting))
     return bind
 
 
@@ -213,13 +192,28 @@ def _identity_bytes(payload):
     return canonical_json_bytes(payload["provenance"]["probe_identity"], where="probe identity")
 
 
+@pytest.fixture(scope="module")
+def sealed_campaign(tmp_path_factory):
+    # The fixture KDA fallback returns its input and has no parameters.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PRISMAQUANT_DEV_MODE", "0")
+        return _campaign(tmp_path_factory.mktemp("kda-campaign"), patch)
+
+
+@pytest.fixture
+def common(sealed_campaign, tmp_path, monkeypatch):
+    single, receipt, output_root = sealed_campaign
+    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
+    yield dict(single=single, receipt=receipt, output_root=output_root)
+    for path in (output_root / "layer-quanta").glob("layer-[0-9]*"):
+        path.rename(tmp_path / path.name)
+
+
 @needs_triton
 def test_unset_runs_kernel_mode_on_a_kda_model_and_fallback_reproduces_today(
-        tmp_path, monkeypatch, glm):
+        tmp_path, monkeypatch, glm, common):
     """Layer 3 has no KDA and rolls layer 4, which has; layer 2 has KDA."""
-    single, receipt, output_root = _campaign(tmp_path, monkeypatch)
     admitted = _admit(monkeypatch, glm)
-    common = dict(single=single, receipt=receipt, output_root=output_root)
     # Today's unset launch: the fixture's execution, no kernel key.
     today, record, today_counters = _quantum(tmp_path, monkeypatch, layer=3, **common)
     assert record["adjoint"]["chain_layers"] == [4]
@@ -251,11 +245,9 @@ def test_unset_runs_kernel_mode_on_a_kda_model_and_fallback_reproduces_today(
 
 
 @needs_triton
-def test_unset_on_a_model_without_kda_runs_nothing_new(tmp_path, monkeypatch, glm):
+def test_unset_on_a_model_without_kda_runs_nothing_new(tmp_path, monkeypatch, glm, common):
     glm.kda_layers = frozenset()
-    single, receipt, output_root = _campaign(tmp_path, monkeypatch)
     admitted = _admit(monkeypatch, glm)
-    common = dict(single=single, receipt=receipt, output_root=output_root)
     today, record, _counters = _quantum(tmp_path, monkeypatch, layer=3, **common)
     _move(record, tmp_path, "today")
     resolved = _launch_through_the_core(monkeypatch, None)
@@ -267,11 +259,9 @@ def test_unset_on_a_model_without_kda_runs_nothing_new(tmp_path, monkeypatch, gl
 
 
 @needs_triton
-def test_an_in_flight_fallback_band_stays_on_the_fallback(tmp_path, monkeypatch, glm):
+def test_an_in_flight_fallback_band_stays_on_the_fallback(tmp_path, monkeypatch, glm, common):
     """Band 3 is [2, 1, 0]. Its producer ran on the fallback before the default moved."""
-    single, receipt, output_root = _campaign(tmp_path, monkeypatch)
     admitted = _admit(monkeypatch, glm)
-    common = dict(single=single, receipt=receipt, output_root=output_root)
     # Today's unset launch of the producer: a fallback handoff, no stamp.
     _payload, producer, _counters = _quantum(
         tmp_path, monkeypatch, layer=2, handoff_emitter=_emitter, **common)
@@ -301,11 +291,9 @@ def test_an_in_flight_fallback_band_stays_on_the_fallback(tmp_path, monkeypatch,
 
 
 @needs_triton
-def test_an_unset_band_serial_band_runs_in_kernel_mode(tmp_path, monkeypatch, glm):
+def test_an_unset_band_serial_band_runs_in_kernel_mode(tmp_path, monkeypatch, glm, common):
     """A band-serial producer launched unset on a KDA model stamps the kernel."""
-    single, receipt, output_root = _campaign(tmp_path, monkeypatch)
     admitted = _admit(monkeypatch, glm)
-    common = dict(single=single, receipt=receipt, output_root=output_root)
     resolved = _launch_through_the_core(monkeypatch, None)
     _payload, producer, _counters = _quantum(
         tmp_path, monkeypatch, layer=2, handoff_emitter=_emitter, **common)

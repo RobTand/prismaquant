@@ -51,10 +51,17 @@ device 192.168.1.10:/stage mounted on /stage/staged with fstype nfs4 statvers=1.
 """
 
 
+@pytest.fixture(scope="module")
+def proc_files(tmp_path_factory):
+    root = tmp_path_factory.mktemp("proc")
+    for name, content in (("mountstats", MOUNTSTATS), ("status", STATUS), ("meminfo", MEMINFO)):
+        (root / name).write_text(content)
+    return root
+
+
 @pytest.fixture
-def mountstats(tmp_path, monkeypatch):
-    path = tmp_path / "mountstats"
-    path.write_text(MOUNTSTATS)
+def mountstats(proc_files, monkeypatch):
+    path = proc_files / "mountstats"
     real = io_spans.read_mountstats
     monkeypatch.setattr(io_spans, "read_mountstats", lambda _path=None: real(path))
     return path
@@ -104,12 +111,9 @@ Threads:\t14
 
 
 @pytest.fixture
-def status(tmp_path, monkeypatch):
-    path = tmp_path / "status"
-    path.write_text(STATUS)
+def status(proc_files, monkeypatch):
     real = io_spans.read_proc_status
-    monkeypatch.setattr(io_spans, "read_proc_status", lambda _path=None: real(path))
-    return path
+    monkeypatch.setattr(io_spans, "read_proc_status", lambda _path=None: real(proc_files / "status"))
 
 
 def test_checkpoint_probe_gib_is_bit_identical(status):
@@ -156,13 +160,11 @@ MEMORY_STAT = "anon 4096\nfile 8192\nfile_dirty 0\nfile_writeback 0\nactive_file
 
 @pytest.mark.parametrize("stat_text", [MEMORY_STAT, MEMORY_STAT + "torn\n"],
                          ids=["whole", "malformed"])
-def test_unit_journal_memory_sample_is_unchanged(tmp_path, monkeypatch, stat_text):
+def test_unit_journal_memory_sample_is_unchanged(tmp_path, proc_files, monkeypatch, stat_text):
     from tools import unit_journal_bench as bench
 
-    meminfo = tmp_path / "meminfo"
-    meminfo.write_text(MEMINFO)
     real = io_spans.read_meminfo
-    monkeypatch.setattr(io_spans, "read_meminfo", lambda _path=None: real(meminfo))
+    monkeypatch.setattr(io_spans, "read_meminfo", lambda _path=None: real(proc_files / "meminfo"))
     group = tmp_path / "group"
     group.mkdir()
     (group / "memory.current").write_text("12288\n")

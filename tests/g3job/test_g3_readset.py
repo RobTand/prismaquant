@@ -1,5 +1,4 @@
 """Tiny own-byte/read-set regressions; no full model or confirming-arm replay."""
-import copy
 import hashlib
 import json
 import sys
@@ -18,13 +17,13 @@ from staged_native_fixtures import native_staged_state  # noqa: F401
 pytestmark = pytest.mark.usefixtures("native_staged_state")
 
 
-def fixture(tmp_path):
+def fixture(tmp_path=None):
     q = 'model.language_model.layers.0.mlp.experts.0.gate_proj'
     tensors = {q + '.weight': torch.arange(8).reshape(2, 4).to(torch.bfloat16),
                'model.language_model.layers.0.self_attn.q_proj.weight': torch.ones(4, 4, dtype=torch.bfloat16)}
-    save_file(tensors, str(tmp_path / 'model.safetensors'))
-    (tmp_path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': {k: 'model.safetensors' for k in tensors}}))
-    (tmp_path / "config.json").write_text(json.dumps({"model_type": "glm4_moe"}))
+    if tmp_path is not None:
+        save_file(tensors, str(tmp_path / 'model.safetensors'))
+        (tmp_path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': dict.fromkeys(tensors, 'model.safetensors')}))
     row = {'qname': q, 'kind': 'routed', 'role': 'gate_proj', 'expert': 0,
            'source_sha256': L.tensor_sha256(tensors[q + '.weight']),
            'a8_rendered_shape': [2, 4],
@@ -49,8 +48,9 @@ def test_omission_uses_requested_arm_plan_and_preserves_unassigned_source(tmp_pa
     q, tensors, row = fixture(tmp_path)
     reads = SourceReads(tmp_path, ['a8_w'], {0: [row]})
     assert reads.omitted == {q + '.weight'}
+    unassigned = next(k for k in tensors if k != q + '.weight')
     with reads.open(str(tmp_path / 'model.safetensors'), framework='pt') as handle:
-        assert torch.equal(handle.get_tensor(next(k for k in tensors if k != q + '.weight')), tensors[next(k for k in tensors if k != q + '.weight')])
+        assert torch.equal(handle.get_tensor(unassigned), tensors[unassigned])
         assert handle.get_tensor(q + '.weight').shape == tensors[q + '.weight'].shape
     assert reads.stats['omitted_bytes'] == 16 and reads.stats['source_bytes'] == 32
     assert not SourceReads(tmp_path, ['null', 'a8_w'], {0: [row]}).omitted
@@ -58,8 +58,8 @@ def test_omission_uses_requested_arm_plan_and_preserves_unassigned_source(tmp_pa
     assert not SourceReads(tmp_path, ['a8_w'], {0: [source]}).omitted
 
 
-def test_source_gate_does_not_hash_overwritten_rows(tmp_path):
-    q, tensors, row = fixture(tmp_path)
+def test_source_gate_does_not_hash_overwritten_rows():
+    q, tensors, row = fixture()
     plan, _ = G.plan_arms(['a8_w'], {0: [row]})
     inst = G.MultiInstaller(None, ['a8_w'], {0: [row]}, plan, {'a8': '/'}, None, 1)
     got = inst.source_gate(0, [torch.full_like(tensors[q + '.weight'], 123)])
@@ -93,7 +93,8 @@ def test_hash_batches_preserve_bits_and_charge_before_allocation():
 
 def test_manifest_omits_unused_source_and_tracks_repeated_teacher_reads(tmp_path):
     from g3_readset import SourceReads, build_manifest
-    q, tensors, row = fixture(tmp_path)
+    q, _, row = fixture(tmp_path)
+    (tmp_path / "config.json").write_text('{"model_type": "glm4_moe"}')
     (tmp_path / 'candidate').write_bytes(b'abcDEFG')
     teacher = tmp_path / 'teacher'
     teacher.mkdir()
@@ -122,7 +123,7 @@ def test_manifest_omits_unused_source_and_tracks_repeated_teacher_reads(tmp_path
 
 def test_one_arm_omission_is_bitwise_equal_in_logits_and_fp64_kl(tmp_path):
     from g3_readset import SourceReads
-    q, tensors, row = fixture(tmp_path)
+    q, _, row = fixture(tmp_path)
     replacement = torch.arange(8, dtype=torch.float32).reshape(2, 4).flip(0).to(torch.bfloat16)
     row['a8_rendered_sha256'] = L.tensor_sha256(replacement)
     outputs = []
@@ -162,7 +163,6 @@ def test_progress_moves_only_after_completed_layers():
     assert progress.observe("[g3 0.5s] a8_w window final-0: KL 0")["phase"] == "teachers"
     with pytest.raises(ValueError, match="sequence"):
         progress.observe("[g3 0.6s] layer 1: src 0")
-
 
 
 def test_progress_accepts_the_single_arm_window_log_and_completes_its_population(tmp_path, monkeypatch):

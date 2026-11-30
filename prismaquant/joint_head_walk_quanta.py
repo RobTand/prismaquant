@@ -32,6 +32,7 @@ opt-in (``head_walk_quantum=``) and the production prepare path is unchanged.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from .digests import newline_utf8_sha256, sorted_newline_utf8_sha256
@@ -52,6 +53,40 @@ QUANTUM_SCHEMA = "prismaquant.joint_head_walk_quanta.v1"
 HEAD_WALK_STAGE = "joint head walk"
 HEAD_WALK_STATE_SCHEMA = "prismaquant.tessera_joint_aura.head_walk_unit.v1"
 HEAD_WALK_JOURNAL_SCHEMA = "prismaquant.tessera_joint_aura.head_walk.v1"
+PREPARED_SCHEMA = "prismaquant.tessera_joint_aura.prepared.v3"
+# Compare an encoded render with the decoded wire to verify the encode.
+# A render made from the wire can only verify the round trip.
+RENDER_COMPARISON_BY_ORIGIN = {
+    "encoded": "independent_render_vs_wire",
+    "synthesized_from_wire": "wire_round_trip_only",
+}
+RENDER_ORIGINS = tuple(RENDER_COMPARISON_BY_ORIGIN)
+RENDER_COMPARISONS = tuple(RENDER_COMPARISON_BY_ORIGIN.values())
+HEAD_WALK_INPUT_KEYS = ("campaign_plan", "census", "campaign_receipts", "merged_cost",
+                        "merged_checkpoint")
+
+
+def merged_checkpoint_parts(path) -> Path:
+    """The directory of the merged anchor checkpoint's per-unit part files."""
+    path = Path(path)
+    return path.with_name(path.name + ".parts")
+
+
+def head_walk_read_set(inputs) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Return the head walk's input files and merged checkpoint parts directory."""
+    bound = {key: inputs[key] for key in HEAD_WALK_INPUT_KEYS if key in inputs}
+    files = frozenset(os.path.normpath(str(item["path"])) for item in bound.values())
+    parts = (() if "merged_checkpoint" not in bound else (os.path.normpath(
+        str(merged_checkpoint_parts(bound["merged_checkpoint"]["path"]))),))
+    return files, parts
+
+
+def is_head_walk_read(path, read_set) -> bool:
+    """Whether ``path`` is one of the head walk's reads (``head_walk_read_set``)."""
+    files, directories = read_set
+    path = os.path.normpath(str(path))
+    return path in files or any(path.startswith(directory + os.sep)
+                                for directory in directories)
 
 
 # The head-walk journal uses this same sorted, newline-delimited recipe.

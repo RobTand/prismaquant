@@ -1,6 +1,7 @@
 """Immutable campaign draw intake (PQ #1827), using real tiny safetensors."""
 from __future__ import annotations
 
+from functools import cache
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,7 +44,25 @@ def _forbid_sampler(monkeypatch):
     monkeypatch.setattr(campaign, "_calibration_tokens", forbidden)
 
 
+@pytest.fixture
+def pre_model_argv(monkeypatch, tmp_path):
+    from transformers import AutoModelForCausalLM
+
+    def no_model(*args, **kwargs):
+        pytest.fail("invalid calibration options reached model work")
+
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", no_model)
+    return ["--model", "synthetic-current-model", "--out", str(tmp_path / "cost.pkl"),
+            "--cache-dir", str(tmp_path / "cache"),
+            "--checkpoint", str(tmp_path / "campaign.anchors.json"), "--hessian", "off",
+            "--menu-mode", "research", "--max-rounds", "1"]
+
+
 def test_exact_draw_real_text_checkpoint_resume_and_receipt(monkeypatch, tmp_path):
+    from prismaquant import production_weight_cache
+
+    monkeypatch.setattr(production_weight_cache, "_production_cache_source_sha256",
+                        cache(production_weight_cache._production_cache_source_sha256))
     tool, checkpoint, argv, model, inputs = _main_fixture(monkeypatch, tmp_path, priced=True)
     model.config = type("Config", (), {"vocab_size": 32})()
     ids, provenance, _path, _text, options = _saved_draw(tmp_path)
@@ -85,16 +104,11 @@ def test_exact_draw_real_text_checkpoint_resume_and_receipt(monkeypatch, tmp_pat
 
 
 @pytest.mark.parametrize("supplied", [(0,), (1,), (2,), (0, 1), (0, 2), (1, 2)])
-def test_partial_options_refuse_before_model(monkeypatch, tmp_path, capsys, supplied):
-    tool, _checkpoint, argv, _model, _inputs = _main_fixture(monkeypatch, tmp_path)
-    def no_model(*args, **kwargs):
-        pytest.fail("partial options reached model work")
-    import transformers
-    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", no_model)
+def test_partial_options_refuse_before_model(pre_model_argv, capsys, supplied):
     pairs = [("--calibration-input", "draw"), ("--calibration-input-sha256", "a" * 64),
              ("--calibration-corpus", "text")]
     with pytest.raises(SystemExit) as error:
-        tool.main([*argv, *(word for i in supplied for word in pairs[i])])
+        campaign.main([*pre_model_argv, *(word for i in supplied for word in pairs[i])])
     assert error.value.code == 2
     assert "go together" in capsys.readouterr().err
 
@@ -112,8 +126,7 @@ def test_partial_options_refuse_before_model(monkeypatch, tmp_path, capsys, supp
     ("missing-provenance", "calibration_provenance"),
     ("missing-text-hash", "corpus.*SHA256"),
 ])
-def test_damaged_input_refuses_before_model(monkeypatch, tmp_path, damage, match):
-    tool, _checkpoint, argv, _model, _inputs = _main_fixture(monkeypatch, tmp_path)
+def test_damaged_input_refuses_before_model(pre_model_argv, monkeypatch, tmp_path, damage, match):
     ids = torch.tensor([[3, 1, 4, 2], [8, 6, 7, 5]])
     changes = {}
     if damage == "dtype":
@@ -152,13 +165,9 @@ def test_damaged_input_refuses_before_model(monkeypatch, tmp_path, damage, match
         text_path.unlink()
     if damage == "corpus":
         text_path.write_bytes(b"replaced")
-    def no_model(*args, **kwargs):
-        pytest.fail("damaged input reached model work")
-    import transformers
-    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", no_model)
     _forbid_sampler(monkeypatch)
     with pytest.raises((ValueError, OSError), match=match):
-        tool.main([*argv, *options])
+        campaign.main([*pre_model_argv, *options])
 
 
 def test_model_vocabulary_refuses_before_capture(monkeypatch, tmp_path):

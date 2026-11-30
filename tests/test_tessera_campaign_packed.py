@@ -48,10 +48,10 @@ class _Router(torch.nn.Module):
 
 
 class _RoutedBlock(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, experts=None):
         super().__init__()
         self.gate = _Router()
-        self.experts = Lfm2MoeExperts()
+        self.experts = Lfm2MoeExperts() if experts is None else experts
 
     def route_tokens_to_experts(self, logits):
         values, indices = torch.softmax(logits, dim=-1).topk(1, dim=-1)
@@ -63,11 +63,10 @@ class _RoutedBlock(torch.nn.Module):
 
 
 class _RoutedModel(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, width=4, experts=None):
         super().__init__()
         self.config = SimpleNamespace(model_type="lfm2_moe", architectures=[])
-        self.model = _mixed_model().model
-        self.model.layers[2].feed_forward = _RoutedBlock()
+        self.model = _mixed_model(width, _RoutedBlock(experts)).model
 
     def forward(self, hidden):
         hidden = hidden.reshape(-1, hidden.shape[-1])
@@ -134,10 +133,11 @@ def test_packed_capture_subset_keeps_the_same_routed_rows_and_hessian():
     all_targets = [f"{EXPERT_PREFIX}.{expert}.{projection}"
                    for expert in range(2) for projection in ("w1", "w3", "w2")]
     selected = f"{EXPERT_PREFIX}.1.w2"
+    tokens = _routed_tokens()
     whole = capture_activation_statistics(
-        _RoutedModel(), all_targets, _routed_tokens(), 2, "cpu", want_hessian=True)
+        _RoutedModel(), all_targets, tokens, 2, "cpu", want_hessian=True)
     subset = capture_activation_statistics(
-        _RoutedModel(), [selected], _routed_tokens(), 2, "cpu", want_hessian=True)
+        _RoutedModel(), [selected], tokens, 2, "cpu", want_hessian=True)
     for index in (0, 1):
         torch.testing.assert_close(subset[index][selected], whole[index][selected])
     assert subset[2][selected] == whole[2][selected] == 4
@@ -172,13 +172,15 @@ def test_packed_capture_refuses_an_unobserved_expert(want_hessian):
     assert not model.model.layers[2].feed_forward.experts._forward_pre_hooks
 
 
-def _mixed_model():
+def _mixed_model(width=4, feed_forward=None):
     net = torch.nn.Module()
     net.model = torch.nn.Module()
     net.model.layers = torch.nn.ModuleList([torch.nn.Module() for _ in range(3)])
-    net.model.layers[0].attention = torch.nn.Linear(4, 4, bias=False)
-    net.model.layers[2].feed_forward = torch.nn.Module()
-    net.model.layers[2].feed_forward.experts = Lfm2MoeExperts()
+    net.model.layers[0].attention = torch.nn.Linear(width, width, bias=False)
+    if feed_forward is None:
+        feed_forward = torch.nn.Module()
+        feed_forward.experts = Lfm2MoeExperts()
+    net.model.layers[2].feed_forward = feed_forward
     return net
 
 
@@ -331,22 +333,6 @@ class _WideExperts(torch.nn.Module):
         return output
 
 
-class _WideRoutedModel(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.config = SimpleNamespace(model_type="lfm2_moe", architectures=[])
-        self.model = torch.nn.Module()
-        self.model.layers = torch.nn.ModuleList([torch.nn.Module() for _ in range(3)])
-        self.model.layers[0].attention = torch.nn.Linear(HIDDEN, HIDDEN, bias=False)
-        self.model.layers[2].feed_forward = _RoutedBlock()
-        self.model.layers[2].feed_forward.experts = _WideExperts()
-
-    def forward(self, hidden):
-        hidden = hidden.reshape(-1, hidden.shape[-1])
-        self.model.layers[0].attention(hidden)
-        return self.model.layers[2].feed_forward(hidden)
-
-
 def _wide_tokens():
     generator = torch.Generator().manual_seed(1830)
     batches = []
@@ -408,7 +394,7 @@ def _bridge_main_fixture(monkeypatch, tmp_path, *, perturb=None):
     from projection_producer_fixture import require_projection_producer
     require_projection_producer(monkeypatch)
 
-    model = _WideRoutedModel().to(dtype=torch.bfloat16)
+    model = _RoutedModel(HIDDEN, _WideExperts()).to(dtype=torch.bfloat16)
     # The fixture substitutes HF loading; checkpoint-initialization behavior
     # is separately exercised with real HF modules in its own contract tests.
     import prismaquant

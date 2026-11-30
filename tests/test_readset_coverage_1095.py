@@ -14,6 +14,7 @@ materializes. These tests hold the fix:
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
 from types import SimpleNamespace
@@ -55,8 +56,23 @@ def test_roster_names_one_live_layers_prefix():
         srp.roster_layers_prefix(["model.layers.0.a", "model.language_model.layers.1.b"])
 
 
-def test_the_plan_selects_what_the_loader_selects(tmp_path):
-    model, spans = _source_model(tmp_path)
+@pytest.fixture(scope="module")
+def source_model(tmp_path_factory):
+    return _source_model(tmp_path_factory.mktemp("source-model"))
+
+
+@pytest.fixture(scope="module")
+def bound_input_template(tmp_path_factory):
+    return _bound_inputs(tmp_path_factory.mktemp("bound-inputs"))
+
+
+@pytest.fixture
+def bound_inputs(bound_input_template):
+    return deepcopy(bound_input_template)
+
+
+def test_the_plan_selects_what_the_loader_selects(source_model):
+    model, spans = source_model
     plan = streaming_source_plan(str(model), layers_prefix=PREFIX, layers=range(4))
     assert plan["multimodal"] is False
     assert plan["head_tensors"] == HEAD_TENSORS
@@ -89,9 +105,9 @@ def _phase(manifest, name):
     return rc.phase_entries(manifest)[name]
 
 
-def test_the_head_phase_stages_the_resident_head_and_the_record_carries_it(tmp_path):
-    record, receipt, parent, kwargs = _bound_inputs(tmp_path)
-    model, spans = _source_model(tmp_path)
+def test_the_head_phase_stages_the_resident_head_and_the_record_carries_it(bound_inputs, source_model):
+    record, receipt, parent, kwargs = bound_inputs
+    model, spans = deepcopy(source_model)
     parent = _with_source_paths(parent, model)
     plan = streaming_source_plan(str(model), layers_prefix=PREFIX, layers=range(4))
     legacy = _build(record, receipt, parent, layer_source_spans=spans)
@@ -119,8 +135,8 @@ def test_the_head_phase_stages_the_resident_head_and_the_record_carries_it(tmp_p
 
 
 @pytest.mark.parametrize("defect", ["no-spans", "unsorted", "relative", "prefix"])
-def test_a_malformed_head_source_refuses(tmp_path, defect):
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
+def test_a_malformed_head_source_refuses(bound_inputs, defect):
+    record, receipt, parent, _ = bound_inputs
     head = {"layers_prefix": PREFIX, "tensors": [["a", "x"], ["b", "y"]],
             "spans": [("/m/a", 10, 20)]}
     if defect == "no-spans":
@@ -172,9 +188,9 @@ def test_the_stage_a_schedule_stops_at_its_walk():
 
 # -- the check -------------------------------------------------------------------
 
-def _bound_manifest(tmp_path, *, with_head):
-    record, receipt, parent, kwargs = _bound_inputs(tmp_path)
-    model, spans = _source_model(tmp_path)
+def _bound_manifest(bound_inputs, source_model, *, with_head):
+    record, receipt, parent, kwargs = bound_inputs
+    model, spans = deepcopy(source_model)
     parent = _with_source_paths(parent, model)
     plan = streaming_source_plan(str(model), layers_prefix=PREFIX, layers=range(4))
     head = _head_source(plan) if with_head else None
@@ -186,8 +202,8 @@ def _bound_manifest(tmp_path, *, with_head):
     return jl.bind_quantum_executable(record, receipt, parent, **kwargs), manifest, plan
 
 
-def test_red_names_every_resident_head_tensor_and_the_unsealed_selection(tmp_path):
-    record, manifest, plan = _bound_manifest(tmp_path, with_head=False)
+def test_red_names_every_resident_head_tensor_and_the_unsealed_selection(bound_inputs, source_model):
+    record, manifest, plan = _bound_manifest(bound_inputs, source_model, with_head=False)
     gaps = rc.quantum_record_gaps(record, manifest, plan, lookahead=1)
     assert {gap["kind"] for gap in gaps} == {"resident-head", "head-selection-unsealed"}
     assert sorted(gap["tensor"] for gap in gaps if gap["kind"] == "resident-head") == \
@@ -195,8 +211,8 @@ def test_red_names_every_resident_head_tensor_and_the_unsealed_selection(tmp_pat
     assert all(gap["quantum_id"] == "layer-002" for gap in gaps)
 
 
-def test_green_is_empty_and_a_dropped_layer_phase_is_named(tmp_path):
-    record, manifest, plan = _bound_manifest(tmp_path, with_head=True)
+def test_green_is_empty_and_a_dropped_layer_phase_is_named(bound_inputs, source_model):
+    record, manifest, plan = _bound_manifest(bound_inputs, source_model, with_head=True)
     assert rc.quantum_record_gaps(record, manifest, plan, lookahead=1) == []
     for phase in manifest["read_plan"]["phases"]:
         if phase["name"] == "own-002-source":
@@ -205,8 +221,8 @@ def test_green_is_empty_and_a_dropped_layer_phase_is_named(tmp_path):
     assert gaps and {(gap["kind"], gap["layer"]) for gap in gaps} == {("layer-source", 2)}
 
 
-def test_a_prefetch_outside_the_walk_is_a_gap(tmp_path):
-    _record, manifest, plan = _bound_manifest(tmp_path, with_head=True)
+def test_a_prefetch_outside_the_walk_is_a_gap(bound_inputs, source_model):
+    _record, manifest, plan = _bound_manifest(bound_inputs, source_model, with_head=True)
     gaps = rc.source_read_gaps(
         manifest, plan, order=[3, 2], prefetch_targets={3, 2, 1},
         phase_of=lambda layer: {3: "chain-003-source", 2: "own-002-source"}[layer])

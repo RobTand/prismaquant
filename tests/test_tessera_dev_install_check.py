@@ -2,47 +2,77 @@
 import hashlib
 import json
 from pathlib import Path
-import runpy
+import shutil
 import subprocess
 import sys
+import venv
 
 import pytest
 
-from test_tessera_pin_provisioner import (
-    CONTRACT, _git_clone_with_two_commits, _pin_module, _venv_with_tessera,
-)
+from tools import check_tessera_dev_install as checker
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOL = ROOT / 'tools/check_tessera_dev_install.py'
+CONTRACT = b'{"schema": "tessera.runtime_contract.v1", "executes": []}\n'
+CONTRACT_SHA = hashlib.sha256(CONTRACT).hexdigest()
 
 
-def _load():
-    return runpy.run_path(str(TOOL))
+@pytest.fixture(scope='module')
+def install_template(tmp_path_factory):
+    root = tmp_path_factory.mktemp('tessera-install')
+    clone, env = root / 'clone', root / 'private'
+    def git(*args):
+        return subprocess.check_output(
+            ['git', '-C', str(clone), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+            text=True,
+        ).strip()
 
+    clone.mkdir()
+    git('init', '-q')
+    (clone / 'pyproject.toml').write_text('[tool.setuptools.packages.find]\nexclude = ["tessera._dev*"]\n')
+    package = clone / 'src/tessera'
+    for subpackage in ('serving', '_dev'):
+        (package / subpackage).mkdir(parents=True)
+        (package / subpackage / '__init__.py').touch()
+    (package / '__init__.py').touch()
+    (package / 'serving/runtime_contract.json').write_bytes(CONTRACT)
+    (package / '_dev/tooling.py').write_text('# Source-only tooling\n')
+    for version in (1, 2):
+        (package / 'encode.py').write_text(f'VERSION = {version}\n')
+        git('add', '-A')
+        git('commit', '-q', '-m', f'Encoder {version}')
 
-@pytest.fixture
-def install(tmp_path):
-    clone, _, commit = _git_clone_with_two_commits(tmp_path)
-    pin = _pin_module(tmp_path, commit, hashlib.sha256(CONTRACT).hexdigest())
-    python = _venv_with_tessera(tmp_path, 'private', 'VERSION = 2\n')
-    site, = python.parent.parent.glob('lib/python*/site-packages')
+    commit = git('rev-parse', 'HEAD')
+    pin = root / 'pin.py'
+    pin.write_text(f'TESSERA_DEV_PIN_COMMIT = {commit!r}\nTESSERA_DEV_PIN_CONTRACT_SHA256 = {CONTRACT_SHA!r}\n')
+    venv.create(env, with_pip=False, symlinks=True)
+    site, = env.glob('lib/python*/site-packages')
+    shutil.copytree(package, site / 'tessera', ignore=shutil.ignore_patterns('_dev'))
     info = site / 'tessera_quant-0.1.0.dist-info'
     info.mkdir()
     (info / 'METADATA').write_text('Metadata-Version: 2.1\nName: tessera-quant\nVersion: 0.1.0\n')
     (info / 'top_level.txt').write_text('tessera\n')
     (info / 'direct_url.json').write_text(json.dumps({'vcs_info': {'vcs': 'git', 'commit_id': commit}}))
-    return python, site, info, clone, pin
+    return env, site.relative_to(env), info.name, clone, pin
+
+
+@pytest.fixture
+def install(tmp_path, install_template):
+    env, site_rel, info_name, clone, pin = install_template
+    private = tmp_path / 'private'
+    shutil.copytree(env, private, symlinks=True)
+    site = private / site_rel
+    return private / 'bin/python', site, site / info_name, clone, pin
 
 
 def check(install):
     python, _, _, clone, pin = install
-    return _load()['check_install'](str(python), clone=clone, pin_source=pin)
+    return checker.check_install(str(python), clone=clone, pin_source=pin)
 
 
 def test_correct_private_package_is_checked_against_real_git_source(install):
     ok, report = check(install)
     assert ok, report
-    assert report['installed']['contract_sha256'] == hashlib.sha256(CONTRACT).hexdigest()
+    assert report['installed']['contract_sha256'] == CONTRACT_SHA
     assert report['installed']['package_path'].endswith('/tessera')
     assert report['expected']['package_files'] > 1
 
@@ -109,19 +139,17 @@ def test_install_check_refuses_non_object_provenance_without_changes(install):
 
 def test_missing_interpreter_is_a_named_refusal(install):
     _, site, _, clone, pin = install
-    ok, report = _load()['check_install'](str(site / 'no-python'), clone=clone, pin_source=pin)
+    ok, report = checker.check_install(str(site / 'no-python'), clone=clone, pin_source=pin)
     assert not ok and 'FileNotFoundError' in report['refusal']
 
 
 def test_checker_never_imports_tessera_or_serving(install):
     python, site, _, _, _ = install
     (site / 'tessera/__init__.py').write_text("raise AssertionError('package initialized')\n")
-    provisioner = runpy.run_path(str(ROOT / 'tools/provision_tessera_pin.py'))
-    identity, absent = provisioner['installed_identity'](str(python))
-    assert absent is None and identity['contract_sha256'] == hashlib.sha256(CONTRACT).hexdigest()
+    identity, absent = checker.pin['installed_identity'](str(python))
+    assert absent is None and identity['contract_sha256'] == CONTRACT_SHA
 
 
 def test_guard_reads_the_existing_pin_without_numerical_imports():
-    mod = _load()
     printed = subprocess.check_output([sys.executable, '-I', str(ROOT / 'tools/resolve_tessera_dev_pin.py')], text=True).strip()
-    assert mod['reviewed_commit']() == printed
+    assert checker.reviewed_commit() == printed

@@ -4,6 +4,7 @@ This is not automatic campaign admission or a GLM producer transition.
 """
 from __future__ import annotations
 
+from functools import cache
 import gc
 import hashlib
 import json
@@ -13,19 +14,33 @@ from pathlib import Path
 import pytest
 import torch
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import save
 
 from prismaquant import tessera_calibration_cache as cc
-from prismaquant.residency_map import bind_residency_manifest
 from native_original_fixtures import _stage_manifest
 from native_original_fixtures import _forget_state  # noqa: F401
 
 pytestmark = pytest.mark.own_process
 REVISION = 'a6' * 20
+WEIGHTS = (('w', 'one.safetensors'), ('v', 'two.safetensors'))
 
 
 def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def _git_blob_id(raw):
+    return hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
+
+
+@cache
+def _publisher_files(dtype):
+    weight = torch.arange(32, dtype=dtype).reshape(4, 8)
+    files = [('config.json', b'{"model_type":"fixture"}'),
+             ('chat_template.jinja', b'original template'),
+             ('model.safetensors.index.json', json.dumps({'weight_map': dict(WEIGHTS)}).encode())]
+    files.extend((name, save({key: weight})) for key, name in WEIGHTS)
+    return tuple((name, raw, _sha(raw), _git_blob_id(raw)) for name, raw in sorted(files))
 
 
 def _bound(path, value):
@@ -40,37 +55,27 @@ def material(tmp_path, monkeypatch, request):
     root.mkdir()
     delivered = tmp_path / 'publisher-exact'
     delivered.mkdir()
-    (delivered / 'config.json').write_text('{"model_type":"fixture"}')
-    (delivered / 'chat_template.jinja').write_text('original template')
     source_dtype = getattr(request, 'param', torch.float32)
     assert source_dtype in (torch.float32, torch.bfloat16)
-    for name, key in [('one.safetensors', 'w'), ('two.safetensors', 'v')]:
-        save_file({key: torch.arange(32, dtype=source_dtype).reshape(4, 8)},
-                  str(delivered / name))
-    weight_map = {'w': 'one.safetensors', 'v': 'two.safetensors'}
-    (delivered / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': weight_map}))
-    names = sorted(p.name for p in delivered.iterdir())
-    paths = {name: str(delivered / name) for name in names}
-    raws = {name: Path(paths[name]).read_bytes() for name in names}
-    siblings = []
-    for name in names:
-        raw = raws[name]
-        row = {'rfilename': name, 'size': len(raw),
-               'blobId': hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()}
+    paths, raws, digests, siblings, entries = {}, {}, {}, [], []
+    for name, raw, digest, blob_id in _publisher_files(source_dtype):
+        path = delivered / name
+        path.write_bytes(raw)
+        paths[name], raws[name], digests[name] = str(path), raw, digest
+        row = {'rfilename': name, 'size': len(raw), 'blobId': blob_id}
         if name.endswith('.safetensors'):
-            row['lfs'] = {'sha256': _sha(raw), 'size': len(raw)}
+            row['lfs'] = {'sha256': digest, 'size': len(raw)}
         siblings.append(row)
+        entries.append({'path': str(path), 'offset': 0, 'bytes': len(raw), 'sha256': digest})
     publisher = {'id': 'fixture/source', 'sha': REVISION, 'siblings': siblings}
-    entries = [{'path': paths[name], 'offset': 0, 'bytes': len(raws[name]), 'sha256': _sha(raws[name])}
-               for name in names]
     readset = {'schema': 'prismaquant.prismabuild.data_manifest.v1',
                'produced_by': {'fixture': True}, 'mount_prefix': str(tmp_path),
                'entries': entries, 'entry_count': len(entries),
                'total_bytes': sum(row['bytes'] for row in entries), 'annotations': {}}
-    producer = {'files': {name: _sha(raws[name]) for name in names if name.endswith('.safetensors')},
-                'auxiliary_sha256': {'chat_template.jinja': _sha(raws['chat_template.jinja']),
-                                     'model.safetensors.index.json': _sha(raws['model.safetensors.index.json'])},
-                'config_sha256': _sha(raws['config.json']), 'tensors': weight_map}
+    producer = {'files': {name: digests[name] for _, name in WEIGHTS},
+                'auxiliary_sha256': {name: digests[name] for name in ('chat_template.jinja',
+                                                                   'model.safetensors.index.json')},
+                'config_sha256': digests['config.json'], 'tensors': dict(WEIGHTS)}
     pub = _bound(tmp_path / 'publisher.json', publisher)
     reads = _bound(tmp_path / 'readset.json', readset)
     staged = _stage_manifest(tmp_path, monkeypatch, readset)
@@ -251,7 +256,7 @@ def test_unsupported_routes_remain_closed(material, monkeypatch, route):
         for row in m['publisher']['siblings']:
             if row['rfilename'] == 'config.json':
                 row['size'] = len(raw)
-                row['blobId'] = hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
+                row['blobId'] = _git_blob_id(raw)
         for row in m['readset']['entries']:
             if row['path'] == m['paths']['config.json']:
                 row.update(bytes=len(raw), sha256=digest)

@@ -260,10 +260,12 @@ def test_reserve_allocation_keeps_an_unsplit_callback_conservative(tmp_path, hos
     assert record["enforced"] == "cgroup-plus-cuda-reserved"
 
 
-def _published_capture(tmp_path):
+@pytest.fixture(scope="module")
+def published_capture(tmp_path_factory):
     """A real one-unit capture, exactly as ``publish_capture`` writes it."""
     from prismaquant import tessera_calibration_cache as cc
 
+    tmp_path = tmp_path_factory.mktemp("capture-memory-guard")
     source = tmp_path / "source"
     source.mkdir()
     (source / "config.json").write_text("{}")
@@ -289,7 +291,7 @@ def _published_capture(tmp_path):
         acts={"a": torch.tensor([[1.0, 2.0], [3.0, 4.0]])},
         hessians={"a": torch.eye(2) * 13},
         counts=census["counts"], maxima=census["max_abs"])
-    return record, census, capture_id
+    return json.dumps((record, census, capture_id))
 
 
 def _no_cuda_move(monkeypatch):
@@ -333,7 +335,7 @@ def _recording_guard(guard):
 
 
 def test_the_capture_seam_charges_the_device_half_to_the_envelope(
-        tmp_path, host, monkeypatch):
+        tmp_path, host, monkeypatch, published_capture):
     """The real ``prefetch_capture`` under 21 GiB CPU and 80 GiB device.
 
     One unit's declared payload is the campaign's order (10 GiB) while its
@@ -345,7 +347,7 @@ def test_the_capture_seam_charges_the_device_half_to_the_envelope(
     """
     from prismaquant import tessera_calibration_cache as cc
 
-    record, census, capture_id = _published_capture(tmp_path)
+    record, census, capture_id = json.loads(published_capture)
     tree = _cgroup(tmp_path / "cgroup21", cap_bytes=21 * GiB, current_bytes=6 * GiB)
     guard = mm.CaptureMemoryGuard("cuda", device_bytes=80 * GiB, **tree)
     resource_check, records = _recording_guard(guard)
@@ -373,11 +375,11 @@ def test_the_capture_seam_charges_the_device_half_to_the_envelope(
 
 
 def test_the_capture_seam_still_refuses_on_the_cpu_cap_alone(
-        tmp_path, host, monkeypatch):
+        tmp_path, host, monkeypatch, published_capture):
     """The split does not soften the CPU side: a payload over the cap refuses."""
     from prismaquant import tessera_calibration_cache as cc
 
-    record, census, capture_id = _published_capture(tmp_path)
+    record, census, capture_id = json.loads(published_capture)
     tree = _cgroup(tmp_path / "cgroup8", cap_bytes=8 * GiB, current_bytes=6 * GiB)
     guard = mm.CaptureMemoryGuard("cuda", device_bytes=80 * GiB, **tree)
     monkeypatch.setattr(cc, "_capture_storage_bytes", lambda *a, **k: 10 * GiB)

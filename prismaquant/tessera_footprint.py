@@ -82,7 +82,6 @@ try:  # pragma: no cover
     # constants (`<8sBB` once per blob, `<HIQ` per member); tessera.fused
     # publishes no size function to call instead.
     from tessera.fused import _HEADER as _FUSED_HEADER, _MEMBER as _FUSED_MEMBER
-    from tessera.grammar import bresenham_rate_schedule, root_from_q256
     from tessera.layout import ZERO_DIGEST
     from tessera.manifest import (
         ArrangementMode,
@@ -144,7 +143,7 @@ def _max_ratio_bytes() -> int:
 
 
 def _container_side_bytes(
-    *, spec, wire, rung, rows, columns, geometry, rates, planes, record,
+    *, spec, wire, rung, geometry, rates, arrangement, planes, record,
     plane, body, span, window_bits, unit_id,
 ) -> "tuple[int, int]":
     """Bytes one unit carries beside its plane region, as an upper bound.
@@ -185,13 +184,6 @@ def _container_side_bytes(
         slack += ratio - placeholder_ratio
     else:  # pragma: no cover - the plane names are a closed set upstream
         raise TesseraFormatError(f"{spec.name}: unknown scale plane {plane!r}")
-    root_q256 = rung * spec.arity
-    arrangement = (
-        ArrangementMode.BRESENHAM
-        if tuple(rates) == tuple(bresenham_rate_schedule(
-            root_from_q256(root_q256), columns, cap=None))
-        else ArrangementMode.STORED
-    )
     # Reach is stored only when a byte-moving spelling is set; the flag is one
     # byte either way, and each stored sigma is one presence byte plus a ratio.
     reach = None
@@ -214,7 +206,7 @@ def _container_side_bytes(
     manifest = Manifest(
         encoder_profile_id=ZERO_DIGEST,
         branch=BranchIdentity(
-            unit_id=unit_id, root_q256=root_q256,
+            unit_id=unit_id, root_q256=rung * spec.arity,
             rotation=RotationState.NONE, container=ContainerClass.GRIDBOOK),
         geometry=geometry,
         arrangement=arrangement,
@@ -486,24 +478,17 @@ def tessera_tensor_payload_breakdown(
         half_weights=HALF_WEIGHTS,
         quantizable_params=rows * columns,
     )
-    terminal_spec = TerminalSpec(
-        # The exporter's terminal slot (`unit_artifact.py`, "t-nvfp4").  The slot
-        # name is written into the manifest's terminal record, so its length is
-        # side bytes; Tessera exports no constant for it.
-        slot_id="t-nvfp4",
-        # ``completion`` is the second rate axis, and the default is the
-        # exporter's: ``encode_linear(completion=0)``.  It briefly defaulted to
-        # the cap instead, because ``unit_artifact`` was writing the COMPLETION
-        # plane at full width whatever depth the encoder spent -- so the cap
-        # was, for a few hours, what the wire really did.  Both defaults have
-        # been wrong in opposite directions and by the same amount, and the
-        # only defence is that this spec now sizes the *planes* as well as the
-        # terminal, so the two cannot describe different artifacts.
-        completion_bits=tuple(
+    if type(completion) is int and completion == 0:
+        completion_bits = (0,) * columns
+    else:
+        completion_bits = tuple(
             (cap - r) if completion is None
             else min(completion, cap - r)
             for r in rates
-        ),
+        )
+    terminal_spec = TerminalSpec(
+        slot_id="t-nvfp4",  # Tessera's exporter writes this slot name.
+        completion_bits=completion_bits,
         released_positions=0,
         # A LUT plane has no base plane; its table lives in the manifest
         # (side bytes, priced by ``_container_side_bytes``, not here).  A
@@ -544,9 +529,14 @@ def tessera_tensor_payload_breakdown(
 
     route = tessera_serving_route(spec, wire, rung)
     unit_id = spec.format_name(rung, recipe=wire)
+    arrangement = (
+        ArrangementMode.BRESENHAM
+        if rates == TesseraFamily.column_schedule(spec, rung, columns, recipe=wire)
+        else ArrangementMode.STORED
+    )
     frame_bytes, ratio_slack_bytes = _container_side_bytes(
-        spec=spec, wire=wire, rung=rung, rows=rows, columns=columns,
-        geometry=geometry, rates=rates, planes=planes, record=record,
+        spec=spec, wire=wire, rung=rung, geometry=geometry,
+        rates=rates, arrangement=arrangement, planes=planes, record=record,
         plane=plane, body=body, span=span, window_bits=window_bits,
         unit_id=unit_id,
     )

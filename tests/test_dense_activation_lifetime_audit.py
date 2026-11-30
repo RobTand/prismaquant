@@ -1,7 +1,6 @@
 """Dense rendering must release completed activation owners before the next unit."""
 from __future__ import annotations
 
-import gc
 import weakref
 
 import pytest
@@ -54,7 +53,6 @@ def test_completed_dense_activation_owners_are_released(tmp_path, monkeypatch, m
             if mode == "failed_first_render":
                 raise RuntimeError("intentional first-unit render failure")
         if qname == "l2":
-            gc.collect()
             observations.append({owner: ref() is not None for owner, ref in refs.items()})
         return real_render(weight, fmt, qname=qname, **kwargs)
 

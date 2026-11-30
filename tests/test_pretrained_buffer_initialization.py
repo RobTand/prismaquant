@@ -1,4 +1,6 @@
 """Ordinary checkpoint loads must initialize tensors absent from the wire."""
+from shutil import copytree
+
 import pytest
 import torch
 from torch import nn
@@ -28,16 +30,23 @@ class _Model(PreTrainedModel):
             module.weight.fill_(2.)
 
 
-def _checkpoint(tmp_path):
+@pytest.fixture(scope='module')
+def saved_checkpoint(tmp_path_factory):
     with genuine_weight_initialization():
         source = _Model(_Config())
     with torch.no_grad():
         source.linear.weight.fill_(7.)
-    source.save_pretrained(tmp_path)
+    checkpoint = tmp_path_factory.mktemp('checkpoint')
+    source.save_pretrained(checkpoint)
+    return checkpoint
 
 
-def test_checkpoint_load_initializes_nonpersistent_buffers_without_replacing_weights(tmp_path, monkeypatch):
-    _checkpoint(tmp_path)
+@pytest.fixture
+def checkpoint(tmp_path, saved_checkpoint):
+    return copytree(saved_checkpoint, tmp_path, dirs_exist_ok=True)
+
+
+def test_checkpoint_load_initializes_nonpersistent_buffers_without_replacing_weights(checkpoint, monkeypatch):
     original = torch.empty_like
     def poisoned_empty(value, *args, **kwargs):
         result = original(value, *args, **kwargs)
@@ -45,28 +54,26 @@ def test_checkpoint_load_initializes_nonpersistent_buffers_without_replacing_wei
             result.fill_(-777.)
         return result
     monkeypatch.setattr(torch, 'empty_like', poisoned_empty)
-    loaded = _Model.from_pretrained(tmp_path, dtype=torch.bfloat16)
+    loaded = _Model.from_pretrained(checkpoint, dtype=torch.bfloat16)
     assert torch.equal(loaded.derived_scale, torch.tensor([3.]))
     assert torch.equal(loaded.linear.weight, torch.full((2, 2), 7., dtype=torch.bfloat16))
 
 
-def test_checkpoint_initializer_failure_does_not_enable_later_skeleton_initialization(tmp_path, monkeypatch):
-    _checkpoint(tmp_path)
+def test_checkpoint_initializer_failure_does_not_enable_later_skeleton_initialization(checkpoint, monkeypatch):
     def fail(module_self, module):
         raise RuntimeError('initialization sentinel')
     monkeypatch.setattr(_Model, '_init_weights', fail)
     with pytest.raises(RuntimeError, match='initialization sentinel'):
-        _Model.from_pretrained(tmp_path)
+        _Model.from_pretrained(checkpoint)
     # The pre-existing no-init from-config contract remains scoped outside
     # checkpoint finalization, including after an initializer exception.
     _Model(_Config())
 
 
-def test_initialization_contract_is_emitted_only_by_completed_checkpoint_load(tmp_path):
-    _checkpoint(tmp_path)
+def test_initialization_contract_is_emitted_only_by_completed_checkpoint_load(checkpoint):
     with pytest.raises(ValueError, match='initialization contract'):
         pretrained_initialization_contract(_Model(_Config()))
-    loaded = _Model.from_pretrained(tmp_path)
+    loaded = _Model.from_pretrained(checkpoint)
     contract = pretrained_initialization_contract(loaded)
     assert contract['scope'] == 'checkpoint_missing_state'
     assert contract['status'] == 'completed'
@@ -77,9 +84,8 @@ def test_initialization_contract_is_emitted_only_by_completed_checkpoint_load(tm
         validate_pretrained_initialization_contract(contract)
 
 
-def test_checkpoint_initialization_does_not_enable_another_thread(tmp_path, monkeypatch):
+def test_checkpoint_initialization_does_not_enable_another_thread(checkpoint, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
-    _checkpoint(tmp_path)
     real_init = _Model._init_weights
     with ThreadPoolExecutor(max_workers=1) as pool:
         def check_thread(self, module):
@@ -90,5 +96,5 @@ def test_checkpoint_initialization_does_not_enable_another_thread(tmp_path, monk
                 pool.submit(_Model, _Config()).result(timeout=10)
             return real_init(self, module)
         monkeypatch.setattr(_Model, '_init_weights', check_thread)
-        loaded = _Model.from_pretrained(tmp_path)
+        loaded = _Model.from_pretrained(checkpoint)
     assert torch.equal(loaded.derived_scale, torch.tensor([3.]))

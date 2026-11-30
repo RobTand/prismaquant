@@ -8,25 +8,20 @@ mismatch and names both settings, dev mode records it.
 """
 from __future__ import annotations
 
-import sys
-from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 import torch
 
-ROOT = Path(__file__).resolve().parents[1]
-for _entry in (ROOT, ROOT / "tests"):
-    if str(_entry) not in sys.path:
-        sys.path.insert(0, str(_entry))
-
-from prismaquant.dev_mode import DEV_MODE_ENV  # noqa: E402
-from prismaquant.joint_cost_quantum import (  # noqa: E402
+from cpu_staged_fixtures import bind, fixture, native_staged_state  # noqa: F401
+from prismaquant.dev_mode import DEV_MODE_ENV
+from prismaquant.joint_cost_quantum import (
     QuantumIdentityRefused,
     require_slice_bf16_reduction,
     run_layer_quantum,
 )
-from prismaquant.joint_replay_regime import REPLAY_REGIME_ENV  # noqa: E402
-from prismaquant.matmul_arithmetic import (  # noqa: E402
+from prismaquant.joint_replay_regime import REPLAY_REGIME_ENV
+from prismaquant.matmul_arithmetic import (
     BF16_REDUCTION_ENV,
     BF16_REDUCTION_FIELD,
 )
@@ -36,6 +31,29 @@ MATMUL = torch.backends.cuda.matmul
 
 class _Stop(Exception):
     pass
+
+
+@pytest.fixture(scope="module")
+def staged_binding(tmp_path_factory):
+    return MappingProxyType(fixture(tmp_path_factory.mktemp("bf16-slice-staged"))[2])
+
+
+@pytest.fixture
+def stop_at_staged_head(monkeypatch, native_staged_state, staged_binding):
+    from prismaquant import joint_stage_b_head, residency_map, tessera_joint_aura
+
+    bind(monkeypatch, staged_binding)
+    binder = residency_map.bind_residency_manifest
+
+    def bind_manifest(expected):
+        return binder(staged_binding["read_contract_sha256"] if expected is None else expected)
+
+    def read_slice(*_args, **_kwargs):
+        raise _Stop()
+
+    monkeypatch.setattr(tessera_joint_aura, "bind_residency_manifest", bind_manifest)
+    monkeypatch.setattr(residency_map, "bind_residency_manifest", bind_manifest)
+    monkeypatch.setattr(joint_stage_b_head, "read_quantum_head_slice", read_slice)
 
 
 @pytest.fixture
@@ -48,7 +66,6 @@ def launcher(monkeypatch):
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *a, **k: None)
     monkeypatch.delenv(REPLAY_REGIME_ENV, raising=False)
     monkeypatch.delenv(BF16_REDUCTION_ENV, raising=False)
-    monkeypatch.setenv(DEV_MODE_ENV, "0")
     yield monkeypatch
     (MATMUL.allow_bf16_reduced_precision_reduction,
      MATMUL.allow_fp16_reduced_precision_reduction, MATMUL.allow_tf32) = saved
@@ -63,15 +80,6 @@ def _launch(tmp_path, adjoint_slice):
         {"execution": {}}, record=record, adjoint_slice=adjoint_slice,
         plan_sha256="c" * 64, prepared={"path": "p", "sha256": "b" * 64},
         output_root=tmp_path)
-
-
-def _stop_at_the_head(monkeypatch):
-    import prismaquant.joint_stage_b_head as head_mod
-
-    def read_slice(*_args, **_kwargs):
-        raise _Stop()
-
-    monkeypatch.setattr(head_mod, "read_quantum_head_slice", read_slice)
 
 
 def test_a_slice_stamped_off_refuses_a_quantum_at_the_default(tmp_path, launcher):
@@ -98,19 +106,17 @@ def test_a_quantum_run_off_refuses_an_unstamped_slice(tmp_path, launcher):
     (None, {}),
     ("off", {BF16_REDUCTION_FIELD: False}),
 ])
-@pytest.mark.usefixtures("empty_native_staged_inputs")
+@pytest.mark.usefixtures("stop_at_staged_head")
 def test_matching_settings_reach_the_head(tmp_path, launcher, env, stamp):
     if env is not None:
         launcher.setenv(BF16_REDUCTION_ENV, env)
-    _stop_at_the_head(launcher)
     with pytest.raises(_Stop):
         _launch(tmp_path, {"run_identity": stamp})
 
 
-@pytest.mark.usefixtures("empty_native_staged_inputs")
+@pytest.mark.usefixtures("stop_at_staged_head")
 def test_dev_mode_records_the_mismatch_and_goes_on(tmp_path, launcher, capsys):
     launcher.setenv(DEV_MODE_ENV, "1")
-    _stop_at_the_head(launcher)
     with pytest.raises(_Stop):
         _launch(tmp_path, {"run_identity": {BF16_REDUCTION_FIELD: False}})
     out = capsys.readouterr().out
@@ -124,11 +130,8 @@ def test_dev_mode_records_the_mismatch_and_goes_on(tmp_path, launcher, capsys):
     {BF16_REDUCTION_FIELD: 0},
 ])
 def test_a_malformed_stamp_refuses_in_either_mode(monkeypatch, identity):
-    for dev in (False, True):
-        if dev:
-            monkeypatch.setenv(DEV_MODE_ENV, "1")
-        else:
-            monkeypatch.setenv(DEV_MODE_ENV, "0")
+    for mode in ("0", "1"):
+        monkeypatch.setenv(DEV_MODE_ENV, mode)
         with pytest.raises(QuantumIdentityRefused, match="bf16 reduction stamp"):
             require_slice_bf16_reduction({"run_identity": identity}, True, where="q")
 
@@ -137,9 +140,4 @@ def test_a_malformed_stamp_refuses_in_either_mode(monkeypatch, identity):
 def test_a_slice_without_a_run_identity_refuses(adjoint_slice):
     with pytest.raises(QuantumIdentityRefused, match="carries no run identity"):
         require_slice_bf16_reduction(adjoint_slice, True, where="q")
-
-
-from cpu_staged_fixtures import (  # noqa: E402,F401
-    empty_native_staged_inputs, native_staged_state,
-)
 

@@ -6,15 +6,55 @@ from pathlib import Path
 
 import pytest
 import torch
+from safetensors.torch import save
 
 from prismaquant import layer_streaming, residency_map, residency_shard_reader
 from prismaquant.staged_lease import LeaseWindow, acquire_entry_window
 from prismaquant.staged_manifest import ManifestRefused, load_staged_manifest, publish_staged_json
 from prismaquant.staged_tier_policy import TierPolicyRefused, staged_tier_policy_test_context
 from staged_native_fixtures import bind, native_staged_state, publish_inputs, sha
-from test_native_strict_reader_contract import _forbid_source, _shard
 
 pytestmark = pytest.mark.usefixtures('native_staged_state')
+
+
+def _f32_weights():
+    return torch.linspace(-3, 3, 256, dtype=torch.float32).reshape(8, 32)
+
+
+@pytest.fixture(scope='module')
+def shard_bytes():
+    return save({'f32': _f32_weights(),
+                 'bf16': torch.arange(512).reshape(16, 32).to(torch.bfloat16),
+                 'empty': torch.zeros((0, 4), dtype=torch.float32)},
+                metadata={'fixture': 'strict-known-values'})
+
+
+@pytest.fixture
+def shard(tmp_path, shard_bytes):
+    source = tmp_path / 'weights.safetensors'
+    source.write_bytes(shard_bytes)
+    return source, _f32_weights()
+
+
+def _forbid_source(monkeypatch, source):
+    real_open, real_path_open = os.open, Path.open
+    seen = []
+
+    def native(filename, *args, **kwargs):
+        if not isinstance(filename, int) and os.fspath(filename) == str(source):
+            seen.append('os.open')
+            raise AssertionError('strict reader opened canonical source')
+        return real_open(filename, *args, **kwargs)
+
+    def path_open(filename, *args, **kwargs):
+        if filename == source:
+            seen.append('Path.open')
+            raise AssertionError('strict reader opened canonical source')
+        return real_path_open(filename, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'open', native)
+    monkeypatch.setattr(Path, 'open', path_open)
+    return seen
 
 
 def test_manifest_without_a_tier_policy_refuses_before_resolver_creation(tmp_path, monkeypatch):
@@ -93,8 +133,8 @@ def test_open_failure_after_acquisition_releases_only_its_owned_window(tmp_path,
 
 
 @pytest.mark.parametrize('fault', ['length', 'corrupt', 'missing'])
-def test_changed_shard_refuses_without_landing_wait_or_partial_tensor(tmp_path, monkeypatch, fault):
-    source, expected = _shard(tmp_path)
+def test_changed_shard_refuses_without_landing_wait_or_partial_tensor(tmp_path, monkeypatch, fault, shard):
+    source, expected = shard
     resolver = bind(monkeypatch, publish_inputs(tmp_path, [source]))
     opened = _forbid_source(monkeypatch, source)
     obj = Path(resolver.manifest.extents[0].object_path)
@@ -103,7 +143,7 @@ def test_changed_shard_refuses_without_landing_wait_or_partial_tensor(tmp_path, 
     with staged_tier_policy_test_context('ssd'):
         with layer_streaming._source_safe_open(str(source), framework='pt') as reader:
             known = reader.get_tensor('f32')
-            assert torch.equal(known.view(torch.uint8), expected['f32'].view(torch.uint8))
+            assert torch.equal(known.view(torch.uint8), expected.view(torch.uint8))
         assert resolver._windows == 0
         before = resolver.report()['bytes_from_stage']
         raw = obj.read_bytes()
@@ -122,12 +162,12 @@ def test_changed_shard_refuses_without_landing_wait_or_partial_tensor(tmp_path, 
                 exposed.append(reader.get_tensor('f32'))
         assert exposed == [] and resolver._windows == 0
         assert resolver.report()['bytes_from_stage'] == before
-        assert torch.equal(known.view(torch.uint8), expected['f32'].view(torch.uint8))
+        assert torch.equal(known.view(torch.uint8), expected.view(torch.uint8))
     assert opened == [] and resolver.report()['bytes_from_pool'] == 0
 
 
-def test_failed_shard_setup_closes_its_opened_descriptor_and_preserves_the_error(tmp_path, monkeypatch):
-    source, expected = _shard(tmp_path)
+def test_failed_shard_setup_closes_its_opened_descriptor_and_preserves_the_error(tmp_path, monkeypatch, shard):
+    source, expected = shard
     resolver = bind(monkeypatch, publish_inputs(tmp_path, [source]))
     opened = _forbid_source(monkeypatch, source)
     source.unlink()
@@ -160,6 +200,6 @@ def test_failed_shard_setup_closes_its_opened_descriptor_and_preserves_the_error
         with pytest.raises(OSError):
             os.fstat(descriptors[0])
         with layer_streaming._source_safe_open(str(source), framework='pt') as reader:
-            assert torch.equal(reader.get_tensor('f32').view(torch.uint8), expected['f32'].view(torch.uint8))
+            assert torch.equal(reader.get_tensor('f32').view(torch.uint8), expected.view(torch.uint8))
     assert resolver._windows == 0 and resolver.report()['bytes_from_pool'] == 0
     assert opened == []

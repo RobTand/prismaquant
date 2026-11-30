@@ -8,11 +8,26 @@ FP8 scale per row/token.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from sys import modules as _modules
 
 import torch
-from compressed_tensors.quantization.lifecycle.forward import quantize
-from compressed_tensors.quantization.quant_scheme import FP8_DYNAMIC
-from compressed_tensors.quantization.utils.helpers import calculate_qparams
+
+
+_this = _modules[__name__]
+_CT_NAMES = {"FP8_DYNAMIC", "calculate_qparams", "quantize"}
+
+
+def __getattr__(name):
+    if name not in _CT_NAMES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from compressed_tensors.quantization.lifecycle.forward import quantize
+    from compressed_tensors.quantization.quant_scheme import FP8_DYNAMIC
+    from compressed_tensors.quantization.utils.helpers import calculate_qparams
+    return globals().setdefault(name, locals()[name])
+
+
+def __dir__():
+    return sorted(globals().keys() | _CT_NAMES)
 
 
 @dataclass(frozen=True)
@@ -67,15 +82,15 @@ def fp8_dynamic_weight_qdq(
             dequant=result.dequant.reshape(weight.shape),
         )
 
-    args = FP8_DYNAMIC["weights"]
-    scale, zero_point = calculate_qparams(
+    args = _this.FP8_DYNAMIC["weights"]
+    scale, zero_point = _this.calculate_qparams(
         rows.amin(dim=-1),
         rows.amax(dim=-1),
         args,
     )
     scale = scale.reshape(-1, 1)
     zero_point = zero_point.reshape(-1, 1)
-    quant = quantize(rows, scale, zero_point, args, dtype=element_dtype)
+    quant = _this.quantize(rows, scale, zero_point, args, dtype=element_dtype)
     dequant = quant.to(torch.float32) * scale
     return FP8DynamicResult(
         quant=quant.reshape(weight.shape),
@@ -114,3 +129,6 @@ def fp8_dynamic_activation_qdq_vllm(
         scale=result.scale.reshape(*activation.shape[:-1], 1),
         dequant=result.dequant.reshape(activation.shape),
     )
+
+
+__all__ = [name for name in __dir__() if not name.startswith("_")]

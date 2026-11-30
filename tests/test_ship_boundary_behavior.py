@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import Mock
 
 import pytest
 
@@ -28,26 +29,19 @@ from graph_lane_fixtures import synthetic_graph_lane
 _REFUSED_URL = "http://127.0.0.1:1"
 
 
-def _producer_check_names() -> frozenset:
-    """The ship-gate ledger's key set, derived from the producer that owns it.
-
-    Each check constructor names its own CheckResult without needing a live
-    server: against a refused localhost port every probe fails fast and
-    returns its (failing) verdict, whose name is what `run_validation` files
-    under.
-    """
-    return frozenset({
-        vqm.check_serve_ready(_REFUSED_URL).name,
-        vqm.check_generation_sanity(
-            _REFUSED_URL, "probe", vqm.DEFAULT_MIN_GEN_LEN).name,
-        vqm.check_perplexity(
-            _REFUSED_URL, "probe",
-            vqm.DEFAULT_MAX_PPL, vqm.DEFAULT_MAX_P99_NLL,
-            vqm.DEFAULT_MAX_MEAN_NLL).name,
-        vqm.check_mtp_acceptance(
-            _REFUSED_URL, vqm.DEFAULT_MIN_MTP_ACCEPT_P0).name,
-        vqm.check_boundary_behavior(_REFUSED_URL, "probe").name,
-    })
+@pytest.fixture(scope="module")
+def producer_check_names() -> frozenset[str]:
+    """Get the ledger names from the producer with a refused connection."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(vqm.urllib.request, "urlopen", Mock(side_effect=ConnectionRefusedError))
+        return frozenset({
+            vqm.check_serve_ready(_REFUSED_URL).name,
+            vqm.check_generation_sanity(_REFUSED_URL, "probe", vqm.DEFAULT_MIN_GEN_LEN).name,
+            vqm.check_perplexity(_REFUSED_URL, "probe", vqm.DEFAULT_MAX_PPL,
+                                 vqm.DEFAULT_MAX_P99_NLL, vqm.DEFAULT_MAX_MEAN_NLL).name,
+            vqm.check_mtp_acceptance(_REFUSED_URL, vqm.DEFAULT_MIN_MTP_ACCEPT_P0).name,
+            vqm.check_boundary_behavior(_REFUSED_URL, "probe").name,
+        })
 
 
 def _current_thresholds() -> dict:
@@ -210,15 +204,15 @@ class _BoundaryHandler(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def boundary_server():
-    _BoundaryHandler.mode = "clean"
-    _BoundaryHandler.requests = []
-    srv = HTTPServer(("127.0.0.1", 0), _BoundaryHandler)
-    port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    yield f"http://127.0.0.1:{port}"
-    srv.shutdown()
+def boundary_server(monkeypatch):
+    monkeypatch.setattr(_BoundaryHandler, "mode", "clean")
+    monkeypatch.setattr(_BoundaryHandler, "requests", [])
+    with HTTPServer(("127.0.0.1", 0), _BoundaryHandler) as srv:
+        worker = threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True)
+        worker.start()
+        yield f"http://127.0.0.1:{srv.server_address[1]}"
+        srv.shutdown()
+        worker.join()
 
 
 def test_boundary_check_passes_a_clean_serve(boundary_server):
@@ -345,6 +339,7 @@ def _artifact(tmp_path, *, name="exported"):
 
 def _ship_gate_record(
     model_sha,
+    producer_check_names,
     *,
     source,
     boundary_defects=0,
@@ -356,7 +351,7 @@ def _ship_gate_record(
 ):
     from prismaquant.shipcard_slots import make_record
 
-    ledger = {name: {"passed": True} for name in _producer_check_names()}
+    ledger = {name: {"passed": True} for name in producer_check_names}
     ledger["perplexity"] = {
         "passed": True,
         "perplexity": 8.33,
@@ -398,85 +393,83 @@ def _ship_gate_record(
     )
 
 
-def _full_card(tmp_path, **record_kwargs):
-    from prismaquant.shipcard import (
-        REQUIRED_SLOTS,
-        fill_slot,
-        open_shipcard,
-    )
+def _full_card(tmp_path, producer_check_names, **record_kwargs):
+    from prismaquant.shipcard import REQUIRED_SLOTS, open_shipcard, write_shipcard
     from prismaquant.shipcard_slots import make_record
 
     model_dir = _artifact(tmp_path)
     path = model_dir / "shipcard.json"
-    sha = open_shipcard(model_dir, build={})["model_sha"]
+    card = open_shipcard(model_dir, build={})
+    sha = card["model_sha"]
+    slots = card["slots"]
     for slot in REQUIRED_SLOTS:
         if slot == "ship_gate":
-            fill_slot(path, slot, _ship_gate_record(
-                sha, source=str(model_dir), **record_kwargs))
+            slots[slot] = _ship_gate_record(
+                sha, producer_check_names, source=str(model_dir), **record_kwargs)
         elif slot == "native_export.graph":
             from tests.graph_receipt_fixtures import graph_fixture
 
-            record, _ = graph_fixture(model_dir)
-            fill_slot(path, slot, record)
+            slots[slot], _ = graph_fixture(model_dir, model_sha=sha)
         elif slot.startswith("native_export."):
             arm = slot.split(".")[1]
-            fill_slot(path, slot, make_record(
+            slots[slot] = make_record(
                 slot=slot, tool="validate_native_export.py", passed=True,
                 model_sha=sha,
                 metrics={"arm": arm, "enforce_eager": arm == "eager",
                          "generated_chars": 128, "max_new_tokens": 16},
-                detail=f"{arm} smoke", git_commit=_FAKE_COMMIT))
+                detail=f"{arm} smoke", git_commit=_FAKE_COMMIT)
         elif slot == "gold.kl":
-            fill_slot(path, slot, make_record(
+            slots[slot] = make_record(
                 slot=slot, tool="test", passed=True, model_sha=sha,
                 spec_decode_detected=False,
                 metrics={"kl_mean": 0.0151, "kl_confident_mean": 0.0143,
                          "n_positions": 4088, "n_samples": 8, "seqlen": 512,
                          "score_positions": "all"},
                 serve_fingerprint=_FAKE_FINGERPRINT,
-                git_commit=_FAKE_COMMIT))
+                git_commit=_FAKE_COMMIT)
         else:
-            fill_slot(path, slot, make_record(
+            slots[slot] = make_record(
                 slot=slot, tool="test", passed=True, model_sha=sha,
                 spec_decode_detected=False,
                 metrics={"ppl": 8.33, "mean_nll": 2.12,
                          "n_tokens_scored": 8192},
                 serve_fingerprint=_FAKE_FINGERPRINT,
-                git_commit=_FAKE_COMMIT))
+                git_commit=_FAKE_COMMIT)
+    write_shipcard(path, card)
     return path, model_dir
 
 
-def test_producer_names_boundary_behavior_as_its_own_check():
+def test_producer_names_boundary_behavior_as_its_own_check(producer_check_names):
     """The boundary constructor supplies its ledger name to the fixture roster."""
-    assert "boundary_behavior" in _producer_check_names()
+    assert "boundary_behavior" in producer_check_names
 
 
-def test_verify_refuses_a_ledger_missing_boundary(tmp_path):
+def test_verify_refuses_a_ledger_missing_boundary(tmp_path, producer_check_names):
     """The pre-fix shape: four passing checks, no boundary evidence. It
     verified clean before the gate existed; it must not now."""
     from prismaquant.shipcard import load_shipcard, verify
 
-    path, model_dir = _full_card(tmp_path, drop_boundary=True)
+    path, model_dir = _full_card(tmp_path, producer_check_names, drop_boundary=True)
     problems = verify(load_shipcard(path), model_dir=model_dir)
     assert any("ledger is incomplete" in p for p in problems), problems
 
 
-def test_verify_refuses_boundary_defects_over_zero(tmp_path):
+def test_verify_refuses_boundary_defects_over_zero(tmp_path, producer_check_names):
     """A receipt that sampled defects and passed anyway is exactly the
     certified-broken artifact from the issue."""
     from prismaquant.shipcard import load_shipcard, verify
 
     path, model_dir = _full_card(
-        tmp_path, boundary_defects=3, boundary_passed=True)
+        tmp_path, producer_check_names, boundary_defects=3, boundary_passed=True)
     problems = verify(load_shipcard(path), model_dir=model_dir)
     assert any("boundary check reports 3 defective" in p for p in problems), \
         problems
 
 
-def test_verify_accepts_a_clean_boundary_receipt(tmp_path):
+def test_verify_accepts_a_clean_boundary_receipt(tmp_path, producer_check_names):
     from prismaquant.shipcard import load_shipcard, verify
 
-    path, model_dir = _full_card(tmp_path)
+    path, model_dir = _full_card(tmp_path, producer_check_names)
     assert verify(load_shipcard(path), model_dir=model_dir) == []
 
 
@@ -489,7 +482,7 @@ def test_verify_accepts_a_clean_boundary_receipt(tmp_path):
     ],
 )
 def test_verify_refuses_boundary_receipt_from_the_wrong_http_contract(
-    tmp_path, field, value, needle,
+    tmp_path, producer_check_names, field, value, needle,
 ):
     """A clean count from the raw endpoint is not boundary evidence.
 
@@ -499,7 +492,7 @@ def test_verify_refuses_boundary_receipt_from_the_wrong_http_contract(
     """
     from prismaquant.shipcard import load_shipcard, verify
 
-    path, model_dir = _full_card(tmp_path, **{field: value})
+    path, model_dir = _full_card(tmp_path, producer_check_names, **{field: value})
     problems = verify(load_shipcard(path), model_dir=model_dir)
     assert any(needle in problem for problem in problems), problems
 

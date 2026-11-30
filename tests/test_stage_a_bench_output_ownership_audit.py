@@ -11,8 +11,6 @@ import pytest
 
 import bench_stage_a_io_overlap as bench
 
-pytestmark = pytest.mark.own_process
-
 
 def _tiny_capture_entry(tmp_path, monkeypatch):
     import test_stage_a_chain_resume as capture

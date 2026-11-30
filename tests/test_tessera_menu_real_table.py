@@ -63,9 +63,11 @@ The full-population refusal is covered in
 """
 from __future__ import annotations
 
+from functools import cache
 import hashlib
 import json
 from pathlib import Path
+import pickle
 
 import pytest
 
@@ -108,8 +110,8 @@ def default_menu_mode(monkeypatch):
     monkeypatch.delenv(tm.MENU_MODE_ENV, raising=False)
 
 
-@pytest.fixture
-def installed_contract(monkeypatch):
+@pytest.fixture(scope="module")
+def installed_contract_data():
     """Attest against the contract the installed Tessera actually publishes.
 
     ``tessera_menu.tessera_runtime_contract`` is documented as the one place
@@ -120,11 +122,25 @@ def installed_contract(monkeypatch):
     declared bytes and shares the development reader's parsed-snapshot cache.
     """
     path = trc.contract_path()
-    raw = path.read_bytes()
-    sha = hashlib.sha256(raw).hexdigest()
-    contract = trc.read_tessera_contract(str(path), sha, f"installed:{sha[:12]}")
-    monkeypatch.setattr(tm, "tessera_runtime_contract", lambda: contract)
-    return contract
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    return trc.read_tessera_contract(str(path), sha, f"installed:{sha[:12]}")
+
+
+@pytest.fixture
+def installed_contract(monkeypatch, installed_contract_data):
+    monkeypatch.setattr(tm, "tessera_runtime_contract", lambda: installed_contract_data)
+
+
+@pytest.fixture
+def cached_packaged_snapshot(monkeypatch):
+    monkeypatch.setattr(trc, "installed_runtime_snapshot", cache(trc.installed_runtime_snapshot))
+
+
+@pytest.fixture(scope="module")
+def priced():
+    with COSTS.open("rb") as handle:
+        return tuple(name for name in pickle.load(handle)["formats"]
+                     if isinstance(name, str) and name.startswith("TESSERA_"))
 
 
 def _default_serve_image() -> str:
@@ -145,14 +161,9 @@ def _routed_context(family):
 
     The routed rows publish their own serve images, so the scope comes from
     the cell the way production admission derives it."""
-    import json
-    from importlib.resources import as_file
-    from prismaquant import tessera_runtime_contract as trc
     from prismaquant.lane_eligibility import ServingContext
 
-    with as_file(trc.contract_path()) as path:
-        cells = json.loads(path.read_text(encoding="utf-8"))[
-            "lane_eligibility"]["cells"]
+    cells = json.loads(trc.contract_path().read_text(encoding="utf-8"))["lane_eligibility"]["cells"]
     cell = next(c for c in cells
                 if c["family"] == family and c["structure"] == "routed_moe")
     return ServingContext(
@@ -172,7 +183,7 @@ def _assignment(config) -> dict[str, str]:
 
 
 @campaign_table
-def test_the_expansion_reads_the_guards_own_predicate(installed_contract):
+def test_the_expansion_reads_the_guards_own_predicate(installed_contract, priced):
     """Lesson 1 of issue #19, pinned behaviourally rather than by reading code.
 
     The bug's shape was two functions that each looked right and disagreed
@@ -182,13 +193,6 @@ def test_the_expansion_reads_the_guards_own_predicate(installed_contract):
     second copy of the legality decision -- the thing that caused this -- would
     leave the expansion unchanged here.
     """
-    import pickle
-
-    with COSTS.open("rb") as handle:
-        priced = [
-            name for name in pickle.load(handle)["formats"]
-            if isinstance(name, str) and name.startswith("TESSERA_")
-        ]
     assert len(priced) > 100, f"expected the campaign's dense table, got {priced[:5]}"
 
     # The scoped table answers only at a scope; the token and the guard are
@@ -206,21 +210,13 @@ def test_the_expansion_reads_the_guards_own_predicate(installed_contract):
 
 @campaign_table
 def test_the_expansion_narrows_with_the_predicate_it_shares(
-    monkeypatch, installed_contract,
+    monkeypatch, installed_contract, priced,
 ):
     """Refuse everything at the predicate and the token must expand to nothing.
 
     This is the coupling test proper: it does not assert *which* rungs are
     attested, only that the token's answer is the guard's answer.
     """
-    import pickle
-
-    with COSTS.open("rb") as handle:
-        priced = [
-            name for name in pickle.load(handle)["formats"]
-            if isinstance(name, str) and name.startswith("TESSERA_")
-        ]
-
     monkeypatch.setattr(fr, "format_is_producer_eligible", lambda name, **scope: False)
     menu, dropped = tm.expand_menu_tokens_report(
         ["NVFP4", tm.MENU_TOKEN], priced, context_by_unit={"unit": _dense_context()})
@@ -408,7 +404,8 @@ def test_readability_does_not_depend_on_the_serving_scope(installed_contract):
     ("TESSERA_E4M3_K1", 1793,
      "839e16b035a628dbd323ccb02729990da04c6d5f5443c8e70ef2f015eaa64546"),
 ])
-def test_readability_walk_matches_the_original_priced_menu(family, count, digest):
+def test_readability_walk_matches_the_original_priced_menu(
+        family, count, digest, cached_packaged_snapshot):
     from prismaquant.tessera_formats import get_tessera_family
 
     seen = _readable_by_family(families=[get_tessera_family(family)])
@@ -419,7 +416,7 @@ def test_readability_walk_matches_the_original_priced_menu(family, count, digest
     assert hashlib.sha256(encoded).hexdigest() == digest
 
 
-def test_readability_walk_does_not_price_payloads(monkeypatch):
+def test_readability_walk_does_not_price_payloads(monkeypatch, cached_packaged_snapshot):
     from prismaquant import tessera_footprint
 
     def refuse_price(*args, **kwargs):

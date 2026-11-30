@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -11,16 +12,17 @@ from prismaquant.measured_runtime_prices import RuntimePriceError
 
 
 FIXTURES = Path(__file__).parent / "fixtures/tessera_full_engine_tp2"
+_report_bytes = cache(Path.read_bytes)
 
 
 def report(rank=0):
-    return json.loads((FIXTURES / f"report-rank{rank}.json").read_text())
+    return json.loads(_report_bytes(FIXTURES / f"report-rank{rank}.json"))
 
 
 def seal(root, value, name="report.json"):
-    path = root / name
-    path.write_text(json.dumps(value, sort_keys=True) + "\n")
-    return {"path": name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    wire = (json.dumps(value, sort_keys=True) + "\n").encode()
+    (root / name).write_bytes(wire)
+    return {"path": name, "sha256": hashlib.sha256(wire).hexdigest()}
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -134,7 +136,7 @@ def test_whole_peak_is_a_checked_observation_never_a_fixed_term(tmp_path):
 
 
 def test_optional_false_placement_marker_is_explicit_and_non_admitting(tmp_path):
-    document = copy.deepcopy(report())
+    document = report()
     document["derived"]["certifies_placement"] = False
     verdict = consumer.consume_full_engine_resource_report(seal(tmp_path, document), root=tmp_path)
     assert verdict.recomputed_placement_obligation_bytes is None

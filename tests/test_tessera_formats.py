@@ -714,17 +714,15 @@ def test_the_rung_sets_the_size_and_the_completion_depth_is_the_other_axis():
         # the forest inside it depends on the rung, so the flat part is what
         # is left after subtracting it.  ``_forest_bpp`` is already per
         # position; the rest is quoted in q256, hence the /256.
-        def _flat(rung):
-            return (wire_overhead_q256(
-                spec, recipe=wire, shape=REFERENCE_SHAPE, rung=rung) / 256
-                - _forest_bpp(spec, rung, REFERENCE_SHAPE, wire))
-        overhead = _flat(rungs[0])
-        assert all(_flat(q) == overhead for q in rungs), spec.name
+        forest = {q: _forest_bpp(spec, q, REFERENCE_SHAPE, wire) for q in rungs}
+        overheads = [wire_overhead_q256(spec, recipe=wire, shape=REFERENCE_SHAPE, rung=q)
+                     / 256 - forest[q] for q in rungs]
+        overhead = overheads[0]
+        assert all(value == overhead for value in overheads), spec.name
         ceiling = Fraction(cap * 256, spec.arity) / 256 + overhead
 
         priced = [
-            artifact_bpp(spec, q, recipe=wire, shape=REFERENCE_SHAPE)
-            - _forest_bpp(spec, q, REFERENCE_SHAPE, wire)
+            artifact_bpp(spec, q, recipe=wire, shape=REFERENCE_SHAPE) - forest[q]
             for q in rungs
         ]
         assert priced == sorted(priced), spec.name
@@ -735,8 +733,7 @@ def test_the_rung_sets_the_size_and_the_completion_depth_is_the_other_axis():
             assert priced[-1] == ceiling
 
         at_full = {
-            artifact_bpp(spec, q, None, recipe=wire, shape=REFERENCE_SHAPE)
-            - _forest_bpp(spec, q, REFERENCE_SHAPE, wire)
+            artifact_bpp(spec, q, None, recipe=wire, shape=REFERENCE_SHAPE) - forest[q]
             for q in rungs
         }
         assert at_full == {ceiling}, (spec.name, sorted(map(float, at_full)))
