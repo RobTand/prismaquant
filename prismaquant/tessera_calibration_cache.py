@@ -2274,6 +2274,28 @@ def authenticate_selected_capture_source(census_path, capture_path, *, expected_
         raise
 
 
+def prepare_source_owner(config, data, *, resource_check=None):
+    """Bind the complete capture before the first streamed source read."""
+    capture = config["canonical_capture"]
+    manifest = require_capture_contract(capture["path"], expected_sha256=capture["sha256"])
+    owner = authenticate_selected_capture_source(
+        config["inputs"]["census"]["path"], capture["path"],
+        expected_sha256=capture["sha256"], model=config["model"],
+        max_act_rows=manifest["identity"]["max_act_rows"],
+        attention_implementation=data.census["attention_implementation"],
+        resource_check=resource_check, release_read_pages=True)
+    try:
+        identity_cache = Path(config["output_root"]) / "prepare/source-identity.json"
+        if identity_cache.is_file():
+            adopted = owner.adopt_streamed_identity_cache(identity_cache)
+            print(f"tessera_joint_aura: adopted {adopted} full source SHA proofs "
+                  f"from {identity_cache}", flush=True)
+        return owner
+    except BaseException:
+        owner.close()
+        raise
+
+
 def require_automatic_capture_source_recording():
     """Refuse automatic recording until an enforced source provider is qualified.
 
