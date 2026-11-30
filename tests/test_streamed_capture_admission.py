@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from prismaquant.autoscale import streamed_calibration_resources
 from prismaquant.streaming_model import StreamingContext
 from test_glm_campaign_streaming import glm_checkpoint
 
@@ -59,7 +60,6 @@ def test_settlement_rejects_invalid_windows(indices):
 
 
 def test_capture_resource_plan_refuses_one_cache_slot_before_model_reads(tmp_path):
-    from prismaquant.autoscale import streamed_calibration_resources
     shapes = {'unit': [2, 2]}
     counts = {'unit': 1}
     with pytest.raises(ValueError, match='^invalid streamed calibration resource dimensions$'):
@@ -70,30 +70,43 @@ def test_capture_resource_plan_refuses_one_cache_slot_before_model_reads(tmp_pat
     assert list(tmp_path.iterdir()) == []
 
 
-def test_shared_plan_prices_full_device_prefix_and_each_independent_cpu_output(glm_checkpoint):
-    from prismaquant.autoscale import streamed_calibration_resources
+@pytest.fixture(scope='module')
+def planner_checkpoint(tmp_path_factory):
     from prismaquant.model_profiles.glm5_next import Glm5NextProfile
     from prismaquant.routed_experts import profile_declared_packed_expert_projections
-    model, source = glm_checkpoint
+    with pytest.MonkeyPatch.context() as patch:
+        model, source = glm_checkpoint.__wrapped__(tmp_path_factory.mktemp('planner'), patch)
     members = profile_declared_packed_expert_projections(model, Glm5NextProfile())
-    shapes = {member.qname: list(member.weight.shape) for member in members}
-    counts = {name: 2 for name in shapes}  # deliberately shorter than the buffer
-    common = dict(unit_shapes=shapes, counts=counts, nsamples=1, seqlen=2,
-                  max_act_rows=7, cache_slots=2, prefetch_workers=1, headroom_gb=1)
-    legacy = streamed_calibration_resources(source, **common)
-    plan = streamed_calibration_resources(source, **common,
-                                          capture_policy='shared-inputs-bounded-v1')
-    assert legacy['schema'].endswith('.v1') and plan['schema'].endswith('.v2')
-    assert 'terms' in legacy and 'terms' not in plan
     # Derive the actual owners from live packed module handles and expert IDs,
     # independently of the planner's profile/name classification.
     actual = {}
     for member in members:
         actual.setdefault((id(member.module), member.expert_id, member.param_name), []).append(member.qname)
+    return (source, tuple((member.qname, tuple(member.weight.shape)) for member in members),
+            tuple(tuple(names) for names in actual.values()))
+
+
+@pytest.fixture
+def planner_inputs(planner_checkpoint):
+    source, units, owners = planner_checkpoint
+    shapes = {name: list(shape) for name, shape in units}
+    return source, dict(unit_shapes=shapes, counts=dict.fromkeys(shapes, 2),
+                        nsamples=1, seqlen=2, max_act_rows=7, cache_slots=2,
+                        prefetch_workers=1, headroom_gb=1), owners
+
+
+def test_shared_plan_prices_full_device_prefix_and_each_independent_cpu_output(planner_inputs):
+    source, common, owners = planner_inputs
+    shapes = common['unit_shapes']
+    legacy = streamed_calibration_resources(source, **common)
+    plan = streamed_calibration_resources(source, **common,
+                                          capture_policy='shared-inputs-bounded-v1')
+    assert legacy['schema'].endswith('.v1') and plan['schema'].endswith('.v2')
+    assert 'terms' in legacy and 'terms' not in plan
     assert {tuple(sorted(names)) for names in plan['input_groups'].values()} == {
-        tuple(sorted(names)) for names in actual.values()}
+        tuple(sorted(names)) for names in owners}
     device_h = device_x = drain = 0
-    for names in actual.values():
+    for names in owners:
         columns = shapes[names[0]][1]
         h, x, output_x = 4*columns**2, 4*7*columns, 4*2*columns
         device_h += h
@@ -238,15 +251,8 @@ def test_projected_source_advice_waits_for_byte_check_and_mapping_release(tmp_pa
     assert not calls
 
 
-def test_verified_load_buffer_is_priced_only_in_load_phases(glm_checkpoint):
-    from prismaquant.autoscale import streamed_calibration_resources
-    from prismaquant.model_profiles.glm5_next import Glm5NextProfile
-    from prismaquant.routed_experts import profile_declared_packed_expert_projections
-    model, source = glm_checkpoint
-    members = profile_declared_packed_expert_projections(model, Glm5NextProfile())
-    shapes = {member.qname: list(member.weight.shape) for member in members}
-    kwargs = dict(unit_shapes=shapes, counts={name: 2 for name in shapes}, nsamples=1,
-        seqlen=2, max_act_rows=7, cache_slots=2, prefetch_workers=1, headroom_gb=1)
+def test_verified_load_buffer_is_priced_only_in_load_phases(planner_inputs):
+    source, kwargs, _owners = planner_inputs
     policy = dict(schema='prismaquant.verified_activation_load.v1',
                   max_buffer_bytes=8*1024**2, max_scratch_bytes=1024**2)
     before = streamed_calibration_resources(source, **kwargs,
@@ -267,29 +273,14 @@ def test_verified_load_buffer_is_priced_only_in_load_phases(glm_checkpoint):
 
 @pytest.mark.parametrize('capture_policy', ['legacy', 'shared-inputs-bounded-v1'])
 def test_every_capture_policy_records_the_reservation_it_was_given(
-        glm_checkpoint, capture_policy):
-    """The legacy plan returns early, and returned without the reservation.
+        planner_inputs, capture_policy):
+    """Both policies record and validate the reservation before the legacy return.
 
-    ``streamed_calibration_resources`` builds a v1 result and returns it
-    immediately unless the policy is ``shared-inputs-bounded-v1``.  A
-    reservation attached only to the v2 update therefore reached one policy
-    and silently vanished on the other, and a malformed one was accepted
-    there.  Both policies are exercised because the early return is the whole
-    defect: a plan that drops a declared reservation has told its caller the
-    opposite of the truth, and the caller is what sizes the row.
-
-    ``memory_bytes`` is asserted equal across the pair on each policy: the
-    reservation is recorded, never summed into the deltas.
+    The reservation describes memory already in use. The plan prices new
+    memory in ``memory_bytes``.
     """
-    from prismaquant.autoscale import streamed_calibration_resources
-    from prismaquant.model_profiles.glm5_next import Glm5NextProfile
-    from prismaquant.routed_experts import profile_declared_packed_expert_projections
-    model, source = glm_checkpoint
-    members = profile_declared_packed_expert_projections(model, Glm5NextProfile())
-    shapes = {member.qname: list(member.weight.shape) for member in members}
-    common = dict(unit_shapes=shapes, counts={name: 2 for name in shapes},
-                  nsamples=1, seqlen=2, max_act_rows=7, cache_slots=2,
-                  prefetch_workers=1, headroom_gb=1, capture_policy=capture_policy)
+    source, common, _owners = planner_inputs
+    common['capture_policy'] = capture_policy
 
     plain = streamed_calibration_resources(source, **common)
     reserved = streamed_calibration_resources(source, process_baseline_bytes=2147483648,
