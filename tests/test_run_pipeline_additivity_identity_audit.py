@@ -27,14 +27,6 @@ def stage_request():
             for _, source in keys}
 
 
-def old_artifact(path, stage, settings, content):
-    from prismaquant.pipeline import check_stage_settings, stage_settings_document
-
-    rc, messages = check_stage_settings(path, stage, stage_settings_document(settings))
-    assert rc == 0, messages
-    path.write_text(json.dumps(content))
-
-
 def run_shell(tmp_path, body, values):
     env = dict(os.environ, **{key: str(value) for key, value in values.items()})
     env["AUDIT_PYTHON"] = sys.executable
@@ -61,17 +53,17 @@ Path(args[args.index("--output") + 1]).write_text(json.dumps({
 PYSTUB
     return 0
   fi
-  if [[ "${1:-}" == "-m" && "${2:-}" == "prismaquant.pipeline" ]]; then
+  if [[ "${1:-} ${2:-} ${3:-}" == "-m prismaquant.pipeline --calibration-hash" ]]; then
     "$AUDIT_PYTHON" -c '
-import runpy, sys, torch, transformers
+import sys, torch
+from prismaquant import pipeline
 from types import SimpleNamespace
 class Tokenizer:
     eos_token_id = 0
     def __call__(self, text, **kwargs):
         return SimpleNamespace(input_ids=torch.tensor([[int(token) for token in text.split()]]))
-transformers.AutoTokenizer.from_pretrained = lambda *args, **kwargs: Tokenizer()
-sys.argv = ["prismaquant.pipeline", *sys.argv[3:]]
-runpy.run_module("prismaquant.pipeline", run_name="__main__")
+pipeline._calibration_tokenizer = lambda _model: Tokenizer()
+raise SystemExit(pipeline.main(sys.argv[3:]))
 ' "$@"
     return $?
   fi
