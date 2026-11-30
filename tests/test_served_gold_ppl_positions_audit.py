@@ -10,22 +10,28 @@ import urllib.request
 
 import pytest
 
-from tests.test_kl_ab import BASE_MANIFEST, _result
 from tools import measure_served_gold as gold
+from tools.serve_fingerprint import fingerprint, performance_stack_fingerprint
+
+
+@pytest.fixture(scope="module")
+def ppl_inputs(tmp_path_factory):
+    artifact = tmp_path_factory.mktemp("ppl_inputs")
+    (artifact / "config.json").write_text('{"vocab_size":2}')
+    (artifact / "tokenizer.json").write_text('{"audit_tokenizer_double":true}')
+    manifest = dict(schema=gold.SERVE_MANIFEST_SCHEMA, served_model_name="tiny",
+                    speculative_config=None, quantization="compressed-tensors")
+    manifest["performance_stack_fingerprint"] = performance_stack_fingerprint(manifest)
+    manifest["serve_fingerprint"] = fingerprint(manifest)
+    (artifact / "serve_manifest.json").write_text(json.dumps(manifest))
+    corpus = artifact / "corpus.txt"
+    corpus.write_text("zero one zero one zero one zero one")
+    return artifact, corpus
 
 
 @pytest.fixture
-def endpoint(tmp_path, monkeypatch):
-    artifact = tmp_path / "artifact"
-    artifact.mkdir()
-    (artifact / "config.json").write_text('{"vocab_size":2}')
-    (artifact / "tokenizer.json").write_text('{"audit_tokenizer_double":true}')
-    manifest = dict(copy.deepcopy(BASE_MANIFEST), schema=gold.SERVE_MANIFEST_SCHEMA,
-                    served_model_name="tiny", speculative_config=None)
-    (artifact / "serve_manifest.json").write_text(json.dumps(
-        _result(0.0, manifest=manifest)["serve_manifest"]))
-    corpus = tmp_path / "corpus.txt"
-    corpus.write_text("zero one zero one zero one zero one")
+def endpoint(ppl_inputs, tmp_path, monkeypatch):
+    artifact, corpus = ppl_inputs
     state = SimpleNamespace(defect=None, requests=[], output=tmp_path / "ppl.json")
 
     def get(url, **kwargs):
