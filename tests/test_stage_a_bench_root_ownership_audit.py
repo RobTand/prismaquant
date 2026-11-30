@@ -6,9 +6,6 @@ import pytest
 import bench_stage_a_io_overlap as bench
 
 
-pytestmark = pytest.mark.own_process
-
-
 class _CaptureBoundaryReached(Exception):
     pass
 

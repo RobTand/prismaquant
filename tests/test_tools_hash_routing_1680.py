@@ -14,23 +14,26 @@ import importlib.util
 from pathlib import Path
 import sys
 
+import pytest
+
+from prismaquant import digests as owners
+
 REPOSITORY = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPOSITORY / "tools"))
-sys.path.insert(0, str(REPOSITORY))
 
 
 def _load(name: str, path: str):
     spec = importlib.util.spec_from_file_location(name, REPOSITORY / path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # The script entry points add import paths when they load.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "path", sys.path.copy())
+        spec.loader.exec_module(module)
     return module
 
 
 PAIR = _load("route_pair_1680", "tools/band_serial_handoff_live_pair.py")
 BUDGET = _load("route_budget_1680", "tools/derive_retained_window_budget.py")
 SPLIT = _load("route_split_1680", "tools/dispatch_stage_a_split.py")
-
-from prismaquant import digests as owners  # noqa: E402
 
 
 def test_pair_sha_routes_through_owner(monkeypatch):
@@ -72,8 +75,6 @@ def test_values_match_hashlib(tmp_path):
 
 
 def test_budget_cli_refuses_a_plan_without_retained_operator_windows(tmp_path):
-    import pytest
-
     plan = tmp_path / "retained-budget-fixture-plan.json"
     prepared = tmp_path / "retained-budget-fixture-prepared.json"
     census = tmp_path / "retained-budget-fixture-census.json"

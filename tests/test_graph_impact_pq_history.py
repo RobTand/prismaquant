@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import pickle
+import shutil
 import subprocess
 from types import SimpleNamespace
 import warnings
@@ -20,7 +21,6 @@ def git(root, *args):
 def commit(root, message):
     git(root, 'add', '.')
     git(root, 'commit', '-qm', message)
-    return git(root, 'rev-parse', 'HEAD')
 
 
 def put(root, path, text):
@@ -29,10 +29,9 @@ def put(root, path, text):
     target.write_text(text)
 
 
-@pytest.fixture
-def repo(tmp_path, monkeypatch):
-    for key in ('GATE_BASE', 'GATE_HEAD', 'GATE_MODE', 'GATE_GRAPH_BASE_MODE'):
-        monkeypatch.delenv(key, raising=False)
+@pytest.fixture(scope='module')
+def repo_seed(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp('graph-history')
     git(tmp_path, 'init', '-qb', 'main')
     git(tmp_path, 'config', 'user.email', 'test@example.invalid')
     git(tmp_path, 'config', 'user.name', 'Test')
@@ -47,12 +46,20 @@ def repo(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture
+def repo(repo_seed, tmp_path, monkeypatch):
+    for key in ('GATE_BASE', 'GATE_HEAD', 'GATE_MODE', 'GATE_GRAPH_BASE_MODE'):
+        monkeypatch.delenv(key, raising=False)
+    return shutil.copytree(repo_seed, tmp_path, dirs_exist_ok=True)
+
+
 def freeze(root, mode='strict'):
     config = pq.record(pq.load_snapshot(root))
     config.pop('edge_groups', None)
     config['test_to_test'] = mode
     put(root, str(pq.BASELINE), json.dumps(config))
-    return commit(root, 'record numeric limits')
+    commit(root, 'record numeric limits')
+    return git(root, 'rev-parse', 'HEAD')
 
 
 @pytest.fixture
@@ -281,12 +288,11 @@ def test_same_basename_move_with_edits_preserves_base_edges(repo, capsys):
     commit(repo, 'old sibling import')
     base = freeze(repo)
     (repo / 'tests/own_process').mkdir()
-    for name in ('test_a.py', 'test_b.py'):
-        git(repo, 'mv', 'tests/' + name, 'tests/own_process/' + name)
+    git(repo, 'mv', 'tests/test_a.py', 'tests/test_b.py', 'tests/own_process/')
     path = repo / 'tests/own_process/test_a.py'
     path.write_text(path.read_text().replace('from tests import test_b', 'from tests.own_process import test_b') + '# edited while moving\n')
-    head = commit(repo, 'move and edit tests')
-    assert 'R' in git(repo, 'diff', '-M', '--name-status', base, head)
+    commit(repo, 'move and edit tests')
+    assert 'R' in git(repo, 'diff', '-M', '--name-status', base, 'HEAD')
     code, output = check(repo, base, capsys)
     assert code == 0, output
     assert 'new tests 0' in output and 'new edges 0' in output
@@ -351,7 +357,8 @@ def test_base_selection_distinguishes_pr_merge_base_and_batch_base(repo, monkeyp
     commit(repo, 'feature head')
     git(repo, 'checkout', '-q', 'main')
     put(repo, 'CHANGELOG.md', 'new base branch commit\n')
-    target = commit(repo, 'advance base')
+    commit(repo, 'advance base')
+    target = git(repo, 'rev-parse', 'HEAD')
     git(repo, 'checkout', '-q', 'feature')
     monkeypatch.setenv('GATE_BASE', target)
     monkeypatch.setenv('GATE_GRAPH_BASE_MODE', mode)
@@ -417,7 +424,6 @@ def test_removing_a_base_edge_needs_no_list_edit(repo, capsys):
 
 @pytest.mark.parametrize('budget', [None, 0])
 def test_no_history_fails_closed_and_compares_no_edges(repo, capsys, budget):
-    import shutil
     with (repo / 'tests/test_a.py').open('a') as out:
         out.write('from tests import test_b\n')
     put(repo, 'tests/conftest.py', 'from prismaquant import owner\n')
@@ -462,7 +468,8 @@ def test_duplication_shrink_and_return_without_fixture_edit(repo, capsys, remain
     removed.unlink()
     (repo / 'tests/moved').mkdir()
     git(repo, 'mv', 'tests/test_a.py', 'tests/moved/test_a.py')
-    base = commit(repo, 'remove copy and move test')
+    commit(repo, 'remove copy and move test')
+    base = git(repo, 'rev-parse', 'HEAD')
     code, output = check(repo, original, capsys)
     assert code == 0, output
     removed.write_text(body)

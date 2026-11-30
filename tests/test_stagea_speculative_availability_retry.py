@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -26,6 +26,7 @@ def _tensors(L: int):
 
 def _make_ctx(monkeypatch, reader):
     monkeypatch.setattr(streaming_model, "_read_layer_to_device", reader)
+    monkeypatch.setattr(streaming_model, "mem_available_bytes", lambda: 64 * LAYER_BYTES)
     ctx = object.__new__(StreamingContext)
     ctx.layers_prefix = "model.layers."
     ctx.num_layers = 8
@@ -46,9 +47,7 @@ def _make_ctx(monkeypatch, reader):
     ctx.prefetch_released_stale = 0
     ctx._inflight = {}
     ctx._inflight_lock = threading.Lock()
-    ctx._last_installed = None
-    ctx._walk_step = 0
-    ctx.layer_cache = LayerCache(max_bytes=64 * LAYER_BYTES, max_entries=None)
+    ctx.layer_cache = LayerCache(max_bytes=64 * LAYER_BYTES)
     ctx.max_cache_slots = ctx.layer_cache.max_entries
     ctx.prefetch_pool = ThreadPoolExecutor(max_workers=2)
     return ctx

@@ -30,14 +30,11 @@ from __future__ import annotations
 import itertools
 import json
 import pickle
-import subprocess
-import sys
-from pathlib import Path
 
 import pytest
 
 from prismaquant import format_registry as fr
-from prismaquant.allocator import validate_final_serving_promotion_noop
+from prismaquant.allocator import main, validate_final_serving_promotion_noop
 from prismaquant.allocator_candidates import (
     _PACKED_GROUP_MARKER,
     aggregate_packed_serving_groups,
@@ -439,24 +436,18 @@ def test_cli_no_packed_aggregation_emits_a_coherent_legal_moe_unit(tmp_path):
             {"costs": costs, "formats": ["NVFP4", "MXFP8_E4M3", "BF16"]}, f)
 
     layer_config = tmp_path / "layer_config.json"
-    proc = subprocess.run(
-        [
-            sys.executable, "-m", "prismaquant.allocator",
-            "--probe", str(probe_path),
-            "--costs", str(cost_path),
-            "--model-override", str(model_dir),
-            "--formats", "NVFP4,MXFP8_E4M3,BF16",
-            "--no-packed-aggregation",
-            "--target-bits", "8.4",
-            "--pareto-targets", "4.6,8.4",
-            "--bit-precision", "0.05",
-            "--layer-config", str(layer_config),
-            "--pareto-csv", str(tmp_path / "pareto.csv"),
-        ],
-        cwd=Path(__file__).resolve().parents[1],
-        capture_output=True, text=True,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert main([
+        "--probe", str(probe_path),
+        "--costs", str(cost_path),
+        "--model-override", str(model_dir),
+        "--formats", "NVFP4,MXFP8_E4M3,BF16",
+        "--no-packed-aggregation",
+        "--target-bits", "8.4",
+        "--pareto-targets", "4.6,8.4",
+        "--bit-precision", "0.05",
+        "--layer-config", str(layer_config),
+        "--pareto-csv", str(tmp_path / "pareto.csv"),
+    ]) is None
 
     # The canonical recipe parser, so this pins the EMITTED artifact.
     from prismaquant.layer_config import load_assignment

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
-from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -112,35 +111,26 @@ IDS = {
 
 
 def _scope_node(tree: ast.Module, scope: str) -> ast.AST:
-    parts = scope.split(".")
-    nodes: list[ast.AST] = list(tree.body)
-    found: ast.AST | None = None
-    for part in parts:
-        found = None
-        for node in nodes:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if node.name == part:
-                    found = node
-                    break
-        assert found is not None, f"scope is missing: {scope}"
-        nodes = list(found.body)
-    assert found is not None
-    return found
+    node = tree
+    for part in scope.split("."):
+        node = next((child for child in node.body
+                     if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                     and child.name == part), None)
+        assert node is not None, f"scope is missing: {scope}"
+    return node
 
 
 def _uses_raw_hashlib(node: ast.AST) -> bool:
-    for child in ast.walk(node):
-        if not isinstance(child, ast.Call):
-            continue
-        func = child.func
-        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-            if func.value.id == "hashlib":
-                return True
-    return False
+    return any(isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+               and isinstance(child.func.value, ast.Name) and child.func.value.id == "hashlib"
+               for child in ast.walk(node))
 
 
-def _manifest_calls() -> dict[str, dict]:
-    refresh = json.loads(CENSUS.read_text())["refresh_2540"]
+def _read_refresh(census: Path) -> dict:
+    return json.loads(census.read_text())["refresh_2540"]
+
+
+def _manifest_calls(refresh: dict, repo: Path = REPO) -> dict[str, dict]:
     assert refresh["schema"] == "prismaquant.digest-census-refresh.v1"
     assert refresh["issue"] == "prismaquant#2540"
     # A pinned provenance date is not a wall-clock expiry. Content identities below
@@ -160,7 +150,7 @@ def _manifest_calls() -> dict[str, dict]:
         if rel in refresh["owner_contracts"]:
             assert refresh["owner_contracts"][rel]["source_blob"] == identity["git_blob"], rel
 
-        path = REPO / rel
+        path = repo / rel
         assert not path.is_symlink(), rel
         raw = path.read_bytes()
         blob = hashlib.sha1(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest()
@@ -176,6 +166,17 @@ def _manifest_calls() -> dict[str, dict]:
         assert row["source_blob"] == refresh["source_blobs"][row["file"]]["git_blob"]
         assert row["id"] == f"hashlib:{row['file']}::{row['scope']}@{row['line']}:{row['column']}"
     return indexed
+
+
+@pytest.fixture(scope="module")
+def census_refresh() -> str:
+    return json.dumps(_read_refresh(CENSUS))
+
+
+@pytest.fixture(scope="module")
+def retained_rows(census_refresh) -> str:
+    indexed = _manifest_calls(json.loads(census_refresh))
+    return json.dumps({call_id: indexed[call_id] for call_id in IDS})
 
 
 def _assert_retention(row: dict) -> None:
@@ -194,33 +195,32 @@ def _assert_retention(row: dict) -> None:
     assert evidence["source_commit"] == SOURCE_COMMIT, call_id
 
 
-def test_retained_sites_keep_raw_hashlib():
+def test_retained_sites_keep_raw_hashlib(retained_rows):
     """A retained site still hashes with raw hashlib in its recorded scope."""
-    _manifest_calls()  # Refuse missing/stale provenance before relying on raw sites.
     for rel, scopes in SCOPES.items():
         tree = ast.parse((REPO / rel).read_text())
         for scope in scopes:
             assert _uses_raw_hashlib(_scope_node(tree, scope)), rel + "::" + scope
 
 
-def test_manifest_records_no_exact_owner():
+def test_manifest_records_no_exact_owner(retained_rows):
     """The fresh manifest names no owner route for any retained site."""
-    indexed = _manifest_calls()
+    indexed = json.loads(retained_rows)
     for call_id in IDS:
         row = indexed[call_id]
         assert row["owner"]["route"] is None, call_id
         assert row["owner"]["gap"], call_id
 
 
-def test_manifest_keeps_gap_dispositions():
+def test_manifest_keeps_gap_dispositions(census_refresh, retained_rows):
     """All six no-owner decisions are evidenced retentions, not eligible gaps."""
-    indexed = _manifest_calls()
+    indexed = json.loads(retained_rows)
     for call_id in IDS:
         _assert_retention(indexed[call_id])
         reference = IDS[call_id][1]
         rel, test_scope = CURRENT_REFERENCES.get(reference, reference).split("::")
         _scope_node(ast.parse((REPO / rel).read_text()), test_scope)
-    refresh = json.loads(CENSUS.read_text())["refresh_2540"]
+    refresh = json.loads(census_refresh)
     cohorts = refresh["contract_cohorts"]
     assert not set(IDS).intersection(call for cohort in cohorts for call in cohort["calls"])
     assert refresh["summary"]["eligible_cohorts"] == len(cohorts)
@@ -234,24 +234,20 @@ def test_manifest_keeps_gap_dispositions():
     ("schema", "obsolete"),
     ("issue", "prismaquant#1301"),
 ])
-def test_manifest_refuses_wrong_provenance(tmp_path, monkeypatch, field, value):
-    document = json.loads(CENSUS.read_text())
-    document["refresh_2540"][field] = value
-    census = tmp_path / "census.json"
-    census.write_text(json.dumps(document))
-    monkeypatch.setitem(globals(), "CENSUS", census)
+def test_manifest_refuses_wrong_provenance(census_refresh, field, value):
+    refresh = json.loads(census_refresh)
+    refresh[field] = value
     with pytest.raises(AssertionError):
-        _manifest_calls()
+        _manifest_calls(refresh)
 
 
-def test_manifest_refuses_missing_refresh(tmp_path, monkeypatch):
+def test_manifest_refuses_missing_refresh(tmp_path):
     census = tmp_path / "census.json"
-    monkeypatch.setitem(globals(), "CENSUS", census)
     with pytest.raises(FileNotFoundError):
-        _manifest_calls()
+        _read_refresh(census)
     census.write_text("{}")
     with pytest.raises(KeyError, match="refresh_2540"):
-        _manifest_calls()
+        _read_refresh(census)
 
 
 @pytest.mark.parametrize("rel", MANIFEST_SOURCE_BLOBS)
@@ -260,44 +256,38 @@ def test_manifest_refuses_missing_refresh(tmp_path, monkeypatch):
     ("sha256", "0" * 64),
     ("mode", "100755"),
 ])
-def test_manifest_refuses_rewritten_snapshot_identity(tmp_path, monkeypatch, rel, field, value):
-    document = json.loads(CENSUS.read_text())
-    document["refresh_2540"]["source_blobs"][rel][field] = value
-    census = tmp_path / "census.json"
-    census.write_text(json.dumps(document))
-    monkeypatch.setitem(globals(), "CENSUS", census)
+def test_manifest_refuses_rewritten_snapshot_identity(census_refresh, rel, field, value):
+    refresh = json.loads(census_refresh)
+    refresh["source_blobs"][rel][field] = value
     with pytest.raises(AssertionError):
-        _manifest_calls()
+        _manifest_calls(refresh)
 
 
 @pytest.mark.parametrize("missing", [False, True])
-def test_manifest_requires_reviewed_integration_source(tmp_path, monkeypatch, missing):
-    document = json.loads(CENSUS.read_text())
-    retention = document["refresh_2540"]["verification"]["guarded_read_retention_2637"]
+def test_manifest_requires_reviewed_integration_source(census_refresh, missing):
+    refresh = json.loads(census_refresh)
+    retention = refresh["verification"]["guarded_read_retention_2637"]
     if missing:
         del retention["merge_revalidation"]
     else:
         retention["merge_revalidation"]["source_commit"] = "0" * 40
-    census = tmp_path / "census.json"
-    census.write_text(json.dumps(document))
-    monkeypatch.setitem(globals(), "CENSUS", census)
     with pytest.raises(KeyError if missing else AssertionError):
-        _manifest_calls()
+        _manifest_calls(refresh)
 
 
 @pytest.mark.parametrize("changed", CURRENT_SOURCE_BLOBS)
-def test_manifest_refuses_stale_caller_or_owner(tmp_path, monkeypatch, changed):
+def test_manifest_refuses_stale_caller_or_owner(tmp_path, census_refresh, changed):
     # No .git directory or historical commit is needed, even in a transported tree.
     for rel in CURRENT_SOURCE_BLOBS:
         destination = tmp_path / rel
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes((REPO / rel).read_bytes())
-    monkeypatch.setitem(globals(), "REPO", tmp_path)
-    _manifest_calls()
+    refresh = json.loads(census_refresh)
+    _manifest_calls(refresh, tmp_path)
     with (tmp_path / changed).open("ab") as stream:
         stream.write(b"\n")  # Leaves every raw-hashlib scope present.
     with pytest.raises(AssertionError, match="stale manifest source"):
-        _manifest_calls()
+        _manifest_calls(refresh, tmp_path)
 
 
 @pytest.mark.parametrize("call_id", IDS)
@@ -307,8 +297,8 @@ def test_manifest_refuses_stale_caller_or_owner(tmp_path, monkeypatch, changed):
     ("cohort", "obsolete-singleton"),
     ("retention_evidence", None),
 ])
-def test_retention_pin_rejects_recipe_gaps(call_id, field, value):
-    row = deepcopy(_manifest_calls()[call_id])
+def test_retention_pin_rejects_recipe_gaps(retained_rows, call_id, field, value):
+    row = json.loads(retained_rows)[call_id]
     row[field] = value
     with pytest.raises(AssertionError):
         _assert_retention(row)
@@ -321,8 +311,8 @@ def test_retention_pin_rejects_recipe_gaps(call_id, field, value):
     ("manifest", "historical"),
     ("source_commit", "0" * 40),
 ])
-def test_retention_pin_rejects_unbound_evidence(field, value):
-    row = deepcopy(_manifest_calls()[next(iter(IDS))])
+def test_retention_pin_rejects_unbound_evidence(retained_rows, field, value):
+    row = json.loads(retained_rows)[next(iter(IDS))]
     row["retention_evidence"][field] = value
     with pytest.raises(AssertionError):
         _assert_retention(row)

@@ -11,22 +11,16 @@ subclasses -- the owner's documented semantics govern.
 
 from __future__ import annotations
 
-from pathlib import Path
-import sys
-
 import pytest
 
-REPOSITORY = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPOSITORY / "src"))
-
-from prismaquant.digests import is_sha256hex  # noqa: E402
-from prismaquant.joint_cost_read_schedule import _sha as schedule_sha  # noqa: E402
-from prismaquant.measured_runtime_prices import (  # noqa: E402
+from prismaquant.digests import is_sha256hex
+from prismaquant.joint_cost_read_schedule import _sha as schedule_sha
+from prismaquant.measured_runtime_prices import (
     RuntimePriceError,
     _sha as prices_sha,
 )
-from prismaquant.native_operator_panel import _sha as panel_sha  # noqa: E402
-from prismaquant.stage_a_chain_seed import (  # noqa: E402
+from prismaquant.native_operator_panel import _sha as panel_sha
+from prismaquant.stage_a_chain_seed import (
     ChainSeedRefused,
     _pinned,
 )

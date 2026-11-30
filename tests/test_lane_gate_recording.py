@@ -65,6 +65,7 @@ from prismaquant.shipcard import (
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DRIVER = (ROOT / "prismaquant" / "run-pipeline.sh").read_text(encoding="utf-8")
+TESSERA_ARM = DRIVER.rsplit('if [[ "$EXPORT_CONTAINER" == "tessera" ]]; then', 1)[-1].split("\nfi\n", 1)[0]
 LANE_IDS = list(EXPORT_LANES)
 
 
@@ -112,9 +113,9 @@ def test_an_unrecorded_gate_is_reported_as_unrecorded_not_as_unfilled():
         "wired_architectures": ["*"],
         "endpoint": {"kind": "none"},
         "kl_evaluator": {"kind": "validate_assignments_kl", "entrypoint": "x:y"},
-        "gates": [json.loads(json.dumps({
+        "gates": [{
             "id": gate.id, "runner": gate.runner, "shipcard_slot": None,
-            "unrecorded_reason": gate.unrecorded_reason}))],
+            "unrecorded_reason": gate.unrecorded_reason}],
     })
     row = lane_gate_report(spec)[0]
     assert row["recorded"] is False
@@ -293,19 +294,20 @@ def test_a_lane_can_add_a_requirement_and_can_never_subtract_one():
 # ---------------------------------------------------------------------------
 # 4 -- the build lane opens the record, and the record refuses
 # ---------------------------------------------------------------------------
-def test_opening_a_tessera_record_opens_the_gates_the_lane_declares(tmp_path):
-    model_dir = _artifact(tmp_path)
-    path = open_lane_shipcard(model_dir, "tessera")
-    card = load_shipcard(path)
+@pytest.fixture(scope="module")
+def tessera_card_path(tmp_path_factory):
+    return open_lane_shipcard(_artifact(tmp_path_factory.mktemp("lane-card")), "tessera")
+
+
+def test_opening_a_tessera_record_opens_the_gates_the_lane_declares(tessera_card_path):
+    card = load_shipcard(tessera_card_path)
     assert card["lane"] == "tessera"
     assert set(card["slots"]) == set(REQUIRED_SLOTS) | {
         "route.census", "route.trace", "uniform_control"}
     assert all(v is None for v in card["slots"].values())
 
 
-def test_a_tessera_card_owes_its_lanes_gates_AND_the_rate_axis_control(
-    tmp_path,
-):
+def test_a_tessera_card_owes_its_lanes_gates_AND_the_rate_axis_control(tessera_card_path):
     """Two mechanisms, one card, and neither knows about the other.
 
     `route.census` is opened because the LANE declares the gate
@@ -315,15 +317,14 @@ def test_a_tessera_card_owes_its_lanes_gates_AND_the_rate_axis_control(
     only one of them would be a card one of the two closures does not cover,
     and nothing else in the tree exercises both on one card.
     """
-    model_dir = _artifact(tmp_path)
-    card = load_shipcard(open_lane_shipcard(model_dir, "tessera"))
-    required = set(required_slots(card, model_dir=model_dir))
+    card = load_shipcard(tessera_card_path)
+    required = set(required_slots(card, model_dir=tessera_card_path.parent))
     assert "route.census" in required
     assert "uniform_control" in required
     assert set(REQUIRED_SLOTS).issubset(required)
 
 
-def test_the_rate_axis_obligation_survives_a_missing_artifact_config(tmp_path):
+def test_the_rate_axis_obligation_survives_a_missing_artifact_config(tessera_card_path):
     """The card must carry it too, not only the checkpoint.
 
     `_is_rate_axis_artifact` ORs the card's build block with the artifact's
@@ -332,18 +333,15 @@ def test_the_rate_axis_obligation_survives_a_missing_artifact_config(tmp_path):
     into the build block: without it a Tessera card would owe the control on
     the strength of a file outside the card.
     """
-    model_dir = _artifact(tmp_path)
-    card = load_shipcard(open_lane_shipcard(model_dir, "tessera"))
+    card = load_shipcard(tessera_card_path)
     assert card["build"]["export_container"] == "tessera"
     # No model_dir at all -- the CLI's `verify` defaults to none.
     assert "uniform_control" in required_slots(card)
 
 
-def test_an_unclosed_tessera_record_refuses_on_the_route_census(tmp_path):
+def test_an_unclosed_tessera_record_refuses_on_the_route_census(tessera_card_path):
     """The whole chain, end to end: declared -> opened -> refused on."""
-    model_dir = _artifact(tmp_path)
-    card = load_shipcard(open_lane_shipcard(model_dir, "tessera"))
-    problems = verify(card, model_dir=model_dir)
+    problems = verify(load_shipcard(tessera_card_path), model_dir=tessera_card_path.parent)
     assert "route.census: UNFILLED" in problems
     # ... and it is refused for a REASON the lane declares, not because the
     # card is missing: publish_artifact's absence refusal is dissolved by
@@ -385,10 +383,8 @@ def test_every_lane_can_open_a_record(tmp_path, lane):
 def test_the_tessera_arm_opens_the_record_it_says_it_opens():
     """The driver's own banner claimed R13 held on this lane; it did not."""
     assert "prismaquant.lane_shipcard open" in DRIVER
-    arm = DRIVER.split('if [[ "$EXPORT_CONTAINER" == "tessera" ]]; then')[-1]
-    arm = arm.split("\nfi\n")[0]
-    assert "--lane tessera" in arm
-    assert "--artifact" in arm
+    assert "--lane tessera" in TESSERA_ARM
+    assert "--artifact" in TESSERA_ARM
 
 
 def test_the_arm_keeps_an_existing_record_instead_of_dying_on_the_refusal():
@@ -401,11 +397,9 @@ def test_the_arm_keeps_an_existing_record_instead_of_dying_on_the_refusal():
     dying on it is not -- and the first spelling's message ("unpublishable
     until one exists") was false in exactly that case, one existed.
     """
-    arm = DRIVER.split('if [[ "$EXPORT_CONTAINER" == "tessera" ]]; then')[-1]
-    arm = arm.split("\nfi\n")[0]
-    assert '[[ -f "${WORK_DIR}/exported/shipcard.json" ]]' in arm
+    assert '[[ -f "${WORK_DIR}/exported/shipcard.json" ]]' in TESSERA_ARM
     # Every other refusal in this arm is `exit 2`; this one was `exit 1`.
-    open_step = arm.split("prismaquant.lane_shipcard open")[-1]
+    open_step = TESSERA_ARM.split("prismaquant.lane_shipcard open")[-1]
     assert "exit 2" in open_step.split("\n  echo")[0]
 
 

@@ -7,6 +7,7 @@ No external paths, Docker, torch, candidate source, or library binaries required
 """
 from collections import Counter, defaultdict
 import copy
+from functools import cache
 import hashlib
 import importlib.util
 import json
@@ -63,18 +64,29 @@ def expand(run, records=None, inventories=None):
         inventories = sidecar["inventories"]
     for key, value in inventories.items():
         assert key == digest(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())["sha256"]
-    expanded, used = copy.deepcopy(records), set()
-    for record in expanded:
+    expanded, used = [], set()
+    for record in records:
         ref = record["native_libraries_mapped"]
         assert set(ref) == {"$native_inventory"}
         key = ref["$native_inventory"]
-        record["native_libraries_mapped"] = copy.deepcopy(inventories[key])
+        expanded.append(record | {"native_libraries_mapped": inventories[key]})
         used.add(key)
     assert used == set(inventories)  # No unreferenced native snapshots.
     raw = (json.dumps(expanded, sort_keys=True, indent=1) + "\n").encode()
     assert run["raw_probe_tests"]["sha256"] == RAW_SHA256[run["name"]]
     assert digest(raw) == {k: run["raw_probe_tests"][k] for k in ("sha256", "bytes")}
-    return expanded
+    return raw
+
+
+@pytest.fixture(scope="module")
+def verified_expansion():
+    runs = {run["name"]: run for run in RUNS}
+
+    @cache
+    def raw(name):
+        return expand(runs[name])
+
+    return raw
 
 
 def junit(run):
@@ -135,7 +147,7 @@ def test_index_inputs_and_independent_chronological_rounds():
 
 
 @pytest.mark.parametrize("run", RUNS + PREFLIGHTS, ids=lambda r: r["name"])
-def test_artifact_digests_and_minimal_retention(run):
+def test_artifact_digests_and_minimal_retention(run, verified_expansion):
     files = {p.name for p in root(run).iterdir()}
     required = {"collect.txt", "container-report.json", "run-manifest.json"}
     if run["mode"] == "run":
@@ -156,7 +168,7 @@ def test_artifact_digests_and_minimal_retention(run):
     assert len(raw_paths) == (7 if run["mode"] == "run" else 4)
     if run["mode"] == "run":
         assert run["raw_probe_tests"]["path"] == str(PurePosixPath(manifest["out"]) / "probe-tests.json")
-        expand(run)  # Raw whitespace, all fields and all test records must be reversible.
+        verified_expansion(run["name"])  # Recover the original bytes and every record.
 
 
 @pytest.mark.parametrize("run", RUNS + PREFLIGHTS, ids=lambda r: r["name"])
@@ -208,8 +220,8 @@ def test_source_image_harness_and_cpu_preflight_identity(run):
 
 
 @pytest.mark.parametrize("run", RUNS, ids=lambda r: r["name"])
-def test_outcomes_roster_sessions_and_surface_are_rederived(run):
-    records, outcomes = expand(run), junit(run)
+def test_outcomes_roster_sessions_and_surface_are_rederived(run, verified_expansion):
+    records, outcomes = json.loads(verified_expansion(run["name"])), junit(run)
     assert set(outcomes) == expected(run) and set(outcomes.values()) == {"passed"}
     counts = dict.fromkeys(("passed", "failed", "error", "skipped"), 0)
     counts.update(Counter(outcomes.values()))
@@ -317,12 +329,12 @@ def check_native(inventory, worker, out, built):
     ("mapping changed while hashing", False),
     ("[Errno 5] Input/output error", False),
 ])
-def test_independent_verifier_refuses_recovered_integrity_failure(error, opened):
-    run = next(r for r in RUNS if r["suite"] == "dense")
+def test_independent_verifier_refuses_recovered_integrity_failure(error, opened, verified_expansion):
+    run = DENSE[0]
     manifest = read(root(run) / "run-manifest.json")
     built = {item["path"]: item["sha256"] for item in manifest["native_libraries_built"]}
-    record = next(t for t in expand(run) if t["native_libraries_mapped"])
-    inventory = copy.deepcopy(record["native_libraries_mapped"])
+    record = next(t for t in json.loads(verified_expansion(run["name"])) if t["native_libraries_mapped"])
+    inventory = record["native_libraries_mapped"]
     check_native(inventory, record["worker"], manifest["out"], built)
     mapping = next(iter(inventory.values()))["mappings"][0]
     failed = {"reader": "map_files", "path": "/proc/self/map_files/" + mapping["address"],
@@ -335,13 +347,14 @@ def test_independent_verifier_refuses_recovered_integrity_failure(error, opened)
 
 
 @pytest.mark.parametrize("run", RUNS, ids=lambda r: r["name"])
-def test_native_backing_identity_and_built_inventory(run):
+def test_native_backing_identity_and_built_inventory(run, verified_expansion):
     m = read(root(run) / "run-manifest.json")
     built = {item["path"]: item["sha256"] for item in m["native_libraries_built"]}
     lines = [line.split(maxsplit=1) for line in (root(run) / "native-so.sha256").read_text().splitlines()]
     assert built == {path: sha for sha, path in lines}
     assert len(built) == len(m["native_libraries_built"]) == len(lines)
-    records, sessions = expand(run), read(root(run) / "probe-sessions.json")
+    records = json.loads(verified_expansion(run["name"]))
+    sessions = read(root(run) / "probe-sessions.json")
     by_worker, seen, mapped, observations = defaultdict(dict), defaultdict(set), set(), []
     for t in records + sessions:
         inventory = t["native_libraries_mapped"]
@@ -369,8 +382,8 @@ def test_native_backing_identity_and_built_inventory(run):
 
 
 @pytest.mark.parametrize("run", RUNS, ids=lambda r: r["name"])
-def test_bf16_numerical_measurements_using_existing_helper(run):
-    records = expand(run)
+def test_bf16_numerical_measurements_using_existing_helper(run, verified_expansion):
+    records = json.loads(verified_expansion(run["name"]))
     assert oracle.bf16_oracle_errors(records, expected(run)) == []
     measurements = []
     for record in records:
@@ -387,9 +400,9 @@ def test_bf16_numerical_measurements_using_existing_helper(run):
 
 
 @pytest.mark.parametrize("mutation", ["missing", "duplicate", "cpu", "nonfinite", "violation"])
-def test_bf16_gate_refuses_damaged_real_evidence(mutation):
+def test_bf16_gate_refuses_damaged_real_evidence(mutation, verified_expansion):
     run = DENSE[0]
-    records = expand(run)
+    records = json.loads(verified_expansion(run["name"]))
     record = next(t for t in records if any("numerical" in a for a in t["assertions"]))
     assertion = next(a for a in record["assertions"] if "numerical" in a)
     if mutation == "missing":
@@ -417,9 +430,9 @@ def test_lossless_encoding_refuses_tampering(mutation):
 
 
 @pytest.mark.parametrize("mutation", ["inode", "device_minor", "reader", "sha256", "opened_file"])
-def test_native_gate_refuses_bad_provenance_even_with_true_flags(mutation):
+def test_native_gate_refuses_bad_provenance_even_with_true_flags(mutation, verified_expansion):
     run = DENSE[0]
-    record = next(t for t in expand(run) if t["native_libraries_mapped"])
+    record = next(t for t in json.loads(verified_expansion(run["name"])) if t["native_libraries_mapped"])
     m = read(root(run) / "run-manifest.json")
     built = {item["path"]: item["sha256"] for item in m["native_libraries_built"]}
     inventory = record["native_libraries_mapped"]

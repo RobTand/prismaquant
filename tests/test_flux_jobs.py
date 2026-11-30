@@ -1,11 +1,13 @@
 """Stdlib boundary tests; run directly in admitted Flux, without PB conftest."""
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 import re
 import runpy
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 import subprocess
 import sys
@@ -16,6 +18,9 @@ import pytest
 from unittest.mock import patch
 
 from prismaquant import flux_jobs as jobs
+
+
+PAYLOAD_CODE = compile(jobs._PAYLOAD, '<flux payload>', 'exec')
 
 
 class FluxJobsTests(unittest.TestCase):
@@ -69,12 +74,8 @@ class FluxJobsTests(unittest.TestCase):
                          b'{"a":"\xc6\x92","n":NaN}\n')
 
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(dir=tempfile.gettempdir())
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name).resolve()
-        shared_root = patch.object(jobs, '_SHARED_ROOT', self.root)
-        shared_root.start()
-        self.addCleanup(shared_root.stop)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(jobs, '_SHARED_ROOT', self.root))
         self.checkout = self.root / 'source'
         self.checkout.mkdir()
         self.record = self.root / 'record'
@@ -82,13 +83,14 @@ class FluxJobsTests(unittest.TestCase):
         self.profile = {'profile': jobs._PROFILE, 'uri': 'local:///fixture/run/local-0', 'broker_starttime': '123.5'}
         self.resources = jobs.FluxResources(2, 3, 0, 60)
         self.instance = self.root / 'INSTANCE'
-        self.instance.write_text('/opt/flux-client fleet-run\n')
-        setting = patch.object(jobs, '_INSTANCE', self.instance)
-        setting.start()
-        self.addCleanup(setting.stop)
+        self.enterContext(patch.object(jobs, '_INSTANCE', self.instance))
 
     def completed(self, stdout='', rc=0, stderr=''):
         return subprocess.CompletedProcess([], rc, stdout, stderr)
+
+    def submit(self, argv, **options):
+        defaults = dict(checkout=self.checkout, resources=self.resources, record_dir=self.record)
+        return jobs.submit_job(argv, **(defaults | options))
 
     def submit_fixture(self, response=None, **kwargs):
         if response is None:
@@ -96,8 +98,7 @@ class FluxJobsTests(unittest.TestCase):
         with patch.object(jobs, '_source_identity', return_value=self.source), \
                 patch.object(jobs, '_profile_identity', return_value=self.profile), \
                 patch.object(jobs, '_flux_run', return_value=response) as run:
-            submission = jobs.submit_job(['/bin/echo', 'known'], checkout=self.checkout,
-                                         resources=self.resources, record_dir=self.record, **kwargs)
+            submission = self.submit(['/bin/echo', 'known'], **kwargs)
         return submission, run
 
     def test_profile_renders_stock_slot_and_memory_and_portability(self):
@@ -139,37 +140,32 @@ class FluxJobsTests(unittest.TestCase):
                         {'PQ_REQUIRE_STRICT_STAGING': '1'}, {'PQ_REQUIRE_AUTHENTICATED_OUTPUT': '1'},
                         {'PATH': '/tmp/custom'}, {'OMP_NUM_THREADS': '3'}, {'OUT': '/tmp/foreign'}):
             with self.subTest(keys=list(setting)), patch.object(jobs, '_flux_run') as run, self.assertRaises(ValueError):
-                jobs.submit_job(['/bin/true'], checkout=self.checkout, resources=self.resources,
-                                record_dir=self.record, environment=setting)
+                self.submit(['/bin/true'], environment=setting)
             run.assert_not_called()
         self.assertFalse(self.record.exists())
 
     def test_invalid_intent_is_never_submitted(self):
         for argv in ('shell string', [], ['bad\0arg']):
             with self.subTest(argv=argv), patch.object(jobs, '_flux_run') as run, self.assertRaises(ValueError):
-                jobs.submit_job(argv, checkout=self.checkout, resources=self.resources, record_dir=self.record)
+                self.submit(argv)
             run.assert_not_called()
         for dependencies in (('not-a-native-ID',), ('--help',), ('123', '123'), ('f1',)):
             with self.subTest(dependencies=dependencies), self.assertRaises(ValueError):
-                jobs.submit_job(['/bin/true'], checkout=self.checkout, resources=self.resources,
-                                record_dir=self.record, afterok=dependencies)
+                self.submit(['/bin/true'], afterok=dependencies)
         with self.assertRaises(ValueError):
-            jobs.submit_job(['/bin/true'], checkout=self.checkout, resources=self.resources,
-                            record_dir=self.checkout / 'record')
+            self.submit(['/bin/true'], record_dir=self.checkout / 'record')
 
     def test_lost_ack_is_durable_and_no_blind_resubmit(self):
         with patch.object(jobs, '_source_identity', return_value=self.source), \
                 patch.object(jobs, '_profile_identity', return_value=self.profile), \
                 patch.object(jobs, '_flux_run', side_effect=subprocess.TimeoutExpired('flux', 30)) as run:
             with self.assertRaises(jobs.SubmissionUnknown):
-                jobs.submit_job(['/bin/true'], checkout=self.checkout,
-                                resources=self.resources, record_dir=self.record)
+                self.submit(['/bin/true'])
             self.assertEqual(run.call_count, 1)
             with self.assertRaises(jobs.SubmissionUnknown):
                 jobs.load_submission(self.record)
             with self.assertRaises(FileExistsError):
-                jobs.submit_job(['/bin/true'], checkout=self.checkout,
-                                resources=self.resources, record_dir=self.record)
+                self.submit(['/bin/true'])
             self.assertEqual(run.call_count, 1)
         receipt = json.loads((self.record / 'submission.json').read_text())
         self.assertEqual(receipt['state'], 'unknown')
@@ -456,16 +452,19 @@ class FluxJobsTests(unittest.TestCase):
         self.online = '0-1,4-5\n'
         self.overlay = '0 coordinator: full\n1 worker1: full\n4 worker4: full\n5 worker5: full\n'
 
+    @contextmanager
+    def mock_instance(self, *, uri=None, query=None):
+        with patch.dict(os.environ, {'FLUX_URI': uri or self.profile['uri']}), \
+                patch.object(jobs, '_flux_run', side_effect=query or self.instance_query) as run:
+            yield run
+
     def test_real_container_admission_consumes_real_launch_profile(self):
         from prismaquant import native_results
         from tools.tessera_campaign_container import native_admission
 
         self.live_instance()
-        with patch.dict(os.environ, {'FLUX_URI': self.profile['uri']}), \
-                patch.object(jobs, '_source_identity', return_value=self.source), \
-                patch.object(jobs, '_flux_run', side_effect=self.instance_query):
-            submission = jobs.submit_job(['/bin/true'], checkout=self.checkout,
-                resources=self.resources, record_dir=self.record)
+        with self.mock_instance(), patch.object(jobs, '_source_identity', return_value=self.source):
+            submission = self.submit(['/bin/true'])
         launch = json.loads((self.record / 'launch.json').read_bytes())
         context = {'job_id': submission.job_id, 'record_dir': str(self.record),
             'launch_sha256': submission.launch_sha256, 'source': self.source,
@@ -482,11 +481,9 @@ class FluxJobsTests(unittest.TestCase):
                          hashlib.sha256(self.live_r.encode()).hexdigest())
 
     def test_empty_live_config_is_hashed_without_refusal(self):
-        import hashlib
         self.live_instance()
         self.live_config = '{}\n'
-        with patch.dict(os.environ, {'FLUX_URI': self.profile['uri']}), \
-                patch.object(jobs, '_flux_run', side_effect=self.instance_query):
+        with self.mock_instance():
             profile = jobs._profile_identity(self.resources)
         self.assertEqual(profile['config_sha256'], hashlib.sha256(b'{}\n').hexdigest())
 
@@ -497,8 +494,7 @@ class FluxJobsTests(unittest.TestCase):
         self.live_r = json.dumps(model)
         self.online = '4'
         self.overlay = '0 worker0: offline\n1 worker1: offline\n4 coordinator: full\n5 worker5: offline\n'
-        with patch.dict(os.environ, {'FLUX_URI': self.profile['uri']}), \
-                patch.object(jobs, '_flux_run', side_effect=self.instance_query):
+        with self.mock_instance():
             profile = jobs._profile_identity(jobs.FluxResources(1, 1, 0, 30, 'host:dl380g10'))
             self.assertEqual([row['rank'] for row in profile['rank_health'] if row['eligible']], [4])
             self.online = '0'
@@ -510,18 +506,14 @@ class FluxJobsTests(unittest.TestCase):
         model = json.loads(self.live_r)
         del model['execution']['nodelist']
         self.live_r = json.dumps(model)
-        with patch.dict(os.environ, {'FLUX_URI': self.profile['uri']}), \
-                patch.object(jobs, '_flux_run', side_effect=self.instance_query), \
-                self.assertRaisesRegex(ValueError, 'live Flux R requires a nonempty nodelist'):
+        with self.mock_instance(), self.assertRaisesRegex(ValueError, 'live Flux R requires a nonempty nodelist'):
             jobs._profile_identity(self.resources)
 
     def test_unbound_identity_records_health_without_imposing_portable_placement(self):
         self.live_instance()
         self.online = '0'
         self.overlay = self.overlay.replace('worker1: full', 'worker1: offline').replace('worker4: full', 'worker4: offline').replace('worker5: full', 'worker5: offline')
-        with patch.dict(os.environ, {'FLUX_URI': self.profile['uri']}), \
-                patch.object(jobs, '_source_identity', return_value=self.source), \
-                patch.object(jobs, '_flux_run', side_effect=self.instance_query):
+        with self.mock_instance(), patch.object(jobs, '_source_identity', return_value=self.source):
             profile = jobs._profile_identity()
             self.assertTrue(all(row['eligible'] is None for row in profile['rank_health']))
             self.assertEqual([row['rank'] for row in profile['rank_health'] if not row['online']], [1, 4, 5])
@@ -540,11 +532,8 @@ class FluxJobsTests(unittest.TestCase):
                 self.online = '0-1,7-8\n'
                 self.overlay = self.overlay.replace('4 worker4', '7 worker7').replace('5 worker5', '8 worker8')
             uri = f'local:///coordinator/run-{index}/local-0'
-            with patch.dict(os.environ, {'FLUX_URI': uri}), \
-                    patch.object(jobs, '_source_identity', return_value=self.source), \
-                    patch.object(jobs, '_flux_run', side_effect=self.instance_query) as run:
-                submission = jobs.submit_job(['/bin/true'], checkout=self.checkout,
-                    resources=self.resources, record_dir=self.record)
+            with self.mock_instance(uri=uri) as run, patch.object(jobs, '_source_identity', return_value=self.source):
+                submission = self.submit(['/bin/true'])
             receipt = json.loads((self.record / 'submission.json').read_text())
             profile = receipt['profile']
             self.assertEqual(profile, json.loads((self.record / 'launch.json').read_text())['profile'])
@@ -568,13 +557,10 @@ class FluxJobsTests(unittest.TestCase):
                 self.online = online
             if overlay is not None:
                 self.overlay = overlay
-            with self.subTest(online=online, overlay=overlay), \
-                    patch.dict(os.environ, {'FLUX_URI': self.profile['uri']}), \
+            with self.subTest(online=online, overlay=overlay), self.mock_instance() as run, \
                     patch.object(jobs, '_source_identity', return_value=self.source), \
-                    patch.object(jobs, '_flux_run', side_effect=self.instance_query) as run, \
                     self.assertRaises(ValueError):
-                jobs.submit_job(['/bin/true'], checkout=self.checkout,
-                    resources=self.resources, record_dir=self.record)
+                self.submit(['/bin/true'])
             self.assertFalse(any(call.args[0][0] == 'submit' for call in run.call_args_list))
             self.assertFalse(self.record.exists())
 
@@ -593,14 +579,11 @@ class FluxJobsTests(unittest.TestCase):
                 self.overlay = self.overlay.replace(f'worker{rank}: offline', f'worker{rank}: full')
             self.record = self.root / ('health-' + placement.replace(':', '-') + '-' + str(succeeds) + '-' + online)
             resources = jobs.FluxResources(1, 1, 0, 30, placement)
-            with self.subTest(placement=placement, online=online), \
-                    patch.dict(os.environ, {'FLUX_URI': self.profile['uri']}), \
-                    patch.object(jobs, '_source_identity', return_value=self.source), \
-                    patch.object(jobs, '_flux_run', side_effect=self.instance_query):
+            with self.subTest(placement=placement, online=online), self.mock_instance(), \
+                    patch.object(jobs, '_source_identity', return_value=self.source):
                 if succeeds:
                     jobs.validate_job(checkout=self.checkout, resources=resources)
-                    jobs.submit_job(['/bin/true'], checkout=self.checkout,
-                                    resources=resources, record_dir=self.record)
+                    self.submit(['/bin/true'], resources=resources)
                     health = json.loads((self.record / 'submission.json').read_text())['profile']['rank_health']
                     self.assertEqual([row['rank'] for row in health if not row['online']],
                                      [rank for rank in (0, 1, 4, 5)
@@ -617,12 +600,10 @@ class FluxJobsTests(unittest.TestCase):
             if args[0] == 'getattr':
                 return self.completed(next(starts))
             return self.instance_query(args, **kwargs)
-        with patch.dict(os.environ, {'FLUX_URI': self.profile['uri']}), \
+        with self.mock_instance(query=query) as run, \
                 patch.object(jobs, '_source_identity', return_value=self.source), \
-                patch.object(jobs, '_flux_run', side_effect=query) as run, \
                 self.assertRaisesRegex(ValueError, 'changed during preflight'):
-            jobs.submit_job(['/bin/true'], checkout=self.checkout,
-                resources=self.resources, record_dir=self.record)
+            self.submit(['/bin/true'])
         self.assertFalse(any(call.args[0][0] == 'submit' for call in run.call_args_list))
         self.assertFalse(self.record.exists())
 
@@ -740,6 +721,7 @@ class FluxJobsTests(unittest.TestCase):
                 jobs._instance_uri()
 
     def test_client_prefix_is_lazy_and_follows_instance_changes(self):
+        self.instance.write_text('/opt/flux-client fleet-run\n')
         with patch.object(Path, 'read_text', side_effect=AssertionError('import touched filesystem')):
             runpy.run_module('prismaquant.flux_jobs', run_name='prismaquant._import_probe', alter_sys=True)
         self.assertEqual(jobs._client_environment()['PATH'],
@@ -825,7 +807,7 @@ class FluxJobsTests(unittest.TestCase):
                 patch.object(Path, 'read_text', read), \
                 patch.object(Path, 'write_text', write), \
                 patch('signal.signal'), self.assertRaises(RuntimeError if early_failure else SystemExit) as exit:
-            exec(jobs._PAYLOAD, {})
+            exec(PAYLOAD_CODE, {})
         self.assertFalse((scratch_root / 'f123').exists())
         self.assertTrue(json.loads((self.record / 'cleanup.json').read_text())['removed'])
         if early_failure:
@@ -866,30 +848,37 @@ class FluxJobsTests(unittest.TestCase):
         self.assertIs(quality_prefill_flux.flux_jobs, jobs)
 
     def test_client_never_inherits_ambient_environment(self):
+        self.instance.write_text('/opt/flux-client fleet-run\n')
         with patch.dict(os.environ, {'FLUX_URI': self.profile['uri'], 'PB_ACTION_KEY': 'fixture', 'API_TOKEN': 'fixture', 'FLUX_KVS_NAMESPACE': 'fixture'}), \
                 patch.object(subprocess, 'run', return_value=self.completed()) as run:
             jobs._flux_run(['resource', 'list'])
         self.assertEqual(set(run.call_args.kwargs['env']), {'PATH', 'HOME', 'LD_LIBRARY_PATH', 'FLUX_URI'})
 
 
+@pytest.fixture(scope="module")
+def authenticated_source(tmp_path_factory):
+    checkout = tmp_path_factory.mktemp("authenticated-source")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(checkout), *args],
+                              check=True, capture_output=True, text=True).stdout
+
+    (checkout / "committed.py").write_text("# authenticated source\n")
+    git("init", "-q")
+    git("add", "committed.py")
+    git("-c", "user.name=CPU fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "authenticated source")
+    git("checkout", "--detach", "-q")
+    head, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+    return checkout, head, tree
+
+
 @pytest.mark.parametrize("placement", ["inside", "sibling"])
 def test_generated_fixture_placement_preserves_the_source_cleanliness_guard(
-        tmp_path, placement):
-    import subprocess
-
+        tmp_path, placement, authenticated_source):
+    source, head, tree = authenticated_source
     checkout = tmp_path / "authenticated-checkout"
-    checkout.mkdir()
-    (checkout / "committed.py").write_text("# authenticated source\n")
-    for args in (("init", "-q"), ("add", "committed.py"),
-                 ("-c", "user.name=CPU fixture", "-c",
-                  "user.email=fixture@example.invalid", "commit", "-q",
-                  "-m", "authenticated source")):
-        subprocess.run(["git", "-C", str(checkout), *args],
-                       check=True, capture_output=True, text=True)
-    head = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
-                          check=True, capture_output=True, text=True).stdout.strip()
-    subprocess.run(["git", "-C", str(checkout), "checkout", "--detach", "-q", head],
-                   check=True, capture_output=True, text=True)
+    shutil.copytree(source, checkout)
     workspace = (checkout / "generated" if placement == "inside"
                  else checkout.parent / "fixture-work")
     workspace.mkdir()
@@ -900,8 +889,6 @@ def test_generated_fixture_placement_preserves_the_source_cleanliness_guard(
     else:
         snapshots = jobs._source_identity(checkout)
         assert snapshots["commit"] == head
-        tree = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD^{tree}"],
-                              check=True, capture_output=True, text=True).stdout.strip()
         assert snapshots["tree"] == tree and snapshots["checkout"] == str(checkout)
 
 
