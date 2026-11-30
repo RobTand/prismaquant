@@ -7,9 +7,58 @@ import math
 import pickle
 
 import pytest
+import torch
 
+from prismaquant import format_registry, joint_aura
 from prismaquant.aura_additivity_gate import additivity_gate, main, paired_assignment_report
-from test_joint_aura_assignment_diagnostics import UNIT_A, UNIT_B, _rebuild, _row
+from prismaquant.joint_aura_rows import joint_identity_sha256, make_joint_aura_entry
+from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA
+
+UNIT_A = "model.layers.0.mlp.down_proj"
+UNIT_B = "model.layers.7.mlp.down_proj"
+
+
+def _row(name, signed, *, fmt="FP8_E4M3", probe_change=None, operator_change=None):
+    source = {
+        "config": {"fixture": "assignment diagnostics"},
+        "weight_map": {"fixture.weight": "fixture.safetensors"},
+        "shards": [{"path": "/fixture/fixture.safetensors", "size": 1, "sha256": "a" * 64}],
+    }
+    arithmetic = joint_aura.arithmetic_identity(torch.float32)
+    probe = {
+        "schema": "prismaquant.joint_aura.probes.v2", "seed_base": 237000,
+        "n_probes": len(signed), "calibration_sha256": "c" * 64,
+        "producer_source_sha256": "d" * 64, "distribution": "rademacher",
+        "normalization": "global_kl_fisher", "temperature": 1.0, "arithmetic": arithmetic,
+        "source_model": {**source, "schema": STREAMED_MODEL_IDENTITY_SCHEMA,
+                         "source": "synthetic", "resolved_commit": None,
+                         "content_sha256": joint_identity_sha256(source)},
+        **(probe_change or {}),
+    }
+    weight = {"shape": [2, 2], "dtype": "torch.float32", "logical_bytes": 16}
+    operator = {
+        "schema": "prismaquant.joint_aura.operator.v2", "qname": name, "format": fmt,
+        "probe_identity_sha256": joint_identity_sha256(probe), "arithmetic": arithmetic,
+        "source_weight": {**weight, "content_sha256": joint_identity_sha256({"source": name})},
+        "rendered_weight": {**weight, "content_sha256": joint_identity_sha256({"render": name, "format": fmt})},
+        "activation": joint_aura.activation_identity(format_registry.get_format(fmt), {}, name),
+        **(operator_change or {}),
+    }
+    return make_joint_aura_entry(
+        operator_identity=operator, probe_identity=probe,
+        signed_components=[dict(weight=float(x), activation=0.0, mixed=0.0, total=float(x))
+                           for x in signed],
+    )
+
+
+@pytest.fixture(scope="module")
+def encoded_rows():
+    return pickle.dumps((_row(UNIT_A, [1, 2, 3]), _row(UNIT_B, [3, 2, 1])))
+
+
+@pytest.fixture
+def rows(encoded_rows):
+    return pickle.loads(encoded_rows)
 
 
 def _payload(a, b):
@@ -24,32 +73,32 @@ ASSIGNMENT = {UNIT_A: "FP8_E4M3", UNIT_B: "FP8_E4M3"}
     (0.1, -0.1), (0.1, float("nan")), (0.1, float("inf")),
     (float("nan"), 0.1), (float("inf"), 0.1),
 ])
-def test_gate_refuses_invalid_measured_uncertainty(measured, stderr):
-    a, b = _row(UNIT_A, [1, 2, 3]), _row(UNIT_B, [3, 2, 1])
+def test_gate_refuses_invalid_measured_uncertainty(measured, stderr, rows):
+    a, b = rows
     with pytest.raises(ValueError, match="measured"):
         additivity_gate(_payload(a, b), ASSIGNMENT, measured,
                         measured_kl_stderr=stderr)
 
 
-def test_gate_retains_finite_negative_kl_estimates():
-    a, b = _row(UNIT_A, [1, 2, 3]), _row(UNIT_B, [3, 2, 1])
+def test_gate_retains_finite_negative_kl_estimates(rows):
+    a, b = rows
     result = additivity_gate(_payload(a, b), ASSIGNMENT, -0.1,
                              measured_kl_stderr=0.25)
     assert result["measured_kl"] == -0.1
 
 
 @pytest.mark.parametrize("field", ["seed_base", "calibration_sha256", "producer_source_sha256"])
-def test_equal_length_joint_rows_from_different_measurements_refuse(field):
-    a, b = _row(UNIT_A, [1, 2, 3]), _row(UNIT_B, [3, 2, 1])
+def test_equal_length_joint_rows_from_different_measurements_refuse(field, rows):
     replacement = 237001 if field == "seed_base" else "f" * 64
-    b = _rebuild(b, probe_change=lambda probe: probe.update({field: replacement}))
+    a = rows[0]
+    b = _row(UNIT_B, [3, 2, 1], probe_change={field: replacement})
     # Both rows are complete and internally valid; only their alignment differs.
     with pytest.raises(ValueError, match="probe|alignment"):
         additivity_gate(_payload(a, b), ASSIGNMENT, measured_kl=0.1)
 
 
-def test_gate_validates_render_binding_before_sampling_claim():
-    a, b = _row(UNIT_A, [1, 2, 3]), _row(UNIT_B, [3, 2, 1])
+def test_gate_validates_render_binding_before_sampling_claim(rows):
+    a, b = rows
     b["joint_operator_identity"]["rendered_weight"]["content_sha256"] = "f" * 64
     with pytest.raises(ValueError, match="identity"):
         additivity_gate(_payload(a, b), ASSIGNMENT, measured_kl=0.1)
@@ -80,13 +129,13 @@ def test_gate_verified_joint_covariance_keeps_sequence_uncertainty_separate():
 
 
 @pytest.mark.parametrize("mutation", ["format", "qname", "n_probes", "mixed_currency", "zero_shortcut"])
-def test_gate_refuses_incompatible_payload_coordinates_and_legacy_rows(mutation):
-    a, b = _row(UNIT_A, [1, 2, 3]), _row(UNIT_B, [3, 2, 1])
+def test_gate_refuses_incompatible_payload_coordinates_and_legacy_rows(mutation, rows):
+    a, b = rows
     payload = _payload(a, b)
     if mutation in ("format", "qname"):
-        b = _rebuild(b, operator_change=lambda op: op.update(
-            {mutation: "NVFP4A16" if mutation == "format" else UNIT_A}))
-        payload["costs"][UNIT_B]["FP8_E4M3"] = b
+        payload["costs"][UNIT_B]["FP8_E4M3"] = _row(
+            UNIT_B, [3, 2, 1], operator_change={
+                mutation: "NVFP4A16" if mutation == "format" else UNIT_A})
     elif mutation == "n_probes":
         payload["n_probes"] = 4
     else:
@@ -121,8 +170,8 @@ def test_report_cli_emits_explicit_paired_objective_from_validated_rows(tmp_path
     assert "measured_kl_stderr" not in paired
 
 
-def test_paired_report_requires_measured_rows_for_the_whole_roster():
-    a, b = _row(UNIT_A, [1, 2, 3]), _row(UNIT_B, [3, 2, 1])
+def test_paired_report_requires_measured_rows_for_the_whole_roster(rows):
+    a, b = rows
     payload = _payload(a, b)
     with pytest.raises(ValueError, match="missing"):
         paired_assignment_report(payload, ASSIGNMENT, {**ASSIGNMENT, UNIT_A: "BF16"})
@@ -131,8 +180,8 @@ def test_paired_report_requires_measured_rows_for_the_whole_roster():
         paired_assignment_report(payload, ASSIGNMENT, {**ASSIGNMENT, UNIT_A: "BF16"})
 
 
-def test_paired_report_refuses_a_comparison_row_under_the_wrong_format():
-    a, b = _row(UNIT_A, [1, 2, 3]), _row(UNIT_B, [3, 2, 1])
+def test_paired_report_refuses_a_comparison_row_under_the_wrong_format(rows):
+    a, b = rows
     payload = _payload(a, b)
     payload["costs"][UNIT_A]["FP8_E5M2"] = copy.deepcopy(a)
     assignment = dict(ASSIGNMENT)

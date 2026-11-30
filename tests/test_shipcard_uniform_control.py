@@ -28,6 +28,7 @@ from prismaquant.shipcard import (
     REQUIRED_SLOTS,
     ROUTE_HISTOGRAM_SCHEMA,
     UNIFORM_CONTROL_SLOT,
+    assert_weight_stat_attestation,
     open_shipcard,
     compute_model_sha,
     fill_slot,
@@ -40,6 +41,7 @@ from prismaquant.shipcard import (
 from prismaquant.shipcard_slots import make_record, make_uniform_control_record
 from prismaquant.shipcard_cli import main as shipcard_cli
 from prismaquant.tessera_shipcard import ROUTE_CENSUS_SLOT, make_route_census_record
+from prismaquant import validate_quantized_model as vqm
 from prismaquant.validate_quantized_model import (
     BOUNDARY_ENDPOINT,
     BOUNDARY_REQUEST_SCHEMA,
@@ -85,6 +87,10 @@ def _no_current_scoped_table(monkeypatch):
     def _absent():
         raise ModuleNotFoundError("No module named 'tessera'", name="tessera")
 
+    def _refuse_connection(*args, **kwargs):
+        raise ConnectionRefusedError("fixture has no server")
+
+    monkeypatch.setattr(vqm.urllib.request, "urlopen", _refuse_connection)
     monkeypatch.setattr(receipt, "_current_scoped_contract", _absent)
     monkeypatch.setattr(trace_gate, "load_trace_contract", lambda: (
         {"sm_121": {"TESSERA_BF16_K1": "bf16_unquantized"}},
@@ -180,13 +186,17 @@ def _control_arm(control_kl=_CONTROL_KL, **overrides):
 
 
 def _artifact(tmp_path, *, name="exported", rate_axis=True):
-    from test_publish_artifact import _license_card
-
     model_dir = tmp_path / name
     model_dir.mkdir()
-    # Meet the independent publication policy before binding model identity;
-    # these tests still isolate and assert the unchanged uniform-control gate.
-    _license_card(model_dir)
+    template = (pathlib.Path(__file__).resolve().parents[1] / "licenses"
+                / "PRISMAQUANT-WEIGHTS-LICENSE-1.0.md").read_text()
+    (model_dir / "LICENSE").write_text(template.replace("<repository>", "test-artifact"))
+    tldr = template[template.index("> **TL;DR.**"):].split("\n\n", 1)[0]
+    (model_dir / "README.md").write_text(
+        "---\nlicense: other\nlicense_name: prismaquant-weights-license-1.0\n"
+        "license_link: https://huggingface.co/rdtand/test-artifact/blob/main/LICENSE\n"
+        f"---\n\n# Test artifact\n\n{tldr}\n"
+    )
     config = {"model_type": "qwen3"}
     if rate_axis:
         # One priced module, so `route.trace` (#575) has a price to compare
@@ -212,9 +222,7 @@ def _artifact(tmp_path, *, name="exported", rate_axis=True):
         build["route_histogram"] = {
             "schema": ROUTE_HISTOGRAM_SCHEMA, "units_total": 1,
             "route_status_counts": {"unattested": 1}, "activation_contracts": {}}
-    card = open_shipcard(model_dir, build=build,
-                          lane=("tessera" if rate_axis else None))
-    write_shipcard(model_dir / "shipcard.json", card)
+    open_shipcard(model_dir, build=build, lane="tessera" if rate_axis else None)
     return model_dir
 
 
@@ -226,17 +234,7 @@ _REFUSED_URL = "http://127.0.0.1:1"
 
 
 def _producer_check_names() -> frozenset:
-    """The ship-gate ledger's key set, derived from the producer that owns it.
-
-    Each check constructor names its own CheckResult without needing a live
-    server: against a refused localhost port every probe fails fast and
-    returns its (failing) verdict, whose name is what `run_validation` files
-    under (the same shape as tests/test_shipcard.py::_producer_check_names,
-    issue #171). Deliberately uncached, so a producer change is picked up
-    without an invalidation step.
-    """
-    from prismaquant import validate_quantized_model as vqm
-
+    """Read the check names from the producer's refused requests."""
     return frozenset({
         vqm.check_serve_ready(_REFUSED_URL).name,
         vqm.check_generation_sanity(
@@ -318,24 +316,24 @@ def _native_record(slot, model_sha):
 
 
 def _close_base_slots(model_dir, candidate_kl=_ALLOCATED_KL):
-    path = model_dir / "shipcard.json"
-    sha = compute_model_sha(model_dir)
-    metrics = _gold_metrics(candidate_kl)
-    for slot in REQUIRED_SLOTS:
-        if slot == "ship_gate":
-            fill_slot(path, slot, _ship_gate_record(sha, source=str(model_dir)))
-            continue
-        if slot == "native_export.graph":
-            from tests.graph_receipt_fixtures import graph_fixture
+    from tests.graph_receipt_fixtures import graph_fixture
 
-            record, _ = graph_fixture(model_dir)
-            fill_slot(path, slot, record)
+    path = model_dir / "shipcard.json"
+    card = load_shipcard(path)
+    sha, slots = card["model_sha"], card["slots"]
+    assert set(REQUIRED_SLOTS) <= slots.keys()
+    assert_weight_stat_attestation(card, model_dir)
+    metrics = _gold_metrics(candidate_kl)
+    slots["ship_gate"] = _ship_gate_record(sha, source=str(model_dir))
+    slots["native_export.graph"], _ = graph_fixture(model_dir, model_sha=sha)
+    for slot in REQUIRED_SLOTS:
+        if slot in {"ship_gate", "native_export.graph"}:
             continue
         if slot.startswith("native_export."):
-            fill_slot(path, slot, _native_record(slot, sha))
+            slots[slot] = _native_record(slot, sha)
             continue
         is_gold = slot in GOLD_SLOTS
-        fill_slot(path, slot, make_record(
+        slots[slot] = make_record(
             slot=slot,
             tool="test",
             passed=True,
@@ -344,7 +342,8 @@ def _close_base_slots(model_dir, candidate_kl=_ALLOCATED_KL):
             metrics=(metrics.get(slot) if is_gold else None),
             serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
             git_commit=(_FAKE_COMMIT if is_gold else None),
-        ))
+        )
+    write_shipcard(path, card)
     return path
 
 
