@@ -58,6 +58,8 @@ def install_tl3b_outcomes(config, snapshot):
 
     import pytest
 
+    cpu_check = '--cpu-check' in config.invocation_params.args or os.environ.get('TL3B_CPU_CHECK') == '1'
+
     def case_times():
         return {'setup_s': 0.0, 'call_s': 0.0, 'teardown_s': 0.0}
 
@@ -68,6 +70,9 @@ def install_tl3b_outcomes(config, snapshot):
             self.collection = defaultdict(float)
             self.cases = defaultdict(case_times)
             self.device_skips = WeakSet()
+            self.selected = []
+            self.terminal = set()
+            self.collected = self.collection_error = False
             self.torch_import_phase = 'none'
 
         def note_torch(self, phase):
@@ -92,20 +97,24 @@ def install_tl3b_outcomes(config, snapshot):
             self.collection[test_file.nodeid] += perf_counter() - start
             return report
 
+        def pytest_collection_finish(self, session):
+            self.collected = True
+            self.selected = [item.nodeid for item in session.items]
+
         def pytest_collectreport(self, report):
+            nodeid = report.nodeid
             if report.failed:
-                nodeid = report.nodeid + '::<collection>'
+                self.collection_error = True
+                nodeid += '::<collection>'
                 self.outcomes[nodeid] = 'error'
-                self.save_reason(report, nodeid, 'collect', 'error')
-            elif report.skipped:
-                self.save_reason(report, report.nodeid, 'collect', 'skip')
+            self.save_reason(report, nodeid, 'collect')
 
         @pytest.hookimpl(wrapper=True)
         def pytest_fixture_setup(self, fixturedef):
             try:
                 return (yield)
             except pytest.skip.Exception as skip:
-                if fixturedef.argname == 'device':
+                if cpu_check and fixturedef.argname == 'device':
                     self.device_skips.add(skip)
                 raise
 
@@ -128,18 +137,27 @@ def install_tl3b_outcomes(config, snapshot):
                     outcome = 'fail'
                 else:
                     outcome = 'error'
-                self.save_reason(report, nodeid, phase, outcome)
+            self.save_reason(report, nodeid, phase)
             before = self.outcomes.get(nodeid, 'pass')
-            if before == 'pass' or before in ('skip', 'gpu-skip') and outcome in ('error', 'fail'):
+            if before == 'pass' or cpu_check and before in ('skip', 'gpu-skip') and outcome in ('error', 'fail'):
                 self.outcomes[nodeid] = outcome
+            if phase == 'teardown':
+                self.terminal.add(nodeid)
             return report
 
-        def save_reason(self, report, nodeid, phase, outcome):
-            if len(self.reasons) >= 100:
+        def save_reason(self, report, nodeid, phase):
+            xfail = getattr(report, 'wasxfail', None)
+            if len(self.reasons) >= 100 or report.passed and xfail is None:
                 return
+            if report.failed:
+                outcome = 'failed' if phase == 'call' else 'error'
+            elif report.skipped:
+                outcome = 'skipped' if xfail is None else 'xfailed'
+            else:
+                outcome = 'xpassed'
             why = report.longrepr
             message = why[-1] if isinstance(why, tuple) else getattr(getattr(why, 'reprcrash', None), 'message', why)
-            line = str(message or getattr(report, 'wasxfail', '')).partition('\n')[0]
+            line = str(message or xfail or '').partition('\n')[0]
             self.reasons.append([nodeid, phase, outcome, ' '.join(line[:512].split())])
 
         def durations(self):
@@ -158,23 +176,34 @@ def install_tl3b_outcomes(config, snapshot):
                 {'nodeid': nodeid, **phases, 'total_s': sum(phases.values())} for nodeid, phases in slowest]}
 
         @pytest.hookimpl(tryfirst=True)
-        def pytest_sessionfinish(self):
+        def pytest_sessionfinish(self, session):
+            finished = not (session.shouldstop or session.shouldfail)
+            complete = (self.collected and finished and not self.collection_error
+                        and len(self.selected) == len(self.outcomes)
+                        and set(self.selected) == self.terminal == self.outcomes.keys())
             write_json(Path(snapshot), {'outcomes': self.outcomes, 'reasons': self.reasons,
-                                        'durations': self.durations(), 'torch_import_phase': self.torch_import_phase})
+                                        'durations': self.durations(), 'torch_import_phase': self.torch_import_phase,
+                                        'session_complete': complete, 'cpu_check': cpu_check})
 
     config.pluginmanager.register(Recorder(), 'bazel-tl3b-outcomes')
 
 
 def publish_tl3b_outcomes(outputs, snapshot, status):
+    fidelity = 'tl3b_native'
     try:
         data = json.loads(snapshot.read_text(encoding='utf-8'))
-    except OSError as error:
+        if not isinstance(data, dict):
+            raise ValueError('TL3b snapshot must be a JSON object')
+    except (OSError, ValueError) as error:
         if not isinstance(error, FileNotFoundError):
             print(f'cannot read TL3b outcomes from {snapshot}: {error}', file=sys.stderr)
+        fidelity = 'incomplete'
         data = {'outcomes': {}, 'reasons': [], 'durations': {'files': {}, 'slowest_cases': []},
-                'torch_import_phase': 'none'}
-    write_json(outputs / 'tl3b_outcomes.json', {'schema': 'prismaquant.tl3b_outcomes.v1',
-                                               'assertion_fidelity': 'tl3b_native', **data, 'exit_code': status})
+                'torch_import_phase': 'none', 'cpu_check': False}
+    complete = data.get('session_complete') is True and status in (0, 1, 5)
+    write_json(outputs / 'tl3b_outcomes.json', {**data, 'schema': 'prismaquant.tl3b_outcomes.v1',
+                                               'assertion_fidelity': fidelity, 'exit_code': status,
+                                               'session_complete': complete})
 
 
 def outcomes(junit):

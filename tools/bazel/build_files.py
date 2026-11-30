@@ -42,6 +42,7 @@ import argparse
 import ast
 import builtins
 from collections import Counter, defaultdict
+from contextlib import suppress
 import importlib.util
 import io
 import json
@@ -408,6 +409,7 @@ def launched_references(tree, path, gate_paths, bindings=None):
         command = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == 'args'), None)
         if (isinstance(command, (ast.List, ast.Tuple)) and command.elts
                 and isinstance(command.elts[0], ast.Constant) and command.elts[0].value in ('git', 'nvidia-smi')
+                and len(node.args) < 6 and not any(isinstance(arg, ast.Starred) for arg in node.args)
                 and not any(kw.arg in ('shell', 'executable', None) for kw in node.keywords)):
             continue  # These fixed commands do not execute Python inputs.
         arguments = [*node.args, *(keyword.value for keyword in node.keywords)]
@@ -462,15 +464,16 @@ def path_built_names(tree):
     return found
 
 
-def module_launches(tree):
+def module_launches(tree, *, opaque_launch):
     """(modules launched with `-m`, whether the code runs a child pytest).
 
     `-m` followed by a module name in a list or tuple is an argv; `-m name`
     inside a string is a command line or an f-string piece of one.
+    A comparison can identify the program when a launch's argv is opaque.
     """
     text = []
     for node in walk(tree):
-        if isinstance(node, ast.Compare):
+        if isinstance(node, ast.Compare) and not opaque_launch:
             text.extend((node.left, *node.comparators))
         elif isinstance(node, ast.Expr):
             text.append(node.value)
@@ -610,7 +613,11 @@ class SourceCache:
         if self.directory is not None:
             if not sys.flags.safe_path:
                 raise ValueError('The graph impact cache requires PYTHONSAFEPATH or -P.')
-            self.directory.mkdir(parents=True, exist_ok=True)
+            try:
+                self.directory.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                self.directory = None
+                return
             self.tool_hash = tool_hash(ROOT)
             self.interpreter_hash = interpreter_hash()
 
@@ -626,9 +633,10 @@ class SourceCache:
             entry = self.directory / key
             try:
                 return marshal.loads(entry.read_bytes())
-            except FileNotFoundError:
+            except (EOFError, OSError, ValueError, TypeError):
                 value = collect(path, stream.read())
-        self.write(entry, marshal.dumps(value))
+        with suppress(OSError):
+            self.write(entry, marshal.dumps(value))
         return value
 
     def write(self, entry, payload):
@@ -639,7 +647,8 @@ class SourceCache:
                 target.close()
                 temporary.replace(entry)
             finally:
-                temporary.unlink(missing_ok=True)
+                with suppress(OSError):
+                    temporary.unlink(missing_ok=True)
 
 
 def dotted_parts(path):
@@ -681,6 +690,8 @@ def source_facts(path, source, paths):
     trees = [tree] + [snippet for node in walk(tree)
                       if isinstance(node, ast.Constant) and isinstance(node.value, str) and 'import ' in node.value
                       for snippet in parse_snippets(node.value)]
+    test_side = is_test_side(path)
+    launched, uncertain = (set(), False) if test_side else launched_references(tree, path, paths, bindings)
     names, loaders, references, launched_modules = set(), set(), set(), set()
     dynamic, child_pytest = False, False
     for index, each in enumerate(trees):
@@ -691,13 +702,10 @@ def source_facts(path, source, paths):
         if index == 0:
             dynamic = bool(unnamed)
         references |= paths.references(each, path)
-        found, child = module_launches(each)
+        found, child = module_launches(each, opaque_launch=uncertain)
         launched_modules |= found
         child_pytest = child_pytest or child
-    launched, uncertain, built_names = set(), False, set()
-    if not is_test_side(path):
-        launched, uncertain = launched_references(tree, path, paths, bindings)
-        built_names = path_built_names(tree)
+    built_names = set() if test_side else path_built_names(tree)
     calls = [node for node in walk(tree) if isinstance(node, ast.Call)]
     sys_paths = [bindings.values(node.args[-1], path, paths) for node in calls
                  if node.args and gate_paths.dotted(node.func) in SYS_PATH_CALLS]
@@ -864,9 +872,10 @@ class Evidence:
                 if uncertain:
                     self.uncertain[path].add(LAUNCH_NOT_FOLLOWED)
                 facts.launched |= {reference for reference in facts.references if not wildcard(reference)}
-            # A package initializer needs a directory from a resolved import or loader path.
-            for name in set(syntax['built_names']) - {'__init__.py'}:
-                facts.launched |= {module for module in self.modules if module.endswith('/' + name)}
+            for name in syntax['built_names']:
+                resolved = {ref for ref in facts.loaders if ref.endswith('/' + name) and not wildcard(ref)}
+                inputs = resolved if name == '__init__.py' and resolved and not uncertain else self.modules
+                facts.launched |= {module for module in inputs if module.endswith('/' + name)}
         return facts
 
     def lazy_followed(self, path):
@@ -1443,12 +1452,13 @@ def write_generated(root, *, check, graph=None):
     stale = set()
     for name, text in outputs.items():
         path = root / name
-        if path.is_file() and path.read_text() == text:
+        payload = text.encode('utf-8')
+        if path.is_file() and path.read_bytes() == payload:
             continue
         if check:
             stale.add(name)
         else:
-            path.write_text(text)
+            path.write_bytes(payload)
     if check and not stale:
         expected_paths = outputs.keys()
         inventory = subprocess.run(

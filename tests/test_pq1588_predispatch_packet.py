@@ -71,7 +71,8 @@ def test_packet_rungs_are_producer_legal_without_holes():
     from prismaquant import tessera_legal_domain as domain
 
     packet = _packet()
-    domains = {family: domain.legal_rates(family) for family in packet["unique_rates"]}
+    shapes = domain.GLM53_LINEAR_SHAPES
+    domains = {family: domain.legal_rates(family, shapes) for family in packet["unique_rates"]}
     seen: dict[str, set[int]] = {}
     for row in packet["requested_rows"]:
         legal, holes = domains[row["family"]]

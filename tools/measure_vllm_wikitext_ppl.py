@@ -30,7 +30,6 @@ from tools.serve_fingerprint import gold_producer_identity, self_manifest
 from tools.spec_decode_guard import refuse_if_spec_decode
 
 
-_this = sys.modules[__name__]
 _WIKITEXT_EXPORTS = {
     "load_wikitext_inputs",
     "wikitext_model_identity",
@@ -38,6 +37,8 @@ _WIKITEXT_EXPORTS = {
 
 
 def __getattr__(name):
+    if name in globals():
+        return globals()[name]
     if name == "torch":
         import torch
         value = torch
@@ -184,7 +185,7 @@ def _load_ids(
         )
     if not isinstance(fingerprint, str) or not fingerprint:
         raise RuntimeError("WikiText corpus exposes no immutable fingerprint")
-    torch = _this.torch
+    torch = __getattr__("torch")
     selected = ids[:n_tokens].to(dtype=torch.long, device="cpu").tolist()
     if len(selected) != n_tokens:
         raise RuntimeError("WikiText selected token prefix has the wrong length")
@@ -218,10 +219,10 @@ def _load_measurement_ids(
             n_tokens=args.n_tokens,
             text_file=args.corpus_text_file,
         )
-    payload = _this.load_wikitext_inputs(
+    payload = __getattr__("load_wikitext_inputs")(
         args.wikitext_inputs,
         expected_tokenizer_identity=tokenizer_attestation,
-        expected_model_identity=_this.wikitext_model_identity(args.model),
+        expected_model_identity=__getattr__("wikitext_model_identity")(args.model),
         expected_sha256=getattr(args, "wikitext_inputs_sha256", None),
     )
     ppl_input = payload["ppl"]
