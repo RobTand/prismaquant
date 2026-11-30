@@ -1,5 +1,4 @@
 """G3 replay verifies owned numeric data in both execution modes."""
-import copy
 import json
 from pathlib import Path
 import subprocess
@@ -125,18 +124,14 @@ def g3_comparison_case(tmp_path_factory):
     return paths, names, links
 
 
-def _compare_g3(paths):
-    return subprocess.run([sys.executable, "-m", "prismaquant.g3_v2", "compare", *map(str, paths)],
-                          capture_output=True, text=True, check=False)
-
-
 def test_g3_comparison_reports_signed_deltas(g3_comparison_case):
     paths, names, links = g3_comparison_case
     pick, baseline = (np.load(json.loads(path.read_text())["artifacts"][0]["path"], allow_pickle=False)
                       for path in paths)
     expected = pick.mean(axis=1) - baseline.mean(axis=1)
     assert np.all(expected[::2] > 0) and np.all(expected[1::2] < 0)
-    process = _compare_g3(paths)
+    process = subprocess.run([sys.executable, "-m", "prismaquant.g3_v2", "compare", *map(str, paths)],
+                             capture_output=True, text=True, check=False)
     assert process.returncode == 0, process.stderr
     report = json.loads(process.stdout)
     assert [report["pick_teacher"], report["baseline_teacher"]] == links
@@ -146,7 +141,7 @@ def test_g3_comparison_reports_signed_deltas(g3_comparison_case):
 
 
 @pytest.mark.parametrize("damage", ["digest", "short", "reverse_pick", "reverse_both"])
-def test_g3_comparison_refuses_unpaired_results(g3_comparison_case, tmp_path, damage):
+def test_g3_comparison_refuses_unpaired_results(g3_comparison_case, tmp_path, capsys, monkeypatch, damage):
     paths, _, links = g3_comparison_case
     pick, baseline = (json.loads(path.read_text()) for path in paths)
     if damage in ("digest", "short"):
@@ -173,8 +168,11 @@ def test_g3_comparison_refuses_unpaired_results(g3_comparison_case, tmp_path, da
     paths = [tmp_path / "pick.json", tmp_path / "baseline.json"]
     for path, result in zip(paths, (pick, baseline), strict=True):
         write_result(path, result)
-    process = _compare_g3(paths)
-    assert process.returncode != 0
-    assert process.stdout == ""
+    monkeypatch.setattr("prismaquant.stage_inputs._BOUND_BYTES", {})
+    monkeypatch.setattr("prismaquant.stage_inputs.BOUND_READER", None)
+    with pytest.raises(SystemExit) as error:
+        main(["compare", *map(str, paths)])
+    assert error.value.code == 2
+    assert capsys.readouterr().out == ""
 
 
