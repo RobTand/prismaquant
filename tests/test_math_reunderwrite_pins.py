@@ -56,18 +56,23 @@ def test_predicted_dloss_gain_is_multiplicative_semantics():
 def test_kl_fisher_probe_covariance_closed_form():
     probs = torch.tensor([0.4, 0.25, 0.15, 0.1, 0.06, 0.04])
     teacher = torch.log(probs)
-    n_probes = 4_000_000
+    n_probes, seed = 4096, 20260821
+    noise = torch.randn(
+        (n_probes, 1, 6), generator=torch.Generator().manual_seed(seed), dtype=torch.float32)
+    noise = noise.reshape(n_probes, 6).double()
+    inverse = torch.linalg.pinv(noise)
     for temperature in (1.0, 0.7):
         p_tilde = torch.softmax(teacher / temperature, dim=-1)
         fisher = torch.diag(p_tilde) - torch.outer(p_tilde, p_tilde)
-        logits = teacher.view(1, 1, 6).expand(n_probes, 1, 6).clone()
-        logits.requires_grad_(True)
-        scalar = fisher_probe_scalar(
-            logits, seed=20260821, temperature=temperature
-        )
+        logits = teacher.view(1, 1, 6).expand(n_probes, 1, 6).requires_grad_()
+        scalar = fisher_probe_scalar(logits, seed=seed, temperature=temperature)
         scalar.backward()
         grads = logits.grad.detach().reshape(n_probes, 6).double()
-        second_moment = (grads.T @ grads) * (temperature * temperature)
+        # Recover the linear response to the seeded noise. Standard Gaussian
+        # noise has unit covariance, so the response gives the exact moment.
+        response = inverse @ grads
+        torch.testing.assert_close(noise @ response, grads, rtol=1e-6, atol=1e-8)
+        second_moment = (response.T @ response) * (n_probes * temperature * temperature)
         rel_err = ((second_moment - fisher.double()) / fisher.double()).abs()
         assert rel_err.max().item() < 0.05
 
