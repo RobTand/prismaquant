@@ -1,14 +1,22 @@
 """Preflight prices exact geometry from a launch-bound native declaration."""
+from types import SimpleNamespace
+
 import pytest
+import torch
+
 N_PROBES, STRIDE = 2, 8
 
 
 def _preflight(tmp_path, budget, *, probe_microbatch=0):
-    from test_layer_major_boundary_capture import draw, fixture
     from prismaquant.joint_adjoint_checkpoints import adjoint_space
     from prismaquant.joint_cost_stage_a import _run_artifact_preflight
-    _, _, runner, _ = fixture()
-    return _run_artifact_preflight(runner, draw(), {'n_probes': N_PROBES,
+    from prismaquant.model_profiles import DefaultProfile
+
+    embed = torch.nn.Embedding(23, 16, device="meta")
+    runner = SimpleNamespace(base_model=SimpleNamespace(embed_tokens=embed),
+                             dtype=torch.float32, profile=DefaultProfile(), num_layers=2)
+    draw = torch.empty((5, 4), dtype=torch.long, device="meta")
+    return _run_artifact_preflight(runner, draw, {'n_probes': N_PROBES,
         'probe_microbatch': probe_microbatch,
         'boundary_storage': {'max_auxiliary_bytes': 1 << 20}},
         STRIDE, adjoint_space(tmp_path / 'out'), {'run_used': int(budget), 'override': None})
@@ -29,7 +37,8 @@ def _bind_spool(tmp_path, monkeypatch, *, spool=True, write_only=False):
         write_only=write_only)
     monkeypatch.setenv('FLUX_JOB_ID', pub.producer['job_id'])
     monkeypatch.setattr(native_results, 'execution_context', lambda: pub.producer)
-    return pub
+
+
 def test_a_spool_bound_owner_below_its_allowance_refuses_at_the_preflight(
         tmp_path, monkeypatch):
     from prismaquant.joint_cost_stage_a import AdjointIdentityRefused
@@ -55,7 +64,6 @@ def test_a_spool_bound_owner_at_its_allowance_passes_as_before(
         assert result["planning_estimate_bytes"] == allowance
 
 
-
 @pytest.mark.parametrize('mode', ['unadmitted', 'no-spool', 'write-only'])
 def test_without_a_spool_bound_owner_the_floor_still_gates(tmp_path, monkeypatch, mode):
     from prismaquant.joint_cost_stage_a import AdjointIdentityRefused
@@ -67,6 +75,8 @@ def test_without_a_spool_bound_owner_the_floor_still_gates(tmp_path, monkeypatch
     assert _preflight(tmp_path, between)['declared_bytes'] == between
     with pytest.raises(AdjointIdentityRefused, match='hard geometry floor'):
         _preflight(tmp_path, floor - 1)
+
+
 def test_a_partial_last_batch_is_charged_at_the_full_bound(
         tmp_path, monkeypatch):
     """Five rows at four per batch: a 4-row entry and a 1-row entry.
