@@ -18,6 +18,7 @@ import mmap
 import os
 import threading
 import time
+from types import SimpleNamespace
 import weakref
 
 import pytest
@@ -29,6 +30,7 @@ from prismaquant import joint_statistics_replay as replay
 from prismaquant.joint_statistics_replay import GuardReadBudget
 
 SIZE = 4096
+FILE_PATTERN = bytes(range(251)) * (SIZE // 251 + 2)
 
 
 @pytest.fixture(autouse=True)
@@ -46,8 +48,8 @@ def _stream_files(tmp_path, groups=3, per_group=2, *, decoder=_decode):
     for group in range(groups):
         for index in range(per_group):
             key = f"g{group}e{index}"
-            data = bytes([(group * 31 + index * 7 + offset) % 251
-                          for offset in range(SIZE)])
+            start = (group * 31 + index * 7) % 251
+            data = FILE_PATTERN[start:start + SIZE]
             path = tmp_path / f"{key}.bin"
             path.write_bytes(data)
             contents[key] = data
@@ -321,15 +323,17 @@ def test_the_consumer_core_is_held_back_only_while_the_consumer_works():
         assert stream._width() == 7
 
 
-def test_work_is_measured_take_to_take_even_when_the_consumer_releases_early(tmp_path):
+def test_work_is_measured_take_to_take_even_when_the_consumer_releases_early(tmp_path, monkeypatch):
     """Work after an early release() still counts as the consumer's (PQ #1533)."""
+    now = 0.0
+    monkeypatch.setattr(io_engine, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
     entries, _contents = _stream_files(tmp_path)
     budget = io_engine.FixedBudget(buffer_bytes=2 * SIZE, headroom=1 << 30)
     with io_engine.read_stream(entries, budget=budget) as stream:
         for group in range(3):
             stream.take(group)
             stream.release()
-            time.sleep(0.05)
+            now += 0.05
     counters = stream.counters
     groups = len(counters["groups_taken"])
     assert groups >= 2
