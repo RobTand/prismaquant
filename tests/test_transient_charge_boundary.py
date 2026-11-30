@@ -9,7 +9,6 @@ discrimination: the refusal it names is absent from the agreeing baseline and
 appears only when its property is broken.
 """
 import copy
-import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +16,8 @@ from types import SimpleNamespace
 import pytest
 
 from prismaquant import allocator_solver as solver
+from prismaquant import full_engine_resource_report as resource_report
+from prismaquant.digests import file_sha256hex
 from prismaquant.full_engine_resource_report import (
     REPORT_SCHEMA_V2, consume_full_engine_resource_report, read_full_engine_resource_report,
 )
@@ -502,18 +503,27 @@ REAL_REPORT_ROOT = Path("/mnt/shared/tessera-runs/receipts/frontier-qwen3-0.6b-2
 REAL_FORMATS = ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4")
 
 
-def _real_reference():
+@pytest.fixture(scope="module")
+def real_report():
     path = REAL_REPORT_ROOT / "report.json"
     if not path.exists():
         pytest.skip(f"the 2026-09-18 full-engine report is not mounted at {path}; this test "
                     "certifies nothing when skipped")
-    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-
-
-@pytest.fixture(scope="module")
-def real_report():
-    reference = _real_reference()
+    reference = {"path": str(path), "sha256": file_sha256hex(path)}
     return reference, read_full_engine_resource_report(reference, root=REAL_REPORT_ROOT)
+
+
+@pytest.fixture
+def replay_real_report(real_report, monkeypatch):
+    """Reuse the validated report for every replay of the same artifact."""
+    reference, report = real_report
+
+    def read(request, *, root):
+        assert request == reference and root == REAL_REPORT_ROOT
+        return report
+
+    monkeypatch.setattr(resource_report, "read_full_engine_resource_report", read)
+    return real_report
 
 
 def _real_table(report, boundary, rows):
@@ -551,8 +561,8 @@ def _real_refusals(reference, report, boundary, rows):
                                        root=REAL_REPORT_ROOT)
 
 
-def test_the_real_v2_report_reads_and_names_what_this_consumer_does_not_recompute(real_report):
-    reference, report = real_report
+def test_the_real_v2_report_reads_and_names_what_this_consumer_does_not_recompute(replay_real_report):
+    reference, report = replay_real_report
     assert report["schema"] == REPORT_SCHEMA_V2
     assert report["partition"]["schema"] == FULL_ENGINE_PARTITION_SCHEMA
     verdict = consume_full_engine_resource_report(reference, root=REAL_REPORT_ROOT)
@@ -565,8 +575,8 @@ def test_the_real_v2_report_reads_and_names_what_this_consumer_does_not_recomput
                for reason in verdict.blocking)
 
 
-def test_the_real_report_admits_the_versioned_boundary_and_refuses_the_unversioned(real_report):
-    reference, report = real_report
+def test_the_real_report_admits_the_versioned_boundary_and_refuses_the_unversioned(replay_real_report):
+    reference, report = replay_real_report
     selected = [(item["unit"], item["format"]) for item in report["reference"]["selected_rows"]]
     assert sorted({fmt for _, fmt in selected}) == list(REAL_FORMATS)
     unversioned = _real_refusals(reference, report, None, selected)
@@ -595,8 +605,8 @@ def test_the_real_report_admits_the_versioned_boundary_and_refuses_the_unversion
                for r in versioned)
 
 
-def test_the_real_report_prices_every_pact_format_in_its_route_classes(real_report):
-    reference, report = real_report
+def test_the_real_report_prices_every_pact_format_in_its_route_classes(replay_real_report):
+    reference, report = replay_real_report
     units = [item["unit"] for item in report["reference"]["selected_rows"]]
     rows = [(unit, fmt) for unit in units for fmt in REAL_FORMATS]
     reasons = _real_refusals(reference, report, BOUNDARY_V1, rows)

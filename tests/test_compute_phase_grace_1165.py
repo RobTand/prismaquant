@@ -61,7 +61,7 @@ FIXTURE_CEILINGS = (_ceiling("chain-roll", 400.0),
                     _ceiling("spill-capture", 500.0))
 
 
-def _dispatch(tmp_path, monkeypatch, capsys, *, replay_mode, ceilings,
+def _dispatch(tmp_path, monkeypatch, *, replay_mode, ceilings,
               extra=()):
     (dispatch, _bound, _receipt, manifest, records, receipt_path,
      out) = _dispatch_prepared(tmp_path, monkeypatch, replay_mode=replay_mode)
@@ -73,9 +73,16 @@ def _dispatch(tmp_path, monkeypatch, capsys, *, replay_mode, ceilings,
          "--adjoint-receipt", str(receipt_path), *extra], _gateway=gateway,
         # No checkpoint behind the fixture; coverage has its own tests.
         _coverage=lambda rows: [])
-    assert code == 0, capsys.readouterr().err
+    assert code == 0
     (row,) = gateway.submitted
     return dispatch, manifest, row["row"]
+
+
+@pytest.fixture(scope="module")
+def dispatched_spill(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as patch:
+        return _dispatch(tmp_path_factory.mktemp("compute-grace-spill"), patch,
+                         replay_mode="spill", ceilings=FIXTURE_CEILINGS)
 
 
 def _graces(argv):
@@ -97,7 +104,6 @@ def _read_term(dispatch, phase_bytes):
     """W + ceil(bytes / floor): the fixture dispatch has one row, so the
     built-in one-reader floor applies."""
 
-    env = json.loads(Path(dispatch.SPEC_PATH).read_text()).get("env") or {}
     floor = dispatch.LOAD_PHASE_FLOOR_ONE_READER["floor_bytes_per_s"]
     return -(-phase_bytes // floor)
 
@@ -105,13 +111,10 @@ def _read_term(dispatch, phase_bytes):
 # -- red: the defect, at the dispatcher ------------------------------------
 
 
-def test_chain_roll_and_spill_capture_graces_cover_their_pass(
-        tmp_path, monkeypatch, capsys):
+def test_chain_roll_and_spill_capture_graces_cover_their_pass(dispatched_spill):
     """Every chain-*-bound and spill-p* grace is at least its read term plus
     its units at the measured seconds per unit."""
-    dispatch, manifest, argv = _dispatch(
-        tmp_path, monkeypatch, capsys, replay_mode="spill",
-        ceilings=FIXTURE_CEILINGS)
+    dispatch, manifest, argv = dispatched_spill
     graces, plan = _graces(argv), _plan(manifest)
     n_probes = manifest["annotations"]["n_probes"]
     unit_s = {doc["kind"]: doc["unit_s"] for doc in FIXTURE_CEILINGS}
@@ -138,12 +141,10 @@ def test_chain_roll_and_spill_capture_graces_cover_their_pass(
             f"{name} carries no compute grace stamp")
 
 
-def test_spill_window_replays_carry_their_pass(tmp_path, monkeypatch, capsys):
+def test_spill_window_replays_carry_their_pass(dispatched_spill):
     """A spill row replays windows 1 and later under their render phase: the
     replay is unmeasured, so the grace adds the blanket and says so."""
-    dispatch, manifest, argv = _dispatch(
-        tmp_path, monkeypatch, capsys, replay_mode="spill",
-        ceilings=FIXTURE_CEILINGS)
+    dispatch, manifest, argv = dispatched_spill
     graces, plan = _graces(argv), _plan(manifest)
     replays = [name for name in plan if name.startswith("render-")
                and int(name.split("-")[1]) >= 1]
@@ -167,9 +168,9 @@ def test_spill_window_replays_carry_their_pass(tmp_path, monkeypatch, capsys):
     assert "render-00" not in stamps
 
 
-def test_windowed_replays_carry_their_pass(tmp_path, monkeypatch, capsys):
+def test_windowed_replays_carry_their_pass(tmp_path, monkeypatch):
     dispatch, manifest, argv = _dispatch(
-        tmp_path, monkeypatch, capsys, replay_mode=None,
+        tmp_path, monkeypatch, replay_mode=None,
         ceilings=FIXTURE_CEILINGS)
     graces, plan = _graces(argv), _plan(manifest)
     replays = [name for name in plan if name.startswith("replay-")]
@@ -183,11 +184,11 @@ def test_windowed_replays_carry_their_pass(tmp_path, monkeypatch, capsys):
 
 
 def test_a_row_outside_the_measured_scope_takes_the_blanket_and_says_why(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch):
     ceilings = (_ceiling("chain-roll", 400.0, equal={"n_probes": 99}),
                 _ceiling("spill-capture", 500.0, tag="some-other-class"))
     dispatch, manifest, argv = _dispatch(
-        tmp_path, monkeypatch, capsys, replay_mode="spill", ceilings=ceilings)
+        tmp_path, monkeypatch, replay_mode="spill", ceilings=ceilings)
     graces, plan = _graces(argv), _plan(manifest)
     blanket = dispatch.HEAD_PROGRESS_GRACE_S
     bound = next(name for name in plan if name.endswith("-bound"))
@@ -208,13 +209,8 @@ def test_a_row_outside_the_measured_scope_takes_the_blanket_and_says_why(
 # -- the derivation, pinned ------------------------------------------------
 
 
-def test_no_compute_phase_carries_the_load_bound_alone(
-        tmp_path, monkeypatch, capsys):
-    import dispatch_joint_quanta as dispatch
-
-    _dispatch_module, _manifest, argv = _dispatch(
-        tmp_path, monkeypatch, capsys, replay_mode="spill",
-        ceilings=FIXTURE_CEILINGS)
+def test_no_compute_phase_carries_the_load_bound_alone(dispatched_spill):
+    dispatch, _manifest, argv = dispatched_spill
     stamps = _stamps(argv)
     loads = [stamp["phase"] for stamp in stamps
              if stamp.get("schema") == LOAD_STAMP]
@@ -234,12 +230,12 @@ def test_no_compute_phase_carries_the_load_bound_alone(
 
 
 def test_a_compute_ceiling_file_replaces_the_built_in_of_its_kind(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch):
     document = _ceiling("chain-roll", 7.0)
     path = tmp_path / "chain-roll-ceiling.json"
     path.write_text(json.dumps(document))
     dispatch, manifest, argv = _dispatch(
-        tmp_path, monkeypatch, capsys, replay_mode="spill",
+        tmp_path, monkeypatch, replay_mode="spill",
         ceilings=FIXTURE_CEILINGS, extra=("--compute-ceiling", str(path)))
     stamps = _stamps(argv)
     bound = next(stamp for stamp in stamps

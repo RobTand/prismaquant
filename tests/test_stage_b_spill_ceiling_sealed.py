@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -82,6 +83,7 @@ def _layer44_targets():
     return targets
 
 
+@cache
 def _layer44_geometry():
     """The refused quantum's geometry through the seal's own functions.
 
@@ -266,9 +268,9 @@ def test_a_sealed_bound_refuses_edits_and_foreign_launches():
         spill_mod.check_spill_bound({**bound, "block": 256})
     live = dict(capture_batch=4, element_dtype="bfloat16", ceiling=NEED)
     assert spill_mod.require_sealed_spill_bound(bound, geometry, **live) == BLOCK
+    targets = _layer44_targets()
     other = spill_mod.spill_geometry(
-        _layer44_targets(), [tuple(_layer44_targets())],
-        pending=set(_layer44_targets()),
+        targets, [tuple(targets)], pending=set(targets),
         batch_tokens=spill_mod.spill_capture_batch_tokens(
             512, 512, probe_microbatch=1, capture_batch=4),
         n_probes=4, element_size=2, experts_per_token=TOP_K)
