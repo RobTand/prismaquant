@@ -5,15 +5,18 @@ import hashlib
 import io
 import json
 import tarfile
+from types import SimpleNamespace
 
 import pytest
 
-from prismaquant.native_row_admission import admit_native_rows, load_measured_runtime_table
-
 from prismaquant.measured_runtime_prices import (
-    RuntimePriceError, identity_sha256,
-    parse_runtime_context,
+    MeasuredRuntimeRow, OperatorMeasurement, RuntimeBinding, RuntimePriceError,
+    RuntimeResources, build_runtime_resources, identity_sha256,
+    parse_measured_runtime_table, parse_runtime_context,
 )
+from prismaquant.native_operator_panel import operator_route_identity
+from prismaquant.native_row_admission import admit_native_rows
+from prismaquant.runtime_provenance import ArtifactReader, admit_fixed_resources, load_runtime_relation
 
 
 def context_payload():
@@ -33,18 +36,6 @@ def context_payload():
 def test_relation_context_keeps_a_distinct_derivation_identity():
     payload = context_payload()
     assert parse_runtime_context(payload).as_dict() == payload
-
-from types import SimpleNamespace
-from prismaquant.runtime_provenance import (
-    ArtifactReader, admit_fixed_resources, load_runtime_relation,
-)
-from prismaquant.measured_runtime_prices import (
-    RuntimeBinding, RuntimeResources, OperatorMeasurement, MeasuredRuntimeRow,
-    build_runtime_resources, parse_measured_runtime_table,
-)
-from prismaquant.native_operator_panel import operator_route_identity
-from test_native_operator_panel import joined, receipt_fixture
-from test_measured_runtime_prices import payload
 
 
 class Evidence:
@@ -66,37 +57,48 @@ class Evidence:
         reference.update(self.put(reference["path"], value))
 
 
-@pytest.fixture
-def relation_fixture(tmp_path):
-    evidence = Evidence(tmp_path)
-    context = context_payload()
-    manifest = evidence.put("image-manifest.json", {"schemaVersion": 2,
-        "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
-        "config": {"digest": "sha256:" + "8" * 64}})
-    image = "example.invalid/runtime@sha256:" + manifest["sha256"]
-    context["serving_context"]["runtime_image"] = image
-    image_id = "sha256:" + "8" * 64
-    served_artifact = tmp_path / "served-artifact"
-    served_artifact.mkdir()
-    (served_artifact / "tessera_serving_manifest.json").write_text(json.dumps(
-        {"modules": {"synthetic-module": {"family": "TESSERA_BF16"}}}))
-    config = evidence.put("config.json", {"runtime_image": image, "engine_args": {}, "environment": {},
-        "artifact": {"path": str(served_artifact), "scope": "synthetic served artifact"}})
-    package_files = {name: {"sha256": hashlib.sha256(name.encode()).hexdigest(), "bytes": len(name)}
-                     for name in ("__init__.py", "cached_unit.py", "serving/runtime_contract.json")}
-    source_files = {name: name.encode() for name in package_files}
+@pytest.fixture(scope="module")
+def runtime_sources(tmp_path_factory):
+    evidence = Evidence(tmp_path_factory.mktemp("runtime-sources"))
+    files = {name: name.encode() for name in ("__init__.py", "cached_unit.py", "serving/runtime_contract.json")}
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
-        for name, raw in dict(source_files, **{"_dev/example.py": b"synthetic development source"}).items():
+        for name, raw in dict(files, **{"_dev/example.py": b"synthetic development source"}).items():
             info = tarfile.TarInfo("src/tessera/" + name)
             info.size = len(raw)
             archive.addfile(info, io.BytesIO(raw))
     archive_ref = evidence.raw("plugin.tar", buffer.getvalue())
-    installed_digest = hashlib.sha256()
-    for name, raw in sorted(source_files.items()):
-        if name.endswith(".py"):
-            installed_digest.update(name.encode() + b"\0" + raw + b"\0")
-    installed_sha256 = installed_digest.hexdigest()
+    package_files = {name: {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+                     for name, raw in files.items()}
+    installed_sha256 = hashlib.sha256(b"".join(
+        name.encode() + b"\0" + raw + b"\0"
+        for name, raw in sorted(files.items()) if name.endswith(".py"))).hexdigest()
+    observers = {name: (
+        evidence.raw(name + "-observer.so", (name + " observer bytes").encode()),
+        evidence.raw(name + "-observer.cpp", b"synthetic collector source"),
+        evidence.raw(name + "-harness.py", b"synthetic harness source"),
+        evidence.raw(name + "-analysis.py", b"synthetic analysis source"),
+    ) for name in ("native", "engine")}
+    return archive_ref, package_files, installed_sha256, observers
+
+
+@pytest.fixture
+def relation_fixture(tmp_path, runtime_sources):
+    evidence = Evidence(tmp_path)
+    context = context_payload()
+    archive_ref, package_files, installed_sha256, observers = copy.deepcopy(runtime_sources)
+    image_id = "sha256:" + "8" * 64
+    manifest = evidence.put("image-manifest.json", {"schemaVersion": 2,
+        "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+        "config": {"digest": image_id}})
+    image = "example.invalid/runtime@sha256:" + manifest["sha256"]
+    context["serving_context"]["runtime_image"] = image
+    served_artifact = tmp_path / "served-artifact"
+    served_artifact.mkdir()
+    evidence.put(served_artifact / "tessera_serving_manifest.json",
+                 {"modules": {"synthetic-module": {"family": "TESSERA_BF16"}}})
+    config = evidence.put("config.json", {"runtime_image": image, "engine_args": {}, "environment": {},
+        "artifact": {"path": str(served_artifact), "scope": "synthetic served artifact"}})
     installation = {"registry_base": image, "launcher_declared_image_id": image_id, "core_manifest_sha256": "1" * 64,
                     "core_files_unchanged": 42, "plugin_files": package_files, "plugin_source_commit": "2" * 40,
                     "plugin_archive_sha256": archive_ref["sha256"], "plugin_entrypoints": {"tessera": "tessera.serving:register"}}
@@ -111,11 +113,8 @@ def relation_fixture(tmp_path):
     post_package = evidence.put("package.json", package)
     runs = {}
     for name, scope in (("native", "native_operator"), ("engine", "full_engine")):
-        binary = evidence.raw(name + "-observer.so", (name + " observer bytes").encode())
-        source = evidence.raw(name + "-observer.cpp", b"synthetic collector source")
+        binary, source, harness, analysis = observers[name]
         build = evidence.put(name + "-build.json", {"source_sha256": source["sha256"], "output_sha256": binary["sha256"]})
-        harness = evidence.raw(name + "-harness.py", b"synthetic harness source")
-        analysis = evidence.raw(name + "-analysis.py", b"synthetic analysis source")
         loaded_path = "/measurement/" + name + "-observer.so"
         base = {"schema": "tessera.native_dense_runtime.v1", "image": image,
                 "execution": {"mode": "resident", "execution_mode": "eager", "tensor_parallel": 1},
@@ -287,9 +286,11 @@ def test_relation_keeps_original_preflight_envelope(relation_fixture):
 
 
 @pytest.fixture
-def native_intake(relation_fixture, joined):
+def native_intake(relation_fixture, dense_panel_inputs):
+    from prismaquant.native_operator_panel import freeze_native_panel
+
     evidence, relation, context = relation_fixture
-    inputs, preflight, joint = joined
+    inputs, preflight, joint = copy.deepcopy(dense_panel_inputs)
     raw = evidence.get(relation["runs"]["native"]["runtime"])
     inputs["runtime_image"] = raw["image"]
     source_tree_sha = relation_load(relation_fixture)["runs"]["native"]["common"]["producer_source_tree_sha256"]
@@ -299,10 +300,26 @@ def native_intake(relation_fixture, joined):
     evidence.replace(relation["runs"]["native"]["runtime"], raw)
     preflight["runtime"] = raw
     preflight["runtime_sha256"] = identity_sha256(raw)
-    panel, receipt, trace = receipt_fixture(joined, complete=True)
+    panel = freeze_native_panel(inputs, preflight, joint, cost_sha256="4" * 64)
     route_identity = operator_route_identity(panel["phases"]["prefill"]["expected_route"])
-    trace["capture"]["collector_library_sha256"] = raw["resource_collector"]["library_sha256"]
-    receipt["resources"]["trace_sha256"] = identity_sha256(trace)
+    trace = {"fixture": "trace", "capture": {
+        "collector_library_sha256": raw["resource_collector"]["library_sha256"]}}
+    numerics = {"status": "passed", "finite": True, "max_normalized_error": .5, **inputs["numerics"]}
+    phases = {phase: {**values, "route": {**preflight["operator"]["declared_route"],
+                       "state": "served", "reason": None, "shape": "M1:N4:K4"},
+                       "numerics": numerics, "qdq_numerics": numerics,
+                       "measurement": {"method": "cuda_events", "sample_unit": "single_apply",
+                                       "samples_ms": [3., 1., 2.], "warmup_iterations": 4}}
+              for phase, values in inputs["phases"].items()}
+    bound = {"status": "complete_operator_bound", "composition": "sum_of_independent_peaks_including_output",
+             "full_model_fixed_resources_complete": False, "peak_scratch_bytes": 128,
+             "external_native_peak_bytes": 64, "torch_peak_increment_bytes": 64}
+    receipt = {"schema": "tessera.native_dense_operator_receipt.v1", "status": "timing_admissible",
+               "panel": panel, "panel_sha256": identity_sha256(panel), "operator": preflight["operator"],
+               "runtime": raw, "runtime_sha256": preflight["runtime_sha256"], "phases": phases,
+               "resources": {"status": "complete_operator_bound", "resident_bytes": 64,
+                             "trace_sha256": identity_sha256(trace),
+                             "phases": {phase: {"bound": bound} for phase in phases}}}
     context.update(prompt_tokens=1, source_sha256=panel["source_sha256"],
                    calibration_sha256=panel["calibration_sha256"],
                    runtime_sha256=identity_sha256(relation),
@@ -322,6 +339,60 @@ def native_intake(relation_fixture, joined):
         native_receipt_bindings=[{"unit": row.unit, "format": row.fmt, "run_id": "native",
             "panel": panel_ref, "receipt": receipt_ref, "memory_trace": trace_ref}])
     return evidence, table, relation_load(relation_fixture)
+
+
+@pytest.fixture(scope="module")
+def dense_panel_inputs():
+    import torch
+    from prismaquant.cost_stage_checkpoint import canonical_json_sha256
+    from prismaquant.joint_aura import arithmetic_identity
+    from prismaquant.joint_aura_rows import make_joint_aura_entry
+    from prismaquant.native_operator_panel import EXECUTION, INPUT_SCHEMA
+    from prismaquant.production_weight_cache import _cb_cache_tensor_identity
+    from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA
+
+    label, unit, fmt = "panel-fixture", "fixture.dense", "TESSERA_BF16_K1_R1792"
+    shard = hashlib.sha256(label.encode()).hexdigest()
+    content = {"config": {"fixture": True}, "weight_map": {"fixture.weight": "fixture.weight"},
+               "shards": [{"path": f"/fixture/{label}.safetensors", "size": 1, "sha256": shard}]}
+    model = {"schema": STREAMED_MODEL_IDENTITY_SCHEMA, "source": label, "resolved_commit": None,
+             "content_sha256": canonical_json_sha256(content, where="fixture streamed model identity"), **content}
+    weight = _cb_cache_tensor_identity(torch.arange(16, dtype=torch.bfloat16).reshape(4, 4))
+    tensor = _cb_cache_tensor_identity(torch.ones(1, 4, dtype=torch.bfloat16))
+    activation = {"schema": "prismaquant.joint_aura.activation.v1", "quantizes_input": False,
+                  "activation_max_abs": None, "input_global_scale": None, "clip_enabled": False}
+    arithmetic = arithmetic_identity(torch.bfloat16)
+    request = dict(n_probes=3, seed_base=7, token_scope="causal", distribution="rademacher",
+                   normalization="global_kl_fisher", temperature=1.0)
+    probe = {"schema": "prismaquant.joint_aura.probes.v2", "source_model": model,
+             "calibration_sha256": "1" * 64, "calibration_shape": [1, 4], "calibration_dtype": "torch.int64",
+             "producer_source_sha256": "2" * 64, "arithmetic": arithmetic, **request}
+    joint = {"schema": "prismaquant.joint_aura.operator.v2", "qname": unit, "format": fmt,
+             "source_weight": weight, "rendered_weight": weight, "activation": activation,
+             "arithmetic": arithmetic, "probe_identity_sha256": identity_sha256(probe)}
+    row = make_joint_aura_entry(operator_identity=joint, probe_identity=probe, signed_components=[
+        {"weight": v, "activation": 0., "mixed": 0., "total": v} for v in (.1, -.2, .3)])
+    wire = {"blob_sha256": "3" * 64, "blob_bytes": 42, "record": {"fixture": "wire-record"}}
+    route = {"kind": "dense", "policy": "TESSERA_BF16:resident", "symbol": "torch.mm",
+             "decoder": "fixture-window", "contract": "bf16_unquantized"}
+    inputs = {"schema": INPUT_SCHEMA, "unit": unit, "format": fmt, "shape": [4, 4],
+              "source_weight": weight, "rendered_weight": weight, "activation": activation,
+              "calibration": {"calibration_sha256": "1" * 64, "shape": [1, 4], "dtype": "torch.int64"},
+              "wire": wire, "numerics": {"atol": .015625, "rtol": 0.0},
+              "numerics_derivation": {"schema": "prismaquant.native_gemm_tolerance.v1",
+                                      "scope": "gemm_output_only", "k": 4},
+              "activation_quantizer_attestation": None,
+              "probe_request": {**request, "source_model": label, "source_shards": {label + ".safetensors": shard}},
+              "phases": {phase: {"m": 1, "input": tensor, "reference_qdq": tensor, "reference_output": tensor}
+                         for phase in ("prefill", "decode")}}
+    native = {"source_weight": weight, "rendered_weight": weight, "input_global_scale": None,
+              "clip_enabled": False, "wire_sha256": wire["blob_sha256"], "native_tensors": {"fixture": weight},
+              "scheme": {"fixture": True}, "declared_route": route, "activation_contract": "bf16_unquantized"}
+    preflight = {"schema": "tessera.native_dense_preflight.v1", "status": "untimed_preparation",
+                 "operator": native, "runtime": {"execution": dict(EXECUTION)},
+                 "native_tensors_sha256": identity_sha256(native["native_tensors"]),
+                 "scheme_sha256": identity_sha256(native["scheme"])}
+    return inputs, preflight, row
 
 
 def test_native_rows_reuse_original_same_run_numerical_and_resource_gates(native_intake):
@@ -368,11 +439,30 @@ def test_native_rows_refuse_cross_run_relabel_or_scope_drift(native_intake, muta
         admit_native_rows(table, relation)
 
 
-def test_v2_parsing_cannot_supply_unadmitted_allocation_resources(payload):
-    payload["schema"] = "prismaquant.measured_runtime_prices.v2"
-    payload["context"].update(schema="prismaquant.measured_runtime_context.v2",
-        runtime_identity_kind="prismaquant.runtime_provenance_relation.v1")
-    payload.update(runtime_provenance={"path": "relation.json", "sha256": "1" * 64}, native_receipt_bindings=[])
+def test_v2_parsing_cannot_supply_unadmitted_allocation_resources():
+    context = context_payload()
+    sha = "a" * 64
+    routes = {"W4A4": "synthetic-w4a4", "W4A16": "synthetic-w4a16"}
+    context.update(runtime_sha256=sha, source_sha256=sha, calibration_sha256=sha,
+                   prompt_tokens=1024, operator_routes={"layer": routes})
+    resources = dict(prefill_ms=2.0, decode_ms=None, serialized_bytes=100, resident_bytes=200,
+                     peak_scratch_bytes=40, activation_bytes=80, kv_bytes=0)
+    receipt = {"receipt_path": "synthetic-receipt.txt", "receipt_sha256": hashlib.sha256(
+        b"Synthetic CPU test fixture, NOT measured GPU evidence.\n").hexdigest()}
+    rows = [{"unit": "layer", "format": fmt,
+             "binding": {"member_formats": {"layer": fmt}, "member_operator_identity_sha256": {"layer": digest},
+                         "member_shapes": {"layer": [8, 16]}, "operator_route": routes[fmt]},
+             "resources": dict(resources, prefill_ms=time),
+             "prefill": {"method": "cuda_events", "samples_ms": [time - 1, time, time + 1],
+                         "warmup_iterations": 3, **receipt}, "decode": None}
+            for fmt, time, digest in (("W4A4", 2.0, sha), ("W4A16", 6.0, "b" * 64))]
+    payload = {"schema": "prismaquant.measured_runtime_prices.v2", "table_id": "synthetic-only",
+               "status": "proposal_data", "composition": "sequential_operator_sum", "context": context,
+               "cost_sha256": sha, "measured_at": "2026-09-04T00:00:00Z", "valid_until": "2026-09-06T00:00:00Z",
+               "fixed_assignment": {"lm_head": "BF16"}, "fixed_resources": dict(
+                   resources, prefill_ms=0.0, serialized_bytes=800, resident_bytes=1600, activation_bytes=160, kv_bytes=400),
+               **{"fixed_resources_" + key: value for key, value in receipt.items()},
+               "rows": rows, "runtime_provenance": {"path": "relation.json", "sha256": "1" * 64}, "native_receipt_bindings": []}
     table = parse_measured_runtime_table(payload, expected_context=parse_runtime_context(payload["context"]),
         expected_cost_sha256=payload["cost_sha256"], now=datetime(2026, 9, 5, tzinfo=timezone.utc))
     assert table.as_dict()["schema"] == payload["schema"]
@@ -460,14 +550,7 @@ def _repoint_image(evidence, relation, context):
 
 
 def _index_relation_fixture(fixture):
-    """Re-point the concrete fixture at an index pinning the same config.
-
-    The platform manifest carries the fixture's config digest; the index
-    carries the platform manifest (arm64) beside an unrelated amd64 entry.
-    Every image reference the runs bind -- configuration, base image,
-    declaration, installation -- moves to the index digest, the way a real
-    multi-arch pull names the index.
-    """
+    """Keep manifest and config IDs distinct within a multi-platform image index."""
     evidence, relation, context = fixture
     platform = evidence.put("image-platform-manifest.json", {
         "schemaVersion": 2,
@@ -504,13 +587,7 @@ def _set_local_id(evidence, relation, local_id):
 
 @pytest.mark.parametrize("local_id", ["config", "index", "platform"])
 def test_image_index_admits_every_honest_container_id(relation_fixture, local_id):
-    """PrismaQuant #723: the pin names what was pulled, the runs name what ran.
-
-    The attested serving image is an OCI index; the loader binds the pinned
-    index digest, resolves the platform manifest for the entry it carries,
-    and records the index digest, the platform digest and the config digest
-    together. A run may then report any of the three as its container ID.
-    """
+    """#723 allows a registry pin to name the index while the run names the selected image."""
     evidence, relation, _ = _index_relation_fixture(relation_fixture)
     identities = {
         "config": "sha256:" + "8" * 64,
@@ -643,11 +720,6 @@ def test_relation_checks_device_and_execution_against_context(relation_fixture, 
         relation_load(relation_fixture)
 
 
-# --------------------------------------------------------------------------- #
-# The three shapes a real Tessera run has and the synthetic fixture did not.
-# Each is the producer's own spelling, read off the #399 Qwen3-0.6B full-engine
-# capture and the frozen d403cc5a31 producer tree; the loader refused all three.
-# --------------------------------------------------------------------------- #
 
 def _records(evidence, relation):
     """Every run's image-declaration record, with a writer back to evidence."""
@@ -658,13 +730,7 @@ def _records(evidence, relation):
 
 
 def test_relation_reads_the_gated_reference_not_tesseras_packaged_pin(relation_fixture):
-    """A lane image is `required`; `pinned` names Tessera's packaged default.
-
-    `serving/runtime_image.resolve` sets `required = requested` and
-    `reason = "explicit_digest"` whenever the requested repository is not the
-    pinned one, which is every artifact served out of a lane image. The
-    #399 capture records exactly that, and reading `pinned` refused it.
-    """
+    """#399 selects the lane image through required and still records the packaged default in pinned."""
     evidence, relation, _ = relation_fixture
     image = None
     for run, raw, record in _records(evidence, relation):
@@ -709,12 +775,7 @@ def test_full_engine_binds_its_configuration_without_a_launcher_selection(relati
 ])
 def test_a_run_without_its_own_configuration_still_needs_the_launcher_selection(
         relation_fixture, run_id, field, value):
-    """Dropping `selection` is admissible only where another binding exists.
-
-    The native record has no configuration of its own, so its launcher stamp
-    is the only one; the full-engine record keeps its own binding and a
-    disagreeing one is still refused.
-    """
+    """A raw run without a configuration digest still requires the launcher's selection."""
     evidence, relation, _ = relation_fixture
     run = relation["runs"][run_id]
     raw = evidence.get(run["runtime"])
@@ -761,13 +822,7 @@ def _refresh_embedded_package(evidence, relation):
 
 
 def test_a_source_tree_install_binds_through_its_recomputed_source_identity(relation_fixture):
-    """`full_engine_plugin_install.py` declares no archive digest.
-
-    It seals the tree as a SHA-256 over `{member: sha256}` for the build
-    metadata plus every file under `src/`, and records the count. Requiring
-    `plugin_archive_sha256` refused every source-tree install, which is how
-    the #399 capture and every native run beside it are installed.
-    """
+    """Bind a source-tree install to the recomputed source identity it declares."""
     evidence, relation, _ = relation_fixture
     computed, count = _as_source_tree_install(evidence, relation)
     admitted = relation_load(relation_fixture)
@@ -805,8 +860,7 @@ ROUTE_LIBRARY = "/cache/extensions/tessera_nvfp4_synthetic/tessera_nvfp4_synthet
 
 
 def _native_loads_route_library(evidence, relation):
-    """The native run loads a route-specific JIT library, as every fp4 cell of
-    2026-09-13 loaded ``tessera_nvfp4_84439e84….so`` (#570)."""
+    """Add the route-specific JIT library observed by the native FP4 run (#570)."""
     run = relation["runs"]["native"]
     raw = evidence.get(run["runtime"])
     raw["native_libraries"][ROUTE_LIBRARY] = "9" * 64
@@ -817,8 +871,7 @@ def _native_loads_route_library(evidence, relation):
 
 
 def _full_engine_run_loading_route_library(evidence, relation, name):
-    """A full-engine observation equal to ``engine`` in every common coordinate
-    (image, GPU, package, contract, core, plugin) that also loaded the library."""
+    """Copy the same engine observation and add its route-specific library."""
     run = copy.deepcopy(relation["runs"]["engine"])
     raw = evidence.get(run["runtime"])
     raw["base"]["native_libraries"][ROUTE_LIBRARY] = "9" * 64
@@ -827,9 +880,7 @@ def _full_engine_run_loading_route_library(evidence, relation, name):
 
 
 def test_one_full_engine_run_that_loaded_the_route_library_binds_it(relation_fixture):
-    """#570 leg (b), option A: the coverage rule is satisfiable in the schema
-    as it stands. One full-engine serve whose artifact exercises the route
-    loads that route's library, and the native cell's bytes bind to it."""
+    """Admit one full-engine run that loaded all the native route libraries."""
     evidence, relation, _ = relation_fixture
     _native_loads_route_library(evidence, relation)
     relation["runs"]["engine"] = _full_engine_run_loading_route_library(evidence, relation, "engine")
@@ -848,25 +899,13 @@ def test_a_route_library_the_full_engine_run_never_loaded_refuses_by_name(relati
 
 
 def test_a_second_full_engine_run_cannot_supply_the_missing_coverage(relation_fixture):
-    """#570 leg (b), decided 2026-09-17: option B is refused as a design.
-
-    ``common`` (image, GPU, versions, arithmetic, package, contract, core
-    manifest, plugin files) is equal across every run by construction, so it
-    cannot tell two full-engine runs apart; what a second run would bring is a
-    library set no single serve produced, under a configuration the native
-    cell was not launched against. The relation keeps ONE full-engine
-    observation, so a native library either binds to the serve that priced the
-    table or is reported unbound -- even when another engine run, equal in
-    every common coordinate, did load those bytes."""
+    """The designated full-engine run must cover the route library by itself."""
     evidence, relation, _ = relation_fixture
     _native_loads_route_library(evidence, relation)
     relation["runs"]["engine2"] = _full_engine_run_loading_route_library(evidence, relation, "engine2")
     with pytest.raises(RuntimePriceError, match="full-engine observation coverage"):
         relation_load(relation_fixture)
-    # Naming the second run as THE full-engine run does not help either: the
-    # first is then an undeclared full-engine observation, and the relation
-    # refuses on the same rule rather than silently adopting whichever run
-    # happens to cover the library.
+    # Selecting the second run leaves an undeclared engine observation.
     relation["full_engine_run_id"] = "engine2"
     with pytest.raises(RuntimePriceError, match="full-engine observation coverage"):
         relation_load(relation_fixture)

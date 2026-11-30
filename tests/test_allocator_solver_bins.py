@@ -11,6 +11,7 @@ unit) — and the DP backtrack mirrors the forward charge exactly.
 from __future__ import annotations
 
 import itertools
+import operator
 import random
 
 import pytest
@@ -38,6 +39,10 @@ def test_dp_matches_bruteforce_on_toy_instances():
     n_units = 8
     n_params = 1000
     bits_menu = (4.0, 8.0, 16.0)
+    combinations = [
+        (sum(bits_menu[c] for c in combo) / n_units, combo)
+        for combo in itertools.product(range(3), repeat=n_units)
+    ]
     for _trial in range(20):
         stats = {}
         candidates = {}
@@ -65,14 +70,11 @@ def test_dp_matches_bruteforce_on_toy_instances():
         assert dp_bits <= target + 1e-9
 
         best = None
-        for combo in itertools.product(range(3), repeat=n_units):
-            avg_bits = sum(bits_menu[c] for c in combo) / n_units
+        losses = [tuple(c.predicted_dloss for c in choices) for choices in candidates.values()]
+        for avg_bits, combo in combinations:
             if avg_bits > target + 1e-9:
                 continue
-            total = sum(
-                candidates[f"u{i}"][c].predicted_dloss
-                for i, c in enumerate(combo)
-            )
+            total = sum(map(operator.getitem, losses, combo))
             if best is None or total < best:
                 best = total
         assert best is not None
