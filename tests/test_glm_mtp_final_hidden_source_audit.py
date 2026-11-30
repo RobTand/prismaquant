@@ -13,7 +13,6 @@ pytest.importorskip("transformers.models.glm5_next")
 from safetensors.torch import save_file
 
 from tests import test_glm_mtp_capture as fixture
-from tests.test_glm_mtp_capture import _torch_only_causal_conv1d  # noqa: F401
 
 
 def _sha(path):
@@ -81,17 +80,18 @@ def _publish(cli, inputs):
     return inputs
 
 
-@pytest.fixture
-def source_pair(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def source_pair(tmp_path_factory, request):
     from prismaquant import joint_cost_quantum
     from tools import glm_mtp_capture as cli
 
+    monkeypatch = pytest.MonkeyPatch()
+    request.addfinalizer(monkeypatch.undo)
+    fixture._torch_only_causal_conv1d.__wrapped__(monkeypatch)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
-    request = SimpleNamespace(param=torch.bfloat16)
-    a_root, b_root = tmp_path / "a", tmp_path / "b"
-    a_root.mkdir()
-    b_root.mkdir()
-    a = fixture.mtp_source.__wrapped__(request, a_root, monkeypatch)
+    dtype_case = SimpleNamespace(param=torch.bfloat16)
+    a_root = tmp_path_factory.mktemp("mtp-source-a")
+    b_root = tmp_path_factory.mktemp("mtp-source-b")
     original = fixture._build_tiny_model
 
     def changed_source():
@@ -100,9 +100,10 @@ def source_pair(tmp_path, monkeypatch):
             model.model.language_model.embed_tokens.weight[:, 0].add_(0.25)
         return model
 
-    with monkeypatch.context() as patch:
+    with torch.random.fork_rng(devices=[]), monkeypatch.context() as patch:
+        a = fixture.mtp_source.__wrapped__(dtype_case, a_root, monkeypatch)
         patch.setattr(fixture, "_build_tiny_model", changed_source)
-        b = fixture.mtp_source.__wrapped__(request, b_root, patch)
+        b = fixture.mtp_source.__wrapped__(dtype_case, b_root, patch)
     assert torch.equal(a.ids, b.ids)
     assert _sha(a.source / "model.safetensors") != _sha(b.source / "model.safetensors")
     a_manifest = json.loads(Path(a.capture["path"]).read_text())
@@ -130,14 +131,14 @@ def source_pair(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("dev", [False, True], ids=["certified", "dev"])
 @pytest.mark.parametrize("different", [False, True], ids=["same_source", "other_source"])
-def test_real_cli_final_hidden_source_policy(source_pair, monkeypatch, capsys, dev, different):
+def test_real_cli_final_hidden_source_policy(source_pair, tmp_path, monkeypatch, capsys, dev, different):
     pair = source_pair
-    current = pair.b
-    selected = pair.a if different else pair.b
+    current, selected = pair.b, pair.a if different else pair.b
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1" if dev else "0")
+    monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(tmp_path / "staging"))
     capsys.readouterr()
-    out = current.env.root / "audit-mtp-capture"
-    census = current.env.root / "audit-mtp-census.json"
+    out = tmp_path / "audit-mtp-capture"
+    census = tmp_path / "audit-mtp-census.json"
     argv = [
         "--phase", "capture", "--plan", str(current.plan_path),
         "--plan-sha256", _sha(current.plan_path),
@@ -195,8 +196,7 @@ def test_real_pricing_admits_source_before_prefetch(
     from prismaquant import glm_mtp_quantum
 
     pair = source_pair
-    current = pair.b
-    selected = pair.a if different else pair.b
+    current, selected = pair.b, pair.a if different else pair.b
     prefetched = []
 
     def after_admission(layer):
@@ -232,18 +232,17 @@ def test_pricing_calibration_stays_strict(source_pair, monkeypatch, dev):
     def unexpected_prefetch(layer):
         pytest.fail(f"prefetched layer {layer} before calibration admission")
 
-    current = source_pair.b
-    runner, data, config, calibration = _pricing_intake(current, current, unexpected_prefetch)
+    runner, data, config, calibration = _pricing_intake(source_pair.b, source_pair.b, unexpected_prefetch)
     calibration["calibration_sha256"] = "0" * 64
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1" if dev else "0")
     with pytest.raises(RuntimeError, match="another calibration draw"):
         glm_mtp_quantum.run_mtp_scope(
             runner, config=config, data=data, production_cache=None,
-            calibration_ids=current.env.ids, calibration=calibration,
+            calibration_ids=source_pair.b.env.ids, calibration=calibration,
             source_model={}, projection_backend=None, operator_windows={}, device_bytes=1)
 
 
-def test_same_source_can_have_an_independent_canonical_capture(source_pair):
+def test_same_source_can_have_an_independent_canonical_capture(source_pair, tmp_path):
     from prismaquant import glm_mtp_capture as cap
     from prismaquant import tessera_calibration_cache as cc
 
@@ -255,7 +254,7 @@ def test_same_source_can_have_an_independent_canonical_capture(source_pair):
     rows = torch.randn(min(count, identity["max_act_rows"]), env.census["unit_shapes"][name][1],
                        generator=torch.Generator().manual_seed(43))
     capture = cc.publish_capture(
-        env.root / "independent-canonical", census_path=env.census_path, identity=identity,
+        tmp_path / "independent-canonical", census_path=env.census_path, identity=identity,
         acts={name: rows}, hessians={name: rows.T @ rows},
         counts=env.census["counts"], maxima=env.census["max_abs"])
     assert capture["sha256"] != current.plan["canonical_capture"]["sha256"]
