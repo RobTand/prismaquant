@@ -8,7 +8,6 @@ from __future__ import annotations
 import copy
 import json
 import pickle
-import sys
 
 from prismaquant import allocator
 from prismaquant.layer_config import load_assignment
@@ -53,26 +52,24 @@ def _inputs(tmp_path, monkeypatch):
                                         'provenance': {'cost_mode': 'aura'}}))
     # Source-header census is synthetic too: exercise the late
     # uniform-restamping path without real weights.
-    source_stats = {name: {**copy.deepcopy(probe['stats'][name]), 'source_dtype': 'bf16'}
+    source_stats = {name: {**probe['stats'][name], 'source_dtype': 'bf16'}
                     for name in (VISION, MERGER)}
     monkeypatch.setattr(allocator, 'discover_visual_linear_stats_from_source',
                         lambda _model, **_kwargs: copy.deepcopy(source_stats))
-    monkeypatch.setattr(sys, 'argv', [
-        'allocator', '--probe', str(probe_path), '--costs', str(cost_path),
+    return [
+        '--probe', str(probe_path), '--costs', str(cost_path),
         '--formats', ','.join(FORMATS), '--target-bits', '16', '--pareto-targets', '16',
         '--bit-precision', '0.1', '--layer-config', str(tmp_path / 'layer.json'),
         '--pareto-csv', str(tmp_path / 'pareto.csv'),
         '--no-fused-aggregation', '--no-packed-aggregation', '--visual-format', 'BF16',
         '--bit-attribution-json', str(tmp_path / 'attribution.json'),
         '--bit-attribution-csv', str(tmp_path / 'attribution.csv'),
-    ])
-    return tmp_path / 'layer.json', probe
+    ]
 
 
 def test_explicit_uniform_mode_preserves_the_source_precision_control(tmp_path, monkeypatch):
-    output, _probe = _inputs(tmp_path, monkeypatch)
-    allocator.main()
-    assignment = load_assignment(output)
+    allocator.main(_inputs(tmp_path, monkeypatch))
+    assignment = load_assignment(tmp_path / 'layer.json')
     assert assignment[VISION] == assignment[MERGER] == 'BF16'
     attribution = json.loads((tmp_path / 'attribution.json').read_text())
     assert attribution['n_body_linears'] == 3
