@@ -1,6 +1,5 @@
 """The native reader smoke remains a control join, never CUDA admission."""
 import pytest
-import torch
 
 from prismaquant import source_generation as sg, tessera_calibration_cache as cc
 from test_held_producer_sdk5_smoke_2152 import reader_domain_case
@@ -9,11 +8,7 @@ from test_original_source_admission import (  # noqa: F401
     runtime_layout, nonqualifying_runtime,
 )
 
-@pytest.fixture(autouse=True)
-def _scope_cpu_seed(monkeypatch):
-    monkeypatch.setattr(torch, "manual_seed", torch.random.default_generator.manual_seed)
-    with torch.random.fork_rng(devices=[]):
-        yield
+pytestmark = pytest.mark.own_process
 
 
 def test_native_reader_smoke_cannot_issue_original_source_authority(authority_case):
