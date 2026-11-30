@@ -8,12 +8,41 @@ import pytest
 import torch
 
 import prismaquant.joint_adjoint_checkpoints as checkpoints
-from test_referenced_adjoint_checkpoint import _referenced, _tensors
-from test_stage_b_streamed_incoming_1143 import _Budget
+from prismaquant.streamed_boundary_artifacts import BOUNDARY_STORAGE_SCHEMA, StreamedBoundaryArtifacts
+
+
+def _tensors():
+    return {(0, 0): torch.arange(16, dtype=torch.float32).reshape(4, 4),
+            (1, 0): torch.full((2, 2), 3.0)}
+
+
+class _Budget:
+    def __init__(self, cap):
+        self.cap, self.held, self.peak = cap, 0, 0
+
+    def __call__(self, delta):
+        value = self.held + delta
+        if not 0 <= value <= self.cap:
+            raise RuntimeError("exact boundary tensor residency budget exceeded")
+        self.held = value
+        self.peak = max(self.peak, value)
 
 
 def _incoming(tmp_path):
-    space, owner, references, record = _referenced(tmp_path)
+    space = checkpoints.adjoint_space(tmp_path / "out")
+    owner = StreamedBoundaryArtifacts(dict(
+        schema=BOUNDARY_STORAGE_SCHEMA, directory=str(Path(space) / "exact-boundaries"),
+        max_resident_bytes=1 << 22, max_auxiliary_bytes=1 << 20,
+        max_artifact_bytes=1 << 24, prefetch_batches=2))
+    owner.bind({"fixture": "referenced-checkpoint"}, n_probes=2, published=False)
+    references = {key: owner.write(tensor, batch_index=key[1], boundary_index=5,
+                                   probe_index=key[0]) for key, tensor in _tensors().items()}
+    session = {"generation": owner.session["generation"], "kind": "adjoint_checkpoint",
+               "run_identity_sha256": owner.session["run_identity_sha256"]}
+    record = checkpoints.write_adjoint_checkpoint(
+        space, boundary=5, session=session, cotangents=references,
+        shared_adjoint={(0, 0): {"w": torch.zeros(2)}, (1, 0): {"w": torch.ones(3)}},
+        shared_pass={0: {"tag": "a"}}, owner=owner, referenced=True)
     incoming = checkpoints.CheckpointIncoming(record, n_probes=2, n_batches=1)
     return space, owner, references, record, incoming
 
@@ -50,14 +79,15 @@ def test_stream_head_has_no_activation_reads_or_sink_writes(tmp_path, monkeypatc
         checkpoints.checkpoint_cotangent_plane(record)[key]["name"]
         for key in [(0, 0), (1, 0)]]
     assert set(shared) == {(0, 0), (1, 0)} and passes[0] == {"tag": "a"}
+    expected = _tensors()
     for probe in range(2):
         budget = _Budget(128)
         with incoming.open(probe, max_resident_bytes=budget.cap,
                            residency_check=budget) as stream:
-            assert stream.layout((probe, 0)) == (tuple(_tensors()[probe, 0].shape), torch.float32)
+            assert stream.layout((probe, 0)) == (tuple(expected[probe, 0].shape), torch.float32)
             assert not reads
             (value,) = stream.take([(probe, 0)])
-            assert _raw(value) == _raw(_tensors()[probe, 0])
+            assert _raw(value) == _raw(expected[probe, 0])
             assert stream.telemetry["entries"] == 1
         assert budget.held == 0
         assert reads == [references[probe, 0].path]
