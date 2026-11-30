@@ -384,6 +384,7 @@ def test_a_checkpoint_with_no_config_is_refused_rather_than_assumed_dense(
 # ---------------------------------------------------------------------------
 # The driver arm
 # ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
 def _run_pipeline_text():
     from pathlib import Path
 
@@ -393,7 +394,7 @@ def _run_pipeline_text():
             / "run-pipeline.sh").read_text(encoding="utf-8")
 
 
-def test_the_driver_has_a_real_tessera_arm_that_names_tesseras_own_tools():
+def test_the_driver_has_a_real_tessera_arm_that_names_tesseras_own_tools(_run_pipeline_text):
     """`tessera` in the vocabulary is only honest if the driver can act on it.
 
     The arm NAMES Tessera's plan translator and exporter rather than copying
@@ -401,7 +402,7 @@ def test_the_driver_has_a_real_tessera_arm_that_names_tesseras_own_tools():
     drift apart, and the lane spec already uses this boundary for the serve
     script and the route census.
     """
-    text = _run_pipeline_text()
+    text = _run_pipeline_text
     assert 'if [[ "$EXPORT_CONTAINER" == "tessera" ]]; then' in text
     assert "python3 -m prismaquant.tessera_export_lane --model" in text
     # #1587: PrismaQuant writes the plan and the arm exports through the
@@ -415,11 +416,11 @@ def test_the_driver_has_a_real_tessera_arm_that_names_tesseras_own_tools():
             'if [[ "$EXPORT_CONTAINER" == "gguf" ]]; then')[0]
 
 
-def test_the_driver_declares_the_residency_knob_and_validates_it():
+def test_the_driver_declares_the_residency_knob_and_validates_it(_run_pipeline_text):
     """TESSERA_SERVE_MODE changes the footprint AND vLLM's compile-cache key,
     so it is declared rather than defaulted silently, and a third value is a
     refusal rather than a serve nobody receipted."""
-    text = _run_pipeline_text()
+    text = _run_pipeline_text
     assert ': "${TESSERA_SERVE_MODE:=resident}"' in text
     assert "resident|streamed) ;;" in text
 
