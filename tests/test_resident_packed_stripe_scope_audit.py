@@ -12,6 +12,10 @@ from safetensors.torch import save_file
 from prismaquant import build_production_cache as builder
 from prismaquant import production_weight_cache as pwc
 from prismaquant.model_profiles import DefaultProfile
+from test_packed_expert_hook_scope import (
+    FORMAT, LEVERS, MODULE_TOKEN_BUDGET, TwoLayerMoe,
+    all_tensor_qnames, digest, frozen_calib, frozen_state, run_arm,
+)
 from test_streaming_production_cache import NUM_LAYERS, VOCAB, ToyModel
 
 
@@ -153,15 +157,16 @@ def test_resident_format_menu_absent_include_preserves_complete_packed_scope(
     assert cache.metadata["requested_entries"] == len(cache.weights)
 
 
-@pytest.mark.parametrize("scope", ["assignment", "format-menu"])
-def test_packed_include_preserves_selected_render_numerics(scope):
-    from test_packed_expert_hook_scope import (
-        FORMAT, LEVERS, MODULE_TOKEN_BUDGET, TwoLayerMoe,
-        all_tensor_qnames, digest, frozen_calib, frozen_state, run_arm,
-    )
+@pytest.fixture(scope="module")
+def packed_reference():
+    with torch.random.fork_rng(devices=[]):
+        state, calib = frozen_state(), frozen_calib()
+        return state, calib, run_arm(state, calib, force_format=FORMAT)
 
-    state, calib = frozen_state(), frozen_calib()
-    reference = run_arm(state, calib, force_format=FORMAT)
+
+@pytest.mark.parametrize("scope", ["assignment", "format-menu"])
+def test_packed_include_preserves_selected_render_numerics(scope, packed_reference):
+    state, calib, reference = packed_reference
     selected = [name for name in all_tensor_qnames() if name.startswith("layers.1.")]
     model = TwoLayerMoe().eval()
     model.load_state_dict(state)
@@ -171,7 +176,7 @@ def test_packed_include_preserves_selected_render_numerics(scope):
         else {"render_assignment": {name: FORMAT for name in all_tensor_qnames()}}
     )
     pwc.fill_packed_expert_cache_entries(
-        cache, model, calib,
+        cache, model, calib.clone(),
         **render_scope,
         include_qnames=selected,
         levers=dict(LEVERS),

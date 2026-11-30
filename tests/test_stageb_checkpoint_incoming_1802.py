@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import cache
 
 import pytest
 import torch
 
-from prismaquant import aura_checkpoint_journal
+from prismaquant import aura_checkpoint_journal, aura_provenance
 import prismaquant.joint_adjoint_checkpoints as checkpoints
 import prismaquant.joint_cost_quantum as quantum
 import test_stageb_one_pass_spill as spill_fixture
@@ -19,13 +20,13 @@ def campaign(tmp_path_factory):
     # The reused routed fixture otherwise auto-selects CUDA on GPU workers.
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(spill_fixture, "_device", lambda: torch.device("cpu"))
-        return getattr(spill_fixture.campaign, "__wrapped__")(tmp_path_factory)
+        patch.setattr(aura_provenance, "producer_package_sha256",
+                      cache(aura_provenance.producer_package_sha256))
+        yield spill_fixture.campaign.__wrapped__(tmp_path_factory)
 
 
 @pytest.fixture(autouse=True)
 def _clear_journal(campaign):
-    for layer in (0, 1):
-        spill_fixture._clear_output(campaign, layer)
     yield
     for layer in (0, 1):
         spill_fixture._clear_output(campaign, layer)
@@ -35,8 +36,7 @@ def _enable(monkeypatch, mode=MODE):
     original = quantum.run_layer_quantum_core
 
     def launch(*args, **kwargs):
-        kwargs["execution"] = {
-            **kwargs["execution"], "checkpoint_incoming_mode": mode}
+        kwargs["execution"] = dict(kwargs["execution"], checkpoint_incoming_mode=mode)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(quantum, "run_layer_quantum_core", launch)
@@ -139,7 +139,6 @@ def test_same_binding_cost_journal_and_final_plane_bytes(campaign, monkeypatch, 
     monkeypatch.setattr(checkpoints.PlaneHostStaging, "held", capture_final)
     monkeypatch.setattr(checkpoints.PlaneHostStaging, "incoming", capture_incoming)
     monkeypatch.setattr(checkpoints.PlaneHostStaging, "store", capture_store)
-    spill_fixture._clear_output(campaign, layer)
     baseline, state = spill_fixture._quantum(campaign, monkeypatch, layer=layer, **launch_kwargs)
     assert not hasattr(state, "error"), repr(getattr(state, "error", None))
     baseline_evidence = spill_fixture._evidence(campaign, layer, baseline)
@@ -208,7 +207,6 @@ def test_same_binding_cost_journal_and_final_plane_bytes(campaign, monkeypatch, 
     assert restored[0] and len(restored[0]) < len(partial["costs"])
     assert plane_bytes(planes[-1]) == baseline_plane
     assert spill_fixture._evidence(campaign, layer, partial) == baseline_evidence
-    spill_fixture._clear_output(campaign, layer)
 
 
 @pytest.mark.parametrize("case", ["gpu", "staged", "executable", "capture_profile", "handoff"])

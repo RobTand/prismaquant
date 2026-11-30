@@ -9,7 +9,6 @@ records avoid model/GPU work; they establish no measured quality claim.
 from __future__ import annotations
 
 import json
-import os
 import shutil
 
 import pytest
@@ -54,16 +53,15 @@ def _run_tail(tmp_path, *, external, gate="measure"):
     text = SCRIPT.read_text()
     start = text.index("# [3c] AURA additivity report")
     tail = text[start:text.index("# [3d] Discovery-walker export gate", start)]
-    env = os.environ.copy()
-    env.update({key: str(value) for key, value in values.items()})
-    env.update({
+    values.update({
         "WORK_DIR": str(work), "MODEL_PATH": str(model), "COST_MODE": "aura",
         "COST_PATH_OVERRIDE": str(supplied) if external else "",
         "SELECTION_MODE": "surrogate", "AURA_ADDITIVITY_GATE": gate,
+        "PRISMAQUANT_DISABLE_RTN_COMPILE": "1",
         "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
         "NUMEXPR_NUM_THREADS": "1", "CUDA_VISIBLE_DEVICES": "",
     })
-    result = run_shell(tmp_path, paths + tail, env)
+    result = run_shell(tmp_path, paths + tail, values)
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert json.loads((artifacts / "layer_config.json").read_text()) == assignment
     return supplied, before, owned, artifacts

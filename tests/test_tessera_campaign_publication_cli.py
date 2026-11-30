@@ -33,20 +33,19 @@ FAMILY = "TESSERA_E4M3_K1"
 FMT = f"{FAMILY}_R1024"
 
 
-def _fixture(monkeypatch, tmp_path):
+def _fixture(monkeypatch):
     """Two priceable units, one round, no GPU and no real calibration."""
-    from prismaquant import model_profiles, tessera_campaign, tessera_render
+    from prismaquant import model_profiles, tessera_campaign
     from prismaquant.model_profiles import DefaultProfile
 
     model = torch.nn.Module()
     model.model = torch.nn.Module()
-    model.model.layers = torch.nn.ModuleList(
-        [torch.nn.Module(), torch.nn.Module()])
+    model.model.layers = torch.nn.ModuleList(torch.nn.Module() for _ in UNITS)
     generator = torch.Generator().manual_seed(186)
     for index in range(2):
-        linear = torch.nn.Linear(256, 32, bias=False, dtype=torch.bfloat16)
+        linear = torch.nn.Linear(256, 8, bias=False, dtype=torch.bfloat16)
         with torch.no_grad():
-            linear.weight.copy_(torch.randn(32, 256, generator=generator))
+            linear.weight.copy_(torch.randn(linear.weight.shape, generator=generator))
         model.model.layers[index].proj = linear
     rows = torch.randn(4, 256, generator=torch.Generator().manual_seed(183))
 
@@ -68,7 +67,7 @@ def _fixture(monkeypatch, tmp_path):
                             name: [SimpleNamespace(
                                 format_name=FMT, family=FAMILY,
                                 body_rate_q256=1024, bpp=4.0)] for name in targets})
-    return tessera_campaign, tessera_render
+    return tessera_campaign
 
 
 def _argv(tmp_path):
@@ -92,14 +91,14 @@ def _payload(tmp_path):
         return pickle.load(handle)
 
 
-def _batched(monkeypatch, campaign, render, seen):
+def _batched(monkeypatch, seen):
     """Force the batched adapter over two dense units.
 
     Which units may share a batch is `compatible_batches`' decision and
     `tests/test_tessera_campaign_batch.py` owns it. This test is about what
     the batched path does with a publisher, so the grouping is supplied.
     """
-    monkeypatch.setattr(render, "require_tessera_batch_encoder", lambda: None)
+    monkeypatch.setattr(tessera_render, "require_tessera_batch_encoder", lambda: None)
     monkeypatch.setattr(cell_measurement, "compatible_batches",
                         lambda pending, **_kwargs: [list(pending)])
 
@@ -110,7 +109,7 @@ def _batched(monkeypatch, campaign, render, seen):
             hessian_required=hessian_required)
             for weight, kwargs in zip(weights, activation_kwargs)]
 
-    monkeypatch.setattr(render, "encode_tessera_units", encode)
+    monkeypatch.setattr(tessera_render, "encode_tessera_units", encode)
 
 
 def _file_digests(root):
@@ -132,7 +131,7 @@ def _scalar_staged_campaign(tmp_path_factory):
     """
     root = tmp_path_factory.mktemp("scalar-staged-campaign")
     with pytest.MonkeyPatch.context() as patch:
-        campaign, _render = _fixture(patch, root)
+        campaign = _fixture(patch)
         assert campaign.main([
             *_argv(root), "--publication-overlap-bytes", str(1 << 20)]) == 0
     return root, _file_digests(root)
@@ -151,7 +150,8 @@ def _assert_staged_publication_matches_the_default(plain, staged):
     """The overlap A/B: same artifacts byte for byte, same prices, live stats."""
     from prismaquant.tessera_publication import SCHEMA
 
-    stats = _payload(staged)["provenance"]["publication_overlap"]
+    plain_payload, staged_payload = _payload(plain), _payload(staged)
+    stats = staged_payload["provenance"]["publication_overlap"]
     assert stats["schema"] == SCHEMA
     assert stats["budget_bytes"] == 1 << 20
     assert stats["failed"] is False
@@ -163,21 +163,21 @@ def _assert_staged_publication_matches_the_default(plain, staged):
     assert _artifacts(plain) == _artifacts(staged), (
         "the staged path published different bytes")
     for unit in UNITS:
-        for path in (plain, staged):
-            assert _payload(path)["costs"][unit][FMT]["output_mse_measured"]
+        costs = [payload["costs"][unit][FMT] for payload in (plain_payload, staged_payload)]
+        for row in costs:
+            assert row["output_mse_measured"]
         # Everything but the clock. ``encode_seconds`` is what the encode took
         # on the box, and the first arm in a process pays the runtime's
         # one-time first-use cost; it is not a price and this is not a
         # measurement of one.
-        rows = [{k: v for k, v in _payload(path)["costs"][unit][FMT].items()
-                 if k != "encode_seconds"} for path in (plain, staged)]
+        rows = [{k: v for k, v in row.items() if k != "encode_seconds"} for row in costs]
         assert rows[0] == rows[1]
 
 
 def test_the_scalar_staged_path_publishes_the_same_bytes_and_prices_as_the_default_path(
         monkeypatch, tmp_path, scalar_staged_campaign):
     plain = tmp_path / "plain"
-    campaign, _render = _fixture(monkeypatch, plain)
+    campaign = _fixture(monkeypatch)
     assert campaign.main(_argv(plain)) == 0
     assert _payload(plain)["provenance"]["publication_overlap"] is None, (
         "the default path must not report a publisher it did not build")
@@ -192,16 +192,15 @@ def test_the_batched_staged_path_publishes_the_same_bytes_and_prices_as_the_defa
         monkeypatch, tmp_path):
     seen: list[int] = []
     plain = tmp_path / "plain"
-    campaign, render = _fixture(monkeypatch, plain)
-    _batched(monkeypatch, campaign, render, seen)
+    campaign = _fixture(monkeypatch)
+    _batched(monkeypatch, seen)
     extra = ["--anchor-batch-size", "2"]
     assert campaign.main([*_argv(plain), *extra]) == 0
     assert _payload(plain)["provenance"]["publication_overlap"] is None, (
         "the default path must not report a publisher it did not build")
 
     staged = tmp_path / "staged"
-    campaign, render = _fixture(monkeypatch, staged)
-    _batched(monkeypatch, campaign, render, seen)
+    campaign = _fixture(monkeypatch)
     assert campaign.main([
         *_argv(staged), *extra, "--publication-overlap-bytes", str(1 << 20)]) == 0
 
@@ -240,7 +239,7 @@ def test_a_publication_failure_stops_the_action_instead_of_being_absorbed(
     from prismaquant.cost_stage_checkpoint import unit_path
     from prismaquant.tessera_publication import PublicationError
 
-    campaign, _render = _fixture(monkeypatch, tmp_path)
+    campaign = _fixture(monkeypatch)
     real_save = torch.save
     saved: list[str] = []
 
@@ -292,7 +291,7 @@ def test_a_fatal_encode_error_still_journals_the_batch_that_succeeded(
     from prismaquant.cost_stage_checkpoint import unit_path
     from prismaquant.tessera_render import HessianContractError
 
-    campaign, _render = _fixture(monkeypatch, tmp_path)
+    campaign = _fixture(monkeypatch)
     ledger_cls = campaign._AnchorPublicationLedger
     original_apply = ledger_cls.apply_completed
     if apply_timing == "eager":
@@ -349,7 +348,7 @@ def test_the_post_work_of_one_batch_runs_while_the_next_batch_encodes(
     """
     import threading
 
-    campaign, _render = _fixture(monkeypatch, tmp_path)
+    campaign = _fixture(monkeypatch)
     next_encode_started = threading.Event()
     calls: list[str] = []
     real_encode = tessera_render.encode_tessera_unit

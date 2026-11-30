@@ -31,11 +31,11 @@ def _main_fixture(monkeypatch, tmp_path, *, priced=False, unit=UNIT,
     for component in path[:-1]:
         setattr(owner, component, torch.nn.Module())
         owner = getattr(owner, component)
-    linear = torch.nn.Linear(256, 32, bias=False, dtype=torch.bfloat16)
+    linear = torch.nn.Linear(256, 8, bias=False, dtype=torch.bfloat16)
     setattr(owner, path[-1], linear)
     with torch.no_grad():
         linear.weight.copy_(
-            torch.randn(32, 256, generator=torch.Generator().manual_seed(186)))
+            torch.randn(linear.weight.shape, generator=torch.Generator().manual_seed(186)))
     inputs = {
         "tokens": [torch.ones(1, 256, dtype=torch.long)],
         "text": "one draw",

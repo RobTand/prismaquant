@@ -59,8 +59,9 @@ def _plan(root):
     inputs = {key: {"path": f"{root}/walk/{key}.json", "sha256": "0" * 64}
               for key in HEAD_WALK_INPUT_KEYS}
     path = root / "plan.json"
-    path.write_text(json.dumps({"inputs": inputs}, sort_keys=True))
-    return {"path": str(path), "sha256": _sha(path)}
+    wire = json.dumps({"inputs": inputs}, sort_keys=True).encode("utf-8")
+    path.write_bytes(wire)
+    return {"path": str(path), "sha256": hashlib.sha256(wire).hexdigest()}
 
 
 def _original(root, plan_sha256):
@@ -97,9 +98,8 @@ def _build(tmp_path, root, *, through=2, ranges=RANGES, from_boundary=4, output=
     path = tmp_path / "source-manifest.json.gz"
     wire = gzip.compress(json.dumps(_original(tmp_path, plan["sha256"])).encode(), mtime=0)
     path.write_bytes(wire)
-    kwargs = dict(original_manifest=path, original_manifest_sha256=_sha(path), plan=plan,
-                  output_root=root, chain_state_sha256=_sha(chain_state_path(
-                      adjoint_space(root))),
+    kwargs = dict(original_manifest=path, original_manifest_sha256=hashlib.sha256(wire).hexdigest(),
+                  plan=plan, output_root=root, chain_state_sha256=_sha(chain_state_path(adjoint_space(root))),
                   checkpoint_sha256=_lowest(root, from_boundary), through=through,
                   ranges=ranges, output=tmp_path / output)
     kwargs.update(overrides)
@@ -243,10 +243,17 @@ def test_a_later_round_stages_the_joined_checkpoint(tmp_path, monkeypatch):
                       through=2, resume_from=3, stride=1)
 
 
-def test_the_round_manifests_preserve_exact_phase_bytes(tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    package = _build(tmp_path, root)
+@pytest.fixture(scope="module")
+def interrupted_run(tmp_path_factory):
+    root = tmp_path_factory.mktemp("split-inputs") / "run"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PRISMAQUANT_DEV_MODE", "0")
+        _interrupted(root, patch, interrupt=_at(3, 1, 2))
+    return root
+
+
+def test_the_round_manifests_preserve_exact_phase_bytes(tmp_path, interrupted_run):
+    package = _build(tmp_path, interrupted_run)
     for described, names in [(package["prep"], ["head"]),
                              *((quantum, ["head", "chain-003", "chain-002"])
                                for quantum in package["quanta"])]:
@@ -277,12 +284,10 @@ REFUSALS = {
 
 
 @pytest.mark.parametrize("case", sorted(REFUSALS))
-def test_the_builder_refuses(tmp_path, monkeypatch, case):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
+def test_the_builder_refuses(tmp_path, interrupted_run, case):
     overrides, match = REFUSALS[case]
     with pytest.raises(SplitPackageRefused, match=match):
-        _build(tmp_path, root, **overrides(tmp_path, root))
+        _build(tmp_path, interrupted_run, **overrides(tmp_path, interrupted_run))
     assert not (tmp_path / "package").exists()
 
 

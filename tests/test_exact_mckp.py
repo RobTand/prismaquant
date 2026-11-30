@@ -255,29 +255,34 @@ def test_exact_integer_costs_scale_floats_without_loss():
         exact_integer_costs({"x": True})
 
 
-def _glm_prefix(n_units):
-    doc = json.loads(FIXTURE.read_text())
-    return doc, {u: doc["units"][u] for u in sorted(doc["units"])[:n_units]}
+@pytest.fixture(scope="module")
+def glm_fixture():
+    return json.loads(FIXTURE.read_text())
 
 
 @pytest.mark.parametrize("n_units, weights, room", [
     *((12, w, r) for w in ((1.0, 0.0), (0.0, 1.0), "edge") for r in (0.25, 0.5, 0.75)),
     # All 20 fixture units: the prefix through the first 7-rung routed unit.
     (20, "edge", 0.5)])
-def test_identity_with_the_unbounded_runtime_solver_on_a_glm53_prefix(n_units, weights, room):
-    doc, raw = _glm_prefix(n_units)
-    if weights == "edge":
-        weights = tuple(doc["edge_weights"])
-    w_d, w_t = weights
+def test_identity_with_the_unbounded_runtime_solver_on_a_glm53_prefix(
+        n_units, weights, room, glm_fixture):
+    raw = glm_fixture["units"]
+    w_d, w_t = glm_fixture["edge_weights"] if weights == "edge" else weights
     # The hull's float cost, one per option, fed to BOTH solvers: the
     # reference sums it in float, the new probe sums its exact value.
-    units = {u: [(f, w_d * d + w_t * t, b) for f, d, b, t in row] for u, row in raw.items()}
-    lo = sum(min(o[2] for o in row) for row in units.values())
+    units = {u: [(f, w_d * d + w_t * t, b) for f, d, b, t in raw[u]]
+             for u in sorted(raw)[:n_units]}
+    floors = {u: min(b for _, _, b in row) for u, row in units.items()}
+    lo = sum(floors.values())
     hi = sum(max(o[2] for o in row) for row in units.values())
     budget = lo + int((hi - lo) * room)
     diag = {}
     got = solve_exact_mckp(_integer_units(units), max_bytes=budget, diagnostics=diag)
-    reference = _runtime_reference(units, budget)
+    # Every completion pays these minima. Subtract them so a partial
+    # assignment cannot spend the minimum bytes of the remaining units.
+    reference = _runtime_reference(
+        {u: [(f, c, b - floors[u]) for f, c, b in row] for u, row in units.items()},
+        budget - lo)
     assert got == reference
     exact_cost, exact_bytes = _exact_sums(units, got)
     assert (exact_cost, exact_bytes) == _exact_sums(units, reference)

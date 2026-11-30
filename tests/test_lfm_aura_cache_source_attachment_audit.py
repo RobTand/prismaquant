@@ -63,11 +63,9 @@ def _load_model(path, **kwargs):
 
 
 def _produce(model_dir, output_dir, units=UNITS):
-    output_dir.mkdir()
     output = output_dir / "production.pkl"
     text = "zero one two three"
-    vocabulary = {word: index for index, word in enumerate(text.split())}
-    calib_ids = torch.tensor([[vocabulary[word] for word in text.split()]])
+    calib_ids = torch.arange(len(text.split())).unsqueeze(0)
     hessian_identity = calibration_identity(
         text, [calib_ids], fit_tokens=calib_ids.numel(),
     )
@@ -115,21 +113,16 @@ class _ReachedPricing(Exception):
 def test_lfm_cost_main_binds_independent_cache_before_pricing(
     tmp_path, monkeypatch, rendered_source, case,
 ):
-    original_model, original_pickle = rendered_source
-    model_dir = tmp_path / "source"
-    shutil.copytree(original_model, model_dir)
-    produced = tmp_path / "production.pkl"
-    shutil.copyfile(original_pickle, produced)
-    cache = pickle.loads(produced.read_bytes())
-    original_render = cache.get(UNITS[0], FORMAT).clone()
+    original_model, produced = rendered_source
+    model_dir = original_model
+    if case in {"relocated", "changed_weights", "changed_config"}:
+        model_dir = tmp_path / "source"
+        shutil.copytree(original_model, model_dir)
     attach_source = model_dir
     snapshot_calls = []
-    if case == "relocated":
-        relocated = tmp_path / "same_source_elsewhere"
-        shutil.copytree(model_dir, relocated)
-        model_dir = relocated
-        attach_source = relocated
-    elif case == "changed_weights":
+    if case == "changed_weights":
+        cache = pickle.loads(produced.read_bytes())
+        original_render = cache.get(UNITS[0], FORMAT).clone()
         values = load_file(str(model_dir / "model.safetensors"))
         values[UNITS[0] + ".weight"].mul_(2)
         save_file(values, str(model_dir / "model.safetensors"))
@@ -138,11 +131,13 @@ def test_lfm_cost_main_binds_independent_cache_before_pricing(
     elif case == "changed_config":
         path = model_dir / "config.json"
         path.write_text(json.dumps({**json.loads(path.read_text()), "source_revision": 2}))
-    elif case == "missing_binding":
-        cache.metadata.pop("source_binding", None)
-        produced.write_bytes(pickle.dumps(cache))
-    elif case == "malformed_binding":
-        cache.metadata["source_binding"]["effective_dtype"] = "torch.float64"
+    elif case in {"missing_binding", "malformed_binding"}:
+        cache = pickle.loads(produced.read_bytes())
+        if case == "missing_binding":
+            cache.metadata.pop("source_binding", None)
+        else:
+            cache.metadata["source_binding"]["effective_dtype"] = "torch.float64"
+        produced = tmp_path / "production.pkl"
         produced.write_bytes(pickle.dumps(cache))
     elif case == "hf_id":
         import huggingface_hub

@@ -21,22 +21,15 @@ import gzip
 import hashlib
 import json
 import math
-import sys
 from pathlib import Path
 
 import pytest
 import torch
 from staged_native_fixtures import native_staged_state
 
+import test_band_serial_dispatch as dispatch_tests
+from prismaquant import joint_layer_quanta as jl
 from prismaquant import joint_quantum_row as quantum_row
-
-ROOT = Path(__file__).resolve().parents[1]
-for _entry in (ROOT, ROOT / "tools"):
-    if str(_entry) not in sys.path:
-        sys.path.insert(0, str(_entry))
-
-import test_band_serial_dispatch as dispatch_tests  # noqa: E402
-from prismaquant import joint_layer_quanta as jl  # noqa: E402
 from prismaquant.joint_quantum_handoff import (
     band_serial_manifest,
     band_serial_manifest_bytes,
@@ -44,21 +37,26 @@ from prismaquant.joint_quantum_handoff import (
     load_quantum_handoff,
 )
 from prismaquant.joint_quantum_row import HANDOFF_LOAD_PHASE
-from test_quantum_executable_readset import N_BATCHES, N_PROBES  # noqa: E402
+from test_quantum_executable_readset import N_BATCHES, N_PROBES
 
 _offline_tier_policy = dispatch_tests._offline_tier_policy
 
 
 def _spill_consumer(tmp_path):
     """Layer 2 of the two-band fixture, sealed for the spill, and layer 3's handoff."""
-    bound, receipt = dispatch_tests._campaign(tmp_path, replay_mode="spill")
+    bound, _ = dispatch_tests._campaign(tmp_path, replay_mode="spill")
     published = dispatch_tests._emit(bound[3])
     consumer = bound[2]
     adjoint_slice = dispatch_tests._slice(consumer)
     handoff = load_quantum_handoff(published["path"], published["sha256"],
                                    record=consumer, adjoint_slice=adjoint_slice,
                                    kda_capture_kernel=None)
-    return consumer, adjoint_slice["checkpoint"], handoff, receipt
+    return consumer, adjoint_slice["checkpoint"], handoff, tmp_path
+
+
+@pytest.fixture(scope="module")
+def spill_consumer(tmp_path_factory):
+    return _spill_consumer(tmp_path_factory.mktemp("spill-handoff"))
 
 
 def _derived(consumer, handoff, checkpoint):
@@ -86,11 +84,11 @@ def _spill_phase(probe):
 
 # -- the derived read plan ----------------------------------------------------
 
-def test_a_spill_consumer_stages_each_probes_incoming_in_its_spill_phase(tmp_path):
+def test_a_spill_consumer_stages_each_probes_incoming_in_its_spill_phase(spill_consumer):
     """``handoff-load`` keeps the owner states and the shared-pass entries;
     ``spill-pP`` stages probe P's plane entries, each beside the boundary
     entry of its batch. The phase sequence does not change."""
-    consumer, checkpoint, handoff, _receipt = _spill_consumer(tmp_path)
+    consumer, checkpoint, handoff, root = spill_consumer
     sealed = dispatch_tests._sealed(consumer)
     assert sealed["annotations"]["replay_mode"] == "spill"
     derived = _derived(consumer, handoff, checkpoint)
@@ -141,7 +139,7 @@ def test_a_spill_consumer_stages_each_probes_incoming_in_its_spill_phase(tmp_pat
         derived["entries"])
     assert band_serial_manifest_bytes(
         consumer, handoff, checkpoint,
-        output_root=tmp_path) == jl.seal_manifest_bytes(derived)
+        output_root=root) == jl.seal_manifest_bytes(derived)
 
 
 def test_a_windowed_consumer_keeps_its_whole_plane_in_handoff_load(tmp_path):
@@ -160,20 +158,17 @@ def test_a_windowed_consumer_keeps_its_whole_plane_in_handoff_load(tmp_path):
         handoff, checkpoint)
     assert "streamed_incoming" not in derived["annotations"]["band_serial"]
 
-
-
-
-def test_the_dispatcher_counts_a_spill_capture_by_its_boundary_entries(tmp_path):
+def test_the_dispatcher_counts_a_spill_capture_by_its_boundary_entries(spill_consumer):
     """The capture's units are its stored batches: the moved plane entries
     add read bytes to ``spill-pP``, never capture groups."""
-    import dispatch_joint_quanta as dispatch
+    from tools import dispatch_joint_quanta as dispatch
 
-    consumer, checkpoint, handoff, _receipt = _spill_consumer(tmp_path)
+    consumer, checkpoint, handoff, root = spill_consumer
     sealed_facts, sealed_annotations = dispatch._read_plan_phase_facts(
         jl.seal_manifest_bytes(dispatch_tests._sealed(consumer)), where="sealed")
     derived_facts, derived_annotations = dispatch._read_plan_phase_facts(
         band_serial_manifest_bytes(consumer, handoff, checkpoint,
-                                   output_root=tmp_path), where="derived")
+                                   output_root=root), where="derived")
     for probe in range(N_PROBES):
         name = _spill_phase(probe)
         assert derived_facts[name]["entries"] == 2 * N_BATCHES
@@ -234,13 +229,13 @@ def _spy_reads(monkeypatch):
     return opened
 
 
-def test_each_probe_streams_what_its_spill_phase_stages(tmp_path, monkeypatch):
+def test_each_probe_streams_what_its_spill_phase_stages(spill_consumer, monkeypatch):
     """The head reads what ``handoff-load`` stages and no plane entry; each
     probe's stream reads what ``spill-pP`` stages for it, in order, with the
     producer's bytes, inside the budget it is given."""
     from prismaquant.joint_quantum_handoff import HandoffIncoming, load_handoff_inputs
 
-    consumer, checkpoint, handoff, _receipt = _spill_consumer(tmp_path)
+    consumer, checkpoint, handoff, _root = spill_consumer
     derived = _derived(consumer, handoff, checkpoint)
     plane_paths = {_plane_row(handoff, p, b)["path"]
                    for p in range(N_PROBES) for b in range(N_BATCHES)}
@@ -275,10 +270,10 @@ def test_each_probe_streams_what_its_spill_phase_stages(tmp_path, monkeypatch):
         assert stream.telemetry["tensor_bytes"] == N_BATCHES * size
 
 
-def test_a_stream_refuses_a_budget_under_one_entry(tmp_path):
+def test_a_stream_refuses_a_budget_under_one_entry(spill_consumer):
     from prismaquant.joint_quantum_handoff import HandoffIncoming
 
-    _consumer, _checkpoint, handoff, _receipt = _spill_consumer(tmp_path)
+    _consumer, _checkpoint, handoff, _root = spill_consumer
     incoming = HandoffIncoming(handoff, n_probes=N_PROBES, n_batches=N_BATCHES)
     budget = _Budget(_entry_bytes(handoff) - 1)
     with pytest.raises(RuntimeError, match="exceeds the stream's resident budget"):
@@ -288,10 +283,10 @@ def test_a_stream_refuses_a_budget_under_one_entry(tmp_path):
     assert budget.held == 0
 
 
-def test_a_stream_is_taken_in_capture_order_and_to_its_end(tmp_path):
+def test_a_stream_is_taken_in_capture_order_and_to_its_end(spill_consumer):
     from prismaquant.joint_quantum_handoff import HandoffIncoming
 
-    _consumer, _checkpoint, handoff, _receipt = _spill_consumer(tmp_path)
+    _consumer, _checkpoint, handoff, _root = spill_consumer
     incoming = HandoffIncoming(handoff, n_probes=N_PROBES, n_batches=N_BATCHES)
     size = _entry_bytes(handoff)
 
@@ -326,7 +321,7 @@ def test_a_changed_incoming_entry_refuses_at_its_read(tmp_path):
     its probe's pass reads it, after the entries before it."""
     from prismaquant.joint_quantum_handoff import HandoffIncoming, load_handoff_inputs
 
-    _consumer, checkpoint, handoff, _receipt = _spill_consumer(tmp_path)
+    _consumer, checkpoint, handoff, _root = _spill_consumer(tmp_path)
     changed = Path(_plane_row(handoff, 1, N_BATCHES - 1)["path"])
     payload = bytearray(changed.read_bytes())
     payload[-1] ^= 0xFF
@@ -366,7 +361,7 @@ def _scratch(tmp_path, handoff, name):
 
 @pytest.mark.parametrize("plane_kind", ["dict", "scratch"])
 @pytest.mark.parametrize("group", [1, 2])
-def test_the_staging_reads_a_stream_as_it_reads_the_plane(tmp_path, plane_kind, group):
+def test_the_staging_reads_a_stream_as_it_reads_the_plane(tmp_path, spill_consumer, plane_kind, group):
     """Bitwise: the stacked incoming rows a capture group moves to the
     device are the same from the stream as from a plane holding the same
     entries, for a kept plane and for the cotangent scratch, in one-batch
@@ -374,7 +369,7 @@ def test_the_staging_reads_a_stream_as_it_reads_the_plane(tmp_path, plane_kind, 
     from prismaquant.joint_adjoint_checkpoints import PlaneHostStaging
     from prismaquant.joint_quantum_handoff import HandoffIncoming
 
-    _consumer, _checkpoint, handoff, _receipt = _spill_consumer(tmp_path)
+    _consumer, _checkpoint, handoff, _root = spill_consumer
     incoming = HandoffIncoming(handoff, n_probes=N_PROBES, n_batches=N_BATCHES)
     size = _entry_bytes(handoff)
     for probe in range(N_PROBES):
@@ -412,12 +407,12 @@ def test_the_staging_reads_a_stream_as_it_reads_the_plane(tmp_path, plane_kind, 
                 owner.close()
 
 
-def test_a_staging_refuses_a_stream_whose_rows_differ_from_the_scratch(tmp_path):
+def test_a_staging_refuses_a_stream_whose_rows_differ_from_the_scratch(tmp_path, spill_consumer):
     from prismaquant.joint_adjoint_checkpoints import PlaneHostStaging
     from prismaquant.joint_quantum_handoff import HandoffIncoming
     from prismaquant.perturbed_x_cache import ExactCotangentScratch
 
-    _consumer, _checkpoint, handoff, _receipt = _spill_consumer(tmp_path)
+    _consumer, _checkpoint, handoff, _root = spill_consumer
     incoming = HandoffIncoming(handoff, n_probes=N_PROBES, n_batches=N_BATCHES)
     rows = [{"name": f"cotangent-{p}-{b}", "shape": [4, 2], "dtype": "torch.float32",
              "tensor_bytes": _entry_bytes(handoff)}
@@ -436,15 +431,15 @@ def test_a_staging_refuses_a_stream_whose_rows_differ_from_the_scratch(tmp_path)
     assert budget.held == 0
 
 
-def test_the_readset_digest_the_quantum_checks_is_the_streamed_plan(tmp_path):
+def test_the_readset_digest_the_quantum_checks_is_the_streamed_plan(spill_consumer):
     """The dispatcher stages, and the quantum re-derives, one wire."""
     from prismaquant.joint_quantum_handoff import require_band_serial_readset
 
-    consumer, checkpoint, handoff, _receipt = _spill_consumer(tmp_path)
+    consumer, checkpoint, handoff, root = spill_consumer
     wire = band_serial_manifest_bytes(consumer, handoff, checkpoint,
-                                      output_root=tmp_path)
+                                      output_root=root)
     body = json.loads(gzip.decompress(wire))
     assert "streamed_incoming" in body["annotations"]["band_serial"]
     require_band_serial_readset(
-        consumer, handoff, checkpoint, output_root=tmp_path,
+        consumer, handoff, checkpoint, output_root=root,
         data_manifest_sha256=hashlib.sha256(wire).hexdigest())

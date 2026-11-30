@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant import tessera_lane, tessera_menu
+from _rung_allowability_producer import ExternalProducer
+from prismaquant import rung_allowability, tessera_lane, tessera_menu
 
 FIXTURE = Path(__file__).parent / "fixtures" / "rung_allowability"
 FAMILY = "TESSERA_E4M3_K1"
@@ -19,8 +20,6 @@ BUILD = json.loads((FIXTURE / FAMILY / "fixture-t8" / "v0001.json").read_text())
 def publication(tmp_path, monkeypatch):
     root = tmp_path / "publication"
     shutil.copytree(FIXTURE, root)
-    from prismaquant import rung_allowability
-    from _rung_allowability_producer import ExternalProducer
     producer = ExternalProducer()
     monkeypatch.setattr(rung_allowability, "_producer_api", lambda: producer)
     return root
@@ -39,11 +38,18 @@ def _formats():
     return load_published_formats(contract_path=contract_path())
 
 
-
 def _load(root, **kwargs):
-    from prismaquant.rung_allowability import load_rung_allowability
-    return load_rung_allowability(root, format_entry=_formats()[FAMILY],
-                                 expected_kernel_build=kwargs.pop("build", BUILD), **kwargs)
+    return rung_allowability.load_rung_allowability(
+        root, format_entry=_formats()[FAMILY],
+        expected_kernel_build=kwargs.pop("build", BUILD), **kwargs)
+
+
+@pytest.fixture(scope="module")
+def fixture_allowability():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PRISMAQUANT_DEV_MODE", "0")
+        patch.setattr(rung_allowability, "_producer_api", ExternalProducer)
+        return _load(FIXTURE)
 
 
 def _mutate(root, change):
@@ -59,8 +65,9 @@ def _mutate(root, change):
     (1026, False, "missing_measurement"),
     (1027, False, "unlisted"),
 ])
-def test_fixture_exclusions_join_existing_producer_admission(publication, rung, allowed, reason):
-    table = _load(publication)
+def test_fixture_exclusions_join_existing_producer_admission(
+        fixture_allowability, rung, allowed, reason):
+    table = fixture_allowability
     admission = tessera_lane.rung_admission(f"{FAMILY}_R{rung}", allowability={FAMILY: table},
                                            require_allowability=True)
     assert admission.admits(tessera_menu.MENU_RESEARCH) is allowed
@@ -145,7 +152,6 @@ def test_table_cannot_bypass_existing_run_table_rule(publication):
 def test_metadata_only_reader_keeps_the_serving_pin(publication):
     from prismaquant import tessera_runtime_contract as runtime
     from prismaquant import tessera_serving_runtime_pin as pin
-    from prismaquant import rung_allowability
     before = runtime.contract_path().read_bytes()
     table = _load(publication)
     assert table.allows(1024)

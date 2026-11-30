@@ -13,7 +13,6 @@ serving-quality claim.
 from __future__ import annotations
 import json
 import pickle
-import sys
 
 import pytest
 
@@ -33,6 +32,7 @@ ROUTED = tuple(f"{PREFIX}experts.{e}.{p}" for e in range(2) for p in ("gate_proj
 SHARED = tuple(f"{PREFIX}shared_experts.{p}" for p in ("gate_proj", "up_proj", "down_proj"))
 R1024, R832, E4M3_SHARED = "TESSERA_E4M3_K1_R1024", "TESSERA_E4M3_K1_R832", "TESSERA_E4M3_K1_R1024"
 PARAMS = 64 * 128
+WIRE_BYTES = {R1024: 4 * PARAMS // 8 + 16, R832: 13 * PARAMS // 32 + 16}
 
 
 def _allocator_attestation_fixture(monkeypatch):
@@ -99,10 +99,10 @@ def _payload(*, probe=None, drop=None):
     for name in ROUTED:
         costs[name] = {R1024: _row(name, R1024, [0.010, 0.012, 0.011, 0.009], probe),
                        R832: _row(name, R832, [0.030, 0.028, 0.031, 0.029], probe)}
-        wire[name] = {R1024: 4 * PARAMS // 8 + 16, R832: 13 * PARAMS // 32 + 16}
+        wire[name] = WIRE_BYTES.copy()
     for name in SHARED:
         costs[name] = {E4M3_SHARED: _row(name, E4M3_SHARED, [0.020, 0.021, 0.019, 0.020], probe)}
-        wire[name] = {E4M3_SHARED: 4 * PARAMS // 8 + 16}
+        wire[name] = {E4M3_SHARED: WIRE_BYTES[E4M3_SHARED]}
     if drop is not None:
         name, fmt = drop
         del costs[name][fmt]
@@ -119,11 +119,8 @@ def _payload(*, probe=None, drop=None):
 
 
 def _bytes(fmt_routed, fmt_shared):
-    payload = _payload()
-    routed = sum(payload["wire_bytes"][n][fmt_routed] for n in ROUTED)
-    shared = (2 * PARAMS * len(SHARED) if fmt_shared == "BF16"
-              else sum(payload["wire_bytes"][n][fmt_shared] for n in SHARED))
-    return routed + shared
+    shared = 2 * PARAMS if fmt_shared == "BF16" else WIRE_BYTES[fmt_shared]
+    return len(ROUTED) * WIRE_BYTES[fmt_routed] + len(SHARED) * shared
 
 
 # A cost side that varies (about 5% of the cycle across the menu), so the
@@ -309,8 +306,7 @@ def test_allocator_stamps_the_mtp_selection_outside_body_bpp(tmp_path, monkeypat
 
     _allocator_attestation_fixture(monkeypatch)
     argv = [*_stock_inputs(tmp_path), *allowability_cli_args(publication)]
-    monkeypatch.setattr(sys, "argv", ["allocator", *argv])
-    allocator.main()
+    allocator.main(argv)
     body = json.loads((tmp_path / "layer_config.json").read_text())
 
     payload, constants = _write_payload(tmp_path, _payload())
@@ -320,8 +316,7 @@ def test_allocator_stamps_the_mtp_selection_outside_body_bpp(tmp_path, monkeypat
             *argv[argv.index("--layer-config") + 2:],
             "--mtp-joint-cost", str(payload), "--mtp-byte-budget", str(budget),
             "--mtp-serve-constants", str(constants)]
-    monkeypatch.setattr(sys, "argv", ["allocator", *argv])
-    allocator.main()
+    allocator.main(argv)
     got = json.loads(out.read_text())
 
     meta_key = allocator.LAYER_CONFIG_META_KEY
@@ -342,7 +337,7 @@ def test_allocator_stamps_the_mtp_selection_outside_body_bpp(tmp_path, monkeypat
             assert got[meta_key][field] == body[meta_key][field]
 
 
-def test_allocator_refuses_an_mtp_name_the_body_assigned(tmp_path, monkeypatch):
+def test_allocator_refuses_an_mtp_name_the_body_assigned(tmp_path):
     from tests.test_allocator_output_pin_1304 import _stock_inputs
 
     from prismaquant import allocator
@@ -357,11 +352,9 @@ def test_allocator_refuses_an_mtp_name_the_body_assigned(tmp_path, monkeypatch):
     payload["costs"][clash] = {E4M3_SHARED: _row(clash, E4M3_SHARED, [0.02, 0.02, 0.02, 0.02], probe)}
     payload["wire_bytes"][clash] = dict(payload["wire_bytes"][SHARED[0]])
     path, constants = _write_payload(tmp_path, payload)
-    monkeypatch.setattr(sys, "argv", ["allocator", *argv, "--mtp-joint-cost", str(path),
-                                      "--mtp-byte-budget", str(10**12),
-                                      "--mtp-serve-constants", str(constants)])
     with pytest.raises(SystemExit, match="MTP"):
-        allocator.main()
+        allocator.main([*argv, "--mtp-joint-cost", str(path), "--mtp-byte-budget", str(10**12),
+                        "--mtp-serve-constants", str(constants)])
 
 
 # PQ #1409: one quantum prices one Tessera rate, so a layer whose attested

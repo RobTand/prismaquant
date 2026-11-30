@@ -219,37 +219,21 @@ def test_allocator_excludes_fixed_quantized_mtp_from_body_budget(tmp_path):
 
     pareto_path = tmp_path / "pareto.csv"
     layer_config_path = tmp_path / "layer_config.json"
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "prismaquant.allocator",
-            "--probe",
-            str(probe_path),
-            "--costs",
-            str(cost_path),
-            "--model-override",
-            str(model_dir),
-            "--target-profile",
-            "research",
-            "--formats",
-            "NVFP4,BF16",
-            "--mtp-format",
-            "NVFP4",
-            "--target-bits",
-            "10.5",
-            "--pareto-targets",
-            "10.5",
-            "--bit-precision",
-            "0.1",
-            "--layer-config",
-            str(layer_config_path),
-            "--pareto-csv",
-            str(pareto_path),
-        ],
-        check=True,
-        cwd=Path(__file__).resolve().parents[1],
-    )
+    from prismaquant import allocator
+
+    allocator.main([
+        "--probe", str(probe_path),
+        "--costs", str(cost_path),
+        "--model-override", str(model_dir),
+        "--target-profile", "research",
+        "--formats", "NVFP4,BF16",
+        "--mtp-format", "NVFP4",
+        "--target-bits", "10.5",
+        "--pareto-targets", "10.5",
+        "--bit-precision", "0.1",
+        "--layer-config", str(layer_config_path),
+        "--pareto-csv", str(pareto_path),
+    ])
 
     with open(pareto_path, newline="") as f:
         row = next(csv.DictReader(f))
@@ -337,39 +321,22 @@ def test_allocator_preserves_fixed_fp8_head_with_fixed_nvfp4_mtp(
 
     pareto_path = tmp_path / "pareto.csv"
     layer_config_path = tmp_path / "layer_config.json"
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "prismaquant.allocator",
-            "--probe",
-            str(probe_path),
-            "--costs",
-            str(cost_path),
-            "--model-override",
-            str(model_dir),
-            "--target-profile",
-            "research",
-            "--formats",
-            "FP8_E4M3,FP8_E5M2,BF16",
-            "--lm-head-format",
-            "FP8_E4M3",
-            "--mtp-format",
-            "NVFP4",
-            "--target-bits",
-            "10.5",
-            "--pareto-targets",
-            "10.5",
-            "--bit-precision",
-            "0.1",
-            "--layer-config",
-            str(layer_config_path),
-            "--pareto-csv",
-            str(pareto_path),
-        ],
-        check=True,
-        cwd=Path(__file__).resolve().parents[1],
-    )
+    from prismaquant import allocator
+
+    allocator.main([
+        "--probe", str(probe_path),
+        "--costs", str(cost_path),
+        "--model-override", str(model_dir),
+        "--target-profile", "research",
+        "--formats", "FP8_E4M3,FP8_E5M2,BF16",
+        "--lm-head-format", "FP8_E4M3",
+        "--mtp-format", "NVFP4",
+        "--target-bits", "10.5",
+        "--pareto-targets", "10.5",
+        "--bit-precision", "0.1",
+        "--layer-config", str(layer_config_path),
+        "--pareto-csv", str(pareto_path),
+    ])
 
     with open(pareto_path, newline="") as f:
         row = next(csv.DictReader(f))

@@ -1,4 +1,8 @@
 """Cell measurements admit complete recipes before publishing priced bytes."""
+import json
+import os
+import pickle
+from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -116,6 +120,7 @@ def test_batch_admits_every_hessian_before_encoding_or_publishing(monkeypatch, t
 COLD_DIRECT_MEASUREMENT = """
 import importlib.abc
 import json
+import pickle
 import sys
 
 
@@ -144,9 +149,9 @@ import torch
 from tests import test_tessera_cell_measurement as cells
 
 root = Path(sys.argv[1])
+scalar, batched, scalar_decodes, decoded = cells._direct_consumer_runs(root)
 measured = {}
-for batch_size in (1, 4):
-    run = cells._direct_consumer_cells(root / str(batch_size), batch_size=batch_size)
+for batch_size, run in ((1, scalar), (len(scalar.units), batched)):
     measured[batch_size] = sorted(
         [name, anchor.activation_contract, anchor.encoding_batch_size,
          anchor.activation_quantized,
@@ -155,17 +160,22 @@ for batch_size in (1, 4):
         for name, anchor in run.anchors.items())
 print(json.dumps({"preloaded": preloaded, "attempts": attempts, "measured": measured,
                   "loaded": sorted(name for name in sys.modules if forbidden(name))}))
+(root / "runs.pkl").write_bytes(pickle.dumps((scalar, batched, scalar_decodes, decoded)))
 """
 
 
-def test_direct_measurement_never_loads_the_serving_runtime_in_a_cold_process(tmp_path):
-    """Scalar and batched direct-consumer cells run on public Tessera modules only."""
-    import json
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1]
+@pytest.fixture(scope="module")
+def direct_measurement(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("direct-measurement")
     result = subprocess.run([sys.executable, "-c", COLD_DIRECT_MEASUREMENT, str(tmp_path)],
-                            cwd=root, capture_output=True, text=True)
+                            env={**os.environ, "PRISMAQUANT_DEV_MODE": "0"},
+                            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
+    return result, tmp_path / "runs.pkl"
+
+
+def test_direct_measurement_never_loads_the_serving_runtime_in_a_cold_process(direct_measurement):
+    """Scalar and batched direct-consumer cells run on public Tessera modules only."""
+    result, _ = direct_measurement
     assert result.returncode == 0, result.stdout + result.stderr
     report = json.loads(result.stdout.strip().splitlines()[-1])
     assert (report["preloaded"], report["attempts"], report["loaded"]) == ([], [], [])
@@ -178,23 +188,8 @@ def test_direct_measurement_never_loads_the_serving_runtime_in_a_cold_process(tm
             assert encoded_with == min(int(batch_size), 2) and quantized is False
 
 
-def test_batched_direct_consumers_keep_their_contracts_charge_and_inputs(monkeypatch, tmp_path):
-    """Batching keeps each GLM direct consumer's scalar contract (C-TST-02).
-
-    Two a32 indexer heads and two a16 ``kv_b_proj`` units go through
-    ``compatible_batches`` and the multi-unit ``measure_cells``. Each unit
-    keeps its retained dtype, an unquantized activation, exactly one
-    direct-consumer decode, one resident-matrix charge, unmutated resident
-    inputs and published files, and prices exactly what the scalar path
-    prices. CPU contract evidence only: no serving, batch-resume or
-    performance claim.
-    """
-    from dataclasses import replace
-
+def _direct_consumer_runs(root):
     from tessera import projection
-    from prismaquant import tessera_campaign_wire as campaign_wire
-    from prismaquant.format_registry import get_format
-    from prismaquant.production_weight_cache import _local_forward_render_score
 
     decode = projection.direct_consumer_weight
     decoded = []
@@ -203,11 +198,27 @@ def test_batched_direct_consumers_keep_their_contracts_charge_and_inputs(monkeyp
         decoded.append((module, role))
         return decode(blob, module, role, route_family, **kwargs)
 
-    monkeypatch.setattr(projection, "direct_consumer_weight", counted)
-    scalar = _direct_consumer_cells(tmp_path / "scalar", batch_size=1)
-    scalar_decodes = list(decoded)
-    decoded.clear()
-    batched = _direct_consumer_cells(tmp_path / "batched", batch_size=len(scalar.units))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(projection, "direct_consumer_weight", counted)
+        scalar = _direct_consumer_cells(root / "scalar", batch_size=1)
+        scalar_decodes = tuple(decoded)
+        decoded.clear()
+        batched = _direct_consumer_cells(root / "batched", batch_size=len(scalar.units))
+    return scalar, batched, scalar_decodes, tuple(decoded)
+
+
+def test_batched_direct_consumers_keep_their_contracts_charge_and_inputs(direct_measurement):
+    """Compare scalar and batched output for two a32 and two a16 units (C-TST-02)."""
+    from dataclasses import replace
+
+    from tessera.projection import direct_consumer_weight as decode
+    from prismaquant import tessera_campaign_wire as campaign_wire
+    from prismaquant.format_registry import get_format
+    from prismaquant.production_weight_cache import _local_forward_render_score
+
+    result, runs = direct_measurement
+    assert result.returncode == 0, result.stdout + result.stderr
+    scalar, batched, scalar_decodes, decoded = pickle.loads(runs.read_bytes())
 
     def leaf(name):
         return name.split(".self_attn.", 1)[1]

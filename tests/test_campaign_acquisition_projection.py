@@ -30,13 +30,11 @@ def full_document(two_unit_payload):
         name: rows[FORMATS[0]]["joint_operator_identity"]["source_weight"]["shape"]
         for name, rows in payload["costs"].items()
     }
-    actual = joint_acquisition_from_cost_data(payload, shapes, [FAMILY, DEFERRED], max_new_points=2)
-    # This family is genuinely unmeasured. Its full legal domain remains in
-    # the same original document while these row requests defer its work.
+    actual = joint_acquisition_from_cost_data(payload, shapes, [FAMILY], max_new_points=2)
+    # Keep the unmeasured family's legal domain and defer its requests.
     deferred = joint_acquisition_from_cost_data(
         payload, shapes, [DEFERRED], max_new_points=2, boundary_policy="defer")
-    reports = {(r["unit_name"], r["family"]): r for r in actual["reports"]}
-    reports.update({(r["unit_name"], r["family"]): r for r in deferred["reports"]})
+    reports = [r for pair in zip(actual["reports"], deferred["reports"], strict=True) for r in pair]
     return {
         "schema": "prismaquant.tessera_full_domain_campaign_acquisition.v1",
         "journal_bindings": {},
@@ -47,9 +45,16 @@ def full_document(two_unit_payload):
         "allocator_payload": False,
         "production_qualified": False,
         **actual,
-        "reports": list(reports.values()),
-        "total_requested_quality_measurements": sum(len(r["proposed_q256"]) for r in reports.values()),
+        "reports": reports,
+        "total_requested_quality_measurements": sum(len(r["proposed_q256"]) for r in reports),
     }
+
+
+@pytest.fixture(scope="module")
+def complete_intake_bytes(two_unit_payload, full_document, tmp_path_factory):
+    root = tmp_path_factory.mktemp("projection-intake")
+    binding, _ = bound_document(root, full_document, two_unit_payload)
+    return pickle.dumps(load_joint_campaign_acquisition(binding))
 
 
 def test_two_actual_cohorts_keep_global_origin_and_exact_sources(
@@ -79,10 +84,8 @@ def test_two_actual_cohorts_keep_global_origin_and_exact_sources(
     assert document["reports"] == full_document["reports"]
 
 
-def test_projection_is_order_independent_and_does_not_mutate_intake(
-        two_unit_payload, full_document, tmp_path):
-    binding, _ = bound_document(tmp_path, full_document, two_unit_payload)
-    complete = load_joint_campaign_acquisition(binding)
+def test_projection_is_order_independent_and_does_not_mutate_intake(complete_intake_bytes):
+    complete = pickle.loads(complete_intake_bytes)
     before = pickle.dumps(complete)
     names = sorted(complete["requests"])
     projected = project_joint_campaign_acquisition(complete, units=list(reversed(names)))
@@ -96,12 +99,9 @@ def test_projection_is_order_independent_and_does_not_mutate_intake(
 
 
 @pytest.mark.parametrize("units", [[], ["unknown.unit"], [""], [True], [1], "unit", b"unit", {}, None])
-def test_pure_projection_rejects_invalid_explicit_selection(
-        two_unit_payload, full_document, tmp_path, units):
-    binding, _ = bound_document(tmp_path, full_document, two_unit_payload)
-    complete = load_joint_campaign_acquisition(binding)
+def test_pure_projection_rejects_invalid_explicit_selection(complete_intake_bytes, units):
     with pytest.raises(ValueError, match="selected|scope"):
-        project_joint_campaign_acquisition(complete, units=units)
+        project_joint_campaign_acquisition(pickle.loads(complete_intake_bytes), units=units)
 
 
 def test_loader_rejects_duplicate_and_unknown_selected_names(

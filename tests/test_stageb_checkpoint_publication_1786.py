@@ -1,6 +1,7 @@
 """Real retained-window publication barriers; CPU correctness, not timing."""
 from __future__ import annotations
 
+from functools import cache
 import pickle
 import shutil
 import threading
@@ -8,13 +9,21 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant import aura_checkpoint_journal
+from prismaquant import aura_checkpoint_journal, aura_provenance
 import prismaquant.joint_cost_quantum as quantum
 import prismaquant.joint_statistics_replay as replay_module
 from test_stageb_one_pass_spill import campaign, _quantum
 
 
 BUDGET = 64 << 20
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _freeze_producer_package():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(aura_provenance, "producer_package_sha256",
+                      cache(aura_provenance.producer_package_sha256))
+        yield
 
 
 def _journal(campaign):
@@ -31,6 +40,18 @@ def _clear(campaign):
 
 def _envelopes(campaign):
     return {path.name: path.read_bytes() for path in (_journal(campaign) / "units").glob("*.pkl")}
+
+
+@pytest.fixture(scope="module")
+def synchronous_run(campaign):
+    @cache
+    def run():
+        _clear(campaign)
+        with pytest.MonkeyPatch.context() as patch:
+            payload, state = _quantum(campaign, patch, layer=1)
+        return payload, getattr(state, "error", None), _envelopes(campaign)
+
+    return run
 
 
 def _enable(monkeypatch, budget=BUDGET, *, max_jobs=None):
@@ -114,12 +135,11 @@ def test_next_real_window_replays_before_held_serialization(campaign, monkeypatc
 
 
 @pytest.mark.parametrize("max_jobs", [None, 1, 4])
-def test_sync_async_envelopes_and_complete_resume_are_exact(campaign, monkeypatch, max_jobs):
+def test_sync_async_envelopes_and_complete_resume_are_exact(
+        campaign, monkeypatch, max_jobs, synchronous_run):
     assert campaign.device.type == "cpu"
-    _clear(campaign)
-    synchronous, state = _quantum(campaign, monkeypatch, layer=1)
-    assert synchronous is not None, getattr(state, "error", None)
-    expected = _envelopes(campaign)
+    synchronous, error, expected = synchronous_run()
+    assert synchronous is not None, error
     _clear(campaign)
     _enable(monkeypatch, max_jobs=max_jobs)
     asynchronous, state = _quantum(campaign, monkeypatch, layer=1)
@@ -149,12 +169,10 @@ def test_sync_async_envelopes_and_complete_resume_are_exact(campaign, monkeypatc
     assert final_backwards == [(i, True, None) for i in range(3)]
 
 
-def test_fifo_failure_preserves_real_prefix_and_partial_resume(campaign, monkeypatch):
+def test_fifo_failure_preserves_real_prefix_and_partial_resume(campaign, monkeypatch, synchronous_run):
     assert campaign.device.type == "cpu"
-    _clear(campaign)
-    baseline, state = _quantum(campaign, monkeypatch, layer=1)
-    assert baseline is not None, getattr(state, "error", None)
-    expected = _envelopes(campaign)
+    baseline, error, expected = synchronous_run()
+    assert baseline is not None, error
     _clear(campaign)
     _enable(monkeypatch)
     atomic = aura_checkpoint_journal.atomic_write_bytes

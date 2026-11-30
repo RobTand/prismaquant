@@ -105,10 +105,11 @@ def _original_shipcard_file_sha256(path):
 def test_shipcard_successors_match_the_original_file_recipe(files, name):
     from prismaquant import shipcard
 
-    for path in (files / name, str(files / name)):
-        original = outcome(lambda: _original_shipcard_file_sha256(path), tmp=files)
+    file_path = files / name
+    original = outcome(lambda: _original_shipcard_file_sha256(file_path), tmp=files)
+    wrapped = original if "returned" in original else {"returned": "None"}
+    for path in (file_path, str(file_path)):
         assert outcome(lambda: shipcard.file_sha256hex(path), tmp=files) == original
-        wrapped = original if "returned" in original else {"returned": "None"}
         assert outcome(lambda: shipcard.file_sha256(path), tmp=files) == wrapped
 
 

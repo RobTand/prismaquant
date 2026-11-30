@@ -12,10 +12,8 @@ from __future__ import annotations
 
 import json
 import pickle
-import subprocess
 import sys
 from dataclasses import asdict, dataclass
-from pathlib import Path
 
 import pytest
 
@@ -24,6 +22,7 @@ import prismaquant.allocator_candidates as ac
 from prismaquant import shipcard
 from prismaquant.footprint import assignment_serialization_sha256
 from prismaquant.layer_config import read_layer_config_metadata
+from prismaquant.select_validated_frontier import main as select_frontier
 from prismaquant.serving_profiles import ResolvedServingLane
 from test_footprint import _write_safetensors
 
@@ -435,7 +434,7 @@ def test_a_historical_native_card_without_the_marker_still_verifies(tmp_path):
 # ---------------------------------------------------------------------------
 # #1387: the validated-frontier selector must not refuse the new provenance
 # ---------------------------------------------------------------------------
-def _run_selector(tmp_path, meta):
+def _run_selector(tmp_path, meta, capsys):
     assignment = {
         "model.layers.0.self_attn.q_proj": "NVFP4",
         "model.layers.0.mlp.down_proj": "BF16",
@@ -458,15 +457,13 @@ def _run_selector(tmp_path, meta):
         "model.layers.0.mlp.down_proj": {"data_type": "float", "bits": 16},
         "__prismaquant__": meta,
     }))
-    proc = subprocess.run(
-        [sys.executable, "-m", "prismaquant.select_validated_frontier",
-         "--validation-json", str(validation), "--mode", "best-kl",
-         "--output-layer-config", str(layer_config),
-         "--output-assignment", str(tmp_path / "selected.json"),
-         "--output-summary", str(tmp_path / "summary.json")],
-        cwd=Path(__file__).resolve().parents[1],
-        capture_output=True, text=True)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    code = select_frontier([
+        "--validation-json", str(validation), "--mode", "best-kl",
+        "--output-layer-config", str(layer_config),
+        "--output-assignment", str(tmp_path / "selected.json"),
+        "--output-summary", str(tmp_path / "summary.json"),
+    ])
+    assert code == 0, "".join(capsys.readouterr())
     # The selector writes no reserved block at all when nothing is carried.
     return json.loads(layer_config.read_text()).get("__prismaquant__", {})
 
@@ -478,22 +475,22 @@ _STALE_PROVENANCE = {
 }
 
 
-def test_selector_recomputes_provenance_for_a_laneless_destination(tmp_path):
+def test_selector_recomputes_provenance_for_a_laneless_destination(tmp_path, capsys):
     """The allocator now writes provenance for every allocation, so a
     frontier pick that differs from the allocator's own assignment finds
     provenance in its destination. The selector owns the pick, so it
     recomputes the census rather than refusing or carrying a stale one."""
     meta = _run_selector(tmp_path, {
         "target_profile": "research",
-        "serving_lane_provenance": dict(_STALE_PROVENANCE)})
+        "serving_lane_provenance": dict(_STALE_PROVENANCE)}, capsys)
     prov = meta["serving_lane_provenance"]
     assert prov["units_total"] == 2
     assert prov["route_status_counts"] == {"no_declared_lane": 2}
 
 
-def test_selector_drops_stale_provenance_when_no_profile_is_named(tmp_path):
+def test_selector_drops_stale_provenance_when_no_profile_is_named(tmp_path, capsys):
     """No target profile means nothing to derive against; the stale census
     must not be carried onto the pick either."""
     meta = _run_selector(tmp_path, {
-        "serving_lane_provenance": dict(_STALE_PROVENANCE)})
+        "serving_lane_provenance": dict(_STALE_PROVENANCE)}, capsys)
     assert "serving_lane_provenance" not in meta
