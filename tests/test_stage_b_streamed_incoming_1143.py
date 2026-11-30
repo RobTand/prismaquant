@@ -21,6 +21,7 @@ import gzip
 import hashlib
 import json
 import math
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -55,8 +56,13 @@ def _spill_consumer(tmp_path):
 
 
 @pytest.fixture(scope="module")
-def spill_consumer(tmp_path_factory):
-    return _spill_consumer(tmp_path_factory.mktemp("spill-handoff"))
+def build_spill_consumer(tmp_path_factory):
+    return cache(lambda: _spill_consumer(tmp_path_factory.mktemp("spill-handoff")))
+
+
+@pytest.fixture
+def spill_consumer(build_spill_consumer, _offline_tier_policy):
+    return build_spill_consumer()
 
 
 def _derived(consumer, handoff, checkpoint):

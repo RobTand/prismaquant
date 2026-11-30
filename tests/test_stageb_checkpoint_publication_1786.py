@@ -49,7 +49,8 @@ def synchronous_run(campaign):
         _clear(campaign)
         with pytest.MonkeyPatch.context() as patch:
             payload, state = _quantum(campaign, patch, layer=1)
-        return payload, getattr(state, "error", None), _envelopes(campaign)
+        assert payload is not None, getattr(state, "error", None)
+        return payload, _envelopes(campaign)
 
     return run
 
@@ -138,8 +139,7 @@ def test_next_real_window_replays_before_held_serialization(campaign, monkeypatc
 def test_sync_async_envelopes_and_complete_resume_are_exact(
         campaign, monkeypatch, max_jobs, synchronous_run):
     assert campaign.device.type == "cpu"
-    synchronous, error, expected = synchronous_run()
-    assert synchronous is not None, error
+    synchronous, expected = synchronous_run()
     _clear(campaign)
     _enable(monkeypatch, max_jobs=max_jobs)
     asynchronous, state = _quantum(campaign, monkeypatch, layer=1)
@@ -171,8 +171,7 @@ def test_sync_async_envelopes_and_complete_resume_are_exact(
 
 def test_fifo_failure_preserves_real_prefix_and_partial_resume(campaign, monkeypatch, synchronous_run):
     assert campaign.device.type == "cpu"
-    baseline, error, expected = synchronous_run()
-    assert baseline is not None, error
+    baseline, expected = synchronous_run()
     _clear(campaign)
     _enable(monkeypatch)
     atomic = aura_checkpoint_journal.atomic_write_bytes

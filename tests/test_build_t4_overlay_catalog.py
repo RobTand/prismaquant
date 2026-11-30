@@ -11,6 +11,7 @@ CPU-only; the fixture is one routed unit in ``tmp_path``.
 """
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import pickle
@@ -116,7 +117,7 @@ def _workspace(workspace, row_dir, formats, maxima, *, expert_wires=True):
 
 
 @pytest.fixture(scope="module")
-def legacy_inputs(tmp_path_factory):
+def legacy_seed(tmp_path_factory):
     """The R13 layout under a ``--census-base`` of ``root / 'base'``."""
     root = tmp_path_factory.mktemp("legacy-overlay")
     prepared, maxima, ref_dir = _original(root)
@@ -127,6 +128,12 @@ def legacy_inputs(tmp_path_factory):
            json.dumps({"rows": [{"dir": str(ref_dir), "members": [QNAME]}]}).encode())
     proof = _write(root / "proof.json", b'{"fixture": "proof"}\n')
     return SimpleNamespace(prepared=prepared, base=base, proof=proof, maxima=maxima)
+
+
+@pytest.fixture
+def legacy_inputs(legacy_seed):
+    return copy.deepcopy(legacy_seed)
+
 
 
 def _run(module, monkeypatch, *argv):

@@ -59,14 +59,18 @@ def _source_model(tmp_path):
             weight_map[name] = shard
     (model / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": weight_map}))
-    return model, streaming_source_plan(str(model), layers_prefix=PREFIX, layers=range(4))
+    spans = streaming_source_plan(str(model), layers_prefix=PREFIX,
+                                  layers=range(4))["layer_spans"]
+    return model, spans
 
 
-def _set_source_paths(parent, model):
+def _with_source_paths(parent, model):
+    parent = copy.deepcopy(parent)
     for layer in range(4):
         # Only the first 200 bytes of each shard were declared by the parent.
         parent["entries"][layer + 1]["path"] = str(
             model / f"layer-{layer}.safetensors")
+    return parent
 
 
 def _phase_entries(manifest, name):
@@ -90,9 +94,8 @@ def bound_inputs(tmp_path_factory):
 
 def test_chain_and_own_source_phases_cover_every_reader_tensor(tmp_path, bound_inputs):
     record, receipt, parent, _ = bound_inputs()
-    model, plan = _source_model(tmp_path)
-    spans = plan["layer_spans"]
-    _set_source_paths(parent, model)
+    model, spans = _source_model(tmp_path)
+    parent = _with_source_paths(parent, model)
     before = copy.deepcopy((record, receipt, parent))
     legacy = _build(record, receipt, parent)
     manifest = _build(record, receipt, parent, layer_source_spans=spans)
@@ -122,9 +125,8 @@ def test_incomplete_reader_spans_refuse(bound_inputs, bad_spans):
 
 def test_binder_keeps_tiling_and_rejects_a_rehashed_missing_tensor(tmp_path, bound_inputs):
     record, receipt, parent, kwargs = bound_inputs()
-    model, plan = _source_model(tmp_path)
-    spans = plan["layer_spans"]
-    _set_source_paths(parent, model)
+    model, spans = _source_model(tmp_path)
+    parent = _with_source_paths(parent, model)
     manifest = _build(record, receipt, parent, layer_source_spans=spans)
     before = copy.deepcopy(record)
     kwargs.update(manifest=manifest, layer_source_spans=spans,
@@ -186,29 +188,34 @@ def test_completion_refuses_a_conflicting_existing_start(bound_inputs):
         _build(record, receipt, parent, layer_source_spans=spans)
 
 
-@pytest.fixture(scope="module")
-def cli_inputs(tmp_path_factory):
-    tmp_path = tmp_path_factory.mktemp("stageb-cli-inputs")
+def _cli_fixture(tmp_path):
     campaign = _exec_campaign(tmp_path)
-    model, source_plan = _source_model(tmp_path)
+    model, spans = _source_model(tmp_path)
     plan = json.loads(campaign["plan_path"].read_text())
     plan["model"] = str(model)
     campaign["plan_path"].write_text(json.dumps(plan))
     campaign["plan_sha"] = hashlib.sha256(campaign["plan_path"].read_bytes()).hexdigest()
-    parent = json.loads(campaign["parent_path"].read_text())
-    _set_source_paths(parent, model)
+    parent = _with_source_paths(json.loads(campaign["parent_path"].read_text()), model)
     campaign["parent_path"].write_text(json.dumps(parent))
     campaign["parent_sha"] = hashlib.sha256(campaign["parent_path"].read_bytes()).hexdigest()
     receipt, space = _exec_receipt(tmp_path, campaign)
     receipt_path = space / "adjoint-capture.json"
     receipt_path.write_text(json.dumps(receipt))
-    base = _exec_argv(tmp_path, campaign)
-    return base, base + ["--adjoint-receipt", str(receipt_path), "--executable-readsets"], source_plan
+    return campaign, receipt_path, spans
+
+
+@pytest.fixture(scope="module")
+def cli_inputs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("stageb-cli-inputs")
+    campaign, receipt_path, spans = _cli_fixture(root)
+    base = _exec_argv(root, campaign)
+    executable = base + ["--adjoint-receipt", str(receipt_path), "--executable-readsets"]
+    return base, executable, spans, root / "model"
 
 
 def test_cli_completes_in_new_generation_preserving_prior_tiling(tmp_path, cli_inputs):
-    base, executable, plan = cli_inputs
-    spans = plan["layer_spans"]
+    base, executable, spans, model = cli_inputs
+    plan = streaming_source_plan(str(model), layers_prefix=PREFIX, layers=range(4))
     original = tmp_path / "original-records"
     assert regen.main(base + ["--records-out", str(original)]) == 0
     old = {p.name: p.read_bytes() for p in original.glob("*.json")}
@@ -250,7 +257,7 @@ def test_cli_completes_in_new_generation_preserving_prior_tiling(tmp_path, cli_i
 
 
 def _assert_prefix_refusal(tmp_path, capsys, cli_inputs, prefix, message):
-    _, executable, _ = cli_inputs
+    _, executable, _, _ = cli_inputs
     new = tmp_path / "bad-generation"
     assert regen.main(executable + [
         "--metadata-root", str(new), "--source-layers-prefix", prefix]) == 3

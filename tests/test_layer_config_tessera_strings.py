@@ -1,12 +1,14 @@
-"""Check Tessera strings and the torch-free reader."""
+"""Saved Tessera strings survive the shared reader in a fresh process.
+
+Isolate the documented torch-free modules from the package initializer, which
+imports the numerical runtime. The real export CLI is qualified separately.
+"""
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-
-from prismaquant.layer_config import canonicalize_format
 
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -50,22 +52,26 @@ assert 'torch' not in sys.modules and 'tessera' not in sys.modules
         names = ['TESSERA_E4M3_K1_G1024', 'TESSERA_E4M3_K1_R1024_extra',
                  'prefix_TESSERA_E4M3_K1_R1024', 'TESSERA_E4M3_K1_R1024\n',
                  'TESSERA_E4M3_Kx_R1024']
-        for name in names:
-            try:
-                canonicalize_format(name)
-            except ValueError:
-                continue
-            raise AssertionError('malformed rung accepted: ' + repr(name))
+        self.run_reader("""import json
+for name in json.loads(sys.argv[2]):
+    try:
+        canonicalize_format(name)
+    except ValueError:
+        continue
+    raise AssertionError('malformed rung accepted: ' + repr(name))
+""", json.dumps(names))
 
     def test_malformed_dictionary_names_are_rejected(self):
         names = ['TESSERA_E4M3_K1_R1024\n', 'TESSERA_E4M3_K1_R1024_extra',
                  'TESSERA_E4M3_K1_G1024', 'tessera_e4m3_k1_r1024']
-        for name in names:
-            try:
-                canonicalize_format({'data_type': 'tessera', 'tessera_format': name})
-            except ValueError:
-                continue
-            raise AssertionError('malformed dictionary rung accepted: ' + repr(name))
+        self.run_reader("""import json
+for name in json.loads(sys.argv[2]):
+    try:
+        canonicalize_format({'data_type': 'tessera', 'tessera_format': name})
+    except ValueError:
+        continue
+    raise AssertionError('malformed dictionary rung accepted: ' + repr(name))
+""", json.dumps(names))
 
 
 if __name__ == '__main__':
