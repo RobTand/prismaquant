@@ -26,18 +26,30 @@ def _served():
     return tessera_served_wire_recipe(FAMILY, RUNG, structure=STRUCTURE)
 
 
+@pytest.fixture(scope="module")
+def planned_unit():
+    unit, _ = render._encode_planned_unit(_weight(), NAME, structure=STRUCTURE)
+    return unit
+
+
+@pytest.fixture(scope="module")
+def served_reference():
+    return render.encode_tessera_unit(
+        _weight(), NAME, hessian_required=False, recipe=_served())
+
+
 def test_scoped_planned_facts_describe_the_served_body():
     planned = render.planned_wire_facts(FAMILY, RUNG, structure=STRUCTURE)
     assert (planned["body"], planned["window_bits"]) == ("WINDOW", 14)
     assert planned["structure"] == STRUCTURE
 
 
-def test_scoped_encode_and_render_match_the_served_wire_and_byte_price():
+def test_scoped_encode_and_render_match_the_served_wire_and_byte_price(planned_unit, served_reference):
     from tessera.container import parse
     from tessera.fused import pack_fused
 
     weight = _weight()
-    unit, _ = render._encode_planned_unit(weight, NAME, structure=STRUCTURE)
+    unit = planned_unit
     planned = render.planned_wire_facts(FAMILY, RUNG, structure=STRUCTURE)
     assert set(unit.rates) == set(planned["rates"])
     assert unit.window_bits == planned["window_bits"]
@@ -49,8 +61,7 @@ def test_scoped_encode_and_render_match_the_served_wire_and_byte_price():
     assert unit.rotation.name == planned["rotation"]
     assert render._grid_for(FAMILY).arity == planned["grid_arity"]
 
-    expected, blob = render.encode_tessera_unit(
-        weight, NAME, hessian_required=False, recipe=_served())
+    expected, blob = served_reference
     actual = render.render_tessera_weight(weight, NAME, structure=STRUCTURE)
     assert torch.equal(actual, expected)
     price = tessera_tensor_payload_breakdown(
@@ -63,14 +74,13 @@ def test_scoped_encode_and_render_match_the_served_wire_and_byte_price():
     assert 0 <= price["total_bytes"] - len(fused) <= 64
 
 
-def test_scoped_planned_facts_equal_the_producers_byte_derived_facts():
+def test_scoped_planned_facts_equal_the_producers_byte_derived_facts(planned_unit):
     """The routed plan against the producer's byte-side reader, where its
     serving package is installed beside the tests; ``structure`` is a plan
     fact the bytes do not carry."""
     scheme = pytest.importorskip("tessera.serving.scheme")
-    unit, _ = render._encode_planned_unit(_weight(), NAME, structure=STRUCTURE)
     on_bytes = scheme.wire_facts_of_parsed(
-        SimpleNamespace(unit=unit, grid=render._grid_for(FAMILY)))
+        SimpleNamespace(unit=planned_unit, grid=render._grid_for(FAMILY)))
     planned = render.planned_wire_facts(FAMILY, RUNG, structure=STRUCTURE)
     assert set(planned) - {"structure"} == set(on_bytes)
     assert set(planned["rates"]) == set(on_bytes["rates"])
@@ -91,14 +101,12 @@ def test_synthesis_prices_and_renders_the_contexts_served_recipe(monkeypatch):
                        expected.quantize_dequantize(_weight()))
 
 
-def test_production_cache_render_uses_the_units_declared_structure():
-    weight = _weight()
+def test_production_cache_render_uses_the_units_declared_structure(served_reference):
     actual = render.render_tessera_production(
-        weight, NAME, qname="expert.down", activations=None,
+        _weight(), NAME, qname="expert.down", activations=None,
         levers={"tessera_weights_only": True,
                 "tessera_structure_by_unit": {"expert.down": STRUCTURE}})
-    expected, _ = render.encode_tessera_unit(
-        weight, NAME, hessian_required=False, recipe=_served())
+    expected, _ = served_reference
     assert torch.equal(actual, expected)
 
 

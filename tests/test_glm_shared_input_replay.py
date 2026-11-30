@@ -1,6 +1,9 @@
 """CPU qualification of the real-input fixture and isolated collector replay."""
+from types import SimpleNamespace
+
 import pytest
 import torch
+from torch import nn
 
 from experiments.glm_shared_input_replay import (
     RoutedInputFixture, audit_cpu_storage, compare_captures,
@@ -8,7 +11,66 @@ from experiments.glm_shared_input_replay import (
 from prismaquant import routed_experts, production_weight_cache
 from prismaquant.routed_experts import profile_declared_packed_expert_projections
 from prismaquant.tessera_calibration_forward import capture_activation_statistics
-from test_tessera_campaign_packed import _RoutedModel, _routed_tokens
+
+
+class Lfm2MoeExperts(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.gate_up_proj = nn.Parameter(torch.arange(64.).reshape(2, 8, 4) / 64)
+        self.down_proj = nn.Parameter(torch.arange(32.).reshape(2, 4, 4) / 32)
+        self.num_experts = 2
+        self.act_fn = nn.functional.silu
+
+    def forward(self, hidden, indices, weights):
+        output = torch.zeros_like(hidden)
+        for expert in range(self.num_experts):
+            tokens, positions = torch.where(indices == expert)
+            gate, up = nn.functional.linear(hidden[tokens], self.gate_up_proj[expert]).chunk(2, dim=-1)
+            down = nn.functional.linear(self.act_fn(gate) * up, self.down_proj[expert])
+            output.index_add_(0, tokens, down * weights[tokens, positions, None])
+        return output
+
+
+class _Router(nn.Module):
+    def forward(self, hidden):
+        return torch.stack((hidden[:, 0], -hidden[:, 0]), dim=-1)
+
+
+class _RoutedBlock(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.gate = _Router()
+        self.experts = Lfm2MoeExperts()
+
+    def route_tokens_to_experts(self, logits):
+        values, indices = torch.softmax(logits, dim=-1).topk(1, dim=-1)
+        return indices, values / values.sum(dim=-1, keepdim=True)
+
+    def forward(self, hidden):
+        indices, weights = self.route_tokens_to_experts(self.gate(hidden))
+        return self.experts(hidden, indices, weights)
+
+
+class _RoutedModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.config = SimpleNamespace(model_type='lfm2_moe', architectures=[])
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList(nn.Module() for _ in range(3))
+        self.model.layers[0].attention = nn.Linear(4, 4, bias=False)
+        self.model.layers[2].feed_forward = _RoutedBlock()
+
+    def forward(self, hidden):
+        hidden = hidden.reshape(-1, hidden.shape[-1])
+        self.model.layers[0].attention(hidden)
+        return self.model.layers[2].feed_forward(hidden)
+
+
+def _routed_tokens():
+    return [torch.tensor([[[1., 2., 0., 1.], [-1., 3., 1., 0.],
+                           [2., 1., 1., 0.], [-2., 1., 0., 2.]]]),
+            torch.tensor([[[3., 2., 0., 1.], [-3., 3., 1., 0.],
+                           [4., 1., 1., 0.], [-4., 1., 0., 2.]]])]
 
 
 def capture_fixture(*, max_bytes=1024*1024):

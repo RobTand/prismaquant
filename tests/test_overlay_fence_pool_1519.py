@@ -10,9 +10,9 @@ order however the reads complete, one bad digest refuses and admits nothing
 after it, each file is hashed once, and progress counts every admission.
 """
 import hashlib
+import os
 import re
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,38 +24,33 @@ from tests.test_joint_quanta_join import campaign, probe  # noqa: F401 - fixture
 
 
 class _DigestProbe:
-    """Wrap ``hashlib.file_digest``: count calls per overlay artifact and record completion order.
+    """Record digest calls and completion order for the case's wires and renders."""
 
-    Only the case's own wires and renders are counted: adoption proofs hash
-    their result files through the same function. ``delay_s`` is seconds, or
-    a function of the path giving them.
-    """
-
-    def __init__(self, monkeypatch, case, delay_s=0.05):
+    def __init__(self, monkeypatch, case, *, release=None, blocked=None):
         watch = {str(row[field]) for row in case.rows for field in ('wire', 'render')}
-        self.lock = threading.Lock()
-        self.active = self.peak = 0
         self.paths = []
         self.completed = []
         self.threads = set()
+        lock = threading.Lock()
+        released = threading.Event()
         real = hashlib.file_digest
-        delay = delay_s if callable(delay_s) else (lambda _path: delay_s)
 
         def probe_digest(handle, digest):
-            if str(handle.name) not in watch:
+            path = str(handle.name)
+            if path not in watch:
                 return real(handle, digest)
-            with self.lock:
-                self.active += 1
-                self.peak = max(self.peak, self.active)
-                self.paths.append(str(handle.name))
+            with lock:
+                self.paths.append(path)
                 self.threads.add(threading.current_thread().name)
+            if path == blocked:
+                assert released.wait(timeout=10), 'the second wire did not finish hashing'
             try:
-                time.sleep(delay(str(handle.name)))
                 return real(handle, digest)
             finally:
-                with self.lock:
-                    self.active -= 1
-                    self.completed.append(str(handle.name))
+                with lock:
+                    self.completed.append(path)
+                if path == release:
+                    released.set()
 
         monkeypatch.setattr(hashlib, 'file_digest', probe_digest)
 
@@ -96,23 +91,23 @@ def _read_through_engine(engine, digests, files):
 
 
 def _drift_every_wire(case):
-    time.sleep(0.01)
-    wires = [Path(row['wire']) for row in case.rows]
-    for wire in wires:
+    wires = []
+    for row in case.rows:
+        wire = Path(row['wire'])
         _touch_ctime(wire)
+        row['wire_stat']['ctime_ns'] = wire.stat().st_ctime_ns - 1
+        wires.append(wire)
     return wires
 
 
 def test_drifted_wires_are_admitted_in_catalog_order_when_reads_complete_out_of_order(
         tmp_path, campaign, probe, monkeypatch, engine):
     case = _overlay_case(tmp_path, campaign, probe)
-    data, bound = case.bind(lambda rows, scalar_costs: None)
     wires = _drift_every_wire(case)
+    data, bound = case.bind()
     assert len(wires) >= 4
-    # The first wire in catalog order is the slowest to hash, the last the fastest.
-    slowest = {str(w): 0.05 * (len(wires) - i) for i, w in enumerate(wires)}
-    digests = _DigestProbe(monkeypatch, case, delay_s=lambda path: slowest.get(path, 0))
-    jce.FENCE_REHASHED.clear()
+    digests = _DigestProbe(monkeypatch, case, release=str(wires[1]), blocked=str(wires[0]))
+    monkeypatch.setattr(jce, 'FENCE_REHASHED', {})
     seen = []
     result = jce.attach_candidate_overlay(data, bound, verify_payloads=False,
                                           progress=lambda admitted, unit: seen.append((admitted, unit)))
@@ -128,16 +123,16 @@ def test_drifted_wires_are_admitted_in_catalog_order_when_reads_complete_out_of_
 
 def test_a_mismatched_rehash_refuses_and_names_the_file(tmp_path, campaign, probe, monkeypatch, engine):
     case = _overlay_case(tmp_path, campaign, probe)
-    data, bound = case.bind(lambda rows, scalar_costs: None)
     wires = _drift_every_wire(case)
+    data, bound = case.bind()
     bad = wires[len(wires) // 2]
     before = bad.stat()
     body = bytearray(bad.read_bytes())
     body[-1] ^= 1
     bad.write_bytes(bytes(body))
-    import os
     os.utime(bad, ns=(before.st_atime_ns, before.st_mtime_ns))
     _DigestProbe(monkeypatch, case)
+    monkeypatch.setattr(jce, 'FENCE_REHASHED', {})
     seen = []
     with pytest.raises(ValueError, match=re.escape(str(bad))) as refused:
         jce.attach_candidate_overlay(data, bound, verify_payloads=False,
@@ -154,8 +149,8 @@ def test_a_mismatched_rehash_refuses_and_names_the_file(tmp_path, campaign, prob
 
 def test_a_size_change_refuses_without_hashing(tmp_path, campaign, probe, monkeypatch):
     case = _overlay_case(tmp_path, campaign, probe)
-    data, bound = case.bind(lambda rows, scalar_costs: None)
     wires = _drift_every_wire(case)
+    data, bound = case.bind()
     with open(wires[0], 'ab') as handle:
         handle.write(b'grown')
     digests = _DigestProbe(monkeypatch, case)
@@ -166,10 +161,11 @@ def test_a_size_change_refuses_without_hashing(tmp_path, campaign, probe, monkey
 
 def test_an_undigested_render_drift_keeps_the_strict_fence(tmp_path, campaign, probe, monkeypatch):
     case = _overlay_case(tmp_path, campaign, probe)
-    data, bound = case.bind(lambda rows, scalar_costs: None)
-    time.sleep(0.01)
-    render = Path(case.rows[0]['render'])
+    row = case.rows[0]
+    render = Path(row['render'])
     _touch_ctime(render)
+    row['render_stat']['ctime_ns'] = render.stat().st_ctime_ns - 1
+    data, bound = case.bind()
     digests = _DigestProbe(monkeypatch, case)
     with pytest.raises(ValueError, match='overlay current render fence differs'):
         jce.attach_candidate_overlay(data, bound, verify_payloads=False)
@@ -178,11 +174,11 @@ def test_an_undigested_render_drift_keeps_the_strict_fence(tmp_path, campaign, p
 
 def test_verify_payloads_hashes_each_drifted_file_once(tmp_path, campaign, probe, monkeypatch):
     case = _overlay_case(tmp_path, campaign, probe)
-    data, bound = case.bind(lambda rows, scalar_costs: None)
     wires = _drift_every_wire(case)
+    data, bound = case.bind()
     renders = [Path(row['render']) for row in case.rows]
-    digests = _DigestProbe(monkeypatch, case, delay_s=0)
-    jce.FENCE_REHASHED.clear()
+    digests = _DigestProbe(monkeypatch, case)
+    monkeypatch.setattr(jce, 'FENCE_REHASHED', {})
     result = jce.attach_candidate_overlay(data, bound, verify_payloads=True)
     assert sorted(digests.paths) == sorted(str(p) for p in wires + renders), \
         'the drifted fence and payload verification share one wire hash'
@@ -194,8 +190,8 @@ def test_verify_payloads_hashes_each_drifted_file_once(tmp_path, campaign, probe
 
 def test_deferred_render_hashes_are_not_read(tmp_path, campaign, probe, monkeypatch):
     case = _overlay_case(tmp_path, campaign, probe)
-    data, bound = case.bind(lambda rows, scalar_costs: None)
-    digests = _DigestProbe(monkeypatch, case, delay_s=0)
+    data, bound = case.bind()
+    digests = _DigestProbe(monkeypatch, case)
     result = jce.attach_candidate_overlay(data, bound, verify_payloads=True, defer_render_hashes=True)
     assert sorted(digests.paths) == sorted(row['wire'] for row in case.rows)
     assert all('render_file_sha256' not in result.cells[row['qname'], row['format']] for row in case.rows)

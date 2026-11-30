@@ -7,6 +7,7 @@ that has to stay in sync with vLLM's compressed-tensors loader.
 from __future__ import annotations
 
 from dataclasses import replace
+import gc
 import io
 import json
 import sys
@@ -14,6 +15,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -46,6 +48,7 @@ from prismaquant.native_render_codec import (
     quantize_dequantize_nvfp4_packed,
 )
 from prismaquant.export_native_compressed import (
+    IncrementalSafetensorsWriter,
     _bf16_upgrade_audit,
     _compressed_tensor_key,
     _compute_layer_joint_nvfp4,
@@ -306,111 +309,104 @@ class TestPerturbedXExportInputs(unittest.TestCase):
 
 
 class TestIncrementalSafetensorsWriter(unittest.TestCase):
+    @pytest.fixture(autouse=True)
+    def _workspace(self, tmp_path, monkeypatch):
+        self.workspace = tmp_path
+        # These tiny shards test file publication and replacement.
+        monkeypatch.setattr(enc, "gc", SimpleNamespace(collect=lambda: gc.collect(0)))
+
     def test_rejects_symlink_output_directory(self):
-        from prismaquant.export_native_compressed import IncrementalSafetensorsWriter
+        root = self.workspace
+        target = root / "target"
+        target.mkdir()
+        output = root / "output"
+        output.symlink_to(target, target_is_directory=True)
 
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            target = root / "target"
-            target.mkdir()
-            output = root / "output"
-            output.symlink_to(target, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "real directory"):
+            IncrementalSafetensorsWriter(output, shard_bytes=32)
 
-            with self.assertRaisesRegex(RuntimeError, "real directory"):
-                IncrementalSafetensorsWriter(output, shard_bytes=32)
-
-            self.assertTrue(output.is_symlink())
-            self.assertEqual(list(target.iterdir()), [])
+        self.assertTrue(output.is_symlink())
+        self.assertEqual(list(target.iterdir()), [])
 
     def test_rejects_preexisting_high_index_temp_shard(self):
-        from prismaquant.export_native_compressed import IncrementalSafetensorsWriter
+        out_dir = self.workspace
+        stale = out_dir / ".model-99999.safetensors.tmp"
+        stale.write_bytes(b"partial-old-export")
 
-        with tempfile.TemporaryDirectory() as td:
-            out_dir = Path(td)
-            stale = out_dir / ".model-99999.safetensors.tmp"
-            stale.write_bytes(b"partial-old-export")
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "preexisting native temporary shard",
+        ):
+            IncrementalSafetensorsWriter(out_dir, shard_bytes=32)
 
-            with self.assertRaisesRegex(
-                RuntimeError,
-                "preexisting native temporary shard",
-            ):
-                IncrementalSafetensorsWriter(out_dir, shard_bytes=32)
-
-            self.assertEqual(stale.read_bytes(), b"partial-old-export")
+        self.assertEqual(stale.read_bytes(), b"partial-old-export")
 
     def test_finalizes_multi_shard_index_without_temp_files(self):
         from safetensors.torch import load_file
 
-        from prismaquant.export_native_compressed import IncrementalSafetensorsWriter
+        out_dir = self.workspace
+        (out_dir / "model.safetensors").write_bytes(b"stale-single")
+        (out_dir / "model-99999-of-99999.safetensors").write_bytes(
+            b"stale-shard"
+        )
+        (out_dir / "tokenizer.json").write_text("keep")
+        writer = IncrementalSafetensorsWriter(out_dir, shard_bytes=32)
+        writer.add_tensors({
+            "b.weight": torch.ones(4, dtype=torch.float32),
+            "a.weight": torch.arange(8, dtype=torch.float32),
+        })
+        writer.add_tensors({
+            "c.weight": torch.arange(16, dtype=torch.int8),
+        })
+        writer.finalize()
 
-        with tempfile.TemporaryDirectory() as td:
-            out_dir = Path(td)
-            (out_dir / "model.safetensors").write_bytes(b"stale-single")
-            (out_dir / "model-99999-of-99999.safetensors").write_bytes(
-                b"stale-shard"
-            )
-            (out_dir / "tokenizer.json").write_text("keep")
-            writer = IncrementalSafetensorsWriter(out_dir, shard_bytes=32)
-            writer.add_tensors({
-                "b.weight": torch.ones(4, dtype=torch.float32),
-                "a.weight": torch.arange(8, dtype=torch.float32),
-            })
-            writer.add_tensors({
-                "c.weight": torch.arange(16, dtype=torch.int8),
-            })
-            writer.finalize()
+        self.assertFalse(list(out_dir.glob("*.tmp")))
+        idx_path = out_dir / "model.safetensors.index.json"
+        self.assertTrue(idx_path.exists())
+        index = json.loads(idx_path.read_text())
+        self.assertEqual(
+            set(index["weight_map"]),
+            {"a.weight", "b.weight", "c.weight"},
+        )
+        self.assertEqual(index["metadata"]["total_size"], 64)
+        self.assertFalse((out_dir / "model.safetensors").exists())
+        self.assertFalse(
+            (out_dir / "model-99999-of-99999.safetensors").exists()
+        )
+        self.assertEqual((out_dir / "tokenizer.json").read_text(), "keep")
 
-            self.assertFalse(list(out_dir.glob("*.tmp")))
-            idx_path = out_dir / "model.safetensors.index.json"
-            self.assertTrue(idx_path.exists())
-            with open(idx_path) as f:
-                index = json.load(f)
-            self.assertEqual(
-                set(index["weight_map"]),
-                {"a.weight", "b.weight", "c.weight"},
-            )
-            self.assertEqual(index["metadata"]["total_size"], 64)
-            self.assertFalse((out_dir / "model.safetensors").exists())
-            self.assertFalse(
-                (out_dir / "model-99999-of-99999.safetensors").exists()
-            )
-            self.assertEqual((out_dir / "tokenizer.json").read_text(), "keep")
-
-            loaded = {}
-            for shard_name in set(index["weight_map"].values()):
-                loaded.update(load_file(str(out_dir / shard_name)))
-            self.assertTrue(torch.equal(
-                loaded["a.weight"], torch.arange(8, dtype=torch.float32)
-            ))
-            self.assertTrue(torch.equal(
-                loaded["b.weight"], torch.ones(4, dtype=torch.float32)
-            ))
-            self.assertTrue(torch.equal(
-                loaded["c.weight"], torch.arange(16, dtype=torch.int8)
-            ))
+        loaded = {}
+        for shard_name in set(index["weight_map"].values()):
+            loaded.update(load_file(str(out_dir / shard_name)))
+        self.assertTrue(torch.equal(
+            loaded["a.weight"], torch.arange(8, dtype=torch.float32)
+        ))
+        self.assertTrue(torch.equal(
+            loaded["b.weight"], torch.ones(4, dtype=torch.float32)
+        ))
+        self.assertTrue(torch.equal(
+            loaded["c.weight"], torch.arange(16, dtype=torch.int8)
+        ))
 
     def test_single_shard_replaces_stale_shards_and_index_only(self):
-        from prismaquant.export_native_compressed import IncrementalSafetensorsWriter
+        out_dir = self.workspace
+        (out_dir / "model-00001-of-00002.safetensors").write_bytes(b"old")
+        (out_dir / "model-00002-of-00002.safetensors").write_bytes(b"old")
+        (out_dir / "model.safetensors.index.json").write_text("{}")
+        (out_dir / "config.json").write_text('{"keep": true}')
 
-        with tempfile.TemporaryDirectory() as td:
-            out_dir = Path(td)
-            (out_dir / "model-00001-of-00002.safetensors").write_bytes(b"old")
-            (out_dir / "model-00002-of-00002.safetensors").write_bytes(b"old")
-            (out_dir / "model.safetensors.index.json").write_text("{}")
-            (out_dir / "config.json").write_text('{"keep": true}')
+        writer = IncrementalSafetensorsWriter(out_dir, shard_bytes=1024)
+        writer.add_tensors({"a.weight": torch.ones(4)})
+        writer.finalize()
 
-            writer = IncrementalSafetensorsWriter(out_dir, shard_bytes=1024)
-            writer.add_tensors({"a.weight": torch.ones(4)})
-            writer.finalize()
-
-            self.assertTrue((out_dir / "model.safetensors").exists())
-            self.assertFalse(
-                (out_dir / "model.safetensors.index.json").exists()
-            )
-            self.assertFalse(list(out_dir.glob("model-*-of-*.safetensors")))
-            self.assertEqual(
-                (out_dir / "config.json").read_text(), '{"keep": true}'
-            )
+        self.assertTrue((out_dir / "model.safetensors").exists())
+        self.assertFalse(
+            (out_dir / "model.safetensors.index.json").exists()
+        )
+        self.assertFalse(list(out_dir.glob("model-*-of-*.safetensors")))
+        self.assertEqual(
+            (out_dir / "config.json").read_text(), '{"keep": true}'
+        )
 
 
 class TestNativeExportOutputSafety(unittest.TestCase):

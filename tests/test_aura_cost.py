@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from prismaquant.aura_cost import _delta_w
+from prismaquant.aura_cost import _delta_w, _guard_packed_expert_coverage, _target_linears
 
 
 def test_aura_delta_refuses_a_retired_codebook_rung():
@@ -36,10 +36,6 @@ def test_cost_ucb_z_charges_stderr(monkeypatch):
     assert cost_entry_predicted_dloss(stats, old) == 0.010
 
 
-from prismaquant.aura_cost import (
-    _guard_packed_expert_coverage,
-    _target_linears,
-)
 class _PackedExperts(nn.Module):
     def __init__(self):
         super().__init__()
@@ -80,17 +76,23 @@ class _Dsv4UnpackedModel(nn.Module):
         )
 
 
-def test_aura_guard_rejects_packed_experts_by_default():
+@pytest.fixture(scope="module")
+def packed_model():
+    return _PackedModel()
+
+
+@pytest.fixture(scope="module")
+def unpacked_model():
+    return _Dsv4UnpackedModel()
+
+
+def test_aura_guard_rejects_packed_experts_by_default(packed_model):
     with pytest.raises(RuntimeError, match="packed-MoE expert costs"):
-        _guard_packed_expert_coverage(_PackedModel())
+        _guard_packed_expert_coverage(packed_model)
 
 
-def test_aura_guard_requires_explicit_omission_for_packed_experts():
-    omitted = _guard_packed_expert_coverage(
-        _PackedModel(),
-        allow_omission=True,
-    )
-
+def test_aura_guard_requires_explicit_omission_for_packed_experts(packed_model):
+    omitted = _guard_packed_expert_coverage(packed_model, allow_omission=True)
     assert omitted == [
         "model.layers.0.mlp.experts.down_proj",
         "model.layers.0.mlp.experts.gate_up_proj",
@@ -103,38 +105,30 @@ def test_aura_guard_allows_dense_only_models():
     assert _guard_packed_expert_coverage(model) == []
 
 
-def test_aura_guard_rejects_profile_declared_dsv4_unpacked_experts():
+def test_aura_guard_rejects_profile_declared_dsv4_unpacked_experts(unpacked_model):
     from prismaquant.model_profiles.deepseek_v4 import DeepseekV4Profile
 
     with pytest.raises(RuntimeError, match="expert costs"):
-        _guard_packed_expert_coverage(
-            _Dsv4UnpackedModel(),
-            DeepseekV4Profile(),
-        )
+        _guard_packed_expert_coverage(unpacked_model, DeepseekV4Profile())
 
 
-def test_aura_smooth_targets_exclude_dsv4_unpacked_experts():
+def test_aura_smooth_targets_exclude_dsv4_unpacked_experts(unpacked_model):
     from prismaquant.model_profiles.deepseek_v4 import DeepseekV4Profile
 
-    model = _Dsv4UnpackedModel()
     profile = DeepseekV4Profile()
-    omitted = _guard_packed_expert_coverage(
-        model,
-        profile,
-        allow_omission=True,
-    )
+    omitted = _guard_packed_expert_coverage(unpacked_model, profile, allow_omission=True)
 
     assert omitted == [
         f"model.layers.0.mlp.experts.{expert_id}.{projection}"
         for expert_id in range(2)
         for projection in ("down_proj", "gate_proj", "up_proj")
     ]
-    assert list(_target_linears(model, profile=profile)) == [
+    assert list(_target_linears(unpacked_model, profile=profile)) == [
         "model.layers.0.self_attn.q_proj"
     ]
 
 
-def test_aura_guard_fails_closed_when_profile_cannot_classify_experts():
+def test_aura_guard_fails_closed_when_profile_cannot_classify_experts(unpacked_model):
     from prismaquant.model_profiles.deepseek_v4 import DeepseekV4Profile
 
     class BrokenProfile(DeepseekV4Profile):
@@ -142,7 +136,7 @@ def test_aura_guard_fails_closed_when_profile_cannot_classify_experts():
             raise LookupError(f"classification unavailable for {qname}")
 
     with pytest.raises(RuntimeError, match="could not determine routed-expert"):
-        _guard_packed_expert_coverage(_Dsv4UnpackedModel(), BrokenProfile())
+        _guard_packed_expert_coverage(unpacked_model, BrokenProfile())
 
 
 def test_source_digest_mismatch_names_the_package_inputs():

@@ -1,13 +1,55 @@
 """Verified capture reads consume each source byte once before deserialization."""
 import builtins
+import hashlib
+import importlib.metadata
 import io
+import json
 import os
 from pathlib import Path
+import weakref
+import zipfile
 
+import pytest
 import torch
 
+from prismaquant import perturbed_x_cache as px
 from prismaquant import tessera_calibration_cache as cc
-from test_tessera_calibration_cache import capture
+
+
+def _publish_capture(tmp_path):
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'config.json').write_text('{}')
+    (source / 'model.safetensors').write_bytes(b'bounded source fixture')
+    transformers = importlib.metadata.version('transformers')
+    contract = dict(schema='prismaquant.pretrained_initialization.v1',
+                    scope='checkpoint_missing_state', status='completed',
+                    transformers_version=transformers)
+    census = dict(model=str(source), counts={'a': 5, 'b': 7}, max_abs={'a': 4., 'b': 8.},
+                  unit_shapes={'a': [3, 2], 'b': [3, 2]}, layer_stride=1,
+                  anchor_groups={'u:a': ['a'], 'u:b': ['b']}, model_load_contract=contract,
+                  attention_implementation='eager', capture_runtime=dict(
+                      torch=torch.__version__, cuda=torch.version.cuda, transformers=transformers))
+    path = tmp_path / 'census.json'
+    path.write_text(json.dumps(census))
+    identity = cc.capture_identity(path, calibration={'fit_ids_sha256': 'draw'}, max_act_rows=2,
+                                  model_load_contract=contract, attention_implementation='eager')
+    acts = {'a': torch.tensor([[1., 2.], [3., 4.]]), 'b': torch.ones(2, 2)}
+    hessians = {'a': torch.eye(2) * 13, 'b': torch.eye(2) * 25}
+    root = tmp_path / 'capture'
+    record = cc.publish_capture(root, census_path=path, identity=identity, acts=acts,
+                                hessians=hessians, counts=census['counts'], maxima=census['max_abs'])
+    return root, path, census, identity, acts, hessians, record
+
+
+@pytest.fixture
+def capture(tmp_path):
+    return _publish_capture(tmp_path)
+
+
+@pytest.fixture(scope='module')
+def read_only_capture(tmp_path_factory):
+    return _publish_capture(tmp_path_factory.mktemp('verified-capture'))
 
 
 def policy(*, buffer=1024**2, scratch=1024**2):
@@ -15,8 +57,8 @@ def policy(*, buffer=1024**2, scratch=1024**2):
                 max_buffer_bytes=buffer, max_scratch_bytes=scratch)
 
 
-def test_completed_capture_reader_does_not_fsync(capture, monkeypatch):
-    _root, _path, census, identity, acts, hessians, record = capture
+def test_completed_capture_reader_does_not_fsync(read_only_capture, monkeypatch):
+    _root, _path, census, identity, acts, hessians, record = read_only_capture
     calls = []
     fsync = os.fsync
 
@@ -32,8 +74,8 @@ def test_completed_capture_reader_does_not_fsync(capture, monkeypatch):
     assert calls == []
 
 
-def test_prefetch_reads_selected_artifact_bytes_once(capture, monkeypatch):
-    root, _path, census, identity, acts, hessians, record = capture
+def test_prefetch_reads_selected_artifact_bytes_once(read_only_capture, monkeypatch):
+    root, _path, census, identity, acts, hessians, record = read_only_capture
     artifact = root / 'inputs/a.pt'
     count = {'bytes': 0, 'opens': 0}
     class Counted:
@@ -70,15 +112,6 @@ def test_prefetch_reads_selected_artifact_bytes_once(capture, monkeypatch):
     assert torch.equal(values[1]['a'], hessians['a'])
     assert count['bytes'] == artifact.stat().st_size, count
 
-import hashlib
-import json
-import weakref
-import zipfile
-
-import pytest
-from prismaquant import perturbed_x_cache as px
-
-
 def load(path, **kwargs):
     return px.load_verified_activation_cache_entry(path,
         expected_sha256=kwargs.pop('expected_sha256', cc.sha256(path)),
@@ -93,8 +126,8 @@ def test_closed_policy_rejects_unpriced_or_ambiguous_budget(config):
         px.normalize_verified_activation_load(config)
 
 
-def test_cap_refuses_before_opening_or_allocating(capture, monkeypatch):
-    path = capture[0]/'inputs/a.pt'
+def test_cap_refuses_before_opening_or_allocating(read_only_capture, monkeypatch):
+    path = read_only_capture[0]/'inputs/a.pt'
     def refuse(*args, **kwargs):
         pytest.fail('oversized input was opened')
     # os is shared with pytest; restore the sentinel before temporary cleanup.
@@ -205,7 +238,7 @@ def test_capture_rejects_noncanonical_payload(capture, fault):
             names=['a'], device='cpu', verified_load_policy=policy())
 
 
-def test_buffer_released_on_decode_failure(capture, monkeypatch):
+def test_buffer_released_on_decode_failure(read_only_capture, monkeypatch):
     refs = []
     original = px._VerifiedBufferReader
     class Watched(original):
@@ -217,7 +250,7 @@ def test_buffer_released_on_decode_failure(capture, monkeypatch):
         raise RuntimeError('decode failed')
     monkeypatch.setattr(px.torch, 'load', fail)
     with pytest.raises(RuntimeError, match='decode failed') as failure:
-        load(capture[0]/'inputs/a.pt')
+        load(read_only_capture[0]/'inputs/a.pt')
     # A retained traceback may retain the adapter, but no raw buffer view.
     assert refs[0]() is None or refs[0]()._view is None
 
@@ -410,8 +443,8 @@ def test_source_read_views_share_private_buffer_and_price_kernel_pages(tmp_path,
     assert receipt['source_page_cache_reserve_bytes'] == file_bytes
 
 
-def test_kernel_page_exposure_refuses_before_private_buffer_allocation(capture, monkeypatch):
-    path = capture[0]/'inputs/a.pt'
+def test_kernel_page_exposure_refuses_before_private_buffer_allocation(read_only_capture, monkeypatch):
+    path = read_only_capture[0]/'inputs/a.pt'
     f = path.stat().st_size
     opened = []
     original = px.os.fdopen

@@ -65,17 +65,21 @@ def _offline_tier_policy(native_staged_state):
     yield
 
 
-def _receipt(tmp_path, campaign, *, run_identity_extra=None):
-    """``_tiny_receipt`` with boundary 0 too, so band 2 binds both layers."""
-    space = tmp_path / "adjoint"
+@pytest.fixture(scope="module")
+def band_inputs(tmp_path_factory):
+    return _write_band_inputs(tmp_path_factory.mktemp("band-inputs"))
+
+
+def _write_band_inputs(root):
+    space = root / "adjoint"
     (space / "entries").mkdir(parents=True, exist_ok=True)
+    zeros = torch.zeros(2, 4)
     boundary_entries = {}
     for boundary in (0, 1, 2, 3):
         rows = []
         for batch in range(N_BATCHES):
             reference = write_exact_activation_cache_entry(
-                space / "entries", f"boundary-{batch}-{boundary}-at-{boundary}",
-                torch.zeros(2, 4),
+                space / "entries", f"boundary-{batch}-{boundary}-at-{boundary}", zeros,
                 identity={"session": dict(SESSION),
                           "slot": f"boundary-{batch}-{boundary}",
                           "kind": "boundary",
@@ -89,18 +93,14 @@ def _receipt(tmp_path, campaign, *, run_identity_extra=None):
         session={"generation": SESSION["generation"],
                  "kind": "adjoint_checkpoint",
                  "run_identity_sha256": SESSION["run_identity_sha256"]},
-        cotangents={(p, b): torch.zeros(2, 4) for p in range(N_PROBES)
-                    for b in range(N_BATCHES)},
+        cotangents=dict.fromkeys(((p, b) for p in range(N_PROBES)
+                                 for b in range(N_BATCHES)), zeros),
         shared_adjoint={(p, b): {"scale": 1.0} for p in range(N_PROBES)
                         for b in range(N_BATCHES)},
         shared_pass={b: {"mask": [0, 1]} for b in range(N_BATCHES)})
         for boundary in STRIDED]
-    return {
+    return _render_files(root), {
         "schema": jl.ADJOINT_CAPTURE_SCHEMA,
-        "run_identity": {"plan_sha256": campaign["plan_sha256"],
-                         "prepared_sha256": campaign["prepared_sha256"],
-                         "campaign_scope": campaign["campaign_scope"],
-                         **(run_identity_extra or {})},
         "stride": {"value": 2, "source": None,
                    "boundaries": sorted(STRIDED, reverse=True),
                    "max_chain_layers": 1},
@@ -113,7 +113,7 @@ def _receipt(tmp_path, campaign, *, run_identity_extra=None):
     }
 
 
-def _campaign(tmp_path, *, run_identity_extra=None, replay_mode=None):
+def _campaign(tmp_path, *, run_identity_extra=None, replay_mode=None, band_inputs=None):
     """Bound executable records for layers 0-3, with prepared inputs.
 
     ``replay_mode="spill"`` seals the records' read plans for the one-pass
@@ -122,9 +122,13 @@ def _campaign(tmp_path, *, run_identity_extra=None, replay_mode=None):
     """
     root = str(tmp_path / "run")
     records, parent = _tiny_records(tmp_path)
-    receipt = _receipt(tmp_path, records[0]["campaign"],
-                       run_identity_extra=run_identity_extra)
-    files = _render_files(tmp_path)
+    files, original = band_inputs if band_inputs is not None else _write_band_inputs(tmp_path)
+    receipt = copy.deepcopy(original)
+    campaign = records[0]["campaign"]
+    receipt["run_identity"] = {
+        **{key: campaign[key] for key in ("plan_sha256", "prepared_sha256", "campaign_scope")},
+        **(run_identity_extra or {}),
+    }
     bound = {}
     production = None
     for record in records:
@@ -212,8 +216,8 @@ def _complete(record, published):
 
 # -- the derived readset -----------------------------------------------------
 
-def test_the_band_serial_readset_swaps_the_chain_for_the_handoff(tmp_path):
-    bound, receipt = _campaign(tmp_path)
+def test_the_band_serial_readset_swaps_the_chain_for_the_handoff(tmp_path, band_inputs):
+    bound, receipt = _campaign(tmp_path, band_inputs=band_inputs)
     published = _emit(bound[3])
     consumer = bound[2]
     handoff = load_quantum_handoff(published["path"], published["sha256"],
@@ -282,8 +286,8 @@ def test_the_band_serial_readset_swaps_the_chain_for_the_handoff(tmp_path):
         output_root=tmp_path) == jl.seal_manifest_bytes(derived)
 
 
-def test_the_quantum_refuses_a_staged_manifest_it_does_not_derive(tmp_path):
-    bound, _receipt_doc = _campaign(tmp_path)
+def test_the_quantum_refuses_a_staged_manifest_it_does_not_derive(tmp_path, band_inputs):
+    bound, _receipt_doc = _campaign(tmp_path, band_inputs=band_inputs)
     published = _emit(bound[3])
     consumer = bound[2]
     checkpoint = _slice(consumer)["checkpoint"]
@@ -319,14 +323,14 @@ def test_the_quantum_refuses_a_staged_manifest_it_does_not_derive(tmp_path):
 
 
 def test_the_handoff_load_phase_stages_every_read_the_consumer_makes(
-        tmp_path, monkeypatch):
+        tmp_path, band_inputs, monkeypatch):
     """Every file the consumer's head opens in handoff mode is staged in
     ``handoff-load``, in the order it is opened: a read outside the phase
     would open a pool path under a strict tier policy."""
     from prismaquant import joint_adjoint_checkpoints as checkpoints
     from prismaquant.joint_quantum_handoff import load_handoff_inputs
 
-    bound, _receipt_doc = _campaign(tmp_path)
+    bound, _receipt_doc = _campaign(tmp_path, band_inputs=band_inputs)
     published = _emit(bound[3])
     consumer = bound[2]
     checkpoint = _slice(consumer)["checkpoint"]
@@ -361,10 +365,10 @@ def test_the_handoff_load_phase_stages_every_read_the_consumer_makes(
                       for index in phase["entry_indices"]]
 
 
-def test_a_handoff_reads_the_checkpoint_plane_by_its_coordinates(tmp_path):
+def test_a_handoff_reads_the_checkpoint_plane_by_its_coordinates(tmp_path, band_inputs):
     """The consumer's plane check reads each checkpoint entry's sealed
     coordinates, never its name (the name is a writer convention)."""
-    bound, _receipt_doc = _campaign(tmp_path)
+    bound, _receipt_doc = _campaign(tmp_path, band_inputs=band_inputs)
     published = _emit(bound[3])
     consumer = bound[2]
     adjoint_slice = _slice(consumer)
@@ -390,13 +394,13 @@ def test_a_handoff_reads_the_checkpoint_plane_by_its_coordinates(tmp_path):
 
 # -- the dispatch edge --------------------------------------------------------
 
-def _dispatch_layout(tmp_path, monkeypatch, *, run_identity_extra=None):
+def _dispatch_layout(tmp_path, monkeypatch, *, run_identity_extra=None, band_inputs=None):
     import dispatch_joint_quanta as dispatch
     spec = tmp_path / "spec.json"
     spec.write_text(json.dumps({"container": {"image": "sha256:" + "0" * 64},
                                 "env": {}}))
     monkeypatch.setattr(dispatch, "SPEC_PATH", spec)
-    bound, receipt = _campaign(tmp_path, run_identity_extra=run_identity_extra)
+    bound, receipt = _campaign(tmp_path, run_identity_extra=run_identity_extra, band_inputs=band_inputs)
     plan = Path(bound[0]["campaign"]["plan_path"])
     plan.write_text(json.dumps({"execution": {"boundary_storage": {
         "schema": BOUNDARY_STORAGE_SCHEMA, "directory": str(tmp_path / "exact"),
@@ -436,9 +440,9 @@ def _by_id(gateway):
 
 
 def test_control_plane_fixture_records_explicit_pilot_override(
-        tmp_path, monkeypatch):
+        tmp_path, band_inputs, monkeypatch):
     dispatch, _, records, receipt_path, out = _dispatch_layout(
-        tmp_path, monkeypatch)
+        tmp_path, monkeypatch, band_inputs=band_inputs)
     gateway = dispatch.FakeGateway()
     assert _main(dispatch, gateway, records, receipt_path, out,
                  "--band-serial", "--handoff-tier", TIER) == 0
@@ -452,9 +456,9 @@ def test_control_plane_fixture_records_explicit_pilot_override(
 
 
 def test_band_serial_publishes_producers_then_their_consumers(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, band_inputs, monkeypatch, capsys):
     dispatch, bound, records, receipt_path, out = _dispatch_layout(
-        tmp_path, monkeypatch)
+        tmp_path, monkeypatch, band_inputs=band_inputs)
     band = ("--band-serial", "--handoff-tier", TIER)
 
     # Run 1: the band tops publish and declare a handoff; their successors
@@ -552,9 +556,9 @@ def test_band_serial_publishes_producers_then_their_consumers(
 @pytest.mark.parametrize("defect", ["not-executed", "gapped", "foreign-identity",
                                     "altered-handoff"])
 def test_a_consumer_waits_until_its_producer_published_a_whole_handoff(
-        tmp_path, monkeypatch, capsys, defect):
+        tmp_path, band_inputs, monkeypatch, capsys, defect):
     dispatch, bound, records, receipt_path, out = _dispatch_layout(
-        tmp_path, monkeypatch)
+        tmp_path, monkeypatch, band_inputs=band_inputs)
     band = ("--band-serial", "--handoff-tier", TIER)
     gateway = dispatch.FakeGateway()
     assert _main(dispatch, gateway, records, receipt_path, out, *band) == 0
@@ -580,12 +584,12 @@ def test_a_consumer_waits_until_its_producer_published_a_whole_handoff(
     assert '"band_serial_pending": "layer-002"' in capsys.readouterr().out
 
 
-def test_a_fused_batch_one_regime_runs_band_serial(tmp_path, monkeypatch):
+def test_a_fused_batch_one_regime_runs_band_serial(tmp_path, band_inputs, monkeypatch):
     """Probe fusion at a batch size of one keeps the per-sample arithmetic,
     so its rows run band-serial like the default regime's."""
     from prismaquant.joint_adjoint_slices import chain_regime_identity
     dispatch, bound, records, receipt_path, out = _dispatch_layout(
-        tmp_path, monkeypatch, run_identity_extra={"chain_regime": chain_regime_identity(
+        tmp_path, monkeypatch, band_inputs=band_inputs, run_identity_extra={"chain_regime": chain_regime_identity(
             {"batch_size": 1, "probe_fusion": True})})
     gateway = dispatch.FakeGateway()
     assert _main(dispatch, gateway, records, receipt_path, out,
@@ -596,11 +600,11 @@ def test_a_fused_batch_one_regime_runs_band_serial(tmp_path, monkeypatch):
 
 
 def test_a_producer_that_published_no_handoff_leaves_its_consumer_on_the_chain(
-        tmp_path, monkeypatch):
+        tmp_path, band_inputs, monkeypatch):
     """A producer submitted in chain mode completes without a handoff; its
     consumer then rebuilds the chain, which gives the same bytes."""
     dispatch, bound, records, receipt_path, out = _dispatch_layout(
-        tmp_path, monkeypatch)
+        tmp_path, monkeypatch, band_inputs=band_inputs)
     gateway = dispatch.FakeGateway()
     assert _main(dispatch, gateway, records, receipt_path, out) == 0
     key = _by_id(gateway)["layer-003"]["job_id"]
@@ -617,9 +621,9 @@ def test_a_producer_that_published_no_handoff_leaves_its_consumer_on_the_chain(
 
 
 def test_a_fresh_consumer_of_a_handoff_less_producer_runs_the_chain(
-        tmp_path, monkeypatch):
+        tmp_path, band_inputs, monkeypatch):
     dispatch, bound, records, receipt_path, out = _dispatch_layout(
-        tmp_path, monkeypatch)
+        tmp_path, monkeypatch, band_inputs=band_inputs)
     state = out / "layer-quanta" / "campaign-state.json"
     # A native chain producer can precede a fresh band-serial consumer.
     gateway = dispatch.FakeGateway()
@@ -638,13 +642,13 @@ def test_a_fresh_consumer_of_a_handoff_less_producer_runs_the_chain(
 
 @pytest.mark.parametrize("case", ["no-tier", "legacy-rows", "batched-regime",
                                   "foreign-handoff"])
-def test_band_serial_refuses_what_it_cannot_run(tmp_path, monkeypatch, capsys, case):
+def test_band_serial_refuses_what_it_cannot_run(tmp_path, band_inputs, monkeypatch, capsys, case):
     from prismaquant.joint_adjoint_slices import chain_regime_identity
     extra = ({"chain_regime": chain_regime_identity(
         {"batch_size": 8, "probe_fusion": False})}
              if case == "batched-regime" else None)
     dispatch, bound, records, receipt_path, out = _dispatch_layout(
-        tmp_path, monkeypatch, run_identity_extra=extra)
+        tmp_path, monkeypatch, band_inputs=band_inputs, run_identity_extra=extra)
     flags = ["--band-serial"] + ([] if case == "no-tier" else ["--handoff-tier", TIER])
     if case == "legacy-rows":
         from prismaquant.joint_campaign_ledger import seal_quantum_record
@@ -674,7 +678,7 @@ def test_band_serial_refuses_what_it_cannot_run(tmp_path, monkeypatch, capsys, c
                          [("kda_gram_v1", None), ("fallback", "kda_gram_v1")],
                          ids=["kernel-spec-fallback-producer",
                               "fallback-spec-kernel-producer"])
-def test_a_band_runs_in_one_kda_kernel_mode(tmp_path, monkeypatch, capsys,
+def test_a_band_runs_in_one_kda_kernel_mode(tmp_path, band_inputs, monkeypatch, capsys,
                                             spec_kernel, producer_kernel):
     """A consumer binds only a handoff produced in its own launch's mode (PQ #1214).
 
@@ -683,7 +687,7 @@ def test_a_band_runs_in_one_kda_kernel_mode(tmp_path, monkeypatch, capsys,
     case the handoff's stamp refuses, before the consumer is published. The
     refusal names the setting that binds it (PQ #1252).
     """
-    dispatch, bound, records, receipt_path, out = _dispatch_layout(tmp_path, monkeypatch)
+    dispatch, bound, records, receipt_path, out = _dispatch_layout(tmp_path, monkeypatch, band_inputs=band_inputs)
     flags = ("--band-serial", "--handoff-tier", TIER)
     gateway = dispatch.FakeGateway()
     assert _main(dispatch, gateway, records, receipt_path, out, *flags) == 0
@@ -705,14 +709,14 @@ def test_a_band_runs_in_one_kda_kernel_mode(tmp_path, monkeypatch, capsys,
 
 @pytest.mark.parametrize("producer_kernel", [None, "kda_gram_v1"],
                          ids=["fallback-producer", "kernel-producer"])
-def test_an_unset_spec_binds_the_producers_mode(tmp_path, monkeypatch, producer_kernel):
+def test_an_unset_spec_binds_the_producers_mode(tmp_path, band_inputs, monkeypatch, producer_kernel):
     """With the setting unset, a consumer follows its producer's mode (PQ #1252).
 
     The default moved to the kernel, so a band already in flight on the
     fallback must not change mode: its consumer binds the fallback handoff.
     A band whose producer ran the kernel binds too.
     """
-    dispatch, bound, records, receipt_path, out = _dispatch_layout(tmp_path, monkeypatch)
+    dispatch, bound, records, receipt_path, out = _dispatch_layout(tmp_path, monkeypatch, band_inputs=band_inputs)
     flags = ("--band-serial", "--handoff-tier", TIER)
     gateway = dispatch.FakeGateway()
     spec = json.loads(Path(dispatch.SPEC_PATH).read_text())

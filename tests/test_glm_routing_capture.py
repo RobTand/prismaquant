@@ -1,4 +1,5 @@
 """CPU source/traversal fixtures; these are not GLM or GPU measurements."""
+import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,7 @@ from prismaquant.glm_routing_capture import capture_streamed_glm_routes, visit_r
 from prismaquant.model_profiles.default import DefaultProfile
 from prismaquant.streaming_model import _StreamingInitializationAudit
 from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
-from test_native_prefix_intake import fixture
+from native_runtime_fixtures import synthetic_runtime
 
 
 class TinyGlmProfile(DefaultProfile):
@@ -151,14 +152,21 @@ class Context:
         self.events.append(('unload', layer))
 
 
-@pytest.fixture
-def source(tmp_path):
-    import hashlib
+@pytest.fixture(scope='module')
+def layer_shard(tmp_path_factory):
+    path = tmp_path_factory.mktemp('glm-layer') / 'weights.safetensors'
+    save_file({'weight': torch.ones((), dtype=torch.bfloat16)}, str(path))
+    payload = path.read_bytes()
+    return payload, hashlib.sha256(payload).hexdigest()
 
+
+@pytest.fixture
+def source(tmp_path, layer_shard):
+    payload, digest = layer_shard
     paths = [tmp_path / f'layer-{i:03d}.safetensors' for i in range(45)]
     for path in paths:
-        save_file({'weight': torch.ones((), dtype=torch.bfloat16)}, str(path))
-    expected = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+        path.write_bytes(payload)
+    expected = dict.fromkeys((path.name for path in paths), digest)
     identity = {'source_files': expected, 'census_sha256': 'b' * 64}
     producer = {'files': expected, 'tensors': {'weight': paths[0].name},
                 'config_sha256': 'c' * 64, 'auxiliary_sha256': {}}
@@ -173,9 +181,13 @@ def source(tmp_path):
 
 def test_single_traversal_captures_all_owners_before_reading_late_source(source):
     runner, producer = source
-    acquisition, _ = fixture()
-    acquisition = {key: acquisition[key] for key in
-                   ('dev_uncertified', 'dev_mode', 'source_cache_reuse')}
+    acquisition = {
+        'dev_uncertified': True, 'dev_mode': {'PRISMAQUANT_DEV_MODE': '1'},
+        'source_cache_reuse': {
+            'binding': {'path': '/cache', 'sha256': 'b' * 64}, 'complete_checkpoint': True,
+            'validator': 'validate_cached_streamed_model_identity', 'content_sha256': 'a' * 64,
+        },
+    }
     tokens = torch.zeros(512, 512, dtype=torch.int64)
     calibration = {'shape': [512, 512], 'dtype': 'torch.int64', 'calibration_sha256': 'e' * 64}
     captured = []
@@ -324,11 +336,22 @@ def test_validate_glm_routing_names_the_failing_field():
     """An anonymous protocol refusal cost a 408 s GPU slot (#1536); the
     message must name the field that failed, with its observed value."""
     from prismaquant.native_moe_panel import validate_glm_routing
-    from test_native_moe_glm_geometry import glm_routing
-
     with pytest.raises(ValueError,
                        match=r"protocol: device='cuda' \(expected 'cuda:0'\)"):
-        validate_glm_routing(glm_routing(device='cuda'))
+        validate_glm_routing({
+            "activation": "silu", "scoring_func": "sigmoid", "renormalize": True,
+            "routed_scaling_factor": 2.5, "apply_router_weight_on_input": False,
+            "expert_map": None, "input_dtype": "torch.bfloat16", "device": "cuda",
+            "topk_weights_dtype": "torch.float32", "topk_ids_dtype": "torch.int32",
+            "weights_contract": "post_renormalization_and_routed_scaling",
+            "swiglu_limit": 10.0, "n_group": 1, "topk_group": 1, "topk_method": "noaux_tc",
+            "source_protocol": {
+                "router_class": "Glm5NextTopKRouter", "router_source_sha256": "a" * 64,
+                "scoring_func": "sigmoid", "topk_method": "noaux_tc", "normalization_epsilon": 1e-20,
+                "correction_bias": {"content_sha256": "b" * 64, "dtype": "torch.float32"},
+                "expert_bias_affects": "selection_only", "norm_topk_prob": True,
+            },
+        })
 
 
 def test_actual_bias_snapshot_is_reused_and_coordinates_remain_cpu_bookkeeping():
@@ -461,13 +484,32 @@ def test_original_serialization_has_an_actual_bounded_torch_writer():
         torch.save(value, buffer)
 
 
+@pytest.fixture
+def original_runtime():
+    return {
+        'schema': 'prismaquant.original_source_runtime.v2',
+        'prismaquant_source_sha256': 'b' * 64, 'tessera_source_sha256': 'c' * 64,
+        'modeling_source': {'path': '/synthetic/modeling_glm5_next.py', 'sha256': 'd' * 64},
+        'model_class': 'transformers.models.glm5_next.Glm5NextForConditionalGeneration',
+        'profile': 'glm5_next', 'config': {'model_type': 'glm5_next', 'synthetic_protocol_fixture': True},
+        'versions': {'python': 'synthetic-python', 'torch': 'synthetic-torch', 'torch_git': None,
+                     'cuda': 'synthetic-cuda', 'transformers': 'actual'},
+        'container_content_sha256': None,
+        'arithmetic': {'matmul_precision': 'highest', 'allow_tf32': False,
+                       'allow_bf16_reduced_precision_reduction': True},
+        'material_pipeline': {'decoder': 'safetensors.safe_open', 'framework': 'pt',
+                              'decoder_device': 'cpu', 'cast_owner': 'prismaquant.layer_streaming',
+                              'direct_gpu_decode': False, 'target_dtype': 'torch.bfloat16',
+                              'tensor_dtypes': {}, 'scale_inv_map': {}},
+        'native_runtime': synthetic_runtime(),
+    }
+
+
 @pytest.mark.parametrize('allow', [False, True])
-def test_original_arithmetic_pins_only_sealed_process_flags_without_cuda_initialization(tmp_path, monkeypatch, allow):
-    from test_native_moe_panel import original_protocol_case
+def test_original_arithmetic_pins_only_sealed_process_flags_without_cuda_initialization(original_runtime, monkeypatch, allow):
     from tools.capture_glm_routed_layers import _pin_original_arithmetic
 
-    runtime = original_protocol_case(tmp_path)['payload']['boundary_metadata']['source_acquisition']['runtime']['source_runtime']
-    runtime['arithmetic']['allow_bf16_reduced_precision_reduction'] = allow
+    original_runtime['arithmetic']['allow_bf16_reduced_precision_reduction'] = allow
     if allow:
         monkeypatch.delenv('PRISMAQUANT_BF16_REDUCED_PRECISION_REDUCTION', raising=False)
     else:
@@ -476,7 +518,7 @@ def test_original_arithmetic_pins_only_sealed_process_flags_without_cuda_initial
               torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
     initialized = torch.cuda.is_initialized()
     try:
-        _pin_original_arithmetic(runtime)
+        _pin_original_arithmetic(original_runtime)
         assert torch.get_float32_matmul_precision() == 'highest'
         assert torch.backends.cuda.matmul.allow_tf32 is False
         assert torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction is allow
@@ -487,17 +529,14 @@ def test_original_arithmetic_pins_only_sealed_process_flags_without_cuda_initial
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = before[2]
 
 
-def test_original_arithmetic_rejects_ambient_disagreement_before_changing_flags(tmp_path, monkeypatch):
-    from test_native_moe_panel import original_protocol_case
+def test_original_arithmetic_rejects_ambient_disagreement_before_changing_flags(original_runtime, monkeypatch):
     from tools.capture_glm_routed_layers import _pin_original_arithmetic
 
-    runtime = original_protocol_case(tmp_path)['payload']['boundary_metadata']['source_acquisition']['runtime']['source_runtime']
-    runtime['arithmetic']['allow_bf16_reduced_precision_reduction'] = True
     monkeypatch.setenv('PRISMAQUANT_BF16_REDUCED_PRECISION_REDUCTION', 'off')
     before = (torch.get_float32_matmul_precision(), torch.backends.cuda.matmul.allow_tf32,
               torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
     with pytest.raises(ValueError, match='independently sealed runtime'):
-        _pin_original_arithmetic(runtime)
+        _pin_original_arithmetic(original_runtime)
     assert before == (torch.get_float32_matmul_precision(), torch.backends.cuda.matmul.allow_tf32,
                       torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
     assert not torch.cuda.is_initialized()

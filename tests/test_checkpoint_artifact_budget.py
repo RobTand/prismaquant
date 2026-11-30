@@ -16,20 +16,26 @@ from pathlib import Path
 import pytest
 import torch
 
-from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
+from prismaquant.streamed_boundary_artifacts import BOUNDARY_STORAGE_SCHEMA, StreamedBoundaryArtifacts
 from prismaquant.joint_adjoint_checkpoints import (
     adjoint_space,
     write_adjoint_checkpoint,
 )
-from test_streamed_boundary_artifacts import _policy
+
+
+def _policy(path, *, disk=1 << 24, cap=1280, aux=1 << 20):
+    return {
+        "schema": BOUNDARY_STORAGE_SCHEMA, "directory": str(path),
+        "max_resident_bytes": cap, "max_auxiliary_bytes": aux,
+        "max_artifact_bytes": disk, "prefetch_batches": 2,
+    }
 
 
 def _owner(path, *, disk=1 << 24, cap=1 << 22, aux=1 << 20, n_probes=2,
            published=False, check_memory=None):
     # Resident headroom covers per-entry transient serialization holds; the
     # artifact ceiling under test stays `disk`.
-    owner = StreamedBoundaryArtifacts(
-        _policy(path, cap=cap, aux=aux, disk=disk))
+    owner = StreamedBoundaryArtifacts(_policy(path, disk=disk, cap=cap, aux=aux))
     owner.bind({"fixture": "checkpoint-budget"}, n_probes=n_probes,
                check_memory=check_memory, published=published)
     return owner

@@ -70,10 +70,20 @@ def _weight():
     return torch.randn(64, 64, generator=torch.Generator().manual_seed(1502)).bfloat16()
 
 
+@pytest.fixture
+def encoder_stamp(monkeypatch):
+    from tessera import encoder_identity
+
+    # Supply the stamp as an input to the wire tests.
+    stamp = bytes.fromhex("a7" * 32)
+    monkeypatch.setattr(encoder_identity, "_MEMO", [stamp])
+    return stamp
+
+
 # BF16_K1 is the family whose recipe sets a source spread (``window_sigma``).
 @pytest.mark.parametrize("fmt", ["TESSERA_E2M1_K2_R640", "TESSERA_E2M1_K2_R896",
                                  "TESSERA_E4M3_K1_R1024", "TESSERA_BF16_K1_R1088"])
-def test_forwarding_the_research_recipe_writes_the_bytes_the_default_wrote(fmt):
+def test_forwarding_the_research_recipe_writes_the_bytes_the_default_wrote(fmt, encoder_stamp):
     from prismaquant import tessera_render
     family, rung = parse_tessera_format_name(fmt)
     weight = _weight()
@@ -84,7 +94,7 @@ def test_forwarding_the_research_recipe_writes_the_bytes_the_default_wrote(fmt):
 
 
 @pytest.mark.parametrize("structure", ["dense", "routed_moe"])
-def test_e2m1_r896_writes_the_served_wire(structure):
+def test_e2m1_r896_writes_the_served_wire(structure, encoder_stamp):
     fmt = "TESSERA_E2M1_K2_R896"
     from tessera.container import parse
     from prismaquant import tessera_render
@@ -92,6 +102,7 @@ def test_e2m1_r896_writes_the_served_wire(structure):
     _render, blob = tessera_render.encode_tessera_unit(
         _weight(), fmt, hessian_required=False, recipe=served)
     manifest = parse(blob).manifest
+    assert manifest.encoder_fixture_id == encoder_stamp
     assert (manifest.body, manifest.span, manifest.scale_plane.kind, manifest.window_bits) == (
         served.body, served.span, served.scale_plane, served.window_bits)
     batch = tessera_render.encode_tessera_units(
@@ -101,7 +112,6 @@ def test_e2m1_r896_writes_the_served_wire(structure):
 
 def test_batches_never_join_units_served_on_different_structures():
     import torch
-    from prismaquant import tessera_campaign as campaign
     weights = {name: torch.empty((64, 64)) for name in ("dense", "routed", "routed2")}
     pending = [(name, "TESSERA_E2M1_K2", 896) for name in weights]
     structures = {"dense": "dense", "routed": "routed_moe", "routed2": "routed_moe"}
@@ -126,7 +136,7 @@ def test_the_campaign_uses_the_shared_dense_and_routed_window_wire():
     assert "no producer projection" in refusal["896"]["reason"]
 
 
-def test_a_routed_checkpoint_identity_stamps_the_served_wire(monkeypatch):
+def test_a_routed_checkpoint_identity_stamps_the_served_wire(monkeypatch, encoder_stamp):
     from types import SimpleNamespace
     from tessera import cached_unit
     from prismaquant import tessera_campaign as campaign

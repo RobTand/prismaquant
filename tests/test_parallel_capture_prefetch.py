@@ -1,4 +1,6 @@
 """N readers load the verified capture; one consumer keeps the serial contract."""
+import concurrent.futures
+from importlib.metadata import version
 import json
 import threading
 
@@ -6,7 +8,6 @@ import pytest
 import torch
 
 from prismaquant import tessera_calibration_cache as cc
-from test_tessera_calibration_cache import canonical_fields, identity as build_identity
 
 UNITS = tuple(f'unit-{index:02d}' for index in range(12))
 
@@ -22,14 +23,22 @@ def build_roster(tmp_path, units):
     source.mkdir()
     (source/'config.json').write_text('{}')
     (source/'model.safetensors').write_bytes(b'bounded source fixture')
+    transformers = version('transformers')
+    load = dict(schema='prismaquant.pretrained_initialization.v1',
+                scope='checkpoint_missing_state', status='completed',
+                transformers_version=transformers)
     census = dict(model=str(source), counts={n: 5 for n in units},
                   max_abs={n: 4. for n in units},
                   unit_shapes={n: [3, 2] for n in units}, layer_stride=1,
-                  anchor_groups={f'u:{n}': [n] for n in units}, **canonical_fields())
+                  anchor_groups={f'u:{n}': [n] for n in units},
+                  model_load_contract=load, attention_implementation='eager',
+                  capture_runtime=dict(torch=torch.__version__, cuda=torch.version.cuda,
+                                       transformers=transformers))
     census_path = tmp_path/'census.json'
     census_path.write_text(json.dumps(census))
-    capture_id = build_identity(census_path, calibration={'fit_ids_sha256': 'draw'},
-                                max_act_rows=2)
+    capture_id = cc.capture_identity(census_path, calibration={'fit_ids_sha256': 'draw'},
+                                    max_act_rows=2, model_load_contract=load,
+                                    attention_implementation='eager')
     acts = {n: torch.tensor([[1., 2.], [3., float(index)]]) for index, n in enumerate(units)}
     hessians = {n: torch.eye(2)*(index+1) for index, n in enumerate(units)}
     root = tmp_path/'capture'
@@ -39,15 +48,15 @@ def build_roster(tmp_path, units):
     return root, census, capture_id, acts, hessians, record, tuple(units)
 
 
-@pytest.fixture
-def roster(tmp_path):
-    return build_roster(tmp_path, UNITS)
+@pytest.fixture(scope='module')
+def roster(tmp_path_factory):
+    return build_roster(tmp_path_factory.mktemp('roster'), UNITS)
 
 
-@pytest.fixture
-def wide_roster(tmp_path):
+@pytest.fixture(scope='module')
+def wide_roster(tmp_path_factory):
     """Enough entries that the in-flight window turns over many times."""
-    return build_roster(tmp_path, tuple(f'wide-{index:03d}' for index in range(64)))
+    return build_roster(tmp_path_factory.mktemp('wide'), tuple(f'wide-{index:03d}' for index in range(64)))
 
 
 def prefetch(roster, *, threads, monkeypatch, resource_check=None, names=None,
@@ -88,19 +97,31 @@ def test_parallel_readers_reproduce_the_serial_load_execution(roster, monkeypatc
     assert (values[2], values[3]) == (serial_values[2], serial_values[3])
 
 
+def publish_later_read_first(monkeypatch, pairs, *, check_submit=lambda _name: None):
+    release = {later: threading.Event() for _, later in pairs}
+    wait_for = {first: release[later] for first, later in pairs}
+
+    class ReorderedPool(concurrent.futures.ThreadPoolExecutor):
+        def submit(self, read, name):
+            check_submit(name)
+            def read_in_order():
+                if name in wait_for:
+                    assert wait_for[name].wait(30), f'later reader did not finish before {name}'
+                return read(name)
+
+            future = super().submit(read_in_order)
+            if name in release:
+                future.add_done_callback(lambda _: release[name].set())
+            return future
+
+    monkeypatch.setattr(concurrent.futures, 'ThreadPoolExecutor', ReorderedPool)
+
+
 def test_ordered_identity_is_the_name_order_not_the_completion_order(roster, monkeypatch):
     """A reader that finishes late must not move its link in the chain."""
-    original = cc._verified_capture_entry
-    delay = {name: 0.02*(len(UNITS)-index) for index, name in enumerate(sorted(UNITS))}
-
-    def slowed(path, name, **kwargs):
-        import time
-        time.sleep(delay[name])
-        return original(path, name, **kwargs)
-
-    monkeypatch.setattr(cc, '_verified_capture_entry', slowed)
-    _values, _receipt, execution = prefetch(roster, threads=8, monkeypatch=monkeypatch)
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:
+        publish_later_read_first(patch, list(zip(UNITS[::2], UNITS[1::2])))
+        _values, _receipt, execution = prefetch(roster, threads=8, monkeypatch=patch)
     _serial_values, _serial_receipt, serial = prefetch(roster, threads=1, monkeypatch=monkeypatch)
     assert execution['ordered_load_identities_sha256'] == serial['ordered_load_identities_sha256']
 
@@ -198,9 +219,10 @@ def test_a_refusal_leaves_the_previous_reservation_in_place():
     assert charged == [100, 900, 0]
 
 
-def test_one_corrupt_entry_refuses_and_keeps_nothing_resident(roster, monkeypatch):
+def test_one_corrupt_entry_refuses_and_keeps_nothing_resident(tmp_path, monkeypatch):
     import gc
     import weakref
+    roster = build_roster(tmp_path, UNITS)
     root = roster[0]
     target = root/'inputs/unit-07.pt'
     raw = bytearray(target.read_bytes())
@@ -265,40 +287,41 @@ def test_a_narrow_window_never_wedges_under_a_racy_reader(wide_roster, monkeypat
     submits entry i+T only after consuming entry i, so the entry it wants next
     is always already running and no reader ever waits.
 
-    A narrow window, many entries, a jittery reader and a slow consumer is the
-    shape that exercises the turnover.
+    A later reader publishes first in each full window. The consumer must
+    still wait for the first entry before it can advance.
     """
-    import random
-    import time
-    read_original = cc._verified_capture_entry
-    validate_original = cc._validate_tensors
-
-    def jittered(path, name, **kwargs):
-        time.sleep(random.uniform(0, 0.003))
-        return read_original(path, name, **kwargs)
-
-    def slowed(name, payload, *args, **kwargs):
-        time.sleep(0.002)
-        return validate_original(name, payload, *args, **kwargs)
-
-    monkeypatch.setattr(cc, '_verified_capture_entry', jittered)
-    monkeypatch.setattr(cc, '_validate_tensors', slowed)
+    names = wide_roster[-1]
     for attempt in range(4):
+        offset = attempt % threads
         done, failure = threading.Event(), []
+        consumed = []
 
-        def run():
-            try:
-                prefetch(wide_roster, threads=threads, monkeypatch=monkeypatch)
-            except BaseException as error:  # noqa: BLE001 - reported by the assertion
-                failure.append(error)
-            finally:
-                done.set()
+        def check_submit(name):
+            assert names.index(name) < len(consumed) + threads
 
-        worker = threading.Thread(target=run, daemon=True)
-        worker.start()
-        assert done.wait(60), f'parallel prefetch wedged at threads={threads}, attempt {attempt}'
-        worker.join(10)
-        assert not failure, failure
+        def resource_check(label, *, reserve_bytes=0):
+            if label.startswith('after_capture_prefetch:'):
+                consumed.append(label.split(':', 1)[1])
+
+        with monkeypatch.context() as patch:
+            pairs = list(zip(names[offset::threads], names[offset+1::threads]))
+            publish_later_read_first(patch, pairs, check_submit=check_submit)
+
+            def run():
+                try:
+                    prefetch(wide_roster, threads=threads, monkeypatch=patch,
+                             resource_check=resource_check)
+                except BaseException as error:  # noqa: BLE001 - reported by the assertion
+                    failure.append(error)
+                finally:
+                    done.set()
+
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            assert done.wait(60), f'parallel prefetch wedged at threads={threads}, attempt {attempt}'
+            worker.join(10)
+            assert not failure, failure
+            assert consumed == list(names)
 
 
 @pytest.mark.parametrize('threads', [4, 8])
