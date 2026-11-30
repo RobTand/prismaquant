@@ -204,6 +204,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/tessera_hessian",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -237,6 +238,7 @@ pq_py_library(
         ":experiments/workspace_netdata",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/tessera_calibration_forward",
         "@pq_pip//torch",
     ],
 )
@@ -257,6 +259,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/memory_management",
+        ":prismaquant/tessera_joint_aura",
     ],
 )
 
@@ -507,8 +510,10 @@ pq_py_library(
     deps = [
         ":experiments/workspace_netdata",
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/dev_mode",
+        ":prismaquant/glm_mtp_capture_cycle",
+        ":prismaquant/tessera_calibration_forward",
+        ":prismaquant/tessera_cell_measurement",
         "@pq_pip//torch",
     ],
 )
@@ -928,6 +933,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/glm_mtp_capture_cycle",
     ],
 )
 
@@ -961,6 +967,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/model_runtime",
+        ":prismaquant/tessera_calibration_forward",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -1051,8 +1058,11 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/calibration_data",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/render_cache_paths",
+        ":prismaquant/tessera_campaign_wire",
         ":prismaquant/tessera_hessian",
+        ":prismaquant/tessera_joint_aura",
         ":prismaquant/tessera_reader",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
@@ -1104,11 +1114,11 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/interned_json",
         ":prismaquant/io_spans",
+        ":prismaquant/tessera_joint_aura",
     ],
 )
 
@@ -1187,6 +1197,7 @@ pq_py_library(
         ":prismaquant/native_execution_binding_cycle",
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
+        ":prismaquant/tessera_joint_aura",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
         "@pq_pip//transformers",
@@ -1315,6 +1326,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/glm_mtp_capture_cycle",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -2373,6 +2385,7 @@ pq_py_library(
         ":prismaquant/joint_cost_quantum",
         ":prismaquant/matmul_arithmetic",
         ":prismaquant/stage_inputs",
+        ":prismaquant/tessera_joint_aura",
         "@pq_pip//torch",
     ],
 )
@@ -2491,6 +2504,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/staged_tier_policy",
+        ":prismaquant/tessera_joint_aura",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -2604,6 +2618,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
+        ":prismaquant/tessera_joint_aura",
         ":tools/rebind_t4_qualified_results",
     ],
 )
@@ -2671,6 +2686,24 @@ pq_py_library(
         "@pq_pip//numpy",
         "@pq_pip//torch",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/tessera_row_stream",
+    srcs = [
+        "prismaquant/tessera_row_stream.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/digests",
+        ":prismaquant/io_engine",
+        ":prismaquant/io_spans",
+        ":prismaquant/tessera_campaign_wire",
+        ":prismaquant/tessera_hessian",
+        "@pq_pip//torch",
     ],
 )
 
@@ -2963,8 +2996,11 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/calibration_data",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/render_cache_paths",
+        ":prismaquant/tessera_campaign_wire",
         ":prismaquant/tessera_hessian",
+        ":prismaquant/tessera_joint_aura",
         ":prismaquant/tessera_reader",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
@@ -3330,6 +3366,8 @@ pq_py_library(
         ":prismaquant/flux_jobs",
         ":prismaquant/memory_management",
         ":prismaquant/staged_launch",
+        ":prismaquant/tessera_campaign_cli",
+        ":prismaquant/tessera_row_stream",
     ],
 )
 
@@ -3764,9 +3802,10 @@ pq_py_library(
         ":experiments/campaign_publication_ab",
         ":experiments/selected_snapshot_scope_ab",
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/tessera_campaign_rows",
+        ":prismaquant/tessera_campaign_wire",
         "@pq_pip//torch",
     ],
 )
@@ -3902,7 +3941,6 @@ pq_py_library(
         "prismaquant/aura_cost.py",
         "prismaquant/autoscale.py",
         "prismaquant/build_rtn_cache.py",
-        "prismaquant/capture_layer_chain.py",
         "prismaquant/cost_currency.py",
         "prismaquant/cost_streaming.py",
         "prismaquant/decision_units.py",
@@ -3913,10 +3951,7 @@ pq_py_library(
         "prismaquant/footprint.py",
         "prismaquant/format_registry.py",
         "prismaquant/full_engine_resource_report.py",
-        "prismaquant/glm_capture_compatibility.py",
         "prismaquant/glm_mtp.py",
-        "prismaquant/glm_mtp_capture.py",
-        "prismaquant/glm_mtp_quantum.py",
         "prismaquant/glm_mtp_selection.py",
         "prismaquant/joint_adjoint_band.py",
         "prismaquant/joint_adjoint_checkpoints.py",
@@ -3999,19 +4034,13 @@ pq_py_library(
         "prismaquant/streaming_production_cache.py",
         "prismaquant/tessera_allocator.py",
         "prismaquant/tessera_calibration_cache.py",
-        "prismaquant/tessera_calibration_forward.py",
-        "prismaquant/tessera_campaign.py",
-        "prismaquant/tessera_campaign_cli.py",
         "prismaquant/tessera_campaign_table.py",
-        "prismaquant/tessera_campaign_wire.py",
-        "prismaquant/tessera_cell_measurement.py",
         "prismaquant/tessera_census_cache.py",
         "prismaquant/tessera_expert_projection.py",
         "prismaquant/tessera_export_lane.py",
         "prismaquant/tessera_footprint.py",
         "prismaquant/tessera_formats.py",
         "prismaquant/tessera_full_domain_acquisition.py",
-        "prismaquant/tessera_joint_aura.py",
         "prismaquant/tessera_joint_eval_panel.py",
         "prismaquant/tessera_lane.py",
         "prismaquant/tessera_legal_domain.py",
@@ -4021,7 +4050,6 @@ pq_py_library(
         "prismaquant/tessera_render.py",
         "prismaquant/tessera_route_receipt.py",
         "prismaquant/tessera_route_trace_gate.py",
-        "prismaquant/tessera_row_stream.py",
         "prismaquant/tessera_runtime_contract.py",
         "prismaquant/tessera_serving_runtime_pin.py",
         "prismaquant/tessera_serving_scope.py",
@@ -4031,7 +4059,6 @@ pq_py_library(
         "tools/serve_fingerprint.py",
     ],
     data = [
-        ":files/prismaquant/data",
         ":files/prismaquant/fla_configs",
         ":files/prismaquant/lane_specs",
         ":files/prismaquant/model_profiles/specs",
@@ -4080,7 +4107,6 @@ pq_py_library(
         ":prismaquant/calibration_data",
         ":prismaquant/cluster_campaign",
         ":prismaquant/compressed_route_sweep_gate",
-        ":prismaquant/container_runtime_identity",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
@@ -4097,26 +4123,21 @@ pq_py_library(
         ":prismaquant/glm_source_derivative",
         ":prismaquant/gpu_guard",
         ":prismaquant/incremental_shards",
-        ":prismaquant/interned_json",
         ":prismaquant/io_engine",
         ":prismaquant/io_spans",
         ":prismaquant/joint_adjoint_slices",
         ":prismaquant/joint_aura_transition_base",
         ":prismaquant/joint_campaign_ledger",
-        ":prismaquant/joint_cost_read_schedule",
         ":prismaquant/joint_eval_observation",
         ":prismaquant/joint_head_walk_quanta",
-        ":prismaquant/joint_prewarm_phases",
         ":prismaquant/joint_projection_backend",
         ":prismaquant/joint_projection_contract",
         ":prismaquant/joint_quantum_row",
-        ":prismaquant/joint_replay_frontier",
         ":prismaquant/joint_replay_metadata",
         ":prismaquant/joint_replay_regime",
         ":prismaquant/joint_retained_window_plan",
         ":prismaquant/joint_run_progress",
         ":prismaquant/kernels/__init__",
-        ":prismaquant/kernels/cuda_allocator_state",
         ":prismaquant/kernels/nvfp4_served_dequant",
         ":prismaquant/kl_fisher",
         ":prismaquant/layer_config",
@@ -4133,7 +4154,6 @@ pq_py_library(
         ":prismaquant/qnames",
         ":prismaquant/quality_prefill_population",
         ":prismaquant/record_fields",
-        ":prismaquant/recorded_cas_receipt",
         ":prismaquant/render_cache_paths",
         ":prismaquant/render_score",
         ":prismaquant/research_cost_acceptance",
@@ -4153,14 +4173,11 @@ pq_py_library(
         ":prismaquant/streaming_initialization",
         ":prismaquant/tensor_digests",
         ":prismaquant/tessera_acquisition_inputs",
-        ":prismaquant/tessera_campaign_requests",
         ":prismaquant/tessera_campaign_reseal",
         ":prismaquant/tessera_campaign_selection",
         ":prismaquant/tessera_hessian",
         ":prismaquant/tessera_menu_modes",
         ":prismaquant/tessera_producer_interface",
-        ":prismaquant/tessera_publication",
-        ":prismaquant/tessera_reader",
         ":prismaquant/tessera_research_proposal",
         ":prismaquant/tessera_reuse_authority",
         ":prismaquant/tied_embeddings",
@@ -4169,7 +4186,6 @@ pq_py_library(
         ":tools/__init__",
         "@pq_pip//accelerate",
         "@pq_pip//compressed_tensors",
-        "@pq_pip//datasets",
         "@pq_pip//gguf",
         "@pq_pip//huggingface_hub",
         "@pq_pip//numpy",
@@ -4363,6 +4379,7 @@ pq_py_library(
         ":prismaquant/calibration_data",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/joint_cost_quantum",
         ":prismaquant/model_runtime",
         "@pq_pip//torch",
@@ -4479,6 +4496,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/glm_capture_compatibility",
+    srcs = [
+        "prismaquant/glm_capture_compatibility.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/container_runtime_identity",
+        ":prismaquant/digests",
+        ":prismaquant/glm_source_derivative",
+        ":prismaquant/recorded_cas_receipt",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
     name = "archive/refactor_2026-10-16/tools/verify_calibration_repeat_owner",
     srcs = [
         "archive/refactor_2026-10-16/tools/verify_calibration_repeat_owner.py",
@@ -4518,7 +4552,9 @@ pq_py_library(
         ":archive/pq_experiments_2026-11-09/experiments/pq87_physical_ab",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/model_runtime",
+        ":prismaquant/tessera_calibration_forward",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -4563,12 +4599,12 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/joint_adjoint_slices",
         ":prismaquant/joint_cost_quantum",
         ":prismaquant/joint_retained_window_plan",
         ":prismaquant/stage_b_workspace_profile",
         ":prismaquant/staged_tier_policy",
+        ":prismaquant/tessera_joint_aura",
     ],
 )
 
@@ -4743,6 +4779,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/calibration_data",
         ":prismaquant/gpu_guard",
+        ":prismaquant/tessera_joint_aura",
         "@pq_pip//numpy",
         "@pq_pip//torch",
         "@pq_pip//transformers",
@@ -4865,6 +4902,8 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/glm_mtp_capture_cycle",
+        ":prismaquant/tessera_cell_measurement",
         "@pq_pip//numpy",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -5271,6 +5310,50 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/glm_mtp_capture_cycle",
+    srcs = [
+        "prismaquant/glm_mtp_capture.py",
+        "prismaquant/tessera_campaign.py",
+    ],
+    data = [
+        ":files/prismaquant/data",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/calibration_data",
+        ":prismaquant/capture_layer_chain",
+        ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/dev_mode",
+        ":prismaquant/digests",
+        ":prismaquant/fixed_head",
+        ":prismaquant/io_engine",
+        ":prismaquant/joint_run_progress",
+        ":prismaquant/kernels/__init__",
+        ":prismaquant/kernels/cuda_allocator_state",
+        ":prismaquant/memory_management",
+        ":prismaquant/model_runtime",
+        ":prismaquant/qnames",
+        ":prismaquant/schemas",
+        ":prismaquant/streaming_initialization",
+        ":prismaquant/tessera_calibration_forward",
+        ":prismaquant/tessera_campaign_cli",
+        ":prismaquant/tessera_campaign_requests",
+        ":prismaquant/tessera_campaign_selection",
+        ":prismaquant/tessera_campaign_wire",
+        ":prismaquant/tessera_cell_measurement",
+        ":prismaquant/tessera_hessian",
+        ":prismaquant/tessera_publication",
+        ":prismaquant/tessera_row_stream",
+        "@pq_pip//datasets",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
     name = "archive/reap_2026-05-15/prismaquant/adaptive_sampling",
     srcs = [
         "archive/reap_2026-05-15/prismaquant/adaptive_sampling.py",
@@ -5643,6 +5726,50 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/tessera_joint_aura",
+    srcs = [
+        "prismaquant/tessera_joint_aura.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/aura_provenance",
+        ":prismaquant/calibration_data",
+        ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/dev_mode",
+        ":prismaquant/digests",
+        ":prismaquant/file_identity",
+        ":prismaquant/glm_capture_compatibility",
+        ":prismaquant/glm_mtp_capture_cycle",
+        ":prismaquant/glm_mtp_quantum",
+        ":prismaquant/glm_source_derivative",
+        ":prismaquant/gpu_guard",
+        ":prismaquant/interned_json",
+        ":prismaquant/io_engine",
+        ":prismaquant/io_spans",
+        ":prismaquant/joint_cost_read_schedule",
+        ":prismaquant/joint_head_walk_quanta",
+        ":prismaquant/joint_prewarm_phases",
+        ":prismaquant/joint_projection_backend",
+        ":prismaquant/joint_replay_frontier",
+        ":prismaquant/joint_retained_window_plan",
+        ":prismaquant/joint_run_progress",
+        ":prismaquant/matmul_arithmetic",
+        ":prismaquant/memory_management",
+        ":prismaquant/render_cache_paths",
+        ":prismaquant/residency_map",
+        ":prismaquant/stage_inputs",
+        ":prismaquant/staged_tier_policy",
+        ":prismaquant/staged_whole_file",
+        ":prismaquant/tessera_campaign_wire",
+        ":prismaquant/tessera_hessian",
+        ":prismaquant/tessera_reader",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "experiments/stream_row_head_640/diff_entry",
     srcs = [
         "experiments/stream_row_head_640/diff_entry.py",
@@ -5965,6 +6092,7 @@ pq_py_library(
         ":prismaquant/aura_provenance",
         ":prismaquant/kl_fisher",
         ":prismaquant/model_runtime",
+        ":prismaquant/tessera_campaign_wire",
         ":prismaquant/tessera_hessian",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -6137,6 +6265,7 @@ pq_py_library(
         ":prismaquant/joint_campaign_ledger",
         ":prismaquant/schemas",
         ":prismaquant/stage_inputs",
+        ":prismaquant/tessera_joint_aura",
     ],
 )
 
@@ -6452,7 +6581,8 @@ pq_py_library(
     deps = [
         ":experiments/glm_full_capture_profile",
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/glm_mtp_capture_cycle",
+        ":prismaquant/tessera_cell_measurement",
         "@pq_pip//torch",
     ],
 )
@@ -6661,6 +6791,7 @@ pq_py_library(
         ":prismaquant/schemas",
         ":prismaquant/stage_inputs",
         ":prismaquant/streaming_initialization",
+        ":prismaquant/tessera_joint_aura",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
@@ -6723,11 +6854,14 @@ pq_py_library(
         ":experiments/indomain_split_stats",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/capture_layer_chain",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/joint_run_progress",
         ":prismaquant/residency_map",
+        ":prismaquant/tessera_calibration_forward",
         ":prismaquant/tessera_campaign_selection",
         ":prismaquant/tessera_hessian",
         "@pq_pip//pytest",
@@ -6908,6 +7042,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
+        ":prismaquant/joint_head_walk_quanta",
         ":prismaquant/stage_inputs",
     ],
 )
@@ -6962,6 +7097,8 @@ pq_py_library(
         ":prismaquant/joint_run_progress",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",
+        ":prismaquant/tessera_campaign_wire",
+        ":prismaquant/tessera_joint_aura",
     ],
 )
 
@@ -7433,6 +7570,8 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/glm_mtp_capture_cycle",
+        ":prismaquant/tessera_campaign_wire",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -7472,6 +7611,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
+        ":prismaquant/tessera_joint_aura",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
@@ -7797,10 +7937,10 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/residency_map",
         ":prismaquant/staged_lease",
         ":prismaquant/staged_tier_policy",
+        ":prismaquant/tessera_joint_aura",
         "@pq_pip//torch",
     ],
 )
@@ -7819,6 +7959,19 @@ pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/prismaquant/gridbook_format_contract",
     srcs = [
         "archive/gridbook_lane_2026-09-02/prismaquant/gridbook_format_contract.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/tessera_campaign_cli",
+    srcs = [
+        "prismaquant/tessera_campaign_cli.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/tessera_menu_modes",
+        ":prismaquant/tessera_row_stream",
     ],
 )
 
@@ -7893,6 +8046,18 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/io_engine",
         ":prismaquant/tessera_publication",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/tessera_calibration_forward",
+    srcs = [
+        "prismaquant/tessera_calibration_forward.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        "@pq_pip//torch",
     ],
 )
 
@@ -8126,6 +8291,7 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
+        ":prismaquant/glm_capture_compatibility",
         ":prismaquant/gpu_guard",
         ":prismaquant/io_spans",
         ":prismaquant/joint_cost_quantum",
@@ -8144,6 +8310,7 @@ pq_py_library(
         ":prismaquant/stage_a_produced_output",
         ":prismaquant/stage_inputs",
         ":prismaquant/staged_lease",
+        ":prismaquant/tessera_joint_aura",
         ":prismaquant/tessera_reader",
         "@pq_pip//torch",
     ],
@@ -8252,6 +8419,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/glm_mtp_quantum",
+    srcs = [
+        "prismaquant/glm_mtp_quantum.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/aura_provenance",
+        ":prismaquant/glm_mtp_capture_cycle",
+        ":prismaquant/kl_fisher",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/kernels/__init__",
     srcs = [
         "prismaquant/kernels/__init__.py",
@@ -8282,8 +8464,12 @@ pq_py_library(
         ":experiments/glm_native_wire_screen_plan",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/memory_management",
+        ":prismaquant/tessera_campaign_wire",
+        ":prismaquant/tessera_cell_measurement",
         ":prismaquant/tessera_hessian",
+        ":prismaquant/tessera_joint_aura",
         "@pq_pip//torch",
     ],
 )
@@ -8530,6 +8716,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/capture_layer_chain",
+    srcs = [
+        "prismaquant/capture_layer_chain.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/dev_mode",
+        ":prismaquant/digests",
+        ":prismaquant/qnames",
+    ],
+)
+
+pq_py_library(
     name = "experiments/alloc_lead_asd/compare_dtype_runs",
     srcs = [
         "experiments/alloc_lead_asd/compare_dtype_runs.py",
@@ -8740,6 +8941,7 @@ pq_py_library(
         ":prismaquant/cluster_campaign",
         ":prismaquant/layer_config",
         ":prismaquant/tessera_joint_allocation",
+        ":prismaquant/tessera_joint_aura",
         ":prismaquant/tessera_research_proposal",
     ],
 )
@@ -8975,9 +9177,11 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/calibration_data",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/native_execution_binding_cycle",
         ":prismaquant/render_cache_paths",
         ":prismaquant/tessera_hessian",
+        ":prismaquant/tessera_joint_aura",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
@@ -10149,6 +10353,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
+        ":prismaquant/tessera_joint_aura",
     ],
 )
 
@@ -10250,7 +10455,10 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/tessera_campaign_rows",
+        ":prismaquant/tessera_campaign_wire",
+        ":prismaquant/tessera_cell_measurement",
         ":prismaquant/tessera_hessian",
         ":prismaquant/tessera_publication",
         "@pq_pip//torch",
@@ -10268,6 +10476,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/capture_layer_chain",
         ":prismaquant/digests",
         ":prismaquant/tessera_campaign_rows",
         ":tools/dispatch_stage_a_split",
@@ -10478,10 +10687,14 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/layer_config",
         ":prismaquant/model_runtime",
         ":prismaquant/streaming_initialization",
+        ":prismaquant/tessera_calibration_forward",
         ":prismaquant/tessera_campaign_rows",
+        ":prismaquant/tessera_campaign_wire",
+        ":prismaquant/tessera_cell_measurement",
         ":prismaquant/tessera_hessian",
         "@pq_pip//torch",
         "@pq_pip//transformers",
@@ -10612,6 +10825,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/tessera_calibration_forward",
         "@pq_pip//torch",
     ],
 )
@@ -10656,6 +10870,7 @@ pq_py_library(
         ":prismaquant/joint_stage_b_head",
         ":prismaquant/stage_inputs",
         ":prismaquant/staged_tier_policy",
+        ":prismaquant/tessera_joint_aura",
         ":prismaquant/tessera_reader",
     ],
 )
@@ -11067,6 +11282,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/calibration_data",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/memory_management",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
@@ -11084,6 +11300,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/glm_mtp_capture_cycle",
     ],
 )
 
@@ -11685,6 +11902,22 @@ pq_py_library(
         ":prismaquant/layer_config",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/tessera_cell_measurement",
+    srcs = [
+        "prismaquant/tessera_cell_measurement.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/tessera_campaign_wire",
+        ":prismaquant/tessera_hessian",
+        ":prismaquant/tessera_publication",
+        "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
 )
@@ -12310,6 +12543,7 @@ pq_py_library(
         ":prismaquant/source_read_plan",
         ":prismaquant/stage_a_produced_output",
         ":prismaquant/staged_tier_policy",
+        ":prismaquant/tessera_joint_aura",
         ":prismaquant/tessera_reader",
     ],
 )
@@ -13167,6 +13401,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/tessera_campaign_wire",
+    srcs = [
+        "prismaquant/tessera_campaign_wire.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/dev_mode",
+        ":prismaquant/render_cache_paths",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "archive/sample_parallel_probe_2026-10-15/prismaquant/sample_parallel_probe_contract",
     srcs = [
         "archive/sample_parallel_probe_2026-10-15/prismaquant/sample_parallel_probe_contract.py",
@@ -13292,8 +13540,11 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/render_cache_paths",
+        ":prismaquant/tessera_calibration_forward",
         ":prismaquant/tessera_campaign_selection",
+        ":prismaquant/tessera_joint_aura",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -13399,6 +13650,7 @@ pq_py_library(
         ":prismaquant/stage_inputs",
         ":prismaquant/staged_lease",
         ":prismaquant/staged_tier_policy",
+        ":prismaquant/tessera_joint_aura",
         ":prismaquant/tessera_reader",
         "@pq_pip//torch",
     ],
@@ -13831,11 +14083,13 @@ pq_py_library(
         ":experiments/workspace_netdata",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/joint_run_progress",
         ":prismaquant/memory_management",
         ":prismaquant/residency_map",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",
+        ":prismaquant/tessera_calibration_forward",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
         "@pq_pip//transformers",
