@@ -24,7 +24,6 @@ the tests below except the v2 snapshot can pass there.
 """
 from __future__ import annotations
 
-import copy
 import json
 import pathlib
 
@@ -49,32 +48,41 @@ SERVING_COMMIT = "c" * 40
 # ---------------------------------------------------------------------------
 # Fixtures: the packaged contract, with its cells naming their code
 # ---------------------------------------------------------------------------
-def _packaged_contract() -> dict:
+@pytest.fixture(scope="module")
+def packaged_contract() -> bytes:
     from importlib.resources import as_file
 
     from prismaquant.tessera_render import tessera_serving_contract_path
 
     with as_file(tessera_serving_contract_path()) as path:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return path.read_bytes()
 
 
-def _stamped_table(tmp_path, digest=PINNED, *, only=None, fields=None):
-    """The packaged table with every cell's runtime naming ``digest``.
-
-    ``only`` limits the stamp to one cell id; ``fields`` replaces the two
-    stamped members outright, for the malformed cases.
-    """
-    contract = _packaged_contract()
+def _stamp(raw, fields):
+    contract = json.loads(raw)
     for cell in contract["lane_eligibility"]["cells"]:
-        if only is not None and cell["id"] != only:
-            continue
-        if fields is None:
-            cell["runtime"]["tessera_commit"] = SERVING_COMMIT
-            cell["runtime"]["serving_source_sha256"] = digest
-        else:
-            cell["runtime"].update(fields)
-    path = tmp_path / "runtime_contract.json"
-    path.write_text(json.dumps(contract), encoding="utf-8")
+        cell["runtime"].update(fields)
+    return contract
+
+
+@pytest.fixture(scope="module")
+def plain_contract(tmp_path_factory, packaged_contract):
+    return _write(tmp_path_factory.mktemp("plain"), json.loads(packaged_contract))
+
+
+@pytest.fixture(scope="module")
+def stamped_contract(tmp_path_factory, packaged_contract):
+    return _write(tmp_path_factory.mktemp("stamped"), _stamp(packaged_contract, {
+        "tessera_commit": SERVING_COMMIT, "serving_source_sha256": PINNED}))
+
+
+@pytest.fixture(scope="module")
+def foreign_contract(tmp_path_factory, packaged_contract):
+    return _write(tmp_path_factory.mktemp("foreign"), _stamp(packaged_contract, {
+        "tessera_commit": SERVING_COMMIT, "serving_source_sha256": OTHER}))
+
+
+def _table(path):
     return lane.load_eligibility_table("0.1.0", contract_path=path)
 
 
@@ -104,8 +112,8 @@ def _route(table, cell, **kwargs):
 # ---------------------------------------------------------------------------
 # The cell grammar: both fields or neither, exact shapes
 # ---------------------------------------------------------------------------
-def test_a_cell_that_names_its_code_parses_and_keeps_both_fields(tmp_path):
-    table = _stamped_table(tmp_path)
+def test_a_cell_that_names_its_code_parses_and_keeps_both_fields(stamped_contract):
+    table = _table(stamped_contract)
     assert table.cells
     for cell in table.cells:
         assert cell.runtime_tessera_commit == SERVING_COMMIT
@@ -115,11 +123,8 @@ def test_a_cell_that_names_its_code_parses_and_keeps_both_fields(tmp_path):
         assert runtime["serving_source_sha256"] == PINNED
 
 
-def test_a_cell_that_names_no_code_serializes_as_it_always_did(tmp_path):
-    contract = _packaged_contract()
-    path = tmp_path / "runtime_contract.json"
-    path.write_text(json.dumps(contract), encoding="utf-8")
-    for cell in lane.load_eligibility_table("0.1.0", contract_path=path).cells:
+def test_a_cell_that_names_no_code_serializes_as_it_always_did(plain_contract):
+    for cell in _table(plain_contract).cells:
         assert cell.runtime_serving_source_sha256 == ""
         assert set(cell.as_dict()["runtime"]) == ({"image", "execution_modes"}
             | ({"kernel_build"} if cell.runtime_kernel_build else set()))
@@ -133,24 +138,24 @@ def test_a_cell_that_names_no_code_serializes_as_it_always_did(tmp_path):
     {"tessera_commit": "c" * 39, "serving_source_sha256": PINNED},
     {"tessera_commit": SERVING_COMMIT, "serving_source_sha256": None},
 ])
-def test_a_half_or_malformed_code_scope_is_refused(tmp_path, fields):
+def test_a_half_or_malformed_code_scope_is_refused(tmp_path, fields, packaged_contract):
     with pytest.raises(lane.LaneEligibilityError, match="runtime"):
-        _stamped_table(tmp_path, fields=fields)
+        _table(_write(tmp_path, _stamp(packaged_contract, fields)))
 
 
 # ---------------------------------------------------------------------------
 # The matcher every admission path shares
 # ---------------------------------------------------------------------------
-def test_a_matching_digest_is_admitted(tmp_path):
-    table = _stamped_table(tmp_path)
+def test_a_matching_digest_is_admitted(stamped_contract):
+    table = _table(stamped_contract)
     for cell in table.cells:
         assert lane.cell_matches_serving_context(
             cell, _context(cell), serving_source_sha256=PINNED)
         assert lane.cell_serving_code_admits(cell, PINNED) == (True, "")
 
 
-def test_a_different_digest_is_refused_naming_both(tmp_path):
-    table = _stamped_table(tmp_path)
+def test_a_different_digest_is_refused_naming_both(stamped_contract):
+    table = _table(stamped_contract)
     for cell in table.cells:
         assert not lane.cell_matches_serving_context(
             cell, _context(cell), serving_source_sha256=OTHER)
@@ -159,9 +164,8 @@ def test_a_different_digest_is_refused_naming_both(tmp_path):
         assert PINNED in why and OTHER in why, why
 
 
-def test_a_cell_that_names_no_code_is_not_admitted_by_a_v3_pin(tmp_path):
-    table = lane.load_eligibility_table(
-        "0.1.0", contract_path=_write(tmp_path, _packaged_contract()))
+def test_a_cell_that_names_no_code_is_not_admitted_by_a_v3_pin(plain_contract):
+    table = _table(plain_contract)
     for cell in table.cells:
         assert not lane.cell_matches_serving_context(
             cell, _context(cell), serving_source_sha256=PINNED)
@@ -170,11 +174,10 @@ def test_a_cell_that_names_no_code_is_not_admitted_by_a_v3_pin(tmp_path):
         assert "names no serving code" in why and PINNED in why, why
 
 
-def test_a_v2_pin_skips_the_code_check(tmp_path):
+def test_a_v2_pin_skips_the_code_check(foreign_contract, plain_contract):
     """``None`` is the v2 answer: the pin names no code, so nothing compares."""
-    stamped = _stamped_table(tmp_path, OTHER)
-    plain = lane.load_eligibility_table(
-        "0.1.0", contract_path=_write(tmp_path / "plain", _packaged_contract()))
+    stamped = _table(foreign_contract)
+    plain = _table(plain_contract)
     for cell in stamped.cells + plain.cells:
         assert lane.cell_matches_serving_context(
             cell, _context(cell), serving_source_sha256=None)
@@ -182,14 +185,14 @@ def test_a_v2_pin_skips_the_code_check(tmp_path):
 
 
 def test_the_default_reads_the_tracked_pin_so_no_caller_can_skip_it(
-        tmp_path, monkeypatch):
+        foreign_contract, monkeypatch):
     """A caller that passes nothing gets the tracked pin's digest, not a skip.
 
     Five admission paths call the matcher; a ``None`` default would let any of
     them skip the check under a v3 pin by omission. Standing a v3 digest in
     for the tracked pin flips every omitted-keyword call.
     """
-    table = _stamped_table(tmp_path, OTHER)
+    table = _table(foreign_contract)
     cell = table.cells[0]
     assert pin_module.pinned_serving_source_sha256() is None
     assert lane.cell_matches_serving_context(cell, _context(cell))
@@ -201,8 +204,8 @@ def test_the_default_reads_the_tracked_pin_so_no_caller_can_skip_it(
 # ---------------------------------------------------------------------------
 # A unit's route: the refusal names the cell and both digests
 # ---------------------------------------------------------------------------
-def test_a_unit_route_is_backed_when_the_digest_matches(tmp_path):
-    table = _stamped_table(tmp_path)
+def test_a_unit_route_is_backed_when_the_digest_matches(stamped_contract):
+    table = _table(stamped_contract)
     cell = table.cells[0]
     route = _route(table, cell, serving_source_sha256=PINNED)
     assert route.route_status in (lane.ROUTE_STATUS_BACKED,
@@ -210,8 +213,8 @@ def test_a_unit_route_is_backed_when_the_digest_matches(tmp_path):
     assert route.as_dict() == _route(table, cell, serving_source_sha256=None).as_dict()
 
 
-def test_a_unit_route_whose_cells_name_other_code_is_unattested_and_says_why(tmp_path):
-    table = _stamped_table(tmp_path)
+def test_a_unit_route_whose_cells_name_other_code_is_unattested_and_says_why(stamped_contract):
+    table = _table(stamped_contract)
     cell = table.cells[0]
     route = _route(table, cell, serving_source_sha256=OTHER)
     assert route.route_status == lane.ROUTE_STATUS_UNATTESTED
@@ -222,10 +225,9 @@ def test_a_unit_route_whose_cells_name_other_code_is_unattested_and_says_why(tmp
         assert PINNED in regime.detail and OTHER in regime.detail, regime.detail
 
 
-def test_a_v3_pin_admits_no_cell_that_names_no_code(tmp_path):
+def test_a_v3_pin_admits_no_cell_that_names_no_code(plain_contract):
     """The packaged cells (v42) name no code, so a v3 pin attests none of them."""
-    table = lane.load_eligibility_table(
-        "0.1.0", contract_path=_write(tmp_path, _packaged_contract()))
+    table = _table(plain_contract)
     for cell in table.cells:
         route = _route(table, cell, serving_source_sha256=PINNED)
         assert route.route_status == lane.ROUTE_STATUS_UNATTESTED
@@ -251,8 +253,6 @@ def _v3_payload(**overrides) -> dict:
 
 
 def _write(directory, payload) -> pathlib.Path:
-    directory = pathlib.Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
     path = directory / "runtime_contract.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
     return path
@@ -369,7 +369,6 @@ def _traces(*digests):
                                    snapshot_module.TRACE_509_FILES)
     out = []
     for (label, payload), digest in zip(traces, digests):
-        payload = copy.deepcopy(payload)
         if digest is not _ABSENT:
             payload["serving_source_sha256"] = digest
         out.append((label, payload))
