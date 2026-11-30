@@ -1,24 +1,33 @@
 """Task replay preserves dev provenance and verifies owned result bytes."""
 import copy
+from functools import cache
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
-import torch
-from safetensors.torch import save_file
-from transformers import LlamaConfig
+from safetensors.numpy import save
 
 from prismaquant.streamed_model_identity import build_source_checkpoint_identity
 from prismaquant.quality_stage import artifact, evaluate_criteria, verify_result
+
+
+@cache
+def _llama_config(hidden_size):
+    return json.dumps({"model_type": "llama", "vocab_size": 4, "hidden_size": hidden_size,
+                       "intermediate_size": 2 * hidden_size, "num_hidden_layers": 1,
+                       "num_attention_heads": 1, "num_key_value_heads": 1})
+
+
+WEIGHTS = save({"weight": np.arange(8, dtype=np.float32).reshape(2, 4)})
 
 
 def make_task_replay_fixture(root):
     model, tokenizer = root / "model", root / "tokenizer"
     model.mkdir(parents=True)
     tokenizer.mkdir()
-    LlamaConfig(vocab_size=4, hidden_size=4, intermediate_size=8, num_hidden_layers=1,
-                num_attention_heads=1, num_key_value_heads=1).save_pretrained(model)
-    save_file({"weight": torch.arange(8, dtype=torch.float32).reshape(2, 4)}, str(model / "model.safetensors"))
+    (model / "config.json").write_text(_llama_config(4))
+    (model / "model.safetensors").write_bytes(WEIGHTS)
     (tokenizer / "tokenizer.json").write_text(json.dumps({"model": {"vocab": {"fixture": 0}}}))
     config = {"schema": "prismaquant.task_suite/1", "backend": {"name": "hf", "pretrained": str(model),
         "tokenizer": str(tokenizer), "device": "cpu", "dtype": "float32", "batch_size": 1,
@@ -49,11 +58,10 @@ def make_task_replay_fixture(root):
 
 def replace_task_fixture(config, kind):
     if kind == "config":
-        LlamaConfig(vocab_size=4, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
-                    num_attention_heads=1, num_key_value_heads=1).save_pretrained(config["backend"]["pretrained"])
+        Path(config["backend"]["pretrained"], "config.json").write_text(_llama_config(8))
     elif kind == "weight":
         path = Path(config["backend"]["pretrained"], "model.safetensors")
-        save_file({"weight": torch.ones((2, 4), dtype=torch.float32)}, str(path))
+        path.write_bytes(save({"weight": np.ones((2, 4), dtype=np.float32)}))
     else:
         Path(config["backend"]["tokenizer"], "tokenizer.json").write_text(
             json.dumps({"model": {"vocab": {"replacement": 0}}}))
