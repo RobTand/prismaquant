@@ -3,18 +3,44 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 
 import pytest
 
-from test_rung_allowability import BUILD, FAMILY, _formats, _load, publication
+from _rung_allowability_producer import ExternalProducer
+from prismaquant import rung_allowability as reader
+from prismaquant.lane_eligibility import load_published_formats
+from prismaquant.tessera_runtime_contract import contract_path
+
+FIXTURE = Path(__file__).parent / "fixtures" / "rung_allowability"
+FAMILY = "TESSERA_E4M3_K1"
+TABLE_PATH = Path(FAMILY) / "fixture-t8" / "v0001.json"
+TABLE_JSON = (FIXTURE / TABLE_PATH).read_bytes()
+INDEX_JSON = (FIXTURE / "index.json").read_bytes()
+BUILD = json.loads(TABLE_JSON)["kernel_build"]
 
 
-def _versioned_publication(root, table_schema="fleet.rung_allowability.v2"):
-    path = root / FAMILY / BUILD["id"] / "v0001.json"
-    table = json.loads(path.read_text())
+@pytest.fixture(scope="module")
+def formats():
+    return load_published_formats(contract_path=contract_path())
+
+
+@pytest.fixture
+def publication(tmp_path, monkeypatch):
+    producer = ExternalProducer()
+    monkeypatch.setattr(reader, "_producer_api", lambda: producer)
+    return tmp_path
+
+
+def _load(root, formats):
+    return reader.load_rung_allowability(root, format_entry=formats[FAMILY], expected_kernel_build=BUILD)
+
+
+def _versioned_table(formats, table_schema):
+    table = json.loads(TABLE_JSON)
     table["schema"] = table_schema
     if table_schema.endswith(".v2"):
-        entry = _formats()[FAMILY]
+        entry = formats[FAMILY]
         recipe = copy.deepcopy(entry["allowable_rungs"]["wire"])
         for row in table["rungs"]:
             if row["measurement_status"] != "measured":
@@ -33,19 +59,25 @@ def _versioned_publication(root, table_schema="fleet.rung_allowability.v2"):
                 "arity": entry["allowable_rungs"]["code_arity"], "rung": row["rung"],
                 "recipe": copy.deepcopy(recipe),
                 "kernel_kinds": sorted({m["kernel_kind"] for m in row["measurements"]})}
-    index_path = root / "index.json"
-    index = json.loads(index_path.read_text())
+    return table
+
+
+def _versioned_publication(root, formats, table_schema="fleet.rung_allowability.v2"):
+    table = _versioned_table(formats, table_schema)
+    index = json.loads(INDEX_JSON)
     index["schema"] = "fleet.rung_allowability.index.v2"
     index["formats"][FAMILY]["kernel_builds"][BUILD["id"]]["versions"]["1"]["table_schema"] = table_schema
-    index_path.write_text(json.dumps(index))
-    path.write_text(json.dumps(table))
+    (root / "index.json").write_text(json.dumps(index))
+    path = root / TABLE_PATH
+    path.parent.mkdir(parents=True)
     return path, table
 
 
 @pytest.mark.parametrize("table_schema", ["fleet.rung_allowability.v1", "fleet.rung_allowability.v2"])
-def test_versioned_index_dispatches_v1_and_v2_window_tables(publication, table_schema):
-    _versioned_publication(publication, table_schema)
-    admitted = _load(publication)
+def test_versioned_index_dispatches_v1_and_v2_window_tables(publication, formats, table_schema):
+    path, table = _versioned_publication(publication, formats, table_schema)
+    path.write_text(json.dumps(table))
+    admitted = _load(publication, formats)
     assert admitted.allows(1024)
     assert not admitted.allows(1025)
     assert not admitted.allows(1026)
@@ -53,26 +85,26 @@ def test_versioned_index_dispatches_v1_and_v2_window_tables(publication, table_s
 
 
 @pytest.mark.parametrize("field", ["body_kind", "decoder_kind", "decoder_owner", "execution_scope", "word_ring"])
-def test_v2_missing_body_and_execution_facts_refuse_through_producer(publication, field):
-    path, table = _versioned_publication(publication)
+def test_v2_missing_body_and_execution_facts_refuse_through_producer(publication, formats, field):
+    path, table = _versioned_publication(publication, formats)
     del table["rungs"][0]["measurements"][0]["geometry"][field]
     path.write_text(json.dumps(table))
     with pytest.raises(ValueError, match="schema|body|decoder|missing"):
-        _load(publication)
+        _load(publication, formats)
 
 
-def test_v2_window_zero_width_remains_a_producer_refusal(publication):
-    path, table = _versioned_publication(publication)
+def test_v2_window_zero_width_remains_a_producer_refusal(publication, formats):
+    path, table = _versioned_publication(publication, formats)
     table["rungs"][0]["measurements"][0]["geometry"]["decode_width"]["window_bits"] = 0
     path.write_text(json.dumps(table))
     with pytest.raises(ValueError, match="WINDOW|window|decode|schema"):
-        _load(publication)
+        _load(publication, formats)
 
 
-def _native_tcq_publication(publication):
-    _path, table = _versioned_publication(publication)
+def _native_tcq_publication(publication, formats):
+    table = _versioned_table(formats, "fleet.rung_allowability.v2")
     family = "TESSERA_E2M1_K2"
-    entry = copy.deepcopy(_formats()[family])
+    entry = copy.deepcopy(formats[family])
     step = entry["reader_rate_step_q256"]
     recipe = {"body": "tcq", "span": 2, "plane": "lut16", "window_bits": 0,
         "seed": 0, "sigma": None, "channel_sigma": None}
@@ -111,7 +143,6 @@ def _native_tcq_publication(publication):
         "recipe": copy.deepcopy(recipe), "kernel_kinds": ["dense"]}
     target = publication / family / BUILD["id"] / "v0001.json"
     target.parent.mkdir(parents=True)
-    target.write_text(json.dumps(table))
     index = {"schema": "fleet.rung_allowability.index.v2", "formats": {family: {
         "kernel_builds": {BUILD["id"]: {"current_version": 1, "versions": {"1": {
             "path": str(target.relative_to(publication)), "table_schema": table["schema"],
@@ -126,31 +157,29 @@ def _native_tcq_publication(publication):
     return target, table, entry
 
 
-def test_v2_native_tcq_uses_explicit_non_window_facts(publication):
-    from prismaquant.rung_allowability import load_rung_allowability
-    _path, _table, entry = _native_tcq_publication(publication)
-    admitted = load_rung_allowability(publication, format_entry=entry, expected_kernel_build=BUILD)
+def test_v2_native_tcq_uses_explicit_non_window_facts(publication, formats):
+    path, table, entry = _native_tcq_publication(publication, formats)
+    path.write_text(json.dumps(table))
+    admitted = reader.load_rung_allowability(publication, format_entry=entry, expected_kernel_build=BUILD)
     assert admitted.allows(896)
     assert admitted.provenance()["schema"] == "fleet.rung_allowability.v2"
 
 
 @pytest.mark.parametrize("plane", ["select", "label", "point", "nibbles", "lut_bytes",
                                   "label_lut", "code_nibbles"])
-def test_v2_native_plane_census_is_owned_and_mandatory(publication, plane):
-    from prismaquant.rung_allowability import load_rung_allowability
-    path, table, entry = _native_tcq_publication(publication)
+def test_v2_native_plane_census_is_owned_and_mandatory(publication, formats, plane):
+    path, table, entry = _native_tcq_publication(publication, formats)
     alignment = table["rungs"][0]["measurements"][0]["geometry"]["alignment"]
     for field in ("plane_shapes", "plane_bytes", "plane_element_bytes"):
         del alignment[field][plane]
     path.write_text(json.dumps(table))
     with pytest.raises(ValueError, match="plane census|plane"):
-        load_rung_allowability(publication, format_entry=entry, expected_kernel_build=BUILD)
+        reader.load_rung_allowability(publication, format_entry=entry, expected_kernel_build=BUILD)
 
 
 @pytest.mark.parametrize("mutation", ["bytes", "element_width"])
-def test_v2_native_plane_bytes_are_refused_by_producer_when_inconsistent(publication, mutation):
-    from prismaquant.rung_allowability import load_rung_allowability
-    path, table, entry = _native_tcq_publication(publication)
+def test_v2_native_plane_bytes_are_refused_by_producer_when_inconsistent(publication, formats, mutation):
+    path, table, entry = _native_tcq_publication(publication, formats)
     alignment = table["rungs"][0]["measurements"][0]["geometry"]["alignment"]
     if mutation == "bytes":
         alignment["plane_bytes"]["label_lut"] += 1
@@ -158,36 +187,30 @@ def test_v2_native_plane_bytes_are_refused_by_producer_when_inconsistent(publica
         alignment["plane_element_bytes"]["label_lut"] = 1
     path.write_text(json.dumps(table))
     with pytest.raises(ValueError, match="byte|width"):
-        load_rung_allowability(publication, format_entry=entry, expected_kernel_build=BUILD)
+        reader.load_rung_allowability(publication, format_entry=entry, expected_kernel_build=BUILD)
 
 
 @pytest.mark.parametrize("mutation", ["missing", "format", "grid", "arity", "rung",
                                     "recipe", "structure"])
-def test_v2_quality_scope_refusal_is_delegated_to_producer(publication, mutation):
-    path, table = _versioned_publication(publication)
+def test_v2_quality_scope_refusal_is_delegated_to_producer(publication, formats, mutation):
+    path, table = _versioned_publication(publication, formats)
     quality = table["rungs"][0]["quality"]
-    if mutation == "missing":
-        del quality["scope"]
-    elif mutation == "format":
-        quality["scope"]["format"] = "TESSERA_BF16_K1"
-    elif mutation == "grid":
-        quality["scope"]["grid"] = "BF16"
-    elif mutation == "arity":
-        quality["scope"]["arity"] = 2
-    elif mutation == "rung":
-        quality["scope"]["rung"] = 1025
-    elif mutation == "recipe":
+    if mutation == "recipe":
         quality["scope"]["recipe"]["body"] = "tcq"
+    elif mutation == "missing":
+        del quality["scope"]
     else:
-        quality["scope"]["kernel_kinds"] = ["routed"]
+        field, value = {"format": ("format", "TESSERA_BF16_K1"), "grid": ("grid", "BF16"),
+                        "arity": ("arity", 2), "rung": ("rung", 1025),
+                        "structure": ("kernel_kinds", ["routed"])}[mutation]
+        quality["scope"][field] = value
     path.write_text(json.dumps(table))
     with pytest.raises(ValueError, match="quality|recipe|scope|arity"):
-        _load(publication)
+        _load(publication, formats)
 
 
-def test_v2_zero_width_point_is_explicit_not_a_positive_placeholder(publication):
-    from prismaquant import rung_allowability as reader
-    _path, table, _entry = _native_tcq_publication(publication)
+def test_v2_zero_width_point_is_explicit_not_a_positive_placeholder(publication, formats):
+    _path, table, _entry = _native_tcq_publication(publication, formats)
     row = table["rungs"][0]
     row["rung"] = 128
     table["scope"].update(rung_min=128, rung_max=128)
