@@ -5,60 +5,50 @@ import json
 
 import pytest
 
-from tools import kl_ab, measure_served_gold as gold
-from tools.serve_fingerprint import fingerprint, performance_stack_fingerprint
-
-
-@pytest.fixture(scope="module")
-def gold_records(tmp_path_factory):
-    root = tmp_path_factory.mktemp("gold")
-    corpus = root / "corpus.txt"
-    corpus.write_text("one two three four five six seven eight")
-    (root / "tokenizer.json").write_text('{"audit_fixture":true}')
-    token_ids = list(range(1, 9))
-    contract = gold._calibration_contract(corpus, root, token_ids, seqlen=4, n_tokens_requested=8)
-    windows = gold._windows(token_ids, 4)
-    scored = sum(len(window) - 1 for window in windows)
-    teacher = root / "teacher-4.json"
-    teacher.write_text(json.dumps({"calibration_contract": contract, "n_positions": scored}))
-    common = dict(schema=gold.SERVED_KL_SCHEMA, mode="student", score_positions="all",
-                  quantization="compressed-tensors", spec_decode_detected=False, seqlen=4,
-                  n_samples=len(windows), n_positions=scored, n_confident=scored,
-                  prompt_top_k=2, vocab_size=2, git_commit="e" * 40,
-                  gold_producer_identity={"measurement_tool": gold.MEASUREMENT_TOOL, "git_commit": "e" * 40},
-                  calibration_contract=contract, calibration_contract_sha256=gold._canonical_sha256(contract),
-                  top1_agreement_all=1.0, top1_agreement_confident=1.0,
-                  topk_coverage_mean=1.0, topk_coverage_min=1.0,
-                  student_tail_model="uniform_over_untabulated_vocabulary",
-                  confident_top1_probability=gold.CONFIDENT_TOP1_PROBABILITY,
-                  teacher_evidence=dict(schema=gold.TEACHER_ARM_SCHEMA, artifact_dir="/teacher",
-                                        serve_fingerprint="f" * 64, spec_decode_detected=False,
-                                        git_commit="e" * 40, prompt_top_k=2, n_positions=scored,
-                                        dump_sha256=gold.file_sha256hex(teacher)))
-    arms = []
-    for tag, value in (("a", 0.02), ("b", 0.01)):
-        manifest = dict(schema=gold.SERVE_MANIFEST_SCHEMA, artifact_binding={"model_sha": tag * 64},
-                        serve_session_id=tag * 64, image="vllm-node:latest", gpu_name="NVIDIA GB10",
-                        driver_version="595.42", enforce_eager=True, quantization="compressed-tensors",
-                        package_versions={"vllm": "0.21.0", "torch": "2.11.0"},
-                        resident_extensions=["prismaquant/kernels/nvfp4_fused.so"],
-                        launch_flags=["vllm", "serve", "<path>", "--enforce-eager"],
-                        created="2026-07-30T10:00:00", model="/dqruns/a/exported",
-                        launch_argv=["vllm", "serve", "/dqruns/a/exported", "--enforce-eager"],
-                        processes=[{"pid": 1, "cmdline": "vllm serve"}])
-        manifest["performance_stack_fingerprint"] = performance_stack_fingerprint(manifest)
-        manifest["serve_fingerprint"] = fingerprint(manifest)
-        record = dict(common, model=f"/artifact-{tag}", serve_manifest=manifest,
-                      serve_fingerprint=manifest["serve_fingerprint"],
-                      kl_confident_mean=value, kl_mean=value, kl_max=value)
-        assert fingerprint(record["serve_manifest"]) == record["serve_fingerprint"]
-        arms.append(json.dumps(record))
-    return tuple(arms)
+from tools import kl_ab
 
 
 @pytest.fixture
-def records(gold_records):
-    return tuple(map(json.loads, gold_records))
+def records():
+    def arm(tag, metric, fingerprint):
+        manifest = dict(
+            schema="prismaquant.serve_manifest/1", artifact_binding={"model_sha": tag * 64},
+            serve_session_id=tag * 64, image="vllm-node:latest", gpu_name="NVIDIA GB10",
+            driver_version="595.42", enforce_eager=True, quantization="compressed-tensors",
+            package_versions={"vllm": "0.21.0", "torch": "2.11.0"},
+            resident_extensions=["prismaquant/kernels/nvfp4_fused.so"],
+            launch_flags=["vllm", "serve", "<path>", "--enforce-eager"],
+            created="2026-07-30T10:00:00", model="/dqruns/a/exported",
+            launch_argv=["vllm", "serve", "/dqruns/a/exported", "--enforce-eager"],
+            processes=[{"pid": 1, "cmdline": "vllm serve"}],
+            performance_stack_fingerprint="79e1b26347a1cd5425a12958dc4eef2461684d4c324a183646f84f2273883375",
+            serve_fingerprint=fingerprint,
+        )
+        contract = dict(
+            schema="prismaquant.served_gold_calibration/1", corpus_path="/fixture/corpus.txt",
+            corpus_sha256="62d51a1fd36f8eb32446ed41d6741ba8dba6532cdff86ab08b6d6c0c96deb6d5",
+            corpus_bytes=39, add_special_tokens=False, n_tokens_requested=8, n_tokens_selected=8,
+            tokenizer_files_sha256={"tokenizer.json": "feb41df1924224cc4be9ce9fb4900a0aece091c1c9c5fa51398a369979eb5e5f"},
+            seqlen=4, n_windows=2, window_overlap=0,
+            calib_ids_sha256="7fb9e1d1172d3b25cd376c7ab2964ba1b78362c90507c303c049e4b3950c1ba0",
+        )
+        return dict(
+            schema="prismaquant.served_topk_kl/1", mode="student", score_positions="all",
+            spec_decode_detected=False, seqlen=4, n_samples=2, n_positions=6, n_confident=6,
+            prompt_top_k=2, vocab_size=2, student_tail_model="uniform_over_untabulated_vocabulary",
+            confident_top1_probability=0.5, model=f"/artifact-{tag}", serve_manifest=manifest,
+            serve_fingerprint=fingerprint, kl_confident_mean=metric, kl_mean=metric,
+            calibration_contract=contract,
+            calibration_contract_sha256="81f45aa61cdcbaf7f8cb93f2f80c87fc2777c4084d366b6c1ead09d7e3f28c9d",
+            teacher_evidence=dict(
+                schema="prismaquant.served_kl_teacher_arm/1", spec_decode_detected=False,
+                prompt_top_k=2, n_positions=6,
+                dump_sha256="738ed20f7e03f3eee52607474d631f8a652154686c840de7a7cbfacd677327bb",
+            ),
+        )
+
+    return (arm("a", 0.02, "6dbe51ff10e6afffc309770f6b58b1dec8270f8e7bd860be5ce68ffa7a63bb0e"),
+            arm("b", 0.01, "7180f09346e0dc2e1732189765e92f953913038e85bc86e161567be933c3648c"))
 
 
 @pytest.mark.parametrize("entrypoint", ["compare", "cli"])

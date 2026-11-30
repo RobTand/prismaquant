@@ -11,7 +11,6 @@ import urllib.request
 import pytest
 
 from tools import measure_served_gold as gold
-from tools.serve_fingerprint import fingerprint, performance_stack_fingerprint
 
 
 @pytest.fixture(scope="module")
@@ -20,9 +19,9 @@ def ppl_inputs(tmp_path_factory):
     (artifact / "config.json").write_text('{"vocab_size":2}')
     (artifact / "tokenizer.json").write_text('{"audit_tokenizer_double":true}')
     manifest = dict(schema=gold.SERVE_MANIFEST_SCHEMA, served_model_name="tiny",
-                    speculative_config=None, quantization="compressed-tensors")
-    manifest["performance_stack_fingerprint"] = performance_stack_fingerprint(manifest)
-    manifest["serve_fingerprint"] = fingerprint(manifest)
+                    speculative_config=None, quantization="compressed-tensors",
+                    performance_stack_fingerprint="7f2fd008ce6b77071cbeebec61a27f284af0b3628a9977648ac73b237ca7507b",
+                    serve_fingerprint="81037d5b721c35587040c090a0906b2688dfa579ccea89553933470d7be4d585")
     (artifact / "serve_manifest.json").write_text(json.dumps(manifest))
     corpus = artifact / "corpus.txt"
     corpus.write_text("zero one zero one zero one zero one")

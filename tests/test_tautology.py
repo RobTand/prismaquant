@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -9,10 +10,10 @@ from xml.etree import ElementTree
 
 import pytest
 
-from prismaquant.vendored.tautology import Finding, main, scan
-
 ROOT = Path(__file__).resolve().parents[1]
 DETECTOR = Path("prismaquant/vendored/tautology.py")
+detector = runpy.run_path(str(ROOT / DETECTOR))
+Finding, main, scan = (detector[name] for name in ("Finding", "main", "scan"))
 
 
 @pytest.mark.parametrize(
