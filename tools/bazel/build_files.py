@@ -41,7 +41,7 @@ from __future__ import annotations
 import argparse
 import ast
 import builtins
-from collections import defaultdict
+from collections import Counter, defaultdict
 import importlib.util
 import io
 import json
@@ -405,6 +405,11 @@ def launched_references(tree, path, gate_paths, bindings=None):
     for node in walk(tree):
         if not isinstance(node, ast.Call) or not bindings.meanings(node.func) & LAUNCHERS:
             continue
+        command = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == 'args'), None)
+        if (isinstance(command, (ast.List, ast.Tuple)) and command.elts
+                and isinstance(command.elts[0], ast.Constant) and command.elts[0].value in ('git', 'nvidia-smi')
+                and not any(kw.arg in ('shell', 'executable', None) for kw in node.keywords)):
+            continue  # These fixed commands do not execute Python inputs.
         arguments = [*node.args, *(keyword.value for keyword in node.keywords)]
         references, opaque = bindings.references(arguments, path, gate_paths)
         found |= references
@@ -451,7 +456,7 @@ def path_built_names(tree):
     for node in walk(tree):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             collect(node.right)
-        elif isinstance(node, ast.Call) and ast.unparse(node.func).rsplit('.', 1)[-1] in PATH_BUILDERS:
+        elif isinstance(node, ast.Call) and leaf(node.func) in PATH_BUILDERS:
             for argument in [*node.args, *(keyword.value for keyword in node.keywords)]:
                 collect(argument)
     return found
@@ -463,8 +468,22 @@ def module_launches(tree):
     `-m` followed by a module name in a list or tuple is an argv; `-m name`
     inside a string is a command line or an f-string piece of one.
     """
+    text = []
+    for node in walk(tree):
+        if isinstance(node, ast.Compare):
+            text.extend((node.left, *node.comparators))
+        elif isinstance(node, ast.Expr):
+            text.append(node.value)
+        elif isinstance(node, ast.Call):
+            text.extend(kw.value for kw in node.keywords if kw.arg in ('help', 'description', 'epilog'))
+            if isinstance(node.func, ast.Name) and node.func.id == 'print':
+                text.extend(node.args)
+    ignored = {id(piece) for value in text for piece in
+               (value.values if isinstance(value, ast.JoinedStr) else [value])}
     found = set()
     for node in walk(tree):
+        if id(node) in ignored:
+            continue
         if isinstance(node, (ast.List, ast.Tuple)):
             items = node.elts
             for first, second in zip(items, items[1:]):
@@ -549,17 +568,22 @@ def tool_sources(root):
             continue
         source = sources[path] = file.read_bytes()
         tree = ast.parse(source)
-        bindings = Bindings(tree)
-        imports, loaders, dynamic = loader_evidence(tree, path, gate_paths, bindings, tool_walk=True)
-        if dynamic:
-            # The tools do not use the package's lazy exports.
-            table = lazy_exports(tree) if path == 'prismaquant/__init__.py' else None
-            if not (table and len(dynamic) == 1 and table[0] in bindings.follow(dynamic)[2]
-                    and any(isinstance(node, ast.FunctionDef) and node.name == '__getattr__'
-                            and dynamic[0] in walk(node) for node in tree.body)):
-                raise ValueError(f'Computed import in {path}')
-        pending.extend(name for name in loaders if name.endswith('.py'))
-        for name in statement_imports(tree, path) | imports:
+        names = statement_imports(tree, path)
+        # Loader aliases come only from these imports and the __import__ builtin.
+        if ({name.partition('.')[0] for name in names} & {'importlib', 'runpy', 'builtins'}
+                or any(isinstance(node, ast.Name) and node.id == '__import__' for node in walk(tree))):
+            bindings = Bindings(tree)
+            imports, loaders, dynamic = loader_evidence(tree, path, gate_paths, bindings, tool_walk=True)
+            if dynamic:
+                # The tools do not use the package's lazy exports.
+                table = lazy_exports(tree) if path == 'prismaquant/__init__.py' else None
+                if not (table and len(dynamic) == 1 and table[0] in bindings.follow(dynamic)[2]
+                        and any(isinstance(node, ast.FunctionDef) and node.name == '__getattr__'
+                                and dynamic[0] in walk(node) for node in tree.body)):
+                    raise ValueError(f'Computed import in {path}')
+            names |= imports
+            pending.extend(name for name in loaders if name.endswith('.py'))
+        for name in names:
             parts = name.split('.')
             for end in range(1, len(parts) + 1):
                 stem = '/'.join(parts[:end])
@@ -604,10 +628,18 @@ class SourceCache:
                 return marshal.loads(entry.read_bytes())
             except FileNotFoundError:
                 value = collect(path, stream.read())
-        with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as target:
-            target.write(marshal.dumps(value))
-        Path(target.name).replace(entry)
+        self.write(entry, marshal.dumps(value))
         return value
+
+    def write(self, entry, payload):
+        with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as target:
+            temporary = Path(target.name)
+            try:
+                target.write(payload)
+                target.close()
+                temporary.replace(entry)
+            finally:
+                temporary.unlink(missing_ok=True)
 
 
 def dotted_parts(path):
@@ -832,8 +864,8 @@ class Evidence:
                 if uncertain:
                     self.uncertain[path].add(LAUNCH_NOT_FOLLOWED)
                 facts.launched |= {reference for reference in facts.references if not wildcard(reference)}
-            # A bare file name a path is built from: the repository module with that name.
-            for name in syntax['built_names']:
+            # A package initializer needs a directory from a resolved import or loader path.
+            for name in set(syntax['built_names']) - {'__init__.py'}:
                 facts.launched |= {module for module in self.modules if module.endswith('/' + name)}
         return facts
 
@@ -1103,11 +1135,10 @@ class Graph:
             found |= new
             reached |= self.closure(new)
 
-    def programs(self, closure):
-        """The files of programs launched from `closure`: each launched module's
-        own import closure and data, file by file."""
+    def program_files(self, launched):
+        """The import closure and data of each launched module."""
         found = set()
-        for module in self.launched(closure):
+        for module in launched:
             for member in self.reach(module):
                 found.add(member)
                 found |= self.data.get(member, set())
@@ -1117,21 +1148,18 @@ class Graph:
         return conftest_chain(test, self.edges)
 
     def test_inputs(self, test):
-        """Everything one test target holds, by role."""
+        """Inputs for the test rule. Expand library and program files on demand."""
         conftests = self.conftests_for(test)
         deps = self.evidence.test_modules(test)
-        library = self.closure([test, *conftests])
-        modules = library | self.closure(deps)
-        data = set().union(*(self.data[module] for module in modules))
-        launched = self.launched(modules)
-        return {'conftests': conftests, 'deps': deps, 'modules': modules, 'data': data,
-                'own_data': self.evidence.test_data(test, self.edges[test]), 'launched': launched,
-                'programs': self.programs(modules)}
+        modules = self.closure([test, *conftests, *deps])
+        return {'conftests': conftests, 'deps': deps, 'modules': modules,
+                'own_data': self.evidence.test_data(test, self.edges[test]), 'launched': self.launched(modules)}
 
     def test_files(self, test):
         """Every repository file a test target needs: a change to any of them selects it."""
         inputs = self.test_inputs(test)
-        return inputs['modules'] | inputs['data'] | inputs['own_data'] | inputs['programs']
+        return (inputs['modules'].union(inputs['own_data'], *(self.data[module] for module in inputs['modules']))
+                | self.program_files(inputs['launched']))
 
     def cycles(self):
         return [component for component in strongly_connected(self.evidence.modules, self.edges)
@@ -1147,7 +1175,7 @@ def graph_record(graph, population):
         if is_test(path):
             inputs = graph.test_inputs(path)
             tests[path] = {'conftests': inputs['conftests'], 'deps': sorted(inputs['deps']),
-                           'own_data': sorted(inputs['own_data']), 'programs': sorted(inputs['programs']),
+                           'own_data': sorted(inputs['own_data']), 'programs': sorted(graph.program_files(inputs['launched'])),
                            'in_population': path in population}
     return {
         'schema': 'prismaquant.bazel_graph.v1',
@@ -1218,23 +1246,25 @@ class Trees:
     directly in a directory (files in `own`, the target's modules, may be missing: they are its sources)."""
 
     def __init__(self, files):
-        self.under, self.tests = defaultdict(set), defaultdict(set)
+        under, tests = defaultdict(set), defaultdict(set)
         for path in files:
             package = package_of(path)
             parts = PurePosixPath(relative(path, package)).parts
             for end in range(len(parts)):
-                self.under[(package, '/'.join(parts[:end]))].add(path)
+                under[(package, '/'.join(parts[:end]))].add(path)
             if re.fullmatch(r'test_\w*\.py', parts[-1]):
-                self.tests[(package, '/'.join(parts[:-1]), 'tests')].add(path)
+                tests[(package, '/'.join(parts[:-1]), 'tests')].add(path)
+        self.groups = [(group, members) for group, members in
+                       sorted(under.items(), key=lambda item: item[0][1].count('/') + bool(item[0][1]))
+                       + sorted(tests.items()) if len(members) > 1
+                       and (group[0] != HANDWRITTEN[0].rstrip('/') or not group[1])]
         self.used, self.used_tests = defaultdict(set), defaultdict(set)
 
     def labels(self, files, home, own=frozenset()):
         remaining, labels = set(files), set()
-        for (package, directory, *test), members in sorted(self.under.items(), key=lambda item: item[0][1].count('/')
-                                                           + bool(item[0][1])) + sorted(self.tests.items()):
-            if package == HANDWRITTEN[0].rstrip('/') and directory:
-                continue
-            if len(members) > 1 and members - set(test and own) <= remaining:
+        for (package, directory, *test), members in self.groups:
+            covered = members - remaining <= own if test else members <= remaining
+            if covered:
                 remaining -= members
                 (self.used_tests if test else self.used)[package].add(directory)
                 labels.add(label(package, test_files_name(directory) if test else tree_name(directory), home))
@@ -1295,12 +1325,13 @@ def cycle_record(evidence, graph, owner, libraries, importers):
     return json.dumps({'members': members, 'schema': 'prismaquant.cycle_members.v1'}, indent=1) + '\n'
 
 
-def generate(root=ROOT, files=None, extra=None):
+def generate(root=ROOT, files=None, extra=None, *, graph=None):
     """{package directory: BUILD.bazel text} for every generated package; with `extra`, also the cycle table."""
     root = Path(root)
-    files = repository_files(root) if files is None else files
-    graph = Graph(Evidence(root, files))
+    if graph is None:
+        graph = Graph(Evidence(root, repository_files(root) if files is None else files))
     evidence = graph.evidence
+    files = evidence.files
     owner, libraries = {}, []
     for component in strongly_connected(evidence.modules, graph.edges):
         packages = {package_of(path) for path in component}
@@ -1378,8 +1409,8 @@ def generate(root=ROOT, files=None, extra=None):
 
 
 def render_package(package, targets):
-    names = [name for name, _, _ in targets]
-    duplicates = sorted({name for name in names if names.count(name) > 1})
+    names = Counter(name for name, _, _ in targets)
+    duplicates = sorted(name for name, count in names.items() if count > 1)
     if duplicates:
         raise GenerationError(f'two targets named {duplicates} in //{package}; rename a module')
     kinds = sorted({kind for _, kind, _ in targets} - {'filegroup'})
@@ -1401,6 +1432,45 @@ def render_package(package, targets):
     return '\n'.join(lines)
 
 
+def write_generated(root, *, check, graph=None):
+    extra = {}
+    try:
+        generated = generate(root, extra=extra, graph=graph)
+    except GenerationError as error:
+        sys.exit(f'Cannot generate BUILD files: {error}')
+    outputs = {(PurePosixPath(package) / 'BUILD.bazel').as_posix(): text
+               for package, text in generated.items()} | extra
+    stale = set()
+    for name, text in outputs.items():
+        path = root / name
+        if path.is_file() and path.read_text() == text:
+            continue
+        if check:
+            stale.add(name)
+        else:
+            path.write_text(text)
+    if check and not stale:
+        expected_paths = outputs.keys()
+        inventory = subprocess.run(
+            ['git', 'ls-files', '-zt', '--cached', '--others', '--', ':(glob)**/BUILD.bazel', *expected_paths],
+            cwd=root, capture_output=True, check=True).stdout.decode().split('\0')
+        tracked_generated_paths = set()
+        header = HEADER.encode()
+        for entry in filter(None, inventory):
+            status, name = entry[0], entry[2:]
+            if name not in expected_paths:
+                path = root / name
+                if name == HANDWRITTEN[0] + 'BUILD.bazel' or not path.is_file():
+                    continue
+                with path.open('rb') as stream:
+                    if stream.read(len(header)) != header:
+                        continue
+            (stale if status == '?' else tracked_generated_paths).add(name)
+        stale |= expected_paths ^ tracked_generated_paths
+    if stale:
+        sys.exit('Generated files are stale: ' + ', '.join(sorted(stale)) + f'\nFix: {FIX}')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n', 1)[0])
     parser.add_argument('--root', type=Path, default=ROOT)
@@ -1419,43 +1489,8 @@ def main(argv=None):
             plan, _ = hosted_plan(args.root, files)
             record = graph_record(graph, [row['path'] for row in plan['selected']])
             args.graph_json.write_text(json.dumps(record, indent=1) + '\n')
-        return 0
-    extra = {}
-    try:
-        generated = generate(args.root, extra=extra)
-    except GenerationError as error:
-        sys.exit(f'Cannot generate BUILD files: {error}')
-    outputs = {(PurePosixPath(package) / 'BUILD.bazel').as_posix(): text
-               for package, text in generated.items()} | extra
-    stale = set()
-    for name, text in outputs.items():
-        path = args.root / name
-        if path.is_file() and path.read_text() == text:
-            continue
-        if args.check:
-            stale.add(name)
-        else:
-            path.write_text(text)
-    if args.check and not stale:
-        expected_paths = outputs.keys()
-        inventory = subprocess.run(
-            ['git', 'ls-files', '-zt', '--cached', '--others', '--', ':(glob)**/BUILD.bazel', *expected_paths],
-            cwd=args.root, capture_output=True, check=True).stdout.decode().split('\0')
-        tracked_generated_paths = set()
-        header = HEADER.encode()
-        for entry in filter(None, inventory):
-            status, name = entry[0], entry[2:]
-            if name not in expected_paths:
-                path = args.root / name
-                if name == HANDWRITTEN[0] + 'BUILD.bazel' or not path.is_file():
-                    continue
-                with path.open('rb') as stream:
-                    if stream.read(len(header)) != header:
-                        continue
-            (stale if status == '?' else tracked_generated_paths).add(name)
-        stale |= expected_paths ^ tracked_generated_paths
-    if stale:
-        sys.exit('Generated files are stale: ' + ', '.join(sorted(stale)) + f'\nFix: {FIX}')
+    else:
+        write_generated(args.root, check=args.check)
     return 0
 
 
