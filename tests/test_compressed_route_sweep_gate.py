@@ -1,15 +1,8 @@
-"""Principle 14's serve-side leg on the compressed-tensors lane (#631).
+"""Verify the compressed-tensors serving route against its price (#631).
 
-The fixture is a REAL sweep: `validate_native_export --route-sweep-out` wrote
-it from its own eager smoke inside the pinned vLLM image on sparklina, and the
-`config.json` beside it is the artifact's own. Nothing here imports vLLM or
-torch — the attestation travels as data, which is the constraint the design is
-built around (`AGENTS.md` forbids vendoring the serving runtime in a test).
-
-Every refusal case below mutates the OBSERVATION or the PRICE, never the
-gate: a bad input proves a check runs. The companion driver mutation (dropping
-the activation contract from the comparison) is run separately and recorded on
-the PR.
+`validate_native_export --route-sweep-out` recorded the sweep on sparklina
+with the pinned vLLM image. The fixture includes the artifact's config.
+Refusal tests change the observed route or price and call the real gate.
 """
 from __future__ import annotations
 
@@ -25,20 +18,20 @@ from prismaquant import shipcard, shipcard_slots
 FIXTURE = Path(__file__).parent / "fixtures" / "compressed_route_sweep_0p6b"
 
 
-def _config() -> dict:
-    return json.loads((FIXTURE / "config.json").read_text())
+def _config(fixture=FIXTURE) -> dict:
+    return json.loads((fixture / "config.json").read_text())
 
 
-def _sweep() -> dict:
-    return json.loads((FIXTURE / "sweep_rank0.json").read_text())
+def _sweep(fixture=FIXTURE) -> dict:
+    return json.loads((fixture / "sweep_rank0.json").read_text())
 
 
-def _compare(sweep: dict | None, *, expected_ranks: int = 1, config=None):
+def _compare(sweep: dict | None, *, expected_ranks: int = 1, config=None, fixture=FIXTURE):
     text = None if sweep is None else json.dumps(sweep)
     return gate.compare_route_sweeps(
         [("rank0:sweep_rank0.json", text)],
         expected_ranks=expected_ranks,
-        config=_config() if config is None else config,
+        config=_config(fixture) if config is None else config,
     )
 
 
@@ -53,9 +46,6 @@ def _first_quantized(sweep: dict) -> dict:
     raise AssertionError("fixture carries no quantized module")
 
 
-# --------------------------------------------------------------------------
-# The real observation agrees with the real price.
-# --------------------------------------------------------------------------
 def test_real_sweep_agrees_with_the_artifacts_own_price():
     verdict = _compare(_sweep())
     assert verdict["status"] == gate.AGREE, verdict["detail"]
@@ -74,9 +64,7 @@ def test_verdict_is_deterministic_so_verify_can_replay_it():
     assert _compare(_sweep()) == _compare(_sweep())
 
 
-# --------------------------------------------------------------------------
 # REFUSED: the observation disagrees with the price.
-# --------------------------------------------------------------------------
 def test_refuses_a_served_module_that_dropped_its_activation_quantization():
     sweep = _sweep()
     _first_quantized(sweep)["scheme_attrs"]["use_a16"] = "True"
@@ -164,7 +152,7 @@ def test_refuses_when_the_price_itself_moved_under_the_observation():
 
 def test_refuses_two_ranks_that_served_different_contract_maps():
     sweep = _sweep()
-    other = json.loads(json.dumps(sweep))
+    other = _sweep()
     other["ranks"][0]["rank"] = 1
     other["ranks"][0]["world_size"] = 2
     sweep["ranks"][0]["world_size"] = 2
@@ -175,9 +163,7 @@ def test_refuses_two_ranks_that_served_different_contract_maps():
     assert verdict["status"] == gate.REFUSED
 
 
-# --------------------------------------------------------------------------
 # NOT VERIFIED: there is no qualifying observation. Never a pass.
-# --------------------------------------------------------------------------
 def test_a_missing_sweep_is_not_verified_not_verified_by_absence():
     verdict = _compare(None)
     assert verdict["status"] == gate.NOT_VERIFIED
@@ -260,9 +246,7 @@ def test_route_gate_refuses_non_list_ignore_contract():
         assert json.dumps(sweep, sort_keys=True) == sweep_before
 
 
-# --------------------------------------------------------------------------
 # The lane owes the slot, and the shipcard replays the comparison.
-# --------------------------------------------------------------------------
 def test_the_compressed_tensors_lane_owes_route_sweep():
     assert shipcard_slots.ROUTE_SWEEP_SLOT in shipcard.lane_gate_slots(
         "compressed-tensors")
@@ -285,9 +269,7 @@ def test_the_run_prints_how_to_close_the_slot_it_opens(tmp_path, capsys):
     """A slot a run opens and prints no way to close teaches --force-unverified."""
     from prismaquant.lane_shipcard import main as lane_main
 
-    model_dir = tmp_path / "artifact"
-    model_dir.mkdir()
-    shutil.copy(FIXTURE / "config.json", model_dir / "config.json")
+    model_dir = _model_dir(tmp_path)
     card = tmp_path / "card.json"
     assert lane_main([
         "open", "--lane", "compressed-tensors", "--artifact", str(model_dir),
@@ -326,16 +308,21 @@ def test_make_route_sweep_record_refuses_a_missing_sweep():
             config_json=(FIXTURE / "config.json").read_text())
 
 
-def test_verify_replays_the_comparison_and_refuses_a_hand_set_pass(tmp_path):
-    model_dir = _model_dir(tmp_path)
-    record = shipcard_slots.make_route_sweep_record(
+@pytest.fixture(scope="module")
+def agreeing_record_json():
+    return json.dumps(shipcard_slots.make_route_sweep_record(
         tool="test", model_sha=None,
         sweeps=[("rank0", (FIXTURE / "sweep_rank0.json").read_text())],
-        expected_ranks=1, config_json=(model_dir / "config.json").read_text())
+        expected_ranks=1, config_json=(FIXTURE / "config.json").read_text()))
+
+
+def test_verify_replays_the_comparison_and_refuses_a_hand_set_pass(tmp_path, agreeing_record_json):
+    model_dir = _model_dir(tmp_path)
+    record = json.loads(agreeing_record_json)
     assert shipcard_slots._verify_route_sweep_record(
         shipcard_slots.ROUTE_SWEEP_SLOT, record, model_dir=model_dir) == []
 
-    forged = json.loads(json.dumps(record))
+    forged = json.loads(agreeing_record_json)
     for row in forged["route_sweeps"][0]["sweep"]["ranks"][0]["modules"]:
         if row.get("scheme"):
             row["scheme_attrs"]["use_a16"] = "True"
@@ -344,19 +331,16 @@ def test_verify_replays_the_comparison_and_refuses_a_hand_set_pass(tmp_path):
         shipcard_slots.ROUTE_SWEEP_SLOT, forged, model_dir=model_dir)
     assert problems and "priced" in problems[0]
 
-    lying = json.loads(json.dumps(record))
+    lying = json.loads(agreeing_record_json)
     lying["sweep_verdict"]["histogram"] = {"A4:float/g16:dynamic": 1}
     problems = shipcard_slots._verify_route_sweep_record(
         shipcard_slots.ROUTE_SWEEP_SLOT, lying, model_dir=model_dir)
     assert any("differs from the replay" in p for p in problems)
 
 
-def test_verify_refuses_carried_config_text_that_is_not_the_artifacts(tmp_path):
+def test_verify_refuses_carried_config_text_that_is_not_the_artifacts(tmp_path, agreeing_record_json):
     model_dir = _model_dir(tmp_path)
-    record = shipcard_slots.make_route_sweep_record(
-        tool="test", model_sha=None,
-        sweeps=[("rank0", (FIXTURE / "sweep_rank0.json").read_text())],
-        expected_ranks=1, config_json=(model_dir / "config.json").read_text())
+    record = json.loads(agreeing_record_json)
     (model_dir / "config.json").write_text(
         (model_dir / "config.json").read_text() + " ")
     problems = shipcard_slots._verify_route_sweep_record(
@@ -364,18 +348,16 @@ def test_verify_refuses_carried_config_text_that_is_not_the_artifacts(tmp_path):
     assert any("compared against another price" in p for p in problems)
 
 
-def test_registered_sweep_replay_binds_the_config_of_its_current_artifact(tmp_path):
+def test_registered_sweep_replay_binds_the_config_of_its_current_artifact(tmp_path, agreeing_record_json):
     model_dir = _model_dir(tmp_path)
-    carried_config = (model_dir / "config.json").read_text()
-    (model_dir / "config.json").write_text(carried_config + " ")
+    config = model_dir / "config.json"
+    config.write_text(config.read_text() + " ")
     # The card and record both carry the current artifact identity. Only the
     # sweep's carried price config differs, so the model identity check alone
     # cannot detect this mismatch.
     card = shipcard.open_shipcard(model_dir, lane="compressed-tensors")
-    record = shipcard_slots.make_route_sweep_record(
-        tool="test", model_sha=card["model_sha"],
-        sweeps=[("rank0", (FIXTURE / "sweep_rank0.json").read_text())],
-        expected_ranks=1, config_json=carried_config)
+    record = json.loads(agreeing_record_json)
+    record["model_sha"] = card["model_sha"]
     card["slots"][shipcard_slots.ROUTE_SWEEP_SLOT] = record
     problems = shipcard.verify(
         card, model_dir=model_dir, required=[shipcard_slots.ROUTE_SWEEP_SLOT])
@@ -389,9 +371,6 @@ def test_verify_reads_an_absent_observation_as_unfilled_not_as_clean(tmp_path):
     assert any("not a clean bill" in p for p in problems)
 
 
-# --------------------------------------------------------------------------
-# The CLI's three exits.
-# --------------------------------------------------------------------------
 def _card(tmp_path: Path) -> tuple[Path, Path]:
     from prismaquant.lane_shipcard import open_lane_shipcard
 
@@ -444,12 +423,7 @@ def test_cli_exits_3_on_a_graph_arm_sweep(tmp_path):
     assert _fill(card, model_dir, path) == 3
 
 
-# --------------------------------------------------------------------------
 # PQ #706: method classes that carry no scheme read through METHOD_ACTIVATION.
-# The table holds the one swept class; unobserved classes still refuse by
-# name. The mechanics below run on a synthetic test-only entry that is
-# removed again, never on a method name read from vLLM's source.
-# --------------------------------------------------------------------------
 def test_an_unobserved_moe_method_names_its_method_class():
     sweep = _sweep()
     row = _first_quantized(sweep)
@@ -494,27 +468,7 @@ def test_a_swept_method_missing_its_numbers_is_not_verified():
     assert "do not carry the numbers" in verdict["detail"]
 
 
-# --------------------------------------------------------------------------
-# PQ #706: the recorded packed-MoE sweep agrees with its own price.
-# --------------------------------------------------------------------------
 MOE_FIXTURE = Path(__file__).parent / "fixtures" / "compressed_route_sweep_moe"
-
-
-def _moe_config() -> dict:
-    return json.loads((MOE_FIXTURE / "config.json").read_text())
-
-
-def _moe_sweep() -> dict:
-    return json.loads((MOE_FIXTURE / "sweep_rank0.json").read_text())
-
-
-def _compare_moe(sweep: dict | None, *, config=None):
-    text = None if sweep is None else json.dumps(sweep)
-    return gate.compare_route_sweeps(
-        [("rank0:sweep_rank0.json", text)],
-        expected_ranks=1,
-        config=_moe_config() if config is None else config,
-    )
 
 
 def _moe_rows(sweep: dict) -> list[dict]:
@@ -524,60 +478,61 @@ def _moe_rows(sweep: dict) -> list[dict]:
 
 def test_packed_moe_sweep_agrees_with_its_price():
     """The fail-before test for #706: a real packed-MoE sweep agrees."""
-    sweep = _moe_sweep()
+    sweep = _sweep(MOE_FIXTURE)
     assert len(_moe_rows(sweep)) == 2
-    verdict = _compare_moe(sweep)
+    verdict = _compare(sweep, fixture=MOE_FIXTURE)
     assert verdict["status"] == gate.AGREE, verdict["detail"]
 
 
 def test_packed_moe_verdict_is_deterministic_so_verify_can_replay_it():
-    assert _compare_moe(_moe_sweep()) == _compare_moe(_moe_sweep())
+    assert _compare(_sweep(MOE_FIXTURE), fixture=MOE_FIXTURE) == _compare(
+        _sweep(MOE_FIXTURE), fixture=MOE_FIXTURE)
 
 
 def test_an_unobserved_moe_method_class_is_still_not_verified():
     """The table holds one swept class; any other schemeless class refuses."""
-    sweep = _moe_sweep()
+    sweep = _sweep(MOE_FIXTURE)
     for row in _moe_rows(sweep):
         row["quant_method"] = "CompressedTensorsW4A4MoeMethod"
-    verdict = _compare_moe(sweep)
+    verdict = _compare(sweep, fixture=MOE_FIXTURE)
     assert verdict["status"] == gate.NOT_VERIFIED
     assert "CompressedTensorsW4A4MoeMethod" in verdict["detail"]
 
 
 def test_a_swept_moe_method_missing_its_numbers_is_not_verified():
-    sweep = _moe_sweep()
+    sweep = _sweep(MOE_FIXTURE)
     for row in _moe_rows(sweep):
         row["method_attrs"] = {}
-    verdict = _compare_moe(sweep)
+    verdict = _compare(sweep, fixture=MOE_FIXTURE)
     assert verdict["status"] == gate.NOT_VERIFIED
     assert "do not carry the numbers" in verdict["detail"]
 
 
 def test_a_swept_moe_method_with_mismatched_sides_is_not_verified():
     """W8A8 means both sides: weight/activation disagreement reads nothing."""
-    sweep = _moe_sweep()
+    sweep = _sweep(MOE_FIXTURE)
     for row in _moe_rows(sweep):
         row["method_attrs"] = dict(row["method_attrs"])
         row["method_attrs"]["weight_quant"] = row["method_attrs"][
             "input_quant"].replace("num_bits=8", "num_bits=4")
-    verdict = _compare_moe(sweep)
+    verdict = _compare(sweep, fixture=MOE_FIXTURE)
     assert verdict["status"] == gate.NOT_VERIFIED
     assert "do not carry the numbers" in verdict["detail"]
 
 
 def test_a_moe_row_whose_runner_never_fired_is_refused():
     """Parent evidence rescues a bypassed __call__, never an idle runner."""
-    sweep = _moe_sweep()
+    sweep = _sweep(MOE_FIXTURE)
     for row in _moe_rows(sweep):
         row["parent_dispatches"] = 0
-    verdict = _compare_moe(sweep)
+    verdict = _compare(sweep, fixture=MOE_FIXTURE)
     assert verdict["status"] == gate.REFUSED
     assert "ZERO forwards" in verdict["detail"]
 
 
 def test_a_dense_row_never_reads_its_parent_count():
     """A fused Linear at zero is suspect even when its parent ran."""
-    sweep = _moe_sweep()
+    sweep = _sweep(MOE_FIXTURE)
     for row in sweep["ranks"][0]["modules"]:
         if row.get("scheme") == "CompressedTensorsW8A8Fp8":
             row["dispatches"] = 0
@@ -585,6 +540,6 @@ def test_a_dense_row_never_reads_its_parent_count():
             break
     else:  # pragma: no cover - the fixture carries dense FP8 rows
         pytest.fail("fixture carries no dense FP8 row")
-    verdict = _compare_moe(sweep)
+    verdict = _compare(sweep, fixture=MOE_FIXTURE)
     assert verdict["status"] == gate.REFUSED
     assert "ZERO forwards" in verdict["detail"]
