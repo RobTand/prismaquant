@@ -21,6 +21,7 @@ def git(root, *args):
 def commit(root, message):
     git(root, 'add', '.')
     git(root, 'commit', '-qm', message)
+    return git(root, 'rev-parse', 'HEAD')
 
 
 def put(root, path, text):
