@@ -29,8 +29,17 @@ def _git(root, *args):
     return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
 
 
+@pytest.fixture(scope="module")
+def old_source(tmp_path_factory):
+    old = tmp_path_factory.mktemp("sealed-original")
+    (old / "aura_cost.py").write_bytes(b"old-math\nold-glue\n")
+    (old / "tessera_joint_aura.py").write_bytes(b"old-import\n")
+    (old / "dependency.py").write_bytes(b"unchanged\n")
+    return _production_cache_source_sha256(old)
+
+
 @pytest.fixture
-def sealed(tmp_path, monkeypatch):
+def sealed(tmp_path, monkeypatch, old_source):
     """A tiny sealed package: an old tree hashed into the contract, a fixed tree that reconstructs it."""
     new_git = "3" * 40
     package = tmp_path / "package"
@@ -40,15 +49,6 @@ def sealed(tmp_path, monkeypatch):
     (package / "dependency.py").write_bytes(b"unchanged\n")
     (package / "joint_aura_run_transition.py").write_bytes(b"verifier\n")
     (package / "joint_aura_transitions.py").write_bytes(b"dispatcher\n")
-    old = tmp_path / "original"
-    old.mkdir()
-    (old / "aura_cost.py").write_bytes(b"old-math\nold-glue\n")
-    (old / "tessera_joint_aura.py").write_bytes(b"old-import\n")
-    (old / "dependency.py").write_bytes(b"unchanged\n")
-    old_source = _production_cache_source_sha256(old)
-    for path in old.iterdir():
-        path.unlink()
-    old.rmdir()
     monkeypatch.setattr(transition, "_SOURCE_REWRITES", {
         "aura_cost.py": [("old-math", "new-math"), ("old-glue", "new-glue")],
         "tessera_joint_aura.py": [("old-import", "new-import")]})
