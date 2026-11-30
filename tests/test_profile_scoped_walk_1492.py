@@ -1044,7 +1044,9 @@ def test_render_sample_cpu_check_record(request, tmp_path):
             selectors.append(path)
 
     if "TL3B_OUT" in os.environ:
-        # Reports from other pytest processes cannot prove this session ran the cases.
+        report = Path(os.environ["TL3B_OUT"]).resolve() / "2876-cpu-replay.xml"
+        reused = []
+        # Only reports from this session can establish that it ran the cases.
         terminal = request.config.pluginmanager.get_plugin("terminalreporter")
         if os.environ.get("CUDA_VISIBLE_DEVICES") == "" and terminal is not None:
             expected = {
@@ -1053,25 +1055,33 @@ def test_render_sample_cpu_check_record(request, tmp_path):
                 and item is not request.node
                 and ("selected_tests" not in files[path] or item.name in files[path]["selected_tests"])
             }
-            passed = {report.nodeid for report in terminal.stats.get("passed", ())
-                      if report.when == "call" and not hasattr(report, "wasxfail")}
+            passed = {result.nodeid: result for result in terminal.stats.get("passed", ())
+                      if result.when == "call" and not hasattr(result, "wasxfail")}
             unsuccessful = {
                 report.nodeid
                 for outcome in ("failed", "error", "skipped", "xfailed", "xpassed")
                 for report in terminal.stats.get(outcome, ())
             }
             # The hash binds the sorted node IDs in the 134-case CPU replay.
-            if (expected <= passed - unsuccessful and
+            if (expected <= passed.keys() - unsuccessful and
                 sha256("\n".join(sorted(expected)).encode()).hexdigest()
                     == "ce9516946434ce31551cb5ad4d33a53fdf3cf4d1cfe993c449216ae8fd0b99d3"):
-                return
-        report = Path(os.environ["TL3B_OUT"]).resolve() / "2876-cpu-replay.xml"
-        subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", *selectors,
-             "-k", "not test_render_sample_cpu_check_record", "-o", "junit_family=legacy",
-             f"--basetemp={tmp_path / 'pytest'}", f"--junitxml={report}"],
-            cwd=root, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, check=True,
-        )
+                reused = [result for nodeid, result in passed.items() if nodeid in expected]
+        if reused:
+            from _pytest.junitxml import LogXML
+
+            replay = LogXML(str(report), prefix=None, family="legacy", report_duration="call")
+            replay.pytest_sessionstart()
+            for result in reused:
+                replay.pytest_runtest_logreport(result)
+            replay.pytest_sessionfinish()
+        else:
+            subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", *selectors,
+                 "-k", "not test_render_sample_cpu_check_record", "-o", "junit_family=legacy",
+                 f"--basetemp={tmp_path / 'pytest'}", f"--junitxml={report}"],
+                cwd=root, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, check=True,
+            )
         cases = list(ElementTree.parse(report).iter("testcase"))
         assert {case.get("file") for case in cases} == files.keys()
         for case in cases:

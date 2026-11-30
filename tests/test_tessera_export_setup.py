@@ -2,7 +2,6 @@
 import base64
 import json
 from pathlib import Path
-import runpy
 import subprocess
 import sys
 import zlib
@@ -43,14 +42,10 @@ def source_fixture(root, layout):
     return source, plan, owners
 
 
-def metadata_args(source, plan):
-    return ["--dry-run", "--source", str(source), "--plan", str(plan),
-            "--cpus", "2", "--mem-gb", "6"]
-
-
 def metadata_cli(source, plan):
     return subprocess.run([sys.executable, "-m", "tools.tessera_fleet.dispatch_model",
-                           *metadata_args(source, plan)], cwd=ROOT,
+                           "--dry-run", "--source", str(source), "--plan", str(plan),
+                           "--cpus", "2", "--mem-gb", "6"], cwd=ROOT,
                           capture_output=True, text=True, timeout=120)
 
 
@@ -132,7 +127,7 @@ def test_real_metadata_dispatch_covers_source_once_and_plans_census(tmp_path, la
                                            ("kind", "unsupported module kind"),
                                            ("shape", "shape"),
                                            ("architecture", "model profile")])
-def test_metadata_dispatch_refuses_unsupported_source_or_plan(tmp_path, defect, reason, monkeypatch):
+def test_metadata_dispatch_refuses_unsupported_source_or_plan(tmp_path, defect, reason):
     source, plan, owners = source_fixture(tmp_path, "dense")
     if defect == "index":
         (source / "model.safetensors.index.json").write_text(
@@ -149,17 +144,9 @@ def test_metadata_dispatch_refuses_unsupported_source_or_plan(tmp_path, defect, 
         plan.write_text(json.dumps({"model.layers.0.mlp.down_proj.weight": {"grid": "E4M3", "q256": 1024}}))
     else:
         (source / "config.json").write_text(json.dumps({"architectures": ["UnknownForCausalLM"]}))
-    if defect == "index":
-        result = metadata_cli(source, plan)
-        assert result.returncode != 0
-        assert reason in result.stderr, result.stderr
-    else:
-        script = ROOT / "tools/tessera_fleet/dispatch_model.py"
-        monkeypatch.setattr(sys, "argv", [str(script), *metadata_args(source, plan)])
-        with pytest.raises(SystemExit) as refused:
-            runpy.run_path(str(script), run_name="__main__")
-        assert refused.value.code != 0
-        assert reason in str(refused.value.code), refused.value.code
+    result = metadata_cli(source, plan)
+    assert result.returncode != 0
+    assert reason in result.stderr, result.stderr
 
 
 def test_real_plan_writer_publishes_the_same_metadata_setup(tmp_path):

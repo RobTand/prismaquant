@@ -30,6 +30,7 @@ required prefetch".
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 
 import pytest
@@ -186,7 +187,8 @@ def test_a_fresh_walk_starts_its_chain_on_what_the_forward_pass_left(
 def test_a_seed_starts_its_chain_with_nothing_resident(
         tmp_path, monkeypatch, lookahead, windows, seed_source):
     spec, read_selected_result = seed_source
-    monkeypatch.setattr(native_results, "read_selected_result", read_selected_result)
+    monkeypatch.setattr(native_results, "read_selected_result",
+                        lambda *args, **kwargs: deepcopy(read_selected_result(*args, **kwargs)))
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     contexts = []
     scratch = tmp_path / "seed"
