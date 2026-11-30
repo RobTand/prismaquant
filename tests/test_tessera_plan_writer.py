@@ -17,9 +17,7 @@ end-to-end export is covered by ``test_tessera_plan_bytes_equal.py``.
 """
 import json
 import re
-import sys
 from fractions import Fraction
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -135,16 +133,11 @@ def _unit(tensor):
     return tensor[: -len(".weight")]
 
 
-def _context(surface, config, tmp_path):
-    return writer.model_plan_context(tmp_path, config, surface)
-
-
 # -- planning: coverage, BF16 completion, per-role rungs ----------------------
 
 def test_as_allocated_plans_exactly_the_allocation_and_completes_with_bf16(
-        tmp_path, monkeypatch):
+        tmp_path):
     surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     config = {
         "model.layers.0.self_attn.q_proj": {"tessera_format": "TESSERA_E4M3_K1_R1024"},
         "model.layers.0.self_attn.k_proj": {"tessera_format": "TESSERA_E4M3_K1_R896"},
@@ -153,7 +146,7 @@ def test_as_allocated_plans_exactly_the_allocation_and_completes_with_bf16(
         "model.layers.0.mlp.up_proj": {"tessera_format": "TESSERA_E4M3_K1_R896"},
         "model.layers.1.mlp.down_proj": "BF16",
     }
-    shapes, members, layouts = _context(surface, config, tmp_path)
+    shapes, members, layouts = writer.model_plan_context(tmp_path, config, surface)
     plan, provenance = writer.build_serving_plan(config, shapes, cover="as-allocated",
                                     allow_disagreement=False,
                                     control_rule="nearest", with_control=True,
@@ -177,24 +170,22 @@ def test_as_allocated_plans_exactly_the_allocation_and_completes_with_bf16(
     assert coverage["unplanned_body_linears"] == 0
 
 
-def test_fused_scheme_disagreement_refuses(tmp_path, monkeypatch):
+def test_fused_scheme_disagreement_refuses(tmp_path):
     surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     config = {
         "model.layers.0.self_attn.q_proj": {"tessera_format": "TESSERA_E4M3_K1_R1024"},
         "model.layers.0.self_attn.k_proj": {"tessera_format": "TESSERA_E2M1_K2_R896"},
         "model.layers.0.self_attn.v_proj": {"tessera_format": "TESSERA_E4M3_K1_R768"},
     }
-    shapes, _members, _layouts = _context(surface, config, tmp_path)
+    shapes, _members, _layouts = writer.model_plan_context(tmp_path, config, surface)
     with pytest.raises(SystemExit, match="do not share one scheme"):
         writer.build_serving_plan(config, shapes, cover="as-allocated", allow_disagreement=False,
                      control_rule="nearest", with_control=True, surface=surface)
 
 
 def test_allow_fused_disagreement_demotes_the_whole_group_to_bf16(
-        tmp_path, monkeypatch):
+        tmp_path):
     surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     config = {
         "model.layers.0.self_attn.q_proj": {"tessera_format": "TESSERA_E4M3_K1_R1024"},
         "model.layers.0.self_attn.k_proj": {"tessera_format": "TESSERA_E2M1_K2_R896"},
@@ -202,7 +193,7 @@ def test_allow_fused_disagreement_demotes_the_whole_group_to_bf16(
         "model.layers.0.mlp.gate_proj": {"tessera_format": "TESSERA_E4M3_K1_R1024"},
         "model.layers.0.mlp.up_proj": {"tessera_format": "TESSERA_E4M3_K1_R1024"},
     }
-    shapes, _m, _l = _context(surface, config, tmp_path)
+    shapes, _m, _l = writer.model_plan_context(tmp_path, config, surface)
     plan, provenance = writer.build_serving_plan(config, shapes, cover="as-allocated",
                                     allow_disagreement=True,
                                     control_rule="nearest", with_control=True,
@@ -218,12 +209,11 @@ def test_allow_fused_disagreement_demotes_the_whole_group_to_bf16(
     assert plan["model.layers.0.mlp.gate_proj.weight"] == {"grid": "E4M3", "q256": 1024}
 
 
-def test_partially_allocated_fused_module_is_a_disagreement(tmp_path, monkeypatch):
+def test_partially_allocated_fused_module_is_a_disagreement(tmp_path):
     surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     config = {"model.layers.0.self_attn.q_proj":
               {"tessera_format": "TESSERA_E4M3_K1_R1024"}}
-    shapes, _m, _l = _context(surface, config, tmp_path)
+    shapes, _m, _l = writer.model_plan_context(tmp_path, config, surface)
     with pytest.raises(SystemExit, match="do not share one scheme"):
         writer.build_serving_plan(config, shapes, cover="as-allocated", allow_disagreement=False,
                      control_rule="nearest", with_control=True, surface=surface)
@@ -231,9 +221,7 @@ def test_partially_allocated_fused_module_is_a_disagreement(tmp_path, monkeypatc
 
 # -- refusals the inputs decide on their own ----------------------------------
 
-def test_group_option_spelling_is_refused_by_name(tmp_path, monkeypatch):
-    surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
+def test_group_option_spelling_is_refused_by_name():
     config = {"model.layers.0.mlp.down_proj":
               {"tessera_format": "TESSERA_E4M3_K1_G3"}}
     with pytest.raises(SystemExit, match="whole-GROUP option"):
@@ -252,28 +240,25 @@ def test_entry_refuses_family_that_disagrees_with_format():
     assert entry == before
 
 
-def test_non_tessera_quantized_choice_is_refused(tmp_path, monkeypatch):
+def test_non_tessera_quantized_choice_is_refused():
     surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     config = {"model.layers.0.mlp.down_proj": "AWQ"}
     with pytest.raises(SystemExit, match="non-Tessera QUANTISED choice"):
         writer.refuse_before_source(config, surface)
 
 
-def test_immutable_router_must_remain_bf16(tmp_path, monkeypatch):
+def test_immutable_router_must_remain_bf16():
     surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     config = {ROUTER: {"tessera_format": "TESSERA_E4M3_K1_R1024"}}
     with pytest.raises(SystemExit, match="must remain BF16"):
         writer.refuse_before_source(config, surface)
 
 
-def test_allocation_unit_absent_from_the_model_refuses(tmp_path, monkeypatch):
+def test_allocation_unit_absent_from_the_model_refuses(tmp_path):
     surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     config = {"model.layers.9.mlp.up_proj":
               {"tessera_format": "TESSERA_E4M3_K1_R1024"}}
-    shapes, members, layouts = _context(surface, config, tmp_path)
+    shapes, members, layouts = writer.model_plan_context(tmp_path, config, surface)
     with pytest.raises(SystemExit,
                        match="absent from the producer's logical body projection"):
         writer.plan_from_assignment(config, shapes, members, layouts,
@@ -285,12 +270,11 @@ def test_allocation_unit_absent_from_the_model_refuses(tmp_path, monkeypatch):
 
 # -- broadcast-by-role --------------------------------------------------------
 
-def test_broadcast_by_role_extrapolates_and_stamps(tmp_path, monkeypatch):
+def test_broadcast_by_role_extrapolates_and_stamps(tmp_path):
     surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     config = {"model.layers.0.mlp.down_proj":
               {"tessera_format": "TESSERA_E4M3_K1_R1024"}}
-    shapes, _m, _l = _context(surface, config, tmp_path)
+    shapes, _m, _l = writer.model_plan_context(tmp_path, config, surface)
     plan, provenance = writer.build_serving_plan(config, shapes, cover="broadcast-by-role",
                                     allow_disagreement=False,
                                     control_rule="nearest", with_control=True,
@@ -301,9 +285,8 @@ def test_broadcast_by_role_extrapolates_and_stamps(tmp_path, monkeypatch):
     assert provenance["coverage"]["broadcast_from_layer"] == 0
 
 
-def test_broadcast_by_role_needs_a_single_layer(tmp_path, monkeypatch):
+def test_broadcast_by_role_needs_a_single_layer():
     surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     config = {
         "model.layers.0.mlp.down_proj": {"tessera_format": "TESSERA_E4M3_K1_R1024"},
         "model.layers.1.mlp.down_proj": {"tessera_format": "TESSERA_E4M3_K1_R896"},
@@ -318,14 +301,11 @@ def test_broadcast_by_role_needs_a_single_layer(tmp_path, monkeypatch):
 
 def _stack_surface():
     return _surface(
-        dense={k: v for k, v in DENSE.items()},
-        routed={name: shape for name, shape in STACK_TENSORS.items()},
-        stacks={STACK: STACK_TENSORS})
+        routed=STACK_TENSORS, stacks={STACK: STACK_TENSORS})
 
 
-def test_a_routed_stack_is_planned_at_one_exact_rung(tmp_path, monkeypatch):
+def test_a_routed_stack_is_planned_at_one_exact_rung(tmp_path):
     surface = _stack_surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     # a planned stack revalidates its geometry against the model config.
     (tmp_path / "config.json").write_text("{}")
     fmt = {"tessera_format": "TESSERA_E4M3_K1_R1024"}
@@ -336,7 +316,7 @@ def test_a_routed_stack_is_planned_at_one_exact_rung(tmp_path, monkeypatch):
         **{f"{STACK}.expert_0.{role}": fmt
            for role in ("w1", "w3", "w2")},
     }
-    shapes, members, layouts = _context(surface, config, tmp_path)
+    shapes, members, layouts = writer.model_plan_context(tmp_path, config, surface)
     plan, provenance, _logical = writer.plan_from_assignment(
         config, shapes, members, layouts, model=tmp_path, cover="as-allocated",
         allow_disagreement=False, control_rule="nearest", with_control=True,
@@ -349,13 +329,12 @@ def test_a_routed_stack_is_planned_at_one_exact_rung(tmp_path, monkeypatch):
         "grid": "E4M3", "q256": 1024, "source_layout": "unpacked_per_expert"}
 
 
-def test_the_uniform_plan_reads_the_logical_leaves_not_the_stack(tmp_path, monkeypatch):
+def test_the_uniform_plan_reads_the_logical_leaves_not_the_stack(tmp_path):
     """Regression: --write-uniform-plan fed the stacked plan to
     units_from_plan, whose stack key has no shape.  Real Tessera raises
     ``<stack> is planned but has no shape`` there (PB 1dce79c2 step [3]);
     the double used to ignore shapes and hid it."""
     surface = _stack_surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     (tmp_path / "config.json").write_text("{}")
     fmt = {"tessera_format": "TESSERA_E4M3_K1_R1024"}
     config = {
@@ -365,7 +344,7 @@ def test_the_uniform_plan_reads_the_logical_leaves_not_the_stack(tmp_path, monke
         **{f"{STACK}.expert_0.{role}": fmt
            for role in ("w1", "w3", "w2")},
     }
-    shapes, members, layouts = _context(surface, config, tmp_path)
+    shapes, members, layouts = writer.model_plan_context(tmp_path, config, surface)
     plan, _provenance, logical = writer.plan_from_assignment(
         config, shapes, members, layouts, model=tmp_path, cover="as-allocated",
         allow_disagreement=False, control_rule="nearest", with_control=True,
@@ -376,9 +355,8 @@ def test_the_uniform_plan_reads_the_logical_leaves_not_the_stack(tmp_path, monke
         surface.units_from_plan(plan, shapes)
 
 
-def test_the_plan_declares_its_schema_and_self_validates(tmp_path, monkeypatch):
+def test_the_plan_declares_its_schema_and_self_validates(tmp_path):
     surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     assert writer.PLAN_SCHEMA == surface.SERVING_PLAN_SCHEMA
     one = {"tessera_format": "TESSERA_E4M3_K1_R1024"}
     config = {
@@ -386,7 +364,7 @@ def test_the_plan_declares_its_schema_and_self_validates(tmp_path, monkeypatch):
         "model.layers.0.self_attn.k_proj": one,
         "model.layers.0.self_attn.v_proj": one,
     }
-    shapes, members, layouts = _context(surface, config, tmp_path)
+    shapes, members, layouts = writer.model_plan_context(tmp_path, config, surface)
     plan, _provenance, _logical = writer.plan_from_assignment(
         config, shapes, members, layouts, model=tmp_path, cover="as-allocated",
         allow_disagreement=False, control_rule="nearest", with_control=False,
@@ -403,9 +381,8 @@ def test_the_plan_declares_its_schema_and_self_validates(tmp_path, monkeypatch):
             surface=surface)
 
 
-def test_mixed_choices_inside_a_stack_refuse(tmp_path, monkeypatch):
+def test_mixed_choices_inside_a_stack_refuse(tmp_path):
     surface = _stack_surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     config = {
         "model.layers.0.self_attn.q_proj": {"tessera_format": "TESSERA_E4M3_K1_R1024"},
         "model.layers.0.self_attn.k_proj": {"tessera_format": "TESSERA_E4M3_K1_R1024"},
@@ -414,7 +391,7 @@ def test_mixed_choices_inside_a_stack_refuse(tmp_path, monkeypatch):
         f"{STACK}.expert_0.w3": {"tessera_format": "TESSERA_E4M3_K1_R896"},
         f"{STACK}.expert_0.w2": {"tessera_format": "TESSERA_E4M3_K1_R1024"},
     }
-    shapes, members, layouts = _context(surface, config, tmp_path)
+    shapes, members, layouts = writer.model_plan_context(tmp_path, config, surface)
     with pytest.raises(SystemExit, match="one exact rung"):
         writer.plan_from_assignment(config, shapes, members, layouts,
                                     model=tmp_path, cover="as-allocated",
@@ -423,9 +400,8 @@ def test_mixed_choices_inside_a_stack_refuse(tmp_path, monkeypatch):
                                     surface=surface)
 
 
-def test_carried_projection_supplies_the_stack_membership(tmp_path, monkeypatch):
+def test_carried_projection_supplies_the_stack_membership(tmp_path):
     surface = _stack_surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     (tmp_path / "config.json").write_text("{}")
     packed_layout = "out_first_chunked"
     producer_stacks = {
@@ -454,7 +430,7 @@ def test_carried_projection_supplies_the_stack_membership(tmp_path, monkeypatch)
                         for name, shape in STACK_TENSORS.items()}}},
         },
     }
-    shapes, members, layouts = _context(surface, config, tmp_path)
+    shapes, members, layouts = writer.model_plan_context(tmp_path, config, surface)
     assert layouts[STACK] == packed_layout
     plan, provenance, _logical = writer.plan_from_assignment(
         config, shapes, members, layouts, model=tmp_path, cover="as-allocated",
@@ -464,9 +440,8 @@ def test_carried_projection_supplies_the_stack_membership(tmp_path, monkeypatch)
 
 
 def test_carried_projection_disagreement_with_the_producer_refuses(
-        tmp_path, monkeypatch):
+        tmp_path):
     surface = _stack_surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     (tmp_path / "config.json").write_text("{}")
     producer_stacks = {
         STACK: {"source_layout": "unpacked_per_expert",
@@ -497,10 +472,9 @@ def test_carried_projection_disagreement_with_the_producer_refuses(
 
 # -- the charged-bits sidecar is PrismaQuant's own accounting -----------------
 
-def test_the_sidecar_carries_prismaquant_wire_accounting(tmp_path, monkeypatch):
+def test_the_sidecar_carries_prismaquant_wire_accounting(tmp_path):
     from prismaquant.tessera_formats import artifact_bpp
     surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     config = {
         "model.layers.0.self_attn.q_proj": {"tessera_format": "TESSERA_E4M3_K1_R1024"},
         "model.layers.0.self_attn.k_proj": {"tessera_format": "TESSERA_E4M3_K1_R896"},
@@ -508,7 +482,7 @@ def test_the_sidecar_carries_prismaquant_wire_accounting(tmp_path, monkeypatch):
         "model.layers.0.mlp.gate_proj": {"tessera_format": "TESSERA_E4M3_K1_R1024"},
         "model.layers.0.mlp.up_proj": {"tessera_format": "TESSERA_E4M3_K1_R896"},
     }
-    shapes, _m, _l = _context(surface, config, tmp_path)
+    shapes, _m, _l = writer.model_plan_context(tmp_path, config, surface)
     plan, provenance = writer.build_serving_plan(config, shapes, cover="as-allocated",
                                     allow_disagreement=False,
                                     control_rule="nearest", with_control=True,
@@ -524,15 +498,14 @@ def test_the_sidecar_carries_prismaquant_wire_accounting(tmp_path, monkeypatch):
 
 # -- the plan document and its provenance -------------------------------------
 
-def test_the_plan_and_provenance_schemas_are_named(tmp_path, monkeypatch):
+def test_the_plan_and_provenance_schemas_are_named(tmp_path):
     surface = _surface()
-    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     fmt = {"tessera_format": "TESSERA_E4M3_K1_R1024"}
     config = {f"model.layers.0.self_attn.{role}_proj": fmt
               for role in ("q", "k", "v")}
     config.update({f"model.layers.0.mlp.{role}_proj": fmt
                    for role in ("gate", "up")})
-    shapes, _m, _l = _context(surface, config, tmp_path)
+    shapes, _m, _l = writer.model_plan_context(tmp_path, config, surface)
     plan, provenance = writer.build_serving_plan(config, shapes, cover="as-allocated",
                                     allow_disagreement=False,
                                     control_rule="nearest", with_control=True,

@@ -1,4 +1,6 @@
 """Static activation identity survives sparse, transient production renders."""
+from copy import deepcopy
+from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
@@ -6,11 +8,19 @@ import torch
 from torch import nn
 
 from prismaquant import format_registry as fr
+import prismaquant.streaming_production_cache as streaming
 from prismaquant.joint_aura import activation_identity
 from prismaquant.tessera_hessian import calibration_identity
 from prismaquant.model_profiles.default import DefaultProfile
-from prismaquant.streaming_production_cache import StreamedProductionAnchorRenderer
-from test_streamed_cost_checkpoints import _model_identity
+from prismaquant.streamed_model_identity import _streamed_identity_record
+
+
+def _model_identity(label):
+    return _streamed_identity_record(
+        config_dict={'fixture': True}, mapping={'fixture.weight': 'fixture.weight'},
+        shards=[{'path': f'/fixture/{label}.safetensors', 'size': 1,
+                 'sha256': sha256(label.encode()).hexdigest()}],
+        checkpoint_weight_map=None, source_model=label, resolved_commit=None)
 
 
 @pytest.mark.parametrize('one_at_a_time', [False, True])
@@ -18,7 +28,6 @@ from test_streamed_cost_checkpoints import _model_identity
     not torch.cuda.is_available(), reason='real Tessera anchor render needs CUDA'))])
 def test_tessera_only_transient_anchor_keeps_fused_static_identity(
         monkeypatch, one_at_a_time, device):
-    import prismaquant.streaming_production_cache as streaming
     import prismaquant.export_native_compressed as export
 
     fmt = 'TESSERA_E2M1_K1_R768'
@@ -58,7 +67,7 @@ def test_tessera_only_transient_anchor_keeps_fused_static_identity(
     monkeypatch.setattr(export, '_compute_nvfp4_joint_global', refuse_native_weight_globals)
     consumer = {'schema': 'test.static-anchor-consumer.v1'}
     plan = {name: (fmt,) for name in modules}
-    renderer = StreamedProductionAnchorRenderer(
+    renderer = streaming.StreamedProductionAnchorRenderer(
         model, act_index=Activations(), formats_by_qname=plan,
         levers={
             'gptq': False, 'joint_scale_opt': False,
@@ -94,8 +103,6 @@ def test_tessera_only_transient_anchor_keeps_fused_static_identity(
 
 
 def test_anchor_identity_refuses_duplicate_formats_without_changes():
-    from copy import deepcopy
-    import prismaquant.streaming_production_cache as streaming
     records = {'linear': {'shape': [2, 2], 'sha256': 'a' * 64}}
     identity = {
         'schema': streaming.PRODUCTION_ANCHOR_RENDERER_IDENTITY_SCHEMA,

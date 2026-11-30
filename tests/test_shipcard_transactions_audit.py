@@ -1,27 +1,27 @@
 from __future__ import annotations
 
 import fcntl
-import importlib.util
 import multiprocessing
 from pathlib import Path
 
 import pytest
 
+from prismaquant import cost_stage_checkpoint, shipcard
+from prismaquant.shipcard_slots import make_record
+
 
 @pytest.fixture
-def shipcard_fixture(tmp_path):
-    fixture_path = Path.cwd() / "tests" / "test_shipcard.py"
-    assert (Path.cwd() / "tools").is_dir(), "shipcard fixture requires the full checkout"
-    spec = importlib.util.spec_from_file_location("_shipcard_fixture_audit", fixture_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module, module._artifact(tmp_path)
+def artifact(tmp_path):
+    artifact = tmp_path / "exported"
+    artifact.mkdir()
+    (artifact / "config.json").write_text('{"model_type": "qwen3"}')
+    (artifact / "model-00001-of-00001.safetensors").write_bytes(b"weights")
+    return artifact
 
 
-def _slot_record(fixture, card, slot):
+def _slot_record(card, slot):
     arm = slot.split(".")[-1]
-    return fixture.make_record(
+    return make_record(
         slot=slot, tool="shipcard persistence audit", passed=False,
         metrics={"arm": arm, "enforce_eager": arm == "eager"},
         model_sha=card["model_sha"], detail="Recorded refusal; no serve performed",
@@ -30,8 +30,6 @@ def _slot_record(fixture, card, slot):
 
 def _writer(path, operation, role, record, first_ready, second_boundary,
             release_first, release_second, results):
-    from prismaquant import shipcard
-
     target = Path(path)
     publication_name = "_publish_shipcard" if hasattr(shipcard, "_publish_shipcard") else "write_shipcard"
     real_write, real_load, real_flock = (
@@ -40,14 +38,11 @@ def _writer(path, operation, role, record, first_ready, second_boundary,
 
     def write_card(destination, card, *args):
         if Path(destination) == target:
-            if role == "first":
-                first_ready.set()
-                if not release_first.wait(timeout=30):
-                    raise RuntimeError("first writer was not released")
-            else:
-                second_boundary.set()
-                if not release_second.wait(timeout=30):
-                    raise RuntimeError("second writer was not released")
+            ready, release = ((first_ready, release_first) if role == "first"
+                              else (second_boundary, release_second))
+            ready.set()
+            if not release.wait(timeout=30):
+                raise RuntimeError(f"{role} writer was not released")
         return real_write(destination, card, *args)
 
     def load_card(source):
@@ -122,13 +117,10 @@ def _race(path, operation, records):
             channel.join_thread()
 
 
-def test_concurrent_slot_fills_preserve_both_acknowledged_records(shipcard_fixture):
-    from prismaquant import shipcard
-
-    fixture, artifact = shipcard_fixture
+def test_concurrent_slot_fills_preserve_both_acknowledged_records(artifact):
     card = shipcard.open_shipcard(artifact)
     path = artifact / shipcard.SHIPCARD_FILENAME
-    records = {role: _slot_record(fixture, card, slot) for role, slot in (
+    records = {role: _slot_record(card, slot) for role, slot in (
         ("first", "native_export.eager"), ("second", "native_export.graph"),
     )}
 
@@ -140,10 +132,7 @@ def test_concurrent_slot_fills_preserve_both_acknowledged_records(shipcard_fixtu
     assert stored["slots"]["native_export.graph"] == records["second"]
 
 
-def test_concurrent_initial_open_refuses_a_second_default_writer(shipcard_fixture):
-    from prismaquant import shipcard
-
-    _fixture, artifact = shipcard_fixture
+def test_concurrent_initial_open_refuses_a_second_default_writer(artifact):
     path = artifact / shipcard.SHIPCARD_FILENAME
 
     first, second = _race(path, "open", {})
@@ -154,17 +143,14 @@ def test_concurrent_initial_open_refuses_a_second_default_writer(shipcard_fixtur
     assert shipcard.load_shipcard(path)["build"]["writer"] == "first"
 
 
-def test_sequential_fills_preserve_identity_and_reserved_bytes(shipcard_fixture):
-    from prismaquant import shipcard
-
-    fixture, artifact = shipcard_fixture
+def test_sequential_fills_preserve_identity_and_reserved_bytes(artifact):
     card = shipcard.open_shipcard(artifact)
     path = artifact / shipcard.SHIPCARD_FILENAME
     original_files = {entry.name for entry in artifact.iterdir()}
     original_sha = shipcard.compute_model_sha(artifact)
     original_bytes = shipcard.artifact_bytes(artifact)
     for slot in ("native_export.eager", "native_export.graph"):
-        record = _slot_record(fixture, card, slot)
+        record = _slot_record(card, slot)
         shipcard.fill_slot(path, slot, record)
         assert shipcard.load_shipcard(path)["slots"][slot] == record
     assert {entry.name for entry in artifact.iterdir()} == original_files
@@ -173,10 +159,7 @@ def test_sequential_fills_preserve_identity_and_reserved_bytes(shipcard_fixture)
     assert path.stat().st_size == shipcard.SHIPCARD_RESERVED_BYTES
 
 
-def test_existing_card_refuses_default_open_and_allows_explicit_overwrite(shipcard_fixture):
-    from prismaquant import shipcard
-
-    _fixture, artifact = shipcard_fixture
+def test_existing_card_refuses_default_open_and_allows_explicit_overwrite(artifact):
     shipcard.open_shipcard(artifact, build={"writer": "original"})
     path = artifact / shipcard.SHIPCARD_FILENAME
     before = path.read_bytes()
@@ -188,16 +171,13 @@ def test_existing_card_refuses_default_open_and_allows_explicit_overwrite(shipca
 
 
 @pytest.mark.parametrize("failure", ["file_fsync", "replace"])
-def test_failed_publication_preserves_card_and_file_roster(shipcard_fixture, monkeypatch, failure):
-    from prismaquant import cost_stage_checkpoint, shipcard
-
-    fixture, artifact = shipcard_fixture
+def test_failed_publication_preserves_card_and_file_roster(artifact, monkeypatch, failure):
     card = shipcard.open_shipcard(artifact)
     path = artifact / shipcard.SHIPCARD_FILENAME
     before = path.read_bytes()
     before_files = {entry.name for entry in artifact.iterdir()}
     before_sha = shipcard.compute_model_sha(artifact)
-    record = _slot_record(fixture, card, "native_export.eager")
+    record = _slot_record(card, "native_export.eager")
 
     def fail(*args, **kwargs):
         raise OSError("injected publication failure")
@@ -215,16 +195,13 @@ def test_failed_publication_preserves_card_and_file_roster(shipcard_fixture, mon
     assert shipcard.load_shipcard(path)["slots"]["native_export.eager"] == record
 
 
-def test_readers_observe_complete_old_or_new_card_at_publication(shipcard_fixture, monkeypatch):
+def test_readers_observe_complete_old_or_new_card_at_publication(artifact, monkeypatch):
     import os
     import stat
 
-    from prismaquant import cost_stage_checkpoint, shipcard
-
-    fixture, artifact = shipcard_fixture
     old = shipcard.open_shipcard(artifact)
     path = artifact / shipcard.SHIPCARD_FILENAME
-    record = _slot_record(fixture, old, "native_export.eager")
+    record = _slot_record(old, "native_export.eager")
     real_replace, real_fsync = os.replace, os.fsync
     sequence = []
 
@@ -250,10 +227,7 @@ def test_readers_observe_complete_old_or_new_card_at_publication(shipcard_fixtur
     assert path.stat().st_size == shipcard.SHIPCARD_RESERVED_BYTES
 
 
-def test_failed_mutation_does_not_publish_partial_state(shipcard_fixture):
-    from prismaquant import shipcard
-
-    _fixture, artifact = shipcard_fixture
+def test_failed_mutation_does_not_publish_partial_state(artifact):
     shipcard.open_shipcard(artifact)
     path = artifact / shipcard.SHIPCARD_FILENAME
     before = path.read_bytes()
@@ -267,10 +241,7 @@ def test_failed_mutation_does_not_publish_partial_state(shipcard_fixture):
     assert path.read_bytes() == before
 
 
-def test_optional_slot_noop_preserves_existing_bytes_and_inode(shipcard_fixture):
-    from prismaquant import shipcard
-
-    _fixture, artifact = shipcard_fixture
+def test_optional_slot_noop_preserves_existing_bytes_and_inode(artifact):
     shipcard.open_shipcard(artifact)
     path = artifact / shipcard.SHIPCARD_FILENAME
     slot = next(iter(shipcard.OPTIONAL_SLOTS))
@@ -282,17 +253,14 @@ def test_optional_slot_noop_preserves_existing_bytes_and_inode(shipcard_fixture)
     assert path.stat().st_ino == inode
 
 
-def test_directory_fsync_failure_reports_error_after_complete_replacement(shipcard_fixture, monkeypatch):
+def test_directory_fsync_failure_reports_error_after_complete_replacement(artifact, monkeypatch):
     import os
     import stat
 
-    from prismaquant import cost_stage_checkpoint, shipcard
-
-    fixture, artifact = shipcard_fixture
     card = shipcard.open_shipcard(artifact)
     path = artifact / shipcard.SHIPCARD_FILENAME
     before_files = {entry.name for entry in artifact.iterdir()}
-    record = _slot_record(fixture, card, "native_export.eager")
+    record = _slot_record(card, "native_export.eager")
     real_fsync = os.fsync
 
     def fsync(descriptor):
@@ -312,8 +280,6 @@ def test_directory_fsync_failure_reports_error_after_complete_replacement(shipca
 
 
 def _pause_staged_writer(path, record, staged, release):
-    from prismaquant import cost_stage_checkpoint, shipcard
-
     real_replace = cost_stage_checkpoint.os.replace
 
     def replace(source, destination):
@@ -327,14 +293,11 @@ def _pause_staged_writer(path, record, staged, release):
     shipcard.fill_slot(path, "native_export.eager", record)
 
 
-def test_staging_and_killed_writer_refuse_identity_until_explicit_repair(shipcard_fixture):
-    from prismaquant import shipcard
-
-    fixture, artifact = shipcard_fixture
+def test_staging_and_killed_writer_refuse_identity_until_explicit_repair(artifact):
     old = shipcard.open_shipcard(artifact)
     path = artifact / shipcard.SHIPCARD_FILENAME
     expected_sha = shipcard.compute_model_sha(artifact)
-    record = _slot_record(fixture, old, "native_export.eager")
+    record = _slot_record(old, "native_export.eager")
     context = multiprocessing.get_context("spawn")
     staged, release = context.Event(), context.Event()
     worker = context.Process(target=_pause_staged_writer,
@@ -376,10 +339,7 @@ def test_staging_and_killed_writer_refuse_identity_until_explicit_repair(shipcar
 @pytest.mark.parametrize("relative", [
     "runtime.tmp", "shipcard.json.tmp-model-input", "nested/shipcard.json.tmphost123",
 ])
-def test_other_auxiliary_paths_remain_content_bound(shipcard_fixture, relative):
-    from prismaquant import shipcard
-
-    _fixture, artifact = shipcard_fixture
+def test_other_auxiliary_paths_remain_content_bound(artifact, relative):
     shipcard.open_shipcard(artifact)
     before = shipcard.compute_model_sha(artifact)
     auxiliary = artifact / relative

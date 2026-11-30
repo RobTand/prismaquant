@@ -3,21 +3,19 @@ import json
 import pytest
 import torch
 
-from experiments.glm_full_capture_profile import CaptureObserver
+from experiments import glm_full_capture_profile as profile
 from prismaquant.tessera_calibration_forward import capture_activation_statistics
 
 
-def test_observer_keeps_exact_cuda_capture_and_original_batch_order(tmp_path, monkeypatch):
+@pytest.fixture(autouse=True)
+def netdata_samples(monkeypatch):
+    monkeypatch.setattr(profile, 'sample_netdata',
+                        lambda host: {'host': host, 'metrics': {'fixture': True}})
+
+
+def test_observer_keeps_exact_cuda_capture_and_original_batch_order(tmp_path):
     if not torch.cuda.is_available():
         pytest.skip('native CUDA profiler qualification')
-    # RobTand/prismaquant#634: the observer used to poll live Netdata on both
-    # Sparks, so this test failed whenever a host's charts were missing
-    # even though the
-    # capture itself completed. The capture assertion must not depend on live
-    # host state: sample from a canned fixture instead.
-    from experiments import glm_full_capture_profile as module
-    monkeypatch.setattr(module, 'sample_netdata',
-                        lambda host: {'host': host, 'metrics': {'fixture': True}})
     torch.manual_seed(917)
     model = torch.nn.Sequential(torch.nn.Linear(4, 3)).cuda()
     batches = [torch.randn(1, 7, 4) for _ in range(34)]
@@ -27,7 +25,7 @@ def test_observer_keeps_exact_cuda_capture_and_original_batch_order(tmp_path, mo
     def forward(batch):
         seen.append(batch.detach().cpu().clone())
         return model(batch)
-    with CaptureObserver(tmp_path/'observed', profile_layers=(0,)) as observer:
+    with profile.CaptureObserver(tmp_path/'observed', profile_layers=(0,)) as observer:
         observer.result['netdata']['interval_seconds'] = 0.05
         observer.result['python_sampler']['interval_seconds'] = 0.05
         actual = observer.wrap_collector(capture_activation_statistics)(
@@ -48,7 +46,7 @@ def test_observer_keeps_exact_cuda_capture_and_original_batch_order(tmp_path, mo
 
 
 def test_observer_preserves_forward_return_and_partial_failure(tmp_path):
-    observer = CaptureObserver(tmp_path/'partial', profile_layers=())
+    observer = profile.CaptureObserver(tmp_path/'partial', profile_layers=())
     token = object()
     def forward(batch):
         return token
@@ -67,9 +65,8 @@ def test_observer_preserves_forward_return_and_partial_failure(tmp_path):
 
 
 def test_netdata_failure_keeps_other_host_and_later_samples(tmp_path, monkeypatch, capsys):
-    from experiments import glm_full_capture_profile as module
     monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '1')
-    observer = CaptureObserver(tmp_path/'sample-gap', profile_layers=())
+    observer = profile.CaptureObserver(tmp_path/'sample-gap', profile_layers=())
     calls = []
     rounds = 0
 
@@ -86,7 +83,7 @@ def test_netdata_failure_keeps_other_host_and_later_samples(tmp_path, monkeypatc
             observer.stopped.set()
         return observer.stopped.is_set()
 
-    monkeypatch.setattr(module, 'sample_netdata', sample)
+    monkeypatch.setattr(profile, 'sample_netdata', sample)
     monkeypatch.setattr(observer.stopped, 'wait', wait)
     observer.monitor('netdata')
     assert calls == ['sparky', 'sparklina', 'sparky', 'sparklina']
@@ -109,9 +106,8 @@ def test_netdata_failure_keeps_other_host_and_later_samples(tmp_path, monkeypatc
 
 
 def test_incomplete_evidence_refuses_in_certified_mode(tmp_path, monkeypatch):
-    from experiments import glm_full_capture_profile as module
     monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '0')
-    observer = CaptureObserver(tmp_path/'certified-gap', profile_layers=())
+    observer = profile.CaptureObserver(tmp_path/'certified-gap', profile_layers=())
     calls = []
     rounds = 0
 
@@ -128,7 +124,7 @@ def test_incomplete_evidence_refuses_in_certified_mode(tmp_path, monkeypatch):
             observer.stopped.set()
         return observer.stopped.is_set()
 
-    monkeypatch.setattr(module, 'sample_netdata', sample)
+    monkeypatch.setattr(profile, 'sample_netdata', sample)
     monkeypatch.setattr(observer.stopped, 'wait', wait)
     observer.monitor('netdata')
     assert observer.result['netdata']['samples'] == 2
@@ -146,10 +142,9 @@ def test_incomplete_evidence_refuses_in_certified_mode(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('certified', [False, True])
 def test_campaign_error_supersedes_observer_error(tmp_path, monkeypatch, certified):
-    from experiments import glm_full_capture_profile as module
     monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '0' if certified else '1')
-    observer = CaptureObserver(tmp_path/'campaign-wins', profile_layers=())
-    monkeypatch.setattr(module, 'sample_netdata',
+    observer = profile.CaptureObserver(tmp_path/'campaign-wins', profile_layers=())
+    monkeypatch.setattr(profile, 'sample_netdata',
                         lambda host: (_ for _ in ()).throw(RuntimeError('telemetry gap')))
     monkeypatch.setattr(observer.stopped, 'wait', lambda _: observer.stopped.set())
     observer.monitor('netdata')
@@ -165,13 +160,12 @@ def test_campaign_error_supersedes_observer_error(tmp_path, monkeypatch, certifi
 
 @pytest.mark.parametrize('kind,first_key', [('netdata', 'hosts'), ('python_sampler', 'scope')])
 def test_snapshot_survives_first_monitor_round_during_dict_iteration(tmp_path, monkeypatch, kind, first_key):
-    from experiments import glm_full_capture_profile as module
-    observer = CaptureObserver(tmp_path/kind, profile_layers=())
+    observer = profile.CaptureObserver(tmp_path/kind, profile_layers=())
     def sample(host):
         if host == 'sparky':
             raise RuntimeError('sample gap')
         return {'host': host}
-    monkeypatch.setattr(module, 'sample_netdata', sample)
+    monkeypatch.setattr(profile, 'sample_netdata', sample)
     monkeypatch.setattr(observer.stopped, 'wait', lambda _: observer.stopped.set())
     chunks = json.JSONEncoder(indent=2).iterencode(observer.result)
     prefix = []
@@ -199,7 +193,7 @@ def test_live_monitor_refuses_full_lifecycle(
         tmp_path, monkeypatch, certified, original_fails):
     import threading
     monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '0' if certified else '1')
-    observer = CaptureObserver(tmp_path/'live-monitor', profile_layers=())
+    observer = profile.CaptureObserver(tmp_path/'live-monitor', profile_layers=())
     started = {kind: threading.Event() for kind in ('netdata', 'python_sampler')}
     release = threading.Event()
     def blocked_monitor(kind):

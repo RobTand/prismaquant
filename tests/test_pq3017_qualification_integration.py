@@ -289,11 +289,10 @@ def test_retained_index_replays_under_current_integrity_rules(modules):
         assert round_["total_nodes"] == 136
         for run in round_["runs"]:
             base = PACKAGE / "results" / run["artifact_root"]
-            tests = read(base / "probe-tests.json")
+            expanded = read(base / "probe-tests.json")
             inventories = read(base / "native-inventories.json")["inventories"]
             for key, value in inventories.items():
                 assert hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest() == key
-            expanded = copy.deepcopy(tests)
             for test in expanded:
                 reference = test["native_libraries_mapped"]
                 test["native_libraries_mapped"] = inventories[reference["$native_inventory"]]

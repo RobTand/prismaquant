@@ -5,14 +5,14 @@ from functools import partial
 from prismaquant import tessera_joint_aura as bridge
 from prismaquant.cost_stage_checkpoint import unit_path
 from prismaquant.render_cache_paths import cache_weight_filename
-from tests.test_tessera_joint_aura import fixture
+from tests.campaign_sample_fixtures import fixture
 
 
 def _case(tmp_path, monkeypatch):
     config, names, fmt, _, _ = fixture(tmp_path)
     journal = tmp_path / 'head-walk'
-    bridge.load_measured_anchor_input(config, verify_payloads=False,
-                                     head_checkpoint=journal, progress_phase=None)
+    bridge.load_measured_anchor_input(config, verify_payloads=False, head_checkpoint=journal,
+                                      head_walk_workers=1, progress_phase=None)
     writes = []
     log_progress = bridge.log_progress
 

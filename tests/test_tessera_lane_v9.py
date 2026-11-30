@@ -36,9 +36,10 @@ from __future__ import annotations
 
 import copy
 import json
+from functools import cache
+from importlib.resources import as_file
 
 import pytest
-from importlib.resources import as_file
 
 from prismaquant import lane_eligibility as lane
 from prismaquant import tessera_runtime_contract as contract
@@ -76,15 +77,14 @@ def _shipped() -> dict:
         return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _installed() -> dict:
-    """The installed table with the quoted v37 routed evidence spliced on.
+@cache
+def _installed_json() -> str:
+    """Add the quoted v37 routed evidence to the installed table."""
+    return json.dumps(with_quoted_evidence(_shipped()))
 
-    Contract v38 re-minted the routed cells ``route_only``, ``not_recorded``
-    with ``record: null``; the grammar tests below need the one real record
-    the table ever carried, so it is quoted from outside the published
-    document (``tests/tessera_withdrawn_v38.py``).
-    """
-    return with_quoted_evidence(_shipped())
+
+def _installed() -> dict:
+    return json.loads(_installed_json())
 
 
 def _cell(payload: dict, cell_id: str) -> dict:
@@ -112,21 +112,20 @@ def _settle_attribution(payload: dict) -> dict:
     return payload
 
 
-def _up_convert(payload: dict, *, record_cells=(MOE_DECODE, MOE_BATCH)) -> dict:
-    """The installed table, re-labelled v9 with ``smoke.record`` added.
-
-    Every cell gains the key, because v9 requires it; only the routed-MoE
-    cells carry a non-null record, which is the shape Tessera #327 describes
-    (a cell nobody re-ran records ``null``).  Written here rather than taken
-    from a fixture file so it tracks whatever the pin installs.
-    """
+@cache
+def _v9_json() -> str:
+    """Convert the installed table to v9 and add records to the routed cells."""
     from lane_table_fixtures import down_convert_lane_table
 
-    moved = down_convert_lane_table(payload, lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V9)
+    moved = down_convert_lane_table(_installed(), lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V9)
     for cell in moved["lane_eligibility"]["cells"]:
         cell["evidence"]["smoke"]["record"] = (
-            copy.deepcopy(RECORD) if cell["id"] in record_cells else None)
-    return _settle_attribution(moved)
+            copy.deepcopy(RECORD) if cell["id"] in (MOE_DECODE, MOE_BATCH) else None)
+    return json.dumps(_settle_attribution(moved))
+
+
+def _v9_payload() -> dict:
+    return json.loads(_v9_json())
 
 
 def _table(payload: dict):
@@ -190,7 +189,7 @@ def test_the_shipped_table_carries_no_routed_smoke_record():
 
 def test_a_v9_table_parses_and_a_null_record_is_not_a_crash(tessera_v9):
     """Every cell but the two routed ones publishes ``record: null``; none may throw."""
-    table = _table(_up_convert(_installed()))
+    table = _table(_v9_payload())
     assert table.schema == lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V9
     null_records = [cell for cell in table.cells if cell.evidence.smoke_record is None]
     assert len(null_records) == len(table.cells) - 2, [c.id for c in table.cells]
@@ -199,7 +198,7 @@ def test_a_v9_table_parses_and_a_null_record_is_not_a_crash(tessera_v9):
 
 
 def test_the_record_is_parsed_closed_and_reaches_provenance(tessera_v9):
-    table = _table(_up_convert(_installed()))
+    table = _table(_v9_payload())
     record = _parsed_cell(table, MOE_DECODE).evidence.smoke_record
     assert record is not None
     assert record.instrument == RECORD["instrument"]
@@ -245,7 +244,7 @@ def test_a_record_on_a_v8_table_is_not_read():
 
 
 def test_a_v9_table_missing_the_record_key_is_refused(tessera_v9):
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     del _cell(payload, MOE_DECODE)["evidence"]["smoke"]["record"]
     with pytest.raises(lane.LaneEligibilityError, match="record"):
         _table(payload)
@@ -263,7 +262,7 @@ def test_the_record_head_is_refused_when_it_says_nothing(tessera_v9, mutation, m
     The empty ``rows`` case is #327's own hole in contract shape: a status of
     ``recorded`` over zero observations is the empty completion again.
     """
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     _cell(payload, MOE_DECODE)["evidence"]["smoke"]["record"].update(mutation)
     with pytest.raises(lane.LaneEligibilityError, match=match):
         _table(payload)
@@ -276,14 +275,14 @@ def test_the_record_head_is_refused_when_it_says_nothing(tessera_v9, mutation, m
     ("reference_status", "fine"),
 ])
 def test_a_row_outside_the_published_vocabulary_is_refused(tessera_v9, field, value):
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     _cell(payload, MOE_DECODE)["evidence"]["smoke"]["record"]["rows"][0][field] = value
     with pytest.raises(lane.LaneEligibilityError, match=field):
         _table(payload)
 
 
 def test_an_extra_key_on_a_row_is_refused(tessera_v9):
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     _cell(payload, MOE_DECODE)["evidence"]["smoke"]["record"]["rows"][0]["notes"] = "x"
     with pytest.raises(lane.LaneEligibilityError, match="unknown field"):
         _table(payload)
@@ -299,7 +298,7 @@ def test_the_vocabularies_come_from_tessera_and_are_not_typed_here(tessera_v9,
     Tessera adds would be refused here until somebody re-typed it -- which is
     how the two halves of one contract drift apart.
     """
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     _cell(payload, MOE_DECODE)["evidence"]["smoke"]["record"]["rows"][0][
         "interface"] = "harness_replay"
     with pytest.raises(lane.LaneEligibilityError, match="interface"):
@@ -312,7 +311,7 @@ def test_the_vocabularies_come_from_tessera_and_are_not_typed_here(tessera_v9,
 
 def test_a_narrower_tessera_vocabulary_narrows_this_reader(tessera_v9, monkeypatch):
     """Narrow Tessera's form vocabulary and a record using the dropped form fails."""
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     assert "pure_greedy" in {row["form"] for row in RECORD["rows"]}
     assert _table(payload).schema == lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V9
     monkeypatch.setattr(tessera_v9, "EVIDENCE_SMOKE_FORMS", ("campaign",))
@@ -323,7 +322,7 @@ def test_a_narrower_tessera_vocabulary_narrows_this_reader(tessera_v9, monkeypat
 def test_the_record_key_sets_come_from_tessera_and_are_not_typed_here(tessera_v9,
                                                                       monkeypatch):
     """Widen Tessera's member set and this reader widens with it."""
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     for cell_id in (MOE_DECODE, MOE_BATCH):
         _cell(payload, cell_id)["evidence"]["smoke"]["record"]["sampler"] = "greedy"
     with pytest.raises(lane.LaneEligibilityError, match="unknown field"):
@@ -342,7 +341,7 @@ def test_a_refusal_from_tesseras_record_validator_is_this_readers_refusal(
     function is changed, so a reader that validated the record itself would
     still accept it.
     """
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     published = tessera_v9.parse_smoke_record
 
     def narrower(record, *, control, where):
@@ -359,7 +358,7 @@ def test_a_refusal_from_tesseras_record_validator_is_this_readers_refusal(
 # The delegation: who derives the status
 # ---------------------------------------------------------------------------
 def test_published_status_must_match_the_real_producer_derivation(tessera_v9):
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     smoke = _cell(payload, MOE_DECODE)["evidence"]["smoke"]
     assert tessera_v9.derive_smoke_status(smoke) == "recorded"
     smoke["status"] = "repetitive"
@@ -378,7 +377,7 @@ def test_the_status_is_re_derived_through_tesseras_own_function(tessera_v9,
     measurement.  A local restatement of the rule would still agree with the
     published word and accept the table.
     """
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     monkeypatch.setattr(
         tessera_v9, "derive_smoke_status",
         lambda smoke: (lane.EVIDENCE_SMOKE_REPETITIVE
@@ -398,7 +397,7 @@ def test_a_record_free_cell_keeps_the_status_it_publishes(tessera_v9):
     parsed unchanged; a reader that treated "no record" as "no evidence" would
     refuse the whole dense lane on a schema bump that said nothing about it.
     """
-    table = _table(_up_convert(_installed()))
+    table = _table(_v9_payload())
     installed = _table(_installed())
     for cell in table.cells:
         if cell.evidence.smoke_record is None:
@@ -407,7 +406,7 @@ def test_a_record_free_cell_keeps_the_status_it_publishes(tessera_v9):
 
 
 def test_published_attribution_must_match_the_real_producer_derivation(tessera_v9):
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     smoke = _cell(payload, MOE_DECODE)["evidence"]["smoke"]
     assert tessera_v9.derive_smoke_attribution(smoke) == "shared_with_reference"
     smoke["attribution"] = "not_shared_with_reference"
@@ -424,7 +423,7 @@ def test_the_attribution_is_re_derived_through_tesseras_own_function(tessera_v9,
     to state.  Driven the same way: make the derivation disagree with the
     unchanged published value, require a refusal that names both values.
     """
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     monkeypatch.setattr(
         tessera_v9, "derive_smoke_attribution",
         lambda smoke: (lane.EVIDENCE_ATTRIBUTION_NOT_SHARED
@@ -473,7 +472,7 @@ def test_the_admission_predicate_is_unchanged_and_reads_the_v9_status(tessera_v9
     predicate that refused them at v17-v20.
     """
     assert lane.EVIDENCE_SMOKE_REFUSALS == frozenset({lane.EVIDENCE_SMOKE_REPETITIVE})
-    table = _table(_up_convert(_installed()))
+    table = _table(_v9_payload())
     for cell_id in (MOE_DECODE, MOE_BATCH):
         cell = _parsed_cell(table, cell_id)
         assert cell.evidence.smoke_status == lane.EVIDENCE_SMOKE_RECORDED
@@ -488,7 +487,7 @@ def test_the_admission_predicate_is_unchanged_and_reads_the_v9_status(tessera_v9
 def test_a_repetitive_row_set_refuses_the_cell_through_the_same_predicate(
         tessera_v9, monkeypatch):
     """And the other way, so the admission above is a reading and not a constant."""
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     for cell_id in (MOE_DECODE, MOE_BATCH):
         smoke = _cell(payload, cell_id)["evidence"]["smoke"]
         smoke["status"] = lane.EVIDENCE_SMOKE_REPETITIVE
@@ -511,7 +510,7 @@ def test_the_export_gate_gives_a_routed_moe_unit_a_real_route_under_v9(tessera_v
     computed from the same predicate so the two legs cannot disagree
     (principle 8).
     """
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     table = _table(payload)
     image = _cell(payload, MOE_DECODE)["runtime"]["image"]
     facts = lane.UnitStructuralFacts(
@@ -548,7 +547,7 @@ def test_a_record_beside_a_control_is_refused_by_name(tessera_v9):
     the drift #327 is about -- so a consumer that quietly accepted the pair
     would be storing the defect rather than reporting it.
     """
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     smoke = _cell(payload, MOE_DECODE)["evidence"]["smoke"]
     smoke["control"] = {"reference": "bf16_source",
                         "outcome": "identical_completion",
@@ -571,7 +570,7 @@ def test_whether_a_status_is_derived_is_asked_of_tessera_not_inferred(tessera_v9
     ``record is not None`` would refuse here, and would be restating the rule
     one level up from the one it already refuses to restate.
     """
-    payload = _up_convert(_installed())
+    payload = _v9_payload()
     monkeypatch.setattr(tessera_v9, "smoke_status_is_derived", lambda smoke: False)
     monkeypatch.setattr(tessera_v9, "derive_smoke_status", lambda smoke: "not_recorded")
     table = _table(payload)                      # no refusal
@@ -584,7 +583,7 @@ def test_whether_a_status_is_derived_is_asked_of_tessera_not_inferred(tessera_v9
 
 def test_provenance_says_whether_the_status_was_derived(tessera_v9):
     """A shipcard has to tell an attested status from an asserted one."""
-    table = _table(_up_convert(_installed()))
+    table = _table(_v9_payload())
     for cell in table.cells:
         smoke = cell.evidence.as_dict()["smoke"]
         if cell.evidence.smoke_record is None:

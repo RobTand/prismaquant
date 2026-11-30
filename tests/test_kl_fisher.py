@@ -21,9 +21,9 @@ def _forward_kl(teacher_logits, student_logits, *, temperature=1.0, token_scope=
 
 
 def test_fisher_quadratic_matches_forward_kl_second_order():
-    torch.manual_seed(11)
-    logits = torch.randn(2, 4, 7)
-    delta = 0.05 * torch.randn(2, 4, 7)
+    generator = torch.Generator().manual_seed(11)
+    logits = torch.randn(2, 4, 7, generator=generator)
+    delta = 0.05 * torch.randn(2, 4, 7, generator=generator)
 
     actual = _forward_kl(
         logits,
@@ -49,8 +49,8 @@ def test_fisher_quadratic_matches_forward_kl_second_order():
 
 
 def test_fisher_probe_gradient_is_centered_and_respects_last_scope():
-    torch.manual_seed(13)
-    logits = torch.randn(1, 3, 11, requires_grad=True)
+    generator = torch.Generator().manual_seed(13)
+    logits = torch.randn(1, 3, 11, generator=generator, requires_grad=True)
 
     scalar = fisher_probe_scalar(
         logits,
@@ -81,12 +81,8 @@ def test_fisher_probe_token_count_override_rescales():
     sqrt(M)-inflated (and the squared cost M-inflated). Deterministic, bit-
     level — same seed gives the same Rademacher draw.
     """
-    import math
-    import torch
-    from prismaquant.kl_fisher import fisher_probe_scalar
-
-    torch.manual_seed(0)
-    logits = torch.randn(4, 8, 16)  # B=4, T=8, V=16; scope="all" -> N=32
+    generator = torch.Generator().manual_seed(0)
+    logits = torch.randn(4, 8, 16, generator=generator)
     kw = dict(seed=5, token_scope="all", distribution="rademacher")
     base = fisher_probe_scalar(logits, **kw)
     # override == real count is an exact no-op
@@ -174,7 +170,8 @@ def test_global_probe_second_moment_matches_production_kl_hessian(
     def measured_loss(student):
         return kl_divergence(select_token_scope(student, scope).float() / temperature, teacher_lp)
 
-    hessian = torch.autograd.functional.hessian(measured_loss, logits).reshape(24, 24)
+    hessian = torch.autograd.functional.hessian(
+        measured_loss, logits, vectorize=True).reshape(24, 24)
     assert torch.isfinite(second_moment).all() and torch.isfinite(hessian).all()
     # The production metric/probe execute FP32; the Hessian and moment sums
     # are retained in FP64. This is their rounding bound, not sampling error.

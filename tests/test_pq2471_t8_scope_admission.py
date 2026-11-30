@@ -9,6 +9,7 @@ that excluded scopes refuse. The dated prose record in
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -33,32 +34,28 @@ AUTHORIZED = (
 )
 
 
-def _table():
-    return lane.load_eligibility_table(contract_path=tr.tessera_serving_contract_path())
-
-
-def _context(family, structure, regime):
-    return lane.ServingContext(
-        platform="sm_121", structure=structure, residency="resident",
-        runtime_image=IMAGE_5BE13705, execution_mode="eager")
+@pytest.fixture(scope="module")
+def eligibility_cells():
+    return lane.load_eligibility_table(contract_path=tr.tessera_serving_contract_path()).cells
 
 
 @pytest.mark.parametrize("family,structure,regime,rungs,tp", AUTHORIZED)
 def test_the_authorized_scope_admits_at_each_stated_rung(
-        family, structure, regime, rungs, tp, record_property):
-    table = _table()
-    cells = [c for c in table.cells
+        family, structure, regime, rungs, tp, record_property, eligibility_cells):
+    cells = [c for c in eligibility_cells
              if c.family == family and c.structure == structure
              and c.regime == regime and c.runtime_image == IMAGE_5BE13705]
     assert len(cells) == 1, (family, structure, regime)
-    cell = cells[0]
+    cell = deepcopy(cells[0])
     record_property("cell_id", cell.id)
     record_property("evidence_grade", cell.evidence.grade)
     assert tuple(cell.rungs_q256) == rungs
     assert cell.qualification == "device_qualified"
     assert cell.requires_plugin == "tessera"
     assert lane.cell_evidence_admits(cell)[0]
-    context = _context(family, structure, regime)
+    context = lane.ServingContext(
+        platform="sm_121", structure=structure, residency="resident",
+        runtime_image=IMAGE_5BE13705, execution_mode="eager")
     assert lane.cell_matches_serving_context(cell, context)
     for rung in rungs:
         assert cell.covers_rate(rung), (cell.id, rung)
@@ -81,24 +78,23 @@ def test_authorization_stays_within_the_current_tp_ceiling():
         assert family in reason and "no world_size_receipt" in reason
 
 
-def test_excluded_scopes_refuse():
-    table = _table()
+def test_excluded_scopes_refuse(eligibility_cells):
     vanilla = "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14"
     assert not any(c.runtime_image == IMAGE_5BE13705
-                   and c.family == "TESSERA_E2M1_K2" for c in table.cells)
-    e2m1 = [c for c in table.cells if c.family == "TESSERA_E2M1_K2"]
+                   and c.family == "TESSERA_E2M1_K2" for c in eligibility_cells)
+    e2m1 = [c for c in eligibility_cells if c.family == "TESSERA_E2M1_K2"]
     assert e2m1
     assert all(c.runtime_image != IMAGE_5BE13705 for c in e2m1)
     streamed = lane.ServingContext(
         platform="sm_121", structure="dense", residency="streamed",
         runtime_image=IMAGE_5BE13705, execution_mode="eager")
-    cell = next(c for c in table.cells if c.runtime_image == IMAGE_5BE13705)
+    cell = deepcopy(next(c for c in eligibility_cells if c.runtime_image == IMAGE_5BE13705))
     assert not lane.cell_matches_serving_context(cell, streamed)
     compiled = lane.ServingContext(
         platform="sm_121", structure="dense", residency="resident",
         runtime_image=IMAGE_5BE13705, execution_mode="compiled")
     assert not lane.cell_matches_serving_context(cell, compiled)
-    vanilla_cells = [c for c in table.cells if c.runtime_image == vanilla]
+    vanilla_cells = [c for c in eligibility_cells if c.runtime_image == vanilla]
     assert vanilla_cells
     assert all(c.runtime_image != IMAGE_5BE13705 for c in vanilla_cells)
 

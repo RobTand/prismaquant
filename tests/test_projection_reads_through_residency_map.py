@@ -10,6 +10,8 @@ bytes from the declared file, so the returned tensor names the file it came
 from. A reader that silently fell back to the pool would return the declared
 bytes and fail here.
 """
+import json
+
 import pytest
 import torch
 from safetensors.torch import save_file
@@ -18,9 +20,7 @@ from prismaquant.residency_map import (
     ENV_VAR, reset_residency_resolver_for_tests, residency_report,
 )
 from prismaquant.tessera_expert_projection import source_unit_weight
-from tests.test_residency_shard_reader import (
-    _bind, _header, _stage_range, _stage_root, _write_map,
-)
+from tests.staged_native_fixtures import bind, publish_inputs
 
 TENSOR = 'model.layers.0.mlp.experts.0.gate_proj.weight'
 ROWS, COLS = 16, 32
@@ -34,31 +34,32 @@ def _forget_resolver(monkeypatch):
     reset_residency_resolver_for_tests()
 
 
-def _declared_and_staged(tmp_path):
-    """One declared shard (bytes 1.0) and a staged range of it holding 2.0."""
+def _shard_path(tmp_path):
     model = tmp_path / 'model'
     model.mkdir()
-    declared = model / 'model-00001-of-00001.safetensors'
-    save_file({TENSOR: torch.ones(ROWS, COLS, dtype=torch.bfloat16)}, str(declared))
-    start, end = _header(declared)[TENSOR]
-    staged_bytes = torch.full((ROWS, COLS), 2.0, dtype=torch.bfloat16)
-    blob = staged_bytes.view(torch.uint8).numpy().tobytes()
-    assert len(blob) == end - start
-    root = _stage_root(tmp_path)
-    staged = _stage_range(root, declared, start, end - start, blob=blob)
-    header = _stage_range(root, declared, 0, start)
-    map_path = _write_map(tmp_path, root, [(declared, 0, start, header),
-                                           (declared, start, end - start, staged)])
-    source = {'tensors': {TENSOR: declared.name}}
-    unit = {'source_tensor': TENSOR, 'rows': ROWS, 'cols': COLS}
-    return model, source, unit, map_path, end - start
+    return model / 'model-00001-of-00001.safetensors'
+
+
+def _projection(shard):
+    return source_unit_weight(shard.parent, {'tensors': {TENSOR: shard.name}},
+                              {'source_tensor': TENSOR, 'rows': ROWS, 'cols': COLS})
 
 
 def test_projection_check_reads_the_staged_copy_under_a_map(tmp_path, monkeypatch):
-    model, source, unit, map_path, nbytes = _declared_and_staged(tmp_path)
-    _bind(monkeypatch, map_path)
-    weight = source_unit_weight(model, source, unit)
-    assert torch.equal(weight, torch.full((ROWS, COLS), 2.0, dtype=torch.bfloat16))
+    declared = _shard_path(tmp_path)
+    expected = torch.full((ROWS, COLS), 2.0, dtype=torch.bfloat16)
+    save_file({TENSOR: expected}, str(declared))
+    raw = declared.read_bytes()
+    header_end = 8 + int.from_bytes(raw[:8], 'little')
+    start, end = json.loads(raw[8:header_end])[TENSOR]['data_offsets']
+    assert start == 0
+    nbytes = end - start
+    assert len(expected.view(torch.uint8).numpy().tobytes()) == nbytes
+    binding = publish_inputs(tmp_path, [declared], ranges={
+        declared: [(0, header_end), (header_end, header_end + end)]})
+    save_file({TENSOR: torch.ones(ROWS, COLS, dtype=torch.bfloat16)}, str(declared))
+    bind(monkeypatch, binding)
+    assert torch.equal(_projection(declared), expected)
     report = residency_report()
     assert report is not None
     assert report['bytes_from_pool'] == 0
@@ -66,7 +67,8 @@ def test_projection_check_reads_the_staged_copy_under_a_map(tmp_path, monkeypatc
 
 
 def test_projection_check_reads_the_declared_file_with_no_map(tmp_path):
-    model, source, unit, _map_path, _nbytes = _declared_and_staged(tmp_path)
-    weight = source_unit_weight(model, source, unit)
+    declared = _shard_path(tmp_path)
+    save_file({TENSOR: torch.ones(ROWS, COLS, dtype=torch.bfloat16)}, str(declared))
+    weight = _projection(declared)
     assert torch.equal(weight, torch.ones(ROWS, COLS, dtype=torch.bfloat16))
     assert residency_report() is None

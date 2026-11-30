@@ -42,7 +42,6 @@ def test_qwen3_auto_model_uses_vendored_causal_lm():
     fallback (>= 5.13.0, where `AutoModelForCausalLM.register()` on a native
     model_type is dropped).
     """
-    import prismaquant  # noqa: F401  (import-time register_qwen3)
     from prismaquant.vendored import register_qwen3
     from prismaquant.vendored.transformers_qwen3 import Qwen3ForCausalLM
     from transformers import AutoConfig, AutoModelForCausalLM
@@ -57,7 +56,6 @@ def test_qwen3_auto_model_uses_vendored_causal_lm():
 
 def test_register_qwen3_verification_is_config_only_and_agrees_with_from_config():
     """The cheap verification must agree with what `from_config` actually builds."""
-    import prismaquant  # noqa: F401
     from prismaquant.vendored import _resolve_auto_causal_lm, register_qwen3
     from prismaquant.vendored.transformers_qwen3 import Qwen3ForCausalLM
     from transformers import AutoConfig, AutoModelForCausalLM
@@ -79,7 +77,6 @@ def test_force_override_raises_loudly_when_resolution_disagrees(monkeypatch, cap
     not install. The shim step is stubbed out so no global transformers mapping
     is mutated by this test.
     """
-    import prismaquant  # noqa: F401
     import prismaquant.vendored as vendored
     from prismaquant.vendored.transformers_qwen3 import Qwen3ForCausalLM
     from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
@@ -116,7 +113,6 @@ def test_force_override_raises_loudly_when_resolution_disagrees(monkeypatch, cap
 
 def test_register_qwen3_does_not_cache_a_failed_registration(monkeypatch):
     """A failed verification must leave the module retryable, not marked done."""
-    import prismaquant  # noqa: F401
     import prismaquant.vendored as vendored
 
     class _NotTheVendoredClass:
@@ -222,11 +218,11 @@ def test_vendored_qwen3_rope_matches_upstream_on_cpu():
 
 
 def test_vendored_qwen3_requires_exactly_one_input():
-    from prismaquant.vendored.transformers_qwen3 import Qwen3ForCausalLM
+    from prismaquant.vendored.transformers_qwen3 import Qwen3Model
 
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(0)
-        model = Qwen3ForCausalLM(_tiny_qwen3_config()).model
+        model = Qwen3Model(_tiny_qwen3_config())
     both = {"input_ids": torch.tensor([[1]]), "inputs_embeds": torch.zeros(1, 1, model.config.hidden_size)}
     model.layers[0].register_forward_pre_hook(lambda *_: pytest.fail("The decoder layer must not run."))
     for kwargs in ({}, both):

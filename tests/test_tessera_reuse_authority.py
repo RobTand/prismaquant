@@ -18,14 +18,12 @@ import pytest
 from prismaquant import joint_catalog_extension as extension
 from prismaquant import joint_served_activation as served_policy
 from prismaquant import tessera_calibration_cache as calibration_cache
+from prismaquant import tessera_campaign_reseal
 from prismaquant import tessera_reuse_authority as authority_module
 from prismaquant.tessera_reuse_authority import CANONICAL_CAPTURE, PRODUCER_AUTHORITY
 
 cached_unit = pytest.importorskip("tessera.cached_unit")
 ROOT = Path(__file__).resolve().parents[1]
-
-
-from prismaquant import tessera_campaign_reseal
 
 # -- the schemas are the writers' ------------------------------------------------
 
@@ -73,8 +71,9 @@ def test_run_pipeline_hands_the_exporter_this_authority():
 
 def _bound(tmp_path, name, document):
     path = tmp_path / (name + ".json")
-    path.write_text(json.dumps(document))
-    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    wire = json.dumps(document).encode()
+    path.write_bytes(wire)
+    return {"path": str(path), "sha256": hashlib.sha256(wire).hexdigest()}
 
 
 def rooted(tmp_path, extension_schema=extension.SCHEMA_V1):
@@ -189,10 +188,9 @@ def test_a_proof_that_does_not_authorize_warns_only_when_permissive(tmp_path, pr
 def policy_fixture(tmp_path, version):
     manifest = rooted(tmp_path)
     rates = [640, 768, 896, 1152]
-    template = copy.deepcopy(manifest["units"]["expert"])
-    adoption = copy.deepcopy(manifest["encoder_adoptions"]["expert"])
-    for key in ("units", "unit_roots", "encoder_adoptions"):
-        manifest[key].pop("expert")
+    template = manifest["units"].pop("expert")
+    adoption = manifest["encoder_adoptions"].pop("expert")
+    manifest["unit_roots"].pop("expert")
     for rate in rates:
         name = f"expert{rate}"
         record = copy.deepcopy(template)

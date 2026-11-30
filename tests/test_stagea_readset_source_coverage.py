@@ -14,14 +14,11 @@ from __future__ import annotations
 
 import json
 import struct
-import sys
 from pathlib import Path
 
 import pytest
 
 import readset_oracles
-
-pytestmark = pytest.mark.own_process
 
 from prismaquant.joint_layer_quanta import (
     SOURCE_COMPLETION_SCHEMA,
@@ -158,7 +155,8 @@ def test_the_parent_alone_carries_the_hole_forward(campaign):
 
 
 def test_the_dropped_tail_is_declared_once_the_reader_is_consulted(campaign):
-    manifest = _build(campaign, _spans(campaign))
+    spans = _spans(campaign)
+    manifest = _build(campaign, spans)
     start, end = campaign["tail"]
     added = manifest["annotations"]["source_completion"]
     assert added == {"schema": SOURCE_COMPLETION_SCHEMA, "layers_checked": 2,
@@ -168,7 +166,7 @@ def test_the_dropped_tail_is_declared_once_the_reader_is_consulted(campaign):
     forward, chain = _phase(manifest, "forward-001"), _phase(manifest, "chain-001")
     assert forward["entry_indices"] == chain["entry_indices"]
     layer1 = [manifest["entries"][index] for index in forward["entry_indices"]]
-    assert uncovered_source_spans(layer1, _spans(campaign)[1]) == []
+    assert uncovered_source_spans(layer1, spans[1]) == []
     assert forward["bytes"] == sum(entry["bytes"] for entry in layer1)
     assert manifest["entry_count"] == len(manifest["entries"]) == 5
     assert manifest["total_bytes"] == sum(e["bytes"] for e in manifest["entries"])

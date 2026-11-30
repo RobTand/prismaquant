@@ -1,9 +1,11 @@
 """Adapter tests: shared contract drives GLM and non-GLM resolution."""
 
 from dataclasses import replace
+from functools import cache
 
 import pytest
 
+from prismaquant.model_profiles import profile_from_config, structure
 from prismaquant.pact_frontier_profile import (
     GLM_LEGACY,
     frontier_manifest_overlay,
@@ -16,29 +18,35 @@ from prismaquant.pact_frontier_profile import (
 )
 
 
-def _glm_profile(**extra):
-    from prismaquant.model_profiles import profile_from_config
+@pytest.fixture(scope="module")
+def _structure_specs():
+    return cache(structure.load_structure_spec)
 
-    declared = {
+
+@pytest.fixture(autouse=True)
+def _reuse_structure_specs(monkeypatch, _structure_specs):
+    monkeypatch.setattr(structure, "load_structure_spec", _structure_specs)
+
+
+def _glm_declaration(**extra):
+    return {
         "model_type": "glm5_next",
         "architectures": ["Glm5NextForConditionalGeneration"],
-        "text_config": {
-            "num_hidden_layers": 45,
-            "num_nextn_predict_layers": 1,
-            "hidden_size": 4096,
-            "vocab_size": 154880,
-        },
+        "text_config": _glm_config(vocab_size=154880),
+        **extra,
     }
-    declared["text_config"].update(extra)
+
+
+def _glm_profile():
+    declared = _glm_declaration()
+    declared["text_config"]["num_nextn_predict_layers"] = 1
     profile = profile_from_config(declared)
     assert profile.name == "glm5_next"
     return profile
 
 
 def _glm_config(**extra):
-    config = {"num_hidden_layers": 45, "hidden_size": 4096}
-    config.update(extra)
-    return config
+    return {"num_hidden_layers": 45, "hidden_size": 4096, **extra}
 
 
 def test_glm_shared_contract_matches_legacy_oracle():
@@ -235,18 +243,7 @@ def test_glm_equivalence_old_adapter_vs_shared_contract():
 
 
 def test_glm_explicit_alias_beats_declared_primary_prefix():
-    from prismaquant.model_profiles import profile_from_config
-
-    declared = {
-        "model_type": "glm5_next",
-        "architectures": ["Glm5NextForConditionalGeneration"],
-        "prefix_ids": [154822, 154824],
-        "text_config": {
-            "num_hidden_layers": 45,
-            "hidden_size": 4096,
-            "vocab_size": 154880,
-        },
-    }
+    declared = _glm_declaration(prefix_ids=[154822, 154824])
     profile = profile_from_config(declared)
     explicit = {
         "num_hidden_layers": 45,
@@ -259,18 +256,7 @@ def test_glm_explicit_alias_beats_declared_primary_prefix():
 
 
 def test_glm_top_level_alias_beats_nested_primary_prefix():
-    from prismaquant.model_profiles import profile_from_config
-
-    declared = {
-        "model_type": "glm5_next",
-        "architectures": ["Glm5NextForConditionalGeneration"],
-        "text_config": {
-            "num_hidden_layers": 45,
-            "hidden_size": 4096,
-            "vocab_size": 154880,
-        },
-    }
-    profile = profile_from_config(declared)
+    profile = profile_from_config(_glm_declaration())
     explicit = {
         "num_hidden_layers": 45,
         "serving_prefix_ids": [1, 2],
@@ -299,8 +285,6 @@ def test_glm_nested_invalid_layer_counts_refuse():
 
 
 def test_glm_layer_count_refuses_when_both_configs_omit_count():
-    from prismaquant.model_profiles import profile_from_config
-
     declared = {"model_type": "glm5_next", "text_config": {"hidden_size": 4096}}
     profile = profile_from_config(declared)
     explicit = {"hidden_size": 4096}
@@ -314,10 +298,8 @@ def test_glm_layer_count_refuses_when_both_configs_omit_count():
     assert explicit == {"hidden_size": 4096}
 
 
-def _qwen3_declared_profile():
-    from prismaquant.model_profiles import profile_from_config
-
-    declared = {
+def _qwen3_config():
+    return {
         "model_type": "qwen3",
         "architectures": ["Qwen3MoeForCausalLM"],
         "num_hidden_layers": 48,
@@ -331,7 +313,10 @@ def _qwen3_declared_profile():
         "input_contract": "raw",
         "global_original_tokens": 65536,
     }
-    profile = profile_from_config(declared)
+
+
+def _qwen3_declared_profile():
+    profile = profile_from_config(_qwen3_config())
     assert profile.name == "qwen3"
     return profile
 
@@ -393,8 +378,6 @@ def test_qwen_cohort_reads_the_nested_prefix_alias_without_changing_inputs():
 
 
 def test_qwen3_declared_nested_text_config_and_prefix_alias():
-    from prismaquant.model_profiles import profile_from_config
-
     declared = {
         "model_type": "qwen3",
         "architectures": ["Qwen3MoeForCausalLM"],
@@ -436,8 +419,6 @@ def test_no_profile_refuses_without_glm_fallback():
 
 
 def test_undeclared_scope_refuses():
-    from prismaquant.model_profiles import profile_from_config
-
     profile = profile_from_config(
         {"model_type": "lfm2_moe", "architectures": ["Lfm2MoeForCausalLM"]}
     )
@@ -466,7 +447,6 @@ def test_inconsistent_declarations_refuse():
         pact_bands(profile=profile, config={"num_hidden_layers": 0})
     with pytest.raises(ValueError, match="dense_layer_end"):
         pact_bands(profile=profile, config={"num_hidden_layers": 2})
-    from prismaquant.model_profiles import profile_from_config
     bare = profile_from_config(
         {"model_type": "qwen3", "architectures": ["Qwen3MoeForCausalLM"]}
     )
@@ -507,22 +487,7 @@ def test_profile_supplies_default_tp_split():
 
 
 def test_explicit_prefix_ids_beat_declared_prefix_ids():
-    from prismaquant.model_profiles import profile_from_config
-
-    declared = {
-        "model_type": "qwen3",
-        "architectures": ["Qwen3MoeForCausalLM"],
-        "num_hidden_layers": 48,
-        "hidden_size": 2048,
-        "vocab_size": 151936,
-        "prefix_ids": [151935, 151934],
-        "scored_positions_per_sequence": 1023,
-        "raw_tokens_per_sequence": 1024,
-        "sample_range": [0, 64],
-        "local_prefix_rows": "included",
-        "input_contract": "raw",
-        "global_original_tokens": 65536,
-    }
+    declared = _qwen3_config()
     profile = profile_from_config(declared)
     explicit = {"serving_prefix_ids": [11, 12]}
     assert pact_cohort_from_profile(profile, explicit)["prefix_ids"] == [11, 12]
@@ -537,19 +502,8 @@ def test_explicit_prefix_ids_beat_declared_prefix_ids():
 
 
 def test_explicit_text_config_beats_top_level_declared_dimensions():
-    from prismaquant.model_profiles import profile_from_config
-
-    declared = {
-        "model_type": "glm5_next",
-        "architectures": ["Glm5NextForConditionalGeneration"],
-        "num_hidden_layers": 45,
-        "hidden_size": 4096,
-        "text_config": {
-            "num_hidden_layers": 44,
-            "hidden_size": 4095,
-            "vocab_size": 154880,
-        },
-    }
+    declared = _glm_declaration(**_glm_config())
+    declared["text_config"].update(num_hidden_layers=44, hidden_size=4095)
     profile = profile_from_config(declared)
     assert profile.name == "glm5_next"
     explicit = {"text_config": {"num_hidden_layers": 43, "hidden_size": 4094}}
@@ -560,18 +514,7 @@ def test_explicit_text_config_beats_top_level_declared_dimensions():
 
 
 def test_declared_dimensions_supply_missing_explicit_dimensions():
-    from prismaquant.model_profiles import profile_from_config
-
-    declared = {
-        "model_type": "glm5_next",
-        "architectures": ["Glm5NextForConditionalGeneration"],
-        "text_config": {
-            "num_hidden_layers": 45,
-            "hidden_size": 4096,
-            "vocab_size": 154880,
-        },
-    }
-    profile = profile_from_config(declared)
+    profile = profile_from_config(_glm_declaration())
     assert num_layers_from_profile(profile, None) == 45
     assert pact_hidden_layout(profile, None) == {
         "hidden_streams": 4, "hidden_size": 4096,
@@ -590,8 +533,6 @@ def test_inconsistent_explicit_dimensions_refuse():
 
 
 def test_qwen3_missing_measurement_fields_refuse():
-    from prismaquant.model_profiles import profile_from_config
-
     declared = {
         "model_type": "qwen3",
         "architectures": ["Qwen3MoeForCausalLM"],

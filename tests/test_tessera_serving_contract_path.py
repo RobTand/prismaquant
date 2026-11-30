@@ -32,16 +32,12 @@ def test_render_reader_uses_the_canonical_resolver(monkeypatch):
 
 def test_both_readers_resolve_the_same_table():
     """Both names for the file read the same bytes, from the same package."""
-    from importlib.resources import as_file
-
     from prismaquant import tessera_render as tr
     from prismaquant import tessera_runtime_contract as trc
 
-    with as_file(trc.contract_path()) as a, as_file(
-        tr.tessera_serving_contract_path()
-    ) as b:
-        assert a.read_bytes() == b.read_bytes()
-        assert a.read_bytes(), "the packaged contract must not be empty"
+    packaged = trc.contract_path().read_bytes()
+    assert packaged == tr.tessera_serving_contract_path().read_bytes()
+    assert packaged, "the packaged contract must not be empty"
 
 
 def test_locating_the_contract_registers_nothing_and_needs_no_gpu_stack():

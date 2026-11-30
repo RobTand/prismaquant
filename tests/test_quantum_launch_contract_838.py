@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -50,9 +51,6 @@ from prismaquant.joint_layer_quanta import (  # noqa: E402
     layer_quanta,
     seal_manifest_bytes,
 )
-
-from test_stage_b_band_binding import synthetic_receipt  # noqa: E402
-
 
 @pytest.fixture
 def portable_spec(tmp_path, monkeypatch):
@@ -83,18 +81,10 @@ def _campaign(tmp_path: Path) -> dict:
         "model.layers.1.mlp.gate_proj": {}}}
     prepared_path = tmp_path / "prepared.json"
     prepared_path.write_text(json.dumps(prepared, sort_keys=True))
-    entries = [
-        {"path": "/fixture/model/shard-h0.pt", "offset": 0, "bytes": 100,
-         "sha256": None},
-        {"path": "/fixture/model/shard-h1.pt", "offset": 0, "bytes": 100,
-         "sha256": None},
-        {"path": "/fixture/model/shard-l0a.pt", "offset": 0, "bytes": 200,
-         "sha256": None},
-        {"path": "/fixture/model/shard-l0b.pt", "offset": 0, "bytes": 200,
-         "sha256": None},
-        {"path": "/fixture/model/shard-l1.pt", "offset": 0, "bytes": 300,
-         "sha256": None},
-    ]
+    entries = [{"path": f"/fixture/model/shard-{name}.pt", "offset": 0,
+                "bytes": size, "sha256": None}
+               for name, size in (("h0", 100), ("h1", 100), ("l0a", 200),
+                                  ("l0b", 200), ("l1", 300))]
     parent = {
         "schema": "prismaquant.prismabuild.data_manifest.v1",
         "produced_by": {"plan": str(plan_path)},
@@ -124,9 +114,9 @@ def _campaign(tmp_path: Path) -> dict:
             "parent": parent, "parent_sha": _sha(parent_path), "root": root}
 
 
-def _produce(campaign: dict, *, receipt=None, output_root=None) -> dict:
+def _produce(campaign: dict, receipt: dict, *, output_root=None) -> dict:
     """The real producer, unaltered: records, slices and manifests."""
-    return layer_quanta(
+    bound = layer_quanta(
         campaign["plan"], campaign["prepared"], campaign["parent"],
         chunk_target_bytes=400, stride=1,
         output_root=str(output_root or campaign["root"]),
@@ -136,18 +126,57 @@ def _produce(campaign: dict, *, receipt=None, output_root=None) -> dict:
         parent_manifest_sha256=campaign["parent_sha"],
         window_partition={"windows_by_layer": {"0": 1, "1": 1}},
         adjoint_receipt=receipt)
+    _check_stride(receipt, bound["derivation"]["checkpoints"])
+    return bound
 
 
-def _receipt(campaign: dict, checkpoints: list[int]) -> dict:
-    receipt = synthetic_receipt(
-        plan_sha256=campaign["plan_sha"], prepared_sha256=campaign["prepared_sha"],
-        scope={"campaign": "launch-contract-fixture", "layers": [0, 1]},
-        num_layers=2, stride=1)
-    assert sorted(receipt["stride"]["boundaries"]) == sorted(checkpoints)
+@cache
+def _receipt_template() -> str:
+    """Seal the checkpoint rows that are the same for all two-layer campaigns."""
+    space = "/mnt/shared/fixture/out/layer-quanta/adjoint"
+    directory = f"{space}/exact-boundaries"
+    generation = "fixture-generation"
+    session = {"generation": generation, "run_identity_sha256": "ab" * 32}
+
+    def row(path: str) -> dict:
+        return {"name": Path(path).stem, "path": path, "file_bytes": 4096,
+                "sha256": hashlib.sha256(path.encode()).hexdigest()}
+
+    checkpoints = []
+    for boundary in (2, 1):
+        entries = f"{space}/checkpoints/boundary-{boundary:03d}/entries"
+        record = {"schema": "prismaquant.joint_adjoint_checkpoint.v1", "boundary": boundary,
+                  "session": {**session, "kind": "adjoint_checkpoint"},
+                  "activation_entries": [row(f"{entries}/cotangent-{probe}-{batch}.pt")
+                                         for probe in range(2) for batch in range(2)],
+                  "shared_state_entries": [row(f"{entries}/shared-{batch}.pt") for batch in range(2)]}
+        sealed = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+        record["cotangent_sha256"] = hashlib.sha256(sealed).hexdigest()
+        checkpoints.append(record)
+    return json.dumps({
+        "schema": "prismaquant.joint_adjoint_capture.v1", "status": "complete",
+        "run_identity": {"read_manifest_sha256": "2" * 64, "implementation_sha256": "9" * 64,
+                         "unit_roster_sha256": "8" * 64, "n_probes": 2, "seed_base": 7,
+                         "calibration_shape": [2, 8], "calibration_sha256": "7" * 64,
+                         "campaign_scope": {"campaign": "launch-contract-fixture", "layers": [0, 1]}},
+        "stride": {"value": 1, "source": None, "boundaries": [2, 1], "max_chain_layers": 0},
+        "boundary_storage": {"session": session, "policy": {"prefetch_batches": 1}, "directory": directory},
+        "boundary_entries": {str(k): [row(f"{directory}/{generation}/entries/boundary-{batch}-{k}-at-{k}.pt")
+                                     for batch in range(2)] for k in range(2)},
+        "checkpoints": checkpoints, "retention": {"retained": True}, "telemetry": {"wall_s": 1.0}})
+
+
+def _receipt(campaign: dict) -> dict:
+    receipt = json.loads(_receipt_template())
+    receipt["run_identity"].update(plan_sha256=campaign["plan_sha"], prepared_sha256=campaign["prepared_sha"])
     return receipt
 
 
-def _publish_layer_000(tmp_path: Path, out: dict) -> tuple[dict, Path, Path]:
+def _check_stride(receipt: dict, checkpoints: list[int]) -> None:
+    assert sorted(receipt["stride"]["boundaries"]) == sorted(checkpoints)
+
+
+def _publish_layer_000(tmp_path: Path, out: dict) -> tuple[dict, Path]:
     """Write the layer-000 record, read-set manifest and stage-A slice where
     the record names them, mirroring the production sealing (pretty record,
     gzipped read-set manifest, canonical slice)."""
@@ -159,10 +188,9 @@ def _publish_layer_000(tmp_path: Path, out: dict) -> tuple[dict, Path, Path]:
     slice_path.parent.mkdir(parents=True, exist_ok=True)
     slice_path.write_bytes(seal_manifest_bytes(out["slice_manifests"]["layer-000"]))
     assert _sha(slice_path) == record["read_set"]["manifest_sha256"]
-    if record["adjoint"].get("slice_path") is not None:
-        write_adjoint_slice(record["adjoint"]["slice_path"],
-                            out["adjoint_slices"]["layer-000"], layer=0)
-    return record, record_path, slice_path
+    write_adjoint_slice(record["adjoint"]["slice_path"],
+                        out["adjoint_slices"]["layer-000"], layer=0)
+    return record, record_path
 
 
 def _payload(argv: list[str]) -> list[str]:
@@ -172,25 +200,21 @@ def _payload(argv: list[str]) -> list[str]:
     return inner
 
 
-def _bound_row(tmp_path: Path, portable_spec) -> tuple[dict, dict, Path, Path]:
+def _bound_row(tmp_path: Path) -> tuple[dict, dict, Path, Path]:
     """Producer + writer + bound records for layer-000, fully on disk."""
     campaign = _campaign(tmp_path)
-    out = _produce(campaign)
     space = tmp_path / "adjoint-space"
-    space.mkdir()
-    receipt = _receipt(campaign, out["derivation"]["checkpoints"])
+    receipt = _receipt(campaign)
     write_adjoint_receipt(space, receipt)
-    receipt_path = space / "adjoint-capture.json"
-    bound = _produce(campaign, receipt=receipt)
-    record, record_path, _ = _publish_layer_000(tmp_path, bound)
-    return campaign, record, record_path, receipt_path
+    record, record_path = _publish_layer_000(tmp_path, _produce(campaign, receipt))
+    return campaign, record, record_path, space / "adjoint-capture.json"
 
 
 def test_dispatcher_payload_carries_every_consumer_binding(tmp_path, portable_spec):
     """Defect 1: the payload must name every binding the consumer CLI
     requires -- plan, prepared and adjoint paths+digests alongside the
     quantum, slice-manifest and output-root bindings."""
-    campaign, record, record_path, receipt_path = _bound_row(tmp_path, portable_spec)
+    campaign, record, record_path, receipt_path = _bound_row(tmp_path)
     inner = _payload(dispatch.quantum_argv(record, timeout_s=3600, record_path=record_path, output_root=campaign["root"]))
     assert inner[inner.index("--plan") + 1] == str(campaign["plan_path"])
     assert inner[inner.index("--plan-sha256") + 1] == campaign["plan_sha"]
@@ -207,19 +231,19 @@ def test_dispatcher_payload_carries_every_consumer_binding(tmp_path, portable_sp
 def test_quantum_sha256_binds_record_wire_bytes(tmp_path, portable_spec):
     """Defect 2: the consumer checks raw record file bytes first. The CLI
     must bind that wire digest; the canonical body check inside stays."""
-    campaign, record, record_path, receipt_path = _bound_row(tmp_path, portable_spec)
+    campaign, record, record_path, _ = _bound_row(tmp_path)
     inner = _payload(dispatch.quantum_argv(record, timeout_s=3600, record_path=record_path, output_root=campaign["root"]))
     assert inner[inner.index("--quantum-sha256") + 1] == _sha(record_path)
     assert _sha(record_path) != record["identity_sha256"]
 
 
-def test_writer_output_passes_matching_representation_checks(tmp_path, portable_spec):
+def test_writer_output_passes_matching_representation_checks(tmp_path):
     """Defect 3, under slice binding (PQ #993): the writer's pretty receipt
     is decoded, never hashed into a record, so its formatting cannot fail a
     gate. The record binds its slice, whose file is canonical JSON: the wire
     digest and the canonical digest are one value. Tampered slice bytes
     refuse; edited receipt content refuses at the dispatcher's proof gate."""
-    campaign, record, record_path, receipt_path = _bound_row(tmp_path, portable_spec)
+    _, record, record_path, receipt_path = _bound_row(tmp_path)
     slice_path = Path(record["adjoint"]["slice_path"])
     parsed = json.loads(receipt_path.read_text())
     expected = adjoint_slice_sha256(stage_a_slice(parsed, 0))
@@ -252,35 +276,22 @@ def test_consumer_verify_accepts_valid_pretty_receipt(tmp_path):
     """Defect 3 at the consumer: a record bound against the valid
     pretty-written receipt passes ``verify_quantum_identity``, which reads
     the record's slice file, never the receipt (PQ #993)."""
-    campaign = _campaign(tmp_path)
-    out = _produce(campaign)
-    space = tmp_path / "adjoint-space"
-    space.mkdir()
-    receipt = _receipt(campaign, out["derivation"]["checkpoints"])
-    write_adjoint_receipt(space, receipt)
-    receipt_path = space / "adjoint-capture.json"
-    bound = _produce(campaign, receipt=receipt)
-    record, record_path, _ = _publish_layer_000(tmp_path, bound)
+    campaign, record, record_path, receipt_path = _bound_row(tmp_path)
     slice_path = Path(record["adjoint"]["slice_path"])
-    found, loaded, _record_bytes = quantum.verify_quantum_identity(
+    binding = dict(
         quantum_path=record_path, quantum_sha256=_sha(record_path),
         plan_path=campaign["plan_path"], plan_sha256=campaign["plan_sha"],
-        prepared_path=campaign["prepared_path"],
-        prepared_sha256=campaign["prepared_sha"],
-        adjoint_path=slice_path, adjoint_sha256=_sha(slice_path),
+        prepared_path=campaign["prepared_path"], prepared_sha256=campaign["prepared_sha"],
         output_root=campaign["root"])
+    found, loaded, _record_bytes = quantum.verify_quantum_identity(
+        **binding, adjoint_path=slice_path, adjoint_sha256=_sha(slice_path))
     assert found["quantum_id"] == "layer-000"
     assert loaded == stage_a_slice(json.loads(receipt_path.read_text()), 0)
     assert adjoint_slice_sha256(loaded) == record["adjoint"]["slice_sha256"]
     # The whole receipt is not a slice: naming it refuses.
     with pytest.raises(quantum.QuantumIdentityRefused):
         quantum.verify_quantum_identity(
-            quantum_path=record_path, quantum_sha256=_sha(record_path),
-            plan_path=campaign["plan_path"], plan_sha256=campaign["plan_sha"],
-            prepared_path=campaign["prepared_path"],
-            prepared_sha256=campaign["prepared_sha"],
-            adjoint_path=receipt_path, adjoint_sha256=_sha(receipt_path),
-            output_root=campaign["root"])
+            **binding, adjoint_path=receipt_path, adjoint_sha256=_sha(receipt_path))
 
 
 def test_consumer_parser_and_verify_drive_the_dispatched_row(tmp_path, portable_spec,
@@ -288,7 +299,7 @@ def test_consumer_parser_and_verify_drive_the_dispatched_row(tmp_path, portable_
     """End to end through the real consumer parser and identity gates; only
     the GPU body is stubbed, after every binding passes."""
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
-    campaign, record, record_path, receipt_path = _bound_row(tmp_path, portable_spec)
+    campaign, record, record_path, _ = _bound_row(tmp_path)
     inner = _payload(dispatch.quantum_argv(record, timeout_s=3600, record_path=record_path, output_root=campaign["root"]))
     args = quantum.build_parser().parse_args(inner[3:])
     assert args.data_manifest_sha256 == record["read_set"]["manifest_sha256"]
@@ -316,16 +327,9 @@ def test_here_rooted_records_refuse_against_the_plan_root(tmp_path):
     not the plan's output root refuse at the consumer's root check -- the
     shape the live doubled `layer-quanta/layer-quanta` records have."""
     campaign = _campaign(tmp_path)
-    space = tmp_path / "adjoint-space"
-    space.mkdir()
-    first = _produce(campaign)
-    receipt = _receipt(campaign, first["derivation"]["checkpoints"])
-    write_adjoint_receipt(space, receipt)
-    receipt_path = space / "adjoint-capture.json"
     # Produced exactly as the live records were: bound to the receipt, but
     # rooted at the wrong tree (the binder's HERE, not the plan root).
-    wrong = _produce(campaign, receipt=receipt,
-                     output_root=str(tmp_path / "wrong-root"))
+    wrong = _produce(campaign, _receipt(campaign), output_root=tmp_path / "wrong-root")
     record = next(r for r in wrong["records"] if r["quantum_id"] == "layer-000")
     record_path = tmp_path / "records" / "layer-000.json"
     record_path.parent.mkdir(parents=True)
@@ -399,9 +403,8 @@ def test_regenerate_writes_new_roots_and_binds_receipt(tmp_path):
                               "--check-only"]) == 0
     # Gate 2: binding re-seals every record against the receipt.
     space = tmp_path / "adjoint-space"
-    space.mkdir()
-    first = _produce(campaign)
-    receipt = _receipt(campaign, first["derivation"]["checkpoints"])
+    receipt = _receipt(campaign)
+    _check_stride(receipt, json.loads((out / "derivation.json").read_text())["checkpoints"])
     write_adjoint_receipt(space, receipt)
     bound_out = tmp_path / "bound"
     assert regen.main(base + ["--output-root", str(campaign["root"]),

@@ -1,7 +1,9 @@
 """The fleet provisioner reads the same pin CI does, and checks bytes not versions."""
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -102,7 +104,7 @@ def test_an_interpreter_without_tessera_names_the_import_that_failed(tmp_path):
     assert "tessera" in absent
 
 
-def test_check_only_refuses_an_interpreter_that_is_not_on_the_pin(tmp_path):
+def test_check_only_refuses_an_interpreter_that_is_not_on_the_pin(tmp_path, tessera_clone):
     """Refusing is the useful answer: a green suite on stale bytes is the bug.
 
     Run as a subprocess against a synthetic pin rather than the repository's
@@ -112,11 +114,9 @@ def test_check_only_refuses_an_interpreter_that_is_not_on_the_pin(tmp_path):
     static version ``0.1.0``, so a version comparison would have called it
     correct.
     """
-    import hashlib
-
-    clone, old, new = _git_clone_with_two_commits(tmp_path)
-    pin = _pin_module(tmp_path, new, hashlib.sha256(CONTRACT).hexdigest())
-    python = _venv_with_tessera(tmp_path, "venv-stale", "VERSION = 1\n")
+    clone, new = tessera_clone
+    pin = _pin_module(tmp_path, new, CONTRACT_SHA)
+    python = _venv_with_tessera(tmp_path, "VERSION = 1\n")
     # --check-only reads a source that already verifies and writes none, so
     # the source is published first, the way a provisioning run leaves it.
     _load().materialise(new, clone, tmp_path / "pins")
@@ -169,7 +169,7 @@ def test_a_cached_tree_without_a_manifest_is_not_trusted(tmp_path):
     assert "not a Tessera clone" in str(excinfo.value)
 
 
-def test_a_verified_cached_tree_is_reused_without_a_clone(tmp_path):
+def test_a_verified_cached_tree_is_reused_without_a_clone(tmp_path, tessera_clone):
     """And a tree that does verify is still reused, which is the point of it.
 
     A worker with no Tessera checkout has to be able to install from the
@@ -177,7 +177,7 @@ def test_a_verified_cached_tree_is_reused_without_a_clone(tmp_path):
     exists to remove.
     """
     mod = _load()
-    clone, old, new = _git_clone_with_two_commits(tmp_path)
+    clone, new = tessera_clone
     pins = tmp_path / "pins"
     first = mod.materialise(new, clone, pins)
     assert (first / mod.MANIFEST).exists()
@@ -220,6 +220,7 @@ def _pin_module(tmp_path: Path, commit: str, contract_sha: str) -> Path:
 
 
 CONTRACT = b'{"schema": "tessera.runtime_contract.v1", "executes": []}\n'
+CONTRACT_SHA = hashlib.sha256(CONTRACT).hexdigest()
 
 
 #: The real tree's build config excludes its own tooling subpackage from what
@@ -244,58 +245,55 @@ exclude = ["tessera._dev*"]
 "tessera.serving" = ["runtime_contract.json"]
 """
 
-#: What a wheel leaves out of ``src/tessera``, as relative paths.
-NOT_INSTALLED = ("_dev",)
+
+def _tessera_package(package: Path, encoder_body: str) -> None:
+    serving = package / "serving"
+    serving.mkdir(parents=True, exist_ok=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (serving / "__init__.py").write_text("", encoding="utf-8")
+    (serving / "runtime_contract.json").write_bytes(CONTRACT)
+    (package / "encode.py").write_text(encoder_body, encoding="utf-8")
 
 
 def _tessera_tree(root: Path, encoder_body: str) -> None:
-    """A minimal tree shaped like Tessera's: contract under the package.
-
-    Including the halves that make source and install differ: a build config
-    that excludes ``tessera._dev``, and a ``_dev`` subpackage for it to
-    exclude.
-    """
-    pkg = root / "src" / "tessera" / "serving"
-    pkg.mkdir(parents=True, exist_ok=True)
+    package = root / "src" / "tessera"
+    _tessera_package(package, encoder_body)
     (root / "pyproject.toml").write_text(PYPROJECT, encoding="utf-8")
-    (root / "src" / "tessera" / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "runtime_contract.json").write_bytes(CONTRACT)
-    (root / "src" / "tessera" / "encode.py").write_text(encoder_body,
-                                                        encoding="utf-8")
-    dev = root / "src" / "tessera" / "_dev"
+    dev = package / "_dev"
     dev.mkdir(parents=True, exist_ok=True)
     (dev / "__init__.py").write_text("", encoding="utf-8")
     (dev / "tooling.py").write_text("# repository tooling, not shipped\n",
                                     encoding="utf-8")
 
 
-def _git_clone_with_two_commits(tmp_path: Path) -> tuple[Path, str, str]:
+@pytest.fixture(scope="module")
+def tessera_source(tmp_path_factory):
     """A clone whose second commit changes the encoder and not the contract."""
-    clone = tmp_path / "tessera-clone"
-    clone.mkdir()
-    run = lambda *a: subprocess.run(["git", "-C", str(clone), *a], check=True,
-                                    capture_output=True)
-    subprocess.run(["git", "init", "-q", str(clone)], check=True,
-                   capture_output=True)
+    clone = tmp_path_factory.mktemp("tessera-source")
+
+    def run(*args):
+        return subprocess.run(["git", "-C", str(clone), *args], check=True,
+                              capture_output=True, text=True)
+
+    run("init", "-q")
     run("config", "user.email", "t@example.invalid")
     run("config", "user.name", "t")
     _tessera_tree(clone, "VERSION = 1\n")
     run("add", "-A")
     run("commit", "-q", "-m", "old encoder")
-    old = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"],
-                         check=True, capture_output=True,
-                         text=True).stdout.strip()
     _tessera_tree(clone, "VERSION = 2\n")          # contract byte-identical
     run("add", "-A")
     run("commit", "-q", "-m", "new encoder, same contract")
-    new = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"],
-                         check=True, capture_output=True,
-                         text=True).stdout.strip()
-    return clone, old, new
+    return clone, run("rev-parse", "HEAD").stdout.strip()
 
 
-def _venv_with_tessera(tmp_path: Path, name: str, encoder_body: str) -> Path:
+@pytest.fixture
+def tessera_clone(tmp_path, tessera_source):
+    source, commit = tessera_source
+    return shutil.copytree(source, tmp_path / "tessera-clone"), commit
+
+
+def _venv_with_tessera(tmp_path: Path, encoder_body: str) -> Path:
     """A real interpreter carrying a Tessera-shaped package in site-packages.
 
     Placed rather than pip-installed: the regression is about what the tool
@@ -305,28 +303,20 @@ def _venv_with_tessera(tmp_path: Path, name: str, encoder_body: str) -> Path:
     import sysconfig
     import venv
 
-    env = tmp_path / name
+    env = tmp_path / "venv"
     venv.create(env, with_pip=False)
     site = env / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
     if not site.exists():                       # non-posix_prefix layouts
         site = Path(sysconfig.get_paths()["purelib"].replace(
             sys.prefix, str(env)))
         site.mkdir(parents=True, exist_ok=True)
-    _tessera_tree(env / "staging", encoder_body)
-    import shutil
-    shutil.copytree(env / "staging" / "src" / "tessera", site / "tessera")
-    # A wheel does not carry what the build config excludes.  Copying the
-    # whole source directory is the shape that hid the defect below.
-    for rel in NOT_INSTALLED:
-        shutil.rmtree(site / "tessera" / rel)
+    _tessera_package(site / "tessera", encoder_body)
     return env / "bin" / "python"
 
 
 def test_installed_identity_reads_contract_without_initializing_serving(tmp_path):
-    import hashlib
-
     mod = _load()
-    python = _venv_with_tessera(tmp_path, "metadata-only", "VERSION = 1\n")
+    python = _venv_with_tessera(tmp_path, "VERSION = 1\n")
     serving_init, = python.parent.parent.glob(
         "lib/python*/site-packages/tessera/serving/__init__.py")
     serving_init.write_text(
@@ -336,11 +326,11 @@ def test_installed_identity_reads_contract_without_initializing_serving(tmp_path
     found, absent = mod.installed_identity(str(python))
 
     assert absent is None
-    assert found["contract_sha256"] == hashlib.sha256(CONTRACT).hexdigest()
+    assert found["contract_sha256"] == CONTRACT_SHA
     assert found["package_files"] > 0
 
 
-def test_same_contract_with_older_source_is_not_already_the_reviewed_bytes(tmp_path):
+def test_same_contract_with_older_source_is_not_already_the_reviewed_bytes(tmp_path, tessera_clone):
     """The regression root found: a re-pin that only moves code is a no-op.
 
     The interpreter carries the OLD encoder under the SAME contract bytes the
@@ -348,11 +338,9 @@ def test_same_contract_with_older_source_is_not_already_the_reviewed_bytes(tmp_p
     is, and it is the entire content of the re-pin.
     """
     mod = _load()
-    clone, old, new = _git_clone_with_two_commits(tmp_path)
-    import hashlib
-    contract_sha = hashlib.sha256(CONTRACT).hexdigest()
-    pin = _pin_module(tmp_path, new, contract_sha)
-    python = _venv_with_tessera(tmp_path, "venv-old", "VERSION = 1\n")
+    clone, new = tessera_clone
+    pin = _pin_module(tmp_path, new, CONTRACT_SHA)
+    python = _venv_with_tessera(tmp_path, "VERSION = 1\n")
     mod.materialise(new, clone, tmp_path / "pins")   # --check-only only reads
 
     rc = mod.main(["--python", str(python), "--pin-source", str(pin),
@@ -361,13 +349,12 @@ def test_same_contract_with_older_source_is_not_already_the_reviewed_bytes(tmp_p
     assert rc != 0, "an interpreter on the wrong source must not report clean"
 
 
-def test_the_matching_source_is_reported_clean(tmp_path):
+def test_the_matching_source_is_reported_clean(tmp_path, tessera_clone):
     """And the other direction, so the check above is not vacuously red."""
     mod = _load()
-    clone, old, new = _git_clone_with_two_commits(tmp_path)
-    import hashlib
-    pin = _pin_module(tmp_path, new, hashlib.sha256(CONTRACT).hexdigest())
-    python = _venv_with_tessera(tmp_path, "venv-new", "VERSION = 2\n")
+    clone, new = tessera_clone
+    pin = _pin_module(tmp_path, new, CONTRACT_SHA)
+    python = _venv_with_tessera(tmp_path, "VERSION = 2\n")
     mod.materialise(new, clone, tmp_path / "pins")
 
     rc = mod.main(["--python", str(python), "--pin-source", str(pin),
@@ -376,7 +363,7 @@ def test_the_matching_source_is_reported_clean(tmp_path):
     assert rc == 0
 
 
-def test_a_truncated_cached_tree_is_not_reused(tmp_path):
+def test_a_truncated_cached_tree_is_not_reused(tmp_path, tessera_clone):
     """``materialise`` trusted a directory name and one marker file.
 
     A tree left half-extracted by an interrupted tar, or edited afterwards,
@@ -385,7 +372,7 @@ def test_a_truncated_cached_tree_is_not_reused(tmp_path):
     label, which is the failure the pin exists to prevent.
     """
     mod = _load()
-    clone, old, new = _git_clone_with_two_commits(tmp_path)
+    clone, new = tessera_clone
     pins = tmp_path / "pins"
 
     first = mod.materialise(new, clone, pins)
@@ -397,10 +384,10 @@ def test_a_truncated_cached_tree_is_not_reused(tmp_path):
         "a cached tree missing a file must be repaired, not reused"
 
 
-def test_a_tampered_cached_tree_is_not_reused(tmp_path):
+def test_a_tampered_cached_tree_is_not_reused(tmp_path, tessera_clone):
     """Same rule for a tree whose bytes were changed rather than removed."""
     mod = _load()
-    clone, old, new = _git_clone_with_two_commits(tmp_path)
+    clone, new = tessera_clone
     pins = tmp_path / "pins"
 
     first = mod.materialise(new, clone, pins)
@@ -410,7 +397,7 @@ def test_a_tampered_cached_tree_is_not_reused(tmp_path):
         "a cached tree whose bytes moved must be repaired, not reused"
 
 
-def test_a_subpackage_the_build_excludes_is_not_expected_in_the_install(tmp_path):
+def test_a_subpackage_the_build_excludes_is_not_expected_in_the_install(tmp_path, tessera_clone):
     """A digest over the whole source tree can never match a real install.
 
     The pinned tree's own build config excludes ``tessera._dev`` from what a
@@ -425,10 +412,9 @@ def test_a_subpackage_the_build_excludes_is_not_expected_in_the_install(tmp_path
     known here.
     """
     mod = _load()
-    clone, old, new = _git_clone_with_two_commits(tmp_path)
-    import hashlib
-    pin = _pin_module(tmp_path, new, hashlib.sha256(CONTRACT).hexdigest())
-    python = _venv_with_tessera(tmp_path, "venv-wheel-shaped", "VERSION = 2\n")
+    clone, new = tessera_clone
+    pin = _pin_module(tmp_path, new, CONTRACT_SHA)
+    python = _venv_with_tessera(tmp_path, "VERSION = 2\n")
     mod.materialise(new, clone, tmp_path / "pins")
 
     rc = mod.main(["--python", str(python), "--pin-source", str(pin),
@@ -440,7 +426,7 @@ def test_a_subpackage_the_build_excludes_is_not_expected_in_the_install(tmp_path
     )
 
 
-def test_check_only_does_not_write_into_the_pins_root(tmp_path):
+def test_check_only_does_not_write_into_the_pins_root(tmp_path, tessera_clone):
     """``--check-only`` reports; it does not repair.
 
     The pins root is shared across the fleet and the flag's whole contract is
@@ -449,10 +435,9 @@ def test_check_only_does_not_write_into_the_pins_root(tmp_path):
     would find a tree laid down by it.
     """
     mod = _load()
-    clone, old, new = _git_clone_with_two_commits(tmp_path)
-    import hashlib
-    pin = _pin_module(tmp_path, new, hashlib.sha256(CONTRACT).hexdigest())
-    python = _venv_with_tessera(tmp_path, "venv-ro", "VERSION = 2\n")
+    clone, new = tessera_clone
+    pin = _pin_module(tmp_path, new, CONTRACT_SHA)
+    python = _venv_with_tessera(tmp_path, "VERSION = 2\n")
     pins = tmp_path / "pins"
     pins.mkdir()
 
@@ -467,7 +452,7 @@ def test_check_only_does_not_write_into_the_pins_root(tmp_path):
         "cannot report clean")
 
 
-def test_a_cached_tree_that_fails_its_manifest_is_kept_not_deleted(tmp_path):
+def test_a_cached_tree_that_fails_its_manifest_is_kept_not_deleted(tmp_path, tessera_clone):
     """A tree that does not verify is evidence, and evidence is not deleted.
 
     Whatever edited or truncated it is unexplained, and the bytes are the only
@@ -476,7 +461,7 @@ def test_a_cached_tree_that_fails_its_manifest_is_kept_not_deleted(tmp_path):
     everyone.
     """
     mod = _load()
-    clone, old, new = _git_clone_with_two_commits(tmp_path)
+    clone, new = tessera_clone
     pins = tmp_path / "pins"
 
     first = mod.materialise(new, clone, pins)
@@ -492,7 +477,7 @@ def test_a_cached_tree_that_fails_its_manifest_is_kept_not_deleted(tmp_path):
         "of what wrote to a shared pins root")
 
 
-def test_an_unmanifested_tree_matching_the_commit_is_attested_not_replaced(tmp_path):
+def test_an_unmanifested_tree_matching_the_commit_is_attested_not_replaced(tmp_path, tessera_clone):
     """Bytes that already are the commit do not need to be written again.
 
     A tree written before manifests existed may already match its commit.
@@ -500,7 +485,7 @@ def test_an_unmanifested_tree_matching_the_commit_is_attested_not_replaced(tmp_p
     be reading; compare against a fresh ``git archive`` and attest in place.
     """
     mod = _load()
-    clone, old, new = _git_clone_with_two_commits(tmp_path)
+    clone, new = tessera_clone
     pins = tmp_path / "pins"
 
     laid = mod.materialise(new, clone, pins)
@@ -517,7 +502,7 @@ def test_an_unmanifested_tree_matching_the_commit_is_attested_not_replaced(tmp_p
     assert (laid / mod.MANIFEST).exists(), "and the manifest was not written"
 
 
-def test_the_install_does_not_run_inside_the_frozen_tree(tmp_path, monkeypatch):
+def test_the_install_does_not_run_inside_the_frozen_tree(tmp_path, monkeypatch, tessera_clone):
     """``pip install <dir>`` writes ``*.egg-info`` into the directory it builds.
 
     Pointed at the pinned tree that lands inside the tree, so the manifest
@@ -526,10 +511,9 @@ def test_the_install_does_not_run_inside_the_frozen_tree(tmp_path, monkeypatch):
     an input.
     """
     mod = _load()
-    clone, old, new = _git_clone_with_two_commits(tmp_path)
-    import hashlib
-    pin = _pin_module(tmp_path, new, hashlib.sha256(CONTRACT).hexdigest())
-    python = _venv_with_tessera(tmp_path, "venv-stale", "VERSION = 1\n")
+    clone, new = tessera_clone
+    pin = _pin_module(tmp_path, new, CONTRACT_SHA)
+    python = _venv_with_tessera(tmp_path, "VERSION = 1\n")
     pins = tmp_path / "pins"
 
     seen: list[list[str]] = []
@@ -566,7 +550,7 @@ def test_the_install_does_not_run_inside_the_frozen_tree(tmp_path, monkeypatch):
 
 
 def test_a_failure_attesting_the_replacement_leaves_the_old_tree_in_place(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, tessera_clone):
     """The repair opens a window where the path is absent; it opens it late.
 
     Replacing a wrong tree is two renames, and between them the pinned path
@@ -577,7 +561,7 @@ def test_a_failure_attesting_the_replacement_leaves_the_old_tree_in_place(
     path gone with a repair that never finished.
     """
     mod = _load()
-    clone, old, new = _git_clone_with_two_commits(tmp_path)
+    clone, new = tessera_clone
     pins = tmp_path / "pins"
 
     target = mod.materialise(new, clone, pins)
