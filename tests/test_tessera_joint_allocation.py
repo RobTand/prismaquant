@@ -19,24 +19,23 @@ def fixture(names=None):
     fmt = 'TESSERA_E4M3_K1_R1024'
     names = names or ['model.layers.0.mlp.down_proj', 'model.layers.1.mlp.down_proj']
     costs, verified, cells, units = {}, {}, {}, {}
+    source = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    canonical_source, stored_source = _cb_cache_tensor_identity(source), tensor_identity(source)
+
+    def probe_context(probe):
+        probe.update(calibration_shape=[2, 4], calibration_dtype='torch.int64')
+        probe['source_model']['source'] = '/fixture/model'
+
     for name in names:
-        row = _row(name, [1., -2., 3., -4.], fmt=fmt)
-        bf16 = _row(name, [0., 0., 0., 0.], fmt='BF16')
-        bf16 = _rebuild(bf16, operator_change=lambda op: op.update(rendered_weight=copy.deepcopy(op['source_weight'])))
-        def probe_context(probe):
-            probe.update(calibration_shape=[2, 4], calibration_dtype='torch.int64')
-            probe['source_model']['source'] = '/fixture/model'
-        row = _rebuild(row, probe_change=probe_context)
-        bf16 = _rebuild(bf16, probe_change=probe_context)
-        source = torch.arange(4, dtype=torch.float32).reshape(2, 2)
-        canonical_source = _cb_cache_tensor_identity(source)
-        row = _rebuild(row, operator_change=lambda op: op.update(source_weight=canonical_source))
-        bf16 = _rebuild(bf16, operator_change=lambda op: op.update(
-            source_weight=canonical_source, rendered_weight=canonical_source))
+        row = _rebuild(_row(name, [1., -2., 3., -4.], fmt=fmt), probe_change=probe_context,
+                       operator_change=lambda op: op.update(source_weight=copy.deepcopy(canonical_source)))
+        bf16 = _rebuild(_row(name, [0., 0., 0., 0.], fmt='BF16'), probe_change=probe_context,
+                        operator_change=lambda op: op.update(source_weight=copy.deepcopy(canonical_source),
+                                                             rendered_weight=copy.deepcopy(canonical_source)))
         costs[name] = {fmt: row, 'BF16': bf16}
         op = row['joint_operator_identity']
         record = {'blob_sha256': 'a'*64, 'identity': {'unit': name,
-                  'source': tensor_identity(source)}}
+                  'source': copy.deepcopy(stored_source)}}
         # These two owner-defined hashes cover the same tensor with different
         # grammars: raw values versus dtype/shape prefix plus raw values.
         assert record['identity']['source']['sha256'] != canonical_source['content_sha256']

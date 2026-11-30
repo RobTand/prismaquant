@@ -1,31 +1,10 @@
-"""NVFP4 and NVFP4A16 are ONE serialization and must render identically.
+"""Both activation contracts use the same activation-aware weight render.
 
-WHY
----
-The two formats ship the same bytes: identical packed 4-bit weights, identical
-group scales, identical per-tensor global scale. They differ only in whether the
-exported config group declares ``input_activations``, which vLLM reads at LOAD
-time to choose W4A4 (CUTLASS) or W4A16 (Marlin). Nothing about the weight plane
-differs.
-
-The render gate was literally ``fmt == "NVFP4"``, so NVFP4A16 fell through to
-the registry RTN path and got weights that had never seen GPTQ, static_act_order
-or JSO -- measured max|diff| 0.0217 on a 512x1024 Linear. Two consequences, both
-bad:
-
-  * An A16-vs-A4 A/B would have measured the RENDERING difference, not the
-    activation contract. That is a rendering confound (principle 8), the same
-    class of error that made the grouped-KL and staged-render results invert.
-  * It silently biased the allocator AGAINST A16, because A16 looked worse on
-    the weight plane for a reason that had nothing to do with activations.
-
-So this is not a performance tidy-up; it is what makes the activation axis a
-free and honest choice, and what lets ONE production cache entry serve both
-contracts.
-
-The second test is the one that stops a lazy fix: making both formats render
-RTN would also make them equal, and would be a silent quality regression on the
-shipping NVFP4 path. Equality is necessary, not sufficient.
+The two formats serialize the same weights and scales. vLLM uses the
+NVFP4 config's input_activations to select W4A4 (CUTLASS) or W4A16 (Marlin).
+When A16 fell through to RTN, its weights differed by up to 0.0217 on a
+512x1024 linear. That difference biased the allocator and confounded A/B
+comparisons of the activation contracts.
 """
 from __future__ import annotations
 
@@ -47,10 +26,10 @@ LEVERS = {"gptq": True, "static_act_order": True, "joint_scale_opt": True,
           "nvfp4_scale_rule": "joint_mse", "scale_sweep": False}
 
 
-def _fixture(o=512, i=1024):
-    torch.manual_seed(0)
-    w = torch.randn(o, i, device="cuda", dtype=torch.bfloat16) * 0.02
-    acts = {QNAME: torch.randn(128, i, device="cuda", dtype=torch.float32)}
+def _inputs():
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    w = torch.randn(512, 1024, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.02
+    acts = {QNAME: torch.randn(128, 1024, device="cuda", dtype=torch.float32, generator=generator)}
     return w, acts
 
 
@@ -59,10 +38,16 @@ def _render(w, acts, fmt):
         w, fmt, qname=QNAME, activations=acts, levers=LEVERS)
 
 
-def test_a16_renders_bit_identically_to_nvfp4():
-    w, acts = _fixture()
+@pytest.fixture(scope="module")
+def a16_render():
+    w, acts = _inputs()
+    return _render(w, acts, "NVFP4A16")
+
+
+def test_a16_renders_bit_identically_to_nvfp4(a16_render):
+    w, acts = _inputs()
     a = _render(w, acts, "NVFP4")
-    b = _render(w, acts, "NVFP4A16")
+    b = a16_render
     assert torch.equal(a, b), (
         "NVFP4 and NVFP4A16 are the same weight artifact; a difference here "
         "means an A16-vs-A4 comparison would measure the render, not the "
@@ -70,15 +55,10 @@ def test_a16_renders_bit_identically_to_nvfp4():
         f"{(a.float() - b.float()).abs().max().item():.4g})")
 
 
-def test_the_shared_render_is_the_activation_aware_one():
-    """Equality must come from BOTH getting GPTQ+JSO, not both getting RTN.
-
-    Making the two formats agree by dropping NVFP4 to the registry RTN path
-    would satisfy the test above while silently regressing the shipping NVFP4
-    render. This pins the direction of the fix.
-    """
-    w, acts = _fixture()
-    rendered = _render(w, acts, "NVFP4A16")
+def test_the_shared_render_is_the_activation_aware_one(a16_render):
+    """GPTQ and JSO must change the result from plain RTN."""
+    w, _ = _inputs()
+    rendered = a16_render
     rtn = fr.get_format("NVFP4").quantize_dequantize(w)
     assert not torch.equal(rendered, rtn), (
         "NVFP4A16 rendered identically to plain RTN -- the activation-aware "
