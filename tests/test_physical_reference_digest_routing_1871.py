@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 import prismaquant.artifact_collection as records
-import prismaquant.cost_streaming as streamed
 from prismaquant import streamed_boundary_artifacts as streamed_boundaries
 
 _SCHEMA = "fixture.physical.é.v1"
