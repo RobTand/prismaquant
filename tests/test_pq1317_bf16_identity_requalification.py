@@ -57,25 +57,24 @@ def record_for(nodeid, measurements):
             "assertions": [{"numerical": measurement} for measurement in measurements]}
 
 
+def synthetic_cuda_record(nodeid):
+    """Make a fabricated CUDA record for the merge gate."""
+    measurements = [{
+        "schema": oracle.SCHEMA, "nodeid": nodeid, "line": 1,
+        "orig": f"bool((({actual}.float() - {reference}).abs() <= bound).all())",
+        "actual": actual, "reference": reference, "bound": "bound",
+        "shape": [m, 64], "numel": m * 64, "device": "cuda:3",
+        "actual_dtype": "torch.bfloat16", "reference_dtype": "torch.float32",
+        "bound_dtype": "torch.float64", "finite": True,
+        "max_abs_error": 0.125, "mean_abs_error": 0.125 / (m * 64),
+        "bound_min": 0.2, "bound_max": 0.25, "max_violation": 0.125 - 0.2,
+        "violation_count": 0,
+    } for actual, reference, m in oracle.EXPECTED_COMPARISONS[nodeid]]
+    return record_for(nodeid, measurements)
+
+
 def synthetic_cuda_records():
-    """Fabricated merge fixtures. No CPU measurement is relabelled as GPU proof."""
-    records = []
-    for nodeid, comparisons in oracle.EXPECTED_COMPARISONS.items():
-        measurements = []
-        for actual, reference, m in comparisons:
-            measurements.append({
-                "schema": oracle.SCHEMA, "nodeid": nodeid, "line": 1,
-                "orig": f"bool((({actual}.float() - {reference}).abs() <= bound).all())",
-                "actual": actual, "reference": reference, "bound": "bound",
-                "shape": [m, 64], "numel": m * 64, "device": "cuda:3",
-                "actual_dtype": "torch.bfloat16", "reference_dtype": "torch.float32",
-                "bound_dtype": "torch.float64", "finite": True,
-                "max_abs_error": 0.125, "mean_abs_error": 0.125 / (m * 64),
-                "bound_min": 0.2, "bound_max": 0.25, "max_violation": 0.125 - 0.2,
-                "violation_count": 0,
-            })
-        records.append(record_for(nodeid, measurements))
-    return records
+    return [synthetic_cuda_record(nodeid) for nodeid in oracle.EXPECTED_COMPARISONS]
 
 
 def test_retention_scope_is_19_nodes_23_comparisons_in_current_roster():
@@ -239,7 +238,7 @@ def test_gate_refuses_absent_or_incomplete_required_evidence(problem):
     ("violation_count", 1), ("violation_count", False),
 ])
 def test_gate_rejects_invalid_or_nonfinite_numerical_fields(field, value):
-    record = synthetic_cuda_records()[0]
+    record = synthetic_cuda_record(SINGLE_NODE)
     record["assertions"][0]["numerical"][field] = value
     assert oracle.bf16_oracle_errors([record], [record["nodeid"]])
 
@@ -247,14 +246,13 @@ def test_gate_rejects_invalid_or_nonfinite_numerical_fields(field, value):
 @pytest.mark.parametrize("field", ["max_abs_error", "mean_abs_error", "bound_min", "bound_max",
                                    "max_violation", "violation_count", "finite", "device", "shape"])
 def test_gate_requires_each_numerical_evidence_field(field):
-    record = synthetic_cuda_records()[0]
+    record = synthetic_cuda_record(SINGLE_NODE)
     del record["assertions"][0]["numerical"][field]
     assert oracle.bf16_oracle_errors([record], [record["nodeid"]])
 
 
 def test_gate_does_not_infer_expected_nodes_from_observed_records():
     assert len(oracle.bf16_oracle_errors([], oracle.EXPECTED_COMPARISONS)) == 19
-    record = synthetic_cuda_records()[0]
-    nodeid = record["nodeid"]
+    record = synthetic_cuda_record(SINGLE_NODE)
     record["assertions"] = [{"numerical": None}]
-    assert oracle.bf16_oracle_errors([record], [nodeid])
+    assert oracle.bf16_oracle_errors([record], [SINGLE_NODE])
