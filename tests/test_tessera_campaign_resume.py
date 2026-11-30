@@ -20,7 +20,7 @@ UNIT = "model.layers.0.proj"
 
 
 def _main_fixture(monkeypatch, tmp_path, *, priced=False, unit=UNIT,
-                  format_name="TESSERA_E4M3_K1_R1024", profile=None):
+                  format_name="TESSERA_E4M3_K1_R1024", profile=None, out_features=8):
     from prismaquant import model_profiles, tessera_campaign, tessera_render
     from prismaquant.model_profiles import DefaultProfile
     model = torch.nn.Module()
@@ -31,7 +31,7 @@ def _main_fixture(monkeypatch, tmp_path, *, priced=False, unit=UNIT,
     for component in path[:-1]:
         setattr(owner, component, torch.nn.Module())
         owner = getattr(owner, component)
-    linear = torch.nn.Linear(256, 8, bias=False, dtype=torch.bfloat16)
+    linear = torch.nn.Linear(256, out_features, bias=False, dtype=torch.bfloat16)
     setattr(owner, path[-1], linear)
     with torch.no_grad():
         linear.weight.copy_(

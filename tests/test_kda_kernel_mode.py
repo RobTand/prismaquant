@@ -211,16 +211,20 @@ def admit_fixture_kernel(monkeypatch, calls, *, entry=None, identity=None):
 def glm(monkeypatch):
     """KDA attention on ``glm.kda_layers`` of every tiny fixture model built from here on."""
     calls = install_fixture_kernel(monkeypatch)
-    init = tiny._DenseTinyLM.__init__
+    fixture = runtime.fixture
 
-    def with_kda(self, *args, **kwargs):
-        init(self, *args, **kwargs)
-        for index, layer in enumerate(self.model.layers):
+    def run_kda(layer, _inputs, hidden):
+        return layer.kda(hidden)
+
+    def with_kda(*args, **kwargs):
+        model, context, runner, cache = fixture(*args, **kwargs)
+        for index, layer in enumerate(runner.layers):
             if index in calls.kda_layers:
-                layer.kda = FakeKdaAttention()
+                layer.kda = FakeKdaAttention().train(layer.training)
+                layer.register_forward_hook(run_kda)
+        return model, context, runner, cache
 
-    monkeypatch.setattr(tiny._DenseTinyLM, "__init__", with_kda)
-    attach_kda(monkeypatch, tiny._DenseLayer)
+    monkeypatch.setattr(runtime, "fixture", with_kda)
     track_core(monkeypatch, runtime, calls)
     return calls
 
@@ -232,9 +236,8 @@ def _campaign(tmp_path, monkeypatch, *, fusion=False):
     """Prepare the render files and capture the real Stage A receipt."""
     provenance = runtime.aura_provenance
     monkeypatch.setattr(provenance, "checkpoint_git_commit", lambda: "1" * 40)
-    model, context, runner, cache = runtime.fixture(layers=5)
-    context.settle_prefetch_layers = lambda layers: None
-    cache, proofs = runtime._prepared_cache(model, context, runner, cache, tmp_path / "shared")
+    runner, cache = runtime._stage_a(tmp_path, monkeypatch, layers=5)
+    cache, proofs = runtime._prepared_cache(runner.model, runner.context, runner, cache, tmp_path / "shared")
     execution = runtime._execution(tmp_path)
     if fusion:
         execution["boundary_storage"]["max_resident_bytes"] = 2 * (1 + N_PROBES) * 256 + 256
