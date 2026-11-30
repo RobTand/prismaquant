@@ -33,14 +33,11 @@ GPU tests initialized cuBLAS with first.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-
-os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-
-import re
 
 import pytest
 import torch
