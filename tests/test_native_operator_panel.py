@@ -154,7 +154,7 @@ def receipt_fixture(joined, complete=False, cost_sha256="4" * 64):
                "runtime": preflight["runtime"], "runtime_sha256": preflight["runtime_sha256"], "phases": phases,
                "resources": {"status": "complete_operator_bound" if complete else "incomplete", "resident_bytes": 64,
                              "trace_sha256": joint_identity_sha256(trace),
-                             "phases": {p: {"bound": copy.deepcopy(bound)} if complete else {}
+                             "phases": {p: {"bound": dict(bound)} if complete else {}
                                         for p in ("prefill", "decode")}}}
     return panel, receipt, trace
 
@@ -185,8 +185,7 @@ def test_receipt_rejects_altered_binding_or_unproved_resource_claim(joined, tmp_
     if mutation == "tolerance":
         receipt["phases"]["decode"]["numerics"]["atol"] *= 2
     elif mutation == "panel":
-        receipt["panel"] = copy.deepcopy(panel)
-        receipt["panel"]["cost_sha256"] = "0" * 64
+        receipt["panel"] = dict(panel, cost_sha256="0" * 64)
         receipt["panel_sha256"] = joint_identity_sha256(receipt["panel"])
     elif mutation == "native_unknown":
         receipt["resources"]["phases"]["decode"]["bound"]["external_native_peak_bytes"] = None
@@ -302,7 +301,7 @@ def test_an_additive_preflight_field_freezes_the_same_execution(joined):
 
 @pytest.mark.parametrize("where", ["preflight", "operator", "runtime", "execution"])
 def test_a_must_understand_preflight_field_is_refused(joined, where):
-    inputs, preflight, row = copy.deepcopy(joined)
+    inputs, preflight, row = joined
     target = {"preflight": preflight, "operator": preflight["operator"],
               "runtime": preflight["runtime"], "execution": preflight["runtime"]["execution"]}[where]
     target["new_axis"] = 1
@@ -313,7 +312,7 @@ def test_a_must_understand_preflight_field_is_refused(joined, where):
 
 
 def test_a_missing_consumed_preflight_field_is_a_refusal_not_a_key_error(joined):
-    inputs, preflight, row = copy.deepcopy(joined)
+    inputs, preflight, row = joined
     del preflight["operator"]["scheme"]
     with pytest.raises(ValueError, match="missing field"):
         freeze_native_panel(inputs, preflight, row, cost_sha256="4" * 64)
@@ -333,8 +332,6 @@ def test_an_additive_receipt_field_gives_the_same_observation(joined, tmp_path):
     base_sha = write(path, receipt)
     base = consume_native_receipt(path, expected_sha256=base_sha,
                                   expected_panel=panel, memory_trace_path=trace_path)
-    receipt = copy.deepcopy(receipt)
-    receipt["operator"] = copy.deepcopy(receipt["operator"])
     for name, target in _receipt_targets(receipt).items():
         target[f"added_{name}"] = {"schema": "tessera.future.v1"}
     new_sha = write(path, receipt)
@@ -347,8 +344,6 @@ def test_an_additive_receipt_field_gives_the_same_observation(joined, tmp_path):
 @pytest.mark.parametrize("where", ["receipt", "operator", "resources", "phase", "route"])
 def test_a_must_understand_receipt_field_is_refused(joined, tmp_path, where):
     panel, receipt, trace = receipt_fixture(joined, complete=True)
-    receipt = copy.deepcopy(receipt)
-    receipt["operator"] = copy.deepcopy(receipt["operator"])
     target = _receipt_targets(receipt)[where]
     target["new_axis"] = 1
     target[MU] = ["new_axis"]

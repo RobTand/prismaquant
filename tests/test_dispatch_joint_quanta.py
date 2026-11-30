@@ -93,10 +93,9 @@ def _record(campaign, layer, receipts_root="adjoint-receipt.json",
         # digest covers these exact wire bytes, so a tampered slice is a
         # dispatch-time refusal, not a launched row with an inert tier.
         manifest_path = str(Path(slice_dir) / f"{quantum_id}.data-manifest.json")
-        Path(manifest_path).write_bytes(
-            json.dumps({"slice": quantum_id}).encode("utf-8"))
-        manifest_sha256 = hashlib.sha256(
-            Path(manifest_path).read_bytes()).hexdigest()
+        raw = json.dumps({"slice": quantum_id}).encode("utf-8")
+        Path(manifest_path).write_bytes(raw)
+        manifest_sha256 = hashlib.sha256(raw).hexdigest()
     record = {
         "schema": RECORD_SCHEMA, "quantum_id": quantum_id, "layer": layer,
         "campaign": {
@@ -177,9 +176,12 @@ def _bind(record, proof, slice_root):
     return record
 
 
-def _stamp_receipt(records_dir, receipt_path):
+def _stamp_receipt(records_dir, receipt_path=None, *, proof=None):
     """Seal every record against the slice the receipt gives its layer."""
-    proof = json.loads(Path(receipt_path).read_text())
+    if proof is None:
+        proof = json.loads(Path(receipt_path).read_text())
+    elif receipt_path is not None:
+        receipt_path.write_text(json.dumps(proof))
     for record_path in sorted(records_dir.glob("layer-*.json")):
         record = json.loads(record_path.read_text())
         _bind(record, proof, records_dir.parent / "adjoint-slices")
@@ -190,7 +192,6 @@ def _argv(records_dir, output_root, receipt=None, extra=()):
     # These fixtures exercise unrelated dispatcher contracts without a GPU
     # measurement. Pilot admission itself uses the production defaults in
     # test_joint_dispatch_pilot.py; never invent a passing pilot here.
-    from stage_a_spool_spec import write_declaration
     argv = ["--timeout-s", "3600", "--stage-a-produced-declaration", str(write_declaration(records_dir.parent)), "--records", str(records_dir), "--output-root", str(output_root),
             "--force-unverified-pilot"]
     if receipt is not None:
@@ -295,8 +296,7 @@ def test_plan_consumer_tags_override_reaches_every_quantum_row(
     The two tags are a conjunction (PB matches every one), so this test also
     pins that the plan's list is not silently reordered or truncated."""
     receipt_path = tmp_path / "adjoint-capture.json"
-    digest = _write_receipt(receipt_path, _receipt(campaign))
-    _stamp_receipt(records_dir, receipt_path)
+    _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
     gateway = FakeGateway(terminal=True)
     out = tmp_path / "out"
     _submit_stage_a_fixture(tmp_path, campaign, records_dir, out, gateway)
@@ -388,8 +388,7 @@ def test_main_threads_stage_a_prefetch_override(tmp_path, campaign, records_dir,
 def test_publication_order_is_descending_layer_id(tmp_path, campaign, records_dir):
     """Deterministic order, fronts the cutover gate: high layers first."""
     receipt_path = tmp_path / "adjoint-capture.json"
-    digest = _write_receipt(receipt_path, _receipt(campaign))
-    _stamp_receipt(records_dir, receipt_path)
+    _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
     gateway = FakeGateway(terminal=True)
     out = tmp_path / "out"
     assert main(_argv(records_dir, out, receipt_path), _gateway=gateway) == 0
@@ -419,8 +418,7 @@ def test_stale_stage_a_receipt_refuses(tmp_path, campaign, records_dir):
     publishes nothing."""
     gateway = FakeGateway(terminal=True)
     receipt_path = tmp_path / "adjoint-capture.json"
-    digest = _write_receipt(receipt_path, _receipt(campaign, plan_sha256="f" * 64))
-    _stamp_receipt(records_dir, receipt_path)
+    _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign, plan_sha256="f" * 64))
     out = tmp_path / "out"
     _submit_stage_a_fixture(tmp_path, campaign, records_dir, out, gateway)
     assert main(_argv(records_dir, out, receipt_path), _gateway=gateway) == 3
@@ -433,8 +431,7 @@ def test_real_gateway_refuses_receipt_without_native_producer(tmp_path, campaign
     from dispatch_joint_quanta import Gateway
     from prismaquant import tessera_campaign_rows
     receipt_path = tmp_path / 'adjoint-capture.json'
-    _write_receipt(receipt_path, _receipt(campaign))
-    _stamp_receipt(records_dir, receipt_path)
+    _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
     with patch.object(tessera_campaign_rows, 'submit_rows') as submit:
         assert main(_argv(records_dir, tmp_path/'out', receipt_path), _gateway=Gateway()) == 3
         submit.assert_not_called()
@@ -444,8 +441,7 @@ def test_real_gateway_refuses_receipt_without_native_producer(tmp_path, campaign
 def test_quanta_publish_once_the_receipt_lands(tmp_path, campaign, records_dir):
     gateway = FakeGateway(terminal=True)
     receipt_path = tmp_path / "adjoint-capture.json"
-    digest = _write_receipt(receipt_path, _receipt(campaign))
-    _stamp_receipt(records_dir, receipt_path)
+    _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
     out = tmp_path / "out"
     _submit_stage_a_fixture(tmp_path, campaign, records_dir, out, gateway)
     assert main(_argv(records_dir, out, receipt_path), _gateway=gateway) == 0
@@ -466,10 +462,7 @@ def _write_band(tmp_path, receipt, boundary):
 def test_a_band_waits_for_native_success_even_if_its_bytes_arrived_early(
         tmp_path, campaign, records_dir, capsys):
     receipt = _receipt(campaign)
-    receipt_path = tmp_path / "adjoint-capture.json"
-    _write_receipt(receipt_path, receipt)
-    _stamp_receipt(records_dir, receipt_path)
-    receipt_path.unlink()
+    _stamp_receipt(records_dir, proof=receipt)
     band = _write_band(tmp_path, receipt, N_LAYERS)
     gateway = FakeGateway(terminal=False)
     out = tmp_path / "out"
@@ -492,10 +485,7 @@ def test_bands_of_another_run_or_slice_refuse(tmp_path, campaign, records_dir):
     whose slice differs from the one each record binds."""
     receipt = _receipt(campaign)
     other = _receipt(campaign, generation="another-generation")
-    receipt_path = tmp_path / "adjoint-capture.json"
-    _write_receipt(receipt_path, receipt)
-    _stamp_receipt(records_dir, receipt_path)
-    receipt_path.unlink()
+    _stamp_receipt(records_dir, proof=receipt)
     out = tmp_path / "out"
     (tmp_path / "other").mkdir()
     mixed = ("--adjoint-band", str(_write_band(tmp_path, receipt, N_LAYERS)),
@@ -521,8 +511,7 @@ def test_a_proof_whose_stride_places_a_record_elsewhere_refuses(
         num_layers=N_LAYERS, stride=2)
     assert receipt["stride"]["boundaries"] == [3, 2]
     receipt_path = tmp_path / "adjoint-capture.json"
-    _write_receipt(receipt_path, receipt)
-    _stamp_receipt(records_dir, receipt_path)
+    _stamp_receipt(records_dir, receipt_path, proof=receipt)
     gateway = FakeGateway(terminal=True)
     assert main(_argv(records_dir, tmp_path / "out", receipt_path),
                 _gateway=gateway) == 3
@@ -535,8 +524,8 @@ def test_a_proof_whose_stride_places_a_record_elsewhere_refuses(
 def test_dry_run_prints_plan_with_digests_and_submits_nothing(
         tmp_path, campaign, records_dir, capsys):
     receipt_path = tmp_path / "adjoint-capture.json"
-    digest = _write_receipt(receipt_path, _receipt(campaign))
-    _stamp_receipt(records_dir, receipt_path)
+    _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
+    digest = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
     gateway = FakeGateway(terminal=True)
     out = tmp_path / "out"
     assert main(_argv(records_dir, out, receipt_path, ("--dry-run",)),
@@ -563,8 +552,7 @@ def test_dry_run_prints_plan_with_digests_and_submits_nothing(
 
 def test_rerun_publishes_nothing_already_terminal(tmp_path, campaign, records_dir):
     receipt_path = tmp_path / "adjoint-capture.json"
-    digest = _write_receipt(receipt_path, _receipt(campaign))
-    _stamp_receipt(records_dir, receipt_path)
+    _stamp_receipt(records_dir, receipt_path, proof=_receipt(campaign))
     gateway = FakeGateway(terminal=True)
     out = tmp_path / "out"
     _submit_stage_a_fixture(tmp_path, campaign, records_dir, out, gateway)

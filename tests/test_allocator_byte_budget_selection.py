@@ -35,15 +35,15 @@ selector must survive comes from promotion on real MoE shapes.
 from __future__ import annotations
 
 import json
+import math
 import pickle
-import sys
+import struct
 
 import pytest
 
 import prismaquant.allocator as alloc
 from prismaquant import footprint as fp
 from prismaquant import format_registry as fr
-from test_footprint import _write_safetensors
 
 _NAMES = [f"model.layers.{i}.self_attn.o_proj" for i in range(4)]
 _OUT = _IN = 256
@@ -67,7 +67,15 @@ def _fixture(tmp_path, *, nvfp4_dloss, fp8_dloss, drop_tensor=None,
         if n == drop_tensor:
             continue
         tensors[f"{n}.weight"] = ("BF16", (_OUT, _IN))
-    _write_safetensors(model_dir / "model-00001.safetensors", tensors)
+    header, end = {}, 0
+    for name, (dtype, shape) in tensors.items():
+        start = end
+        end += fp._ST_DTYPE_BYTES[dtype] * math.prod(shape)
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [start, end]}
+    raw = json.dumps(header).encode()
+    with (model_dir / "model-00001.safetensors").open("wb") as shard:
+        shard.write(struct.pack("<Q", len(raw)) + raw)
+        shard.truncate(shard.tell() + end)
 
     stats = {
         n: {"h_trace": 1.0 + 0.1 * i, "n_params": _NPARAMS,
@@ -140,7 +148,6 @@ def _run(monkeypatch, tmp_path, probe_p, cost_p, *, disk_gb, fmt_for_target,
     lc = tmp_path / "layer_config.json"
     csv = tmp_path / "pareto.csv"
     argv = [
-        "allocator",
         "--probe", str(probe_p),
         "--costs", str(cost_p),
         "--formats", "NVFP4,FP8_E4M3",
@@ -157,8 +164,7 @@ def _run(monkeypatch, tmp_path, probe_p, cost_p, *, disk_gb, fmt_for_target,
     for prefix in exclude_prefixes:
         argv.extend(["--exclude-source-prefix", prefix])
     argv.extend(extra_argv)
-    monkeypatch.setattr(sys, "argv", argv)
-    alloc.main()
+    alloc.main(argv)
     selection = json.loads((tmp_path / "selection.json").read_text())
     layer_cfg = json.loads(lc.read_text())
     return selection, layer_cfg
@@ -498,7 +504,7 @@ def test_double_charged_source_span_exits_like_an_allocator_failure(
 _FP8_EXACT_BPP = 8.125
 
 
-def _menu_floor_scenario(monkeypatch, tmp_path, *, disk_gb):
+def _menu_floor_scenario(monkeypatch, tmp_path, probe_p, cost_p, *, disk_gb):
     """Grid sampled far above the menu floor; only the cheap rung can fit.
 
     The stub spends up to its target (densest format the target can hold),
@@ -507,8 +513,6 @@ def _menu_floor_scenario(monkeypatch, tmp_path, *, disk_gb):
     the DeepSeek-V4-Flash shape in miniature: a 4.5..8.25 default grid over
     a menu whose floor is less than half of it.
     """
-    _model_dir, probe_p, cost_p, _stats = _fixture(
-        tmp_path, nvfp4_dloss=1e-4, fp8_dloss=1e-6)
     return _run(
         monkeypatch, tmp_path, probe_p, cost_p,
         disk_gb=disk_gb,
@@ -519,10 +523,8 @@ def _menu_floor_scenario(monkeypatch, tmp_path, *, disk_gb):
 
 def test_budget_below_the_swept_grid_but_above_the_menu_floor_still_ships(
         monkeypatch, tmp_path):
-    sizing = tmp_path / "sizing"
-    sizing.mkdir()
-    model_dir, _probe_p, _cost_p, stats = _fixture(
-        sizing, nvfp4_dloss=1e-4, fp8_dloss=1e-6)
+    model_dir, probe_p, cost_p, stats = _fixture(
+        tmp_path, nvfp4_dloss=1e-4, fp8_dloss=1e-6)
     nvfp4_bytes, _floor = _artifact_bytes(model_dir, "NVFP4", stats)
     fp8_bytes, _ = _artifact_bytes(model_dir, "FP8_E4M3", stats)
     # A budget the MENU can meet with room to spare and no SAMPLED rung can.
@@ -530,7 +532,7 @@ def test_budget_below_the_swept_grid_but_above_the_menu_floor_still_ships(
     assert budget < fp8_bytes + _OVERHEAD_RESERVE
 
     selection, _cfg = _menu_floor_scenario(
-        monkeypatch, tmp_path, disk_gb=budget / fp.GB)
+        monkeypatch, tmp_path, probe_p, cost_p, disk_gb=budget / fp.GB)
 
     assert selection["feasible"] and not selection["below_floor"]
     ext = selection["pareto_grid_extension"]
@@ -567,16 +569,14 @@ def test_menu_floor_probe_does_not_run_when_the_swept_grid_already_fits(
 def test_genuine_below_floor_reports_the_menu_floor_not_the_swept_minimum(
         monkeypatch, tmp_path):
     """Still fails closed — but on a number that means what the label says."""
-    sizing = tmp_path / "sizing"
-    sizing.mkdir()
-    model_dir, _probe_p, _cost_p, stats = _fixture(
-        sizing, nvfp4_dloss=1e-4, fp8_dloss=1e-6)
+    model_dir, probe_p, cost_p, stats = _fixture(
+        tmp_path, nvfp4_dloss=1e-4, fp8_dloss=1e-6)
     nvfp4_bytes, _floor = _artifact_bytes(model_dir, "NVFP4", stats)
     fp8_bytes, _ = _artifact_bytes(model_dir, "FP8_E4M3", stats)
 
     with pytest.raises(SystemExit, match="below the floor"):
         _menu_floor_scenario(
-            monkeypatch, tmp_path,
+            monkeypatch, tmp_path, probe_p, cost_p,
             disk_gb=(nvfp4_bytes + _OVERHEAD_RESERVE - 5_000) / fp.GB)
 
     selection = json.loads((tmp_path / "selection.json").read_text())

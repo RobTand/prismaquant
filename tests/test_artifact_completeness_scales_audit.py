@@ -75,7 +75,7 @@ def _write_artifact(root, *, scheme, targets, tensors):
     (root / "config.json").write_text(json.dumps(config))
 
 
-def _quantized_artifact(root, *, encoding, fused, with_scale):
+def _quantized_artifact(root, *, encoding, fused, with_scale, omit_dynamic=False):
     unit = "model.layers.0.mlp.gate_up_proj" if fused else "lm_head"
     targets = (["model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj"]
                if fused else ["re:^language_model[.]lm_head$"])
@@ -91,7 +91,10 @@ def _quantized_artifact(root, *, encoding, fused, with_scale):
                         (unit + ".input_global_scale", "F32", (1,))]
     if with_scale:
         tensors.append(scale)
-    _write_artifact(root, scheme=_scheme(encoding), targets=targets, tensors=tensors)
+    scheme = _scheme(encoding)
+    if omit_dynamic:
+        del scheme["weights"]["dynamic"]
+    _write_artifact(root, scheme=scheme, targets=targets, tensors=tensors)
     return unit
 
 
@@ -126,10 +129,8 @@ def test_completeness_cli_refuses_missing_static_channel_scale(tmp_path, capsys)
 @pytest.mark.parametrize("with_scale", [False, True], ids=["missing_scale", "complete"])
 def test_omitted_dynamic_uses_the_static_weight_default(tmp_path, with_scale):
     root = tmp_path / "artifact"
-    unit = _quantized_artifact(root, encoding="fp8_channel", fused=False, with_scale=with_scale)
-    config = json.loads((root / "config.json").read_text())
-    config["quantization_config"]["config_groups"]["group_0"]["weights"].pop("dynamic")
-    (root / "config.json").write_text(json.dumps(config))
+    unit = _quantized_artifact(root, encoding="fp8_channel", fused=False, with_scale=with_scale,
+                               omit_dynamic=True)
     report = completeness.check_artifact_completeness(root)
     assert report.ok is with_scale
     assert report.missing_scale == ([] if with_scale else [unit])

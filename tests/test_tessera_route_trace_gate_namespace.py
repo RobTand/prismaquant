@@ -29,6 +29,7 @@ behaviour visible for a config that resolves no profile map).
 from __future__ import annotations
 
 import copy
+from functools import cache
 import json
 import pathlib
 
@@ -37,13 +38,14 @@ import pytest
 from prismaquant import tessera_route_trace_gate as gate
 from prismaquant.model_profiles.glm5_next import Glm5NextProfile
 
-from test_tessera_route_trace_gate import _contract, _exact_config, _exact_traces
+from prismaquant.lane_spec import load_lane_spec
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "tessera_route_trace_1490"
 
 NVFP4 = "e2m1_group16_ue4m3_static"
 BF16 = "bf16_unquantized"
+FP8 = "fp8_per_token_dynamic"
 NVFP4_MOE = f"TESSERA_NVFP4/moe/{NVFP4}"
 BF16_MOE = f"TESSERA_BF16/moe/{BF16}"
 
@@ -52,12 +54,27 @@ DRAFT_TARGET = "model.language_model.layers.45.mlp.experts"
 DRAFT_SERVED = "model.layers.45.mlp.experts"
 
 
+@cache
+def _contract():
+    spec = load_lane_spec("tessera")
+    executes = {platform: dict(entry) for platform, entry in
+                spec.served_activation_quantization.executes_by_platform.items()}
+    grids = {"TESSERA_E2M1_K2": "E2M1x2", "TESSERA_E4M3_K1": "E4M3",
+             "TESSERA_BF16_K1": "BF16"}
+    return executes, {family: {"family": family, "grid": grid} for family, grid in grids.items()}
+
+
+@cache
+def _fixture_bytes(path):
+    return path.read_bytes()
+
+
 def _config():
-    return json.loads((FIXTURE / "config.json").read_text())
+    return json.loads(_fixture_bytes(FIXTURE / "config.json"))
 
 
 def _traces(kind, serve):
-    return [(f"rank{rank}", json.loads((FIXTURE / kind / f"{serve}-rank{rank}.json").read_text()))
+    return [(f"rank{rank}", json.loads(_fixture_bytes(FIXTURE / kind / f"{serve}-rank{rank}.json")))
             for rank in range(2)]
 
 
@@ -261,6 +278,104 @@ def test_without_a_profile_map_the_names_are_compared_verbatim():
     assert verdict["status"] == gate.REFUSED, verdict["detail"]
     assert "served_namespace" not in verdict
     assert "but the price names no such module" in verdict["detail"]
+
+
+EXACT_LEDGER = {
+    "model.language_model.layers.0.mlp.down_proj":
+        ("TESSERA_BF16", "dense", BF16, "N4096:K6144", "torch.mm", "torch_window"),
+    "model.language_model.layers.0.mlp.gate_up_proj":
+        ("TESSERA_FP8", "dense", FP8, "N8192:K6144", "torch.mm", "torch_window"),
+    "model.language_model.layers.1.mlp.experts":
+        ("TESSERA_NVFP4", "routed_moe", NVFP4, "N2048:K512",
+         "vllm.fused_moe.modular_kernel:FLASHINFER_CUTLASS", "native_span2"),
+    "model.language_model.layers.1.mlp.shared_experts.down_proj":
+        ("TESSERA_NVFP4", "dense", NVFP4, "N4096:K1024", "torch.mm", "torch_window"),
+    "model.language_model.layers.1.mlp.shared_experts.gate_up_proj":
+        ("TESSERA_NVFP4", "dense", NVFP4, "N8192:K1024", "torch.mm", "torch_window"),
+}
+
+#: The payload ``formats[]`` grid each policy family's modules are priced on.
+_GRID_FOR_FAMILY = {"TESSERA_BF16": "BF16", "TESSERA_FP8": "E4M3",
+                    "TESSERA_NVFP4": "E2M1x2"}
+
+#: The one identity schema version a consumer may read, pinned here so a gate
+#: that changes it has to say so in this file rather than inherit the change.
+IDENTITY_VERSION = 1
+
+
+def _exact_config(ledger=None):
+    """The price for ``ledger``: one config group per (family, structure)."""
+    ledger = EXACT_LEDGER if ledger is None else ledger
+    grouped = {}
+    for name, (family, structure, *_rest) in ledger.items():
+        grouped.setdefault((family, structure), []).append(name)
+    groups = {
+        f"tessera_{family.lower()}_{structure}": {
+            "scheme": {"family": family, "structure": structure,
+                       "grid": _GRID_FOR_FAMILY[family]},
+            "targets": sorted(names),
+        }
+        for (family, structure), names in grouped.items()
+    }
+    return {"quantization_config": {"quant_method": "tessera",
+                                    "config_groups": groups}}
+
+
+def _entry(family, structure, contract, shape, names, **overrides):
+    entry = {
+        "policy": f"{family}:resident",
+        "shape": shape,
+        "symbol": "torch.mm",
+        "decoder": "torch_window",
+        "contract": contract,
+        "kind": gate.TRACE_KIND_FOR_STRUCTURE[structure],
+        "launches": 1,
+        "modules": len(names),
+        "module_names": list(names),
+        "unnamed_modules": 0,
+        "dispatches_without_prefix": 0,
+    }
+    entry.update(overrides)
+    return entry
+
+
+def _document(entries, *, rank=0, world_size=2, platform="sm_121",
+              identity_version=IDENTITY_VERSION, rank_source="torch.distributed",
+              rank_conflict=None):
+    """A synthetic document carrying the producer's own header shape."""
+    document = {"schema": "tessera.route_trace/1", "pid": 7, "entries": entries,
+                "rank_conflict": rank_conflict}
+    if rank is not None:
+        document["rank"] = rank
+    if world_size is not None:
+        document["world_size"] = world_size
+    if rank_source is not None:
+        document["rank_source"] = rank_source
+    if platform is not None:
+        document["platform"] = platform
+    if identity_version is not None:
+        document["identity_version"] = identity_version
+    return document
+
+
+def _exact_trace(ledger, *, rank, token_counts=(1, 4), **header):
+    """One rank's exact-grade trace for ``ledger``."""
+    entries = []
+    for m in token_counts:
+        grouped = {}
+        for name, (family, structure, contract, shape, symbol, decoder) in ledger.items():
+            key = (family, structure, contract, f"M{m}:{shape}", symbol, decoder)
+            grouped.setdefault(key, []).append(name)
+        for (family, structure, contract, shape, symbol, decoder), names in sorted(grouped.items()):
+            entries.append(_entry(family, structure, contract, shape, sorted(names),
+                                  symbol=symbol, decoder=decoder))
+    return _document(entries, rank=rank, **header)
+
+
+def _exact_traces(ledger=None, **header):
+    ledger = EXACT_LEDGER if ledger is None else ledger
+    return [(f"rank{rank}", _exact_trace(ledger, rank=rank, **header))
+            for rank in range(2)]
 
 
 def test_a_profile_with_no_map_leaves_the_verdict_unchanged():

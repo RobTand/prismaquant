@@ -13,6 +13,7 @@ def test_recovered_capture_to_scratch_quantum_matches_single_run(tmp_path, monke
     import test_joint_cost_quantum_runtime as runtime
     from tools.compare_joint_layer_gate import compare_layer
 
+    monkeypatch.setattr(stage_a.GpuPowerSampler, 'start', lambda sampler: sampler)
     captured = {}
     original = stage_a.run_adjoint_capture_core
 

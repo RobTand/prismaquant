@@ -10,8 +10,10 @@ from prismaquant.tessera_campaign_table import (draw_stack_sample, _horvitz_thom
 def test_real_stack_fixed_size_pps_point_estimate_and_paired_rungs():
     data = json.loads((Path(__file__).parent / 'fixtures/tessera_stack_lfm_layer18.json').read_text())
     stem = 'model.layers.18.feed_forward.experts'
-    h = data['packed_probe_rows'][stem + '.down_proj']['h_trace_per_expert']
-    weights = {str(e): x for e, x in enumerate(h)}
+    stack = stem + '.down_proj'
+    h = data['packed_probe_rows'][stack]['h_trace_per_expert']
+    index = {str(e): e for e in range(len(h))}
+    weights = {unit: h[e] for unit, e in index.items()}
     formats = ('TESSERA_BF16_K1_R256', 'TESSERA_BF16_K1_R1142')
     y = [{e: h[e] * next(a['dloss'] for a in data['member_anchors'][f'{stem}.{e}.w2']
                         if a['format_name'] == fmt) for e in range(len(h))} for fmt in formats]
@@ -22,12 +24,11 @@ def test_real_stack_fixed_size_pps_point_estimate_and_paired_rungs():
         variances = [[], [], []]
         counts = [0] * len(h)
         for seed in range(trials):
-            draw = draw_stack_sample(weights, n, seed=seed, stack=stem + '.down_proj')
-            pi = {int(e): p for e, p in draw['inclusion_probability'].items()}
-            ids = tuple(int(e) for e in draw['units'])
+            draw = draw_stack_sample(weights, n, seed=seed, stack=stack)
+            pi = {index[unit]: p for unit, p in draw['inclusion_probability'].items()}
+            ids = tuple(index[unit] for unit in draw['units'])
             assert len(ids) == len(set(ids)) == n
-            sample = SimpleNamespace(sampled_experts=ids, inclusion_prob=pi,
-                                     packed_qname=stem + '.down_proj')
+            sample = SimpleNamespace(sampled_experts=ids, inclusion_prob=pi, packed_qname=stack)
             for e in ids:
                 counts[e] += 1
             for k, contributions in enumerate(y):
@@ -42,9 +43,10 @@ def test_real_stack_fixed_size_pps_point_estimate_and_paired_rungs():
             mean = math.fsum(vals) / trials
             true_total = math.fsum(population.values())
             empirical = math.fsum((value - mean)**2 for value in vals) / (trials - 1)
+            mean_reported = math.fsum(v) / trials
             assert abs(mean - true_total) < 6 * math.sqrt(empirical / trials)
             metrics.append({'relative_bias': mean / true_total - 1,
                             'empirical_variance': empirical,
-                            'mean_reported_variance': math.fsum(v)/trials,
-                            'variance_ratio': math.fsum(v)/trials/empirical})
+                            'mean_reported_variance': mean_reported,
+                            'variance_ratio': mean_reported / empirical})
         print(json.dumps({'sample_size': n, 'trials': trials, 'rungs_and_difference': metrics}))

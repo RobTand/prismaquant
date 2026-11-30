@@ -5,7 +5,6 @@ The table below is the two routed ``resident`` cells of Tessera contract v66
 launches cover census rungs 832-1088, the class decoder covers 768 alone.
 PQ #3677 moves the serving and export pins to lane schema v12.
 """
-import copy
 import json
 from pathlib import Path
 
@@ -17,6 +16,8 @@ from prismaquant import tessera_runtime_contract as runtime
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "tessera_lane_v12_v66_routed.json"
 
 CLASS_DECODER = "native_routed_window_classes_e4m3mma"
+DECODE_CELL = "tessera_e4m3_k1_routed_moe_sm121_decode_resident"
+BATCH_CELL = "tessera_e4m3_k1_routed_moe_sm121_batch_resident"
 HISTORICAL = ("native_window_moe_compact", "native_routed_fused_window",
               "native_routed_fused_window_e4m3mma")
 HISTORICAL_RUNGS = (832, 864, 896, 928, 944, 960, 1024, 1088)
@@ -38,14 +39,23 @@ def _parsed(payload=None):
     return runtime._parse(payload, commit="fixture", sha="fixture", path="fixture")
 
 
+@pytest.fixture(scope="module")
+def published_cells():
+    table = _table()
+    return table.schema, table.cells
+
+
+@pytest.fixture(scope="module")
+def decode_cell(published_cells):
+    return next(cell for cell in published_cells[1] if cell.id == DECODE_CELL)
+
+
 def test_v12_fixture_is_the_authoritative_v66_pair():
     payload = _payload()
     assert payload["lane_eligibility"]["schema"] == "tessera.lane-eligibility.v12"
     assert payload["contract_version"] == 66
     cells = payload["lane_eligibility"]["cells"]
-    assert {c["id"] for c in cells} == {
-        "tessera_e4m3_k1_routed_moe_sm121_decode_resident",
-        "tessera_e4m3_k1_routed_moe_sm121_batch_resident"}
+    assert {c["id"] for c in cells} == {DECODE_CELL, BATCH_CELL}
     for cell in cells:
         assert cell["rungs_q256"] == [768] + list(HISTORICAL_RUNGS)
         scopes = {e["decoder"]: e.get("rungs_q256") for e in cell["executes"]}
@@ -54,10 +64,10 @@ def test_v12_fixture_is_the_authoritative_v66_pair():
             assert scopes[decoder] == list(HISTORICAL_RUNGS)
 
 
-def test_v12_parses_and_keeps_the_launch_scope_on_the_record():
-    table = _table()
-    assert table.schema == "tessera.lane-eligibility.v12"
-    for cell in table.cells:
+def test_v12_parses_and_keeps_the_launch_scope_on_the_record(published_cells):
+    schema, cells = published_cells
+    assert schema == "tessera.lane-eligibility.v12"
+    for cell in cells:
         assert len(cell.executes) == 4
         assert len(cell.launch_rungs_q256) == 4
         scopes = dict(zip([d for _, d in cell.executes], cell.launch_rungs_q256))
@@ -66,16 +76,13 @@ def test_v12_parses_and_keeps_the_launch_scope_on_the_record():
             assert scopes[decoder] == HISTORICAL_RUNGS
     parsed = _parsed()
     assert parsed.lane_schema == "tessera.lane-eligibility.v12"
-    route = next(c for c in parsed.cells
-                 if c.id == "tessera_e4m3_k1_routed_moe_sm121_decode_resident")
+    route = next(c for c in parsed.cells if c.id == DECODE_CELL)
     assert dict(zip([d for _, d in route.executes],
                     route.launch_rungs_q256))[CLASS_DECODER] == (768,)
 
 
-def test_v12_r768_selects_only_the_class_decoder():
-    table = _table()
-    cell = next(c for c in table.cells
-                if c.id == "tessera_e4m3_k1_routed_moe_sm121_decode_resident")
+def test_v12_r768_selects_only_the_class_decoder(decode_cell):
+    cell = decode_cell
     for index, (_, decoder) in enumerate(cell.executes):
         assert cell.launch_covers_rate(index, 768) == (decoder == CLASS_DECODER)
     scoped = [pair for index, pair in enumerate(cell.executes)
@@ -84,10 +91,8 @@ def test_v12_r768_selects_only_the_class_decoder():
 
 
 @pytest.mark.parametrize("rung", list(HISTORICAL_RUNGS))
-def test_v12_listed_r832_to_r1088_select_only_historical_decoders(rung):
-    table = _table()
-    cell = next(c for c in table.cells
-                if c.id == "tessera_e4m3_k1_routed_moe_sm121_decode_resident")
+def test_v12_listed_r832_to_r1088_select_only_historical_decoders(rung, decode_cell):
+    cell = decode_cell
     for index, (_, decoder) in enumerate(cell.executes):
         assert cell.launch_covers_rate(index, rung) == (decoder in HISTORICAL)
     scoped = [pair for index, pair in enumerate(cell.executes)
@@ -95,12 +100,9 @@ def test_v12_listed_r832_to_r1088_select_only_historical_decoders(rung):
     assert {decoder for _, decoder in scoped} == set(HISTORICAL)
 
 
-@pytest.mark.parametrize("cell_id", [
-    "tessera_e4m3_k1_routed_moe_sm121_decode_resident",
-    "tessera_e4m3_k1_routed_moe_sm121_batch_resident"])
-def test_v12_batch_cell_scopes_match_the_decode_cell(cell_id):
-    table = _table()
-    cell = next(c for c in table.cells if c.id == cell_id)
+@pytest.mark.parametrize("cell_id", [DECODE_CELL, BATCH_CELL])
+def test_v12_batch_cell_scopes_match_the_decode_cell(cell_id, published_cells):
+    cell = next(c for c in published_cells[1] if c.id == cell_id)
     scoped_768 = {decoder for index, (_, decoder) in enumerate(cell.executes)
                   if cell.launch_covers_rate(index, 768)}
     assert scoped_768 == {CLASS_DECODER}
@@ -124,8 +126,7 @@ def test_v12_rung_launches_narrow_by_scope_before_the_lane_gate():
     if not hasattr(tessera_export, "served_recipe"):
         pytest.skip("needs the v66 serving runtime")
     table = _table()
-    cell = next(c for c in table.cells
-                if c.id == "tessera_e4m3_k1_routed_moe_sm121_decode_resident")
+    cell = next(c for c in table.cells if c.id == DECODE_CELL)
     admits, why, launches = lane.cell_rung_launches(cell, 768, table.lanes)
     assert admits, why
     assert {decoder for _, decoder in launches} == {CLASS_DECODER}
@@ -136,8 +137,7 @@ def test_v12_rung_launches_narrow_by_scope_before_the_lane_gate():
 
 def test_v12_unscoped_launch_keeps_the_scope_of_its_cell():
     payload = _payload()
-    cell = next(c for c in payload["lane_eligibility"]["cells"]
-                if c["id"] == "tessera_e4m3_k1_routed_moe_sm121_decode_resident")
+    cell = next(c for c in payload["lane_eligibility"]["cells"] if c["id"] == DECODE_CELL)
     del cell["executes"][0]["rungs_q256"]
     table = _table(payload)
     parsed_cell = next(c for c in table.cells if c.id == cell["id"])
@@ -147,8 +147,7 @@ def test_v12_unscoped_launch_keeps_the_scope_of_its_cell():
 
 def test_v12_parsed_cell_keeps_the_derived_launch_coverage():
     parsed = _parsed()
-    route = next(c for c in parsed.cells
-                 if c.id == "tessera_e4m3_k1_routed_moe_sm121_decode_resident")
+    route = next(c for c in parsed.cells if c.id == DECODE_CELL)
     index = next(i for i, (_, decoder) in enumerate(route.executes)
                  if decoder in HISTORICAL)
     assert 800 in route.launch_covered_rungs_q256[index]
@@ -169,8 +168,7 @@ def test_v12_answer_keeps_v11_row_shape_without_a_scope():
     answer = runtime.contract_answer(runtime._parse(
         payload, commit="fixture", sha="fixture", path="fixture"))
     assert runtime._answer_drift(before, before) == []
-    row = next(r for r in answer["cells"]
-               if r[0] == "tessera_e4m3_k1_routed_moe_sm121_decode_resident")
+    row = next(r for r in answer["cells"] if r[0] == DECODE_CELL)
     assert len(row) == 18
     assert isinstance(row[13], dict) and set(row[13]) >= {
         "image", "execution_modes"}
@@ -188,8 +186,7 @@ def test_v12_answer_keeps_v11_row_shape_without_a_scope():
 ])
 def test_v12_refuses_a_malformed_launch_scope(mutation, match):
     payload = _payload()
-    cell = next(c for c in payload["lane_eligibility"]["cells"]
-                if c["id"] == "tessera_e4m3_k1_routed_moe_sm121_decode_resident")
+    cell = next(c for c in payload["lane_eligibility"]["cells"] if c["id"] == DECODE_CELL)
     mutation(cell["executes"][0])
     with pytest.raises(lane.LaneEligibilityError, match=match):
         _table(payload)
@@ -205,20 +202,17 @@ def test_v12_key_is_refused_under_v11():
 def test_v12_scope_change_moves_the_contract_answer():
     before = _parsed()
     answer = runtime.contract_answer(before)
-    row = next(r for r in answer["cells"]
-               if r[0] == "tessera_e4m3_k1_routed_moe_sm121_decode_resident")
+    row = next(r for r in answer["cells"] if r[0] == DECODE_CELL)
     entry = next(e for e in row[13]["launch_scopes"]
                  if e["decoder"] == CLASS_DECODER)
     assert entry["rungs_q256"] == [768]
     payload = _payload()
-    cell = next(c for c in payload["lane_eligibility"]["cells"]
-                if c["id"] == "tessera_e4m3_k1_routed_moe_sm121_decode_resident")
+    cell = next(c for c in payload["lane_eligibility"]["cells"] if c["id"] == DECODE_CELL)
     scoped = next(e for e in cell["executes"] if e["decoder"] == CLASS_DECODER)
     scoped["rungs_q256"] = [768, 832]
     after = _parsed(payload)
     drift = runtime._answer_drift(answer, runtime.contract_answer(after))
-    assert any("tessera_e4m3_k1_routed_moe_sm121_decode_resident" in line
-               for line in drift)
+    assert any(DECODE_CELL in line for line in drift)
 
 
 def test_v12_matches_the_current_pin():

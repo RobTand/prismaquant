@@ -391,9 +391,9 @@ def run_mtp_scope(runner, *, config, data, production_cache, calibration_ids, ca
     if getattr(model, "layer", None) is None or int(model.layer.layer_idx) != layer:
         raise RuntimeError("the scoped source model is not the MTP layer")
 
-    from .tessera_joint_aura import _prepare_source_owner
+    from .tessera_calibration_cache import prepare_source_owner
 
-    owner = _prepare_source_owner(config, data)
+    owner = prepare_source_owner(config, data)
     try:
         embed_weight, _ = glm_mtp.read_checkpoint_tensor(
             config["model"], "model.language_model.embed_tokens.weight", source_authentication=owner)

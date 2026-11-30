@@ -17,7 +17,6 @@ from prismaquant import tessera_menu as tm
 from prismaquant import tessera_runtime_contract as trc
 from prismaquant.allocator_solver import Candidate
 from prismaquant.lane_eligibility import ServingContext
-from test_allocator_sibling_aggregation import _installed_fused_licence
 
 #: Largest real fused-group member shape: dense MLP gate/up
 #: (``glm_linear_shapes``: rows = intermediate_size 12288, columns =
@@ -29,6 +28,11 @@ ROUTED_GATE_UP_SHAPE = (2048, 4096)
 #: The 8M refusal is the adoption gate. This file pins it; any move
 #: re-qualifies every count below.
 GUARD_PAIRS = 8_000_000
+
+
+def _installed_fused_licence():
+    snapshot = trc.installed_runtime_snapshot()
+    return trc.read_tessera_contract(snapshot.path, snapshot.sha256, "installed").fused_module
 
 
 def _scope_for(family: str, structure: str) -> ServingContext:

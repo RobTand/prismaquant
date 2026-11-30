@@ -21,20 +21,19 @@ def committed_activation(tmp_path):
     directory = tmp_path / 'activations'
     directory.mkdir()
     path = directory / fixture['filename']
-    torch.save({**tensors, 'name': fixture['qname'],
-                'sample_parallel_merge': fixture['stamp']}, path)
-    return fixture, directory, path, tensors['inputs']
+    payload = {**tensors, 'name': fixture['qname'], 'sample_parallel_merge': fixture['stamp']}
+    torch.save(payload, path)
+    return fixture, directory, path, payload
 
 
 def test_verified_activation_index_refuses_post_validation_replace(
         tmp_path, committed_activation):
-    fixture, directory, path, expected = committed_activation
+    fixture, directory, path, payload = committed_activation
     qname = fixture['qname']
     index = ActivationIndex(directory, {qname: {}},
                             verification_contract=fixture['verification_contract'])
     try:
-        assert torch.equal(index.load(qname), expected)
-        payload = torch.load(path, map_location='cpu', weights_only=False)
+        assert torch.equal(index.load(qname), payload['inputs'])
         payload['inputs'][0, 0] += 1.0
         replacement = tmp_path / 'replacement' / path.name
         replacement.parent.mkdir()
@@ -48,7 +47,7 @@ def test_verified_activation_index_refuses_post_validation_replace(
 
 def test_prefetched_verified_activation_keeps_directory_and_identity_fences(
         tmp_path, committed_activation):
-    fixture, directory, path, expected = committed_activation
+    fixture, directory, path, payload = committed_activation
     qname = fixture['qname']
     index = ActivationIndex(directory, {qname: {}},
                             verification_contract=fixture['verification_contract'])
@@ -62,10 +61,9 @@ def test_prefetched_verified_activation_keeps_directory_and_identity_fences(
         chunks = [[(qname, None)]]
         with _activation_chunk_stream(index, chunks) as stream:
             got = stream.take(0)[0].value[0][0]
-            assert torch.equal(got, expected)
+            assert torch.equal(got, payload['inputs'])
             del got
             stream.release()
-        payload = torch.load(committed_path, map_location='cpu', weights_only=False)
         payload['inputs'][0, 0] += 1.0
         torch.save(payload, committed_path)
         with _activation_chunk_stream(index, chunks) as stream:

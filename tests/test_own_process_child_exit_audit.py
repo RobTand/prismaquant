@@ -10,15 +10,48 @@ import xml.etree.ElementTree as ET
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+PLUGIN = 'pytest_plugins = ("tests.conftest",)\n'
+
+
+def make_suite(tmp_path, *, conftest=PLUGIN, markers="markers = own_process: isolated module\n"):
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    (suite / "pytest.ini").write_text("[pytest]\n" + markers)
+    (suite / "conftest.py").write_text(conftest)
+    return suite
+
+
+def run_suite(suite, junit, *samples, base=None, settings=None):
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("PYTEST_") and key != "PQ_OWN_PROCESS_REPORT"}
+    env.update({
+        "PYTHONPATH": os.pathsep.join([str(ROOT), str(ROOT / "tests"), env.get("PYTHONPATH", "")]),
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
+    })
+    if settings:
+        env.update(settings)
+    argv = [sys.executable, "-m", "pytest", "-q", "--no-header",
+            "-p", "no:cacheprovider", "-c", str(suite / "pytest.ini"),
+            "--rootdir", str(suite)]
+    if base is not None:
+        argv.extend(["--basetemp", str(base)])
+    argv.extend([f"--junitxml={junit}", *map(str, samples)])
+    process = subprocess.Popen(argv, cwd=ROOT, env=env, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               start_new_session=True)
+    try:
+        output, _ = process.communicate(timeout=180)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        output, _ = process.communicate()
+        pytest.fail(f"Nested pytest exceeded its bounded control window:\n{output[-4000:]}")
+    return process, output
 
 
 @pytest.mark.parametrize("child_exit", [0, 23], ids=["normal-child", "failed-after-reports"])
 def test_outer_pytest_requires_successful_own_process_child(tmp_path, child_exit):
-    suite = tmp_path / "suite"
-    suite.mkdir()
-    (suite / "pytest.ini").write_text("[pytest]\nmarkers = own_process: isolated module\n")
-    # Load the actual repository owner in both outer and child pytest.
-    (suite / "conftest.py").write_text('pytest_plugins = ("tests.conftest",)\n')
+    suite = make_suite(tmp_path)
     (suite / "test_isolated.py").write_text('''import atexit
 import json
 import os
@@ -49,30 +82,14 @@ def test_shared():
     parent_path = tmp_path / "parent.pid"
     junit = tmp_path / "outer.xml"
     base = tmp_path / "base"
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith("PYTEST_") and key != "PQ_OWN_PROCESS_REPORT"}
-    env.update({
-        "PYTHONPATH": os.pathsep.join([str(ROOT), str(ROOT / "tests"), env.get("PYTHONPATH", "")]),
-        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONUNBUFFERED": "1",
+    settings = {
+        "PYTHONUNBUFFERED": "1",
         "OWN_PROCESS_AUDIT_EXIT": str(child_exit),
         "OWN_PROCESS_AUDIT_MARKER": str(marker_path),
         "OWN_PROCESS_AUDIT_PARENT": str(parent_path),
-        "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
-    })
-    argv = [sys.executable, "-m", "pytest", "-q", "--no-header",
-            "-p", "no:cacheprovider", "-c", str(suite / "pytest.ini"),
-            "--rootdir", str(suite), "--basetemp", str(base),
-            f"--junitxml={junit}", str(suite / "test_isolated.py"),
-            str(suite / "test_shared.py")]
-    process = subprocess.Popen(argv, cwd=ROOT, env=env, text=True,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               start_new_session=True)
-    try:
-        output, _ = process.communicate(timeout=180)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        output, _ = process.communicate()
-        pytest.fail(f"Nested pytest exceeded its bounded control window:\n{output[-4000:]}")
+    }
+    process, output = run_suite(suite, junit, suite / "test_isolated.py", suite / "test_shared.py",
+                                base=base, settings=settings)
     marker = json.loads(marker_path.read_bytes())
     assert marker["pid"] != process.pid
     assert marker["requested_exit"] == child_exit
@@ -97,10 +114,7 @@ def test_shared():
 
 @pytest.mark.parametrize("mode", ["signal", "mixed-outcomes", "missing-collectors", "empty-child"])
 def test_child_terminal_status_preserves_reported_outcomes(tmp_path, mode):
-    suite = tmp_path / "suite"
-    suite.mkdir()
-    (suite / "pytest.ini").write_text("[pytest]\nmarkers = own_process: isolated module\n")
-    (suite / "conftest.py").write_text('''import os
+    suite = make_suite(tmp_path, conftest='''import os
 pytest_plugins = ("tests.conftest",)
 
 def pytest_collection_modifyitems(items):
@@ -141,25 +155,9 @@ def test_xfail():
     (suite / "test_shared.py").write_text("def test_shared():\n    pass\n")
     marker = tmp_path / "signal-after-reports.json"
     junit, base = tmp_path / "outer.xml", tmp_path / "base"
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith("PYTEST_") and key != "PQ_OWN_PROCESS_REPORT"}
-    env.update({"PYTHONPATH": os.pathsep.join([str(ROOT), str(ROOT / "tests"), env.get("PYTHONPATH", "")]),
-                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "OWN_PROCESS_AUDIT_MODE": mode,
-                "OWN_PROCESS_AUDIT_MARKER": str(marker), "OMP_NUM_THREADS": "1",
-                "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
-    argv = [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider",
-            "-c", str(suite / "pytest.ini"), "--rootdir", str(suite),
-            "--basetemp", str(base), f"--junitxml={junit}",
-            str(suite / "test_isolated.py"), str(suite / "test_shared.py")]
-    process = subprocess.Popen(argv, cwd=ROOT, env=env, text=True,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               start_new_session=True)
-    try:
-        output, _ = process.communicate(timeout=180)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        output, _ = process.communicate()
-        pytest.fail(f"Nested pytest exceeded its bounded control window:\n{output[-4000:]}")
+    settings = {"OWN_PROCESS_AUDIT_MODE": mode, "OWN_PROCESS_AUDIT_MARKER": str(marker)}
+    process, output = run_suite(suite, junit, suite / "test_isolated.py", suite / "test_shared.py",
+                                base=base, settings=settings)
     states = list((base / "own-process").glob("*.done.json"))
     assert len(states) == 1, output
     state = json.loads(states[0].read_bytes())
@@ -189,24 +187,13 @@ def test_xfail():
 
 @pytest.mark.parametrize("collection_skip", [True, False], ids=["recorded-skip", "truly-empty"])
 def test_public_collection_skip_is_distinct_from_an_empty_selection(tmp_path, collection_skip):
-    suite = tmp_path / "suite"
-    suite.mkdir()
-    (suite / "pytest.ini").write_text("[pytest]\n")
-    (suite / "conftest.py").write_text('pytest_plugins = ("tests.conftest",)\n')
+    suite = make_suite(tmp_path, markers="")
     sample = suite / "test_collection.py"
     sample.write_text('import pytest\npytest.skip("intentional collection skip", allow_module_level=True)\n'
                       if collection_skip else "# Intentionally contains no tests.\n")
     junit = tmp_path / "collection.xml"
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith("PYTEST_") and key != "PQ_OWN_PROCESS_REPORT"}
-    env.update({"PYTHONPATH": os.pathsep.join([str(ROOT), str(ROOT / "tests"), env.get("PYTHONPATH", "")]),
-                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "OMP_NUM_THREADS": "1",
-                "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
-    result = subprocess.run([sys.executable, "-m", "pytest", "-q", "--no-header",
-                             "-p", "no:cacheprovider", "-c", str(suite / "pytest.ini"),
-                             "--rootdir", str(suite), f"--junitxml={junit}", str(sample)],
-                            cwd=ROOT, env=env, text=True, capture_output=True, timeout=180)
-    assert result.returncode == (0 if collection_skip else 5), result.stdout + result.stderr
+    process, output = run_suite(suite, junit, sample)
+    assert process.returncode == (0 if collection_skip else 5), output
     cases = list(ET.parse(junit).getroot().iter("testcase"))
     if collection_skip:
         assert len(cases) == 1 and cases[0].find("skipped") is not None

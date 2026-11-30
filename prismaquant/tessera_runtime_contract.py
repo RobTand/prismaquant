@@ -80,6 +80,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -2535,6 +2536,15 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
     )
 
 
+def _copy_lane_view(value, cells):
+    # Parsed rate tuples contain only integers, tuples and None.
+    memo = {id(rates): rates for cell in cells for rates in (
+        cell.rungs, cell.rungs_q256, cell.covered_rungs_q256,
+        cell.run_tables, cell.launch_rungs_q256, cell.launch_covered_rungs_q256,
+    )}
+    return deepcopy(value, memo)
+
+
 @dataclass(frozen=True)
 class RuntimeContractSnapshot:
     """Captured metadata bytes and the facts derived from those same bytes.
@@ -2565,9 +2575,7 @@ class RuntimeContractSnapshot:
     @property
     def eligibility(self) -> EligibilityTable:
         """A query's own lane facts, including requirement and platform maps."""
-        from copy import deepcopy
-
-        return deepcopy(self._eligibility)
+        return _copy_lane_view(self._eligibility, self._eligibility.cells)
 
     @cached_property
     def _format_rows(self) -> dict[str, dict[str, Any]]:
@@ -2580,8 +2588,6 @@ class RuntimeContractSnapshot:
     @property
     def published_formats(self) -> dict[str, dict[str, Any]]:
         """A query's own JSON-shaped format rows, without cached list aliases."""
-        from copy import deepcopy
-
         return deepcopy(self._format_rows)
 
     @cached_property
@@ -2591,26 +2597,16 @@ class RuntimeContractSnapshot:
     @property
     def tensor_parallel(self) -> tuple[Mapping[str, int], Mapping[str, Mapping[str, str]]]:
         """A query's own validated world-size and loader-axis maps."""
-        from copy import deepcopy
-
         return deepcopy(self._tensor_parallel)
 
     def native_rung_verdict(self, name: str, *, serving_context=None):
         """Query the captured facts without exposing cached mutable collections."""
-        from copy import deepcopy
         from .lane_eligibility import native_rung_verdict
 
         verdict = native_rung_verdict(
             name, self._eligibility, self._format_rows,
             serving_context=serving_context)
-        # Deepcopy already returns these parsed integer tuples unchanged.
-        # Keep their identity without walking every covered rate per query.
-        memo = {id(value): value for cell in verdict.cells for value in (
-            cell.rungs, cell.rungs_q256, cell.covered_rungs_q256,
-            cell.run_tables, cell.launch_rungs_q256,
-            cell.launch_covered_rungs_q256,
-        )}
-        return deepcopy(verdict, memo)
+        return _copy_lane_view(verdict, verdict.cells)
 
     @property
     def runtime_version(self) -> str:
@@ -2673,9 +2669,8 @@ def _cached_contract_bytes(raw: bytes, path: str, commit: str) -> TesseraContrac
 
 
 def _parse_contract_bytes(raw: bytes, path: str, commit: str) -> TesseraContract:
-    from copy import deepcopy
-
-    return deepcopy(_cached_contract_bytes(raw, path, commit))
+    contract = _cached_contract_bytes(raw, path, commit)
+    return _copy_lane_view(contract, contract.cells)
 
 
 def read_tessera_contract(path: str, expected_sha256: str, commit: str) -> TesseraContract:

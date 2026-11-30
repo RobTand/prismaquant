@@ -1,25 +1,4 @@
-"""Tessera's producer-side admission, against Tessera's OWN packaged contract.
-
-Since 2026-09-02 Tessera serves itself: package ``tessera.serving``, entry
-point ``tessera = "tessera.serving:register"`` under
-``vllm.general_plugins``, ``quant_method: "tessera"``, one operator knob
-``TESSERA_SERVE_MODE``.  Gridbook's Tessera lane is withdrawn -- its contract
-v14, which carried the two Tessera rows, was never released, so nothing that
-shipped is broken by the move.
-
-What this module pins is the *shape of the refusal*, because the values will
-move and the shape must not:
-
-* the packaged Tessera table parses through the SHARED eligibility parser
-  (`lane_eligibility`), whose three widenings are additive;
-* every Tessera cell carries ``requires_plugin: "tessera"``, and a cell that
-  claims a route without one is refused rather than admitted;
-* the exact commit and packaged-contract digest must match the installed
-  runtime; an admitted rung also needs its published serving context;
-* the lane spec's ``served_activation_quantization.executes`` is DERIVED from
-  that table, not typed, so principle 14 holds in the field that asserts what
-  the runtime executes.
-"""
+"""Test Tessera admission against the installed runtime's contract."""
 from __future__ import annotations
 
 import json
@@ -34,6 +13,7 @@ from prismaquant.lane_eligibility import (
     EVIDENCE_SMOKE_REFUSALS,
     FORMAT_KIND_TESSERA_WIRE,
     LaneEligibilityError,
+    ServingContext,
     cell_evidence_admits,
     load_eligibility_table,
     load_published_formats,
@@ -61,47 +41,23 @@ FIXTURE_COMMIT = "0" * 39 + "1"
 FIXTURE_VERSION = "0.1.0"
 
 
-def _default_serve_image() -> str:
-    """The serve image the packaged contract publishes as its default."""
-    return _packaged_contract()["versions"]["default_serve_image"]
-
-
-def _dense_context():
-    """The scope the two dense E2M1 cells of the pinned (v10) table publish.
-
-    The table is scoped: a cell attests a rung only at an exact platform,
-    image, execution mode and residency, so an admission is asked at one --
-    the operator's ``--tessera-*`` flags in production.  A context-free ask
-    is refused by SCOPE, asserted apart from the pin's refusal below.
-    """
-    from prismaquant.lane_eligibility import ServingContext
-    cell = next(c for c in _packaged_contract()['lane_eligibility']['cells']
-                if c['family'] == 'TESSERA_E2M1_K2' and c['structure'] == 'dense')
+def _serving_context(contract, family="TESSERA_E2M1_K2", structure="dense"):
+    cell = next(c for c in contract["lane_eligibility"]["cells"]
+                if c["family"] == family and c["structure"] == structure)
     return ServingContext(
-        platform=cell['platform'], structure="dense", residency="resident",
-        runtime_image=cell['runtime']['image'], execution_mode="eager")
-
-
-def _routed_context(family):
-    """The scope a routed-MoE cell of the pinned table publishes.
-
-    The routed rows publish their own serve image, not the contract's
-    default. Derive that scope from the packaged cell, as production does.
-    """
-    from prismaquant.lane_eligibility import ServingContext
-    cell = next(c for c in _packaged_contract()["lane_eligibility"]["cells"]
-                if c["family"] == family and c["structure"] == "routed_moe")
-    return ServingContext(
-        platform=cell["platform"], structure="routed_moe",
+        platform=cell["platform"], structure=structure,
         residency="resident", runtime_image=cell["runtime"]["image"],
-        execution_mode=cell["runtime"]["execution_modes"][0])
+        execution_mode="eager" if structure == "dense" else cell["runtime"]["execution_modes"][0])
 
 
-def _packaged_contract() -> dict:
-    from importlib.resources import as_file
+@pytest.fixture(scope="module")
+def packaged_contract_bytes():
+    return tr.tessera_serving_contract_path().read_bytes()
 
-    with as_file(tr.tessera_serving_contract_path()) as path:
-        return json.loads(path.read_text(encoding="utf-8"))
+
+@pytest.fixture
+def packaged_contract(packaged_contract_bytes):
+    return json.loads(packaged_contract_bytes)
 
 
 def _load(path):
@@ -276,7 +232,7 @@ def test_the_packaged_tessera_contract_parses_and_every_cell_names_the_plugin():
                 cell.id, cell.evidence.smoke_status, why)
 
 
-def test_a_cell_claiming_a_route_with_no_plugin_requirement_is_refused(tmp_path):
+def test_a_cell_claiming_a_route_with_no_plugin_requirement_is_refused(tmp_path, packaged_contract):
     """A contract defect must be LOUD, not silently admitted.
 
     A Tessera cell that claims a native route while naming no plugin would let
@@ -285,7 +241,7 @@ def test_a_cell_claiming_a_route_with_no_plugin_requirement_is_refused(tmp_path)
     answering either True or False -- and it raises BEFORE the pin conjunct, so
     the defect surfaces today rather than on the day a tag is cut.
     """
-    contract = _packaged_contract()
+    contract = packaged_contract
     for cell in contract["lane_eligibility"]["cells"]:
         cell["requires_plugin"] = ""
     with pytest.raises(LaneEligibilityError, match="requires_plugin"):
@@ -293,11 +249,11 @@ def test_a_cell_claiming_a_route_with_no_plugin_requirement_is_refused(tmp_path)
         (native_rung_verdict("TESSERA_E2M1_K2_R896", table, formats)).admitted
 
 
-def test_a_plugin_requirement_on_a_fallback_cell_is_refused(tmp_path):
+def test_a_plugin_requirement_on_a_fallback_cell_is_refused(tmp_path, packaged_contract):
     """The validity rule mirrors ``requires_serve_flags``: a plugin
     requirement is an instruction for reaching a route that EXISTS. Naming one
     on an announced fallback would read as "install this and it goes native"."""
-    contract = _packaged_contract()
+    contract = packaged_contract
     for cell in contract["lane_eligibility"]["cells"]:
         cell["route_status"] = "fallback"
         cell["requires_serve_flags"] = []
@@ -309,11 +265,11 @@ def test_a_plugin_requirement_on_a_fallback_cell_is_refused(tmp_path):
 # The lookup
 # ---------------------------------------------------------------------------
 def test_admission_is_true_under_a_released_pin_on_the_real_packaged_contract(
-        released_pin):
+        released_pin, packaged_contract):
     """Matching pin and explicit contexts admit published cells and rates."""
-    context = _dense_context()
-    e2m1_routed = _routed_context("TESSERA_E2M1_K2")
-    e4m3_routed = _routed_context("TESSERA_E4M3_K1")
+    context = _serving_context(packaged_contract)
+    e2m1_routed = _serving_context(packaged_contract, structure="routed_moe")
+    e4m3_routed = _serving_context(packaged_contract, "TESSERA_E4M3_K1", "routed_moe")
     assert (tr.tessera_lane_admission(
         "TESSERA_E2M1_K2_R896", serving_context=context)).admitted is True
     # v39 attests both q896 and q1024 at the routed GLM-image scope.
@@ -339,17 +295,17 @@ def test_admission_is_true_under_a_released_pin_on_the_real_packaged_contract(
     assert (tr.tessera_lane_admission("TESSERA_E2M1_K2_R896")).admitted is False
 
 
-def test_the_synthesized_spec_reads_the_same_lookup(released_pin):
+def test_the_synthesized_spec_reads_the_same_lookup(released_pin, packaged_contract):
     """``producer_eligible`` is the AND of "the wire can carry it" and "a
     runtime serves it". The second conjunct is this lookup, so the menu admits
     exactly the attested rungs and nothing else -- at the scope the lookup is
     asked; a context-free spec on the scoped table is not eligible."""
-    context = _dense_context()
+    context = _serving_context(packaged_contract)
     assert tr.synthesize_tessera_spec(
         "TESSERA_E2M1_K2_R896", serving_context=context).producer_eligible is True
     assert tr.synthesize_tessera_spec(
         "TESSERA_E4M3_K1_R896",
-        serving_context=_routed_context("TESSERA_E4M3_K1"),
+        serving_context=_serving_context(packaged_contract, "TESSERA_E4M3_K1", "routed_moe"),
     ).producer_eligible is True
     assert tr.synthesize_tessera_spec(
         "TESSERA_E2M1_K2_R512", serving_context=context).producer_eligible is False
@@ -363,10 +319,10 @@ def test_the_synthesized_spec_reads_the_same_lookup(released_pin):
       "requires_plugin": ""}, "fallback"),
 ])
 def test_the_lookup_fails_closed_on_every_cell_axis(
-        tmp_path, released_pin, mutation, name):
+        tmp_path, released_pin, packaged_contract, mutation, name):
     """Cross-compilation is not a serve, and an announced fallback is not a
     native route. Neither admits, even with the release boundary satisfied."""
-    contract = _packaged_contract()
+    contract = packaged_contract
     for cell in contract["lane_eligibility"]["cells"]:
         cell.update(mutation)
     if name == "fallback":
@@ -388,13 +344,10 @@ def _dense_batch_cell(contract):
                 ('TESSERA_E2M1_K2', 'dense', 'batch'))
 
 
-def _kl_scoped_fixture():
-    """Exercise the legacy q256 grammar without claiming v39 measured KL.
-
-    The v38 dense E2M1 KL shape is transplanted onto a current carrier,
-    narrowed to its eager scope. This synthetic fixture is not an attestation.
-    """
-    payload = _packaged_contract()
+@pytest.fixture
+def kl_scoped_contract(packaged_contract):
+    """Add a synthetic legacy q256 receipt to a current dense E2M1 cell."""
+    payload = packaged_contract
     _dense_batch_cell(payload)['evidence'].update(
         grade='kl_lower_bound', kl=[{
             'kind': 'topk_intersection_lower_bound', 'top_k': 1024,
@@ -403,11 +356,11 @@ def _kl_scoped_fixture():
     return payload
 
 
-def test_legacy_kl_receipts_carry_the_rung_they_measured():
+def test_legacy_kl_receipts_carry_the_rung_they_measured(kl_scoped_contract):
     """D2b's q256 grammar survives the withdrawal of its historical cell."""
     import prismaquant.tessera_runtime_contract as trc
 
-    contract = _kl_scoped_fixture()
+    contract = kl_scoped_contract
     entry = _dense_batch_cell(contract)["evidence"]["kl"][0]
     assert entry["q256"] == 896
     parsed = trc._parse(contract, commit="t", sha="t", path="<kl-fixture>")
@@ -428,8 +381,8 @@ def test_legacy_kl_receipts_carry_the_rung_they_measured():
     ("896", ("q256", "positive integer")),
 ])
 def test_a_kl_receipt_scoped_outside_the_cells_rungs_is_refused(
-        tmp_path, released_pin, q256, names):
-    contract = _kl_scoped_fixture()
+        tmp_path, released_pin, kl_scoped_contract, q256, names):
+    contract = kl_scoped_contract
     _dense_batch_cell(contract)["evidence"]["kl"][0]["q256"] = q256
     with pytest.raises(LaneEligibilityError) as refused:
         _load(_write(tmp_path, contract, "kl_rung.json"))
@@ -437,14 +390,14 @@ def test_a_kl_receipt_scoped_outside_the_cells_rungs_is_refused(
         assert name in str(refused.value), (name, str(refused.value))
 
 
-def test_a_kl_receipt_without_a_rung_still_parses(tmp_path, released_pin):
+def test_a_kl_receipt_without_a_rung_still_parses(released_pin, kl_scoped_contract):
     """A pre-v32 receipt without q256 still parses, without inventing a rung.
 
     The fixture carries the legacy receipt; the v39 pin makes no such KL claim.
     """
     import prismaquant.tessera_runtime_contract as trc
 
-    contract = _kl_scoped_fixture()
+    contract = kl_scoped_contract
     del _dense_batch_cell(contract)["evidence"]["kl"][0]["q256"]
     parsed = trc._parse(contract, commit="t", sha="t", path="<no-rung>")
     cell = next(c for c in parsed.cells
@@ -454,13 +407,13 @@ def test_a_kl_receipt_without_a_rung_still_parses(tmp_path, released_pin):
     assert cell.evidence.answer()[2] == ["topk_intersection_lower_bound@1024"]
 
 
-def test_the_rungs_a_cell_names_are_the_whole_admitted_set(tmp_path,
-                                                           released_pin):
+def test_the_rungs_a_cell_names_are_the_whole_admitted_set(tmp_path, released_pin, packaged_contract):
     """Absence is the only negative signal a closed-world v3 table carries.
     Dropping a rung from the cells removes it from the menu; nothing in this
     repository can widen it back."""
     from lane_table_fixtures import set_cell_census
-    contract = _packaged_contract()
+    contract = packaged_contract
+    context = _serving_context(contract)
     for cell in contract["lane_eligibility"]["cells"]:
         rungs = [896] if cell["family"] == "TESSERA_E2M1_K2" else [1024]
         set_cell_census(contract, cell, rungs)
@@ -469,7 +422,6 @@ def test_the_rungs_a_cell_names_are_the_whole_admitted_set(tmp_path,
             row["attested_rungs_q256"] = [896]
             row["reader_rate_range_q256"] = [768, 896]
     table, formats = _load(_write(tmp_path, contract, "narrow.json"))
-    context = _dense_context()
     assert tr.tessera_attesting_cells(
         "TESSERA_E2M1_K2_R896", table=table, formats=formats,
         serving_context=context)
@@ -488,10 +440,10 @@ def test_the_rungs_a_cell_names_are_the_whole_admitted_set(tmp_path,
         serving_context=context) == ()
 
 
-def test_an_absent_table_admits_nothing(tmp_path, released_pin):
+def test_an_absent_table_admits_nothing(tmp_path, released_pin, packaged_contract):
     """A released pin over a contract with no lane table is UNATTESTED, not a
     clean bill."""
-    contract = _packaged_contract()
+    contract = packaged_contract
     contract.pop("lane_eligibility")
     table, formats = _load(_write(tmp_path, contract, "no_table.json"))
     assert table.present is False
@@ -501,7 +453,7 @@ def test_an_absent_table_admits_nothing(tmp_path, released_pin):
 # ---------------------------------------------------------------------------
 # The lane spec's principle-14 field
 # ---------------------------------------------------------------------------
-def test_lane_spec_executes_is_derived_from_the_packaged_contract():
+def test_lane_spec_executes_is_derived_from_the_packaged_contract(packaged_contract):
     """The preflight this lane spec's ``if_this_changes`` note promises.
 
     ``served_activation_quantization.executes`` states what the serving runtime
@@ -511,10 +463,10 @@ def test_lane_spec_executes_is_derived_from_the_packaged_contract():
     """
     from prismaquant.lane_spec import load_lane_spec
 
-    contract = _packaged_contract()
+    rows = packaged_contract["formats"]
     derived = {
         str(row["name_pattern"]).replace("{k}", "*")
-        for row in contract["formats"]
+        for row in rows
     }
     spec = load_lane_spec("tessera")
     assert spec.served_activation_quantization is not None
@@ -522,12 +474,11 @@ def test_lane_spec_executes_is_derived_from_the_packaged_contract():
     # Derived by a second implementation rather than typed: this literal
     # re-staled within a day of being written, when the runtime published
     # TESSERA_BF16_K1.  What is pinned is the rule, not the roster.
-    rows = _packaged_contract()["formats"]
     assert derived == {r["name_pattern"].replace("{k}", "*") for r in rows}
     assert len(derived) == len(rows) and derived
 
     # and every published rung of every family matches its own glob
-    for row in contract["formats"]:
+    for row in rows:
         # the current key, with the alias Tessera deprecates at schema v2 as a
         # fallback -- the same precedence tessera_runtime_contract.py parses by.
         for rung in row.get("attested_rungs_q256", row.get("candidate_rungs_q256")):
@@ -535,7 +486,7 @@ def test_lane_spec_executes_is_derived_from_the_packaged_contract():
             assert spec.served_activation_quantization.matches(name)
 
 
-def test_lane_spec_activation_contracts_match_the_cells():
+def test_lane_spec_activation_contracts_match_the_cells(packaged_contract):
     """The priced A side is what the attesting cells execute -- checked in code.
 
     Issue #165: the allocator prices ``tessera_serving_route``'s layout fact
@@ -562,7 +513,7 @@ def test_lane_spec_activation_contracts_match_the_cells():
     )
     from prismaquant.tessera_runtime_contract import cell_activation_projection
 
-    contract = _packaged_contract()
+    contract = packaged_contract
     by_family: dict[str, set[str]] = {}
     for cell in contract["lane_eligibility"]["cells"]:
         by_family.setdefault(cell["family"], set()).add(
@@ -644,13 +595,13 @@ def test_an_unknown_cell_vocabulary_is_refused_not_guessed():
             "TESSERA_E2M1_K2_R896", route, ["w99a99-future-static"])
 
 
-def test_route_admission_refuses_a_drifted_a_side(tmp_path, monkeypatch):
+def test_route_admission_refuses_a_drifted_a_side(tmp_path, monkeypatch, packaged_contract):
     """The seam, not just the helper: a packaged table whose cells execute a
     different A side than the producer prices makes ``route_admission`` raise.
     """
     from prismaquant import tessera_menu as tm
 
-    contract = _packaged_contract()
+    contract = packaged_contract
     for cell in contract["lane_eligibility"]["cells"]:
         if cell["family"] == "TESSERA_E2M1_K2":
             cell["activation_contract"] = "fp8_per_token_dynamic"
@@ -661,7 +612,7 @@ def test_route_admission_refuses_a_drifted_a_side(tmp_path, monkeypatch):
     # ceiling. Otherwise digest consistency refuses before the A-side check.
     monkeypatch.setattr(tr, "tessera_serving_contract_path", lambda: path)
     with pytest.raises(tm.TesseraMenuError, match="not what the attesting cells execute"):
-        tm.route_admission("TESSERA_E2M1_K2_R896", serving_context=_dense_context())
+        tm.route_admission("TESSERA_E2M1_K2_R896", serving_context=_serving_context(contract))
 
 
 def test_the_tessera_lane_is_declared_and_advisory():
@@ -711,7 +662,7 @@ def test_the_stamped_attestation_source_names_the_table_that_answered():
     assert admission.source.endswith(table.runtime_version)
 
 
-def test_the_unattested_detail_names_the_conjunct_that_actually_refused():
+def test_the_unattested_detail_names_the_conjunct_that_actually_refused(packaged_contract):
     """The context-free refusal today is the SCOPE's, and the detail says so.
 
     The packaged contract publishes ``TESSERA_E2M1_K2`` and carries a
@@ -733,7 +684,7 @@ def test_the_unattested_detail_names_the_conjunct_that_actually_refused():
     assert "explicit serving context" in admission.detail
     assert "pin" not in admission.detail
     # the same rung, at the scope the cell publishes: admitted, by the pin.
-    scoped = tm.route_admission("TESSERA_E2M1_K2_R896", serving_context=_dense_context())
+    scoped = tm.route_admission("TESSERA_E2M1_K2_R896", serving_context=_serving_context(packaged_contract))
     assert scoped.route_status in {tm.ROUTE_STATUS_BACKED, tm.ROUTE_STATUS_BACKED_WITH_SERVE_FLAG}
 
     # and a family the packaged contract never publishes keeps its OWN reason,

@@ -2,33 +2,16 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
-from pathlib import Path
-import sys
 
 import pytest
 
-REPOSITORY = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPOSITORY / "tools"))
-sys.path.insert(0, str(REPOSITORY))
-
-
-def _load(name: str, path: str):
-    spec = importlib.util.spec_from_file_location(name, REPOSITORY / path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-FINGERPRINT = _load("keep_fingerprint_1660", "tools/serve_fingerprint.py")
-SNAPSHOT = _load("keep_snapshot_1660", "tools/prismaquant_runtime_snapshot.py")
-IDENTITY = _load("keep_identity_1660", "prismaquant/container_runtime_identity.py")
-
+from prismaquant import container_runtime_identity as IDENTITY
+from tools import prismaquant_runtime_snapshot as SNAPSHOT
+from tools import serve_fingerprint as FINGERPRINT
 
 DUP = '{"a": 1, "b": 2, "a": 3}'
 OK = '{"a": 1, "b": 2}'
-NAN = '{"a": NaN}'
 
 
 def test_pin_hook_refuses_duplicates():

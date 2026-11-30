@@ -19,11 +19,15 @@ work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-$HOME/tmp}}/static-checks-XXXXXX")"
 status=0 jobs=()
 # The checks overlap only with more than one core; on one core (a TL3b box slot) they run in turn.
 check() { if [ "$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)" -gt 1 ]; then "$@" & jobs+=($!); else "$@" || status=1; fi; }
-check python tools/ci/bazel_generated.py
 check python tools/ci/test_growth.py "$base"
 check python tools/ci/gate_select.py --base "$base" --head "$(git rev-parse HEAD)" --mode full --output "$work/plan.json" > /dev/null
 check python tools/ci/graph_impact_pq.py --write base --snapshots "$work"
-check python tools/ci/graph_impact_pq.py --write head --snapshots "$work"
+check python -c '
+import sys
+sys.path.append(".")
+from tools.ci import bazel_generated, graph_impact_pq
+sys.exit(graph_impact_pq.main(sys.argv[1:], check_generated=bazel_generated.check_generated))
+' --write head --snapshots "$work"
 for job in "${jobs[@]}"; do wait "$job" || status=1; done
 [ "$status" = 0 ] && python tools/ci/graph_impact_pq.py --snapshots "$work" || status=1
 rm -rf "$work"

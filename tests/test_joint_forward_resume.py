@@ -1,11 +1,220 @@
 """An explicit recovery authority, never reuse of an unfinished generation."""
-from produced_native_fixtures import bound_file as _bound
-from prismaquant import aura_provenance
-import pytest
+from contextlib import nullcontext
 import copy
+import hashlib
 import json
+import os
 from types import SimpleNamespace
-from test_layer_major_boundary_capture import fixture, draw, owner, digest
+
+import pytest
+import torch
+from torch import nn
+
+from prismaquant import aura_provenance
+from prismaquant.cost_stage_checkpoint import canonical_json_sha256
+from prismaquant.cost_streaming import StreamedCausalLM
+from prismaquant.joint_statistics_replay import SCHEMA as OPERATOR_WINDOW_SCHEMA
+from prismaquant.model_profiles.default import DefaultProfile
+from prismaquant.production_weight_cache import ProductionWeightCache
+from prismaquant.streamed_boundary_artifacts import (
+    BOUNDARY_STORAGE_SCHEMA, LAYER_MAJOR_BOUNDARY_STORAGE_SCHEMA, StreamedBoundaryArtifacts,
+)
+from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA
+from prismaquant.streaming_model import StreamingContext
+from produced_native_fixtures import bound_file as _bound
+
+class _FakeStreamingContext:
+    """Logical one-layer residency context for exact CPU contract tests."""
+
+    walk_layers = StreamingContext.walk_layers
+
+    def __init__(self, model):
+        self.model = model
+        self.base_model = model.model
+        self.layers = model.model.layers
+        self.layers_prefix = "model.layers."
+        self.num_layers = len(self.layers)
+        self.device = torch.device("cpu")
+        self.dtype = next(model.parameters()).dtype
+        self.active: set[int] = set()
+        self.max_active = 0
+        self.install_calls = 0
+        self.install_require_prefetched: list[bool] = []
+        self.events: list[tuple[str, int]] = []
+
+    def install(self, layer, *, require_prefetched=False, prefetch_following=True):
+        self.install_calls += 1
+        self.install_require_prefetched.append(bool(require_prefetched))
+        self.events.append(("install", int(layer)))
+        self.active.add(int(layer))
+        self.layers[int(layer)]._fixture_stream_resident = True
+        self.max_active = max(self.max_active, len(self.active))
+        return "fixture"
+
+    def unload(self, layer):
+        self.events.append(("unload", int(layer)))
+        self.active.discard(int(layer))
+        self.layers[int(layer)]._fixture_stream_resident = False
+        return 0
+
+    def schedule_prefetch(self, layer):
+        self.events.append(("prefetch", int(layer)))
+        return None
+
+    def observe_source_waits(self, sink):
+        # This logical CPU fixture schedules no Futures and blocks on none.
+        assert callable(sink)
+        return nullcontext()
+
+    def shutdown(self):
+        self.active.clear()
+
+
+class _DenseLayer(nn.Module):
+    def __init__(self, width=16):
+        super().__init__()
+        self.proj = nn.Linear(width, width, bias=False)
+
+    def forward(self, hidden_states, **_kwargs):
+        if getattr(self, "_fixture_requires_stream_residency", False):
+            assert getattr(self, "_fixture_stream_resident", False)
+        return torch.tanh(self.proj(hidden_states))
+
+
+class _DenseTinyLM(nn.Module):
+    def __init__(self, layers=2, vocab=23, width=16):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.config = SimpleNamespace(layer_types=())
+        self.model.embed_tokens = nn.Embedding(vocab, width)
+        self.model.layers = nn.ModuleList([_DenseLayer(width) for _ in range(layers)])
+        self.model.norm = nn.Identity()
+        self.lm_head = nn.Linear(width, vocab, bias=False)
+
+    def forward(self, input_ids):
+        hidden = self.model.embed_tokens(input_ids)
+        for layer in self.model.layers:
+            hidden = layer(hidden)
+        return SimpleNamespace(logits=self.lm_head(self.model.norm(hidden)))
+
+
+def _model_identity(label: str):
+    shard_digest = hashlib.sha256(label.encode()).hexdigest()
+    value = {
+        "config": {"fixture": True},
+        "weight_map": {"fixture.weight": "fixture.weight"},
+        "shards": [{
+            "path": f"/fixture/{label}.safetensors",
+            "size": 1,
+            "sha256": shard_digest,
+        }],
+    }
+    return {
+        "schema": STREAMED_MODEL_IDENTITY_SCHEMA,
+        "source": label,
+        "resolved_commit": None,
+        "content_sha256": canonical_json_sha256(
+            value, where="fixture streamed model identity"
+        ),
+        **value,
+    }
+
+
+def _fixture(layers=2):
+    torch.manual_seed(85)
+    model = _DenseTinyLM(layers=layers).eval()
+    for layer in model.model.layers:
+        layer._fixture_requires_stream_residency = True
+    context = _FakeStreamingContext(model)
+    runner = StreamedCausalLM(context, DefaultProfile())
+    weights = {
+        (name, fmt): module.weight.detach() + 0.03125
+        for name, module in model.named_modules() if name.endswith(".proj")
+        for fmt in ("FP8_E4M3", "NVFP4A16")
+    }
+    cache = ProductionWeightCache(weights=weights, levers={}, activation_max_abs={
+        name: 1.0 for name, _ in weights
+    })
+    return model, context, runner, cache
+
+
+def _policy(path, *, window=2, cap=1280, aux=1 << 20, disk=1 << 24):
+    return {"schema": BOUNDARY_STORAGE_SCHEMA, "directory": str(path),
+            "max_resident_bytes": cap, "max_auxiliary_bytes": aux,
+            "max_artifact_bytes": disk, "prefetch_batches": window}
+
+
+def policy(path, *, window=2, cap=None):
+    return {**_policy(path, window=window, cap=cap or (2*window+1)*256),
+            'schema': LAYER_MAJOR_BOUNDARY_STORAGE_SCHEMA, 'capture_order': 'layer_major'}
+
+
+def owner(path, **kwargs):
+    value = StreamedBoundaryArtifacts(policy(path, **kwargs))
+    value.bind({'fixture': 'layer-major-source'}, n_probes=4)
+    return value
+
+
+def fixture(layers=2):
+    model, context, runner, cache = _fixture(layers=layers)
+    runner.require_prefetched_residency = True
+    runner.prefetch_lookahead = 1
+    return model, context, runner, cache
+
+
+def draw():
+    return torch.tensor([[1,2,3,4], [4,3,2,1], [2,3,4,1], [3,4,1,2], [1,3,2,4]])
+
+
+def digest(tensor):
+    return hashlib.sha256(tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+
+
+def _budget():
+    from prismaquant.joint_retained_window_plan import RetainedWindowBudget
+
+    return RetainedWindowBudget(
+        50 << 20, 1 << 20, 1 << 20, 1 << 20, 1 << 20,
+        1 << 20, 1 << 20, 1 << 20, 1 << 20, 1024,
+        2048, 4 << 20, 4)
+
+
+def _retained_execution():
+    from prismaquant.joint_retained_window_plan import EXECUTION_SCHEMA
+
+    return {"schema": EXECUTION_SCHEMA, "budget": _budget().as_dict(),
+            "source_reserve_bytes": 1 << 20,
+            "source_loading_reserve_bytes": 2 << 20}
+
+
+def _execution(tmp_path, *, n_probes=4, seed_base=7000):
+    return {
+        "n_probes": n_probes,
+        "seed_base": seed_base,
+        "probe_microbatch": 1,
+        "token_scope": "all",
+        "temperature": 1.0,
+        "production_act_scales": "0",
+        "boundary_storage": policy(tmp_path / "boundaries"),
+        "operator_windows": _operator_policy(),
+        "retained_operator_windows": _retained_execution(),
+        "min_free_gib": 0,
+        "device_envelope_bytes": None,
+    }
+
+
+def _stage_a(tmp_path, monkeypatch, runner_seed=85, layers=2):
+    torch.manual_seed(runner_seed)
+    model, context, runner, cache = fixture(layers)
+    context.settle_prefetch_layers = lambda layers: None
+    return runner, cache
+
+
+def _operator_policy():
+    return dict(schema=OPERATOR_WINDOW_SCHEMA, max_statistics_bytes=2048, max_candidate_bytes=1024,
+        max_render_resident_bytes=1024*1024, max_load_buffer_bytes=1024*1024,
+        workspace_reserve_bytes=1024*1024, max_replay_cotangent_bytes=1024*1024,
+        prefetch_workers=min(2, len(os.sched_getaffinity(0))))
 
 
 def test_interrupted_forward_resumes_without_replaying_completed_layers(tmp_path):
@@ -119,8 +328,6 @@ def test_recovered_tail_and_reverse_checkpoints_equal_uninterrupted(tmp_path, mo
     from prismaquant import joint_forward_resume as recovery_mod
     from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
     from prismaquant.joint_adjoint_checkpoints import exact_entry_record, load_adjoint_checkpoint, adjoint_space
-    from test_joint_cost_quantum_runtime import _execution, _stage_a
-    from test_streamed_cost_checkpoints import _model_identity
     from produced_native_fixtures import selected_publications, recovery_publication
     import torch
     identities = []
@@ -235,8 +442,6 @@ def test_two_hop_chained_recovery_equals_uninterrupted(tmp_path, monkeypatch):
     from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
     from prismaquant.joint_adjoint_checkpoints import (
         adjoint_space, load_adjoint_checkpoint, reference_from_record)
-    from test_joint_cost_quantum_runtime import _execution, _stage_a
-    from test_streamed_cost_checkpoints import _model_identity
     from pathlib import Path
     import torch
     from produced_native_fixtures import selected_publications, recovery_publication

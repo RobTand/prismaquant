@@ -4,18 +4,19 @@ import json
 import pytest
 
 from prismaquant import tessera_campaign as campaign
-from prismaquant.tessera_campaign_cli import parse_campaign_arguments
+from prismaquant.tessera_campaign_cli import campaign_argument_parser
 from prismaquant.tessera_campaign_requests import (
     CaptureMonolith, CaptureQuantum, CaptureRequest, CensusRequest,
     census_request, streamed_calibration_request,
 )
 
 
-BASE = ['--model', 'checkpoint', '--out', 'cost.pkl', '--cache-dir', 'cache']
+BASE = ('--model', 'checkpoint', '--out', 'cost.pkl', '--cache-dir', 'cache')
+_parse_args = campaign_argument_parser().parse_args
 
 
 def _parsed(extra):
-    args = parse_campaign_arguments(BASE + extra)
+    args = _parse_args([*BASE, *extra])
     args.calibration_input_receipt = None
     return args
 

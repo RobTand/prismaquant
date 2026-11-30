@@ -9,10 +9,12 @@ SIGKILL while it holds the baton.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import errno
 import fcntl
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -55,33 +57,31 @@ def _baton_load(build_directory, calls):
     return load
 
 
-def _killed_builder(build_directory):
-    """Run a child that takes the guard and the baton, then SIGKILL it."""
-    ready = Path(build_directory).parent / 'builder.ready'
-    script = textwrap.dedent(f'''
-        import os, time
+@contextmanager
+def _builder(directory, *, baton=False):
+    script = textwrap.dedent('''
+        import os, signal, sys
         from pathlib import Path
         from prismaquant.kernels.jit_build_lock import jit_build_lock, TORCH_BATON_NAME
-        d = Path({str(build_directory)!r})
+        d = Path(sys.argv[1])
         with jit_build_lock(d):
-            os.open(d / TORCH_BATON_NAME, os.O_CREAT | os.O_EXCL)
-            Path({str(ready)!r}).write_text('ready')
-            time.sleep(600)
+            if sys.argv[2] == 'True':
+                os.open(d / TORCH_BATON_NAME, os.O_CREAT | os.O_EXCL)
+            print('ready', flush=True)
+            signal.pause()
     ''')
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
-        [str(REPO), os.environ.get('PYTHONPATH', '')]))
-    child = subprocess.Popen([sys.executable, '-c', script], env=env)
-    try:
-        deadline = time.monotonic() + 60
-        while not ready.exists():
-            assert child.poll() is None, 'builder exited before taking the baton'
-            assert time.monotonic() < deadline, 'builder never took the baton'
-            time.sleep(0.02)
-    finally:
-        child.send_signal(signal.SIGKILL)
-        child.wait()
-    assert child.returncode == -signal.SIGKILL
-    assert (Path(build_directory) / jbl.TORCH_BATON_NAME).exists()
+    with subprocess.Popen(
+        [sys.executable, '-c', script, str(directory), str(baton)],
+        cwd=REPO, stdout=subprocess.PIPE,
+    ) as child:
+        try:
+            assert select.select([child.stdout], [], [], 60)[0], 'builder never took the lock'
+            assert child.stdout.readline() == b'ready\n', 'builder did not signal readiness'
+            yield
+        finally:
+            child.kill()
+            child.wait()
+        assert child.returncode == -signal.SIGKILL
 
 
 @pytest.fixture
@@ -96,7 +96,9 @@ def build_directory(tmp_path, monkeypatch):
 
 
 def test_load_after_a_killed_builder_finishes(build_directory, monkeypatch):
-    _killed_builder(build_directory)
+    with _builder(build_directory, baton=True):
+        pass
+    assert (build_directory / jbl.TORCH_BATON_NAME).exists()
     calls = []
     monkeypatch.setattr(cpp_extension, 'load', _baton_load(build_directory, calls))
     kernel.load_backend()
@@ -130,32 +132,13 @@ def test_a_live_flock_holder_keeps_its_lock(tmp_path):
 
 def test_the_guard_serializes_builders_and_is_released_by_a_kill(tmp_path):
     directory = tmp_path / 'build'
-    ready = tmp_path / 'builder.ready'
-    script = textwrap.dedent(f'''
-        import time
-        from pathlib import Path
-        from prismaquant.kernels.jit_build_lock import jit_build_lock
-        with jit_build_lock({str(directory)!r}):
-            Path({str(ready)!r}).write_text('ready')
-            time.sleep(600)
-    ''')
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
-        [str(REPO), os.environ.get('PYTHONPATH', '')]))
-    child = subprocess.Popen([sys.executable, '-c', script], env=env)
-    try:
-        deadline = time.monotonic() + 60
-        while not ready.exists():
-            assert child.poll() is None and time.monotonic() < deadline
-            time.sleep(0.02)
+    with _builder(directory):
         guard = os.open(directory / jbl.GUARD_NAME, os.O_RDWR)
         try:
             with pytest.raises(BlockingIOError):
                 fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             os.close(guard)
-    finally:
-        child.send_signal(signal.SIGKILL)
-        child.wait()
     with jbl.jit_build_lock(directory) as removed:
         assert removed is False
 

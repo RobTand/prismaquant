@@ -9,19 +9,16 @@ from tessera.cached_unit import CACHE_SCHEMA, COMPOSED_CACHE_SCHEMA
 from prismaquant import tessera_export_lane as export
 
 
-def _child(tmp_path, name, seal):
+def _child(tmp_path, name, seal, source):
     root = tmp_path / name
     root.mkdir()
     path = root / "cached_units.json"
-    source = {"config_sha256": "c" * 64, "auxiliary_sha256": {},
-              "files": {"model.safetensors": "f" * 64},
-              "tensors": {name + ".weight": "model.safetensors"}}
     record = {"file": name + ".tessera", "blob_sha256": "b" * 64,
               "blob_bytes": 8, "identity": {"unit": name,
               "encoder_source_sha256": seal}}
     path.write_text(json.dumps({"schema": CACHE_SCHEMA, "source": source,
                                 "units": {name: record}}))
-    return path, source, record
+    return path, record
 
 
 def _descriptor(path, seal):
@@ -31,13 +28,13 @@ def _descriptor(path, seal):
 
 
 def test_composed_cache_admission_keeps_child_receipts_and_original_seals(tmp_path):
-    body, source, original_body = _child(tmp_path, "body", "a" * 64)
-    mtp, _, original_mtp = _child(tmp_path, "mtp", "d" * 64)
     # The two closed children must agree on the whole source, even though
     # their selected unit rosters are disjoint.
-    mtp_payload = json.loads(mtp.read_text())
-    mtp_payload["source"] = source
-    mtp.write_text(json.dumps(mtp_payload))
+    source = {"config_sha256": "c" * 64, "auxiliary_sha256": {},
+              "files": {"model.safetensors": "f" * 64},
+              "tensors": {"body.weight": "model.safetensors"}}
+    body, original_body = _child(tmp_path, "body", "a" * 64, source)
+    mtp, original_mtp = _child(tmp_path, "mtp", "d" * 64, source)
     parent = {"schema": COMPOSED_CACHE_SCHEMA, "source": source,
               "children": [_descriptor(body, "a" * 64), _descriptor(mtp, "d" * 64)]}
 

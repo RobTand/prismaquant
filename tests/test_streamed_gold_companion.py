@@ -144,8 +144,8 @@ def v1_payload(tmp_path_factory):
     return payload
 
 
-@pytest.fixture
-def v2_payload(v1_payload):
+@pytest.fixture(scope="module")
+def v2_payload_template(v1_payload):
     from tools.dsv4_wikitext_inputs import normalize_wikitext_model_identity
     payload = dict(v1_payload, schema=V2,
                    final_logprobs=torch.full((contract.N_SAMPLES, v1_payload["vocab_size"]),
@@ -159,10 +159,14 @@ def v2_payload(v1_payload):
     return payload
 
 
+@pytest.fixture
+def v2_payload(v2_payload_template):
+    return copy.deepcopy(v2_payload_template)
+
+
 @pytest.mark.parametrize("version", [1, 2])
-def test_payload_roundtrip_and_v1_exact_semantic_projection(
-        version, v1_payload, v2_payload, tmp_path):
-    payload = v1_payload if version == 1 else v2_payload
+def test_payload_roundtrip_and_v1_exact_semantic_projection(version, request, tmp_path):
+    payload = request.getfixturevalue(f"v{version}_payload")
     contract.validate_teacher_payload(payload)
     if version == 1:
         projection = {key: contract.tensor_descriptor(value) if key in

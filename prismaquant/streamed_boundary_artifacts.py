@@ -1,6 +1,7 @@
 """Exact activation boundaries and their produced-output lifecycle."""
 from __future__ import annotations
 
+from sys import modules as _modules
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 import dataclasses
@@ -13,11 +14,23 @@ import stat
 import time
 from typing import Any
 
-import torch
-
 from prismaquant.dev_mode import seal_check
 from .digests import bytes_sha256hex
 from .joint_stageb_resources import cotangent_scratch
+
+
+_this = _modules[__name__]
+
+
+def __getattr__(name):
+    if name != "torch":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import torch
+    return globals().setdefault(name, torch)
+
+
+def __dir__():
+    return sorted(globals().keys() | {"torch"})
 
 
 def bind_stage_a_publication(*, boundary_storage: Mapping):
@@ -37,8 +50,8 @@ def bind_stage_a_publication(*, boundary_storage: Mapping):
 class StreamedForwardBoundaries:
     """One exact source-model forward, cut at decoder-layer boundaries."""
 
-    input_ids: torch.Tensor
-    position_ids: torch.Tensor
+    input_ids: _this.torch.Tensor
+    position_ids: _this.torch.Tensor
     position_embeddings: object
     attention_mask: object
     # Explicit artifact mode stores ExactActivationReference receipts here;
@@ -256,6 +269,7 @@ def _checked_owner_label(label):
 def _state_tensors(value):
     """Closed source-metadata grammar: opaque tensor owners must refuse."""
     from collections.abc import Mapping
+    torch = _this.torch
     if isinstance(value, torch.Tensor):
         if value.is_meta or value.layout != torch.strided:
             raise TypeError("exact boundary storage cannot account this state tensor")
@@ -935,6 +949,7 @@ class StreamedBoundaryArtifacts:
         if self._local_output_spool is not None:
             write_directory, write_identity = self._local_output_spool.writer_directory(produced_group["batch_id"])
         self._reserve(nbytes)
+        torch = _this.torch
         try:
             with torch.profiler.record_function("aura.exact_activation.write"):
                 # The local file is provisional. Copy publication fsyncs and
@@ -2365,6 +2380,7 @@ class StreamedBoundaryArtifacts:
             from .joint_forward_resume import await_forward_inputs
             await_forward_inputs(foreign)
         owned = tuple(ref for ref in references if ref not in foreign)
+        torch = _this.torch
         with ExitStack() as stack:
             local = {}
             if self._local_output_spool is not None:
@@ -2718,3 +2734,6 @@ def prefetched_boundary_batches(storage, batches, boundary_index, incoming=None,
 SELECTED_SOURCE_MEMBERS = ("source_layers", "num_layers", "layer_index_for_qname",
                            "selected_weight_specs", "snapshot_selected_weights",
                            "shutdown", "context")
+
+
+__all__ = [name for name in __dir__() if not name.startswith("_")]

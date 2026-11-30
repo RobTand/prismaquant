@@ -1,6 +1,8 @@
 """Integrity receipts belong to the PWC's actual tensor load and lifetime."""
+from functools import lru_cache
 from pathlib import Path
 import hashlib
+import io
 import pickle
 
 import pytest
@@ -13,14 +15,21 @@ from prismaquant.production_weight_cache import ProductionWeightCache
 FMT = 'TESSERA_E4M3_K1_R1024'
 
 
+@lru_cache(maxsize=16)
+def _render_template(index):
+    tensor = torch.arange(16, dtype=torch.bfloat16, device='cpu').reshape(4, 4) + index
+    buffer = io.BytesIO()
+    torch.save(tensor, buffer)
+    return tensor, buffer.getvalue()
+
+
 def make_cache(tmp_path, count=1, *, budget=1024):
-    paths = {}
+    paths = {(f'unit{i}', FMT): tmp_path / f'unit{i}.pt' for i in range(count)}
     tensors = {}
-    for index in range(count):
-        key = (f'unit{index}', FMT)
-        tensors[key] = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4) + index
-        paths[key] = tmp_path / f'unit{index}.pt'
-        torch.save(tensors[key], paths[key])
+    for index, (key, path) in enumerate(paths.items()):
+        tensor, blob = _render_template(index)
+        tensors[key] = tensor.clone()
+        path.write_bytes(blob)
     cache = ProductionWeightCache(weights={k: str(v) for k, v in paths.items()}, levers={})
     cache.enable_lru(budget)
     return cache, paths, tensors

@@ -12,15 +12,13 @@ not rows.
 """
 from __future__ import annotations
 
+import hashlib
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 #: The writer's per-entry envelope over the tensor bytes.
 ENVELOPE = 65536
@@ -45,7 +43,7 @@ def test_a_microbatched_plan_seals_two_planes_of_its_batches_not_its_rows(tmp_pa
     The rows (512) are not the entry count; sealing them would reserve four
     times the window, 256 GiB where 64.06 GiB is needed.
     """
-    from dispatch_joint_quanta import stage_a_spool_window_bytes
+    from tools.dispatch_joint_quanta import stage_a_spool_window_bytes
 
     window = stage_a_spool_window_bytes(_campaign(
         tmp_path, {"text_config": GLM}, n_probes=4, n_calib_samples=512,
@@ -62,7 +60,7 @@ def test_a_partial_last_batch_is_one_more_entry_at_the_full_bound(tmp_path):
     (``boundary_group_ceiling_bytes``), so the partial batch is priced as a
     full one.
     """
-    from dispatch_joint_quanta import stage_a_spool_window_bytes
+    from tools.dispatch_joint_quanta import stage_a_spool_window_bytes
 
     window = stage_a_spool_window_bytes(_campaign(
         tmp_path, {"hidden_size": 8, "dtype": "float32"}, n_probes=2,
@@ -74,31 +72,66 @@ def test_a_partial_last_batch_is_one_more_entry_at_the_full_bound(tmp_path):
 # -- the dispatcher and the capture's own bind, on the real capture ---------
 
 
-def _runner():
-    from test_layer_major_boundary_capture import fixture
+class _Layer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = torch.nn.Linear(16, 16, bias=False)
+        self.resident = False
 
-    _, _, runner, _ = fixture()
-    runner.context.settle_prefetch_layers = lambda layers: None
-    return runner
+    def forward(self, hidden_states, **kwargs):
+        assert self.resident
+        return torch.tanh(self.proj(hidden_states))
+
+
+def _runner():
+    from prismaquant.cost_streaming import StreamedCausalLM
+    from prismaquant.model_profiles.default import DefaultProfile
+
+    nn = torch.nn
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(85)
+        model = nn.Module()
+        model.model = base = nn.Module()
+        base.config = SimpleNamespace(layer_types=())
+        base.embed_tokens = nn.Embedding(23, 16)
+        base.layers = nn.ModuleList(_Layer() for _ in range(2))
+        base.norm = nn.Identity()
+        model.lm_head = nn.Linear(16, 23, bias=False)
+        model.eval()
+    context = SimpleNamespace(model=model, base_model=base, layers=base.layers,
+                              layers_prefix="model.layers.", num_layers=2,
+                              device="cpu", dtype=torch.float32, schedule_prefetch=lambda _: None,
+                              install=lambda layer, **kw: setattr(base.layers[layer], "resident", True),
+                              unload=lambda layer: setattr(base.layers[layer], "resident", False))
+    return StreamedCausalLM(context, DefaultProfile(), prefetch_lookahead=1,
+                           require_prefetched_residency=True)
+
+
+def _policy(path, *, schema="prismaquant.aura.boundary_storage.v1", **extra):
+    return {"schema": schema, "directory": str(path), "max_resident_bytes": 1 << 24,
+            "max_auxiliary_bytes": 1 << 22, "max_artifact_bytes": 1 << 26,
+            "prefetch_batches": 2, **extra}
 
 
 def _capture(root: Path, runner, *, n_probes, probe_microbatch,
              produced_output=None):
-    from test_layer_major_boundary_capture import draw
-    from test_streamed_boundary_artifacts import _policy
-    from test_streamed_cost_checkpoints import _model_identity
     from prismaquant.joint_cost_stage_a import run_adjoint_capture_core
+    from prismaquant.streamed_model_identity import _streamed_identity_record
 
+    draw = torch.tensor([[1, 2, 3, 4], [4, 3, 2, 1], [2, 3, 4, 1], [3, 4, 1, 2], [1, 3, 2, 4]])
+    identity = _streamed_identity_record(
+        config_dict={"fixture": True}, mapping={"fixture.weight": "fixture.weight"},
+        shards=[{"path": "/fixture/joint-source.safetensors", "size": 1,
+                 "sha256": hashlib.sha256(b"joint-source").hexdigest()}],
+        checkpoint_weight_map=None, source_model="joint-source", resolved_commit=None)
     return run_adjoint_capture_core(
-        runner, draw(), execution={
+        runner, draw, execution={
             "n_probes": n_probes, "seed_base": 7000,
             "probe_microbatch": probe_microbatch,
-            "boundary_storage": {
-                **_policy(root / "b", cap=1 << 24, aux=1 << 22, disk=1 << 26),
-                "schema": "prismaquant.aura.boundary_storage.v2",
-                "capture_order": "layer_major"}},
+            "boundary_storage": _policy(root / "b", schema="prismaquant.aura.boundary_storage.v2",
+                                        capture_order="layer_major")},
         output_root=root / "out", stride=8,
-        source_model_identity=_model_identity("joint-source"),
+        source_model_identity=identity,
         unit_roster_sha256="a" * 64, plan_sha256="d" * 64,
         prepared_sha256="e" * 64, read_manifest_sha256="f" * 64,
         implementation_sha256="b" * 64, produced_output=produced_output)
@@ -131,7 +164,7 @@ class _Bound(Exception):
     """Stops the capture at its produced-output bind."""
 
 
-def _capture_bind_arguments(root: Path, monkeypatch, *, n_probes,
+def _capture_bind_arguments(root: Path, monkeypatch, runner, *, n_probes,
                             probe_microbatch) -> dict:
     """The arguments the real capture passes to its produced-output bind."""
 
@@ -149,7 +182,7 @@ def _capture_bind_arguments(root: Path, monkeypatch, *, n_probes,
         patch.setattr(StreamedBoundaryArtifacts, "bind_produced_output",
                       recording)
         with pytest.raises(_Bound):
-            _capture(root, _runner(), n_probes=n_probes,
+            _capture(root, runner, n_probes=n_probes,
                      probe_microbatch=probe_microbatch,
                      produced_output=publication)
     return seen
@@ -165,12 +198,13 @@ def _bind_need(root: Path, monkeypatch, arguments: dict, *, n_probes,
     """
 
     from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
-    from test_streamed_boundary_artifacts import _policy
     from produced_native_fixtures import publication as make_publication
     publication = make_publication(root, group_size=arguments['group_size'],
         tensor_bytes=arguments['max_entry_tensor_bytes'], spool_bytes=sealed)
     monkeypatch.setattr(publication, 'finalize', lambda *a, **k: None)
-    storage = StreamedBoundaryArtifacts(_policy(Path(publication.output_prefix) / 'replay'))
+    storage = StreamedBoundaryArtifacts(_policy(Path(publication.output_prefix) / 'replay',
+                                               max_resident_bytes=1280, max_auxiliary_bytes=1 << 20,
+                                               max_artifact_bytes=1 << 24))
     storage.bind({"fixture": "replay"}, n_probes=n_probes, published=True)
     with storage:
         storage.bind_produced_output(publication, **arguments)
@@ -187,7 +221,7 @@ def test_the_dispatcher_and_the_capture_bind_agree_on_the_planes_it_writes(
     the bind's need and two planes of the written entries are one number.
     """
 
-    from dispatch_joint_quanta import stage_a_spool_window_bytes
+    from tools.dispatch_joint_quanta import stage_a_spool_window_bytes
 
     n_probes, microbatch = 2, 4
     planes, sizes = _written_planes(tmp_path / "plain", monkeypatch,
@@ -205,7 +239,7 @@ def test_the_dispatcher_and_the_capture_bind_agree_on_the_planes_it_writes(
         calib_seqlen=4, probe_microbatch=microbatch,
         boundary_storage={"prefetch_batches": 2}))
     arguments = _capture_bind_arguments(
-        tmp_path / "bound", monkeypatch, n_probes=n_probes,
+        tmp_path / "bound", monkeypatch, runner, n_probes=n_probes,
         probe_microbatch=microbatch)
     need = _bind_need(tmp_path / "replay", monkeypatch, arguments,
                       n_probes=n_probes, sealed=sealed)

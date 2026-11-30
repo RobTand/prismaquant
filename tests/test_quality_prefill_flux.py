@@ -10,6 +10,9 @@ import pytest
 from prismaquant import quality_prefill_contract as scientific
 from prismaquant import quality_prefill_flux as prefill
 
+EVIDENCE = b'synthetic test evidence, not a scientific measurement'
+EVIDENCE_SHA256 = hashlib.sha256(EVIDENCE).hexdigest()
+
 
 def payload():
     return dict(schema=scientific.TASK_PAYLOAD_SCHEMA, serving_unit='layer.0/up+gate',
@@ -17,34 +20,89 @@ def payload():
                 context_id='prefill-2048', currency=scientific.JOINT_CURRENCY)
 
 
-def admission_fixture(tmp_path, *, size=3, width=2):
-    """Invented timing evidence for schema tests, never a measured live estimate."""
-    from test_quality_prefill_contract import resolved_manifest
-    phase = scientific.PHASE_DAG[0].phase
-    value = roster(size, width=width)
-    value['phase_id'] = phase
-    evidence_path = tmp_path / 'synthetic-timing-evidence.txt'
-    evidence_path.write_bytes(b'synthetic test evidence, not a scientific measurement')
-    binding = dict(path=str(evidence_path), bytes=evidence_path.stat().st_size,
-                   sha256=hashlib.sha256(evidence_path.read_bytes()).hexdigest())
+def resolved_manifest():
+    """Build a complete synthetic plan for the Flux tests."""
+    a, b, c, commit = 'a' * 64, 'b' * 64, 'c' * 64, 'd' * 40
+
+    def ref(name, digest=a):
+        return dict(path=f'/mnt/shared/qp/{name}.json', sha256=digest)
+
+    def refs(*names):
+        return {name: ref(name) for name in names}
+
+    return dict(
+        schema=scientific.MANIFEST_SCHEMA, experiment_id='glm53-quality-prefill-01',
+        source=dict(model_content_sha256=a, config_sha256=b, tokenizer_sha256=c,
+                    profile='glm53_flash', tensor_map_sha256=a, source_closure_sha256=b,
+                    dependency_commits=[dict(name='prismaquant', commit=commit)]),
+        producer_reader=dict(producer_commit=commit, producer_source_sha256=a, reader_pin=ref('reader-pin'),
+                             packaged_contract_sha256=b, recipe_resolver_version='v1.2'),
+        data=dict(calibration_id='glm-canonical-512x512', calibration_content_sha256=a,
+                  capture_sha256=b, census_sha256=c, hessian_sha256=a,
+                  source_execution_selectors=ref('selectors'),
+                  development_dataset=ref('dev', b), confirmation_dataset=ref('confirm', c)),
+        population=refs('inventory', 'eligibility_ledger', 'pilot_roster', 'confirmation_roster',
+                        'prior_exposure_ledger'),
+        menu=refs('legal_roster', 'recipe_partitions', 'activation_route_map', 'immutable_region_roster',
+                  'control_assignments'),
+        screen=dict(**refs('aqua_settings', 'transfer_forms', 'audit_draws'),
+                    coverage_quotas=dict.fromkeys(scientific.COVERAGE_TYPES, 0),
+                    uncertainty_rule=dict(name='bootstrap', version='v1'),
+                    refinement_policy=dict(name='declared_rounds', version='v1', max_rounds=1)),
+        quality=dict(joint_probe_count=8, joint_probe_seed=0, probe_identity_sha256=a,
+                     calibration_normalization='global_token_count', execution_microbatch=1,
+                     arithmetic='fp32', cache_settings=ref('cache'), source_residency='resident'),
+        runtime=dict(gpu_identity=dict(name='NVIDIA GB10', uuid='GPU-0000', compute_capability=[12, 1]),
+                     image_digest='sha256:' + a, library_manifest_sha256=b, numerical_policy='fp32_reference',
+                     workload_manifests=[dict(workload_id='prefill-2048', prompt_tokens=2048,
+                         batch_size=1, concurrency=1, tensor_parallel=1, graph_mode='eager',
+                         chunked_prefill=False, manifest_sha256=a)],
+                     timing_policy=dict(warmup_iterations=3, measured_iterations=10, clock='cuda_event'),
+                     resource_policy=dict(partition_producer='pq420_producer',
+                         independent_recomputation='pq420_consumer', energy_attribution='netdata_plus_nvml')),
+        allocation=dict(byte_budgets=[100_000_000_000], prefill_budget_sweep=[2048, 32768],
+                        device_constraints=ref('device'), solver_limits=dict(max_seconds=600, max_states=1000000),
+                        tie_policy='lowest_bytes'),
+        validation=dict(**refs('baselines', 'quality_thresholds', 'performance_thresholds'),
+                        development_selection_rule=dict(name='empirical_knee', version='v1'),
+                        confirmation_protocol=dict(name='untouched_confirmation', version='v1')),
+        execution=dict(phases={spec.phase: dict(
+            task_roster=dict(**ref('roster-' + spec.phase), bytes=1),
+            dependencies=list(spec.dependencies), work_limit=1, cost_limit=1) for spec in scientific.PHASE_DAG},
+            setup_cost_reference=ref('setup-cost'),
+            native_policy=dict(dispatch='explicit-roster-v1', progress='local-log-v1'),
+            retry_policy=dict(max_attempts=2), withdrawal_policy='release_after_cleanup'))
+
+
+def work_estimates(value, evidence_path):
+    binding = dict(path=str(evidence_path), bytes=len(EVIDENCE), sha256=EVIDENCE_SHA256)
     entry = dict(command_sha256=scientific.canonical_sha256(value['command']),
                  runtime_sha256=scientific.canonical_sha256(value['runtime']), children=[])
     tasks = {t['task_id']: t for t in value['tasks']}
     for child in value['children']:
         entry['children'].append(dict(child_id=child['child_id'],
             resources_sha256=scientific.canonical_sha256(child['resources']),
-            setup_seconds=0.25, setup_evidence=copy.deepcopy(binding), tasks=[dict(
+            setup_seconds=0.25, setup_evidence=binding.copy(), tasks=[dict(
                 task_id=task, payload_sha256=scientific.canonical_sha256(tasks[task]['payload']),
-                estimated_seconds=0.5, estimate_evidence=copy.deepcopy(binding))
+                estimated_seconds=0.5, estimate_evidence=binding.copy())
                 for task in child['task_ids']]))
-    estimates = dict(schema=scientific.WORK_ESTIMATES_SCHEMA, phases={phase: entry})
+    return dict(schema=scientific.WORK_ESTIMATES_SCHEMA, phases={value['phase_id']: entry})
+
+
+def admission_fixture(tmp_path, *, size=3, width=2):
+    phase = scientific.PHASE_DAG[0].phase
+    value = roster(size, width=width, phase=phase)
+    evidence_path = tmp_path / 'synthetic-timing-evidence.txt'
+    evidence_path.write_bytes(EVIDENCE)
+    estimates = work_estimates(value, evidence_path)
     manifest = resolved_manifest()
     manifest['execution']['phases'][phase].update(work_limit=size, cost_limit=2)
     estimates_path = tmp_path / 'work-estimates.json'
     def publish_estimates():
-        estimates_path.write_text(json.dumps(estimates, allow_nan=False))
+        raw = json.dumps(estimates, allow_nan=False).encode()
+        estimates_path.write_bytes(raw)
         manifest['execution']['setup_cost_reference'] = dict(path=str(estimates_path),
-            sha256=hashlib.sha256(estimates_path.read_bytes()).hexdigest())
+            sha256=hashlib.sha256(raw).hexdigest())
     publish_estimates()
     return manifest, phase, value, estimates, publish_estimates
 
@@ -126,7 +184,8 @@ def test_admission_reads_and_authenticates_actual_evidence(tmp_path, kind):
     'setup-negative', 'setup-bool', 'task-zero', 'task-bool', 'bad-evidence-size',
     'bad-payload-digest'])
 def test_work_estimate_structure_rejects_malformed_inputs(tmp_path, kind):
-    _, phase, _, estimates, _ = admission_fixture(tmp_path)
+    phase = scientific.PHASE_DAG[0].phase
+    estimates = work_estimates(roster(phase=phase), tmp_path / 'synthetic-timing-evidence.txt')
     assert scientific.validate_work_estimates(estimates) == estimates
     child = estimates['phases'][phase]['children'][0]
     task = child['tasks'][0]
@@ -149,7 +208,8 @@ def test_work_estimate_structure_rejects_malformed_inputs(tmp_path, kind):
 
 @pytest.mark.parametrize('kind', ['children', 'tasks', 'child-tasks', 'document'])
 def test_work_estimate_limits_apply_at_their_exact_boundary(tmp_path, monkeypatch, kind):
-    _, _, _, estimates, _ = admission_fixture(tmp_path)
+    estimates = work_estimates(roster(phase=scientific.PHASE_DAG[0].phase),
+                               tmp_path / 'synthetic-timing-evidence.txt')
     limits = dict(children=('MAX_PREFILL_CHILDREN', 2), tasks=('MAX_PREFILL_TASKS', 3),
                   **{'child-tasks': ('MAX_PREFILL_CHILD_TASKS', 2),
                      'document': ('MAX_WORK_ESTIMATES_BYTES',
@@ -178,7 +238,7 @@ def test_estimate_evidence_aggregate_refuses_before_any_evidence_open(tmp_path, 
         prefill._validate_admission(manifest, phase, value)
 
 
-def roster(size=3, *, width=2):
+def roster(size=3, *, width=2, phase='phase/A'):
     # Structurally complete invented evidence. It is deliberately NOT a claim
     # about an installed interpreter; that is the native boundary's obligation.
     content = {'bytes': 1, 'sha256': hashlib.sha256(b'x').hexdigest()}
@@ -191,7 +251,7 @@ def roster(size=3, *, width=2):
         ['/runtime/python', '/runtime/stdlib/os.py', '/runtime/lib.so']})
     tasks = [dict(task_id=f'task/{i}', output_id=f'out/{i}', payload=payload())
              for i in range(size)]
-    return dict(schema=prefill.ROSTER_SCHEMA, phase_id='phase/A',
+    return dict(schema=prefill.ROSTER_SCHEMA, phase_id=phase,
         plan_context_sha256='a' * 64,
         command=dict(interpreter='/runtime/python', module='experiments.producer'),
         runtime=runtime,
@@ -259,14 +319,19 @@ def test_measurement_refuses_invalid_science_and_unbounded_artifacts(kind):
         scientific.validate_task_measurement(value, payload=payload())
 
 
+def freeze_plan(tmp_path, manifest, value):
+    value['plan_context_sha256'] = prefill._plan_context_sha256(manifest)
+    roster_binding = prefill.write_phase_roster(value, tmp_path / 'roster.json')
+    manifest['execution']['phases'][value['phase_id']]['task_roster'] = roster_binding
+    manifest = scientific.freeze_manifest(manifest)
+    manifest_binding = prefill._publish_document(manifest, tmp_path / 'manifest.json', 16 << 20)
+    return manifest, manifest_binding, roster_binding
+
+
 def envelope_fixture(tmp_path, *, staged=None):
     manifest, phase, value, _, _ = admission_fixture(tmp_path)
     value['children'][0]['staged_input'] = staged
-    value['plan_context_sha256'] = prefill._plan_context_sha256(manifest)
-    roster_binding = prefill.write_phase_roster(value, tmp_path / 'roster.json')
-    manifest['execution']['phases'][phase]['task_roster'] = roster_binding
-    manifest = scientific.freeze_manifest(manifest)
-    manifest_binding = prefill._publish_document(manifest, tmp_path / 'manifest.json', 16 << 20)
+    manifest, manifest_binding, roster_binding = freeze_plan(tmp_path, manifest, value)
     envelope = dict(schema=prefill.ENVELOPE_SCHEMA, phase_id=phase,
         plan_identity_sha256=manifest['identity_sha256'], manifest=manifest_binding,
         roster=roster_binding, child_id='child/0', tasks=value['tasks'][:2],
@@ -282,11 +347,7 @@ def test_phase_preflight_enforces_child_host_health_before_native_validation(tmp
         child['resources']['placement'] = 'host:dl380g10'
         estimate['resources_sha256'] = scientific.canonical_sha256(child['resources'])
     publish()
-    value['plan_context_sha256'] = prefill._plan_context_sha256(manifest)
-    roster_binding = prefill.write_phase_roster(value, tmp_path / 'roster.json')
-    manifest['execution']['phases'][phase]['task_roster'] = roster_binding
-    manifest = scientific.freeze_manifest(manifest)
-    binding = prefill._publish_document(manifest, tmp_path / 'manifest.json', 16 << 20)
+    _, binding, _ = freeze_plan(tmp_path, manifest, value)
     checkout = tmp_path / 'source'
     source = dict(checkout=str(checkout), commit='a' * 40, tree='b' * 40)
     monkeypatch.setattr(prefill, '_prefill_source', lambda _: source)
@@ -377,8 +438,9 @@ def test_context_omits_only_cycle_fields_and_refuses_changed_science(tmp_path):
     del changed['identity_sha256']
     changed['experiment_id'] = 'other-experiment'
     assert prefill._plan_context_sha256(changed) != expected
-    envelope['plan_identity_sha256'] = scientific.freeze_manifest(changed)['identity_sha256']
-    envelope['manifest'] = prefill._publish_document(scientific.freeze_manifest(changed),
+    frozen = scientific.freeze_manifest(changed)
+    envelope['plan_identity_sha256'] = frozen['identity_sha256']
+    envelope['manifest'] = prefill._publish_document(frozen,
         tmp_path / 'other-manifest.json', 16 << 20)
     binding = prefill._publish_document(envelope, tmp_path / 'changed.json', 1 << 20)
     with pytest.raises(scientific.QualityPrefillContractError, match='plan context differs'):

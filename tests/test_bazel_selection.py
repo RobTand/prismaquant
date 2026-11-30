@@ -1,9 +1,11 @@
 """Cutover selection falls back safely and preserves wheel-level impact."""
 from __future__ import annotations
 
+from functools import cache
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -139,7 +141,6 @@ def test_query_population_keeps_package_groups_as_dependency_records(architectur
 @pytest.mark.parametrize('phase', ['command', 'json', 'population'])
 def test_revision_query_refusal_names_check_without_private_diagnostics(
         tmp_path, monkeypatch, capsys, phase):
-    from types import SimpleNamespace
     def query(command, **kwargs):
         return SimpleNamespace(returncode=1 if phase == 'command' else 0,
             stdout='private-path-token-query' if phase == 'json' else '{}',
@@ -565,23 +566,7 @@ def test_impacted_quarantined_rule_is_excluded_but_hosted_and_unknown_routes_are
         assert manifest['selection'] == 'impacted'
 
 
-@pytest.fixture
-def planning_history(tmp_path, request, monkeypatch):
-    """Make base and head revisions. Stub the BUILD check for selection tests."""
-    extra = getattr(request, 'param', None)
-    if extra != 'stale_build':
-        plan = selection.plan_revisions
-
-        def plan_with_current_builds(*args, runner=subprocess.run, **kwargs):
-            def planning_command(command, **options):
-                if command == BUILD_CHECK:
-                    return SimpleNamespace(returncode=0)
-                return runner(command, **options)
-
-            return plan(*args, runner=planning_command, **kwargs)
-
-        monkeypatch.setattr(selection, 'plan_revisions', plan_with_current_builds)
-    root = tmp_path / 'repo'
+def _planning_repository(root, extra):
     def git(*args):
         return subprocess.run(['git', *args], cwd=root, check=True,
             text=True, capture_output=True).stdout.strip()
@@ -601,7 +586,6 @@ def planning_history(tmp_path, request, monkeypatch):
     pin = root / extra if extra and extra.startswith('prismaquant/') else None
     if pin:
         pin.parent.mkdir(parents=True, exist_ok=True)
-    revisions = []
     for content in ('base\n', 'head\n'):
         source.write_text('base\n' if extra == 'test_shards' else content)
         if pin:
@@ -631,8 +615,35 @@ def planning_history(tmp_path, request, monkeypatch):
         git('add', '--all')
         git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
             'commit', '--quiet', '-m', content.strip())
-        revisions.append(git('rev-parse', 'HEAD'))
-    return root, revisions
+    return root, tuple(reversed(git('log', '-2', '--format=%H').splitlines()))
+
+
+@pytest.fixture(scope='module')
+def planning_seed(tmp_path_factory):
+    @cache
+    def prepare(extra):
+        return _planning_repository(tmp_path_factory.mktemp('bazel-planning'), extra)
+    return prepare
+
+
+@pytest.fixture
+def planning_history(tmp_path, request, monkeypatch, planning_seed):
+    extra = getattr(request, 'param', None)
+    if extra == 'stale_build':
+        extra = None
+    else:
+        plan = selection.plan_revisions
+
+        def plan_with_current_builds(*args, runner=subprocess.run, **kwargs):
+            def planning_command(command, **options):
+                if command == BUILD_CHECK:
+                    return SimpleNamespace(returncode=0)
+                return runner(command, **options)
+            return plan(*args, runner=planning_command, **kwargs)
+
+        monkeypatch.setattr(selection, 'plan_revisions', plan_with_current_builds)
+    seed, revisions = planning_seed(extra)
+    return shutil.copytree(seed, tmp_path / 'repo', symlinks=True), revisions
 
 
 @pytest.mark.parametrize('planning_history', ['stale_build'], indirect=True)

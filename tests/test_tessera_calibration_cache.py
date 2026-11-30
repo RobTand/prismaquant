@@ -505,7 +505,7 @@ def test_cli_capture_then_reuse_never_repeats_forward(monkeypatch,tmp_path,strea
     # the real GLM test exercises the finite-cgroup guard on the native lane.
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     from test_tessera_campaign_resume import _main_fixture,UNIT
-    tc,_,argv,model,inputs = _main_fixture(monkeypatch,tmp_path)
+    tc,_,argv,model,inputs = _main_fixture(monkeypatch,tmp_path,out_features=32)
     model.config = SimpleNamespace(_attn_implementation='eager')
     fields = canonical_fields()
     if streamed_selection:
@@ -775,7 +775,7 @@ def test_guarded_hash_advises_only_consumed_pages_and_keeps_the_content_digest(t
 def test_cli_cache_reader_requires_coverage_not_equal_output_scope(
         monkeypatch, tmp_path, selected, requested, accepted):
     from test_tessera_campaign_resume import _main_fixture, UNIT
-    tc, _, argv, model, inputs = _main_fixture(monkeypatch, tmp_path)
+    tc, _, argv, model, inputs = _main_fixture(monkeypatch, tmp_path, out_features=32)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     model.config = SimpleNamespace(_attn_implementation="eager")
     model.model.layers[0].other = torch.nn.Linear(256, 32, bias=False, dtype=torch.bfloat16)

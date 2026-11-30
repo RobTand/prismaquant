@@ -196,6 +196,8 @@ class _MemorySpy:
 @pytest.fixture
 def memory_spy(monkeypatch):
     spy = _MemorySpy()
+    # Start the profiler on CPU. Each group run sets allocator availability.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(torch.cuda.memory, "_record_memory_history", spy.record)
     monkeypatch.setattr(torch.cuda.memory, "_dump_snapshot", spy.dump)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -222,8 +224,8 @@ def memory_spy(monkeypatch):
 def _run_memory_groups(session, monkeypatch, spy, *, cuda=True, groups=3, fail_in=None):
     """Run capture groups; return whether the history was on inside each."""
     seen = []
-    with session:
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+    with monkeypatch.context() as allocator, session:
+        allocator.setattr(torch.cuda, "is_available", lambda: cuda)
         for index in range(groups):
             session.unit_begin()
             seen.append(spy.on)

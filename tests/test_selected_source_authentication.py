@@ -29,7 +29,7 @@ def selected_source_fixture(monkeypatch, tmp_path, *, priced=False):
     from test_tessera_campaign_resume import _main_fixture, UNIT
 
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
-    campaign, _, argv, model, inputs = _main_fixture(monkeypatch, tmp_path, priced=priced)
+    campaign, _, argv, model, inputs = _main_fixture(monkeypatch, tmp_path, priced=priced, out_features=32)
     model.config = SimpleNamespace(_attn_implementation='eager')
     model.lm_head = torch.nn.Linear(256, 32, bias=False, dtype=torch.bfloat16)
     selected = model.model.layers[0].proj.weight.detach().clone()

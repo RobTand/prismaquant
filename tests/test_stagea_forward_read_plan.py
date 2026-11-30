@@ -16,16 +16,8 @@ byte-level eviction accounting plus exact durable-unit counting.
 from __future__ import annotations
 
 import re
-from pathlib import Path
-import sys
-
-import pytest
 
 import readset_oracles
-
-pytestmark = pytest.mark.own_process
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from prismaquant import joint_run_progress as jrp
 from prismaquant.joint_layer_quanta import build_adjoint_manifest

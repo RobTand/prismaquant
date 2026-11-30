@@ -8,11 +8,13 @@ import torch
 pytest.importorskip("triton")
 
 from prismaquant import format_registry as fr
+from prismaquant.kernels import nvfp4_fused
 from prismaquant.native_render_levers import NativeRenderLevers
 from prismaquant.nvfp4_activation_contract import _E2M1_POSITIVE
 from prismaquant.kernels.nvfp4_fused import (
+    _indices_from_signed_e2m1_values,
+    _pack_fp4_indices,
     nvfp4_dequantize_weight,
-    nvfp4_fused_aw_matmul,
     nvfp4_pack_weight,
 )
 
@@ -48,8 +50,8 @@ def _nvfp4_quant_then_matmul(x: torch.Tensor, weight: torch.Tensor) -> torch.Ten
 
 
 def test_nvfp4_pack_weight_matches_format_registry_reference():
-    torch.manual_seed(0)
-    weight = (torch.randn(17, 64) * 0.2).to(torch.bfloat16)
+    generator = torch.Generator().manual_seed(0)
+    weight = (torch.randn(17, 64, generator=generator) * 0.2).to(torch.bfloat16)
 
     w_packed, w_scales, w_global_scale = nvfp4_pack_weight(
         weight, levers=fr.registry_rtn_levers())
@@ -67,6 +69,12 @@ def test_nvfp4_pack_weight_matches_format_registry_reference():
     torch.testing.assert_close(dequant, reference, rtol=0, atol=0)
 
 
+@pytest.fixture
+def fused_aw_matmul(monkeypatch):
+    monkeypatch.setattr(nvfp4_fused, "_NVFP4_FUSED_COMPILED_SIGNATURES", set())
+    return nvfp4_fused.nvfp4_fused_aw_matmul
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel requires CUDA")
 @pytest.mark.parametrize(
     ("M", "N", "K"),
@@ -76,20 +84,19 @@ def test_nvfp4_pack_weight_matches_format_registry_reference():
         (16, 2560, 2560),
     ],
 )
-def test_nvfp4_fused_matches_unfused_path(M, N, K):
-    torch.manual_seed(1234 + M + N + K)
+def test_nvfp4_fused_matches_unfused_path(M, N, K, fused_aw_matmul):
     device = torch.device("cuda")
-    x = (torch.randn(M, K, device=device) * 0.05).to(torch.bfloat16)
-    weight = (torch.randn(N, K, device=device) * 0.05).to(torch.bfloat16)
+    generator = torch.Generator(device=device).manual_seed(1234 + M + N + K)
+    x = (torch.randn(M, K, device=device, generator=generator) * 0.05).to(torch.bfloat16)
+    weight = (torch.randn(N, K, device=device, generator=generator) * 0.05).to(torch.bfloat16)
 
     w_packed, w_scales, w_global_scale = nvfp4_pack_weight(
         weight, levers=NativeRenderLevers())
-    out_fused = nvfp4_fused_aw_matmul(x, w_packed, w_scales, w_global_scale)
+    out_fused = fused_aw_matmul(x, w_packed, w_scales, w_global_scale)
     out_reference = _nvfp4_quant_then_matmul(x, weight)
-    max_abs = (out_fused.float() - out_reference.float()).abs().max().item()
 
     assert torch.allclose(out_fused, out_reference, atol=6e-3, rtol=2e-2), (
-        f"max_abs_diff={max_abs:.6g}"
+        f"max_abs_diff={(out_fused.float() - out_reference.float()).abs().max().item():.6g}"
     )
 
 
@@ -99,22 +106,18 @@ def test_indices_from_signed_e2m1_values_nearest_with_epsilon():
     codec's `_round_to_codebook` convention). The old bucketize-on-codes
     mapped a value ε ABOVE a code (a bf16 round-trip artifact) to the NEXT
     code — a full-step error."""
-    from prismaquant.kernels.nvfp4_fused import (
-        _indices_from_signed_e2m1_values,
-    )
-
     codes = torch.tensor(_E2M1_POSITIVE, dtype=torch.float32)
     eps = 1e-4
     for sign in (1.0, -1.0):
         for i, c in enumerate(_E2M1_POSITIVE):
             for v in (c, c + eps, max(c - eps, 0.0)):
                 got = _indices_from_signed_e2m1_values(
-                    torch.tensor([sign * v], dtype=torch.float32))
-                abs_idx = int(got.item()) & 0x7
+                    torch.tensor([sign * v], dtype=torch.float32)).item()
+                abs_idx = got & 0x7
                 assert abs_idx == i, (
                     f"value {sign * v} -> code index {abs_idx}, want {i}")
                 if sign < 0:
-                    assert int(got.item()) & 0x8
+                    assert got & 0x8
 
     # Exact midpoints round toward zero (matches _round_to_codebook).
     midpoints = (codes[1:] + codes[:-1]) / 2.0
@@ -128,8 +131,6 @@ def test_indices_from_signed_e2m1_values_nearest_with_epsilon():
 
 
 def test_kernel_all_packed_bytes_preserve_signed_zero_and_nibble_order():
-    from prismaquant.kernels.nvfp4_fused import _pack_fp4_indices
-
     packed = torch.arange(256, dtype=torch.uint8).reshape(16, 16)
     levels = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
                           -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
@@ -145,8 +146,6 @@ def test_kernel_all_packed_bytes_preserve_signed_zero_and_nibble_order():
 
 
 def test_kernel_keeps_ties_range_and_nonfinite_mapping():
-    from prismaquant.kernels.nvfp4_fused import _indices_from_signed_e2m1_values
-
     values = torch.tensor([0.0, -0.0, 0.25, -0.25, 0.75, -0.75,
                            1.25, -1.25, 1.75, -1.75, 2.5, -2.5,
                            3.5, -3.5, 5.0, -5.0, 6.0, -6.0, 7.0, -7.0,
@@ -158,12 +157,10 @@ def test_kernel_keeps_ties_range_and_nonfinite_mapping():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernel requires CUDA")
-def test_fused_activation_quant_ties_round_half_toward_zero():
+def test_fused_activation_quant_ties_round_half_toward_zero(fused_aw_matmul):
     """§3.15b: the Triton activation quant's tie rounding must be
     round-half-toward-zero for BOTH signs (the old code used >= on the
     negative branch — negative half-ties rounded away from zero)."""
-    from prismaquant.kernels.nvfp4_fused import nvfp4_fused_aw_matmul
-
     device = torch.device("cuda")
     K = 16
     # One group of 16 with max 6.0 -> activation group scale is exactly
@@ -179,14 +176,13 @@ def test_fused_activation_quant_ties_round_half_toward_zero():
     for n in range(K):
         W[n, n] = 6.0
 
-    from prismaquant.kernels.nvfp4_fused import nvfp4_pack_weight
     w_packed, w_scales, w_gs = nvfp4_pack_weight(
         W.to(device=device, dtype=torch.bfloat16), levers=NativeRenderLevers())
 
     expected_codes = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0]  # half toward zero
     for sign in (1.0, -1.0):
         x = (sign * x_row).unsqueeze(0).to(device=device, dtype=torch.bfloat16)
-        out = nvfp4_fused_aw_matmul(x, w_packed, w_scales, w_gs)
+        out = fused_aw_matmul(x, w_packed, w_scales, w_gs)
         got = (out.float()[0, 1:1 + len(ties)] / 6.0).cpu()
         expected = sign * torch.tensor(expected_codes)
         torch.testing.assert_close(got, expected, atol=1e-3, rtol=0.0)

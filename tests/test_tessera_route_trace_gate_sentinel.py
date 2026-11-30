@@ -33,13 +33,12 @@ count line is looked up as a module and prints as ``served None``.
 """
 from __future__ import annotations
 
-import copy
 import json
 import pathlib
+from functools import cache
 
 from prismaquant import tessera_route_trace_gate as gate
-
-from test_tessera_route_trace_gate import _contract
+from prismaquant.lane_spec import load_lane_spec
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "tessera_route_trace_1620"
@@ -48,20 +47,27 @@ FP8 = "fp8_per_token_dynamic"
 FP8_DENSE = f"TESSERA_FP8/dense/{FP8}"
 FP8_MOE = f"TESSERA_FP8/moe/{FP8}"
 BF16 = "bf16_unquantized"
+GRIDS = {"TESSERA_E2M1_K2": "E2M1x2", "TESSERA_E4M3_K1": "E4M3", "TESSERA_BF16_K1": "BF16"}
+
+
+@cache
+def _fixture_bytes(name):
+    return (FIXTURE / name).read_bytes()
 
 
 def _config():
-    return json.loads((FIXTURE / "config.json").read_text())
+    return json.loads(_fixture_bytes("config.json"))
 
 
 def _traces():
-    return [(f"rank{rank}",
-             json.loads((FIXTURE / f"tr3-rank{rank}.json").read_text()))
+    return [(f"rank{rank}", json.loads(_fixture_bytes(f"tr3-rank{rank}.json")))
             for rank in range(2)]
 
 
 def _compare(traces, config=None):
-    executes, formats = _contract()
+    spec = load_lane_spec("tessera")
+    executes = {key: dict(row) for key, row in spec.served_activation_quantization.executes_by_platform.items()}
+    formats = {family: {"family": family, "grid": grid} for family, grid in GRIDS.items()}
     return gate.compare_route_traces(
         traces, expected_ranks=2, config=_config() if config is None else config,
         platform="sm_121", executes_by_platform=executes, formats=formats)
@@ -69,16 +75,6 @@ def _compare(traces, config=None):
 
 def _entry_m(entry):
     return int(entry["shape"].split(":")[0][1:])
-
-
-def _drop_entries(traces, *, when):
-    """The traces with every entry ``when(entry)`` selects removed."""
-    out = []
-    for label, trace in traces:
-        trace = copy.deepcopy(trace)
-        trace["entries"] = [e for e in trace["entries"] if not when(e)]
-        out.append((label, trace))
-    return out
 
 
 def _four_module(entry):
@@ -91,17 +87,14 @@ def _four_module(entry):
 
 
 def _rewrite_names(traces, change):
-    out = []
-    for label, trace in traces:
-        trace = copy.deepcopy(trace)
+    for _, trace in traces:
         for entry in trace["entries"]:
             names = change(list(entry["module_names"]))
             entry["modules"] -= len(entry["module_names"]) - len(names)
             entry["launches"] = entry["modules"] * (
                 entry["launches"] // max(len(entry["module_names"]), 1))
             entry["module_names"] = sorted(names)
-        out.append((label, trace))
-    return out
+    return traces
 
 
 def _assert_no_module_lookup_of_the_count(detail):
@@ -120,7 +113,9 @@ def test_the_unmodified_cut_agrees_on_every_named_module():
 
 def test_a_long_price_difference_counts_the_rest_and_looks_up_no_module():
     """12 priced modules with no served dispatch: 8 named, then a count."""
-    traces = _drop_entries(_traces(), when=_four_module)
+    traces = _traces()
+    for _, trace in traces:
+        trace["entries"] = [entry for entry in trace["entries"] if not _four_module(entry)]
     verdict = _compare(traces)
     assert verdict["status"] == gate.REFUSED, verdict["detail"]
     detail = verdict["detail"]
@@ -140,15 +135,13 @@ def test_a_long_token_count_difference_counts_the_rest_and_looks_up_no_module():
     M=2049 only. Every M still dispatches 18 modules on the same contracts, so
     the histogram check passes and the per-name check refuses.
     """
-    traces = []
-    for label, trace in _traces():
-        trace = copy.deepcopy(trace)
+    traces = _traces()
+    for _, trace in traces:
         for entry in trace["entries"]:
             if _four_module(entry) and _entry_m(entry) == 2049:
                 entry["module_names"] = sorted(
                     n.replace(".model.layers.", ".model.renamed.")
                     for n in entry["module_names"])
-        traces.append((label, trace))
     verdict = _compare(traces)
     assert verdict["status"] == gate.REFUSED, verdict["detail"]
     detail = verdict["detail"]
@@ -175,16 +168,13 @@ def test_a_served_module_on_another_contract_still_refuses():
     """Still bites: one served module rides another contract than its price."""
     traces = _traces()
     target = "language_model.model.layers.0.mlp.down_proj"
-    changed = []
-    for label, trace in traces:
-        trace = copy.deepcopy(trace)
+    for _, trace in traces:
         for entry in trace["entries"]:
             if target in entry["module_names"]:
                 assert entry["contract"] == FP8, entry
                 entry["policy"] = "TESSERA_BF16:resident"
                 entry["contract"] = BF16
-        changed.append((label, trace))
-    verdict = _compare(changed)
+    verdict = _compare(traces)
     assert verdict["status"] == gate.REFUSED, verdict["detail"]
     assert target in verdict["detail"], verdict["detail"]
     assert "priced TESSERA_FP8/dense/" in verdict["detail"], verdict["detail"]

@@ -1,16 +1,13 @@
-"""Gates for the quality-prefill manifest, envelopes and phase state machine.
-
-Every test here is a refusal test or an identity test: the contract's job is to
-refuse, and a schema that only accepts is not a gate.
-"""
+"""Check quality-prefill identities and refusals."""
 
 import copy
 import hashlib
 import itertools
 import json
-import subprocess
+import runpy
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -182,12 +179,7 @@ def draft_manifest() -> dict:
 
 
 def resolved_manifest() -> dict:
-    """The same draft with the three open inputs supplied, for schema tests.
-
-    These values exist only inside this test: the specification forbids the
-    repository from carrying an invented production default.
-    """
-
+    """Supply the three open inputs with test values."""
     manifest = draft_manifest()
     manifest["allocation"]["byte_budgets"] = [100_000_000_000]
     manifest["allocation"]["prefill_budget_sweep"] = [2048, 32768]
@@ -204,11 +196,6 @@ def resolved_manifest() -> dict:
         }
     ]
     return manifest
-
-
-# ---------------------------------------------------------------------------
-# 1. Round trip
-# ---------------------------------------------------------------------------
 
 
 def test_a_frozen_manifest_round_trips_to_a_stable_digest():
@@ -245,11 +232,6 @@ def test_the_manifest_binds_exactly_the_eleven_named_sections():
     assert set(frozen) == {"schema", "experiment_id", "identity_sha256", *MANIFEST_SECTIONS}
 
 
-# ---------------------------------------------------------------------------
-# 2. Refusals
-# ---------------------------------------------------------------------------
-
-
 def test_an_unknown_key_anywhere_is_a_refusal():
     manifest = resolved_manifest()
     manifest["quality"]["extra_knob"] = 1
@@ -257,17 +239,27 @@ def test_an_unknown_key_anywhere_is_a_refusal():
         validate_manifest(manifest, mode="draft")
 
 
-def test_a_duplicate_json_key_is_a_refusal():
-    text = json.dumps(freeze_manifest(resolved_manifest()))
-    doubled = text.replace('"experiment_id"', '"experiment_id": "x", "experiment_id"', 1)
+@pytest.fixture(scope="module")
+def frozen_manifest_json():
+    return json.dumps(freeze_manifest(resolved_manifest()))
+
+
+@pytest.fixture
+def frozen_path(tmp_path, frozen_manifest_json):
+    path = tmp_path / "frozen.json"
+    path.write_text(frozen_manifest_json, encoding="utf-8")
+    return path
+
+
+def test_a_duplicate_json_key_is_a_refusal(frozen_manifest_json):
+    doubled = frozen_manifest_json.replace('"experiment_id"', '"experiment_id": "x", "experiment_id"', 1)
     with pytest.raises(QualityPrefillContractError, match="duplicate JSON member"):
         parse_manifest(doubled, mode="frozen")
 
 
-def test_a_nonfinite_number_is_a_refusal_from_text_and_from_memory():
-    text = json.dumps(freeze_manifest(resolved_manifest()))
+def test_a_nonfinite_number_is_a_refusal_from_text_and_from_memory(frozen_manifest_json):
     with pytest.raises(QualityPrefillContractError, match="non-JSON constant"):
-        parse_manifest(text.replace('"max_seconds": 600', '"max_seconds": NaN'), mode="frozen")
+        parse_manifest(frozen_manifest_json.replace('"max_seconds": 600', '"max_seconds": NaN'), mode="frozen")
     table = price_table(SCALAR_CURRENCY)
     table["rows"][0]["value"] = float("nan")
     with pytest.raises(QualityPrefillContractError, match="finite number"):
@@ -289,39 +281,31 @@ def test_an_unknown_coverage_type_is_a_refusal():
     assert len(COVERAGE_TYPES) == 6
 
 
+def _price_row(index, currency, value, digest):
+    return {
+        "candidate_id": f"cand-{index}",
+        "observation_id": f"obs-{index}",
+        "currency": currency,
+        "units": "dimensionless",
+        "measurement_status": "measured",
+        "value": value,
+        "provenance_sha256": digest,
+    }
+
+
 def price_table(currency: str) -> dict:
     return {
         "schema": PRICE_TABLE_SCHEMA,
         "currency": currency,
         "units": "dimensionless",
         "context_sha256": _A,
-        "rows": [
-            {
-                "candidate_id": "cand-1",
-                "observation_id": "obs-1",
-                "currency": currency,
-                "units": "dimensionless",
-                "measurement_status": "measured",
-                "value": 0.5,
-                "provenance_sha256": _B,
-            }
-        ],
+        "rows": [_price_row(1, currency, 0.5, _B)],
     }
 
 
 def test_one_table_never_carries_both_currencies():
     table = price_table(JOINT_CURRENCY)
-    table["rows"].append(
-        {
-            "candidate_id": "cand-2",
-            "observation_id": "obs-2",
-            "currency": SCALAR_CURRENCY,
-            "units": "dimensionless",
-            "measurement_status": "measured",
-            "value": 0.25,
-            "provenance_sha256": _C,
-        }
-    )
+    table["rows"].append(_price_row(2, SCALAR_CURRENCY, 0.25, _C))
     with pytest.raises(QualityPrefillContractError, match="one table carries one currency"):
         validate_price_table(table, where="price_table")
     # Each currency alone is fine.
@@ -352,11 +336,6 @@ def test_a_manifest_may_not_rewire_the_phase_dag():
         validate_manifest(manifest, mode="draft")
 
 
-# ---------------------------------------------------------------------------
-# 3. Freeze names every unresolved value
-# ---------------------------------------------------------------------------
-
-
 def test_freeze_refuses_and_names_all_three_unresolved_inputs():
     with pytest.raises(QualityPrefillContractError) as excinfo:
         freeze_manifest(draft_manifest())
@@ -373,8 +352,8 @@ def test_unresolved_inputs_collects_all_of_them_rather_than_the_first():
     assert unresolved_inputs(resolved_manifest()) == []
 
 
-def test_a_frozen_manifest_cannot_carry_a_sentinel():
-    frozen = freeze_manifest(resolved_manifest())
+def test_a_frozen_manifest_cannot_carry_a_sentinel(frozen_manifest_json):
+    frozen = json.loads(frozen_manifest_json)
     frozen["allocation"]["byte_budgets"] = {"unresolved": "smuggled back in"}
     with pytest.raises(QualityPrefillContractError, match="cannot carry unresolved inputs"):
         validate_manifest(frozen, mode="frozen")
@@ -383,11 +362,6 @@ def test_a_frozen_manifest_cannot_carry_a_sentinel():
 def test_a_draft_tolerates_sentinels_so_planning_can_proceed():
     draft = validate_manifest(draft_manifest(), mode="draft")
     assert "identity_sha256" not in draft
-
-
-# ---------------------------------------------------------------------------
-# 4. The phase state machine
-# ---------------------------------------------------------------------------
 
 
 def _attempt(state: str, target: str) -> bool:
@@ -470,59 +444,57 @@ def test_the_initial_states_cover_the_whole_dag():
     assert all(item.state == "planned" for item in states.values())
 
 
-# ---------------------------------------------------------------------------
-# 5. The driver
-# ---------------------------------------------------------------------------
+@pytest.fixture
+def run_cli(monkeypatch, capfd):
+    def run(*argv):
+        with monkeypatch.context() as patch, pytest.raises(SystemExit) as exit_info:
+            patch.chdir(ROOT)
+            patch.setattr(sys, "argv", [str(DRIVER), *argv])
+            patch.setattr(sys, "path", [str(DRIVER.parent), str(ROOT), *sys.path])
+            runpy.run_path(str(DRIVER), run_name="__main__")
+        stdout, stderr = capfd.readouterr()
+        return SimpleNamespace(returncode=exit_info.value.code, stdout=stdout, stderr=stderr)
+    return run
 
 
-def _run(*argv: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [sys.executable, '-s', str(DRIVER), *argv],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-
-
-def test_help_lists_all_seven_commands_and_exits_zero():
-    result = _run("--help")
+def test_help_lists_all_seven_commands_and_exits_zero(run_cli):
+    result = run_cli("--help")
     assert result.returncode == 0, result.stderr
     for command in ("plan", "freeze", "submit", "status", "collect", "solve", "report"):
         assert command in result.stdout, command
 
 
-def test_the_driver_plans_a_draft_and_refuses_to_freeze_it(tmp_path):
+def test_the_driver_plans_a_draft_and_refuses_to_freeze_it(tmp_path, run_cli):
     path = tmp_path / "draft.json"
     path.write_text(json.dumps(draft_manifest()), encoding="utf-8")
-    planned = _run("plan", "--manifest", str(path))
+    planned = run_cli("plan", "--manifest", str(path))
     assert planned.returncode == 0, planned.stderr
     payload = json.loads(planned.stdout)
     assert payload["freezable"] is False
     assert payload["unresolved_inputs"] == list(RESOLVABLE_INPUTS)
     assert payload["phase_count"] == len(PHASE_DAG)
 
-    refused = _run("freeze", "--manifest", str(path), "--out", str(tmp_path / "frozen.json"))
+    refused = run_cli("freeze", "--manifest", str(path), "--out", str(tmp_path / "frozen.json"))
     assert refused.returncode == 2
     for name in RESOLVABLE_INPUTS:
         assert name in refused.stderr
     assert not (tmp_path / "frozen.json").exists()
 
 
-def test_the_driver_freezes_a_resolved_manifest_once(tmp_path):
+def test_the_driver_freezes_a_resolved_manifest_once(tmp_path, run_cli):
     path = tmp_path / "resolved.json"
     out = tmp_path / "frozen.json"
     path.write_text(json.dumps(resolved_manifest()), encoding="utf-8")
-    first = _run("freeze", "--manifest", str(path), "--out", str(out))
+    first = run_cli("freeze", "--manifest", str(path), "--out", str(out))
     assert first.returncode == 0, first.stderr
     identity = json.loads(first.stdout)["identity_sha256"]
     assert identity == freeze_manifest(resolved_manifest())["identity_sha256"]
-    again = _run("freeze", "--manifest", str(path), "--out", str(out))
+    again = run_cli("freeze", "--manifest", str(path), "--out", str(out))
     assert again.returncode == 2
     assert "published once" in again.stderr
 
 
-def test_submit_collect_and_solve_refuse_an_unfrozen_manifest(tmp_path):
+def test_submit_collect_and_solve_refuse_an_unfrozen_manifest(tmp_path, run_cli):
     path = tmp_path / "draft.json"
     path.write_text(json.dumps(draft_manifest()), encoding="utf-8")
     for argv in (
@@ -532,7 +504,7 @@ def test_submit_collect_and_solve_refuse_an_unfrozen_manifest(tmp_path):
          "--record-dir", str(tmp_path / 'records')),
         ("solve", "--manifest", str(path), "--price-table", str(path)),
     ):
-        result = _run(*argv)
+        result = run_cli(*argv)
         assert result.returncode == 2, argv
         assert "REFUSED" in result.stderr
 
@@ -555,29 +527,37 @@ def _frozen_with_roster(tmp_path, digest: str | None = None):
     return frozen, phase
 
 
-def test_submit_refuses_a_malformed_frozen_roster_before_native_submission(tmp_path):
+def test_submit_refuses_a_malformed_frozen_roster_before_native_submission(tmp_path, run_cli):
     frozen, phase = _frozen_with_roster(tmp_path)
-    result = _run("submit", "--manifest", str(frozen), "--phase", phase,
-                  '--record-dir', str(tmp_path / 'records'))
+    result = run_cli("submit", "--manifest", str(frozen), "--phase", phase,
+                     '--record-dir', str(tmp_path / 'records'))
     assert result.returncode == 2
     assert 'missing' in result.stderr
     assert not (tmp_path / 'records').exists()
 
 
-def test_submit_refuses_a_roster_whose_bytes_do_not_match_its_reference(tmp_path):
+def test_submit_refuses_a_roster_whose_bytes_do_not_match_its_reference(tmp_path, run_cli):
     """A path string is not an identity: the declared digest is checked."""
 
     frozen, phase = _frozen_with_roster(tmp_path, digest=_A)
-    result = _run("submit", "--manifest", str(frozen), "--phase", phase,
-                  '--record-dir', str(tmp_path / 'records'))
+    result = run_cli("submit", "--manifest", str(frozen), "--phase", phase,
+                     '--record-dir', str(tmp_path / 'records'))
     assert result.returncode == 2
     assert "REFUSED" in result.stderr
     assert "digest" in result.stderr
 
 
-# ---------------------------------------------------------------------------
-# Evidence envelopes (section 3.2)
-# ---------------------------------------------------------------------------
+def _frontier_point(index, quality, currency, status):
+    return {
+        "point_id": f"point-{index}",
+        "assignment_id": "assign-1",
+        "bytes": 1 << 30,
+        "prefill_budget": 4096,
+        "quality_value": quality,
+        "currency": currency,
+        "units": "dimensionless",
+        "measurement_status": status,
+    }
 
 
 def envelope_body(kind: str) -> dict:
@@ -684,30 +664,8 @@ def envelope_body(kind: str) -> dict:
     if kind == "frontier_report":
         return {
             "report_id": "report-1",
-            "proposed_points": [
-                {
-                    "point_id": "point-1",
-                    "assignment_id": "assign-1",
-                    "bytes": 1 << 30,
-                    "prefill_budget": 4096,
-                    "quality_value": 0.3,
-                    "currency": SCALAR_CURRENCY,
-                    "units": "dimensionless",
-                    "measurement_status": "predicted_screen",
-                }
-            ],
-            "served_points": [
-                {
-                    "point_id": "point-2",
-                    "assignment_id": "assign-1",
-                    "bytes": 1 << 30,
-                    "prefill_budget": 4096,
-                    "quality_value": 0.2,
-                    "currency": JOINT_CURRENCY,
-                    "units": "dimensionless",
-                    "measurement_status": "measured",
-                }
-            ],
+            "proposed_points": [_frontier_point(1, 0.3, SCALAR_CURRENCY, "predicted_screen")],
+            "served_points": [_frontier_point(2, 0.2, JOINT_CURRENCY, "measured")],
             "uncertainty": _ref("uncertainty"),
             "selected_neighbors": ["point-1"],
             "controls": ["control-1"],
@@ -788,13 +746,10 @@ def test_a_point_is_never_both_proposed_and_served():
         seal_envelope("frontier_report", body)
 
 
-def test_collect_walks_the_legal_chain_and_publishes_the_advanced_state(tmp_path, monkeypatch, capsys):
+def test_collect_walks_the_legal_chain_and_publishes_the_advanced_state(
+        tmp_path, monkeypatch, capsys, frozen_path):
     """A submitted phase reaches 'complete' only via running -> collecting."""
 
-    frozen = tmp_path / "frozen.json"
-    frozen.write_text(
-        json.dumps(freeze_manifest(resolved_manifest())), encoding="utf-8"
-    )
     phase = PHASE_DAG[0].phase
     state_in = tmp_path / "state.json"
     states = {
@@ -818,7 +773,7 @@ def test_collect_walks_the_legal_chain_and_publishes_the_advanced_state(tmp_path
     state_out = tmp_path / "state-out.json"
     result = cli.main([
         "collect",
-        "--manifest", str(frozen),
+        "--manifest", str(frozen_path),
         "--phase", phase,
         "--state", str(state_in),
         "--record-dir", str(tmp_path / 'records'),
@@ -829,14 +784,10 @@ def test_collect_walks_the_legal_chain_and_publishes_the_advanced_state(tmp_path
     assert traversed[-3:] == [('submitted', 'running'), ('running', 'collecting'), ('collecting', 'complete')]
 
 
-def test_collect_refuses_a_phase_that_was_never_submitted(tmp_path):
-    frozen = tmp_path / "frozen.json"
-    frozen.write_text(
-        json.dumps(freeze_manifest(resolved_manifest())), encoding="utf-8"
-    )
-    result = _run(
+def test_collect_refuses_a_phase_that_was_never_submitted(tmp_path, run_cli, frozen_path):
+    result = run_cli(
         "collect",
-        "--manifest", str(frozen),
+        "--manifest", str(frozen_path),
         "--phase", PHASE_DAG[0].phase,
         "--record-dir", str(tmp_path / 'never-submitted'),
     )
@@ -845,11 +796,7 @@ def test_collect_refuses_a_phase_that_was_never_submitted(tmp_path):
     assert not (tmp_path / 'never-submitted').exists()
 
 
-def test_a_state_file_may_not_carry_an_unknown_phase_state(tmp_path):
-    frozen = tmp_path / "frozen.json"
-    frozen.write_text(
-        json.dumps(freeze_manifest(resolved_manifest())), encoding="utf-8"
-    )
+def test_a_state_file_may_not_carry_an_unknown_phase_state(tmp_path, run_cli, frozen_path):
     state_in = tmp_path / "state.json"
     states = {
         name: {"state": "planned", "attempt": 1, "reason": ""}
@@ -857,8 +804,8 @@ def test_a_state_file_may_not_carry_an_unknown_phase_state(tmp_path):
     }
     states[PHASE_DAG[0].phase]["state"] = "nearly_done"
     state_in.write_text(json.dumps(states), encoding="utf-8")
-    result = _run(
-        "status", "--manifest", str(frozen), "--state", str(state_in)
+    result = run_cli(
+        "status", "--manifest", str(frozen_path), "--state", str(state_in)
     )
     assert result.returncode == 2
     assert "unknown state" in result.stderr

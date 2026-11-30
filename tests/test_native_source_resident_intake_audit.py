@@ -22,11 +22,17 @@ import torch
 from prismaquant import calibration_data, memory_management, streaming_model
 from prismaquant import gpu_guard
 from prismaquant.streamed_model_identity import build_source_model_binding
-from tests.test_resident_source_decode_audit import _cpu_guard, _source
+from tests.native_source_contract_fixtures import producer_cpu_guard, producer_source
 
 
 class _ObservedInput(RuntimeError):
     pass
+
+
+@pytest.fixture(scope="module")
+def source_checkpoints(tmp_path_factory):
+    return {native: producer_source(tmp_path_factory.mktemp("source"), native=native)
+            for native in (True, False)}
 
 
 @pytest.fixture
@@ -70,7 +76,7 @@ def _assert_input(model, expected, *, dtype, gradient=None):
 def _setup(root, monkeypatch):
     from transformers import AutoTokenizer
 
-    guard = _cpu_guard(root, monkeypatch)
+    guard = producer_cpu_guard(root, monkeypatch)
     monkeypatch.setattr(memory_management, "CaptureMemoryGuard", lambda *args, **kwargs: guard)
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *args, **kwargs: torch.device("cpu"))
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: SimpleNamespace(
@@ -87,8 +93,9 @@ def _setup(root, monkeypatch):
 @pytest.mark.parametrize("caller", ["text-loader", "recache", "cache-main",
                                    "expert-streamed-main", "validator-main", "harness",
                                    "rtn-reference", "rtn-reload"])
-def test_actual_resident_caller_receives_decoded_source(owned_root, monkeypatch, native, caller):
-    root, expected = _source(owned_root, native=native)
+def test_actual_resident_caller_receives_decoded_source(
+        owned_root, monkeypatch, source_checkpoints, native, caller):
+    root, expected = source_checkpoints[native]
     tokens = _setup(owned_root, monkeypatch)
     seen = []
 
@@ -141,13 +148,11 @@ def test_actual_resident_caller_receives_decoded_source(owned_root, monkeypatch,
             monkeypatch.setattr(producer, "capture_expert_boundaries", streamed_measurement)
             arguments = ["--model", str(root), "--output", str(owned_root / "expert.pkl"),
                            "--device", "cpu", "--formats", "NVFP4,BF16",
-                           "--n-calib-samples", "1", "--calib-seqlen", "4"]
-            if caller == "expert-streamed-main":
-                arguments.extend(["--capture-boundaries",
-                                  "--boundary-file", str(owned_root / "boundaries.pt"),
-                                  "--streaming-offload-dir", str(owned_root / "expert-offload")])
-                monkeypatch.setenv("PRISMAQUANT_PREFETCH_WORKERS", "1")
-                monkeypatch.setenv("PREFETCH_MIN_AVAILABLE_GB", "0")
+                           "--n-calib-samples", "1", "--calib-seqlen", "4",
+                           "--capture-boundaries",
+                           "--boundary-file", str(owned_root / "boundaries.pt"),
+                           "--streaming-offload-dir", str(owned_root / "expert-offload")]
+            monkeypatch.setenv("PRISMAQUANT_PREFETCH_WORKERS", "1")
             producer.main(arguments)
         elif caller == "validator-main":
             from prismaquant import validate_assignments_kl as validator
@@ -223,11 +228,11 @@ def test_actual_resident_caller_receives_decoded_source(owned_root, monkeypatch,
     assert seen == [caller]
 
 
-def test_recache_refuses_cpu_device_map_before_model_load(owned_root, monkeypatch):
+def test_recache_refuses_cpu_device_map_before_model_load(owned_root, monkeypatch, source_checkpoints):
     from prismaquant import perturbed_x_cache, production_recache
     from prismaquant.production_weight_cache import ProductionWeightCache
 
-    root, _ = _source(owned_root, native=False)
+    root, _ = source_checkpoints[False]
     _setup(owned_root, monkeypatch)
     cache = ProductionWeightCache(weights={}, levers={}, metadata={
         "source_binding": build_source_model_binding(root, dtype=torch.bfloat16)})
@@ -251,20 +256,21 @@ def test_recache_refuses_cpu_device_map_before_model_load(owned_root, monkeypatc
     assert not output.exists()
 
 
-def test_streamed_expert_caller_installs_on_low_memory_host(owned_root, monkeypatch):
+def test_streamed_expert_caller_installs_on_low_memory_host(owned_root, monkeypatch, source_checkpoints):
     # The streamed context must not read the real host memory. The fixture sets the headroom and the floor.
     monkeypatch.setattr(streaming_model, "mem_available_bytes", lambda: 4 << 30)
     try:
-        test_actual_resident_caller_receives_decoded_source(owned_root, monkeypatch, True, "expert-streamed-main")
+        test_actual_resident_caller_receives_decoded_source(
+            owned_root, monkeypatch, source_checkpoints, True, "expert-streamed-main")
     except Exception as error:
         assert "not resident after its required prefetch" not in str(error), str(error)
         raise
 
 
-def test_native_rtn_main_refuses_existing_unqualified_output(owned_root, monkeypatch):
+def test_native_rtn_main_refuses_existing_unqualified_output(owned_root, monkeypatch, source_checkpoints):
     from prismaquant import build_rtn_cache
 
-    root, _expected = _source(owned_root)
+    root, _expected = source_checkpoints[True]
     directory = owned_root / "rtn"
     directory.mkdir()
     old_product = directory / "cache_manifest.json"

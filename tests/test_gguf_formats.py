@@ -1,6 +1,7 @@
 """GGUF k-quant format tests: exact bpp accounting, allocator round-trip,
 and bit-exact agreement between emulation QDQ and the export byte packers
 as decoded by gguf-py (the llama.cpp reference reader)."""
+from functools import cache
 
 import numpy as np
 import pytest
@@ -31,6 +32,12 @@ def _weights(rows=64, cols=1024, seed=0) -> torch.Tensor:
     g = torch.Generator().manual_seed(seed)
     w = torch.randn(rows, cols, generator=g, dtype=torch.float32)
     return w * torch.rand(rows, 1, generator=g).exp()
+
+
+@pytest.fixture(scope="module")
+def unweighted_qdq():
+    render = cache(lambda name: gguf_quantize_dequantize(_weights(), name).numpy())
+    return lambda name: render(name).copy()
 
 
 @pytest.mark.parametrize("name,bpw", sorted(GGUF_BPW.items()))
@@ -65,7 +72,7 @@ def test_layer_config_gguf_names_stay_in_sync():
 
 
 @pytest.mark.parametrize("name", sorted(GGUF_BPW))
-def test_pack_matches_emulation_bit_exact(name):
+def test_pack_matches_emulation_bit_exact(name, unweighted_qdq):
     """gguf-py dequantize(pack(w)) must equal our registry emulation exactly:
     the cost the allocator measures IS the artifact llama.cpp/vLLM serves."""
     w = _weights()
@@ -76,14 +83,14 @@ def test_pack_matches_emulation_bit_exact(name):
 
     qt = getattr(gguf.GGMLQuantizationType, name)
     decoded = gguf.quants.dequantize(packed, qt)
-    emulated = gguf_quantize_dequantize(w, name).numpy()
+    emulated = unweighted_qdq(name)
     np.testing.assert_array_equal(decoded, emulated)
 
 
 @pytest.mark.parametrize("name", sorted(GGUF_BPW))
-def test_error_ladder_and_edge_cases(name):
+def test_error_ladder_and_edge_cases(name, unweighted_qdq):
     w = _weights()
-    out = gguf_quantize_dequantize(w, name)
+    out = torch.from_numpy(unweighted_qdq(name))
     rel = (out - w).pow(2).mean().sqrt() / w.pow(2).mean().sqrt()
     # RTN error floors: monotone-ish ladder, sane magnitudes.
     ceiling = {"Q2_K": 0.45, "Q3_K": 0.25, "Q4_K": 0.11, "Q5_K": 0.06,
@@ -117,7 +124,6 @@ def test_batched_cost_path_matches_unbatched(name):
     """The batched cost measurement (measure_quant_cost._batched_quantize)
     must produce the same values as the registry qdq — a mismatch would
     make the allocator's cost diverge from the shipped bytes."""
-    from prismaquant.format_registry import get_format
     from prismaquant.measure_quant_cost import _batched_quantize
 
     spec = get_format(name)
@@ -140,7 +146,7 @@ def test_batched_cost_path_matches_unbatched(name):
 
 
 @pytest.mark.parametrize("name", ["Q2_K", "Q3_K", "Q4_K", "Q6_K"])
-def test_imatrix_weighting_changes_bytes_and_stays_bit_exact(name):
+def test_imatrix_weighting_changes_bytes_and_stays_bit_exact(name, unweighted_qdq):
     """col_weights (imatrix) biases scale selection; pack and emulation
     must agree bit-exactly under the same weights, and weighting must
     actually change the outcome (else the hook is dead)."""
@@ -151,7 +157,7 @@ def test_imatrix_weighting_changes_bytes_and_stays_bit_exact(name):
     decoded = gguf.quants.dequantize(packed, qt)
     emulated = gguf_quantize_dequantize(w, name, col_weights=qw).numpy()
     np.testing.assert_array_equal(decoded, emulated)
-    unweighted = gguf_quantize_dequantize(w, name).numpy()
+    unweighted = unweighted_qdq(name)
     assert not np.array_equal(emulated, unweighted)
 
 

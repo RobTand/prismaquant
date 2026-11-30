@@ -13,9 +13,12 @@ from prismaquant.joint_adjoint_checkpoints import adjoint_receipt_path, adjoint_
 from prismaquant.stage_a_chain_resume import chain_state_path
 from prismaquant.stage_a_selected_row_diagnostic import SPEC_SCHEMA
 
-from test_joint_cost_quantum_runtime import _boundary_policy, _execution
-from test_layer_major_boundary_capture import draw
+from test_joint_cost_quantum_runtime import _execution
 from test_stage_a_chain_resume import CAP, _offline_tier_policy, _run  # noqa: F401
+
+
+def draw():
+    return torch.tensor([[1, 2, 3, 4], [4, 3, 2, 1], [2, 3, 4, 1], [3, 4, 1, 2], [1, 3, 2, 4]])
 
 
 @pytest.fixture(autouse=True)
@@ -38,28 +41,34 @@ def _spec(ids, execution, *, row=3):
 
 
 def _execution_one(root):
-    execution = _execution(root)
-    execution.update(n_probes=1, probe_microbatch=1)
-    execution["boundary_storage"] = _boundary_policy(root / "boundaries")
+    execution = _execution(root, n_probes=1)
     execution["boundary_storage"]["max_resident_bytes"] = CAP
     return execution
 
 
+@pytest.fixture(scope="module")
+def full_draws():
+    return {}
+
+
 @pytest.mark.parametrize("model", ["dense", "shared"])
 @pytest.mark.parametrize("row", [0, 3])
-def test_fresh_selected_tail_matches_full_draw_row(tmp_path, monkeypatch, model, row):
+def test_fresh_selected_tail_matches_full_draw_row(tmp_path, monkeypatch, full_draws, model, row):
     ids = draw()
     execution = _execution_one(tmp_path)
-    full, selected = [], []
-    _run(tmp_path / "full", monkeypatch, model=model, calib=ids,
-         execution=execution, writes=full)
+    if model not in full_draws:
+        full = []
+        _run(tmp_path / "full", monkeypatch, model=model, calib=ids,
+             execution=execution, writes=full)
+        full_draws[model] = tuple(full)
+    selected = []
     root = tmp_path / "selected"
     spec = _spec(ids, execution, row=row)
     spec["vocab_size"] = 11 if model == "shared" else 23
     receipt = _run(root, monkeypatch, model=model, calib=ids,
                    execution=execution, writes=selected,
                    selected_row_diagnostic=spec)
-    expected = {boundary: digest for (boundary, probe, batch), digest in full
+    expected = {boundary: digest for (boundary, probe, batch), digest in full_draws[model]
                 if probe == 0 and batch == row and boundary >= 2}
     observed = {boundary: digest for (boundary, probe, batch), digest in selected}
     assert observed == expected

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from cuda_sync_sites import sync_sites
 from prismaquant import tessera_campaign as campaign
@@ -34,8 +35,6 @@ def _reference_check_unit(name, unit, *, live, model_path, source,
     unit's own consumed span is advised as soon as it compares equal. Nothing
     here reserves memory: the serial caller reserves around it.
     """
-    import torch
-
     weight, release = _read_projected_unit(
         name, unit, model_path=model_path, source=source,
         release_source_pages=release_source_pages,
@@ -85,31 +84,30 @@ def _reference_checked_units(bound, *, weights, model_path, source,
 
 
 ROWS, COLS = 4, 8
+DEVICES = ('cpu', 'cuda') if torch.cuda.is_available() else ('cpu',)
 
 
-def _devices():
-    return ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-
-
-def _source(tmp_path, count, dtype=torch.bfloat16):
+def _source(root, count, *, write=True):
     """``count`` units in two shards, and live views equal to them."""
-    from safetensors.torch import save_file
-
-    root = tmp_path / "source"
-    root.mkdir()
     gen = torch.Generator().manual_seed(1935)
-    tensors = {f"t{i}": torch.randn(ROWS, COLS, generator=gen).to(dtype) for i in range(count)}
-    files = {}
-    for shard in (0, 1):
-        names = [n for i, n in enumerate(tensors) if i % 2 == shard]
-        save_file({n: tensors[n] for n in names}, str(root / f"shard{shard}.safetensors"))
-        files.update({n: f"shard{shard}.safetensors" for n in names})
+    tensors = {f"t{i}": torch.randn(ROWS, COLS, generator=gen).bfloat16() for i in range(count)}
+    files = {name: f"shard{i % 2}.safetensors" for i, name in enumerate(tensors)}
+    if write:
+        for shard in ("shard0.safetensors", "shard1.safetensors"):
+            save_file({name: t for name, t in tensors.items() if files[name] == shard}, str(root / shard))
     bound = {"s0": {}, "s1": {}}
     for i, name in enumerate(tensors):
         bound[f"s{i % 2}"][f"u{i}"] = {"source_tensor": name, "rows": ROWS, "cols": COLS}
     source = {"tensors": files}
-    live = {f"u{i}": tensors[f"t{i}"].clone() for i in range(count)}
+    live = {f"u{i}": t for i, t in enumerate(tensors.values())}
     return root, source, bound, live
+
+
+@pytest.fixture(scope="module")
+def six_unit_shards(tmp_path_factory):
+    root = tmp_path_factory.mktemp("projected")
+    _source(root, 6)
+    return root
 
 
 def _flip_one_byte(tensor, row, col):
@@ -121,10 +119,10 @@ def _description(name, tensor_name, live, dtype=torch.bfloat16, shape=(ROWS, COL
             f"{tensor_name} {shape} {dtype})")
 
 
-@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("release", [False, True])
-def test_equal_units_pass_and_return_their_records(tmp_path, device, release):
-    root, source, bound, live = _source(tmp_path, 6)
+def test_equal_units_pass_and_return_their_records(six_unit_shards, device, release):
+    root, source, bound, live = _source(six_unit_shards, 6, write=False)
     weights = {name: t.to(device) for name, t in live.items()}
     got = campaign._checked_projected_units(bound, weights=weights, model_path=root,
                                             source=source, release_source_pages=release)
@@ -133,10 +131,10 @@ def test_equal_units_pass_and_return_their_records(tmp_path, device, release):
                                            source=source, release_source_pages=release)
 
 
-@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("release", [False, True])
-def test_a_one_byte_mismatch_refuses_and_names_the_unit(tmp_path, device, release):
-    root, source, bound, live = _source(tmp_path, 6)
+def test_a_one_byte_mismatch_refuses_and_names_the_unit(six_unit_shards, device, release):
+    root, source, bound, live = _source(six_unit_shards, 6, write=False)
     _flip_one_byte(live["u3"], 2, 5)
     weights = {name: t.to(device) for name, t in live.items()}
     kwargs = dict(weights=weights, model_path=root, source=source,
@@ -150,7 +148,7 @@ def test_a_one_byte_mismatch_refuses_and_names_the_unit(tmp_path, device, releas
     assert str(new.value) == str(old.value)
 
 
-@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("device", DEVICES)
 def test_every_mismatch_is_named_in_check_order(tmp_path, device):
     """Two byte flips, a dtype change and a shape change, refused together."""
     root, source, bound, live = _source(tmp_path, 8)
@@ -183,10 +181,10 @@ def test_the_single_unit_check_keeps_its_contract(tmp_path):
         "u0", unit, live=live["u0"], model_path=root, source=source)
 
 
-@pytest.mark.parametrize("device", _devices())
-def test_the_mismatch_test_bites_when_the_comparison_is_stubbed(tmp_path, device, monkeypatch):
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_mismatch_test_bites_when_the_comparison_is_stubbed(six_unit_shards, device, monkeypatch):
     """Mutate the comparison, not the fixture: with it stubbed, nothing refuses."""
-    root, source, bound, live = _source(tmp_path, 6)
+    root, source, bound, live = _source(six_unit_shards, 6, write=False)
     _flip_one_byte(live["u3"], 2, 5)
     weights = {name: t.to(device) for name, t in live.items()}
     kwargs = dict(weights=weights, model_path=root, source=source)
@@ -198,7 +196,7 @@ def test_the_mismatch_test_bites_when_the_comparison_is_stubbed(tmp_path, device
     assert campaign._checked_projected_units(bound, **kwargs) == _measured_projected_units(bound)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="counts CUDA host syncs")
+@pytest.mark.skipif('cuda' not in DEVICES, reason="counts CUDA host syncs")
 def test_the_check_syncs_once_per_pass_not_once_per_unit(tmp_path):
     count = 48
     root, source, bound, live = _source(tmp_path, count)
@@ -211,7 +209,7 @@ def test_the_check_syncs_once_per_pass_not_once_per_unit(tmp_path):
     assert len(new) <= 1, new
 
 
-@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32,
     torch.float64, torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8, torch.bool])
 def test_device_comparison_preserves_equal_semantics(monkeypatch, device, dtype):
@@ -226,7 +224,7 @@ def test_device_comparison_preserves_equal_semantics(monkeypatch, device, dtype)
     assert campaign._check_projected_unit("unit", unit, **kwargs) == _reference_check_unit("unit", unit, **kwargs)
 
 
-@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("device", DEVICES)
 def test_nan_and_signed_zero_keep_the_host_verdict(monkeypatch, device):
     unit = dict(source_tensor="source", rows=1, cols=2)
     for source, live in [
@@ -255,7 +253,7 @@ def test_authentication_owner_and_release_are_forwarded(monkeypatch):
     assert released == ["unit"]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA pinned-copy lifetime")
+@pytest.mark.skipif('cuda' not in DEVICES, reason="requires CUDA pinned-copy lifetime")
 def test_async_copy_owns_source_before_release_and_allocator_reuse(monkeypatch):
     # Every callback immediately overwrites its source storage. Nondefault
     # stream execution plus pinned-allocation reuse exercises copy ownership,

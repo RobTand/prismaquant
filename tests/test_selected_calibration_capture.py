@@ -1,24 +1,42 @@
 """Selected fresh captures retain full-draw H and publish only their explicit scope."""
-import copy
+from importlib.metadata import version
+import json
 
 import pytest
 import torch
 
 from prismaquant import tessera_calibration_cache as cc
-from test_tessera_calibration_cache import capture, canonical_fields  # noqa: F401
 
 
-def selected_identity(path, names):
-    fields = canonical_fields()
+def selected_identity(path, census, names):
     return cc.capture_identity(
         path, calibration={'fit_ids_sha256': 'draw'}, max_act_rows=2,
-        model_load_contract=fields['model_load_contract'],
+        model_load_contract=census['model_load_contract'],
         attention_implementation='eager', unit_names=names)
 
 
+@pytest.fixture(scope="module")
+def capture(tmp_path_factory):
+    root = tmp_path_factory.mktemp("selected-census")
+    source = root / "source"
+    source.mkdir()
+    (source / "config.json").write_text("{}")
+    (source / "model.safetensors").write_bytes(b"bounded source fixture")
+    transformers = version("transformers")
+    census = dict(model=str(source), counts={'a': 5, 'b': 7}, max_abs={'a': 4., 'b': 8.},
+                  unit_shapes={'a': [3, 2], 'b': [3, 2]}, layer_stride=1,
+                  anchor_groups={'u:a': ['a'], 'u:b': ['b']}, attention_implementation='eager',
+                  model_load_contract=dict(schema='prismaquant.pretrained_initialization.v1',
+                      scope='checkpoint_missing_state', status='completed', transformers_version=transformers),
+                  capture_runtime=dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=transformers))
+    path = root / "census.json"
+    path.write_text(json.dumps(census))
+    return path, census, {'a': torch.tensor([[1., 2.], [3., 4.]])}, {'a': torch.eye(2) * 13}
+
+
 def test_fresh_selected_capture_roundtrips_full_h_and_counts_without_other_units(capture, tmp_path):
-    _root, path, census, _identity, acts, hessians, _record = capture
-    identity = selected_identity(path, ['a'])
+    path, census, acts, hessians = capture
+    identity = selected_identity(path, census, ['a'])
     root = tmp_path / 'selected-fresh'
     writer = cc.CaptureWriter(root, census_path=path, identity=identity)
     writer.write(acts={'a': acts['a']}, hessians={'a': hessians['a']},
@@ -37,14 +55,14 @@ def test_fresh_selected_capture_roundtrips_full_h_and_counts_without_other_units
 
 @pytest.mark.parametrize('names', [[], ['unknown']])
 def test_selected_capture_refuses_empty_or_unknown_scope(capture, names):
-    _root, path, _census, _identity, _acts, _hessians, _record = capture
+    path, census, _, _ = capture
     with pytest.raises(ValueError, match='capture.*(unit|scope)'):
-        selected_identity(path, names)
+        selected_identity(path, census, names)
 
 
 def test_selected_capture_still_refuses_a_missing_requested_unit(capture, tmp_path):
-    _root, path, census, _identity, acts, hessians, _record = capture
-    identity = selected_identity(path, ['a', 'b'])
+    path, census, acts, hessians = capture
+    identity = selected_identity(path, census, ['a', 'b'])
     writer = cc.CaptureWriter(tmp_path / 'incomplete-selected', census_path=path, identity=identity)
     writer.write(acts={'a': acts['a']}, hessians={'a': hessians['a']},
                  counts={'a': census['counts']['a']}, maxima={'a': census['max_abs']['a']})
@@ -53,8 +71,8 @@ def test_selected_capture_still_refuses_a_missing_requested_unit(capture, tmp_pa
 
 
 def test_reducing_implicit_full_capture_scope_is_not_a_selected_capture(capture, tmp_path):
-    _root, path, _census, identity, _acts, _hessians, _record = capture
-    partial = copy.deepcopy(identity)
+    path, census, _, _ = capture
+    partial = selected_identity(path, census, None)
     partial['units'].pop('b')
     with pytest.raises(RuntimeError):
         cc.CaptureWriter(tmp_path / 'unannounced-partial', census_path=path, identity=partial)

@@ -73,12 +73,10 @@ def _oracle(candidates, resources, memory, prefill, decode, device, fixed=0):
         if device is not None:
             vector += (resident, scratch, activation)
         rows.append((vector, tuple(c.fmt for c in cs)))
-    # Independent all-pairs dominance, including canonical equivalence ties.
+    # A dominator sorts before the dominated row, including canonical ties.
     kept = []
-    for vector, formats in rows:
-        if any(all(a <= b for a, b in zip(other, vector))
-               and (other != vector or other_formats < formats)
-               for other, other_formats in rows):
+    for vector, formats in sorted(rows):
+        if any(all(a <= b for a, b in zip(other, vector)) for other, _ in kept):
             continue
         kept.append((vector, formats))
     return set(kept)

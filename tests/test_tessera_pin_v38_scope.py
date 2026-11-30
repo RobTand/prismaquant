@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import asdict, dataclass, replace
+from functools import cache
 import hashlib
 import json
 import struct
@@ -36,6 +37,7 @@ def _packaged_bytes() -> bytes:
         return path.read_bytes()
 
 
+@cache
 def _table():
     with as_file(tr.tessera_serving_contract_path()) as path:
         return lane.load_eligibility_table(contract_path=path)

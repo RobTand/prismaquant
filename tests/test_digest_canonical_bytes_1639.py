@@ -11,31 +11,15 @@ pinned by case1.)
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
-import sys
 
 import pytest
 
-REPOSITORY = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPOSITORY / "tools"))
-sys.path.insert(0, str(REPOSITORY))
-
-
-def _load(name: str, path: str):
-    spec = importlib.util.spec_from_file_location(name, REPOSITORY / path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-WIKITEXT = _load("golden_wikitext_1639", "tools/dsv4_wikitext_inputs.py")
-TEACHER = _load("golden_teacher_1639", "tools/full_kl_teacher_payload.py")
+from tools import dsv4_wikitext_inputs as WIKITEXT, full_kl_teacher_payload as TEACHER
 
 GOLDENS = json.loads(
-    (REPOSITORY / "tests" / "fixtures"
-     / "digest_canonical_bytes_1639.json").read_text())
+    (Path(__file__).parent / "fixtures" / "digest_canonical_bytes_1639.json").read_text())
 
 CASE_INPUTS = [
     {"files": {"b": [1, 2, {"a": None}]}, "n": 1.5, "u": "héllo✓"},

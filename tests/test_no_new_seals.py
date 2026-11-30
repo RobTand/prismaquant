@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from functools import cache, partial
 from pathlib import Path
 import re
 
@@ -498,25 +499,24 @@ def seal_sites(source: str) -> list[tuple[str, int]]:
     return visitor.found
 
 
-def violations(sources: dict[str, str]) -> list[str]:
+def violations(sources: dict[str, str], *, scan=seal_sites) -> list[str]:
     """Every difference between the scanned sites and the allowlist."""
-    counts: Counter = Counter()
     lines: dict = {}
     for path, source in sources.items():
-        for scope, line in seal_sites(source):
-            counts[(path, scope)] += 1
+        for scope, line in scan(source):
             lines.setdefault((path, scope), []).append(line)
     problems = []
-    for key in sorted(set(counts) | set(ALLOWLIST)):
+    for key in sorted(lines.keys() | ALLOWLIST):
+        count = len(lines.get(key, ()))
         allowed = ALLOWLIST.get(key, (0, None, None))[0]
-        if counts[key] > allowed:
+        if count > allowed:
             problems.append(
-                f"{key[0]}:{lines[key]} {key[1]}: {counts[key]} identity check site(s), "
+                f"{key[0]}:{lines[key]} {key[1]}: {count} identity check site(s), "
                 f"{allowed} allowed. A run seal goes through dev_mode.seal_check; "
                 "a byte-integrity check needs an ALLOWLIST entry with its reason")
-        elif counts[key] < allowed:
+        elif count < allowed:
             problems.append(
-                f"{key[0]} {key[1]}: the allowlist names {allowed} site(s), {counts[key]} "
+                f"{key[0]} {key[1]}: the allowlist names {allowed} site(s), {count} "
                 "remain; lower the entry")
     return problems
 
@@ -525,8 +525,27 @@ def _campaign_sources() -> dict[str, str]:
     return {path: (ROOT / path).read_text() for path in MODULES}
 
 
-def test_every_campaign_seal_goes_through_seal_check():
-    assert violations(_campaign_sources()) == []
+@pytest.fixture(scope="module")
+def _copy_campaign_sources():
+    return _campaign_sources().copy
+
+
+@pytest.fixture
+def sources(_copy_campaign_sources):
+    return _copy_campaign_sources()
+
+
+@pytest.fixture(scope="module")
+def check_campaign():
+    @cache
+    def scan(source):
+        return tuple(seal_sites(source))
+
+    return partial(violations, scan=scan)
+
+
+def test_every_campaign_seal_goes_through_seal_check(sources, check_campaign):
+    assert check_campaign(sources) == []
 
 
 def test_d32_consumers_add_no_run_identity_refusals():
@@ -633,8 +652,7 @@ def test_every_allowlist_entry_gives_its_kind_and_reason():
 
 
 def test_the_lint_does_not_flag_seal_check():
-    sources = _campaign_sources()
-    assert not [scope for scope, _ in seal_sites(sources["prismaquant/dev_mode.py"])
+    assert not [scope for scope, _ in seal_sites((ROOT / "prismaquant/dev_mode.py").read_text())
                 if scope == "seal_check"]
 
 
@@ -652,15 +670,14 @@ NEW_SEAL_IN_AN_ALLOWED_FUNCTION = INSIDE + (
 
 
 @pytest.mark.parametrize("allowed", [False, True], ids=["new-function", "allowlisted-function"])
-def test_a_new_seal_fails_the_lint(allowed):
-    sources = _campaign_sources()
+def test_a_new_seal_fails_the_lint(allowed, sources, check_campaign):
     path = "prismaquant/joint_cost_quantum.py"
     if allowed:
         assert INSIDE in sources[path]
         sources[path] = sources[path].replace(INSIDE, NEW_SEAL_IN_AN_ALLOWED_FUNCTION, 1)
     else:
         sources[path] += NEW_SEAL
-    problems = violations(sources)
+    problems = check_campaign(sources)
     assert len(problems) == 1
     assert "seal_check" in problems[0]
     assert ("verify_quantum_identity: 3" if allowed else "load_run: 1") in problems[0]
@@ -689,43 +706,39 @@ def load_ceiling(declared, boundary_storage):
 
 
 @pytest.mark.parametrize("form", sorted(NEW_SEAL_FORMS))
-def test_the_lint_sees_each_seal_form(form):
+def test_the_lint_sees_each_seal_form(form, sources, check_campaign):
     """The forms the Stage B device limit showed: a call, a loop field, a ceiling."""
-    sources = _campaign_sources()
     path = "prismaquant/joint_stageb_resources.py"
     sources[path] += NEW_SEAL_FORMS[form]
-    problems = violations(sources)
+    problems = check_campaign(sources)
     assert len(problems) == 1
     function = {"require-call": "load_limits", "loop-field": "load_header",
                 "resource-ceiling": "load_ceiling"}[form]
     assert f"{function}: 1" in problems[0]
 
 
-def test_the_lint_ignores_a_comparison_with_a_literal():
-    sources = _campaign_sources()
+def test_the_lint_ignores_a_comparison_with_a_literal(sources, check_campaign):
     path = "prismaquant/joint_stageb_resources.py"
     sources[path] += '''
 
 def load_schema(policy):
     _require(policy["gpu_bytes"] != 0, "the policy bounds no device")
 '''
-    assert violations(sources) == []
+    assert check_campaign(sources) == []
 
 
-def test_converting_a_site_requires_lowering_its_entry():
-    sources = _campaign_sources()
+def test_converting_a_site_requires_lowering_its_entry(sources, check_campaign):
     path = "tools/regenerate_joint_quanta.py"
     source = sources[path]
     line = "    if bool(args.catalog_extension) != bool(args.catalog_extension_sha256):"
     assert line in source
     sources[path] = source.replace(line, "    if False:", 1)
-    problems = violations(sources)
+    problems = check_campaign(sources)
     assert problems == [f"{path} main: the allowlist names 1 site(s), 0 remain; "
                         "lower the entry"]
 
 
-def test_incoming_readset_classification_allows_only_its_existing_slice_check():
-    sources = _campaign_sources()
+def test_incoming_readset_classification_allows_only_its_existing_slice_check(sources, check_campaign):
     path = "prismaquant/joint_layer_quanta.py"
     existing = (
         '    if annotations.get("slice_sha256") != record["adjoint"].get("slice_sha256"):\n')
@@ -733,7 +746,7 @@ def test_incoming_readset_classification_allows_only_its_existing_slice_check():
     extra = ("    if running_plan_sha256 != recorded_plan_sha256:\n"
              "        raise ValueError('new run seal')\n")
     sources[path] = sources[path].replace(existing, extra + existing, 1)
-    problems = violations(sources)
+    problems = check_campaign(sources)
     assert len(problems) == 1
     assert ("check_checkpoint_incoming_readset: 2 identity check site(s), 1 allowed"
             in problems[0])
@@ -751,14 +764,13 @@ def test_incoming_readset_classification_allows_only_its_existing_slice_check():
      "    ", 3),
 ], ids=["published-session", "rebind", "original-diagnostic-capture"])
 def test_original_classifications_do_not_admit_another_run_seal(
-        path, scope, existing, indent, allowed):
+        path, scope, existing, indent, allowed, sources, check_campaign):
     """Exact classification counts leave no room for a new run-identity refusal."""
-    sources = _campaign_sources()
     assert sources[path].count(existing) == 1
     extra = (f"{indent}if running_plan_sha256 != recorded_plan_sha256:\n"
              f"{indent}    raise RuntimeError('new run seal')\n")
     sources[path] = sources[path].replace(existing, extra + existing, 1)
-    problems = violations(sources)
+    problems = check_campaign(sources)
     assert len(problems) == 1
     assert (f"{scope}: {allowed + 1} identity check site(s), {allowed} allowed"
             in problems[0])

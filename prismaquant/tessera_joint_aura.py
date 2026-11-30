@@ -35,7 +35,11 @@ from .cost_stage_checkpoint import (
 from .dev_mode import dev_mode_enabled, dev_stamp, dev_warning, seal_check
 from . import io_engine
 from .interned_json import load_json_file
-from .joint_head_walk_quanta import HEAD_WALK_JOURNAL_SCHEMA, HEAD_WALK_STAGE, HEAD_WALK_STATE_SCHEMA, check_quantum_for_roster
+from .joint_head_walk_quanta import (  # noqa: F401 -- preserve head walk exports
+    HEAD_WALK_INPUT_KEYS, HEAD_WALK_JOURNAL_SCHEMA, HEAD_WALK_STAGE, HEAD_WALK_STATE_SCHEMA,
+    PREPARED_SCHEMA, RENDER_COMPARISON_BY_ORIGIN, RENDER_COMPARISONS, RENDER_ORIGINS,
+    check_quantum_for_roster, head_walk_read_set, is_head_walk_read, merged_checkpoint_parts,
+)
 from .residency_map import (
     bind_residency_manifest, residency_report, residency_resolver,
 )
@@ -52,21 +56,8 @@ from .stage_inputs import (
 )
 
 SCHEMA = "prismaquant.tessera_joint_aura.plan.v1"
-PREPARED_SCHEMA = "prismaquant.tessera_joint_aura.prepared.v3"
 HISTORICAL_WIRE_VALIDATION = "historical_prepared_identity; current_bytes_require_export_gate"
 RENDER_ORIGIN_SCHEMA = "prismaquant.tessera_joint_aura.render_origin.v1"
-# Closed vocabularies. ``render_origin`` says where the decoded PWC shard on
-# disk came from; ``render_comparison`` says what the ``torch.equal`` leg of
-# ``verify_anchor_render`` established for that rung. They are two different
-# facts and a record that collapses them claims verification it never had.
-RENDER_ORIGINS = ("encoded", "synthesized_from_wire")
-RENDER_COMPARISONS = ("independent_render_vs_wire", "wire_round_trip_only")
-# An encoded render is an independently produced tensor, so comparing it with
-# the decoded wire is evidence about the encode. A synthesized render was
-# written by decoding that same wire, so the comparison can only establish
-# that the ``.pt`` still round-trips to the bytes it was written from.
-RENDER_COMPARISON_BY_ORIGIN = {"encoded": "independent_render_vs_wire",
-                               "synthesized_from_wire": "wire_round_trip_only"}
 # The producer's encoder source seal hashes every python/cuda/cpp file of the
 # installed Tessera package, the unmeasured branches included
 # (``tessera.cached_unit.encoder_source_sha256``). A campaign priced under an
@@ -84,43 +75,6 @@ HISTORICAL_ENCODER_REUSE_ENTRY_FIELDS = frozenset(
 CAMPAIGN_SCHEMA = "prismaquant.tessera_campaign_cost.v1"
 CURRENCY = "output_mse_under_route_activation_contract"
 STAGE = campaign_table.STAGE
-#: The campaign inputs the head walk reads, each bound by digest in a plan's
-#: ``inputs`` block (``load_measured_anchor_input``).
-HEAD_WALK_INPUT_KEYS = ("campaign_plan", "census", "campaign_receipts", "merged_cost",
-                        "merged_checkpoint")
-
-
-def merged_checkpoint_parts(path) -> Path:
-    """The directory of the merged anchor checkpoint's per-unit part files."""
-    path = Path(path)
-    return path.with_name(path.name + ".parts")
-
-
-def head_walk_read_set(inputs) -> tuple[frozenset[str], tuple[str, ...]]:
-    """``(files, directories)`` the head walk reads, from a plan's ``inputs``.
-
-    The files are the bound inputs; the directory is the merged checkpoint's
-    parts, whose per-unit files the walk loads. Stage A takes its head from
-    the prepared completion instead of walking (PQ #1051), so a Stage A data
-    manifest declares none of these (``stage_a_head.drop_head_walk_reads``).
-    A key the plan does not bind names no read: the walk itself refuses such
-    a plan, and a catalog extension's plan binds other inputs.
-    """
-    bound = {key: inputs[key] for key in HEAD_WALK_INPUT_KEYS if key in inputs}
-    files = frozenset(os.path.normpath(str(item["path"])) for item in bound.values())
-    parts = (() if "merged_checkpoint" not in bound else (os.path.normpath(
-        str(merged_checkpoint_parts(bound["merged_checkpoint"]["path"]))),))
-    return files, parts
-
-
-def is_head_walk_read(path, read_set) -> bool:
-    """Whether ``path`` is one of the head walk's reads (``head_walk_read_set``)."""
-    files, directories = read_set
-    path = os.path.normpath(str(path))
-    return path in files or any(path.startswith(directory + os.sep)
-                                for directory in directories)
-
-
 # Threads inherit the PB-assigned CPU mask. Explicit I/O concurrency can
 # exceed its core count without reserving or using another core; keep the
 # existing bounded width and affinity-derived default pending storage evidence.
@@ -2509,34 +2463,9 @@ ACTIVATION_SCALE_ENV = "PRISMAQUANT_PROD_ACT_SCALES"
 
 
 def _prepare_source_owner(config, data, *, resource_check=None):
-    """Bind the complete capture before any streamed source tensor is read.
+    from .tessera_calibration_cache import prepare_source_owner
 
-    The selected-source descriptor owner already authenticates a shard once,
-    at its first payload read, and checks replacement for the whole lease.
-    Preparation uses that same owner for its full roster: the late completion
-    gate authenticates any source file no streamed layer needed.
-    """
-    from . import tessera_calibration_cache as cc
-
-    capture = config["canonical_capture"]
-    manifest = cc.require_capture_contract(capture["path"],
-                                           expected_sha256=capture["sha256"])
-    owner = cc.authenticate_selected_capture_source(
-        config["inputs"]["census"]["path"], capture["path"],
-        expected_sha256=capture["sha256"], model=config["model"],
-        max_act_rows=manifest["identity"]["max_act_rows"],
-        attention_implementation=data.census["attention_implementation"],
-        resource_check=resource_check, release_read_pages=True)
-    try:
-        identity_cache = Path(config["output_root"]) / "prepare/source-identity.json"
-        if identity_cache.is_file():
-            adopted = owner.adopt_streamed_identity_cache(identity_cache)
-            print(f"tessera_joint_aura: adopted {adopted} full source SHA proofs "
-                  f"from {identity_cache}", flush=True)
-        return owner
-    except BaseException:
-        owner.close()
-        raise
+    return prepare_source_owner(config, data, resource_check=resource_check)
 
 
 def _adopt_built_source_identity(owner, identity_cache_path):

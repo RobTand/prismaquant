@@ -1,27 +1,23 @@
 """Dev-portable source-identity reuse across hosts (PQ #843).
 
-RED-first: the stat fingerprint keys cached digests on host-local
-``st_dev``, so a cache seeded on one Spark misses on every shard of the
-other and rehashes the whole checkpoint. Only long-landed names are
-imported at module scope; the new predicate is imported lazily where the
-test needs it so RED collects. Fixture shards are tiny local files --
-payload hashing is mocked to refuse (reuse) or count (a rehash, which since
-PQ #1147 dev mode runs too, with a ``[DEV-MODE]`` byte-count line); no model
-bytes are ever read here.
+The stat fingerprint keys cached digests on host-local ``st_dev``.
+The tests use local fixture shards to check cache reuse and rehashes.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
 from prismaquant import streamed_model_identity as cs_identity
+from prismaquant.streamed_model_identity import (
+    build_source_checkpoint_identity,
+    stat_fingerprint_reusable,
+    validate_cached_streamed_model_identity,
+)
 
 DEV_ENV = "PRISMAQUANT_DEV_MODE"
 
@@ -49,7 +45,6 @@ def _dev_off(monkeypatch):
 ])
 def test_device_only_difference_reuses_in_dev(monkeypatch, field, value):
     _dev_on(monkeypatch)
-    from prismaquant.streamed_model_identity import stat_fingerprint_reusable
     assert stat_fingerprint_reusable(_fingerprint(), _fingerprint(**{field: value}))
 
 
@@ -60,7 +55,6 @@ def _filesystem(monkeypatch, fstype):
 def test_device_only_difference_is_strict_in_certified(monkeypatch):
     _dev_off(monkeypatch)
     _filesystem(monkeypatch, "ext4")
-    from prismaquant.streamed_model_identity import stat_fingerprint_reusable
     assert not stat_fingerprint_reusable(_fingerprint(), _fingerprint(device=75))
 
 
@@ -134,7 +128,6 @@ def test_malformed_fingerprints_never_reuse(monkeypatch):
     """Missing fields, extra fields, and empty rows never match -- a
     missing field is not a match and an extra field could carry mutation
     signal no comparison reads."""
-    from prismaquant.streamed_model_identity import stat_fingerprint_reusable
     full = _fingerprint()
     missing = {key: value for key, value in full.items() if key != "device"}
     extra = dict(full, provenance="elsewhere")
@@ -148,9 +141,7 @@ def test_malformed_fingerprints_never_reuse(monkeypatch):
 
 # -- build-level reuse (fixture checkpoint, mocked hashing) ---------------
 
-@pytest.fixture
-def checkpoint(tmp_path):
-    root = tmp_path / "model"
+def _checkpoint(root):
     root.mkdir()
     shards = {}
     for name, payload in (("a.safetensors", b"a" * 65536),
@@ -161,9 +152,14 @@ def checkpoint(tmp_path):
     return root, shards
 
 
-def _runner(shard_paths):
+@pytest.fixture
+def checkpoint(tmp_path):
+    return _checkpoint(tmp_path / "model")
+
+
+def _runner(shard_paths, *, config=None):
     return SimpleNamespace(
-        model=SimpleNamespace(config=SimpleNamespace(
+        model=SimpleNamespace(config=config or SimpleNamespace(
             to_dict=lambda: {"model_type": "fixture"})),
         context=SimpleNamespace(
             weight_ckpt={},
@@ -181,11 +177,22 @@ def _build_cache(root, shards):
     return identity
 
 
-def _retarget_device(cache_path, device):
+@pytest.fixture(scope="module")
+def seeded_checkpoint(tmp_path_factory):
+    root, shards = _checkpoint(tmp_path_factory.mktemp("identity") / "model")
+    with pytest.MonkeyPatch.context() as patch:
+        _dev_off(patch)
+        initial = _build_cache(root, shards)
+    return root, tuple(shards.items()), (root / "identity-cache.json").read_bytes(), json.dumps(initial)
+
+
+def _retarget_device(cache_path):
     payload = json.loads(cache_path.read_text())
+    device = payload["fingerprints"][0]["device"] + 1000
     for row in payload["fingerprints"]:
         row["device"] = device
     cache_path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+    return payload
 
 
 def _refusing_hash(monkeypatch):
@@ -213,11 +220,11 @@ def _counting_hash(monkeypatch):
 
 @pytest.mark.parametrize('value', [None, '', '1', 'true', '00'])
 @pytest.mark.parametrize('field', ['device', 'inode', 'size', 'mtime_ns', 'ctime_ns'])
-def test_dev_stat_drift_reuses_stored_source_without_hashing(monkeypatch, checkpoint, capsys, value, field):
-    root, shards = checkpoint
-    cache = root/'identity-cache.json'
-    first = _build_cache(root, shards)
-    payload = json.loads(cache.read_text())
+def test_dev_stat_drift_reuses_stored_source_without_hashing(monkeypatch, seeded_checkpoint, tmp_path, capsys, value, field):
+    root, shards, cache_bytes, initial_json = seeded_checkpoint
+    cache = tmp_path / 'identity-cache.json'
+    first = json.loads(initial_json)
+    payload = json.loads(cache_bytes)
     for row in payload['fingerprints']:
         row[field] += 1
     cache.write_text(json.dumps(payload))
@@ -227,22 +234,19 @@ def test_dev_stat_drift_reuses_stored_source_without_hashing(monkeypatch, checkp
         monkeypatch.setenv(DEV_ENV, value)
     _refusing_hash(monkeypatch)
     before = cache.read_bytes()
-    identity = cs_identity.build_streamed_model_identity(_runner(shards), str(root), identity_cache_path=cache)
+    identity = cs_identity.build_streamed_model_identity(_runner(dict(shards)), str(root), identity_cache_path=cache)
     assert cache.read_bytes() == before
     assert {key: identity[key] for key in first} == first
     assert identity['dev_uncertified'] is True
     assert '[DEV-MODE]' in capsys.readouterr().out
 
 
-
-
 def test_dev_reuses_across_device_difference_without_hashing(
-        monkeypatch, checkpoint, tmp_path):
+        monkeypatch, checkpoint):
     root, shards = checkpoint
     cache = root / "identity-cache.json"
     first = _build_cache(root, shards)
-    live_device = next(iter(json.loads(cache.read_text())["fingerprints"]))["device"]
-    _retarget_device(cache, live_device + 1000)
+    _retarget_device(cache)
     _dev_on(monkeypatch)
     _refusing_hash(monkeypatch)
     runner = _runner(shards)
@@ -258,8 +262,7 @@ def test_certified_rehashes_across_device_difference(
     root, shards = checkpoint
     cache = root / "identity-cache.json"
     _build_cache(root, shards)
-    live_device = next(iter(json.loads(cache.read_text())["fingerprints"]))["device"]
-    _retarget_device(cache, live_device + 1000)
+    _retarget_device(cache)
     _dev_off(monkeypatch)
     calls = _counting_hash(monkeypatch)
     cs_identity.build_streamed_model_identity(
@@ -367,8 +370,7 @@ def test_dev_portable_reuse_is_stamped_uncertified(
     root, shards = checkpoint
     cache = root / "identity-cache.json"
     _build_cache(root, shards)
-    live_device = next(iter(json.loads(cache.read_text())["fingerprints"]))["device"]
-    _retarget_device(cache, live_device + 1000)
+    _retarget_device(cache)
     _dev_on(monkeypatch)
     _refusing_hash(monkeypatch)
     cs_identity.build_streamed_model_identity(
@@ -378,50 +380,49 @@ def test_dev_portable_reuse_is_stamped_uncertified(
 
 # -- digest-cache memo path ----------------------------------------------
 
-def _memo_fixture(tmp_path):
-    root = tmp_path / "ckpt"
-    root.mkdir()
+def _write_index(root):
     index = {"metadata": {"total_size": 196608},
              "weight_map": {"a.weight": "a.safetensors",
                             "b.weight": "b.safetensors"}}
     (root / "model.safetensors.index.json").write_text(json.dumps(index))
+
+
+@pytest.fixture(scope="module")
+def memo_root(tmp_path_factory):
+    root, _ = _checkpoint(tmp_path_factory.mktemp("source-memo") / "ckpt")
+    _write_index(root)
     (root / "config.json").write_text(json.dumps({"model_type": "fixture"}))
-    (root / "a.safetensors").write_bytes(b"a" * 65536)
-    (root / "b.safetensors").write_bytes(b"b" * 131072)
     return root
 
 
+@pytest.fixture(scope="module")
+def memo_shards(memo_root):
+    paths = (memo_root / "a.safetensors", memo_root / "b.safetensors")
+    return tuple((path, hashlib.sha256(path.read_bytes()).hexdigest()) for path in paths)
+
+
 def test_digest_cache_memo_reuses_across_device_in_dev(
-        monkeypatch, tmp_path):
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-    root = _memo_fixture(tmp_path)
+        monkeypatch, tmp_path, memo_root, memo_shards):
     cache_path = tmp_path / "digest-cache.json"
-    live = [cs_identity._streamed_identity_stat_fingerprint(root / name)
-            for name in ("a.safetensors", "b.safetensors")]
-    real = {str(root / name): hashlib.sha256(
-        (root / name).read_bytes()).hexdigest()
-        for name in ("a.safetensors", "b.safetensors")}
     entries = []
-    for fingerprint in live:
-        moved = dict(fingerprint)
-        moved["device"] = fingerprint["device"] + 1000
-        entries.append({"fingerprint": moved,
-                        "sha256": real[str(Path(moved["path"]))]})
+    for path, digest in memo_shards:
+        moved = cs_identity._streamed_identity_stat_fingerprint(path)
+        moved["device"] += 1000
+        entries.append({"fingerprint": moved, "sha256": digest})
     cache_path.write_text(json.dumps(
         {"schema": "prismaquant.source_checkpoint.digest_cache.v1",
          "entries": entries}))
     _dev_on(monkeypatch)
     _refusing_hash(monkeypatch)
     identity = build_source_checkpoint_identity(
-        str(root), digest_cache_path=cache_path)
+        str(memo_root), digest_cache_path=cache_path)
     assert [row["sha256"] for row in identity["shards"]] == [
-        real[str(root / "a.safetensors")], real[str(root / "b.safetensors")]]
+        digest for _, digest in memo_shards]
 
 
 def test_digest_cache_memo_stays_strict_in_certified(
-        monkeypatch, tmp_path):
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-    root = _memo_fixture(tmp_path)
+        monkeypatch, tmp_path, memo_root):
+    root = memo_root
     cache_path = tmp_path / "digest-cache.json"
     live = [cs_identity._streamed_identity_stat_fingerprint(root / name)
             for name in ("a.safetensors", "b.safetensors")]
@@ -440,48 +441,40 @@ def test_digest_cache_memo_stays_strict_in_certified(
 
 
 def test_digest_cache_memo_miss_warns_and_hashes_in_dev(
-        monkeypatch, tmp_path, capsys):
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-    root = _memo_fixture(tmp_path)
+        monkeypatch, tmp_path, memo_root, memo_shards, capsys):
     cache_path = tmp_path / "digest-cache.json"
-    live = [cs_identity._streamed_identity_stat_fingerprint(root / name)
-            for name in ("a.safetensors", "b.safetensors")]
-    entries = [{"fingerprint": live[0],
-                "sha256": hashlib.sha256(
-                    (root / "a.safetensors").read_bytes()).hexdigest()}]
+    path, digest = memo_shards[0]
+    entries = [{"fingerprint": cs_identity._streamed_identity_stat_fingerprint(path),
+                "sha256": digest}]
     cache_path.write_text(json.dumps(
         {"schema": "prismaquant.source_checkpoint.digest_cache.v1",
          "entries": entries}))
     _dev_on(monkeypatch)
     calls = _counting_hash(monkeypatch)
     identity = build_source_checkpoint_identity(
-        str(root), digest_cache_path=cache_path)
+        str(memo_root), digest_cache_path=cache_path)
     assert [Path(call).resolve() for call in calls] == [
-        (root / "b.safetensors").resolve()]
+        (memo_root / "b.safetensors").resolve()]
     assert "[DEV-MODE] source rehash of 131072 bytes" in capsys.readouterr().out
     assert identity["shards"][1]["sha256"] == hashlib.sha256(
         b"b" * 131072).hexdigest()
 
 
 def test_digest_cache_memo_none_path_warns_and_hashes_in_dev(
-        monkeypatch, tmp_path, capsys):
+        monkeypatch, memo_root, capsys):
     """Omitting the cache path hides nothing: dev mode hashes every shard,
     as certified mode does, and prints the byte count first (PQ #1147)."""
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-    root = _memo_fixture(tmp_path)
     _dev_on(monkeypatch)
     calls = _counting_hash(monkeypatch)
-    build_source_checkpoint_identity(str(root), digest_cache_path=None)
+    build_source_checkpoint_identity(str(memo_root), digest_cache_path=None)
     assert len(calls) == 2
     assert "[DEV-MODE] source rehash of 196608 bytes" in capsys.readouterr().out
 
 
-def test_digest_cache_memo_none_path_hashes_in_certified(monkeypatch, tmp_path):
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-    root = _memo_fixture(tmp_path)
+def test_digest_cache_memo_none_path_hashes_in_certified(monkeypatch, memo_root):
     _dev_off(monkeypatch)
     calls = _counting_hash(monkeypatch)
-    build_source_checkpoint_identity(str(root), digest_cache_path=None)
+    build_source_checkpoint_identity(str(memo_root), digest_cache_path=None)
     assert len(calls) == 2
 
 
@@ -491,47 +484,38 @@ def test_digest_cache_memo_none_path_hashes_in_certified(monkeypatch, tmp_path):
     "extra-unknown-field",
 ])
 def test_digest_cache_memo_malformed_rows_never_reuse_in_dev(
-        monkeypatch, tmp_path, mutation, capsys):
+        monkeypatch, tmp_path, memo_root, memo_shards, mutation, capsys):
     """A stored row without the exact six-field shape must never reuse --
     without the gate a device-less row would match every host's portable
     key. Every shard is hashed, with a ``[DEV-MODE]`` line; certified
     behavior is covered beside."""
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-    root = _memo_fixture(tmp_path)
     cache_path = tmp_path / "digest-cache.json"
-    live = [cs_identity._streamed_identity_stat_fingerprint(root / name)
-            for name in ("a.safetensors", "b.safetensors")]
-    real = {str(root / name): hashlib.sha256(
-        (root / name).read_bytes()).hexdigest()
-        for name in ("a.safetensors", "b.safetensors")}
     entries = []
-    for fingerprint in live:
-        stored = dict(fingerprint)
+    for path, digest in memo_shards:
+        stored = cs_identity._streamed_identity_stat_fingerprint(path)
         if mutation == "missing-device":
             del stored["device"]
         elif mutation == "wrong-typed-device":
             stored["device"] = str(stored["device"])
         else:
             stored["provenance"] = "elsewhere"
-        entries.append({"fingerprint": stored,
-                        "sha256": real[str(Path(stored["path"]))]})
+        entries.append({"fingerprint": stored, "sha256": digest})
     cache_path.write_text(json.dumps(
         {"schema": "prismaquant.source_checkpoint.digest_cache.v1",
          "entries": entries}))
     _dev_on(monkeypatch)
     calls = _counting_hash(monkeypatch)
     identity = build_source_checkpoint_identity(
-        str(root), digest_cache_path=cache_path)
+        str(memo_root), digest_cache_path=cache_path)
     assert len(calls) == 2
     assert "[DEV-MODE] source rehash of 196608 bytes" in capsys.readouterr().out
     assert [row["sha256"] for row in identity["shards"]] == [
-        real[str(root / "a.safetensors")], real[str(root / "b.safetensors")]]
+        digest for _, digest in memo_shards]
 
 
 def test_digest_cache_memo_malformed_rows_hash_in_certified(
-        monkeypatch, tmp_path):
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-    root = _memo_fixture(tmp_path)
+        monkeypatch, tmp_path, memo_root):
+    root = memo_root
     cache_path = tmp_path / "digest-cache.json"
     live = [cs_identity._streamed_identity_stat_fingerprint(root / name)
             for name in ("a.safetensors", "b.safetensors")]
@@ -573,10 +557,9 @@ def test_build_none_path_hashes_in_certified(monkeypatch, checkpoint):
 
 def test_seed_copies_the_bound_cache_byte_identical(tmp_path):
     from prismaquant.tessera_joint_aura import seed_source_identity_cache
-    import hashlib as _hashlib
     source = tmp_path / "plan-cache.json"
     source.write_bytes(b'{"identity": "fixture"}')
-    digest = _hashlib.sha256(source.read_bytes()).hexdigest()
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
     out_root = tmp_path / "run"
     out_root.mkdir()
     slot = seed_source_identity_cache(
@@ -588,10 +571,9 @@ def test_seed_copies_the_bound_cache_byte_identical(tmp_path):
 
 def test_seed_refuses_a_different_preexisting_cache(tmp_path):
     from prismaquant.tessera_joint_aura import seed_source_identity_cache
-    import hashlib as _hashlib
     source = tmp_path / "plan-cache.json"
     source.write_bytes(b'{"identity": "fixture"}')
-    digest = _hashlib.sha256(source.read_bytes()).hexdigest()
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
     out_root = tmp_path / "run"
     out_root.mkdir()
     (out_root / "source-identity.json").write_bytes(b"something else")
@@ -605,51 +587,24 @@ def test_seed_refuses_a_different_preexisting_cache(tmp_path):
 # -- validate path, end to end -------------------------------------------
 
 def _validate_fixture(tmp_path):
-    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("transformers")
     try:
         from transformers import LlamaConfig
     except ImportError:
         pytest.skip("no LlamaConfig in installed transformers")
-    root = tmp_path / "ckpt"
-    root.mkdir()
-    (root / "config.json").write_text(json.dumps(LlamaConfig().to_dict()))
-    index = {"metadata": {"total_size": 196608},
-             "weight_map": {"a.weight": "a.safetensors",
-                            "b.weight": "b.safetensors"}}
-    (root / "model.safetensors.index.json").write_text(json.dumps(index))
-    shards = {}
-    for name, payload in (("a.safetensors", b"a" * 65536),
-                          ("b.safetensors", b"b" * 131072)):
-        path = root / name
-        path.write_bytes(payload)
-        shards[name] = path
-    return root, shards
-
-
-def _validate_cache(root, shards):
-    from transformers import LlamaConfig
+    root, shards = _checkpoint(tmp_path / "ckpt")
+    config = SimpleNamespace(to_dict=LlamaConfig().to_dict)
+    (root / "config.json").write_text(json.dumps(config.to_dict()))
+    _write_index(root)
     cache = root / "identity-cache.json"
-    runner = SimpleNamespace(
-        model=SimpleNamespace(config=SimpleNamespace(
-            to_dict=lambda: LlamaConfig().to_dict())),
-        context=SimpleNamespace(
-            weight_ckpt={},
-            weight_shard={name: str(path)
-                          for name, path in shards.items()}))
     cs_identity.build_streamed_model_identity(
-        runner, str(root), identity_cache_path=cache)
-    return cache
+        _runner(shards, config=config), str(root), identity_cache_path=cache)
+    return root, cache
 
 
 def test_validate_reuses_across_device_in_dev(monkeypatch, tmp_path):
-    from prismaquant.streamed_model_identity import validate_cached_streamed_model_identity
-    root, shards = _validate_fixture(tmp_path)
-    cache = _validate_cache(root, shards)
-    payload = json.loads(cache.read_text())
-    live_device = payload["fingerprints"][0]["device"]
-    for row in payload["fingerprints"]:
-        row["device"] = live_device + 1000
-    cache.write_text(json.dumps(payload, indent=2, sort_keys=True))
+    root, cache = _validate_fixture(tmp_path)
+    payload = _retarget_device(cache)
     _dev_on(monkeypatch)
     _refusing_hash(monkeypatch)
     identity = validate_cached_streamed_model_identity(str(root), cache)
@@ -657,14 +612,8 @@ def test_validate_reuses_across_device_in_dev(monkeypatch, tmp_path):
 
 
 def test_validate_stays_strict_in_certified(monkeypatch, tmp_path):
-    from prismaquant.streamed_model_identity import validate_cached_streamed_model_identity
-    root, shards = _validate_fixture(tmp_path)
-    cache = _validate_cache(root, shards)
-    payload = json.loads(cache.read_text())
-    live_device = payload["fingerprints"][0]["device"]
-    for row in payload["fingerprints"]:
-        row["device"] = live_device + 1000
-    cache.write_text(json.dumps(payload, indent=2, sort_keys=True))
+    root, cache = _validate_fixture(tmp_path)
+    _retarget_device(cache)
     _dev_off(monkeypatch)
     with pytest.raises(RuntimeError, match="[Dd]rift"):
         validate_cached_streamed_model_identity(str(root), cache)

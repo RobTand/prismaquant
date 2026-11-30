@@ -74,16 +74,16 @@ def _anchor(qname, family, rung, dloss, *, bytes_=1000):
 
 
 @lru_cache(maxsize=1)
-def _research_menu_rows():
-    """Derive immutable rows once; each pricing consumer owns its containers."""
-    from prismaquant.tessera_menu import expand_tessera_menu, MENU_RESEARCH
+def _research_menu_rows(family):
+    from prismaquant.tessera_menu import expand_tessera_menu, menu_families, MENU_RESEARCH
 
-    return tuple(expand_tessera_menu((2048, 1024), mode=MENU_RESEARCH))
+    families = tuple(spec for spec in menu_families() if spec.name == family)
+    return tuple(expand_tessera_menu((512, 512), mode=MENU_RESEARCH,
+                                     families=families))
 
 
 def _menu(qname, family, rungs):
-    return {qname: [r for r in _research_menu_rows()
-                    if r.family == family and r.body_rate_q256 in rungs]}
+    return {qname: [r for r in _research_menu_rows(family) if r.body_rate_q256 in rungs]}
 
 
 def test_measured_and_interpolated_rows_are_told_apart():
@@ -1240,15 +1240,12 @@ def test_every_payload_row_carries_the_hessian_identity():
     unstamped ones and still pass a uniformity check.
     """
     from prismaquant.tessera_campaign_table import (CampaignAnchor, campaign_cost_payload)
-    from prismaquant.tessera_menu import (
-        assert_uniform_hessian_identity, expand_tessera_menu,
-    )
+    from prismaquant.tessera_menu import assert_uniform_hessian_identity
 
     prov = {"provenance": {"hessian": {
         "supplied": False, "mode": "off", "text_sha": "deadbeef",
         "token_count": 0, "kwarg": None}}}
-    menus = {"q": expand_tessera_menu((512, 512), mode="research",
-                                      tp_degree=1)}
+    menus = {"q": list(_research_menu_rows("TESSERA_E2M1_K2"))}
     anchors = {"q": {"TESSERA_E2M1_K2": [
         CampaignAnchor(
             qname="q", family="TESSERA_E2M1_K2",

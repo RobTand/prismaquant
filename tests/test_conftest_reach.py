@@ -51,17 +51,11 @@ def _test_helper(name: str) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def _source_module(name: str) -> bool:
-    first = name.split(".", 1)[0]
-    if first in SOURCE_ROOTS:
-        return True
-    # A bare name that is a tools/ module (several tests put tools/ on sys.path).
-    return any(True for _ in (ROOT / "tools").rglob(f"{first}.py"))
-
-
 def test_conftest_and_the_helpers_it_imports_name_no_source_module():
     """Static: conftest, and each ``tests/`` helper it imports, transitively."""
 
+    # Some tests put tools/ on sys.path and can import these modules by stem.
+    source_names = {*SOURCE_ROOTS, *(path.stem for path in (ROOT / "tools").rglob("*.py"))}
     found, seen, pending = [], set(), [(TESTS / "conftest.py", ())]
     while pending:
         path, chain = pending.pop()
@@ -72,7 +66,7 @@ def test_conftest_and_the_helpers_it_imports_name_no_source_module():
             helper = _test_helper(name)
             if helper is not None and helper != path:
                 pending.append((helper, (*chain, helper.name)))
-            elif helper is None and _source_module(name):
+            elif helper is None and name.split(".", 1)[0] in source_names:
                 found.append(" -> ".join(("conftest.py", *chain, name)))
     assert not found, "conftest's import chain reaches source modules:\n" + "\n".join(found)
 

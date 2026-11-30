@@ -27,6 +27,18 @@ def selected_fixture(*, derived=False):
     }
 
 
+def _streaming_contracts(*, derived=False):
+    selected = selected_fixture(derived=derived)
+    prefix = {**selected, "schema": "prismaquant.streaming_prefix_initialization.v1",
+              "scope": "streamed_text_source_prefix"}
+    full = {key: selected[key] for key in (
+        "status", "transformers_version", "model_class", "dtype", "layers_prefix",
+        "persistent_tensors", "derived_buffers", "state_sha256", "source_map_sha256")}
+    full.update(schema="prismaquant.streaming_initialization.v1",
+                scope="streamed_text_source_forward", num_layers=2)
+    return full, prefix, selected
+
+
 @pytest.mark.parametrize("field,bad,derived", [
     ("persistent_tensors", True, True),
     ("persistent_tensors", 1.0, True),
@@ -75,14 +87,7 @@ def test_existing_full_prefix_selected_imports_and_outputs():
 
     assert runtime._initialization_digest is policy._initialization_digest
     assert runtime.DIRECT_ASCII_STRICT is DIRECT_ASCII_STRICT
-    selected = selected_fixture()
-    prefix = {**selected, "schema": "prismaquant.streaming_prefix_initialization.v1",
-              "scope": "streamed_text_source_prefix"}
-    full = {key: selected[key] for key in (
-        "status", "transformers_version", "model_class", "dtype", "layers_prefix",
-        "persistent_tensors", "derived_buffers", "state_sha256", "source_map_sha256")}
-    full.update(schema="prismaquant.streaming_initialization.v1",
-                scope="streamed_text_source_forward", num_layers=2)
+    full, prefix, selected = _streaming_contracts()
     for name, fixture in (
         ("validate_streaming_initialization_contract", full),
         ("validate_streaming_prefix_initialization_contract", prefix),
@@ -119,14 +124,7 @@ def test_initialization_contracts_use_shared_sha256_grammar(monkeypatch):
     class DigestText(str):
         pass
 
-    selected = selected_fixture(derived=True)
-    prefix = {**selected, "schema": "prismaquant.streaming_prefix_initialization.v1",
-              "scope": "streamed_text_source_prefix"}
-    full = {key: selected[key] for key in (
-        "status", "transformers_version", "model_class", "dtype", "layers_prefix",
-        "persistent_tensors", "derived_buffers", "state_sha256", "source_map_sha256")}
-    full.update(schema="prismaquant.streaming_initialization.v1",
-                scope="streamed_text_source_forward", num_layers=2)
+    full, prefix, selected = _streaming_contracts(derived=True)
     state = {"mtp.weight": {"shape": [1], "dtype": "torch.float32", "sha256": "a" * 64}}
     mtp = {
         "schema": "prismaquant.mtp_layer_initialization.v1",
@@ -157,9 +155,10 @@ def test_initialization_contracts_use_shared_sha256_grammar(monkeypatch):
             (("state_sha256",), "MTP layer state digest differs from its tensor witnesses", False),
             (("input", "sha256"), "MTP layer initialization contract has no hash-bound input", False))),
     )
+    wide_int = int("1" * 64)
     values = (None, 17, 1.5, b"a" * 64, "a" * 63, "a" * 65,
               "A" * 64, "g" * 64, "a" * 64 + "\n", DigestText("a" * 64),
-              int("1" * 64), "a" * 64)
+              wide_int, "a" * 64)
     routed = []
     for validate, fixture, sites in cases:
         start = len(calls)
@@ -172,15 +171,16 @@ def test_initialization_contracts_use_shared_sha256_grammar(monkeypatch):
             assert result["state"] is not fixture["state"]
         elif "state" in fixture:
             assert result["state"] is fixture["state"]
+        pristine = json.dumps(fixture)
         for path, message, coerces in sites:
             for value in values:
-                candidate = copy.deepcopy(fixture)
+                candidate = json.loads(pristine)
                 target = candidate
                 for key in path[:-1]:
                     target = target[key]
                 target[path[-1]] = value
                 accepts = isinstance(value, str) and value == "a" * 64
-                accepts |= coerces and type(value) is int and value == int("1" * 64)
+                accepts |= coerces and type(value) is int and value == wide_int
                 if path[0] == "state" and accepts:
                     candidate["state_sha256"] = DIRECT_ASCII_STRICT.sha256(candidate["state"])
                 if path == ("state_sha256",) and validate is not policy.validate_streaming_initialization_contract:

@@ -258,13 +258,13 @@ def test_every_realisable_rung_of_every_family_prices_what_tessera_prices():
     families = 0
     for spec in menu_families():
         families += 1
-        grid = _grid_name(spec)
+        grid = grid_for_name(_grid_name(spec))
         lo, hi = spec.mathematical_q256_bounds
         total_rungs += hi - lo + 1
-        for rows, columns in SWEEP_SHAPES:
-            for rung in range(lo, hi + 1):
+        for rung in range(lo, hi + 1):
+            recipe = served_recipe(grid, rung)
+            for rows, columns in SWEEP_SHAPES:
                 try:
-                    recipe = served_recipe(grid_for_name(grid), rung)
                     priced = _priced_bytes(spec.name, rung, (rows, columns), recipe=recipe)
                 except TesseraFormatError:
                     # The quota does not close over these columns.  Then

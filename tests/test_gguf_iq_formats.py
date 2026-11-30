@@ -3,6 +3,8 @@ round-trip, imatrix behaviour, and — the load-bearing contract — bit-exact
 agreement between the emulation QDQ and the export byte packers as decoded by
 gguf-py (the llama.cpp reference reader)."""
 
+from functools import cache
+
 import numpy as np
 import pytest
 import torch
@@ -35,6 +37,16 @@ def _weights(rows=64, cols=1024, seed=0) -> torch.Tensor:
     return w * torch.rand(rows, 1, generator=g).exp()
 
 
+@pytest.fixture(scope="module")
+def unweighted_qdq():
+    @cache
+    def reference(name):
+        weight = _weights()
+        return weight, gguf_quantize_dequantize(weight, name)
+
+    return reference
+
+
 def test_block_bytes_match_gguf_sizes():
     from gguf.constants import GGML_QUANT_SIZES, GGMLQuantizationType
     for name, (block, ts) in IQ_BLOCK_BYTES.items():
@@ -61,25 +73,24 @@ def test_canonicalize_round_trip(name):
 
 
 @pytest.mark.parametrize("name", _NAMES)
-def test_pack_matches_emulation_bit_exact(name):
+def test_pack_matches_emulation_bit_exact(name, unweighted_qdq):
     """gguf-py dequantize(pack(w)) must equal our registry emulation exactly:
     the cost the allocator measures IS the artifact llama.cpp/vLLM serves."""
-    w = _weights()
-    packed = gguf_pack(w, name)
+    w, out = unweighted_qdq(name)
+    packed = gguf_pack(w.clone(), name)
     block, type_size = IQ_BLOCK_BYTES[name]
     assert packed.shape == (64, 1024 // block * type_size)
     assert packed.dtype == np.uint8
 
     qt = getattr(gguf.GGMLQuantizationType, name)
     decoded = gguf.quants.dequantize(packed, qt)
-    emulated = gguf_quantize_dequantize(w, name).numpy()
+    emulated = out.numpy()
     np.testing.assert_array_equal(decoded, emulated)
 
 
 @pytest.mark.parametrize("name", _NAMES)
-def test_error_ladder_and_edge_cases(name):
-    w = _weights()
-    out = gguf_quantize_dequantize(w, name)
+def test_error_ladder_and_edge_cases(name, unweighted_qdq):
+    w, out = unweighted_qdq(name)
     rel = (out - w).pow(2).mean().sqrt() / w.pow(2).mean().sqrt()
     ceiling = {"IQ2_XXS": 0.42, "IQ2_XS": 0.36, "IQ2_S": 0.30,
                "IQ3_XXS": 0.22, "IQ3_S": 0.17, "IQ4_XS": 0.10,
@@ -94,22 +105,20 @@ def test_error_ladder_and_edge_cases(name):
 
 
 @pytest.mark.parametrize("name", _GRID_NAMES)
-def test_grid_formats_are_exact_fixed_points(name):
+def test_grid_formats_are_exact_fixed_points(name, unweighted_qdq):
     """Re-quantizing the dequant of a grid format is a fixed point (the grid
     entries/signs/scales all re-select identically)."""
-    w = _weights()
-    out = gguf_quantize_dequantize(w, name)
-    out2 = gguf_quantize_dequantize(out, name)
+    _, out = unweighted_qdq(name)
+    out2 = gguf_quantize_dequantize(out.clone(), name)
     torch.testing.assert_close(out2, out, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("name", ["IQ4_XS", "IQ4_NL"])
-def test_iq4_idempotence_is_tight(name):
+def test_iq4_idempotence_is_tight(name, unweighted_qdq):
     """The non-linear-codebook scale re-estimation is not a bit-exact fixed
     point, but re-quantizing the dequant must stay within a tight RMS band."""
-    w = _weights()
-    out = gguf_quantize_dequantize(w, name)
-    out2 = gguf_quantize_dequantize(out, name)
+    _, out = unweighted_qdq(name)
+    out2 = gguf_quantize_dequantize(out.clone(), name)
     rms = (out2 - out).pow(2).mean().sqrt() / out.pow(2).mean().sqrt()
     assert float(rms) < 0.01
 
@@ -126,18 +135,17 @@ def test_bpw_ladder_is_monotone():
 
 
 @pytest.mark.parametrize("name", _NAMES)
-def test_imatrix_changes_result_and_reduces_weighted_mse(name):
-    w = _weights()
+def test_imatrix_changes_result_and_reduces_weighted_mse(name, unweighted_qdq):
+    w, unweighted = unweighted_qdq(name)
     g = torch.Generator().manual_seed(7)
     qw = torch.rand(1024, generator=g) + 0.05
 
-    packed = gguf_pack(w, name, col_weights=qw)
+    packed = gguf_pack(w.clone(), name, col_weights=qw)
     qt = getattr(gguf.GGMLQuantizationType, name)
     decoded = gguf.quants.dequantize(packed, qt)
-    emulated = gguf_quantize_dequantize(w, name, col_weights=qw).numpy()
+    emulated = gguf_quantize_dequantize(w.clone(), name, col_weights=qw).numpy()
     np.testing.assert_array_equal(decoded, emulated)
 
-    unweighted = gguf_quantize_dequantize(w, name)
     assert not np.array_equal(emulated, unweighted.numpy())
 
     wmse_u = float((qw * (unweighted - w) ** 2).mean())

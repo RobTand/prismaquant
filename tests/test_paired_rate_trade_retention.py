@@ -25,21 +25,22 @@ _FULL_ARRAY_KEYS = (
 )
 
 
-def _trade_rows(values):
-    costs, assignment, baseline = {}, {}, {}
-    for name, (a, b) in values.items():
-        costs[name] = {LOW: _row(name, a, fmt=LOW), HIGH: _row(name, b, fmt=HIGH)}
-        assignment[name], baseline[name] = LOW, HIGH
-    return costs, assignment, baseline
+def _price_menu(group, *, dominant, ucb_z):
+    from prismaquant.allocator_solver import Candidate
 
-
-def _routed_values(dominant=True):
-    if dominant:
-        return {f"model.layers.5.mlp.experts.{expert}.{role}_proj":
-                ([1, 1], [3 if expert == 0 else 1, 3 if expert == 0 else 1])
-                for expert in (0, 1) for role in ("gate", "up", "down")}
-    return {f"model.layers.5.mlp.experts.{expert}.{role}_proj": ([1, 1], [3, 3])
-            for expert in (0, 1) for role in ("gate", "up", "down")}
+    costs = {}
+    for expert in (0, 1):
+        high = 1 if dominant and expert == 1 else 3
+        for role in ("gate", "up", "down"):
+            name = f"model.layers.5.mlp.experts.{expert}.{role}_proj"
+            costs[name] = {LOW: _row(name, [1, 1], fmt=LOW), HIGH: _row(name, [high, high], fmt=HIGH)}
+    baseline = dict.fromkeys(costs, HIGH)
+    stats = {group: {"_packed_group_members": sorted(costs)}}
+    candidates = {group: [Candidate(LOW, 1, 10, 3.0), Candidate(HIGH, 2, 20, 15.0)]}
+    report = {}
+    repriced = ac.reprice_paired_candidates(stats, costs, candidates, baseline,
+                                            profile=DefaultProfile(), ucb_z=ucb_z, report=report)
+    return costs, baseline, report, repriced
 
 
 def _find_full_arrays(node, path=""):
@@ -55,16 +56,8 @@ def _find_full_arrays(node, path=""):
 
 
 def test_menu_report_stores_summaries_not_full_trades():
-    from prismaquant.allocator_solver import Candidate
-    values = _routed_values(dominant=False)
-    costs, assignment, baseline = _trade_rows(values)
     group = "actual-layer::__packed__"
-    stats = {group: {"_packed_group_members": sorted(values)}}
-    candidates = {group: [Candidate(LOW, 1, 10, 3.0), Candidate(HIGH, 2, 20, 15.0)]}
-    report = {}
-    repriced = ac.reprice_paired_candidates(stats, costs, candidates, baseline,
-                                            profile=DefaultProfile(), ucb_z=1,
-                                            report=report)
+    costs, baseline, report, repriced = _price_menu(group, dominant=False, ucb_z=1)
     assert [c.fmt for c in repriced[group]] == [LOW, HIGH]
     leaked = [leak for option in report[group].values()
               for leak in _find_full_arrays(option)]
@@ -72,7 +65,7 @@ def test_menu_report_stores_summaries_not_full_trades():
     # The priced math survives the bound: summaries match a fresh full price.
     for fmt in (LOW, HIGH):
         full = ac.price_paired_rate_trade(
-            costs, {m: fmt for m in sorted(values)}, baseline,
+            costs, dict.fromkeys(sorted(costs), fmt), baseline,
             profile=DefaultProfile(), ucb_z=1)
         summary = report[group][fmt]
         for key in ("mean_difference", "paired_standard_error", "hedged_difference",
@@ -87,16 +80,8 @@ def test_menu_report_stores_summaries_not_full_trades():
 
 
 def test_menu_summary_preserves_refusal_and_dominance_diagnostics():
-    from prismaquant.allocator_solver import Candidate
-    values = _routed_values(dominant=True)
-    costs, assignment, baseline = _trade_rows(values)
     group = "actual-layer::__packed__"
-    stats = {group: {"_packed_group_members": sorted(values)}}
-    candidates = {group: [Candidate(LOW, 1, 10, 3.0), Candidate(HIGH, 2, 20, 15.0)]}
-    report = {}
-    repriced = ac.reprice_paired_candidates(stats, costs, candidates, baseline,
-                                            profile=DefaultProfile(), ucb_z=0,
-                                            report=report)
+    _, _, report, repriced = _price_menu(group, dominant=True, ucb_z=0)
     assert [c.fmt for c in repriced[group]] == [HIGH]
     refused = report[group][LOW]
     assert refused["refused"] is True

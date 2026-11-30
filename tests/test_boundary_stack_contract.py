@@ -1,18 +1,36 @@
 """A declared native treatment changes only its exact extension residency."""
-import copy
+from functools import cache
+import json
 import sys
 
 import pytest
 
 from prismaquant import boundary_control as bc
+from prismaquant.shipcard import WEIGHT_CONTENT_MANIFEST_SCHEMA
 from tools import serve_fingerprint as sf
-from test_boundary_control import _binding, _contract, _response
 
 
 IMAGE = "fixture@sha256:" + "d" * 64
 
 
-def _declared_pair():
+def _artifact_content(artifact):
+    digest = bc.digest(artifact)
+    return {"model_sha": digest, "weight_content_manifest": {
+        "schema": WEIGHT_CONTENT_MANIFEST_SCHEMA, "algorithm": "sha256",
+        "files": {"model.safetensors": {"bytes": len(artifact), "sha256": digest}},
+    }}
+
+
+def _binding(artifact="bf16"):
+    content = _artifact_content(artifact)
+    return {"campaign_id": "paired-test", "artifact_id": bc.artifact_content_id(content),
+            "artifact_content": content, "serve_session_id": artifact + "-session",
+            "host_boot_id": "boot-1", "model_context_tokens": 70, "prompt_tokens": [6],
+            "prompt_token_ids": [[1, 2, 3, 4, 5, 6]], "producer_source_sha256": "c" * 64}
+
+
+@cache
+def _declared_pair_json():
     bindings = {"bf16_control": _binding(), "candidate": _binding("quant")}
     extensions = {"bf16_control": ["sampling.so"],
                   "candidate": ["sampling.so", "trtllm_utils.so"]}
@@ -37,14 +55,35 @@ def _declared_pair():
         manifest["performance_stack_fingerprint"] = sf.performance_stack_fingerprint(manifest)
         bound["serve_fingerprint"] = manifest["performance_stack_fingerprint"]
         bound["paired_stack"] = {"schema": "prismaquant.boundary_stack_binding/1",
-                                 "role": role, "contract": copy.deepcopy(contract),
+                                 "role": role, "contract": contract,
                                  "manifest": manifest}
-    return bindings
+    return json.dumps(bindings)
 
 
-def _control(monkeypatch, bindings):
-    monkeypatch.setattr(bc.vqm, "_post_json", lambda _url, body: _response(body["max_tokens"]))
-    return bc.measure_control("http://server", "control", _contract(), bindings["bf16_control"])
+@pytest.fixture
+def bindings():
+    return json.loads(_declared_pair_json())
+
+
+def _response(_url, body):
+    return {"choices": [{"message": {"content": "<think>work</think> answer"}, "finish_reason": "stop"}],
+            "usage": {"completion_tokens": min(body["max_tokens"], 12)}}
+
+
+@cache
+def _control_json():
+    contract = {"prompts": [{"text": "9²", "stratum": "numeric"}], "seeds": [31, 47],
+                "temperature": 1.0, "initial_max_tokens": 8, "max_steps": 5}
+    binding = json.loads(_declared_pair_json())["bf16_control"]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(bc.vqm, "_post_json", _response)
+        return json.dumps(bc.measure_control("http://server", "control", contract, binding))
+
+
+@pytest.fixture
+def control(monkeypatch):
+    monkeypatch.setattr(bc.vqm, "_post_json", _response)
+    return json.loads(_control_json())
 
 
 def _rehash(binding):
@@ -53,10 +92,8 @@ def _rehash(binding):
     binding["serve_fingerprint"] = manifest["performance_stack_fingerprint"]
 
 
-def test_declared_native_treatment_pairs_with_raw_fingerprints_retained(monkeypatch):
-    bindings = _declared_pair()
+def test_declared_native_treatment_pairs_with_raw_fingerprints_retained(control, bindings):
     assert bindings["bf16_control"]["serve_fingerprint"] != bindings["candidate"]["serve_fingerprint"]
-    control = _control(monkeypatch, bindings)
     candidate = bc.measure_candidate("http://server", "candidate", control, bindings["candidate"])
     decision = bc.decide_no_new_failures(control, candidate)
     assert decision["verdict"] == "accepted"
@@ -75,9 +112,7 @@ def test_declared_native_treatment_pairs_with_raw_fingerprints_retained(monkeypa
     ("server_process_environment", {"values": {"OMP_NUM_THREADS": "4"}}),
     ("listener_binding", {"base_url": "http://other", "launch_host": "127.0.0.1", "launch_port": "8187"}),
 ])
-def test_declared_residency_never_waives_other_stack_fields(monkeypatch, field, value):
-    bindings = _declared_pair()
-    control = _control(monkeypatch, bindings)
+def test_declared_residency_never_waives_other_stack_fields(monkeypatch, control, bindings, field, value):
     candidate = bindings["candidate"]
     candidate["paired_stack"]["manifest"][field] = value
     _rehash(candidate)
@@ -87,9 +122,7 @@ def test_declared_residency_never_waives_other_stack_fields(monkeypatch, field, 
 
 
 @pytest.mark.parametrize("extensions", [["sampling.so"], ["sampling.so", "trtllm_utils.so", "extra.so"]])
-def test_exact_role_residency_refuses_missing_and_extra_extensions(monkeypatch, extensions):
-    bindings = _declared_pair()
-    control = _control(monkeypatch, bindings)
+def test_exact_role_residency_refuses_missing_and_extra_extensions(control, bindings, extensions):
     candidate = bindings["candidate"]
     candidate["paired_stack"]["manifest"]["resident_extensions"] = extensions
     _rehash(candidate)
@@ -97,9 +130,7 @@ def test_exact_role_residency_refuses_missing_and_extra_extensions(monkeypatch, 
         bc.measure_candidate("http://server", "candidate", control, candidate)
 
 
-def test_raw_fingerprint_is_recomputed_not_taken_from_binding(monkeypatch):
-    bindings = _declared_pair()
-    control = _control(monkeypatch, bindings)
+def test_raw_fingerprint_is_recomputed_not_taken_from_binding(control, bindings):
     candidate = bindings["candidate"]
     candidate["serve_fingerprint"] = control["binding"]["serve_fingerprint"]
     with pytest.raises(ValueError, match="raw.*fingerprint"):
@@ -107,9 +138,7 @@ def test_raw_fingerprint_is_recomputed_not_taken_from_binding(monkeypatch):
 
 
 @pytest.mark.parametrize("mutation", ["role", "artifact", "declaration", "missing", "unreadable", "campaign"])
-def test_stack_proof_cannot_be_swapped_or_dropped(monkeypatch, mutation):
-    bindings = _declared_pair()
-    control = _control(monkeypatch, bindings)
+def test_stack_proof_cannot_be_swapped_or_dropped(control, bindings, mutation):
     candidate = bindings["candidate"]
     proof = candidate["paired_stack"]
     if mutation == "role":
@@ -129,23 +158,19 @@ def test_stack_proof_cannot_be_swapped_or_dropped(monkeypatch, mutation):
         bc.measure_candidate("http://server", "candidate", control, candidate)
 
 
-def test_declared_receipt_cannot_be_downgraded_to_legacy_schema(monkeypatch):
-    control = _control(monkeypatch, _declared_pair())
+def test_declared_receipt_cannot_be_downgraded_to_legacy_schema(control):
     control["schema"] = "prismaquant.boundary_control/1"
     with pytest.raises(ValueError, match="schema"):
         bc.replay_control(control)
 
 
-def test_declared_control_cannot_erase_proof_under_new_schema(monkeypatch):
-    control = _control(monkeypatch, _declared_pair())
+def test_declared_control_cannot_erase_proof_under_new_schema(control):
     del control["binding"]["paired_stack"]
     with pytest.raises(ValueError, match="schema"):
         bc.replay_control(control)
 
 
-def test_projected_stack_comparison_preserves_json_types(monkeypatch):
-    bindings = _declared_pair()
-    control = _control(monkeypatch, bindings)
+def test_projected_stack_comparison_preserves_json_types(control, bindings):
     candidate = bindings["candidate"]
     candidate["paired_stack"]["manifest"]["gpu_count"] = True
     _rehash(candidate)
@@ -182,13 +207,11 @@ REFUSED_SHA = [pytest.param("A" * 64, id="uppercase"),
 
 
 def _content(model_sha):
-    content = copy.deepcopy(_binding("quant")["artifact_content"])
-    content["model_sha"] = model_sha
-    return content
+    return {**_artifact_content("quant"), "model_sha": model_sha}
 
 
 def _stack_contract():
-    return copy.deepcopy(_declared_pair()["candidate"]["paired_stack"]["contract"])
+    return json.loads(_declared_pair_json())["candidate"]["paired_stack"]["contract"]
 
 
 def _refusal(call, *args):
@@ -201,8 +224,8 @@ def test_boundary_declarations_use_shared_sha256_grammar(monkeypatch):
     consumer = sys.modules["prismaquant.boundary_control"]
     owner = sys.modules["prismaquant.digests"]
     real = owner.is_sha256hex
-    content = copy.deepcopy(_binding("quant")["artifact_content"])
-    contract = copy.deepcopy(_declared_pair()["candidate"]["paired_stack"]["contract"])
+    content = _artifact_content("quant")
+    contract = _stack_contract()
     expected_id = consumer.digest(content)
     seen = []
 
@@ -281,8 +304,8 @@ def test_stack_contract_keeps_field_precedence_for_artifact_id():
         ValueError, "paired stack contract requires distinct treatment artifacts")
 
 
-def test_stack_binding_copies_nested_contract_and_manifest():
-    binding = _declared_pair()["candidate"]
+def test_stack_binding_copies_nested_contract_and_manifest(bindings):
+    binding = bindings["candidate"]
     declared = binding.pop("paired_stack")
     proof = bc.bind_stack_contract(binding, declared["contract"], declared["manifest"], "candidate")
     assert proof == declared

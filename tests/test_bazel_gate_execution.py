@@ -1038,25 +1038,32 @@ def test_manifest_transport_refusal_keeps_manifest_phase(tmp_path, monkeypatch, 
     assert list(upload.iterdir()) == []
 
 
+@pytest.fixture(scope='module')
+def inventory_payloads():
+    payloads = []
+    for index in range(1, 749):
+        raw = inventory_zip({'nodes': {f'node-{index}': 'passed'}})
+        uri = ('bytestream://remote.buildbuddy.io/instance/blobs/'
+               + hashlib.sha256(raw).hexdigest() + '/' + str(len(raw)))
+        payloads.append((uri, raw))
+    return tuple(payloads)
+
+
 @pytest.fixture
-def inventory_transport(monkeypatch):
+def inventory_transport(monkeypatch, inventory_payloads):
     """Exercise real HTTP framing, connection reuse and DNS lookup boundaries."""
     import http.client
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from types import SimpleNamespace
     import threading
 
-    payloads = {}
-    for index in range(1, 749):
-        raw = inventory_zip({'nodes': {f'node-{index}': 'passed'}})
-        uri = ('bytestream://remote.buildbuddy.io/instance/blobs/'
-               + hashlib.sha256(raw).hexdigest() + '/' + str(len(raw)))
-        payloads[uri] = raw
+    payloads = dict(inventory_payloads)
     state = SimpleNamespace(payloads=payloads, requests=[], connections=0, dns=0,
                             failures=0, error=None, corrupt=False, elapsed=0., sleeps=[])
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
+        wbufsize = 64 * 1024
 
         def do_POST(self):
             assert self.path == '/api/v1/GetFile'
@@ -1080,7 +1087,7 @@ def inventory_transport(monkeypatch):
 
     server = HTTPServer(('127.0.0.1', 0), Handler)
     server.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     original_dns = socket.getaddrinfo
 

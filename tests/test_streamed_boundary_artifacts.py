@@ -1,21 +1,147 @@
 """Exact source boundary residency and rolling cotangent regressions."""
 from __future__ import annotations
 
-from prismaquant import aura_checkpoint_journal, aura_provenance
-
+from contextlib import nullcontext
 from dataclasses import replace
+import hashlib
 import json
+import math
 from pathlib import Path
+from types import SimpleNamespace
 import weakref
 
 import pytest
 import torch
+from torch import nn
 
 import prismaquant.aura_cost as aura
-from prismaquant.streamed_boundary_artifacts import BOUNDARY_STORAGE_SCHEMA, StreamedBoundaryArtifacts, normalize_boundary_storage
+from prismaquant import aura_checkpoint_journal, aura_provenance
+from prismaquant.cost_stage_checkpoint import canonical_json_sha256
+from prismaquant.cost_streaming import StreamedCausalLM
+from prismaquant.model_profiles.default import DefaultProfile
 from prismaquant.perturbed_x_cache import ExactActivationReference
-from test_joint_aura_streamed import _fixture
-from test_streamed_cost_checkpoints import _model_identity
+from prismaquant.production_weight_cache import ProductionWeightCache
+from prismaquant.streamed_boundary_artifacts import (
+    BOUNDARY_STORAGE_SCHEMA, LAYER_MAJOR_BOUNDARY_STORAGE_SCHEMA,
+    StreamedBoundaryArtifacts, normalize_boundary_storage,
+)
+from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA
+from prismaquant.streaming_model import StreamingContext
+
+
+class _FakeStreamingContext:
+    """Logical one-layer residency context for exact CPU contract tests."""
+
+    walk_layers = StreamingContext.walk_layers
+
+    def __init__(self, model):
+        self.model = model
+        self.base_model = model.model
+        self.layers = model.model.layers
+        self.layers_prefix = "model.layers."
+        self.num_layers = len(self.layers)
+        self.device = torch.device("cpu")
+        self.dtype = next(model.parameters()).dtype
+        self.active: set[int] = set()
+        self.max_active = 0
+        self.install_calls = 0
+        self.install_require_prefetched: list[bool] = []
+        self.events: list[tuple[str, int]] = []
+
+    def install(self, layer, *, require_prefetched=False, prefetch_following=True):
+        self.install_calls += 1
+        self.install_require_prefetched.append(bool(require_prefetched))
+        self.events.append(("install", int(layer)))
+        self.active.add(int(layer))
+        self.layers[int(layer)]._fixture_stream_resident = True
+        self.max_active = max(self.max_active, len(self.active))
+        return "fixture"
+
+    def unload(self, layer):
+        self.events.append(("unload", int(layer)))
+        self.active.discard(int(layer))
+        self.layers[int(layer)]._fixture_stream_resident = False
+        return 0
+
+    def schedule_prefetch(self, layer):
+        self.events.append(("prefetch", int(layer)))
+        return None
+
+    def observe_source_waits(self, sink):
+        # This logical CPU fixture schedules no Futures and blocks on none.
+        assert callable(sink)
+        return nullcontext()
+
+    def shutdown(self):
+        self.active.clear()
+
+
+class _DenseLayer(nn.Module):
+    def __init__(self, width=16):
+        super().__init__()
+        self.proj = nn.Linear(width, width, bias=False)
+
+    def forward(self, hidden_states, **_kwargs):
+        if getattr(self, "_fixture_requires_stream_residency", False):
+            assert getattr(self, "_fixture_stream_resident", False)
+        return torch.tanh(self.proj(hidden_states))
+
+
+class _DenseTinyLM(nn.Module):
+    def __init__(self, layers=2, vocab=23, width=16):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.config = SimpleNamespace(layer_types=())
+        self.model.embed_tokens = nn.Embedding(vocab, width)
+        self.model.layers = nn.ModuleList([_DenseLayer(width) for _ in range(layers)])
+        self.model.norm = nn.Identity()
+        self.lm_head = nn.Linear(width, vocab, bias=False)
+
+    def forward(self, input_ids):
+        hidden = self.model.embed_tokens(input_ids)
+        for layer in self.model.layers:
+            hidden = layer(hidden)
+        return SimpleNamespace(logits=self.lm_head(self.model.norm(hidden)))
+
+
+def _model_identity(label: str):
+    shard_digest = hashlib.sha256(label.encode()).hexdigest()
+    value = {
+        "config": {"fixture": True},
+        "weight_map": {"fixture.weight": "fixture.weight"},
+        "shards": [{
+            "path": f"/fixture/{label}.safetensors",
+            "size": 1,
+            "sha256": shard_digest,
+        }],
+    }
+    return {
+        "schema": STREAMED_MODEL_IDENTITY_SCHEMA,
+        "source": label,
+        "resolved_commit": None,
+        "content_sha256": canonical_json_sha256(
+            value, where="fixture streamed model identity"
+        ),
+        **value,
+    }
+
+
+def _fixture(layers=2):
+    torch.manual_seed(85)
+    model = _DenseTinyLM(layers=layers).eval()
+    for layer in model.model.layers:
+        layer._fixture_requires_stream_residency = True
+    context = _FakeStreamingContext(model)
+    runner = StreamedCausalLM(context, DefaultProfile())
+    weights = {
+        (name, fmt): module.weight.detach() + 0.03125
+        for name, module in model.named_modules() if name.endswith(".proj")
+        for fmt in ("FP8_E4M3", "NVFP4A16")
+    }
+    cache = ProductionWeightCache(weights=weights, levers={}, activation_max_abs={
+        name: 1.0 for name, _ in weights
+    })
+    return model, context, runner, cache
 
 
 def _policy(path, *, window=2, cap=1280, aux=1 << 20, disk=1 << 24):
@@ -96,8 +222,16 @@ def test_full_draw_boundary_residency_is_bounded(tmp_path):
     assert json.loads(next(tmp_path.rglob("generation.json")).read_text())["status"] == "complete"
 
 
+@pytest.fixture(scope="module")
+def legacy_observation():
+    gradients = []
+    costs, events, _ = _run(None, owner_events=gradients)
+    return costs, events, gradients
+
+
 @pytest.mark.parametrize("window", [1, 2, 3])
-def test_exact_streamed_costs_cotangents_and_source_order_match_legacy(tmp_path, monkeypatch, window):
+def test_exact_streamed_costs_cotangents_and_source_order_match_legacy(
+        tmp_path, monkeypatch, window, legacy_observation):
     # Audit every propagated cotangent separately from final cost agreement.
     seen = []
     original_write = StreamedBoundaryArtifacts.write
@@ -107,8 +241,7 @@ def test_exact_streamed_costs_cotangents_and_source_order_match_legacy(tmp_path,
                          kwargs["boundary_index"], tensor.detach().clone()))
         return original_write(self, tensor, **kwargs)
     monkeypatch.setattr(StreamedBoundaryArtifacts, "write", observe)
-    expected_gradients = []
-    expected, expected_events, _ = _run(None, owner_events=expected_gradients)
+    expected, expected_events, expected_gradients = legacy_observation
     actual, actual_events, context = _run(tmp_path / "bounded", window=window)
     assert actual_events == expected_events
     assert actual["costs"] == expected["costs"]
@@ -271,14 +404,83 @@ def test_rank_four_boundaries_keep_all_residual_streams_and_original_dtype(tmp_p
                 del restored
 
 
+DTYPE = torch.float64
+
+
+class _ToyAttention(nn.Module):
+    """Mirrors `Gemma4TextAttention`: the sharing layer owns no k/v_proj and
+    does an UNCONDITIONAL `shared_kv_states[kv_shared_layer_index]` lookup; the
+    storing layer writes `shared_kv_states[layer_idx] = (k, v)` with no detach,
+    gated by `store_full_length_kv` exactly as the real module is."""
+
+    def __init__(self, layer_idx: int, hidden: int, *,
+                 shares_from: int | None = None, stores: bool = False):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.is_kv_shared_layer = shares_from is not None
+        self.kv_shared_layer_index = shares_from
+        self.store_full_length_kv = stores
+        self.q_proj = nn.Linear(hidden, hidden, bias=False, dtype=DTYPE)
+        if not self.is_kv_shared_layer:
+            self.k_proj = nn.Linear(hidden, hidden, bias=False, dtype=DTYPE)
+            self.v_proj = nn.Linear(hidden, hidden, bias=False, dtype=DTYPE)
+        self.o_proj = nn.Linear(hidden, hidden, bias=False, dtype=DTYPE)
+        self.scaling = 1.0 / math.sqrt(hidden)
+
+    def forward(self, hidden_states, shared_kv_states):
+        q = self.q_proj(hidden_states)
+        if self.is_kv_shared_layer:
+            k, v = shared_kv_states[self.kv_shared_layer_index]
+            # "Device of past layer may be different from current one" — the
+            # real module's `.to(device)`, which is what keeps the cotangent
+            # flowing back to a host-resident capture.
+            k = k.to(q.device)
+            v = v.to(q.device)
+        else:
+            k = self.k_proj(hidden_states)
+            v = self.v_proj(hidden_states)
+        if self.store_full_length_kv:
+            shared_kv_states[self.layer_idx] = (k, v)
+        scores = torch.softmax(q @ k.transpose(-1, -2) * self.scaling, dim=-1)
+        return self.o_proj(scores @ v)
+
+
+class _ToyLayer(nn.Module):
+    def __init__(self, layer_idx: int, hidden: int, *,
+                 shares_from: int | None = None, stores: bool = False):
+        super().__init__()
+        self.self_attn = _ToyAttention(layer_idx, hidden,
+                                       shares_from=shares_from, stores=stores)
+        self.mlp = nn.Linear(hidden, hidden, bias=False, dtype=DTYPE)
+
+    def forward(self, *, hidden_states, shared_kv_states=None, **kw):
+        # Defaulted exactly like `Gemma4TextDecoderLayer.forward`, so a profile
+        # that declares no shared state can still call this layer.
+        h = hidden_states + self.self_attn(hidden_states, shared_kv_states)
+        return h + torch.tanh(self.mlp(h))
+
+
+class _ToyModel(nn.Module):
+    """`layer_specs` is a list of `(shares_from, stores)` per layer."""
+
+    def __init__(self, layer_specs, *, hidden=16, vocab=11, seed=91):
+        super().__init__()
+        torch.manual_seed(seed)
+        self.embed_tokens = nn.Embedding(vocab, hidden, dtype=DTYPE)
+        self.layers = nn.ModuleList([
+            _ToyLayer(i, hidden, shares_from=s, stores=st)
+            for i, (s, st) in enumerate(layer_specs)
+        ])
+        self.norm = nn.LayerNorm(hidden, elementwise_affine=False, dtype=DTYPE)
+        self.lm_head = nn.Linear(hidden, vocab, bias=False, dtype=DTYPE)
+
+
+SHARED_SPECS = [(None, False), (None, True), (1, False), (1, False)]
+
+
 def _shared_run(path, *, aux=1 << 20, layer_major=False):
-    from types import SimpleNamespace
-    from test_kv_cotangent_path import _ToyModel, SHARED_SPECS
-    from test_streamed_cost_checkpoints import _FakeStreamingContext
-    from prismaquant.cost_streaming import StreamedCausalLM
     from prismaquant.model_profiles.gemma4 import Gemma4Profile
-    from prismaquant.production_weight_cache import ProductionWeightCache
-    toy = _ToyModel(SHARED_SPECS, hidden=16, seed=91)
+    toy = _ToyModel(SHARED_SPECS)
     toy.config = SimpleNamespace(layer_types=())
     model = torch.nn.Module()
     model.model = toy
@@ -287,15 +489,11 @@ def _shared_run(path, *, aux=1 << 20, layer_major=False):
     runner = StreamedCausalLM(context, Gemma4Profile())
     storage_policy = None if path is None else _policy(path, cap=4096, aux=aux)
     if layer_major:
-        from prismaquant.streamed_boundary_artifacts import LAYER_MAJOR_BOUNDARY_STORAGE_SCHEMA
         model.eval()
         runner.require_prefetched_residency = True
         runner.prefetch_lookahead = 1
-        install = context.install
-        context.install = lambda layer, *, require_prefetched=False, prefetch_following=True: install(
-            layer, require_prefetched=require_prefetched)
         storage_policy.update(schema=LAYER_MAJOR_BOUNDARY_STORAGE_SCHEMA, capture_order='layer_major')
-    weights = {(name, "NVFP4A16"): module.weight.detach().clone() + 0.03125
+    weights = {(name, "NVFP4A16"): module.weight.detach() + 0.03125
                for name, module in model.named_modules()
                if isinstance(module, torch.nn.Linear) and ".layers." in name}
     cache = ProductionWeightCache(weights=weights, levers={})

@@ -118,6 +118,14 @@ def drifted(tmp_path, monkeypatch, calibration):
     return _run(tmp_path, monkeypatch, "drifted", prepared_implementation=PREPARED)
 
 
+@pytest.fixture(scope="module")
+def sealed_run(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as patch, torch.random.fork_rng(devices=[]):
+        patch.setenv("PRISMAQUANT_DEV_MODE", "0")
+        return _run(tmp_path_factory.mktemp("bands"), patch, "drifted",
+                    prepared_implementation=PREPARED)
+
+
 def _assert_band_is_the_receipt(run, request, tmp_path):
     receipt = run.receipt
     assert receipt["run_identity"][BF16_REDUCTION_FIELD] is False
@@ -142,11 +150,11 @@ def _assert_band_is_the_receipt(run, request, tmp_path):
     return band
 
 
-def test_a_drifted_dev_mode_run_bands_from_its_chain_state(drifted, tmp_path):
+def test_a_drifted_dev_mode_run_bands_from_its_chain_state(sealed_run, tmp_path):
     """The #1122 fixture: refused on main, byte-equal to the receipt with the fix."""
-    request = _request(tmp_path / "request.json", run=drifted)
-    band = _assert_band_is_the_receipt(drifted, request, tmp_path)
-    state = chain_state_path(adjoint_space(drifted.root))
+    request = _request(tmp_path / "request.json", run=sealed_run)
+    band = _assert_band_is_the_receipt(sealed_run, request, tmp_path)
+    state = chain_state_path(adjoint_space(sealed_run.root))
     assert band["sources"]["chain_state"] == {
         "path": str(state), "sha256": hashlib.sha256(state.read_bytes()).hexdigest()}
 
@@ -190,20 +198,20 @@ def _reseal(run, edit):
 
 
 @pytest.mark.parametrize("field", ["plan_sha256", "prepared_sha256"])
-def test_a_request_for_another_plan_or_preparation_refuses(drifted, tmp_path, field):
-    source = drifted.plan if field == "plan_sha256" else drifted.prepared
+def test_a_request_for_another_plan_or_preparation_refuses(sealed_run, tmp_path, field):
+    source = sealed_run.plan if field == "plan_sha256" else sealed_run.prepared
     other = tmp_path / f"other-{source.name}"
     document = json.loads(source.read_text())
     document["unrelated"] = True
     digest = _write_json(other, document)
-    request = _request(tmp_path / "request.json", run=drifted,
+    request = _request(tmp_path / "request.json", run=sealed_run,
                        **{("plan" if field == "plan_sha256" else "prepared"): (other, digest)})
     with pytest.raises(BandRefused, match=field):
         band_from_request(request, boundary=2)
 
 
-def test_a_request_for_another_read_manifest_refuses(drifted, tmp_path):
-    request = _request(tmp_path / "request.json", run=drifted)
+def test_a_request_for_another_read_manifest_refuses(sealed_run, tmp_path):
+    request = _request(tmp_path / "request.json", run=sealed_run)
     document = json.loads(request.read_text())
     command = document["params"]["command"]
     command[command.index("--read-manifest-sha256") + 1] = "f" * 64
@@ -212,11 +220,11 @@ def test_a_request_for_another_read_manifest_refuses(drifted, tmp_path):
         band_from_request(request, boundary=2)
 
 
-def test_a_request_whose_arithmetic_or_regime_differs_refuses(drifted, tmp_path):
-    unset = _request(tmp_path / "unset.json", run=drifted, env={})
+def test_a_request_whose_arithmetic_or_regime_differs_refuses(sealed_run, tmp_path):
+    unset = _request(tmp_path / "unset.json", run=sealed_run, env={})
     with pytest.raises(BandRefused, match=BF16_REDUCTION_FIELD):
         band_from_request(unset, boundary=2)
-    batched = _request(tmp_path / "batched.json", run=drifted,
+    batched = _request(tmp_path / "batched.json", run=sealed_run,
                        extra=("--chain-batch-size", "2"))
     with pytest.raises(BandRefused, match="chain_regime"):
         band_from_request(batched, boundary=2)

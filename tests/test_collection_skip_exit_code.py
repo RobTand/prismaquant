@@ -1,16 +1,4 @@
-"""A shard whose only file skips at collection exits 0, not 5 (PQ #915).
-
-the sharded runner gives every shard its own pytest over its own files, so pytest's
-``EXIT_NO_TESTS_COLLECTED`` is the verdict the fleet reads. A module that
-skips at collection time -- ``pytest.importorskip`` at module scope, directly
-or through an imported sibling test module -- collects nothing, so the shard
-printed ``1 skipped`` and exited 5, and read as failed.
-
-These run a real pytest in a subprocess over a copy of this tree's
-``conftest.py``, because the hook under test IS a conftest hook: asserting it
-by calling the function would assert the call, not the exit code pytest
-actually returns.
-"""
+"""Check the pytest process exit code for collection skips (PQ #915)."""
 from __future__ import annotations
 
 import os
@@ -25,16 +13,12 @@ REPO = CONFTEST.parent.parent
 
 def _run(directory: Path, *args: str) -> subprocess.CompletedProcess:
     shutil.copyfile(CONFTEST, directory / "conftest.py")
-    # Every PYTEST_* variable is scrubbed, not just addopts. Under
-    # pytest-xdist the parent exports PYTEST_XDIST_WORKER and
-    # PYTEST_XDIST_WORKER_COUNT, and a child that inherits them starts as a
-    # worker and blocks on a controller channel that is not there.
+    # Remove the parent pytest settings before the child loads the local hook.
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("PYTEST_")}
-    env["PYTHONPATH"] = str(REPO)
+    env.update(PYTHONPATH=str(REPO), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
     return subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "no:xdist", "-o", "addopts=",
-         str(directory), *args],
+        [sys.executable, "-m", "pytest", "-o", "addopts=", str(directory), *args],
         cwd=str(directory), capture_output=True, text=True, env=env,
         timeout=600,
     )

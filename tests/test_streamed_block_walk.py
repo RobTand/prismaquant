@@ -11,23 +11,25 @@ from prismaquant.layer_streaming import LayerCache, _build_install_resolver
 from prismaquant.streaming_model import StreamingContext
 
 
+WEIGHTS = (((1., .25), (.5, 1.)), ((.75, .5), (0., 1.25)), ((1.5, 0.), (.25, .5)))
+
+
+@pytest.fixture(scope='module')
+def source_path(tmp_path_factory):
+    path = tmp_path_factory.mktemp('source') / 'source.safetensors'
+    save_file({f'layers.{i}.weight': torch.tensor(weight) for i, weight in enumerate(WEIGHTS)}, str(path))
+    return path
+
+
 @pytest.fixture
-def source_context(tmp_path, monkeypatch):
-    weights = [torch.tensor([[1., .25], [.5, 1.]]),
-               torch.tensor([[.75, .5], [0., 1.25]]),
-               torch.tensor([[1.5, 0.], [.25, .5]])]
+def source_context(source_path, tmp_path, monkeypatch):
     model = nn.Module()
-    model.layers = nn.ModuleList([nn.Linear(2, 2, bias=False) for _ in weights])
-    for layer, weight in zip(model.layers, weights):
-        layer.weight.data.copy_(weight)
-    path = tmp_path / 'source.safetensors'
-    save_file(model.state_dict(), str(path))
-    names = list(model.state_dict())
-    model.to_empty(device='meta')
+    model.layers = nn.ModuleList(nn.Linear(2, 2, bias=False, device='meta') for _ in WEIGHTS)
+    names = model.state_dict()
     context = StreamingContext(model=model, base_model=model, layers=model.layers,
         layers_prefix='layers.', num_layers=3,
         install_resolvers=[_build_install_resolver(model, f'layers.{layer}') for layer in range(3)],
-        weight_shard=dict.fromkeys(names, str(path)), weight_ckpt={name: name for name in names},
+        weight_shard=dict.fromkeys(names, str(source_path)), weight_ckpt={name: name for name in names},
         layer_cache=LayerCache(max_bytes=1024, max_entries=2),
         prefetch_pool=ThreadPoolExecutor(max_workers=1), device=torch.device('cpu'),
         dtype=torch.float32, offload_folder=str(tmp_path),
@@ -48,21 +50,19 @@ def source_context(tmp_path, monkeypatch):
     def request(layer):
         events.append(('prefetch', layer))
         return prefetch(layer)
-    monkeypatch.setattr(context, 'install', install_layer)
-    monkeypatch.setattr(context, 'unload', unload_layer)
-    monkeypatch.setattr(context, 'schedule_prefetch', request)
+    context.install, context.unload, context.schedule_prefetch = install_layer, unload_layer, request
     try:
-        yield context, weights, events, reads
+        yield context, events, reads
     finally:
         context.shutdown()
 
 
 def test_real_walk_matches_source_arithmetic_and_closes_before_observations(source_context):
-    context, weights, events, reads = source_context
+    context, events, reads = source_context
     hidden = torch.tensor([[.25, 1.], [2., -.5]])
     expected = hidden.clone()
-    for weight in weights:
-        expected = torch.nn.functional.linear(expected, weight)
+    for weight in WEIGHTS:
+        expected = torch.nn.functional.linear(expected, torch.tensor(weight))
     with context.walk_layers(range(3), prefetch_lookahead=1, require_prefetched=True) as walk:
         for block in walk:
             with block:
@@ -81,7 +81,7 @@ def test_real_walk_matches_source_arithmetic_and_closes_before_observations(sour
 
 @pytest.mark.parametrize('stop', ['break', 'error'])
 def test_outer_scope_releases_an_unclosed_current_block(source_context, stop):
-    context, _weights, events, _reads = source_context
+    context, events, _reads = source_context
     def run():
         with context.walk_layers(range(3), prefetch_lookahead=1, require_prefetched=True) as walk:
             for block in walk:
@@ -99,7 +99,7 @@ def test_outer_scope_releases_an_unclosed_current_block(source_context, stop):
 
 
 def test_block_close_is_idempotent_and_a_pinned_layer_stays_borrowed(source_context):
-    context, _weights, events, _reads = source_context
+    context, events, _reads = source_context
     context.schedule_prefetch(0)
     context.install(0, require_prefetched=True)
     events.clear()
@@ -117,7 +117,7 @@ def test_block_close_is_idempotent_and_a_pinned_layer_stays_borrowed(source_cont
 
 
 def test_missing_required_prefetch_refuses_before_source_io(source_context, monkeypatch):
-    context, _weights, _events, reads = source_context
+    context, _events, reads = source_context
     monkeypatch.setattr(context, 'schedule_prefetch', lambda layer: None)
     with pytest.raises(RuntimeError, match='refusing synchronous cold source read'):
         with context.walk_layers(range(3), prefetch_lookahead=1, require_prefetched=True) as walk:
@@ -126,7 +126,7 @@ def test_missing_required_prefetch_refuses_before_source_io(source_context, monk
 
 
 def test_unretained_delivery_is_consumed_without_a_second_read(source_context, monkeypatch):
-    context, _weights, _events, reads = source_context
+    context, _events, reads = source_context
     monkeypatch.setattr(context.layer_cache, '_effective_max', lambda: 0)
     with context.walk_layers(range(3), prefetch_lookahead=1, require_prefetched=True) as walk:
         for block in walk:
@@ -139,7 +139,7 @@ def test_unretained_delivery_is_consumed_without_a_second_read(source_context, m
 @pytest.mark.parametrize('where', ['install-top-up', 'walk-successor'])
 def test_prefetch_failure_after_materialization_releases_the_current_source(
         source_context, monkeypatch, where):
-    context, _weights, events, _reads = source_context
+    context, events, _reads = source_context
     def fail():
         assert not context.layers[0].weight.is_meta
         raise OSError('successor queue failed')

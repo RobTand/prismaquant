@@ -639,7 +639,7 @@ def verify_catalog_pair(inputs):
     from .joint_campaign_ledger import roster_digest
     from .joint_layer_quanta import qname_layer
     from .production_weight_cache import ProductionWeightCache
-    from .tessera_joint_aura import PREPARED_SCHEMA, RENDER_COMPARISON_BY_ORIGIN
+    from .joint_head_walk_quanta import PREPARED_SCHEMA, RENDER_COMPARISON_BY_ORIGIN
 
     _require(isinstance(inputs, dict) and set(inputs) == set(INPUTS), "four exact input bindings required")
     documents = {name: _json(inputs[name], name) for name in INPUTS}

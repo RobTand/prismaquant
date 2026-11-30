@@ -6,7 +6,22 @@ import json
 import pytest
 
 from prismaquant import stage_b_workspace_profile as profile
-from test_stage_b_workspace_profile import _Guard, _fake_measure
+
+
+class _Guard:
+    device_bytes = 1000
+
+    def __init__(self, refuse_label=None):
+        self.refuse_label = refuse_label
+        self.charged = []
+        self.last = None
+
+    def check(self, label, *, reserve_bytes=0, reserve_device_bytes=0):
+        self.charged.append((label, reserve_bytes, reserve_device_bytes))
+        self.last = {"label": label}
+        if label == self.refuse_label:
+            raise RuntimeError(f"refused {label}")
+        return dict(self.last)
 
 
 @pytest.mark.parametrize("capture_batch,previous_peak,expected_last_reserve", [
@@ -21,21 +36,25 @@ def test_capture_ladder_charges_the_full_measured_batch_ratio(
 ):
     peaks = {1: 10, 2: 19, 3: 27, 4: 31, 5: 37}
     peaks[profile.ladder(capture_batch)[-2][2]] = previous_peak
-    monkeypatch.setattr(profile, "measure_group", _fake_measure(peaks))
+    def measure(run, group, *, device, host):
+        run(group)
+        peak = peaks[len(group)]
+        return {"indices": [item[0] for item in group], "allocated_delta_bytes": peak,
+                "reserved_delta_bytes": peak - 1, "host": {"peak_current_bytes": 5},
+                "failure": None}
+
+    monkeypatch.setattr(profile, "measure_group", measure)
     monkeypatch.setattr("prismaquant.aura_cost._release_streamed_anchor_allocator_cache",
                         lambda device: None)
     runs = []
 
-    @contextlib.contextmanager
-    def observed():
-        yield "observer"
-
-    guard = _Guard(refuse_label=None)
+    guard = _Guard()
     groups = 16
     settings, complete = profile.run_ladder(
         [(index, None, None, None) for index in range(groups * capture_batch)],
         run_group=lambda group, observer: runs.append((len(group), observer)),
-        observed=observed, guard=guard, declared_workspace_bytes=100,
+        observed=lambda: contextlib.nullcontext("observer"),
+        guard=guard, declared_workspace_bytes=100,
         capture_reserve_bytes=3, capture_batch=capture_batch, groups=groups,
         device="cpu", host=None,
     )

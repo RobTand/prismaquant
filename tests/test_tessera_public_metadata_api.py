@@ -11,10 +11,26 @@ from tessera import metadata
 from prismaquant import lane_eligibility as lane
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot, RuntimeContractSnapshot
 
+_ROOT = Path(__file__).resolve().parents[1]
+_TESSERA_ROOT = Path(metadata.__file__).resolve().parents[1]
+_FORBID_RUNTIME = '''
+import sys
+class ForbiddenRuntime:
+    def find_spec(self, name, path=None, target=None):
+        if name == 'tessera.serving' or name.startswith('tessera.serving.') or name.split('.')[0] in {'torch', 'transformers', 'triton', 'vllm'}:
+            raise AssertionError('forbidden runtime import: ' + name)
+sys.meta_path.insert(0, ForbiddenRuntime())
+'''
+
+
+@pytest.fixture(scope='module')
+def installed_metadata_bytes():
+    return installed_runtime_snapshot().raw
+
 
 @pytest.fixture
-def fresh_snapshot():
-    return RuntimeContractSnapshot(installed_runtime_snapshot().raw, 'fresh-api-boundary')
+def fresh_snapshot(installed_metadata_bytes):
+    return RuntimeContractSnapshot(installed_metadata_bytes, 'fresh-api-boundary')
 
 
 def test_missing_api_version_refuses_the_table(monkeypatch, fresh_snapshot):
@@ -47,14 +63,7 @@ def test_the_public_grammar_returns_caller_owned_record_rows():
 
 
 def test_pinned_metadata_parses_in_a_fresh_serving_free_process(tmp_path):
-    root = Path(__file__).resolve().parents[1]
-    child = '''
-import sys
-class ForbiddenRuntime:
-    def find_spec(self, name, path=None, target=None):
-        if name == 'tessera.serving' or name.startswith('tessera.serving.') or name.split('.')[0] in {'torch', 'transformers', 'triton', 'vllm'}:
-            raise AssertionError('forbidden runtime import: ' + name)
-sys.meta_path.insert(0, ForbiddenRuntime())
+    child = _FORBID_RUNTIME + '''
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 snapshot = installed_runtime_snapshot()
 assert len(snapshot.eligibility.cells) == 18
@@ -68,7 +77,7 @@ assert not any(name == 'tessera.serving' or name.startswith('tessera.serving.') 
 print('PUBLIC-METADATA-OK')
 '''
     environment = dict(os.environ)
-    environment['PYTHONPATH'] = os.pathsep.join([str(Path(metadata.__file__).resolve().parents[1]), str(root)])
+    environment['PYTHONPATH'] = os.pathsep.join(map(str, (_TESSERA_ROOT, _ROOT)))
     result = subprocess.run([sys.executable, '-c', child], cwd=tmp_path,
                             env=environment, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -77,15 +86,7 @@ print('PUBLIC-METADATA-OK')
 
 @pytest.mark.parametrize('consumer', ['fused', 'image'])
 def test_producer_consumers_execute_without_serving_or_tensor_imports(tmp_path, consumer):
-    root = Path(__file__).resolve().parents[1]
-    child = '''
-import sys
-class ForbiddenRuntime:
-    def find_spec(self, name, path=None, target=None):
-        if name == 'tessera.serving' or name.startswith('tessera.serving.') or name.split('.')[0] in {'torch', 'transformers', 'triton', 'vllm'}:
-            raise AssertionError('forbidden runtime import: ' + name)
-sys.meta_path.insert(0, ForbiddenRuntime())
-'''
+    child = _FORBID_RUNTIME
     if consumer == 'fused':
         child += '''
 from tessera.metadata import fused_module
@@ -205,8 +206,7 @@ assert not any(name == 'tessera.serving' or name.startswith('tessera.serving.') 
 print('PUBLIC-CONSUMER-OK')
 '''
     environment = dict(os.environ)
-    environment['PYTHONPATH'] = os.pathsep.join([
-        str(root), str(root / 'tests'), str(Path(metadata.__file__).resolve().parents[1])])
+    environment['PYTHONPATH'] = os.pathsep.join(map(str, (_ROOT, _ROOT / 'tests', _TESSERA_ROOT)))
     result = subprocess.run([sys.executable, '-c', child], cwd=tmp_path,
                             env=environment, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -217,25 +217,26 @@ def test_package_keeps_the_serving_runtime_outside_the_dependency_boundary():
     """Production modules consume metadata without importing Tessera serving."""
     import ast
 
-    root = Path(__file__).resolve().parents[1]
+    def is_serving(name):
+        return name == 'tessera.serving' or name.startswith('tessera.serving.')
+
     violations = []
-    for path in sorted((root / 'prismaquant').rglob('*.py')):
+    for path in sorted((_ROOT / 'prismaquant').rglob('*.py')):
         for node in ast.walk(ast.parse(path.read_text())):
-            imported = []
             if isinstance(node, ast.Import):
-                imported = [alias.name for alias in node.names]
+                forbidden = any(is_serving(alias.name) for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
-                imported = [node.module or '']
-                if node.module == 'tessera':
-                    imported.extend('tessera.' + alias.name for alias in node.names)
-            elif isinstance(node, ast.Call):
+                forbidden = is_serving(node.module or '') or (
+                    node.module == 'tessera' and any(is_serving('tessera.' + alias.name) for alias in node.names))
+            elif isinstance(node, ast.Call) and any(
+                    isinstance(arg, ast.Constant) and isinstance(arg.value, str) and is_serving(arg.value)
+                    for arg in node.args):
                 function = ast.unparse(node.func)
-                if function.endswith(('.files', '.import_module')) or function == '__import__':
-                    imported = [arg.value for arg in node.args
-                                if isinstance(arg, ast.Constant) and isinstance(arg.value, str)]
-            if any(name == 'tessera.serving' or name.startswith('tessera.serving.')
-                   for name in imported):
-                violations.append(f'{path.relative_to(root)}:{node.lineno}')
+                forbidden = function.endswith(('.files', '.import_module')) or function == '__import__'
+            else:
+                continue
+            if forbidden:
+                violations.append(f'{path.relative_to(_ROOT)}:{node.lineno}')
     assert not violations, violations
 
 

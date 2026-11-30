@@ -17,20 +17,24 @@ RECIPE = NativeRenderLevers()
 gguf = pytest.importorskip("gguf")
 
 
-def _problem(seed=0, out_f=64, in_f=512, rows=256):
+def _problem(seed):
     g = torch.Generator().manual_seed(seed)
-    base = torch.randn(rows, in_f // 8, generator=g)
+    base = torch.randn(256, 64, generator=g)
     X = base.repeat_interleave(8, dim=1) + 0.3 * torch.randn(
-        rows, in_f, generator=g)
-    W = torch.randn(out_f, in_f, generator=g) * torch.rand(
-        out_f, 1, generator=g).exp()
+        256, 512, generator=g)
+    W = torch.randn(64, 512, generator=g) * torch.rand(64, 1, generator=g).exp()
     qw = X.float().pow(2).mean(dim=0)
     return W, X, qw
 
 
+@pytest.fixture(scope="module")
+def frozen_grid_problem():
+    return _problem(seed=0)
+
+
 @pytest.mark.parametrize("fmt", ["Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"])
-def test_gptq_reduces_hessian_weighted_error_under_frozen_scales(fmt):
-    W, X, qw = _problem()
+def test_gptq_reduces_hessian_weighted_error_under_frozen_scales(fmt, frozen_grid_problem):
+    W, X, qw = frozen_grid_problem
     f_rtn = compute_fields(W, fmt, col_weights=qw)
     f_gptq = gptq_fields(W, fmt, X, col_weights=qw, levers=RECIPE)
 

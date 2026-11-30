@@ -18,9 +18,135 @@ from prismaquant import calibration_data, joint_quantum_handoff
 from prismaquant import residency_map, staged_whole_file
 from prismaquant.staged_tier_policy import TierPolicyRefused
 from prismaquant.joint_adjoint_slices import load_adjoint_slice
-from test_quantum_executable_readset import (
-    N_PROBES, N_BATCHES, _tiny_records, _tiny_receipt, _bind_slice,
+from prismaquant.joint_adjoint_checkpoints import exact_entry_record, write_adjoint_checkpoint
+from prismaquant.joint_layer_quanta import (
+    ADJOINT_CAPTURE_SCHEMA, adjoint_binding_fields, bind_adjoint_slice, layer_quanta,
 )
+from prismaquant.perturbed_x_cache import write_exact_activation_cache_entry
+
+N_PROBES, N_BATCHES, PREFETCH_BATCHES = 2, 3, 2
+STRIDED = [2, 4]
+SESSION = {"generation": "fixture-gen-862", "run_identity_sha256": "cd" * 32}
+
+
+def _tiny_parent():
+    entries = [{"path": "/fixture/model/shard-h.pt", "offset": 0,
+                "bytes": 100, "sha256": None}]
+    phases = [{"name": "head", "bytes": 100, "cumulative_bytes": 100}]
+    total = 100
+    for layer in range(4):
+        entries.append({"path": f"/fixture/model/shard-l{layer}.pt",
+                        "offset": 0, "bytes": 200, "sha256": None})
+        total += 200
+        phases.append({"name": f"layer-{layer}", "bytes": 200,
+                       "cumulative_bytes": total})
+    return {"schema": "prismaquant.prismabuild.data_manifest.v1",
+            "mount_prefix": "/mnt/shared",
+            "entries": entries, "entry_count": len(entries),
+            "total_bytes": total,
+            "annotations": {
+                "campaign_scope": {"fixture": "exec-862"},
+                "layers": list(range(4)),
+                "phases": phases}}
+
+
+def _tiny_records(tmp_path):
+    """Actual layer_quanta records (with identity/chunks/read_set)."""
+    parent = _tiny_parent()
+    prepared = {"formats_by_qname": {
+        f"model.layers.{layer}.mlp.gate_proj": {} for layer in range(4)}}
+    out = layer_quanta(
+        {"model": "/fixture/model", "output_root": str(tmp_path / "run"),
+         "distributed_campaign": {}},
+        prepared, parent, chunk_target_bytes=200, stride=2,
+        output_root=str(tmp_path / "run"),
+        plan_path=str(tmp_path / "plan.json"),
+        plan_sha256="0" * 64, prepared_path=str(tmp_path / "prep.json"),
+        prepared_sha256="1" * 64, parent_manifest_sha256="2" * 64,
+        window_partition={"windows_by_layer": {str(n): 2 for n in range(4)}},
+        ram_window_gib=160, max_resident_consumers=2)
+    return {row["layer"]: row for row in out["records"]}
+
+
+def _write_boundary(space, boundary, batch):
+    ref = write_exact_activation_cache_entry(
+        space / "entries",
+        f"boundary-{batch}-{boundary}-at-{boundary}",
+        torch.zeros(2, 4),
+        identity={"session": dict(SESSION),
+                  "slot": f"boundary-{batch}-{boundary}", "kind": "boundary",
+                  "coordinates": {"batch": batch, "boundary": boundary,
+                                  "probe": None}},
+        max_tensor_bytes=1 << 20, max_file_bytes=1 << 20)
+    return exact_entry_record(ref)
+
+
+def _tiny_receipt(tmp_path, campaign):
+    space = tmp_path / "adjoint"
+    (space / "entries").mkdir(parents=True, exist_ok=True)
+    boundary_entries = {}
+    for boundary in (1, 2, 3):
+        boundary_entries[str(boundary)] = [
+            _write_boundary(space, boundary, batch)
+            for batch in range(N_BATCHES)]
+    checkpoints = []
+    for boundary in STRIDED:
+        checkpoints.append(write_adjoint_checkpoint(
+            space, boundary=boundary,
+            session={"generation": SESSION["generation"],
+                     "kind": "adjoint_checkpoint",
+                     "run_identity_sha256": SESSION["run_identity_sha256"]},
+            cotangents={(p, b): torch.zeros(2, 4) for p in range(N_PROBES)
+                        for b in range(N_BATCHES)},
+            shared_adjoint={(p, b): {"scale": 1.0} for p in range(N_PROBES)
+                            for b in range(N_BATCHES)},
+            shared_pass={b: {"mask": [0, 1]} for b in range(N_BATCHES)}))
+    return {
+        "schema": ADJOINT_CAPTURE_SCHEMA,
+        "run_identity": {"plan_sha256": campaign["plan_sha256"],
+                         "prepared_sha256": campaign["prepared_sha256"],
+                         "campaign_scope": campaign["campaign_scope"]},
+        "stride": {"value": 2, "source": None, "boundaries": sorted(STRIDED, reverse=True),
+                   "max_chain_layers": 1},
+        "boundary_storage": {
+            "session": dict(SESSION),
+            "policy": {"prefetch_batches": PREFETCH_BATCHES},
+            "directory": str(space / "entries")},
+        "boundary_entries": boundary_entries,
+        "checkpoints": checkpoints,
+        "status": "complete",
+    }
+
+
+def _bind_slice(record, receipt, slice_dir, checkpoints=STRIDED):
+    """Re-seal ``record`` bound to its stage-A slice (PQ #993).
+
+    The slice file lands under ``slice_dir`` as its canonical bytes, where
+    the dispatcher's slice gate reads it.
+    """
+    from prismaquant.joint_adjoint_slices import write_adjoint_slice
+    from prismaquant.joint_layer_quanta import canonical_sha256
+    campaign = record["campaign"]
+    adjoint_slice, _ = bind_adjoint_slice(
+        receipt, record["layer"], plan_sha256=campaign["plan_sha256"],
+        prepared_sha256=campaign["prepared_sha256"],
+        scope=campaign["campaign_scope"], checkpoints=checkpoints)
+    slice_path = Path(slice_dir) / f"{record['quantum_id']}.json"
+    write_adjoint_slice(slice_path, adjoint_slice, layer=record["layer"])
+    adjoint = {key: value for key, value in record["adjoint"].items()
+               if key != "receipt_sha256"}
+    adjoint.update(adjoint_binding_fields(adjoint_slice, slice_path=str(slice_path)))
+    record = {key: value for key, value in dict(record, adjoint=adjoint).items()
+              if key != "identity_sha256"}
+    record["identity_sha256"] = canonical_sha256(record, where="fixture")
+    return record
+
+
+@pytest.fixture(scope="module")
+def checkpoint_inputs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("band-pair-checkpoints")
+    records = _tiny_records(root)
+    return records, _tiny_receipt(root, records[2]["campaign"])
 
 
 @pytest.fixture(autouse=True)
@@ -30,19 +156,15 @@ def owned_execution_context(monkeypatch):
 
 
 @pytest.fixture
-def observed_consumer(tmp_path, monkeypatch):
+def observed_consumer(tmp_path, monkeypatch, checkpoint_inputs):
     head = tmp_path / "head.bin"
     head_bytes = b"independently bound setup head"
     head.write_bytes(head_bytes)
     handoff = tmp_path / "handoff.json"
     generation = tmp_path / "generation.json"
     generation.write_bytes(b'{"generation":"fixture-not-in-reader-manifest"}')
-    records, _parent = _tiny_records(tmp_path)
-    receipt = _tiny_receipt(tmp_path, records[0]["campaign"])
-    consumer, _digest = _bind_slice(
-        next(row for row in records if row["layer"] == 2), receipt,
-        tmp_path / "adjoint-slices",
-    )
+    records, receipt = checkpoint_inputs
+    consumer = _bind_slice(records[2], receipt, tmp_path / "adjoint-slices")
     adjoint_slice = load_adjoint_slice(
         consumer["adjoint"]["slice_path"], consumer["adjoint"]["slice_sha256"],
         layer=2, checkpoint_boundary=4,
@@ -155,15 +277,12 @@ def test_real_consumer_admits_only_the_bound_checkpoint_slice(
 
 
 @pytest.mark.parametrize("tampered", [False, True], ids=["authentic-producer-slice", "altered-producer-slice"])
-def test_real_producer_checks_slice_before_staged_work(tmp_path, monkeypatch, tampered):
+def test_real_producer_checks_slice_before_staged_work(
+        tmp_path, monkeypatch, tampered, checkpoint_inputs):
     from prismaquant.joint_adjoint_slices import AdjointSliceRefused
 
-    records, _parent = _tiny_records(tmp_path)
-    receipt = _tiny_receipt(tmp_path, records[0]["campaign"])
-    producer, _digest = _bind_slice(
-        next(row for row in records if row["layer"] == 3), receipt,
-        tmp_path / "adjoint-slices",
-    )
+    records, receipt = checkpoint_inputs
+    producer = _bind_slice(records[3], receipt, tmp_path / "adjoint-slices")
     if tampered:
         path = Path(producer["adjoint"]["slice_path"])
         path.write_bytes(path.read_bytes() + b"\n")

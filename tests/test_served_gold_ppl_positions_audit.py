@@ -10,22 +10,27 @@ import urllib.request
 
 import pytest
 
-from tests.test_kl_ab import BASE_MANIFEST, _result
 from tools import measure_served_gold as gold
 
 
-@pytest.fixture
-def endpoint(tmp_path, monkeypatch):
-    artifact = tmp_path / "artifact"
-    artifact.mkdir()
+@pytest.fixture(scope="module")
+def ppl_inputs(tmp_path_factory):
+    artifact = tmp_path_factory.mktemp("ppl_inputs")
     (artifact / "config.json").write_text('{"vocab_size":2}')
     (artifact / "tokenizer.json").write_text('{"audit_tokenizer_double":true}')
-    manifest = dict(copy.deepcopy(BASE_MANIFEST), schema=gold.SERVE_MANIFEST_SCHEMA,
-                    served_model_name="tiny", speculative_config=None)
-    (artifact / "serve_manifest.json").write_text(json.dumps(
-        _result(0.0, manifest=manifest)["serve_manifest"]))
-    corpus = tmp_path / "corpus.txt"
+    manifest = dict(schema=gold.SERVE_MANIFEST_SCHEMA, served_model_name="tiny",
+                    speculative_config=None, quantization="compressed-tensors",
+                    performance_stack_fingerprint="7f2fd008ce6b77071cbeebec61a27f284af0b3628a9977648ac73b237ca7507b",
+                    serve_fingerprint="81037d5b721c35587040c090a0906b2688dfa579ccea89553933470d7be4d585")
+    (artifact / "serve_manifest.json").write_text(json.dumps(manifest))
+    corpus = artifact / "corpus.txt"
     corpus.write_text("zero one zero one zero one zero one")
+    return artifact, corpus
+
+
+@pytest.fixture
+def endpoint(ppl_inputs, tmp_path, monkeypatch):
+    artifact, corpus = ppl_inputs
     state = SimpleNamespace(defect=None, requests=[], output=tmp_path / "ppl.json")
 
     def get(url, **kwargs):
