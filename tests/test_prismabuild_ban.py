@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import re
+from functools import lru_cache
 
 from tests import prismabuild_scan as scan
 
@@ -57,16 +58,14 @@ MECHANISM = re.compile(
     r"|(?:find_spec|import_module|__import__)\(\s*['\"](?:prismaquant\.)?prismabuild")
 
 
+@lru_cache(maxsize=4096)
+def _line_mechanisms(line: str) -> tuple[str, ...]:
+    return tuple(m.group(0).strip() for m in MECHANISM.finditer(_WIRE.sub("", line)))
+
+
 def mechanisms(text: str) -> list[str]:
     """The mechanism tokens in ``text``; frozen wire ids are removed first."""
-    return [m.group(0).strip() for line in text.splitlines()
-            for m in MECHANISM.finditer(_WIRE.sub("", line))]
-
-
-
-
-
-
+    return [hit for line in text.splitlines() for hit in _line_mechanisms(line)]
 
 
 def current_text(path: str, text: str) -> str:
@@ -124,13 +123,12 @@ def test_the_ban_sees_every_mechanism_form_and_spares_wire_ids():
 
 
 def test_a_planted_violation_in_a_live_file_is_a_finding(tmp_path, monkeypatch):
-    module = scan
     (tmp_path / "prismaquant").mkdir()
     (tmp_path / "prismaquant" / "planted.py").write_text("import prismabuild.pool\n")
     (tmp_path / "docs" / "results").mkdir(parents=True)
     (tmp_path / "docs" / "results" / "old.md").write_text("pbrun --old\n")
-    monkeypatch.setattr(module, "ROOT", tmp_path)
-    monkeypatch.setattr(module, "tracked", lambda: ["prismaquant/planted.py", "docs/results/old.md"])
+    monkeypatch.setattr(scan, "ROOT", tmp_path)
+    monkeypatch.setattr(scan, "tracked", lambda: ["prismaquant/planted.py", "docs/results/old.md"])
     assert live_findings() == {"prismaquant/planted.py": ["import prismabuild"]}
 
 
@@ -169,11 +167,13 @@ def dynamic_loads(source: str) -> list[str]:
     def retired(name):
         return (name == "fleet_sdk" or name == "prismabuild" or name.startswith("prismabuild.")
                 or name.startswith("prismaquant.prismabuild"))
-    tree = ast.parse(source)
-    aliases = {alias.asname for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+    nodes = [node for node in ast.walk(ast.parse(source))
+             if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call))]
+    loaders = {"import_module", "find_spec", "__import__"}
+    loaders |= {alias.asname for node in nodes if isinstance(node, ast.ImportFrom)
                and node.module in {'importlib', 'importlib.util', 'builtins'}
-               for alias in node.names if alias.asname and alias.name in {'import_module', 'find_spec', '__import__'}}
-    for node in ast.walk(tree):
+               for alias in node.names if alias.asname and alias.name in loaders}
+    for node in nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or "", *[(node.module or "") + "." + a.name for a in node.names]]
             if isinstance(node, ast.Import):
@@ -186,7 +186,7 @@ def dynamic_loads(source: str) -> list[str]:
             head = (arg.value if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
                     else arg.values[0].value if isinstance(arg, ast.JoinedStr) and arg.values
                     and isinstance(arg.values[0], ast.Constant) else "")
-            if callee == "sdk_submodule" or (callee in {"import_module", "find_spec", "__import__", *aliases} and retired(str(head))):
+            if callee == "sdk_submodule" or (callee in loaders and retired(str(head))):
                 found.append(callee)
     return found
 

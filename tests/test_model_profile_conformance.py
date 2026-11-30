@@ -568,7 +568,7 @@ def _structure_field_readers(field_name: str) -> list[str]:
         if path == STRUCTURE_PARSER:
             continue
         text = _source_text(path)
-        if attr.search(text) or dynamic.search(text):
+        if field_name in text and (attr.search(text) or dynamic.search(text)):
             readers.append(str(path.relative_to(_PACKAGE_ROOT)))
     return readers
 

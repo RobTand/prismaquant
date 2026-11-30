@@ -599,9 +599,9 @@ def test_real_producer_wire_materialization_and_translator_handoff(tmp_path, mon
         measured_anchors.setdefault(anchor.qname, {}).setdefault(anchor.family, []).append(anchor)
         return anchor
     monkeypatch.setattr(cell_measurement, "measure_cell", remember)
-    assert campaign.main(argv) == 0
     census_path = tmp_path/'census.json'
     assert campaign.main([*argv, '--census-out', str(census_path)]) == 0
+    assert campaign.main([*argv, '--calibration-census', str(census_path)]) == 0
     cost_path = tmp_path/'cost.pkl'
     cost = pickle.loads(cost_path.read_bytes())
     # The existing CPU bridge fixture replaces only the hessian-status report.

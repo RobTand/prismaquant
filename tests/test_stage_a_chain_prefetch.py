@@ -30,9 +30,12 @@ required prefetch".
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 import torch
 
+from prismaquant import native_results
 from prismaquant.cost_streaming import StreamedCausalLM
 from prismaquant.model_profiles.default import DefaultProfile
 
@@ -53,13 +56,12 @@ from test_streamed_cost_checkpoints import _FakeStreamingContext
 LAYERS = 5
 
 
-@pytest.fixture(autouse=True)
-def _offline_tier_policy():
-    """Run with no staged-tier policy, as the runtime tests do (PQ #845)."""
-    from prismaquant.staged_tier_policy import deactivate_staged_tier_policy_for_tests
-    deactivate_staged_tier_policy_for_tests()
-    yield
-    deactivate_staged_tier_policy_for_tests()
+@pytest.fixture(scope="module")
+def seed_source(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PRISMAQUANT_DEV_MODE", "0")
+        source = _source(tmp_path_factory.mktemp("seed-source"), patch)
+        return json.dumps(_spec(source)), native_results.read_selected_result
 
 
 class _BoundedResidency(_FakeStreamingContext):
@@ -121,8 +123,7 @@ def _factory(contexts, *, slots, lookahead):
     """The dense fixture runner over a bounded, refusing source cache."""
     def build():
         torch.manual_seed(85)
-        state = _DeepTinyLM().eval().state_dict()
-        model = _DeepTinyLM(state).eval()
+        model = _DeepTinyLM().eval()
         for layer in model.model.layers:
             layer._fixture_requires_stream_residency = True
         context = _BoundedResidency(model, slots=slots)
@@ -183,12 +184,13 @@ def test_a_fresh_walk_starts_its_chain_on_what_the_forward_pass_left(
 @WINDOWS
 @LOOKAHEAD
 def test_a_seed_starts_its_chain_with_nothing_resident(
-        tmp_path, monkeypatch, lookahead, windows):
-    source = _source(tmp_path, monkeypatch)
+        tmp_path, monkeypatch, lookahead, windows, seed_source):
+    spec, read_selected_result = seed_source
+    monkeypatch.setattr(native_results, "read_selected_result", read_selected_result)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     contexts = []
     scratch = tmp_path / "seed"
-    receipt = _seed(scratch, monkeypatch, _spec(source),
+    receipt = _seed(scratch, monkeypatch, json.loads(spec),
                     execution=_execution_for(scratch, windows),
                     runner_factory=_factory(contexts, slots=1, lookahead=lookahead))
     [context] = contexts
