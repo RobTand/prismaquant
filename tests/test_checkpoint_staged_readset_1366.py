@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import copy
+from functools import cache
 import hashlib
 import shutil
 from pathlib import Path
@@ -25,6 +26,11 @@ def _setup(tmp_path, layer=3):
     receipt = _tiny_receipt(tmp_path, record["campaign"])
     record, _ = fixture._bind_slice(record, receipt, tmp_path / "slices")
     return {"record": record, "parent": parent, "receipt": receipt}
+
+
+@pytest.fixture(scope="module")
+def setup(tmp_path_factory):
+    return _setup(tmp_path_factory.mktemp("checkpoint-inputs"))
 
 
 def _manifest(setup, selected=MODE, replay_mode="spill"):
@@ -60,8 +66,7 @@ def _phase_rows(manifest, name):
     return [manifest["entries"][i] for i in phase["entry_indices"]]
 
 
-def test_original_cotangents_leave_the_head_phase(tmp_path):
-    setup = _setup(tmp_path)
+def test_original_cotangents_leave_the_head_phase(setup):
     manifest = _manifest(setup)
     activation = _slice(setup)["checkpoint"]["activation_entries"]
     paths = {row["path"] for row in _phase_rows(manifest, "checkpoint-load")}
@@ -76,8 +81,7 @@ def test_original_cotangents_leave_the_head_phase(tmp_path):
     quanta.check_checkpoint_incoming_readset(_bound(setup, manifest), manifest, _slice(setup))
 
 
-def test_default_entry_and_phase_contract_unchanged(tmp_path):
-    setup = _setup(tmp_path)
+def test_default_entry_and_phase_contract_unchanged(setup):
     default = _manifest(setup, selected=None)
     selected = _manifest(setup)
     assert selected["entries"] == default["entries"]
@@ -90,21 +94,20 @@ def test_default_entry_and_phase_contract_unchanged(tmp_path):
 
 
 @pytest.mark.parametrize("mode", [True, 1, {}, "stream_once_research", "unknown"])
-def test_invalid_seal_refuses(tmp_path, mode):
+def test_invalid_seal_refuses(setup, mode):
     with pytest.raises(ValueError, match="checkpoint incoming mode"):
-        _manifest(_setup(tmp_path), selected=mode)
+        _manifest(setup, selected=mode)
 
 
-def test_chain_empty_windowed_and_copied_chain_refuse(tmp_path):
+def test_chain_empty_windowed_and_copied_chain_refuse(tmp_path, setup):
     with pytest.raises(ValueError, match="requires spill"):
-        _manifest(_setup(tmp_path / "empty"), replay_mode="windowed")
+        _manifest(setup, replay_mode="windowed")
     with pytest.raises(ValueError, match="referenced owner"):
         _manifest(_setup(tmp_path / "chain", layer=2))
 
 
 @pytest.mark.parametrize("change", ["mode", "probe", "head", "order", "foreign_phase", "work", "digest"])
-def test_rehashed_wrong_consuming_plan_refuses(tmp_path, change):
-    setup = _setup(tmp_path)
+def test_rehashed_wrong_consuming_plan_refuses(setup, change):
     manifest = _manifest(setup)
     bound = _bound(setup, manifest)
     changed = copy.deepcopy(manifest)
@@ -133,9 +136,8 @@ def test_rehashed_wrong_consuming_plan_refuses(tmp_path, change):
 
 
 @pytest.mark.parametrize("dev_mode", ["0", "1"])
-def test_foreign_incoming_slice_refuses_in_both_modes(tmp_path, monkeypatch, dev_mode):
+def test_foreign_incoming_slice_refuses_in_both_modes(setup, monkeypatch, dev_mode):
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", dev_mode)
-    setup = _setup(tmp_path)
     manifest = _manifest(setup)
     bound = _bound(setup, manifest)
     manifest["annotations"]["slice_sha256"] = "0" * 64
@@ -144,9 +146,8 @@ def test_foreign_incoming_slice_refuses_in_both_modes(tmp_path, monkeypatch, dev
 
 
 @pytest.mark.parametrize("case", ["inactive", "no_map", "unbound", "wrong_phase", "foreign_probe"])
-def test_runtime_requires_authenticated_context(tmp_path, monkeypatch, case):
+def test_runtime_requires_authenticated_context(setup, monkeypatch, case):
     from prismaquant import joint_cost_quantum as runtime, staged_lease, staged_tier_policy
-    setup = _setup(tmp_path)
     manifest = _manifest(setup)
     bound = _bound(setup, manifest)
     monkeypatch.setenv("PRISMAQUANT_STAGED_MANIFEST", "context-double")
@@ -181,8 +182,11 @@ def test_dispatch_compute_counts_exclude_incoming_rows():
     (1, {"capture_batch": 4, "accumulation": "operator_gemm", "chunk_rows": 65536})])
 def test_real_cpu_operands_plane_costs_and_complete_resume(tmp_path, monkeypatch, layer, regime):
     """Real arithmetic/exact reads; authenticated-context double, no source/lease claim."""
+    from prismaquant import aura_provenance
     from prismaquant import joint_adjoint_checkpoints as checkpoint, joint_cost_quantum as runtime
     import test_stageb_one_pass_spill as spill
+    monkeypatch.setattr(aura_provenance, "producer_package_sha256",
+                        cache(aura_provenance.producer_package_sha256))
     monkeypatch.setattr(fixture, "_expert_fixture", spill._bf16_expert_fixture)
     if regime is not None:
         import test_joint_cost_quantum_runtime as rt
