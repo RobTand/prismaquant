@@ -12,52 +12,49 @@ import sys
 import time
 from pathlib import Path
 
-import torch
-
 _TOOLS_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(_TOOLS_ROOT))
 from prismaquant_source_bootstrap import activate_prismaquant_source
 
 activate_prismaquant_source()
+
 from prismaquant import digests
 
-try:  # package mode (`python -m tools.measure_vllm_full_kl`)
-    from .gold_engine_options import (
-        add_gold_engine_arguments,
-        gold_engine_kwargs,
-        gold_provenance,
-        validate_gold_engine_arguments,
-    )
-    from .gold_measurement_fidelity import full_kl_fidelity
-    from .full_kl_teacher_payload import (
-        TEACHER_PAYLOAD_V2_SCHEMA,
-        file_sha256 as _file_sha256,
-        load_teacher_evidence,
-        safe_load_torch_payload,
-        tokenizer_identity,
-    )
-    from .serve_fingerprint import gold_producer_identity, self_manifest
-    from .spec_decode_guard import refuse_if_spec_decode
-except ImportError:  # script mode (`python /repo/tools/measure_vllm_full_kl.py`)
-    from gold_engine_options import (  # type: ignore
-        add_gold_engine_arguments,
-        gold_engine_kwargs,
-        gold_provenance,
-        validate_gold_engine_arguments,
-    )
-    from gold_measurement_fidelity import full_kl_fidelity  # type: ignore
-    from full_kl_teacher_payload import (  # type: ignore
-        TEACHER_PAYLOAD_V2_SCHEMA,
-        file_sha256 as _file_sha256,
-        load_teacher_evidence,
-        safe_load_torch_payload,
-        tokenizer_identity,
-    )
-    from serve_fingerprint import (  # type: ignore
-        gold_producer_identity,
-        self_manifest,
-    )
-    from spec_decode_guard import refuse_if_spec_decode  # type: ignore
+from tools.gold_engine_options import (
+    add_gold_engine_arguments,
+    gold_engine_kwargs,
+    gold_provenance,
+    validate_gold_engine_arguments,
+)
+from tools.gold_measurement_fidelity import full_kl_fidelity
+from tools.serve_fingerprint import gold_producer_identity, self_manifest
+from tools.spec_decode_guard import refuse_if_spec_decode
+
+
+_this = sys.modules[__name__]
+_TEACHER_EXPORTS = {
+    "TEACHER_PAYLOAD_V2_SCHEMA",
+    "_file_sha256",
+    "load_teacher_evidence",
+    "safe_load_torch_payload",
+    "tokenizer_identity",
+}
+
+
+def __getattr__(name):
+    if name == "torch":
+        import torch
+        value = torch
+    elif name in _TEACHER_EXPORTS:
+        from tools import full_kl_teacher_payload as owner
+        value = getattr(owner, "file_sha256" if name == "_file_sha256" else name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return globals().setdefault(name, value)
+
+
+def __dir__():
+    return sorted(globals().keys() | {"torch"} | _TEACHER_EXPORTS)
 
 # vLLM / datasets / transformers are imported lazily inside the functions
 # that need them so the position-KL math stays unit-testable in environments
@@ -235,7 +232,8 @@ def _resolve_vocab_size(llm: LLM, tokenizer) -> int:
     return vocab_size
 
 
-def _logprob_vector(logprobs, *, vocab_size: int) -> torch.Tensor:
+def _logprob_vector(logprobs, *, vocab_size: int) -> _this.torch.Tensor:
+    torch = _this.torch
     vec = torch.full((vocab_size,), float("-inf"), dtype=torch.float32)
     seen_token_ids: set[int] = set()
     for key, value in logprobs.items():
@@ -282,7 +280,7 @@ def _measure_logprobs(
     prompts: list[list[int]],
     *,
     vocab_size: int,
-) -> torch.Tensor:
+) -> _this.torch.Tensor:
     from vllm import SamplingParams
 
     # logprobs=-1 (full vocab) is the primary request, but some
@@ -325,6 +323,7 @@ def _measure_logprobs(
             f"logprobs={len(logprobs)} wall={time.monotonic() - start:.2f}s",
             flush=True,
         )
+    torch = _this.torch
     return torch.stack(rows, dim=0).contiguous()
 
 
@@ -333,7 +332,7 @@ def _measure_prompt_topk(
     prompts: list[list[int]],
     *,
     top_k: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[_this.torch.Tensor, _this.torch.Tensor]:
     """All-position scoring: per prompt position, the top-K token ids and
     logprobs of the model's next-token distribution (vLLM prompt_logprobs).
 
@@ -356,6 +355,7 @@ def _measure_prompt_topk(
         detokenize=False,
     )
     all_ids, all_lps = [], []
+    torch = _this.torch
     for index, prompt_ids in enumerate(prompts, 1):
         start = time.monotonic()
         output = llm.generate(
@@ -416,6 +416,7 @@ def _teacher(args) -> int:
             f"model vocab_size={vocab_size}; full-vocab KL requires "
             "requesting at least the full vocabulary"
         )
+    torch = _this.torch
     if args.score_positions == "all":
         topk_ids, topk_lps = _measure_prompt_topk(
             llm, prompts, top_k=args.prompt_top_k)
@@ -561,6 +562,7 @@ def _position_kl(t_ids_row, t_lps_row, s_ids_row, s_lps_row) -> tuple[float, flo
     smap = dict(student)
     floor = min(smap.values())                        # kl_ab.py convention
     valid = _validated_topk_entries(t_ids_row, t_lps_row, role="teacher")
+    torch = _this.torch
     tlp = torch.tensor([lp for _t, lp in valid], dtype=torch.float64)
     q = torch.tensor([smap.get(t, floor) for t, _lp in valid],
                      dtype=torch.float64)
@@ -602,6 +604,7 @@ def _student_all_positions(args, payload, teacher_evidence=None) -> int:
     s_ids, s_lps = _measure_prompt_topk(llm, prompts, top_k=top_k)
 
     n, pm1, k = t_ids.shape
+    torch = _this.torch
     kl_pos = torch.zeros((n, pm1), dtype=torch.float64)
     t_top1 = torch.zeros((n, pm1), dtype=torch.float64)
     for i in range(n):
@@ -652,11 +655,8 @@ def _student_all_positions(args, payload, teacher_evidence=None) -> int:
 
 def _require_v2_candidate_identity(args, payload) -> None:
     """Pair model family/vocabulary and token IDs before a costly engine load."""
-    try:
-        from .dsv4_wikitext_inputs import wikitext_model_identity
-    except ImportError:
-        from dsv4_wikitext_inputs import wikitext_model_identity
-    tokenizer = tokenizer_identity(args.model)
+    from tools.dsv4_wikitext_inputs import wikitext_model_identity
+    tokenizer = _this.tokenizer_identity(args.model)
     if tokenizer["content_sha256"] != payload["calibration_contract"]["tokenizer"]["identity_sha256"]:
         raise RuntimeError("candidate tokenizer identity differs from the authenticated teacher")
     candidate = wikitext_model_identity(args.model)
@@ -667,22 +667,23 @@ def _require_v2_candidate_identity(args, payload) -> None:
 
 def _student(args) -> int:
     started = time.monotonic()
-    teacher_payload_sha256 = _file_sha256(args.teacher_payload)
+    teacher_payload_sha256 = _this._file_sha256(args.teacher_payload)
     teacher_evidence = None
     if args.teacher_meta:
-        payload, teacher_evidence = load_teacher_evidence(
+        payload, teacher_evidence = _this.load_teacher_evidence(
             args.teacher_payload, args.teacher_meta
         )
     else:
-        payload = safe_load_torch_payload(args.teacher_payload)
-    if _file_sha256(args.teacher_payload) != teacher_payload_sha256:
+        payload = _this.safe_load_torch_payload(args.teacher_payload)
+    if _this._file_sha256(args.teacher_payload) != teacher_payload_sha256:
         raise RuntimeError("teacher payload changed while the student loaded it")
     args.teacher_payload_sha256 = teacher_payload_sha256
-    v2 = payload.get("schema") == TEACHER_PAYLOAD_V2_SCHEMA
+    v2 = payload.get("schema") == _this.TEACHER_PAYLOAD_V2_SCHEMA
     if v2 and not args.teacher_meta:
         raise RuntimeError("v2 teacher requires authenticated --teacher-meta before engine loading")
     if v2:
         _require_v2_candidate_identity(args, payload)
+    torch = _this.torch
     if getattr(args, "preflight", False):
         ids = payload.get("calib_ids")
         vocab = payload.get("vocab_size")
@@ -845,6 +846,9 @@ def main() -> int:
     if args.mode == "teacher":
         return _teacher(args)
     return _student(args)
+
+
+__all__ = [name for name in __dir__() if not name.startswith("_")]
 
 
 if __name__ == "__main__":
