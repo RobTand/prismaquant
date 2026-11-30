@@ -70,15 +70,15 @@ def _campaign(tmp_path, *, resource_bound):
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps(plan, sort_keys=True))
     prepared_path = tmp_path / "prep.json"
-    prepared_path.write_text(json.dumps({"formats_by_qname": {
-        f"model.layers.{layer}.mlp.gate_proj": {} for layer in _layers()}},
-        sort_keys=True))
+    roster = {"formats_by_qname": {
+        f"model.layers.{layer}.mlp.gate_proj": {} for layer in _layers()}}
+    prepared_path.write_text(json.dumps(roster, sort_keys=True))
     parent = _tiny_parent()
     # The records are cut from the fixture parent, whose layer entries sit
     # under /fixture/model; the plan file names the real model the coverage
     # check reads. The record binds the plan file by digest, not its model.
     records = jl.layer_quanta(
-        {**plan, "model": "/fixture/model"}, json.loads(prepared_path.read_text()), parent,
+        {**plan, "model": "/fixture/model"}, roster, parent,
         chunk_target_bytes=200, stride=2, output_root=root,
         plan_path=str(plan_path), plan_sha256=_sha(plan_path),
         prepared_path=str(prepared_path), prepared_sha256=_sha(prepared_path),
@@ -90,13 +90,11 @@ def _campaign(tmp_path, *, resource_bound):
     record, _ = _bind_slice(record, receipt, tmp_path / "adjoint-slices")
     record, receipt = _rebound_record_receipt(record, receipt)
     parent = _with_source_paths(parent, model)
-    head = _head_source(streaming_source_plan(
-        str(model), layers_prefix=PREFIX, layers=range(4)))
-    prepared = _prepared_inputs(record, _render_files(tmp_path))
+    head = _head_source(streaming_source_plan(str(model), layers_prefix=PREFIX, layers=()))
     inputs = dict(strided_boundaries=STRIDED, n_probes=N_PROBES,
                   calib=dict(CALIB), render_prerequisite=dict(RENDER_PREREQ),
                   layer_source_spans=spans, head_source=head,
-                  prepared_inputs=prepared)
+                  prepared_inputs=_prepared_inputs(record, _render_files(tmp_path)))
     manifest = jl.build_quantum_executable_manifest(record, receipt, parent, **inputs)
     wire = jl.seal_manifest_bytes(manifest)
     manifest_path = Path(root) / "layer-quanta/adjoint/bound-readsets/layer-002.executable.json.gz"
