@@ -2,9 +2,9 @@
 import hashlib
 import os
 
+import numpy as np
 import pytest
-import torch
-from safetensors.torch import save
+from safetensors.numpy import save
 
 from prismaquant import export_structure, shipcard
 from prismaquant.source_read_plan import safetensors_prefix_length
@@ -49,8 +49,8 @@ def test_over_cap_sparse_file_refuses_before_header_body(tmp_path):
 
 
 def test_content_hash_and_metadata_bytes_keep_their_independent_read_contracts(tmp_path):
-    tensor = torch.tensor([0, 255, 17, 0, 128], dtype=torch.uint8)
-    raw = save({"weight": tensor})
+    tensor = bytes((0, 255, 17, 0, 128))
+    raw = save({"weight": np.frombuffer(tensor, dtype=np.uint8)})
     path = tmp_path / "weights.safetensors"
     path.write_bytes(raw)
     header_length = int.from_bytes(raw[:8], "little")
@@ -61,7 +61,7 @@ def test_content_hash_and_metadata_bytes_keep_their_independent_read_contracts(t
         record, consumed, calls = shipcard._verify_open_safetensors_fd(
             handle.fileno(), name=path.name, initial_stat=os.fstat(handle.fileno()))
     assert record["sha256"] == hashlib.sha256(raw).hexdigest()
-    assert record["tensor_sha256"] == {"weight": hashlib.sha256(tensor.numpy().tobytes()).hexdigest()}
+    assert record["tensor_sha256"] == {"weight": hashlib.sha256(tensor).hexdigest()}
     assert consumed == len(raw)
     assert calls == 3
 

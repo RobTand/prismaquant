@@ -9,6 +9,7 @@ field derived from the run's own arguments rather than prose a reader supplies.
 from __future__ import annotations
 
 import pathlib
+import sys
 
 import pytest
 
@@ -52,53 +53,42 @@ def test_all_position_scoring_is_labelled_top_k_plus_tail_not_full():
 def test_the_label_follows_the_tools_real_defaults_not_a_typed_copy(
     monkeypatch,
 ):
-    """Read the defaults off the TOOL's own parser.
-
-    An earlier version of this test built its own `ArgumentParser` with the
-    same two defaults typed in, which would keep passing if the tool's default
-    K became 2048 -- a test that certifies nothing. Driving the real CLI to the
-    point where it has parsed, then reading the namespace, is what actually
-    pins them.
-    """
-    import sys as _sys
-
+    """Read the defaults from the tool's parsed command line."""
+    monkeypatch.setattr(sys, "path", sys.path.copy())
     import tools.measure_vllm_full_kl as tool
 
-    captured = {}
-
     class Reached(Exception):
-        """Not a RuntimeError: `main()` catches those and converts them into
-        `parser.error()`, i.e. SystemExit, which would swallow the sentinel."""
+        """Stop before the engine starts. The CLI catches RuntimeError."""
 
     def stop(args):
-        captured.update(vars(args))
-        raise Reached
+        raise Reached(args)
 
     monkeypatch.setattr(tool, "_resolve_serve_image", stop)
-    monkeypatch.setattr(_sys, "argv", [
+    monkeypatch.setattr(sys, "argv", [
         "measure_vllm_full_kl", "--mode", "teacher", "--model", "artifact",
         "--output", "result.json"])
-    with pytest.raises(Reached):
+    with pytest.raises(Reached) as reached:
         tool.main()
 
-    assert captured["score_positions"] == "final"
-    assert captured["prompt_top_k"] == 1024
+    args, = reached.value.args
+    assert args.score_positions == "final"
+    assert args.prompt_top_k == 1024
 
     # The default invocation is therefore full-vocabulary at one position...
     default = full_kl_fidelity(
-        score_positions=captured["score_positions"],
-        prompt_top_k=captured["prompt_top_k"],
+        score_positions=args.score_positions,
+        prompt_top_k=args.prompt_top_k,
         vocab_size=None,
     )
     assert default["vocabulary"] == "full"
     # ...and asking for every position makes it top-K at that same K.
     all_positions = full_kl_fidelity(
         score_positions="all",
-        prompt_top_k=captured["prompt_top_k"],
+        prompt_top_k=args.prompt_top_k,
         vocab_size=None,
     )
     assert all_positions["vocabulary"] == "top_k_plus_tail"
-    assert all_positions["top_k"] == captured["prompt_top_k"]
+    assert all_positions["top_k"] == args.prompt_top_k
 
 
 @pytest.mark.parametrize("score_positions", ["", "full", "ALL", "top_k", None])

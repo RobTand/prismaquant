@@ -12,22 +12,12 @@ from safetensors.torch import save_file
 from prismaquant import layer_streaming, residency_map, staged_launch
 from prismaquant.residency_shard_reader import await_staged_spans
 from prismaquant.staged_lease import acquire_entry_window
-from prismaquant.staged_manifest import load_staged_manifest
 from prismaquant.staged_tier_policy import staged_tier_policy_test_context, TierPolicyRefused
 from prismaquant.staged_whole_file import read_staged_whole_file
 from staged_native_fixtures import bind, native_staged_state, publish_inputs, sha
 
 
 pytestmark = pytest.mark.usefixtures('native_staged_state')
-
-
-def _shard(tmp_path):
-    tensors = {'f32': torch.linspace(-3, 3, 256, dtype=torch.float32).reshape(8, 32),
-               'bf16': torch.arange(512).reshape(16, 32).to(torch.bfloat16),
-               'empty': torch.zeros((0, 4), dtype=torch.float32)}
-    source = tmp_path / 'weights.safetensors'
-    save_file(tensors, source, metadata={'fixture': 'strict-known-values'})
-    return source, tensors
 
 
 def _forbid_source(monkeypatch, source):
@@ -53,9 +43,12 @@ def _forbid_source(monkeypatch, source):
 
 
 def test_strict_shard_preserves_dtype_slice_empty_and_owned_bytes(tmp_path, monkeypatch):
-    source, tensors = _shard(tmp_path)
-    binding = publish_inputs(tmp_path, [source])
-    resolver = bind(monkeypatch, binding)
+    tensors = {'f32': torch.linspace(-3, 3, 256, dtype=torch.float32).reshape(8, 32),
+               'bf16': torch.arange(512).reshape(16, 32).to(torch.bfloat16),
+               'empty': torch.zeros((0, 4), dtype=torch.float32)}
+    source = tmp_path / 'weights.safetensors'
+    save_file(tensors, source, metadata={'fixture': 'strict-known-values'})
+    resolver = bind(monkeypatch, publish_inputs(tmp_path, [source]))
     source.unlink()
     opened = _forbid_source(monkeypatch, source)
     with staged_tier_policy_test_context('ssd'):
@@ -82,21 +75,16 @@ def test_strict_whole_input_refuses_without_pool_fallback(tmp_path, monkeypatch,
     source = tmp_path / 'blob.bin'
     raw = b'known-wire-values\x00\xff0123456789'
     source.write_bytes(raw)
-    binding = publish_inputs(tmp_path, [source])
-    resolver = bind(monkeypatch, binding)
-    manifest = load_staged_manifest(binding['path'], binding['sha256'])
-    obj = Path(manifest.extents[0].object_path)
+    resolver = bind(monkeypatch, publish_inputs(tmp_path, [source]))
+    obj = Path(resolver.manifest.extents[0].object_path)
     if fault == 'unbound':
         residency_map.reset_residency_resolver_for_tests()
         monkeypatch.delenv(residency_map.ENV_VAR)
     elif fault == 'missing':
         obj.unlink()
-    elif fault == 'length':
+    elif fault in ('length', 'corrupt'):
         obj.chmod(0o600)
-        obj.write_bytes(raw[:-1])
-    elif fault == 'corrupt':
-        obj.chmod(0o600)
-        obj.write_bytes(b'X' + raw[1:])
+        obj.write_bytes(raw[:-1] if fault == 'length' else b'X' + raw[1:])
     elif fault == 'nonregular':
         obj.unlink()
         obj.mkdir()
@@ -110,8 +98,9 @@ def test_strict_whole_input_refuses_without_pool_fallback(tmp_path, monkeypatch,
         with pytest.raises((TierPolicyRefused, OSError, RuntimeError, ValueError)):
             read_staged_whole_file(source, sha(raw), label='strict-wire')
     assert opened == []
-    assert resolver.report()['bytes_from_pool'] == 0
-    assert resolver.report()['bytes_from_stage'] == 0
+    report = resolver.report()
+    assert report['bytes_from_pool'] == 0
+    assert report['bytes_from_stage'] == 0
     assert resolver._windows == 0
 
 
@@ -167,8 +156,7 @@ def test_independent_windows_close_only_their_own_descriptors(tmp_path, monkeypa
     source = tmp_path / 'source'
     raw = b'independent-owned-descriptors'
     source.write_bytes(raw)
-    binding = publish_inputs(tmp_path, [source])
-    resolver = bind(monkeypatch, binding)
+    resolver = bind(monkeypatch, publish_inputs(tmp_path, [source]))
     source.unlink()
     with staged_tier_policy_test_context('ssd'):
         entry = resolver.staged_read(source)
@@ -243,9 +231,10 @@ def test_canonical_cache_helper_uses_isolated_python(tmp_path, monkeypatch):
                  'PRISMAQUANT_STAGED_ALLOWED_TIERS'):
         monkeypatch.setenv(name, 'fixture-restored-on-exit')
     helper = tmp_path / 'cache-helper.py'
-    helper.write_bytes(b'# reviewed unit fixture helper\n')
+    helper_code = b'# reviewed unit fixture helper\n'
+    helper.write_bytes(helper_code)
     monkeypatch.setattr(staged_launch, 'CACHE_HELPER', str(helper))
-    monkeypatch.setattr(staged_launch, 'CACHE_HELPER_SHA256', sha(helper.read_bytes()))
+    monkeypatch.setattr(staged_launch, 'CACHE_HELPER_SHA256', sha(helper_code))
     calls = []
     class Executed(Exception):
         pass
@@ -257,7 +246,7 @@ def test_canonical_cache_helper_uses_isolated_python(tmp_path, monkeypatch):
         staged_launch.launch(binding, ['python3', '-s', '-m', 'owned_payload'])
     executable, argv = calls.pop()
     assert executable == '/usr/bin/python3'
-    assert argv[:4] == ['/usr/bin/python3', '-I', '-c', helper.read_text()]
+    assert argv[:4] == ['/usr/bin/python3', '-I', '-c', helper_code.decode()]
     assert argv[argv.index('--') + 1:] == ['python3', '-s', '-m', 'owned_payload']
     members = json.loads((tmp_path / 'staged-members.json').read_bytes())
     assert members == [{'key': '3' * 64, 'bytes': 7}]
