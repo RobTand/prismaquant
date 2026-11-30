@@ -7657,6 +7657,16 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_xdist_safety_investigation_record",
+    path = "tests/test_xdist_safety_investigation_record.py",
+    library = ":test_xdist_safety_investigation_record_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_json_profile_route_2651_joint_and_tessera_reports_lib",
     srcs = [
@@ -26931,6 +26941,17 @@ pq_py_library(
         ":test_prefill_frontier_replay_lib",
         ":test_prefill_frontier_shape_only_scope_lib",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_xdist_safety_investigation_record_lib",
+    srcs = [
+        "test_xdist_safety_investigation_record.py",
+    ],
+    data = [
+        "//:docs/audits/xdist_safety_investigation_2026-11-30.md",
+        "test_xdist_safety_investigation_record.py",
     ],
 )
 
