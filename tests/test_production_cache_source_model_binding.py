@@ -9,6 +9,7 @@ import shutil
 
 import pytest
 import torch
+from torch import nn
 from safetensors.torch import save_file
 
 from prismaquant import production_weight_cache as pwc
@@ -16,8 +17,84 @@ from prismaquant import streamed_model_identity as identity
 from prismaquant import streaming_production_cache as streaming
 from prismaquant import union_production_cache as union
 from prismaquant.calibration_data import _dtype_from_name
-from test_production_weight_cache import _TinyChain
-from test_union_production_cache import _make_shard
+from prismaquant.cost_stage_checkpoint import canonical_json_sha256
+from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA
+
+
+class _TinyChain(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(4, 32)
+        self.l1 = nn.Linear(32, 32, bias=False)
+        self.l2 = nn.Linear(32, 32, bias=False)
+        with torch.no_grad():
+            self.embed.weight.zero_()
+            self.embed.weight[0, 0] = 1.0
+            self.embed.weight[1, 1] = 2.0
+            self.l1.weight.copy_(torch.eye(32))
+            self.l2.weight.fill_(1.0)
+
+    def forward(self, input_ids, use_cache=False):
+        x = self.embed(input_ids)
+        x = self.l1(x)
+        return self.l2(x)
+
+
+def _source_identity():
+    value_bearing = {
+        "config": {"model_type": "test", "hidden_size": 4},
+        "weight_map": {
+            "model.a.weight": "model.safetensors",
+            "model.b.weight": "model.safetensors",
+        },
+        "shards": [{
+            "path": "/source/model.safetensors",
+            "size": 128,
+            "sha256": "3" * 64,
+        }],
+        "checkpoint_weight_map": {
+            "model.a.weight": "model.safetensors",
+            "model.b.weight": "model.safetensors",
+        },
+    }
+    return {
+        "schema": STREAMED_MODEL_IDENTITY_SCHEMA,
+        "source": "/source",
+        "resolved_commit": "source-commit",
+        "content_sha256": canonical_json_sha256(
+            value_bearing, where="test source identity"
+        ),
+        **value_bearing,
+    }
+
+
+def _make_shard(root, *, shard_id, entries, assignment, extra_metadata, code_identity):
+    bundle = root / shard_id
+    weights = bundle / "weights"
+    weights.mkdir(parents=True)
+    (key, tensor), = entries.items()
+    torch.save(tensor, weights / "render-0.pt")
+    qname, fmt = key
+    cache = pwc.ProductionWeightCache(
+        weights={key: "render-0.pt"}, levers={"gptq": True, "joint_scale_opt": True},
+        activation_max_abs={qname: 2.0}, cache_dir="weights", metadata={
+            "render_scope": "assignment", "render_retention": "materialized",
+            "requested_formats": ["FP8_E4M3"], "requested_entries": 1,
+            "streaming": True, "calib_hash": "4" * 32,
+            "format_plan_identity_sha256": "5" * 64,
+            "render_mechanism_order": [{"name": "gptq", "operation": "gptq",
+                "scope": "linear", "gate_metric": "output_mse"}],
+            "render_scores": {"schema": "prismaquant.production_render_scores.v1",
+                "entries": 1, "records": {f"{qname}|{fmt}": {
+                    "schema": "test.render_score.v1", "score": 1.0}}},
+            **extra_metadata})
+    cache_path, manifest = bundle / "cache.pkl", bundle / "shard_manifest.json"
+    cache_path.write_bytes(pickle.dumps(cache, protocol=pickle.HIGHEST_PROTOCOL))
+    union.create_shard_manifest(cache_path=cache_path, cache_dir=weights,
+        manifest_path=manifest, shard_id=shard_id, source_model_identity=_source_identity(),
+        settings={"schema": "test.union_settings.v1", "max_act_rows": 512, "dtype": "bf16"},
+        code_identity=code_identity, assignment=assignment)
+    return manifest
 
 
 def _source(tmp_path):

@@ -13,7 +13,6 @@ from __future__ import annotations
 import gc
 import os
 import threading
-import time
 import weakref
 from pathlib import Path
 
@@ -42,6 +41,22 @@ def _stage(publisher, job):
     publisher.submit(job)
 
 
+def _start_until_budget_wait(monkeypatch, publisher, target):
+    waiting = threading.Event()
+    worker = threading.Thread(target=target)
+    wait = publisher._cond.wait
+
+    def observed_wait(*args, **kwargs):
+        if threading.current_thread() is worker:
+            waiting.set()
+        return wait(*args, **kwargs)
+
+    monkeypatch.setattr(publisher._cond, "wait", observed_wait)
+    worker.start()
+    assert waiting.wait(WAIT), "the producer did not wait for publication budget"
+    return worker
+
+
 # ---------------------------------------------------------------------------
 # The publisher on its own
 # ---------------------------------------------------------------------------
@@ -62,7 +77,7 @@ def test_jobs_publish_in_submission_order():
         f"deterministic; got {order}")
 
 
-def test_the_budget_blocks_a_submit_until_the_writer_catches_up():
+def test_the_budget_blocks_a_submit_until_the_writer_catches_up(monkeypatch):
     release = threading.Event()
     started = threading.Event()
 
@@ -74,21 +89,18 @@ def test_the_budget_blocks_a_submit_until_the_writer_catches_up():
     try:
         _stage(pub, PublicationJob(key="a", charged_bytes=60, publish=slow))
         assert started.wait(WAIT)
-        blocked = threading.Event()
+        returned = threading.Event()
 
         def second():
             _stage(pub, PublicationJob(key="b", charged_bytes=60,
                                        publish=lambda: None))
-            blocked.set()
+            returned.set()
 
-        worker = threading.Thread(target=second)
-        worker.start()
-        # 60 + 60 > 100, and the first job is still resident, so the second
-        # submit has to wait rather than stage past the bound.
-        assert not blocked.wait(0.5), (
+        worker = _start_until_budget_wait(monkeypatch, pub, second)
+        assert not returned.is_set(), (
             "an over-budget reservation returned; staging is not bounded")
         release.set()
-        assert blocked.wait(WAIT), "submit never unblocked after the writer drained"
+        assert returned.wait(WAIT), "submit never unblocked after the writer drained"
         worker.join(WAIT)
         assert pub.drain() == ["a", "b"]
         assert pub.stats()["peak_charged_bytes"] <= 100
@@ -281,7 +293,7 @@ def test_what_landed_before_a_failure_is_still_reported_for_recovery():
         pub.close()
 
 
-def test_a_failure_reaches_a_submit_that_is_blocked_on_the_budget():
+def test_a_failure_reaches_a_submit_that_is_blocked_on_the_budget(monkeypatch):
     release = threading.Event()
 
     def boom():
@@ -300,9 +312,7 @@ def test_a_failure_reaches_a_submit_that_is_blocked_on_the_budget():
             except BaseException as exc:  # noqa: BLE001
                 raised.append(exc)
 
-        worker = threading.Thread(target=second)
-        worker.start()
-        time.sleep(0.2)
+        worker = _start_until_budget_wait(monkeypatch, pub, second)
         release.set()
         worker.join(WAIT)
         assert not worker.is_alive(), (
@@ -509,9 +519,8 @@ def test_the_budget_bounds_the_encode_thread_with_the_writer_blocked(
                     barrier=barrier, qname="c.d")
             returned.set()
 
-        worker = threading.Thread(target=second)
-        worker.start()
-        assert not returned.wait(0.5), (
+        worker = _start_until_budget_wait(monkeypatch, pub, second)
+        assert not returned.is_set(), (
             "a second artifact was staged while the first still occupied the "
             "whole budget; the bound is not a bound")
         assert copies == [1], (

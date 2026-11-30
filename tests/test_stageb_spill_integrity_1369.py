@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import os
+from pathlib import Path
 import threading
+import time
 
 import pytest
 import torch
 from torch import nn
 
 import prismaquant.joint_replay_spill as spill
-from test_stageb_one_pass_spill import _spill_root
+from prismaquant import perturbed_x_cache as cache
 
 
 @contextmanager
@@ -18,14 +21,17 @@ def _captured(tmp_path, monkeypatch, *, threads=False, probes=2, arena_blocks=No
     # The x86 PB worker's older kernel does not report STATX_DIOALIGN.
     # Model a 4 KiB reported grid; keep the real local file and O_DIRECT
     # syscalls. Grid discovery/refusal is covered by the scratch tests.
-    import prismaquant.perturbed_x_cache as cache
     monkeypatch.setattr(cache, "_direct_io_block", lambda fd: 4096)
+    base = Path(os.environ.get("PQ_STAGE_B_SPILL_TEST_ROOT") or tmp_path)
+    root = base / f"spill-{os.getpid()}-{tmp_path.name}"
+    root.mkdir(parents=True, exist_ok=True)
+    cache.StageBSpillScratch.require_local_root(root)
     modules = {"a": nn.Linear(8, 8, bias=False)}
     geometry = spill.spill_geometry(
         modules, [("a",)], pending={"a"}, batch_tokens=[4, 4],
         n_probes=probes, element_size=2, experts_per_token=None)
     with spill.StageBReplaySpill(
-            root=_spill_root(tmp_path, needs_direct_io=False),
+            root=root,
             max_bytes=1 << 20, geometry=geometry,
             window_names=[("a",)], n_probes=probes, dtype=torch.bfloat16,
             device="cpu", threads=threads, scatter_reads=scatter_reads) as session:
@@ -199,7 +205,6 @@ def test_verified_replay_preserves_live_operands(tmp_path, monkeypatch, threads)
 
 def test_transient_read_ahead_corruption_is_terminal_without_reread(tmp_path, monkeypatch):
     from prismaquant import io_engine
-    from test_io_engine import _quiet
 
     with _captured(tmp_path, monkeypatch) as session:
         low, _ = _payload_range(session, "g", 1)
@@ -219,7 +224,12 @@ def test_transient_read_ahead_corruption_is_terminal_without_reread(tmp_path, mo
         monkeypatch.setattr(session._scratch, "read_into", transient)
         stream = session._open_replay_stream()
         assert stream is not None
-        _quiet(stream)
+        deadline = time.monotonic() + 30
+        with stream._cond:
+            while stream._active or stream._gating:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, "the stream never went quiet"
+                stream._cond.wait(remaining)
         assert len(victim_reads) == 1
         assert not stream._demanded
         stream.take((0, 0, 0))

@@ -1,12 +1,32 @@
 """Full-gamut discovery includes real vision operands without moving A8S defaults."""
 
+import json
+
 import pytest
 import torch
 from torch import nn
 
 from prismaquant.model_profiles.registry import detect_profile
 from prismaquant.model_walk import find_decided_but_unpriced, walk_model
-from test_visual_shard_coverage import CASES, _config
+
+_MERGERS = ('model.visual.merger.mlp.0', 'model.visual.deepstack_merger_list.0.mlp.0')
+CASES = [
+    ('glm5_next', 'Glm5NextForConditionalGeneration', 'model.visual.blocks', _MERGERS),
+    ('qwen3_5_moe', 'Qwen3_5MoeForConditionalGeneration', 'model.visual.blocks', _MERGERS),
+    ('qwen3_5', 'Qwen3_5ForConditionalGeneration', 'model.visual.blocks', _MERGERS),
+    ('qwen4_exp', 'Qwen4ExpForConditionalGeneration', 'model.visual.blocks', _MERGERS),
+    ('gemma4', 'Gemma4ForConditionalGeneration',
+     'model.vision_tower.vision_model.encoder.layers',
+     ('model.vision_tower.vision_model.side_projection', 'model.embed_vision.projection')),
+]
+
+
+def _config(tmp_path, model_type, architecture):
+    (tmp_path / 'config.json').write_text(json.dumps({
+        'model_type': model_type, 'architectures': [architecture],
+        'num_hidden_layers': 2, 'vision_config': {'depth': 6, 'num_hidden_layers': 6},
+    }))
+    return str(tmp_path)
 
 
 class OperandTree(nn.Module):
@@ -118,8 +138,6 @@ def _cli_loader(monkeypatch, model):
 
 @pytest.mark.parametrize('include_visual', [False, True])
 def test_cli_records_scope_and_keeps_the_independent_gate(tmp_path, monkeypatch, include_visual):
-    import json
-
     _, model, visual, _ = _fixture(tmp_path, CASES[1])
     walker = _cli_loader(monkeypatch, model)
     out = tmp_path / 'scope.json'
@@ -140,8 +158,6 @@ def test_cli_records_scope_and_keeps_the_independent_gate(tmp_path, monkeypatch,
 
 @pytest.mark.parametrize('override', [None, 'trace override cannot admit GLM vision'])
 def test_full_gamut_cli_does_not_waive_the_profile_priceability_gate(tmp_path, monkeypatch, override):
-    import json
-
     _, model, visual, _ = _fixture(tmp_path, CASES[0])
     walker = _cli_loader(monkeypatch, model)
     out = tmp_path / 'refused.json'
