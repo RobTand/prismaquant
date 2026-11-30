@@ -23,6 +23,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -244,12 +245,20 @@ def test_a_later_round_stages_the_joined_checkpoint(tmp_path, monkeypatch):
 
 
 @pytest.fixture(scope="module")
-def interrupted_run(tmp_path_factory):
-    root = tmp_path_factory.mktemp("split-inputs") / "run"
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("PRISMAQUANT_DEV_MODE", "0")
-        _interrupted(root, patch, interrupt=_at(3, 1, 2))
-    return root
+def build_interrupted_run(tmp_path_factory):
+    @cache
+    def build():
+        root = tmp_path_factory.mktemp("split-inputs") / "run"
+        with pytest.MonkeyPatch.context() as patch:
+            _interrupted(root, patch, interrupt=_at(3, 1, 2))
+        return root
+
+    return build
+
+
+@pytest.fixture
+def interrupted_run(build_interrupted_run, _offline_tier_policy):
+    return build_interrupted_run()
 
 
 def test_the_round_manifests_preserve_exact_phase_bytes(tmp_path, interrupted_run):

@@ -1,6 +1,7 @@
 """Phase admission must follow the collector and prefetch ownership contracts."""
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, Lock
+from functools import cache
 from types import SimpleNamespace
 
 import pytest
@@ -70,12 +71,11 @@ def test_capture_resource_plan_refuses_one_cache_slot_before_model_reads(tmp_pat
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.fixture(scope='module')
-def planner_checkpoint(tmp_path_factory):
+def _planner_checkpoint(root):
     from prismaquant.model_profiles.glm5_next import Glm5NextProfile
     from prismaquant.routed_experts import profile_declared_packed_expert_projections
     with pytest.MonkeyPatch.context() as patch:
-        model, source = glm_checkpoint.__wrapped__(tmp_path_factory.mktemp('planner'), patch)
+        model, source = glm_checkpoint.__wrapped__(root, patch)
     members = profile_declared_packed_expert_projections(model, Glm5NextProfile())
     # Derive the actual owners from live packed module handles and expert IDs,
     # independently of the planner's profile/name classification.
@@ -86,9 +86,14 @@ def planner_checkpoint(tmp_path_factory):
             tuple(tuple(names) for names in actual.values()))
 
 
+@pytest.fixture(scope='module')
+def build_planner_checkpoint(tmp_path_factory):
+    return cache(lambda: _planner_checkpoint(tmp_path_factory.mktemp('planner')))
+
+
 @pytest.fixture
-def planner_inputs(planner_checkpoint):
-    source, units, owners = planner_checkpoint
+def planner_inputs(build_planner_checkpoint):
+    source, units, owners = build_planner_checkpoint()
     shapes = {name: list(shape) for name, shape in units}
     return source, dict(unit_shapes=shapes, counts=dict.fromkeys(shapes, 2),
                         nsamples=1, seqlen=2, max_act_rows=7, cache_slots=2,
