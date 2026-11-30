@@ -14,9 +14,10 @@ def test_typed_band_preserves_exact_rate(band):
 @pytest.mark.parametrize('representation', ['json-list', 'tuple'])
 def test_real_merge_accepts_serialized_rate_band(partition_payloads, representation):
     payloads, census, coverage = partition_payloads
+    band = (768, 768)
+    serialized = json.dumps(band)
     for payload in payloads.values():
-        band = (768, 768)
-        payload['provenance']['rate_band'] = json.loads(json.dumps(band)) if representation == 'json-list' else band
+        payload['provenance']['rate_band'] = json.loads(serialized) if representation == 'json-list' else band
     merged = campaign_table.merge_payloads(payloads, census=census, capture_sha256='merged', plan_coverage=coverage)
     assert set(merged['costs']) == {name for p in payloads.values() for name in p['costs']}
     assert all(set(prices) == {'TESSERA_E4M3_K1_R768'} for prices in merged['costs'].values())
@@ -33,13 +34,11 @@ def test_cli_contract_unchanged(text, expected):
     assert parse_rate_band(text) == expected
 
 
-@pytest.fixture
-def partition_payloads(monkeypatch):
-    from prismaquant import tessera_expert_projection as projection
+@pytest.fixture(scope="module")
+def partition_data():
     records, stacks = roster()
-    monkeypatch.setattr(projection, "carried_units", lambda value: ({}, records, stacks))
     names = sorted(records)
-    scope = {**copy.deepcopy(SCOPE), "dense_targets": [], "dense_all": [],
+    scope = {**SCOPE, "dense_targets": [], "dense_all": [],
              "expert_targets": names, "anchor_groups": {GROUP: names},
              "calibration_census": {"counts": dict.fromkeys(names, 16384),
                                     "token_count": 16384, "token_count_min": 16384}}
@@ -49,21 +48,29 @@ def partition_payloads(monkeypatch):
     payloads = {}
     for row_id, units in selections.items():
         priced = units["groups"][0]["partition"]["members"]
-        shards = [_shard(GROUP, name) for name in priced]
-        payload = copy.deepcopy(shards[0])
+        shards = {name: _shard(GROUP, name) for name in priced}
+        payload = shards[priced[0]]
         for field in ("costs", "leave_one_anchor_out", "menu_sizes", "anchor_counts"):
-            payload[field] = {name: shard[field][name] for name, shard in zip(priced, shards)}
+            payload[field] = {name: shard[field][name] for name, shard in shards.items()}
         for name, formats in payload["costs"].items():
             payload["costs"][name] = {"TESSERA_E4M3_K1_R768": next(iter(formats.values()))}
         payload["formats"] = ["TESSERA_E4M3_K1_R768"]
         payload["provenance"].update({"unit_selection": {**units, "selected": True},
             "campaign_scope": scope, "rate_band": "768,768", "max_rounds": 1,
             "anchor_groups": {GROUP: priced},
-            "surfaces": {name: shard["provenance"]["surfaces"][name]
-                         for name, shard in zip(priced, shards)}})
+            "surfaces": {name: shard["provenance"]["surfaces"][name] for name, shard in shards.items()}})
         payloads[row_id] = payload
     coverage = {"expected_groups": [GROUP], "excluded_rows": [],
                 "reason": "fixed-rate expert partitions", "expected_partitions": selections}
+    return json.dumps((payloads, census, coverage, records, stacks))
+
+
+@pytest.fixture
+def partition_payloads(monkeypatch, partition_data):
+    from prismaquant import tessera_expert_projection as projection
+
+    payloads, census, coverage, records, stacks = json.loads(partition_data)
+    monkeypatch.setattr(projection, "carried_units", lambda value: ({}, records, stacks))
     return payloads, census, coverage
 
 
@@ -77,22 +84,22 @@ def test_partition_merge_matches_whole_group_cost_union(partition_payloads):
                         for name, value in payload[field].items()}
     whole["provenance"]["surfaces"] = {name: value for payload in payloads.values()
                                         for name, value in payload["provenance"]["surfaces"].items()}
-    whole["provenance"]["anchor_groups"] = {GROUP: sorted(roster()[0])}
+    names = sorted(roster()[0])
+    whole["provenance"]["anchor_groups"] = {GROUP: names}
     whole["provenance"]["unit_selection"] = {
         "schema": "prismaquant.tessera_campaign_units.v1", "selected": True,
-        "groups": [{"key": GROUP, "members": sorted(roster()[0])}]}
+        "groups": [{"key": GROUP, "members": names}]}
     reference = campaign_table.merge_payloads({"whole": whole}, census=census,
                                         capture_sha256="merged")
     for field in ("costs", "leave_one_anchor_out", "menu_sizes", "anchor_counts", "formats"):
         assert merged[field] == reference[field]
-    assert merged["provenance"]["anchor_groups"] == {GROUP: sorted(roster()[0])}
+    assert merged["provenance"]["anchor_groups"] == {GROUP: names}
     assert merged["provenance"]["unit_selection"] == reference["provenance"]["unit_selection"]
 
 
 @pytest.mark.parametrize("damage", ["missing", "overlap", "changed", "no_plan", "cost_gap", "anchor_gap", "seed"])
 def test_partition_merge_refuses_coverage_or_identity_gap(partition_payloads, damage):
     payloads, census, coverage = partition_payloads
-    payloads, coverage = copy.deepcopy(payloads), copy.deepcopy(coverage)
     if damage == "missing":
         payloads.pop("row1")
     elif damage == "overlap":

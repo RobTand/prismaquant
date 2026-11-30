@@ -46,11 +46,9 @@ the refusal text on that same shape. Everything about the installed table is
 still read off the installed table.
 """
 import copy
-import hashlib
 import json
 
 import pytest
-from importlib.resources import as_file
 
 from prismaquant import lane_eligibility as lane
 from prismaquant import tessera_runtime_contract as contract
@@ -101,29 +99,26 @@ V20_SMOKE = {
 }
 
 
-def _raw() -> tuple[dict, str]:
-    with as_file(contract.contract_path()) as path:
-        raw = path.read_bytes()
-    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+@pytest.fixture(scope="module")
+def installed_contract_bytes():
+    return contract.contract_path().read_bytes()
+
+
+@pytest.fixture(scope="module")
+def legacy_payload_json(installed_contract_bytes):
+    """Convert the installed lane table to v8.
+
+    Restore the quoted v37 smoke evidence before conversion. Keep the installed
+    families, rungs, route statuses, launches, and images.
+    """
+    return json.dumps(down_convert_lane_table(
+        with_quoted_evidence(json.loads(installed_contract_bytes)),
+        lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V8))
 
 
 @pytest.fixture
-def payload():
-    """The installed contract expressed as a v8 lane table.
-
-    Since the pin moved to contract v22 the installed table is v9, so this
-    file is a LEGACY-grammar file and owns its fixture -- the rule
-    ``conftest.down_convert_lane_table`` exists for, applied here exactly as
-    ``test_tessera_lane_v6.py`` applies it. Everything v9 did not change
-    (families, rungs, route statuses, launches, images, the artifact block)
-    is still the installed table's, so these tests still read real cells.
-
-    Contract v38 re-minted the routed cells ``route_only`` with no recorded
-    smoke, so their v37 evidence is spliced back on first, quoted from outside
-    the document (``tessera_withdrawn_v38``).
-    """
-    return down_convert_lane_table(
-        with_quoted_evidence(_raw()[0]), lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V8)
+def payload(legacy_payload_json):
+    return json.loads(legacy_payload_json)
 
 
 def _table(payload):
@@ -223,7 +218,8 @@ def test_every_cell_publishes_a_derived_attribution(table):
             cell.evidence.smoke_control)
 
 
-def test_the_routed_moe_cells_read_recorded_with_the_v20_control_retired(table):
+def test_the_routed_moe_cells_read_recorded_with_the_v20_control_retired(
+        table, installed_contract_bytes):
     """v21 (Tessera #313): the smoke was re-measured, not re-attributed.
 
     This records what the PINNED bytes publish -- which is what a pin is for,
@@ -237,7 +233,8 @@ def test_the_routed_moe_cells_read_recorded_with_the_v20_control_retired(table):
         assert evidence.smoke_control is None
         assert evidence.smoke_attribution == lane.EVIDENCE_ATTRIBUTION_UNATTRIBUTED
     # the recorded smoke above is the quoted v37 evidence; v38 ships none.
-    assert set(shipped_routed_smoke_statuses(_raw()[0]).values()) == {"not_recorded"}
+    shipped = json.loads(installed_contract_bytes)
+    assert set(shipped_routed_smoke_statuses(shipped).values()) == {"not_recorded"}
 
 
 def test_the_v20_control_reads_as_v20_published_it(payload):
@@ -267,22 +264,20 @@ def test_an_attribution_its_control_does_not_derive_is_refused(payload):
 
 
 def test_an_unknown_attribution_is_refused_by_name(payload):
-    broken = copy.deepcopy(payload)
-    _cell(broken, MOE_DECODE)["evidence"]["smoke"]["attribution"] = "looked_like_the_model"
+    _cell(payload, MOE_DECODE)["evidence"]["smoke"]["attribution"] = "looked_like_the_model"
     with pytest.raises(lane.LaneEligibilityError,
                        match="smoke.attribution must be one of"):
-        _table(broken)
+        _table(payload)
 
 
 def test_a_not_recorded_smoke_that_names_a_control_is_refused(payload):
-    broken = copy.deepcopy(payload)
-    smoke = _cell(broken, E2M1_DECODE)["evidence"]["smoke"]
+    smoke = _cell(payload, E2M1_DECODE)["evidence"]["smoke"]
     assert smoke["status"] == "not_recorded"
     smoke["control"] = dict(V20_SMOKE["control"])
     smoke["attribution"] = "shared_with_reference"
     with pytest.raises(lane.LaneEligibilityError,
                        match="nothing for a reference to have matched"):
-        _table(broken)
+        _table(payload)
 
 
 @pytest.mark.parametrize("member,value,expect", [
@@ -308,10 +303,9 @@ def test_a_control_with_a_field_this_reader_does_not_know_is_refused_only_when_m
 
 
 def test_a_smoke_block_without_the_v7_fields_is_refused_at_v8(payload):
-    broken = copy.deepcopy(payload)
-    _cell(broken, DENSE_DECODE)["evidence"]["smoke"].pop("attribution")
+    _cell(payload, DENSE_DECODE)["evidence"]["smoke"].pop("attribution")
     with pytest.raises(lane.LaneEligibilityError, match="missing field"):
-        _table(broken)
+        _table(payload)
 
 
 def test_a_cell_without_the_v8_artifact_field_is_refused(payload):
