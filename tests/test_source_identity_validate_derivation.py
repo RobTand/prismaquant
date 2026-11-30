@@ -27,6 +27,14 @@ transformers = pytest.importorskip("transformers")
 from prismaquant import streamed_model_identity as cs_identity
 
 
+def _llama_config_dict():
+    try:
+        from transformers import LlamaConfig
+    except ImportError:
+        pytest.skip("no LlamaConfig in installed transformers")
+    return LlamaConfig().to_dict()
+
+
 @pytest.fixture(scope="module")
 def llama_config_json():
     try:
@@ -39,11 +47,10 @@ def llama_config_json():
     ).to_dict())
 
 
-@pytest.fixture
-def checkpoint(tmp_path, llama_config_json):
+def _checkpoint(tmp_path, config_json):
     root = tmp_path / "ckpt"
     root.mkdir()
-    (root / "config.json").write_text(llama_config_json)
+    (root / "config.json").write_text(config_json)
     (root / "model.safetensors.index.json").write_text(json.dumps({
         "metadata": {"total_size": 196608},
         "weight_map": {"a.weight": "a.safetensors",
@@ -55,6 +62,17 @@ def checkpoint(tmp_path, llama_config_json):
         path = root / name
         path.write_bytes(payload)
         shards[name] = path
+    return root, shards
+
+
+@pytest.fixture
+def checkpoint(tmp_path):
+    return _checkpoint(tmp_path, json.dumps(_llama_config_dict()))
+
+
+@pytest.fixture
+def small_checkpoint(tmp_path, llama_config_json):
+    root, shards = _checkpoint(tmp_path, llama_config_json)
     return root, shards, dict(json.loads(llama_config_json), _name_or_path=str(root))
 
 
@@ -76,21 +94,21 @@ def _build_cache(root, shards, config_dict):
     return cache, identity
 
 
-def test_text_only_end_to_end_agrees_with_runner_derivation(checkpoint):
+def test_text_only_end_to_end_agrees_with_runner_derivation(small_checkpoint):
     """Text-only family: build-then-validate agrees through the new derivation.
 
     The cache is built from a plain `LlamaConfig` runner while the validator
     derives live config through the real meta skeleton.  Agreement proves the
     shared derivation preserves existing text-only behavior.
     """
-    root, shards, config_dict = checkpoint
+    root, shards, config_dict = small_checkpoint
     cache, identity = _build_cache(root, shards, config_dict)
     validated = cs_identity.validate_cached_streamed_model_identity(str(root), cache)
     assert validated["content_sha256"] == identity["content_sha256"]
 
 
 def test_multimodal_branch_uses_multimodal_staging_and_skeleton(
-        monkeypatch, checkpoint):
+        monkeypatch, small_checkpoint):
     """A multimodal-skeleton profile takes the multimodal branch end to end.
 
     Spies record the branch; every other call delegates to the real
@@ -100,7 +118,7 @@ def test_multimodal_branch_uses_multimodal_staging_and_skeleton(
     import prismaquant.sensitivity_probe as probe
     import prismaquant.streaming_model as streaming
 
-    root, shards, config_dict = checkpoint
+    root, shards, config_dict = small_checkpoint
     calls: list = []
 
     real_stage_mm = probe.stage_multimodal
@@ -136,7 +154,7 @@ def test_multimodal_branch_uses_multimodal_staging_and_skeleton(
 
 
 def test_live_config_comes_from_skeleton_not_raw_autoconfig(
-        monkeypatch, checkpoint):
+        monkeypatch, small_checkpoint):
     """The constructor step is load-bearing in the derivation.
 
     The stub skeleton returns a config with one normalized field that the
@@ -145,7 +163,7 @@ def test_live_config_comes_from_skeleton_not_raw_autoconfig(
     """
     import prismaquant.streaming_model as streaming
 
-    root, shards, raw = checkpoint
+    root, shards, raw = small_checkpoint
     normalized = dict(raw)
     normalized["rms_norm_eps"] = float(raw.get("rms_norm_eps", 1e-6)) / 2
 
@@ -167,11 +185,11 @@ def test_live_config_comes_from_skeleton_not_raw_autoconfig(
         cs_identity.validate_cached_streamed_model_identity(str(root), cache)
 
 
-def test_mutated_semantic_field_still_refuses(monkeypatch, checkpoint):
+def test_mutated_semantic_field_still_refuses(monkeypatch, small_checkpoint):
     """Comparison strictness is unchanged: one drifted field refuses by name."""
     import prismaquant.streaming_model as streaming
 
-    root, shards, base = checkpoint
+    root, shards, base = small_checkpoint
     cache, _ = _build_cache(root, shards, base)
 
     drifted = dict(base)
@@ -186,11 +204,11 @@ def test_mutated_semantic_field_still_refuses(monkeypatch, checkpoint):
         cs_identity.validate_cached_streamed_model_identity(str(root), cache)
 
 
-def test_skeleton_failure_is_fail_closed(monkeypatch, checkpoint):
+def test_skeleton_failure_is_fail_closed(monkeypatch, small_checkpoint):
     """A derivation failure refuses validation rather than skipping it."""
     import prismaquant.streaming_model as streaming
 
-    root, shards, config_dict = checkpoint
+    root, shards, config_dict = small_checkpoint
     cache, _ = _build_cache(root, shards, config_dict)
 
     def refuse_skeleton(config, *, multimodal, **kwargs):

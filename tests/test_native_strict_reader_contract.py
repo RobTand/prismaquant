@@ -42,12 +42,17 @@ def _forbid_source(monkeypatch, source):
     return seen
 
 
-def test_strict_shard_preserves_dtype_slice_empty_and_owned_bytes(tmp_path, monkeypatch):
+def _shard(tmp_path):
     tensors = {'f32': torch.linspace(-3, 3, 256, dtype=torch.float32).reshape(8, 32),
                'bf16': torch.arange(512).reshape(16, 32).to(torch.bfloat16),
                'empty': torch.zeros((0, 4), dtype=torch.float32)}
     source = tmp_path / 'weights.safetensors'
     save_file(tensors, source, metadata={'fixture': 'strict-known-values'})
+    return source, tensors
+
+
+def test_strict_shard_preserves_dtype_slice_empty_and_owned_bytes(tmp_path, monkeypatch):
+    source, tensors = _shard(tmp_path)
     resolver = bind(monkeypatch, publish_inputs(tmp_path, [source]))
     source.unlink()
     opened = _forbid_source(monkeypatch, source)

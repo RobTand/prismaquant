@@ -56,12 +56,20 @@ def _moe_layer(layer):
                  for index in range(867))
 
 
-@pytest.fixture(scope='module')
-def roster():
+def _roster_layers():
     layers = {layer: tuple(_target(DENSE_MLP, f'model.language_model.layers.{layer}.mlp.{role}')
                           for role in ('down_proj', 'gate_proj', 'up_proj')) for layer in range(3)}
     layers.update({layer: _moe_layer(layer) for layer in range(3, 45)})
-    return MappingProxyType(layers)
+    return layers
+
+
+def _roster():
+    return {layer: list(targets) for layer, targets in _roster_layers().items()}
+
+
+@pytest.fixture(scope='module')
+def roster():
+    return MappingProxyType(_roster_layers())
 
 
 def _declared():

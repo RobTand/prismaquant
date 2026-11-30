@@ -133,6 +133,10 @@ def _unit(tensor):
     return tensor[: -len(".weight")]
 
 
+def _context(surface, config, tmp_path):
+    return writer.model_plan_context(tmp_path, config, surface)
+
+
 # -- planning: coverage, BF16 completion, per-role rungs ----------------------
 
 def test_as_allocated_plans_exactly_the_allocation_and_completes_with_bf16(

@@ -131,7 +131,7 @@ def export_inputs(tmp_path_factory):
     for path in (model / "config.json", model / SHARD, contract):
         path.chmod(0o444)
     expanded = json.dumps(payload)
-    parameters = _pack_payload(payload, wire_dir=root)
+    parameters = tuple(_pack_payload(payload, wire_dir=root))
     return model, contract, expanded, json.dumps(payload), parameters, tuple(blobs.items())
 
 
@@ -168,8 +168,16 @@ def _scope(case):
     return export.require_assignment_scope(case.model, case.assignment, target=TARGET)
 
 
-def _pack_payload(payload, *, wire_dir):
+def _pack(case):
+    parameters = _pack_payload(case.payload, wire_dir=case.wire_dir, receipts=case.receipts)
+    _save(case)
+    return parameters
+
+
+def _pack_payload(payload, *, wire_dir, receipts=None):
     meta = payload["__prismaquant__"]
+    if receipts is None:
+        receipts = meta[tep.EXPERT_WIRES_KEY]
     profile = Lfm2MoeProfile()
     parameters = {f'{STACK}.gate_up_proj': (2, 2*N, N),
                   f'{STACK}.down_proj': (2, N, N)}
@@ -190,7 +198,7 @@ def _pack_payload(payload, *, wire_dir):
     source = dict(costs=costs,
         provenance={tep.POPULATION_KEY: population, tep.PROJECTION_KEY: meta[tep.PROJECTION_KEY],
                     'wire_dir': str(wire_dir)},
-        tessera_expert_wires={n: {FMT: receipt} for n, receipt in meta[tep.EXPERT_WIRES_KEY].items()})
+        tessera_expert_wires={n: {FMT: receipt} for n, receipt in receipts.items()})
     assignment = {n: FMT for n in costs}
     meta.update(tep.allocation_expert_projection_block(source, assignment))
     scopes = meta['tessera_serving_scope']['by_unit']
@@ -200,7 +208,7 @@ def _pack_payload(payload, *, wire_dir):
     for name in parameters:
         payload[name] = {'data_type': 'tessera', 'bits': 4, 'tessera_format': FMT}
         scopes[name] = _context('routed_moe')
-    return tuple(parameters)
+    return parameters
 
 
 def test_packed_census_has_the_same_scope_as_expanded_receipt_backed_assignment(case):

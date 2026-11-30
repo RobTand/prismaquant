@@ -1,6 +1,7 @@
 """Census wires close for an assignment without a joint handoff, or refuse by name."""
 from __future__ import annotations
 
+from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -28,10 +29,8 @@ INPUT_SCHEMA = "tessera.cached_unit_inputs.v1"
 ENCODING_SCHEMA = "tessera.encoding_inputs.v1"
 
 
-@pytest.fixture(scope="module")
-def census_template(tmp_path_factory):
-    root = tmp_path_factory.mktemp("census")
-    wire = root / "wire"
+def _world(tmp_path: Path):
+    wire = tmp_path / "wire"
     wire.mkdir()
     units, declared = [], {}
     for role, label, group, rows, cols in [
@@ -69,23 +68,29 @@ def census_template(tmp_path_factory):
                     "recipe": {"grid": "E4M3", "q256": 1024}, "source": weight,
                     "calibration": {"hessian": hessian}, "encoder_source_sha256": "c" * 64}
         if routed:
-            identity["projection"] = experts[name]
+            identity["projection"] = dict(experts[name])
         record = {"file": file, "blob_sha256": sha256(blob).hexdigest(),
                   "blob_bytes": len(blob), "identity": identity}
         records[name] = record
-        roster_units[name] = {"weight": weight, "hessian": hessian}
+        roster_units[name] = {"weight": deepcopy(weight), "hessian": deepcopy(hessian)}
         rows[name] = {FMT: {"output_mse": 1e-3, "output_mse_measured": True,
                             "wire_bytes": record["blob_bytes"],
                             "hessian_identity": {"applied": True}}}
-        write_unit(root / "parts", stage=STAGE, qname=name, identity_sha256=SEAL,
+        write_unit(tmp_path / "parts", stage=STAGE, qname=name, identity_sha256=SEAL,
                    state={"anchors": [], "wire_records": {FMT: record}})
     cost = {"costs": rows,
-            "provenance": {tep.PROJECTION_KEY: carried},
-            tep.EXPERT_WIRES_KEY: {name: {FMT: records[name]} for name in experts}}
+            "provenance": {tep.PROJECTION_KEY: carried, "wire_dir": str(wire.resolve())},
+            tep.EXPERT_WIRES_KEY: {name: {FMT: deepcopy(records[name])} for name in experts}}
     roster = {"schema": ROSTER_SCHEMA, "identity_sha256": SEAL,
               "encoder_source_sha256": "c" * 64, "units": roster_units}
     shapes = {name: [2, 2] for name in names}
-    return root, json.dumps((names, experts, records, cost, roster, shapes))
+    return names, experts, records, cost, roster, shapes
+
+
+@pytest.fixture(scope="module")
+def census_template(tmp_path_factory):
+    root = tmp_path_factory.mktemp("census")
+    return root, json.dumps(_world(root))
 
 
 @pytest.fixture
@@ -99,6 +104,14 @@ def world(tmp_path, census_template):
 
 @pytest.fixture
 def control(world):
+    return _control_from_world(world)
+
+
+def _control(tmp_path: Path):
+    return _control_from_world(_world(tmp_path))
+
+
+def _control_from_world(world):
     names, experts, records, cost, roster, shapes = world
     assignment = uniform_assignment(cost, FMT)
     config = census_layer_config(

@@ -84,27 +84,27 @@ def _cost_payload(root, expected, case, tmp_path, monkeypatch):
     return payload
 
 
-@pytest.fixture(scope="module")
-def pipeline_reusable():
+@cache
+def _pipeline_block():
     driver = (ROOT / "prismaquant" / "run-pipeline.sh").read_text()
-    block = driver[driver.index("cost_table_cost_mode() {"):
-                   driver.index("\nrequire_stage_settings() {")]
+    return driver[driver.index("cost_table_cost_mode() {"):
+                  driver.index("\nrequire_stage_settings() {")]
 
-    def run(path, root):
-        environment = dict(os.environ, COST_MODE="aura", MODEL_PATH=str(root))
-        environment["PATH"] = str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
-        return subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", block + '\ncost_table_reusable "$1"\n', "bash", str(path)],
-            cwd=ROOT, env=environment, text=True, capture_output=True, timeout=120,
-        )
 
-    return run
+def _pipeline_reusable(path, root, *, cost_mode="aura"):
+    block = _pipeline_block()
+    environment = dict(os.environ, COST_MODE=cost_mode, MODEL_PATH=str(root))
+    environment["PATH"] = str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", block + '\ncost_table_reusable "$1"\n', "bash", str(path)],
+        cwd=ROOT, env=environment, text=True, capture_output=True, timeout=120,
+    )
 
 
 @pytest.mark.parametrize("site", ["pipeline", "prepriced"])
 @pytest.mark.parametrize("case", CASES + ["native-mixed-unbound-backfill"])
 def test_actual_retained_cost_intake_requires_qualified_native_source(
-        tmp_path, monkeypatch, site, case, pipeline_reusable):
+        tmp_path, monkeypatch, site, case):
     native = case != "bf16-unmarked"
     root, expected = _source(tmp_path, native=native)
     payload = _cost_payload(root, expected, case, tmp_path, monkeypatch)
@@ -113,7 +113,7 @@ def test_actual_retained_cost_intake_requires_qualified_native_source(
     before = path.read_bytes()
     refuses = case not in {"native-qualified", "bf16-unmarked"}
     if site == "pipeline":
-        result = pipeline_reusable(path, root)
+        result = _pipeline_reusable(path, root)
         if refuses:
             assert result.returncode != 0, (
                 "actual pipeline reuse predicate admitted unqualified native "

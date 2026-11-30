@@ -30,14 +30,15 @@ DOCUMENT_KEYS = {"schema", "status", "composition", "certifies_p95", "certifies_
                  "monotone_loss_violations", "points", "provenance"}
 
 
-def _curve_args(path):
-    _, argv = _main_fixture(path, units=UNITS, menu=CURVE_MENU)
-    return argv[1:argv.index("--slo-prefill-p95-ttft-ms")]
+def _curve_fixture(tmp_path, **overrides):
+    name, argv = _main_fixture(tmp_path, units=UNITS, menu=CURVE_MENU, **overrides)
+    return name, argv[1:argv.index("--slo-prefill-p95-ttft-ms")]
 
 
 @pytest.fixture(scope="module")
 def curve_args(tmp_path_factory):
-    return tuple(_curve_args(tmp_path_factory.mktemp("curve-inputs")))
+    _, argv = _curve_fixture(tmp_path_factory.mktemp("curve-inputs"))
+    return tuple(argv)
 
 
 def _run(tmp_path, own, allocator_argv):
@@ -160,7 +161,7 @@ def test_default_allocator_path_is_untouched_by_the_hook(tmp_path, monkeypatch):
 
 
 def test_invalid_table_rows_refuse_with_the_loader_message(tmp_path):
-    allocator_argv = _curve_args(tmp_path)
+    _, allocator_argv = _curve_fixture(tmp_path)
     table_path = tmp_path / "runtime.json"
     payload = json.loads(table_path.read_text())
     payload["rows"][0]["resources"]["prefill_ms"] = 3.5   # no longer the sample median
@@ -171,7 +172,7 @@ def test_invalid_table_rows_refuse_with_the_loader_message(tmp_path):
 
 
 def test_stale_cost_payload_refuses(tmp_path):
-    allocator_argv = _curve_args(tmp_path)
+    _, allocator_argv = _curve_fixture(tmp_path)
     (tmp_path / "costs.pkl").write_bytes((tmp_path / "costs.pkl").read_bytes() + b"\n")
     with pytest.raises(SystemExit, match="cost payload SHA-256 mismatch"):
         _run(tmp_path, ["--slo-grid", "auto"], allocator_argv)
