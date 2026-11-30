@@ -12,9 +12,6 @@ from test_streamed_metadata_staged_reads import (  # noqa: F401
     checkpoint, _activate, _deny_pool_opens, _forget_state,
 )
 
-pytestmark = pytest.mark.own_process
-
-
 def _config(checkpoint, extra=None):
     root, _old, _index, manifest = checkpoint
     config = {"model_type": "llama", "hidden_size": 32,
