@@ -8,6 +8,7 @@ AURA double uses the real journal before recording any synthetic measurement.
 from __future__ import annotations
 
 from copy import deepcopy
+from functools import cache
 import json
 from pathlib import Path
 import pickle
@@ -26,13 +27,14 @@ from tests.test_resident_source_decode_audit import _source
 
 
 @pytest.fixture(scope='module')
-def native_checkpoint(tmp_path_factory):
-    return _source(tmp_path_factory.mktemp('native-checkpoint'))[0]
+def build_native_checkpoint(tmp_path_factory):
+    return cache(lambda: _source(tmp_path_factory.mktemp('native-checkpoint'))[0])
 
 
 @pytest.fixture
-def source(tmp_path, native_checkpoint):
-    return copytree(native_checkpoint, tmp_path / native_checkpoint.name)
+def source(tmp_path, build_native_checkpoint):
+    checkpoint = build_native_checkpoint()
+    return copytree(checkpoint, tmp_path / checkpoint.name)
 
 
 def _proof(source, tmp_path):

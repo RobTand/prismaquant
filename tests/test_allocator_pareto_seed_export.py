@@ -321,9 +321,8 @@ def test_allocator_preserves_fixed_fp8_head_with_fixed_nvfp4_mtp(
 
     pareto_path = tmp_path / "pareto.csv"
     layer_config_path = tmp_path / "layer_config.json"
-    from prismaquant import allocator
-
-    allocator.main([
+    subprocess.run([
+        sys.executable, "-m", "prismaquant.allocator",
         "--probe", str(probe_path),
         "--costs", str(cost_path),
         "--model-override", str(model_dir),
@@ -336,7 +335,7 @@ def test_allocator_preserves_fixed_fp8_head_with_fixed_nvfp4_mtp(
         "--bit-precision", "0.1",
         "--layer-config", str(layer_config_path),
         "--pareto-csv", str(pareto_path),
-    ])
+    ], check=True, cwd=Path(__file__).resolve().parents[1])
 
     with open(pareto_path, newline="") as f:
         row = next(csv.DictReader(f))

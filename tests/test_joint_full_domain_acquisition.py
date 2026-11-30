@@ -161,25 +161,18 @@ def test_family_rate_metadata_cannot_rebind_raw_row(joint_payload):
         acquire(payload)
 
 
-def cli(tmp_path, payload, *extra, capsys=None):
+def cli(tmp_path, payload, *extra):
     name, shape = selection(payload)
     cost = tmp_path / "joint.pkl"
     cost.write_bytes(pickle.dumps(payload))
     source = tmp_path / "source.json"
     source.write_text(json.dumps([{"name": name + ".weight", "shape": shape}]))
     out = tmp_path / "requests.json"
-    args = ["--costs", str(cost), "--source-tensors", str(source),
+    args = [sys.executable, "-m", "experiments.tessera_full_domain_acquisition",
+            "--costs", str(cost), "--source-tensors", str(source),
             "--unit", name, "--family", FAMILY, "--max-new-points", "2",
             "--out", str(out), *extra]
-    if capsys is None:
-        command = [sys.executable, "-m", "experiments.tessera_full_domain_acquisition", *args]
-        return subprocess.run(command, capture_output=True, text=True), out, cost
-    with pytest.MonkeyPatch.context() as patch, pytest.raises(SystemExit) as refused:
-        patch.setattr(sys, "path", sys.path.copy())
-        from experiments.tessera_full_domain_acquisition import main
-
-        main(args)
-    return subprocess.CompletedProcess(args, refused.value.code, *capsys.readouterr()), out, cost
+    return subprocess.run(args, capture_output=True, text=True), out, cost
 
 
 def test_actual_joint_cli_smoke_preserves_evidence_and_request_only(joint_payload, tmp_path):
@@ -194,16 +187,16 @@ def test_actual_joint_cli_smoke_preserves_evidence_and_request_only(joint_payloa
     assert result["active_encoder_source_sha256"] is None
 
 
-def test_cli_scalar_journal_does_not_authorize_joint_mode(joint_payload, tmp_path, capsys):
+def test_cli_scalar_journal_does_not_authorize_joint_mode(joint_payload, tmp_path):
     done, out, _ = cli(tmp_path, joint_payload, "--cost-currency", "joint-aura",
-                       "--anchor-parts", str(tmp_path), capsys=capsys)
+                       "--anchor-parts", str(tmp_path))
     assert done.returncode != 0
     assert "not a joint run identity" in done.stderr
     assert not out.exists()
 
 
-def test_cli_default_does_not_silently_select_joint_currency(joint_payload, tmp_path, capsys):
-    done, out, _ = cli(tmp_path, joint_payload, "--anchor-parts", str(tmp_path), capsys=capsys)
+def test_cli_default_does_not_silently_select_joint_currency(joint_payload, tmp_path):
+    done, out, _ = cli(tmp_path, joint_payload, "--anchor-parts", str(tmp_path))
     assert done.returncode != 0
     assert "requires measured scalar render-score" in done.stderr
     assert not out.exists()

@@ -44,14 +44,6 @@ def _load(root, **kwargs):
         expected_kernel_build=kwargs.pop("build", BUILD), **kwargs)
 
 
-@pytest.fixture(scope="module")
-def fixture_allowability():
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("PRISMAQUANT_DEV_MODE", "0")
-        patch.setattr(rung_allowability, "_producer_api", ExternalProducer)
-        return _load(FIXTURE)
-
-
 def _mutate(root, change):
     path = root / FAMILY / "fixture-t8" / "v0001.json"
     table = json.loads(path.read_text())
@@ -65,9 +57,8 @@ def _mutate(root, change):
     (1026, False, "missing_measurement"),
     (1027, False, "unlisted"),
 ])
-def test_fixture_exclusions_join_existing_producer_admission(
-        fixture_allowability, rung, allowed, reason):
-    table = fixture_allowability
+def test_fixture_exclusions_join_existing_producer_admission(publication, rung, allowed, reason):
+    table = _load(publication)
     admission = tessera_lane.rung_admission(f"{FAMILY}_R{rung}", allowability={FAMILY: table},
                                            require_allowability=True)
     assert admission.admits(tessera_menu.MENU_RESEARCH) is allowed
