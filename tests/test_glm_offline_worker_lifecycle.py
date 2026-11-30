@@ -116,17 +116,11 @@ esac
 """
 
 
-def _harness_text():
-    return (HARNESS_HEAD
-            + patcher.WORKER_ID_PATCH
-            + _MIDDLE
-            + patcher.WORKER_ID_TAIL_PATCH
-            + HARNESS_TAIL)
+HARNESS = (HARNESS_HEAD + patcher.WORKER_ID_PATCH + _MIDDLE
+           + patcher.WORKER_ID_TAIL_PATCH + HARNESS_TAIL)
 
 
 def _run(tmp_path, scenario, ending, offline=True):
-    script = tmp_path / "harness.sh"
-    script.write_text(_harness_text())
     env = {
         "PATH": "/usr/bin:/bin",
         "TMP": str(tmp_path),
@@ -135,7 +129,7 @@ def _run(tmp_path, scenario, ending, offline=True):
         "LIVE_CID": CID,
         "OFFLINE_ENTRY": "/opt/glm53/offline_head.py" if offline else "",
     }
-    return subprocess.run(["bash", str(script)], capture_output=True,
+    return subprocess.run(["bash", "-s"], input=HARNESS, capture_output=True,
                           text=True, env=env, timeout=60)
 
 
@@ -152,11 +146,9 @@ def _attempts(tmp_path):
     return _lines(tmp_path, "stop-attempts")
 
 
-def test_the_spliced_harness_is_valid_shell(tmp_path):
+def test_the_spliced_harness_is_valid_shell():
     """If this fails every other test below is testing a syntax error."""
-    script = tmp_path / "harness.sh"
-    script.write_text(_harness_text())
-    check = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    check = subprocess.run(["bash", "-n"], input=HARNESS, capture_output=True, text=True)
     assert check.returncode == 0, check.stderr
 
 

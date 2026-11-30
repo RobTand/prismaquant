@@ -50,13 +50,10 @@ from prismaquant.tessera_serving_runtime_pin import (
 )
 
 
-def _packaged_bytes() -> bytes:
+@pytest.fixture(scope="module")
+def packaged_bytes() -> bytes:
     with as_file(tr.tessera_serving_contract_path()) as path:
         return path.read_bytes()
-
-
-def _packaged_contract() -> dict:
-    return json.loads(_packaged_bytes())
 
 
 # ---------------------------------------------------------------------------
@@ -104,14 +101,13 @@ def test_v10_joins_every_set_v9_is_in():
 # ---------------------------------------------------------------------------
 # The packaged contract, at the pinned digest
 # ---------------------------------------------------------------------------
-def test_the_packaged_contract_has_the_pinned_digest():
+def test_the_packaged_contract_has_the_pinned_digest(packaged_bytes):
     """The active pin uses v12; historical v10 refusal cases remain below."""
-    raw = _packaged_bytes()
-    assert (hashlib.sha256(raw).hexdigest()
+    assert (hashlib.sha256(packaged_bytes).hexdigest()
             == TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256), (
         "the installed Tessera is not the pinned one; install the pinned "
         "commit rather than relaxing this check")
-    payload = json.loads(raw)
+    payload = json.loads(packaged_bytes)
     assert (payload["lane_eligibility"]["schema"]
             == lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V12)
 
@@ -184,7 +180,7 @@ def test_a_declared_platform_with_no_cell_is_still_a_refusal_to_claim():
 # ---------------------------------------------------------------------------
 # The refusal that stood before this change -- the designed fail-closed
 # ---------------------------------------------------------------------------
-def test_a_v9_closed_eligibility_reader_refuses_a_v10_table(monkeypatch):
+def test_a_v9_closed_eligibility_reader_refuses_a_v10_table(monkeypatch, packaged_bytes):
     """By NAME, not by a missing field.  The whole point of a versioned schema.
 
     The sets are restored to their pre-v10 value and the installed table is
@@ -196,7 +192,7 @@ def test_a_v9_closed_eligibility_reader_refuses_a_v10_table(monkeypatch):
         lane.LANE_ELIGIBILITY_SCHEMAS - {lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V10,
                                          lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V11})
     monkeypatch.setattr(lane, "LANE_ELIGIBILITY_SCHEMAS", pre_527)
-    payload = _packaged_contract()
+    payload = json.loads(packaged_bytes)
     payload["lane_eligibility"]["schema"] = lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V10
     with pytest.raises(lane.LaneEligibilityError) as excinfo:
         lane._parse_table(
@@ -207,13 +203,13 @@ def test_a_v9_closed_eligibility_reader_refuses_a_v10_table(monkeypatch):
     assert "schema must be one of" in message
 
 
-def test_a_v9_closed_contract_reader_refuses_a_v10_table(monkeypatch, tmp_path):
+def test_a_v9_closed_contract_reader_refuses_a_v10_table(monkeypatch, tmp_path, packaged_bytes):
     """The second reader, refusing the same bytes for the same reason."""
     pre_527 = frozenset(
         contract.TESSERA_LANE_SCHEMAS - {lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V10,
                                        lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V11})
     monkeypatch.setattr(contract, "TESSERA_LANE_SCHEMAS", pre_527)
-    payload = _packaged_contract()
+    payload = json.loads(packaged_bytes)
     payload["lane_eligibility"]["schema"] = lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V10
     raw = json.dumps(payload).encode()
     path = tmp_path / "runtime_contract.json"

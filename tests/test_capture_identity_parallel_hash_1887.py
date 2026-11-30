@@ -8,6 +8,7 @@ the serial loop raised first.
 """
 from __future__ import annotations
 
+from concurrent import futures
 import hashlib
 import importlib.metadata
 import json
@@ -25,16 +26,16 @@ from prismaquant import io_engine
 SHARDS = ("model-00001.safetensors", "model-00002.safetensors",
           "model-00003.safetensors", "model-00004.safetensors")
 GiB = 1024**3
+TRANSFORMERS_VERSION = importlib.metadata.version("transformers")
 
 
 def _canonical():
-    version = importlib.metadata.version("transformers")
     return dict(model_load_contract=dict(schema="prismaquant.pretrained_initialization.v1",
                                          scope="checkpoint_missing_state", status="completed",
-                                         transformers_version=version),
+                                         transformers_version=TRANSFORMERS_VERSION),
                 attention_implementation="eager",
                 capture_runtime=dict(torch=torch.__version__, cuda=torch.version.cuda,
-                                     transformers=version))
+                                     transformers=TRANSFORMERS_VERSION))
 
 
 def _source(tmp_path, *, producer_source=None, shard_bytes=64 * 1024):
@@ -65,12 +66,7 @@ def _plain(path):
 
 @pytest.fixture
 def engine(monkeypatch):
-    """A fresh IO engine one worker per source file, whatever this runner's CPU set.
-
-    Width is the engine's to decide in production (the CPU affinity). A fixed
-    width here keeps the overlap proof the same on a 2-CPU row and a 20-CPU
-    one; ``capture_identity`` reads ``io_engine.ENGINE`` when it is called.
-    """
+    """Give each source file a worker regardless of CPU affinity."""
     fresh = io_engine.IOEngine()
     fresh.width = len(SHARDS) + 1
     monkeypatch.setattr(io_engine, "ENGINE", fresh)
@@ -119,33 +115,50 @@ def test_capture_identity_digests_are_the_serial_full_file_digests(tmp_path):
         assert events.count(f"after_capture_hash:{name}") == 2
 
 
-def test_the_first_error_raised_is_the_serial_loops_and_no_hash_outlives_it(tmp_path, monkeypatch):
+def test_the_first_error_raised_is_the_serial_loops_and_no_hash_outlives_it(
+        tmp_path, monkeypatch, engine):
     """Two files fail; the later-named one fails first. The earlier name is raised."""
     _, census = _source(tmp_path)
-    real = cc.sha256
-    active = []
-    lock = threading.Lock()
+    real, submit, wait = cc.sha256, engine.submit, futures.wait
+    hashes = []
+    later_done, reading, release = (threading.Event() for _ in range(3))
+    later_error = RuntimeError(f"bad {SHARDS[3]}")
+
+    def publish(done):
+        if not done.cancelled() and done.exception() is later_error:
+            later_done.set()
+
+    def submit_hash(call):
+        future = submit(call)
+        hashes.append(future)
+        future.add_done_callback(publish)
+        return future
+
+    def drain(pending):
+        release.set()
+        return wait(pending)
 
     def failing(path, **kwargs):
         name = Path(path).name
-        with lock:
-            active.append(name)
-        try:
-            if name == SHARDS[3]:
-                raise RuntimeError(f"bad {name}")
-            if name == SHARDS[1]:
-                time.sleep(0.3)
-                raise RuntimeError(f"bad {name}")
-            time.sleep(0.1)
-            return real(path, **kwargs)
-        finally:
-            with lock:
-                active.remove(name)
+        if name == SHARDS[3]:
+            raise later_error
+        if name == SHARDS[1]:
+            assert later_done.wait(20) and reading.wait(20)
+            raise RuntimeError(f"bad {name}")
+        if name == SHARDS[2]:
+            reading.set()
+            assert release.wait(20)
+        return real(path, **kwargs)
 
+    monkeypatch.setattr(engine, "submit", submit_hash)
+    monkeypatch.setattr(futures, "wait", drain)
     monkeypatch.setattr(cc, "sha256", failing)
-    with pytest.raises(RuntimeError, match=f"^bad {SHARDS[1]}$"):
-        _identity(census)
-    assert active == []
+    try:
+        with pytest.raises(RuntimeError, match=f"^bad {SHARDS[1]}$"):
+            _identity(census)
+        assert all(future.done() for future in hashes)
+    finally:
+        release.set()
 
 
 def test_a_file_changed_while_it_is_hashed_still_refuses(tmp_path):
