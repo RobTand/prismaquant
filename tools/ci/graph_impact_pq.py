@@ -282,7 +282,15 @@ def snapshot_at(root, revision, *, legacy=True):
     if not directory:
         return archived_snapshot(root, tree, legacy=legacy)
     cache = build.SourceCache(directory)
-    key = json.dumps([SNAPSHOT_SCHEMA, tree, cache.tool_hash, cache.interpreter_hash,
+    if cache.directory is None:
+        return archived_snapshot(root, tree, legacy=legacy)
+    attributes = root / git(root, 'rev-parse', '--git-path', 'info/attributes')
+    paths = {__file__, build.__file__, duplication_inventory.__file__}
+    paths.update(source for name, module in sys.modules.copy().items()
+                 if name.startswith('tools.ci.') and (source := getattr(module, '__file__', None)))
+    analyzers = sorted((str(path), file_sha256hex(path)) for path in {Path(p).resolve() for p in paths})
+    key = json.dumps([SNAPSHOT_SCHEMA, tree, cache.tool_hash, cache.interpreter_hash, analyzers,
+                      file_sha256hex(attributes) if attributes.is_file() else None,
                       sys.platform, platform.machine(), locale.getpreferredencoding(False)]).encode()
     entry = cache.directory / ('snapshot-' + bytes_sha256hex(key))
     try:
@@ -292,11 +300,14 @@ def snapshot_at(root, revision, *, legacy=True):
             if isinstance(live, dict) and isinstance(live.get('reach'), dict) and (
                     {'recorded_baseline', 'recorded_allowlist', 'recorded_inputs'} <= live.keys()):
                 return live
-    except (EOFError, OSError, ValueError):
+    except (EOFError, OSError, ValueError, TypeError):
         pass
     live = archived_snapshot(root, tree, legacy=legacy)
     payload = marshal.dumps(live)
-    cache.write(entry, b'\n'.join((key, bytes_sha256hex(payload).encode(), payload)))
+    try:
+        cache.write(entry, b'\n'.join((key, bytes_sha256hex(payload).encode(), payload)))
+    except OSError:
+        pass
     return live
 
 
@@ -319,7 +330,7 @@ def main(argv=None, *, check_generated=None):
     # Main CI writes the head with --base HEAD to populate the cache for PRs.
     archived_head = args.head
     if (args.write == 'head' and args.base == 'HEAD' and not args.head and check_generated is None
-            and os.environ.get('GRAPH_IMPACT_CACHE') and not git(args.root, 'status', '--porcelain', '-uno')):
+            and os.environ.get('GRAPH_IMPACT_CACHE') and not git(args.root, 'status', '--porcelain')):
         archived_head = base_sha
     snapshots = {'base': lambda: snapshot_at(args.root, base_sha) if base_sha else None,
                  'head': lambda: snapshot_at(args.root, archived_head) if archived_head else load_snapshot(args.root)}

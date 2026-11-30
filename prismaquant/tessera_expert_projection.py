@@ -823,28 +823,49 @@ def select_priced_unit_upgrades(costs: Mapping[str, Mapping[str, Any]],
                 yield ((dloss - base_dloss) / delta, unit, fmt), delta, (dloss, wire)
 
     remaining = spend_cap
-    queue = []
     picks: dict[str, str] = {}
     eligible_rows = 0
+    if (all(type(unit) is str for unit in current)
+            and all(isinstance(rows := costs[unit], Mapping) and all(type(fmt) is str for fmt in rows)
+                    for unit in current)):
+        queue = []
 
-    def enqueue(candidates):
-        best = min((offer for offer in candidates if offer[1] <= remaining), default=None)
-        if best is not None:
-            heappush(queue, best)
+        def enqueue(candidates):
+            best = min((offer for offer in candidates if offer[1] <= remaining), default=None)
+            if best is not None:
+                heappush(queue, best)
 
-    for unit, price in current.items():
-        candidates = list(offers(unit, assignment[unit], price))
-        eligible_rows += len(candidates)
-        enqueue(candidates)
+        for unit, price in current.items():
+            candidates = list(offers(unit, assignment[unit], price))
+            eligible_rows += len(candidates)
+            enqueue(candidates)
 
-    # An offer stays best for its unit until that unit moves or the offer no longer fits.
-    while queue:
-        (_, unit, fmt), delta, price = heappop(queue)
-        if delta <= remaining:
+        # An offer stays best for its unit until that unit moves or the offer no longer fits.
+        while queue:
+            (_, unit, fmt), delta, price = heappop(queue)
+            if delta <= remaining:
+                remaining -= delta
+                picks[unit] = fmt
+                current[unit] = price
+            enqueue(offers(unit, picks.get(unit, assignment[unit]), current[unit]))
+    else:
+        current_fmt = {unit: assignment[unit] for unit in current}
+        first_scan = True
+        while True:
+            best = None
+            for unit, price in current.items():
+                for offer in offers(unit, current_fmt[unit], price):
+                    if first_scan:
+                        eligible_rows += 1
+                    if offer[1] <= remaining and (best is None or offer[0] < best[0]):
+                        best = offer
+            if best is None:
+                break
+            (_, unit, fmt), delta, price = best
             remaining -= delta
-            picks[unit] = fmt
+            picks[unit] = current_fmt[unit] = fmt
             current[unit] = price
-        enqueue(offers(unit, picks.get(unit, assignment[unit]), current[unit]))
+            first_scan = False
 
     record = {
         "schema": "prismaquant.priced_unit_upgrades.v1",

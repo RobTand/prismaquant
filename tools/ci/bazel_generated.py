@@ -25,7 +25,7 @@ def check_generated(*, root=ROOT, build_check=None):
             try:
                 build_check()
             except SystemExit as error:
-                failures.append(f'$ {shlex.join(command)}\n{error}')
+                failures.append(f'$ {shlex.join(command)}\n{error}\n')
         else:
             result = subprocess.run(command, cwd=root, capture_output=True, text=True)
             if result.returncode:

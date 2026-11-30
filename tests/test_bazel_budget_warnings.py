@@ -82,7 +82,7 @@ def test_budget_policy_preserves_real_verdict_and_executes_once(tmp_path, monkey
         assert not (outputs / 'inventory.json').exists()
 
 
-def run_bazel_test(root, source, *, plugin='', publish=True, args=()):
+def run_bazel_test(root, source, *, plugin='', publish=True, args=(), cpu_check=False):
     write_budget(root, 10)
     (root / 'test_example.py').write_text(source)
     if plugin:
@@ -95,6 +95,8 @@ def run_bazel_test(root, source, *, plugin='', publish=True, args=()):
     env = {'PATH': os.environ['PATH'], 'HOME': str(root), 'TEST_TMPDIR': str(private),
            'XML_OUTPUT_FILE': str(junit), 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1',
            'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1'}
+    if cpu_check:
+        env['TL3B_CPU_CHECK'] = '1'
     if publish:
         env['TEST_UNDECLARED_OUTPUTS_DIR'] = str(outputs)
     run = subprocess.run([sys.executable, str(SPEC.origin), 'test_example.py',
@@ -115,6 +117,8 @@ def test_tl3b_outcomes_preserve_passing_inventory_and_junit(tmp_path):
         "outcomes": {"test_example.py::test_pass": "pass"},
         "reasons": [],
         "torch_import_phase": "none",
+        "session_complete": true,
+        "cpu_check": false,
         "exit_code": 0
     }''')
     node = 'test_example.py::test_pass'
@@ -126,7 +130,13 @@ def test_tl3b_outcomes_preserve_passing_inventory_and_junit(tmp_path):
     assert [child.tag for child in case] == ['properties']
 
 
-def test_tl3b_outcomes_keep_failures_and_device_skips_distinct(tmp_path):
+@pytest.mark.parametrize('mode', ['default', 'env', 'flag'])
+def test_tl3b_outcomes_keep_failures_and_device_skips_distinct(tmp_path, mode):
+    cpu_check = mode != 'default'
+    plugin = '''
+def pytest_addoption(parser):
+    parser.addoption('--cpu-check', action='store_true')
+'''
     run, outputs, junit = run_bazel_test(tmp_path, r'''
 from unittest import SkipTest
 import pytest
@@ -172,25 +182,41 @@ def test_teardown(broken_teardown):
 @pytest.mark.xfail(reason='known failure')
 def test_xfail():
     raise RuntimeError('expected error')
-''')
+
+@pytest.mark.xfail(reason='now passes')
+def test_xpass():
+    pass
+
+@pytest.mark.xfail(reason='strict reason', strict=True)
+def test_strict_xpass():
+    pass
+''', plugin=plugin, cpu_check=mode == 'env', args=('--cpu-check',) if mode == 'flag' else ())
     assert run.returncode == 1, run.stdout + run.stderr
     sidecar = json.loads((outputs / 'tl3b_outcomes.json').read_text())
     assert sidecar['exit_code'] == 1
+    assert sidecar['session_complete'] is True
+    assert sidecar['cpu_check'] is cpu_check
+    gpu_skip = 'gpu-skip' if cpu_check else 'skip'
     prefix = 'test_example.py::'
     assert sidecar['outcomes'] == {
         prefix + 'test_assert[with space]': 'fail', prefix + 'test_pytest_fail': 'fail',
-        prefix + 'test_runtime': 'error', prefix + 'test_gpu_one': 'gpu-skip',
-        prefix + 'test_gpu_two': 'gpu-skip', prefix + 'test_skip': 'skip',
-        prefix + 'test_setup': 'error', prefix + 'test_teardown': 'error', prefix + 'test_xfail': 'skip'}
+        prefix + 'test_runtime': 'error', prefix + 'test_gpu_one': gpu_skip,
+        prefix + 'test_gpu_two': gpu_skip, prefix + 'test_skip': 'skip',
+        prefix + 'test_setup': 'error', prefix + 'test_teardown': 'error' if cpu_check else 'skip',
+        prefix + 'test_xfail': 'skip', prefix + 'test_xpass': 'pass', prefix + 'test_strict_xpass': 'pass'}
     reasons = {(node.removeprefix(prefix), phase): (outcome, reason)
                for node, phase, outcome, reason in sidecar['reasons']}
     assert set(reasons) == {
         ('test_assert[with space]', 'call'), ('test_pytest_fail', 'call'), ('test_runtime', 'call'),
         ('test_gpu_one', 'setup'), ('test_gpu_two', 'setup'), ('test_skip', 'call'),
-        ('test_setup', 'setup'), ('test_teardown', 'call'), ('test_teardown', 'teardown'), ('test_xfail', 'call')}
-    assert reasons['test_runtime', 'call'] == ('error', 'RuntimeError: runtime error')
-    assert reasons['test_gpu_two', 'setup'] == ('gpu-skip', 'Skipped: device unavailable')
+        ('test_setup', 'setup'), ('test_teardown', 'call'), ('test_teardown', 'teardown'), ('test_xfail', 'call'),
+        ('test_xpass', 'call'), ('test_strict_xpass', 'call')}
+    assert reasons['test_runtime', 'call'] == ('failed', 'RuntimeError: runtime error')
+    assert reasons['test_gpu_two', 'setup'] == ('skipped', 'Skipped: device unavailable')
     assert reasons['test_teardown', 'teardown'] == ('error', 'RuntimeError: teardown error')
+    assert reasons['test_xfail', 'call'][0] == 'xfailed'
+    assert reasons['test_xpass', 'call'] == ('xpassed', 'now passes')
+    assert reasons['test_strict_xpass', 'call'] == ('failed', '[XPASS(strict)] strict reason')
     assert not (outputs / 'inventory.json').exists()
     legacy = runner.outcomes(junit)
     assert legacy[prefix + 'test_assert[with space]'] == legacy[prefix + 'test_runtime'] == 'failed'
@@ -206,6 +232,7 @@ def test_tl3b_outcomes_record_collection_errors(tmp_path):
     path = 'test_example.py'
     node = path + '::<collection>'
     assert sidecar['exit_code'] == 2
+    assert sidecar['session_complete'] is False
     assert sidecar['outcomes'] == {node: 'error'}
     assert sidecar['reasons'] == [[node, 'collect', 'error', 'RuntimeError: collection error']]
     assert sidecar['durations']['files'][path]['cases'] == 0
@@ -223,8 +250,31 @@ def test_tl3b_outcomes_keep_raw_empty_run_exit_code(tmp_path, args, raw_rc, runn
     assert run.returncode == runner_rc, run.stdout + run.stderr
     sidecar = json.loads((outputs / 'tl3b_outcomes.json').read_text())
     assert sidecar['exit_code'] == raw_rc
+    assert sidecar['session_complete'] is (raw_rc == 5)
+    assert sidecar['assertion_fidelity'] == ('tl3b_native' if raw_rc == 5 else 'incomplete')
     assert sidecar['outcomes'] == {}
     assert (outputs / 'inventory.json').exists() == (runner_rc == 0)
+
+
+def test_tl3b_outcomes_reject_partial_session(tmp_path):
+    source = 'def test_first(): assert False\ndef test_second(): pass\n'
+    run, outputs, _ = run_bazel_test(tmp_path, source, args=('-x',))
+    assert run.returncode == 1, run.stdout + run.stderr
+    sidecar = json.loads((outputs / 'tl3b_outcomes.json').read_text())
+    assert sidecar['outcomes'] == {'test_example.py::test_first': 'fail'}
+    assert sidecar['session_complete'] is False
+
+
+@pytest.mark.parametrize('snapshot_bytes', [None, b'{', b'\xff', b'{"session_complete": true}'])
+def test_tl3b_outcomes_require_complete_snapshot_and_accepted_exit(tmp_path, snapshot_bytes):
+    snapshot = tmp_path / 'snapshot.json'
+    if snapshot_bytes is not None:
+        snapshot.write_bytes(snapshot_bytes)
+    readable = snapshot_bytes == b'{"session_complete": true}'
+    runner.publish_tl3b_outcomes(tmp_path, snapshot, 2 if readable else 0)
+    sidecar = json.loads((tmp_path / 'tl3b_outcomes.json').read_text())
+    assert sidecar['assertion_fidelity'] == ('tl3b_native' if readable else 'incomplete')
+    assert sidecar['session_complete'] is False
 
 
 def test_tl3b_outcomes_sum_each_phase_and_rank_cases(tmp_path):
@@ -285,4 +335,4 @@ def test_skip(case):
     assert len(sidecar['durations']['slowest_cases']) == 20
     assert len(sidecar['reasons']) == 100
     for _, phase, outcome, reason in sidecar['reasons']:
-        assert (phase, outcome, reason) == ('call', 'skip', 'Skipped: ' + 'x' * 503)
+        assert (phase, outcome, reason) == ('call', 'skipped', 'Skipped: ' + 'x' * 503)
