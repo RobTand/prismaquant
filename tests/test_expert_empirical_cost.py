@@ -12,6 +12,7 @@ import types
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from prismaquant.expert_empirical_cost import (
     backfill_missing_from_base,
@@ -19,20 +20,70 @@ from prismaquant.expert_empirical_cost import (
     merge_cost_payloads,
 )
 
-from test_packed_expert_cross_domain_gate import TinyLM
+
+@pytest.fixture(autouse=True)
+def _restore_cpu_rng():
+    with torch.random.fork_rng(devices=[]):
+        yield
+
+
+class _TinyRouter(nn.Module):
+    top_k = 1
+
+    def __init__(self, num_experts: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(num_experts, 16))
+
+    def forward(self, hidden_states):
+        logits = F.linear(hidden_states, self.weight)
+        scores, indices = torch.softmax(logits.float(), dim=-1).topk(1, dim=-1)
+        scores = scores / scores.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        return logits, scores.to(hidden_states.dtype), indices
+
+
+class _TinyPackedExperts(nn.Module):
+    act_fn = staticmethod(F.silu)
+
+    def __init__(self, num_experts: int):
+        super().__init__()
+        self.num_experts = num_experts
+        self.gate_up_proj = nn.Parameter(torch.randn(num_experts, 32, 16))
+        self.down_proj = nn.Parameter(torch.randn(num_experts, 16, 16))
+
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        final = torch.zeros_like(hidden_states)
+        with torch.no_grad():
+            mask = F.one_hot(top_k_index, num_classes=self.num_experts).permute(2, 1, 0)
+            hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
+        for expert in hit.flatten():
+            pos, tok = torch.where(mask[expert])
+            gate, up = F.linear(hidden_states[tok], self.gate_up_proj[expert]).chunk(2, dim=-1)
+            cur = F.linear(self.act_fn(gate) * up, self.down_proj[expert])
+            cur = cur * top_k_weights[tok, pos, None]
+            final.index_add_(0, tok, cur.to(final.dtype))
+        return final
 
 
 class TinyCausal(nn.Module):
-    """TinyLM + head so the KL harness sees ``.logits``."""
+    """Tiny routed model with the packed expert names used by the KL harness."""
 
-    def __init__(self, vocab: int = 32, hidden: int = 16):
+    def __init__(self, vocab: int = 32, hidden: int = 16, *, num_experts: int = 2):
         super().__init__()
-        self.inner = TinyLM(vocab=vocab, hidden=hidden)
+        self.inner = nn.Module()
+        self.inner.embed = nn.Embedding(vocab, hidden)
+        self.inner.mlp = nn.Module()
+        self.inner.mlp.gate = _TinyRouter(2)
+        self.inner.mlp.experts = _TinyPackedExperts(2)
         self.head = nn.Linear(hidden, vocab, bias=False)
         self.vocab = vocab
+        if num_experts != 2:
+            self.inner.mlp.gate = _TinyRouter(num_experts)
+            self.inner.mlp.experts = _TinyPackedExperts(num_experts)
 
     def forward(self, input_ids: torch.Tensor, use_cache: bool = False):
-        h = self.inner(input_ids)
+        h = self.inner.embed(input_ids).reshape(-1, self.inner.embed.embedding_dim)
+        _, weights, indices = self.inner.mlp.gate(h)
+        h = self.inner.mlp.experts(h, indices, weights)
         logits = self.head(h).reshape(input_ids.shape[0], -1, self.vocab)
         return types.SimpleNamespace(logits=logits)
 
@@ -52,7 +103,7 @@ def test_expert_resume_refuses_a_missing_checkpoint_directory_before_output(tmp_
 
 
 def test_measure_unit_costs_on_tiny_packed_moe():
-    torch.manual_seed(7)
+    torch.random.default_generator.manual_seed(7)
     model = TinyCausal().eval()
     calib = torch.randint(0, 32, (2, 24))
     before = {
@@ -148,7 +199,7 @@ class _Dsv4PerExpertCausal(nn.Module):
 def test_measure_unit_costs_on_dsv4_unpacked_expert_linears():
     from prismaquant.model_profiles.deepseek_v4 import DeepseekV4Profile
 
-    torch.manual_seed(19)
+    torch.random.default_generator.manual_seed(19)
     model = _Dsv4PerExpertCausal().eval()
     calib = torch.randint(0, 32, (2, 12))
     expert_names = {
@@ -196,7 +247,7 @@ def test_dsv4_unpacked_expert_cost_refuses_a_retired_codebook_rung():
     from prismaquant import format_registry as fr
     from prismaquant.model_profiles.deepseek_v4 import DeepseekV4Profile
 
-    torch.manual_seed(23)
+    torch.random.default_generator.manual_seed(23)
     model = _Dsv4PerExpertCausal().eval()
     calib = torch.randint(0, 32, (1, 8))
 
@@ -256,19 +307,14 @@ def test_merge_and_backfill():
 def _spread_expert_model(num_experts: int = 16):
     """TinyCausal with ``num_experts`` experts and a 4x per-expert magnitude
     spread (a chunk-shared NVFP4 global visibly distorts the small ones)."""
-    from test_packed_expert_cross_domain_gate import (
-        TinyPackedExperts,
-        TinyRouter,
-    )
-
-    model = TinyCausal().eval()
-    model.inner.mlp.gate = TinyRouter(hidden_size=16, num_experts=num_experts)
-    model.inner.mlp.experts = TinyPackedExperts(num_experts=num_experts)
+    model = TinyCausal(num_experts=num_experts).eval()
+    experts = model.inner.mlp.experts
+    scales = experts.gate_up_proj.new_tensor(
+        [1.0 + 3.0 * e / (num_experts - 1) for e in range(num_experts)]
+    ).reshape(-1, 1, 1)
     with torch.no_grad():
-        for e in range(num_experts):
-            scale = 1.0 + 3.0 * e / (num_experts - 1)
-            model.inner.mlp.experts.gate_up_proj[e] *= scale
-            model.inner.mlp.experts.down_proj[e] *= scale
+        experts.gate_up_proj.mul_(scales)
+        experts.down_proj.mul_(scales)
     return model
 
 
@@ -279,7 +325,7 @@ def test_nvfp4_unit_kl_is_expert_chunk_invariant():
         _unit_kl,
     )
 
-    torch.manual_seed(3)
+    torch.random.default_generator.manual_seed(3)
     model = _spread_expert_model(16)
     mod = model.inner.mlp.experts
     pnames = ["gate_up_proj", "down_proj"]
@@ -316,7 +362,7 @@ def test_fp8_weight_qdq_is_chunk_invariant_on_packed_tensors():
         _unit_kl,
     )
 
-    torch.manual_seed(4)
+    torch.random.default_generator.manual_seed(4)
     spec = fr.get_format("FP8_E4M3")
     w = torch.randn(16, 8, 16)
     w *= torch.linspace(1.0, 4.0, 16).view(-1, 1, 1)
@@ -342,15 +388,8 @@ def test_fp8_weight_qdq_is_chunk_invariant_on_packed_tensors():
 # Expert sampling + ladder generalization (encode-speed workstream 2026-07-19)
 # --------------------------------------------------------------------------- #
 def _wide_moe(num_experts: int = 8, seed: int = 11) -> "TinyCausal":
-    from test_packed_expert_cross_domain_gate import (
-        TinyPackedExperts,
-        TinyRouter,
-    )
-    torch.manual_seed(seed)
-    model = TinyCausal().eval()
-    model.inner.mlp.gate = TinyRouter(hidden_size=16, num_experts=num_experts)
-    model.inner.mlp.experts = TinyPackedExperts(num_experts=num_experts)
-    return model
+    torch.random.default_generator.manual_seed(seed)
+    return TinyCausal(num_experts=num_experts).eval()
 
 
 def test_expert_sampling_restores_and_annotates():

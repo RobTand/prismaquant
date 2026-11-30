@@ -20,15 +20,21 @@ fails here rather than on the fleet.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
+import struct
+from types import SimpleNamespace
 
 import pytest
 
 from prismaquant import tessera_export_lane as export
 from prismaquant import tessera_plan_writer as writer
-from test_tessera_export_projection import _hessian_block, _isolate_other_gates
-from test_tessera_pin_v38_scope import NEW_IMAGE, _Target
+from prismaquant import tessera_serving_runtime_pin as pin
+from prismaquant.tessera_serving_scope import ServingTarget
 
+IMAGE = ("localhost/prismaquant/spark-vllm-nccl230@sha256:"
+         "f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5")
+TARGET = ServingTarget("sm_121", IMAGE, "eager", "resident")
 LAYER = "model.language_model.layers.43"
 EXPERT = f"{LAYER}.mlp.experts.0"
 #: Source shapes of GLM-5.3-Flash's layer-43 routed expert 0.
@@ -42,10 +48,18 @@ PICK = "TESSERA_E4M3_K1_R896"
 ALLOCATOR_BF16 = {"bits": 16, "data_type": "float", "group_size": None}
 
 
-def _glm_case(tmp_path, *, visual_entry=ALLOCATOR_BF16):
-    import torch
-    from safetensors.torch import save_file
+@pytest.fixture(autouse=True)
+def _isolate_other_gates(monkeypatch):
+    monkeypatch.setattr(export, "require_declared_structure", lambda model: "routed_moe")
+    monkeypatch.setattr(export, "require_executes_derived_from_contract", tuple)
+    monkeypatch.setattr(export, "require_producer_tools", tuple)
+    monkeypatch.setattr(export, "require_producer_repo_is_pinned", tuple)
+    monkeypatch.setattr(export, "require_release_pin", lambda: None)
+    monkeypatch.setattr(pin, "load_tessera_serving_runtime_pin", lambda: SimpleNamespace(
+        version="fixture", commit="f" * 40, serving_source_sha256=None))
 
+
+def _glm_case(tmp_path, *, visual_entry=None):
     model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text(json.dumps({
@@ -57,20 +71,33 @@ def _glm_case(tmp_path, *, visual_entry=ALLOCATOR_BF16):
                         "moe_intermediate_size": 2048, "num_hidden_layers": 45,
                         "num_nextn_predict_layers": 1},
     }))
-    tensors = {name + ".weight": torch.zeros(shape, dtype=torch.bfloat16)
-               for name, shape in {**ROUTED, BODY_BF16: (256, 256), VISUAL: (64, 64)}.items()}
-    save_file(tensors, str(model / "model.safetensors"))
-    target = _Target().as_dict()
+    header, offset = {}, 0
+    for name, shape in {**ROUTED, BODY_BF16: (256, 256), VISUAL: (64, 64)}.items():
+        end = offset + 2 * math.prod(shape)
+        header[name + ".weight"] = {"dtype": "BF16", "shape": shape,
+                                    "data_offsets": [offset, end]}
+        offset = end
+    encoded = json.dumps(header).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    with (model / "model.safetensors").open("wb") as shard:
+        shard.write(struct.pack("<Q", len(encoded)) + encoded)
+        shard.truncate(shard.tell() + offset)
+    target = TARGET.as_dict()
     payload = {name: {"data_type": "tessera", "bits": 4, "tessera_format": PICK}
                for name in ROUTED}
     payload[BODY_BF16] = dict(ALLOCATOR_BF16)
-    payload[VISUAL] = visual_entry
+    payload[VISUAL] = dict(ALLOCATOR_BF16) if visual_entry is None else visual_entry
     payload["__prismaquant__"] = {
         "tessera_serving_scope": {
             "target": target,
             "by_unit": {name: {**target, "structure": "routed_moe"} for name in ROUTED},
         },
-        "tessera_hessian": _hessian_block(),
+        "tessera_hessian": {
+            "supplied": False, "identity_schema": "modern", "text_sha": "b" * 64,
+            "token_count": 4096, "kwarg": ["ldl", "refit_metric"],
+            "text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64, "fit_tokens": 4096,
+            "stamped_rows": 7, "legacy_rows": 0, "unstamped_rows": 0,
+        },
     }
     assignment = tmp_path / "layer_config.json"
     assignment.write_text(json.dumps(payload))
@@ -81,15 +108,14 @@ def _preflight(model, assignment, tmp_path):
     return export.main([
         "--model", str(model), "--assignment", str(assignment),
         "--write-build-json", str(tmp_path / "build.json"),
-        "--tessera-platform", "sm_121", "--tessera-runtime-image", NEW_IMAGE,
+        "--tessera-platform", "sm_121", "--tessera-runtime-image", IMAGE,
         "--tessera-execution-mode", "eager", "--tessera-residency", "resident",
     ])
 
 
-def test_glm_source_units_pass_preflight_and_the_pinned_translator(tmp_path, monkeypatch):
+def test_glm_source_units_pass_preflight_and_the_pinned_translator(tmp_path):
     # Translation is owned by PrismaQuant; the serving package supplies the
     # supported classification surface, not a private experiment checkout.
-    _isolate_other_gates(monkeypatch)
     model, assignment = _glm_case(tmp_path)
     original = assignment.read_bytes()
 
@@ -114,11 +140,10 @@ def test_glm_source_units_pass_preflight_and_the_pinned_translator(tmp_path, mon
     assert VISUAL + ".weight" not in plan
 
 
-def test_a_quantised_choice_outside_the_text_graph_is_refused(tmp_path, monkeypatch):
+def test_a_quantised_choice_outside_the_text_graph_is_refused(tmp_path):
     """The exporter writes the vision tower at source precision; a priced
     non-BF16 choice there would not be the written one."""
-    _isolate_other_gates(monkeypatch)
     model, assignment = _glm_case(tmp_path, visual_entry={"bits": 8, "data_type": "fp8_e4m3",
                                                           "group_size": 0})
     with pytest.raises(export.TesseraExportLaneError, match="outside the text graph"):
-        export.preflight(model, target=_Target(), assignment_path=assignment)
+        export.preflight(model, target=TARGET, assignment_path=assignment)

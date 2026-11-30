@@ -155,17 +155,18 @@ def _main_fixture(tmp_path, *, fixed_ms=0.0, units=("model.layers.0.self_attn.o_
         "content_sha256": canonical_json_sha256(source_content, where="synthetic CLI fixture"),
         **source_content}
     arithmetic = arithmetic_identity(torch.float32)
+    probe = {"schema": "prismaquant.joint_aura.probes.v2", "seed_base": 0,
+             "n_probes": 3, "calibration_sha256": "c" * 64,
+             "producer_source_sha256": "d" * 64, "source_model": source_model,
+             "distribution": "rademacher", "normalization": "global_kl_fisher",
+             "temperature": 1.0, "arithmetic": arithmetic}
+    probe_sha = joint_identity_sha256(probe)
     rows_by_unit = {}
     for unit in units:
         rows = {}
         for fmt, (loss, _milliseconds) in menu.items():
-            probe = {"schema": "prismaquant.joint_aura.probes.v2", "seed_base": 0,
-                     "n_probes": 3, "calibration_sha256": "c" * 64,
-                     "producer_source_sha256": "d" * 64, "source_model": source_model,
-                     "distribution": "rademacher", "normalization": "global_kl_fisher",
-                     "temperature": 1.0, "arithmetic": arithmetic}
             operator = {"schema": "prismaquant.joint_aura.operator.v2", "qname": unit,
-                        "format": fmt, "probe_identity_sha256": joint_identity_sha256(probe),
+                        "format": fmt, "probe_identity_sha256": probe_sha,
                         "source_weight": {"content_sha256": "a" * 64, "shape": list(shape),
                                           "dtype": "torch.float32", "logical_bytes": n_params * 4},
                         "rendered_weight": {"content_sha256": "b" * 64, "shape": list(shape),
@@ -173,11 +174,11 @@ def _main_fixture(tmp_path, *, fixed_ms=0.0, units=("model.layers.0.self_attn.o_
                         "activation": activation_identity(allocator.fr.get_format(fmt),
                                                           activation_max_abs or {}, unit),
                         "arithmetic": arithmetic}
-            rows[fmt] = make_joint_aura_entry(operator_identity=operator, probe_identity=probe,
-                signed_components=[dict(weight=math.sqrt(2 * loss), activation=0.0,
-                                        mixed=0.0, total=math.sqrt(2 * loss)) for _ in range(3)])
+            signed = math.sqrt(2 * loss)
+            rows[fmt] = make_joint_aura_entry(operator_identity=operator, probe_identity=probe.copy(),
+                signed_components=[dict(weight=signed, activation=0.0, mixed=0.0, total=signed)
+                                   for _ in range(3)])
         rows_by_unit[unit] = rows
-    rows = rows_by_unit[name]
     probe_path, cost_path = tmp_path / "probe.pkl", tmp_path / "costs.pkl"
     probe_path.write_bytes(pickle.dumps({"stats": {unit: {
         "h_trace": 1.0, "n_params": n_params, "in_features": shape[1], "out_features": shape[0],

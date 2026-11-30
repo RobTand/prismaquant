@@ -19,7 +19,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import prismaquant.perturbed_x_cache as pxc
 from prismaquant.perturbed_x_cache import (
     PerturbedActivationCache,
     _ModulePlan,
@@ -34,13 +33,14 @@ class ToyPackedExperts(nn.Module):
     Qwen3NextExperts / Lfm2MoeExperts): 3D packed params consumed via
     per-expert `nn.functional.linear(x_routed, packed[e])`."""
 
-    def __init__(self, num_experts: int, hidden: int, inter: int):
+    def __init__(self, num_experts: int, hidden: int, inter: int, seed: int):
         super().__init__()
+        rng = torch.Generator().manual_seed(seed)
         self.num_experts = num_experts
         self.gate_up_proj = nn.Parameter(
-            torch.randn(num_experts, 2 * inter, hidden))
+            torch.randn(num_experts, 2 * inter, hidden, generator=rng))
         self.down_proj = nn.Parameter(
-            torch.randn(num_experts, hidden, inter))
+            torch.randn(num_experts, hidden, inter, generator=rng))
         self.act_fn = F.silu
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
@@ -63,12 +63,12 @@ class ToyPackedExperts(nn.Module):
 
 
 class _PackedWrap(nn.Module):
-    def __init__(self, num_experts=4, hidden=5, inter=6):
+    def __init__(self, seed):
         super().__init__()
-        self.experts = ToyPackedExperts(num_experts, hidden, inter)
+        self.experts = ToyPackedExperts(E, HIDDEN, INTER, seed)
 
 
-def _routed_batch(T, E, K, hidden, device, correlated=True, seed=0):
+def _routed_batch(T, E, K, hidden, device, seed):
     """Correlated tokens (strong shared component) + distinct top-K
     routing, as real routers produce (`torch.topk` never repeats an
     expert within a token)."""
@@ -77,9 +77,7 @@ def _routed_batch(T, E, K, hidden, device, correlated=True, seed=0):
     x = (base + 0.1 * torch.randn(T, hidden, generator=g)).to(device)
     scores = torch.randn(T, E, generator=g).to(device)
     w, idx = torch.topk(F.softmax(scores, dim=-1), K, dim=-1)
-    w = w / w.sum(-1, keepdim=True)
-    v = torch.randn(T, hidden, generator=g).to(device)
-    return x, idx, w, v
+    return x, idx, w / w.sum(-1, keepdim=True)
 
 HIDDEN, INTER, E = 5, 6, 4
 
@@ -121,7 +119,7 @@ def _cache_with_plan(model, specs):
 
 
 def _run(cache, model):
-    x, idx, w, _v = _routed_batch(16, E, 2, HIDDEN, DEV, seed=5)
+    x, idx, w = _routed_batch(16, E, 2, HIDDEN, DEV, seed=5)
     for plan in cache.plans:
         cache._install_packed_expert_activation_quant(plan)
     try:
@@ -134,8 +132,7 @@ def _run(cache, model):
 
 
 def test_both_projections_are_quantized():
-    torch.manual_seed(0)
-    model = _PackedWrap(E, HIDDEN, INTER).to(DEV)
+    model = _PackedWrap(seed=0).to(DEV)
     gu, dn = _RecordingSpec(), _RecordingSpec()
     cache = _cache_with_plan(model, {"gate_up_proj": gu, "down_proj": dn})
     _run(cache, model)
@@ -150,8 +147,7 @@ def test_both_projections_are_quantized():
 def test_each_projection_uses_its_own_spec():
     """Not one shared spec: the two consume different tensors, so their
     calibrated scales are different objects and must not be crossed."""
-    torch.manual_seed(1)
-    model = _PackedWrap(E, HIDDEN, INTER).to(DEV)
+    model = _PackedWrap(seed=1).to(DEV)
     gu, dn = _RecordingSpec("A"), _RecordingSpec("B")
     cache = _cache_with_plan(model, {"gate_up_proj": gu, "down_proj": dn})
     _run(cache, model)
@@ -163,8 +159,7 @@ def test_pre_hook_does_not_double_quantize_gate_up():
     """The module pre-hook must stand down for a packed plan; otherwise
     gate_up's input goes through the quantizer at the boundary AND again
     inside."""
-    torch.manual_seed(2)
-    model = _PackedWrap(E, HIDDEN, INTER).to(DEV)
+    model = _PackedWrap(seed=2).to(DEV)
     gu, dn = _RecordingSpec(), _RecordingSpec()
     cache = _cache_with_plan(model, {"gate_up_proj": gu, "down_proj": dn})
     plan = cache.plans[0]
@@ -175,7 +170,8 @@ def test_pre_hook_does_not_double_quantize_gate_up():
 
 def test_dense_linear_plans_are_untouched():
     """A single-param nn.Linear plan keeps the boundary-hook path."""
-    lin = nn.Linear(HIDDEN, INTER).to(DEV)
+    with torch.random.fork_rng(devices=[]):
+        lin = nn.Linear(HIDDEN, INTER).to(DEV)
     cache = PerturbedActivationCache.__new__(PerturbedActivationCache)
     cache.include_activation_quant = True
     cache._activation_scales = {}
@@ -194,8 +190,7 @@ def test_dense_linear_plans_are_untouched():
 
 
 def test_forward_is_restored_and_f_linear_unpatched():
-    torch.manual_seed(3)
-    model = _PackedWrap(E, HIDDEN, INTER).to(DEV)
+    model = _PackedWrap(seed=3).to(DEV)
     original_f_linear = F.linear
     before = model.experts.forward
     cache = _cache_with_plan(

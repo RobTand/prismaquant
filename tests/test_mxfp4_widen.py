@@ -6,9 +6,8 @@ carried byte-identically. Both halves are pinned exhaustively where the input
 space allows it (all 256 byte codes, all 256 scale codes) rather than sampled,
 because "exact" is not a statistical property.
 
-Real-checkpoint arms run only when the DSv4-Flash source is present. They load
-complete selected weight and scale tensors, then decode the first 16 rows.
-They do not load a whole layer and are skipped when that source is absent.
+When the DSv4-Flash source is present, both real-checkpoint tests share its
+selected weight and scale inputs. The decode test uses copies of the first 16 rows.
 """
 from __future__ import annotations
 
@@ -61,11 +60,10 @@ def test_widening_table_covers_all_256_byte_codes_in_logical_order():
     table = e2m1_to_e4m3_table()
     assert table.shape == (256, 2)
     assert table.dtype == torch.float8_e4m3fn
-    as_f32 = table.to(torch.float32)
-    for code in range(256):
-        # low nibble is the EVEN logical element, high nibble the odd one
-        assert as_f32[code, 0].item() == E2M1_VALUES[code & 0x0F]
-        assert as_f32[code, 1].item() == E2M1_VALUES[code >> 4]
+    # The low nibble is the even element. The high nibble is the odd element.
+    even, odd = table.to(torch.float32).T.tolist()
+    assert even == [E2M1_VALUES[code & 0x0F] for code in range(256)]
+    assert odd == [E2M1_VALUES[code >> 4] for code in range(256)]
 
 
 def test_dequant_is_bit_equal_over_every_byte_code_and_scale_code():
@@ -181,7 +179,8 @@ def test_mxfp4_widen_rejects_rank_one_element_plane():
 # --- real checkpoint slices --------------------------------------------------
 
 
-def _load_pairs(limit: int):
+@pytest.fixture(scope="module")
+def checkpoint_pairs():
     """(name, packed, scale) for a few real MXFP4 expert tensors."""
 
     from safetensors import safe_open
@@ -197,7 +196,7 @@ def _load_pairs(limit: int):
         "mtp.1.ffn.experts.7.w3",
         "mtp.2.ffn.experts.255.w2",
         "layers.5.ffn.experts.0.w1",
-    ][:limit]
+    ]
     handles: dict[str, object] = {}
     for base in wanted:
         wkey, skey = base + ".weight", base + ".scale"
@@ -211,19 +210,20 @@ def _load_pairs(limit: int):
         picked.append((base,
                        handles[weight_map[wkey]].get_tensor(wkey),
                        handles[weight_map[skey]].get_tensor(skey)))
-    return picked
+    return tuple(picked)
 
 
-@pytest.mark.skipif(
+requires_checkpoint = pytest.mark.skipif(
     not (DSV4_SOURCE / "model.safetensors.index.json").exists(),
     reason="DSv4-Flash source checkpoint not present")
-def test_real_checkpoint_slices_widen_exactly():
-    pairs = _load_pairs(limit=5)
-    assert pairs, "index present but no MXFP4 expert pair resolved"
-    for name, packed, scale in pairs:
-        # Row slice keeps the reduce dim (and therefore the group grid) whole
-        # while keeping the test cheap.
-        packed_s, scale_s = packed[:16], scale[:16]
+
+
+@requires_checkpoint
+def test_real_checkpoint_slices_widen_exactly(checkpoint_pairs):
+    assert checkpoint_pairs, "index present but no MXFP4 expert pair resolved"
+    for name, packed, scale in checkpoint_pairs:
+        packed_s = packed[:16].clone()
+        scale_s = scale[:16].view(torch.uint8).clone().view(scale.dtype)
         widened = mxfp4_source_to_mxfp8(packed_s, scale_s)
 
         assert widened.weight.shape[-1] == packed_s.shape[-1] * 2, name
@@ -234,13 +234,11 @@ def test_real_checkpoint_slices_widen_exactly():
             dequantize_mxfp4_source(packed_s, scale_s)), name
 
 
-@pytest.mark.skipif(
-    not (DSV4_SOURCE / "model.safetensors.index.json").exists(),
-    reason="DSv4-Flash source checkpoint not present")
-def test_real_checkpoint_scale_grid_matches_the_shared_group_of_32():
+@requires_checkpoint
+def test_real_checkpoint_scale_grid_matches_the_shared_group_of_32(checkpoint_pairs):
     """The geometry assumption, checked against the checkpoint not the docs."""
 
-    for name, packed, scale in _load_pairs(limit=5):
+    for name, packed, scale in checkpoint_pairs:
         logical_k = packed.shape[-1] * 2
         assert scale.shape == (packed.shape[0], logical_k // GROUP_SIZE), (
             f"{name}: source scale grid is not one E8M0 byte per "

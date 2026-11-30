@@ -1,5 +1,7 @@
 """Both real group consumers update the same lease-owner accounting."""
+import builtins
 import hashlib
+import io
 import os
 from pathlib import Path
 
@@ -8,10 +10,21 @@ import torch
 
 from staged_native_fixtures import bind, native_staged_state, publish_inputs
 from prismaquant.staged_tier_policy import staged_tier_policy_test_context
-from test_streamed_metadata_staged_reads import _deny_pool_opens
 
 
 pytestmark = pytest.mark.usefixtures('native_staged_state')
+
+
+def _guard_open(original, paths):
+    def opened(path, *args, **kwargs):
+        if isinstance(path, (str, bytes, os.PathLike)):
+            value = os.fsdecode(os.fspath(path))
+            if not os.path.isabs(value) and kwargs.get('dir_fd') is not None:
+                value = os.path.join(os.readlink(f"/proc/self/fd/{kwargs['dir_fd']}"), value)
+            if os.path.abspath(value) in paths:
+                raise AssertionError(f"undeclared pool metadata open: {value}")
+        return original(path, *args, **kwargs)
+    return opened
 
 
 def test_engine_and_activation_group_reads_share_exact_process_counters(tmp_path, monkeypatch):
@@ -32,8 +45,8 @@ def test_engine_and_activation_group_reads_share_exact_process_counters(tmp_path
     wire = {ref.path: Path(ref.path).read_bytes() for ref in refs}
     resolver = bind(monkeypatch, publish_inputs(tmp_path, wire))
     # Exact references retain canonical metadata fences but never read its bytes.
-    _deny_pool_opens(monkeypatch, directory,
-                     names=[Path(ref.path).name for ref in refs])
+    for module in (builtins, io, os):
+        monkeypatch.setattr(module, "open", _guard_open(module.open, wire))
     before = staged_lease.exact_lease_counters()
     live = []
     descriptors = []
@@ -46,26 +59,24 @@ def test_engine_and_activation_group_reads_share_exact_process_counters(tmp_path
         return fd, serving
 
     monkeypatch.setattr(staged_lease.LeaseWindow, 'open', observed)
-    policy = staged_tier_policy_test_context('ssd')
-    policy.__enter__()
-    try:
-        assignments = io_engine.pin_group([(ref.path, ref.sha256) for ref in refs], live)
-        assert len(live) == 1 and len(assignments) == len(refs)
-        for ref in refs:
-            raw, receipt, _signature = io_engine.read_file(
-                Path(ref.path), ref.file_bytes,
-                staged=assignments[ref.path][2], lease=assignments[ref.path])
-            assert hashlib.sha256(raw).hexdigest() == ref.sha256 == receipt["sha256"]
-            assert raw == wire[ref.path]
-            with pytest.raises(OSError):
-                os.fstat(descriptors[-1])
-        # Per-entry descriptor closure must leave the borrowed group pinned.
-        assert resolver._windows == 1 and not live[0]._fds
-        with pytest.raises(RuntimeError, match='live reader windows'):
-            resolver.close()
-    finally:
-        io_engine.unpin(live)
-        policy.__exit__(None, None, None)
+    with staged_tier_policy_test_context('ssd'):
+        try:
+            assignments = io_engine.pin_group([(ref.path, ref.sha256) for ref in refs], live)
+            assert len(live) == 1 and len(assignments) == len(refs)
+            for ref in refs:
+                raw, receipt, _signature = io_engine.read_file(
+                    Path(ref.path), ref.file_bytes,
+                    staged=assignments[ref.path][2], lease=assignments[ref.path])
+                assert hashlib.sha256(raw).hexdigest() == ref.sha256 == receipt["sha256"]
+                assert raw == wire[ref.path]
+                with pytest.raises(OSError):
+                    os.fstat(descriptors[-1])
+            # Each descriptor closes before the borrowed group releases its pin.
+            assert resolver._windows == 1 and not live[0]._fds
+            with pytest.raises(RuntimeError, match='live reader windows'):
+                resolver.close()
+        finally:
+            io_engine.unpin(live)
     assert resolver._windows == 0
     engine = staged_lease.exact_lease_counters()
     assert {key: engine[key] - before[key] for key in engine} == {

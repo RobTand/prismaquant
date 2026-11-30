@@ -1,5 +1,6 @@
 """Checkpoint buffers retain their declared precision across source loads."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 
 import pytest
 import torch
@@ -12,24 +13,23 @@ from prismaquant.layer_streaming import (
 from prismaquant.streaming_model import StreamingContext
 
 
-class _RoutingLayer(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.proj = nn.Linear(2, 2, bias=False)
-        self.register_buffer('routing_bias', torch.tensor([0., 1 / 512], dtype=torch.float32))
-        self.register_buffer('route_count', torch.tensor([2], dtype=torch.int64))
+@pytest.fixture(scope='module')
+def routing_checkpoint(tmp_path_factory):
+    path = tmp_path_factory.mktemp('routing-source') / 'source.safetensors'
+    save_file({'layers.0.proj.weight': torch.eye(2),
+               'layers.0.routing_bias': torch.tensor([0., 1 / 512], dtype=torch.float32),
+               'layers.0.route_count': torch.tensor([2], dtype=torch.int64)}, str(path))
+    return str(path)
 
 
-def _source(tmp_path):
-    model = nn.Module()
-    model.layers = nn.ModuleList([_RoutingLayer()])
-    with torch.no_grad():
-        model.layers[0].proj.weight.copy_(torch.eye(2))
-    path = tmp_path / 'source.safetensors'
-    save_file({name: value.contiguous() for name, value in model.state_dict().items()}, str(path))
-    names = list(model.state_dict())
-    model.to_empty(device='meta')
-    return model, {name: str(path) for name in names}, {name: name for name in names}
+def _source(path):
+    model, layer = nn.Module(), nn.Module()
+    layer.proj = nn.Linear(2, 2, bias=False, device='meta')
+    layer.register_buffer('routing_bias', torch.empty(2, dtype=torch.float32, device='meta'))
+    layer.register_buffer('route_count', torch.empty(1, dtype=torch.int64, device='meta'))
+    model.layers = nn.ModuleList([layer])
+    keys = {name: name for name in model.state_dict()}
+    return model, dict.fromkeys(keys, path), keys
 
 
 def _assert_routing_precision(model):
@@ -45,15 +45,15 @@ def _assert_routing_precision(model):
     assert corrected.argmax(-1).item() == 1
 
 
-def test_resident_materialization_preserves_declared_buffer_precision(tmp_path):
-    model, shards, keys = _source(tmp_path)
+def test_resident_materialization_preserves_declared_buffer_precision(routing_checkpoint):
+    model, shards, keys = _source(routing_checkpoint)
     assert _materialize(model, ['layers.0.'], shards, keys, torch.device('cpu'), torch.bfloat16) == 3
     _assert_routing_precision(model)
 
 
 @pytest.mark.parametrize('prefetch', [False, True])
-def test_streaming_cache_preserves_declared_buffer_precision(tmp_path, prefetch):
-    model, shards, keys = _source(tmp_path)
+def test_streaming_cache_preserves_declared_buffer_precision(tmp_path, prefetch, routing_checkpoint):
+    model, shards, keys = _source(routing_checkpoint)
     pool = ThreadPoolExecutor(max_workers=1)
     context = StreamingContext(model=model, base_model=model, layers=model.layers,
         layers_prefix='layers.', num_layers=1,
@@ -73,8 +73,19 @@ def test_streaming_cache_preserves_declared_buffer_precision(tmp_path, prefetch)
         context.shutdown()
 
 
+@pytest.fixture(scope='module')
+def strict_checkpoint(tmp_path_factory):
+    root = tmp_path_factory.mktemp('strict-source')
+    save_file({f'layers.0.{name}.weight': torch.full((1, 1), 1.003, dtype=torch.float32)
+               for name in ('strict', 'ordinary')}, str(root / 'model.safetensors'))
+    (root / 'config.json').write_text(json.dumps(dict(model_type='llama',
+        hidden_size=1, num_hidden_layers=1, num_attention_heads=1,
+        num_key_value_heads=1, intermediate_size=1, vocab_size=8)))
+    return root
+
+
 @pytest.mark.parametrize('mode', ['resident', 'cold', 'prefetch', 'selected'])
-def test_checkpoint_strict_fp32_parameters_keep_source_bytes(tmp_path, mode, monkeypatch):
+def test_checkpoint_strict_fp32_parameters_keep_source_bytes(tmp_path, mode, monkeypatch, strict_checkpoint):
     from transformers import PreTrainedModel
 
     class PolicyModel(nn.Module):
@@ -86,17 +97,11 @@ def test_checkpoint_strict_fp32_parameters_keep_source_bytes(tmp_path, mode, mon
     layer = nn.Module()
     # This value loses bits in BF16, so an upcast after loading cannot pass.
     value = torch.tensor([[1.003]], dtype=torch.float32)
-    layer.strict = nn.Linear(1, 1, bias=False)
-    layer.ordinary = nn.Linear(1, 1, bias=False)
+    layer.strict = nn.Linear(1, 1, bias=False, device='meta')
+    layer.ordinary = nn.Linear(1, 1, bias=False, device='meta')
     model.layers = nn.ModuleList([layer])
-    with torch.no_grad():
-        layer.strict.weight.copy_(value)
-        layer.ordinary.weight.copy_(value)
-    path = tmp_path / 'model.safetensors'
-    save_file(model.state_dict(), str(path))
     keys = {name: name for name in model.state_dict()}
-    shards = dict.fromkeys(keys, str(path))
-    model.to_empty(device='meta')
+    shards = dict.fromkeys(keys, str(strict_checkpoint / 'model.safetensors'))
 
     def check():
         assert layer.strict.weight.dtype == torch.float32
@@ -116,7 +121,6 @@ def test_checkpoint_strict_fp32_parameters_keep_source_bytes(tmp_path, mode, mon
         device=torch.device('cpu'), dtype=torch.bfloat16, offload_folder=str(tmp_path))
     try:
         if mode == 'selected':
-            import json
             from prismaquant import autoscale, model_profiles, streaming_model
             from prismaquant.cost_streaming import StreamedCausalLM
             from prismaquant.model_profiles import DefaultProfile
@@ -124,11 +128,8 @@ def test_checkpoint_strict_fp32_parameters_keep_source_bytes(tmp_path, mode, mon
             monkeypatch.setattr(profile, 'body_layer_prefix', lambda: 'layers')
             monkeypatch.setattr(model_profiles, 'detect_profile', lambda _: profile)
             monkeypatch.setattr(streaming_model, '_resolve_declared_model_cls', lambda *_: PolicyModel)
-            (tmp_path/'config.json').write_text(json.dumps(dict(model_type='llama',
-                hidden_size=1, num_hidden_layers=1, num_attention_heads=1,
-                num_key_value_heads=1, intermediate_size=1, vocab_size=8)))
             shapes = {'layers.0.strict': [1, 1], 'layers.0.ordinary': [1, 1]}
-            plan = autoscale.selected_anchor_resources(tmp_path, unit_shapes=shapes,
+            plan = autoscale.selected_anchor_resources(strict_checkpoint, unit_shapes=shapes,
                 counts=dict.fromkeys(shapes, 1), max_act_rows=1, cache_slots=2,
                 prefetch_workers=1, headroom_gb=0)
             assert plan['selected_source_weight_bytes'] == 6

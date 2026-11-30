@@ -26,7 +26,6 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
-import os
 import re
 from contextlib import closing
 from pathlib import Path
@@ -41,7 +40,7 @@ pytest.importorskip(
     reason="glm5_next requires transformers >= 5.16",
 )
 
-from safetensors.torch import save_file  # noqa: E402
+from safetensors.torch import save, save_file  # noqa: E402
 
 from prismaquant import genuine_weight_initialization  # noqa: E402
 from prismaquant import glm_mtp, glm_mtp_capture  # noqa: E402
@@ -124,26 +123,42 @@ def _per_expert_checkpoint(layer):
     return state
 
 
-def _write_checkpoint(directory, state):
+def _checkpoint_files(state):
     """Two shards and an index, plus a backbone tensor the loader must skip."""
     state = dict(state)
     state["model.language_model.layers.1.mlp.gate.weight"] = torch.zeros(EXPERTS, 64)
     names = sorted(state)
     shards = {"model-00001-of-00002.safetensors": names[::2],
               "model-00002-of-00002.safetensors": names[1::2]}
-    weight_map = {}
-    for shard, keys in shards.items():
-        save_file({key: state[key].contiguous() for key in keys}, str(directory / shard))
-        weight_map.update({key: shard for key in keys})
-    (directory / "model.safetensors.index.json").write_text(
-        json.dumps({"metadata": {}, "weight_map": weight_map}))
+    weight_map = {key: shard for shard, keys in shards.items() for key in keys}
+    index = json.dumps({"metadata": {}, "weight_map": weight_map}).encode()
+    return (("model.safetensors.index.json", index), *(
+        (shard, save({key: state[key].contiguous() for key in keys}))
+        for shard, keys in shards.items()))
 
 
-def test_loader_reads_the_layer_and_packs_its_experts(layer, tmp_path):
-    _write_checkpoint(tmp_path, _per_expert_checkpoint(layer))
+def _write_checkpoint(directory, files):
+    for name, payload in files:
+        (directory / name).write_bytes(payload)
+
+
+@pytest.fixture(scope="module")
+def valid_shards(layer):
+    state = _per_expert_checkpoint(layer)
+    return _checkpoint_files(state), len(state)
+
+
+@pytest.fixture
+def checkpoint(tmp_path, valid_shards):
+    files, _ = valid_shards
+    _write_checkpoint(tmp_path, files)
+    return tmp_path
+
+
+def test_loader_reads_the_layer_and_packs_its_experts(layer, checkpoint, valid_shards):
 
     loaded, receipt = glm_mtp.load_mtp_layer(
-        tmp_path, _text_config(), profile=PROFILE, dtype=torch.float32,
+        checkpoint, _text_config(), profile=PROFILE, dtype=torch.float32,
         experts_implementation="eager")
 
     want = layer.state_dict()
@@ -153,8 +168,8 @@ def test_loader_reads_the_layer_and_packs_its_experts(layer, tmp_path):
         assert torch.equal(got[name], tensor), name
     assert receipt["shards"] == ["model-00001-of-00002.safetensors",
                                  "model-00002-of-00002.safetensors"]
-    assert receipt["tensors"] == len(_per_expert_checkpoint(layer))
-    index = json.loads((tmp_path / "model.safetensors.index.json").read_text())["weight_map"]
+    assert receipt["tensors"] == valid_shards[1]
+    index = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
     assert receipt["source_map"] == {key: shard for key, shard in index.items()
                                      if key.startswith(PREFIX)}
 
@@ -165,10 +180,9 @@ def test_loader_reads_the_layer_and_packs_its_experts(layer, tmp_path):
     assert torch.equal(split["up_proj"], layer.mlp.experts.gate_up_proj[:, inter:])
 
 
-def test_loader_keeps_the_router_bias_in_fp32(layer, tmp_path):
-    _write_checkpoint(tmp_path, _per_expert_checkpoint(layer))
+def test_loader_keeps_the_router_bias_in_fp32(checkpoint):
     loaded, _ = glm_mtp.load_mtp_layer(
-        tmp_path, _text_config(), profile=PROFILE, dtype=torch.bfloat16,
+        checkpoint, _text_config(), profile=PROFILE, dtype=torch.bfloat16,
         experts_implementation="eager")
     for name, tensor in loaded.state_dict().items():
         want = torch.float32 if name.endswith("e_score_correction_bias") else torch.bfloat16
@@ -179,7 +193,7 @@ def test_loader_keeps_the_router_bias_in_fp32(layer, tmp_path):
 def test_loader_refuses_a_missing_expert(layer, tmp_path):
     state = _per_expert_checkpoint(layer)
     del state[f"{PREFIX}mlp.experts.3.up_proj.weight"]
-    _write_checkpoint(tmp_path, state)
+    _write_checkpoint(tmp_path, _checkpoint_files(state))
     with pytest.raises(ValueError, match="missing expert"):
         glm_mtp.load_mtp_layer(tmp_path, _text_config(), profile=PROFILE, dtype=torch.float32,
                                experts_implementation="eager")
@@ -188,7 +202,7 @@ def test_loader_refuses_a_missing_expert(layer, tmp_path):
 def test_loader_refuses_a_tensor_the_layer_does_not_have(layer, tmp_path):
     state = _per_expert_checkpoint(layer)
     state[f"{PREFIX}mlp.gate.bias"] = torch.zeros(EXPERTS)
-    _write_checkpoint(tmp_path, state)
+    _write_checkpoint(tmp_path, _checkpoint_files(state))
     with pytest.raises(RuntimeError, match="unexpected"):
         glm_mtp.load_mtp_layer(tmp_path, _text_config(), profile=PROFILE, dtype=torch.float32,
                                experts_implementation="eager")
@@ -313,19 +327,18 @@ def test_final_hidden_refuses_a_layer_that_is_not_the_last(tiny_model):
         glm_mtp_capture.final_hidden(runner, ids, torch.zeros(1, 4, 4, 64), layer=0)
 
 
-def test_loader_binds_the_named_experts_dispatch(layer, tmp_path):
+def test_loader_binds_the_named_experts_dispatch(checkpoint):
     """A default dispatch is whatever Transformers falls back to; the capture
     must run the dispatch the body recorded, so the loader takes it by name."""
-    _write_checkpoint(tmp_path, _per_expert_checkpoint(layer))
     loaded, receipt = glm_mtp.load_mtp_layer(
-        tmp_path, _text_config(), profile=PROFILE, dtype=torch.float32,
+        checkpoint, _text_config(), profile=PROFILE, dtype=torch.float32,
         experts_implementation="batched_mm")
     assert loaded.mlp.experts.config._experts_implementation == "batched_mm"
     assert receipt["experts_implementation"] == "batched_mm"
     with pytest.raises(TypeError):
-        glm_mtp.load_mtp_layer(tmp_path, _text_config(), profile=PROFILE, dtype=torch.float32)
+        glm_mtp.load_mtp_layer(checkpoint, _text_config(), profile=PROFILE, dtype=torch.float32)
     with pytest.raises(ValueError, match="must be named"):
-        glm_mtp.load_mtp_layer(tmp_path, _text_config(), profile=PROFILE, dtype=torch.float32,
+        glm_mtp.load_mtp_layer(checkpoint, _text_config(), profile=PROFILE, dtype=torch.float32,
                                experts_implementation="")
 
 
@@ -334,16 +347,15 @@ def _input_ref():
             "sha256": "c" * 64}
 
 
-def test_load_contract_binds_every_tensor_and_the_input(layer, tmp_path):
+def test_load_contract_binds_every_tensor_and_the_input(checkpoint):
     """The MTP capture's initialization contract is its own load: a changed
     tensor, a tampered digest or an unbound input is a different contract or
     none, and the shared validator routes it without admitting it elsewhere."""
     from prismaquant import validate_source_initialization_contract
     from prismaquant.streaming_initialization import validate_mtp_layer_initialization_contract
 
-    _write_checkpoint(tmp_path, _per_expert_checkpoint(layer))
     loaded, receipt = glm_mtp.load_mtp_layer(
-        tmp_path, _text_config(), profile=PROFILE, dtype=torch.float32,
+        checkpoint, _text_config(), profile=PROFILE, dtype=torch.float32,
         experts_implementation="eager")
     contract = glm_mtp.mtp_layer_initialization_contract(loaded, receipt, input_manifest=_input_ref())
     assert contract["schema"] == "prismaquant.mtp_layer_initialization.v1"

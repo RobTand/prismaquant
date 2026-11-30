@@ -28,7 +28,9 @@ Three properties:
 from __future__ import annotations
 
 import json
+from math import prod
 import pickle
+import struct
 import sys
 
 import pytest
@@ -37,7 +39,6 @@ import prismaquant.allocator as alloc
 from prismaquant import footprint as fp
 from prismaquant import format_registry as fr
 from prismaquant.serve_dispatch_table import SCHEMA as TABLE_SCHEMA
-from test_footprint import _write_safetensors
 
 _NAMES = [f"model.layers.{i}.self_attn.o_proj" for i in range(4)]
 _OUT = _IN = 256
@@ -57,6 +58,18 @@ _PROV = {
     "units": "dimensionless",
     "derivation": "fixture constant",
 }
+
+
+def _write_safetensors(path, tensors):
+    header, offset = {}, 0
+    for name, (dtype, shape) in tensors.items():
+        end = offset + fp._ST_DTYPE_BYTES[dtype] * prod(shape)
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, end]}
+        offset = end
+    raw = json.dumps(header).encode()
+    with path.open("wb") as handle:
+        handle.write(struct.pack("<Q", len(raw)) + raw)
+        handle.truncate(handle.tell() + offset)
 
 
 def _fixture(tmp_path, *, nvfp4_dloss, fp8_dloss):

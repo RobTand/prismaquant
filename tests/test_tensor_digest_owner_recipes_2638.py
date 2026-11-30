@@ -12,7 +12,6 @@ import ast
 import hashlib
 import json
 from pathlib import Path
-import runpy
 
 import pytest
 import torch
@@ -69,9 +68,9 @@ DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="needs CUDA"))]
 
 
-def _token_batches(device="cpu"):
+def _token_batches(device="cpu", *, start=0):
     return [
-        torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]], dtype=torch.int64, device=device),
+        torch.arange(start, start + 8, dtype=torch.int64, device=device).reshape(2, 4),
         torch.tensor([[8, 9], [10, 11]], dtype=torch.int64, device=device),
         torch.tensor([12], dtype=torch.int32, device=device),
     ]
@@ -94,13 +93,9 @@ def test_the_int32_token_stream_matches_its_golden(device):
 @pytest.mark.parametrize("device", DEVICES)
 def test_the_int32_token_stream_tells_draws_apart(device):
     """A different id draw gives a different digest."""
-    other = [
-        torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.int64, device=device),
-        torch.tensor([[8, 9], [10, 11]], dtype=torch.int64, device=device),
-        torch.tensor([12], dtype=torch.int32, device=device),
-    ]
-    assert _token_owner()(other) == INT32_TOKEN_STREAM_OTHER
-    assert _token_owner()(other) != INT32_TOKEN_STREAM_GOLDEN
+    digest = _token_owner()(_token_batches(device, start=1))
+    assert digest == INT32_TOKEN_STREAM_OTHER
+    assert digest != INT32_TOKEN_STREAM_GOLDEN
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -145,7 +140,11 @@ def test_tensor_owner_exports_only_the_reviewed_recipes():
 
 def test_token_route_has_a_reviewed_current_owner_pin():
     """Check integration constants only; no dependence on census edits."""
-    pins = runpy.run_path(str(REPO / "tests/test_guarded_read_digest_retention_2637.py"))
+    source = REPO / "tests/test_guarded_read_digest_retention_2637.py"
+    pin_names = {"MANIFEST_SOURCE_BLOBS", "CURRENT_SOURCE_BLOBS"}
+    pins = {node.targets[0].id: ast.literal_eval(node.value)
+            for node in ast.parse(source.read_text()).body if isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name) and node.targets[0].id in pin_names}
     rel = "prismaquant/tensor_digests.py"
     historical = (
         "5c364c5d7c8fadf78ad9917668e72e1262546278",

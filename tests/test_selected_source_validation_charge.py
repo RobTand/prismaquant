@@ -123,7 +123,8 @@ def test_the_hash_window_is_the_block_the_guarded_hash_releases(tmp_path, monkey
     from prismaquant import tessera_calibration_cache as cc
     block = cc.SOURCE_HASH_BLOCK_BYTES
     path = tmp_path / 'source.bin'
-    path.write_bytes(b'z' * (2 * block + 5))
+    with path.open('wb') as source:
+        source.truncate(2 * block + 5)
     advice = []
     monkeypatch.setattr(os, 'posix_fadvise',
                         lambda _fd, start, size, _mode: advice.append((start, size)))
