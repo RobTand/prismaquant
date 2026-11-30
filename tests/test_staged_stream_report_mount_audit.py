@@ -22,6 +22,13 @@ from prismaquant.mount_facts import MountFacts
 from tools import staged_read_stream_ab as benchmark
 
 
+@pytest.fixture(autouse=True)
+def _own_benchmark_state(monkeypatch):
+    monkeypatch.setenv(residency_shard_reader.STREAMS_ENV, "")
+    monkeypatch.setattr(residency_shard_reader, "_READ_SHAPE_CACHE", {})
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+
+
 @pytest.mark.parametrize("mount_present", [True, False], ids=["mount-facts", "missing-mount-control"])
 def test_real_main_serializes_found_mount_and_owned_tensor_result(
         tmp_path, monkeypatch, mount_present):
