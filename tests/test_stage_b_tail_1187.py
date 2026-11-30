@@ -14,7 +14,6 @@ committing nothing under it`` 15 times, while ``commit()`` kept reporting
 under the last declared phase. The line now says once where units commit.
 """
 from __future__ import annotations
-from prismaquant import joint_aura_rows
 
 import hashlib
 import json
@@ -22,8 +21,8 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant import joint_aura
-from prismaquant.io_spans import IO_SPAN_MARKER
+from prismaquant import joint_aura_rows
+from prismaquant.io_spans import GpuPowerSampler, IO_SPAN_MARKER, IoSpanLog
 
 import test_joint_cost_quantum_runtime as runtime
 from handoff_emitter_stub import StubHandoffEmitter
@@ -33,8 +32,6 @@ from test_quantum_probe_identity_once_1183 import _campaign
 
 def _validations(monkeypatch):
     """Observe validation inside the real span log without clock comparisons."""
-    from prismaquant.io_spans import IoSpanLog
-
     events, logs = [], []
     validate = joint_aura_rows.validate_joint_aura_entry
     open_span, close_span = IoSpanLog.open, IoSpanLog.close
@@ -63,6 +60,7 @@ def _validations(monkeypatch):
 
 
 def _quantum(tmp_path, monkeypatch, *, handoff_emitter=None):
+    monkeypatch.setattr(GpuPowerSampler, "start", lambda sampler: sampler)
     single, receipt, output_root = _campaign(tmp_path, monkeypatch)
     return runtime._run_quantum(
         tmp_path, monkeypatch, single=single, layer=1, receipt=receipt,
@@ -149,7 +147,7 @@ def test_the_runner_teardown_has_its_span(failing_head, tmp_path, capsys):  # no
     assert [span["span"] for span in document["io_spans"]] == ["head"]
 
 
-def _stage_b_progress(tmp_path, monkeypatch, declared):
+def _stage_b_progress(declared):
     from prismaquant.joint_cost_quantum import ChunkFrontier, QuantumProgress
 
     chunks = [{"name": "layer-001-chunk-000", "start_bytes": 0, "end_bytes": 50},
@@ -157,17 +155,15 @@ def _stage_b_progress(tmp_path, monkeypatch, declared):
     windows = [{"window_index": index, "names": [f"u{index}"], "statistics_bytes": 1,
                 "render_file_upper_bound_bytes": 20, "candidate_count": 1}
                for index in range(5)]
-    progress_file = tmp_path / "progress.json"
     lines = []
     progress = QuantumProgress(frontier=ChunkFrontier(chunks=chunks, windows=windows),
                                base_units=3, log=lines.append, phases=declared)
-    return progress, windows, lines, progress_file
+    return progress, windows, lines
 
 
-def test_an_undeclared_chunk_is_logged_once_under_the_phase_that_commits(
-        tmp_path, monkeypatch):
-    progress, windows, lines, progress_file = _stage_b_progress(
-        tmp_path, monkeypatch, ["head", "render-00"])
+def test_an_undeclared_chunk_is_logged_once_under_the_phase_that_commits(tmp_path):
+    progress, windows, lines = _stage_b_progress(["head", "render-00"])
+    progress_file = tmp_path / "progress.json"
     progress.enter_head(0)
     progress.enter_read_phase("render-00")
     for count, window in enumerate(windows, start=1):
@@ -187,10 +183,8 @@ def test_an_undeclared_chunk_is_logged_once_under_the_phase_that_commits(
         assert "committing nothing" not in found, found
 
 
-def test_an_undeclared_phase_before_any_declared_one_says_nothing_commits(
-        tmp_path, monkeypatch):
-    progress, windows, lines, _progress_file = _stage_b_progress(
-        tmp_path, monkeypatch, ["render-00"])
+def test_an_undeclared_phase_before_any_declared_one_says_nothing_commits():
+    progress, windows, lines = _stage_b_progress(["render-00"])
     progress.window_done(windows[0])
     progress.window_done(windows[1])
     assert progress.commit() is False
