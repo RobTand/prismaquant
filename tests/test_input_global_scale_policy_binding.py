@@ -145,63 +145,62 @@ def test_an_alias_is_canonicalised_so_two_spellings_cannot_disagree():
 # The gate: the file's label and the allocation's label are one object
 # ---------------------------------------------------------------------------
 
-def test_the_matched_pair_exports_and_the_report_states_the_policy(tmp_path):
+@pytest.fixture(scope="module")
+def legacy_export_inputs(tmp_path_factory):
+    path = tmp_path_factory.mktemp("legacy-export-inputs")
     units = _units()
-    config = _layer_config(tmp_path, units=units, policy=LEGACY)
-    scales = _scales_file(tmp_path, units, policy=LEGACY)
+    return _layer_config(path, units=units, policy=LEGACY), _scales_file(path, units, policy=LEGACY)
+
+
+def test_the_matched_pair_exports_and_the_report_states_the_policy(legacy_export_inputs):
+    config, scales = legacy_export_inputs
     report = export.require_priced_export_inputs(
         config, input_scales_path=scales)
     assert report["input_global_scale_policy"] == LEGACY
     assert report["input_scales_bound_units"] == 1
 
 
-def test_a_scale_file_labelled_the_other_policy_is_refused(tmp_path):
+def test_a_scale_file_labelled_the_other_policy_is_refused(tmp_path, legacy_export_inputs):
     """The values match; the formulas do not.  One record is wrong.
 
     Before #624 the gate compared only the scalars, so this pair exported and
     the ship record would have named a policy that did not price these costs.
     """
-    units = _units()
-    config = _layer_config(tmp_path, units=units, policy=LEGACY)
-    scales = _scales_file(tmp_path, units, policy=FULL)
+    config, _ = legacy_export_inputs
+    scales = _scales_file(tmp_path, _units(), policy=FULL)
     with pytest.raises(export.TesseraExportLaneError,
                        match="but the allocation priced under"):
         export.require_priced_export_inputs(config, input_scales_path=scales)
 
 
-def test_an_unlabelled_scale_file_is_refused(tmp_path):
-    units = _units()
-    config = _layer_config(tmp_path, units=units, policy=LEGACY)
-    scales = _unlabelled_scales_file(tmp_path, units)
+def test_an_unlabelled_scale_file_is_refused(tmp_path, legacy_export_inputs):
+    config, _ = legacy_export_inputs
+    scales = _unlabelled_scales_file(tmp_path, _units())
     with pytest.raises(export.TesseraExportLaneError,
                        match="carries no __metadata__"):
         export.require_priced_export_inputs(config, input_scales_path=scales)
 
 
-def test_an_allocation_that_declares_no_policy_is_refused(tmp_path):
+def test_an_allocation_that_declares_no_policy_is_refused(tmp_path, legacy_export_inputs):
     """A pre-#624 allocation: the file says, and there is nothing to check."""
-    units = _units()
-    config = _layer_config(tmp_path, units=units, policy=None)
-    scales = _scales_file(tmp_path, units, policy=LEGACY)
+    _, scales = legacy_export_inputs
+    config = _layer_config(tmp_path, units=_units(), policy=None)
     with pytest.raises(export.TesseraExportLaneError,
                        match="declares no input_global_scale_policy"):
         export.require_priced_export_inputs(config, input_scales_path=scales)
 
 
-def test_an_unknown_policy_name_is_refused(tmp_path):
-    units = _units()
-    config = _layer_config(tmp_path, units=units, policy=LEGACY)
-    scales = _scales_file(tmp_path, units, policy="six_over_amax_probably")
+def test_an_unknown_policy_name_is_refused(tmp_path, legacy_export_inputs):
+    config, _ = legacy_export_inputs
+    scales = _scales_file(tmp_path, _units(), policy="six_over_amax_probably")
     with pytest.raises(export.TesseraExportLaneError,
                        match="not one of"):
         export.require_priced_export_inputs(config, input_scales_path=scales)
 
 
-def test_gate_policy_can_populate_the_build_metadata_field(tmp_path, monkeypatch):
+def test_gate_policy_can_populate_the_build_metadata_field(legacy_export_inputs):
     """Copy the real gate's policy into the documented metadata field."""
-    units = _units()
-    config = _layer_config(tmp_path, units=units, policy=LEGACY)
-    scales = _scales_file(tmp_path, units, policy=LEGACY)
+    config, scales = legacy_export_inputs
     report = export.require_priced_export_inputs(
         config, input_scales_path=scales)
     build = {}
