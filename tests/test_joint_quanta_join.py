@@ -1,17 +1,7 @@
-"""Joiner gates for the distributed joint-AURA cost campaign (§7 of
-``docs/design/distributed_campaign_2026-09-19.md``).
+"""Join Stage B records bound to a Stage A receipt or its bands (PQ #993).
 
-The fixtures seal the wire the producer (§3, ``joint_layer_quanta``) and the
-runtime (§6, ``joint_cost_quantum``) actually write -- the shapes verified
-read-only against the sealed takeover panel on 2026-09-19 and pinned through
-issue #787: phase rows ``{name, bytes, cumulative_bytes}`` with unpadded
-``layer-N`` names and no ``quantum_id`` field, index-only record windows
-(D2), the #768 roster digest (sorted, one per line, no trailing newline),
-and payload provenance as ``campaign_binding`` + ``distributed_quantum`` +
-``adjoint_slice_sha256``. Every record binds its layer's stage-A slice and
-the join recomputes it from one stage-A proof: the completed receipt (mode
-a) or the checkpoint bands (mode b, PQ #993). The final test bridges the
-real producer into the joiner end to end with synthetic runtime outputs.
+The fixtures use the Stage B wire verified on the sealed takeover panel on
+2026-09-19 (PQ #787). The producer-to-join test uses actual Stage B records.
 """
 from __future__ import annotations
 
@@ -20,6 +10,7 @@ import gzip
 import hashlib
 import json
 import pickle
+from functools import cache
 
 import pytest
 import torch
@@ -36,8 +27,7 @@ from prismaquant.joint_quanta_join import (
     main,
 )
 from prismaquant.production_weight_cache import _cb_cache_tensor_identity
-from tests.test_stage_b_band_binding import band_from_receipt, synthetic_receipt
-from tests.test_streamed_cost_checkpoints import _model_identity
+from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA
 
 RECORD_SCHEMA = "prismaquant.joint_layer_quanta.v1"
 STATUS_SCHEMA = "prismaquant.joint_layer_quantum.status.v1"
@@ -46,16 +36,48 @@ UNITS_PER_LAYER = 2
 FORMATS = ["TESSERA_BF16_K1_R1792", "TESSERA_E4M3_K1_R896"]
 
 
-def _stage_a_receipt(campaign, **overrides):
-    """The completed stage-A receipt of the campaign's current digests.
+def _adjoint_entry(path):
+    return {"name": path.rsplit("/", 1)[-1].removesuffix(".pt"), "path": path,
+            "sha256": hashlib.sha256(path.encode()).hexdigest(), "file_bytes": 4096}
 
-    Stride 1: layer L reads checkpoint L + 1 and chains nothing, the shape
-    the records below seal. Deterministic, so recomputing it after the
-    digests are sealed gives the same bytes every record binds.
-    """
-    return synthetic_receipt(
-        plan_sha256=campaign["plan_sha256"], prepared_sha256=campaign["prepared_sha256"],
-        scope=campaign["scope"], num_layers=N_LAYERS, stride=1, **overrides)
+
+def _stage_a_receipt(campaign, *, generation="fixture-generation", num_layers=N_LAYERS, stride=1):
+    space = "/mnt/shared/fixture/out/layer-quanta/adjoint"
+    directory = f"{space}/exact-boundaries"
+    session = {"generation": generation, "run_identity_sha256": "ab" * 32}
+    boundaries = [num_layers, *range((num_layers - 1) // stride * stride, 0, -stride)]
+    checkpoints = []
+    for boundary in boundaries:
+        entries = f"{space}/checkpoints/boundary-{boundary:03d}/entries"
+        record = {
+            "schema": "prismaquant.joint_adjoint_checkpoint.v1", "boundary": boundary,
+            "session": {"generation": generation, "kind": "adjoint_checkpoint",
+                        "run_identity_sha256": session["run_identity_sha256"]},
+            "activation_entries": [_adjoint_entry(f"{entries}/cotangent-{probe}-{batch}.pt")
+                                   for probe in range(2) for batch in range(2)],
+            "shared_state_entries": [_adjoint_entry(f"{entries}/shared-{batch}.pt")
+                                     for batch in range(2)],
+        }
+        record["cotangent_sha256"] = canonical_json_sha256(record, where="adjoint checkpoint")
+        checkpoints.append(record)
+    return {
+        "schema": "prismaquant.joint_adjoint_capture.v1", "status": "complete",
+        "run_identity": {"plan_sha256": campaign["plan_sha256"],
+                         "prepared_sha256": campaign["prepared_sha256"],
+                         "read_manifest_sha256": "2" * 64, "implementation_sha256": "9" * 64,
+                         "unit_roster_sha256": "8" * 64, "campaign_scope": campaign["scope"],
+                         "n_probes": 2, "seed_base": 7, "calibration_shape": [2, 8],
+                         "calibration_sha256": "7" * 64},
+        "stride": {"value": stride, "source": None, "boundaries": boundaries,
+                   "max_chain_layers": stride - 1},
+        "boundary_storage": {"session": session, "policy": {"prefetch_batches": 1},
+                             "directory": directory},
+        "boundary_entries": {
+            str(layer): [_adjoint_entry(f"{directory}/{generation}/entries/boundary-{batch}-{layer}-at-{layer}.pt")
+                         for batch in range(2)] for layer in range(num_layers)},
+        "checkpoints": checkpoints,
+        "retention": {"retained": True}, "telemetry": {"wall_s": 1.0},
+    }
 
 
 def _bind_stage_a(campaign):
@@ -65,12 +87,16 @@ def _bind_stage_a(campaign):
 
 
 def _slice_sha(campaign, layer):
-    return adjoint_slice_sha256(stage_a_slice(_stage_a_receipt(campaign), layer))
+    return adjoint_slice_sha256(stage_a_slice(campaign["adjoint_receipt"], layer))
+
+
+@cache
+def _weight_identity_bytes():
+    return pickle.dumps(_cb_cache_tensor_identity(torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)))
 
 
 def _row(qname, fmt, probe, sign=0.1):
-    weight = _cb_cache_tensor_identity(
-        torch.arange(16, dtype=torch.bfloat16).reshape(4, 4))
+    weight = pickle.loads(_weight_identity_bytes())
     activation = {"schema": "prismaquant.joint_aura.activation.v1",
                   "quantizes_input": False, "activation_max_abs": None,
                   "input_global_scale": None, "clip_enabled": False}
@@ -99,20 +125,27 @@ def _roster_digest_of(campaign):
 
 @pytest.fixture
 def probe():
-    arithmetic = arithmetic_identity(torch.bfloat16)
+    label = "join-fixture"
+    content = {"config": {"fixture": True}, "weight_map": {"fixture.weight": "fixture.weight"},
+               "shards": [{"path": f"/fixture/{label}.safetensors", "size": 1,
+                           "sha256": hashlib.sha256(label.encode()).hexdigest()}]}
+    identity = {"schema": STREAMED_MODEL_IDENTITY_SCHEMA, "source": label,
+                "resolved_commit": None,
+                "content_sha256": canonical_json_sha256(content, where="fixture streamed model identity"),
+                **content}
     return {"schema": "prismaquant.joint_aura.probes.v2",
-            "source_model": _model_identity("join-fixture"),
+            "source_model": identity,
             "calibration_sha256": "1" * 64, "calibration_shape": [1, 4],
             "calibration_dtype": "torch.int64",
             "producer_source_sha256": "2" * 64, "n_probes": 3,
             "seed_base": 7000, "token_scope": "causal",
             "distribution": "rademacher",
             "normalization": "global_kl_fisher", "temperature": 1.0,
-            "arithmetic": arithmetic}
+            "arithmetic": arithmetic_identity(torch.bfloat16)}
 
 
 @pytest.fixture
-def campaign(probe):
+def campaign():
     """The campaign binding, sealed exactly as the takeover panel shapes it:
     the parent run manifest's phase table carries ``head`` plus unpadded
     ``layer-N`` rows keyed ``{name, bytes, cumulative_bytes}`` -- no
@@ -261,42 +294,36 @@ def _write_quantum(root, campaign, probe, layer, *, status="complete",
                   "identity_sha256": record["identity_sha256"],
                   "status": status, "units": units, "unix": 1750000000}
     (space / "status.json").write_text(json.dumps(status_doc))
-    (space / "results.json").write_text(json.dumps({"quantum_id": quantum_id}))
     return record, hashlib.sha256(cost_bytes).hexdigest()
 
 
 def _seal_inputs(root, campaign, *, gzip_manifest=False):
-    """Write the CLI input files and bind their real digests into the
-    campaign, so records and argv digest-check against actual bytes."""
+    """Write the CLI inputs and bind the digests of the bytes written."""
     root.mkdir(parents=True, exist_ok=True)
-    (root / "plan.json").write_text(json.dumps({"plan": "fixture"}))
-    (root / "prepared.json").write_text(json.dumps({"prepared": "fixture"}))
-    manifest_bytes = json.dumps(
-        campaign["parent_manifest"]).encode() + b"\n"
+    manifest_bytes = json.dumps(campaign["parent_manifest"]).encode() + b"\n"
+    manifest_name = "manifest.json"
     if gzip_manifest:
-        (root / "manifest.json.gz").write_bytes(
-            gzip.compress(manifest_bytes, mtime=0))
-        manifest_name = "manifest.json.gz"
-    else:
-        (root / "manifest.json").write_bytes(manifest_bytes)
-        manifest_name = "manifest.json"
+        manifest_bytes = gzip.compress(manifest_bytes, mtime=0)
+        manifest_name += ".gz"
+    for key, name, contents in (
+        ("plan_sha256", "plan.json", b'{"plan": "fixture"}'),
+        ("prepared_sha256", "prepared.json", b'{"prepared": "fixture"}'),
+        ("manifest_sha256", manifest_name, manifest_bytes),
+    ):
+        (root / name).write_bytes(contents)
+        campaign[key] = hashlib.sha256(contents).hexdigest()
     (root / "scope.json").write_text(json.dumps(campaign["scope"]))
     (root / "roster.txt").write_text("\n".join(campaign["roster"]) + "\n")
-    (root / "formats.json").write_text(
-        json.dumps(campaign["formats_by_qname"]))
+    (root / "formats.json").write_text(json.dumps(campaign["formats_by_qname"]))
     campaign["manifest_name"] = manifest_name
-    for key, name in (("plan_sha256", "plan.json"),
-                      ("prepared_sha256", "prepared.json"),
-                      ("manifest_sha256", manifest_name)):
-        campaign[key] = hashlib.sha256(
-            (root / name).read_bytes()).hexdigest()
     _bind_stage_a(campaign)
 
 
 def _proof_file(root, name, document):
     path = root / name
-    path.write_text(json.dumps(document, sort_keys=True))
-    return str(path), hashlib.sha256(path.read_bytes()).hexdigest()
+    contents = json.dumps(document, sort_keys=True).encode()
+    path.write_bytes(contents)
+    return str(path), hashlib.sha256(contents).hexdigest()
 
 
 def _argv(root, out, campaign):
@@ -548,10 +575,7 @@ def test_adjoint_slice_digest_is_checked(tmp_path, campaign, probe):
         join_joint_quanta(receipts=None, campaign=pinned,
                           output_dir=tmp_path / "refused-c", input_root=root_c)
     # A receipt answering for another plan refuses at the header check.
-    foreign = copy.deepcopy(campaign)
-    foreign["adjoint_receipt"] = synthetic_receipt(
-        plan_sha256="f" * 64, prepared_sha256=campaign["prepared_sha256"],
-        scope=campaign["scope"], num_layers=N_LAYERS, stride=1)
+    foreign = {**campaign, "adjoint_receipt": _stage_a_receipt({**campaign, "plan_sha256": "f" * 64})}
     with pytest.raises(JoinRefused):
         join_joint_quanta(receipts=None, campaign=foreign,
                           output_dir=tmp_path / "refused-foreign", input_root=root_c)
@@ -560,12 +584,24 @@ def test_adjoint_slice_digest_is_checked(tmp_path, campaign, probe):
 # -- mode (b): checkpoint bands ------------------------------------------------
 
 
+def _band_from_receipt(receipt, boundary):
+    lower = max((mark for mark in receipt["stride"]["boundaries"] if mark < boundary), default=0)
+    layers = list(range(boundary - 1, lower - 1, -1))
+    return copy.deepcopy({
+        "schema": "prismaquant.joint_adjoint_capture.band.v1", "status": "band",
+        "band": {"boundary": boundary, "layers": layers},
+        **{field: receipt[field] for field in ("run_identity", "stride", "boundary_storage")},
+        "boundary_entries": {str(layer): receipt["boundary_entries"][str(layer)] for layer in layers},
+        "checkpoints": [record for record in receipt["checkpoints"] if record["boundary"] == boundary],
+    })
+
+
 def _band_campaign(campaign, boundaries=None, **overrides):
-    receipt = _stage_a_receipt(campaign, **overrides)
+    receipt = _stage_a_receipt(campaign, **overrides) if overrides else campaign["adjoint_receipt"]
     boundaries = boundaries or receipt["stride"]["boundaries"]
     bound = copy.deepcopy(campaign)
     bound.pop("adjoint_receipt")
-    bound["adjoint_bands"] = [band_from_receipt(receipt, b) for b in boundaries]
+    bound["adjoint_bands"] = [_band_from_receipt(receipt, b) for b in boundaries]
     return bound
 
 
@@ -606,7 +642,7 @@ def test_band_join_refusals(tmp_path, campaign, probe):
                           output_dir=tmp_path / "refused-missing", input_root=root)
     # Bands with a different run header: another generation sealed one band.
     mixed = _band_campaign(campaign, [3, 2])
-    mixed["adjoint_bands"].append(band_from_receipt(
+    mixed["adjoint_bands"].append(_band_from_receipt(
         _stage_a_receipt(campaign, generation="another-generation"), 1))
     with pytest.raises(JoinRefused, match="run header"):
         join_joint_quanta(receipts=None, campaign=mixed,
@@ -752,9 +788,7 @@ def test_producer_records_join_synthetic_runtime_outputs(tmp_path, campaign,
     manifest_sha256 = hashlib.sha256(
         (root / "manifest.json").read_bytes()).hexdigest()
     stride = derive_stride(2, 8)
-    receipt = synthetic_receipt(
-        plan_sha256=campaign["plan_sha256"], prepared_sha256=campaign["prepared_sha256"],
-        scope=campaign["scope"], num_layers=2, stride=8)
+    receipt = _stage_a_receipt(campaign, num_layers=2, stride=8)
     assert receipt["stride"]["boundaries"] == list(stride["checkpoints"])
     built = layer_quanta(
         plan, prepared, parent, parent_manifest_sha256=manifest_sha256,
@@ -767,54 +801,6 @@ def test_producer_records_join_synthetic_runtime_outputs(tmp_path, campaign,
     assert [record["quantum_id"] for record in records] == [
         "layer-000", "layer-001"]
 
-    # Persist the records where the producer's own layout says they live and
-    # land synthetic runtime outputs in each record's sealed output space.
-    for record in records:
-        record_path = root / "layer-quanta" / "records" / (
-            record["quantum_id"] + ".json")
-        record_path.parent.mkdir(parents=True, exist_ok=True)
-        record_path.write_text(json.dumps(record))
-        space = root / "layer-quanta" / record["quantum_id"]
-        space.mkdir(parents=True, exist_ok=True)
-        layer = record["layer"]
-        costs = {}
-        for qname in sorted(q for q in roster if f".layers.{layer}." in q):
-            costs[qname] = {fmt: _row(qname, fmt, probe, sign=0.1 * (layer + 1))
-                            for fmt in formats[qname]}
-        payload = {
-            "costs": costs,
-            "provenance": {
-                "campaign_binding": {
-                    "plan_sha256": record["campaign"]["plan_sha256"],
-                    "prepared_sha256": record["campaign"]["prepared_sha256"],
-                    "read_manifest_sha256":
-                        record["campaign"]["read_manifest_sha256"],
-                    "campaign_scope": record["campaign"]["campaign_scope"],
-                    "unit_roster_sha256":
-                        record["campaign"]["unit_roster_sha256"],
-                },
-                "distributed_quantum": {
-                    "quantum_id": record["quantum_id"],
-                    "identity_sha256": record["identity_sha256"],
-                    "adjoint_slice_sha256":
-                        record["adjoint"]["slice_sha256"],
-                    "checkpoint_boundary":
-                        record["adjoint"]["checkpoint_boundary"],
-                    "chain_layers": list(record["adjoint"]["chain_layers"]),
-                    "windows": len(record["windows"]),
-                    "chunks": [chunk["name"] for chunk in record["chunks"]],
-                },
-                "adjoint_slice_sha256": record["adjoint"]["slice_sha256"],
-            },
-        }
-        (space / "cost.pkl").write_bytes(
-            pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
-        (space / "status.json").write_text(json.dumps({
-            "schema": STATUS_SCHEMA, "quantum_id": record["quantum_id"],
-            "identity_sha256": record["identity_sha256"],
-            "status": "complete",
-            "units": [len(costs), len(costs)], "unix": 1750000000}))
-
     join_campaign = {
         "plan_sha256": campaign["plan_sha256"],
         "prepared_sha256": campaign["prepared_sha256"],
@@ -825,6 +811,17 @@ def test_producer_records_join_synthetic_runtime_outputs(tmp_path, campaign,
         "parent_manifest": parent,
         "adjoint_receipt": receipt,
     }
+    for record in records:
+        layer = record["layer"]
+        costs = {qname: {fmt: _row(qname, fmt, probe, sign=0.1 * (layer + 1))
+                         for fmt in formats[qname]}
+                 for qname in _units_of_layer(join_campaign, layer)}
+        provenance = _payload_provenance(join_campaign, record)
+        provenance["campaign_binding"] = {key: record["campaign"][key]
+                                          for key in provenance["campaign_binding"]}
+        _write_quantum(root, join_campaign, probe, layer, costs=costs,
+                       provenance=provenance, record=record)
+
     out = tmp_path / "joined"
     result = join_joint_quanta(receipts=None, campaign=join_campaign,
                                output_dir=out, input_root=root, now=1750000009)
