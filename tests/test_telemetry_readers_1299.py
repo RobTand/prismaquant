@@ -70,9 +70,9 @@ PROC_IO_COUNTERS = {"rchar": 123456789, "wchar": 42, "syscr": 1000, "syscw": 7,
                     "read_bytes": 4096, "write_bytes": 0, "cancelled_write_bytes": 0}
 
 
-@pytest.fixture
-def meminfo(tmp_path):
-    path = tmp_path / "meminfo"
+@pytest.fixture(scope="module")
+def meminfo(tmp_path_factory):
+    path = tmp_path_factory.mktemp("proc") / "meminfo"
     path.write_text(MEMINFO)
     return path
 
@@ -88,7 +88,6 @@ def owner_reads(monkeypatch, meminfo, tmp_path):
     monkeypatch.setattr(io_spans, "read_meminfo",
                         lambda path=None: io_spans._read_kb_table(meminfo))
     monkeypatch.setattr(io_spans, "PROC_ZONEINFO", tmp_path / "no-zoneinfo")
-    return meminfo
 
 
 # -- the owner's readers -----------------------------------------------------
