@@ -66,11 +66,11 @@ def _format(stat):
     return "".join(f"{key} {value}\n" for key, value in stat.items())
 
 
-def _cgroup(tmp_path, stat_text):
+def _cgroup(tmp_path, stat_text, current):
     scope = tmp_path / "cgroup" / "scope"
     scope.mkdir(parents=True)
     (scope / "memory.max").write_text(str(FIXTURE["memory.max"]))
-    (scope / "memory.current").write_text(str(FIXTURE["memory.current"]))
+    (scope / "memory.current").write_text(str(current))
     (scope / "memory.stat").write_text(stat_text)
     membership = tmp_path / "self.cgroup"
     membership.write_text("0::/scope\n")
@@ -90,10 +90,10 @@ def host(monkeypatch):
     return reserved
 
 
-def _stage_b_guard(tmp_path, stat_text):
+def _stage_b_guard(tmp_path, stat_text, *, current=FIXTURE["memory.current"]):
     """The guard ``operator_window_guard`` builds for a Stage B row."""
     return mm.CaptureMemoryGuard("cuda", device_bytes=R13_GPU_BYTES, aggregate_envelope=True,
-                                 **_cgroup(tmp_path, stat_text))
+                                 **_cgroup(tmp_path, stat_text, current))
 
 
 def _require_baseline(observed):
@@ -145,23 +145,16 @@ def test_the_cgroup_side_of_the_guard_reads_committed_bytes(tmp_path, host):
     """
     stat = _stat(FIXTURE["memory.stat"])
     clean = stat["file"] - stat["shmem"] - stat["file_dirty"] - stat["file_writeback"]
-    grown = FIXTURE["memory.max"] - FIXTURE["memory.current"] - 4096
+    full = FIXTURE["memory.max"] - 4096
+    grown = full - FIXTURE["memory.current"]
     cached = dict(stat, file=stat["file"] + grown)
-    tree = _cgroup(tmp_path / "cached", _format(cached))
-    (tree["cgroup_root"] / "scope" / "memory.current").write_text(
-        str(FIXTURE["memory.current"] + grown))
-    guard = mm.CaptureMemoryGuard("cuda", device_bytes=R13_GPU_BYTES,
-                                  aggregate_envelope=True, **tree)
+    guard = _stage_b_guard(tmp_path / "cached", _format(cached), current=full)
     record = guard.check("full of clean cache")
     assert record["cgroup_current_bytes"] > record["cpu_refusal_threshold_bytes"]
     assert record["cgroup_committed_bytes"] < record["cpu_refusal_threshold_bytes"]
 
     held = dict(stat, anon=stat["anon"] + clean + grown, file=stat["file"] - clean)
-    tree = _cgroup(tmp_path / "held", _format(held))
-    (tree["cgroup_root"] / "scope" / "memory.current").write_text(
-        str(FIXTURE["memory.current"] + grown))
-    guard = mm.CaptureMemoryGuard("cuda", device_bytes=R13_GPU_BYTES,
-                                  aggregate_envelope=True, **tree)
+    guard = _stage_b_guard(tmp_path / "held", _format(held), current=full)
     with pytest.raises(RuntimeError, match="capture aggregate memory refusal"):
         guard.check("full of anon")
 
@@ -179,7 +172,7 @@ def test_a_stat_without_a_committed_key_refuses(tmp_path, host, missing):
         guard.check("after")
 
 
-def test_a_race_never_counts_less_than_the_stat_states(tmp_path):
+def test_a_race_never_counts_less_than_the_stat_states():
     """Cache dropped between the two reads cannot lower committed below anon+."""
     stat = _stat(FIXTURE["memory.stat"])
     stated = stat["anon"] + stat["shmem"] + stat["file_dirty"] + stat["file_writeback"]
@@ -204,7 +197,8 @@ def test_the_device_side_of_an_allocation_is_held_against_the_envelope(tmp_path,
 def test_a_guard_without_a_device_envelope_takes_the_sum(tmp_path, host):
     from prismaquant import joint_statistics_replay as replay
 
-    guard = mm.CaptureMemoryGuard("cuda", **_cgroup(tmp_path, FIXTURE["memory.stat"]))
+    guard = mm.CaptureMemoryGuard(
+        "cuda", **_cgroup(tmp_path, FIXTURE["memory.stat"], FIXTURE["memory.current"]))
     guard.check = lambda label, *, reserve_bytes=0, reserve_device_bytes=0: dict(
         label=label, reserve_bytes=reserve_bytes, reserve_device_bytes=reserve_device_bytes)
     record = replay.check_operator_allocation(guard, "sum", reserve_bytes=3,
