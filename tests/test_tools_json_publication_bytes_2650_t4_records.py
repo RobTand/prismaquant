@@ -76,7 +76,7 @@ CHECK_REFUSALS = [("exists", AssertionError, "sub/out.json", b"keep"),
 
 
 def _write(name, value):
-    raw = json.dumps(value).encode()
+    raw = value if isinstance(value, bytes) else json.dumps(value).encode()
     Path(name).write_bytes(raw)
     return {"path": name, "sha256": hashlib.sha256(raw).hexdigest()}
 
@@ -108,8 +108,7 @@ def _check_setup(root, mp):
     catalog = _write("catalog.json", {"cells": [{"qname": "q", "format": "F"},
                                                 {"qname": "\u00e9", "format": "G"}]})
     plan = _write("plan.json", {"model": "model", "inputs": {"candidate_overlay": catalog}})
-    Path("cache.pkl").write_bytes(pickle.dumps({}))
-    cache = {"path": "cache.pkl", "sha256": hashlib.sha256(Path("cache.pkl").read_bytes()).hexdigest()}
+    cache = _write("cache.pkl", pickle.dumps({}))
     prepared = _write("prepared.json", {"production_cache": cache})
     inputs = _write("inputs.json", {"extended_plan": plan, "extended_prepared": prepared})
     mp.setattr(sys, "argv", ["check", "--inputs", "inputs.json", "--inputs-sha256", inputs["sha256"],

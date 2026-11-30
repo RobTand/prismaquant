@@ -18,7 +18,7 @@ def expanded(monkeypatch):
     calls = []
 
     def expand(shape, **kwargs):
-        families = tuple(f.name for f in kwargs.get("families", menu.menu_families()))
+        families = tuple(f.name for f in kwargs["families"]) if "families" in kwargs else FAMILIES
         if kwargs.get("require_unquantized_activations", False):
             from prismaquant.format_registry import get_format
             families = tuple(f for f in families
@@ -26,8 +26,6 @@ def expanded(monkeypatch):
         calls.append(families)
         return [SimpleNamespace(family=f, route_status="unattested") for f in families]
 
-    from prismaquant.tessera_formats import get_tessera_family
-    monkeypatch.setattr(menu, "menu_families", lambda: tuple(map(get_tessera_family, FAMILIES)))
     monkeypatch.setattr(menu, "expand_tessera_menu", expand)
     return calls
 

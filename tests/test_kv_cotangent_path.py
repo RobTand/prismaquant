@@ -117,14 +117,15 @@ class _ToyModel(nn.Module):
     def __init__(self, layer_specs, *, hidden=6, vocab=11, seed=0,
                  k_eq_v=False):
         super().__init__()
-        torch.manual_seed(seed)
-        self.embed_tokens = nn.Embedding(vocab, hidden, dtype=DTYPE)
-        self.layers = nn.ModuleList([
-            _ToyLayer(i, hidden, shares_from=s, stores=st, k_eq_v=k_eq_v)
-            for i, (s, st) in enumerate(layer_specs)
-        ])
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(seed)
+            self.embed_tokens = nn.Embedding(vocab, hidden, dtype=DTYPE)
+            self.layers = nn.ModuleList([
+                _ToyLayer(i, hidden, shares_from=s, stores=st, k_eq_v=k_eq_v)
+                for i, (s, st) in enumerate(layer_specs)
+            ])
+            self.lm_head = nn.Linear(hidden, vocab, bias=False, dtype=DTYPE)
         self.norm = nn.LayerNorm(hidden, elementwise_affine=False, dtype=DTYPE)
-        self.lm_head = nn.Linear(hidden, vocab, bias=False, dtype=DTYPE)
 
 
 # Gemma4's real topology in miniature: a plain layer BELOW the producer (so the
@@ -158,7 +159,6 @@ class _Fisher:
 
     def __init__(self, model):
         self.raw: dict[str, float] = {}
-        self.stats: dict[str, dict] = {}
         self._saved: dict[str, torch.Tensor] = {}
         self._handles = []
         for name in _body_linears(model):
@@ -176,17 +176,10 @@ class _Fisher:
         gy2 = gy.reshape(-1, gy.size(-1))
         self.raw[name] += float((gy2.pow(2).sum(dim=1) * x2.pow(2).sum(dim=1)).sum())
 
-    def finalize(self, _tracker, global_tokens):
-        self.stats = {name: {"h_trace": raw / global_tokens}
-                      for name, raw in self.raw.items()}
-
-    def remove_hooks(self):
+    def finalize(self, global_tokens):
         for handle in self._handles:
             handle.remove()
-
-
-def _fisher(model):
-    return _Fisher(model)
+        return {name: raw / global_tokens for name, raw in self.raw.items()}
 
 
 def _calib(model: _ToyModel, n=2, t=5, seed=3):
@@ -208,7 +201,7 @@ def run_baseline(model: _ToyModel, ids, profile):
     """The ground truth: nothing is isolated, nothing is detached, so every
     consumer's gradient reaches the storing layer's k/v_proj by construction.
     Returns (h_trace per Linear, {source_idx: (gy_k, gy_v)})."""
-    fisher = _fisher(model)
+    fisher = _Fisher(model)
     pass_state = profile.new_forward_pass_state()
     hidden = model.embed_tokens(ids)
     for layer in model.layers:
@@ -223,9 +216,7 @@ def run_baseline(model: _ToyModel, ids, profile):
     _loss(model, hidden, ids).backward()
     gy = {idx: tuple(t.grad.detach().clone() for t in kv)
           for idx, kv in shared.items()}
-    fisher.finalize(None, ids.numel())
-    traces = {n: s["h_trace"] for n, s in fisher.stats.items()}
-    fisher.remove_hooks()
+    traces = fisher.finalize(ids.numel())
     model.zero_grad(set_to_none=True)
     return traces, gy
 
@@ -233,16 +224,8 @@ def run_baseline(model: _ToyModel, ids, profile):
 # --------------------------------------------------------------------------
 # Arm (b): the isolated phase-3 protocol, with and without the fix
 # --------------------------------------------------------------------------
-def run_protocol(model: _ToyModel, ids, profile, *, cotangents: bool):
-    """A faithful miniature of the shipped phase-3 path: phase-1 streams the
-    layers under no_grad and captures activations + shared state; phase-2 takes
-    CE grad at the tail; phase-3 sweeps in REVERSE, re-forwarding each layer in
-    isolation from its captured input and chaining `x_in.grad` upward.
-
-    The call sequence the shipped reverse sweeps use:
-    graft -> forward -> produced_roots -> backward -> harvest.
-    """
-    # ---- phase 1 ----
+def _capture_sweep(model, ids, profile):
+    """Capture the phase-1 activations and the phase-2 tail gradient."""
     pass_state = profile.new_forward_pass_state()
     with torch.no_grad():
         hidden = model.embed_tokens(ids)
@@ -252,14 +235,19 @@ def run_protocol(model: _ToyModel, ids, profile, *, cotangents: bool):
             acts.append(hidden)
     captured = profile.capture_forward_pass_state(pass_state)
 
-    # ---- phase 2 (hooks off: the body Linears are not in this backward) ----
     tail = acts[-1].detach().clone().requires_grad_(True)
     _loss(model, tail, ids).backward()
     grad_out = tail.grad.detach().clone()
     model.zero_grad(set_to_none=True)
+    return acts, captured, grad_out
 
-    # ---- phase 3 ----
-    fisher = _fisher(model)
+
+def run_protocol(model: _ToyModel, ids, profile, *, cotangents: bool,
+                 capture=None, seeds=None):
+    """Run the phase-3 reverse sweep with a fresh cotangent accumulator."""
+    acts, captured, grad_out = (
+        _capture_sweep(model, ids, profile) if capture is None else capture)
+    fisher = _Fisher(model)
     cot = SharedStateCotangents(enabled=cotangents)
     total_gy: dict[int, tuple] = {}
     for L in reversed(range(len(model.layers))):
@@ -277,6 +265,8 @@ def run_protocol(model: _ToyModel, ids, profile, *, cotangents: bool):
                 t.retain_grad()
                 produced.append(t)
         if roots:
+            if seeds is not None:
+                seeds[:] = [g.detach().clone() for g in grads]
             torch.autograd.backward([out, *roots], [grad_out, *grads])
         else:
             out.backward(grad_out)
@@ -286,28 +276,15 @@ def run_protocol(model: _ToyModel, ids, profile, *, cotangents: bool):
                  else torch.zeros_like(t)) for t in produced)
         cot.harvest()
         grad_out = x_in.grad.detach().clone()
-    fisher.finalize(None, ids.numel())
-    traces = {n: s["h_trace"] for n, s in fisher.stats.items()}
-    fisher.remove_hooks()
+    traces = fisher.finalize(ids.numel())
     model.zero_grad(set_to_none=True)
     return traces, total_gy, cot
 
 
-def _protocol_no_fix_gy(model, ids, profile):
+def _protocol_no_fix_gy(model, profile, capture):
     """The pre-fix protocol's `gy` at the producer's K/V — measured by
     retaining grad on what the storing layer wrote, with no seeding."""
-    pass_state = profile.new_forward_pass_state()
-    with torch.no_grad():
-        hidden = model.embed_tokens(ids)
-        acts = [hidden]
-        for layer in model.layers:
-            hidden = _call(layer, hidden, pass_state)
-            acts.append(hidden)
-    captured = profile.capture_forward_pass_state(pass_state)
-    tail = acts[-1].detach().clone().requires_grad_(True)
-    _loss(model, tail, ids).backward()
-    grad_out = tail.grad.detach().clone()
-    model.zero_grad(set_to_none=True)
+    acts, captured, grad_out = capture
     out_gy = {}
     for L in reversed(range(len(model.layers))):
         x_in = acts[L].detach().clone().requires_grad_(True)
@@ -363,8 +340,9 @@ def test_h_trace_equivalence_and_the_size_of_the_undercount():
     profile = Gemma4Profile()
 
     base, _ = run_baseline(model, ids, profile)
-    fixed, _, _ = run_protocol(model, ids, profile, cotangents=True)
-    unfixed, _, cot_off = run_protocol(model, ids, profile, cotangents=False)
+    capture = _capture_sweep(model, ids, profile)
+    fixed, _, _ = run_protocol(model, ids, profile, cotangents=True, capture=capture)
+    unfixed, _, cot_off = run_protocol(model, ids, profile, cotangents=False, capture=capture)
 
     producers = [f"layers.{PRODUCER}.self_attn.k_proj",
                  f"layers.{PRODUCER}.self_attn.v_proj"]
@@ -466,37 +444,12 @@ def test_pre_fix_gy_is_the_baseline_minus_the_consumers():
     profile = Gemma4Profile()
 
     _, baseline_gy = run_baseline(model, ids, profile)
-    own_gy = _protocol_no_fix_gy(model, ids, profile)
+    capture = _capture_sweep(model, ids, profile)
+    own_gy = _protocol_no_fix_gy(model, profile, capture)
 
     # Re-run the sweep and capture the seeds handed to the producer.
     seeds: list[torch.Tensor] = []
-    pass_state = profile.new_forward_pass_state()
-    with torch.no_grad():
-        hidden = model.embed_tokens(ids)
-        acts = [hidden]
-        for layer in model.layers:
-            hidden = _call(layer, hidden, pass_state)
-            acts.append(hidden)
-    captured = profile.capture_forward_pass_state(pass_state)
-    tail = acts[-1].detach().clone().requires_grad_(True)
-    _loss(model, tail, ids).backward()
-    grad_out = tail.grad.detach().clone()
-    model.zero_grad(set_to_none=True)
-    cot = SharedStateCotangents()
-    for L in reversed(range(len(model.layers))):
-        x_in = acts[L].detach().clone().requires_grad_(True)
-        state = cot.graft(profile.isolated_layer_pass_state(
-            captured, model.layers[L]))
-        out = _call(model.layers[L], x_in, state)
-        roots, grads = cot.produced_roots()
-        if roots:
-            seeds = [g.detach().clone() for g in grads]
-            torch.autograd.backward([out, *roots], [grad_out, *grads])
-        else:
-            out.backward(grad_out)
-        cot.harvest()
-        grad_out = x_in.grad.detach().clone()
-    model.zero_grad(set_to_none=True)
+    run_protocol(model, ids, profile, cotangents=True, capture=capture, seeds=seeds)
 
     assert len(seeds) == 2
     for pos in (0, 1):
@@ -519,8 +472,9 @@ def test_no_kv_sharing_is_bit_for_bit_unaffected():
     model = _ToyModel(NO_SHARING_SPECS)
     ids = _calib(model)
     for profile in (Gemma4Profile(), Qwen3Profile()):
-        on, _, cot_on = run_protocol(model, ids, profile, cotangents=True)
-        off, _, cot_off = run_protocol(model, ids, profile, cotangents=False)
+        capture = _capture_sweep(model, ids, profile)
+        on, _, cot_on = run_protocol(model, ids, profile, cotangents=True, capture=capture)
+        off, _, cot_off = run_protocol(model, ids, profile, cotangents=False, capture=capture)
         assert on == off, f"{type(profile).__name__}: h_trace moved"
         assert cot_on.n_grafted == cot_on.n_seeded == 0
         assert cot_on.pending_keys() == [] and cot_off.pending_keys() == []
