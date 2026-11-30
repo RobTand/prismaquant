@@ -2,10 +2,7 @@
 import hashlib
 import importlib
 import json
-import os
 import signal
-import threading
-from pathlib import Path
 
 import pytest
 
@@ -111,7 +108,15 @@ def test_a_clean_payload_with_failed_cleanup_is_not_a_success(monkeypatch, tmp_p
 def test_interruption_stops_and_removes_only_the_captured_cid(monkeypatch, tmp_path):
     install(monkeypatch, runner, tmp_path)
     (tmp_path / "start.sleep").write_text("")
-    threading.Timer(1.0, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+    popen = runner.subprocess.Popen
+
+    class InterruptOnAttach(popen):
+        def wait(self, timeout=None):
+            if self.args[1] == "start" and timeout is None:
+                signal.raise_signal(signal.SIGTERM)
+            return super().wait(timeout)
+
+    monkeypatch.setattr(runner.subprocess, "Popen", InterruptOnAttach)
     code, record_dir = launch(tmp_path)
     record = record_of(record_dir)
     assert code == 128 + signal.SIGTERM and record["interrupted_signal"] == signal.SIGTERM
