@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import pytest
-import torch
 
 from prismaquant import joint_cost_stage_a as stage_a
 from prismaquant.joint_adjoint_checkpoints import adjoint_space, adjoint_receipt_path
@@ -14,16 +13,13 @@ from test_stage_a_chain_resume import _dense_runner, ONE
 from test_stage_a_head_skip import _campaign, _config, _entry
 from test_stage_a_selected_row_diagnostic import _spec, _diagnostic_dev_mode  # noqa: F401
 
-@pytest.fixture(autouse=True)
-def _scope_cpu_seed(monkeypatch):
-    monkeypatch.setattr(torch, "manual_seed", torch.random.default_generator.manual_seed)
-    with torch.random.fork_rng(devices=[]):
-        yield
+pytestmark = pytest.mark.own_process
 
 
 def test_core_uses_context_owner_without_invented_model_path(material, monkeypatch):
     from test_stage_a_selected_row_diagnostic import _execution_one
     from test_stage_a_chain_resume import _run
+    import torch
     with _owner(material) as owner:
         def runner_factory():
             runner = _dense_runner()

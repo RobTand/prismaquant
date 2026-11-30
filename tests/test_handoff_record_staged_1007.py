@@ -13,6 +13,9 @@ from prismaquant.staged_tier_policy import TierPolicyRefused
 from test_band_serial_handoff_produced import band_campaign, producer_owner, emit_handoff, _adjoint_slice
 from test_streamed_metadata_staged_reads import _activate, _deny_pool_opens, _forget_state  # noqa: F401
 
+pytestmark = pytest.mark.own_process
+
+
 @pytest.fixture
 def emitted(tmp_path, monkeypatch):
     producer, consumer, storage = band_campaign(tmp_path, executable=True)

@@ -328,18 +328,30 @@ def test_work_is_measured_take_to_take_even_when_the_consumer_releases_early(tmp
     now = 0.0
     monkeypatch.setattr(io_engine, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
     entries, _contents = _stream_files(tmp_path)
-    budget = io_engine.FixedBudget(buffer_bytes=2 * SIZE, headroom=1 << 30)
+    # Zero headroom makes each take wait for its group's reads.
+    budget = io_engine.FixedBudget(buffer_bytes=2 * SIZE)
     with io_engine.read_stream(entries, budget=budget) as stream:
-        for group in range(3):
+        wait = stream._cond.wait
+
+        def wait_for_reads():
+            nonlocal now, wait_s
+            now += wait_s
+            wait_s = 0.0
+            return wait()
+
+        monkeypatch.setattr(stream._cond, "wait", wait_for_reads)
+        for group, wait_s in enumerate((0.125, 0.25, 0.5)):
             stream.take(group)
             stream.release()
-            now += 0.05
+            now += 0.0625
     counters = stream.counters
     groups = len(counters["groups_taken"])
     assert groups >= 2
     assert counters["consumer_work_s"] >= 0.05 * (groups - 1)
     assert counters["consumer_busy_s"] < 0.05
     assert counters["consumer_steady_wait_s"] <= counters["consumer_wait_s"]
+    assert counters["consumer_wait_s"] == 0.875
+    assert counters["consumer_steady_wait_s"] == 0.75
 
 
 def test_the_engine_pool_spans_the_whole_affinity():
