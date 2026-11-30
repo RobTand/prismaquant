@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
+import runpy
 import sys
 from pathlib import Path
 
@@ -140,33 +139,24 @@ def test_row_error_refuses_integer_measurement_without_changing_inputs():
         assert torch.equal(tensor, copy)
 
 
-def test_cli_smoke_writes_vectors_and_summary(tmp_path):
+def test_cli_smoke_writes_vectors_and_summary(tmp_path, monkeypatch, capfd):
     root = Path(__file__).resolve().parents[1]
     out = tmp_path / "row-dispersion"
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=str(root))
-    completed = subprocess.run(
-        [
-            sys.executable,
-            str(root / "scripts" / "tier3_row_dispersion_pilot.py"),
-            "--weights", "synthetic:7x5",
-            "--acts", "synthetic:11x5",
-            "--quantized",
-            "cheap=synthetic:7x5:0.20",
-            "expensive=synthetic:7x5:0.05",
-            "--bytes-per-row", "cheap=10",
-            "--bytes-per-row", "expensive=20",
-            "--fractions", "0,0.25,1",
-            "--out", str(out),
-        ],
-        cwd=root,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stderr
-    assert "format" in completed.stdout
-    assert "prize curves: 1" in completed.stdout
+    script = str(root / "scripts" / "tier3_row_dispersion_pilot.py")
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setattr(sys, "argv", [
+        script, "--weights", "synthetic:7x5", "--acts", "synthetic:11x5",
+        "--quantized", "cheap=synthetic:7x5:0.20", "expensive=synthetic:7x5:0.05",
+        "--bytes-per-row", "cheap=10", "--bytes-per-row", "expensive=20",
+        "--fractions", "0,0.25,1", "--out", str(out),
+    ])
+    with pytest.raises(SystemExit) as exit_status:
+        runpy.run_path(script, run_name="__main__")
+    captured = capfd.readouterr()
+    assert exit_status.value.code == 0, captured.err
+    assert "format" in captured.out
+    assert "prize curves: 1" in captured.out
 
     cheap = np.load(out / "cheap_per_row_error.npy")
     expensive = np.load(out / "expensive_per_row_error.npy")
