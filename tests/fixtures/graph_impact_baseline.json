@@ -1,8 +1,8 @@
 {
   "schema": "graph-impact.v1",
   "figures": {
-    "u_pct": 50.97024860921453,
-    "loc_u_pct": 62.468018594751285,
+    "u_pct": 48.345676726532126,
+    "loc_u_pct": 60.31981547495265,
     "median_selected_pct": 13.2,
     "p90_selected_pct": 85.9,
     "modules_over_half": 248,
@@ -16,9 +16,9 @@
     "modules_over_half": 2,
     "conftest_source_modules": 0
   },
-  "reach_budget": 289,
+  "reach_budget": 282,
   "test_to_test": "strict",
   "test_to_test_count": 783,
   "test_to_test_strict_by": "2026-11-16",
-  "analyzer_sha256": "bf6ed86c3a06199edb2ebcb47bcaaebdddf43d6061fc4a5357fed2628cb4b7d4"
+  "analyzer_sha256": "f3d7d8361cefc255587d62501bec67b05221faafabf1beef6211b9e44285d574"
 }

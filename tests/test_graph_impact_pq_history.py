@@ -90,6 +90,58 @@ def test_warm_cache_matches_uncached_snapshot(repo, monkeypatch, cache_flags):
     assert pq.load_snapshot(repo) == expected
 
 
+def test_archived_snapshot_cache_reuses_tree_and_refuses_bad_entries(repo, tmp_path, monkeypatch, cache_flags):
+    first = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'commit', '--allow-empty', '-qm', 'same tree')
+    same_tree = git(repo, 'rev-parse', 'HEAD')
+    monkeypatch.delenv('GRAPH_IMPACT_CACHE', raising=False)
+    expected = pq.snapshot_at(repo, first)
+    directory = tmp_path / 'cache'
+    monkeypatch.setenv('GRAPH_IMPACT_CACHE', str(directory))
+    assert pq.snapshot_at(repo, first) == expected
+    entry, = directory.glob('snapshot-*')
+    header, digest, payload = entry.read_bytes().split(b'\n', 2)
+
+    archive = pq.archived_snapshot
+    with monkeypatch.context() as patches:
+        patches.setattr(pq, 'archived_snapshot', lambda *args, **kwargs: pytest.fail('reopened the archived tree'))
+        assert pq.snapshot_at(repo, same_tree) == expected
+
+    rebuilt = []
+
+    def record_archive(root, tree, *, legacy):
+        rebuilt.append(tree)
+        return archive(root, tree, legacy=legacy)
+
+    monkeypatch.setattr(pq, 'archived_snapshot', record_archive)
+    for record in (b'\n'.join((b'[]', digest, payload)), b'\n'.join((header, digest, b'{}'))):
+        entry.write_bytes(record)
+        assert pq.snapshot_at(repo, first) == expected
+    assert rebuilt == [git(repo, 'rev-parse', 'HEAD^{tree}')] * 2
+    put(repo, 'tests/test_a.py', 'import pytest\n')
+    changed = commit(repo, 'change the tree')
+    assert pq.snapshot_at(repo, changed)['reach']['tests/test_a.py'] == []
+    assert rebuilt[-1] == git(repo, 'rev-parse', 'HEAD^{tree}')
+
+
+def test_main_cache_primer_keeps_dirty_head_inputs(repo, monkeypatch, cache_flags):
+    directory = repo / 'cache'
+    snapshots = repo / 'snapshots'
+    snapshots.mkdir()
+    monkeypatch.setenv('GRAPH_IMPACT_CACHE', str(directory))
+    argv = ['--root', str(repo), '--base', 'HEAD', '--snapshots', str(snapshots), '--write']
+    assert pq.main([*argv, 'head']) == 0
+    monkeypatch.setattr(pq, 'archived_snapshot', lambda *args, **kwargs: pytest.fail('reopened the archived tree'))
+    assert pq.main([*argv, 'base']) == 0
+
+    put(repo, 'tests/test_a.py', 'import pytest\n')
+    assert pq.main([*argv, 'head']) == 0
+    _, head = pickle.loads((snapshots / 'head.pickle').read_bytes())
+    _, base = pickle.loads((snapshots / 'base.pickle').read_bytes())
+    assert head['reach']['tests/test_a.py'] == []
+    assert base['reach']['tests/test_a.py'] == ['prismaquant/__init__.py', 'prismaquant/owner.py']
+
+
 def test_warm_cache_preserves_surrogate_code_points(repo, monkeypatch, cache_flags):
     source = 'tests/test_a.py'
     target = 'tests/test_\U0001f600.py'
