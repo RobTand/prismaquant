@@ -203,18 +203,10 @@ class _Interrupted(Exception):
     """The fixture's stand-in for a killed or failed Stage A action."""
 
 
-class _DeepTinyLM(_DenseTinyLM):
-    def __init__(self, state=None, *, layers=5):
-        super().__init__()
-        self.model.layers = torch.nn.ModuleList([_DenseLayer(16) for _ in range(layers)])
-        if state is not None:
-            self.load_state_dict(state)
-
-
 def _dense_runner():
     torch.manual_seed(85)
-    state = _DeepTinyLM().eval().state_dict()
-    model = _DeepTinyLM(state).eval()
+    model = _DenseTinyLM().eval()
+    model.model.layers = torch.nn.ModuleList([_DenseLayer(16) for _ in range(5)]).eval()
     for layer in model.model.layers:
         layer._fixture_requires_stream_residency = True
     context = _FakeStreamingContext(model)
@@ -342,6 +334,24 @@ def _run(root, monkeypatch, *, model="dense", stride=2, implementation=ONE,
 def _interrupted(root, monkeypatch, **kw):
     with pytest.raises(_Interrupted):
         _run(root, monkeypatch, **kw)
+
+
+@pytest.fixture(scope="module")
+def _refusal_storage(tmp_path_factory):
+    return tmp_path_factory.mktemp("chain-refusal")
+
+
+@pytest.fixture
+def interrupted_root(_refusal_storage, monkeypatch, tmp_path):
+    root = _refusal_storage / "run"
+    baseline = root.with_name("baseline")
+    if not baseline.exists():
+        _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
+        root.rename(baseline)
+    # Checkpoints store absolute paths. Copy each attempt to the recorded root.
+    shutil.copytree(baseline, root, symlinks=True)
+    yield root
+    root.rename(tmp_path / "run")
 
 
 def _state_sha256(root):
@@ -770,28 +780,24 @@ def _refused_untouched(root, monkeypatch, match, **kw):
 
 @pytest.mark.parametrize("name", sorted(REFUSALS))
 def test_every_regime_difference_refuses_before_anything_is_removed(
-        tmp_path, monkeypatch, name):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    kw = _refusal_kwargs(root, name)
-    kw.setdefault("chain_resume", _resume(root))
+        interrupted_root, monkeypatch, name):
+    kw = _refusal_kwargs(interrupted_root, name)
+    kw.setdefault("chain_resume", _resume(interrupted_root))
     dev_mode = kw.pop("dev_mode", None)
     if dev_mode is True:
         monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     elif dev_mode is False:
         monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
-    assert _refused_untouched(root, monkeypatch, REFUSALS[name], **kw) == "failed"
+    assert _refused_untouched(interrupted_root, monkeypatch, REFUSALS[name], **kw) == "failed"
 
 
-def test_a_matmul_precision_difference_refuses(tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
+def test_a_matmul_precision_difference_refuses(interrupted_root, monkeypatch):
     precision = torch.get_float32_matmul_precision()
     other = "medium" if precision != "medium" else "high"
     torch.set_float32_matmul_precision(other)
     try:
-        _refused_untouched(root, monkeypatch, "differs in arithmetic$",
-                           chain_resume=_resume(root))
+        _refused_untouched(interrupted_root, monkeypatch, "differs in arithmetic$",
+                           chain_resume=_resume(interrupted_root))
     finally:
         torch.set_float32_matmul_precision(precision)
 
@@ -820,20 +826,18 @@ def test_the_run_identity_carries_the_bf16_flag_only_when_it_is_off(tmp_path, mo
     assert {key: value for key, value in off.items() if key != BF16_REDUCTION_FIELD} == default
 
 
-def test_another_capsule_refuses_and_leaves_the_run_resumable(tmp_path, monkeypatch):
+def test_another_capsule_refuses_and_leaves_the_run_resumable(interrupted_root, monkeypatch):
     """The capsule check runs after the rebind; the run stays resumable."""
     from prismaquant import joint_forward_resume
 
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
     with monkeypatch.context() as patch:
         patch.setattr(joint_forward_resume, "load_forward_recovery",
                       lambda *a, **kw: SimpleNamespace(
                           receipt_binding={"capsule": "another"}, frontier=0,
                           n_batches=len(draw()), records={}))
-        assert _refused_untouched(root, monkeypatch, "another forward-recovery capsule",
-                                  chain_resume=_resume(root)) == "failed"
-    resumed = _run(root, monkeypatch, chain_resume=_resume(root, resume_from=4))
+        assert _refused_untouched(interrupted_root, monkeypatch, "another forward-recovery capsule",
+                                  chain_resume=_resume(interrupted_root)) == "failed"
+    resumed = _run(interrupted_root, monkeypatch, chain_resume=_resume(interrupted_root, resume_from=4))
     assert [c["boundary"] for c in resumed["checkpoints"]] == [5, 4, 2]
 
 
@@ -874,13 +878,11 @@ def test_a_run_interrupted_before_its_tail_checkpoint_has_no_chain_to_resume(
 
 
 def test_a_fresh_run_refuses_another_runs_chain_state_before_its_forward_pass(
-        tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    before = _names(root)
+        interrupted_root, monkeypatch):
+    before = _names(interrupted_root)
     with pytest.raises(AdjointIdentityRefused, match="another run's chain state"):
-        _run(root, monkeypatch, interrupt=lambda kw: pytest.fail("the forward pass ran"))
-    assert _names(root) == before
+        _run(interrupted_root, monkeypatch, interrupt=lambda kw: pytest.fail("the forward pass ran"))
+    assert _names(interrupted_root) == before
 
 
 def test_the_interrupted_owner_must_be_contained(tmp_path, monkeypatch):
@@ -984,13 +986,11 @@ def test_dev_mode_resumes_through_a_run_seal(tmp_path, monkeypatch, capsys, name
 
 
 @pytest.mark.parametrize("name", DEV_WALLS)
-def test_dev_mode_still_refuses_a_layout_or_data_difference(tmp_path, monkeypatch, name):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    kw = _refusal_kwargs(root, name)
-    kw.setdefault("chain_resume", _resume(root))
+def test_dev_mode_still_refuses_a_layout_or_data_difference(interrupted_root, monkeypatch, name):
+    kw = _refusal_kwargs(interrupted_root, name)
+    kw.setdefault("chain_resume", _resume(interrupted_root))
     monkeypatch.delenv("PRISMAQUANT_DEV_MODE", raising=False)
-    assert _refused_untouched(root, monkeypatch, REFUSALS[name], **kw) == "failed"
+    assert _refused_untouched(interrupted_root, monkeypatch, REFUSALS[name], **kw) == "failed"
 
 
 def test_dev_mode_resume_does_not_compute_the_source_identity(
@@ -1019,19 +1019,17 @@ def test_dev_mode_resume_does_not_compute_the_source_identity(
 
 @pytest.mark.parametrize("status_value", ["complete", "attached", "retained"])
 def test_dev_mode_refuses_a_generation_whose_status_is_not_interrupted(
-        tmp_path, monkeypatch, capsys, status_value):
+        interrupted_root, monkeypatch, capsys, status_value):
     """A finished, attached or retained generation belongs to another owner
     or reader: a resume writing into it refuses in both modes (PQ #1147)."""
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    generation = _generation(root)
+    generation = _generation(interrupted_root)
     status = json.loads(generation.read_text())
     status["status"] = status_value
     generation.write_text(json.dumps(status))
     monkeypatch.delenv("PRISMAQUANT_DEV_MODE", raising=False)
     capsys.readouterr()
     with pytest.raises(AdjointIdentityRefused, match=f"status is '{status_value}'"):
-        _run(root, monkeypatch, chain_resume=_resume(root))
+        _run(interrupted_root, monkeypatch, chain_resume=_resume(interrupted_root))
     assert "[DEV-MODE] seal generation status" not in capsys.readouterr().out
 
 

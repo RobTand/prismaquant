@@ -26,7 +26,10 @@ not its answer.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
+from functools import cache
 from importlib.resources import as_file
+from types import MappingProxyType
 
 import pytest
 
@@ -38,20 +41,21 @@ from prismaquant import tessera_serving_runtime_pin as pin_module
 NATIVE_STATUSES = ("backed", "backed_with_serve_flag")
 
 
-def _packaged() -> dict:
+@cache
+def _packaged() -> Mapping:
     with as_file(contract_path()) as path:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"), object_hook=MappingProxyType)
 
 
-def _cells() -> list[dict]:
-    return list(_packaged()["lane_eligibility"]["cells"])
+def _cells() -> tuple[Mapping, ...]:
+    return tuple(_packaged()["lane_eligibility"]["cells"])
 
 
 def _pin_version() -> str:
     return pin_module.load_tessera_serving_runtime_pin().version
 
 
-def _format_row(family: str) -> dict:
+def _format_row(family: str) -> Mapping:
     return next(r for r in _packaged()["formats"] if r["family"] == family)
 
 
@@ -89,7 +93,7 @@ def _fresh_cache():
 # ---------------------------------------------------------------------------
 # The measured answer
 # ---------------------------------------------------------------------------
-def _cell_groups() -> dict[tuple[str, str, str, int], list[dict]]:
+def _cell_groups() -> dict[tuple[str, str, str, int], list[Mapping]]:
     """Cells keyed the way the resolver filters them.
 
     The lane answer is per (platform, family, structure, rung), and the pinned
@@ -97,7 +101,7 @@ def _cell_groups() -> dict[tuple[str, str, str, int], list[dict]]:
     ``route_status_for`` ranks the covering cells and reports the best one, so
     the census below is grouped the same way rather than asserted cell by cell.
     """
-    groups: dict[tuple[str, str, str, int], list[dict]] = {}
+    groups: dict[tuple[str, str, str, int], list[Mapping]] = {}
     for cell in _cells():
         rungs = [int(r) for r in (cell.get("rungs_q256") or cell.get("rungs") or ())]
         assert rungs, cell["id"]
@@ -119,14 +123,13 @@ def test_every_pinned_cell_resolves_to_its_declared_route():
     """
     groups = _cell_groups()
     assert groups, "the pinned contract ships no eligibility cells"
+    version = _pin_version()
     for (platform, family, structure, rung), cells in sorted(groups.items()):
         status, _flags, source = _lane((structure,)).route_status_for(
             _name_at(family, rung), platform=platform)
         statuses = {str(c["route_status"]) for c in cells}
         assert status in statuses, (platform, family, rung, status, source)
-        assert source in {
-            f"serving_runtime_contract:{_pin_version()}:{c['id']}"
-            for c in cells}, source
+        assert source in {f"serving_runtime_contract:{version}:{c['id']}" for c in cells}, source
         assert "absent" not in source, source
 
 
@@ -154,8 +157,7 @@ def test_the_published_formats_come_off_the_same_pinned_file():
     """
     from prismaquant.lane_eligibility import load_eligibility_table
     table = load_eligibility_table(contract_path=contract_path())
-    for (platform, family, structure, _rung), cells in sorted(
-            _cell_groups().items()):
+    for platform, family, structure, _rung in sorted(_cell_groups()):
         if platform != "sm_121":
             continue
         attested = {r for c in table.cells
