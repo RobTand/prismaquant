@@ -1113,17 +1113,14 @@ class TesseraFamily:
         self, body_rate_q256: int, n_columns: int = SUPERBLOCK_WEIGHTS, *,
         recipe: "WireRecipe | None" = None,
     ) -> tuple[int, ...]:
-        """The canonical per-column rates realising a rung.  Raises if it cannot.
-
-        This is the function that makes "continuous" checkable rather than
-        asserted: an allocator that selects a rung is selecting something the
-        encoder can be handed directly.  The cap is the recipe's, which is what
-        ``tessera.export.plan_for`` hands the encoder.
-        """
+        """Use Tessera's canonical schedule with the recipe's rate cap."""
         root = self.root_rate(body_rate_q256, recipe=recipe)
-        return bresenham_rate_schedule(
-            root, n_columns, family_rate_cap(self, recipe)
-        )
+        cap = family_rate_cap(self, recipe)
+        period = root.denominator
+        # The Bresenham accumulator returns to zero after each exact quota.
+        if type(n_columns) is int and n_columns > period and n_columns % period == 0:
+            return bresenham_rate_schedule(root, period, cap) * (n_columns // period)
+        return bresenham_rate_schedule(root, n_columns, cap)
 
     def payload_grid(self):
         """The live Tessera grid object -- built by tessera, never by us."""
