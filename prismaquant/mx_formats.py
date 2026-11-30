@@ -15,13 +15,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from compressed_tensors.compressors.mx_utils import (
-    compress_mx_scale,
-    decompress_mx_scale,
-)
-from compressed_tensors.quantization.lifecycle.forward import quantize
-from compressed_tensors.quantization.quant_scheme import MXFP8
-from compressed_tensors.quantization.utils.helpers import calculate_qparams
 
 from prismaquant.fp8_dynamic import fp8_dynamic_activation_qdq_vllm
 
@@ -39,6 +32,8 @@ def e8m0_to_scale(
     device: torch.device | None = None,
 ) -> torch.Tensor:
     """Decode compressed-tensors E8M0 scale bytes to float32 powers of two."""
+    from compressed_tensors.compressors.mx_utils import decompress_mx_scale
+
     target_device = device if device is not None else e8m0_uint8.device
     return decompress_mx_scale(e8m0_uint8.to(device=target_device)).to(
         device=target_device,
@@ -80,6 +75,11 @@ def mxfp8_e4m3_qdq(
 
     rows = values.to(torch.float32).reshape(-1, cols)
     grouped = rows.reshape(rows.shape[0], cols // group_size, group_size)
+    from compressed_tensors.compressors.mx_utils import compress_mx_scale
+    from compressed_tensors.quantization.lifecycle.forward import quantize
+    from compressed_tensors.quantization.quant_scheme import MXFP8
+    from compressed_tensors.quantization.utils.helpers import calculate_qparams
+
     args = MXFP8["weights"]
     scale, zero_point = calculate_qparams(
         grouped.amin(dim=-1),

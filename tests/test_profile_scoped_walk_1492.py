@@ -9,54 +9,6 @@ from prismaquant import io_spans, tessera_joint_aura as bridge
 from tools import profile_stage_b_head as head
 
 
-def test_render_sample_cpu_check_record():
-    import json
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-    from tempfile import TemporaryDirectory
-    from xml.etree import ElementTree
-
-    root = Path(__file__).resolve().parents[1]
-    record = json.loads((root / "docs/measurements/2876-render-sample-cpu-checks.json").read_text())
-    files = record["files"]
-    assert record["exit_code"] == 0
-    assert record["environment"]["device"] == "cpu"
-    assert record["fleet_inputs_required"] is record["submissions_required"] is False
-    assert files.keys() == {
-        "tests/test_profile_scoped_walk_1492.py",
-        "tests/test_head_walk_io_concurrency_1492.py",
-        "tests/test_io_site_freeze.py",
-        "tests/test_duplication_baseline.py",
-        "tests/test_profile_render_sample.py",
-        "tests/test_tessera_joint_aura.py",
-    }
-    selectors = []
-    for path, result in files.items():
-        assert result["passed"] > 0, f"No pass result for {path}."
-        assert not result.keys() - {"passed", "selected_tests"}
-        if "selected_tests" in result:
-            assert len(set(result["selected_tests"])) == result["passed"]
-            selectors.extend(f"{path}::{name}" for name in result["selected_tests"])
-        else:
-            selectors.append(path)
-
-    if "TL3B_OUT" in os.environ:
-        report = Path(os.environ["TL3B_OUT"]).resolve() / "2876-cpu-replay.xml"
-        with TemporaryDirectory(dir="/tmp") as scratch:
-            subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", *selectors,
-                 "-k", "not test_render_sample_cpu_check_record", "-o", "junit_family=legacy",
-                 f"--basetemp={scratch}/pytest", f"--junitxml={report}"],
-                cwd=root, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, check=True,
-            )
-        cases = list(ElementTree.parse(report).iter("testcase"))
-        assert {case.get("file") for case in cases} == files.keys()
-        for case in cases:
-            assert not {node.tag for node in case} & {"error", "failure", "skipped"}, case.attrib
-
-
 def test_render_sample_record_limits_validation_to_cpu_fixtures():
     import json
     from pathlib import Path
@@ -1019,7 +971,7 @@ def test_render_sample_reports_a_stop_without_waiting(render_sample, tmp_path, r
         def block_read(size):
             entered.set()
             if reason == "SIGTERM":
-                os.kill(os.getpid(), signal.SIGTERM)
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
             hold.wait()
 
         @contextmanager
@@ -1057,3 +1009,70 @@ def test_render_sample_reports_a_stop_without_waiting(render_sample, tmp_path, r
     if reason == "read-guard":
         assert report["mean_ms"] == 50
 
+
+def test_render_sample_cpu_check_record(request, tmp_path):
+    from hashlib import sha256
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from xml.etree import ElementTree
+
+    root = Path(__file__).resolve().parents[1]
+    record = json.loads((root / "docs/measurements/2876-render-sample-cpu-checks.json").read_text())
+    files = record["files"]
+    assert record["exit_code"] == 0
+    assert record["environment"]["device"] == "cpu"
+    assert record["fleet_inputs_required"] is record["submissions_required"] is False
+    assert files.keys() == {
+        "tests/test_profile_scoped_walk_1492.py",
+        "tests/test_head_walk_io_concurrency_1492.py",
+        "tests/test_io_site_freeze.py",
+        "tests/test_duplication_baseline.py",
+        "tests/test_profile_render_sample.py",
+        "tests/test_tessera_joint_aura.py",
+    }
+    selectors = []
+    for path, result in files.items():
+        assert result["passed"] > 0, f"No pass result for {path}."
+        assert not result.keys() - {"passed", "selected_tests"}
+        if "selected_tests" in result:
+            assert len(set(result["selected_tests"])) == result["passed"]
+            selectors.extend(f"{path}::{name}" for name in result["selected_tests"])
+        else:
+            selectors.append(path)
+
+    if "TL3B_OUT" in os.environ:
+        # Reports from other pytest processes cannot prove this session ran the cases.
+        terminal = request.config.pluginmanager.get_plugin("terminalreporter")
+        if os.environ.get("CUDA_VISIBLE_DEVICES") == "" and terminal is not None:
+            expected = {
+                item.nodeid for item in request.session.items
+                if (path := item.nodeid.partition("::")[0]) in files
+                and item is not request.node
+                and ("selected_tests" not in files[path] or item.name in files[path]["selected_tests"])
+            }
+            passed = {report.nodeid for report in terminal.stats.get("passed", ())
+                      if report.when == "call" and not hasattr(report, "wasxfail")}
+            unsuccessful = {
+                report.nodeid
+                for outcome in ("failed", "error", "skipped", "xfailed", "xpassed")
+                for report in terminal.stats.get(outcome, ())
+            }
+            # The hash binds the sorted node IDs in the 134-case CPU replay.
+            if (expected <= passed - unsuccessful and
+                sha256("\n".join(sorted(expected)).encode()).hexdigest()
+                    == "ce9516946434ce31551cb5ad4d33a53fdf3cf4d1cfe993c449216ae8fd0b99d3"):
+                return
+        report = Path(os.environ["TL3B_OUT"]).resolve() / "2876-cpu-replay.xml"
+        subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", *selectors,
+             "-k", "not test_render_sample_cpu_check_record", "-o", "junit_family=legacy",
+             f"--basetemp={tmp_path / 'pytest'}", f"--junitxml={report}"],
+            cwd=root, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, check=True,
+        )
+        cases = list(ElementTree.parse(report).iter("testcase"))
+        assert {case.get("file") for case in cases} == files.keys()
+        for case in cases:
+            assert not {node.tag for node in case} & {"error", "failure", "skipped"}, case.attrib

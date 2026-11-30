@@ -10,9 +10,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from compressed_tensors.quantization.lifecycle.forward import quantize
-from compressed_tensors.quantization.quant_scheme import FP8_DYNAMIC
-from compressed_tensors.quantization.utils.helpers import calculate_qparams
 
 
 @dataclass(frozen=True)
@@ -66,6 +63,10 @@ def fp8_dynamic_weight_qdq(
             scale=result.scale.reshape(*weight.shape[:-1], 1),
             dequant=result.dequant.reshape(weight.shape),
         )
+
+    from compressed_tensors.quantization.lifecycle.forward import quantize
+    from compressed_tensors.quantization.quant_scheme import FP8_DYNAMIC
+    from compressed_tensors.quantization.utils.helpers import calculate_qparams
 
     args = FP8_DYNAMIC["weights"]
     scale, zero_point = calculate_qparams(

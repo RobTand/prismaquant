@@ -50,6 +50,14 @@ def _canonical_payload_sha256(payload):
     ).hexdigest()
 
 
+def _selector_args(validation, layer_config, assignment, summary, *options, mode="best-kl"):
+    return [
+        "--validation-json", str(validation), "--mode", mode,
+        "--output-layer-config", str(layer_config), "--output-assignment", str(assignment),
+        "--output-summary", str(summary), *options,
+    ]
+
+
 def _sat_results(stderr):
     # flat tail (6.0..8.0 within noise of asymptote), decreasing before it
     rows = [(4.5, 0.10), (5.0, 0.06), (6.0, 0.030), (7.0, 0.029), (8.0, 0.028)]
@@ -312,7 +320,7 @@ def test_rows_without_a_row_estimate_are_counted_not_silently_dropped():
     assert spearman_rank_correlation(rows) == pytest.approx(1.0)
 
 
-def test_selector_cli_reports_mixed_era_surrogates_without_pooling(tmp_path):
+def test_selector_cli_reports_mixed_era_surrogates_without_pooling(tmp_path, capsys):
     paths = {}
     assignment = {"model.layers.0.self_attn.q_proj": "BF16"}
     for label in ("a", "b", "c", "legacy"):
@@ -324,14 +332,9 @@ def test_selector_cli_reports_mixed_era_surrogates_without_pooling(tmp_path):
     validation_path = tmp_path / "validation.json"
     validation_path.write_text(json.dumps({"results": results}))
     summary_path = tmp_path / "selection.json"
-    completed = subprocess.run(
-        [sys.executable, "-m", "prismaquant.select_validated_frontier",
-         "--validation-json", str(validation_path), "--mode", "best-kl",
-         "--output-layer-config", str(tmp_path / "layer_config.json"),
-         "--output-assignment", str(tmp_path / "selected_assignment.json"),
-         "--output-summary", str(summary_path)],
-        cwd=Path(__file__).resolve().parents[1], check=True,
-        capture_output=True, text=True)
+    assert main(_selector_args(
+        validation_path, tmp_path / "layer_config.json",
+        tmp_path / "selected_assignment.json", summary_path)) == 0
     summary = json.loads(summary_path.read_text())
     assert summary["selected"]["label"] == "legacy"
     assert summary["n_frontier"] == 4
@@ -340,7 +343,7 @@ def test_selector_cli_reports_mixed_era_surrogates_without_pooling(tmp_path):
     assert summary["surrogate_pairing"]["pooled"] is False
     assert summary["surrogate_pairing"]["bases"] == [
         {"basis": None, "rows": 1}, {"basis": _ROW_ESTIMATE, "rows": 3}]
-    assert "surrogate bases differ" in completed.stdout
+    assert "surrogate bases differ" in capsys.readouterr().out
 
 
 def test_worst_rank_inversion_detects_mispredicted_pair():
@@ -408,25 +411,8 @@ def test_select_validated_frontier_cli_writes_layer_config(tmp_path):
     assignment_out = tmp_path / "selected_assignment.json"
     summary = tmp_path / "selection.json"
 
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "prismaquant.select_validated_frontier",
-            "--validation-json",
-            str(validation_path),
-            "--mode",
-            "practical-knee",
-            "--output-layer-config",
-            str(layer_config),
-            "--output-assignment",
-            str(assignment_out),
-            "--output-summary",
-            str(summary),
-        ],
-        cwd=Path(__file__).resolve().parents[1],
-        check=True,
-    )
+    completed = _run_selector(*_selector_args(validation_path, layer_config, assignment_out, summary, mode="practical-knee"))
+    assert completed.returncode == 0, completed.stderr
 
     payload = json.loads(layer_config.read_text())
     assert set(payload) == {
@@ -476,25 +462,7 @@ def test_selector_uses_validator_resolved_full_assignment_not_raw_delta(tmp_path
     layer_config = tmp_path / "layer_config.json"
     assignment_out = tmp_path / "selected_assignment.json"
 
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "prismaquant.select_validated_frontier",
-            "--validation-json",
-            str(validation_path),
-            "--mode",
-            "best-kl",
-            "--output-layer-config",
-            str(layer_config),
-            "--output-assignment",
-            str(assignment_out),
-            "--output-summary",
-            str(tmp_path / "selection.json"),
-        ],
-        cwd=Path(__file__).resolve().parents[1],
-        check=True,
-    )
+    assert main(_selector_args(validation_path, layer_config, assignment_out, tmp_path / "selection.json")) == 0
 
     emitted = json.loads(assignment_out.read_text())
     assert emitted["assignment"] == resolved["assignment"]
@@ -529,31 +497,14 @@ def test_selector_rejects_spliced_resolved_assignment_payload(tmp_path):
             "resolved_assignment_payload_sha256": validator_payload_sha256,
         }],
     }))
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "prismaquant.select_validated_frontier",
-            "--validation-json",
-            str(validation_path),
-            "--mode",
-            "best-kl",
-            "--output-layer-config",
-            str(tmp_path / "layer_config.json"),
-            "--output-assignment",
-            str(tmp_path / "selected_assignment.json"),
-            "--output-summary",
-            str(tmp_path / "selection.json"),
-        ],
-        cwd=Path(__file__).resolve().parents[1],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode != 0
+    with pytest.raises(ValueError) as error:
+        main(_selector_args(
+            validation_path, tmp_path / "layer_config.json",
+            tmp_path / "selected_assignment.json", tmp_path / "selection.json"))
     assert (
         "resolved measured assignment payload does not match the identity "
         "bound to its KL result"
-    ) in (result.stderr + result.stdout)
+    ) in str(error.value)
 
 
 def test_selector_carries_non_cb_whole_artifact_budget_to_layer_config(tmp_path):
@@ -593,25 +544,7 @@ def test_selector_carries_non_cb_whole_artifact_budget_to_layer_config(tmp_path)
     layer_config = tmp_path / "layer_config.json"
     assignment_out = tmp_path / "selected_assignment.json"
 
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "prismaquant.select_validated_frontier",
-            "--validation-json",
-            str(validation_path),
-            "--mode",
-            "best-kl",
-            "--output-layer-config",
-            str(layer_config),
-            "--output-assignment",
-            str(assignment_out),
-            "--output-summary",
-            str(tmp_path / "selection.json"),
-        ],
-        cwd=Path(__file__).resolve().parents[1],
-        check=True,
-    )
+    assert main(_selector_args(validation_path, layer_config, assignment_out, tmp_path / "selection.json")) == 0
 
     emitted_layer = json.loads(layer_config.read_text())
     assert emitted_layer["__prismaquant__"]["whole_artifact_budget"] == budget
@@ -639,26 +572,9 @@ def test_selector_refuses_a_retired_codebook_rung(tmp_path):
         }],
     }))
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "prismaquant.select_validated_frontier",
-            "--validation-json",
-            str(validation_path),
-            "--mode",
-            "best-kl",
-            "--output-layer-config",
-            str(tmp_path / "layer_config.json"),
-            "--output-assignment",
-            str(tmp_path / "selected_assignment.json"),
-            "--output-summary",
-            str(tmp_path / "selection.json"),
-        ],
-        cwd=Path(__file__).resolve().parents[1],
-        capture_output=True,
-        text=True,
-    )
+    result = _run_selector(*_selector_args(
+        validation_path, tmp_path / "layer_config.json",
+        tmp_path / "selected_assignment.json", tmp_path / "selection.json"))
     assert result.returncode != 0
     assert "RetiredFormatError" in result.stderr
     assert "gridbook_lane_2026-09-02" in result.stderr
@@ -731,32 +647,11 @@ def test_budget_selector_requires_reconciled_export_gate(
         }],
     }))
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "prismaquant.select_validated_frontier",
-            "--validation-json",
-            str(validation_path),
-            "--mode",
-            "budget",
-            "--target-disk-gb",
-            "0.00001",  # floor(1e-5 * 1e9) = 10,000 bytes
-            "--tail-veto",
-            "none",
-            "--output-layer-config",
-            str(tmp_path / "layer_config.json"),
-            "--output-assignment",
-            str(tmp_path / "selected_assignment.json"),
-            "--output-summary",
-            str(tmp_path / "selection.json"),
-        ],
-        cwd=Path(__file__).resolve().parents[1],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode != 0
-    assert expected_error in (result.stderr + result.stdout)
+    with pytest.raises(ValueError, match=expected_error):
+        main(_selector_args(
+            validation_path, tmp_path / "layer_config.json",
+            tmp_path / "selected_assignment.json", tmp_path / "selection.json",
+            "--target-disk-gb", "0.00001", "--tail-veto", "none", mode="budget"))
 
 
 def test_selector_drops_a_stale_cb_stamp_on_a_non_cb_assignment(tmp_path):
@@ -779,27 +674,9 @@ def test_selector_drops_a_stale_cb_stamp_on_a_non_cb_assignment(tmp_path):
         }],
     }))
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "prismaquant.select_validated_frontier",
-            "--validation-json",
-            str(validation_path),
-            "--mode",
-            "best-kl",
-            "--output-layer-config",
-            str(tmp_path / "layer_config.json"),
-            "--output-assignment",
-            str(tmp_path / "selected_assignment.json"),
-            "--output-summary",
-            str(tmp_path / "selection.json"),
-        ],
-        cwd=Path(__file__).resolve().parents[1],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    assert main(_selector_args(
+        validation_path, tmp_path / "layer_config.json",
+        tmp_path / "selected_assignment.json", tmp_path / "selection.json")) == 0
     emitted_layer = json.loads((tmp_path / "layer_config.json").read_text())
     assert "cb_serialized_payload" not in emitted_layer.get("__prismaquant__", {})
     emitted = json.loads((tmp_path / "selected_assignment.json").read_text())
@@ -834,25 +711,7 @@ def test_select_validated_frontier_diagnostics_include_dominated_rows(tmp_path):
     assignment_out = tmp_path / "selected_assignment.json"
     summary_path = tmp_path / "selection.json"
 
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "prismaquant.select_validated_frontier",
-            "--validation-json",
-            str(validation_path),
-            "--mode",
-            "best-kl",
-            "--output-layer-config",
-            str(layer_config),
-            "--output-assignment",
-            str(assignment_out),
-            "--output-summary",
-            str(summary_path),
-        ],
-        cwd=Path(__file__).resolve().parents[1],
-        check=True,
-    )
+    assert main(_selector_args(validation_path, layer_config, assignment_out, summary_path)) == 0
 
     summary = json.loads(summary_path.read_text())
     assert summary["n_results"] == 3
@@ -1133,15 +992,8 @@ def _write_validation(tmp_path, rows, columns=("kl_p99",)):
 
 def _run_select(tmp_path, validation_path, extra, tag="run"):
     summary = tmp_path / f"selection-{tag}.json"
-    subprocess.run(
-        [sys.executable, "-m", "prismaquant.select_validated_frontier",
-         "--validation-json", str(validation_path),
-         "--mode", "best-kl",
-         "--output-layer-config", str(tmp_path / "lc.json"),
-         "--output-assignment", str(tmp_path / "sa.json"),
-         "--output-summary", str(summary), *extra],
-        cwd=Path(__file__).resolve().parents[1], check=True,
-    )
+    assert main(_selector_args(
+        validation_path, tmp_path / "lc.json", tmp_path / "sa.json", summary, *extra)) == 0
     return json.loads(summary.read_text())
 
 
@@ -1343,13 +1195,7 @@ def test_a_tessera_pick_refuses_without_a_byte_matched_uniform_arm(tmp_path):
         _rate_axis_cli_fixture(
             tmp_path, formats=(_TESSERA_RUNG, "NVFP4"))
     )
-    proc = _run_selector(
-        "--validation-json", str(validation_path),
-        "--mode", "best-kl",
-        "--output-layer-config", str(layer_config),
-        "--output-assignment", str(assignment_out),
-        "--output-summary", str(summary),
-    )
+    proc = _run_selector(*_selector_args(validation_path, layer_config, assignment_out, summary))
     assert proc.returncode == RATE_AXIS_UNCERTIFIED_EXIT, proc.stdout + proc.stderr
     refused = proc.stdout + proc.stderr
     assert "REFUSED" in refused
@@ -1377,18 +1223,11 @@ def test_a_format_menu_pick_still_certifies_without_a_uniform_arm(tmp_path):
     validation_path, layer_config, assignment_out, summary = (
         _rate_axis_cli_fixture(tmp_path, formats=("NVFP4", "BF16"))
     )
-    proc = _run_selector(
-        "--validation-json", str(validation_path),
-        "--mode", "best-kl",
-        "--output-layer-config", str(layer_config),
-        "--output-assignment", str(assignment_out),
-        "--output-summary", str(summary),
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert main(_selector_args(validation_path, layer_config, assignment_out, summary)) == 0
     assert json.loads(summary.read_text())["uniform_control"] is None
 
 
-def test_an_acknowledged_rate_axis_pick_builds_the_candidate(tmp_path):
+def test_an_acknowledged_rate_axis_pick_builds_the_candidate(tmp_path, capsys):
     """The refusal is a gate, not a wall: the uniform control is built FROM
     the candidate plan, so a per-run acknowledgement lets the pipeline walk on
     to export while stamping the control outstanding -- acknowledged, never
@@ -1396,17 +1235,11 @@ def test_an_acknowledged_rate_axis_pick_builds_the_candidate(tmp_path):
     validation_path, layer_config, assignment_out, summary = (
         _rate_axis_cli_fixture(tmp_path, formats=(_TESSERA_RUNG, "NVFP4"))
     )
-    proc = _run_selector(
-        "--validation-json", str(validation_path),
-        "--mode", "best-kl",
-        "--acknowledge-outstanding-uniform-control",
-        "run-2026-09-04-build-candidate",
-        "--output-layer-config", str(layer_config),
-        "--output-assignment", str(assignment_out),
-        "--output-summary", str(summary),
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "ACKNOWLEDGED" in (proc.stdout + proc.stderr)
+    assert main(_selector_args(
+        validation_path, layer_config, assignment_out, summary,
+        "--acknowledge-outstanding-uniform-control", "run-2026-09-04-build-candidate")) == 0
+    stdout, stderr = capsys.readouterr()
+    assert "ACKNOWLEDGED" in stdout + stderr
     stamped = json.loads(summary.read_text())["uniform_control"]
     assert stamped["status"] == "acknowledged"
     assert stamped["acknowledged_run"] == "run-2026-09-04-build-candidate"
@@ -1427,26 +1260,15 @@ def test_the_env_spelling_acknowledges_and_the_flag_wins(tmp_path, monkeypatch):
     validation_path, layer_config, assignment_out, summary = (
         _rate_axis_cli_fixture(tmp_path, formats=(_TESSERA_RUNG, "NVFP4"))
     )
-    both = _run_selector(
-        "--validation-json", str(validation_path),
-        "--mode", "best-kl",
-        "--acknowledge-outstanding-uniform-control", "run-flag-1",
-        "--output-layer-config", str(layer_config),
-        "--output-assignment", str(assignment_out),
-        "--output-summary", str(summary),
-    )
+    both = _run_selector(*_selector_args(
+        validation_path, layer_config, assignment_out, summary,
+        "--acknowledge-outstanding-uniform-control", "run-flag-1"))
     assert both.returncode == 0, both.stdout + both.stderr
     stamped = json.loads(summary.read_text())["uniform_control"]
     assert stamped["acknowledged_run"] == "run-flag-1"
     assert stamped["acknowledged_via"] == "flag"
 
-    env_only = _run_selector(
-        "--validation-json", str(validation_path),
-        "--mode", "best-kl",
-        "--output-layer-config", str(layer_config),
-        "--output-assignment", str(assignment_out),
-        "--output-summary", str(summary),
-    )
+    env_only = _run_selector(*_selector_args(validation_path, layer_config, assignment_out, summary))
     assert env_only.returncode == 0, env_only.stdout + env_only.stderr
     stamped = json.loads(summary.read_text())["uniform_control"]
     assert stamped["acknowledged_run"] == "run-env-1"
@@ -1462,14 +1284,7 @@ def test_a_uniform_rate_axis_plan_is_its_own_control(tmp_path):
         _rate_axis_cli_fixture(
             tmp_path, formats=(_TESSERA_RUNG, _TESSERA_RUNG))
     )
-    proc = _run_selector(
-        "--validation-json", str(validation_path),
-        "--mode", "best-kl",
-        "--output-layer-config", str(layer_config),
-        "--output-assignment", str(assignment_out),
-        "--output-summary", str(summary),
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert main(_selector_args(validation_path, layer_config, assignment_out, summary)) == 0
     stamped = json.loads(summary.read_text())["uniform_control"]
     assert stamped["status"] == "not_applicable"
     assert stamped["reason"] == "uniform_assignment"
@@ -1493,13 +1308,9 @@ def test_selector_refuses_destination_claims_for_changed_assignment(tmp_path, me
     }
     layer_config.write_text(json.dumps(original))
     before = layer_config.read_bytes()
-    proc = _run_selector(
-        "--validation-json", str(validation_path), "--mode", "best-kl",
-        "--output-layer-config", str(layer_config),
-        "--output-assignment", str(assignment_out), "--output-summary", str(summary))
-    assert proc.returncode != 0, proc.stdout + proc.stderr
-    assert "assignment-coupled metadata" in proc.stderr
-    assert metadata_key in proc.stderr
+    with pytest.raises(ValueError, match="assignment-coupled metadata") as error:
+        main(_selector_args(validation_path, layer_config, assignment_out, summary))
+    assert metadata_key in str(error.value)
     assert layer_config.read_bytes() == before
     assert not assignment_out.exists()
     assert not summary.exists()
@@ -1514,11 +1325,7 @@ def test_selector_preserves_destination_claims_for_exact_assignment(tmp_path):
         "__prismaquant__": {"target_profile": "research", "serve_constraints": {"old": "claim"}},
     }
     layer_config.write_text(json.dumps(original))
-    proc = _run_selector(
-        "--validation-json", str(validation_path), "--mode", "best-kl",
-        "--output-layer-config", str(layer_config),
-        "--output-assignment", str(assignment_out), "--output-summary", str(summary))
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert main(_selector_args(validation_path, layer_config, assignment_out, summary)) == 0
     assert json.loads(layer_config.read_text())["__prismaquant__"]["serve_constraints"] == {"old": "claim"}
 
 

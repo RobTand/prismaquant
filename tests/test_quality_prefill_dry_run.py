@@ -50,7 +50,10 @@ REPORTED_TOTAL_LEGAL = 5634
 _DRAW_SEED = "f2545274c8e03534d040c64fb4fd1a02085de7b5eb106f80e8fb31b05454fac8"
 
 
-@functools.lru_cache(maxsize=None)
+_rate_domain_payload = functools.cache(domain.rate_domain_payload)
+
+
+@functools.cache
 def _mandatory_set(family: str):
     """A's domain, through the payload, into C's builder.
 
@@ -59,7 +62,7 @@ def _mandatory_set(family: str):
     family serves all three tables instead of six identical builds.  The
     digest-membership guard still runs on the first build of each family.
     """
-    theirs = population.RateDomain(**domain.rate_domain_payload(family))
+    theirs = population.RateDomain(**_rate_domain_payload(family))
     assert _DRAW_SEED in domain.TESSERA_GRAMMAR_DIGESTS
     return population.build_mandatory_rate_set(
         domain=theirs,
@@ -68,7 +71,7 @@ def _mandatory_set(family: str):
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _legal_domain(family: str):
     """The grammar-derived domain, once per family instead of once per read."""
     return domain.legal_rate_domain(family)
@@ -120,10 +123,10 @@ def test_one_rate_domain_class_and_the_payload_still_joins_through_it():
     """
     assert domain.RateDomain is population.RateDomain
     for family in domain.PRIMARY_FAMILIES:
-        payload = domain.rate_domain_payload(family)
+        payload = _rate_domain_payload(family)
         assert set(payload) == {"family", "rates", "transition_rates"}
         rebuilt = population.RateDomain(**payload)
-        derived = domain.legal_rate_domain(family)
+        derived = _legal_domain(family)
         assert rebuilt == derived
         assert rebuilt.rates == derived.rates
         assert rebuilt.transition_rates == derived.transition_rates

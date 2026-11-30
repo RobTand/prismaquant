@@ -29,7 +29,6 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 import torch
-from compressed_tensors.quantization.utils.mxfp_utils import generate_mx_scales
 
 from prismaquant.fp8_dynamic import (
     fp8_dynamic_activation_qdq_vllm,
@@ -449,6 +448,8 @@ def _snap_scale_e8m0(
     element_max_f = element_max.to(device=scale.device, dtype=torch.float32)
     amax = scale.to(torch.float32) * element_max_f
     if num_bits in {4, 8}:
+        from compressed_tensors.quantization.utils.mxfp_utils import generate_mx_scales
+
         e8m0 = generate_mx_scales(amax, num_bits=num_bits).to(torch.uint8)
         return e8m0_to_scale(e8m0, device=scale.device)
 
