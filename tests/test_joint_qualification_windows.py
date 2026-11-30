@@ -239,6 +239,7 @@ def single_io_worker(monkeypatch):
 
 def test_prepare_overlaps_current_unit_identity_and_drains_before_release(
         tmp_path, monkeypatch, single_io_worker):
+    from concurrent import futures
     from threading import Event, current_thread
     from prismaquant import tessera_campaign as tc, tessera_hessian as th
     from prismaquant.digests import canonical_json_bytes
@@ -248,6 +249,8 @@ def test_prepare_overlaps_current_unit_identity_and_drains_before_release(
     bind_identity = tc.bind_checkpoint_unit_identity
     activation_source = th.activation_source
     read_wire = bridge._read_verified_wire_blob
+    wait_for_io = futures.wait
+    executor = futures.ThreadPoolExecutor
     verify_render = bridge.verify_anchor_render
     release_render = ProductionWeightCache.release_resident_tensors
     for failure in (None, 'read', 'identity', 'verify'):
@@ -268,13 +271,33 @@ def test_prepare_overlaps_current_unit_identity_and_drains_before_release(
                     cell['anchor']['activation_quantized'] = spec.act_quant_changes_input
                     renders[Path(cell['wire']).read_bytes()] = cell['render']
             caller = current_thread()
-            released = Event()
+            drain_read = Event()
+            blocked_reads = set()
             capture_refs = []
             identities = []
 
             def release(owner, name):
                 events.append((owner, name))
-                released.set()
+
+            class WireReader(executor):
+                def submit(self, fn, *args, **kwargs):
+                    pending = super().submit(fn, *args, **kwargs)
+                    if fn is read:
+                        anchor = args[0]['anchor']
+                        first = data.formats_by_qname[anchor['qname']][0]
+                        if failure == 'verify' and anchor['format_name'] != first:
+                            blocked_reads.add(pending)
+                    return pending
+
+                def shutdown(self, *args, **kwargs):
+                    if self._thread_name_prefix == 'joint-wire-read':
+                        drain_read.set()
+                    super().shutdown(*args, **kwargs)
+
+            def wait(pending):
+                if blocked_reads.intersection(pending):
+                    drain_read.set()
+                return wait_for_io(pending)
 
             def bind(anchors, **kwargs):
                 name = anchors[0].qname
@@ -298,7 +321,7 @@ def test_prepare_overlaps_current_unit_identity_and_drains_before_release(
                 (started if first else next_started).set()
                 try:
                     if failure == 'identity' or (failure == 'verify' and not first):
-                        released.wait(0.2)
+                        assert drain_read.wait(5), 'The caller did not drain the wire read.'
                     if failure == 'read':
                         raise OSError('Read failed.')
                     return read_wire(cell)
@@ -323,6 +346,8 @@ def test_prepare_overlaps_current_unit_identity_and_drains_before_release(
                 return release_render(cache, keys)
 
             patch.setattr(tc, 'bind_checkpoint_unit_identity', bind)
+            patch.setattr(futures, 'ThreadPoolExecutor', WireReader)
+            patch.setattr(futures, 'wait', wait)
             patch.setattr(bridge, '_read_verified_wire_blob', read)
             patch.setattr(bridge, 'verify_anchor_render', verify)
             patch.setattr(bridge, '_decode_wire', lambda blob, **_: torch.load(renders[blob]))
