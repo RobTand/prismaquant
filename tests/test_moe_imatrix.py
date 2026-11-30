@@ -12,8 +12,10 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from prismaquant import moe_imatrix
 from prismaquant.moe_imatrix import (
     RoutedActivationSamples,
+    _load_tensors,
     synthesize_packed_expert_col_weights,
 )
 
@@ -25,32 +27,50 @@ class _IdentityProfile:
         return name
 
 
-@pytest.fixture()
-def ckpt(tmp_path):
-    torch.manual_seed(3)
-    model_dir = tmp_path / "model"
-    act_dir = tmp_path / "act"
+@pytest.fixture(scope="module")
+def ckpt_files(tmp_path_factory):
+    generator = torch.Generator().manual_seed(3)
+    root = tmp_path_factory.mktemp("moe-imatrix")
+    model_dir = root / "model"
+    act_dir = root / "act"
     model_dir.mkdir()
     act_dir.mkdir()
     tensors = {
-        "model.layers.0.mlp.gate.weight": torch.randn(E, HID),
+        "model.layers.0.mlp.gate.weight": torch.randn(E, HID, generator=generator),
     }
     for e in range(E):
         tensors[f"model.layers.0.mlp.experts.{e}.gate_proj.weight"] = \
-            torch.randn(INTER, HID)
+            torch.randn(INTER, HID, generator=generator)
         tensors[f"model.layers.0.mlp.experts.{e}.up_proj.weight"] = \
-            torch.randn(INTER, HID)
+            torch.randn(INTER, HID, generator=generator)
     save_file(tensors, str(model_dir / "model.safetensors"))
     (model_dir / "config.json").write_text(json.dumps(
         {"num_experts_per_tok": 1, "norm_topk_prob": True}))
-    torch.save({"inputs": torch.randn(64, HID),
+    torch.save({"inputs": torch.randn(64, HID, generator=generator),
                 "name": "model.layers.0.mlp.experts"},
                act_dir / "model__layers__0__mlp__experts.pt")
     # A dense Linear act entry that must be ignored.
-    torch.save({"inputs": torch.randn(64, HID),
+    torch.save({"inputs": torch.randn(64, HID, generator=generator),
                 "name": "model.layers.0.self_attn.q_proj"},
                act_dir / "model__layers__0__self_attn__q_proj.pt")
-    return model_dir, act_dir
+    return tuple((path.relative_to(root), path.read_bytes())
+                 for directory in (model_dir, act_dir) for path in directory.iterdir())
+
+
+@pytest.fixture
+def ckpt(tmp_path, ckpt_files):
+    for name in ("model", "act"):
+        (tmp_path / name).mkdir()
+    for path, payload in ckpt_files:
+        (tmp_path / path).write_bytes(payload)
+    return tmp_path / "model", tmp_path / "act"
+
+
+@pytest.fixture
+def weight_block_cache(monkeypatch):
+    cache = {}
+    monkeypatch.setattr(moe_imatrix, "_WEIGHT_BLOCK_CACHE", cache)
+    return cache
 
 
 def test_routed_down_samples_preserve_route_and_token_metadata(ckpt):
@@ -267,13 +287,8 @@ def test_expert_imatrix_refuses_a_checkpoint_without_weight_files(ckpt):
 
 def test_missing_router_is_loud(ckpt, tmp_path):
     model_dir, act_dir = ckpt
-    # Rebuild the checkpoint without the router weight.
-    tensors = {}
-    for e in range(E):
-        tensors[f"model.layers.0.mlp.experts.{e}.gate_proj.weight"] = \
-            torch.randn(INTER, HID)
-        tensors[f"model.layers.0.mlp.experts.{e}.up_proj.weight"] = \
-            torch.randn(INTER, HID)
+    tensors = load_file(str(model_dir / "model.safetensors"))
+    del tensors["model.layers.0.mlp.gate.weight"]
     m2 = tmp_path / "model2"
     m2.mkdir()
     save_file(tensors, str(m2 / "model.safetensors"))
@@ -301,7 +316,7 @@ def test_missing_router_is_loud(ckpt, tmp_path):
 # would have turned a capability loss into a green assertion.
 
 
-def test_load_tensors_dequantizes_fp8_with_serialized_scale_contract(tmp_path):
+def test_load_tensors_dequantizes_fp8_with_serialized_scale_contract(tmp_path, weight_block_cache):
     """An FP8-source MoE checkpoint carries block-wise `weight_scale_inv`
     companions; `_load_tensors` must fulfill that contract (exact block
     dequant) rather than refusing every float8 tensor -- and the refusal
@@ -310,17 +325,9 @@ def test_load_tensors_dequantizes_fp8_with_serialized_scale_contract(tmp_path):
     First FP8-source MoE through the packed-expert replay path
     (Qwen3.6-35B-A3B-FP8, fmt e4m3, 128x128 block scales); verified
     block-exact against a manual dequant before the fix shipped a build."""
-    import json
-
-    import pytest
-    import torch
-    from safetensors.torch import save_file
-
-    from prismaquant.moe_imatrix import _WEIGHT_BLOCK_CACHE, _load_tensors
-
-    torch.manual_seed(0)
-    w = torch.randn(256, 384)
-    scale = torch.rand(2, 3) + 0.5              # 128x128 blocks
+    generator = torch.Generator().manual_seed(0)
+    w = torch.randn(256, 384, generator=generator)
+    scale = torch.rand(2, 3, generator=generator) + 0.5  # 128x128 blocks
     q = (w / scale.repeat_interleave(128, 0)[:256]
          .repeat_interleave(128, 1)[:384]).to(torch.float8_e4m3fn)
     good = "model.layers.0.mlp.experts.0.gate_proj.weight"
@@ -332,8 +339,6 @@ def test_load_tensors_dequantizes_fp8_with_serialized_scale_contract(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(
         {"quantization_config": {"quant_method": "fp8",
                                  "weight_block_size": [128, 128]}}))
-    _WEIGHT_BLOCK_CACHE.clear()
-
     out = _load_tensors(tmp_path, wm, [good], dtype=torch.float32)
     expect = (q.to(torch.float32)
               * scale.repeat_interleave(128, 0)[:256]
@@ -344,7 +349,7 @@ def test_load_tensors_dequantizes_fp8_with_serialized_scale_contract(tmp_path):
         _load_tensors(tmp_path, wm, [bare])
 
 
-def test_load_tensors_partial_trailing_block_with_declared_size(tmp_path):
+def test_load_tensors_partial_trailing_block_with_declared_size(tmp_path, weight_block_cache):
     """With the checkpoint's declared weight_block_size, a partial trailing
     block dequantizes exactly (128-blocks over 200 rows: rows 128-199 get
     scale row 1, not a uniformly mis-inferred 100-row tiling).
@@ -356,17 +361,9 @@ def test_load_tensors_partial_trailing_block_with_declared_size(tmp_path):
     a silent calibration corruption. The refusal is the streaming loader's
     `_declared_weight_block_size` -- one contract for one checkpoint, shared
     with the layer-streaming load path."""
-    import json
-
-    import pytest
-    import torch
-    from safetensors.torch import save_file
-
-    from prismaquant.moe_imatrix import _WEIGHT_BLOCK_CACHE, _load_tensors
-
-    torch.manual_seed(1)
-    q = torch.randn(200, 384).to(torch.float8_e4m3fn)
-    scale = torch.rand(2, 3) + 0.5
+    generator = torch.Generator().manual_seed(1)
+    q = torch.randn(200, 384, generator=generator).to(torch.float8_e4m3fn)
+    scale = torch.rand(2, 3, generator=generator) + 0.5
     k = "model.layers.0.mlp.experts.0.up_proj.weight"
     save_file({k: q, k + "_scale_inv": scale}, str(tmp_path / "m.safetensors"))
     wm = {k: "m.safetensors", k + "_scale_inv": "m.safetensors"}
@@ -374,7 +371,6 @@ def test_load_tensors_partial_trailing_block_with_declared_size(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(
         {"quantization_config": {"quant_method": "fp8",
                                  "weight_block_size": [128, 128]}}))
-    _WEIGHT_BLOCK_CACHE.clear()
     out = _load_tensors(tmp_path, wm, [k], dtype=torch.float32)
     expect = (q.to(torch.float32)
               * scale.repeat_interleave(128, 0)[:200]
@@ -384,32 +380,22 @@ def test_load_tensors_partial_trailing_block_with_declared_size(tmp_path):
     # Same tensors, no declaration: exactly the ambiguous case above.
     (tmp_path / "config.json").write_text(json.dumps(
         {"quantization_config": {"quant_method": "fp8"}}))
-    _WEIGHT_BLOCK_CACHE.clear()
+    weight_block_cache.clear()
     with pytest.raises(RuntimeError, match="weight_block_size"):
         _load_tensors(tmp_path, wm, [k])
-    _WEIGHT_BLOCK_CACHE.clear()
 
 
-def test_load_tensors_refuses_scale_plane_that_does_not_tile(tmp_path):
+def test_load_tensors_refuses_scale_plane_that_does_not_tile(tmp_path, weight_block_cache):
     """A declared grid that does not tile the weight is a transposed or
     mismatched scale plane; it must refuse rather than broadcast."""
-    import json
-
-    import pytest
-    import torch
-    from safetensors.torch import save_file
-
-    from prismaquant.moe_imatrix import _WEIGHT_BLOCK_CACHE, _load_tensors
-
-    q = torch.randn(256, 384).to(torch.float8_e4m3fn)
-    scale = torch.rand(3, 2) + 0.5               # transposed grid
+    generator = torch.Generator().manual_seed(2)
+    q = torch.randn(256, 384, generator=generator).to(torch.float8_e4m3fn)
+    scale = torch.rand(3, 2, generator=generator) + 0.5  # transposed grid
     k = "model.layers.0.mlp.experts.0.down_proj.weight"
     save_file({k: q, k + "_scale_inv": scale}, str(tmp_path / "m.safetensors"))
     wm = {k: "m.safetensors", k + "_scale_inv": "m.safetensors"}
     (tmp_path / "config.json").write_text(json.dumps(
         {"quantization_config": {"quant_method": "fp8",
                                  "weight_block_size": [128, 128]}}))
-    _WEIGHT_BLOCK_CACHE.clear()
     with pytest.raises(ValueError, match="does not tile"):
         _load_tensors(tmp_path, wm, [k])
-    _WEIGHT_BLOCK_CACHE.clear()
