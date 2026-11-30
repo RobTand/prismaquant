@@ -1,0 +1,12 @@
+{"traceEvents": [
+  {"ph":"X","cat":"user_annotation","name":"pq_stage_b_render_unit","pid":1,"tid":2,"ts":0,"dur":100},
+  {"ph":"X","cat":"kernel","pid":0,"tid":7,"ts":2,"dur":8},
+  {"ph":"X","cat":"gpu_memcpy","pid":0,"tid":8,"ts":30,"dur":10},
+  {"ph":"X","cat":"cpu_op","name":"aten::item","pid":1,"tid":2,"ts":4,"dur":13},
+  {"ph":"X","cat":"cuda_runtime","name":"cudaStreamSynchronize","pid":1,"tid":2,"ts":5,"dur":10},
+  {"ph":"X","cat":"cpu_op","name":"aten::copy_","pid":1,"tid":2,"ts":18,"dur":10},
+  {"ph":"X","cat":"cuda_runtime","name":"cudaStreamSynchronize","pid":1,"tid":2,"ts":19,"dur":6},
+  {"ph":"X","cat":"cuda_runtime","name":"cudaStreamSynchronize","pid":1,"tid":3,"ts":27,"dur":1},
+  {"ph":"X","cat":"cuda_runtime","name":"cudaStreamSynchronize","pid":1,"tid":2,"ts":110,"dur":100},
+  {"ph":"X","cat":"kernel","pid":0,"tid":7,"ts":220,"dur":10}
+]}
