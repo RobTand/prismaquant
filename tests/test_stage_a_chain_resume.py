@@ -203,10 +203,15 @@ class _Interrupted(Exception):
     """The fixture's stand-in for a killed or failed Stage A action."""
 
 
+class _DeepTinyLM(_DenseTinyLM):
+    def __init__(self):
+        super().__init__()
+        self.model.layers = torch.nn.ModuleList([_DenseLayer(16) for _ in range(5)])
+
+
 def _dense_runner():
     torch.manual_seed(85)
-    model = _DenseTinyLM().eval()
-    model.model.layers = torch.nn.ModuleList([_DenseLayer(16) for _ in range(5)]).eval()
+    model = _DeepTinyLM().eval()
     for layer in model.model.layers:
         layer._fixture_requires_stream_residency = True
     context = _FakeStreamingContext(model)

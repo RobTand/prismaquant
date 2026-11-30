@@ -255,7 +255,7 @@ def test_exact_integer_costs_scale_floats_without_loss():
         exact_integer_costs({"x": True})
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def glm_fixture():
     return json.loads(FIXTURE.read_text())
 

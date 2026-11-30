@@ -53,7 +53,8 @@ Path(args[args.index("--output") + 1]).write_text(json.dumps({
 PYSTUB
     return 0
   fi
-  if [[ "${1:-} ${2:-} ${3:-}" == "-m prismaquant.pipeline --calibration-hash" ]]; then
+  if [[ "${1:-} ${2:-} ${3:-}" == "-m prismaquant.pipeline --calibration-hash" &&
+        "${AUDIT_REAL_CALIBRATION:-0}" != 1 ]]; then
     "$AUDIT_PYTHON" -c '
 import sys, torch
 from prismaquant import pipeline
@@ -112,7 +113,7 @@ def test_additivity_remeasures_old_single_assignment(tmp_path, fails):
     assert result.stdout.endswith("AUDIT_RESULT=" + ("" if fails else "0.75"))
 
 
-def measurement_environment(tmp_path):
+def measurement_environment(tmp_path, *, real_calibration=False):
     import torch
     from prismaquant.pipeline import stage_settings_document
     from prismaquant.calibration_data import load_calibration
@@ -128,22 +129,35 @@ def measurement_environment(tmp_path):
     (tmp_path / "logs").mkdir(exist_ok=True)
     assignment = artifacts / "layer_config.json"
     assignment.write_text('{"q": "FP8_DYNAMIC"}')
+    rows = [[1000 * r + i for i in range(128)] for r in range(40)]
     corpus = tmp_path / "corpus.jsonl"
-    corpus.write_text("".join(json.dumps({"text": " ".join(str(1000*r+i) for i in range(128))}) + "\n" for r in range(40)))
+    corpus.write_text("".join(
+        json.dumps({"text": " ".join(map(str, row))}) + "\n" for row in rows))
+    model = "unused"
+    if real_calibration:
+        from tokenizers import Tokenizer as FastTokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import WhitespaceSplit
+        from transformers import PreTrainedTokenizerFast
+
+        tokenizer = FastTokenizer(WordLevel({str(i): i for i in range(rows[-1][-1] + 1)}))
+        tokenizer.pre_tokenizer = WhitespaceSplit()
+        model = str(tmp_path / "tokenizer")
+        PreTrainedTokenizerFast(tokenizer_object=tokenizer).save_pretrained(model)
     cache = artifacts / "cache.pkl"
     cache.write_bytes(b"cache")
-    settings = dict(stage_request(), MODEL_PATH="unused", FORMATS="FP8_DYNAMIC")
+    settings = dict(stage_request(), MODEL_PATH=model, FORMATS="FP8_DYNAMIC")
     request = artifacts / "stage_settings.json"
     request.write_text(json.dumps(stage_settings_document(settings)))
     draw_hash = calibration_data_hash(load_calibration(Tokenizer(), str(corpus), 8, 128))
     return {
         "WORK_DIR": tmp_path, "STAGE_SETTINGS_PATH": request,
         "SELECTION_MODE": "surrogate", "AURA_ADDITIVITY_GATE": "measure",
-        "MODEL_PATH": "unused", "PROBE_PATH": cache, "COST_PATH": cache,
+        "MODEL_PATH": model, "PROBE_PATH": cache, "COST_PATH": cache,
         "FORMATS": "FP8_DYNAMIC", "DATASET": corpus, "AURA_COST_NSAMPLES": 8,
         "AURA_COST_SEQLEN": 128, "AURA_COST_CALIB_SEED": 42, "DEVICE": "cuda",
         "PRODUCTION_RENDER_COST_CACHE_PATH": cache, "PRODUCTION_RENDER_COST_CACHE_DIR": artifacts,
-        "AUDIT_DRAW_HASH": draw_hash,
+        "AUDIT_DRAW_HASH": draw_hash, "AUDIT_REAL_CALIBRATION": int(real_calibration),
     }, settings
 
 
@@ -153,7 +167,8 @@ def test_bound_assignment_and_draw_reuses_measurement(tmp_path, record_name):
     from prismaquant.digests import file_sha256hex
     from prismaquant.footprint import assignment_serialization_sha256
 
-    values, settings = measurement_environment(tmp_path)
+    values, settings = measurement_environment(
+        tmp_path, real_calibration=record_name == "validated_frontier_kl.json")
     assignment = tmp_path / "artifacts/layer_config.json"
     record = tmp_path / "artifacts" / record_name
     record.write_text(json.dumps({

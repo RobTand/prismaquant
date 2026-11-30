@@ -5,6 +5,7 @@ import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
+from unittest.mock import patch
 
 import pytest
 
@@ -109,6 +110,8 @@ def test_unclassified_module_kind_is_explicit(tmp_path, capsys):
     ("unsafe_index", "shard name"), ("missing_shard", "missing"),
 ])
 def test_inconsistent_source_refuses_before_runtime(tmp_path, capsys, change, error):
+    from prismaquant import day0_model_intake
+
     root = tmp_path / "source"
     config, tensors = checkpoint(root, indexed=True)
     if change in {"layer_count", "hidden", "vocab", "architectures"}:
@@ -126,8 +129,10 @@ def test_inconsistent_source_refuses_before_runtime(tmp_path, capsys, change, er
     else:
         (root / "model.safetensors").unlink()
     out = tmp_path / "out"
-    run = cli("--checkpoint", root, "--output", out, "--bf16-tp2",
-              "--runtime-image", "image:explicit", "--runtime-gpus", "all", capsys=capsys)
+    with patch.object(day0_model_intake.subprocess, "run") as launch:
+        run = cli("--checkpoint", root, "--output", out, "--bf16-tp2",
+                  "--runtime-image", "image:explicit", "--runtime-gpus", "all", capsys=capsys)
+    launch.assert_not_called()
     assert run.returncode != 0
     assert error in run.stderr + run.stdout
     assert not out.exists()

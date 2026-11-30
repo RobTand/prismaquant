@@ -120,10 +120,9 @@ def test_packed_experts_measure_output_mse_from_expert_activation_cache(tmp_path
     )
 
     accum: dict = {}
-    with torch.compiler.set_stance("force_eager"):
-        _measure_packed_experts(model, target_names,
-                                [fr.get_format("NVFP4"), fr.get_format("BF16")],
-                                "cpu", torch.float32, accum, act_cache=act_cache)
+    _measure_packed_experts(model, target_names,
+                            [fr.get_format("NVFP4"), fr.get_format("BF16")],
+                            "cpu", torch.float32, accum, act_cache=act_cache)
     results = _finalize_results(accum)
 
     assert set(results) == target_names

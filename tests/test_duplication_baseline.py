@@ -10,7 +10,7 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
-from types import MappingProxyType
+from copy import deepcopy
 
 import pytest
 
@@ -58,14 +58,18 @@ def test_a_digest_free_module_has_no_primitive_digest_site(module):
 
 
 @pytest.fixture(scope="module")
-def root_inventory():
-    """One read-only root report; synthetic tests scan only their tmp roots."""
-    return MappingProxyType(inventory.scan())
+def _root_inventory():
+    return inventory.scan()
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
+def root_inventory(_root_inventory):
+    return deepcopy(_root_inventory)
+
+
+@pytest.fixture
 def baseline():
-    return MappingProxyType(json.loads(inventory.BASELINE.read_text(encoding="utf-8")))
+    return json.loads(inventory.BASELINE.read_text(encoding="utf-8"))
 
 
 def test_scanner_finds_a_renamed_copy_and_ignores_same_file_pairs(tmp_path):

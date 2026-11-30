@@ -76,18 +76,16 @@ def _random_activations():
 def test_registry_act_bits_declaration_matches_activation_callable():
     """Check that each registered activation callable matches its declaration."""
     x = _random_activations()
-    # This checks the activation values. Eager mode uses the same callables.
-    with torch.compiler.set_stance("force_eager"):
-        for name, spec in sorted(fr.REGISTRY.items()):
-            out = spec.activation_quantize_dequantize(x.clone())
-            if not spec.act_quant_changes_input:
-                assert torch.equal(out, x), (
-                    f"{name}: act_bits={spec.act_bits} declares a passthrough "
-                    "activation path, but the callable changed the input")
-            else:
-                assert not torch.equal(out, x), (
-                    f"{name}: act_bits={spec.act_bits} declares activation "
-                    "quantization, but the callable is the identity")
+    for name, spec in sorted(fr.REGISTRY.items()):
+        out = spec.activation_quantize_dequantize(x.clone())
+        if not spec.act_quant_changes_input:
+            assert torch.equal(out, x), (
+                f"{name}: act_bits={spec.act_bits} declares a passthrough "
+                "activation path, but the callable changed the input")
+        else:
+            assert not torch.equal(out, x), (
+                f"{name}: act_bits={spec.act_bits} declares activation "
+                "quantization, but the callable is the identity")
 
 
 def test_act_bits_16_is_a_passthrough_declaration(monkeypatch):
