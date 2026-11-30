@@ -43,8 +43,12 @@ def checkpoint(root, *, wrapper=False, indexed=False, unknown=False):
     return config, tensors
 
 
-def cli(*args):
-    return subprocess.run([sys.executable, str(ROOT / "tools/day0_model_intake.py"), *map(str, args)],
+def cli(*args, capsys=None):
+    argv = list(map(str, args))
+    if capsys is not None:
+        from prismaquant.day0_model_intake import main
+        return subprocess.CompletedProcess(argv, main(argv), *capsys.readouterr())
+    return subprocess.run([sys.executable, str(ROOT / "tools/day0_model_intake.py"), *argv],
                           cwd=ROOT, text=True, capture_output=True, timeout=60)
 
 
@@ -72,11 +76,11 @@ def test_real_cli_two_layouts(tmp_path, wrapper, indexed, profile):
     assert "vllm" not in report["runtime_checks_executed"]
 
 
-def test_unknown_profile_and_unknown_tensor_are_not_supported(tmp_path):
+def test_unknown_profile_and_unknown_tensor_are_not_supported(tmp_path, capsys):
     root = tmp_path / "source"
     checkpoint(root, unknown=True)
     out = tmp_path / "out"
-    run = cli("--checkpoint", root, "--output", out)
+    run = cli("--checkpoint", root, "--output", out, capsys=capsys)
     assert run.returncode == 0, run.stderr + run.stdout
     report = json.loads((out / "intake.json").read_text())
     assert report["profile"] == "default"
@@ -86,12 +90,12 @@ def test_unknown_profile_and_unknown_tensor_are_not_supported(tmp_path):
     assert not ModelStructureSpec.from_dict(json.loads((out / "structure.draft.json").read_text())).supported_lanes
 
 
-def test_unclassified_module_kind_is_explicit(tmp_path):
+def test_unclassified_module_kind_is_explicit(tmp_path, capsys):
     root = tmp_path / "source"
     _, tensors = checkpoint(root)
     tensors["model.layers.0.custom.weight"] = ("BF16", [2, 4, 4])
     _write_safetensors(root / "model.safetensors", tensors)
-    run = cli("--checkpoint", root, "--output", tmp_path / "out")
+    run = cli("--checkpoint", root, "--output", tmp_path / "out", capsys=capsys)
     assert run.returncode == 0, run.stderr + run.stdout
     report = json.loads((tmp_path / "out/intake.json").read_text())
     assert any(row["tensor"] == "model.layers.0.custom.weight" and row["kind"] == "unclassified_parameter"
@@ -104,7 +108,7 @@ def test_unclassified_module_kind_is_explicit(tmp_path):
     ("duplicate_config", "duplicate"), ("index_roster", "roster"),
     ("unsafe_index", "shard name"), ("missing_shard", "missing"),
 ])
-def test_inconsistent_source_refuses_before_runtime(tmp_path, change, error):
+def test_inconsistent_source_refuses_before_runtime(tmp_path, capsys, change, error):
     root = tmp_path / "source"
     config, tensors = checkpoint(root, indexed=True)
     if change in {"layer_count", "hidden", "vocab", "architectures"}:
@@ -123,20 +127,20 @@ def test_inconsistent_source_refuses_before_runtime(tmp_path, change, error):
         (root / "model.safetensors").unlink()
     out = tmp_path / "out"
     run = cli("--checkpoint", root, "--output", out, "--bf16-tp2",
-              "--runtime-image", "image:explicit", "--runtime-gpus", "all")
+              "--runtime-image", "image:explicit", "--runtime-gpus", "all", capsys=capsys)
     assert run.returncode != 0
     assert error in run.stderr + run.stdout
     assert not out.exists()
     assert "docker" not in run.stderr.lower()
 
 
-def test_intake_refuses_non_object_text_config(tmp_path):
+def test_intake_refuses_non_object_text_config(tmp_path, capsys):
     root = tmp_path / "source"
     config, _ = checkpoint(root, wrapper=True)
     config["text_config"] = []
     (root / "config.json").write_text(json.dumps(config))
     out = tmp_path / "out"
-    run = cli("--checkpoint", root, "--output", out)
+    run = cli("--checkpoint", root, "--output", out, capsys=capsys)
     assert run.returncode == 1, run.stderr + run.stdout
     assert "config.text_config must be an object" in run.stderr
     assert not out.exists()
