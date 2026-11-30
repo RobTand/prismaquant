@@ -17,6 +17,7 @@ re-renders, both fail.
 """
 from __future__ import annotations
 
+import gc
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from safetensors.torch import save_file  # noqa: E402
 
 from prismaquant import export_native_compressed as export  # noqa: E402
 from prismaquant import sensitivity_probe, streaming_model  # noqa: E402
+from prismaquant.streamed_model_identity import build_source_checkpoint_identity  # noqa: E402
 
 # Two FP32 values inside one BF16 ulp at 0.5, as in test_export_buffer_*: a
 # buffer edit the parameter dtype cannot represent, so a replayed payload is
@@ -50,9 +52,15 @@ def _write_source(source: Path, *, weight, bias) -> None:
     )
 
 
+@pytest.fixture(scope="module")
+def unchanged_source(tmp_path_factory):
+    source = tmp_path_factory.mktemp("unchanged-source")
+    _write_source(source, weight=_WEIGHT_A, bias=_BIAS_A)
+    return source
+
+
 def _exporter(tmp_path, monkeypatch):
-    """Replace architecture construction only; source reads, the cache and
-    emission are the real code paths."""
+    """Use the real source reads, cache and emission with a small skeleton."""
 
     class Skeleton:
         @staticmethod
@@ -84,6 +92,8 @@ def _exporter(tmp_path, monkeypatch):
         lambda config, **kw: (config, Skeleton))
     monkeypatch.setattr(streaming_model, "_init_rotary_inplace", lambda *a: None)
     monkeypatch.setattr(export, "_PRODUCTION_WEIGHT_CACHE", None)
+    # Collect cycles in the new objects from the one-layer CPU fixture.
+    monkeypatch.setattr(export, "gc", SimpleNamespace(collect=lambda: gc.collect(0)))
 
     source = tmp_path / "source"
 
@@ -93,13 +103,6 @@ def _exporter(tmp_path, monkeypatch):
         def sink(tensors):
             emitted.update(tensors)
 
-        if replay_log is None:
-            export.materialize_tensors_streaming(
-                str(source), {}, profile=profile, bf16_passthrough=set(),
-                device=torch.device("cpu"), tensor_sink=sink,
-                export_cache_dir=None if cache is None else str(cache))
-            return emitted
-
         real_load = torch.load
 
         def spy(path, *args, **kwargs):
@@ -108,7 +111,8 @@ def _exporter(tmp_path, monkeypatch):
             return real_load(path, *args, **kwargs)
 
         with monkeypatch.context() as patched:
-            patched.setattr(torch, "load", spy)
+            if replay_log is not None:
+                patched.setattr(torch, "load", spy)
             export.materialize_tensors_streaming(
                 str(source), {}, profile=profile, bf16_passthrough=set(),
                 device=torch.device("cpu"), tensor_sink=sink,
@@ -125,17 +129,23 @@ def _fill_cache(run, source, cache, *, weight, bias):
     return emitted
 
 
+@pytest.fixture
+def warm_export(tmp_path, monkeypatch):
+    run, source = _exporter(tmp_path, monkeypatch)
+    cache = tmp_path / "resume"
+    emitted = _fill_cache(run, source, cache, weight=_WEIGHT_A, bias=_BIAS_A)
+    return run, source, cache, emitted
+
+
 # --------------------------------------------------------------------------
 # Admission: a changed source must refuse replay.
 # --------------------------------------------------------------------------
 
-def test_changed_source_parameter_refuses_replay(tmp_path, monkeypatch):
+def test_changed_source_parameter_refuses_replay(warm_export):
     """Same assignment, same levers, different weight bytes of the same size
     and shape. The cached layer must not be replayed, and the export must
     carry the NEW weight."""
-    run, source = _exporter(tmp_path, monkeypatch)
-    cache = tmp_path / "resume"
-    _fill_cache(run, source, cache, weight=_WEIGHT_A, bias=_BIAS_A)
+    run, source, cache, _ = warm_export
 
     _write_source(source, weight=_WEIGHT_B, bias=_BIAS_A)
     replays: list = []
@@ -145,12 +155,10 @@ def test_changed_source_parameter_refuses_replay(tmp_path, monkeypatch):
     assert torch.equal(emitted["model.layers.0.proj.weight"], _WEIGHT_B)
 
 
-def test_changed_persistent_buffer_refuses_replay(tmp_path, monkeypatch):
+def test_changed_persistent_buffer_refuses_replay(warm_export):
     """A persistent FP32 buffer edit is a source change too. Replay would
     ship the old buffer bytes verbatim."""
-    run, source = _exporter(tmp_path, monkeypatch)
-    cache = tmp_path / "resume"
-    _fill_cache(run, source, cache, weight=_WEIGHT_A, bias=_BIAS_A)
+    run, source, cache, _ = warm_export
 
     _write_source(source, weight=_WEIGHT_A, bias=_BIAS_B)
     replays: list = []
@@ -161,12 +169,10 @@ def test_changed_persistent_buffer_refuses_replay(tmp_path, monkeypatch):
     assert torch.equal(got.view(torch.uint8), _BIAS_B.view(torch.uint8))
 
 
-def test_manifest_without_source_identity_is_refused(tmp_path, monkeypatch):
+def test_manifest_without_source_identity_is_refused(warm_export):
     """Fail closed on a pre-fix cache: a manifest that names no source cannot
     authorize replay even when nothing else changed."""
-    run, source = _exporter(tmp_path, monkeypatch)
-    cache = tmp_path / "resume"
-    _fill_cache(run, source, cache, weight=_WEIGHT_A, bias=_BIAS_A)
+    run, _, cache, _ = warm_export
 
     manifest = cache / "manifest.json"
     legacy = json.loads(manifest.read_text())
@@ -183,15 +189,13 @@ def test_manifest_without_source_identity_is_refused(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("admission", [None, "render_witness_v1"])
 def test_manifest_from_before_the_shard_bound_witness_gate_is_refused(
-    tmp_path, monkeypatch, admission,
+    warm_export, admission,
 ):
     """Layers packed before fused NVFP4 re-packs required the render's
     joint-global witness (no stamp), or required one that named no shard
     (v1), were never checked against the shard they read; replaying them
     would ship a legacy or overwritten cache's re-pack past the gate."""
-    run, source = _exporter(tmp_path, monkeypatch)
-    cache = tmp_path / "resume"
-    _fill_cache(run, source, cache, weight=_WEIGHT_A, bias=_BIAS_A)
+    run, _, cache, _ = warm_export
 
     manifest = cache / "manifest.json"
     legacy = json.loads(manifest.read_text())
@@ -211,10 +215,8 @@ def test_manifest_from_before_the_shard_bound_witness_gate_is_refused(
 # The identical-source resume must keep working, byte for byte.
 # --------------------------------------------------------------------------
 
-def test_identical_source_still_replays_byte_identically(tmp_path, monkeypatch):
-    run, source = _exporter(tmp_path, monkeypatch)
-    cache = tmp_path / "resume"
-    first = _fill_cache(run, source, cache, weight=_WEIGHT_A, bias=_BIAS_A)
+def test_identical_source_still_replays_byte_identically(warm_export):
+    run, _, cache, first = warm_export
     first = {k: v.clone() for k, v in first.items()}
 
     replays: list = []
@@ -243,21 +245,17 @@ def _fingerprint(source: Path, **overrides):
     return export._export_resume_fingerprint(**kwargs)
 
 
-def test_fingerprint_binds_requested_dtype(tmp_path):
-    source = tmp_path / "source"
-    _write_source(source, weight=_WEIGHT_A, bias=_BIAS_A)
-    assert (_fingerprint(source)["requested_dtype"]
-            != _fingerprint(source, dtype=torch.float16)["requested_dtype"])
+def test_fingerprint_binds_requested_dtype(unchanged_source):
+    assert (_fingerprint(unchanged_source)["requested_dtype"]
+            != _fingerprint(unchanged_source, dtype=torch.float16)["requested_dtype"])
 
 
-def test_fingerprint_binds_declared_buffer_dtypes(tmp_path):
-    source = tmp_path / "source"
-    _write_source(source, weight=_WEIGHT_A, bias=_BIAS_A)
+def test_fingerprint_binds_declared_buffer_dtypes(unchanged_source):
     narrowed = _fingerprint(
-        source,
+        unchanged_source,
         declared_buffer_dtypes={"model.layers.0.expert_bias": torch.bfloat16},
     )
-    assert (_fingerprint(source)["declared_buffer_dtypes"]
+    assert (_fingerprint(unchanged_source)["declared_buffer_dtypes"]
             != narrowed["declared_buffer_dtypes"])
 
 
@@ -295,8 +293,6 @@ def test_digest_cache_rehashes_a_same_size_rewrite(tmp_path):
     so restoring mtime after an in-place same-size rewrite still re-hashes."""
     import os
 
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-
     source = tmp_path / "source"
     _write_source(source, weight=_WEIGHT_A, bias=_BIAS_A)
     shard = source / "model.safetensors"
@@ -316,14 +312,10 @@ def test_digest_cache_rehashes_a_same_size_rewrite(tmp_path):
     assert before["content_sha256"] != after["content_sha256"]
 
 
-def test_identity_cache_hit_returns_the_same_digest(tmp_path):
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-
-    source = tmp_path / "source"
-    _write_source(source, weight=_WEIGHT_A, bias=_BIAS_A)
+def test_identity_cache_hit_returns_the_same_digest(tmp_path, unchanged_source):
     cache = tmp_path / "identity_cache.json"
-    first = build_source_checkpoint_identity(str(source), digest_cache_path=cache)
-    second = build_source_checkpoint_identity(str(source), digest_cache_path=cache)
+    first = build_source_checkpoint_identity(str(unchanged_source), digest_cache_path=cache)
+    second = build_source_checkpoint_identity(str(unchanged_source), digest_cache_path=cache)
     assert first == second
 
 
@@ -332,8 +324,6 @@ def test_a_symlink_snapshot_is_the_same_source_as_the_plain_directory(tmp_path):
     resolved names are LFS hashes. The same checkpoint reached either way is
     one source, so a resume across the two spellings is not refused."""
     import os
-
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
 
     plain = tmp_path / "plain"
     _write_source(plain, weight=_WEIGHT_A, bias=_BIAS_A)
@@ -354,33 +344,28 @@ def test_a_symlink_snapshot_is_the_same_source_as_the_plain_directory(tmp_path):
 # it gone.
 # --------------------------------------------------------------------------
 
-def test_assignment_hash_is_a_real_digest(tmp_path):
-    source = tmp_path / "source"
-    _write_source(source, weight=_WEIGHT_A, bias=_BIAS_A)
-
-    empty = _fingerprint(source)["assignment_hash"]
+def test_assignment_hash_is_a_real_digest(unchanged_source):
+    empty = _fingerprint(unchanged_source)["assignment_hash"]
     assert isinstance(empty, str) and len(empty) == 16
     int(empty, 16)  # raises unless it is really a hex digest
 
     other = _fingerprint(
-        source, assignment={"model.layers.0.proj": "BF16"})["assignment_hash"]
+        unchanged_source, assignment={"model.layers.0.proj": "BF16"})["assignment_hash"]
     assert empty != other
 
 
-def test_recipe_change_refuses_replay(tmp_path):
+def test_recipe_change_refuses_replay(tmp_path, unchanged_source):
     """Admission is the seam the exporter calls before reading any payload."""
-    source = tmp_path / "source"
-    _write_source(source, weight=_WEIGHT_A, bias=_BIAS_A)
     cache = tmp_path / "resume"
     cache.mkdir()
 
-    first = _fingerprint(source, assignment={"model.layers.0.proj": "BF16"})
+    first = _fingerprint(unchanged_source, assignment={"model.layers.0.proj": "BF16"})
     assert export._admit_export_resume_cache(cache, first) is True
     (cache / "layer_000.pt").write_bytes(b"payload")
     assert export._admit_export_resume_cache(cache, first) is True, (
         "an unchanged recipe stopped resuming")
 
-    second = _fingerprint(source, assignment={"model.layers.0.proj": "NVFP4"})
+    second = _fingerprint(unchanged_source, assignment={"model.layers.0.proj": "NVFP4"})
     assert export._admit_export_resume_cache(cache, second) is False
     assert not list(cache.glob("layer_*.pt")), (
         "a recipe change left the previous recipe's payloads replayable")
@@ -423,8 +408,6 @@ def test_changed_config_json_refuses_replay(tmp_path, monkeypatch):
 
 
 def test_config_json_is_part_of_the_content_identity(tmp_path):
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-
     source = tmp_path / "source"
     _write_source(source, weight=_WEIGHT_A, bias=_BIAS_A)
     _write_config(source)
@@ -439,8 +422,6 @@ def test_config_json_is_part_of_the_content_identity(tmp_path):
 def test_appearing_config_json_is_a_different_source(tmp_path):
     """An absent file contributes no row, so a config.json that appears
     later must not compare equal to the run that had none."""
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-
     source = tmp_path / "source"
     _write_source(source, weight=_WEIGHT_A, bias=_BIAS_A)
     bare = build_source_checkpoint_identity(str(source))
@@ -454,8 +435,6 @@ def test_appearing_config_json_is_a_different_source(tmp_path):
 def test_changed_index_json_is_a_different_source(tmp_path):
     """`model.safetensors.index.json` decides which shard a tensor is read
     from; the shards it names can be byte-identical either way."""
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-
     source = tmp_path / "source"
     source.mkdir(parents=True, exist_ok=True)
     save_file({"model.layers.0.proj.weight": _WEIGHT_A.clone()},
@@ -487,8 +466,6 @@ def test_changed_remote_code_module_is_a_different_source(tmp_path):
     the checkpoint root (MiniMax-M2, DeepSeek-V4). Editing one changes the
     module the payloads were quantized through while config.json and every
     shard stay identical."""
-    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
-
     source = tmp_path / "source"
     _write_source(source, weight=_WEIGHT_A, bias=_BIAS_A)
     _write_config(source, auto_map={"AutoConfig": "configuration_toy.ToyConfig"})
