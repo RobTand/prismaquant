@@ -83,14 +83,15 @@ def test_every_rung_at_the_kda_gate_shape_is_tesseras_price_or_tesseras_refusal(
     rows, columns = KDA_GATE
     priced = refused = 0
     for spec in menu_families():
-        grid = grid_for_name(spec.base if spec.arity == 1 else f"{spec.base}x{spec.arity}")
+        grid = spec.base if spec.arity == 1 else f"{spec.base}x{spec.arity}"
+        payload_grid = grid_for_name(grid)
         lo, hi = spec.mathematical_q256_bounds
         for rung in range(lo, hi + 1):
             legal, why = tessera_shape_legal(spec, rung, KDA_GATE)
             try:
                 breakdown = tessera_tensor_payload_breakdown(
                     KDA_GATE, family=spec.name, body_rate_q256=rung,
-                    recipe=served_recipe(grid, rung)
+                    recipe=served_recipe(payload_grid, rung)
                 )
             except TesseraFormatError:
                 assert not legal, (spec.name, rung, "menu admits, accountant refuses")

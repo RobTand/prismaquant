@@ -30,11 +30,12 @@ def full_document(two_unit_payload):
         name: rows[FORMATS[0]]["joint_operator_identity"]["source_weight"]["shape"]
         for name, rows in payload["costs"].items()
     }
-    actual = joint_acquisition_from_cost_data(payload, shapes, [FAMILY], max_new_points=2)
+    actual = joint_acquisition_from_cost_data(payload, shapes, [FAMILY, DEFERRED], max_new_points=2)
     # Keep the unmeasured family's legal domain and defer its requests.
     deferred = joint_acquisition_from_cost_data(
         payload, shapes, [DEFERRED], max_new_points=2, boundary_policy="defer")
-    reports = [r for pair in zip(actual["reports"], deferred["reports"], strict=True) for r in pair]
+    reports = {(r["unit_name"], r["family"]): r for r in actual["reports"]}
+    reports.update({(r["unit_name"], r["family"]): r for r in deferred["reports"]})
     return {
         "schema": "prismaquant.tessera_full_domain_campaign_acquisition.v1",
         "journal_bindings": {},
@@ -45,8 +46,8 @@ def full_document(two_unit_payload):
         "allocator_payload": False,
         "production_qualified": False,
         **actual,
-        "reports": reports,
-        "total_requested_quality_measurements": sum(len(r["proposed_q256"]) for r in reports),
+        "reports": list(reports.values()),
+        "total_requested_quality_measurements": sum(len(r["proposed_q256"]) for r in reports.values()),
     }
 
 

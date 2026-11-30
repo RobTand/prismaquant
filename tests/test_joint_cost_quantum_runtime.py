@@ -9,7 +9,6 @@ shapes, and the comparison tool on a synthetic pair.
 """
 from pathlib import Path
 from contextlib import nullcontext
-from functools import cache
 import hashlib
 import json
 import os
@@ -61,18 +60,6 @@ from prismaquant.sensitivity_probe import SharedStateCotangents
 
 QUANTUM_SCHEMA = "prismaquant.joint_layer_quanta.v1"
 HEX = "0123456789abcdef"
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _producer_source_snapshot():
-    """Read the test checkout's producer files once for these runtime cases."""
-    from prismaquant import production_weight_cache
-
-    source_profile = cache(aura_provenance._production_cache_source_profile)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(aura_provenance, "_production_cache_source_profile", source_profile)
-        patch.setattr(production_weight_cache, "_production_cache_source_profile", source_profile)
-        yield
 
 
 @pytest.fixture(autouse=True)

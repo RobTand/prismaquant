@@ -8,6 +8,7 @@ No reader/model/dequantizer, admission checker or final writer is mocked.
 from __future__ import annotations
 
 from copy import deepcopy
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -131,8 +132,7 @@ def test_actual_retained_cost_intake_requires_qualified_native_source(
     assert path.read_bytes() == before, "intake must not repair/restamp old costs"
 
 
-@pytest.fixture(scope="module")
-def sparse_anchor(tmp_path_factory):
+def _build_sparse_anchor(tmp_path_factory):
     from prismaquant.model_profiles import profile_from_model
     from prismaquant.streaming_production_cache import StreamedProductionAnchorRenderer
     from tests.test_native_source_binding_seed_audit import _proof
@@ -170,14 +170,19 @@ def sparse_anchor(tmp_path_factory):
     return root, qname, fmt, rendered, anchor, renderer.render_count
 
 
+@pytest.fixture(scope="module")
+def build_sparse_anchor(tmp_path_factory):
+    return cache(lambda: _build_sparse_anchor(tmp_path_factory))
+
+
 @pytest.mark.parametrize('change', [
     'valid', 'forged-digest', 'opaque-label', 'unplanned-cell',
     'forged-source', 'incomplete-records', 'invalid-shape',
 ])
 def test_actual_sparse_anchor_contract_keeps_its_independent_source_regime(
-        sparse_anchor, change):
+        build_sparse_anchor, change):
     """Check source admission with a real render and a synthetic cost."""
-    root, qname, fmt, rendered, anchor, render_count = sparse_anchor
+    root, qname, fmt, rendered, anchor, render_count = build_sparse_anchor()
     assert set(rendered) == {(qname, fmt)}
     assert torch.isfinite(rendered[qname, fmt]).all()
     assert render_count == 1
