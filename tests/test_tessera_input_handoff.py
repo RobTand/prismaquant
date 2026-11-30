@@ -1,6 +1,5 @@
 """Campaign publication -> real preflight -> producer intake, CPU only."""
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,9 +8,10 @@ import pytest
 
 torch = pytest.importorskip("torch")
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import save
 from prismaquant import tessera_export_lane as lane
 from prismaquant.tessera_campaign import write_export_inputs
+from prismaquant.tessera_runtime_contract import TESSERA_DEV_PIN_COMMIT
 
 UNIT = "model.layers.0.self_attn.o_proj"
 POLICY = "legacy_6_over_calibration_amax.v1"
@@ -20,22 +20,24 @@ TRIPLE = {"text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64, "fit_tokens": 409
 
 @pytest.fixture(scope="module", autouse=True)
 def _one_native_thread():
-    torch.set_num_threads(1)
-    if torch.get_num_interop_threads() != 1:
-        torch.set_num_interop_threads(1)
+    before = torch.get_num_threads()
+    if before != 1:
+        torch.set_num_threads(1)
+    yield
+    if before != 1:
+        torch.set_num_threads(before)
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def producer():
-    import tessera
+    from tessera import export_serving
+    return export_serving
 
-    path = Path(tessera.__file__).resolve().parents[2] / "experiments/export_tessera_serving.py"
-    if not path.is_file():
-        pytest.skip("requires the Tessera repository producer script")
-    spec = importlib.util.spec_from_file_location("handoff_exporter", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+
+@pytest.fixture(scope="module")
+def source_weights():
+    weight = torch.randn(64, 32, generator=torch.Generator().manual_seed(0)).bfloat16()
+    return save({UNIT + ".weight": weight})
 
 
 def _write(root, h=1.0, scale=1.0):
@@ -46,7 +48,8 @@ def _write(root, h=1.0, scale=1.0):
         static_scale_policy=POLICY)
 
 
-def _case(tmp_path, monkeypatch, capsys, *, h=1.0, scale=1.0, bf16=False):
+def _case(tmp_path, monkeypatch, capsys, source_weights, *, h=1.0, scale=1.0, bf16=False):
+    monkeypatch.setenv("TESSERA_GIT", TESSERA_DEV_PIN_COMMIT)
     capture, scales, digest = _write(tmp_path, h, scale)
     assignment = tmp_path / "allocation.json"
     assignment.write_text(json.dumps({
@@ -57,8 +60,7 @@ def _case(tmp_path, monkeypatch, capsys, *, h=1.0, scale=1.0, bf16=False):
             "tessera_activation_static_scales": {"schema": lane.PRICED_STATIC_SCALES_SCHEMA,
                                                 "units": {UNIT: scale} if scale is not None else {},
                                                 "input_global_scale_policy": POLICY}}}))
-    # Scope/ship gates have their own tests; keep the real input validation,
-    # preflight build assembly, CLI publication and producer intake here.
+    # Keep input validation, preflight publication and producer intake real.
     monkeypatch.setattr(lane, "require_declared_structure", lambda _: "dense")
     monkeypatch.setattr(lane, "require_serving_target", lambda _: None)
     monkeypatch.setattr(lane, "require_executes_derived_from_contract", lambda: ())
@@ -85,8 +87,7 @@ def _case(tmp_path, monkeypatch, capsys, *, h=1.0, scale=1.0, bf16=False):
         "input_global_scales": {UNIT + ".input_global_scale": scale} if scale is not None else {}}
     src = tmp_path / "src"
     src.mkdir()
-    weight = torch.randn(64, 32, generator=torch.Generator().manual_seed(0)).bfloat16()
-    save_file({UNIT + ".weight": weight}, str(src / "model.safetensors"))
+    (src / "model.safetensors").write_bytes(source_weights)
     (src / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"],
         "hidden_size": 32, "intermediate_size": 32}))
     plan = tmp_path / "plan.json"
@@ -102,8 +103,8 @@ def _case(tmp_path, monkeypatch, capsys, *, h=1.0, scale=1.0, bf16=False):
 
 @pytest.mark.parametrize("replacement", ["hessian", "scale", "both", "build"])
 def test_campaign_republication_after_preflight_refuses_before_output(
-        tmp_path, monkeypatch, capsys, producer, replacement):
-    out, build, _ = _case(tmp_path, monkeypatch, capsys)
+        tmp_path, monkeypatch, capsys, producer, source_weights, replacement):
+    out, build, _ = _case(tmp_path, monkeypatch, capsys, source_weights)
     _write(tmp_path, h=2.0 if replacement in {"hessian", "both"} else 1.0,
            scale=4.0 if replacement in {"scale", "both"} else 1.0)
     if replacement == "build":
@@ -117,15 +118,13 @@ def test_campaign_republication_after_preflight_refuses_before_output(
 
 @pytest.mark.parametrize("mode", ["priced", "no_h", "no_scale", "bf16"])
 def test_unchanged_campaign_and_input_free_controls_export(
-        tmp_path, monkeypatch, capsys, producer, mode):
-    out, _, _ = _case(tmp_path, monkeypatch, capsys,
+        tmp_path, monkeypatch, capsys, producer, source_weights, mode):
+    out, _, _ = _case(tmp_path, monkeypatch, capsys, source_weights,
                      h=None if mode in {"no_h", "bf16"} else 1.0,
                      scale=None if mode in {"no_scale", "bf16"} else 1.0,
                      bf16=mode == "bf16")
     if mode == "bf16":
-        # Preflight accepts this input-free allocation. The standalone
-        # producer still refuses an empty Tessera config unless a deliberate
-        # passthrough copy was requested, as it did before the handoff gate.
+        # The producer requires a separate flag to allow an empty Tessera config.
         with pytest.raises(SystemExit, match="nothing was planned"):
             producer.main()
         assert not out.exists()
@@ -138,8 +137,8 @@ def test_unchanged_campaign_and_input_free_controls_export(
 
 
 def test_republication_after_intake_keeps_the_consumed_snapshot(
-        tmp_path, monkeypatch, capsys, producer):
-    out, build, digest = _case(tmp_path, monkeypatch, capsys)
+        tmp_path, monkeypatch, capsys, producer, source_weights):
+    out, build, digest = _case(tmp_path, monkeypatch, capsys, source_weights)
     require = producer.PricedInputsSnapshot.require
 
     def republish_after_intake(self, activation, scales):
