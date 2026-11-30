@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import pickle
 import re
+from shutil import copytree
 
 import pytest
 import torch
@@ -22,6 +23,16 @@ from prismaquant.cost_streaming import build_streamed_causal_lm
 from prismaquant.cost_stage_checkpoint import canonical_json_sha256
 from prismaquant.model_profiles import detect_profile
 from tests.test_resident_source_decode_audit import _source
+
+
+@pytest.fixture(scope='module')
+def native_checkpoint(tmp_path_factory):
+    return _source(tmp_path_factory.mktemp('native-checkpoint'))[0]
+
+
+@pytest.fixture
+def source(tmp_path, native_checkpoint):
+    return copytree(native_checkpoint, tmp_path / native_checkpoint.name)
 
 
 def _proof(source, tmp_path):
@@ -56,9 +67,8 @@ def _reseal(record):
     'missing-shard-and-fingerprint',
 ])
 def test_strict_streamed_seed_requires_current_complete_correspondence(
-        tmp_path, monkeypatch, mode, change):
+        tmp_path, monkeypatch, mode, change, source):
     monkeypatch.setenv('PRISMAQUANT_DEV_MODE', mode)
-    source, _expected = _source(tmp_path)
     if change == 'missing-shard-and-fingerprint':
         from safetensors.torch import load_file, save_file
 
@@ -130,8 +140,7 @@ def test_strict_streamed_seed_requires_current_complete_correspondence(
     assert path.read_bytes() == before
 
 
-def test_seed_reuses_shards_but_binds_current_raw_metadata(tmp_path, monkeypatch):
-    source, _expected = _source(tmp_path)
+def test_seed_reuses_shards_but_binds_current_raw_metadata(tmp_path, monkeypatch, source):
     path = _proof(source, tmp_path)
     old = identity.build_source_model_binding(source, dtype=torch.bfloat16)
     config = source / 'config.json'
@@ -158,9 +167,8 @@ def test_seed_reuses_shards_but_binds_current_raw_metadata(tmp_path, monkeypatch
 @pytest.mark.parametrize('mode', ['1', '0'], ids=['dev', 'certified'])
 @pytest.mark.parametrize('stored', ['same', 'missing', 'legacy', 'foreign', 'other-dtype'])
 def test_native_journal_admission_precedes_any_unit_read_or_restore(
-        tmp_path, monkeypatch, mode, stored):
+        tmp_path, monkeypatch, mode, stored, source):
     monkeypatch.setenv('PRISMAQUANT_DEV_MODE', mode)
-    source, _expected = _source(tmp_path)
     binding = identity.build_source_model_binding(source, dtype=torch.bfloat16)
     retained = deepcopy(binding)
     if stored == 'legacy':
@@ -290,10 +298,9 @@ def test_real_harvest_binds_native_before_numerical_measurement(
 
 
 @pytest.mark.parametrize('mode', ['1', '0'], ids=['dev', 'certified'])
-def test_strict_seed_preserves_existing_nfs_device_only_reuse(tmp_path, monkeypatch, mode):
+def test_strict_seed_preserves_existing_nfs_device_only_reuse(tmp_path, monkeypatch, mode, source):
     """A mount-classification double, not a cross-host/NFS execution claim."""
     monkeypatch.setenv('PRISMAQUANT_DEV_MODE', mode)
-    source, _expected = _source(tmp_path)
     path = _proof(source, tmp_path)
     expected = identity.build_source_model_binding(source, dtype=torch.bfloat16)
     record = json.loads(path.read_text())
