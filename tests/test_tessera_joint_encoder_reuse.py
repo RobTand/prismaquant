@@ -122,27 +122,28 @@ def test_intake_admits_a_named_seal_and_carries_the_reuse_record(tmp_path):
     assert bridge.load_measured_anchor_input(strict, verify_payloads=False).encoder_source_reuse is None
 
 
-def _real_encoded_cell(tmp_path, *, seal, recipe=None, seed=237):
-    """One real encoded wire, its real identity, and the bytes it decodes to.
-
-    Through ``encode_tessera_unit`` and the producer's own identity and receipt
-    grammar, so the mismatch under test is the production one and not a second
-    spelling of it.
-    """
+@pytest.fixture(scope="module")
+def encoded_unit():
     import torch
+    from prismaquant.tessera_render import encode_tessera_unit
+
+    fmt = "TESSERA_E4M3_K1_R1024"
+    weight = torch.randn(64, 64, generator=torch.Generator().manual_seed(237)).bfloat16()
+    render, blob = encode_tessera_unit(weight, fmt, hessian_required=False, verify=False)
+    return fmt, weight, render, blob
+
+
+@pytest.fixture
+def encoded_cell(tmp_path, encoded_unit):
     from tessera import cached_unit
     from tessera.control import grid_for_name
 
-    from prismaquant.tessera_render import encode_tessera_unit
-
-    name, fmt = "model.language_model.layers.0.mlp.down_proj", "TESSERA_E4M3_K1_R1024"
-    weight = torch.randn(64, 64, generator=torch.Generator().manual_seed(seed)).bfloat16()
-    render, blob = encode_tessera_unit(weight, fmt, hessian_required=False, verify=False)
+    fmt, weight, render, blob = encoded_unit
+    name = "model.language_model.layers.0.mlp.down_proj"
     identity = cached_unit.encoding_input_identity(weight, name, grid_for_name("E4M3"), 1024)
-    if recipe is not None:
-        identity = {**identity, "recipe": recipe}
     record = cached_unit.make_unit_record(
-        blob, {**identity, "encoder_source_sha256": seal}, filename=name + ".tessera")
+        blob, {**identity, "encoder_source_sha256": PRODUCTION_HISTORICAL_SEAL},
+        filename=name + ".tessera")
     wire = tmp_path / (name + ".tessera")
     wire.write_bytes(blob)
     anchor = {"qname": name, "format_name": fmt, "family": "TESSERA_E4M3_K1",
@@ -154,7 +155,7 @@ def _real_encoded_cell(tmp_path, *, seal, recipe=None, seed=237):
     cell = {"anchor": anchor, "record": record, "wire": str(wire),
             "render_file_sha256": _tensor_sha256(render),
             "render_origin": "encoded"}
-    return cell, weight, render, identity
+    return cell, weight.clone(), render.clone(), identity
 
 
 def _reuse_for(seal):
@@ -166,12 +167,11 @@ def _reuse_for(seal):
         normalize_historical_encoder_reuse(_policy(seal)), where="test cell")
 
 
-def test_the_production_mismatch_refuses_and_the_named_seal_admits(tmp_path):
+def test_the_production_mismatch_refuses_and_the_named_seal_admits(encoded_cell):
     """Red first: the real pair fails on the encoder seal alone. Green: named."""
     from prismaquant.tessera_joint_aura import verify_anchor_render
 
-    cell, weight, render, identity = _real_encoded_cell(
-        tmp_path, seal=PRODUCTION_HISTORICAL_SEAL)
+    cell, weight, render, identity = encoded_cell
     kwargs = dict(calibration_source=None, projected_unit=None, static_scales={})
 
     with pytest.raises(ValueError, match="cached unit encoder_source_sha256 identity mismatch"):
@@ -194,12 +194,11 @@ def test_the_production_mismatch_refuses_and_the_named_seal_admits(tmp_path):
         **identity, "encoder_source_sha256": PRODUCTION_HISTORICAL_SEAL}
 
 
-def test_only_the_encoder_seal_is_substituted(tmp_path):
+def test_only_the_encoder_seal_is_substituted(encoded_cell):
     """Every other identity field stays mandatory, including the recipe."""
     from prismaquant.tessera_joint_aura import verify_anchor_render
 
-    cell, weight, render, identity = _real_encoded_cell(
-        tmp_path, seal=PRODUCTION_HISTORICAL_SEAL)
+    cell, weight, render, identity = encoded_cell
     other = {**cell["record"], "identity": {
         **cell["record"]["identity"],
         "recipe": {**identity["recipe"], "q256": 960}}}
@@ -209,12 +208,11 @@ def test_only_the_encoder_seal_is_substituted(tmp_path):
                              encoder_source_reuse=_reuse_for(PRODUCTION_HISTORICAL_SEAL))
 
 
-def test_a_reuse_record_from_another_installed_package_is_refused(tmp_path):
+def test_a_reuse_record_from_another_installed_package_is_refused(encoded_cell):
     """The substitution names the package it was observed on, and no other."""
     from prismaquant.tessera_joint_aura import verify_anchor_render
 
-    cell, weight, render, _identity = _real_encoded_cell(
-        tmp_path, seal=PRODUCTION_HISTORICAL_SEAL)
+    cell, weight, render, _identity = encoded_cell
     stale = dict(_reuse_for(PRODUCTION_HISTORICAL_SEAL),
                  observed_current_encoder_source_sha256="0" * 64)
     with pytest.raises(ValueError, match="installed encoder source seal"):
