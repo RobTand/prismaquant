@@ -1,6 +1,7 @@
 """Synthetic admission contracts, never runtime or resource measurements."""
 import copy
 from datetime import datetime, timezone
+from functools import cache
 import hashlib
 import io
 import json
@@ -57,9 +58,8 @@ class Evidence:
         reference.update(self.put(reference["path"], value))
 
 
-@pytest.fixture(scope="module")
-def runtime_sources(tmp_path_factory):
-    evidence = Evidence(tmp_path_factory.mktemp("runtime-sources"))
+@cache
+def _runtime_sources():
     files = {name: name.encode() for name in ("__init__.py", "cached_unit.py", "serving/runtime_contract.json")}
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
@@ -67,26 +67,28 @@ def runtime_sources(tmp_path_factory):
             info = tarfile.TarInfo("src/tessera/" + name)
             info.size = len(raw)
             archive.addfile(info, io.BytesIO(raw))
-    archive_ref = evidence.raw("plugin.tar", buffer.getvalue())
     package_files = {name: {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
                      for name, raw in files.items()}
     installed_sha256 = hashlib.sha256(b"".join(
         name.encode() + b"\0" + raw + b"\0"
         for name, raw in sorted(files.items()) if name.endswith(".py"))).hexdigest()
+
+    return buffer.getvalue(), package_files, installed_sha256
+
+
+@pytest.fixture
+def relation_fixture(tmp_path):
+    evidence = Evidence(tmp_path)
+    context = context_payload()
+    archive, package_files, installed_sha256 = _runtime_sources()
+    archive_ref = evidence.raw("plugin.tar", archive)
+    package_files = copy.deepcopy(package_files)
     observers = {name: (
         evidence.raw(name + "-observer.so", (name + " observer bytes").encode()),
         evidence.raw(name + "-observer.cpp", b"synthetic collector source"),
         evidence.raw(name + "-harness.py", b"synthetic harness source"),
         evidence.raw(name + "-analysis.py", b"synthetic analysis source"),
     ) for name in ("native", "engine")}
-    return archive_ref, package_files, installed_sha256, observers
-
-
-@pytest.fixture
-def relation_fixture(tmp_path, runtime_sources):
-    evidence = Evidence(tmp_path)
-    context = context_payload()
-    archive_ref, package_files, installed_sha256, observers = copy.deepcopy(runtime_sources)
     image_id = "sha256:" + "8" * 64
     manifest = evidence.put("image-manifest.json", {"schemaVersion": 2,
         "mediaType": "application/vnd.docker.distribution.manifest.v2+json",

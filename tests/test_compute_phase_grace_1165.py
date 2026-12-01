@@ -61,7 +61,7 @@ FIXTURE_CEILINGS = (_ceiling("chain-roll", 400.0),
                     _ceiling("spill-capture", 500.0))
 
 
-def _dispatch(tmp_path, monkeypatch, *, replay_mode, ceilings,
+def _dispatch(tmp_path, monkeypatch, capsys=None, *, replay_mode, ceilings,
               extra=()):
     (dispatch, _bound, _receipt, manifest, records, receipt_path,
      out) = _dispatch_prepared(tmp_path, monkeypatch, replay_mode=replay_mode)

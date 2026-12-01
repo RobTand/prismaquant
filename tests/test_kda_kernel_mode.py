@@ -229,7 +229,8 @@ def glm(monkeypatch):
     return calls
 
 
-_admit = admit_fixture_kernel
+def _admit(monkeypatch, glm, **kwargs):
+    return admit_fixture_kernel(monkeypatch, glm, **kwargs)
 
 
 def _campaign(tmp_path, monkeypatch, *, fusion=False):

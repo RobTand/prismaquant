@@ -125,8 +125,8 @@ def resource_inputs(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def resource_fixture(tmp_path, resource_inputs):
-    inputs, plan, _names = resource_inputs
+def resource_fixture(tmp_path, monkeypatch):
+    inputs, plan, _names = _inputs(tmp_path, monkeypatch)
     policy = derive_policy(inputs, **LIMITS)
     policy_binding = bound(tmp_path/'resources.json', policy)
     extended = copy.deepcopy(plan)

@@ -188,7 +188,8 @@ def test_joint_activation_identity_reduces_to_weight_only_cost():
         assert joint["costs"][name]["NVFP4A16"]["x2_per_probe"] == pytest.approx(weight_only["costs"][name]["NVFP4A16"]["x2_per_probe"], rel=1e-5, abs=1e-12)
 
 
-def test_joint_interrupted_resume_preserves_signed_samples(tmp_path, monkeypatch, fixed_checkpoint_commit):
+def test_joint_interrupted_resume_preserves_signed_samples(tmp_path, monkeypatch):
+    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
     _, _, runner, cache = _fixture()
     expected = _run(runner, cache)
     writer = aura_checkpoint_journal.UnitCheckpointWriter.publish

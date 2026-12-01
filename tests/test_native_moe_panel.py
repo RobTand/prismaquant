@@ -1,5 +1,6 @@
 """Whole-stack boundary tests. These synthetic records are never measurements."""
 import copy
+from functools import cache
 import hashlib
 import json
 from types import SimpleNamespace
@@ -37,7 +38,7 @@ def phase_tensors():
     return values, transport
 
 
-@pytest.fixture(scope="module")
+@cache
 def _joined_template():
     unit = "model.layers.2.feed_forward.experts"
     shape = {"experts": 32, "hidden_size": 4, "intermediate_size": 3, "top_k": 2}
@@ -125,8 +126,8 @@ def _joined_template():
 
 
 @pytest.fixture
-def joined(_joined_template):
-    return copy.deepcopy(_joined_template)
+def joined():
+    return copy.deepcopy(_joined_template())
 
 
 def test_complete_runtime_binding_has_96_members_and_no_new_group_cost(joined):

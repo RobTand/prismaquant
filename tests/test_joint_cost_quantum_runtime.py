@@ -1139,7 +1139,7 @@ def _run_quantum(tmp_path, monkeypatch, *, single, layer, receipt, output_root,
         units_done=len(payload["costs"]), units_total=len(resolved_names))
 
 
-def test_quantum_matches_single_run_bitwise(tmp_path, monkeypatch, campaign_inputs):
+def test_quantum_matches_single_run_bitwise(tmp_path, monkeypatch):
     """The §9.3 gate's dry run: stage A + one quantum vs the single consumer.
 
     The single run commits each unit's envelope to its journal; the quantum
@@ -1148,7 +1148,7 @@ def test_quantum_matches_single_run_bitwise(tmp_path, monkeypatch, campaign_inpu
     tolerance -- because both sides run the same kernels in the same order
     from the same digest-checked bytes.
     """
-    single, output_root, receipt = campaign_inputs
+    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
     payload_single = single[0]
     # The tail checkpoint exists, boundary entries all survived, receipt not
     # yet sealed on disk by the core (the CLI seals it).
@@ -1262,15 +1262,14 @@ def _campaign_receipt(tmp_path, monkeypatch, output_root):
         implementation_sha256=aura_provenance.producer_package_sha256())
 
 
-@pytest.fixture
-def campaign_inputs(tmp_path, monkeypatch):
+def _campaign_inputs(tmp_path, monkeypatch):
     single_root = tmp_path / "single"
     single = _single_run(single_root, monkeypatch, checkpoint=single_root / "checkpoints")
     output_root = tmp_path / "campaign"
     return single, output_root, _campaign_receipt(tmp_path, monkeypatch, output_root)
 
 
-def test_the_proof_reads_only_the_shape_off_a_meta_skeleton(tmp_path, monkeypatch, campaign_inputs):
+def test_the_proof_reads_only_the_shape_off_a_meta_skeleton(tmp_path, monkeypatch):
     """PQ #1102: a skeleton's dtype is torch's default, not the checkpoint's.
 
     The layer-44 quantum refused its own prepare on the first routed expert,
@@ -1278,7 +1277,7 @@ def test_the_proof_reads_only_the_shape_off_a_meta_skeleton(tmp_path, monkeypatc
     install the proof may compare only the shape; the installed tensor proves
     the dtype and bytes, and the replay is unchanged.
     """
-    single, output_root, receipt = campaign_inputs
+    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
     monkeypatch.setitem(globals(), "fixture", _skeleton_until_install(
         fixture, layer=1, skeleton_dtype=torch.float64))
     payload, _record, _counters = _run_quantum(
@@ -1293,14 +1292,14 @@ def test_the_proof_reads_only_the_shape_off_a_meta_skeleton(tmp_path, monkeypatc
             assert row["x2_per_probe"] == single_row["x2_per_probe"]
 
 
-def test_the_installed_source_still_proves_dtype_and_bytes(tmp_path, monkeypatch, campaign_inputs):
+def test_the_installed_source_still_proves_dtype_and_bytes(tmp_path, monkeypatch):
     """PQ #1102: the skeleton check moved, it was not dropped.
 
     A layer that installs in a dtype the prepare never proved is refused at
     install, before its first render is consumed, and the refusal names both
     sides.
     """
-    single, output_root, receipt = campaign_inputs
+    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
     monkeypatch.setitem(globals(), "fixture", _skeleton_until_install(
         fixture, layer=1, installed_dtype=torch.float64))
     with pytest.raises(RuntimeError) as refused:
@@ -1313,8 +1312,8 @@ def test_the_installed_source_still_proves_dtype_and_bytes(tmp_path, monkeypatch
     assert "installed shape [16, 16] dtype torch.float64 bytes 2048" in message
 
 
-def test_quantum_writes_only_inside_its_output_space(tmp_path, monkeypatch, campaign_inputs):
-    single, output_root, receipt = campaign_inputs
+def test_quantum_writes_only_inside_its_output_space(tmp_path, monkeypatch):
+    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
 
     def tree(root):
         return {str(p.relative_to(root)) for p in Path(root).rglob("*")}
@@ -1791,8 +1790,8 @@ def test_resolve_handshake_refuses_stale_records(tmp_path, monkeypatch):
             source_bytes=retained.source_bytes)
 
 
-def test_independent_draw_quantum_records_actual_observations(tmp_path, monkeypatch, campaign_inputs):
-    single, output_root, receipt = campaign_inputs
+def test_independent_draw_quantum_records_actual_observations(tmp_path, monkeypatch):
+    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
     panel = {"status": "diagnostic_pilot", "draw": "independent-context-fixture"}
     payload, _record, _counters = _run_quantum(
         tmp_path, monkeypatch, single=single, layer=1, receipt=receipt,
