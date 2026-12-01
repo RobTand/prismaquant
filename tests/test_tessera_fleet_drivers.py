@@ -7,13 +7,16 @@ sealed workspace per dispatch.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-from types import SimpleNamespace
+from textwrap import dedent
+from threading import Barrier
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -210,23 +213,122 @@ def test_mutated_plan_refuses_before_any_encode(tmp_path, monkeypatch):
         model.main(['encode'])
 
 
-def test_prepare_records_its_identity_under_the_host_it_was_pinned_to(tmp_path, monkeypatch):
+def _staged_module_names():
+    return {name for name in tuple(sys.modules) if name.startswith('_pb_tessera_staged_')}
+
+
+@pytest.fixture
+def stage_parts():
+    before = _staged_module_names()
+
+    def stage(root, marker=None):
+        package = root / 'src' / 'tessera'
+        package.mkdir(parents=True)
+        (package / '__init__.py').write_text('raise RuntimeError("init must not run")\n')
+        imports = "MARKER = 'standalone'\n"
+        inventory = '    return [MARKER, path.name]\n'
+        if marker is not None:
+            (package / 'checkpoint_identity.py').write_text(f'MARKER = {marker!r}\n')
+            (package / 'inventory.py').write_text('def inventory(marker, path): return [marker, path.name]\n')
+            imports = 'from .checkpoint_identity import MARKER\n'
+            inventory = ('    from .checkpoint_identity import MARKER\n'
+                         '    from .inventory import inventory\n'
+                         '    return inventory(MARKER, path)\n')
+        (package / 'serving_parts.py').write_text(imports + dedent(r'''
+            import re
+
+            BODY_LAYER = re.compile(r'^model\.layers\.(\d+)\.')
+
+            def source_identity(path):
+                return {'tensors': {'model.layers.0.w': 'weights'}, 'marker': MARKER,
+                        'inventory': source_inventory(path)}
+
+            def partition_owner(name, count): return 0
+            def merge_serving_parts(*args): pass
+
+            def source_inventory(path):
+            ''') + inventory)
+        return root
+
+    yield stage
+    for name in _staged_module_names() - before:
+        del sys.modules[name]
+
+
+def test_prepare_records_its_identity_under_the_host_it_was_pinned_to(tmp_path, monkeypatch, stage_parts):
     monkeypatch.chdir(tmp_path)
     source, _ = _source(tmp_path)
     (tmp_path / 'plan.json').write_text('{}')
     spec = {'plan_sha256': model.digest_file(tmp_path / 'plan.json'), 'image': 'x@sha256:' + '0' * 64,
             'source': str(source), 'out': str(tmp_path / 'out')}
     model.atomic_json('job.json', spec)
-    parts = SimpleNamespace(
-        source_identity=lambda path: {'tensors': {'model.layers.0.w': 'weights'}},
-        BODY_LAYER=PRODUCER.BODY_LAYER, partition_owner=PRODUCER.partition_owner)
+    stage_parts(tmp_path / 'encoder', 'staged')
+    installed = ModuleType('tessera')
+    installed.__path__ = []
+    installed.checkpoint_identity = ModuleType('tessera.checkpoint_identity')
+    installed.checkpoint_identity.MARKER = 'installed'
+    monkeypatch.setitem(sys.modules, 'tessera', installed)
+    monkeypatch.setitem(sys.modules, 'tessera.checkpoint_identity', installed.checkpoint_identity)
     monkeypatch.setattr(model, 'verify_image', lambda image: 'id')
-    monkeypatch.setattr(model, 'producer_parts', lambda root: parts)
+    before = set(sys.modules)
     with pytest.raises(ValueError, match='needs --host'):
         model.main(['prepare'])
     assert model.main(['prepare', '--host', 'sparky']) == 0
     assert model.read_json(model.prepared_path(spec, 'sparky')) == {
-        'source_identity': {'tensors': {'model.layers.0.w': 'weights'}}, 'count': 1}
+        'source_identity': {'tensors': {'model.layers.0.w': 'weights'}, 'marker': 'staged',
+                            'inventory': ['staged', 'source']}, 'count': 1}
+    assert sys.modules['tessera'] is installed
+    assert sys.modules['tessera.checkpoint_identity'] is installed.checkpoint_identity
+    assert not {name.partition('.')[0] for name in set(sys.modules) - before} & {'torch', 'vllm', 'tessera'}
+
+
+def test_staged_producers_isolate_siblings_across_roots_and_reloads(tmp_path, stage_parts):
+    first = stage_parts(tmp_path / 'first', 'first')
+    second = stage_parts(tmp_path / 'second', 'second')
+    start = Barrier(2, timeout=30)
+
+    def load(root):
+        start.wait()
+        return model.producer_parts(root)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_parts, second_parts = pool.map(load, (first, second))
+    assert first_parts.source_inventory(first) == ['first', 'first']
+    assert second_parts.source_inventory(second) == ['second', 'second']
+
+    (first / 'src/tessera/checkpoint_identity.py').write_text("MARKER = 'replacement'\n")
+    assert model.producer_parts(first).source_inventory(first) == ['replacement', 'first']
+    assert first_parts.source_inventory(first) == ['first', 'first']
+    assert second_parts.source_inventory(second) == ['second', 'second']
+
+
+def test_staged_producer_accepts_standalone_serving_parts(tmp_path, stage_parts):
+    root = stage_parts(tmp_path / 'encoder')
+    assert model.producer_parts(root).source_inventory(root) == ['standalone', 'encoder']
+
+
+@pytest.mark.parametrize(('ending', 'error', 'message'), [
+    ('del merge_serving_parts', ValueError, '^producer lacks serving-part contract: merge_serving_parts$'),
+    ('raise RuntimeError("load failed")', RuntimeError, '^load failed$'),
+])
+def test_staged_producer_failure_removes_package_and_siblings(tmp_path, stage_parts, ending, error, message):
+    root = stage_parts(tmp_path / 'encoder', 'staged')
+    path = root / 'src/tessera/serving_parts.py'
+    with path.open('a') as stream:
+        stream.write(ending + '\n')
+    before = _staged_module_names()
+    with pytest.raises(error, match=message):
+        model.producer_parts(root)
+    assert _staged_module_names() == before
+
+
+def test_staged_producer_reports_missing_serving_parts(tmp_path):
+    path = tmp_path / 'src/tessera/serving_parts.py'
+    before = _staged_module_names()
+    with pytest.raises(FileNotFoundError) as raised:
+        model.producer_parts(tmp_path)
+    assert raised.value.filename == str(path)
+    assert _staged_module_names() == before
 
 
 # --- the whole-model dispatcher, rewired onto the campaign submitter ----------------------

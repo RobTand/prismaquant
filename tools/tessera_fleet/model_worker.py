@@ -61,19 +61,28 @@ def atomic_json(path, value):
 
 
 def producer_parts(root):
-    # Inventory/identity uses the producer's stdlib module, without importing
-    # torch or executing GPU work on the submitter.
-    path = Path(root) / 'src/tessera/serving_parts.py'
-    spec = importlib.util.spec_from_file_location('pb_tessera_serving_parts', path)
+    path = Path(root).resolve() / 'src/tessera/serving_parts.py'
+    namespace = f'_pb_tessera_staged_{uuid.uuid4().hex}'
+    package_spec = importlib.util.spec_from_loader(namespace, loader=None, is_package=True)
+    package_spec.submodule_search_locations = [str(path.parent)]
+    package = importlib.util.module_from_spec(package_spec)
+    spec = importlib.util.spec_from_file_location(f'{namespace}.serving_parts', path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    for name in ('source_identity', 'source_inventory', 'partition_owner', 'merge_serving_parts'):
-        if not callable(getattr(module, name, None)):
-            raise ValueError(f'producer lacks serving-part contract: {name}')
+    try:
+        sys.modules[namespace] = package
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        for name in ('source_identity', 'source_inventory', 'partition_owner', 'merge_serving_parts'):
+            if not callable(getattr(module, name, None)):
+                raise ValueError(f'producer lacks serving-part contract: {name}')
+        package.serving_parts = module
+    except BaseException:
+        for name in tuple(sys.modules):
+            if name == namespace or name.startswith(namespace + '.'):
+                sys.modules.pop(name, None)
+        raise
+    # Keep this package available for relative imports inside producer callables.
     return module
-
-
-
 
 
 def stamp(path, *, check_content=None):
