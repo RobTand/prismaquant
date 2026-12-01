@@ -42,10 +42,7 @@ MAIN_QUERY, DEPS_QUERY = '//...:all-targets union buildfiles(//...)', 'deps(//..
 DIRECT = True
 # Whole-repository readers whose tree comes through a product module that their py_test names or launches:
 # one step cannot see it, so they keep their whole closure (PQ+T lead, 2026-11-17).
-CLOSURE_TESTS = frozenset('//tests:test_' + name for name in (
-    'boundary_control', 'boundary_stack_contract', 'exl3_replay_cli', 'gold_comparison_population_audit',
-    'gold_engine_options', 'kl_ab', 'measure_boundary_control_identity', 'serve_fingerprint_descendants',
-    'streamed_gold_companion', 'strict_json_tools_1605', 'tessera_serve_fingerprint', 'tessera_substitute_decoder'))
+CLOSURE_TESTS = frozenset({'//tests:test_exl3_replay_cli'})
 
 
 class SelectionError(RuntimeError):

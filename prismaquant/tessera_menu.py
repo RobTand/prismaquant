@@ -2121,6 +2121,9 @@ def project_hessian_identity(identity: "Mapping", assignment: "Mapping[str, str]
     return stamp
 
 
+PRICED_STATIC_SCALES_SCHEMA = "prismaquant.tessera_activation_static_scales.v1"
+
+
 def priced_static_scales(assignment: "Mapping[str, str]",
                          costs: "Mapping", *, policy, served_activation_policy=None) -> dict:
     """The static A-side scale VALUE each selected Tessera unit was priced under.
@@ -2158,7 +2161,6 @@ def priced_static_scales(assignment: "Mapping[str, str]",
     from .nvfp4_activation_contract import (
         resolve_input_global_scale_policy, routed_static_scale_grouping,
     )
-    from .tessera_export_lane import PRICED_STATIC_SCALES_SCHEMA
 
     units: dict[str, float] = {}
     for name, fmt in sorted((assignment or {}).items()):
