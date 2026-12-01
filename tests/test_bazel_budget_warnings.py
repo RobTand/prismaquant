@@ -336,3 +336,21 @@ def test_skip(case):
     assert len(sidecar['reasons']) == 100
     for _, phase, outcome, reason in sidecar['reasons']:
         assert (phase, outcome, reason) == ('call', 'skipped', 'Skipped: ' + 'x' * 503)
+
+
+def test_tl3b_outcomes_record_timeout_after_diagnostics_cap(tmp_path):
+    run, outputs, _ = run_bazel_test(tmp_path, '''
+import pytest
+
+@pytest.mark.parametrize('case', range(105))
+def test_skip(case):
+    pytest.skip('unavailable')
+
+def test_late_timeout():
+    pytest.fail('Timeout (>300.0s) from pytest-timeout')
+''')
+    assert run.returncode == 1, run.stdout + run.stderr
+    sidecar = json.loads((outputs / 'tl3b_outcomes.json').read_text())
+    assert len(sidecar['reasons']) == 100
+    assert sidecar['outcomes']['test_example.py::test_late_timeout'] == 'fail'
+    assert sidecar.get('timed_out') is True
