@@ -3,11 +3,13 @@
 from typing import TYPE_CHECKING
 
 import pytest
-from test_layer_streaming_mxfp4_isolation import native_dsv4_session
+from test_layer_streaming_mxfp4_isolation import CONTROLS, native_dsv4_session
 
 if TYPE_CHECKING:  # The session runs these files by path; this declares them as inputs.
     import test_deepseek_v4_profile, test_dsv4_layer_streaming_rename, test_dsv4_nested_rotary_init
     import test_grouped_linear_fisher, test_model_walk_export_gate  # both import test_model_walk
+
+_SESSIONS = {}
 
 
 @pytest.mark.parametrize("targets", [
@@ -40,12 +42,14 @@ if TYPE_CHECKING:  # The session runs these files by path; this declares them as
         "test_csa_compressor_returns_indices_not_a_gather",
     ), id="compressor-layout-1984-1985"),
 ])
-def test_real_dsv4_contracts_after_native_import(tmp_path, targets):
-    proc, output, outcomes, _out = native_dsv4_session(tmp_path, *targets)
-    expected = {target.split("::")[-1] for target in targets} | {
-        "test_vl_wrapper_config_reproduces_issue_12",
-        "test_native_dsv4_import_still_refuses_the_vendored_override",
-    }
-    assert set(outcomes) == expected, output
+def test_real_dsv4_contracts_after_native_import(request, tmp_path_factory, targets):
+    # A Bazel shard selects its tests before they run, so they share one session. An xdist worker does not.
+    items = [request.node] if hasattr(request.config, "workerinput") else [
+        item for item in request.session.items if item.path == request.node.path]
+    key = tuple(target for item in items for target in item.callspec.params["targets"])
+    if key not in _SESSIONS:
+        _SESSIONS[key] = native_dsv4_session(tmp_path_factory.mktemp("native-dsv4"), *key)
+    proc, output, outcomes, _out = _SESSIONS[key]
+    assert set(outcomes) == {target.split("::")[-1] for target in key} | CONTROLS, output
     assert proc.returncode == 0, output
     assert all(outcome == "passed" for outcome, _ in outcomes.values()), output
