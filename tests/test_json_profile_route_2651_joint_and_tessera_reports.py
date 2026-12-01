@@ -13,7 +13,7 @@ from prismaquant import (
     joint_cost_quantum as quantum,
     joint_cost_stage_a as stage_a,
     tessera_calibration_cache as calibration,
-    tessera_campaign as campaign,
+    tessera_campaign_identity as campaign_identity,
     tessera_hessian as hessian,
     tessera_joint_aura as aura,
     tessera_route_receipt as receipt,
@@ -56,7 +56,7 @@ def _prepare_progress(tmp_path, monkeypatch):
     monkeypatch.setattr(hessian, "activation_source", lambda *a: None)
     monkeypatch.setattr(aura, "calibrated_maxima", lambda *a: ({}, {}))
     monkeypatch.setattr(aura, "_live_targets", lambda *a: {name: SimpleNamespace(weight=weight)})
-    monkeypatch.setattr(campaign, "bind_checkpoint_unit_identity", lambda *a, **k: nullcontext())
+    monkeypatch.setattr(campaign_identity, "bind_checkpoint_unit_identity", lambda *a, **k: nullcontext())
     monkeypatch.setattr(aura, "verify_anchor_render", lambda *a, **k: {"render_origin": "encoded"})
     aura.prepare_cache(runner, data, capture=capture, max_render_bytes=4096, file_load_workers=1)
     return {"qualified_layer": 0, "qualified_cells": 1, "total_cells": 1,

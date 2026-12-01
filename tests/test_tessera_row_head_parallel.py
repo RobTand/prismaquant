@@ -222,8 +222,9 @@ def test_the_hold_hands_back_its_sealed_h_receipt_only_for_the_bound_tensor():
 def test_an_h_free_roster_hands_back_no_h_receipt(monkeypatch):
     from test_tessera_bound_identity import fixture
     from dataclasses import replace
+    from prismaquant import tessera_campaign_identity
     tc, name, weight, hessian, source, anchors, _, kwargs = fixture()
-    monkeypatch.setattr(tc, "_checkpoint_anchor_identity", lambda *a, **k: {
+    monkeypatch.setattr(tessera_campaign_identity, "_checkpoint_anchor_identity", lambda *a, **k: {
         "source": {"sha256": "a" * 64}, "calibration": None, "recipe": {}})
     bound = tc.bind_checkpoint_unit_identity(
         [replace(anchor, hessian_applied=False) for anchor in anchors],

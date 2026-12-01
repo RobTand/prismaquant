@@ -145,7 +145,7 @@ def test_imported_absolute_pwc_paths_release_without_losing_donors(tmp_path):
 def test_wire_verification_rederives_source_before_accepting_render(tmp_path, monkeypatch):
     import torch
     from types import SimpleNamespace
-    from prismaquant import tessera_campaign as tc
+    from prismaquant import tessera_campaign_identity as tc
     from prismaquant.tessera_joint_aura import verify_anchor_render
     from tessera import unit_artifact
 
@@ -779,7 +779,7 @@ def test_a_corrupted_synthesized_shard_fails_its_round_trip_leg(tmp_path, monkey
     """The equality leg is vacuous about the encode and live about the bytes."""
     import torch
     from types import SimpleNamespace
-    from prismaquant import tessera_campaign as tc
+    from prismaquant import tessera_campaign_identity as tc
     from prismaquant.tessera_joint_aura import verify_anchor_render
     from tessera import unit_artifact
 

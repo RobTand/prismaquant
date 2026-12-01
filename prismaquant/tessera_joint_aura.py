@@ -1440,13 +1440,13 @@ def load_measured_anchor_input(inputs, *, file_hash_workers=1, verify_payloads=T
 
 def calibrated_maxima(data, profile):
     """Reuse the producer's full-census fused scale policy; never invert G."""
-    from . import tessera_campaign as tc
+    from . import tessera_campaign_identity as campaign_identity
     from .nvfp4_activation_contract import unify_fused_sibling_max_abs
 
     positive = {name: float(value) for name, value in data.census["max_abs"].items()
                 if float(value) > 0.0}
     maxima = unify_fused_sibling_max_abs(positive, profile=profile, tolerate_profile_errors=True)
-    scales, policy = tc._static_input_scales(data.census["max_abs"], profile=profile)
+    scales, policy = campaign_identity._static_input_scales(data.census["max_abs"], profile=profile)
     stamped = data.payload["provenance"]["activation_static_scales"]
     _same(policy, stamped["policy"], "campaign static scale policy")
     _same(scales, stamped["units"], "campaign fused static scales")
@@ -1482,7 +1482,7 @@ def verify_anchor_render(cell, source_weight, rendered_weight, *, calibration_so
     rewritten, and the substitution is refused without a validated record.
     """
     import torch
-    from . import tessera_campaign as tc
+    from . import tessera_campaign_identity as campaign_identity
     from .production_weight_cache import _cb_cache_tensor_identity
 
     anchor = campaign_table.CampaignAnchor(**cell["anchor"])
@@ -1497,7 +1497,7 @@ def verify_anchor_render(cell, source_weight, rendered_weight, *, calibration_so
     source_receipt = (None if bound_unit is None else bound_unit.source_receipt(source_weight))
     _require((bound_unit is not None or bool(torch.isfinite(source_weight).all())) and
              bool(torch.isfinite(rendered_weight).all()), f"{name}@{fmt}: source/render is nonfinite")
-    expected = tc._checkpoint_anchor_identity(anchor,
+    expected = campaign_identity._checkpoint_anchor_identity(anchor,
         weights={name: source_weight}, menus={name: [SimpleNamespace(format_name=fmt)]},
         calibration_source=calibration_source, static_scales=static_scales,
         projected_units={} if projected_unit is None else {name: projected_unit},
@@ -1827,7 +1827,7 @@ def prepare_cache(runner, data, *, capture, max_render_bytes, reader=None, file_
     import torch
     from concurrent.futures import ThreadPoolExecutor, wait
     from contextlib import ExitStack, nullcontext
-    from . import tessera_calibration_cache as cc, tessera_hessian as th, tessera_campaign as tc
+    from . import tessera_calibration_cache as cc, tessera_hessian as th, tessera_campaign_identity as campaign_identity
     from .joint_aura import activation_identity, prefetch_joint_cache
     from .joint_prewarm_phases import HEAD_PHASE, phase_name
     from .memory_management import reserve_allocation
@@ -2131,7 +2131,7 @@ def prepare_cache(runner, data, *, capture, max_render_bytes, reader=None, file_
                                 max_workers=1, thread_name_prefix="joint-wire-read"))
                             pending = (None if policy is None or not windows else
                                        wire_reader.submit(_read_verified_wire_blob, data.cells[windows[0][0]]))
-                            bound_unit = unit.enter_context(tc.bind_checkpoint_unit_identity(
+                            bound_unit = unit.enter_context(campaign_identity.bind_checkpoint_unit_identity(
                                 anchors, source_weight=source_weight, calibration_source=calibration_source,
                                 projected_unit=projected.get(name), static_scales=scales,
                                 run_host_hash=run_host_hash))

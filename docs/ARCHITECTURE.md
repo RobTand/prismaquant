@@ -2489,6 +2489,13 @@ partition/rate-band and sample audit metadata use the table owner. Rate-surface
 allocator bridges load only when building solver candidates, so constructing
 measured/interpolated payloads needs no numerical model or Torch runtime.
 
+Re-stamped 2026-12-01: `tessera_campaign_identity` owns the checkpoint unit
+identity holder, the resumed-row anchor identity and the static input scales.
+`glm_mtp_final_hidden` owns the reads of published GLM MTP final hidden states.
+`tessera_joint_aura` and `glm_mtp_quantum` import these owners, not
+`tessera_campaign` or `glm_mtp_capture`. The two old modules import the names
+back. Code moved without change.
+
 
 Re-stamped 2026-10-16: Tessera metadata compatibility uses public stdlib-only
 `tessera.metadata` API v1. The producer owns smoke grammar, lane requirements,
