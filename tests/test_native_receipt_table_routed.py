@@ -691,7 +691,7 @@ def _glm_routing():
                                 "expert_bias_affects": "selection_only", "norm_topk_prob": True}}
 
 
-def _glm_cell(tmp_path):
+def _glm_cell():
     """One whole GLM routed owner at TP2, in the producer's own input shape."""
     from prismaquant import native_moe_panel as panel
     from prismaquant.joint_aura import arithmetic_identity
@@ -739,12 +739,13 @@ def _glm_cell(tmp_path):
              "n_probes": 3, "seed_base": 7, "token_scope": "causal", "distribution": "rademacher",
              "normalization": "global_kl_fisher", "temperature": 1.0, "arithmetic": arithmetic,
              "source_execution": copy.deepcopy(source_execution)}
+    probe_digest = identity_sha256(probe)
     rows = {}
     for member in members:
         joint = {"schema": "prismaquant.joint_aura.operator.v2", "qname": member["unit"],
                  "format": FORMAT,
                  **{key: member[key] for key in ("source_weight", "rendered_weight", "activation")},
-                 "arithmetic": arithmetic, "probe_identity_sha256": identity_sha256(probe)}
+                 "arithmetic": arithmetic, "probe_identity_sha256": probe_digest}
         joint["rendered_weight"] = member["quality_rendered_weight"]
         rows[member["unit"]] = make_joint_aura_entry(
             operator_identity=joint, probe_identity=probe,
@@ -808,8 +809,7 @@ def _glm_cell(tmp_path):
         "workspace": workspace, "workspace_sha256": identity_sha256(workspace),
         "native_tensors_sha256": identity_sha256(native["native_tensors"]),
         "scheme_sha256": identity_sha256(native["scheme"])}
-    _bind_glm_quality_fixture(tmp_path, inputs, model, calibration)
-    return inputs, preflight, rows
+    return (inputs, preflight, rows), _glm_quality_files(inputs, model, calibration)
 
 
 def _glm_rank_render_proof(member, shape):
@@ -837,7 +837,7 @@ def _glm_rank_render_proof(member, shape):
             "rendered_weight": member["rendered_weight"]}
 
 
-def _bind_glm_quality_fixture(tmp_path, inputs, model, calibration):
+def _glm_quality_files(inputs, model, calibration):
     """The original campaign's bound preparation: a completion and its own PWC.
 
     Both records are the producer's own shape -- the completion literal in
@@ -868,20 +868,15 @@ def _bind_glm_quality_fixture(tmp_path, inputs, model, calibration):
               "reader_identity": {"fixture": True}, "projection_backend": {"fixture": True}}
     cache = ProductionWeightCache(weights={}, levers={}, metadata={
         **common, "verified_cells": verified, "inputs": campaign_inputs})
-    cache_path = tmp_path / "qualified-production.pkl"
-    cache_path.write_bytes(pickle.dumps(cache))
+    cache_bytes = pickle.dumps(cache)
     completion = {**common, "status": "complete", "calibration_input": calibration,
                   "formats_by_qname": {member["unit"]: [member["format"]]
                                        for member in inputs["members"]},
-                  "production_cache": {"path": str(cache_path),
-                                       "sha256": hashlib.sha256(cache_path.read_bytes()).hexdigest()}}
-    path = tmp_path / "qualified-completion.json"
-    path.write_text(json.dumps(completion))
+                  "production_cache": {"sha256": hashlib.sha256(cache_bytes).hexdigest()}}
     inputs["quality_preparation"] = {
-        "prepared": {"path": str(path),
-                     "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
         "plan_sha256": common["plan_sha256"], "wire_validation": HISTORICAL_WIRE_VALIDATION,
         "inputs": campaign_inputs}
+    return cache_bytes, completion
 
 
 GLM_ROUTE_SHAPE = f"M1:N{2 * GLM_INTERMEDIATE}:K{GLM_HIDDEN}"
@@ -903,16 +898,13 @@ _QUALITY_MUTATIONS = {
 }
 
 @pytest.fixture(scope="module")
-def _glm_quality_template(tmp_path_factory):
+def _glm_quality_template():
     """Build the expensive real 864-member baseline once, in consumer context."""
     baseline = []
 
     def prepare():
         if not baseline:
-            root = tmp_path_factory.mktemp("glm-quality-template")
-            cell = _glm_cell(root)
-            completion = json.loads((root / "qualified-completion.json").read_text())
-            baseline.append((cell, completion))
+            baseline.append(_glm_cell())
         return baseline[0]
 
     return prepare
@@ -921,10 +913,16 @@ def _glm_quality_template(tmp_path_factory):
 @pytest.fixture
 def glm_quality_cell(tmp_path, _glm_quality_template):
     """Private object graph and freshly bound private files for every mutation."""
-    template, completion = _glm_quality_template()
+    template, (cache_bytes, completion) = _glm_quality_template()
     inputs, preflight, rows = copy.deepcopy(template)
-    _bind_glm_quality_fixture(tmp_path, inputs, completion["source_model_identity"],
-                              completion["calibration_input"])
+    cache_path = tmp_path / "qualified-production.pkl"
+    cache_path.write_bytes(cache_bytes)
+    path = tmp_path / "qualified-completion.json"
+    data = json.dumps({**completion, "production_cache": {
+        "path": str(cache_path), **completion["production_cache"]}}).encode()
+    path.write_bytes(data)
+    inputs["quality_preparation"]["prepared"] = {
+        "path": str(path), "sha256": hashlib.sha256(data).hexdigest()}
     return inputs, preflight, rows
 
 
