@@ -1244,6 +1244,7 @@ pq_py_library(
         ":prismaquant/joint_campaign_ledger",
         ":prismaquant/joint_head_walk_quanta",
         ":prismaquant/joint_quantum_row",
+        ":prismaquant/qname_layers",
         ":prismaquant/qnames",
         ":prismaquant/source_read_plan",
     ],
@@ -4156,6 +4157,7 @@ pq_py_library(
         ":prismaquant/mx_formats",
         ":prismaquant/native_results",
         ":prismaquant/original_source_coordinates",
+        ":prismaquant/qname_layers",
         ":prismaquant/qnames",
         ":prismaquant/quality_prefill_population",
         ":prismaquant/record_fields",
@@ -6549,6 +6551,17 @@ pq_py_library(
     name = "prismaquant/serving_runtime_patches/glm53_mtp_mapper/patch_glm5next_mtp_mapper",
     srcs = [
         "prismaquant/serving_runtime_patches/glm53_mtp_mapper/patch_glm5next_mtp_mapper.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/qname_layers",
+    srcs = [
+        "prismaquant/qname_layers.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/qnames",
     ],
 )
 

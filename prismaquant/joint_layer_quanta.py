@@ -63,7 +63,8 @@ from collections.abc import Callable, Mapping, Sequence
 from .cost_stage_checkpoint import canonical_json_bytes, canonical_json_sha256
 from .dev_mode import seal_check
 from .digests import DIRECT_ASCII_LAX, bytes_sha256hex
-from .qnames import LAYER_QNAME as _QNAME_LAYER, qname_layer  # noqa: F401 -- callers read it here
+from .qnames import LAYER_QNAME as _QNAME_LAYER
+from .qname_layers import qname_layer  # noqa: F401 -- callers read it here
 from .source_read_plan import uncovered_spans
 from .joint_campaign_ledger import (
     require_quantum_digest,

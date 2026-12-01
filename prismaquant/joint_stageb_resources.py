@@ -246,7 +246,7 @@ def derive_policy(inputs, *, host_bytes=28 * GIB, physical_bytes=100 * GIB, gpu_
     """
     import torch
     from .format_registry import ZERO_COST_FORMATS as _ZERO_COST_FORMATS
-    from .qnames import qname_layer
+    from .qname_layers import qname_layer
     from .joint_retained_window_plan import (DECLARED_BUDGET_FIELDS, MEASURED_BUDGET_FIELDS,
         RetainedWindowBudget, derive_retained_window_budget, targets_from_statistics_plan)
     from .joint_statistics_plan import plan_joint_statistics_target_windows

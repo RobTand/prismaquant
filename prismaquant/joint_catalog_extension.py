@@ -637,7 +637,7 @@ def _pairs(prepared):
 def verify_catalog_pair(inputs):
     """Check a proposed overlay without issuing any capture-reuse authority."""
     from .joint_campaign_ledger import roster_digest
-    from .qnames import qname_layer
+    from .qname_layers import qname_layer
     from .production_weight_cache import ProductionWeightCache
     from .joint_head_walk_quanta import PREPARED_SCHEMA, RENDER_COMPARISON_BY_ORIGIN
 
