@@ -47,7 +47,7 @@ from prismaquant.nvfp4_activation_contract import (
     ActivationScaleContractError,
     ActivationScalePolicyMismatchError,
 )
-from prismaquant.footprint import unit_sidecar_bytes
+from prismaquant.footprint import AssignmentByteAccount
 
 KLScope = Literal["last_token", "full_sequence"]
 
@@ -165,22 +165,6 @@ def l2_cost_value(stats: Mapping, costs: Mapping, name: str, fmt: str) -> float 
     )
 
 
-def _memory_bytes_for_format(
-    stats_entry: Mapping,
-    spec: fr.FormatSpec,
-) -> int:
-    memory_map = stats_entry.get("_memory_bytes_by_format")
-    if isinstance(memory_map, Mapping):
-        # Legacy stats may be keyed by the pre-canonical name (e.g.
-        # ``"MXFP8"`` before the alias to ``"MXFP8_E4M3"`` was added).
-        # Try the canonical name first, then any registered aliases for
-        # the same spec.
-        for key in (spec.name, *fr.aliases_for(spec.name)):
-            if key in memory_map:
-                return int(memory_map[key])
-    return int(spec.memory_bytes_for_shape(_shape_from_stats(dict(stats_entry))))
-
-
 def assignment_bit_total(
     stats: Mapping[str, Mapping],
     assignment: Mapping[str, str],
@@ -190,16 +174,16 @@ def assignment_bit_total(
 ) -> float:
     """Return exact assignment payload bits.
 
-    Each Linear is priced through its FormatSpec/stat memory map, with
-    NVFP4's emitted global scale tensors added explicitly.
+    Count each emitted scale tensor once across the assignment.
     """
     total = 0.0
+    account = AssignmentByteAccount()
     for name, fmt in assignment.items():
         if name not in stats:
             continue
         spec = specs_by_name[fr.canonical_format_name(fmt)]
-        total += 8.0 * _memory_bytes_for_format(stats[name], spec)
-        total += 8.0 * unit_sidecar_bytes(spec.name, str(name), stats[name])
+        entry = stats[name]
+        total += 8.0 * account.unit_bytes(spec.name, name, entry, _shape_from_stats(entry), spec=spec)
     return total
 
 

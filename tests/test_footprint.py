@@ -1036,3 +1036,42 @@ def test_layer_refusals_propagate_out_of_the_manifest(tmp_path):
         fp.source_tensor_bytes_manifest(
             str(tmp_path), projection=npx.NameProjection(_Malformed()))
     assert malformed.value.code == "malformed_profile_result"
+
+
+def test_a4_assignment_reports_include_each_emitted_scale():
+    from prismaquant.kl_measurement import assignment_bit_total
+
+    mlp = "model.layers.0.mlp"
+    stack = "model.layers.1.mlp.experts.0"
+    dense = [mlp + "." + role for role in ("gate_proj", "up_proj")]
+    routed = [stack + "." + role for role in ("gate_proj", "up_proj", "down_proj")]
+    units = dense + routed
+    shapes = {q: (32 if q in dense else 256, 256) for q in units}
+    count = sum(rows * cols for rows, cols in shapes.values())
+    fmt = "TESSERA_E2M1_K2_R896"
+    assignment = dict.fromkeys(units, fmt)
+    stats = {q: {"unit_structure": "dense" if q in dense else "routed_moe",
+                 "out_features": rows, "in_features": cols, "n_params": rows * cols}
+             for q, (rows, cols) in shapes.items()}
+    spec = fr.get_format(fmt)
+    candidate_bytes = sum(fp.format_tensor_payload_breakdown(
+        spec, shape, qname=q, structure=stats[q]["unit_structure"])["tensor_payload_bytes"]
+                          for q, shape in shapes.items())
+    report = fp.assignment_artifact_bytes(assignment, stats, source_total_bytes=2 * count,
+                                          source_manifest=None, serving=True)
+    expected = candidate_bytes + 16  # One fused dense scale and three routed scales.
+    assert report["body_quant_bytes"] == expected + report["unit_name_bytes"]
+    assert assignment_bit_total(stats, assignment, {fmt: spec}) == 8 * expected
+
+
+def test_explicit_artifact_scope_prices_or_refuses_the_same_row():
+    fmt = "TESSERA_E2M1_K2_R768"
+    name = "layer.down_proj"
+    stats = {name: {"in_features": 256, "out_features": 256}}
+    args = {"source_total_bytes": 2 * 256 * 256, "source_manifest": None}
+    with pytest.raises(ValueError, match="requires a unit structure"):
+        fp.assignment_artifact_bytes({name: fmt}, stats, serving=True, **args)
+    stats[name]["unit_structure"] = "dense"
+    served = fp.assignment_artifact_bytes({name: fmt}, stats, serving=True, **args)
+    research = fp.assignment_artifact_bytes({name: fmt}, stats, serving=False, **args)
+    assert served["artifact_payload_bytes"] == research["artifact_payload_bytes"] + 12288 + 2

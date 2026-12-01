@@ -348,7 +348,9 @@ def _whole_artifact_card(tmp_path, case):
     (tmp_path / "model" / "model-00001.safetensors").write_bytes(
         struct.pack("<Q", len(blob)) + blob + b"\x00" * offset)
     floor = 64 * 2  # the norm ships verbatim
-    unit = {fmt: fr.get_format(fmt).memory_bytes_for_shape((256, 256)) for fmt in MENU}
+    unit = {fmt: fr.get_format(fmt).bits_for_shape_fn.unit_bytes((256, 256), case.dense, "dense")
+            for fmt in MENU}
+    unit[FAST] += 4  # The A4 operator carries one exported fp32 input scale.
     # A Tessera unit ships as one TSRFUSE1 member, and the member frame carries
     # the projection role (the last component of the tensor name, no leaf) as
     # UTF-8.  A unit candidate's bytes leave that name to the caller (#1609),
