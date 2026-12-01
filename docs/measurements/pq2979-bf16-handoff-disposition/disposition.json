@@ -1,0 +1,142 @@
+{
+  "schema": "pq2979.bf16_handoff_disposition.v1",
+  "authority": {
+    "authorization": "docs/results/pq2471_serve_evidence_authorization_2026-10-09.md",
+    "fixture_profiles": "docs/results/pq2471_fixture_profiles_2026-10-09.json"
+  },
+  "scope": {
+    "requested_tp": 2,
+    "platform": "sm_121",
+    "execution_mode": "eager",
+    "environment": {"TESSERA_SERVE_MODE": "resident"},
+    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+    "vllm": "0.30.1rc1.dev336+gaf5b4857e.d20260929",
+    "torch": "2.13.0+cu130",
+    "mtp": false,
+    "draft_layers": false
+  },
+  "profiles": {
+    "tr3_batch": {
+      "regime": "batch",
+      "token_rows": [2048, 2049],
+      "dense_nk": [[12288, 4096], [2048, 4096], [4096, 1024], [4096, 6144]],
+      "routed_moe_nk": [[2048, 4096]]
+    },
+    "speed_batch": {
+      "regime": "batch",
+      "token_rows": [512, 1024, 1026, 1537, 2048],
+      "dense_nk": [[12288, 4096], [2048, 4096], [4096, 1024], [4096, 6144]],
+      "routed_moe_nk": [[2048, 4096]]
+    },
+    "speed_decode": {
+      "regime": "decode",
+      "token_rows": [1, 2, 4],
+      "dense_nk": [[12288, 4096], [2048, 4096], [4096, 1024], [4096, 6144]],
+      "routed_moe_nk": [[2048, 4096]]
+    }
+  },
+  "profile_runtime": {
+    "tr3_batch": {
+      "engine_file": "engine-tr3.json",
+      "max_num_seqs": 1, "max_model_len": 2049, "max_num_batched_tokens": 2049,
+      "enforce_eager": true, "enable_chunked_prefill": false, "enable_prefix_caching": false
+    },
+    "speed_batch": {
+      "fixture": "fresh eager R1 replay",
+      "prompt_lengths": [512, 2048, 8192], "concurrency": [1, 4],
+      "max_num_seqs": 4, "max_model_len": 8448, "max_num_batched_tokens": 2048
+    },
+    "speed_decode": {
+      "inherits": "speed_batch",
+      "tokens_per_active_sequence": 1,
+      "max_active_sequences": 4
+    }
+  },
+  "reasons": {
+    "refused_admission": {
+      "reason": "The live v69 contract has no BF16 TP2 world_size_receipt. It admits BF16 on IMG-N at TP1 only.",
+      "evidence": [
+        "prismaquant/tessera_runtime/README.md:42-54",
+        "tests/test_pq2471_t8_scope_admission.py:68-81",
+        "docs/results/pq2471_serve_evidence_authorization_2026-10-09.md:343-351"
+      ]
+    },
+    "blocked_environment": {
+      "reason": "The issue reports one GB10 and no vLLM TP2 gang in the supplied environment. No vLLM serve ran for this handoff.",
+      "evidence": ["https://github.com/RobTand/prismaquant/issues/2979"]
+    }
+  },
+  "evidence": {
+    "artifact_identity": {
+      "path": null, "manifest_sha256": null, "config_sha256": null, "index_sha256": null,
+      "reason": "The records checked do not verify which BF16 export #2515 selects. See Owner checks."
+    },
+    "producer_evidence": {
+      "receipt": null,
+      "reason": "The shared receipt does not establish a binding to the #2515 producer handoff. See Owner checks."
+    },
+    "gang": {
+      "entrypoint": null, "configuration": null,
+      "reason": "The records checked do not bind the historical R1 recipe to #2459 attempt 4. See Owner checks."
+    },
+    "source_identity": {
+      "tessera_commit": null, "serving_source_sha256": null,
+      "reason": "No live serve binds a source identity to the selected BF16 export."
+    },
+    "per_rank_route_evidence": {"traces": [], "reason": "No BF16 TP2 serve ran."},
+    "raw_logs": {"files": [], "reason": "No BF16 TP2 serve ran."},
+    "action_and_receipt_references": {
+      "action_keys": [], "cas_receipts": [], "reason": "This handoff submitted no live serve action."
+    },
+    "numerical_evidence": {
+      "full_vocabulary_kl": null, "scored_population": null,
+      "reason": "No TR3 result for the selected BF16 export is available."
+    },
+    "speed_evidence": {"results": null, "reason": "No fresh eager BF16 speed replay ran."}
+  },
+  "coverage_matrix": {
+    "counts": {"qualified": 0, "refused_admission": 4, "blocked_environment": 0},
+    "cells": [
+      {
+        "cell_id": "tessera_bf16_k1_dense_sm121_batch_resident_runtime_1bd4e9052e00b217fe52b40a9b9a9e2445b6cdd504bef051d8410d3fbc72a96e",
+        "structure": "dense",
+        "regime": "batch",
+        "rungs_q256": [832, 880, 960, 1024, 1088],
+        "profiles": ["tr3_batch", "speed_batch"],
+        "verdict": "refused_admission",
+        "observed_dispatch": {}
+      },
+      {
+        "cell_id": "tessera_bf16_k1_dense_sm121_decode_resident_runtime_1bd4e9052e00b217fe52b40a9b9a9e2445b6cdd504bef051d8410d3fbc72a96e",
+        "structure": "dense",
+        "regime": "decode",
+        "rungs_q256": [832, 880, 960, 1024, 1088],
+        "profiles": ["speed_decode"],
+        "verdict": "refused_admission",
+        "observed_dispatch": {}
+      },
+      {
+        "cell_id": "tessera_bf16_k1_routed_moe_sm121_batch_resident_runtime_1bd4e9052e00b217fe52b40a9b9a9e2445b6cdd504bef051d8410d3fbc72a96e",
+        "structure": "routed_moe",
+        "regime": "batch",
+        "rungs_q256": [1024],
+        "profiles": ["tr3_batch", "speed_batch"],
+        "verdict": "refused_admission",
+        "observed_dispatch": {}
+      },
+      {
+        "cell_id": "tessera_bf16_k1_routed_moe_sm121_decode_resident_runtime_1bd4e9052e00b217fe52b40a9b9a9e2445b6cdd504bef051d8410d3fbc72a96e",
+        "structure": "routed_moe",
+        "regime": "decode",
+        "rungs_q256": [1024],
+        "profiles": ["speed_decode"],
+        "verdict": "refused_admission",
+        "observed_dispatch": {}
+      }
+    ],
+    "excluded_dispatches": [
+      {"token_rows": [7, 8, 25], "status": "excluded", "reason": "These mixed dispatches have no isolated regime."},
+      {"token_rows": [8192], "status": "excluded", "reason": "Prompt length L8192 does not permit M8192."}
+    ]
+  }
+}
