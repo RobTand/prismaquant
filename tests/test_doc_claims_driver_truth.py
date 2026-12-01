@@ -11,10 +11,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _read(path: str) -> str:
-    return (ROOT / path).read_text(encoding="utf-8")
-
-
 def _shell_assign_defaults(script: str, name: str) -> list[str]:
     """Every `: "${NAME:=default}"` value in file order (usually one; the
     driver legitimately assigns SELECTION_MODE twice, once per branch)."""
@@ -46,8 +42,8 @@ def test_164_claude_shell_defaults_match_driver():
     """#164: CLAUDE.md must not promise TARGET_PROFILE / CB shell defaults the
     driver removed. TARGET_PROFILE is deliberately unset (re-vet R11); the CB
     knobs lost shell defaults with the Gridbook lane (2026-09-02)."""
-    script = _read("prismaquant/run-pipeline.sh")
-    doc = _read("CLAUDE.md")
+    script = (ROOT / "prismaquant/run-pipeline.sh").read_text(encoding="utf-8")
+    doc = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
 
     # Driver side, derived — not re-typed.
     assert _shell_assign_defaults(script, "TARGET_PROFILE") == [""], (
@@ -97,13 +93,13 @@ def test_166_claude_polish_guarantee_is_historical():
     """#166: coordinate-descent polish is archived (2026-05-15), not a live
     shipping guarantee. CLAUDE.md must scope it to the past and stop listing
     polish among live GPU-bound production hot paths."""
-    script = _read("prismaquant/run-pipeline.sh")
-    doc = _read("CLAUDE.md")
+    script = (ROOT / "prismaquant/run-pipeline.sh").read_text(encoding="utf-8")
+    doc = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
 
     # Code side, derived: the archive wall exists and says the driver never
     # invokes polish; no live module imports it; the driver's only polish
     # mentions are a comment and an archived-lane error string.
-    banner = _read("archive/polish_2026-05-15/README.md")
+    banner = (ROOT / "archive/polish_2026-05-15/README.md").read_text(encoding="utf-8")
     assert "does not invoke polish" in banner
     live_importers = [
         p.name
@@ -147,8 +143,8 @@ def test_167_diagram2_names_tessera_container_fail_closed():
     """#167: the driver has grown a real EXPORT_CONTAINER=tessera arm, so
     DIAGRAM-2 must draw the Tessera container (fail-closed on the release pin)
     instead of claiming no exporter exists behind the lane."""
-    script = _read("prismaquant/run-pipeline.sh")
-    doc = _read("docs/ARCHITECTURE.md")
+    script = (ROOT / "prismaquant/run-pipeline.sh").read_text(encoding="utf-8")
+    doc = (ROOT / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
 
     # Code side, derived: the tessera arm exists in the driver.
     assert 'EXPORT_CONTAINER" == "tessera"' in script

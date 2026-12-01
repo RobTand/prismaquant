@@ -9,6 +9,7 @@ private helpers directly.
 from __future__ import annotations
 
 import ast
+from itertools import chain
 from pathlib import Path
 from unicodedata import normalize
 
@@ -47,12 +48,12 @@ def _private_reaches(path: Path) -> list[str]:
 
 def test_no_live_module_reaches_a_private_codec_name():
     offenders = []
-    for top in ("prismaquant", "tools", "experiments"):
-        for path in sorted((ROOT / top).rglob("*.py")):
-            if "archive" in path.parts or path.name == f"{CODEC}.py":
-                continue
-            for reach in _private_reaches(path):
-                offenders.append(f"{path.relative_to(ROOT)}:{reach}")
+    paths = chain((ROOT / "prismaquant").rglob("*.py"), (ROOT / "tools").rglob("*.py"),
+                  (ROOT / "experiments").rglob("*.py"))
+    for path in sorted(paths):
+        if "archive" in path.parts or path.name == f"{CODEC}.py":
+            continue
+        offenders.extend(f"{path.relative_to(ROOT)}:{reach}" for reach in _private_reaches(path))
     assert not offenders, (
         "publish the codec name instead of reaching a private one:\n"
         + "\n".join(offenders)

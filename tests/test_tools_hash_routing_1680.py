@@ -21,8 +21,8 @@ from prismaquant import digests as owners
 REPOSITORY = Path(__file__).resolve().parents[1]
 
 
-def _load(name: str, path: str):
-    spec = importlib.util.spec_from_file_location(name, REPOSITORY / path)
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     # The script entry points add import paths when they load.
     with pytest.MonkeyPatch.context() as patch:
@@ -31,9 +31,9 @@ def _load(name: str, path: str):
     return module
 
 
-PAIR = _load("route_pair_1680", "tools/band_serial_handoff_live_pair.py")
-BUDGET = _load("route_budget_1680", "tools/derive_retained_window_budget.py")
-SPLIT = _load("route_split_1680", "tools/dispatch_stage_a_split.py")
+PAIR = _load("route_pair_1680", REPOSITORY / "tools/band_serial_handoff_live_pair.py")
+BUDGET = _load("route_budget_1680", REPOSITORY / "tools/derive_retained_window_budget.py")
+SPLIT = _load("route_split_1680", REPOSITORY / "tools/dispatch_stage_a_split.py")
 
 
 def test_pair_sha_routes_through_owner(monkeypatch):
