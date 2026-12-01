@@ -206,9 +206,9 @@ def test_joint_interrupted_resume_preserves_signed_samples(tmp_path, monkeypatch
     assert actual["costs"] == expected["costs"]
 
 
-@pytest.mark.parametrize("probe_microbatch", [0, 1])
+@pytest.mark.parametrize("probe_microbatch,attribution", [(0, None), (1, None), (1, {"candidates": "all"})])
 def test_joint_resume_checkpointed_layer_keeps_cotangents_without_empty_lease(
-    tmp_path, monkeypatch, probe_microbatch, fixed_checkpoint_commit,
+    tmp_path, monkeypatch, probe_microbatch, attribution, fixed_checkpoint_commit,
 ):
     from prismaquant import joint_aura, joint_projection_backend as backend
 
@@ -245,7 +245,7 @@ def test_joint_resume_checkpointed_layer_keeps_cotangents_without_empty_lease(
         runner.isolated_layer = observed
         payload = _run(
             runner, cache, checkpoint_dir=checkpoint_dir, resume=resume,
-            probe_microbatch=probe_microbatch, collect_col_energy=True,
+            probe_microbatch=probe_microbatch, collect_col_energy=True, sequence_attribution=attribution,
         )
         assert context.active == set()
         return payload, backward
