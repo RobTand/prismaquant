@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import json
 import math
 import re
-from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
+from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json_sha256_normalized
 from .dev_mode import seal_check
 
 
@@ -42,11 +42,9 @@ _ROW_UNCERTAINTY_SCOPES = frozenset({PROBE_UNCERTAINTY_SCOPE})
 
 @dataclass(frozen=True, slots=True, init=False)
 class _ValidatedProbeIdentity(Mapping):
-    """Owned immutable JSON fields; mutable values are returned as fresh copies.
+    """An owned probe with a checked source model and digest.
 
-    Only this constructor can issue the fast-path type, after checking the
-    source model. Serialization deliberately restores an ordinary dict so a
-    validation result never crosses a persisted artifact boundary.
+    Reads return fresh values. Pickle restores an ordinary dictionary.
     """
 
     _fields: tuple
@@ -78,24 +76,19 @@ class _ValidatedProbeIdentity(Mapping):
         return dict, (dict(self),)
 
 
-def prepare_joint_aura_identities(cost_data):
-    """Own shared probe identities for one allocator table, without trusting rows.
-
-    Pickle preserves shared object references. Deduplicate by that reference
-    only while retaining it here, then discard the temporary index. No global
-    cache, digest-only trust, or caller promise of immutability is involved.
-    Row/operator/digest/sample checks still run at every consumption boundary.
-    """
-    prepared = {}
+def _cost_row_probes(cost_data, row_type):
     for per_unit in cost_data.get("costs", {}).values():
-        if not isinstance(per_unit, Mapping):
-            continue
-        for row in per_unit.values():
-            if not isinstance(row, dict):
-                continue
-            probe = row.get("probe_identity")
-            if not isinstance(probe, dict) or probe.get("schema") != "prismaquant.joint_aura.probes.v2":
-                continue
+        if isinstance(per_unit, Mapping):
+            for row in per_unit.values():
+                if isinstance(row, row_type):
+                    yield row, row.get("probe_identity")
+
+
+def prepare_joint_aura_identities(cost_data):
+    """Replace shared v2 probes with owned snapshots. Each row still requires validation."""
+    prepared = {}
+    for row, probe in _cost_row_probes(cost_data, dict):
+        if isinstance(probe, dict) and probe.get("schema") == "prismaquant.joint_aura.probes.v2":
             key = id(probe)
             if key not in prepared:
                 prepared[key] = (probe, _ValidatedProbeIdentity(probe))
@@ -103,57 +96,59 @@ def prepare_joint_aura_identities(cost_data):
 
 
 def validated_identity_memo(cost_data) -> dict:
-    """A ``copy.deepcopy`` memo that keeps ``cost_data``'s validated probe
-    identities, which are immutable, as themselves in the copy.
-
-    Without it a deep copy turns each one back into a plain dict and every
-    row of the copy re-validates its source model (PQ #1256). Pair it with
-    :func:`release_joint_aura_identities` before the copy leaves its owner.
-    """
-    memo = {}
-    for per_unit in cost_data.get("costs", {}).values():
-        if not isinstance(per_unit, Mapping):
-            continue
-        for row in per_unit.values():
-            if isinstance(row, Mapping):
-                probe = row.get("probe_identity")
-                if type(probe) is _ValidatedProbeIdentity:
-                    memo[id(probe)] = probe
-    return memo
+    """Keep immutable probe snapshots during deepcopy until their owner releases them."""
+    return {id(probe): probe for _, probe in _cost_row_probes(cost_data, Mapping)
+            if type(probe) is _ValidatedProbeIdentity}
 
 
 def release_joint_aura_identities(cost_data):
-    """Give every row an ordinary dict again, built once per validated
-    identity from its validated snapshot, so rows that shared an identity
-    still share one dict, as they do after unpickling."""
+    """Restore one ordinary dict per shared snapshot before publication."""
     released = {}
-    for per_unit in cost_data.get("costs", {}).values():
-        if not isinstance(per_unit, Mapping):
-            continue
-        for row in per_unit.values():
-            if not isinstance(row, dict):
-                continue
-            probe = row.get("probe_identity")
-            if type(probe) is _ValidatedProbeIdentity:
-                key = id(probe)
-                if key not in released:
-                    released[key] = (probe, dict(probe))
-                row["probe_identity"] = released[key][1]
+    for row, probe in _cost_row_probes(cost_data, dict):
+        if type(probe) is _ValidatedProbeIdentity:
+            key = id(probe)
+            if key not in released:
+                released[key] = (probe, dict(probe))
+            row["probe_identity"] = released[key][1]
 
 
 def validated_probe_identity(probe) -> Mapping:
-    """``probe`` validated and hashed once, for a producer that publishes many rows.
-
-    The result is the type :func:`identity_sha256` and
-    :func:`validate_joint_aura_entry` recognize: its digest was computed and
-    its source model identity validated once, here, not again for every row
-    checked through it. It is not JSON data and compares equal only to its
-    own type, so a published row carries the ordinary ``probe`` instead. The
-    producer then owns the proof that ``probe`` still hashes to this digest.
-    """
+    """Validate and hash one owned snapshot. Publish the ordinary probe dictionary."""
     if type(probe) is _ValidatedProbeIdentity:
         return probe
     return _ValidatedProbeIdentity(probe)
+
+
+def _assignment_probe_snapshot(probe, snapshots):
+    try:
+        digest = canonical_json_sha256_normalized(probe, where="joint AURA probe")
+        if digest not in snapshots:
+            snapshots[digest] = validated_probe_identity(probe)
+        return snapshots[digest]
+    except (KeyError, TypeError, ValueError, RuntimeError):
+        # The row validator owns the original fields, types and refusal messages.
+        return None
+
+
+def validated_assignment_rows(rows):
+    """Check all rows and verify that their borrowed probe data still matches."""
+    observed, snapshots = {}, {}
+    for name, row in rows.items():
+        probe = row.get("probe_identity") if isinstance(row, Mapping) else None
+        checked = row
+        if type(probe) is dict:
+            key = id(probe)
+            if key not in observed:
+                observed[key] = (probe, _assignment_probe_snapshot(probe, snapshots))
+            snapshot = observed[key][1]
+            if snapshot is not None:
+                checked = {**row, "probe_identity": snapshot}
+        if not isinstance(row, Mapping) or not validate_joint_aura_entry(checked):
+            raise ValueError("joint AURA assignment requires complete joint rows")
+        yield name, row
+    for probe, snapshot in observed.values():
+        if snapshot is not None and _assignment_probe_snapshot(probe, snapshots) is not snapshot:
+            raise ValueError("joint AURA probe identity changed during assignment validation")
 
 
 def joint_identity_sha256(value) -> str:

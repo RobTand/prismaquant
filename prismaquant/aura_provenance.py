@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 from prismaquant.digests import LengthFramedSourceSha256, bytes_sha256hex
-from prismaquant.file_identity import _production_cache_identity_paths
+from prismaquant.file_identity import _production_cache_files
 
 
 def producer_git_commit() -> str | None:
@@ -90,60 +90,25 @@ def checkpoint_git_commit() -> str:
     return commit
 
 
-def _production_cache_source_root(package_root: Path | None) -> Path:
-    root = (
-        Path(package_root)
-        if package_root is not None
-        else Path(__file__).resolve().parent
-    )
-    if not root.is_dir():
-        raise RuntimeError(
-            f"production source identity cannot read package root {root}"
-        )
-    return root
-
-
-def producer_package_sha256(
-    package_root: Path | None = None,
-) -> str:
-    """Hash every durable PrismaQuant package input used by the producer.
-
-    A hand-maintained import list is not fail-closed: a newly introduced
-    transitive renderer dependency could otherwise change bytes without
-    changing a resumable pair's identity.  Hash the complete installed
-    package tree instead, excluding only interpreter bytecode caches.  This
-    also binds packaged lattice/codebook data and model-profile JSON.
-    """
+def producer_package_sha256(package_root: Path | None = None) -> str:
+    """Hash all producer files, including package data and model profiles."""
     return _production_cache_source_profile(package_root)[0]
 
 
-def _production_cache_source_profile(
-    package_root: Path | None = None,
-) -> tuple[str, dict[str, str]]:
-    """Aggregate digest and per-file digests from one read of the source tree.
-
-    The aggregate is byte-identical to ``producer_package_sha256``'s
-    framing; the per-file map is what a checkpoint manifest stores beside it
-    so a later mismatch can name the first file whose bytes moved (#2218).
-    One walk, one read per file, so the map and its aggregate always describe
-    the same pass over the tree.
-    """
-    root = _production_cache_source_root(package_root)
-    identity_paths = _production_cache_identity_paths(root)
-    if not identity_paths:
-        raise RuntimeError(
-            f"production source identity found no files under {root}"
-        )
+def _production_cache_source_profile(package_root: Path | None = None) -> tuple[str, dict[str, str]]:
+    """Read each file once for the aggregate digest and the checkpoint file map."""
+    root = Path(package_root) if package_root is not None else Path(__file__).resolve().parent
+    if not root.is_dir():
+        raise RuntimeError(f"production source identity cannot read package root {root}")
     digest = LengthFramedSourceSha256()
     digests: dict[str, str] = {}
-    for path in identity_paths:
-        relative = path.relative_to(root).as_posix()
+    for path, relative in _production_cache_files(root):
         try:
             payload = path.read_bytes()
         except OSError as exc:
-            raise RuntimeError(
-                f"production source identity cannot read {relative}"
-            ) from exc
+            raise RuntimeError(f"production source identity cannot read {relative}") from exc
         digest.update(relative, payload)
         digests[relative] = bytes_sha256hex(payload)
+    if not digests:
+        raise RuntimeError(f"production source identity found no files under {root}")
     return digest.hexdigest(), digests
