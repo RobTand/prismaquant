@@ -1488,18 +1488,14 @@ def test_the_activation_side_is_the_serving_formats_own_quantiser():
     weight = torch.randn(64, 512) * 0.02
     from prismaquant.tessera_render import render_tessera_weight
 
-    assert torch.equal(
-        w8.quantize_dequantize(weight),
-        render_tessera_weight(
-            weight, "TESSERA_E4M3_K1_R1024",
-            recipe=recipe_from_wire_names(1, "channel", "window", 8)),
-    )
-    assert not torch.equal(
-        w8.quantize_dequantize(weight),
-        render_tessera_weight(
-            weight, "TESSERA_E4M3_K1_R1024",
-            recipe=recipe_from_wire_names(2, "lut16")),
-    )
+    rendered = w8.quantize_dequantize(weight)
+    channel = render_tessera_weight(
+        weight, "TESSERA_E4M3_K1_R1024",
+        recipe=recipe_from_wire_names(1, "channel", "window", 8))
+    assert torch.equal(rendered, channel)
+    lut16 = render_tessera_weight(
+        weight, "TESSERA_E4M3_K1_R1024", recipe=recipe_from_wire_names(2, "lut16"))
+    assert not torch.equal(rendered, lut16)
 
 
 # ---------------------------------------------- one rendering, two code paths
