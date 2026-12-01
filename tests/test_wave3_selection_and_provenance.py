@@ -27,7 +27,7 @@ from prismaquant.layer_config import (
 from prismaquant.schemas import validate_layer_config_payload
 
 ROOT = Path(__file__).resolve().parents[1]
-GB = 1_000_000_000.0
+GB = 1_000_000_000
 
 
 def _rows(tmp_path, spec):
@@ -61,9 +61,9 @@ def test_budget_pick_takes_min_kl_among_fitting_rows(tmp_path):
         ("c", 5.5, 0.010, 24.0),   # best KL, does NOT fit
     ])
     selected, frontier = svf.select_frontier_point(
-        rows, mode="budget", budget_bytes=21.0 * GB)
+        rows, mode="budget", budget_bytes=21 * GB)
     assert selected["label"] == "b"
-    assert len(frontier) == 3
+    assert [row["label"] for row in frontier] == ["a", "b"]
 
 
 def test_budget_pick_requires_a_budget(tmp_path):
@@ -76,13 +76,13 @@ def test_budget_pick_refuses_unpriced_rows(tmp_path):
     rows = _rows(tmp_path, [("a", 4.5, 0.04, 18.0), ("b", 5.0, 0.02, 20.0)])
     (tmp_path / "b.json").write_text(json.dumps({"label": "b", "assignment": {}}))
     with pytest.raises(ValueError, match="unpriced"):
-        svf.select_frontier_point(rows, mode="budget", budget_bytes=21.0 * GB)
+        svf.select_frontier_point(rows, mode="budget", budget_bytes=21 * GB)
 
 
 def test_budget_pick_refuses_when_nothing_fits(tmp_path):
     rows = _rows(tmp_path, [("a", 4.5, 0.04, 18.0), ("b", 5.0, 0.02, 20.0)])
     with pytest.raises(ValueError, match="cheapest measured artifact"):
-        svf.select_frontier_point(rows, mode="budget", budget_bytes=1.0 * GB)
+        svf.select_frontier_point(rows, mode="budget", budget_bytes=1 * GB)
 
 
 def test_bytes_are_read_from_the_allocator_payload(tmp_path):
