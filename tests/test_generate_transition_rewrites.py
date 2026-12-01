@@ -4,11 +4,18 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 from unittest.mock import Mock
 
 import pytest
 
 from tools.generate_transition_rewrites import _hunks, _package_digest, main
+
+ROOT = Path(__file__).resolve().parents[1]
+# The ``hashlib:...::_package_digest`` and ``transition_rewrites_cli`` keys in
+# this fixture are hand-maintained census entries rather than GoldenTable rows.
+FROZEN = json.loads((ROOT / "tests/fixtures/digest_profiles_1301_files.json").read_text(encoding="utf-8"))
 
 
 def _tree(root, files):
@@ -19,61 +26,49 @@ def _tree(root, files):
     return root
 
 
-def _apply_reverse(executing, rewrites, new_files):
-    """What ``source_proof`` does: reverse each hunk, omit the new files, hash."""
-    reconstructed = {}
-    for name, payload in executing.items():
-        if name in new_files:
-            continue
-        for old, new in reversed(rewrites.get(name, ())):
-            assert payload.count(new) == 1
-            payload = payload.replace(new, old, 1)
-        reconstructed[name] = payload.encode()
-    return _package_digest(reconstructed)
+def _restore(payload, hunks):
+    for old, new in reversed(hunks):
+        assert payload.count(new) == 1
+        payload = payload.replace(new, old, 1)
+    return payload
 
 
 @pytest.fixture
 def trees(tmp_path):
     sealed = {"a.py": "one\ntwo\nthree\nfour\n", "b.py": "keep\n", "c.py": "same\n"}
-    executing = {"a.py": "one\nTWO\nthree\nfour\n", "b.py": "keep\n", "c.py": "same\n",
-                 "new.py": "added\n"}
-    _tree(tmp_path / "sealed", sealed)
-    _tree(tmp_path / "executing", executing)
-    return {"sealed": sealed, "executing": executing, "root": tmp_path}
+    executing = {**sealed, "a.py": "one\nTWO\nthree\nfour\n", "new.py": "added\n"}
+    argv = ["--sealed-dir", str(_tree(tmp_path / "sealed", sealed)),
+            "--executing-dir", str(_tree(tmp_path / "executing", executing))]
+    return {"sealed": sealed, "executing": executing, "argv": argv}
 
 
-def test_the_generated_table_reconstructs_the_sealed_package(trees, capsys):
-    argv = ["--sealed-dir", str(trees["root"] / "sealed"),
-            "--executing-dir", str(trees["root"] / "executing"), "--new-file", "new.py"]
-    assert main(argv) == 0
-    printed = capsys.readouterr().out
-    assert printed.startswith("# BEGIN GENERATED REWRITES")
+def test_the_generated_table_reconstructs_the_sealed_package(trees, tmp_path):
+    result = subprocess.run([sys.executable, "-I", "-S", ROOT / "tools/generate_transition_rewrites.py",
+                             *trees["argv"], "--new-file", "new.py"], cwd=tmp_path, check=True,
+                            capture_output=True, text=True)
+    assert {"stdout": result.stdout, "stderr": result.stderr} == FROZEN["transition_rewrites_cli"]
     namespace = {}
-    exec(printed.split("\n", 1)[1].rsplit("# END", 1)[0], namespace)  # noqa: S102
+    exec(result.stdout, namespace)  # noqa: S102
     rewrites = namespace["_SOURCE_REWRITES"]
     assert set(rewrites) == {"a.py"}
-    sealed_digest = _package_digest({name: text.encode() for name, text in trees["sealed"].items()})
-    assert _apply_reverse(trees["executing"], rewrites, {"new.py"}) == sealed_digest
+    assert {name: _restore(text, rewrites.get(name, ()))
+            for name, text in trees["executing"].items() if name != "new.py"} == trees["sealed"]
 
 
 def test_an_unnamed_new_file_refuses(trees):
     with pytest.raises(SystemExit, match="new.py"):
-        main(["--sealed-dir", str(trees["root"] / "sealed"),
-              "--executing-dir", str(trees["root"] / "executing")])
+        main(trees["argv"])
 
 
-def test_a_dropped_file_refuses(trees):
-    (trees["root"] / "executing" / "c.py").unlink()
+def test_a_dropped_file_refuses(trees, tmp_path):
+    (tmp_path / "executing" / "c.py").unlink()
     with pytest.raises(SystemExit, match="dropped"):
-        main(["--sealed-dir", str(trees["root"] / "sealed"),
-              "--executing-dir", str(trees["root"] / "executing"), "--new-file", "new.py"])
+        main([*trees["argv"], "--new-file", "new.py"])
 
 
 def test_a_stated_sealed_digest_is_required_to_hold(trees):
     with pytest.raises(SystemExit, match="hashes to"):
-        main(["--sealed-dir", str(trees["root"] / "sealed"),
-              "--executing-dir", str(trees["root"] / "executing"), "--new-file", "new.py",
-              "--expect-sealed-sha256", "0" * 64])
+        main([*trees["argv"], "--new-file", "new.py", "--expect-sealed-sha256", "0" * 64])
 
 
 @pytest.mark.parametrize("names", [("a.py", "b.py"), ("a/b.py", "a.py")])
@@ -103,13 +98,13 @@ def test_package_digest_matches_source_proof_path_order(tmp_path, monkeypatch, n
 
 
 def test_package_digest_matches_the_frozen_rows(monkeypatch):
-    path = Path(__file__).resolve().parents[1] / "tests/fixtures/digest_profiles_1301_files.json"
-    # JSON escapes distinguish metadata names from module references in the graph.
-    rows = json.loads(path.read_text(encoding="utf-8"))
-    site = "hashlib:tools/generate_transition_rewrites.py::_package_digest@40:13"
-    assert rows.get(site), f"No frozen rows for {site}."
-
-    for case, row in rows[site].items():
+    rows = FROZEN["hashlib:tools/generate_transition_rewrites.py::_package_digest@40:13"]
+    one, two = rows["one_record_with_nuls"], rows["two_records"]
+    for row in (one, two):
+        nul_stream = b"".join(name.encode() + b"\0" + bytes(raw) + b"\0" for name, raw in row["entries"])
+        assert nul_stream == b"a\0x\0b\0y\0"
+    assert one["outcome"] != two["outcome"]
+    for case, row in rows.items():
         files = {name: bytes(payload) if isinstance(payload, list) else payload
                  for name, payload in row["entries"]}
         expected = row["outcome"]
@@ -130,6 +125,32 @@ def test_package_digest_matches_the_frozen_rows(monkeypatch):
                 assert frame.hex() == row["frame_hex"], case
 
 
+def test_package_digest_delegates_to_length_framed_owner(monkeypatch):
+    import tools.generate_transition_rewrites as generator
+
+    owner_cls = generator.LengthFramedSourceSha256
+    recorded: list[tuple[str, bytes]] = []
+    owner_digests: list[str] = []
+
+    class _OwnerSpy:
+        def __init__(self) -> None:
+            self._inner = owner_cls()
+
+        def update(self, name: str, payload: bytes) -> None:
+            recorded.append((name, payload))
+            self._inner.update(name, payload)
+
+        def hexdigest(self) -> str:
+            digest = self._inner.hexdigest()
+            owner_digests.append(digest)
+            return digest
+
+    monkeypatch.setattr(generator, "LengthFramedSourceSha256", _OwnerSpy)
+    got = _package_digest({"a.py": b"1", "a/b.py": b"2"})
+    assert recorded == [("a/b.py", b"2"), ("a.py", b"1")]
+    assert owner_digests == [got]
+
+
 def test_each_hunk_is_unique_in_both_files():
     """A repeated line is grown with context until both sides name one place."""
     old = "x\ny\nx\ny\nEND\n"
@@ -139,14 +160,10 @@ def test_each_hunk_is_unique_in_both_files():
     for old_snippet, new_snippet in pairs:
         assert old.count(old_snippet) == 1
         assert new.count(new_snippet) == 1
-    payload = new
-    for old_snippet, new_snippet in reversed(pairs):
-        payload = payload.replace(new_snippet, old_snippet, 1)
-    assert payload == old
+    assert _restore(new, pairs) == old
 
 
 def test_sealed_git_tree_reads_committed_bytes_and_skips_bytecode(tmp_path):
-    import subprocess
     from tools.generate_transition_rewrites import _sealed_tree
 
     package = _tree(tmp_path / "package", {"a.py": "sealed", "data.txt": "data",

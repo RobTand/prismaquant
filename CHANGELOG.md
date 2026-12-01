@@ -151,6 +151,7 @@
 - Route nine joint and Tessera JSON calls through `INSERTION_ASCII_SPACED_LAX.text` (#5283).
   Keep the output bytes unchanged. Part of #2651.
 - Route ten byte digests through `bytes_sha256hex` (#4716, #2646).
+- Use `LengthFramedSourceSha256` for the transition rewrite generator's package digest (#2648).
 - Use `diagnostic_json_bytes` for diagnostic fingerprints (#2541).
   Keep the original ASCII escapes and text fallback.
 - Use `INSERTION_ASCII_INDENT2_LAX.text` for three allocator writes (#5267) and eight other JSON calls (#5282). Keep the output bytes the same (#2651).

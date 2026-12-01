@@ -9848,6 +9848,13 @@ pq_py_library(
     srcs = [
         "tools/generate_transition_rewrites.py",
     ],
+    data = [
+        "prismaquant/digests.py",
+        "tools/generate_transition_rewrites.py",
+    ],
+    deps = [
+        ":prismaquant/digests",
+    ],
 )
 
 pq_py_library(
