@@ -1010,6 +1010,9 @@ register_format(FormatSpec(
     activation_quantize_dequantize=lambda x: x.clone(),
 ))
 
+# Source passthrough formats have exact zero weight error.
+ZERO_COST_FORMATS = {"BF16", "FP8_SOURCE", "MXFP4_SOURCE"}
+
 
 # GGUF k-quants (llama.cpp / vLLM-GGUF serving lane) — two-tier superblock
 # formats along the input dim: fp16 super-scale(s) per 256 + quantized

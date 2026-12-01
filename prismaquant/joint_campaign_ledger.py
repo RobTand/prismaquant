@@ -11,7 +11,7 @@ from typing import Literal
 
 from .dev_mode import seal_check
 from .digests import canonical_json_bytes as canonical_bytes
-from .digests import canonical_json_sha256 as canonical_sha256, newline_utf8_sha256, is_sha256hex
+from .digests import canonical_json_sha256 as canonical_sha256, newline_utf8_sha256, is_sha256hex, text_sha256hex
 
 LAYER_QUANTUM_SCHEMA = "prismaquant.joint_layer_quanta.v1"
 #: The schema of the joiner's merged results (``joint_quanta_join``) that the
@@ -48,6 +48,12 @@ def roster_digest(qnames: Sequence[str]) -> str:
         raise ValueError("a unit roster holds unique qnames")
     return newline_utf8_sha256(ordered)
 
+
+def capture_roster_digest(header: Mapping, unit_roster: Sequence[str]) -> str:
+    """Use the roster digest format of the Stage A run."""
+    if (header.get("boundary_storage") or {}).get("forward_recovery") is not None:
+        return roster_digest(unit_roster)
+    return text_sha256hex("".join(name + "\n" for name in sorted(unit_roster)))
 
 
 def quantum_record_identity(record: Mapping) -> str:

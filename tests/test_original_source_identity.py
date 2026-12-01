@@ -13,7 +13,7 @@ from test_capture_original_material import material, _owner, _forget_state  # no
 
 from prismaquant import cost_streaming as cs, layer_streaming as ls
 from prismaquant import streamed_model_identity as cs_identity
-from prismaquant.source_generation import original_checkpoint_description
+from prismaquant.tessera_calibration_cache import original_checkpoint_description
 from prismaquant import joint_cost_stage_a as stage_a
 
 pytestmark = pytest.mark.own_process

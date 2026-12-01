@@ -167,6 +167,20 @@ def arithmetic_identity(measurement_dtype, projection_backend=None) -> dict:
     }
 
 
+def statistics_arithmetic_identity(dtype, backend, replay_regime=None):
+    """The statistics arithmetic, with any non-default Stage B replay regime.
+
+    The default regime (``None``) returns the same identity as before regimes
+    existed; see :mod:`prismaquant.joint_replay_regime`.
+    """
+    from .joint_replay_regime import stamp_replay_regime
+    result = arithmetic_identity(dtype, backend)
+    result.update(weight_projection='summed_output_operator_fp32_gemm',
+        operator_accumulation='sum_fp32_matrices_in_backward_invocation_order',
+        contraction_order='sum_operators_then_project_each_signed_component')
+    return stamp_replay_regime(result, replay_regime)
+
+
 def prefetch_joint_cache(cache, names, formats_by_qname, *, max_resident_bytes, max_workers=4):
     """Use the production cache's key resolver and prefetch; own no tensors."""
     keys = set()
@@ -670,7 +684,6 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
         self._resident_statistics_bytes = 0
 
     def arithmetic_identity(self, measurement_dtype):
-        from .joint_statistics_replay import statistics_arithmetic_identity
         return statistics_arithmetic_identity(measurement_dtype, self.projection_backend)
 
     def begin_probe(self):

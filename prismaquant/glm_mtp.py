@@ -400,43 +400,6 @@ def load_mtp_layer(checkpoint_dir, text_config, *, profile, dtype=torch.bfloat16
                    "experts_implementation": layer.config._experts_implementation}
 
 
-def mtp_layer_initialization_contract(layer, receipt, *, input_manifest):
-    """The MTP capture's source-initialization contract, from the live layer.
-
-    ``receipt`` is :func:`load_mtp_layer`'s. ``input_manifest`` is the
-    ``{schema, path, sha256}`` of the hidden states the layer runs on. Every
-    tensor is hashed as it is now, so computing this again after the capture
-    shows the forward left the layer as it was loaded.
-    """
-    import transformers
-
-    from prismaquant.stage_a_chain_seed import tensor_payload_sha256
-    from prismaquant.streaming_initialization import (_MTP_LAYER_INITIALIZATION_SCHEMA,
-                                             _initialization_digest,
-                                             validate_mtp_layer_initialization_contract)
-
-    state = {name: {"shape": [int(n) for n in tensor.shape], "dtype": str(tensor.dtype),
-                    "sha256": tensor_payload_sha256(tensor)}
-             for name, tensor in sorted(layer.state_dict().items())}
-    dtypes = sorted({str(t.dtype) for name, t in layer.state_dict().items()
-                     if t.is_floating_point() and not _keeps_fp32(name)})
-    if len(dtypes) != 1:
-        raise RuntimeError(f"MTP layer holds several load dtypes: {dtypes}")
-    model_class = type(layer)
-    return validate_mtp_layer_initialization_contract({
-        "schema": _MTP_LAYER_INITIALIZATION_SCHEMA,
-        "scope": "mtp_layer_checkpoint_load", "status": "completed",
-        "transformers_version": transformers.__version__,
-        "model_class": f"{model_class.__module__}.{model_class.__qualname__}",
-        "dtype": dtypes[0], "layer_prefix": receipt["prefix"],
-        "experts_implementation": str(receipt["experts_implementation"]),
-        "checkpoint_tensors": int(receipt["tensors"]),
-        "state": state, "state_sha256": _initialization_digest(state),
-        "source_map_sha256": _initialization_digest(receipt["source_map"]),
-        "input": {key: input_manifest[key] for key in ("schema", "path", "sha256")},
-    })
-
-
 def mtp_rows(input_ids, final_hidden):
     """The drafter's rows over a calibration sequence.
 
@@ -492,7 +455,7 @@ def mtp_objective_identity(*, mtp_layer: int, sequence_length: int, n_sequences:
     """What an MTP row was priced on, for its probe identity.
 
     A probe identity carrying this block is a different measurement from a
-    body row's: ``cost_currency.probe_identity_walls_differ`` sees the extra
+    body row's: ``joint_aura_rows.probe_identity_walls_differ`` sees the extra
     key, so a join of MTP and body rows refuses. That refusal is the point,
     because a draft's KL buys throughput and a body row's buys quality.
     """
@@ -528,7 +491,6 @@ __all__ = [
     "MTP_OBJECTIVE_SCHEMA",
     "MtpCheckpointModel",
     "load_mtp_layer",
-    "mtp_layer_initialization_contract",
     "read_checkpoint_tensor",
     "mtp_checkpoint_prefix",
     "mtp_global_token_count",

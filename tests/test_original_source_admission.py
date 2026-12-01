@@ -530,7 +530,7 @@ def test_owned_control_join_is_nonactivating_and_independently_frozen(authority_
     assert case['owner']._original['publisher_id'] == case['authority']['publisher']['id']
     for owner in (None, case['owner']):
         with pytest.raises(RuntimeError, match='full64'):
-            cc.require_original_source_authority(owner, case['authority_input'], case['plan_input'], case['packet'])
+            sg.require_original_source_authority(owner, case['authority_input'], case['plan_input'], case['packet'])
     assert case['owner'].receipt() == before
     assert not any(case['entries_path'].iterdir())
     with pytest.raises(RuntimeError, match='GPU loads/transfers are not qualified'):
@@ -578,7 +578,7 @@ def test_wrong_bound_owner_runtime_session_plan_or_claim_cannot_reach_source(aut
         packet['resource_check'] = case['material']['checks'].append
     refusal = (RuntimeError, ValueError, KeyError)
     with pytest.raises(refusal):
-        cc.require_original_source_authority(case['owner'], case['authority_input'], case['plan_input'], packet)
+        sg.require_original_source_authority(case['owner'], case['authority_input'], case['plan_input'], packet)
     assert case['owner'].receipt() == before
     assert not any(case['entries_path'].iterdir())
 
@@ -593,11 +593,11 @@ def test_duplicate_control_and_changed_independent_digest_fail_before_material(a
     reference = dict(path=str(path), sha256=_digest(duplicated))
     packet = dict(case['packet'], authority_input=reference)
     with pytest.raises(RuntimeError, match='duplicate key schema'):
-        cc.require_original_source_authority(None, reference, case['plan_input'], packet)
+        sg.require_original_source_authority(None, reference, case['plan_input'], packet)
     reference = dict(case['authority_input'], sha256='0' * 64)
     packet = dict(case['packet'], authority_input=reference)
     with pytest.raises((RuntimeError, ValueError), match='owned bytes'):
-        cc.require_original_source_authority(None, reference, case['plan_input'], packet)
+        sg.require_original_source_authority(None, reference, case['plan_input'], packet)
     assert case['owner'].receipt() == before
 
 
