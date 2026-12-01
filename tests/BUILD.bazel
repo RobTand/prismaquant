@@ -42675,6 +42675,12 @@ pq_py_library(
     srcs = [
         "test_package_json_publication_3879_allocator.py",
     ],
+    data = [
+        "//:docs/audits/digest_site_census_pq1301_2026-10-04.json",
+        "//:prismaquant/allocator.py",
+        "//:prismaquant/digests.py",
+        "test_package_json_publication_3879_allocator.py",
+    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
