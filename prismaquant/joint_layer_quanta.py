@@ -62,12 +62,12 @@ from collections.abc import Callable, Mapping, Sequence
 
 from .cost_stage_checkpoint import canonical_json_bytes, canonical_json_sha256
 from .dev_mode import seal_check
-from .digests import DIRECT_ASCII_LAX, bytes_sha256hex, text_sha256hex
-from .qnames import LAYER_QNAME as _QNAME_LAYER
+from .digests import DIRECT_ASCII_LAX, bytes_sha256hex
+from .qnames import LAYER_QNAME as _QNAME_LAYER, qname_layer  # noqa: F401 -- callers read it here
 from .source_read_plan import uncovered_spans
 from .joint_campaign_ledger import (
     require_quantum_digest,
-    LAYER_QUANTUM_SCHEMA, new_quantum_record, quantum_id, roster_digest,
+    LAYER_QUANTUM_SCHEMA, capture_roster_digest, new_quantum_record, quantum_id, roster_digest,
     require_quantum_campaign, replace_quantum_readset,
 )
 
@@ -144,22 +144,6 @@ def append_read_phase(phases: list[dict], entries: Sequence[Mapping],
     phases.append({"name": name, "entry_indices": list(indices),
                    "bytes": size, "cumulative_bytes": cumulative})
     return cumulative
-
-
-
-def qname_layer(qname: object) -> int | None:
-    """The layer a roster qname names, or None (§3.1's layer grammar).
-
-    The shared qnames grammar, also used by the COST read-schedule binder:
-    a roster qname embeds its layer as ``…layers.N…``, which is how a gap
-    names its quantum's units and how the producer partitions the roster
-    per layer.
-    """
-    if type(qname) is not str:
-        return None
-    match = _QNAME_LAYER.match(qname)
-    return None if match is None else int(match.group(1))
-
 
 
 
@@ -1096,13 +1080,6 @@ def adjoint_binding_fields(adjoint_slice: Mapping | None, *, slice_path: str) ->
     from .joint_adjoint_slices import adjoint_slice_sha256
     return {"slice_sha256": adjoint_slice_sha256(adjoint_slice),
             "slice_path": slice_path}
-
-
-def capture_roster_digest(header: Mapping, unit_roster: Sequence[str]) -> str:
-    """Use the roster digest format of the Stage A run."""
-    if (header.get("boundary_storage") or {}).get("forward_recovery") is not None:
-        return roster_digest(unit_roster)
-    return text_sha256hex("".join(name + "\n" for name in sorted(unit_roster)))
 
 
 def check_adjoint_run_header(header: Mapping, *, plan_sha256: str, prepared_sha256: str,

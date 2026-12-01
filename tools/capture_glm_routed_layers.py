@@ -219,7 +219,8 @@ def _capture_original(args):
     from prismaquant.source_generation import (_control, _resources, observe_original_source_execution,
         original_source_runtime, validate_original_source_runtime)
     from prismaquant.stage_a_selected_row_diagnostic import load_original_diagnostic_issued_context
-    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication, require_original_source_authority
+    from prismaquant.source_generation import require_original_source_authority
+    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
 
     if dev_mode_enabled():
         raise ValueError("original authority and legacy DEV/cache source capture are mutually exclusive")

@@ -32,7 +32,7 @@ from prismaquant import format_registry as fr  # noqa: E402
 from prismaquant import genuine_weight_initialization  # noqa: E402
 from prismaquant import glm_mtp, glm_mtp_quantum as quantum, glm_mtp_selection  # noqa: E402
 from prismaquant import joint_aura as joint  # noqa: E402
-from prismaquant.cost_currency import probe_identity_walls_differ  # noqa: E402
+from prismaquant.joint_aura_rows import probe_identity_walls_differ  # noqa: E402
 from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA  # noqa: E402
 from prismaquant.export_native_compressed import _split_packed_expert_tensor  # noqa: E402
 from prismaquant.joint_statistics_replay import SCHEMA as WINDOWS_SCHEMA  # noqa: E402

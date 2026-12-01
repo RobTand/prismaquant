@@ -463,7 +463,7 @@ class CaptureSourceAuthentication:
         bootstrap JSON/index is inspected. Every later decoder reads a new or
         retained independently verified, kernel-sealed delivery, never the pool.
         """
-        from .source_generation import original_generation_coordinates
+        from .original_source_coordinates import original_generation_coordinates
         from .stage_inputs import require_source_identity
 
         inputs = json.loads(DIRECT_ASCII_SPACED_STRICT.text({
@@ -545,7 +545,7 @@ class CaptureSourceAuthentication:
         its delivered whole file; the receipt, separately, names actual reads.
         """
         from .digests import is_sha256hex
-        from .source_generation import OriginalCoordinate
+        from .original_source_coordinates import OriginalCoordinate
 
         with self._lock:
             self._require_open()
@@ -1365,6 +1365,15 @@ class CaptureSourceAuthentication:
         finally:
             with self._lock:
                 self._original_close_in_progress = False
+
+
+def original_checkpoint_description(source_model, owner):
+    """Read checkpoint metadata only from the existing qualified original owner."""
+    if not isinstance(owner, CaptureSourceAuthentication) or not owner.is_qualified_original_material:
+        raise RuntimeError("original identity requires the qualified existing original owner")
+    if os.path.abspath(str(source_model)) != str(owner.root):
+        raise RuntimeError("original identity source root differs from its owner")
+    return owner.original_checkpoint_descriptor()
 
 
 class _CaptureSourceSafeOpen:
@@ -2617,23 +2626,6 @@ def _parallel_prefetch_capture(path, *, manifest, expected_identity, census, nam
     return (acts,hessians,counts,maxima), receipt
 
 
-def require_original_source_authority(owner, authority_input, plan_input, admitted_execution):
-    """Require independently bound full proofs without changing source eligibility.
-
-    ``owner=None`` is the gate-first control-only path. A real existing CPU
-    owner additionally joins its immutable constructor and bootstrap facts.
-    Neither path constructs an owner, opens source material, selects a profile,
-    allocates a device or creates output. Missing actual full64/root admission
-    refuses; normalization is never a CPU substitute for these proofs.
-    """
-    from .source_generation import (
-        _normalize_original_source_authority, _require_original_source_proofs,
-    )
-
-    authority = _normalize_original_source_authority(owner, authority_input, plan_input, admitted_execution)
-    return _require_original_source_proofs(authority, admitted_execution['resource_check'])
-
-
 ORIGINAL_MATERIAL_RECEIPT_KEYS = frozenset({
     'schema', 'publisher_control_sha256', 'publisher_id', 'publisher_revision', 'readset_sha256',
     'authentication', 'automatic_capture_qualified', 'verified_files', 'auxiliary_verified',
@@ -2660,7 +2652,7 @@ def validate_original_source_material_receipt(value, authority):
     Immutable phase and read-contract witnesses describe the actual delivery.
     Producer identity is joined independently by native_results.
     """
-    from .source_generation import _control, _exact, _same, _contract, _snapshot
+    from .original_source_coordinates import _control, _exact, _same, _contract, _snapshot
     from .residency_map import residency_map_key
     from .io_engine import _SEALS
 

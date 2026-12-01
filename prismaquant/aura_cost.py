@@ -56,12 +56,7 @@ AURA_PRODUCTION_ANCHOR_DELTA_CONSUMER_IDENTITY = {
 }
 
 
-# Source passthrough formats have exact zero weight error.
-_ZERO_COST_FORMATS = {
-    "BF16",
-    "FP8_SOURCE",
-    "MXFP4_SOURCE",
-}
+_ZERO_COST_FORMATS = fr.ZERO_COST_FORMATS
 
 
 def _log(msg: str) -> None:

@@ -5802,7 +5802,7 @@ Re-stamped 2026-09-28 (PQ #1431, `sonnet/1431-reclaim-declarations`): the
 Stage B render stream and spill replay reclaimers now declare that their
 frees lower `MemAvailable` as well as committed bytes
 (`RENDER_STREAM_RECLAIM_LOWERS`, `SPILL_REPLAY_RECLAIM_LOWERS`,
-`joint_statistics_replay.py:377,386`). The GB10 probe measured both frees
+`joint_statistics_replay.py:363,372`). The GB10 probe measured both frees
 returning about the bytes freed to the host; the declaration of `committed`
 alone was wrong. The probe's midpoint criterion stays, but its host reading is
 the rise of the host reading the guard acts on: `MemAvailable` plus the pages
@@ -6876,7 +6876,7 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
   buffer queue are gone, and `tests/test_io_site_freeze.py` drops `_chunks`
   and `_start_read_buffers`.
 - **The spill yields to the next window's renders.** Its budget is
-  `GuardReadBudget` (`joint_statistics_replay.py:231`) with `yield_to` and
+  `GuardReadBudget` (`joint_statistics_replay.py:217`) with `yield_to` and
   `floor_bytes`: the guard's live headroom less what the render stream's next
   group will still hold (`ReadStream.unread_bytes`, `io_engine.py:760`), and
   never less than the two chunk buffers the replay phase reserves.
@@ -6884,7 +6884,7 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
   #1347).** As of: 2026-11-02. A reading of the process does not see the
   growth of the window the consumer is about to work, so read-ahead admitted
   against all of the live headroom is reclaimed, and read again, when that
-  growth lands. `GuardReadBudget` (`joint_statistics_replay.py:239`) now
+  growth lands. `GuardReadBudget` (`joint_statistics_replay.py:225`) now
   takes a per-window growth reserve off the live reading, from the stream it
   budgets (`ReadStream` binds itself with `bind_growth_source`;
   `ReadStream.window_growth_bytes`, `io_engine.py`):
@@ -6913,7 +6913,7 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
   claimed here.
 - **One pool, one reclaim order, and each step read (PQ #1383).** On a GB10
   the host and the device share one pool, so a shortfall can have several
-  reclaimers. `register_replay_reclaimers` (`joint_statistics_replay.py:389`,
+  reclaimers. `register_replay_reclaimers` (`joint_statistics_replay.py:375`,
   called at `joint_cost_quantum.py:2383`) registers them in order of refill
   cost: spill chunks read ahead (`reclaim_replay`,
   `joint_replay_spill.py:1024`, which also hands the pinned allocator's idle
@@ -6922,7 +6922,7 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
   renders read ahead (GBs re-read from the stage).
   - Each reclaimer declares which of the guard's three readings its frees
     lower: the cgroup's committed bytes, the CUDA reservation, or
-    `MemAvailable` (`*_RECLAIM_LOWERS`, `joint_statistics_replay.py:367`).
+    `MemAvailable` (`*_RECLAIM_LOWERS`, `joint_statistics_replay.py:353`).
     Each refusal term reads some of them (`TERM_READINGS`,
     `memory_management.py:65`). For example, the cgroup term reads only
     committed bytes, and the device envelope only the reservation.
@@ -6972,7 +6972,7 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
   rounded request (`_host_buffer_bytes`, `:630`). The block over stays: the
   GB10 pinned allocator returns small blocks off the 4 KiB grid.
 - **Renders kept on the device.** `RetainedRenderDeviceCache`
-  (`joint_statistics_replay.py:273`) keeps each render a window's first probe
+  (`joint_statistics_replay.py:259`) keeps each render a window's first probe
   copies to the device, in the render's own dtype, while
   `CaptureMemoryGuard.device_headroom_bytes` (`memory_management.py:626`)
   admits it. That reading is the guard's own envelope, never
@@ -11435,7 +11435,7 @@ per-unit router_path/expert_id topology". Two changes:
   (`None`/`None` when no router places it) and a packed expert's per-expert
   view `_packed_experts_module` + `num_experts`, the count of the full profile
   split, as `tessera_campaign` records for the same members. Both assemblers
-  merge it into every row (`aura_cost.py:1746`, `:1877`); the Stage B layer
+  merge it into every row (`aura_cost.py:1741`, `:1872`); the Stage B layer
   quantum computes it with its roster, off the skeleton, before any window
   loads (`joint_cost_quantum.py:1042`). A Linear the profile declares routed
   that the walk cannot place gets no keys, so the scope reports it missing
@@ -24189,7 +24189,7 @@ dW_{i,f} = Q_f(W_i) − W_i                               # production-rendered
 ```
 
 The probe is `kl_fisher.fisher_probe_scalar` (`kl_fisher.py:77-131`). `dW` provenance is
-recorded per row as `rendered` vs `rtn` (`aura_cost.py:189-228`) — immaterial at fp4, decisive
+recorded per row as `rendered` vs `rtn` (`aura_cost.py:184-223`) — immaterial at fp4, decisive
 at fp8 (+36% served KL under RTN dW); `--require-production-cache` makes a missing rendered row
 fatal and the pipeline always passes it (`run-pipeline.sh:886`). Passthroughs are zero-cost by
 construction (`aura_cost.py:_ZERO_COST_FORMATS`). Every routed expert declared by the resolved
@@ -25545,7 +25545,7 @@ without the flag executes exactly the path it executed before the seam existed
 > eight entries, each with a file:line — and it is the text of the refusal.
 
 The eight, in the order a run would hit them: no TCQ `FormatSpec`
-(`format_registry.py:1274-1279`); the exact assignment-payload filter falling
+(`format_registry.py:1277-1282`); the exact assignment-payload filter falling
 through to `fr.get_format` because nothing writes `_memory_bytes_by_format` for
 a TCQ row, which kills the allocator inside the Pareto sweep **before**
 `layer_config.json` and makes the pointed refusals in `layer_config` and the
@@ -27596,7 +27596,7 @@ the no-two-names-differ-only-by-case precondition) and
 | `MXFP8_E4M3` | `:720-728` | 8 / 32 / e8m0 | 8.25 | Registered, profile-allowed, **de-menued** |
 | `NVFP4A16`, `MXFP4`, `MXFP8A16`, `MXFP8_E5M2`, `FP8_E5M2`, `INT8_W8A16`, `INT4_W4A16_g128` | `:678-795` | — | — | Research / registry-only |
 | GGUF k-quants + IQ | `:884-902` | `_make_gguf_spec :864` | 2.0625–8.5 | GGUF lane (§9.3) |
-| `TESSERA_<grid>_K<arity>_R<q256>` (e.g. `TESSERA_E2M1_K2_R896`) | synthesized, `tessera_render.py` via `format_registry.py:1329-1345` | E2M1 (4-bit) or E4M3 (8-bit) base, arity 1–2, body rate in 1/256-bpp steps, scale plane from the family's wire recipe; route priced (W4A4 / W8A8 / kernel) | exact per shape (`bits_for_shape`); 4.00 at `E2M1_K2_R896` on (2048, 4096) | **Research** (§5.7): priced and rendered by name; producer-eligible only through `tessera_lane_admission(name, serving_context=...)`, whose verdict admits **matched cells under the exact Tessera commit/digest and their published evidence, never another installed Tessera**; lane spec declared (§9.4), no exporter in this repo |
+| `TESSERA_<grid>_K<arity>_R<q256>` (e.g. `TESSERA_E2M1_K2_R896`) | synthesized, `tessera_render.py` via `format_registry.py:1332-1348` | E2M1 (4-bit) or E4M3 (8-bit) base, arity 1–2, body rate in 1/256-bpp steps, scale plane from the family's wire recipe; route priced (W4A4 / W8A8 / kernel) | exact per shape (`bits_for_shape`); 4.00 at `E2M1_K2_R896` on (2048, 4096) | **Research** (§5.7): priced and rendered by name; producer-eligible only through `tessera_lane_admission(name, serving_context=...)`, whose verdict admits **matched cells under the exact Tessera commit/digest and their published evidence, never another installed Tessera**; lane spec declared (§9.4), no exporter in this repo |
 | `NVFP4_CB_K1..K25`; FP8-CB reader K4/K8/K12/K16/K20/K24 + every K28..K48; FP8-CB producer K4..K48 step 4 | `cb_layout.py`, registry construction in `format_registry.py` | product-VQ codebook, g256 | NVFP4 v2 body `k/8 + 0.28125` bpw; FP8 index stream `k/8` bpw plus per-row FP32 scales; both add a deduplicated codebook sidecar | NVFP4 reader/producer domains are both every integer K1..K25; K26..K32 exist only in direct lattice/codec research and have no public format id. New endpoint artifacts remain Gridbook-v11 route-attestation and measurement gated. New FP8-CB producers emit exactly K4/K8/K12/K16/K20/K24/K28/K32/K36/K40/K44/K48; reader-only off-law K29–K47 artifacts remain inspectable but cannot enter a new menu, assignment, bundle, or export. Strict Ada profile allows only this FP8 ladder + `FP8_E4M3` + BF16 (§9.2) |
 | ~~`NVFP4_CB_S13..S16`~~ | — | signed codebook, g256 | — | **DELETED 2026-08-17** — every native Gridbook FP4 route requires the unsigned two-tier product layout (`n_sub == 2 and type_size == 4*k + 9`), so a signed rung could only ever ride a fallback; it had already lost 78.48% of matched weight-MSE comparisons. Registry, encoder, exporter and footprint branches removed; `cb_layout.subtable_bit_widths(..., "signed", ...)` and a recipe carrying `cb_mode: "signed"` now **refuse** rather than resolve to the product rung of the same `k` (§9.2) |
 
@@ -31150,7 +31150,7 @@ is an idempotent no-op for every text-only-skeleton family), and
 `fill_packed_expert_cache_entries` probes its compute device from the first **non-meta**
 parameter — `next(model.parameters())` returned a meta visual weight on the wrapper and
 silently `.to(meta)`'d the activation snapshot (the same fragile probe still exists in
-`aura_cost.py:1152`, `kl_measurement.py:1078`, `validate_assignments_kl.py:987/:1579`,
+`aura_cost.py:1147`, `kl_measurement.py:1078`, `validate_assignments_kl.py:987/:1579`,
 `validation_harness.py:63`; audit before running those stages on a partially-meta skeleton).
 
 **glm5_next streamed-forward wiring (2026-08-26).** The concat bridge was necessary but not

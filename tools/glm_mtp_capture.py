@@ -278,7 +278,7 @@ def capture_phase(args):
         loaded = time.monotonic()
         print(f"[mtp-capture] layer {layer.layer_idx} loaded in {loaded - started:.0f} s",
               flush=True)
-        contract = glm_mtp.mtp_layer_initialization_contract(layer, receipt,
+        contract = cap.mtp_layer_initialization_contract(layer, receipt,
                                                              input_manifest=final_ref)
         wrapper = glm_mtp.MtpCheckpointModel(layer)
         units = glm_mtp.mtp_priced_units(wrapper, profile)
@@ -314,7 +314,7 @@ def capture_phase(args):
             calibration=manifest["identity"]["calibration"],
             max_act_rows=manifest["identity"]["max_act_rows"], rows=rows, hessians=hessians,
             counts=counts, max_abs=maxima,
-            completed_contract=glm_mtp.mtp_layer_initialization_contract(
+            completed_contract=cap.mtp_layer_initialization_contract(
                 layer, receipt, input_manifest=final_ref))
         authentication = owner.receipt()
         print(f"[mtp-capture] published in {time.monotonic() - captured:.0f} s", flush=True)
