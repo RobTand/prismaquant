@@ -276,9 +276,11 @@ def test_native_tcq_requires_matching_reader_step_and_build(t4_input):
 
 @pytest.mark.parametrize("field,value,reason", [
     ("kind", "other", "v3 native TCQ"), ("grid", "E4M3", "v3 native TCQ"),
-    ("allowable_rungs", None, "v11 allowable_rungs"),
+    ("allowable_rungs", None, "existing v11 allowable_rungs rule required"),
     ("reader_rate_range_q256", None, "valid published reader rate grid"),
     ("reader_rate_range_q256", [True, 1024], "valid published reader rate grid"),
+    ("reader_rate_range_q256", [0, 1024], "valid published reader rate grid"),
+    ("reader_rate_range_q256", [-5, 1024], "valid published reader rate grid"),
     ("reader_rate_range_q256", [896, 768], "valid published reader rate grid"),
     ("reader_rate_range_q256", [128, 768], "outside the published reader rate grid"),
     ("reader_rate_step_q256", None, "valid published reader rate grid"),
