@@ -257,6 +257,47 @@ def test_allocator_refuses_non_integer_budget_or_reserve():
                                         reserve_bytes=1.5)
 
 
+@pytest.mark.parametrize("base_loss, candidate_loss, candidate_bytes", [
+    pytest.param(1.0, 2.0, 101, id="higher-loss"),
+    pytest.param(1.0, 1.0, 101, id="equal-loss"),
+    pytest.param(1.0, 0.5, 100, id="same-bytes"),
+])
+def test_allocator_rejects_ineligible_initial_upgrades(
+        base_loss, candidate_loss, candidate_bytes):
+    unit = "s.0.w1"
+    costs = {unit: {
+        BASE_FMT: {"predicted_dloss": base_loss, "wire_bytes": 100},
+        UP_FMT: {"predicted_dloss": candidate_loss, "wire_bytes": candidate_bytes},
+    }}
+    assignment = {unit: BASE_FMT}
+    picks, record = tep.select_priced_unit_upgrades(costs, assignment, byte_budget=1)
+    assert picks == {}
+    assert assignment == {unit: BASE_FMT}
+    assert record["eligible_rows"] == 0
+    assert record["spent_wire_delta_bytes"] == 0
+    assert record["remaining_wire_delta_bytes"] == 1
+
+
+@pytest.mark.parametrize("middle_loss, last_loss, expected_format, expected_spent", [
+    pytest.param(1.0, 1.5, UP_FMT, 1, id="higher-loss-step"),
+    pytest.param(1.0, 0.5, "TESSERA_E4M3_K1_R1152", 2, id="lower-loss-step"),
+    pytest.param(3.5, 1.0, "TESSERA_E4M3_K1_R1152", 2, id="skip-worse-middle"),
+])
+def test_allocator_compares_next_upgrade_with_current_loss(
+        middle_loss, last_loss, expected_format, expected_spent):
+    unit = "s.0.w1"
+    costs = {unit: {
+        BASE_FMT: {"predicted_dloss": 3.0, "wire_bytes": 100},
+        UP_FMT: {"predicted_dloss": middle_loss, "wire_bytes": 101},
+        "TESSERA_E4M3_K1_R1152": {"predicted_dloss": last_loss, "wire_bytes": 102},
+    }}
+    picks, record = tep.select_priced_unit_upgrades(
+        costs, {unit: BASE_FMT}, byte_budget=2)
+    assert picks == {unit: expected_format}
+    assert record["spent_wire_delta_bytes"] == expected_spent
+    assert record["remaining_wire_delta_bytes"] == 2 - expected_spent
+
+
 def test_allocator_climbs_multi_rung_ladders_until_no_single_upgrade_fits():
     # A: R1024 -100B-> R768 (best price), then R768 -300B-> R1088.
     # B: R1024 -150B-> R1088 at a worse price.
