@@ -1,0 +1,287 @@
+"""Exact composition of admitted whole tuples or one lane's additive role prices."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from heapq import merge
+from operator import add
+from typing import Any, Literal, Protocol
+
+
+class _WholeOperatorBinding(Protocol):
+    """The two fields read from an admitted RuntimeBinding."""
+
+    @property
+    def member_formats(self) -> Mapping[str, str]: ...
+    @property
+    def operator_route(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RoleAlternative:
+    """q256 records the rung. The unique format name identifies it in assignments and breaks ties."""
+
+    role: str
+    fmt: str
+    q256: int
+    loss: int
+    wire_bytes: int
+    resident_bytes: tuple[int, ...]
+    latency_deltas: tuple[int, ...]
+    continuation_key: tuple[Any, ...]
+    lane_predicate_state: Any
+
+
+@dataclass(frozen=True, slots=True)
+class MeasuredTuplePrice:
+    """Exact whole-operator resources in the requested phase and rank order."""
+
+    binding: _WholeOperatorBinding
+    wire_bytes: int
+    resident_bytes: tuple[int, ...]
+    phase_ticks: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class EnumeratedTupleCandidate:
+    assignment: tuple[tuple[str, str], ...]
+    loss: int
+    wire_bytes: int
+    resident_bytes: tuple[int, ...]
+    phase_ticks: tuple[int, ...]
+    lane: str
+    provenance: str
+
+
+@dataclass(frozen=True, slots=True)
+class FusedPruneResult:
+    status: Literal["complete", "search_limit", "coverage_error"]
+    group_name: str
+    tuples: tuple[EnumeratedTupleCandidate, ...]
+    attempted_extensions: int
+    surviving_per_role: tuple[int, ...]
+    refusal_detail: Mapping[str, Any] | None = None
+
+
+_Vector = tuple[int, ...]  # loss, wire bytes, rank bytes, phase ticks
+_Assignment = tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Choice:
+    vector: _Vector
+    assignment: _Assignment
+    continuation: tuple
+    state: Any
+
+    def order(self):
+        return self.vector, self.assignment
+
+
+_DEFAULT_WORK_LIMIT = 8_000_000
+
+
+class _SearchLimit(Exception):
+    def result(self, group, attempts, survivors, **where):
+        return FusedPruneResult("search_limit", group, (), attempts, survivors, {
+            "group_name": group, "attempted_count": attempts, "surviving_per_role": survivors,
+            **where, **self.args[0],
+        })
+
+
+@dataclass(slots=True)
+class _DominanceBudget:
+    limit: int
+    checks: int = 0
+
+    def dominates(self, prior, vector):
+        if self.checks == self.limit:
+            raise _SearchLimit({"dominance_checks": self.checks, "max_dominance_checks": self.limit})
+        self.checks += 1
+        return all(a <= b for a, b in zip(prior.vector, vector))
+
+
+def _skyline(ordered: Iterable[_Choice], budget: _DominanceBudget) -> list[_Choice]:
+    """A dominator precedes its competitor in (vector, assignment) order."""
+    buckets = defaultdict(list)
+    minima = {}
+    kept = []
+    for choice in ordered:
+        key = choice.continuation, choice.state
+        bucket = buckets[key]
+        vector = choice.vector
+        if bucket:
+            if bucket[-1].vector == vector:
+                continue
+            lower = minima[key]
+            # A new minimum proves survival without scanning a large tradeoff curve.
+            if all(a >= b for a, b in zip(vector, lower)) and any(
+                budget.dominates(prior, vector) for prior in bucket
+            ):
+                continue
+            minima[key] = tuple(map(min, lower, vector))
+        else:
+            minima[key] = vector
+        bucket.append(choice)
+        kept.append(choice)
+    return kept
+
+
+def _require_axes(values, count, label, *, signed=False):
+    if (not isinstance(values, tuple) or len(values) != count
+            or any(type(v) is not int or (v < 0 and not signed) for v in values)):
+        raise ValueError(f"{label} requires {count} exact integer coordinates")
+
+
+def _member_index(members, phases):
+    if not members or not phases or len(set(phases)) != len(phases):
+        raise ValueError("supply roles and distinct requested phases")
+    index = {}
+    for role, menu in members.items():
+        by_format = {}
+        for alt in menu:
+            if (alt.role != role or not alt.fmt or alt.fmt in by_format
+                    or type(alt.q256) is not int or type(alt.loss) is not int):
+                raise ValueError(f"{role}: invalid or duplicate member {alt.fmt}")
+            by_format[alt.fmt] = alt
+        if not by_format:
+            raise ValueError(f"{role}: empty member menu")
+        index[role] = by_format
+    return index
+
+
+def _complete_group(group, choices, phases, attempts, survivors, provenance, skipped, **where):
+    if not choices:
+        return FusedPruneResult("coverage_error", group, (), attempts, survivors, {
+            "reason": "no_legal_tuple", "skipped": dict(skipped), **where,
+        })
+    tuples = tuple(EnumeratedTupleCandidate(
+        c.assignment, c.vector[0], c.vector[1], c.vector[2:-phases],
+        c.vector[-phases:], c.state, provenance,
+    ) for c in choices)
+    return FusedPruneResult("complete", group, tuples, attempts, survivors)
+
+
+def compose_enumerated_domain(
+    group_name: str, members: Mapping[str, Iterable[RoleAlternative]],
+    bindings: Iterable[MeasuredTuplePrice], *, phases: tuple[str, ...],
+    max_dominance_checks: int = _DEFAULT_WORK_LIMIT,
+) -> FusedPruneResult:
+    """Join each admitted binding to its legal members. Use its whole-operator prices."""
+    attempts, survivors = 0, ()
+    try:
+        index = _member_index(members, phases)
+        _require_axes((max_dominance_checks,), 1, "max_dominance_checks")
+        survivors = tuple(map(len, index.values()))
+        skipped = Counter()
+        choices = []
+        ranks = None
+        for price in bindings:
+            attempts += 1
+            formats = price.binding.member_formats
+            if formats.keys() != index.keys():
+                skipped["binding_roles_mismatch"] += 1
+                continue
+            if any(f not in index[r] for r, f in formats.items()):
+                skipped["member_format_not_admitted"] += 1
+                continue
+            assignment = tuple(sorted(formats.items()))
+            alternatives = [index[r][f] for r, f in assignment]
+            if ranks is None:
+                ranks = len(price.resident_bytes)
+            _require_axes(price.phase_ticks, len(phases), f"{assignment} {phases}")
+            _require_axes(price.resident_bytes, ranks, "whole-tuple resident bytes")
+            _require_axes((price.wire_bytes,), 1, "whole-tuple wire bytes")
+            vector = (sum(a.loss for a in alternatives), price.wire_bytes,
+                      *price.resident_bytes, *price.phase_ticks)
+            choices.append(_Choice(vector, assignment, tuple(a.continuation_key for a in alternatives),
+                                   price.binding.operator_route))
+        if not attempts:
+            return FusedPruneResult("coverage_error", group_name, (), 0, survivors, {"reason": "no_bindings"})
+        skyline = _skyline(sorted(choices, key=_Choice.order), _DominanceBudget(max_dominance_checks))
+        return _complete_group(group_name, skyline, len(phases), attempts, survivors, "measured_whole_tuple", skipped)
+    except _SearchLimit as exc:
+        return exc.result(group_name, attempts, survivors)
+    except (ValueError, TypeError) as exc:
+        return FusedPruneResult("coverage_error", group_name, (), attempts, survivors, {"reason": str(exc)})
+
+
+def compose_factorized_domain(
+    group_name: str, members: Mapping[str, Iterable[RoleAlternative]], *,
+    phases: tuple[str, ...], lane: str, base_ticks: tuple[int, ...] | None,
+    initial_state: Any, combine_state: Callable[[Any, Any], Any], admits_state: Callable[[Any], bool],
+    remaining_key: Callable[[tuple, tuple, tuple[str, ...]], tuple | None] | None = None,
+    max_extensions: int = _DEFAULT_WORK_LIMIT, max_dominance_checks: int = _DEFAULT_WORK_LIMIT,
+) -> FusedPruneResult:
+    """Fold one admitted lane receipt in its declared role order.
+
+    Each supplied role/rung is reachable on this receipt and needs every phase delta.
+    Equal continuation keys certify interchangeable legal continuations. The lane
+    supplies a finite hashable predicate state and its transition. Only accepting
+    final states execute this lane. Other lanes require their own prices.
+    remaining_key receives the prefix key, this role's key and the unassigned roles.
+    It may discard resolved constraints or return None for an illegal join. By
+    default every chosen role's continuation key remains relevant downstream.
+    max_extensions bounds the sum of prefix products. max_dominance_checks
+    bounds pairwise scans across all role and prefix frontiers in this group.
+    """
+    attempts, survivors = 0, ()
+    try:
+        index = _member_index(members, phases)
+        _require_axes(base_ticks, len(phases), f"{lane} base ticks {phases}")
+        _require_axes((max_extensions,), 1, "max_extensions")
+        _require_axes((max_dominance_checks,), 1, "max_dominance_checks")
+        budget = _DominanceBudget(max_dominance_checks)
+        skipped = Counter()
+        first_menu = next(iter(index.values()))
+        ranks = len(next(iter(first_menu.values())).resident_bytes)
+        frontiers = {}
+        for role, menu in index.items():
+            choices = []
+            for alt in menu.values():
+                where = f"{role}/{alt.fmt}"
+                _require_axes(alt.latency_deltas, len(phases), f"{where} deltas {phases}", signed=True)
+                _require_axes(alt.resident_bytes, ranks, f"{where} resident bytes")
+                _require_axes((alt.wire_bytes,), 1, f"{where} wire bytes")
+                vector = (alt.loss, alt.wire_bytes, *alt.resident_bytes, *alt.latency_deltas)
+                choices.append(_Choice(vector, ((role, alt.fmt),), alt.continuation_key,
+                                       alt.lane_predicate_state))
+            frontiers[role] = _skyline(sorted(choices, key=_Choice.order), budget)
+        survivors = tuple(map(len, frontiers.values()))
+        partials = [_Choice((0,) * (2 + ranks) + base_ticks, (), (), initial_state)]
+
+        def extensions(prefix, options, remaining):
+            for option in options:
+                key = (prefix.continuation + (option.continuation,) if remaining_key is None
+                       else remaining_key(prefix.continuation, option.continuation, remaining))
+                if key is None:
+                    skipped["illegal_continuation"] += 1
+                    continue
+                state = combine_state(prefix.state, option.state)
+                if not remaining and not admits_state(state):
+                    skipped["lane_state_rejected"] += 1
+                    continue
+                vector = tuple(map(add, prefix.vector, option.vector))
+                if not remaining and min(vector[-len(phases):]) < 0:
+                    raise ValueError(f"{lane}: negative complete phase time")
+                yield _Choice(vector, tuple(sorted(prefix.assignment + option.assignment)),
+                              key, state if remaining else lane)
+
+        roles = tuple(frontiers)
+        for depth, (role, options) in enumerate(frontiers.items(), 1):
+            attempts += len(partials) * len(options)
+            if attempts > max_extensions:
+                raise _SearchLimit({"max_extensions": max_extensions})
+            remaining = roles[depth:]
+            streams = (extensions(prefix, options, remaining) for prefix in partials)
+            partials = _skyline(merge(*streams, key=_Choice.order), budget)
+            if not partials:
+                break
+        return _complete_group(group_name, partials, len(phases), attempts, survivors,
+                               "lane_additive_fused_v1", skipped, role=role, lane=lane)
+    except _SearchLimit as exc:
+        return exc.result(group_name, attempts, tuple(map(len, frontiers.values())), role=role)
+    except (ValueError, TypeError) as exc:
+        return FusedPruneResult("coverage_error", group_name, (), attempts, survivors, {"reason": str(exc)})
