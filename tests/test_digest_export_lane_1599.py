@@ -18,13 +18,10 @@ from prismaquant.digests import (
 )
 
 FIXTURE = Path(__file__).parent / "fixtures" / "digest_export_lane_1599.json"
-
-
-def _rows():
-    data = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    assert data["fixture_schema"] == "prismaquant.digest_golden.v1"
-    assert data["issue"] == 1599
-    return data["rows"]
+DATA = json.loads(FIXTURE.read_text(encoding="utf-8"))
+assert DATA["fixture_schema"] == "prismaquant.digest_golden.v1"
+assert DATA["issue"] == 1599
+ROWS = tuple(DATA["rows"])
 
 
 def _old_indent2_bytes(value: object) -> bytes:
@@ -38,18 +35,17 @@ def _old_indent2_bytes_assignment(value: object) -> bytes:
 
 
 def test_fixture_rows_load_and_cover_every_family():
-    rows = _rows()
-    families = {row["family"].split(":")[0] for row in rows}
+    families = {row["family"].split(":")[0] for row in ROWS}
     assert families == {
         "indent2_json_file_bytes", "bytes_sha256hex", "text_sha256hex"}
     # every delegated family has at least one row
-    assert len([r for r in rows if r["family"].startswith("indent2")]) == 2
-    assert len([r for r in rows if r["family"].startswith("bytes_sha256hex")]) == 3
+    assert len([r for r in ROWS if r["family"].startswith("indent2")]) == 2
+    assert len([r for r in ROWS if r["family"].startswith("bytes_sha256hex")]) == 3
 
 
 @pytest.mark.parametrize("row_index", range(2))
 def test_indent2_rows_are_byte_identical(row_index):
-    row = [r for r in _rows() if r["family"].startswith("indent2")][row_index]
+    row = [r for r in ROWS if r["family"].startswith("indent2")][row_index]
     value = next(iter(row["input"].values())) if row["family"].endswith(
         "_write_plan_assignment") else row["input"]
     old = (_old_indent2_bytes if row_index == 0 else _old_indent2_bytes_assignment)(value)
@@ -60,8 +56,7 @@ def test_indent2_rows_are_byte_identical(row_index):
     assert bytes_sha256hex(new) == row["expected_digest_hex"]
 
 
-@pytest.mark.parametrize("row", [row for row in _rows()
-                                 if not row["family"].startswith("indent2")])
+@pytest.mark.parametrize("row", [row for row in ROWS if not row["family"].startswith("indent2")])
 def test_bytes_and_text_rows_are_byte_identical(row):
     family = row["family"]
     if family.startswith("bytes_sha256hex"):

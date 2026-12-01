@@ -14,9 +14,12 @@ import argparse
 from collections import deque
 import io
 import json
+import locale
+import marshal
 import os
 from pathlib import Path
 import pickle
+import platform
 import subprocess
 import sys
 import tarfile
@@ -27,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:] = [entry for entry in sys.path if Path(entry).resolve() != ROOT]
 sys.path.append(str(ROOT))
 
-from prismaquant.digests import file_sha256hex
+from prismaquant.digests import bytes_sha256hex, file_sha256hex
 from tools import duplication_inventory
 from tools.bazel import build_files as build
 from tools.ci import graph_impact as core
@@ -38,6 +41,7 @@ ALLOWLIST = Path('tests/fixtures/graph_impact_allowlist.json')
 SOURCE_ROOTS = ('prismaquant/', 'tools/')
 ANALYZER = 'tools/bazel/build_files.py'
 RATCHET = (ANALYZER, 'tools/ci/graph_impact.py', 'tools/ci/graph_impact_pq.py')
+SNAPSHOT_SCHEMA = 'prismaquant.graph_impact_snapshot.v1'
 LEGACY_TOLERANCES = {'median_selected_pct': 1.0, 'p90_selected_pct': 1.0,
                      'modules_over_half': 2, 'conftest_source_modules': 0}
 
@@ -53,13 +57,13 @@ def files_in(root):
                   and p.name != 'BUILD.bazel')
 
 
-def load_snapshot(root, *, files=None, population=None, source_roots=SOURCE_ROOTS, legacy=True):
+def load_snapshot(root, *, files=None, population=None, source_roots=SOURCE_ROOTS, legacy=True, graph=None):
     root = Path(root)
-    files = files_in(root) if files is None else files
-    evidence = build.Evidence(root, files)
-    graph = build.Graph(evidence)
+    if graph is None:
+        graph = build.Graph(build.Evidence(root, files_in(root) if files is None else files))
+    evidence = graph.evidence
     if population is None:
-        plan, _ = build.hosted_plan(root, files)
+        plan, _ = build.hosted_plan(root, evidence.files)
         population = [row['path'] for row in plan['selected']]
     sources = {path for path in evidence.modules if path.startswith(source_roots)}
     source_order = sorted(sources)
@@ -247,9 +251,9 @@ def align_base(before, renames):
     return result
 
 
-def snapshot_at(root, revision, *, legacy=True):
+def archived_snapshot(root, tree_sha, *, legacy):
     """Materialize tracked files via git archive; never run base revision code."""
-    archive = subprocess.check_output(['git', 'archive', '--format=tar', revision], cwd=root)
+    archive = subprocess.check_output(['git', 'archive', '--format=tar', tree_sha], cwd=root)
     with tempfile.TemporaryDirectory(prefix='graph-impact-') as directory:
         tree = Path(directory)
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
@@ -272,7 +276,42 @@ def snapshot_at(root, revision, *, legacy=True):
         return live
 
 
-def main(argv=None):
+def snapshot_at(root, revision, *, legacy=True):
+    tree = git(root, 'rev-parse', revision + '^{tree}')
+    directory = os.environ.get('GRAPH_IMPACT_CACHE') if legacy else None
+    if not directory:
+        return archived_snapshot(root, tree, legacy=legacy)
+    cache = build.SourceCache(directory)
+    if cache.directory is None:
+        return archived_snapshot(root, tree, legacy=legacy)
+    attributes = root / git(root, 'rev-parse', '--git-path', 'info/attributes')
+    paths = {__file__, build.__file__, duplication_inventory.__file__}
+    paths.update(source for name, module in sys.modules.copy().items()
+                 if name.startswith('tools.ci.') and (source := getattr(module, '__file__', None)))
+    analyzers = sorted((str(path), file_sha256hex(path)) for path in {Path(p).resolve() for p in paths})
+    key = json.dumps([SNAPSHOT_SCHEMA, tree, cache.tool_hash, cache.interpreter_hash, analyzers,
+                      file_sha256hex(attributes) if attributes.is_file() else None,
+                      sys.platform, platform.machine(), locale.getpreferredencoding(False)]).encode()
+    entry = cache.directory / ('snapshot-' + bytes_sha256hex(key))
+    try:
+        header, checksum, payload = entry.read_bytes().split(b'\n', 2)
+        if header == key and checksum == bytes_sha256hex(payload).encode():
+            live = marshal.loads(payload)
+            if isinstance(live, dict) and isinstance(live.get('reach'), dict) and (
+                    {'recorded_baseline', 'recorded_allowlist', 'recorded_inputs'} <= live.keys()):
+                return live
+    except (EOFError, OSError, ValueError, TypeError):
+        pass
+    live = archived_snapshot(root, tree, legacy=legacy)
+    payload = marshal.dumps(live)
+    try:
+        cache.write(entry, b'\n'.join((key, bytes_sha256hex(payload).encode(), payload)))
+    except OSError:
+        pass
+    return live
+
+
+def main(argv=None, *, check_generated=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--base')
@@ -288,10 +327,24 @@ def main(argv=None):
     started = time.perf_counter()
     head_sha = args.head or 'HEAD'
     base_sha = base_revision(args.root, args.base, head=head_sha)
+    # Main CI writes the head with --base HEAD to populate the cache for PRs.
+    archived_head = args.head
+    if (args.write == 'head' and args.base == 'HEAD' and not args.head and check_generated is None
+            and os.environ.get('GRAPH_IMPACT_CACHE') and not git(args.root, 'status', '--porcelain')):
+        archived_head = base_sha
     snapshots = {'base': lambda: snapshot_at(args.root, base_sha) if base_sha else None,
-                 'head': lambda: snapshot_at(args.root, args.head) if args.head else load_snapshot(args.root)}
+                 'head': lambda: snapshot_at(args.root, archived_head) if archived_head else load_snapshot(args.root)}
     if args.write:  # Two processes build the base and head graphs at the same time.
-        (args.snapshots / f'{args.write}.pickle').write_bytes(pickle.dumps((base_sha, snapshots[args.write]())))
+        if check_generated is not None:
+            graph = build.Graph(build.Evidence(args.root, files_in(args.root)))
+            live = load_snapshot(args.root, graph=graph)
+            try:
+                check_generated(root=args.root, build_check=lambda: build.write_generated(args.root, check=True, graph=graph))
+            except RuntimeError as error:
+                sys.exit(str(error))
+        else:
+            live = snapshots[args.write]()
+        (args.snapshots / f'{args.write}.pickle').write_bytes(pickle.dumps((base_sha, live)))
         return 0
     if args.snapshots:
         (base_of_base, before), (base_of_head, after) = (

@@ -329,13 +329,13 @@ def test_assignment_artifact_bytes_memo_matches_per_member_reference(monkeypatch
 # Per-tensor source-byte manifest (mixed-precision sources)
 # ---------------------------------------------------------------------------
 
-def _mixed_source_checkpoint(tmp_path):
-    """Two re-encoded tensors on a mixed source: an MXFP4-packed expert
-    (I8 nibble weights, 0.5 B/param on disk, + E8M0 group scales) and an
-    fp8 attention Linear (+ fp32 weight_scale_inv), plus a BF16 floor
-    tensor. The fp8 dtype flips the regime detector to "fp8", so the
-    regime path charges the packed expert 1 B/LOGICAL-param — about twice
-    its actual on-disk bytes."""
+@pytest.fixture(scope="module")
+def mixed_source_checkpoint(tmp_path_factory):
+    """FP8 and MXFP4 weights with scales, plus a BF16 floor tensor.
+
+    The FP8 regime charges the packed expert one byte per logical parameter.
+    """
+    tmp_path = tmp_path_factory.mktemp("mixed-source")
     _write_safetensors(tmp_path / "m.safetensors", {
         # logical (64, 256) packed 2-per-byte -> stored (64, 128) I8 = 8192 B
         "layers.0.experts.0.down_proj.weight": ("I8", (64, 128)),
@@ -345,27 +345,30 @@ def _mixed_source_checkpoint(tmp_path):
         "layers.0.self_attn.q_proj.weight_scale_inv": ("F32", (1, 1)),  # 4 B
         "embed.weight": ("BF16", (100, 8)),                         # 1600 B
     })
+    return str(tmp_path)
+
+
+@pytest.fixture
+def mixed_source(mixed_source_checkpoint):
     stats = {
         "layers.0.experts.0.down_proj": {
             "n_params": 64 * 256, "in_features": 256, "out_features": 64},
         "layers.0.self_attn.q_proj": {
             "n_params": 32 * 32, "in_features": 32, "out_features": 32},
     }
-    reencoded = list(stats)
-    return stats, reencoded
+    return mixed_source_checkpoint, stats, list(stats)
 
 
-def test_source_tensor_bytes_manifest_charges_actual_spans(tmp_path):
-    _mixed_source_checkpoint(tmp_path)
-    manifest = fp.source_tensor_bytes_manifest(str(tmp_path))
+def test_source_tensor_bytes_manifest_charges_actual_spans(mixed_source_checkpoint):
+    manifest = fp.source_tensor_bytes_manifest(mixed_source_checkpoint)
     assert manifest["layers.0.experts.0.down_proj"] == 8192 + 512
     assert manifest["layers.0.self_attn.q_proj"] == 1024 + 4
     assert manifest["embed"] == 1600
 
 
-def test_manifest_floor_non_negative_where_regime_path_goes_negative(tmp_path):
-    stats, reencoded = _mixed_source_checkpoint(tmp_path)
-    total, by_dtype = fp.source_checkpoint_bytes(str(tmp_path))
+def test_manifest_floor_non_negative_where_regime_path_goes_negative(mixed_source):
+    checkpoint, stats, reencoded = mixed_source
+    total, by_dtype = fp.source_checkpoint_bytes(checkpoint)
     regime = fp.source_regime(by_dtype)
     assert regime == "fp8"
 
@@ -383,7 +386,7 @@ def test_manifest_floor_non_negative_where_regime_path_goes_negative(tmp_path):
             regime_floor, total, regime_removed, context="unit")
 
     # Manifest accounting: actual header spans can never exceed the total.
-    manifest = fp.source_tensor_bytes_manifest(str(tmp_path))
+    manifest = fp.source_tensor_bytes_manifest(checkpoint)
     manifest_floor = total - sum(manifest[q] for q in reencoded)
     assert manifest_floor == 1600  # exactly the BF16 floor tensor
     fp.check_floor_non_negative(
@@ -391,20 +394,20 @@ def test_manifest_floor_non_negative_where_regime_path_goes_negative(tmp_path):
         context="unit")  # does not raise
 
 
-def test_floor_bytes_for_model_uses_manifest_on_mixed_source(tmp_path):
-    stats, reencoded = _mixed_source_checkpoint(tmp_path)
-    info = fp.floor_bytes_for_model(str(tmp_path), reencoded, stats)
+def test_floor_bytes_for_model_uses_manifest_on_mixed_source(mixed_source):
+    checkpoint, stats, reencoded = mixed_source
+    info = fp.floor_bytes_for_model(checkpoint, reencoded, stats)
     assert info["regime"] == "fp8"
     assert info["reencoded_source_bytes"] == (8192 + 512) + (1024 + 4)
     assert info["floor_bytes"] == 1600
 
 
-def test_assignment_artifact_bytes_manifest_agrees_with_floor_model(tmp_path):
+def test_assignment_artifact_bytes_manifest_agrees_with_floor_model(mixed_source):
     # PR-15 review: assignment_artifact_bytes must use the SAME manifest
     # accounting as floor_bytes_for_model (the regime path merely raised on
     # this mixed source instead of pricing it).
-    stats, reencoded = _mixed_source_checkpoint(tmp_path)
-    info = fp.floor_bytes_for_model(str(tmp_path), reencoded, stats)
+    checkpoint, stats, reencoded = mixed_source
+    info = fp.floor_bytes_for_model(checkpoint, reencoded, stats)
     r = fp.assignment_artifact_bytes(
         {q: "NVFP4" for q in reencoded}, stats,
         source_total_bytes=info["source_total_bytes"],
@@ -444,8 +447,10 @@ _PACKED_STATS = {
 _PACKED_NAMES = list(_PACKED_STATS)
 
 
-def _case_a_per_expert_disk(tmp_path):
+@pytest.fixture(scope="module")
+def per_expert_checkpoint(tmp_path_factory):
     """CASE A: per-expert 2-D tensors on disk; allocator names are packed."""
+    tmp_path = tmp_path_factory.mktemp("per-expert")
     _write_safetensors(tmp_path / "m.safetensors", {
         "layers.0.mlp.experts.0.gate_proj.weight": ("BF16", (16, 32)),  # 1024
         "layers.0.mlp.experts.0.up_proj.weight": ("BF16", (16, 32)),    # 1024
@@ -455,6 +460,7 @@ def _case_a_per_expert_disk(tmp_path):
         "layers.0.mlp.experts.1.down_proj.weight": ("BF16", (32, 16)),
         "embed.weight": ("BF16", (100, 8)),                             # 1600
     })
+    return str(tmp_path)
 
 
 def test_packed_expert_alias():
@@ -475,9 +481,8 @@ def test_packed_expert_alias():
     ) == "layers.0.mlp.experts.w1_w3"
 
 
-def test_manifest_case_a_per_expert_disk_aggregates_to_packed(tmp_path):
-    _case_a_per_expert_disk(tmp_path)
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+def test_manifest_case_a_per_expert_disk_aggregates_to_packed(per_expert_checkpoint):
+    m = fp.source_tensor_bytes_manifest(per_expert_checkpoint)
     # gate+up fuse into gate_up across both experts; down aggregates 1:1.
     assert m["layers.0.mlp.experts.gate_up_proj"] == 4 * 1024
     assert m["layers.0.mlp.experts.down_proj"] == 2 * 1024
@@ -485,7 +490,7 @@ def test_manifest_case_a_per_expert_disk_aggregates_to_packed(tmp_path):
     assert m["layers.0.mlp.experts.0.gate_proj"] == 1024
     assert m["layers.0.mlp.experts.1.down_proj"] == 1024
 
-    info = fp.floor_bytes_for_model(str(tmp_path), _PACKED_NAMES, _PACKED_STATS)
+    info = fp.floor_bytes_for_model(per_expert_checkpoint, _PACKED_NAMES, _PACKED_STATS)
     assert info["reencoded_source_bytes"] == 6 * 1024
     assert info["floor_bytes"] == 1600  # exactly the embed
 
@@ -571,7 +576,7 @@ def test_manifest_keeps_tensors_the_live_name_map_declines(tmp_path):
     assert body_only["floor_bytes"] == 1600 + 16 + 128 + 128
 
 
-def test_unresolved_reencoded_name_is_a_hard_error(tmp_path):
+def test_unresolved_reencoded_name_is_a_hard_error(per_expert_checkpoint):
     # PR-15 review: a re-encoded Linear the manifest cannot resolve must be
     # a hard error NAMING the tensor, raised before the numbers are consumed
     # — not a post-hoc warning after a fatal "below the floor" exit.
@@ -579,10 +584,9 @@ def test_unresolved_reencoded_name_is_a_hard_error(tmp_path):
         fp.resolve_reencoded_source_bytes(
             {"layer.w": 64}, ["layer.w", "ghost.proj"], context="unit")
 
-    _case_a_per_expert_disk(tmp_path)
     with pytest.raises(ValueError, match=r"not\.in\.checkpoint"):
         fp.floor_bytes_for_model(
-            str(tmp_path), _PACKED_NAMES + ["not.in.checkpoint"], _PACKED_STATS)
+            per_expert_checkpoint, _PACKED_NAMES + ["not.in.checkpoint"], _PACKED_STATS)
 
     stats = dict(_PACKED_STATS)
     stats["not.in.checkpoint"] = {
@@ -604,9 +608,8 @@ def test_unresolved_reencoded_name_is_a_hard_error(tmp_path):
 # resolver can reject it structurally.
 # ---------------------------------------------------------------------------
 
-def test_manifest_carries_span_provenance(tmp_path):
-    _case_a_per_expert_disk(tmp_path)
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+def test_manifest_carries_span_provenance(per_expert_checkpoint):
+    m = fp.source_tensor_bytes_manifest(per_expert_checkpoint)
     assert isinstance(m, fp.SourceByteManifest)
     # A per-expert entry covers exactly its own checkpoint tensor...
     assert m.spans["layers.0.mlp.experts.0.gate_proj"] == frozenset(
@@ -623,11 +626,10 @@ def test_manifest_carries_span_provenance(tmp_path):
     assert m["layers.0.mlp.experts.0.gate_proj"] == 1024
 
 
-def test_both_naming_schemes_resolve_on_their_own(tmp_path):
+def test_both_naming_schemes_resolve_on_their_own(per_expert_checkpoint):
     """The legitimate cases must keep working: a re-encoded-name list may be
     ALL packed names or ALL per-expert names. Only mixing them is the bug."""
-    _case_a_per_expert_disk(tmp_path)
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+    m = fp.source_tensor_bytes_manifest(per_expert_checkpoint)
 
     packed = fp.resolve_reencoded_source_bytes(
         m, _PACKED_NAMES, context="unit")
@@ -650,15 +652,14 @@ def test_both_naming_schemes_resolve_on_their_own(tmp_path):
 
     # ...and the floor is identical whichever scheme names the tensors.
     info_packed = fp.floor_bytes_for_model(
-        str(tmp_path), _PACKED_NAMES, _PACKED_STATS)
+        per_expert_checkpoint, _PACKED_NAMES, _PACKED_STATS)
     info_per_expert = fp.floor_bytes_for_model(
-        str(tmp_path), per_expert_names, _PACKED_STATS)
+        per_expert_checkpoint, per_expert_names, _PACKED_STATS)
     assert info_packed["floor_bytes"] == info_per_expert["floor_bytes"] == 1600
 
 
-def test_double_charged_span_is_rejected(tmp_path):
-    _case_a_per_expert_disk(tmp_path)
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+def test_double_charged_span_is_rejected(per_expert_checkpoint):
+    m = fp.source_tensor_bytes_manifest(per_expert_checkpoint)
 
     # Mixing schemes for the SAME underlying tensor: the packed aggregate and
     # one of the per-expert Linears it already contains.
@@ -675,7 +676,7 @@ def test_double_charged_span_is_rejected(tmp_path):
     # ...through both public consumers, not just the helper.
     with pytest.raises(ValueError, match="charged twice"):
         fp.floor_bytes_for_model(
-            str(tmp_path),
+            per_expert_checkpoint,
             _PACKED_NAMES + ["layers.0.mlp.experts.1.down_proj"],
             _PACKED_STATS)
 
@@ -691,16 +692,15 @@ def test_double_charged_span_is_rejected(tmp_path):
             source_manifest=m)
 
 
-def test_double_charge_would_have_under_counted_the_floor(tmp_path):
+def test_double_charge_would_have_under_counted_the_floor(per_expert_checkpoint):
     """Why it matters: the double charge is silent under the old guard.
 
     check_floor_non_negative only fires when the over-subtraction exceeds the
     ENTIRE floor. Here it does not — the floor merely shrinks by the expert
     mass, so the artifact reads ~2 KB smaller than it is and an over-budget
     allocation would 'fit' a byte budget."""
-    _case_a_per_expert_disk(tmp_path)
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
-    total, _by_dtype = fp.source_checkpoint_bytes(str(tmp_path))
+    m = fp.source_tensor_bytes_manifest(per_expert_checkpoint)
+    total, _by_dtype = fp.source_checkpoint_bytes(per_expert_checkpoint)
     honest = total - 6 * 1024
     assert honest == 1600
 
@@ -755,8 +755,10 @@ def test_source_manifest_is_a_required_keyword():
 # ---------------------------------------------------------------------------
 
 
-def _partitioned_disk(tmp_path):
+@pytest.fixture(scope="module")
+def partitioned_checkpoint(tmp_path_factory):
     """A body plus a draft head that ships as a SEPARATE artifact."""
+    tmp_path = tmp_path_factory.mktemp("partitioned")
     _write_safetensors(tmp_path / "m.safetensors", {
         "layers.0.self_attn.q_proj.weight": ("BF16", (16, 32)),  # 1024
         "layers.0.mlp.gate_proj.weight": ("BF16", (16, 32)),     # 1024
@@ -764,12 +766,12 @@ def _partitioned_disk(tmp_path):
         "mtp.0.attn.wo_a.weight": ("BF16", (16, 32)),            # 1024
         "mtp.0.mlp.gate_proj.weight": ("BF16", (16, 32)),        # 1024
     })
+    return str(tmp_path)
 
 
-def test_partition_removes_exactly_the_excluded_spans(tmp_path):
-    _partitioned_disk(tmp_path)
-    total, _ = fp.source_checkpoint_bytes(str(tmp_path))
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+def test_partition_removes_exactly_the_excluded_spans(partitioned_checkpoint):
+    total, _ = fp.source_checkpoint_bytes(partitioned_checkpoint)
+    m = fp.source_tensor_bytes_manifest(partitioned_checkpoint)
     assert total == 5696
 
     part = fp.partitioned_source_total_bytes(m, total, ["mtp."], context="unit")
@@ -779,11 +781,10 @@ def test_partition_removes_exactly_the_excluded_spans(tmp_path):
     assert part["excluded_prefixes"] == ("mtp.",)
 
 
-def test_partition_lowers_the_floor_by_the_excluded_mass(tmp_path):
+def test_partition_lowers_the_floor_by_the_excluded_mass(partitioned_checkpoint):
     """The whole point: a rung must not be priced heavier than it ships."""
-    _partitioned_disk(tmp_path)
-    total, _ = fp.source_checkpoint_bytes(str(tmp_path))
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+    total, _ = fp.source_checkpoint_bytes(partitioned_checkpoint)
+    m = fp.source_tensor_bytes_manifest(partitioned_checkpoint)
     stats = {"layers.0.mlp.gate_proj": {
         "n_params": 512, "in_features": 32, "out_features": 16}}
     assignment = {"layers.0.mlp.gate_proj": "NVFP4"}
@@ -805,13 +806,12 @@ def test_partition_lowers_the_floor_by_the_excluded_mass(tmp_path):
         "reencoded_source_bytes"]
 
 
-def test_partition_prefix_matching_nothing_is_a_hard_error(tmp_path):
+def test_partition_prefix_matching_nothing_is_a_hard_error(partitioned_checkpoint):
     """A typo'd prefix excludes zero bytes, under-fills the budget by the
     whole excluded mass, and leaves every downstream number self-consistent —
     the artifact still 'fits'. It must never be a silent no-op."""
-    _partitioned_disk(tmp_path)
-    total, _ = fp.source_checkpoint_bytes(str(tmp_path))
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+    total, _ = fp.source_checkpoint_bytes(partitioned_checkpoint)
+    m = fp.source_tensor_bytes_manifest(partitioned_checkpoint)
     with pytest.raises(ValueError, match="matched no tensor"):
         fp.partitioned_source_total_bytes(m, total, ["mtp_"], context="unit")
     # One good prefix does not excuse a bad one.
@@ -820,32 +820,29 @@ def test_partition_prefix_matching_nothing_is_a_hard_error(tmp_path):
             m, total, ["mtp.", "draft."], context="unit")
 
 
-def test_partition_refuses_a_prefix_whose_matches_overlap(tmp_path):
+def test_partition_refuses_a_prefix_whose_matches_overlap(per_expert_checkpoint):
     """Packed-expert spans are stored twice on purpose. A prefix that catches
     both namings must refuse, not subtract the same bytes twice — an
     over-budget artifact would otherwise read as fitting."""
-    _case_a_per_expert_disk(tmp_path)
-    total, _ = fp.source_checkpoint_bytes(str(tmp_path))
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+    total, _ = fp.source_checkpoint_bytes(per_expert_checkpoint)
+    m = fp.source_tensor_bytes_manifest(per_expert_checkpoint)
     with pytest.raises(ValueError, match="charged twice"):
         fp.partitioned_source_total_bytes(
             m, total, ["layers.0.mlp.experts."], context="unit")
 
 
-def test_partition_with_no_prefixes_is_an_exact_passthrough(tmp_path):
-    _partitioned_disk(tmp_path)
-    total, _ = fp.source_checkpoint_bytes(str(tmp_path))
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+def test_partition_with_no_prefixes_is_an_exact_passthrough(partitioned_checkpoint):
+    total, _ = fp.source_checkpoint_bytes(partitioned_checkpoint)
+    m = fp.source_tensor_bytes_manifest(partitioned_checkpoint)
     part = fp.partitioned_source_total_bytes(m, total, [], context="unit")
     assert part["source_total_bytes"] == total
     assert part["excluded_source_bytes"] == 0
     assert part["n_excluded"] == 0
 
 
-def test_partition_refuses_to_empty_the_checkpoint(tmp_path):
-    _partitioned_disk(tmp_path)
-    total, _ = fp.source_checkpoint_bytes(str(tmp_path))
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+def test_partition_refuses_to_empty_the_checkpoint(partitioned_checkpoint):
+    total, _ = fp.source_checkpoint_bytes(partitioned_checkpoint)
+    m = fp.source_tensor_bytes_manifest(partitioned_checkpoint)
     with pytest.raises(ValueError, match="leaving nothing to price"):
         fp.partitioned_source_total_bytes(m, total, [""], context="unit")
 
@@ -858,10 +855,9 @@ def test_partition_refuses_to_empty_the_checkpoint(tmp_path):
 # overshoots. The exporter enforces this same invariant on --exclude-namespace.
 
 
-def test_partition_refuses_to_exclude_an_allocatable_namespace(tmp_path):
-    _partitioned_disk(tmp_path)
-    total, _ = fp.source_checkpoint_bytes(str(tmp_path))
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+def test_partition_refuses_to_exclude_an_allocatable_namespace(partitioned_checkpoint):
+    total, _ = fp.source_checkpoint_bytes(partitioned_checkpoint)
+    m = fp.source_tensor_bytes_manifest(partitioned_checkpoint)
 
     with pytest.raises(ValueError, match="allocator can assign"):
         fp.partitioned_source_total_bytes(
@@ -869,16 +865,15 @@ def test_partition_refuses_to_exclude_an_allocatable_namespace(tmp_path):
             assigned_names={"mtp.0.attn.wo_a": {}})
 
 
-def test_partition_catches_the_other_name_vintage(tmp_path):
+def test_partition_catches_the_other_name_vintage(partitioned_checkpoint):
     """`mtp.` is the checkpoint spelling; a recipe says `model.mtp.`.
 
     A prefix that missed only on spelling would leave the double-subtraction
     in place while looking checked -- the same trap that made --mtp-format an
     inert no-op on this probe.
     """
-    _partitioned_disk(tmp_path)
-    total, _ = fp.source_checkpoint_bytes(str(tmp_path))
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+    total, _ = fp.source_checkpoint_bytes(partitioned_checkpoint)
+    m = fp.source_tensor_bytes_manifest(partitioned_checkpoint)
 
     with pytest.raises(ValueError, match="allocator can assign"):
         fp.partitioned_source_total_bytes(
@@ -886,11 +881,10 @@ def test_partition_catches_the_other_name_vintage(tmp_path):
             assigned_names={"model.mtp.0.attn.wo_a": {}})
 
 
-def test_partition_allows_the_shipping_shape(tmp_path):
+def test_partition_allows_the_shipping_shape(partitioned_checkpoint):
     """The DSv4 case: mtp is pure floor, the body is what gets allocated."""
-    _partitioned_disk(tmp_path)
-    total, _ = fp.source_checkpoint_bytes(str(tmp_path))
-    m = fp.source_tensor_bytes_manifest(str(tmp_path))
+    total, _ = fp.source_checkpoint_bytes(partitioned_checkpoint)
+    m = fp.source_tensor_bytes_manifest(partitioned_checkpoint)
 
     part = fp.partitioned_source_total_bytes(
         m, total, ["mtp."], context="unit",
@@ -985,14 +979,13 @@ def test_manifest_via_projection_matches_the_raw_accessor_path(tmp_path):
     assert "model.layers.0.self_attn.q_proj.weight_scale_inv" not in via_layer
 
 
-def test_floor_bytes_for_model_accepts_a_projection(tmp_path):
-    _case_a_per_expert_disk(tmp_path)
+def test_floor_bytes_for_model_accepts_a_projection(per_expert_checkpoint):
     profile = Qwen3Profile()
     via_layer = fp.floor_bytes_for_model(
-        str(tmp_path), _PACKED_NAMES, _PACKED_STATS,
+        per_expert_checkpoint, _PACKED_NAMES, _PACKED_STATS,
         projection=npx.NameProjection(profile))
     legacy = fp.floor_bytes_for_model(
-        str(tmp_path), _PACKED_NAMES, _PACKED_STATS,
+        per_expert_checkpoint, _PACKED_NAMES, _PACKED_STATS,
         name_map=profile.checkpoint_to_live_name,
         expert_parent_for_projection=profile.packed_expert_parent_for_projection)
     assert via_layer["floor_bytes"] == legacy["floor_bytes"] == 1600
@@ -1002,15 +995,14 @@ def test_floor_bytes_for_model_accepts_a_projection(tmp_path):
     assert via_layer["source_manifest"].spans == legacy["source_manifest"].spans
 
 
-def test_projection_and_raw_accessors_are_mutually_exclusive(tmp_path):
-    _partitioned_disk(tmp_path)
+def test_projection_and_raw_accessors_are_mutually_exclusive(partitioned_checkpoint):
     proj = npx.NameProjection(Qwen3Profile())
     with pytest.raises(ValueError, match="never both"):
         fp.source_tensor_bytes_manifest(
-            str(tmp_path), name_map=lambda k: k, projection=proj)
+            partitioned_checkpoint, name_map=lambda k: k, projection=proj)
     with pytest.raises(ValueError, match="never both"):
         fp.floor_bytes_for_model(
-            str(tmp_path), ["layers.0.mlp.gate_proj"], {},
+            partitioned_checkpoint, ["layers.0.mlp.gate_proj"], {},
             name_map=lambda k: k, projection=proj)
 
 

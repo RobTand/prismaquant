@@ -74,15 +74,15 @@ def _sha(path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _entries(root) -> dict:
-    """Every file in the run's generation entry directory, by name."""
+def _entries(root, prefix="") -> dict:
+    """Hash matching files in the run's generation entry directory."""
     directory = _generation(root).parent / "entries"
-    return {path.name: _sha(path) for path in sorted(directory.iterdir()) if path.is_file()}
+    paths = (path for path in directory.iterdir() if path.name.startswith(prefix))
+    return {path.name: _sha(path) for path in sorted(paths) if path.is_file()}
 
 
 def _forward_entries(root) -> dict:
-    return {name: digest for name, digest in _entries(root).items()
-            if name.startswith("boundary-")}
+    return _entries(root, "boundary-")
 
 
 def _differences(got, want, where="") -> list:

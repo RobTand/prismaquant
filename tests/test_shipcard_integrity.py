@@ -3,33 +3,82 @@ import json
 import os
 
 import pytest
-
-pytestmark = pytest.mark.usefixtures("synthetic_graph_lane")
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import save
 
-from prismaquant.shipcard import open_shipcard, compute_model_sha, required_slots, verify, write_shipcard
-from test_shipcard import _fill_all
+from prismaquant import validate_quantized_model as validator
+from prismaquant.shipcard import (
+    build_shipcard, compute_model_sha, load_shipcard, open_shipcard, required_slots, verify, write_shipcard,
+)
+from prismaquant.shipcard_slots import ship_slot_registry
+from tests.graph_receipt_fixtures import graph_fixture
 from tools.publish_artifact import check_shipcard
 from graph_lane_fixtures import synthetic_graph_lane
 
+pytestmark = pytest.mark.usefixtures("synthetic_graph_lane")
+
+
+@pytest.fixture(scope="module")
+def weight_bytes():
+    return save({"linear.weight": torch.ones((2, 4)),
+                 "linear.input_global_scale": torch.tensor([1.0])})
+
 
 @pytest.fixture
-def artifact(tmp_path):
+def artifact(tmp_path, weight_bytes):
     root = tmp_path / "artifact"
     root.mkdir()
     (root / "config.json").write_text(json.dumps({"model_type": "fixture"}))
-    save_file({"linear.weight": torch.ones((2, 4)),
-               "linear.input_global_scale": torch.tensor([1.0])}, str(root / "model.safetensors"))
+    (root / "model.safetensors").write_bytes(weight_bytes)
     return root
 
 
-def complete_card(root):
+def _validation_report():
+    answer = "The fixture generates a complete sentence."
+    response = {"choices": [{"text": answer, "message": {"content": f"Reasoning</think>{answer}"},
+                             "logprobs": {"token_logprobs": [None, -2.12, -2.12]}}]}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(validator, "_health_ok", lambda _: True)
+        patch.setattr(validator, "_get_text", lambda _: "")
+        patch.setattr(validator, "_post_json", lambda _url, _payload: response)
+        return validator.run_validation("http://fixture.invalid", "probe-artifact")
+
+
+def complete_card(root, *, historical=False):
+    old_sha = compute_model_sha(root) if historical else None
     card = open_shipcard(root)
-    path = root / "shipcard.json"
-    write_shipcard(path, card)
-    _fill_all(path, card["model_sha"])
-    from prismaquant.shipcard import load_shipcard
+    model_sha = card["model_sha"]
+    slots = card["slots"]
+    registry = ship_slot_registry()
+
+    def record(slot, tool, metrics, **fields):
+        slots[slot] = registry[slot].make(
+            tool=tool, metrics=metrics, model_sha=model_sha, passed=True, git_commit="a" * 40, **fields)
+
+    slots["native_export.graph"], _ = graph_fixture(root, model_sha=model_sha)
+    record("native_export.eager", "validate_native_export.py", {
+        "arm": "eager", "enforce_eager": True, "generated_chars": 128, "max_new_tokens": 16,
+    })
+    report = _validation_report()
+    assert report.passed
+    ledger = {check.name: {"passed": check.passed, **check.metrics} for check in report.checks}
+    record("ship_gate", "validate_quantized_model.py", ledger, spec_decode_detected=False, extra={
+        "base_url": report.base_url, "served_model_name": report.model_name,
+        "model_sha_source": str(root), "thresholds": report.thresholds,
+    })
+    for slot, metrics in (
+        ("gold.kl", {"kl_mean": 0.0151, "kl_confident_mean": 0.0143, "n_positions": 4088,
+                     "n_samples": 8, "seqlen": 512, "score_positions": "all"}),
+        ("gold.ppl", {"ppl": 8.33, "mean_nll": 2.12, "n_tokens_scored": 8192}),
+    ):
+        record(slot, "test", metrics, spec_decode_detected=False, serve_fingerprint="f" * 64)
+    if historical:
+        (root / "weight_content_manifest.json").unlink()
+        card.pop("weight_stat_attestation")
+        card["model_sha"] = old_sha
+        for row in slots.values():
+            row["model_sha"] = old_sha
+    path = write_shipcard(root / "shipcard.json", card)
     return path, load_shipcard(path)
 
 
@@ -70,16 +119,7 @@ def test_conflicting_card_and_artifact_lane_facts_refuse(artifact):
 
 
 def test_size_only_historical_card_does_not_preserve_unproved_measurements(artifact):
-    old_sha = compute_model_sha(artifact)
-    path, card = complete_card(artifact)
-    manifest = artifact / "weight_content_manifest.json"
-    if manifest.exists():
-        manifest.unlink()
-    card.pop("weight_stat_attestation", None)
-    card["model_sha"] = old_sha
-    for record in card["slots"].values():
-        record["model_sha"] = old_sha
-    write_shipcard(path, card)
+    _, card = complete_card(artifact, historical=True)
     assert any("content manifest" in problem for problem in verify(card, model_dir=artifact))
 
 
@@ -94,22 +134,15 @@ def test_native_export_persists_the_exact_weight_digest(artifact):
 
 
 def test_read_only_constructor_does_not_open_an_artifact(artifact):
-    from prismaquant.shipcard import build_shipcard
     before = {path.name: path.read_bytes() for path in artifact.iterdir()}
     build_shipcard(artifact)
     assert {path.name: path.read_bytes() for path in artifact.iterdir()} == before
 
 
 def test_explicit_historical_reattest_leaves_old_measurements_stale(artifact):
-    from prismaquant.shipcard import load_shipcard, reattest_weight_stats
-    old_sha = compute_model_sha(artifact)
-    path, card = complete_card(artifact)
-    (artifact / "weight_content_manifest.json").unlink()
-    card.pop("weight_stat_attestation")
-    card["model_sha"] = old_sha
-    for record in card["slots"].values():
-        record["model_sha"] = old_sha
-    write_shipcard(path, card)
+    from prismaquant.shipcard import reattest_weight_stats
+    path, card = complete_card(artifact, historical=True)
+    old_sha = card["model_sha"]
     upgraded = reattest_weight_stats(path, artifact)
     assert upgraded["model_sha"] != old_sha
     assert upgraded["weight_identity_upgrade"]["measurements_require_replay"] is True
@@ -121,7 +154,6 @@ def test_explicit_historical_reattest_leaves_old_measurements_stale(artifact):
 
 def test_lane_plugin_cannot_replace_a_base_slot_owner(monkeypatch):
     from prismaquant import lane_spec
-    from prismaquant.shipcard_slots import ship_slot_registry
     monkeypatch.setattr(lane_spec, "lane_hooks", lambda name: (
         ("fixture", lambda: {"gold.kl": lambda *args, **kwargs: []}),))
     with pytest.raises(KeyError, match="gold.kl.*two"):

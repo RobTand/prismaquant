@@ -11,13 +11,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from prismaquant import model_runtime
 from tools import dsv4_wikitext_inputs as inputs
 from tools import prepare_dsv4_wikitext_inputs as prepare
 
 
-@pytest.fixture
-def materializer(monkeypatch, tmp_path):
-    model = tmp_path / "source-model"
+def _source_model(root):
+    model = root / "source-model"
     model.mkdir()
     (model / "config.json").write_text(json.dumps({
         "model_type": "glm5_next", "text_config": {
@@ -27,6 +27,20 @@ def materializer(monkeypatch, tmp_path):
     (model / "tokenizer.json").write_text('{"synthetic_tokenizer":true}')
     (model / "tokenizer_config.json").write_text(
         '{"tokenizer_class":"TokenizersBackend"}')
+    return model
+
+
+@pytest.fixture
+def model(tmp_path):
+    return _source_model(tmp_path)
+
+
+@pytest.fixture
+def materializer(monkeypatch):
+    return _stub_materializer(monkeypatch)
+
+
+def _stub_materializer(monkeypatch):
     calls = []
 
     class Tokenizer:
@@ -41,6 +55,7 @@ def materializer(monkeypatch, tmp_path):
     constructor = SimpleNamespace(from_pretrained=lambda *a, **kw: Tokenizer())
     monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
         AutoTokenizer=constructor, PreTrainedTokenizerFast=constructor))
+    monkeypatch.setattr(model_runtime, "initialize_model_runtime", lambda: None)
     monkeypatch.setattr(prepare, "version", lambda _: inputs.DATASETS_VERSION)
 
     def corpus(*, split, cache_dir, dataset_repo="wikitext"):
@@ -52,11 +67,24 @@ def materializer(monkeypatch, tmp_path):
         return None, split, evidence
 
     monkeypatch.setattr(prepare, "_load_corpus", corpus)
-    return model, calls
+    return calls
 
 
-def test_model_v2_explicit_materialization_accepts_model_tokenizer(materializer):
-    model, calls = materializer
+@pytest.fixture(scope="module")
+def sealed_v2(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _stub_materializer(monkeypatch)
+        return json.dumps(prepare._build_payload(
+            model=_source_model(tmp_path_factory.mktemp("wikitext")), cache_dir="unused",
+            input_schema="model-v2"))
+
+
+@pytest.fixture
+def payload(sealed_v2):
+    return json.loads(sealed_v2)
+
+
+def test_model_v2_explicit_materialization_accepts_model_tokenizer(model, materializer):
     payload = prepare._build_payload(
         model=model, cache_dir="unused", input_schema="model-v2")
     assert payload["schema"] == "prismaquant.model_wikitext_inputs/2"
@@ -69,19 +97,19 @@ def test_model_v2_explicit_materialization_accepts_model_tokenizer(materializer)
     assert len(payload["full_kl"]["token_ids"]) == 8
     assert all(len(row) == 512 for row in payload["full_kl"]["token_ids"])
     assert len(payload["ppl"]["token_ids"]) == 8192
-    assert all(kwargs == {"add_special_tokens": False} for _, kwargs in calls)
+    assert all(kwargs == {"add_special_tokens": False} for _, kwargs in materializer)
 
 
-def test_v1_default_still_refuses_non_dsv4_tokenizer(materializer):
-    model, _ = materializer
+def test_v1_default_still_refuses_non_dsv4_tokenizer(model, materializer):
     with pytest.raises(inputs.DSv4WikiTextInputsError, match="tokenizer value identity differs"):
         prepare._build_payload(model=model, cache_dir="unused")
 
 
 def _write(tmp_path, payload):
     path = tmp_path / "inputs.json"
-    path.write_text(json.dumps(payload, sort_keys=True))
-    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+    raw = json.dumps(payload, sort_keys=True).encode()
+    path.write_bytes(raw)
+    return path, hashlib.sha256(raw).hexdigest()
 
 
 def _reseal(payload):
@@ -90,14 +118,7 @@ def _reseal(payload):
     })
 
 
-def _v2(materializer):
-    model, _ = materializer
-    return prepare._build_payload(
-        model=model, cache_dir="unused", input_schema="model-v2")
-
-
-def test_v2_reader_requires_independent_file_sha(materializer, tmp_path):
-    payload = _v2(materializer)
+def test_v2_reader_requires_independent_file_sha(payload, tmp_path):
     path, digest = _write(tmp_path, payload)
     kwargs = dict(expected_tokenizer_identity=payload["tokenizer"],
                   expected_model_identity=payload["model"])
@@ -112,8 +133,7 @@ def test_v2_reader_requires_independent_file_sha(materializer, tmp_path):
     ("model_type", "other_model"), ("text_model_type", "other_text"),
     ("vocab_size", 33),
 ])
-def test_v2_refuses_wrong_current_model(materializer, tmp_path, field, value):
-    payload = _v2(materializer)
+def test_v2_refuses_wrong_current_model(payload, tmp_path, field, value):
     path, digest = _write(tmp_path, payload)
     expected = {**payload["model"], field: value}
     with pytest.raises(inputs.DSv4WikiTextInputsError, match="model.*differs"):
@@ -122,8 +142,7 @@ def test_v2_refuses_wrong_current_model(materializer, tmp_path, field, value):
             expected_model_identity=expected)
 
 
-def test_v2_refuses_wrong_current_tokenizer(materializer, tmp_path):
-    payload = _v2(materializer)
+def test_v2_refuses_wrong_current_tokenizer(payload, tmp_path):
     path, digest = _write(tmp_path, payload)
     expected = copy.deepcopy(payload["tokenizer"])
     expected["files"]["tokenizer.json"]["sha256"] = "0" * 64
@@ -142,8 +161,7 @@ def test_v2_refuses_wrong_current_tokenizer(materializer, tmp_path):
     ("corpus_construction", "corpus construction"),
     ("extra_field", "fields are not closed"),
 ])
-def test_v2_refuses_changed_values_and_metadata(materializer, tmp_path, mutation, error):
-    payload = _v2(materializer)
+def test_v2_refuses_changed_values_and_metadata(payload, tmp_path, mutation, error):
     if mutation == "token":
         payload["full_kl"]["token_ids"][0][0] ^= 1
     elif mutation == "ppl_token":
@@ -170,8 +188,7 @@ def test_v2_refuses_changed_values_and_metadata(materializer, tmp_path, mutation
             expected_model_identity=payload["model"])
 
 
-def test_resealed_changed_tokens_cannot_keep_reviewed_file_identity(materializer, tmp_path):
-    payload = _v2(materializer)
+def test_resealed_changed_tokens_cannot_keep_reviewed_file_identity(payload, tmp_path):
     path, original_digest = _write(tmp_path, payload)
     payload["full_kl"]["token_ids"][0][0] ^= 1
     payload["full_kl"]["token_ids_tensor_sha256"] = inputs._tensor_sha256(
@@ -184,8 +201,7 @@ def test_resealed_changed_tokens_cannot_keep_reviewed_file_identity(materializer
             expected_model_identity=payload["model"])
 
 
-def test_model_identity_ignores_quantization_config_but_binds_token_domain(materializer):
-    model, _ = materializer
+def test_model_identity_ignores_quantization_config_but_binds_token_domain(model):
     before = inputs.wikitext_model_identity(model)
     path = model / "config.json"
     config = json.loads(path.read_text())
@@ -198,16 +214,14 @@ def test_model_identity_ignores_quantization_config_but_binds_token_domain(mater
     assert inputs.wikitext_model_identity(model) != before
 
 
-def test_v2_requires_current_model(materializer, tmp_path):
-    payload = _v2(materializer)
+def test_v2_requires_current_model(payload, tmp_path):
     path, digest = _write(tmp_path, payload)
     with pytest.raises(inputs.DSv4WikiTextInputsError, match="model identity"):
         inputs.load_wikitext_inputs(path, expected_sha256=digest,
             expected_tokenizer_identity=payload["tokenizer"])
 
 
-def test_v1_reader_continuity_and_fixed_values(materializer, tmp_path, monkeypatch):
-    payload = _v2(materializer)
+def test_v1_reader_continuity_and_fixed_values(payload, tmp_path, monkeypatch):
     payload.pop("model")
     payload.pop("source_config")
     payload["schema"] = inputs.DSV4_WIKITEXT_INPUTS_SCHEMA
@@ -236,11 +250,10 @@ def test_v1_reader_continuity_and_fixed_values(materializer, tmp_path, monkeypat
         inputs.load_wikitext_inputs(path, expected_tokenizer_identity=payload["tokenizer"])
 
 
-def test_v2_ppl_routes_bound_inputs_without_tokenizer(materializer, tmp_path):
+def test_v2_ppl_routes_bound_inputs_without_tokenizer(model, payload, tmp_path):
     from tools import measure_vllm_wikitext_ppl as ppl
-    payload = _v2(materializer)
     path, digest = _write(tmp_path, payload)
-    args = SimpleNamespace(model=str(materializer[0]), wikitext_inputs=str(path),
+    args = SimpleNamespace(model=str(model), wikitext_inputs=str(path),
                            wikitext_inputs_sha256=digest)
     ids, evidence = ppl._load_measurement_ids(args,
         tokenizer_attestation=payload["tokenizer"])
@@ -251,8 +264,7 @@ def test_v2_ppl_routes_bound_inputs_without_tokenizer(materializer, tmp_path):
         ppl._load_measurement_ids(args, tokenizer_attestation=payload["tokenizer"])
 
 
-def test_mapping_and_local_config_normalization_agree(materializer):
-    model, _ = materializer
+def test_mapping_and_local_config_normalization_agree(model):
     assert inputs.normalize_wikitext_model_identity(json.loads(
         (model / "config.json").read_text())) == inputs.wikitext_model_identity(model)
 
@@ -297,11 +309,9 @@ def test_model_v2_cache_fingerprint_drift_keeps_exact_corpus(split, fingerprint,
 ])
 @pytest.mark.parametrize("boundary", ["validate", "seal"])
 def test_nested_template_identity_crosses_wikitext_boundary(
-        materializer, template_name, boundary):
+        model, payload, template_name, boundary):
     from prismaquant.tokenizer_identity import build_tokenizer_identity
 
-    payload = _v2(materializer)
-    model, _ = materializer
     template = model / template_name
     template.parent.mkdir(parents=True)
     template.write_text("{{ messages[0]['content'] }}")
@@ -325,10 +335,10 @@ def test_nested_template_identity_crosses_wikitext_boundary(
     "templates/../tokenizer.json", "./tokenizer.json",
     "templates//tool.jinja", "templates/./tool.jinja", "templates/tool.jinja/",
 ])
-def test_tokenizer_identity_refuses_noncanonical_file_paths(materializer, name):
+def test_tokenizer_identity_refuses_noncanonical_file_paths(model, name):
     from prismaquant.tokenizer_identity import build_tokenizer_identity
 
-    identity = build_tokenizer_identity(materializer[0])
+    identity = build_tokenizer_identity(model)
     descriptor = identity["files"]["tokenizer.json"]
     identity["files"] = {name: descriptor}
     identity["content_sha256"] = inputs.canonical_sha256({"files": identity["files"]})
@@ -338,11 +348,9 @@ def test_tokenizer_identity_refuses_noncanonical_file_paths(materializer, name):
 
 
 @pytest.mark.parametrize("boundary", ["validate", "seal"])
-def test_empty_template_keeps_wikitext_descriptor_refusal(materializer, boundary):
+def test_empty_template_keeps_wikitext_descriptor_refusal(model, payload, boundary):
     from prismaquant.tokenizer_identity import build_tokenizer_identity
 
-    payload = _v2(materializer)
-    model, _ = materializer
     (model / "chat_template.jinja").write_bytes(b"")
     identity = build_tokenizer_identity(model)
     assert identity["files"]["chat_template.jinja"]["bytes"] == 0

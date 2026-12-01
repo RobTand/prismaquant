@@ -1,14 +1,12 @@
 """Owned cyclic snapshots retire before reusable staging credit, without GC."""
 from __future__ import annotations
 
-from prismaquant import aura_checkpoint_journal
-
 import gc
 import threading
 
 import pytest
 
-import prismaquant.aura_cost as aura
+from prismaquant import aura_checkpoint_journal
 import prismaquant.joint_checkpoint_publication as publication
 
 WAIT = 15
@@ -23,6 +21,11 @@ def test_cyclic_snapshot_retirement_precedes_credit(monkeypatch, tmp_path, outco
     marker = f"snapshot-lifetime-{outcome}"
     source: dict[str, object] = {"marker": marker}
     source["self"] = source
+
+    def live_snapshots():
+        # The cyclic copies retain the same immutable string.
+        return [id(item) for item in gc.get_referrers(marker)
+                if type(item) is dict and id(item) in owned_ids and item.get("marker") == marker]
 
     def tracked_copy(value):
         owned = copy(value)
@@ -64,10 +67,7 @@ def test_cyclic_snapshot_retirement_precedes_credit(monkeypatch, tmp_path, outco
                 assert ledger._publisher.cancel_pending() == ["tail-a", "tail-b"]
                 # Queued owners must already have retired, while the running
                 # owner still retains one slot and its original charge.
-                live = [id(item) for item in gc.get_objects()
-                        if type(item) is dict and id(item) in owned_ids
-                        and item.get("marker") == marker]
-                assert len(live) == 1, "cancel returned credit for live cyclic snapshots"
+                assert len(live_snapshots()) == 1, "cancel returned credit for live cyclic snapshots"
                 assert ledger.stats()["charged_bytes"] == ledger.stats()["slot_bytes"]
             release.set()
             if outcome == "failure":
@@ -78,9 +78,7 @@ def test_cyclic_snapshot_retirement_precedes_credit(monkeypatch, tmp_path, outco
                 assert durable == set(names)
         ledger.close()
         assert ledger.stats()["charged_bytes"] == 0
-        assert not any(type(item) is dict and id(item) in owned_ids
-                       and item.get("marker") == marker for item in gc.get_objects()), (
-                           "publication returned credit for live cyclic snapshots")
+        assert not live_snapshots(), "publication returned credit for live cyclic snapshots"
         # Disposal is confined to the owned copy, not the consumer's graph.
         assert source["self"] is source and source["marker"] == marker
         if outcome in ("failure", "reject"):
@@ -91,4 +89,4 @@ def test_cyclic_snapshot_retirement_precedes_credit(monkeypatch, tmp_path, outco
         source.clear()
         if enabled:
             gc.enable()
-        gc.collect()
+        gc.collect(0)

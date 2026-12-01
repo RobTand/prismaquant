@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from prismaquant.shipcard import allocator_achieved_bpp, build_shipcard, open_shipcard, verify
+from prismaquant.shipcard import allocator_achieved_bpp, build_shipcard, load_shipcard, open_shipcard, verify
 
 
 @pytest.mark.parametrize('value', [-1.0, float('nan'), float('inf'), True])
@@ -83,13 +83,14 @@ def test_build_intake_refuses_invalid_rate_before_writing(tmp_path, value, const
     assert {p.name: p.read_bytes() for p in root.iterdir()} == before
 
 
-@pytest.mark.parametrize('value', INVALID_RATES)
-def test_saved_build_refuses_invalid_rate_on_replay(tmp_path, value):
-    from prismaquant.shipcard import load_shipcard
+@pytest.fixture(scope='module')
+def saved_card(tmp_path_factory):
+    return json.dumps(open_shipcard(tmp_path_factory.mktemp('artifact')))
 
-    root = tmp_path / 'artifact'
-    root.mkdir()
-    card = open_shipcard(root)
+
+@pytest.mark.parametrize('value', INVALID_RATES)
+def test_saved_build_refuses_invalid_rate_on_replay(tmp_path, saved_card, value):
+    card = json.loads(saved_card)
     card['build']['achieved_bpp'] = {'value': value, 'cross_check': {'verdict': 'not_applicable'}}
     path = tmp_path / 'replayed.json'
     path.write_text(json.dumps(card))

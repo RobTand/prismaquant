@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -18,13 +17,6 @@ def section(start, end):
     source = SCRIPT.read_text()
     first = source.index(start)
     return source[first:source.index(end, first)]
-
-
-def stage_request():
-    from prismaquant.pipeline import STAGE_SETTINGS_KEYS
-
-    return {source: "unchanged" for keys in STAGE_SETTINGS_KEYS.values()
-            for _, source in keys}
 
 
 def old_artifact(path, stage, settings, content):
@@ -102,7 +94,8 @@ def test_pipeline_held_out_skip_covers_aura_cost_draw(tmp_path, cost_samples):
     _assert_calibration_disjoint(selection, upstream)
 
 
-def local_draw(tmp_path):
+@pytest.fixture(scope="module")
+def local_draw(tmp_path_factory):
     import torch
 
     class Tokenizer:
@@ -111,7 +104,7 @@ def local_draw(tmp_path):
         def __call__(self, text, **kwargs):
             return SimpleNamespace(input_ids=torch.tensor([[int(token) for token in text.split()]]))
 
-    corpus = tmp_path / "corpus.jsonl"
+    corpus = tmp_path_factory.mktemp("held-out") / "corpus.jsonl"
     corpus.write_text("".join(json.dumps({"text": " ".join(str(row * 100 + i)
         for i in range(32))}) + "\n" for row in range(300)))
     return corpus, Tokenizer()
@@ -122,10 +115,10 @@ def local_draw(tmp_path):
     ([(32, 16, 42), (8, 16, 42), (96, 16, 42)], 96),
     ([(32, 16, 42), (80, 16, 42)], 80),
 ])
-def test_skip_covers_each_active_draw(tmp_path, draws, expected):
+def test_skip_covers_each_active_draw(local_draw, draws, expected):
     from prismaquant.pipeline import held_out_calibration_skip
 
-    corpus, tokenizer = local_draw(tmp_path)
+    corpus, tokenizer = local_draw
     assert held_out_calibration_skip(
         source=str(corpus), validation_source=str(corpus), validation_seqlen=16,
         draws=draws, requested_skip=None, enforce=True, tokenizer=tokenizer,
@@ -133,11 +126,11 @@ def test_skip_covers_each_active_draw(tmp_path, draws, expected):
 
 
 @pytest.mark.parametrize("change", ["length", "seed", "small_skip"])
-def test_measured_positions_extend_the_prefix(tmp_path, change):
+def test_measured_positions_extend_the_prefix(local_draw, change):
     from prismaquant.calibration_data import load_calibration
     from prismaquant.pipeline import held_out_calibration_skip
 
-    corpus, tokenizer = local_draw(tmp_path)
+    corpus, tokenizer = local_draw
     draws = [(32, 8 if change == "length" else 16, 1 if change == "seed" else 42)]
     skip = held_out_calibration_skip(
         source=str(corpus), validation_source=str(corpus), validation_seqlen=16,
@@ -152,10 +145,10 @@ def test_measured_positions_extend_the_prefix(tmp_path, change):
     assert min(selected[skip]) > max(document for row in consumed for document in row)
 
 
-def test_different_corpora_have_no_shared_position_domain(tmp_path):
+def test_different_corpora_have_no_shared_position_domain(tmp_path, local_draw):
     from prismaquant.pipeline import held_out_calibration_skip
 
-    corpus, tokenizer = local_draw(tmp_path)
+    corpus, tokenizer = local_draw
     other = tmp_path / "other.jsonl"
     other.write_text('{"text": "different"}\n')
     with pytest.raises(ValueError, match="source-position domain") as error:
@@ -166,10 +159,10 @@ def test_different_corpora_have_no_shared_position_domain(tmp_path):
     assert "VALIDATED_FRONTIER_SKIP_CALIB=0" in str(error.value)
 
 
-def test_corpus_alias_keeps_complete_skip(tmp_path):
+def test_corpus_alias_keeps_complete_skip(tmp_path, local_draw):
     from prismaquant.pipeline import held_out_calibration_skip
 
-    corpus, tokenizer = local_draw(tmp_path)
+    corpus, tokenizer = local_draw
     alias = tmp_path / "alias.jsonl"
     alias.write_bytes(corpus.read_bytes())
     assert held_out_calibration_skip(
@@ -178,10 +171,10 @@ def test_corpus_alias_keeps_complete_skip(tmp_path):
     ) == 64
 
 
-def test_insufficient_safe_windows_refuse(tmp_path):
+def test_insufficient_safe_windows_refuse(local_draw):
     from prismaquant.pipeline import held_out_calibration_skip
 
-    corpus, tokenizer = local_draw(tmp_path)
+    corpus, tokenizer = local_draw
     with pytest.raises(ValueError, match="cannot supply"):
         held_out_calibration_skip(
             source=str(corpus), validation_source=str(corpus), validation_seqlen=16,

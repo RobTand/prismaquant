@@ -4,15 +4,133 @@ The execution context is an offline fixture. Every generated file, descriptor,
 prewrite and application manifest is real; native execution is proved separately.
 """
 import hashlib
+import json
 from pathlib import Path
-import sys
+import struct
+
 import pytest
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
+
 from prismaquant import stage_b_prep_io as io, native_results
 from prismaquant.stage_a_produced_output import publish_document, read_bound_document
-from test_stage_b_prep_io_1070 import generator_args, prep_fixture, write_submission
 from produced_native_fixtures import selected_publications
+from tools import regenerate_joint_quanta as regen, stage_b_preparation_submission as submission
+
+
+def _json_file(root, name, data):
+    path = root / name
+    raw = json.dumps(data).encode()
+    path.write_bytes(raw)
+    return str(path), hashlib.sha256(raw).hexdigest()
+
+
+def _source_checkpoint(root, layers):
+    root.mkdir()
+    weight_map = {}
+    for layer in layers:
+        prefix = f'model.language_model.layers.{layer}.'
+        tensors = [(prefix + 'norm.weight', 32), (prefix + 'mlp.weight', 8192)]
+        if layer == 0:
+            tensors.insert(0, ('model.language_model.embed_tokens.weight', 4096))
+        if layer == 3:
+            tensors.insert(0, ('model.language_model.layers.2.extra.weight', 16))
+            tensors += [('model.language_model.norm.weight', 64), ('lm_head.weight', 4096)]
+        shard = f'layer-{layer}.safetensors'
+        header, offset = {}, 0
+        for name, size in tensors:
+            header[name] = {'dtype': 'U8', 'shape': [size], 'data_offsets': [offset, offset + size]}
+            weight_map[name] = shard
+            offset += size
+        raw = json.dumps(header).encode()
+        (root / shard).write_bytes(struct.pack('<Q', len(raw)) + raw + bytes(offset))
+    _json_file(root, 'model.safetensors.index.json', {'weight_map': weight_map})
+
+
+@pytest.fixture(scope='module')
+def generator_inputs(tmp_path_factory):
+    import torch
+    from prepared_input_fixtures import LAYERS, _execution, _production_pkl, _render_files
+    from prismaquant.joint_adjoint_checkpoints import exact_entry_record, write_adjoint_checkpoint
+    from prismaquant.joint_layer_quanta import ADJOINT_CAPTURE_SCHEMA
+    from prismaquant.perturbed_x_cache import write_exact_activation_cache_entry
+
+    root = tmp_path_factory.mktemp('stage-b-inputs')
+    model, calib = root / 'model', root / 'calib.pt'
+    _source_checkpoint(model, LAYERS)
+    calib.write_bytes(bytes(512))
+    head = model / 'head.bin'
+    head.write_bytes(b'\x01' * 100)
+    files = _render_files(root)
+    cache = _production_pkl(root, files)
+    plan, plan_sha = _json_file(root, 'plan.json', {
+        'output_root': str(root / 'campaign'), 'model': str(model),
+        'distributed_campaign': {}, 'execution': _execution(),
+        'calibration_input': {'path': str(calib), 'sha256': 'a' * 64}})
+    prepared, prepared_sha = _json_file(root, 'prepared.json', {
+        'formats_by_qname': {name: [fmt] for name, fmt in files},
+        'production_cache': {'path': str(cache), 'sha256': hashlib.sha256(cache.read_bytes()).hexdigest()}})
+    entries = [{'path': str(head), 'offset': 0, 'bytes': 100, 'sha256': None}]
+    phases = [{'name': 'head', 'bytes': 100, 'cumulative_bytes': 100}]
+    scope = {'fixture': 'exec-cli'}
+    for layer in LAYERS:
+        entries.append({'path': str(model / f'layer-{layer}.safetensors'),
+                        'offset': 0, 'bytes': 200, 'sha256': None})
+        phases.append({'name': f'layer-{layer}', 'bytes': 200, 'cumulative_bytes': 300 + 200 * layer})
+    parent, parent_sha = _json_file(root, 'parent.json', {
+        'schema': 'prismaquant.prismabuild.data_manifest.v1', 'produced_by': {'plan': plan},
+        'mount_prefix': '/mnt/shared', 'entries': entries, 'entry_count': len(entries),
+        'total_bytes': phases[-1]['cumulative_bytes'],
+        'annotations': {'campaign_scope': scope, 'layers': LAYERS, 'phases': phases,
+                        'argv': ['python3', '-m', 'prismaquant.joint_adjoint_capture',
+                                 '--prepared', prepared, '--prepared-sha256', prepared_sha]}})
+    derivation, _ = _json_file(root, 'derivation.json', {'chunk_target_bytes': 200,
+        'stride': 2, 'ram_window_gib': 160, 'max_resident_consumers': 2})
+    partition, _ = _json_file(root, 'partition.json', {'windows_by_layer': dict.fromkeys(LAYERS, 2)})
+    adjoint = root / 'adjoint-space'
+    entry_dir = adjoint / 'entries'
+    entry_dir.mkdir(parents=True)
+    session = {'generation': 'fixture-gen-862', 'run_identity_sha256': 'cd' * 32}
+    batches = range(3)
+    zeros = torch.zeros(2, 4)
+    boundaries = {}
+    for layer in LAYERS:
+        boundaries[str(layer)] = []
+        for batch in batches:
+            slot = f'boundary-{batch}-{layer}'
+            ref = write_exact_activation_cache_entry(
+                entry_dir, f'{slot}-at-{layer}', zeros,
+                identity={'session': session, 'slot': slot, 'kind': 'boundary',
+                          'coordinates': {'batch': batch, 'boundary': layer, 'probe': None}},
+                max_tensor_bytes=1 << 20, max_file_bytes=1 << 20)
+            boundaries[str(layer)].append(exact_entry_record(ref))
+    keys = [(probe, batch) for probe in range(2) for batch in batches]
+    checkpoints = [write_adjoint_checkpoint(
+        adjoint, boundary=layer, session=dict(session, kind='adjoint_checkpoint'),
+        cotangents=dict.fromkeys(keys, zeros),
+        shared_adjoint={key: {'scale': 1.0} for key in keys},
+        shared_pass={batch: {'mask': [0, 1]} for batch in batches}) for layer in (2, 4)]
+    receipt, _ = _json_file(adjoint, 'adjoint-capture.json', {
+        'schema': ADJOINT_CAPTURE_SCHEMA, 'status': 'complete', 'checkpoints': checkpoints,
+        'run_identity': {'plan_sha256': plan_sha, 'prepared_sha256': prepared_sha,
+                         'campaign_scope': scope},
+        'stride': {'value': 2, 'source': None, 'boundaries': [4, 2], 'max_chain_layers': 1},
+        'boundary_storage': {'session': session, 'directory': str(entry_dir),
+                             'policy': {'prefetch_batches': 2}}, 'boundary_entries': boundaries})
+    return root, ('--plan', plan, '--plan-sha256', plan_sha, '--prepared', prepared,
+                  '--prepared-sha256', prepared_sha, '--parent-manifest', parent,
+                  '--parent-manifest-sha256', parent_sha, '--derivation', derivation,
+                  '--partition', partition, '--adjoint-receipt', receipt,
+                  '--executable-readsets', '--source-layers-prefix', 'model.layers.')
+
+
+@pytest.fixture
+def generator_run(tmp_path, monkeypatch, generator_inputs):
+    root, inputs = generator_inputs
+    metadata = tmp_path / 'metadata-generation'
+    out = tmp_path / 'submission'
+    argv = [*inputs, '--metadata-root', str(metadata)]
+    assert submission.main(['regenerate', *argv, '--out', str(out), '--mount-prefix', str(root)]) == 0
+    declaration = json.loads((out / 'template.json').read_bytes())
+    return metadata, [*argv, '--produced-output'], admitted_owner(tmp_path, declaration, monkeypatch)
 
 
 def admitted_owner(tmp_path, declaration, monkeypatch):
@@ -34,15 +152,10 @@ def _files_under(root):
     return {str(path): path.read_bytes() for path in root.rglob('*') if path.is_file()}
 
 
-def test_the_generator_commits_every_file_it_writes(tmp_path, monkeypatch):
-    import regenerate_joint_quanta as regen
-    campaign, receipt_path, _ = prep_fixture(tmp_path)
-    metadata = tmp_path / 'metadata-generation'
-    _, _, declaration = write_submission(tmp_path, campaign, receipt_path, metadata)
-    producer = admitted_owner(tmp_path, declaration, monkeypatch)
+def test_the_generator_commits_every_file_it_writes(generator_run):
+    metadata, argv, producer = generator_run
     io.reset_preparation_publications_for_tests()
     try:
-        argv = generator_args(tmp_path, campaign, receipt_path, metadata) + ['--produced-output']
         assert regen.main(argv) == 0
         publication = io._BOUND[producer['launch_sha256']]
         assert [batch['kind'] for batch in publication.batches] == ['manifests', 'records']
@@ -63,16 +176,11 @@ def test_the_generator_commits_every_file_it_writes(tmp_path, monkeypatch):
         io.reset_preparation_publications_for_tests()
 
 
-def test_composed_generator_defers_finalization_until_launch_recipe(tmp_path, monkeypatch):
-    import regenerate_joint_quanta as regen
+def test_composed_generator_defers_finalization_until_launch_recipe(generator_run):
     from prismaquant.stage_a_produced_output import decode_produced_document
-    campaign, receipt_path, _ = prep_fixture(tmp_path)
-    metadata = tmp_path / 'metadata-generation'
-    _, _, declaration = write_submission(tmp_path, campaign, receipt_path, metadata)
-    producer = admitted_owner(tmp_path, declaration, monkeypatch)
+    metadata, argv, producer = generator_run
     io.reset_preparation_publications_for_tests()
     try:
-        argv = generator_args(tmp_path, campaign, receipt_path, metadata) + ['--produced-output']
         assert regen.main(argv, finalize_publication=False) == 0
         publication = io._BOUND[producer['launch_sha256']]
         index_path = Path(producer['record_dir']) / 'produced' / 'index.json'

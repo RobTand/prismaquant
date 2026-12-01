@@ -1,6 +1,7 @@
 """Every validation metric must measure the configured production render."""
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import math
 import pickle
@@ -16,6 +17,9 @@ from torch.nn import functional as F
 from prismaquant import format_registry, model_runtime, validation_harness
 from prismaquant.production_weight_cache import ProductionWeightCache
 from prismaquant.streamed_model_identity import build_source_model_binding
+
+
+FORMAT = "INT8_W8A16"
 
 
 class _Model(nn.Module):
@@ -89,20 +93,38 @@ def _expected_last_token_kl(model, ids, student_weight):
         return float((teacher.exp() * (teacher - student)).sum(dim=-1).mean())
 
 
+@pytest.fixture(scope="module")
+def source_checkpoint(tmp_path_factory):
+    model_dir = tmp_path_factory.mktemp("source")
+    with torch.random.fork_rng(devices=[]):
+        model = _Model().eval()
+    save_file(model.state_dict(), str(model_dir / "model.safetensors"))
+    (model_dir / "config.json").write_text(json.dumps(vars(model.config)))
+    ids = validation_harness._fixed_calib_ids(
+        _Tokenizer(), _dataset, cache_dir=model_dir, n_samples=2, seqlen=8,
+        split="test", seed=42)
+    rtn_weight = format_registry.get_format(FORMAT).quantize_dequantize(model.proj.weight.detach().clone())
+    return model_dir, lambda: deepcopy(model), _expected_last_token_kl(model, ids, rtn_weight)
+
+
+def _validate(model_dir, cache_dir):
+    return validation_harness.validate_artifact(
+        str(model_dir), {"proj": FORMAT}, cache_dir=cache_dir, device="cpu",
+        dtype="fp32", n_wikitext_tokens=32, n_mmlu_questions=1,
+        calib_seqlen=8, calib_n_samples=2, calib_split="test", calib_seed=42,
+        progress=False,
+    )
+
+
 def test_real_validation_uses_one_production_render_for_ppl_mmlu_and_end_kl(
-        tmp_path, monkeypatch):
-    model = _Model().eval()
-    tokenizer = _Tokenizer()
+        tmp_path, monkeypatch, source_checkpoint):
+    model_dir, make_model, rtn = source_checkpoint
+    model, tokenizer = make_model(), _Tokenizer()
     _install_local_inputs(monkeypatch, model, tokenizer)
     original = model.proj.weight.detach().clone()
     cached_weight = torch.zeros_like(original)
-    fmt = "INT8_W8A16"
-    model_dir = tmp_path / "source"
-    model_dir.mkdir()
-    save_file(model.state_dict(), str(model_dir / "model.safetensors"))
-    (model_dir / "config.json").write_text(json.dumps(vars(model.config)))
     cache = ProductionWeightCache(
-        weights={("proj", fmt): cached_weight}, levers={},
+        weights={("proj", FORMAT): cached_weight}, levers={},
         metadata={
             "source_binding": build_source_model_binding(model_dir, dtype=torch.float32),
         },
@@ -132,16 +154,9 @@ def test_real_validation_uses_one_production_render_for_ppl_mmlu_and_end_kl(
         tokenizer, _dataset, cache_dir=tmp_path, n_samples=2, seqlen=8,
         split="test", seed=42)
     expected = _expected_last_token_kl(model, ids, cached_weight)
-    rtn_weight = format_registry.get_format(fmt).quantize_dequantize(original)
-    rtn = _expected_last_token_kl(model, ids, rtn_weight)
     assert abs(expected - rtn) > 0.1, "fixture must distinguish cached and RTN weights"
 
-    result = validation_harness.validate_artifact(
-        str(model_dir), {"proj": fmt}, cache_dir=tmp_path, device="cpu",
-        dtype="fp32", n_wikitext_tokens=32, n_mmlu_questions=1,
-        calib_seqlen=8, calib_n_samples=2, calib_split="test", calib_seed=42,
-        progress=False,
-    )
+    result = _validate(model_dir, tmp_path)
 
     assert result["ppl_wikitext"] == pytest.approx(8.0, rel=1e-6)
     assert result["ppl_mmlu_acc"] == 1.0
@@ -156,26 +171,12 @@ def test_real_validation_uses_one_production_render_for_ppl_mmlu_and_end_kl(
 
 
 def test_real_validation_without_production_cache_preserves_rtn_and_teacher(
-        tmp_path, monkeypatch):
-    model = _Model().eval()
-    tokenizer = _Tokenizer()
-    _install_local_inputs(monkeypatch, model, tokenizer)
+        tmp_path, monkeypatch, source_checkpoint):
+    model_dir, make_model, expected = source_checkpoint
+    model = make_model()
+    _install_local_inputs(monkeypatch, model, _Tokenizer())
     original = model.proj.weight.detach().clone()
-    fmt = "INT8_W8A16"
-    model_dir = tmp_path / "source"
-    model_dir.mkdir()
-    save_file(model.state_dict(), str(model_dir / "model.safetensors"))
-    (model_dir / "config.json").write_text(json.dumps(vars(model.config)))
-    ids = validation_harness._fixed_calib_ids(
-        tokenizer, _dataset, cache_dir=tmp_path, n_samples=2, seqlen=8,
-        split="test", seed=42)
-    rtn_weight = format_registry.get_format(fmt).quantize_dequantize(original)
-    expected = _expected_last_token_kl(model, ids, rtn_weight)
-    result = validation_harness.validate_artifact(
-        str(model_dir), {"proj": fmt}, cache_dir=tmp_path, device="cpu",
-        dtype="fp32", n_wikitext_tokens=32, n_mmlu_questions=1,
-        calib_seqlen=8, calib_n_samples=2, progress=False,
-    )
+    result = _validate(model_dir, tmp_path)
     assert result["end_kl"] == pytest.approx(expected, abs=1e-6)
     assert torch.equal(model.proj.weight, original)
     assert not model.proj._forward_pre_hooks

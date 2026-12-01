@@ -3,7 +3,6 @@ import copy
 import json
 import os
 from pathlib import Path
-import sys
 import threading
 
 import pytest
@@ -14,21 +13,10 @@ from prismaquant import io_engine, residency_map, residency_shard_reader, stage_
 from prismaquant.staged_manifest import ManifestRefused, load_staged_manifest, publish_staged_json, materialize
 from prismaquant.staged_tier_policy import staged_tier_policy_test_context, TierPolicyRefused
 from prismaquant.staged_whole_file import read_staged_entry, read_staged_whole_file
-from staged_native_fixtures import fixture, sha, bind
+from staged_native_fixtures import fixture, sha, bind, native_staged_state
 
 
-@pytest.fixture(autouse=True)
-def reset(monkeypatch):
-    from prismaquant import staged_tier_policy
-    monkeypatch.setattr(staged_tier_policy, '_ACTIVE', None)
-    monkeypatch.setattr(staged_tier_policy, '_OWNER', None)
-    monkeypatch.setattr(staged_tier_policy, '_STACK', [])
-    residency_map.reset_residency_resolver_for_tests()
-    stage_b_prep_io.reset_staged_reads_for_tests()
-    yield
-    residency_map.reset_residency_resolver_for_tests()
-    stage_b_prep_io.reset_staged_reads_for_tests()
-    assert not any(n == 'prismabuild' or n.startswith('prismabuild.') for n in sys.modules)
+pytestmark = pytest.mark.usefixtures('native_staged_state')
 
 
 def forbidden(*args, **kwargs):
@@ -138,13 +126,21 @@ def test_whole_entry_refuses_without_canonical_read(tmp_path, monkeypatch, fault
     assert not source.exists()
 
 
+@pytest.fixture(scope='module')
+def manifest_template(tmp_path_factory):
+    _, _, binding, _ = fixture(tmp_path_factory.mktemp('manifest-template'))
+    path = Path(binding['path'])
+    return path, binding['sha256'], path.read_bytes()
+
+
 @pytest.mark.parametrize('fault', ['manifest-digest', 'null-digest', 'overlap', 'object-bounds', 'source-bounds', 'zero', 'source-conflict', 'producer-type'])
-def test_manifest_refusal(tmp_path, fault):
-    source, data, binding, _ = fixture(tmp_path)
+def test_manifest_refusal(tmp_path, fault, manifest_template):
+    path, digest, raw = manifest_template
     if fault == 'manifest-digest':
         with pytest.raises(ManifestRefused, match='digest mismatch'):
-            load_staged_manifest(binding['path'], '0' * 64)
+            load_staged_manifest(path, '0' * 64)
         return
+    data = json.loads(raw)
     row = data['entries'][0]
     if fault == 'null-digest': row['object']['sha256'] = None
     elif fault == 'overlap': data['entries'].append(copy.deepcopy(row))
@@ -376,30 +372,28 @@ def test_source_result_and_publication_authority_cannot_use_ambient_context(tmp_
     assert stage_b_prep_io.bind_preparation_publication(tmp_path, required=False) is None
 
 
-def test_manifest_duplicate_fields_and_symlink_refuse(tmp_path):
-    _, _, binding, _ = fixture(tmp_path)
-    raw = Path(binding['path']).read_bytes()
+def test_manifest_duplicate_fields_and_symlink_refuse(tmp_path, manifest_template):
+    path, digest, raw = manifest_template
     duplicate = raw.replace(b'"source_offset":0', b'"source_offset":0,"source_offset":0')
     assert duplicate != raw
     filename = tmp_path / 'duplicate.json'; filename.write_bytes(duplicate)
     with pytest.raises(ManifestRefused, match='duplicate'):
         load_staged_manifest(filename, sha(duplicate))
-    alias = tmp_path / 'alias.json'; alias.symlink_to(binding['path'])
-    with pytest.raises(OSError): load_staged_manifest(alias, binding['sha256'])
+    alias = tmp_path / 'alias.json'; alias.symlink_to(path)
+    with pytest.raises(OSError): load_staged_manifest(alias, digest)
 
 
-def test_manifest_object_set_cap_is_finite(tmp_path):
-    _, data, binding, _ = fixture(tmp_path)
+def test_manifest_object_set_cap_is_finite(tmp_path, manifest_template):
+    _, _, raw = manifest_template
+    data = json.loads(raw)
     original = data['entries'][0]
+    root = Path(original['object']['path']).parent
     entries = []
     for i in range(1025):
-        row = copy.deepcopy(original)
-        row['source']['bytes'] = 1025
-        row['source_offset'] = i
-        row['length'] = row['object']['bytes'] = 1
-        row['object_offset'] = 0
-        row['object']['sha256'] = f'{i:064x}'
-        row['object']['path'] = str(Path(original['object']['path']).with_name(f'object-{i}'))
+        row = dict(original, source=dict(original['source'], bytes=1025),
+                   source_offset=i, length=1, object_offset=0)
+        row['object'] = dict(original['object'], bytes=1, sha256=f'{i:064x}',
+                             path=str(root / f'object-{i}'))
         entries.append(row)
     data['entries'] = entries[:1024]
     filename = tmp_path / 'max.json'; digest = publish_staged_json(filename, data)

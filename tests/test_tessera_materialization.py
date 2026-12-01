@@ -23,7 +23,7 @@ from prismaquant import tessera_campaign as tc
 from prismaquant import tessera_expert_projection as tep
 from prismaquant.layer_config import canonicalize_assignment, load_assignment
 from prismaquant.model_profiles.lfm2_moe import Lfm2MoeProfile
-from test_tessera_packed_export_scope import _pack
+from test_tessera_packed_export_scope import _pack_payload
 from test_tessera_export_projection import case, _units, FMT, STACK, N, DENSE
 from test_tessera_stack_sample_cost import _packed_probe_row
 
@@ -169,7 +169,7 @@ def test_census_plan_survives_anchor_reappend(tmp_path, pinned):
 
 @pytest.fixture
 def selection(case, tmp_path):
-    _pack(case)
+    _pack_payload(case.payload, wire_dir=case.wire_dir)
     # This materialization fixture checks actual source bytes as well as headers.
     source = case.payload['__prismaquant__'][tep.PROJECTION_KEY]['producer']['source']
     source['files'] = {name:tm._sha(case.model/name) for name in source['files']}

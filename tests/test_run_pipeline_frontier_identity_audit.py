@@ -1,13 +1,14 @@
 """Check the pipeline shell contract without a model load."""
 
+from functools import cache
 import json
 import os
 import pickle
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
-from types import SimpleNamespace
 
 import pytest
 
@@ -28,16 +29,16 @@ def stage_request():
             for _, source in keys}
 
 
-def old_artifact(path, stage, settings, content):
-    from prismaquant.pipeline import check_stage_settings, stage_settings_document
-
-    rc, messages = check_stage_settings(path, stage, stage_settings_document(settings))
-    assert rc == 0, messages
-    path.write_text(json.dumps(content))
-
-
-def run_shell(tmp_path, body, values):
-    env = dict(os.environ, **{key: str(value) for key, value in values.items()})
+def run_shell(tmp_path):
+    guard = section("require_stage_settings() {", "# CB / GGUF col-weights")
+    loop = section("      VAK_PART_FILES=()", '      python3 - "$VALIDATION_JSON"')
+    body = guard + "\nVAK_COMMON_ARGS=()\nVALIDATED_ASSIGNMENT_ARGS=(--assignment " + shlex.quote(
+        f"row={tmp_path / 'assignment.json'}") + ")\n" + loop
+    env = dict(os.environ, VAK_PART_DIR=str(tmp_path), WORK_DIR=str(tmp_path),
+               STAGE_SETTINGS_PATH=str(tmp_path / "stage_settings.json"),
+               PROBE_PATH=str(tmp_path / "probe.pkl"), COST_PATH=str(tmp_path / "cost.pkl"),
+               PROD_CACHE_RAW=str(tmp_path / "cache.pkl"),
+               VALIDATED_FRONTIER_DATASET=str(tmp_path / "corpus.txt"))
     env["AUDIT_PYTHON"] = sys.executable
     env["AUDIT_CALLS"] = str(tmp_path / "calls.txt")
     wrapper = r'''
@@ -55,16 +56,7 @@ python3() {
 
 
 
-REUSE_CHANGES = [
-    "unchanged", "changed-candidate", "rewritten-metadata", "base-solver-seconds",
-    "changed-base", "changed-corpus", "candidate-metadata",
-]
-
-
-@pytest.mark.parametrize(("shape", "change"), [
-    (shape, change) for shape in ("flat", "pareto-v2") for change in REUSE_CHANGES
-] + [("pareto-v2", "wrapper-metadata")])
-def test_inplace_point_reuse_binds_current_assignment(tmp_path, shape, change):
+def _measure_point(tmp_path, shape):
     from prismaquant.pipeline import stage_settings_document
 
     settings = stage_request()
@@ -110,17 +102,39 @@ def test_inplace_point_reuse_binds_current_assignment(tmp_path, shape, change):
     probe.write_bytes(pickle.dumps({"stats": {}}))
     costs.write_bytes(pickle.dumps({"costs": {}, "provenance": {}}))
     cache.write_bytes(pickle.dumps(ProductionWeightCache(weights={}, levers={}, metadata={})))
-    guard = section("require_stage_settings() {", "# CB / GGUF col-weights")
-    loop = section("      VAK_PART_FILES=()", '      python3 - "$VALIDATION_JSON"')
-    body = guard + "\nVAK_COMMON_ARGS=()\nVALIDATED_ASSIGNMENT_ARGS=(--assignment " + shlex.quote(
-        f"row={assignment}") + ")\n" + loop
-    values = {"VAK_PART_DIR": tmp_path, "STAGE_SETTINGS_PATH": request,
-              "WORK_DIR": tmp_path, "PROBE_PATH": probe, "COST_PATH": costs,
-              "PROD_CACHE_RAW": cache, "VALIDATED_FRONTIER_DATASET": corpus}
-    first = run_shell(tmp_path, body, values)
+    first = run_shell(tmp_path)
     assert first.returncode == 0, first.stderr
     point.write_text(json.dumps({"results": [{"label": "row"}]}))
     (tmp_path / "calls.txt").unlink()
+    return tmp_path
+
+
+@pytest.fixture(scope="module")
+def measured_point(tmp_path_factory):
+    @cache
+    def prepare(shape):
+        return _measure_point(tmp_path_factory.mktemp(shape), shape)
+
+    return prepare
+
+
+REUSE_CHANGES = [
+    "unchanged", "changed-candidate", "rewritten-metadata", "base-solver-seconds",
+    "changed-base", "changed-corpus", "candidate-metadata",
+]
+
+
+@pytest.mark.parametrize(("shape", "change"), [
+    (shape, change) for shape in ("flat", "pareto-v2") for change in REUSE_CHANGES
+] + [("pareto-v2", "wrapper-metadata")])
+def test_inplace_point_reuse_binds_current_assignment(tmp_path, shape, change, measured_point):
+    shutil.copytree(measured_point(shape), tmp_path, dirs_exist_ok=True)
+    base = tmp_path / "artifacts/layer_config.json"
+    base_payload = json.loads(base.read_text())
+    assignment = tmp_path / "assignment.json"
+    candidate_payload = json.loads(assignment.read_text())
+    candidate_assignment = candidate_payload["assignment"] if shape == "pareto-v2" else candidate_payload
+    corpus, costs, cache = (tmp_path / name for name in ("corpus.txt", "cost.pkl", "cache.pkl"))
     if change == "changed-candidate":
         candidate_assignment["q"] = "FP8_DYNAMIC"
         assignment.write_text(json.dumps(candidate_payload))
@@ -147,7 +161,7 @@ def test_inplace_point_reuse_binds_current_assignment(tmp_path, shape, change):
         payload = pickle.loads(cache.read_bytes())
         payload.metadata["lazy_expert_renders"] = 1
         cache.write_bytes(pickle.dumps(payload))
-    result = run_shell(tmp_path, body, values)
+    result = run_shell(tmp_path)
     if change in {"changed-candidate", "changed-base", "changed-corpus"}:
         assert result.returncode == 2, (result.stdout, result.stderr)
         assert "DIFFERENT settings" in result.stdout + result.stderr

@@ -164,9 +164,12 @@ def test_kl_preflight_refuses_invalid_teacher_values(tmp_path, damage):
 
 
 def test_runner_keeps_every_missing_evidence_failure(tmp_path):
-    from prismaquant.ship_gates import run_ship_gates
     config = job_config(tmp_path)
-    result = run_ship_gates(config, tmp_path / "refusal.json", verify_only=True)
+    output = tmp_path / "refusal.json"
+    process = _cli("prismaquant.ship_gates", ["--config", str(config),
+        "--output", str(output), "--verify-only"])
+    assert process.returncode == 1, process.stderr
+    result = json.loads(output.read_text())
     assert result["status"] == "refused"
     assert result["runtime_qualification"] == "refused"
     assert all(stage["status"] == "failed" for stage in result["stages"])
@@ -284,10 +287,10 @@ def _task_replay_job(root):
 
 
 def _verify_replay_stage(job_path, root, identity):
+    from prismaquant.ship_gates import main
+
     output = root / "verify.json"
-    process = _cli("prismaquant.ship_gates", ["--config", str(job_path),
-        "--output", str(output), "--verify-only"])
-    assert process.returncode == 1, process.stderr
+    assert main(["--config", str(job_path), "--output", str(output), "--verify-only"]) == 1
     report = json.loads(output.read_text())
     assert report["status"] == "refused"
     stage = next(stage for stage in report["stages"] if stage["id"] == identity)

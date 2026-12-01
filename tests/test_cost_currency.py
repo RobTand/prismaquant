@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import pytest
 
+from prismaquant.cost_currency import CostCurrencyError, require_run_currency
+
 
 def _tessera_row():
     from prismaquant.tessera_campaign_table import CURRENCY
@@ -61,11 +63,6 @@ def _payload(cost_mode, rows):
 def test_unstamped_table_with_tessera_rows_refuses():
     """An unstamped cost table is refused rather than compared against a
     default -- the default is exactly what the aura path would assume."""
-    from prismaquant.cost_currency import (
-        CostCurrencyError,
-        require_run_currency,
-    )
-
     with pytest.raises(CostCurrencyError, match="cost_mode"):
         require_run_currency(_payload(None, {"TESSERA_E2M1_K2_R896": _tessera_row()}))
 
@@ -73,11 +70,6 @@ def test_unstamped_table_with_tessera_rows_refuses():
 def test_aura_stamped_table_with_tessera_rows_refuses():
     """The issue's acceptance: an aura run ranks in the KL-adjoint, and an
     output-MSE row is not the same kind of quantity."""
-    from prismaquant.cost_currency import (
-        CostCurrencyError,
-        require_run_currency,
-    )
-
     payload = _payload("aura", {
         "NVFP4": _aura_row(),
         "TESSERA_E2M1_K2_R896": _tessera_row(),
@@ -91,11 +83,6 @@ def test_render_score_stamped_table_with_tessera_rows_refuses(mode):
     """The render-score objective the campaign measures was removed (#3448),
     in both spellings: its stamp names no objective, so the Tessera rows have
     no currency to be ranked in."""
-    from prismaquant.cost_currency import (
-        CostCurrencyError,
-        require_run_currency,
-    )
-
     payload = _payload(mode, {
         "NVFP4": {"output_mse": 2e-3, "output_mse_measured": True},
         "TESSERA_E2M1_K2_R896": _tessera_row(),
@@ -107,8 +94,6 @@ def test_render_score_stamped_table_with_tessera_rows_refuses(mode):
 def test_stock_tables_are_outside_this_gate_jurisdiction():
     """No Tessera-currency row, no refusal -- legacy unstamped stock tables
     keep their behavior; other gates own those rows."""
-    from prismaquant.cost_currency import require_run_currency
-
     assert require_run_currency(
         _payload("aura", {"NVFP4": _aura_row()}))["tessera_rows"] == 0
     assert require_run_currency(
@@ -116,11 +101,6 @@ def test_stock_tables_are_outside_this_gate_jurisdiction():
 
 
 def test_a_cost_mode_naming_no_objective_is_refused():
-    from prismaquant.cost_currency import (
-        CostCurrencyError,
-        require_run_currency,
-    )
-
     with pytest.raises(CostCurrencyError, match="grouped-kl"):
         require_run_currency(_payload(
             "grouped-kl", {"TESSERA_E2M1_K2_R896": _tessera_row()}))
@@ -130,11 +110,6 @@ def test_the_expected_currency_comes_from_the_stamp_not_the_environment(monkeypa
     """`run-pipeline.sh` assigns COST_MODE with `:=` and never exports it,
     so an environment read compares against a default the run may never have
     used. Both directions: the stamp decides, the environment is ignored."""
-    from prismaquant.cost_currency import (
-        CostCurrencyError,
-        require_run_currency,
-    )
-
     aura_stamp = _payload("aura", {"TESSERA_E2M1_K2_R896": _tessera_row()})
     monkeypatch.setenv("COST_MODE", "production-render-score")
     with pytest.raises(CostCurrencyError, match="aura"):
@@ -177,8 +152,8 @@ def test_allocator_main_refuses_an_aura_table_with_tessera_rows(tmp_path, monkey
     costs = {
         "costs": {
             n: {
-                "NVFP4": dict(_aura_row()),
-                "TESSERA_E2M1_K2_R896": dict(_tessera_row()),
+                "NVFP4": _aura_row(),
+                "TESSERA_E2M1_K2_R896": _tessera_row(),
             }
             for n in names
         },
@@ -208,10 +183,6 @@ def test_a_campaign_payload_carries_no_cost_mode_stamp_and_is_refused():
     contract -- the render-score objective, removed with its COST_MODE
     (#3448) -- so its payload stamps no `provenance['cost_mode']`, and the
     gate refuses the unattested table rather than ranking it."""
-    from prismaquant.cost_currency import (
-        CostCurrencyError,
-        require_run_currency,
-    )
     from prismaquant.tessera_campaign_table import (CampaignAnchor, campaign_cost_payload)
 
     anchor = CampaignAnchor(
@@ -233,11 +204,6 @@ def test_currency_refuses_non_mapping_cost_tables_without_input_changes():
     """A `costs` value that is not a mapping is refused with one exact
     message, and the gate leaves the payload as it was."""
     import copy
-
-    from prismaquant.cost_currency import (
-        CostCurrencyError,
-        require_run_currency,
-    )
 
     for costs in (None, [], "not a table"):
         payload = {"costs": costs, "provenance": {"cost_mode": "aura"}}

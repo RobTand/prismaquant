@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -25,20 +26,29 @@ CHECKPOINT_OWNERS = ("aura_cost.py", "aura_checkpoint_journal.py",
                      "joint_price_step.py", "aura_provenance.py")
 
 
-@pytest.fixture
-def producer_git(tmp_path, monkeypatch):
-    root = tmp_path / "producer"
+@pytest.fixture(scope="module")
+def committed_producer(tmp_path_factory):
+    root = tmp_path_factory.mktemp("aura-producer")
     package = root / "prismaquant"
-    package.mkdir(parents=True)
+    package.mkdir()
     for name in CHECKPOINT_OWNERS + ("unrelated.py",):
         (package / name).write_text(f"# recorded {name}\n", encoding="utf-8")
-    subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+    subprocess.run(["git", "init", "--quiet", "--template=", str(root)], check=True)
     subprocess.run(["git", "add", "prismaquant"], cwd=root, check=True)
     subprocess.run(["git", "-c", "user.name=AURA test", "-c",
                     "user.email=aura@example.invalid", "commit", "--quiet",
                     "-m", "Record the producer"], cwd=root, check=True)
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root,
                             check=True, capture_output=True, text=True).stdout.strip()
+    return root, commit
+
+
+@pytest.fixture
+def producer_git(tmp_path, monkeypatch, committed_producer):
+    seed, commit = committed_producer
+    root = tmp_path / "producer"
+    shutil.copytree(seed, root)
+    package = root / "prismaquant"
     monkeypatch.setattr(aura_provenance, "__file__", str(package / "aura_provenance.py"))
     monkeypatch.delenv("PRISMAQUANT_IDENTITY_GIT_COMMIT", raising=False)
     return root, package / "aura_cost.py", commit

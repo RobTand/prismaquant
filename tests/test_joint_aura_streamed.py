@@ -8,6 +8,7 @@ import copy
 import pickle
 import hashlib
 import inspect
+from functools import cache
 
 import prismaquant.aura_cost as aura
 from prismaquant.joint_aura import paired_candidate_difference
@@ -15,7 +16,7 @@ from prismaquant.joint_aura_rows import validate_joint_aura_entry
 from prismaquant.kl_fisher import fisher_probe_scalar
 from prismaquant.perturbed_x_cache import _activation_qdq
 from prismaquant import format_registry as fr
-from prismaquant.production_weight_cache import ProductionWeightCache
+import prismaquant.production_weight_cache as production_weight_cache
 from test_streamed_cost_checkpoints import (
     _DenseTinyLM, _dense_runner, _model_identity,
 )
@@ -30,7 +31,7 @@ def _fixture(seed=85, layers=2):
         for name, module in model.named_modules() if name.endswith(".proj")
         for fmt in ("FP8_E4M3", "NVFP4A16")
     }
-    cache = ProductionWeightCache(weights=weights, levers={}, activation_max_abs={
+    cache = production_weight_cache.ProductionWeightCache(weights=weights, levers={}, activation_max_abs={
         name: 1.0 for name, _ in weights
     })
     return model, context, runner, cache
@@ -43,6 +44,26 @@ def _run(runner, cache, **kwargs):
         min_free_gib=0, production_cache=cache, joint_activation=True,
         model_identity=_model_identity("joint-source"), **kwargs,
     )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def reuse_producer_profile():
+    read_profile = aura_provenance._production_cache_source_profile
+    digest, files = read_profile()
+    file_digests = tuple(files.items())
+
+    def read(package_root=None):
+        return (digest, dict(file_digests)) if package_root is None else read_profile(package_root)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(aura_provenance, "_production_cache_source_profile", read)
+        patch.setattr(production_weight_cache, "_production_cache_source_profile", read)
+        yield
+
+
+@pytest.fixture
+def fixed_checkpoint_commit(monkeypatch):
+    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
 
 
 def test_joint_streamed_emits_complete_aligned_rows_and_zero_passthrough():
@@ -62,8 +83,7 @@ def test_joint_streamed_emits_complete_aligned_rows_and_zero_passthrough():
         assert rows["NVFP4A16"]["joint_operator_identity"]["activation"]["quantizes_input"] is False
 
 
-def test_joint_checkpoint_resume_and_refuses_changed_actual_render(tmp_path, monkeypatch):
-    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
+def test_joint_checkpoint_resume_and_refuses_changed_actual_render(tmp_path, fixed_checkpoint_commit):
     _, _, runner, cache = _fixture()
     first = _run(runner, cache, checkpoint_dir=tmp_path)
     _, context, runner, cache = _fixture()
@@ -168,8 +188,7 @@ def test_joint_activation_identity_reduces_to_weight_only_cost():
         assert joint["costs"][name]["NVFP4A16"]["x2_per_probe"] == pytest.approx(weight_only["costs"][name]["NVFP4A16"]["x2_per_probe"], rel=1e-5, abs=1e-12)
 
 
-def test_joint_interrupted_resume_preserves_signed_samples(tmp_path, monkeypatch):
-    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
+def test_joint_interrupted_resume_preserves_signed_samples(tmp_path, monkeypatch, fixed_checkpoint_commit):
     _, _, runner, cache = _fixture()
     expected = _run(runner, cache)
     writer = aura_checkpoint_journal.UnitCheckpointWriter.publish
@@ -188,11 +207,10 @@ def test_joint_interrupted_resume_preserves_signed_samples(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("probe_microbatch", [0, 1])
 def test_joint_resume_checkpointed_layer_keeps_cotangents_without_empty_lease(
-    tmp_path, monkeypatch, probe_microbatch,
+    tmp_path, monkeypatch, probe_microbatch, fixed_checkpoint_commit,
 ):
     from prismaquant import joint_aura, joint_projection_backend as backend
 
-    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
     real_lease = joint_aura.SignedJointProjectionLease
     # CPU numerical fixture for a CUDA-bound backend: populated leases have
     # a logical CUDA target; an empty lease has the constructor's CPU fallback.
@@ -274,8 +292,7 @@ def test_joint_resume_checkpointed_layer_keeps_cotangents_without_empty_lease(
         )
 
 
-def test_joint_checkpoint_refuses_probe_alignment_even_valid_envelope(tmp_path, monkeypatch):
-    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
+def test_joint_checkpoint_refuses_probe_alignment_even_valid_envelope(tmp_path, fixed_checkpoint_commit):
     _, _, runner, cache = _fixture()
     _run(runner, cache, checkpoint_dir=tmp_path)
     path = next((tmp_path / "units").glob("*.pkl"))
@@ -291,14 +308,23 @@ def test_joint_checkpoint_refuses_probe_alignment_even_valid_envelope(tmp_path, 
     assert context.install_calls == 0
 
 
-def test_paired_difference_keeps_common_probe_covariance_and_refuses_reordering():
-    _, _, runner, cache = _fixture()
-    row = next(iter(_run(runner, cache)["costs"].values()))["FP8_E4M3"]
+@pytest.fixture(scope="module")
+def priced_row(reuse_producer_profile):
+    @cache
+    def snapshot():
+        with torch.random.fork_rng(devices=[]):
+            _, _, runner, weights = _fixture()
+            return pickle.dumps(next(iter(_run(runner, weights)["costs"].values()))["FP8_E4M3"])
+    return snapshot
+
+
+def test_paired_difference_keeps_common_probe_covariance_and_refuses_reordering(priced_row):
+    row = pickle.loads(priced_row())
     same = paired_candidate_difference(row, row)
     assert same["paired_standard_error"] == 0
     assert same["mean_difference"] == 0
     assert row["predicted_dloss_stderr"] > 0
-    wrong = copy.deepcopy(row)
+    wrong = pickle.loads(priced_row())
     wrong["probe_ids"].reverse()
     with pytest.raises(ValueError, match="probe alignment"):
         paired_candidate_difference(row, wrong)
@@ -311,16 +337,14 @@ def test_paired_difference_keeps_common_probe_covariance_and_refuses_reordering(
     lambda row: row.update(output_mse=1.0),
     lambda row: row.update(act_dloss=1.0),
 ])
-def test_joint_row_refuses_second_scalar_or_activation_application(mutation):
-    _, _, runner, cache = _fixture()
-    row = next(iter(_run(runner, cache)["costs"].values()))["FP8_E4M3"]
+def test_joint_row_refuses_second_scalar_or_activation_application(mutation, priced_row):
+    row = pickle.loads(priced_row())
     mutation(row)
     with pytest.raises(ValueError, match="joint AURA"):
         validate_joint_aura_entry(row)
 
 
-def test_joint_resume_refuses_changed_source_closure(tmp_path, monkeypatch):
-    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
+def test_joint_resume_refuses_changed_source_closure(tmp_path, monkeypatch, fixed_checkpoint_commit):
     monkeypatch.setattr(aura_provenance, "producer_package_sha256", lambda: "2" * 64)
     _, _, runner, cache = _fixture()
     _run(runner, cache, checkpoint_dir=tmp_path)
@@ -331,10 +355,9 @@ def test_joint_resume_refuses_changed_source_closure(tmp_path, monkeypatch):
     assert context.install_calls == 0
 
 
-def test_joint_transient_anchor_renderer_is_consumed_and_resumed(tmp_path, monkeypatch):
+def test_joint_transient_anchor_renderer_is_consumed_and_resumed(tmp_path, fixed_checkpoint_commit):
     from types import SimpleNamespace
     from test_streamed_cost_checkpoints import _ExactAnchorRenderer
-    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
     _, _, runner, _ = _fixture()
     plan = {f"model.layers.{i}.proj": ("FP8_E4M3",) for i in range(2)}
     class TransientRenderer(_ExactAnchorRenderer):
@@ -372,9 +395,8 @@ def test_joint_transient_anchor_renderer_is_consumed_and_resumed(tmp_path, monke
 
 
 @pytest.mark.parametrize('field', ['_attn_implementation', '_experts_implementation'])
-def test_joint_resume_binds_private_source_backend(tmp_path, monkeypatch, field):
+def test_joint_resume_binds_private_source_backend(tmp_path, field, fixed_checkpoint_commit):
     from types import SimpleNamespace
-    monkeypatch.setattr(aura_provenance, 'checkpoint_git_commit', lambda: '1' * 40)
     model, _, runner, cache = _fixture()
     model.model.layers[0].config = SimpleNamespace(**{field: 'eager'})
     _run(runner, cache, checkpoint_dir=tmp_path)

@@ -4,26 +4,52 @@ import struct
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 import g3_lib as library
 import g3_offline_decoded_kl as evaluator
 import g3_readset as readset
 import g3_residency as residency
 
-from .test_g3_readset import fixture
+QNAME = "model.language_model.layers.0.mlp.experts.0.gate_proj"
+SOURCE_NAME = f"{QNAME}.weight"
+SOURCE_VALUES = ((0, 1, 2, 3), (4, 5, 6, 7))
+
+
+@pytest.fixture(scope="module")
+def source_checkpoint(tmp_path_factory):
+    root = tmp_path_factory.mktemp("g3-source")
+    tensors = {SOURCE_NAME: torch.tensor(SOURCE_VALUES, dtype=torch.bfloat16),
+               "model.language_model.layers.0.self_attn.q_proj.weight":
+                   torch.ones(4, 4, dtype=torch.bfloat16)}
+    save_file(tensors, str(root / "model.safetensors"))
+    (root / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": dict.fromkeys(tensors, "model.safetensors")}))
+    (root / "candidate").write_bytes(b"abcA8!!T8R!")
+    return root, library.tensor_sha256(tensors[SOURCE_NAME])
+
+
+@pytest.fixture
+def source_case(source_checkpoint):
+    root, digest = source_checkpoint
+    return root, torch.tensor(SOURCE_VALUES, dtype=torch.bfloat16), {
+        "qname": QNAME, "kind": "routed", "role": "gate_proj", "expert": 0,
+        "source_sha256": digest, "a8_rendered_shape": [2, 4],
+        "a8_rendered_sha256": "a" * 64,
+        "a8_wire": {"shard": "candidate", "offset": 3, "length": 4},
+    }
 
 
 @pytest.mark.parametrize("arms", [
     ["a8_w"], ["a8_w", "a8_wa"], ["a8_w", "t8r_w"], ["a8_routed_only_w"],
 ])
 def test_overwritten_source_is_neither_read_nor_hashed_before_candidate_forwards(
-    tmp_path, monkeypatch, arms,
+    monkeypatch, arms, source_case,
 ):
-    qname, tensors, row = fixture(tmp_path)
-    source_name = qname + ".weight"
+    root, expected, row = source_case
     replacements = {
-        b"A8!!": tensors[source_name].flip(0).contiguous(),
-        b"T8R!": tensors[source_name].add(10),
+        b"A8!!": expected.flip(0).contiguous(),
+        b"T8R!": expected.add(10),
     }
     row.update(
         a8_rendered_sha256=library.tensor_sha256(replacements[b"A8!!"]),
@@ -31,17 +57,16 @@ def test_overwritten_source_is_neither_read_nor_hashed_before_candidate_forwards
         t8r_rendered_sha256=library.tensor_sha256(replacements[b"T8R!"]),
         t8r_wire={"shard": "candidate", "offset": 7, "length": 4},
     )
-    (tmp_path / "candidate").write_bytes(b"abcA8!!T8R!")
     rows = {0: [row]}
-    reads = readset.SourceReads(tmp_path, arms, rows)
-    assert reads.omitted == {source_name}
+    reads = readset.SourceReads(root, arms, rows)
+    assert reads.omitted == {SOURCE_NAME}
     plan, _ = evaluator.plan_arms(arms, rows)
 
     def decode(blob, *, device):
         return replacements[blob].to(device)
 
     installer = evaluator.MultiInstaller(
-        None, arms, rows, plan, {"a8": str(tmp_path), "t8r": str(tmp_path)}, decode, 1,
+        None, arms, rows, plan, {"a8": str(root), "t8r": str(root)}, decode, 1,
     )
 
     def forbidden_access(*args, **kwargs):
@@ -52,8 +77,8 @@ def test_overwritten_source_is_neither_read_nor_hashed_before_candidate_forwards
             guard.setattr(readset, "safe_open", forbidden_access)
             guard.setattr(residency, "staged_range", forbidden_access)
             guard.setattr(evaluator, "bytes_sha256hex", forbidden_access)
-            with reads.open(str(tmp_path / "model.safetensors"), framework="pt") as handle:
-                source = handle.get_tensor(source_name)
+            with reads.open(str(root / "model.safetensors"), framework="pt") as handle:
+                source = handle.get_tensor(SOURCE_NAME)
             source.fill_(123)
             assert installer.source_gate(0, [source])["source_hashes"] == 0
             assert installer.hash.submitted == 0
@@ -66,7 +91,7 @@ def test_overwritten_source_is_neither_read_nor_hashed_before_candidate_forwards
         assert installer.hash.submitted == sum(len(step["decode"]) for step in plan[0])
         assert installer.hash.all_matched
         assert reads.stats["source_bytes"] == 0
-        assert reads.stats["omitted_bytes"] == tensors[source_name].numel() * 2
+        assert reads.stats["omitted_bytes"] == expected.numel() * 2
     finally:
         for reader in installer.readers.values():
             reader.close()
@@ -77,10 +102,9 @@ def test_overwritten_source_is_neither_read_nor_hashed_before_candidate_forwards
 @pytest.mark.parametrize("corrupt", [False, True])
 @pytest.mark.parametrize("backend", ["staged", "safetensors"])
 def test_consumed_original_retains_payload_read_and_own_digest_check(
-    tmp_path, monkeypatch, mode, corrupt, backend,
+    source_case, monkeypatch, mode, corrupt, backend,
 ):
-    qname, tensors, row = fixture(tmp_path)
-    source_name = qname + ".weight"
+    root, expected, row = source_case
     arms = ["null", "a8_w"] if mode == "null" else ["a8_w"]
     if mode == "SOURCE":
         row["a8_format"] = "SOURCE"
@@ -88,7 +112,7 @@ def test_consumed_original_retains_payload_read_and_own_digest_check(
         row["kind"] = mode
         arms = ["a8_routed_only_w", "a8_w"]
     rows = {0: [row]}
-    reads = readset.SourceReads(tmp_path, arms, rows)
+    reads = readset.SourceReads(root, arms, rows)
     assert not reads.omitted
     payload_reads, hashes = [], []
     original_open = readset.safe_open
@@ -114,13 +138,13 @@ def test_consumed_original_retains_payload_read_and_own_digest_check(
     monkeypatch.setattr(residency, "staged_range", staged_payload)
     monkeypatch.setattr(readset, "safe_open", observed_open)
     monkeypatch.setattr(evaluator, "bytes_sha256hex", observed_hash)
-    with reads.open(str(tmp_path / "model.safetensors"), framework="pt") as handle:
-        source = handle.get_tensor(source_name)
-    assert torch.equal(source, tensors[source_name])
+    with reads.open(str(root / "model.safetensors"), framework="pt") as handle:
+        source = handle.get_tensor(SOURCE_NAME)
+    assert torch.equal(source, expected)
     assert len(payload_reads) == 1
-    assert reads.stats["source_bytes"] == tensors[source_name].numel() * 2
+    assert reads.stats["source_bytes"] == expected.numel() * 2
     if corrupt:
-        source.add_(1)
+        source = source.add(1)
     plan, _ = evaluator.plan_arms(arms, rows)
     installer = evaluator.MultiInstaller(None, arms, rows, plan, {"a8": "/"}, None, 1)
     try:
@@ -129,7 +153,7 @@ def test_consumed_original_retains_payload_read_and_own_digest_check(
                 installer.source_gate(0, [source])
         else:
             assert installer.source_gate(0, [source])["source_hashes"] == 1
-        assert hashes == [tensors[source_name].numel() * 2]
+        assert hashes == [expected.numel() * 2]
         assert installer.hash.submitted == 1
     finally:
         installer.hash.close()

@@ -67,20 +67,20 @@ def _run_driver(monkeypatch, capsys, *, expose_torch, iperf_available):
         # Isolate the independent bandwidth receive issue from the missing
         # local torch binding. No production initialization result is forged.
         monkeypatch.setattr(tool, "torch", torch, raising=False)
-    real_run, real_popen = subprocess.run, subprocess.Popen
+    monkeypatch.setattr(tool, "_git_sha", lambda: "a" * 7)
+    monkeypatch.setattr(tool, "time", SimpleNamespace(
+        perf_counter_ns=tool.time.perf_counter_ns, sleep=lambda _seconds: None))
     servers = []
 
-    def run(argv, *args, **kwargs):
-        if argv == ["which", "iperf3"]:
-            return subprocess.CompletedProcess(argv, 0 if iperf_available else 1)
-        return real_run(argv, *args, **kwargs)
+    def run(argv, **kwargs):
+        assert argv == ["which", "iperf3"]
+        return subprocess.CompletedProcess(argv, 0 if iperf_available else 1)
 
-    def popen(argv, *args, **kwargs):
-        if argv[:2] == ["iperf3", "-s"]:
-            server = _ServerAdapter()
-            servers.append(server)
-            return server
-        return real_popen(argv, *args, **kwargs)
+    def popen(argv, **kwargs):
+        assert argv == ["iperf3", "-s", "-1", "-p", "29518"]
+        server = _ServerAdapter()
+        servers.append(server)
+        return server
 
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(subprocess, "Popen", popen)

@@ -16,7 +16,7 @@ import json
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import save, save_file
 
 from prismaquant.layer_streaming import (
     Fp8ScaleInvMap,
@@ -28,11 +28,24 @@ from prismaquant.layer_streaming import (
 )
 
 CPU = torch.device("cpu")
+FP8_NAME = "model.layers.0.mlp.down_proj"
 
 
-def _write_fp8_checkpoint(tmp_path, *, weight, scale_inv, block_size,
-                          name="model.layers.0.mlp.down_proj"):
-    """Minimal single-shard fp8 checkpoint with a block scale sibling."""
+def _fp8_codes(rows, columns):
+    generator = torch.Generator().manual_seed(0)
+    return torch.randn(rows, columns, generator=generator).to(torch.float8_e4m3fn)
+
+
+def _fp8_shard(weight, scale_inv):
+    return save({FP8_NAME + ".weight": weight, FP8_NAME + ".weight_scale_inv": scale_inv})
+
+
+@pytest.fixture(scope="module")
+def fp8_shard():
+    return _fp8_shard(_fp8_codes(128, 128), torch.ones(1, 1))
+
+
+def _write_fp8_checkpoint(tmp_path, shard, *, block_size):
     cfg = {"model_type": "toy", "architectures": ["ToyForCausalLM"]}
     if block_size != "omit-config-key":
         cfg["quantization_config"] = {
@@ -40,11 +53,7 @@ def _write_fp8_checkpoint(tmp_path, *, weight, scale_inv, block_size,
             "weight_block_size": block_size,
         }
     (tmp_path / "config.json").write_text(json.dumps(cfg))
-    tensors = {f"{name}.weight": weight}
-    if scale_inv is not None:
-        tensors[f"{name}.weight_scale_inv"] = scale_inv
-    save_file(tensors, str(tmp_path / "model.safetensors"))
-    return name
+    (tmp_path / "model.safetensors").write_bytes(shard)
 
 
 # ---------------------------------------------------------------------------
@@ -52,7 +61,7 @@ def _write_fp8_checkpoint(tmp_path, *, weight, scale_inv, block_size,
 # ---------------------------------------------------------------------------
 
 def test_dequant_fp8_block_weight_rejects_transposed_scale():
-    w = torch.randn(128, 256).to(torch.float8_e4m3fn).to(torch.bfloat16)
+    w = _fp8_codes(128, 256).to(torch.bfloat16)
     good = torch.ones(1, 2)   # (out_blocks, in_blocks)
     bad = torch.ones(2, 1)    # transposed — numel-compatible
 
@@ -62,18 +71,16 @@ def test_dequant_fp8_block_weight_rejects_transposed_scale():
 
 
 def test_dequant_fp8_block_weight_rejects_scalar_scale():
-    w = torch.randn(128, 128).to(torch.float8_e4m3fn).to(torch.bfloat16)
+    w = _fp8_codes(128, 128).to(torch.bfloat16)
     with pytest.raises(ValueError, match="expected"):
         _dequant_fp8_block_weight(w, torch.tensor(2.0))
 
 
 def test_apply_fp8_dequant_inplace_rejects_transposed_scale(tmp_path):
-    w = torch.randn(128, 256).to(torch.float8_e4m3fn)
-    name = _write_fp8_checkpoint(
-        tmp_path, weight=w, scale_inv=torch.ones(2, 1),
-        block_size=[128, 128])
+    w = _fp8_codes(128, 256)
+    _write_fp8_checkpoint(tmp_path, _fp8_shard(w, torch.ones(2, 1)), block_size=[128, 128])
     fp8_map = _build_fp8_scale_inv_map(str(tmp_path))
-    out = {name + ".weight": w.to(torch.bfloat16)}
+    out = {FP8_NAME + ".weight": w.to(torch.bfloat16)}
     with pytest.raises(ValueError, match="transposed"):
         _apply_fp8_dequant_inplace(out, fp8_map, CPU)
 
@@ -83,23 +90,21 @@ def test_apply_fp8_dequant_inplace_rejects_transposed_scale(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_declared_block_size_64_dequants_correctly(tmp_path):
-    torch.manual_seed(0)
     out_dim, in_dim, blk = 128, 192, 64
-    codes = torch.randn(out_dim, in_dim).to(torch.float8_e4m3fn)
+    codes = _fp8_codes(out_dim, in_dim)
     # Power-of-two scales make the bf16 multiply exact vs the fp32
     # reference expansion.
     scale = torch.tensor(
         [[0.5, 2.0, 4.0], [1.0, 8.0, 0.25]], dtype=torch.float32)
     assert scale.shape == (out_dim // blk, in_dim // blk)
-    name = _write_fp8_checkpoint(
-        tmp_path, weight=codes, scale_inv=scale, block_size=[64, 64])
+    _write_fp8_checkpoint(tmp_path, _fp8_shard(codes, scale), block_size=[64, 64])
 
     fp8_map = _build_fp8_scale_inv_map(str(tmp_path))
     assert fp8_map.block == (64, 64)
-    assert name + ".weight" in fp8_map
+    key = FP8_NAME + ".weight"
+    assert key in fp8_map
 
     shard = str(tmp_path / "model.safetensors")
-    key = name + ".weight"
     tensors = _read_layer_to_device(
         "model.layers.0.",
         {key: shard},
@@ -122,38 +127,31 @@ def test_declared_block_size_64_dequants_correctly(tmp_path):
     # above and by the transposed test rejecting wrong grids.
 
 
-def test_fp8_checkpoint_without_declared_block_size_fails(tmp_path):
-    w = torch.randn(128, 128).to(torch.float8_e4m3fn)
-    _write_fp8_checkpoint(
-        tmp_path, weight=w, scale_inv=torch.ones(1, 1),
-        block_size="omit-config-key")
+def test_fp8_checkpoint_without_declared_block_size_fails(tmp_path, fp8_shard):
+    _write_fp8_checkpoint(tmp_path, fp8_shard, block_size="omit-config-key")
     with pytest.raises(RuntimeError, match="weight_block_size"):
         _build_fp8_scale_inv_map(str(tmp_path))
 
 
-def test_fp8_checkpoint_with_null_block_size_fails(tmp_path):
+def test_fp8_checkpoint_with_null_block_size_fails(tmp_path, fp8_shard):
     # Real case: Mistral-Medium-3.5 ships quant_method=fp8 with
     # weight_block_size: null and scalar per-tensor scales.
-    w = torch.randn(128, 128).to(torch.float8_e4m3fn)
-    _write_fp8_checkpoint(
-        tmp_path, weight=w, scale_inv=torch.ones(1, 1), block_size=None)
+    _write_fp8_checkpoint(tmp_path, fp8_shard, block_size=None)
     with pytest.raises(RuntimeError, match="weight_block_size"):
         _build_fp8_scale_inv_map(str(tmp_path))
 
 
-def test_fp8_checkpoint_with_malformed_block_size_fails(tmp_path):
-    w = torch.randn(128, 128).to(torch.float8_e4m3fn)
-    _write_fp8_checkpoint(
-        tmp_path, weight=w, scale_inv=torch.ones(1, 1),
-        block_size=[128, 128, 128])
+def test_fp8_checkpoint_with_malformed_block_size_fails(tmp_path, fp8_shard):
+    _write_fp8_checkpoint(tmp_path, fp8_shard, block_size=[128, 128, 128])
     with pytest.raises(RuntimeError, match="unsupported"):
         _build_fp8_scale_inv_map(str(tmp_path))
 
 
 def test_bf16_checkpoint_yields_empty_map_without_config_demands(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "toy"}))
+    generator = torch.Generator().manual_seed(0)
     save_file(
-        {"model.layers.0.proj.weight": torch.randn(8, 8, dtype=torch.bfloat16)},
+        {"model.layers.0.proj.weight": torch.randn(8, 8, dtype=torch.bfloat16, generator=generator)},
         str(tmp_path / "model.safetensors"),
     )
     fp8_map = _build_fp8_scale_inv_map(str(tmp_path))
@@ -169,7 +167,7 @@ def _unmapped_fp8_dir(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "toy"}))
     key = "model.layers.0.proj.weight"
     save_file(
-        {key: torch.randn(8, 8).to(torch.float8_e4m3fn)},
+        {key: _fp8_codes(8, 8)},
         str(tmp_path / "model.safetensors"),
     )
     return key, str(tmp_path / "model.safetensors")
@@ -202,13 +200,11 @@ def test_unmapped_fp8_tensor_escape_env_allows_raw_cast(tmp_path, monkeypatch):
     assert tensors[key].dtype == torch.bfloat16
 
 
-def test_mapped_fp8_tensor_passes_the_guard(tmp_path, monkeypatch):
+def test_mapped_fp8_tensor_passes_the_guard(tmp_path, monkeypatch, fp8_shard):
     monkeypatch.delenv("PRISMAQUANT_ALLOW_UNSCALED_FP8", raising=False)
-    w = torch.randn(128, 128).to(torch.float8_e4m3fn)
-    name = _write_fp8_checkpoint(
-        tmp_path, weight=w, scale_inv=torch.ones(1, 1), block_size=[128, 128])
+    _write_fp8_checkpoint(tmp_path, fp8_shard, block_size=[128, 128])
     fp8_map = _build_fp8_scale_inv_map(str(tmp_path))
-    key = name + ".weight"
+    key = FP8_NAME + ".weight"
     shard = str(tmp_path / "model.safetensors")
     tensors = _read_layer_to_device(
         "model.layers.0.", {key: shard}, {key: key},

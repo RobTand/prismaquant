@@ -19,9 +19,9 @@ from prismaquant.kl_measurement import (
 
 
 def test_sequence_token_nll_matches_cross_entropy():
-    torch.manual_seed(0)
-    logits = torch.randn(1, 6, 11)
-    ids = torch.randint(0, 11, (1, 6))
+    rng = torch.Generator().manual_seed(0)
+    logits = torch.randn(1, 6, 11, generator=rng)
+    ids = torch.randint(0, 11, (1, 6), generator=rng)
 
     expected = F.cross_entropy(
         logits[0, :-1, :].float(), ids[0, 1:], reduction="mean"
@@ -31,9 +31,9 @@ def test_sequence_token_nll_matches_cross_entropy():
 
 
 def test_sequence_token_nll_chunking_is_exact():
-    torch.manual_seed(1)
-    logits = torch.randn(1, 17, 23)
-    ids = torch.randint(0, 23, (1, 17))
+    rng = torch.Generator().manual_seed(1)
+    logits = torch.randn(1, 17, 23, generator=rng)
+    ids = torch.randint(0, 23, (1, 17), generator=rng)
     whole = sequence_token_nll(logits, ids, chunk=1024)
     for chunk in (1, 2, 5, 16):
         assert sequence_token_nll(logits, ids, chunk=chunk) == pytest.approx(
@@ -43,19 +43,20 @@ def test_sequence_token_nll_chunking_is_exact():
 def test_sequence_token_nll_is_none_without_a_next_token_label():
     # The last-token KL scope emits only position T-1, whose label lies outside
     # the calibration window: there is nothing to score, so report None.
-    logits = torch.randn(1, 1, 7)
-    ids = torch.randint(0, 7, (1, 8))
+    rng = torch.Generator().manual_seed(1)
+    logits = torch.randn(1, 1, 7, generator=rng)
+    ids = torch.randint(0, 7, (1, 8), generator=rng)
     assert sequence_token_nll(logits, ids) is None
     # Batched student logits are not the per-sequence contract.
-    assert sequence_token_nll(torch.randn(2, 4, 7), torch.zeros(2, 4).long()) is None
+    assert sequence_token_nll(torch.randn(2, 4, 7, generator=rng), torch.zeros(2, 4).long()) is None
 
 
 def test_quantile_matches_torch():
     values = [0.4, 0.1, 0.9, 0.2, 0.7]
     tensor = torch.tensor(values, dtype=torch.float64)
-    for q in (0.5, 0.95, 0.99, 1.0, 0.0):
-        assert _quantile(values, q) == pytest.approx(
-            float(tensor.quantile(q)), rel=1e-12)
+    quantiles = torch.tensor([0.5, 0.95, 0.99, 1.0, 0.0], dtype=tensor.dtype)
+    for q, expected in zip(quantiles.tolist(), tensor.quantile(quantiles).tolist(), strict=True):
+        assert _quantile(values, q) == pytest.approx(expected, rel=1e-12)
     assert _quantile([0.3], 0.99) == 0.3
 
 

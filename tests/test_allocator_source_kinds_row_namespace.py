@@ -1,14 +1,9 @@
-"""Live-keyed probe rows resolve to the recipe-keyed source-dtype manifest.
-
-The GLM-5.3 census allocation refused every row with
-``source_kind='unknown' has no exact source footprint owner``: the scan keyed
-kinds by recipe unit (``model.layers.N.*``) while glm5_next probe and cost
-rows are live (``model.language_model.layers.N.*``).
-"""
+"""Resolve live GLM-5.3 probe rows to recipe-keyed source dtypes."""
 from __future__ import annotations
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from prismaquant.allocator_candidates import (
     _scan_source_dtype_manifest,
@@ -22,20 +17,20 @@ LIVE_DOWN = "model.language_model.layers.0.mlp.down_proj"
 LIVE_FORGET = "model.language_model.layers.0.self_attn.forget_gate.f_a_proj"
 
 
-def _checkpoint(tmp_path) -> str:
-    from safetensors.torch import save_file
-
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory) -> str:
+    root = tmp_path_factory.mktemp("glm-source")
     save_file({
         f"{LIVE_DOWN}.weight": torch.zeros(4, 2, dtype=torch.bfloat16),
         "model.language_model.layers.0.self_attn.f_a_proj.weight":
             torch.zeros(2, 2, dtype=torch.float32),
-    }, str(tmp_path / "model.safetensors"))
-    return str(tmp_path)
+    }, str(root / "model.safetensors"))
+    return str(root)
 
 
-def test_live_glm_rows_take_their_recipe_unit_kind(tmp_path):
+def test_live_glm_rows_take_their_recipe_unit_kind(checkpoint):
     profile = Glm5NextProfile()
-    manifest = _scan_source_dtype_manifest(_checkpoint(tmp_path), profile)
+    manifest = _scan_source_dtype_manifest(checkpoint, profile)
     assert manifest == {"model.layers.0.mlp.down_proj": "bf16",
                         "model.layers.0.self_attn.f_a_proj": "f32"}
     # The allocator's former lookup: the live row has no owner and refuses.
@@ -48,9 +43,9 @@ def test_live_glm_rows_take_their_recipe_unit_kind(tmp_path):
     assert {k: resolved[k] for k in manifest} == manifest
 
 
-def test_unclassified_recipe_unit_stays_absent(tmp_path):
+def test_unclassified_recipe_unit_stays_absent(checkpoint):
     profile = Glm5NextProfile()
-    manifest = _scan_source_dtype_manifest(_checkpoint(tmp_path), profile)
+    manifest = _scan_source_dtype_manifest(checkpoint, profile)
     row = "model.language_model.layers.0.mlp.gate_proj"
     assert row not in source_kinds_in_row_namespace(manifest, [row], profile)
 

@@ -14,7 +14,6 @@ integration worker, not this file.
 import hashlib
 import json
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -22,17 +21,9 @@ import pytest
 import readset_oracles
 import torch
 
-pytestmark = pytest.mark.own_process
-
-ROOT = Path(__file__).resolve().parents[1]
-for _entry in (ROOT, ROOT / "tools"):
-    if str(_entry) not in sys.path:
-        sys.path.insert(0, str(_entry))
-
-import regenerate_joint_quanta as regen  # noqa: E402
-from prismaquant.joint_adjoint_checkpoints import exact_entry_record  # noqa: E402
-from prismaquant.joint_adjoint_checkpoints import (  # noqa: E402
-    write_adjoint_checkpoint, write_adjoint_receipt)
+from tools import regenerate_joint_quanta as regen
+from prismaquant.joint_adjoint_checkpoints import (
+    exact_entry_record, write_adjoint_checkpoint, write_adjoint_receipt)
 from prismaquant.joint_campaign_ledger import (LAYER_QUANTUM_SCHEMA)
 from prismaquant.joint_layer_quanta import (ADJOINT_CAPTURE_SCHEMA, MANIFEST_SCHEMA_V1, MANIFEST_SCHEMA_V2, adjoint_binding_fields, bind_adjoint_slice, bind_quantum_boundary_readset, build_quantum_boundary_readset, emit_quantum_boundary_readsets, quantum_boundary_read_phase_names, seal_manifest_bytes)
 from prismaquant.perturbed_x_cache import write_exact_activation_cache_entry

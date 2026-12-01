@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import json
 import pathlib
+from functools import cache
 
 import pytest
 
@@ -69,13 +70,18 @@ def contract(monkeypatch):
     monkeypatch.setattr(gate, "load_trace_contract", _contract)
 
 
+@cache
+def _fixture_bytes(path):
+    return path.read_bytes()
+
+
 def _config():
-    return json.loads((FIXTURE / "config.json").read_text())
+    return json.loads(_fixture_bytes(FIXTURE / "config.json"))
 
 
-def _traces():
-    return [(f"rank{index}", json.loads((FIXTURE / name).read_text()))
-            for index, name in enumerate(RANK_FILES)]
+def _traces(directory=FIXTURE, names=RANK_FILES):
+    return [(f"rank{index}", json.loads(_fixture_bytes(directory / name)))
+            for index, name in enumerate(names)]
 
 
 def _compare(traces, *, expected_ranks=2, platform="sm_121", config=None):
@@ -87,11 +93,10 @@ def _compare(traces, *, expected_ranks=2, platform="sm_121", config=None):
 
 def _served_moe_as_fp8(trace):
     """The routed experts served on the FP8 contract instead of NVFP4's."""
-    mutated = copy.deepcopy(trace)
-    for entry in mutated["entries"]:
+    for entry in trace["entries"]:
         if entry["kind"] == "moe":
             entry["contract"] = FP8
-    return mutated
+    return trace
 
 
 # ---------------------------------------------------------------------------
@@ -151,39 +156,34 @@ def test_one_rank_serving_another_contract_is_refused():
 
 def test_a_module_absent_from_every_token_count_is_refused():
     """A fallback or error dispatch is not counted, so the module vanishes."""
-    traces = []
-    for label, trace in _traces():
-        trace = copy.deepcopy(trace)
+    traces = _traces()
+    for _, trace in traces:
         trace["entries"] = [e for e in trace["entries"] if not e["shape"].endswith(":N4096:K1024")]
-        traces.append((label, trace))
     verdict = _compare(traces)
     assert verdict["status"] == gate.REFUSED
     assert f"TESSERA_NVFP4/dense/{NVFP4}: priced 2 module(s), served 1" in verdict["detail"]
 
 
 def test_a_module_absent_at_one_token_count_is_refused():
-    traces = []
-    for label, trace in _traces():
-        trace = copy.deepcopy(trace)
+    traces = _traces()
+    for _, trace in traces:
         trace["entries"] = [e for e in trace["entries"] if e["shape"] != "M178:N4096:K1024"]
-        traces.append((label, trace))
     verdict = _compare(traces)
     assert verdict["status"] == gate.REFUSED
     assert "differs between token counts" in verdict["detail"]
 
 
 def _compiled(trace):
-    trace = copy.deepcopy(trace)
     trace["entries"][0]["shape"] = "M*:N4096:K6144"
     return trace
 
 
 def _empty(trace):
-    return {**copy.deepcopy(trace), "entries": []}
+    return {**trace, "entries": []}
 
 
 def _other_schema(trace):
-    return {**copy.deepcopy(trace), "schema": "tessera.route_trace/0"}
+    return {**trace, "schema": "tessera.route_trace/0"}
 
 
 @pytest.mark.parametrize("damage", [
@@ -239,7 +239,7 @@ def _artifact(tmp_path, config=None):
     model_dir = tmp_path / "exported"
     model_dir.mkdir()
     if config is None:
-        (model_dir / "config.json").write_bytes((FIXTURE / "config.json").read_bytes())
+        (model_dir / "config.json").write_bytes(_fixture_bytes(FIXTURE / "config.json"))
     else:
         (model_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (model_dir / "model-00001-of-00001.safetensors").write_bytes(b"weights")
@@ -489,12 +489,8 @@ def _exact_traces(ledger=None, **header):
             for rank in range(2)]
 
 
-def _contract_parts():
-    return _contract()
-
-
 def _compare_exact(traces, *, priced=None, expected_ranks=2, platform="sm_121"):
-    executes, formats = _contract_parts()
+    executes, formats = _contract()
     return gate.compare_route_traces(
         traces, expected_ranks=expected_ranks, config=_exact_config(priced),
         platform=platform, executes_by_platform=executes, formats=formats)
@@ -502,11 +498,7 @@ def _compare_exact(traces, *, priced=None, expected_ranks=2, platform="sm_121"):
 
 def _fixture_traces(names=EXACT_RANK_FILES, *, priced=None):
     """``[(rank label, payload), ...]`` read from the producer's written trace."""
-    traces = []
-    for index, name in enumerate(names):
-        payload = json.loads((FIXTURE_509 / name).read_text())
-        traces.append((f"rank{index}", payload))
-    return traces
+    return _traces(FIXTURE_509, names)
 
 
 def _compare_fixture_509(names=EXACT_RANK_FILES, **kwargs):
@@ -516,7 +508,7 @@ def _compare_fixture_509(names=EXACT_RANK_FILES, **kwargs):
 
 def _served_owners():
     """What the m44e1 artifact prices, keyed exactly as the gate keys it."""
-    executes, formats = _contract_parts()
+    executes, formats = _contract()
     return gate.priced_histogram(
         _config(), platform="sm_121", executes_by_platform=executes,
         formats=formats)["owners"]
@@ -644,7 +636,7 @@ def test_a_module_the_serve_could_not_name_is_refused_not_counted():
                       modules=2, unnamed_modules=1, dispatches_without_prefix=1)]
     documents = [_document(entries, rank=rank) for rank in range(2)]
     traces = [(f"rank{rank}", document) for rank, document in enumerate(documents)]
-    executes, formats = _contract_parts()
+    executes, formats = _contract()
     served = gate.served_histogram(
         gate.parse_route_trace_document(documents[0], where="unnamed")[0], where="unnamed")
     assert served["histogram"] == gate.priced_histogram(
@@ -731,7 +723,7 @@ def test_ranks_that_disagree_on_the_grade_are_not_verified():
 
 def test_a_legacy_file_among_exact_ones_cannot_complete_the_identity():
     exact = _exact_traces()
-    legacy = json.loads((FIXTURE / RANK_FILES[1]).read_text())
+    legacy = json.loads(_fixture_bytes(FIXTURE / RANK_FILES[1]))
     verdict = _compare_exact([exact[0], (exact[1][0], legacy)])
     assert verdict["status"] == gate.NOT_VERIFIED
     assert "same identity" in verdict["detail"], verdict["detail"]

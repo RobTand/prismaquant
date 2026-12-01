@@ -5,12 +5,12 @@ shadowing case first proves that Python's real `PathFinder` resolves the
 unsealed addition. Comparing our own two lists to each other would only prove
 the arithmetic; it would not prove the import escape is closed.
 """
+from functools import cache
 import hashlib
 from importlib.machinery import PathFinder
 import json
 from pathlib import Path
 import py_compile
-import shutil
 import subprocess
 import sys
 
@@ -195,6 +195,12 @@ SHADOW = """def verify_source_closure(*args):
 """
 
 
+@cache
+def _experiment_source(name):
+    raw = (EXPERIMENTS / name).read_bytes()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
 def _sealed_experiment_root(tmp_path, *, listed=("pq237_joint_aura_streamed.py",
                                                  "pq237_source_closure.py")):
     """Copy the real entry point and its policy into a root, and seal them."""
@@ -202,9 +208,9 @@ def _sealed_experiment_root(tmp_path, *, listed=("pq237_joint_aura_streamed.py",
     (root / "experiments").mkdir(parents=True)
     files = {}
     for name in ("pq237_joint_aura_streamed.py", "pq237_source_closure.py"):
-        shutil.copy2(EXPERIMENTS / name, root / "experiments" / name)
+        raw, digest = _experiment_source(name)
+        (root / "experiments" / name).write_bytes(raw)
         if name in listed:
-            digest = hashlib.sha256((EXPERIMENTS / name).read_bytes()).hexdigest()
             files[f"experiments/{name}"] = digest
     manifest = tmp_path / "source.json"
     manifest.write_text(json.dumps({"files": files, "symlinks": {}}))

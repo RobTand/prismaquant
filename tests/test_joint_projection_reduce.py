@@ -5,7 +5,7 @@ import torch
 from prismaquant.kernels import joint_projection_reduce as kernel
 
 
-@pytest.fixture
+@pytest.fixture(scope='module')
 def cuda():
     if not torch.cuda.is_available():
         pytest.skip('CUDA reduction-tree qualification')

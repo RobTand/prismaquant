@@ -8,7 +8,7 @@ pytestmark = pytest.mark.usefixtures("synthetic_graph_lane")
 
 import prismaquant.release_receipts as ingest
 from prismaquant import shipcard
-from test_shipcard import _artifact, _open_card, _native_record
+from test_shipcard import _artifact, _native_record
 from test_tessera_route_trace_gate import (
     _artifact as _trace_artifact, _trace_files, _fixture_traces, contract,
 )
@@ -17,13 +17,13 @@ from graph_lane_fixtures import synthetic_graph_lane
 
 def _inputs(tmp_path):
     model = _artifact(tmp_path)
-    card = _open_card(tmp_path, model)
+    shipcard.open_shipcard(model, build={"achieved_bpp": {"value": 4.75}})
     records = tmp_path / "records"
     records.mkdir()
     window = tmp_path / "window.json"
     window.write_text(json.dumps({"schema": "prismaquant.pact_u4.arm/1",
                                  "artifact": str(model), "phases": {}, "kl": {}}))
-    return model, card, records, window
+    return model, model / shipcard.SHIPCARD_FILENAME, records, window
 
 
 def _save_record(card, records):
@@ -43,9 +43,9 @@ def test_full_producer_receipt_set_uses_unchanged_verifier(tmp_path, damage):
     complete = shipcard.load_shipcard(card)
     assert shipcard.verify(complete, model_dir=model) == []
     for slot, record in complete["slots"].items():
-        if record is not None:
+        if record is not None and slot != "gold.kl":
             (records / f"{slot}.json").write_text(json.dumps(record))
-    gold = json.loads((records / "gold.kl.json").read_text())
+    gold = complete["slots"]["gold.kl"]
     if damage == "spec_unknown":
         gold["spec_decode_detected"] = None
     elif damage == "fingerprint":

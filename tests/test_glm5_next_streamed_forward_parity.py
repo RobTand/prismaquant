@@ -299,28 +299,16 @@ def test_stream_hooks_refuse_a_wrong_rank(tiny_model):
 _LONG_SEQLEN = 1024
 
 
-def _divergence_by_octave(streamed, reference):
-    """Max absolute logit divergence per context octave."""
-    difference = (streamed - reference).abs().amax(dim=-1).amax(dim=0)
-    profile, first, length = [], 0, 1
+def _format_divergence(difference):
+    """Report the maximum logit divergence per context octave."""
+    difference = difference.amax(dim=(0, 2))
+    lines = ["  context        max|dlogit|"]
+    first, length = 0, 1
     while first < difference.numel():
         last = min(first + length, difference.numel())
-        profile.append({
-            "context_first": first + 1,
-            "context_last": last,
-            "max_abs_divergence": float(difference[first:last].max().item()),
-        })
+        worst = float(difference[first:last].max())
+        lines.append(f"  {first + 1:>5d}-{last:<5d} {worst:>15.3e}")
         first, length = last, length * 2
-    return profile
-
-
-def _format_divergence(profile):
-    lines = ["  context        max|dlogit|"]
-    for block in profile:
-        lines.append(
-            f"  {block['context_first']:>5d}-{block['context_last']:<5d} "
-            f"{block['max_abs_divergence']:>15.3e}"
-        )
     return "\n".join(lines)
 
 
@@ -339,7 +327,7 @@ def _long_parity(model, seqlen=_LONG_SEQLEN):
         # cache, so this also makes the two sides more alike, not less.
         reference = model(input_ids=ids, use_cache=False).logits
         streamed = _streamed_runner(model)(ids).logits
-    return streamed, reference, _divergence_by_octave(streamed, reference)
+    return streamed, reference
 
 
 def test_streamed_logits_match_upstream_at_long_sequence(tiny_model):
@@ -350,15 +338,16 @@ def test_streamed_logits_match_upstream_at_long_sequence(tiny_model):
         "sparsifies and the test proves nothing about long range"
     )
 
-    streamed, reference, profile = _long_parity(tiny_model)
+    streamed, reference = _long_parity(tiny_model)
 
     assert streamed.shape == reference.shape
     assert torch.isfinite(streamed).all()
-    worst = max(block["max_abs_divergence"] for block in profile)
+    difference = (streamed - reference).abs()
+    worst = float(difference.amax())
     assert worst < 1e-3, (
         f"streamed/upstream logits diverge by {worst:.3e} at "
         f"{_LONG_SEQLEN} tokens; divergence by context octave:\n"
-        + _format_divergence(profile)
+        + _format_divergence(difference)
     )
 
 
@@ -387,9 +376,11 @@ def test_long_sequence_parity_per_layer_type(layer_types, mlp_layer_types):
     config.text_config.indexer_types = ["full", "full"]
     model = _build_model(config)
 
-    streamed, reference, profile = _long_parity(model)
-    worst = max(block["max_abs_divergence"] for block in profile)
+    streamed, reference = _long_parity(model)
+    difference = (streamed - reference).abs()
+    worst = float(difference.amax())
     assert worst < 1e-3, (
         f"{layer_types[0]} diverges by {worst:.3e} at {_LONG_SEQLEN} "
-        f"tokens; divergence by context octave:\n" + _format_divergence(profile)
+        f"tokens; divergence by context octave:\n"
+        + _format_divergence(difference)
     )

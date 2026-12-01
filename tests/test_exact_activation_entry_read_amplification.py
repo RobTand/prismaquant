@@ -17,6 +17,7 @@ import json
 import os
 import stat
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
@@ -144,9 +145,10 @@ def _prefetch(references, *, session: str = SESSION, release_file_pages: bool = 
         release_file_pages=release_file_pages)
 
 
-def _warm(directory: Path) -> None:
+@pytest.fixture(scope="module")
+def warm_exact_reader(tmp_path_factory) -> None:
     """Pay the one-off import/lazy-init read cost before any measurement."""
-    ref = _write(directory, "warm", torch.zeros(4, 8))
+    ref = _write(tmp_path_factory.mktemp("warm-exact-reader"), "warm", torch.zeros(4, 8))
     with _prefetch([ref]) as window:
         window.get(ref)
 
@@ -197,9 +199,8 @@ def test_exact_reference_follows_writer_fsyncs(tmp_path, monkeypatch):
     assert hashlib.sha256(Path(ref.path).read_bytes()).hexdigest() == ref.sha256
 
 
-def test_write_hashes_the_serialized_bytes_without_rereading_the_entry(tmp_path):
+def test_write_hashes_the_serialized_bytes_without_rereading_the_entry(tmp_path, warm_exact_reader):
     """The writer must not read the file it just published (#735, write leg)."""
-    _warm(tmp_path)
     tensor = torch.randn(1024, 1024)  # 4 MiB, far above any bookkeeping noise
     before = _rchar()
     ref = _write(tmp_path, "boundary-write", tensor)
@@ -209,9 +210,8 @@ def test_write_hashes_the_serialized_bytes_without_rereading_the_entry(tmp_path)
         f"write re-read {read_bytes} bytes of a {ref.file_bytes}-byte entry")
 
 
-def test_prefetch_reads_each_entry_once(tmp_path):
+def test_prefetch_reads_each_entry_once(tmp_path, warm_exact_reader):
     """Hashing and deserializing must share one pass (#735, prefetch leg)."""
-    _warm(tmp_path)
     tensor = torch.randn(1024, 1024)
     ref = _write(tmp_path, "boundary-prefetch", tensor)
     before = _rchar()
@@ -285,9 +285,7 @@ def test_prefetch_refuses_a_same_size_content_change(tmp_path):
 
 def test_prefetch_refuses_a_receipt_whose_digest_disagrees(tmp_path):
     ref = _write(tmp_path, "receipt-digest", torch.randn(32, 32))
-    bad = ExactActivationReference(ref.path, ref.name, ref.metadata_json, ref.shape,
-                                   ref.dtype, ref.tensor_bytes, ref.file_bytes,
-                                   "0" * 64)
+    bad = replace(ref, writer_file_identity=None, sha256="0" * 64)
     with pytest.raises(RuntimeError, match="checksum changed"):
         with _prefetch([bad]):
             pytest.fail("mismatched receipt exposed as ready")
@@ -301,12 +299,9 @@ def test_prefetch_refuses_a_receipt_whose_digest_disagrees(tmp_path):
 ])
 def test_prefetch_refuses_a_payload_that_differs_from_its_receipt(tmp_path, field, value):
     ref = _write(tmp_path, "payload", torch.randn(16, 16))
-    fields = dict(path=ref.path, name=ref.name, metadata_json=ref.metadata_json,
-                  shape=ref.shape, dtype=ref.dtype, tensor_bytes=ref.tensor_bytes,
-                  file_bytes=ref.file_bytes, sha256=ref.sha256)
-    fields[field] = value
+    bad = replace(ref, writer_file_identity=None, **{field: value})
     with pytest.raises(RuntimeError, match="differs from its receipt"):
-        with _prefetch([ExactActivationReference(**fields)]):
+        with _prefetch([bad]):
             pytest.fail("receipt/payload disagreement exposed as ready")
 
 
@@ -323,14 +318,13 @@ def test_prefetch_refuses_a_metadata_rewrite(tmp_path):
     metadata = json.loads(ref.metadata_json)
     metadata["identity"]["slot"] = "elsewhere"
     payload["exact"] = metadata
-    Path(ref.path).unlink()
-    torch.save(payload, ref.path)
-    fields = dict(path=ref.path, name=ref.name, metadata_json=ref.metadata_json,
-                  shape=ref.shape, dtype=ref.dtype, tensor_bytes=ref.tensor_bytes,
-                  file_bytes=Path(ref.path).lstat().st_size, sha256=hashlib.sha256(
-                      Path(ref.path).read_bytes()).hexdigest())
+    path = Path(ref.path)
+    path.unlink()
+    torch.save(payload, path)
+    bad = replace(ref, writer_file_identity=None, file_bytes=path.lstat().st_size,
+                  sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     with pytest.raises(RuntimeError, match="differs from its receipt"):
-        with _prefetch([ExactActivationReference(**fields)]):
+        with _prefetch([bad]):
             pytest.fail("rewritten metadata exposed as ready")
 
 

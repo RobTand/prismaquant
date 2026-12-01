@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -39,25 +40,24 @@ _BOTH_SHARDED = {"row": "sharded", "column": "sharded"}
 _COLUMN_CUT_REFUSED = {"row": "refused", "column": "sharded"}
 
 
-def _axis_contract(monkeypatch, axes, *, max_world_size=8):
+def _axis_contract(monkeypatch, axes):
     """A typed loader-policy fixture with no native route population."""
-    from dataclasses import replace
-    payload = json.loads(trc.installed_runtime_snapshot().raw)
-    reference = trc._parse(payload, commit="owned", sha="owned", path="owned")
+    snapshot = trc.installed_runtime_snapshot()
+    reference = trc._cached_contract_bytes(snapshot.raw, "owned", "owned")
     contract = replace(
         reference, reader_rate_range={}, attested_rungs={}, cells=(),
         lane_schema="tessera.lane-eligibility.v4",
-        max_world_size={family: max_world_size for family in axes},
+        max_world_size=dict.fromkeys(axes, 8),
         loader_axes=axes)
     monkeypatch.setattr(tm, "tessera_runtime_contract", lambda: contract)
-    return contract
 
 
 def _rungs(family, *, tp_degree, parallel_kind):
+    families = [spec for spec in tm.menu_families() if spec.name in {E2M1, FP8}]
     return [
         rung
         for rung in tm.expand_tessera_menu(
-            SHAPE, mode=tm.MENU_RESEARCH,
+            SHAPE, mode=tm.MENU_RESEARCH, families=families,
             tp_degree=tp_degree, parallel_kind=parallel_kind)
         if rung.family == family
     ]
@@ -338,9 +338,10 @@ def test_the_axis_leg_does_not_wait_for_the_attestation_leg(monkeypatch):
     _axis_contract(monkeypatch, {E2M1: _COLUMN_CUT_REFUSED})
     attested, why = tm.tessera_tp_world_attested(E2M1, 2)
     assert attested, why
+    rung = _first_rung(E2M1)
     for require in (False, True):
         legal, reason = tm.tessera_tp_legal(
-            E2M1, _first_rung(E2M1), SHAPE, tp_degree=2,
+            E2M1, rung, SHAPE, tp_degree=2,
             parallel_kind=tm.PARALLEL_COLUMN,
             require_attested_world=require)
         assert not legal

@@ -72,9 +72,10 @@ def test_packet_rungs_are_producer_legal_without_holes():
 
     packet = _packet()
     shapes = domain.GLM53_LINEAR_SHAPES
+    domains = {family: domain.legal_rates(family, shapes) for family in packet["unique_rates"]}
     seen: dict[str, set[int]] = {}
     for row in packet["requested_rows"]:
-        legal, holes = domain.legal_rates(row["family"], shapes)
+        legal, holes = domains[row["family"]]
         assert row["producer_legal"] is True
         assert row["rate"] in set(legal)
         assert holes.get(row["rate"], ()) == ()

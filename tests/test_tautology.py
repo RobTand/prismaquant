@@ -1,14 +1,19 @@
 import json
+import os
 from pathlib import Path
+import runpy
+import shutil
 import subprocess
 import sys
 import textwrap
+from xml.etree import ElementTree
 
 import pytest
 
-from tests import test_no_tautological_tests as guard
-
-Finding, main, scan = (guard.tautology[name] for name in ("Finding", "main", "scan"))
+ROOT = Path(__file__).resolve().parents[1]
+DETECTOR = Path("prismaquant/vendored/tautology.py")
+detector = runpy.run_path(str(ROOT / DETECTOR))
+Finding, main, scan = (detector[name] for name in ("Finding", "main", "scan"))
 
 
 @pytest.mark.parametrize(
@@ -94,12 +99,11 @@ def test_cli_reports_every_finding_and_clean_exit(tmp_path, capsys):
 
 
 def test_vendored_guard_runs_with_isolated_standard_library_python(tmp_path):
-    detector = Path(__file__).resolve().parents[1] / "prismaquant/vendored/tautology.py"
     (tmp_path / "test_sample.py").write_text(
         "def test_sample():\n    self.assertEqual(actual, actual)\n", encoding="utf-8"
     )
     result = subprocess.run(
-        [sys.executable, "-I", "-S", "-B", str(detector), str(tmp_path)],
+        [sys.executable, "-I", "-S", "-B", str(ROOT / DETECTOR), str(tmp_path)],
         cwd=tmp_path, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 1, result.stderr
@@ -109,7 +113,7 @@ def test_vendored_guard_runs_with_isolated_standard_library_python(tmp_path):
     assert json.loads(result.stderr) == {"total": 1}
 
 
-def test_repository_guard_reports_all_planted_findings(tmp_path, monkeypatch):
+def test_repository_guard_reports_all_planted_findings(tmp_path):
     tests = tmp_path / "tests"
     tests.mkdir()
     (tests / "test_planted.py").write_text(
@@ -127,11 +131,21 @@ def test_repository_guard_reports_all_planted_findings(tmp_path, monkeypatch):
     (archive / "test_historical.py").write_text(
         "def test_historical():\n    assert True\n", encoding="utf-8"
     )
-    monkeypatch.setattr(guard, "__file__", str(tests / "test_no_tautological_tests.py"))
-    with pytest.raises(AssertionError) as failure:
-        guard.test_no_tautological_tests()
-    assert str(failure.value) == (
-        "archive/test_historical.py:2: test_historical: constant\n"
+    guard = Path("tests/test_no_tautological_tests.py")
+    (tmp_path / DETECTOR).parent.mkdir(parents=True)
+    for path in (guard, DETECTOR):
+        shutil.copyfile(ROOT / path, tmp_path / path)
+    junit = tmp_path / "guard.xml"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "--noconftest", f"--junitxml={junit}", str(guard)],
+        cwd=tmp_path, env=dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTEST_ADDOPTS=""),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    failure = ElementTree.parse(junit).find(".//testcase/failure")
+    assert failure is not None
+    assert failure.attrib["message"] == (
+        "AssertionError: archive/test_historical.py:2: test_historical: constant\n"
         "tests/test_planted.py:2: test_planted: self_compare\n"
         "tests/test_planted.py:3: test_planted: constant\n"
         "tests/test_planted.py:6: test_planted: swallowed"

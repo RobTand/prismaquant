@@ -24,6 +24,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import pickle
 import sys
 import types
 from pathlib import Path
@@ -244,9 +245,8 @@ def test_coordinator_collects_once_and_cleans_up_on_all_exit_paths(monkeypatch, 
     assert not model.mlp._forward_hooks and not model.mlp._forward_pre_hooks
 
 
-def _route(rank, count):
-    return {"rank": rank, "exl3_source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-            "exl3": {"tp_rank": rank, "tp_size": 2, "prefill_layer_calls": count}}
+def _native_producer():
+    return {"gold_source": {"schema": "test-native-producer"}}
 
 
 def _report_args(driver, monkeypatch, tmp_path, varying=False):
@@ -269,12 +269,30 @@ def _report_args(driver, monkeypatch, tmp_path, varying=False):
         finally:
             driver.remove_replay(model)
     runtime = json.loads((ROOT / "tests/fixtures/glm_tr3_runtime/qualified-runtime.json").read_text())["runtime_binding"]
-    monkeypatch.setattr(served, "producer_identity", lambda: {"gold_source": {"schema": "test-native-producer"}})
+    monkeypatch.setattr(served, "producer_identity", _native_producer)
     runtime["producer_identity"] = driver.producer_identity()
+    digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+    def routes(count):
+        return [{"rank": rank, "exl3_source_sha256": digest,
+                 "exl3": {"tp_rank": rank, "tp_size": 2, "prefill_layer_calls": count}}
+                for rank in range(2)]
+
     return dict(reports=reports, runtime_binding=runtime,
-                diagnostics_before=[_route(rank, 3) for rank in range(2)],
-                diagnostics_after=[_route(rank, 4) for rank in range(2)],
+                diagnostics_before=routes(3), diagnostics_after=routes(4),
                 world_size=2, window_id="w0", **OPTIONS)
+
+
+@pytest.fixture(scope="module")
+def stable_report_bytes(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as patch:
+        return pickle.dumps(_report_args(_driver(), patch, tmp_path_factory.mktemp("stable-replay")))
+
+
+@pytest.fixture
+def report_args(monkeypatch, stable_report_bytes):
+    monkeypatch.setattr(served, "producer_identity", _native_producer)
+    return pickle.loads(stable_report_bytes)
 
 
 @pytest.mark.parametrize("varying", [False, True])
@@ -317,9 +335,9 @@ DEFECTS = [
 
 
 @pytest.mark.parametrize("defect", DEFECTS)
-def test_report_rejects_incomplete_unattributable_or_mutated_evidence(monkeypatch, tmp_path, defect):
+def test_report_rejects_incomplete_unattributable_or_mutated_evidence(report_args, defect):
     driver = _driver()
-    kwargs = _report_args(driver, monkeypatch, tmp_path)
+    kwargs = report_args
     report = kwargs["reports"][0]
     replay = report["replay"]
     before, after = kwargs["diagnostics_before"][0], kwargs["diagnostics_after"][0]
@@ -445,9 +463,9 @@ def test_default_scoring_remains_uninstrumented_and_diagnostics_cannot_qualify(m
     "unavailable-engine", "unavailable-workers", "unavailable-capture",
     "unavailable-kwargs", "unavailable-layout", "route-loaded-source-mismatch",
 ])
-def test_report_rejects_unbound_runtime_identity(monkeypatch, tmp_path, defect):
+def test_report_rejects_unbound_runtime_identity(report_args, defect):
     driver = _driver()
-    kwargs = _report_args(driver, monkeypatch, tmp_path)
+    kwargs = report_args
     runtime = kwargs["runtime_binding"]
     if defect == "unrelated-producer-digest":
         runtime["producer_identity"] = {"unrelated": "a" * 64}
@@ -475,9 +493,9 @@ def test_report_rejects_unbound_runtime_identity(monkeypatch, tmp_path, defect):
     "argument-list", "original-list", "replays-none", "replay-entry-none",
     "comparison-list",
 ])
-def test_malformed_worker_evidence_returns_invalid_strict_json(monkeypatch, tmp_path, defect):
+def test_malformed_worker_evidence_returns_invalid_strict_json(report_args, defect):
     driver = _driver()
-    kwargs = _report_args(driver, monkeypatch, tmp_path)
+    kwargs = report_args
     report = kwargs["reports"][0]
     replay = report["replay"]
     if defect == "runtime-none":
@@ -526,9 +544,9 @@ def test_producer_identity_covers_native_owner_and_diagnostic_sources(monkeypatc
     "request-prefix-caching", "request-nonfinite-memory", "coordinator-prefix-caching",
     "missing-initial-destination", "wrong-replay-destination-seed",
 ])
-def test_report_validates_bound_checkpoint_runtime_and_replay_seed(monkeypatch, tmp_path, defect):
+def test_report_validates_bound_checkpoint_runtime_and_replay_seed(report_args, defect):
     driver = _driver()
-    kwargs = _report_args(driver, monkeypatch, tmp_path)
+    kwargs = report_args
     runtime = kwargs["runtime_binding"]
     if defect == "candidate-roster-mutation":
         runtime["candidate_identity"]["shards"][0]["sha256"] = "a" * 64
@@ -564,9 +582,9 @@ def test_report_validates_bound_checkpoint_runtime_and_replay_seed(monkeypatch, 
     json.dumps(result, allow_nan=False)
 
 
-def test_report_accepts_recorded_compilation_through_native_contract(monkeypatch, tmp_path):
+def test_report_accepts_recorded_compilation_through_native_contract(report_args):
     driver = _driver()
-    kwargs = _report_args(driver, monkeypatch, tmp_path)
+    kwargs = report_args
     runtime = kwargs["runtime_binding"]
     compilation = {"mode": "NONE", "cudagraph_mode": "PIECEWISE", "cudagraph_capture_sizes": [1]}
     runtime["execution_mode"] = "compiled"

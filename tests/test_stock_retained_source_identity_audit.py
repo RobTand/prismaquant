@@ -17,11 +17,11 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from prismaquant import glm53_stock_reprice as stock
+from prismaquant.streaming_model import load_resident_source_model
 from prismaquant.streamed_model_identity import build_source_model_binding
 from tests.native_source_contract_fixtures import (
-    _source, _actual_streamed_identity, _expert_payload, _harvest,
+    _source, _actual_streamed_identity, _expert_payload, _harvest, producer_cpu_guard,
 )
-from tests.test_resident_source_decode_audit import _cpu_guard, _load
 
 
 CASES = ["unmarked", "legacy-v1", "same-source-v2", "foreign-source-v2",
@@ -31,7 +31,11 @@ CASES = ["unmarked", "legacy-v1", "same-source-v2", "foreign-source-v2",
 
 
 def _actual_resident_binding(source, tmp_path, monkeypatch):
-    model = _load(source, tmp_path, _cpu_guard(tmp_path, monkeypatch))
+    model = load_resident_source_model(
+        str(source), device=torch.device("cpu"), dtype=torch.bfloat16,
+        offload_folder=str(tmp_path / "offload"),
+        resource_check=producer_cpu_guard(tmp_path, monkeypatch).check,
+        attn_implementation="eager")
     witness = model._prismaquant_resident_source_initialization
     assert witness["status"] == "completed"
     weights = dict(model.named_parameters())

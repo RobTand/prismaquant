@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-import duplication_inventory as inventory
+with pytest.MonkeyPatch.context() as imports:
+    imports.setattr(sys, "path", sys.path.copy())
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    import duplication_inventory as inventory
 
 
 BODY = """    total = 0
@@ -22,9 +25,10 @@ BODY = """    total = 0
 """
 
 
-@pytest.fixture
-def repository(tmp_path):
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+@pytest.fixture(scope="module")
+def repository_seed(tmp_path_factory):
+    root = tmp_path_factory.mktemp("duplication-repository")
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
     files = {
         "prismaquant/a.py": "def first(items):\n" + BODY,
         "tools/b.py": "def first(items):\n" + BODY,
@@ -36,15 +40,21 @@ def repository(tmp_path):
         "docs/policy.md": "# Policy\n",
     }
     for name, content in files.items():
-        path = tmp_path / name
+        path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
-    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=Test",
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=Test",
                     "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
                     "commit", "-qm", "fixture"], check=True)
-    (tmp_path / "untracked.py").write_text("untracked bytes", encoding="utf-8")
-    return tmp_path, files
+    (root / "untracked.py").write_text("untracked bytes", encoding="utf-8")
+    return root, tuple(files)
+
+
+@pytest.fixture
+def repository(tmp_path, repository_seed):
+    seed, files = repository_seed
+    return shutil.copytree(seed, tmp_path, dirs_exist_ok=True), files
 
 
 def test_report_accounts_for_tracked_paths_and_finds_omitted_candidates(repository):

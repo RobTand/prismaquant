@@ -1,7 +1,9 @@
 """A native split producer prewrites and publishes only its whole-group range."""
 import pytest
+import torch
 from produced_native_fixtures import owner
-from test_stage_a_produced_boundary_chain import GROUP_SIZE as GROUP, write_group, read_group
+
+GROUP = 4
 
 
 def _owner(tmp_path, monkeypatch, batch_range):
@@ -14,8 +16,11 @@ def _owner(tmp_path, monkeypatch, batch_range):
 def test_a_ranged_owner_never_prewrites_the_next_ranges_group(tmp_path, monkeypatch):
     storage, pub = _owner(tmp_path, monkeypatch, (GROUP, 2 * GROUP))
     with storage:
-        refs = write_group(storage, first=GROUP)
-        read_group(storage, refs, first=GROUP)
+        refs = [storage.write(torch.arange(8, dtype=torch.float32) + batch,
+            batch_index=batch, boundary_index=0) for batch in range(GROUP, 2 * GROUP)]
+        with storage.prefetch(refs) as window:
+            for batch, ref in enumerate(refs, GROUP):
+                assert torch.equal(storage.get(window, ref), torch.arange(8, dtype=torch.float32) + batch)
     assert [key[3] for key in storage._produced_groups] == [1]
     assert len(pub._prewrites) == len(pub._groups) == 1
     assert len(next(iter(storage._produced_groups.values()))['references']) == GROUP
@@ -25,7 +30,8 @@ def test_a_ranged_owner_refuses_an_entry_outside_its_range(tmp_path, monkeypatch
     storage, pub = _owner(tmp_path, monkeypatch, (GROUP, 2 * GROUP))
     with storage:
         with pytest.raises(RuntimeError, match='outside.*produced range'):
-            write_group(storage, count=1, first=2 * GROUP)
+            storage.write(torch.arange(8, dtype=torch.float32) + 2 * GROUP,
+                batch_index=2 * GROUP, boundary_index=0)
     assert not storage._produced_groups and not pub._prewrites
 
 

@@ -4,11 +4,12 @@ from __future__ import annotations
 import json
 import pickle
 import shutil
+from functools import cache
 from pathlib import Path
 
 import pytest
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file, save, save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from prismaquant import build_production_cache as builder
@@ -16,62 +17,80 @@ from prismaquant import export_native_compressed as exporter
 from prismaquant import model_profiles
 from prismaquant import validate_assignments_kl as validator
 from prismaquant.model_profiles import DefaultProfile
-from test_production_weight_cache import _TinyChain
 
 
-class _ReachedNativePacker(Exception):
-    pass
+class _TinyChain(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed = torch.nn.Embedding(4, 32, device="meta")
+        self.l1 = torch.nn.Linear(32, 32, bias=False, device="meta")
+        self.l2 = torch.nn.Linear(32, 32, bias=False, device="meta")
+
+    def forward(self, input_ids, use_cache=False):
+        return self.l2(self.l1(self.embed(input_ids)))
 
 
 CASES = ("unchanged", "relocated", "changed_weights", "changed_config", "dtype_mismatch", "missing_binding", "hf_id")
 
 
-class _ReachedValidatedSource(Exception):
+class _ReachedAttachment(Exception):
     pass
 
 
-def _check_independent_attachment(tmp_path, monkeypatch, case, *, validation):
-    source = _TinyChain().eval()
-    model_dir = tmp_path / "model"
-    model_dir.mkdir()
-    config = model_dir / "config.json"
-    config.write_text(json.dumps({"model_type": "test", "hidden_size": 32}))
-    checkpoint = model_dir / "model.safetensors"
-    save_file(source.state_dict(), str(checkpoint))
-    assignment = tmp_path / "layer_config.json"
-    assignment.write_text(json.dumps({"l1": "FP8_E4M3"}))
-    calibration = torch.tensor([[0, 1]], dtype=torch.long)
-
+def _build(directory, model_dir, assignment, dtype):
     def load_model(path, **kwargs):
         model = _TinyChain().eval()
-        model.load_state_dict(load_file(str(Path(path) / "model.safetensors")))
+        model.load_state_dict(load_file(str(Path(path) / "model.safetensors")), assign=True)
         return model.to(dtype=kwargs["torch_dtype"])
 
-    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: object())
-    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", load_model)
-    monkeypatch.setattr(builder, "detect_profile_with_warning", lambda *args, **kwargs: DefaultProfile())
-    monkeypatch.setattr(builder, "require_cuda_hot_path", lambda *args: torch.device("cpu"))
-    monkeypatch.setattr(builder, "_load_cache_calibration", lambda *args: calibration)
-    monkeypatch.setattr(model_profiles, "detect_profile", lambda *args, **kwargs: DefaultProfile())
-    monkeypatch.setattr(exporter, "_CACHED_ACTIVATIONS", None)
-    monkeypatch.setattr(exporter, "_PRODUCTION_WEIGHT_CACHE", None)
-    monkeypatch.setattr(exporter, "_ALLOCATOR_TARGET_PROFILE", "research")
-    monkeypatch.setenv("PRISMAQUANT_TARGET_PROFILE", "research")
-
-    def build(directory):
-        directory.mkdir()
-        output = directory / "cache.pkl"
+    output = directory / "cache.pkl"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: object())
+        patch.setattr(AutoModelForCausalLM, "from_pretrained", load_model)
+        patch.setattr(builder, "detect_profile_with_warning", lambda *args, **kwargs: DefaultProfile())
+        patch.setattr(builder, "require_cuda_hot_path", lambda *args: torch.device("cpu"))
+        patch.setattr(builder, "_load_cache_calibration", lambda *args: torch.tensor([[0, 1]]))
+        patch.setattr(model_profiles, "detect_profile", lambda *args, **kwargs: DefaultProfile())
         assert builder.main([
             "--model", str(model_dir), "--output", str(output),
             "--cache-dir", str(directory / "weights"),
             "--render-scope", "assignment", "--render-layer-config", str(assignment),
-            "--formats", "FP8_E4M3", "--enable", "none",
-            "--dtype", "fp16" if case == "dtype_mismatch" else "bf16",
-            "--max-act-rows", "8",
+            "--formats", "FP8_E4M3", "--enable", "none", "--dtype", dtype, "--max-act-rows", "8",
         ]) == 0
-        return output
+    return output
 
-    produced = build(tmp_path / "produced")
+
+@pytest.fixture(scope="module")
+def cache_source(tmp_path_factory):
+    root = tmp_path_factory.mktemp("cache-source")
+    model_dir = root / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({"model_type": "test", "hidden_size": 32}))
+    embed = torch.zeros(4, 32)
+    embed[0, 0], embed[1, 1] = 1, 2
+    save_file({"embed.weight": embed, "l1.weight": torch.eye(32), "l2.weight": torch.ones(32, 32)},
+              str(model_dir / "model.safetensors"))
+    assignment = root / "layer_config.json"
+    assignment.write_text(json.dumps({"l1": "FP8_E4M3"}))
+
+    @cache
+    def produced(dtype):
+        return _build(root / dtype, model_dir, assignment, dtype)
+
+    return model_dir, assignment, produced
+
+
+def _check_independent_attachment(tmp_path, monkeypatch, case, cache_source, *, validation):
+    model_dir, assignment, producer = cache_source
+    monkeypatch.setattr(exporter, "_CACHED_ACTIVATIONS", None)
+    monkeypatch.setattr(exporter, "_PRODUCTION_WEIGHT_CACHE", None)
+    monkeypatch.setattr(exporter, "_ALLOCATOR_TARGET_PROFILE", "research")
+    monkeypatch.setenv("PRISMAQUANT_TARGET_PROFILE", "research")
+    if case in {"changed_weights", "changed_config"}:
+        model_dir = shutil.copytree(model_dir, tmp_path / "model")
+        produced = _build(tmp_path / "produced", model_dir, assignment, "bf16")
+    else:
+        produced = producer("fp16" if case == "dtype_mismatch" else "bf16")
     cache = pickle.loads(produced.read_bytes())
     monkeypatch.setattr(exporter, "_PRODUCTION_WEIGHT_CACHE", cache)
     original = exporter._pack_production_cached_2d(
@@ -85,19 +104,22 @@ def _check_independent_attachment(tmp_path, monkeypatch, case, *, validation):
         attach_source = tmp_path / "same_bytes_elsewhere"
         shutil.copytree(model_dir, attach_source)
     elif case == "changed_weights":
-        with torch.no_grad():
-            source.l1.weight.mul_(2)
-        save_file(source.state_dict(), str(checkpoint))
-        fresh = pickle.loads(build(tmp_path / "fresh_changed").read_bytes())
+        checkpoint = model_dir / "model.safetensors"
+        tensors = load_file(str(checkpoint))
+        tensors["l1.weight"].mul_(2)
+        checkpoint.write_bytes(save(tensors))
+        fresh = pickle.loads(_build(tmp_path / "fresh_changed", model_dir, assignment, "bf16").read_bytes())
         monkeypatch.setattr(exporter, "_PRODUCTION_WEIGHT_CACHE", fresh)
         fresh_packed = exporter._pack_production_cached_2d(
             "l1", "FP8_E4M3", device=torch.device("cpu"),
         )
         assert any(not torch.equal(fresh_packed[name], value) for name, value in original.items())
     elif case == "changed_config":
-        config.write_text(json.dumps({"model_type": "test", "hidden_size": 32, "source_revision": 2}))
+        (model_dir / "config.json").write_text(
+            json.dumps({"model_type": "test", "hidden_size": 32, "source_revision": 2}))
     elif case == "missing_binding":
         cache.metadata.pop("source_binding", None)
+        produced = tmp_path / "unbound.pkl"
         produced.write_bytes(pickle.dumps(cache))
     elif case == "hf_id":
         import huggingface_hub
@@ -121,62 +143,43 @@ def _check_independent_attachment(tmp_path, monkeypatch, case, *, validation):
     monkeypatch.setattr(model_profiles, "detect_profile", detect_profile)
 
     packed = {}
+    argv = ["--model", str(attach_source), "--production-weight-cache", str(produced),
+            "--production-cache-lru-gb", "0"]
+    if validation:
+        def validated_source(path):
+            assert Path(path) == Path(expected_source)
+            raise _ReachedAttachment
 
-    def observe_attached_cache(actual_cache, *, profile=None):
-        assert actual_cache is exporter._PRODUCTION_WEIGHT_CACHE
-        result = exporter._pack_production_cached_2d(
-            "l1", "FP8_E4M3", device=torch.device("cpu"),
-        )
-        assert result is not None
-        packed.update({name: value.clone() for name, value in result.items()})
-        raise _ReachedNativePacker
+        monkeypatch.setattr(validator, "require_cuda_hot_path", lambda *args: torch.device("cpu"))
+        monkeypatch.setattr(validator, "stage_multimodal", validated_source)
+        probe = tmp_path / "probe.pkl"
+        probe.write_bytes(pickle.dumps({"stats": {"l1": {
+            "n_params": 1024, "out_features": 32, "in_features": 32, "h_trace": 1.0}}}))
+        base_assignment = tmp_path / "base_assignment.json"
+        base_assignment.write_text("{}")
+        main = validator.main
+        argv += ["--probe", str(probe), "--base-assignment", str(base_assignment),
+                 "--assignment", str(assignment), "--formats", "FP8_E4M3,BF16", "--dtype", "bf16",
+                 "--local-files-only", "--output", str(tmp_path / "validation.json")]
+    else:
+        def observe_attached_cache(actual_cache, *, profile=None):
+            assert actual_cache is exporter._PRODUCTION_WEIGHT_CACHE
+            result = exporter._pack_production_cached_2d("l1", "FP8_E4M3", device=torch.device("cpu"))
+            assert result is not None
+            packed.update({name: value.clone() for name, value in result.items()})
+            raise _ReachedAttachment
 
-    monkeypatch.setattr(exporter, "_production_cache_scales", observe_attached_cache)
-
-    probe = tmp_path / "probe.pkl"
-    rows, columns = source.l1.weight.shape
-    probe.write_bytes(pickle.dumps({"stats": {"l1": {
-        "n_params": rows * columns, "out_features": rows, "in_features": columns,
-        "h_trace": 1.0,
-    }}}))
-    base_assignment = tmp_path / "base_assignment.json"
-    base_assignment.write_text("{}")
-
-    def validated_source(path):
-        assert Path(path) == Path(expected_source)
-        raise _ReachedValidatedSource
-
-    monkeypatch.setattr(validator, "require_cuda_hot_path", lambda *args: torch.device("cpu"))
-    monkeypatch.setattr(validator, "stage_multimodal", validated_source)
-
-    def attach():
-        try:
-            if validation:
-                validator.main([
-                    "--model", str(attach_source), "--probe", str(probe),
-                    "--base-assignment", str(base_assignment), "--assignment", str(assignment),
-                    "--production-weight-cache", str(produced), "--production-cache-lru-gb", "0",
-                    "--formats", "FP8_E4M3,BF16", "--dtype", "bf16",
-                    "--local-files-only",
-                    "--output", str(tmp_path / "validation.json"),
-                ])
-            else:
-                exporter.main([
-                    "--model", str(attach_source), "--layer-config", str(assignment),
-                    "--production-weight-cache", str(produced),
-                    "--production-cache-lru-gb", "0",
-                    "--output", str(tmp_path / "exported"),
-                    "--no-gptq", "--no-scale-sweep",
-                ])
-        except (_ReachedValidatedSource if validation else _ReachedNativePacker):
-            return
-        pytest.fail("source-aware attachment did not reach its observed boundary")
+        monkeypatch.setattr(exporter, "_production_cache_scales", observe_attached_cache)
+        main = exporter.main
+        argv += ["--layer-config", str(assignment), "--output", str(tmp_path / "exported"),
+                 "--no-gptq", "--no-scale-sweep"]
 
     if case in {"unchanged", "relocated", "hf_id"}:
-        attach()
+        with pytest.raises(_ReachedAttachment):
+            main(argv)
     else:
         with pytest.raises((RuntimeError, ValueError), match=r"source|dtype|identity|binding"):
-            attach()
+            main(argv)
     if packed:
         assert packed.keys() == original.keys()
         assert all(torch.equal(packed[name], value) for name, value in original.items())
@@ -185,10 +188,10 @@ def _check_independent_attachment(tmp_path, monkeypatch, case, *, validation):
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_native_main_checks_source_before_independent_cache_attachment(tmp_path, monkeypatch, case):
-    _check_independent_attachment(tmp_path, monkeypatch, case, validation=False)
+def test_native_main_checks_source_before_independent_cache_attachment(tmp_path, monkeypatch, case, cache_source):
+    _check_independent_attachment(tmp_path, monkeypatch, case, cache_source, validation=False)
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_validation_main_checks_source_before_model_or_cache_use(tmp_path, monkeypatch, case):
-    _check_independent_attachment(tmp_path, monkeypatch, case, validation=True)
+def test_validation_main_checks_source_before_model_or_cache_use(tmp_path, monkeypatch, case, cache_source):
+    _check_independent_attachment(tmp_path, monkeypatch, case, cache_source, validation=True)

@@ -35,7 +35,7 @@ from __future__ import annotations
 import hashlib
 import json
 
-from importlib.resources import as_file
+import pytest
 
 from prismaquant import lane_eligibility as lane
 from prismaquant import tessera_render as tr
@@ -55,24 +55,25 @@ MINIMUM_CELLS = 6
 EVIDENCE_KEYS = {"artifact", "grade", "kl", "smoke"}
 
 
-def _packaged() -> dict:
-    with as_file(tr.tessera_serving_contract_path()) as path:
-        raw = path.read_bytes()
+@pytest.fixture(scope="module")
+def packaged_bytes() -> bytes:
+    raw = tr.tessera_serving_contract_path().read_bytes()
     assert (hashlib.sha256(raw).hexdigest()
             == TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256), (
         "the installed Tessera is not the pinned one; install the pinned "
         "commit rather than relaxing this check")
-    return json.loads(raw)
+    return raw
 
 
-def _document_cells() -> list[dict]:
-    return list(_packaged()["lane_eligibility"]["cells"])
+@pytest.fixture
+def lane_table(packaged_bytes) -> dict:
+    return json.loads(packaged_bytes)["lane_eligibility"]
 
 
-def test_the_answers_cells_are_the_documents_cells():
+def test_the_answers_cells_are_the_documents_cells(lane_table):
     """The identity this file exists for, and the only assertion that names it."""
     document = {(str(row["id"]), str(row["platform"]))
-                for row in _document_cells()}
+                for row in lane_table["cells"]}
     answer = {(str(row[0]), str(row[1]))
               for row in contract.TESSERA_DEV_PIN_ANSWER["cells"]}
     assert answer == document, {
@@ -82,7 +83,7 @@ def test_the_answers_cells_are_the_documents_cells():
     assert len(answer) >= MINIMUM_CELLS, sorted(answer)
 
 
-def test_the_answer_names_the_platform_every_cell_was_measured_on():
+def test_the_answer_names_the_platform_every_cell_was_measured_on(lane_table):
     """Why the platform column is load-bearing rather than decorative.
 
     Before contract v24 every cell was ``sm_121`` and the column could have
@@ -99,13 +100,13 @@ def test_the_answer_names_the_platform_every_cell_was_measured_on():
     """
     platforms = {str(row[1]) for row in contract.TESSERA_DEV_PIN_ANSWER["cells"]}
     assert platforms, sorted(platforms)
-    declared = set(_packaged()["lane_eligibility"]["platforms"])
+    declared = set(lane_table["platforms"])
     assert platforms <= declared, sorted(platforms - declared)
-    documents = {str(row["platform"]) for row in _document_cells()}
+    documents = {str(row["platform"]) for row in lane_table["cells"]}
     assert platforms == documents, sorted(platforms ^ documents)
 
 
-def test_every_cell_id_follows_the_derived_grammar():
+def test_every_cell_id_follows_the_derived_grammar(lane_table):
     """Tessera #111: ids are DERIVED, so they are re-derivable here.
 
     Spelled off each row's own ``family``/``structure``/``platform``/``regime``
@@ -113,7 +114,7 @@ def test_every_cell_id_follows_the_derived_grammar():
     a row whose id names a different cell than its fields do -- which is the
     failure an id grammar exists to prevent.
     """
-    for row in _document_cells():
+    for row in lane_table["cells"]:
         stem = "_".join((
             str(row["family"]).lower(),
             str(row["structure"]),
@@ -134,8 +135,8 @@ def test_every_cell_id_follows_the_derived_grammar():
         assert str(row["id"]) in allowed, (row["id"], sorted(allowed))
 
 
-def test_every_cell_publishes_its_runtime_scope():
-    for row in _document_cells():
+def test_every_cell_publishes_its_runtime_scope(lane_table):
+    for row in lane_table["cells"]:
         runtime = row["runtime"]
         assert isinstance(runtime.get("image"), str) and runtime["image"]
         assert isinstance(runtime.get("vllm"), str) and runtime["vllm"]
@@ -143,8 +144,8 @@ def test_every_cell_publishes_its_runtime_scope():
         assert runtime.get("execution_modes"), row["id"]
 
 
-def test_every_cells_evidence_block_is_closed():
-    for row in _document_cells():
+def test_every_cells_evidence_block_is_closed(lane_table):
+    for row in lane_table["cells"]:
         evidence = row["evidence"]
         assert set(evidence) == EVIDENCE_KEYS, (row["id"], sorted(evidence))
         assert evidence["grade"] in lane.EVIDENCE_GRADES, evidence["grade"]

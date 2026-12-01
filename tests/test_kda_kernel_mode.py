@@ -8,21 +8,11 @@ seal: the kernel's identity goes into every row's arithmetic, and a handoff
 carries its producer's kernel, which a consumer launched in another mode
 refuses. Within the mode, band-serial equals chain mode byte for byte (#996).
 
-The CPU fixture is the five-layer band-serial campaign of
-``tests/test_quantum_band_serial.py`` (bands 5: [4, 3] and 3: [2, 1, 0]).
-Layers 1, 2 and 4 carry a module of the GLM KDA attention class whose
-forward calls a dispatch global at call time, as the image's attention calls
-``chunk_kimi_delta_attention``. The fallback returns its input. The fixture
-kernel is an autograd function that counts its Gram passes as the real
-kernel counts them (two per call forward, two per backward) and scales the
-activation and its gradient, so a pass that ran the fallback changes the
-bytes. Its counts come from real forwards and real backwards on a retained
-graph, never from the dispatch.
-
-Every test here runs kernel mode, whose layer pass reads the counters of
-``prismaquant.kernels.kda_chunk``. That module defines its kernels with
-``@triton.jit`` at import, so the whole module skips where Triton is not
-installed (hosted CPU CI, #1224); the fleet has Triton and runs all of it.
+The CPU fixture uses the same five layers and two bands as the band-serial
+tests. Layers 1, 2 and 4 use GLM KDA attention. The fallback returns its input.
+The fixture kernel scales the activation and gradient to change their bytes.
+It counts two Gram passes per forward call and two per backward call on the
+retained graph. The module requires Triton to import the real counters (#1224).
 """
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -52,7 +42,6 @@ import test_joint_cost_quantum_runtime as runtime
 import test_streamed_cost_checkpoints as tiny
 from test_quantum_band_serial import (
     BANDS,
-    _campaign,
     _consumer_record,
     _emitter,
     _handoff_plane,
@@ -149,18 +138,10 @@ def _identity(**changes):
 
 
 def install_fixture_kernel(monkeypatch, *, kda_layers=KDA_LAYERS):
-    """Point the fixture global at the fallback; returns the call log.
+    """Install the fallback and log whether each attention call runs in the core.
 
-    ``calls.events`` records each attention call as ``(implementation,
-    in_core)``, ``in_core`` being whether a quantum core was running
-    (:func:`track_core`). ``calls.fallback`` and ``calls.kernel`` are the two
-    implementations a dispatch may swap between.
-
-    The fixture attention's class names the GLM modeling module, so the
-    source identity (``glm_source_derivative.source_derivative_identity``)
-    looks that module up and hashes its file. It is registered here as a
-    module loaded from this test file: a GLM runtime that is not the
-    corrected one, which needs no derivative binding.
+    Register this file as the GLM modeling module. The source identity hashes
+    it through the same module lookup as the real GLM attention.
     """
     modeling = ModuleType(capture.KDA_ATTENTION_CLASS[0])
     modeling.__file__ = __file__
@@ -230,22 +211,47 @@ def admit_fixture_kernel(monkeypatch, calls, *, entry=None, identity=None):
 def glm(monkeypatch):
     """KDA attention on ``glm.kda_layers`` of every tiny fixture model built from here on."""
     calls = install_fixture_kernel(monkeypatch)
-    init = tiny._DenseTinyLM.__init__
+    fixture = runtime.fixture
 
-    def with_kda(self, *args, **kwargs):
-        init(self, *args, **kwargs)
-        for index, layer in enumerate(self.model.layers):
+    def run_kda(layer, _inputs, hidden):
+        return layer.kda(hidden)
+
+    def with_kda(*args, **kwargs):
+        model, context, runner, cache = fixture(*args, **kwargs)
+        for index, layer in enumerate(runner.layers):
             if index in calls.kda_layers:
-                layer.kda = FakeKdaAttention()
+                layer.kda = FakeKdaAttention().train(layer.training)
+                layer.register_forward_hook(run_kda)
+        return model, context, runner, cache
 
-    monkeypatch.setattr(tiny._DenseTinyLM, "__init__", with_kda)
-    attach_kda(monkeypatch, tiny._DenseLayer)
+    monkeypatch.setattr(runtime, "fixture", with_kda)
     track_core(monkeypatch, runtime, calls)
     return calls
 
 
-def _admit(monkeypatch, glm, **kwargs):
-    return admit_fixture_kernel(monkeypatch, glm, **kwargs)
+_admit = admit_fixture_kernel
+
+
+def _campaign(tmp_path, monkeypatch, *, fusion=False):
+    """Prepare the render files and capture the real Stage A receipt."""
+    provenance = runtime.aura_provenance
+    monkeypatch.setattr(provenance, "checkpoint_git_commit", lambda: "1" * 40)
+    runner, cache = runtime._stage_a(tmp_path, monkeypatch, layers=5)
+    cache, proofs = runtime._prepared_cache(runner.model, runner.context, runner, cache, tmp_path / "shared")
+    execution = runtime._execution(tmp_path)
+    if fusion:
+        execution["boundary_storage"]["max_resident_bytes"] = 2 * (1 + N_PROBES) * 256 + 256
+    output_root = tmp_path / "campaign"
+    receipt = runtime.run_adjoint_capture_core(
+        runner, runtime.draw(), execution=execution, output_root=output_root, stride=3,
+        source_model_identity=tiny._model_identity("joint-source"),
+        unit_roster_sha256="a" * 64, plan_sha256="d" * 64,
+        prepared_sha256="e" * 64, read_manifest_sha256="f" * 64,
+        implementation_sha256=provenance.producer_package_sha256(),
+        chain_probe_fusion=fusion)
+    receipt = json.loads(json.dumps(receipt))
+    assert sorted(c["boundary"] for c in receipt["checkpoints"]) == [3, 5]
+    return (None, runner, cache, proofs), receipt, output_root
 
 
 def _mode(monkeypatch, kernel):
@@ -284,13 +290,11 @@ def _chain_passes(layers, *, fusion):
     return len(layers) * (N_BATCHES if fusion else N_PROBES * N_BATCHES)
 
 
-# ---- every KDA pass runs the kernel ------------------------------------------
-
 @pytest.mark.parametrize("fusion", [False, True], ids=["unfused", "fused"])
 def test_every_kda_pass_of_a_kernel_mode_quantum_runs_the_kernel(
         tmp_path, monkeypatch, glm, fusion):
     single, receipt, output_root = _campaign(tmp_path, monkeypatch, fusion=fusion)
-    # Stage A and the reference run built the campaign: the fallback only.
+    # Stage A runs on the fallback.
     assert {name for name, _ in glm.events} == {"fallback"}
     assert glm.in_core("fallback") == glm.in_core("kernel") == 0
     admitted = _admit(monkeypatch, glm)
@@ -369,8 +373,6 @@ def test_a_kda_pass_that_ran_the_fallback_refuses_at_the_target_and_at_the_roll(
                  output_root=output_root, layer=3)
 
 
-# ---- #996 within the mode ------------------------------------------------------
-
 @pytest.mark.parametrize("fusion", [False, True], ids=["unfused", "fused"])
 def test_band_serial_is_chain_mode_byte_for_byte_within_kernel_mode(
         tmp_path, monkeypatch, glm, fusion):
@@ -381,9 +383,10 @@ def test_band_serial_is_chain_mode_byte_for_byte_within_kernel_mode(
     kept = tmp_path / "chain-spaces"
     kept.mkdir()
 
-    def chain_mode(kernel, rolled=None):
+    rolled = {}
+
+    def chain_mode(kernel):
         original = roll_owner.render_free_layer_roll
-        current = {}
 
         def spy(runner, *, layer, roll, cotangents, **kwargs):
             plane = {}
@@ -394,30 +397,28 @@ def test_band_serial_is_chain_mode_byte_for_byte_within_kernel_mode(
 
             backwards = original(runner, layer=layer, roll=keep,
                                  cotangents=cotangents, **kwargs)
-            if rolled is not None:
-                rolled.setdefault(current["layer"], {})[layer] = (
-                    plane, [[owner.state_dict() for owner in row] for row in cotangents])
+            rolled.setdefault(target, {})[layer] = (
+                plane, [[owner.state_dict() for owner in row] for row in cotangents])
             return backwards
 
         _mode(monkeypatch, kernel)
         results = {}
         with monkeypatch.context() as patch:
-            patch.setattr(roll_owner, "render_free_layer_roll", spy)
+            if kernel == KERNEL:
+                patch.setattr(roll_owner, "render_free_layer_roll", spy)
             for layers in BANDS.values():
-                for layer in layers:
-                    current["layer"] = layer
+                for target in layers:
                     payload, record, _counters = _quantum(
                         tmp_path, monkeypatch, single=single, receipt=receipt,
-                        output_root=output_root, layer=layer)
-                    results[layer] = (payload, record)
+                        output_root=output_root, layer=target)
+                    results[target] = (payload, record)
                     space = Path(record["output_space"]["root"])
                     shutil.move(str(space),
                                 str(kept / f"{kernel or 'fallback'}-{space.name}"))
         return results
 
     fallback = chain_mode(None)
-    rolled = {}
-    chain = chain_mode(KERNEL, rolled)
+    chain = chain_mode(KERNEL)
     # Not vacuous: every quantum has a KDA layer in its target or its chain,
     # so the kernel moved every row.
     for layer, (payload, _record) in chain.items():
@@ -468,8 +469,6 @@ def test_band_serial_is_chain_mode_byte_for_byte_within_kernel_mode(
             for probe in range(len(chain_states))
             for batch in range(len(chain_states[probe]))}
 
-
-# ---- the handoff carries its mode ------------------------------------------------
 
 def _reseal_in_place(path, mutate):
     document = json.loads(path.read_bytes())

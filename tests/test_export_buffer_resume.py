@@ -12,17 +12,26 @@ from prismaquant import export_native_compressed as export
 from prismaquant import layer_streaming, sensitivity_probe, streaming_model
 
 
-def _export_fixture(tmp_path, monkeypatch, layers=1, width=2):
-    """Replace architecture construction only; source reads and emission are real."""
+@pytest.fixture(scope="module")
+def export_sources(tmp_path_factory):
     expected = torch.tensor([0.5, 0.5 + 2.0 ** -12], dtype=torch.float32)
-    source = tmp_path / "source"
-    source.mkdir()
-    save_file({
-        key: tensor for i in range(layers) for key, tensor in {
-            f"model.layers.{i}.expert_bias": expected.clone(),
-            f"model.layers.{i}.proj.weight": torch.eye(width, dtype=torch.bfloat16),
-        }.items()
-    }, str(source / "model.safetensors"))
+    sources = {}
+    for layers, width in ((1, 2), (2, 32)):
+        source = tmp_path_factory.mktemp("export-source")
+        save_file({
+            key: tensor for i in range(layers) for key, tensor in {
+                f"model.layers.{i}.expert_bias": expected.clone(),
+                f"model.layers.{i}.proj.weight": torch.eye(width, dtype=torch.bfloat16),
+            }.items()
+        }, str(source / "model.safetensors"))
+        sources[layers] = source, width
+    return sources, expected
+
+
+def _export_fixture(tmp_path, monkeypatch, export_sources, layers=1):
+    """Replace architecture construction only. Source reads and emission are real."""
+    sources, expected = export_sources
+    source, width = sources[layers]
 
     class Skeleton:
         @staticmethod
@@ -63,8 +72,8 @@ def _export_fixture(tmp_path, monkeypatch, layers=1, width=2):
     return run, expected
 
 
-def test_streaming_export_serializes_original_fp32_buffer_bytes(tmp_path, monkeypatch):
-    run, expected = _export_fixture(tmp_path, monkeypatch)
+def test_streaming_export_serializes_original_fp32_buffer_bytes(tmp_path, monkeypatch, export_sources):
+    run, expected = _export_fixture(tmp_path, monkeypatch, export_sources)
     emitted = run()
     actual = emitted["model.layers.0.expert_bias"]
     assert actual.dtype == torch.float32
@@ -72,8 +81,8 @@ def test_streaming_export_serializes_original_fp32_buffer_bytes(tmp_path, monkey
     assert emitted["model.layers.0.proj.weight"].dtype == torch.bfloat16
 
 
-def test_streaming_export_invalidates_resume_from_old_buffer_policy(tmp_path, monkeypatch):
-    run, expected = _export_fixture(tmp_path, monkeypatch)
+def test_streaming_export_invalidates_resume_from_old_buffer_policy(tmp_path, monkeypatch, export_sources):
+    run, expected = _export_fixture(tmp_path, monkeypatch, export_sources)
     cache = tmp_path / "resume"
     real_read = layer_streaming._read_layer_to_device
     def old_read(*args, **kwargs):
@@ -95,8 +104,8 @@ def test_streaming_export_invalidates_resume_from_old_buffer_policy(tmp_path, mo
     assert json.loads(manifest.read_text())["persistent_buffer_read_policy"]
 
 
-def test_range_replay_preserves_tensors_and_counts(tmp_path, monkeypatch):
-    run, _ = _export_fixture(tmp_path, monkeypatch, layers=2, width=32)
+def test_range_replay_preserves_tensors_and_counts(tmp_path, monkeypatch, export_sources):
+    run, _ = _export_fixture(tmp_path, monkeypatch, export_sources, layers=2)
     stats = Counter()
     monkeypatch.setattr(export._native_render_codec, "_DO_NO_HARM_STATS", stats)
     reads = []
@@ -128,19 +137,19 @@ def test_range_replay_preserves_tensors_and_counts(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("bounds", [(-1, 1), (1, 1), (0, 3)])
-def test_export_refuses_invalid_layer_range(tmp_path, monkeypatch, bounds):
-    run, _ = _export_fixture(tmp_path, monkeypatch)
+def test_export_refuses_invalid_layer_range(tmp_path, monkeypatch, export_sources, bounds):
+    run, _ = _export_fixture(tmp_path, monkeypatch, export_sources)
     with pytest.raises(ValueError, match="invalid layer range"):
         run(tmp_path / "ranges", bounds)
 
 
-def test_recache_render_units_feed_export(tmp_path, monkeypatch):
+def test_recache_render_units_feed_export(tmp_path, monkeypatch, export_sources):
     from prismaquant.measure_quant_cost import ActivationIndex
     from prismaquant.model_profiles import DefaultProfile
     from prismaquant.streaming_production_cache import run_streaming_render
     from prismaquant import streaming_production_cache as streaming
 
-    run, _ = _export_fixture(tmp_path, monkeypatch, layers=2, width=32)
+    run, _ = _export_fixture(tmp_path, monkeypatch, export_sources, layers=2)
     model = nn.Module()
     model.model = nn.Module()
     model.model.layers = nn.ModuleList([nn.Module() for _ in range(2)])

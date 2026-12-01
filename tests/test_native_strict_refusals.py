@@ -60,11 +60,18 @@ def test_equal_sized_sources_keep_their_own_bytes_and_never_adopt_a_changed_obje
     assert resolver.report()['bytes_from_pool'] == 0
 
 
+@pytest.fixture(scope='module')
+def checkpoint_inputs(tmp_path_factory):
+    _, record, _, _, _, files = _checkpoint(tmp_path_factory.mktemp('strict-checkpoint'))
+    refs = tuple(checkpoints.reference_from_record(row) for row in record['activation_entries'])
+    return refs, tuple(files), tuple(checkpoints.checkpoint_entry_session(record).items())
+
+
 @pytest.mark.parametrize('fault', ['unmapped', 'corrupt', 'missing'])
-def test_exact_group_integrity_failure_exposes_nothing_and_releases_charges(tmp_path, monkeypatch, fault):
-    _, record, _, _, _, files = _checkpoint(tmp_path)
-    entries = record['activation_entries']
-    victim = Path(entries[2]['path'])
+def test_exact_group_integrity_failure_exposes_nothing_and_releases_charges(
+        tmp_path, monkeypatch, fault, checkpoint_inputs):
+    refs, files, session = checkpoint_inputs
+    victim = Path(refs[2].path)
     binding = publish_inputs(tmp_path, [p for p in files if fault != 'unmapped' or p != victim])
     resolver = bind(monkeypatch, binding)
     opened = [_forbid_source(monkeypatch, path) for path in files]
@@ -78,14 +85,13 @@ def test_exact_group_integrity_failure_exposes_nothing_and_releases_charges(tmp_
             raw = obj.read_bytes()
             obj.chmod(0o600)
             obj.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
-    refs = [checkpoints.reference_from_record(row) for row in entries]
     held, exposed = [0], []
     def charge(delta):
         held[0] += delta
     with staged_tier_policy_test_context('ssd'):
         with pytest.raises((TierPolicyRefused, RuntimeError, OSError)):
             with pxc.prefetch_exact_activation_cache_entries(refs, max_tensor_bytes=192,
-                    expected_session=checkpoints.checkpoint_entry_session(record),
+                    expected_session=dict(session),
                     residency_check=charge) as window:
                 exposed.append(window.get(refs[0]))
     assert exposed == [] and held == [0] and resolver._windows == 0

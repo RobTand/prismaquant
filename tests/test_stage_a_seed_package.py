@@ -13,7 +13,10 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
+from typing import NamedTuple
 
 import pytest
 
@@ -35,11 +38,19 @@ LAYERS = 5
 PARENT = "d" * 64
 
 
-@pytest.fixture(autouse=True)
-def _offline_tier_policy():
+class SeedSource(NamedTuple):
+    root: Path
+    capsule: Mapping[str, str]
+
+
+@pytest.fixture(scope="module")
+def source(tmp_path_factory):
     from prismaquant.staged_tier_policy import deactivate_staged_tier_policy_for_tests
+
     deactivate_staged_tier_policy_for_tests()
-    yield
+    with pytest.MonkeyPatch.context() as patch:
+        run = _source(tmp_path_factory.mktemp("seed-source"), patch)
+    yield SeedSource(run.root, MappingProxyType(run.capsule))
     deactivate_staged_tier_policy_for_tests()
 
 
@@ -98,9 +109,11 @@ def _write(path, manifest):
 def _build(tmp_path, source, *, original=None, through=2, compare=2, output="package",
            **overrides):
     path = tmp_path / "source-manifest.json.gz"
-    digest = _write(path, original or _original(tmp_path, source.capsule))
+    plan = _plan(tmp_path)
+    digest = _write(path, original or _original(tmp_path, source.capsule,
+                                               plan_sha256=plan["sha256"]))
     kwargs = dict(
-        original_manifest=path, original_manifest_sha256=digest, plan=_plan(tmp_path),
+        original_manifest=path, original_manifest_sha256=digest, plan=plan,
         checkpoint=_pin(_manifest(source.root, 4)), capsule=dict(source.capsule),
         through=through, implementation_from=TWO, implementation_to=THREE,
         compare=None if compare is None else _pin(_manifest(source.root, compare)),
@@ -117,8 +130,7 @@ def _read(package):
                       for phase in manifest["read_plan"]["phases"]}
 
 
-def test_the_seed_stages_its_borrowed_checkpoint_where_it_reads_it(tmp_path, monkeypatch):
-    source = _source(tmp_path, monkeypatch)
+def test_the_seed_stages_its_borrowed_checkpoint_where_it_reads_it(tmp_path, source):
     package = _build(tmp_path, source)
     manifest, phases = _read(package)
     root = tmp_path / "package"
@@ -182,16 +194,14 @@ def test_the_seed_stages_its_borrowed_checkpoint_where_it_reads_it(tmp_path, mon
     assert manifest["annotations"]["parent_manifest_sha256"] == PARENT
 
 
-def test_a_seed_without_a_compare_stages_no_reference(tmp_path, monkeypatch):
-    source = _source(tmp_path, monkeypatch)
+def test_a_seed_without_a_compare_stages_no_reference(tmp_path, source):
     package = _build(tmp_path, source, through=3, compare=None)
     _, phases = _read(package)
     assert list(phases) == ["head", "chain-003"]
     assert all("boundary-002" not in path for paths in phases.values() for path in paths)
 
 
-def test_the_seed_manifest_preserves_exact_phase_bytes(tmp_path, monkeypatch):
-    source = _source(tmp_path, monkeypatch)
+def test_the_seed_manifest_preserves_exact_phase_bytes(tmp_path, source):
     package = _build(tmp_path, source)
     manifest, _ = _read(package)
     ranges = manifest["read_plan"]["phases"]
@@ -204,6 +214,13 @@ def test_the_seed_manifest_preserves_exact_phase_bytes(tmp_path, monkeypatch):
 def test_peak_consecutive_bytes():
     assert peak_consecutive_bytes([{"bytes": 5}]) == 5
     assert peak_consecutive_bytes([{"bytes": 1}, {"bytes": 9}, {"bytes": 3}]) == 12
+
+
+def _without_chain_phase(tmp_path, source):
+    original = _original(tmp_path, source.capsule)
+    read_plan = original["read_plan"]
+    read_plan["phases"] = [p for p in read_plan["phases"] if p["name"] != "chain-003"]
+    return {"original": original}
 
 
 REFUSALS = {
@@ -225,18 +242,12 @@ REFUSALS = {
     "a plan that is not its digest": (
         lambda tmp, s: {"plan": {**_plan(tmp), "sha256": "e" * 64}},
         "does not have the pinned digest"),
-    "a phase the source never staged": (
-        lambda tmp, s: {"original": {**_original(tmp, s.capsule), "read_plan": {
-            **_original(tmp, s.capsule)["read_plan"],
-            "phases": [p for p in _original(tmp, s.capsule)["read_plan"]["phases"]
-                       if p["name"] != "chain-003"]}}},
-        r"no phase \['chain-003'\]"),
+    "a phase the source never staged": (_without_chain_phase, r"no phase \['chain-003'\]"),
 }
 
 
 @pytest.mark.parametrize("case", sorted(REFUSALS))
-def test_the_builder_refuses(tmp_path, monkeypatch, case):
-    source = _source(tmp_path, monkeypatch)
+def test_the_builder_refuses(tmp_path, source, case):
     overrides, match = REFUSALS[case]
     with pytest.raises(SeedPackageRefused, match=match):
         _build(tmp_path, source, **overrides(tmp_path, source))
@@ -244,8 +255,7 @@ def test_the_builder_refuses(tmp_path, monkeypatch, case):
 
 
 def test_the_builder_refuses_a_moved_source_manifest_and_an_existing_package(
-        tmp_path, monkeypatch):
-    source = _source(tmp_path, monkeypatch)
+        tmp_path, source):
     with pytest.raises(SeedPackageRefused, match="source manifest does not have"):
         _build(tmp_path, source, original_manifest_sha256="0" * 64)
     _build(tmp_path, source)

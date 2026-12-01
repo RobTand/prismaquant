@@ -27,12 +27,12 @@ def test_a_copy_failure_or_cancelled_wait_never_authorizes_release(tmp_path, mon
             spool.cancel_waits()
             with pytest.raises(ProducedOutputWaitCancelled):
                 spool.await_group(group['batch_id'])
-        else:
-            release.set(); spool.join_copies()
-            with pytest.raises(ProducedExportRefused, match='independent IO failure'):
-                spool.await_group(group['batch_id'])
     finally:
-        release.set(); spool.join_copies()
+        release.set()
+        spool.join_copies()
+    if not cancel:
+        with pytest.raises(ProducedExportRefused, match='independent IO failure'):
+            spool.await_group(group['batch_id'])
     assert not pub._groups and not any(Path(ref.path).exists() for ref in refs)
     assert all(Path(row[0].path).is_file() for g in spool._groups.values() for row in g['references'])
     assert len(spool.refusals) == 1 and 'independent IO failure' in spool.refusals[0]['publication_error']

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from types import SimpleNamespace
 
@@ -107,22 +108,19 @@ def _tables(contexts):
     return stats, costs
 
 
-def _fixture_specs(monkeypatch, *names):
-    # Build the real specs before admission is mocked. Cost validation asks
-    # the registry for them again; re-synthesizing a Tessera spec would make
-    # the cache spy count factory admission calls rather than candidate calls.
+@pytest.fixture(scope="module")
+def _tessera_spec():
+    return fr.get_format(_FORMAT)
+
+
+@pytest.fixture
+def specs(monkeypatch, _tessera_spec):
+    # Cost validation asks the registry for the spec again after admission is mocked.
     original_get_format = fr.get_format
-    specs = [original_get_format(name) for name in names]
-    by_name = {spec.name: spec for spec in specs}
-
-    def get_format(name):
-        canonical = fr.canonical_format_name(name)
-        if canonical in by_name:
-            return by_name[canonical]
-        return original_get_format(name)
-
-    monkeypatch.setattr(fr, "get_format", get_format)
-    return specs
+    spec = deepcopy(_tessera_spec)
+    monkeypatch.setattr(fr, "get_format", lambda name: spec
+                        if fr.canonical_format_name(name) == spec.name else original_get_format(name))
+    return [spec]
 
 
 def test_expanded_selection_resolves_and_caches_routes_by_explicit_unit_context(monkeypatch):
@@ -182,8 +180,7 @@ def test_selected_candidate_routes_survive_conflicting_same_format_provenance(mo
     assert report["activation_pricing_branches"] == {"measured_output_mse": len(assignment)}
 
 
-def test_v5_scope_refusal_cannot_silently_remove_a_whole_unit(monkeypatch):
-    specs = _fixture_specs(monkeypatch, _FORMAT)
+def test_v5_scope_refusal_cannot_silently_remove_a_whole_unit(monkeypatch, specs):
     stats, costs = _tables({"unit.a": None})
     monkeypatch.setattr(tm, "menu_mode", lambda *args, **kwargs: tm.MENU_ATTESTED)
     monkeypatch.setattr(tm, "route_admission", lambda *args, **kwargs: SimpleNamespace(
@@ -201,13 +198,10 @@ def test_v5_scope_refusal_cannot_silently_remove_a_whole_unit(monkeypatch):
         ).candidates
 
 
-def _legacy_scope_candidate_fixture(monkeypatch, *, context, mode, include_bf16=True):
-    names = (_FORMAT, "BF16") if include_bf16 else (_FORMAT,)
-    specs = _fixture_specs(monkeypatch, *names)
+def test_legacy_explicit_context_refusal_cannot_remove_the_final_unit_choice(monkeypatch, specs):
+    context = _Context()
     stats, costs = _tables({"unit.a": context})
-    if include_bf16:
-        costs["unit.a"]["BF16"] = {"weight_mse": 0.0, "predicted_dloss": 0.0}
-    monkeypatch.setattr(tm, "menu_mode", lambda *args, **kwargs: mode)
+    monkeypatch.setattr(tm, "menu_mode", lambda *args, **kwargs: tm.MENU_ATTESTED)
     monkeypatch.setattr(tm, "route_admission", lambda *args, **kwargs: SimpleNamespace(
         requires_serving_context=False,
         attested=False,
@@ -231,14 +225,6 @@ def _legacy_scope_candidate_fixture(monkeypatch, *, context, mode, include_bf16=
         ac, "reduce_continuous_menu",
         lambda candidates, *args, **kwargs: candidates,
     )
-    return specs, stats, costs
-
-
-def test_legacy_explicit_context_refusal_cannot_remove_the_final_unit_choice(monkeypatch):
-    context = _Context()
-    specs, stats, costs = _legacy_scope_candidate_fixture(
-        monkeypatch, context=context, mode=tm.MENU_ATTESTED, include_bf16=False)
-
     with pytest.raises(ValueError, match="unit.a"):
         ac.build_candidates(
             stats, costs, specs, target_profile=_PROFILE,

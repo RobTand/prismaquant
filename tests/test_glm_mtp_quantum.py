@@ -40,11 +40,11 @@ from prismaquant.model_profiles.glm5_next import Glm5NextProfile  # noqa: E402
 from prismaquant.production_weight_cache import (  # noqa: E402
     ProductionWeightCache, _cb_cache_tensor_identity,
 )
-from tests.test_glm_mtp_layer import BACKBONE, VOCAB, _randomize, _text_config  # noqa: E402
+from transformers.models.glm5_next import Glm5NextTextConfig  # noqa: E402
 
+BACKBONE, VOCAB = 2, 97
 PROFILE = Glm5NextProfile()
 PREFIX = f"model.language_model.layers.{BACKBONE}.mlp."
-EXPERTS = 6
 BF16_RUNG, E4M3_RUNG = "TESSERA_BF16_K1_R1024", "TESSERA_E4M3_K1_R1024"
 RUNGS = (BF16_RUNG, E4M3_RUNG)
 N_SEQUENCES, LENGTH, N_PROBES, SEED_BASE = 3, 9, 3, 7000
@@ -59,12 +59,33 @@ def _source_model():
 
 
 def _layer(seed=20260927):
+    config = Glm5NextTextConfig(
+        vocab_size=VOCAB, hidden_size=64, intermediate_size=128,
+        moe_intermediate_size=32, num_hidden_layers=BACKBONE,
+        num_attention_heads=4, num_key_value_heads=4, head_dim=0,
+        q_lora_rank=32, kv_lora_rank=16, qk_nope_head_dim=16, qk_rope_head_dim=0,
+        v_head_dim=16, mla_use_nope=True, n_routed_experts=6, n_shared_experts=1,
+        num_experts_per_tok=2, n_group=1, topk_group=1, first_k_dense_replace=1,
+        layer_types=["linear_attention", "deepseek_sparse_attention"],
+        mlp_layer_types=["dense", "sparse"], indexer_types=["full", "full"],
+        index_head_dim=16, index_n_heads=2, index_topk=16, index_kpool=2,
+        index_kpool_compress=True, index_kpool_always_select_tail=True,
+        norm_topk_prob=True, linear_attn_config={"num_heads": 4, "head_dim": 16,
+            "short_conv_kernel_size": 4, "gate_lower_bound": -5.0},
+        mhc=True, hc_mult=4, hc_sinkhorn_iters=4, hc_eps=1e-6,
+        num_nextn_predict_layers=1, pad_token_id=0, eos_token_id=1,
+        tie_word_embeddings=False, rms_norm_eps=1e-5, swiglu_limit=0.3,
+        routed_scaling_factor=2.5, dtype=torch.float32)
+    config._attn_implementation = "eager"
     with genuine_weight_initialization():
-        built = glm_mtp.Glm5NextMtpLayer(_text_config())
-    _randomize(built, seed)
+        built = glm_mtp.Glm5NextMtpLayer(config)
+    generator = torch.Generator().manual_seed(seed)
     with torch.no_grad():
-        # Keep every expert reachable on a few dozen rows (as the capture
-        # tests do): a router bias of the scores' own scale starves some.
+        for name, tensor in (*built.named_parameters(), *built.named_buffers()):
+            noise = torch.randn(tensor.shape, generator=generator, dtype=torch.float64)
+            tensor.copy_(1.0 + 0.1 * noise if name.endswith(("norm.weight", "layernorm.weight"))
+                         else noise / max(tensor.shape[-1], 1) ** 0.5)
+        # Keep every expert reachable on a few dozen rows.
         built.mlp.gate.e_score_correction_bias.mul_(0.05)
     built = built.to(torch.float32).eval()
     for parameter in built.parameters():
@@ -147,6 +168,14 @@ def env(tmp_path):
     return _Env(tmp_path)
 
 
+@pytest.fixture(scope="module")
+def measured(tmp_path_factory):
+    env = _Env(tmp_path_factory.mktemp("mtp-measurement"))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PRISMAQUANT_DEV_MODE", "0")
+        return env, env.run()
+
+
 def _reference_signed(env):
     """``sum_i <dL_{k,i}/dW, dW>`` per probe, from autograd parameter grads.
 
@@ -183,10 +212,10 @@ def _reference_signed(env):
     return signed
 
 
-def test_rows_equal_the_autograd_projection_of_the_mtp_seed(env):
+def test_rows_equal_the_autograd_projection_of_the_mtp_seed(measured):
     """Weight-only rows: each probe's signed term is <dL_k/dW, dW>, summed
     over sequences, for every routed expert and the shared expert."""
-    payload = env.run()
+    env, payload = measured
     reference = _reference_signed(env)
     assert len(reference) == len(env.modules)
     reached = 0
@@ -200,10 +229,10 @@ def test_rows_equal_the_autograd_projection_of_the_mtp_seed(env):
     assert reached >= len(env.modules) - 2
 
 
-def test_activation_rungs_carry_their_quantized_input_terms(env):
+def test_activation_rungs_carry_their_quantized_input_terms(measured):
     """E4M3 quantizes its input, so its rows carry activation and mixed terms
     and differ from the weight-only projection of the same dW."""
-    payload = env.run()
+    _, payload = measured
     shared = f"{PREFIX}shared_experts.gate_proj"
     parts = payload["costs"][shared][E4M3_RUNG]["signed_components_per_probe"]
     assert any(part["activation"] != 0.0 for part in parts)
@@ -213,8 +242,8 @@ def test_activation_rungs_carry_their_quantized_input_terms(env):
             assert joint_aura_rows.validate_joint_aura_entry(row)
 
 
-def test_rows_carry_the_mtp_objective_and_one_probe_identity(env):
-    payload = env.run()
+def test_rows_carry_the_mtp_objective_and_one_probe_identity(measured):
+    _, payload = measured
     probes = {row["probe_identity_sha256"] for rows in payload["costs"].values()
               for row in rows.values()}
     assert probes == {payload["provenance"]["probe_identity_sha256"]}
@@ -227,9 +256,9 @@ def test_rows_carry_the_mtp_objective_and_one_probe_identity(env):
     assert probe_identity_walls_differ(body, probe)
 
 
-def test_payload_is_what_the_allocator_mtp_path_reads(env, tmp_path):
+def test_payload_is_what_the_allocator_mtp_path_reads(measured, tmp_path):
     """BF16 passthrough is not a priced row; the selection adds it."""
-    payload = env.run()
+    env, payload = measured
     assert all("BF16" not in rows for rows in payload["costs"].values())
     assert payload["params"][f"{PREFIX}shared_experts.down_proj"] == (
         env.modules[f"{PREFIX}shared_experts.down_proj"].weight.numel())

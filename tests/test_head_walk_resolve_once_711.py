@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_tessera_joint_aura import fixture
+from tests.campaign_sample_fixtures import fixture
 
 
 def _spy_resolves(monkeypatch):

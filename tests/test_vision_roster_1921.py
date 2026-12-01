@@ -15,9 +15,9 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from prismaquant.allocator import VISUAL_NON_LINEAR_NAME_RE, _is_visual_linear
 from prismaquant.model_profiles.registry import detect_profile
 from prismaquant.model_profiles.structure import ModelStructureSpec, load_structure_spec
+from prismaquant.visual_linears import VISUAL_NON_LINEAR_NAME_RE, _is_visual_linear
 
 
 def _write_case(tmp_path, model_type, architecture, tensors, *, indexed=False):

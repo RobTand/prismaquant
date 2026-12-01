@@ -11,6 +11,20 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = (ROOT / '.bazelrc').read_text().splitlines()
 MODULE = (ROOT / 'MODULE.bazel').read_text()
 PLATFORMS = (ROOT / 'tools/bazel/BUILD.bazel').read_text()
+NONHERMETIC_PATH = ROOT / 'tools/bazel/nonhermetic.bzl'
+NONHERMETIC_SOURCE = NONHERMETIC_PATH.read_text()
+
+
+@pytest.fixture(scope='module')
+def nonhermetic_code():
+    return compile(NONHERMETIC_SOURCE, str(NONHERMETIC_PATH), 'exec')
+
+
+@pytest.fixture
+def rule_scope(nonhermetic_code):
+    scope = dict(struct=SimpleNamespace, native=SimpleNamespace(package_name=lambda: 'tests'))
+    exec(nonhermetic_code, scope)
+    return scope
 
 
 def test_bzlmod_python_and_the_gate_requirements_drive_the_build():
@@ -85,9 +99,9 @@ def test_tests_run_with_native_threads_bounded_like_the_hosted_gate():
 
 
 def test_special_tests_carry_a_reason_and_a_known_lane():
-    table = (ROOT / 'tools/bazel/nonhermetic.bzl').read_text()
-    entries = re.findall(r'"(//[^"]+)": struct\(\n        tags = \[([^\]]*)\],\n        reason = "([^"]+)",', table)
-    assert entries and len(entries) == table.count('struct(')
+    entries = re.findall(r'"(//[^"]+)": struct\(\n        tags = \[([^\]]*)\],\n        reason = "([^"]+)",',
+                         NONHERMETIC_SOURCE)
+    assert entries and len(entries) == NONHERMETIC_SOURCE.count('struct(')
     targets = set(re.findall(r'pq_py_test\(\n    name = "([^"]+)"', (ROOT / 'tests/BUILD.bazel').read_text()))
     for label, tags, reason in entries:
         assert set(re.findall(r'"([^"]+)"', tags)) <= {'gpu', 'runner', 'hosted', 'hosted-arm64', 'requires-network'}, label
@@ -100,17 +114,14 @@ def test_every_extra_test_input_carries_a_reason():
     assert table.count('struct(') == len(re.findall(r'\n        reason = "[^"]{20,}",', table))
 
 
-def test_arm64_disk_tests_remain_executable_on_amd64():
-    scope = {'struct': SimpleNamespace,
-             'native': SimpleNamespace(package_name=lambda: 'tests')}
-    exec((ROOT / 'tools/bazel/nonhermetic.bzl').read_text(), scope)
+def test_arm64_disk_tests_remain_executable_on_amd64(rule_scope):
     # Both failed the real arm64 sweep at its disk-space preflight.
     for name in ('test_capture_layer_chain', 'test_tessera_calibration_cache'):
-        tags, properties, environment = scope['nonhermetic'](name)
+        tags, properties, environment = rule_scope['nonhermetic'](name)
         assert 'hosted-arm64' in tags
         assert not {'manual', 'gate-lane-hosted', 'no-remote-exec'} & set(tags)
         assert environment.get('PQ_BAZEL_LANE') != 'runner'
-        assert '0' in scope['NONHERMETIC']['//tests:' + name].reason
+        assert '0' in rule_scope['NONHERMETIC']['//tests:' + name].reason
 
 
 def test_torch_comes_from_the_cpu_index_per_platform():
@@ -122,11 +133,8 @@ def test_torch_comes_from_the_cpu_index_per_platform():
         assert '--extra-index-url' not in export
 
 
-def test_graph_impact_keeps_the_git_checkout_on_the_runner():
-    scope = {'struct': SimpleNamespace,
-             'native': SimpleNamespace(package_name=lambda: 'tests')}
-    exec((ROOT / 'tools/bazel/nonhermetic.bzl').read_text(), scope)
-    tags, _, environment = scope['nonhermetic']('test_graph_impact')
+def test_graph_impact_keeps_the_git_checkout_on_the_runner(rule_scope):
+    tags, _, environment = rule_scope['nonhermetic']('test_graph_impact')
     assert {'runner', 'no-remote-exec', 'no-sandbox', 'no-cache'} <= set(tags)
     assert environment['PQ_BAZEL_LANE'] == 'runner'
 
@@ -135,25 +143,19 @@ def test_graph_impact_keeps_the_git_checkout_on_the_runner():
     'test_no_secret_on_command_line',
     'test_fleet_acceptance_level1',
 ])
-def test_checkout_sweep_targets_keep_the_real_git_checkout_on_runner(name):
-    scope = {'struct': SimpleNamespace,
-             'native': SimpleNamespace(package_name=lambda: 'tests')}
-    exec((ROOT / 'tools/bazel/nonhermetic.bzl').read_text(), scope)
-    tags, _, environment = scope['nonhermetic'](name)
+def test_checkout_sweep_targets_keep_the_real_git_checkout_on_runner(name, rule_scope):
+    tags, _, environment = rule_scope['nonhermetic'](name)
     assert {'runner', 'no-remote-exec', 'no-sandbox', 'no-cache'} <= set(tags)
     assert environment['PQ_BAZEL_LANE'] == 'runner'
-    assert 'git' in scope['NONHERMETIC']['//tests:' + name].reason.lower()
+    assert 'git' in rule_scope['NONHERMETIC']['//tests:' + name].reason.lower()
 
 
-def test_sdk_owned_readers_keep_the_hosted_interpreters_linux_apis():
-    scope = {'struct': SimpleNamespace,
-             'native': SimpleNamespace(package_name=lambda: 'tests')}
-    exec((ROOT / 'tools/bazel/nonhermetic.bzl').read_text(), scope)
-    tags, _, environment = scope['nonhermetic']('test_pilot_verified_result_1293')
+def test_sdk_owned_readers_keep_the_hosted_interpreters_linux_apis(rule_scope):
+    tags, _, environment = rule_scope['nonhermetic']('test_pilot_verified_result_1293')
     assert {'hosted', 'manual', 'gate-lane-hosted'} <= set(tags)
     assert 'runner' not in tags
     assert environment.get('PQ_BAZEL_LANE') != 'runner'
-    reason = scope['NONHERMETIC']['//tests:test_pilot_verified_result_1293'].reason
+    reason = rule_scope['NONHERMETIC']['//tests:test_pilot_verified_result_1293'].reason
     assert reason.startswith('needs os.pidfd_open/P_PIDFD/signal.pidfd_send_signal, absent from '
                              'python-build-standalone 3.12 (rules_python 2.4.6) on amd64;')
     assert 'arm64 standalone has pidfd and is excluded only for table simplicity' in reason
@@ -164,15 +166,12 @@ def test_sdk_owned_readers_keep_the_hosted_interpreters_linux_apis():
     'test_original_diagnostic_context_2149',
     'test_original_source_admission',
 ])
-def test_original_modeling_source_paths_use_hosted_site_packages(name):
-    scope = {'struct': SimpleNamespace,
-             'native': SimpleNamespace(package_name=lambda: 'tests')}
-    exec((ROOT / 'tools/bazel/nonhermetic.bzl').read_text(), scope)
-    tags, _, environment = scope['nonhermetic'](name)
+def test_original_modeling_source_paths_use_hosted_site_packages(name, rule_scope):
+    tags, _, environment = rule_scope['nonhermetic'](name)
     assert {'hosted', 'manual', 'gate-lane-hosted'} <= set(tags)
     assert 'runner' not in tags
     assert environment.get('PQ_BAZEL_LANE') != 'runner'
-    assert scope['NONHERMETIC']['//tests:' + name].reason == (
+    assert rule_scope['NONHERMETIC']['//tests:' + name].reason == (
         "Bazel canonical repo paths contain '+', which the modeling-source schema "
         '(schemas.py:592) correctly rejects. Hosted setup-python retains amd64 coverage; '
         'arm64 action coverage is deferred for this same layout constraint.')

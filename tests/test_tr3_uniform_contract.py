@@ -1,18 +1,43 @@
 """New measurement context strengthens the existing optional control comparison."""
-import copy
+import json
 
 import pytest
 
 from experiments import measure_glm_tr3_vllm as served
 from prismaquant import shipcard_slots
-from test_glm_tr3_gold_bridge import _completed_result
+from tools.gold_measurement_fidelity import tr3_kl_fidelity
 
 
-def _arms():
-    candidate = served._tr3_gold_record(
-        _completed_result(), model_sha="d" * 64, model="candidate",
-        spec_decode_detected=False)
-    control = copy.deepcopy(candidate)
+@pytest.fixture(scope="module")
+def producer_record():
+    teacher_sha = "a" * 64
+    calibration = {"schema": "prismaquant.glm_tr3_gold_calibration.v1",
+                   "panel_sha256": served.PANEL_SHA256, "teacher_sha256": teacher_sha}
+    tools = {"git_commit": "b" * 40, "git_dirty": False}
+    result = {
+        "schema": "prismaquant.glm_tr3_full_vocabulary_kl/1", "passed": True,
+        "measurement_fidelity": tr3_kl_fidelity(
+            vocab_size=served.VOCAB_SIZE, n_windows=served.WINDOW_COUNT,
+            seqlen=served.CONTEXT_LENGTH),
+        "calibration_contract": calibration,
+        "calibration_contract_sha256": served.canonical_sha256(calibration),
+        "teacher_source_execution": {"fixture": True},
+        "runtime_binding": {"teacher_sha256": teacher_sha,
+                            "producer_identity": {"gold_source": {"tools": tools}}},
+        "serve_manifest": {"schema": "prismaquant.serve_manifest/1",
+                           "serve_fingerprint": "c" * 64},
+        "summary": {"mean": 0.125, "windows": [
+            {"window_id": f"final-{index:04d}", "positions": served.CONTEXT_LENGTH - 1}
+            for index in range(served.WINDOW_COUNT)]},
+    }
+    return json.dumps(served._tr3_gold_record(
+        result, model_sha="d" * 64, model="candidate", spec_decode_detected=False))
+
+
+@pytest.fixture
+def arms(producer_record):
+    candidate = json.loads(producer_record)
+    control = json.loads(producer_record)
     control["model_sha"] = "e" * 64
     control["metrics"]["kl_mean"] = 0.25
     return candidate, control
@@ -28,8 +53,8 @@ def _problems(candidate, control):
 @pytest.mark.parametrize("field", ["measurement_fidelity", "calibration_contract_sha256",
                                   "teacher_evidence"])
 @pytest.mark.parametrize("damage", ["missing", "different"])
-def test_new_candidate_contract_requires_the_same_control_context(field, damage):
-    candidate, control = _arms()
+def test_new_candidate_contract_requires_the_same_control_context(field, damage, arms):
+    candidate, control = arms
     if damage == "missing":
         control["metrics"].pop(field)
     else:
@@ -37,27 +62,27 @@ def test_new_candidate_contract_requires_the_same_control_context(field, damage)
     assert any(field in problem for problem in _problems(candidate, control))
 
 
-def test_equal_actual_producer_contexts_pass_the_existing_comparison():
-    assert _problems(*_arms()) == []
+def test_equal_actual_producer_contexts_pass_the_existing_comparison(arms):
+    assert _problems(*arms) == []
 
 
 @pytest.mark.parametrize("damage", ["numeric_boolean", "nonfinite"])
-def test_exact_context_comparison_is_typed_and_finite(damage):
-    candidate, control = _arms()
+def test_exact_context_comparison_is_typed_and_finite(damage, arms):
+    candidate, control = arms
     control["metrics"]["measurement_fidelity"]["tail_bucket"] = (
         0 if damage == "numeric_boolean" else float("nan"))
     assert any("measurement_fidelity" in problem for problem in _problems(candidate, control))
 
 
-def test_absence_does_not_match_a_present_null_candidate_field():
-    candidate, control = _arms()
+def test_absence_does_not_match_a_present_null_candidate_field(arms):
+    candidate, control = arms
     candidate["metrics"]["teacher_evidence"] = None
     control["metrics"].pop("teacher_evidence")
     assert any("teacher_evidence" in problem for problem in _problems(candidate, control))
 
 
-def test_legacy_candidate_without_new_fields_keeps_its_original_comparison():
-    candidate, control = _arms()
+def test_legacy_candidate_without_new_fields_keeps_its_original_comparison(arms):
+    candidate, control = arms
     for field in ("measurement_fidelity", "calibration_contract_sha256", "teacher_evidence"):
         candidate["metrics"].pop(field)
         control["metrics"].pop(field)

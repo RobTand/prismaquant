@@ -11,9 +11,6 @@ from prismaquant.residency_map import bind_residency_manifest, residency_resolve
 from test_capture_original_material import _bound, _owner, _sha, material  # noqa: F401
 from native_original_fixtures import _stage_manifest, _forget_state  # noqa: F401
 
-pytestmark = pytest.mark.own_process
-
-
 @pytest.mark.parametrize('raw,message', [
     (b'{"weight_map":{},"weight_map":{"w":"one.safetensors","v":"two.safetensors"}}',
      'original bootstrap duplicate key weight_map'),

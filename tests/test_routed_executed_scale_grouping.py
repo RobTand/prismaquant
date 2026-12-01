@@ -117,28 +117,29 @@ def _routed_units():
     return {_expert(3, 0, "down_proj"): 0.5, _expert(3, 1, "down_proj"): 2.0}
 
 
-def test_an_undeclared_routed_allocation_is_refused(tmp_path):
+@pytest.fixture(scope="module")
+def routed_scales(tmp_path_factory):
+    return _scales_file(tmp_path_factory.mktemp("routed-scales"), _routed_units())
+
+
+def test_an_undeclared_routed_allocation_is_refused(tmp_path, routed_scales):
     """The regression #624 is about: absence was the silent serving claim."""
-    units = _routed_units()
-    config = _layer_config(tmp_path, units=units, grouping=None)
-    scales = _scales_file(tmp_path, units)
+    config = _layer_config(tmp_path, units=_routed_units(), grouping=None)
     with pytest.raises(export.TesseraExportLaneError,
                        match="does not declare which activation-scale grouping"):
-        export.require_priced_export_inputs(config, input_scales_path=scales)
+        export.require_priced_export_inputs(config, input_scales_path=routed_scales)
 
 
-def test_an_explicit_per_unit_declaration_exports_unqualified(tmp_path):
-    units = _routed_units()
-    config = _layer_config(tmp_path, units=units, grouping=_per_unit_stamp())
-    scales = _scales_file(tmp_path, units)
-    report = export.require_priced_export_inputs(config, input_scales_path=scales)
+def test_an_explicit_per_unit_declaration_exports_unqualified(tmp_path, routed_scales):
+    config = _layer_config(tmp_path, units=_routed_units(), grouping=_per_unit_stamp())
+    report = export.require_priced_export_inputs(config, input_scales_path=routed_scales)
     assert report["activation_scale_grouping"] == (
         nac.ACTIVATION_SCALE_GROUPING_PER_UNIT)
     assert report["activation_scale_grouping_qualified"] is False
     assert report["activation_scale_grouping_routed_units"] == 2
 
 
-def test_any_other_declaration_is_refused(tmp_path):
+def test_any_other_declaration_is_refused(tmp_path, routed_scales):
     """Including a collapsed/served label: nothing rescored or attests it."""
     units = _routed_units()
     for grouping, match in (
@@ -148,9 +149,8 @@ def test_any_other_declaration_is_refused(tmp_path):
             ({"grouping": nac.ACTIVATION_SCALE_GROUPING_PER_UNIT}, "schema is"),
             ("per_unit.v1", "must be an object")):
         config = _layer_config(tmp_path, units=units, grouping=grouping)
-        scales = _scales_file(tmp_path, units)
         with pytest.raises(export.TesseraExportLaneError, match=match):
-            export.require_priced_export_inputs(config, input_scales_path=scales)
+            export.require_priced_export_inputs(config, input_scales_path=routed_scales)
 
 
 def test_an_ungroupable_per_expert_unit_is_refused_even_when_declared(tmp_path):
@@ -185,7 +185,7 @@ def test_an_a8_routed_allocation_never_reaches_the_guard(tmp_path):
 
 
 def test_the_build_anchor_carries_the_unqualified_stamp_beside_priced_inputs(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, routed_scales):
     """The ship record sees it; Tessera's closed priced_inputs block does not change."""
     lane = export
     for attr, value in (("require_declared_structure", lambda _: "dense"),
@@ -199,14 +199,12 @@ def test_the_build_anchor_carries_the_unqualified_stamp_beside_priced_inputs(
     from prismaquant import tessera_serving_runtime_pin as pin
     monkeypatch.setattr(pin, "load_tessera_serving_runtime_pin",
                         lambda: SimpleNamespace(version="fixture", commit="f" * 40))
-    units = _routed_units()
-    config = _layer_config(tmp_path, units=units, grouping=_per_unit_stamp())
-    scales = _scales_file(tmp_path, units)
+    config = _layer_config(tmp_path, units=_routed_units(), grouping=_per_unit_stamp())
     build = tmp_path / "build.json"
     capsys.readouterr()
     assert lane.main(["--model", str(tmp_path), "--assignment", str(config),
                       "--write-build-json", str(build), "--print-build-sha256",
-                      "--input-scales", str(scales)]) == 0
+                      "--input-scales", str(routed_scales)]) == 0
     assert capsys.readouterr().out.strip() == hashlib.sha256(
         build.read_bytes()).hexdigest()
     anchor = json.loads(build.read_bytes())

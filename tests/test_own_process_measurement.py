@@ -5,15 +5,72 @@ import ast
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import json
+import os
 from pathlib import Path
 import pstats
+import signal
+import subprocess
+import sys
 from types import SimpleNamespace
+import xml.etree.ElementTree as ET
 
 import pytest
 
-from tests.test_own_process_isolation import (
-    ISOLATED, SAMPLES, _check_mapped_outcomes, _child_imports, _session,
-)
+ROOT = Path(__file__).resolve().parents[1]
+ISOLATED = Path("tests/own_process_samples/sample_isolated.py")
+SAMPLES = ROOT / ISOLATED.parent
+EXPECTED = {
+    "test_passes": (None, ""), "test_param[1]": (None, ""),
+    "test_param[2]": (None, ""), "test_shared": (None, ""),
+    "test_fails": ("failure", "sample failure text 7f3a"),
+    "test_skips": ("skipped", "sample skip reason 91c2"),
+    "test_xfails": ("xfailed", "sample xfail reason 4be0"),
+}
+
+
+def _session(tmp_path, *, workers=0, measure=True, coverage_file=None):
+    out = tmp_path / "out"
+    out.mkdir(parents=True)
+    junit = tmp_path / "junit.xml"
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith("PYTEST_")
+           and name not in {"PQ_OWN_PROCESS_MEASURE", "PQ_OWN_PROCESS_REPORT"}}
+    env.update(OWN_PROCESS_SAMPLE_OUT=str(out), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    if measure:
+        env["PQ_OWN_PROCESS_MEASURE"] = "1"
+    extra = ["-p", "xdist", "-n", str(workers)] if workers else []
+    if coverage_file is not None:
+        env["COVERAGE_FILE"] = str(coverage_file)
+        extra += ["-p", "pytest_cov", f"--cov={SAMPLES}", "--cov-context=test", "--cov-report="]
+    argv = [sys.executable, "-s", "-m", "pytest", "-q", "--no-header",
+            "-p", "no:cacheprovider", "-c", str(ROOT / "pytest.ini"),
+            "--rootdir", str(ROOT), "--basetemp", str(tmp_path / "base"),
+            f"--junitxml={junit}", "-k", "not deselected", *extra,
+            str(ROOT / ISOLATED), str(SAMPLES / "sample_shared.py")]
+    with subprocess.Popen(argv, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, start_new_session=True) as proc:
+        try:
+            output, _ = proc.communicate(timeout=900)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            output, _ = proc.communicate()
+            pytest.fail(f"the sample session ran past 900 s:\n{output[-4000:]}")
+    assert proc.returncode == 1 and junit.is_file(), output
+    cases = {case.get("name"): case for case in ET.parse(junit).iter("testcase")}
+    assert set(cases) == set(EXPECTED), output
+    for name, (expected, message) in EXPECTED.items():
+        case = cases[name]
+        detail = next((element for tag in ("failure", "error", "skipped")
+                       if (element := case.find(tag)) is not None), None)
+        if expected is None:
+            assert detail is None, output
+            continue
+        assert detail is not None, output
+        outcome = {"error": "failure", "pytest.xfail": "xfailed"}.get(
+            detail.get("type") if detail.tag == "skipped" else detail.tag, detail.tag)
+        assert outcome == expected, output
+        assert message in (detail.get("message") or "") + (detail.text or ""), output
+    return out
 
 
 @pytest.mark.parametrize("returncode", [0, 7], ids=["passed", "unexpected-exit"])
@@ -71,13 +128,8 @@ def test_diagnostic_write_failure_does_not_relaunch_finished_child(
 def test_measurement_retains_child_phases_and_profile(tmp_path, workers):
     if workers:
         pytest.importorskip("xdist")
-    proc, output, outcomes, out = _session(
-        tmp_path, "sample_isolated.py", "sample_shared.py",
-        extra=("-n", str(workers)) if workers else (),
-        environ={"PQ_OWN_PROCESS_MEASURE": "1"})
-    assert proc.returncode == 1, output
-    _check_mapped_outcomes(outcomes, output)
-    assert len(_child_imports(out)) == 1
+    out = _session(tmp_path, workers=workers)
+    assert len((out / "child-imports").read_text().split()) == 1
 
     root = tmp_path / "base" / "own-process"
     metrics = [json.loads(path.read_text())
@@ -107,11 +159,7 @@ def test_measurement_retains_child_phases_and_profile(tmp_path, workers):
 
 
 def test_disabled_measurement_preserves_reports_without_artifacts(tmp_path):
-    proc, output, outcomes, _out = _session(
-        tmp_path, "sample_isolated.py", "sample_shared.py",
-        environ={"PQ_OWN_PROCESS_MEASURE": None})
-    assert proc.returncode == 1, output
-    _check_mapped_outcomes(outcomes, output)
+    _session(tmp_path, measure=False)
     root = tmp_path / "base" / "own-process"
     assert not list(root.glob("*.measurement.json"))
     assert not list(root.glob("*.child-measurement.json"))
@@ -141,19 +189,12 @@ def test_child_only_line_has_its_test_coverage_context(tmp_path, workers):
     if workers:
         pytest.importorskip("xdist")
     parent = tmp_path / "parent.coverage"
-    proc, output, outcomes, _out = _session(
-        tmp_path, "sample_isolated.py", "sample_shared.py",
-        extra=(("-n", str(workers)) if workers else ()) + (
-            f"--cov={SAMPLES}", "--cov-context=test", "--cov-report="),
-        environ={"PQ_OWN_PROCESS_MEASURE": "1",
-                 "COVERAGE_FILE": str(parent)})
-    assert proc.returncode == 1, output
-    _check_mapped_outcomes(outcomes, output)
+    _session(tmp_path, workers=workers, coverage_file=parent)
     files = list((tmp_path / "base" / "own-process").glob("*.coverage"))
     assert len(files) == 1, "isolated child coverage must be retained separately"
     data = coverage.CoverageData(basename=str(files[0]))
     data.read()
-    sample = SAMPLES / "sample_isolated.py"
+    sample = ROOT / ISOLATED
     function = next(node for node in ast.parse(sample.read_text()).body
                     if isinstance(node, ast.FunctionDef)
                     and node.name == "test_passes")
@@ -198,16 +239,7 @@ def test_child_coverage_arguments_preserve_selection(tmp_path, sources, disabled
 def test_concurrent_sessions_keep_independent_artifacts(tmp_path):
     roots = [tmp_path / name for name in ("one", "two")]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        sessions = []
-        for root in roots:
-            root.mkdir()
-            sessions.append(pool.submit(
-                _session, root, "sample_isolated.py", "sample_shared.py",
-                environ={"PQ_OWN_PROCESS_MEASURE": "1"}))
-        for session in sessions:
-            proc, output, outcomes, _ = session.result()
-            assert proc.returncode == 1, output
-            _check_mapped_outcomes(outcomes, output)
+        list(pool.map(_session, roots))
     profiles = []
     for root in roots:
         rows = list((root / "base" / "own-process").glob("*.measurement.json"))

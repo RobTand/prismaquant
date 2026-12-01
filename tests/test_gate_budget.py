@@ -3,6 +3,7 @@ import importlib.util
 import json
 import math
 from pathlib import Path
+import shutil
 import subprocess
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
@@ -46,7 +47,7 @@ def case(seconds='21', *, classname='tests.test_sample', name='test_cost', time_
 def commit_target(tmp_path):
     def git(*args):
         return subprocess.check_output(['git', '-C', str(tmp_path), *args], text=True).strip()
-    git('init', '-q')
+    git('init', '-q', '--template=')
     git('add', '.')
     git('-c', 'user.name=Gate fixture', '-c', 'user.email=gate@example.invalid', 'commit', '-qm', 'Target')
     return git('rev-parse', 'HEAD')
@@ -97,11 +98,9 @@ def test_at_policy_limit_needs_no_warning(tmp_path):
     (21, {}), (20, {'tests/test_sample.py::test_cost': 40}),
     (20, {'tests/test_sample.py::test_known': 41}),
 ])
-def test_growth_is_checked_against_the_actual_target_commit(tmp_path, seconds, slow):
-    policy(tmp_path, slow={'tests/test_sample.py::test_known': 40})
-    base = commit_target(tmp_path)
+def test_growth_is_checked_against_the_actual_target_commit(tmp_path, seconds, slow, reviewed_base):
     policy(tmp_path, seconds, slow)
-    code, result = budget_run(tmp_path, case('0'), base=base)
+    code, result = budget_run(tmp_path, case('0'), base=reviewed_base.commit)
     assert code == 1
     assert result['budget']['status'] == 'fail'
     assert 'grow' in result['budget']['reason']
@@ -339,11 +338,6 @@ def evidence(x64=40.2, arm=31.5):
             {'run': 102, 'attempt': 1, 'runner': ARM, 'seconds': arm}]
 
 
-def base_policy_blob(root):
-    return subprocess.check_output(
-        ['git', '-C', str(root), 'rev-parse', 'HEAD:tools/ci/gate_budget.json'], text=True).strip()
-
-
 def record(root, blob, nodes, *, reason='dependency change: PrismaBuild SDK installed, #3223'):
     (root / MIGRATIONS).write_text(json.dumps({
         'schema': 'prismaquant.gate_budget_migration.v1',
@@ -357,33 +351,41 @@ def entry(seconds=None, rows=None):
     return {'seconds': limit, 'evidence': rows}
 
 
-def based(tmp_path):
-    policy(tmp_path, slow={'tests/test_sample.py::test_known': 40})
-    base = commit_target(tmp_path)
-    return base, base_policy_blob(tmp_path)
+@pytest.fixture(scope='module')
+def committed_policy(tmp_path_factory):
+    root = tmp_path_factory.mktemp('gate-policy')
+    policy(root, slow={'tests/test_sample.py::test_known': 40})
+    commit = commit_target(root)
+    blob = subprocess.check_output(
+        ['git', '-C', str(root), 'rev-parse', 'HEAD:tools/ci/gate_budget.json'], text=True).strip()
+    return root, commit, blob
 
 
-def test_a_listed_node_may_be_added_at_its_measured_limit(tmp_path):
-    base, blob = based(tmp_path)
-    record(tmp_path, blob, {NODE: entry()})
+@pytest.fixture
+def reviewed_base(tmp_path, committed_policy):
+    root, commit, blob = committed_policy
+    shutil.copytree(root, tmp_path, dirs_exist_ok=True)
+    return SimpleNamespace(commit=commit, blob=blob)
+
+
+def test_a_listed_node_may_be_added_at_its_measured_limit(tmp_path, reviewed_base):
+    record(tmp_path, reviewed_base.blob, {NODE: entry()})
     policy(tmp_path, slow={'tests/test_sample.py::test_known': 40, NODE: 81})
-    code, result = budget_run(tmp_path, case('45'), base=base)
+    code, result = budget_run(tmp_path, case('45'), base=reviewed_base.commit)
     assert code == 0, result
     assert result['budget']['status'] == 'pass'
 
 
-def test_without_a_record_the_same_addition_is_refused(tmp_path):
-    base, _ = based(tmp_path)
+def test_without_a_record_the_same_addition_is_refused(tmp_path, reviewed_base):
     policy(tmp_path, slow={'tests/test_sample.py::test_known': 40, NODE: 81})
-    code, result = budget_run(tmp_path, case('45'), base=base)
+    code, result = budget_run(tmp_path, case('45'), base=reviewed_base.commit)
     assert code == 1 and 'grow' in result['budget']['reason']
 
 
-def test_a_record_for_another_base_policy_grants_nothing(tmp_path):
-    base, _ = based(tmp_path)
+def test_a_record_for_another_base_policy_grants_nothing(tmp_path, reviewed_base):
     record(tmp_path, 'b' * 40, {NODE: entry()})
     policy(tmp_path, slow={'tests/test_sample.py::test_known': 40, NODE: 81})
-    code, result = budget_run(tmp_path, case('45'), base=base)
+    code, result = budget_run(tmp_path, case('45'), base=reviewed_base.commit)
     assert code == 1 and 'grow' in result['budget']['reason']
 
 
@@ -392,23 +394,21 @@ def test_a_record_for_another_base_policy_grants_nothing(tmp_path):
     {'tests/test_sample.py::test_known': 41, NODE: 81},            # an unlisted node grows
     {'tests/test_sample.py::test_known': 40, NODE: 81, 'tests/test_sample.py::test_other': 30},
 ])
-def test_growth_beyond_the_record_is_refused(tmp_path, slow):
-    base, blob = based(tmp_path)
-    record(tmp_path, blob, {NODE: entry()})
+def test_growth_beyond_the_record_is_refused(tmp_path, slow, reviewed_base):
+    record(tmp_path, reviewed_base.blob, {NODE: entry()})
     policy(tmp_path, slow=slow)
-    code, result = budget_run(tmp_path, case('0'), base=base)
+    code, result = budget_run(tmp_path, case('0'), base=reviewed_base.commit)
     assert code == 1 and 'grow' in result['budget']['reason']
 
 
-def test_a_record_cannot_raise_the_default_or_file_budgets(tmp_path):
-    base, blob = based(tmp_path)
-    record(tmp_path, blob, {NODE: entry()})
+def test_a_record_cannot_raise_the_default_or_file_budgets(tmp_path, reviewed_base):
+    record(tmp_path, reviewed_base.blob, {NODE: entry()})
     policy(tmp_path, seconds=21, slow={'tests/test_sample.py::test_known': 40, NODE: 81})
-    code, result = budget_run(tmp_path, case('0'), base=base)
+    code, result = budget_run(tmp_path, case('0'), base=reviewed_base.commit)
     assert code == 1 and 'grow' in result['budget']['reason']
     policy(tmp_path, slow={'tests/test_sample.py::test_known': 40, NODE: 81},
            file_seconds={'tests/test_other.py': 50})
-    code, result = budget_run(tmp_path, case('0'), base=base)
+    code, result = budget_run(tmp_path, case('0'), base=reviewed_base.commit)
     assert code == 1 and 'grow' in result['budget']['reason']
 
 
@@ -419,28 +419,26 @@ def test_a_record_cannot_raise_the_default_or_file_budgets(tmp_path):
     {NODE: entry(81, [{**evidence()[0], 'run': 'x'}, evidence()[1]])},
     {NODE: {'seconds': 81}},                                        # no evidence
 ])
-def test_a_record_without_two_architecture_evidence_fails_closed(tmp_path, nodes):
-    base, blob = based(tmp_path)
-    record(tmp_path, blob, nodes)
+def test_a_record_without_two_architecture_evidence_fails_closed(tmp_path, nodes, reviewed_base):
+    record(tmp_path, reviewed_base.blob, nodes)
     policy(tmp_path, slow={'tests/test_sample.py::test_known': 40, NODE: 81})
-    code, result = budget_run(tmp_path, case('0'), base=base)
+    code, result = budget_run(tmp_path, case('0'), base=reviewed_base.commit)
     assert code == 1 and result['budget']['status'] == 'fail'
     assert 'migration' in result['budget']['reason']
 
 
 @pytest.mark.parametrize('reason', ['', None])
-def test_a_record_must_state_its_reason(tmp_path, reason):
-    base, blob = based(tmp_path)
-    record(tmp_path, blob, {NODE: entry()}, reason=reason)
+def test_a_record_must_state_its_reason(tmp_path, reason, reviewed_base):
+    record(tmp_path, reviewed_base.blob, {NODE: entry()}, reason=reason)
     policy(tmp_path, slow={'tests/test_sample.py::test_known': 40, NODE: 81})
-    code, result = budget_run(tmp_path, case('0'), base=base)
+    code, result = budget_run(tmp_path, case('0'), base=reviewed_base.commit)
     assert code == 1 and 'migration' in result['budget']['reason']
 
 
 @pytest.mark.parametrize('seconds', [120, 123])
-def test_budget_warning_uses_the_reviewed_migration_limit_without_rerunning(tmp_path, seconds):
-    base, blob = based(tmp_path)
-    record(tmp_path, blob, {NODE: entry()})
+def test_budget_warning_uses_the_reviewed_migration_limit_without_rerunning(tmp_path, seconds, reviewed_base):
+    base = reviewed_base.commit
+    record(tmp_path, reviewed_base.blob, {NODE: entry()})
     policy(tmp_path, slow={'tests/test_sample.py::test_known': 40, NODE: 81})
     calls = []
 

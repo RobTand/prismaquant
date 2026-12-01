@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import pickle
-import time
 from pathlib import Path
 
 import pytest
@@ -48,52 +47,39 @@ ENGAGED = dict(encode_windows=4, stage1_admitted=256, stage1_refused=0, stage1_f
                stage2_refusals={}, stage1_counts_agree=True, stage2_counts_agree=True)
 
 
-def _arm_result(path, old, new, *, routed_rates=(832, 960, 1088), dense_rates=(832, 960, 1088),
-                dropped=(), environment=None, engagement=ENGAGED, e2m1_rates=(896,)):
+def _arm_result(old, new):
     cells = []
     def cell(qname, family, rate):
         body, plane = _recipe(family, rate)
         cells.append(dict(ok=True, byte_identical=True, dloss=0.5, stored_dloss=0.5, qname=qname, family=family,
                           format_name=f'{family}_R{rate}', body_rate_q256=rate, blob_sha256='e'*64, blob_bytes=10,
                           encoder_fixture_id=FIXTURE, recipe_body=body, recipe_plane=plane))
-    for rate in routed_rates:
+    rates = (832, 960, 1088)
+    for rate in rates:
         for j in range(4):
             cell(f'layers.0.mlp.experts.{j}.down_proj', 'TESSERA_E4M3_K1', rate)
-    for rate in dense_rates:
+    for rate in rates:
         for family in ('TESSERA_BF16_K1', 'TESSERA_E4M3_K1'):
             for j in range(2):
                 cell(f'layers.{j}.mlp.gate_proj', family, rate)
-    for rate in e2m1_rates:
-        cell('layers.0.mlp.up_proj', 'TESSERA_E2M1_K2', rate)
-    result = dict(kind='dense', comparison=dict(
+    cell('layers.0.mlp.up_proj', 'TESSERA_E2M1_K2', 896)
+    return dict(kind='dense', comparison=dict(
         kind='comparison', ok=True, old_pins=old, new_pins=new, identity_matches_with_pins_substituted=True,
-        dropped_settings=list(dropped), cells=cells))
-    if environment is not None:
-        result['environment'] = environment
-    if engagement is not None:
-        result['fused_engagement'] = dict(summary=dict(engagement))
-    path.write_text(json.dumps(result))
-    return path
-
-
-def _fixture_result(path, old_seal, new_seal):
-    path.write_text(json.dumps(dict(kind='fixture_id', ok=True, fixture_id_equal=True,
-                                    encoder_source_sha256={'old': old_seal, 'new': new_seal},
-                                    encoder_fixture_ids={'old': FIXTURE, 'new': FIXTURE})))
-    return path
+        dropped_settings=[], cells=cells), fused_engagement=dict(summary=dict(ENGAGED)))
 
 
 def _encoder_proof(tmp_path):
     old = {'prismaquant_source_sha256': 'a'*64, 'encoder_source_sha256': '4'*64}
     new = {**old, 'encoder_source_sha256': '8'*64}
-    arm_path = _arm_result(tmp_path/'source-proof-arm.json', old, new)
-    arm = json.loads(arm_path.read_text())
+    arm = _arm_result(old, new)
     routed = copy.deepcopy(arm['comparison']['cells'][-1])
     routed['qname'] = 'model.layers.0.mlp.experts.0.down_proj'
     arm['comparison']['cells'].append(routed)
-    arm_bound = _write(tmp_path, arm_path.name, arm)
-    fixture_path = _fixture_result(tmp_path/'source-fixture.json', old['encoder_source_sha256'], new['encoder_source_sha256'])
-    fixture_bound = {'path': str(fixture_path), 'sha256': hashlib.sha256(fixture_path.read_bytes()).hexdigest()}
+    arm_bound = _write(tmp_path, 'source-proof-arm.json', arm)
+    fixture_bound = _write(tmp_path, 'source-fixture.json', dict(
+        kind='fixture_id', ok=True, fixture_id_equal=True,
+        encoder_source_sha256={'old': old['encoder_source_sha256'], 'new': new['encoder_source_sha256']},
+        encoder_fixture_ids={'old': FIXTURE, 'new': FIXTURE}))
     cells, strata = [], {}
     for cell in arm['comparison']['cells']:
         kind = 'routed' if '.experts.' in cell['qname'] else 'dense'
@@ -1034,15 +1020,14 @@ def _touch_ctime(path):
 
 
 @pytest.mark.parametrize('drift', ['wire_ctime_only', 'wire_same_size_rewrite', 'render_ctime_only'])
-def test_overlay_fence_rehashes_a_wire_whose_stat_drifted(tmp_path, campaign, probe, drift):
+def test_overlay_fence_rehashes_a_wire_whose_stat_drifted(tmp_path, campaign, probe, drift, monkeypatch):
     """PQ #1495: a ctime-only drift on a byte-identical wire is proven by its recorded
     digest, not refused; changed bytes and an undigested render still refuse."""
     from prismaquant import joint_catalog_extension as jce
     case = _overlay_case(tmp_path, campaign, probe)
-    data, bound = case.bind(lambda rows, scalar_costs: None)
-    wire, render = Path(case.rows[0]['wire']), Path(case.rows[0]['render'])
+    row = case.rows[0]
+    wire, render = Path(row['wire']), Path(row['render'])
     before = wire.stat()
-    time.sleep(0.01)
     if drift == 'wire_ctime_only':
         _touch_ctime(wire)
     elif drift == 'wire_same_size_rewrite':
@@ -1052,11 +1037,14 @@ def test_overlay_fence_rehashes_a_wire_whose_stat_drifted(tmp_path, campaign, pr
         os.utime(wire, ns=(before.st_atime_ns, before.st_mtime_ns))
     else:
         _touch_ctime(render)
-    if drift == 'wire_ctime_only':  # the drift is real and metadata-only
-        after = wire.stat()
-        assert after.st_ctime_ns != before.st_ctime_ns
+    field = 'render' if drift == 'render_ctime_only' else 'wire'
+    after = Path(row[field]).stat()
+    row[field + '_stat']['ctime_ns'] = after.st_ctime_ns - 1
+    if drift == 'wire_ctime_only':
+        assert after.st_ctime_ns != row['wire_stat']['ctime_ns']
         assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
-    getattr(jce, 'FENCE_REHASHED', {}).clear()
+    data, bound = case.bind()
+    monkeypatch.setattr(jce, 'FENCE_REHASHED', {})
     if drift == 'wire_ctime_only':
         result = jce.attach_candidate_overlay(data, bound, verify_payloads=False)
         assert len(result.cells) == 12

@@ -18,83 +18,58 @@ from pathlib import Path
 import sys
 import time
 
-import torch
-
 _TOOLS_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(_TOOLS_ROOT))
 from prismaquant_source_bootstrap import activate_prismaquant_source
 
 activate_prismaquant_source()
 
-try:  # package mode
-    from .full_kl_teacher_payload import (
-        N_SAMPLES,
-        PROMPT_TOP_K,
-        SEQLEN,
-        TEACHER_PAYLOAD_SCHEMA,
-        TEACHER_PAYLOAD_V2_SCHEMA,
-        WIKITEXT_CONFIG,
-        WIKITEXT_DATASET,
-        WIKITEXT_REVISION,
-        WIKITEXT_SPLIT,
-        WINDOW_SEED,
-        atomic_json_write,
-        atomic_torch_save,
-        build_calibration_contract,
-        canonical_sha256,
-        compact_source_model_identity,
-        format_forward_fidelity_profile,
-        file_sha256,
-        payload_semantic_sha256,
-        teacher_forward_fidelity_summary,
-        teacher_meta,
-        tokenizer_identity,
-        validate_teacher_payload,
-    )
-except ImportError:  # direct script mode
-    from full_kl_teacher_payload import (  # type: ignore
-        N_SAMPLES,
-        PROMPT_TOP_K,
-        SEQLEN,
-        TEACHER_PAYLOAD_SCHEMA,
-        TEACHER_PAYLOAD_V2_SCHEMA,
-        WIKITEXT_CONFIG,
-        WIKITEXT_DATASET,
-        WIKITEXT_REVISION,
-        WIKITEXT_SPLIT,
-        WINDOW_SEED,
-        atomic_json_write,
-        atomic_torch_save,
-        build_calibration_contract,
-        canonical_sha256,
-        compact_source_model_identity,
-        format_forward_fidelity_profile,
-        file_sha256,
-        payload_semantic_sha256,
-        teacher_forward_fidelity_summary,
-        teacher_meta,
-        tokenizer_identity,
-        validate_teacher_payload,
-    )
+_this = sys.modules[__name__]
+_TEACHER_EXPORTS = {
+    "N_SAMPLES", "PROMPT_TOP_K", "SEQLEN", "TEACHER_PAYLOAD_SCHEMA",
+    "TEACHER_PAYLOAD_V2_SCHEMA", "WIKITEXT_CONFIG", "WIKITEXT_DATASET",
+    "WIKITEXT_REVISION", "WIKITEXT_SPLIT", "WINDOW_SEED",
+    "atomic_json_write", "atomic_torch_save", "build_calibration_contract",
+    "canonical_sha256", "compact_source_model_identity", "file_sha256",
+    "format_forward_fidelity_profile", "payload_semantic_sha256",
+    "teacher_forward_fidelity_summary", "teacher_meta", "tokenizer_identity",
+    "validate_teacher_payload",
+}
+_TOP_K_DEFAULT = object()
 
-try:  # package mode
-    from .dsv4_wikitext_inputs import load_dsv4_wikitext_inputs
-except ImportError:  # direct script mode
-    from dsv4_wikitext_inputs import load_dsv4_wikitext_inputs  # type: ignore
+
+def __getattr__(name):
+    if name == "torch":
+        import torch
+        value = torch
+    elif name == "load_dsv4_wikitext_inputs":
+        from tools.dsv4_wikitext_inputs import load_dsv4_wikitext_inputs
+        value = load_dsv4_wikitext_inputs
+    elif name in _TEACHER_EXPORTS:
+        from tools import full_kl_teacher_payload as owner
+        value = getattr(owner, name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return globals().setdefault(name, value)
+
+
+def __dir__():
+    return sorted(globals().keys() | {"torch", "load_dsv4_wikitext_inputs"} | _TEACHER_EXPORTS)
 
 
 def _tokenizer_vocab_size(tokenizer) -> int:
     """Return the output-vocabulary cardinality, including added tokens."""
     size = len(tokenizer)
-    if isinstance(size, bool) or not isinstance(size, int) or size <= PROMPT_TOP_K:
+    if isinstance(size, bool) or not isinstance(size, int) or size <= _this.PROMPT_TOP_K:
         raise RuntimeError(f"invalid tokenizer vocabulary size: {size!r}")
     return size
 
 
-def _final_logprobs(logits: torch.Tensor) -> torch.Tensor:
+def _final_logprobs(logits: _this.torch.Tensor) -> _this.torch.Tensor:
     """The next-token distribution after the entire window, from this forward."""
     if logits.ndim != 3 or min(logits.shape) <= 0:
         raise RuntimeError("teacher logits must be nonempty [batch, sequence, vocabulary]")
+    torch = _this.torch
     return torch.log_softmax(logits[:, -1, :].float(), dim=-1).to("cpu").contiguous()
 
 
@@ -126,41 +101,37 @@ def _require_source_execution_policy(execution, policy) -> None:
 def _load_gold_inputs(args, model_path, tokenizer_attestation):
     expected = getattr(args, "wikitext_inputs_sha256", None)
     if expected is None:
-        return load_dsv4_wikitext_inputs(
+        return _this.load_dsv4_wikitext_inputs(
             args.wikitext_inputs, expected_tokenizer_identity=tokenizer_attestation)
-    try:
-        from .dsv4_wikitext_inputs import load_wikitext_inputs, wikitext_model_identity
-    except ImportError:
-        from dsv4_wikitext_inputs import load_wikitext_inputs, wikitext_model_identity
+    from tools.dsv4_wikitext_inputs import load_wikitext_inputs, wikitext_model_identity
     return load_wikitext_inputs(
         args.wikitext_inputs, expected_tokenizer_identity=tokenizer_attestation,
         expected_model_identity=wikitext_model_identity(model_path), expected_sha256=expected)
 
 
 def _input_model_identity(model_path):
-    try:
-        from .dsv4_wikitext_inputs import wikitext_model_identity
-    except ImportError:
-        from dsv4_wikitext_inputs import wikitext_model_identity
+    from tools.dsv4_wikitext_inputs import wikitext_model_identity
     return wikitext_model_identity(model_path)
 
 
 def _topk_all_positions(
-    logits: torch.Tensor,
+    logits: _this.torch.Tensor,
     *,
-    top_k: int = PROMPT_TOP_K,
+    top_k=_TOP_K_DEFAULT,
     chunk_rows: int = 32,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[_this.torch.Tensor, _this.torch.Tensor]:
     """Reduce causal logits to fp32 all-position top-K distributions on GPU."""
+    if top_k is _TOP_K_DEFAULT:
+        top_k = _this.PROMPT_TOP_K
     if logits.ndim != 3:
         raise RuntimeError(f"teacher logits must be rank 3, got {logits.shape}")
     batch, sequence, vocab = (int(value) for value in logits.shape)
-    if batch != N_SAMPLES or sequence != SEQLEN:
+    if batch != _this.N_SAMPLES or sequence != _this.SEQLEN:
         raise RuntimeError(
-            f"teacher logits must be [{N_SAMPLES},{SEQLEN},V], got "
+            f"teacher logits must be [{_this.N_SAMPLES},{_this.SEQLEN},V], got "
             f"{list(logits.shape)}"
         )
-    if top_k != PROMPT_TOP_K or vocab <= top_k:
+    if top_k != _this.PROMPT_TOP_K or vocab <= top_k:
         raise RuntimeError("teacher top-K/vocabulary differs from gold contract")
     if chunk_rows <= 0:
         raise RuntimeError("--logits-chunk-rows must be positive")
@@ -168,6 +139,7 @@ def _topk_all_positions(
     # prompt_logprobs[position] predicts token[position] from the prefix ending
     # at position-1, so the matching HF causal row is logits[position-1].
     rows = logits[:, :-1, :].reshape(batch * (sequence - 1), vocab)
+    torch = _this.torch
     ids_cpu = torch.empty((rows.size(0), top_k), dtype=torch.int32)
     lps_cpu = torch.empty((rows.size(0), top_k), dtype=torch.float32)
     for first in range(0, int(rows.size(0)), chunk_rows):
@@ -208,19 +180,20 @@ def _build_payload(args: argparse.Namespace) -> dict:
     model_path = Path(args.model).resolve(strict=True)
     if not model_path.is_dir():
         raise RuntimeError(f"source model is not a directory: {model_path}")
-    tokenizer_attestation = tokenizer_identity(model_path)
+    tokenizer_attestation = _this.tokenizer_identity(model_path)
     input_model_identity = _input_model_identity(model_path) if v2 else None
     # Reject an absent/tampered 156-KiB token input before walking the much
     # larger checkpoint identity or constructing any model/tokenizer runtime.
-    input_sha256 = file_sha256(args.wikitext_inputs) if v2 else None
+    input_sha256 = _this.file_sha256(args.wikitext_inputs) if v2 else None
     wikitext_inputs = _load_gold_inputs(args, model_path, tokenizer_attestation)
     full_kl_inputs = wikitext_inputs["full_kl"]
+    torch = _this.torch
     calibration = torch.tensor(
         full_kl_inputs["token_ids"], dtype=torch.long
     ).contiguous()
     starts = list(full_kl_inputs["selection"]["starts"])
     dataset_evidence = full_kl_inputs["dataset"]
-    calibration_contract = build_calibration_contract(
+    calibration_contract = _this.build_calibration_contract(
         dataset_fingerprint=dataset_evidence["fingerprint"],
         corpus_sha256=dataset_evidence["corpus_sha256"],
         tokenizer=tokenizer_attestation,
@@ -233,7 +206,7 @@ def _build_payload(args: argparse.Namespace) -> dict:
         args.identity_cache,
         require_complete_checkpoint=True,
     )
-    compact_identity = compact_source_model_identity(full_identity)
+    compact_identity = _this.compact_source_model_identity(full_identity)
     # Detection bootstraps the vendored DSv4 config with Transformers.  It
     # must precede AutoTokenizer: the source is local and intentionally has no
     # remote-code Python files of its own.
@@ -248,7 +221,7 @@ def _build_payload(args: argparse.Namespace) -> dict:
     print(
         "[streamed-teacher] "
         f"source={compact_identity['content_sha256']} "
-        f"calibration={canonical_sha256(calibration_contract)} "
+        f"calibration={_this.canonical_sha256(calibration_contract)} "
         f"shape={list(calibration.shape)}",
         flush=True,
     )
@@ -297,7 +270,7 @@ def _build_payload(args: argparse.Namespace) -> dict:
                 raise RuntimeError("teacher source identity changed during the forward")
             if source_execution_identity(runner.model) != source_execution:
                 raise RuntimeError("teacher source execution changed during the forward")
-            if tokenizer_identity(model_path) != tokenizer_attestation:
+            if _this.tokenizer_identity(model_path) != tokenizer_attestation:
                 raise RuntimeError("teacher tokenizer identity changed during the forward")
             if _input_model_identity(model_path) != input_model_identity:
                 raise RuntimeError("teacher input model identity changed during the forward")
@@ -305,41 +278,41 @@ def _build_payload(args: argparse.Namespace) -> dict:
                 raise RuntimeError("teacher source derivative input changed during the forward")
             if _teacher_producer_identity() != producer_identity:
                 raise RuntimeError("teacher producer source changed during the forward")
-            if file_sha256(args.wikitext_inputs) != input_sha256:
+            if _this.file_sha256(args.wikitext_inputs) != input_sha256:
                 raise RuntimeError("teacher WikiText input changed during the forward")
     finally:
         runner.shutdown()
 
     payload: dict = {
-        "schema": TEACHER_PAYLOAD_V2_SCHEMA if v2 else TEACHER_PAYLOAD_SCHEMA,
+        "schema": _this.TEACHER_PAYLOAD_V2_SCHEMA if v2 else _this.TEACHER_PAYLOAD_SCHEMA,
         "score_positions": "all",
-        "prompt_top_k": PROMPT_TOP_K,
+        "prompt_top_k": _this.PROMPT_TOP_K,
         "topk_ids": topk_ids,
         "topk_lps": topk_lps,
         "calib_ids": calibration,
         "starts": starts,
         "model": str(model_path),
-        "n_samples": N_SAMPLES,
-        "seqlen": SEQLEN,
+        "n_samples": _this.N_SAMPLES,
+        "seqlen": _this.SEQLEN,
         "vocab_size": _tokenizer_vocab_size(tokenizer),
         "source_model_identity": full_identity,
         "source_model": compact_identity,
-        "source_model_identity_sha256": canonical_sha256(full_identity),
+        "source_model_identity_sha256": _this.canonical_sha256(full_identity),
         "calibration_contract": calibration_contract,
-        "calibration_contract_sha256": canonical_sha256(calibration_contract),
+        "calibration_contract_sha256": _this.canonical_sha256(calibration_contract),
         **({"final_logprobs": final_logprobs, "source_execution": source_execution,
             "producer_identity": producer_identity, "fit_overlap_status": "unverified",
             "wikitext_inputs_sha256": input_sha256, "model_identity": input_model_identity} if v2 else {}),
     }
-    payload["payload_semantic_sha256"] = payload_semantic_sha256(payload)
-    validate_teacher_payload(payload)
+    payload["payload_semantic_sha256"] = _this.payload_semantic_sha256(payload)
+    _this.validate_teacher_payload(payload)
     # Report the forward-fidelity profile on every build, refusal or not, so
     # the teacher's own teacher-forced NLL is in the log alongside the payload
     # it graded students with.  validate_teacher_payload has already run this
     # gate; a refusal propagates from there and main() never reaches the write.
     print(
-        format_forward_fidelity_profile(
-            teacher_forward_fidelity_summary(
+        _this.format_forward_fidelity_profile(
+            _this.teacher_forward_fidelity_summary(
                 payload["topk_ids"],
                 payload["topk_lps"],
                 payload["calib_ids"],
@@ -390,14 +363,17 @@ def main() -> int:
 
     started = time.monotonic()
     payload = _build_payload(args)
-    atomic_torch_save(payload, output)
-    meta = teacher_meta(
+    _this.atomic_torch_save(payload, output)
+    meta = _this.teacher_meta(
         payload_path=output,
         elapsed_s=time.monotonic() - started,
     )
-    atomic_json_write(meta, meta_output)
+    _this.atomic_json_write(meta, meta_output)
     print(json.dumps(meta, indent=2, sort_keys=True), flush=True)
     return 0
+
+
+__all__ = [name for name in __dir__() if not name.startswith("_")]
 
 
 if __name__ == "__main__":

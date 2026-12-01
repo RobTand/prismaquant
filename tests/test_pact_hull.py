@@ -34,22 +34,23 @@ def _problem(seed, n_units=8):
     return candidates, time_ms
 
 
-def _brute_hull(candidates, time_ms, budget):
-    units = sorted(candidates)
-    points = {}
-    for choice in itertools.product(*(candidates[u] for u in units)):
-        if sum(c.memory_bytes for c in choice) > budget:
-            continue
-        d = sum((Fraction(c.predicted_dloss) for c in choice), Fraction(0))
-        t = sum((Fraction(time_ms[(u, c.fmt)]) for u, c in zip(units, choice)), Fraction(0))
-        points[tuple((u, c.fmt) for u, c in zip(units, choice))] = (t, d)
-    if not points:
-        return []
-    # Pareto set in (t, d), fastest first, then the lower convex chain.
-    ordered = sorted(points.items(), key=lambda kv: (kv[1][0], kv[1][1]))
+def _brute_points(candidates, time_ms, units):
+    options = [
+        [(Fraction(time_ms[u, c.fmt]), Fraction(c.predicted_dloss), c.memory_bytes, c.fmt)
+         for c in candidates[u]]
+        for u in units
+    ]
+    points = []
+    for choice in itertools.product(*options):
+        times, losses, sizes, formats = zip(*choice)
+        points.append((sum(times), sum(losses), sum(sizes), formats))
+    return sorted(points, key=lambda point: point[:2])
+
+
+def _brute_hull(points, units, budget):
     pareto, best_d = [], None
-    for key, (t, d) in ordered:
-        if best_d is None or d < best_d:
+    for t, d, size, key in points:
+        if size <= budget and (best_d is None or d < best_d):
             pareto.append((key, t, d))
             best_d = d
     chain = []
@@ -61,7 +62,7 @@ def _brute_hull(candidates, time_ms, budget):
                 break
             chain.pop()
         chain.append((key, t, d))
-    return [dict(key) for key, _t, _d in chain]
+    return [dict(zip(units, key)) for key, _t, _d in chain]
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2, 3])
@@ -70,8 +71,10 @@ def test_hull_equals_brute_force_for_slack_and_binding_budgets(seed):
     lo = sum(min(c.memory_bytes for c in cs) for cs in candidates.values())
     hi = sum(max(c.memory_bytes for c in cs) for cs in candidates.values())
     budgets = [hi, hi + 10_000] + [lo + (hi - lo) * k // 5 for k in (1, 2, 3, 4)]
+    units = sorted(candidates)
+    points = _brute_points(candidates, time_ms, units)
     for budget in budgets:
-        expected = _brute_hull(candidates, time_ms, budget)
+        expected = _brute_hull(points, units, budget)
         hull = pact_hull.dichotomic_lower_hull(candidates, time_ms, max_memory_bytes=budget)
         got = [dict(v.assignment) for v in hull.vertices]
         # Accuracy end first in the hull; the brute chain runs fastest first.

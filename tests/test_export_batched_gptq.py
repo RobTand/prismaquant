@@ -15,7 +15,6 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-import prismaquant.export_native_compressed as _test_exporter
 from prismaquant.native_render_levers import NativeRenderLevers
 import prismaquant.native_render_codec as _native_render_codec
 from prismaquant.native_render_codec import (
@@ -29,16 +28,9 @@ from prismaquant.export_batched_gptq import (
 )
 
 
-@pytest.fixture(autouse=True)
-def _isolate_export_inputs():
-    saved = (_test_exporter._RENDER_LEVERS, _test_exporter._CACHED_ACTIVATIONS,
-             _test_exporter._INPUT_GLOBAL_SCALES)
-    _test_exporter._RENDER_LEVERS = None
-    _test_exporter._CACHED_ACTIVATIONS = None
-    _test_exporter._INPUT_GLOBAL_SCALES = None
-    yield
-    (_test_exporter._RENDER_LEVERS, _test_exporter._CACHED_ACTIVATIONS,
-     _test_exporter._INPUT_GLOBAL_SCALES) = saved
+@pytest.fixture
+def levers():
+    return NativeRenderLevers.resolve()
 
 
 @pytest.fixture
@@ -55,23 +47,20 @@ def _make_inputs(E: int, out_features: int, in_features: int, T: int):
     return weights, activations_list
 
 
-def test_gptq_batched_matches_per_linear(seeded):
+def test_gptq_batched_matches_per_linear(seeded, levers):
     """Run GPTQ per-Linear and batched on the same inputs; outputs
     should agree to within FP32 reduction-order tolerance."""
     E, out_features, in_features = 4, 32, 64
     weights, activations_list = _make_inputs(E, out_features, in_features, T=128)
 
-    per_outputs = []
-    for e in range(E):
-        per_outputs.append(gptq_obs_rounding_nvfp4(
-            weights[e], activations_list[e], group_size=16,
-            levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
-        ))
-    per_stack = torch.stack(per_outputs, dim=0)
+    per_stack = torch.stack([
+        gptq_obs_rounding_nvfp4(weights[e], activations_list[e], group_size=16, levers=levers)
+        for e in range(E)
+    ])
 
     batch_out = gptq_obs_rounding_nvfp4_batched(
         weights, activations_list, group_size=16, expert_chunk=2,
-        levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+        levers=levers,
     )
     # Reduction-order may differ — allow a tight tolerance.
     assert torch.allclose(per_stack, batch_out, atol=1e-4, rtol=1e-3), (
@@ -79,7 +68,7 @@ def test_gptq_batched_matches_per_linear(seeded):
         f"max rel diff: {((per_stack - batch_out).abs() / per_stack.abs().clamp_min(1e-12)).max().item():.3e}")
 
 
-def test_gptq_batched_empty_acts_ships_rtn_not_zeros(seeded):
+def test_gptq_batched_empty_acts_ships_rtn_not_zeros(seeded, levers):
     """M1 (2026-07-02 audit): a Linear with NO cached activations must
     ship as NVFP4 RTN (identity-Hessian GPTQ degenerates exactly to
     RTN, matching the per-Linear path's fallback) — NOT as all-zero
@@ -91,20 +80,20 @@ def test_gptq_batched_empty_acts_ships_rtn_not_zeros(seeded):
 
     out = gptq_obs_rounding_nvfp4_batched(
         weights, activations_list, group_size=16, expert_chunk=4,
-        levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+        levers=levers,
     )
     # The empty-acts Linear ships the same bytes as plain RTN — nonzero.
-    expected_rtn = rtn_dequant_nvfp4(weights[1], group_size=16, levers=(_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()))
+    expected_rtn = rtn_dequant_nvfp4(weights[1], group_size=16, levers=levers)
     assert out[1].abs().max() > 0.0
     torch.testing.assert_close(out[1], expected_rtn)
     # Sibling Linears with activations still match the per-Linear GPTQ.
     for e in (0, 2):
         per = gptq_obs_rounding_nvfp4(
-            weights[e], activations_list[e], group_size=16, levers=(_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()))
+            weights[e], activations_list[e], group_size=16, levers=levers)
         assert torch.allclose(per, out[e], atol=1e-4, rtol=1e-3)
 
 
-def test_gptq_batched_dead_activation_column_not_zeroed(seeded):
+def test_gptq_batched_dead_activation_column_not_zeroed(seeded, levers):
     """§3.16: an all-zero activation CHANNEL (dead column) is detected
     pre-damping, gets an identity H diagonal, and its weights are NOT
     zeroed (serving-safe deviation from reference GPTQ)."""
@@ -115,17 +104,17 @@ def test_gptq_batched_dead_activation_column_not_zeroed(seeded):
 
     out = gptq_obs_rounding_nvfp4_batched(
         weights, activations_list, group_size=16, expert_chunk=4,
-        levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+        levers=levers,
     )
     # The dead column survives (quantized, not destroyed).
     assert out[0][:, dead_col].abs().max() > 0.0
     # And it stays consistent with the per-Linear path on the same input.
     per = gptq_obs_rounding_nvfp4(
-        weights[0], activations_list[0], group_size=16, levers=(_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()))
+        weights[0], activations_list[0], group_size=16, levers=levers)
     assert torch.allclose(per, out[0], atol=1e-4, rtol=1e-3)
 
 
-def test_gptq_batched_with_global_real_overrides(seeded):
+def test_gptq_batched_with_global_real_overrides(seeded, levers):
     """Per-Linear `global_real` matches between paths when explicit
     overrides are supplied (no implicit per-Linear computation)."""
     E, out_features, in_features = 4, 32, 64
@@ -137,19 +126,19 @@ def test_gptq_batched_with_global_real_overrides(seeded):
         per_outputs.append(gptq_obs_rounding_nvfp4(
             weights[e], activations_list[e], group_size=16,
             global_real_override=overrides[e],
-            levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+            levers=levers,
         ))
     per_stack = torch.stack(per_outputs, dim=0)
 
     batch_out = gptq_obs_rounding_nvfp4_batched(
         weights, activations_list, group_size=16,
         global_real_overrides=overrides, expert_chunk=2,
-        levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+        levers=levers,
     )
     assert torch.allclose(per_stack, batch_out, atol=1e-4, rtol=1e-3)
 
 
-def test_gptq_batched_cholesky_failure_falls_back_to_rtn(seeded):
+def test_gptq_batched_cholesky_failure_falls_back_to_rtn(seeded, levers):
     E, out_features, in_features = 3, 16, 32
     weights, activations_list = _make_inputs(E, out_features, in_features, T=64)
 
@@ -159,31 +148,31 @@ def test_gptq_batched_cholesky_failure_falls_back_to_rtn(seeded):
             activations_list,
             group_size=16,
             expert_chunk=4,
-            levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+            levers=levers,
         )
 
     expected = torch.stack([
-        rtn_dequant_nvfp4(weights[e], group_size=16, levers=(_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()))
+        rtn_dequant_nvfp4(weights[e], group_size=16, levers=levers)
         for e in range(E)
     ], dim=0)
     torch.testing.assert_close(out, expected)
     assert float((out - weights).pow(2).mean().item()) > 0.0
 
 
-def test_scale_sweep_without_activations_uses_uniform_error_weights():
+def test_scale_sweep_without_activations_uses_uniform_error_weights(levers):
     weights = torch.zeros((2, 2, 16), dtype=torch.float32)
     reference = torch.ones_like(weights)
     activations = [None, torch.empty((0, 16))]
     result = scale_sweep_nvfp4_batched(
         weights, activations, reference_weights=reference, group_size=16,
-        grid=3, span=(0.5, 1.5), expert_chunk=1, levers=NativeRenderLevers.resolve())
+        grid=3, span=(0.5, 1.5), expert_chunk=1, levers=levers)
     assert torch.equal(result, torch.ones((2, 2, 16)))
     assert torch.equal(weights, torch.zeros((2, 2, 16)))
     assert torch.equal(reference, torch.ones((2, 2, 16)))
     assert activations[0] is None and activations[1].shape == (0, 16)
 
 
-def test_scale_sweep_batched_matches_per_linear(seeded):
+def test_scale_sweep_batched_matches_per_linear(seeded, levers):
     """Same equivalence check for the scale-sweep path."""
     E, out_features, in_features = 4, 32, 64
     weights, activations_list = _make_inputs(E, out_features, in_features, T=128)
@@ -195,7 +184,7 @@ def test_scale_sweep_batched_matches_per_linear(seeded):
             weights[e], activations_list[e],
             reference_weight=reference_weights[e],
             group_size=16,
-            levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+            levers=levers,
         ))
     per_stack = torch.stack(per_outputs, dim=0)
 
@@ -203,13 +192,13 @@ def test_scale_sweep_batched_matches_per_linear(seeded):
         weights, activations_list,
         reference_weights=reference_weights,
         group_size=16, expert_chunk=2,
-        levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+        levers=levers,
     )
     assert torch.allclose(per_stack, batch_out, atol=1e-4, rtol=1e-3), (
         f"max abs diff: {(per_stack - batch_out).abs().max().item():.3e}")
 
 
-def test_scale_sweep_batched_with_overrides(seeded):
+def test_scale_sweep_batched_with_overrides(seeded, levers):
     E, out_features, in_features = 4, 32, 64
     weights, activations_list = _make_inputs(E, out_features, in_features, T=128)
     reference_weights = weights.clone()
@@ -222,7 +211,7 @@ def test_scale_sweep_batched_with_overrides(seeded):
             reference_weight=reference_weights[e],
             group_size=16,
             global_real_override=overrides[e],
-            levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+            levers=levers,
         ))
     per_stack = torch.stack(per_outputs, dim=0)
 
@@ -232,55 +221,51 @@ def test_scale_sweep_batched_with_overrides(seeded):
         group_size=16,
         global_real_overrides=overrides,
         expert_chunk=2,
-        levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+        levers=levers,
     )
     assert torch.allclose(per_stack, batch_out, atol=1e-4, rtol=1e-3)
 
 
-def test_batched_paths_match_per_linear_with_four_over_six(seeded):
+def test_batched_paths_match_per_linear_with_four_over_six(seeded, levers):
     E, out_features, in_features = 3, 24, 48
     weights, activations_list = _make_inputs(E, out_features, in_features, T=96)
     reference_weights = weights.clone()
 
-    prev = (_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()).nvfp4_scale_rule
-    try:
-        _test_exporter._RENDER_LEVERS = replace((_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()), nvfp4_scale_rule="four_over_six_mse")
-        per_gptq = torch.stack([
-            gptq_obs_rounding_nvfp4(
-                weights[e], activations_list[e], group_size=16,
-                levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
-            )
-            for e in range(E)
-        ], dim=0)
-        batch_gptq = gptq_obs_rounding_nvfp4_batched(
-            weights, activations_list, group_size=16, expert_chunk=2,
-            levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+    levers = replace(levers, nvfp4_scale_rule="four_over_six_mse")
+    per_gptq = torch.stack([
+        gptq_obs_rounding_nvfp4(
+            weights[e], activations_list[e], group_size=16,
+            levers=levers,
         )
+        for e in range(E)
+    ], dim=0)
+    batch_gptq = gptq_obs_rounding_nvfp4_batched(
+        weights, activations_list, group_size=16, expert_chunk=2,
+        levers=levers,
+    )
 
-        per_sweep = torch.stack([
-            scale_sweep_nvfp4(
-                weights[e], activations_list[e],
-                reference_weight=reference_weights[e],
-                group_size=16,
-                levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
-            )
-            for e in range(E)
-        ], dim=0)
-        batch_sweep = scale_sweep_nvfp4_batched(
-            weights, activations_list,
-            reference_weights=reference_weights,
+    per_sweep = torch.stack([
+        scale_sweep_nvfp4(
+            weights[e], activations_list[e],
+            reference_weight=reference_weights[e],
             group_size=16,
-            expert_chunk=2,
-            levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+            levers=levers,
         )
-    finally:
-        _test_exporter._RENDER_LEVERS = replace((_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()), nvfp4_scale_rule=prev)
+        for e in range(E)
+    ], dim=0)
+    batch_sweep = scale_sweep_nvfp4_batched(
+        weights, activations_list,
+        reference_weights=reference_weights,
+        group_size=16,
+        expert_chunk=2,
+        levers=levers,
+    )
 
     assert torch.allclose(per_gptq, batch_gptq, atol=1e-4, rtol=1e-3)
     assert torch.allclose(per_sweep, batch_sweep, atol=1e-4, rtol=1e-3)
 
 
-def test_batched_paths_match_per_linear_with_clip(seeded):
+def test_batched_paths_match_per_linear_with_clip(seeded, levers):
     E, out_features, in_features = 3, 24, 48
     weights, activations_list = _make_inputs(E, out_features, in_features, T=96)
     reference_weights = weights.clone()
@@ -292,7 +277,7 @@ def test_batched_paths_match_per_linear_with_clip(seeded):
             activations_list[e],
             group_size=16,
             clip_threshold=clip_threshold,
-            levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+            levers=levers,
         )
         for e in range(E)
     ], dim=0)
@@ -302,7 +287,7 @@ def test_batched_paths_match_per_linear_with_clip(seeded):
         group_size=16,
         clip_threshold=clip_threshold,
         expert_chunk=2,
-        levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+        levers=levers,
     )
 
     per_sweep = torch.stack([
@@ -312,7 +297,7 @@ def test_batched_paths_match_per_linear_with_clip(seeded):
             reference_weight=reference_weights[e],
             group_size=16,
             clip_threshold=clip_threshold,
-            levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+            levers=levers,
         )
         for e in range(E)
     ], dim=0)
@@ -323,71 +308,57 @@ def test_batched_paths_match_per_linear_with_clip(seeded):
         group_size=16,
         clip_threshold=clip_threshold,
         expert_chunk=2,
-        levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+        levers=levers,
     )
 
     assert torch.allclose(per_gptq, batch_gptq, atol=1e-4, rtol=1e-3)
     assert torch.allclose(per_sweep, batch_sweep, atol=1e-4, rtol=1e-3)
 
 
-def test_gptq_batched_matches_per_linear_with_lift_options(seeded):
+def test_gptq_batched_matches_per_linear_with_lift_options(seeded, levers):
     E, out_features, in_features = 3, 24, 48
     weights, activations_list = _make_inputs(E, out_features, in_features, T=96)
 
-    prev = (_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()).nvfp4_scale_rule
-    try:
-        _test_exporter._RENDER_LEVERS = replace((_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()), nvfp4_scale_rule=_native_render_codec.NVFP4_SCALE_RULE_JOINT_MSE)
-        per_gptq = torch.stack([
-            gptq_obs_rounding_nvfp4(
-                weights[e],
-                activations_list[e],
-                group_size=16,
-                static_act_order=True,
-                joint_scale_opt=True,
-                levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
-            )
-            for e in range(E)
-        ], dim=0)
-        batch_gptq = gptq_obs_rounding_nvfp4_batched(
-            weights,
-            activations_list,
+    levers = replace(levers, nvfp4_scale_rule=_native_render_codec.NVFP4_SCALE_RULE_JOINT_MSE)
+    per_gptq = torch.stack([
+        gptq_obs_rounding_nvfp4(
+            weights[e],
+            activations_list[e],
             group_size=16,
-            expert_chunk=2,
             static_act_order=True,
             joint_scale_opt=True,
-            levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+            levers=levers,
         )
-    finally:
-        _test_exporter._RENDER_LEVERS = replace((_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve()), nvfp4_scale_rule=prev)
+        for e in range(E)
+    ], dim=0)
+    batch_gptq = gptq_obs_rounding_nvfp4_batched(
+        weights,
+        activations_list,
+        group_size=16,
+        expert_chunk=2,
+        static_act_order=True,
+        joint_scale_opt=True,
+        levers=levers,
+    )
 
     assert torch.allclose(per_gptq, batch_gptq, atol=1e-5, rtol=1e-5)
 
 
-def test_gptq_batched_realistic_moe_shape(seeded):
-    """Production-scale equivalence: 16 experts × `[3072, 1408]` weight
-    (similar to MiniMax down_proj proportions, scaled down). Verifies
-    the chunked path holds bitwise equivalence at sizes representative
-    of real MoE layers.
-
-    Smaller than the live 256-expert path so the per-Linear baseline
-    finishes in test time (CPU ~30 s); the chunked path's correctness
-    is independent of scale."""
+def test_gptq_batched_realistic_moe_shape(seeded, levers):
+    """Check GPTQ equivalence across two chunks of eight 384-by-256 experts."""
     E, out_features, in_features = 16, 384, 256
     weights, activations_list = _make_inputs(
         E, out_features, in_features, T=128,
     )
 
-    per_outputs = []
-    for e in range(E):
-        per_outputs.append(gptq_obs_rounding_nvfp4(
-            weights[e], activations_list[e], group_size=16,
-            levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
-        ))
-    per_stack = torch.stack(per_outputs, dim=0)
+    per_stack = torch.stack([
+        gptq_obs_rounding_nvfp4(weights[e], activations_list[e], group_size=16, levers=levers)
+        for e in range(E)
+    ])
 
     batch_out = gptq_obs_rounding_nvfp4_batched(
         weights, activations_list, group_size=16, expert_chunk=8,
-        levers=_test_exporter._RENDER_LEVERS or NativeRenderLevers.resolve(),
+        levers=levers,
     )
     # Tolerance scales mildly with size due to FP32 reduction-order
     # drift on bigger Cholesky / bmm; 5e-4 is comfortable.
@@ -395,12 +366,12 @@ def test_gptq_batched_realistic_moe_shape(seeded):
         f"max abs diff: {(per_stack - batch_out).abs().max().item():.3e}")
 
 
-def test_grouped_gptq_refuses_a_width_outside_group_geometry():
+def test_grouped_gptq_refuses_a_width_outside_group_geometry(levers):
     module = torch.nn.Linear(17, 2, bias=False)
     weight_before = module.weight.detach().clone()
     items = [("unit", "unit", "unit", module)]
     items_before = items.copy()
-    levers = replace(NativeRenderLevers.resolve(), gptq=True, gptq_damp_sweep=False, scale_sweep=False)
+    levers = replace(levers, gptq=True, gptq_damp_sweep=False, scale_sweep=False)
     with pytest.raises(ValueError) as error:
         _native_render_codec.quantize_2d_nvfp4_group_batched(
             items, joint_globals={}, device=torch.device("cpu"), levers=levers,
@@ -410,7 +381,7 @@ def test_grouped_gptq_refuses_a_width_outside_group_geometry():
     assert items == items_before
 
 
-def test_quantize_2d_nvfp4_group_batched_integration(seeded):
+def test_quantize_2d_nvfp4_group_batched_integration(seeded, levers):
     """Exercise grouped codec plumbing with explicit activations and levers.
 
     The numerical equivalence tests above compare the batched algorithms
@@ -433,7 +404,7 @@ def test_quantize_2d_nvfp4_group_batched_integration(seeded):
         items.append((recipe_key, recipe_key, recipe_key, mod))
 
     activation_index = type("Idx", (), {"get": lambda self, name: cached.get(name)})()
-    levers = replace(NativeRenderLevers.resolve(), gptq=True, scale_sweep=False)
+    levers = replace(levers, gptq=True, scale_sweep=False)
     input_scales = {key: float(index + 1) for index, (key, _, _, _) in enumerate(items)}
     compressed_per_linear = quantize_2d_nvfp4_group_batched(
         items, joint_globals={}, device=torch.device("cpu"), expert_chunk=2,

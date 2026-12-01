@@ -1,5 +1,6 @@
 """The real discovery CLI can use its documented materialized-load dtype."""
 import json
+from functools import cache
 
 import pytest
 
@@ -7,8 +8,12 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("transformers")
 
 
-@pytest.fixture
-def checkpoint(tmp_path):
+@pytest.fixture(scope="module")
+def build_checkpoint(tmp_path_factory):
+    return cache(lambda: _write_checkpoint(tmp_path_factory.mktemp("model-walk-source")))
+
+
+def _write_checkpoint(source):
     from transformers import AutoConfig, AutoModelForCausalLM
     from prismaquant import genuine_weight_initialization
 
@@ -20,12 +25,12 @@ def checkpoint(tmp_path):
         pad_token_id=0, bos_token_id=1, eos_token_id=2,
     )
     config._attn_implementation = "eager"
-    with genuine_weight_initialization():
+    with torch.random.fork_rng(devices=[]), genuine_weight_initialization():
+        torch.random.default_generator.manual_seed(0)
         model = AutoModelForCausalLM.from_config(config)
     with torch.no_grad():
         for parameter in model.parameters():
             parameter.fill_(0.125)
-    source = tmp_path / "source"
     model.save_pretrained(source)
     return source
 
@@ -43,11 +48,11 @@ def checkpoint(tmp_path):
     pytest.param("double", "torch.float64", id="torch_double"),
     pytest.param("float64", "torch.float64", id="canonical_fp64"),
 ])
-def test_actual_materialized_model_walk_dtype(checkpoint, tmp_path, dtype, wanted):
+def test_actual_materialized_model_walk_dtype(build_checkpoint, tmp_path, dtype, wanted):
     from prismaquant.model_walk import main
 
     output = tmp_path / "walk.json"
-    args = ["--model", str(checkpoint), "--materialize", "--execution", "real",
+    args = ["--model", str(build_checkpoint()), "--materialize", "--execution", "real",
             "--output", str(output), "--rules", "profile"]
     if dtype is not None:
         args += ["--dtype", dtype]

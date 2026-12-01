@@ -1,27 +1,9 @@
 """PQ #884: the control-metadata generation seam.
 
-Root decision (2026-09-21, Astra brief): the pending stage-A recovery
-generation is pre-#852 and cannot pass current-code Gate 1a exact
-reproduction; the sanctioned path is a NEW immutable control-metadata
-generation derived from the same primary sealed inputs under an explicit
-metadata namespace, while every reference to actual run/stage-A artifacts
-is retained. These tests prove the seam on tiny CPU fixtures built by the
-REAL producer, the REAL regen CLI and the REAL receipt writers:
-
-* the behavioral regression: default-layout publication beside an
-  immutable prior generation with drifted control bytes refuses
-  (first-writer), which is why the seam exists;
-* the seam itself: control placement (slice manifests, record paths, bound
-  readsets) moves to the metadata namespace; data fields (output_space,
-  adjoint.boundary_artifacts, campaign identity, membership, extents) never
-  move; the default layout is byte-identical when the flag is absent;
-* the relocation gate over an EXACTLY reproduced source generation, and the
-  prior-generation scientific comparison that certifies only the known
-  control drift (the one zero-byte head phase row, the exact record-path
-  relocation) and refuses everything else;
-* receipt/readset binding through the real validators under the metadata
-  namespace, with the complete static prepared-input contract accepted by
-  the dispatcher. Sequencing-only rows remain unsupported.
+Use sealed CPU artifacts to check metadata relocation, prior-generation
+comparison, and receipt and readset binding. Pre-#852 stage-A metadata has
+a zero-byte head phase that the current producer cannot reproduce exactly.
+The new generation keeps the original run and stage-A artifact paths.
 """
 
 from __future__ import annotations
@@ -46,6 +28,7 @@ from prismaquant.joint_layer_quanta import (  # noqa: E402
     layer_quanta,
     seal_manifest_bytes,
 )
+from prepared_input_fixtures import FMT, _execution, _production_pkl, _qnames, _render_files  # noqa: E402
 
 
 def test_regeneration_refuses_trailing_gzip_bytes_even_with_a_valid_digest(tmp_path: Path):
@@ -60,10 +43,7 @@ def test_regeneration_refuses_trailing_gzip_bytes_even_with_a_valid_digest(tmp_p
 
 
 def _reseal_record_identity(record: dict) -> None:
-    """Reseal a tampered prior record's identity so the prior set stays
-    internally consistent -- the honest shape of a real drifted generation,
-    and the only shape that exercises the comparison's own drift gates
-    rather than its identity gate."""
+    """Keep the prior record valid so the comparison reaches its drift gates."""
     body = {key: value for key, value in record.items()
             if key != "identity_sha256"}
     record["identity_sha256"] = canonical_sha256(
@@ -74,12 +54,20 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _tiny_campaign(tmp_path: Path) -> dict:
-    """Two-layer plan + prepared + parent files the real producer binds."""
-    from test_stageb_prepared_inputs_bridge import (
-        _execution, _render_files, _production_pkl, _qnames, FMT)
-    files = _render_files(tmp_path)
-    pkl_path = _production_pkl(tmp_path, files)
+@pytest.fixture(scope="module")
+def prepared_cache(tmp_path_factory):
+    root = tmp_path_factory.mktemp("prepared-cache")
+    path = _production_pkl(root, _render_files(root))
+    return {"path": str(path), "sha256": _sha(path)}
+
+
+@pytest.fixture
+def campaign(tmp_path, prepared_cache):
+    return _tiny_campaign(tmp_path, prepared_cache)
+
+
+def _tiny_campaign(tmp_path: Path, prepared_cache: dict) -> dict:
+    tmp_path.mkdir(exist_ok=True)
     root = tmp_path / "campaign"
     calib = tmp_path / "calib.bin"
     calib.write_bytes(b"calibration-bytes")
@@ -92,25 +80,14 @@ def _tiny_campaign(tmp_path: Path) -> dict:
     plan_path.write_text(json.dumps(plan, sort_keys=True))
     prepared = {"formats_by_qname": {
         name: [FMT] for name in _qnames(0) + _qnames(1)[:1]},
-        "production_cache": {"path": str(pkl_path),
-                             "sha256": hashlib.sha256(pkl_path.read_bytes()).hexdigest()}}
+        "production_cache": prepared_cache}
     prepared_path = tmp_path / "prepared.json"
     prepared_path.write_text(json.dumps(prepared, sort_keys=True))
     prepared_sha = hashlib.sha256(prepared_path.read_bytes()).hexdigest()
-    entries = [
-        {"path": "/fixture/model/shard-h0.pt", "offset": 0, "bytes": 100,
-         "sha256": None},
-        {"path": "/fixture/model/shard-h1.pt", "offset": 0, "bytes": 100,
-         "sha256": None},
-        {"path": "/fixture/model/shard-l0a.pt", "offset": 0, "bytes": 300,
-         "sha256": None},
-        {"path": "/fixture/model/shard-l0b.pt", "offset": 0, "bytes": 300,
-         "sha256": None},
-        {"path": "/fixture/model/shard-l0c.pt", "offset": 0, "bytes": 300,
-         "sha256": None},
-        {"path": "/fixture/model/shard-l1.pt", "offset": 0, "bytes": 300,
-         "sha256": None},
-    ]
+    entries = [{"path": f"/fixture/model/shard-{name}.pt", "offset": 0,
+                "bytes": size, "sha256": None}
+               for name, size in (("h0", 100), ("h1", 100), ("l0a", 300),
+                                  ("l0b", 300), ("l0c", 300), ("l1", 300))]
     parent = {
         "schema": "prismaquant.prismabuild.data_manifest.v1",
         "produced_by": {"plan": str(plan_path)},
@@ -131,9 +108,11 @@ def _tiny_campaign(tmp_path: Path) -> dict:
     }
     parent_path = tmp_path / "parent.json"
     parent_path.write_text(json.dumps(parent, sort_keys=True))
-    return {"root": root, "plan_path": plan_path, "plan_sha": _sha(plan_path),
+    inputs = {"root": root, "plan_path": plan_path, "plan_sha": _sha(plan_path),
             "prepared_path": prepared_path, "prepared_sha": prepared_sha,
             "parent_path": parent_path, "parent_sha": _sha(parent_path)}
+    inputs["argv"] = _regen_argv(tmp_path, inputs)
+    return inputs
 
 
 def _regen_argv(tmp_path: Path, campaign: dict) -> list[str]:
@@ -174,7 +153,7 @@ def _produce(campaign: dict, *, receipt=None, metadata_root=None) -> dict:
 def _publish_default_generation(campaign: dict, records_out: Path) -> None:
     """Publish a prior generation at the DEFAULT layout through the CLI."""
     assert regen.main(
-        _regen_argv(Path(campaign["plan_path"]).parent, campaign)
+        campaign["argv"]
         + ["--output-root", str(campaign["root"]),
            "--records-out", str(records_out)]) == 0
 
@@ -184,18 +163,9 @@ def _snapshot(tree: Path) -> dict[str, bytes]:
             for path in sorted(tree.rglob("*")) if path.is_file()}
 
 
-def _reseal_manifest(manifest: dict) -> bytes:
-    return seal_manifest_bytes(manifest)
-
-
 def _age_prior_generation(campaign: dict, records_dir: Path,
                           *, mutate=None) -> None:
-    """Rewrite the prior generation's sealed slice manifests to the pre-#852
-    control shape (one zero-byte head phase row) -- and optionally apply a
-    caller mutation -- updating each prior record's sealed digest so the
-    prior set stays internally consistent but no longer reproduces under
-    the current producer. This is the campaign's immutable prior
-    generation, miniaturized."""
+    """Insert the pre-#852 zero-byte head phase and reseal each record."""
     for record_path in sorted(records_dir.glob("layer-*.json")):
         record = json.loads(record_path.read_text())
         slice_path = Path(record["read_set"]["manifest_path"])
@@ -209,7 +179,7 @@ def _age_prior_generation(campaign: dict, records_dir: Path,
               for phase in phases]]
         if mutate is not None:
             mutate(manifest, record)
-        wire = _reseal_manifest(manifest)
+        wire = seal_manifest_bytes(manifest)
         slice_path.write_bytes(wire)
         record["read_set"]["manifest_sha256"] = \
             hashlib.sha256(wire).hexdigest()
@@ -218,27 +188,15 @@ def _age_prior_generation(campaign: dict, records_dir: Path,
                                + "\n")
 
 
-# ---------------------------------------------------------------------------
-# The behavioral regression: why the seam exists
-# ---------------------------------------------------------------------------
-
-def test_default_layout_publication_refuses_beside_immutable_prior(tmp_path,
-                                                                   capsys):
-    """At the SAME data output root, a new default-layout generation would
-    have to re-seal the slice manifests at the existing producer-named
-    paths; beside an immutable prior generation whose control bytes differ
-    (any prior producer revision), first-writer publication refuses. This
-    is the current producer's inability to publish new control metadata
-    beside a prior generation while retaining the original output/adjoint
-    roots -- a behavioral refusal, not a missing import."""
-    campaign = _tiny_campaign(tmp_path)
+def test_default_layout_publication_refuses_beside_immutable_prior(tmp_path, capsys, campaign):
+    """First-writer publication refuses different bytes at the prior path."""
     prior = tmp_path / "prior-records"
     _publish_default_generation(campaign, prior)
     _age_prior_generation(campaign, prior)
     before = _snapshot(campaign["root"])
     out = tmp_path / "new-records"
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--output-root", str(campaign["root"]),
            "--records-out", str(out)]) == 3
     assert "refusing to overwrite differing bytes" in capsys.readouterr().err
@@ -247,12 +205,7 @@ def test_default_layout_publication_refuses_beside_immutable_prior(tmp_path,
     assert _snapshot(campaign["root"]) == before
 
 
-# ---------------------------------------------------------------------------
-# The producer seam
-# ---------------------------------------------------------------------------
-
-def test_producer_metadata_root_moves_control_only(tmp_path):
-    campaign = _tiny_campaign(tmp_path)
+def test_producer_metadata_root_moves_control_only(tmp_path, campaign):
     meta = tmp_path / "meta-gen" / "layer-quanta"
     default = _produce(campaign)
     moved = _produce(campaign, metadata_root=str(meta))
@@ -302,11 +255,8 @@ def test_producer_metadata_root_moves_control_only(tmp_path):
     assert moved["derivation"]["control_metadata_root"] == str(meta)
 
 
-def test_producer_metadata_root_equal_to_default_is_identity(tmp_path):
-    """metadata_root == {output_root}/layer-quanta reproduces the default
-    layout exactly -- records, derivation and slice wire bytes. The control
-    layout is one derivation, not two spellings."""
-    campaign = _tiny_campaign(tmp_path)
+def test_producer_metadata_root_equal_to_default_is_identity(campaign):
+    """An explicit default path preserves the record and manifest bytes."""
     default = _produce(campaign)
     same = _produce(campaign,
                     metadata_root=f"{campaign['root']}/layer-quanta")
@@ -319,25 +269,19 @@ def test_producer_metadata_root_equal_to_default_is_identity(tmp_path):
             seal_manifest_bytes(same["slice_manifests"][qid])
 
 
-def test_producer_refuses_noncanonical_metadata_root(tmp_path):
-    campaign = _tiny_campaign(tmp_path)
+def test_producer_refuses_noncanonical_metadata_root(campaign):
     for bad in ("relative/root", "/a/../b", "/a//b", "/"):
         with pytest.raises(ValueError, match="metadata_root|canonical"):
             _produce(campaign, metadata_root=bad)
 
 
-# ---------------------------------------------------------------------------
-# The CLI seam
-# ---------------------------------------------------------------------------
-
 def test_cli_metadata_generation_roundtrip_replay_and_refusals(
-        tmp_path, capsys):
-    campaign = _tiny_campaign(tmp_path)
+        tmp_path, capsys, campaign, prepared_cache):
     prior = tmp_path / "prior-records"
     _publish_default_generation(campaign, prior)
     prior_tree = _snapshot(campaign["root"])
     meta = tmp_path / "meta-gen" / "layer-quanta"
-    base = _regen_argv(tmp_path, campaign) + ["--metadata-root", str(meta)]
+    base = campaign["argv"] + ["--metadata-root", str(meta)]
     # records-out defaults to {metadata_root}/records.
     assert regen.main(base) == 0
     records = sorted((meta / "records").glob("layer-*.json"))
@@ -366,13 +310,12 @@ def test_cli_metadata_generation_roundtrip_replay_and_refusals(
     assert "refusing to overwrite differing bytes" in capsys.readouterr().err
     # A noncanonical metadata root refuses by name.
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--metadata-root", "relative/root"]) == 3
     # Default layout is unchanged when the flag is absent.
-    (tmp_path / "fresh").mkdir()
-    fresh = _tiny_campaign(tmp_path / "fresh")
+    fresh = _tiny_campaign(tmp_path / "fresh", prepared_cache)
     out = tmp_path / "fresh-records"
-    assert regen.main(_regen_argv(tmp_path / "fresh", fresh)
+    assert regen.main(fresh["argv"]
                       + ["--output-root", str(fresh["root"]),
                          "--records-out", str(out)]) == 0
     record = json.loads((out / "layer-000.json").read_text())
@@ -380,22 +323,20 @@ def test_cli_metadata_generation_roundtrip_replay_and_refusals(
         str(fresh["root"] / "layer-quanta" / "manifests"))
 
 
-def test_cli_check_only_writes_nothing(tmp_path):
-    campaign = _tiny_campaign(tmp_path)
+def test_cli_check_only_writes_nothing(tmp_path, campaign):
     meta = tmp_path / "meta-gen" / "layer-quanta"
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--metadata-root", str(meta), "--check-only"]) == 0
     assert not meta.exists()
     assert not (campaign["root"]).exists()
 
 
-def test_cli_relocation_over_exactly_reproduced_source(tmp_path, capsys):
-    campaign = _tiny_campaign(tmp_path)
+def test_cli_relocation_over_exactly_reproduced_source(tmp_path, capsys, campaign):
     prior = tmp_path / "prior-records"
     _publish_default_generation(campaign, prior)
     meta = tmp_path / "meta-gen" / "layer-quanta"
-    base = (_regen_argv(tmp_path, campaign)
+    base = (campaign["argv"]
             + ["--metadata-root", str(meta),
                "--expect-existing", str(prior),
                "--original-root", str(campaign["root"])])
@@ -420,7 +361,7 @@ def test_cli_relocation_over_exactly_reproduced_source(tmp_path, capsys):
     _age_prior_generation(campaign, prior)
     meta2 = tmp_path / "meta-gen-2" / "layer-quanta"
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--metadata-root", str(meta2),
            "--expect-existing", str(prior),
            "--original-root", str(campaign["root"]),
@@ -428,22 +369,18 @@ def test_cli_relocation_over_exactly_reproduced_source(tmp_path, capsys):
     assert not meta2.exists()
 
 
-# ---------------------------------------------------------------------------
-# The prior-generation scientific comparison
-# ---------------------------------------------------------------------------
-
-def _aged_campaign(tmp_path):
-    campaign = _tiny_campaign(tmp_path)
+@pytest.fixture
+def aged_campaign(tmp_path, campaign):
     prior = tmp_path / "prior-records"
     _publish_default_generation(campaign, prior)
     _age_prior_generation(campaign, prior)
     return campaign, prior
 
 
-def test_compare_existing_certifies_only_known_drift(tmp_path, capsys):
-    campaign, prior = _aged_campaign(tmp_path)
+def test_compare_existing_certifies_only_known_drift(tmp_path, capsys, aged_campaign):
+    campaign, prior = aged_campaign
     meta = tmp_path / "meta-gen" / "layer-quanta"
-    argv = (_regen_argv(tmp_path, campaign)
+    argv = (campaign["argv"]
             + ["--metadata-root", str(meta),
                "--compare-existing", str(prior), "--check-only"])
     assert regen.main(argv) == 0
@@ -459,9 +396,9 @@ def test_compare_existing_certifies_only_known_drift(tmp_path, capsys):
 
 
 def test_compare_existing_default_layout_reports_digest_drift(
-        tmp_path, capsys):
-    campaign, prior = _aged_campaign(tmp_path)
-    argv = (_regen_argv(tmp_path, campaign)
+        capsys, aged_campaign):
+    campaign, prior = aged_campaign
+    argv = (campaign["argv"]
             + ["--compare-existing", str(prior), "--check-only"])
     assert regen.main(argv) == 0
     out = capsys.readouterr().out
@@ -470,10 +407,10 @@ def test_compare_existing_default_layout_reports_digest_drift(
     assert "zero-byte head rows dropped 2" in out
 
 
-def test_compare_existing_refuses_gate_combination(tmp_path, capsys):
-    campaign, prior = _aged_campaign(tmp_path)
+def test_compare_existing_refuses_gate_combination(capsys, aged_campaign):
+    campaign, prior = aged_campaign
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior),
            "--expect-existing", str(prior),
            "--original-root", str(campaign["root"]),
@@ -504,7 +441,7 @@ def _tamper(prior: Path, mutate_manifest=None, mutate_record=None,
                                + "\n")
 
 
-def test_compare_existing_refuses_nonzero_phase_tampering(tmp_path, capsys):
+def test_compare_existing_refuses_nonzero_phase_tampering(capsys, aged_campaign):
     swapped = []
 
     def swap_phases(manifest):
@@ -515,74 +452,74 @@ def test_compare_existing_refuses_nonzero_phase_tampering(tmp_path, capsys):
             phases[start], phases[start + 1] = phases[start + 1], phases[start]
             swapped.append(manifest["annotations"]["quantum_id"])
 
-    campaign, prior = _aged_campaign(tmp_path)
+    campaign, prior = aged_campaign
     _tamper(prior, mutate_manifest=swap_phases)
     assert swapped, "the fixture must hold a multi-chunk layer to swap"
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior), "--check-only"]) == 3
     assert "phase tables differ beyond" in capsys.readouterr().err
 
 
 def test_compare_existing_refuses_nonzero_phase_bounds_tampering(
-        tmp_path, capsys):
+        capsys, aged_campaign):
     def edit_phase(manifest):
         manifest["annotations"]["phases"][1]["bytes"] += 1
         manifest["annotations"]["phases"][1]["cumulative_bytes"] += 1
 
-    campaign, prior = _aged_campaign(tmp_path)
+    campaign, prior = aged_campaign
     _tamper(prior, mutate_manifest=edit_phase)
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior), "--check-only"]) == 3
     assert "phase tables differ beyond" in capsys.readouterr().err
 
 
-def test_compare_existing_refuses_entrypoint_tampering(tmp_path, capsys):
+def test_compare_existing_refuses_entrypoint_tampering(capsys, aged_campaign):
     def edit_entrypoint(manifest):
         argv = manifest["annotations"]["argv"]
         argv[argv.index("-m") + 1] = "prismaquant.foreign_entry"
 
-    campaign, prior = _aged_campaign(tmp_path)
+    campaign, prior = aged_campaign
     _tamper(prior, mutate_manifest=edit_entrypoint)
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior), "--check-only"]) == 3
     assert "argv differs beyond" in capsys.readouterr().err
 
 
 def test_compare_existing_refuses_output_root_binding_tampering(
-        tmp_path, capsys):
+        capsys, aged_campaign):
     def edit_output_root(manifest):
         argv = manifest["annotations"]["argv"]
         argv[argv.index("--output-root") + 1] = "/fixture/other-root"
 
-    campaign, prior = _aged_campaign(tmp_path)
+    campaign, prior = aged_campaign
     _tamper(prior, mutate_manifest=edit_output_root)
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior), "--check-only"]) == 3
     assert "argv differs beyond" in capsys.readouterr().err
 
 
-def test_compare_existing_refuses_unverified_prior_bytes(tmp_path, capsys):
-    campaign, prior = _aged_campaign(tmp_path)
+def test_compare_existing_refuses_unverified_prior_bytes(capsys, aged_campaign):
+    campaign, prior = aged_campaign
     record_path = prior / "layer-000.json"
     record = json.loads(record_path.read_text())
     slice_path = Path(record["read_set"]["manifest_path"])
     slice_path.write_bytes(slice_path.read_bytes() + b"drift")
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior), "--check-only"]) == 3
     assert "do not hash to the digest" in capsys.readouterr().err
 
 
-def test_compare_existing_refuses_missing_prior_manifest(tmp_path, capsys):
-    campaign, prior = _aged_campaign(tmp_path)
+def test_compare_existing_refuses_missing_prior_manifest(capsys, aged_campaign):
+    campaign, prior = aged_campaign
     record = json.loads((prior / "layer-000.json").read_text())
     Path(record["read_set"]["manifest_path"]).unlink()
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior), "--check-only"]) == 3
     assert "unreadable" in capsys.readouterr().err
 
@@ -593,22 +530,22 @@ def test_compare_existing_refuses_missing_prior_manifest(tmp_path, capsys):
     ("output_space", {"root": "/fixture/other/space"}),
     ("chunks", []),
 ])
-def test_compare_existing_refuses_record_drift(tmp_path, capsys, field,
-                                               value):
-    campaign, prior = _aged_campaign(tmp_path)
+def test_compare_existing_refuses_record_drift(capsys, field,
+                                               value, aged_campaign):
+    campaign, prior = aged_campaign
 
     def mutate_record(record):
         record[field] = value
 
     _tamper(prior, mutate_record=mutate_record)
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior), "--check-only"]) == 3
     assert "scientific fields differ" in capsys.readouterr().err
 
 
-def test_compare_existing_refuses_membership_drift(tmp_path, capsys):
-    campaign, prior = _aged_campaign(tmp_path)
+def test_compare_existing_refuses_membership_drift(capsys, aged_campaign):
+    campaign, prior = aged_campaign
 
     def mutate_manifest(manifest):
         manifest["entries"] = manifest["entries"][:-1]
@@ -616,43 +553,43 @@ def test_compare_existing_refuses_membership_drift(tmp_path, capsys):
 
     _tamper(prior, mutate_manifest=mutate_manifest)
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior), "--check-only"]) == 3
     assert "membership, accounting or schema drift" in \
         capsys.readouterr().err
 
 
-def test_compare_existing_refuses_stale_prior_identity(tmp_path, capsys):
+def test_compare_existing_refuses_stale_prior_identity(capsys, aged_campaign):
     """An edited prior record body with a stale identity refuses through
     the existing canonical validator BEFORE any comparison certifies it."""
-    campaign, prior = _aged_campaign(tmp_path)
+    campaign, prior = aged_campaign
     record_path = prior / "layer-000.json"
     record = json.loads(record_path.read_text())
     record["layer"] = 99  # edited body, identity left stale
     record_path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior), "--check-only"]) == 3
     assert "fails its own identity check" in capsys.readouterr().err
 
 
-def test_compare_existing_refuses_duplicate_prior_ids(tmp_path, capsys):
-    campaign, prior = _aged_campaign(tmp_path)
+def test_compare_existing_refuses_duplicate_prior_ids(capsys, aged_campaign):
+    campaign, prior = aged_campaign
     record = json.loads((prior / "layer-000.json").read_text())
     (prior / "layer-copy.json").write_text(
         json.dumps(record, indent=1, sort_keys=True) + "\n")
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior), "--check-only"]) == 3
     assert "duplicates quantum" in capsys.readouterr().err
 
 
-def test_compare_existing_refuses_prebound_prior(tmp_path, capsys):
+def test_compare_existing_refuses_prebound_prior(capsys, aged_campaign):
     """A prior generation carrying a boundary/executable readset binding
     binds actual reads; the comparison refuses it outright instead of
     silently ignoring the changed binding. The tampered record reseals its
     identity so the refusal is the pre-bound one, not the identity one."""
-    campaign, prior = _aged_campaign(tmp_path)
+    campaign, prior = aged_campaign
     record_path = prior / "layer-000.json"
     record = json.loads(record_path.read_text())
     record["boundary_readset"] = {
@@ -663,34 +600,29 @@ def test_compare_existing_refuses_prebound_prior(tmp_path, capsys):
     _reseal_record_identity(record)
     record_path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior), "--check-only"]) == 3
     assert "pre-bound" in capsys.readouterr().err
 
 
-def test_compare_existing_refuses_unknown_manifest_field(tmp_path, capsys):
+def test_compare_existing_refuses_unknown_manifest_field(capsys, aged_campaign):
     """An unknown top-level field in the prior slice manifest cannot
     silently vanish: every top-level field except the transformed
     annotations compares exactly."""
-    campaign, prior = _aged_campaign(tmp_path)
+    campaign, prior = aged_campaign
 
     def add_field(manifest):
         manifest["mystery_science_block"] = {"kl": 0.5}
 
     _tamper(prior, mutate_manifest=add_field)
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--compare-existing", str(prior), "--check-only"]) == 3
     assert "beyond the control annotations" in capsys.readouterr().err
 
 
-# ---------------------------------------------------------------------------
-# Receipt and readset binding under the metadata namespace
-# ---------------------------------------------------------------------------
-
 def _tiny_receipt(campaign: dict, space: Path) -> Path:
-    """A completed capture at tiny scale, sealed by the real writers into
-    the DATA adjoint space (the original artifact paths)."""
+    """Use the real writers to seal a capture in the original adjoint space."""
     torch = pytest.importorskip("torch")
     from prismaquant.joint_adjoint_checkpoints import (
         exact_entry_record,
@@ -750,21 +682,18 @@ def _tiny_receipt(campaign: dict, space: Path) -> Path:
     return space / "adjoint-capture.json"
 
 
-def test_receipt_and_readsets_bind_under_metadata_namespace(tmp_path):
+def test_receipt_and_readsets_bind_under_metadata_namespace(tmp_path, campaign):
     pytest.importorskip("torch")
     from prismaquant import joint_cost_quantum as quantum
     from prismaquant.joint_adjoint_slices import stage_a_slice
-    campaign = _tiny_campaign(tmp_path)
     prior = tmp_path / "prior-records"
     _publish_default_generation(campaign, prior)
     prior_tree = _snapshot(campaign["root"])
-    # The receipt lives in the DATA adjoint space -- original artifact
-    # paths preserved.
     adjoint_space = campaign["root"] / "layer-quanta" / "adjoint"
     receipt_path = _tiny_receipt(campaign, adjoint_space)
     meta = tmp_path / "meta-gen" / "layer-quanta"
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--metadata-root", str(meta),
            "--adjoint-receipt", str(receipt_path),
            "--boundary-readsets",
@@ -814,10 +743,7 @@ def test_receipt_and_readsets_bind_under_metadata_namespace(tmp_path):
         assert found["quantum_id"] == record["quantum_id"]
         assert loaded == stage_a_slice(json.loads(receipt_path.read_text()),
                                        record["layer"])
-    # The prior generation is untouched and no control metadata landed in
-    # the data tree: every prior file is byte-identical, and the only new
-    # files under the data root are the receipt's own stage-A artifacts
-    # under layer-quanta/adjoint/.
+    # Only the stage-A receipt artifacts can change the data tree.
     after = _snapshot(campaign["root"])
     for name, data in prior_tree.items():
         assert after[name] == data
@@ -829,7 +755,7 @@ def test_receipt_and_readsets_bind_under_metadata_namespace(tmp_path):
     # Replay is byte-idempotent.
     first = _snapshot(meta)
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--metadata-root", str(meta),
            "--adjoint-receipt", str(receipt_path),
            "--boundary-readsets",
@@ -837,7 +763,7 @@ def test_receipt_and_readsets_bind_under_metadata_namespace(tmp_path):
     assert _snapshot(meta) == first
 
 
-def test_dispatcher_accepts_prepared_executable_rows(tmp_path, monkeypatch):
+def test_dispatcher_accepts_prepared_executable_rows(tmp_path, monkeypatch, campaign):
     """Metadata placement retains the complete prepared-input binding."""
     pytest.importorskip("torch")
     import dispatch_joint_quanta as dispatch
@@ -845,12 +771,11 @@ def test_dispatcher_accepts_prepared_executable_rows(tmp_path, monkeypatch):
     spec.write_text(json.dumps({"container": {"image": "sha256:" + "0" * 64},
                                 "env": {}}))
     monkeypatch.setattr(dispatch, "SPEC_PATH", spec)
-    campaign = _tiny_campaign(tmp_path)
     adjoint_space = campaign["root"] / "layer-quanta" / "adjoint"
     receipt_path = _tiny_receipt(campaign, adjoint_space)
     meta = tmp_path / "meta-gen" / "layer-quanta"
     assert regen.main(
-        _regen_argv(tmp_path, campaign)
+        campaign["argv"]
         + ["--metadata-root", str(meta),
            "--adjoint-receipt", str(receipt_path),
            "--executable-readsets"]) == 0
@@ -862,14 +787,13 @@ def test_dispatcher_accepts_prepared_executable_rows(tmp_path, monkeypatch):
     assert "prepared_input" in record["executable_readset"]
 
 
-def test_binder_requires_exact_metadata_path(tmp_path):
+def test_binder_requires_exact_metadata_path(tmp_path, campaign):
     """The bound-readset binder accepts exactly the producer-named metadata
     path -- the default-layout path under the data root refuses."""
     pytest.importorskip("torch")
     from prismaquant.joint_layer_quanta import (
         emit_quantum_boundary_readsets,
     )
-    campaign = _tiny_campaign(tmp_path)
     adjoint_space = campaign["root"] / "layer-quanta" / "adjoint"
     receipt_path = _tiny_receipt(campaign, adjoint_space)
     receipt = json.loads(receipt_path.read_text())

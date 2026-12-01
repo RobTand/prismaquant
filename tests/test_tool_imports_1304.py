@@ -16,6 +16,8 @@ from __future__ import annotations
 import ast
 import importlib
 from pathlib import Path
+import sys
+from types import ModuleType
 
 import pytest
 
@@ -30,51 +32,44 @@ def _owned(module: str | None) -> bool:
     return bool(module) and module.split(".")[0] in OWNED
 
 
-def _resolve(module: str, name: str) -> bool:
-    if hasattr(importlib.import_module(module), name):
-        return True
-    try:
-        importlib.import_module(f"{module}.{name}")
-    except ModuleNotFoundError:
-        return False
-    return True
-
-
 def _missing(path: str) -> list[str]:
     tree = ast.parse(FILES[path].read_text(), path)
-    aliases: dict[str, str] = {}
+    aliases: dict[str, ModuleType] = {}
     missing: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and not node.level:
-            if not _owned(node.module):
+            if not _owned(node.module) or all(alias.name == "*" for alias in node.names):
                 continue
+            module = importlib.import_module(node.module)
             for alias in node.names:
                 if alias.name == "*":
                     continue
-                if not _resolve(node.module, alias.name):
+                found = hasattr(module, alias.name)
+                full_name = f"{node.module}.{alias.name}"
+                if hasattr(module, "__path__") or full_name in sys.modules:
+                    try:
+                        aliases[alias.asname or alias.name] = importlib.import_module(full_name)
+                    except ModuleNotFoundError:
+                        pass
+                    else:
+                        continue
+                if not found:
                     missing.append(f"{node.lineno}: {node.module}.{alias.name}")
-                    continue
-                full = f"{node.module}.{alias.name}"
-                try:
-                    importlib.import_module(full)
-                except ModuleNotFoundError:
-                    continue
-                aliases[alias.asname or alias.name] = full
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if not _owned(alias.name):
                     continue
-                importlib.import_module(alias.name)
+                module = importlib.import_module(alias.name)
                 if alias.asname:
-                    aliases[alias.asname] = alias.name
+                    aliases[alias.asname] = module
     for node in ast.walk(tree):
         if (isinstance(node, ast.Attribute)
                 and isinstance(node.value, ast.Name)
                 and node.value.id in aliases):
-            module = importlib.import_module(aliases[node.value.id])
+            module = aliases[node.value.id]
             if not hasattr(module, node.attr):
                 missing.append(
-                    f"{node.lineno}: {aliases[node.value.id]}.{node.attr}")
+                    f"{node.lineno}: {module.__name__}.{node.attr}")
     return missing
 
 

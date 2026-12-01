@@ -34,17 +34,8 @@ DEVICES = ["cpu", _CUDA]
 
 
 def _site(ref):
-    """Resolve ``package.module.name[.attr]`` through the old site's path."""
-    parts = ref.split(".")
-    for split in range(len(parts) - 1, 0, -1):
-        try:
-            owner = importlib.import_module(".".join(parts[:split]))
-        except ModuleNotFoundError:
-            continue
-        for part in parts[split:]:
-            owner = getattr(owner, part)
-        return owner
-    raise ModuleNotFoundError(ref)
+    module, _, name = ref.rpartition(".")
+    return getattr(importlib.import_module(module), name)
 
 
 def _tensors(device):

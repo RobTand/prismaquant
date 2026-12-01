@@ -15,18 +15,31 @@ and neither may bend the other:
   the journal's banked units are always a roster prefix and the durable
   sequence means what it meant serially.
 
-The fixture is the campaign intake fixture of ``test_tessera_joint_aura``:
-two units, one measured rung each, both renders already on disk.
+The campaign input has two units, each with one measured rung and one render on disk.
 """
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import os
+from threading import Barrier, Event
 
 import pytest
 
+from prismaquant import tessera_joint_aura as bridge
 from prismaquant.cost_stage_checkpoint import unit_path
-from tests.test_tessera_joint_aura import fixture
+from tests.campaign_sample_fixtures import fixture
+
+
+@pytest.fixture(scope="module")
+def _campaign_input(tmp_path_factory):
+    config, names, *_ = fixture(tmp_path_factory.mktemp("head-walk-input"))
+    return json.dumps(config), tuple(names)
+
+
+@pytest.fixture
+def campaign_input(_campaign_input):
+    config, names = _campaign_input
+    return json.loads(config), names
 
 
 def _reports(monkeypatch, bridge):
@@ -45,11 +58,10 @@ def _fresh_state(data):
 # -- resumability -----------------------------------------------------------
 
 
-def test_a_walk_interrupted_midway_resumes_and_matches_a_fresh_walk(tmp_path, monkeypatch):
+def test_a_walk_interrupted_midway_resumes_and_matches_a_fresh_walk(
+        tmp_path, monkeypatch, campaign_input):
     """The defect: an interrupted walk banked nothing and restarted from zero."""
-    from prismaquant import tessera_joint_aura as bridge
-
-    config, names, _fmt, _payload, _states = fixture(tmp_path)
+    config, names = campaign_input
     # The walk visits the census roster in its one deterministic order --
     # ``sorted(names)`` -- not the fixture's list order, so every position
     # below is a roster position.
@@ -90,11 +102,9 @@ def test_a_walk_interrupted_midway_resumes_and_matches_a_fresh_walk(tmp_path, mo
     assert [unit for _, _, unit in seen] == sorted(names)
 
 
-def test_a_corrupt_checkpoint_is_discarded_fail_closed_and_rewalked(tmp_path):
+def test_a_corrupt_checkpoint_is_discarded_fail_closed_and_rewalked(tmp_path, campaign_input):
     """A checkpoint that fails its own verification is never trusted."""
-    from prismaquant import tessera_joint_aura as bridge
-
-    config, names, _fmt, _payload, _states = fixture(tmp_path)
+    config, names = campaign_input
     journal = tmp_path / "head-walk"
     bridge.load_measured_anchor_input(config, verify_payloads=False, head_checkpoint=journal)
     unit_path(journal, names[1]).write_bytes(b"corrupt envelope")
@@ -111,7 +121,6 @@ def test_a_corrupt_checkpoint_is_discarded_fail_closed_and_rewalked(tmp_path):
 
 def test_a_banked_unit_whose_inputs_drifted_is_rewalked_not_trusted(tmp_path):
     """The cursor re-verifies each banked unit against the bytes it names."""
-    from prismaquant import tessera_joint_aura as bridge
     from prismaquant.render_cache_paths import cache_weight_filename
 
     config, names, fmt, _payload, _states = fixture(tmp_path)
@@ -131,11 +140,9 @@ def test_a_banked_unit_whose_inputs_drifted_is_rewalked_not_trusted(tmp_path):
     assert (data.cells, data.formats_by_qname) == (fresh.cells, fresh.formats_by_qname)
 
 
-def test_a_journal_keyed_to_another_plan_is_ignored_not_reused(tmp_path):
+def test_a_journal_keyed_to_another_plan_is_ignored_not_reused(tmp_path, campaign_input):
     """A mismatched key is a fresh walk, not a refusal and not a reuse."""
-    from prismaquant import tessera_joint_aura as bridge
-
-    config, _names, _fmt, _payload, _states = fixture(tmp_path)
+    config, _ = campaign_input
     journal = tmp_path / "head-walk"
     bridge.load_measured_anchor_input(config, verify_payloads=False, head_checkpoint=journal)
     manifest = json.loads((journal / "manifest.json").read_text())
@@ -148,11 +155,9 @@ def test_a_journal_keyed_to_another_plan_is_ignored_not_reused(tmp_path):
     assert (tmp_path / "head-walk.stale").is_dir()
 
 
-def test_a_journal_without_resume_is_refused_like_every_other_checkpoint(tmp_path):
+def test_a_journal_without_resume_is_refused_like_every_other_checkpoint(tmp_path, campaign_input):
     """The head journal is a checkpoint, not a cache: ``--resume`` opens it."""
-    from prismaquant import tessera_joint_aura as bridge
-
-    config, _names, _fmt, _payload, _states = fixture(tmp_path)
+    config, _ = campaign_input
     journal = tmp_path / "head-walk"
     bridge.load_measured_anchor_input(config, verify_payloads=False, head_checkpoint=journal)
     with pytest.raises(RuntimeError, match="pass --resume"):
@@ -160,11 +165,9 @@ def test_a_journal_without_resume_is_refused_like_every_other_checkpoint(tmp_pat
                                           head_checkpoint=journal)
 
 
-def test_a_scoped_read_cannot_bank_a_head_journal(tmp_path):
+def test_a_scoped_read_cannot_bank_a_head_journal(tmp_path, campaign_input):
     """A partial roster is not the campaign's input and must not be journalled."""
-    from prismaquant import tessera_joint_aura as bridge
-
-    config, _names, _fmt, _payload, _states = fixture(tmp_path)
+    config, _ = campaign_input
     with pytest.raises(ValueError, match="scoped read"):
         bridge.load_measured_anchor_input(config, verify_payloads=False, unit_scope=(0, 2),
                                           head_checkpoint=tmp_path / "head-walk")
@@ -174,15 +177,11 @@ def test_a_scoped_read_cannot_bank_a_head_journal(tmp_path):
 
 
 def test_the_parallel_walk_commits_and_banks_exactly_what_the_serial_walk_does(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, campaign_input):
     """However the walks finish, the durable sequence is the roster's order."""
-    import os
-    from threading import Event
-    from prismaquant import tessera_joint_aura as bridge
-
     # I/O threads may wait concurrently on a one-core CPU reservation.
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0})
-    config, names, _fmt, _payload, _states = fixture(tmp_path)
+    config, names = campaign_input
     seen = _reports(monkeypatch, bridge)
     # The FIRST roster unit finishes last; the driver must still commit it
     # first, or the banked prefix and the reported counts would reorder. The
@@ -217,9 +216,6 @@ def test_the_parallel_walk_commits_and_banks_exactly_what_the_serial_walk_does(
 
 def test_worker_count_default_retains_the_pb_assigned_affinity(monkeypatch):
     """The default stays unchanged; explicit I/O width has its own ceiling."""
-    import os
-    from prismaquant import tessera_joint_aura as bridge
-
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1})
     assert bridge._head_walk_worker_count() == 2
     assert bridge._head_walk_worker_count(
@@ -248,7 +244,6 @@ def test_the_serial_driver_commits_each_unit_before_walking_the_next():
 
 
 def test_the_parallel_driver_commits_in_roster_order_however_walks_finish():
-    from threading import Barrier, Event
     from prismaquant.tessera_joint_aura import _drive_ordered_walk
 
     finishes = []
@@ -284,8 +279,6 @@ def test_a_failing_unit_stops_the_walk_with_its_prefix_committed():
 
 def test_a_walk_without_a_checkpoint_reports_and_behaves_as_before(tmp_path, monkeypatch):
     """The journal is opt-in: no checkpoint, the same walk, the same reports."""
-    import os
-    from prismaquant import tessera_joint_aura as bridge
     from prismaquant.joint_prewarm_phases import HEAD_PHASE
 
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(4)))

@@ -1,19 +1,7 @@
-"""Five lower modules no longer import back into higher ones (PQ #3215, wave 1).
+"""Keep lower modules independent of higher modules (PQ #3215, wave 1).
 
-A function-local import is still an import: when the function runs, the
-importer loads the target and everything the target loads. 183 ``prismaquant``
-modules formed one strongly connected component, held together mostly by such
-imports in lower modules, so a test that reached any of them depended on all
-of them. Each pair below was one of those back imports. The lower module now
-owns what it needed, or reads it from a lower module, and the higher module
-re-exports the moved names, so old import paths still work.
-
-The graph is static (``ast``) and runs no package code. It has one edge for
-every ``import`` and ``from ... import`` statement at any depth in a module,
-except under ``if TYPE_CHECKING:``. It also has edges for a literal
-``import_module`` or ``__import__`` name, for a name in the package's
-``_LAZY_EXPORTS`` table, and for each parent package's ``__init__``, which
-Python runs first.
+The static graph includes imports in function bodies, literal dynamic imports,
+lazy exports, and parent package initializers. It excludes TYPE_CHECKING branches.
 """
 from __future__ import annotations
 
@@ -61,14 +49,15 @@ def _lazy_exports(modules: dict[str, Path]) -> dict[str, str]:
 
 def _statements(tree: ast.AST):
     """Import statements and literal dynamic-import calls outside ``if TYPE_CHECKING:``."""
-    for node in ast.iter_child_nodes(tree):
+    pending = list(ast.iter_child_nodes(tree))
+    while pending:
+        node = pending.pop()
         if isinstance(node, ast.If) and "TYPE_CHECKING" in ast.unparse(node.test):
-            for item in node.orelse:
-                yield from _statements(ast.Module(body=[item], type_ignores=[]))
+            pending.extend(node.orelse)
             continue
         if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call)):
             yield node
-        yield from _statements(node)
+        pending.extend(ast.iter_child_nodes(node))
 
 
 def _targets(module: str, path: Path, modules: dict[str, Path], lazy: dict[str, str]) -> set[str]:
@@ -96,7 +85,7 @@ def _targets(module: str, path: Path, modules: dict[str, Path], lazy: dict[str, 
     found = set()
     for name in names | {package}:
         parts = name.split(".")
-        found |= {".".join(parts[:end]) for end in range(1, len(parts) + 1)} & set(modules)
+        found |= {".".join(parts[:end]) for end in range(1, len(parts) + 1)} & modules.keys()
     return found - {module}
 
 

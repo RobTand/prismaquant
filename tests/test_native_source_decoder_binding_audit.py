@@ -1,28 +1,55 @@
 """Native decode identity cannot adopt old guarded or explicitly trusted data.
 
-Legacy shards below are real public-cache output from the existing TinyChain
-fixture. They are deliberately unattributed to the native checkpoint. The
-tests exercise admission, never claim those old shards have native provenance.
+The public cache writer makes the legacy shards without a source binding.
 """
 from __future__ import annotations
 
 from copy import deepcopy
 import json
 import pickle
+import shutil
 
 import pytest
 import torch
 
 from prismaquant import production_weight_cache as pwc
 from prismaquant import streamed_model_identity as identity
-from tests.test_resident_source_decode_audit import _cpu_guard, _load, _source
-from tests.test_production_cache_source_model_binding import _fill as _legacy_fill
-from tests.test_production_weight_cache import _TinyChain
+from prismaquant.streaming_model import load_resident_source_model
+from tests.native_source_contract_fixtures import producer_cpu_guard, producer_source
 
 
 V1 = "prismaquant.source_model_binding.v1"
 V2 = "prismaquant.source_model_binding.v2"
 DECODE = "prismaquant.native_fp8_source_decode.v1"
+
+
+@pytest.fixture(scope="module")
+def sources(tmp_path_factory):
+    return {native: producer_source(tmp_path_factory.mktemp("source"), native=native)[0]
+            for native in (True, False)}
+
+
+def _load(root, tmp_path, monkeypatch):
+    return load_resident_source_model(
+        str(root), device=torch.device("cpu"), dtype=torch.bfloat16,
+        offload_folder=str(tmp_path / "offload"), attn_implementation="eager",
+        resource_check=producer_cpu_guard(tmp_path, monkeypatch).check,
+        requires_grad=False)
+
+
+def _legacy_fill(directory):
+    nn = torch.nn
+    model = nn.Sequential(nn.Embedding(4, 32), nn.Linear(32, 32, bias=False),
+                          nn.Linear(32, 32, bias=False)).eval()
+    with torch.no_grad():
+        model[0].weight.zero_()
+        model[0].weight[0, 0], model[0].weight[1, 1] = 1.0, 2.0
+        model[1].weight.copy_(torch.eye(32))
+        model[2].weight.fill_(1.0)
+    return pwc.fill_production_weight_cache(
+        model, torch.tensor([[0, 1]], dtype=torch.long), ["1", "2"],
+        formats=["FP8_E4M3"], levers={"gptq": False, "scale_sweep": False},
+        cache_dir=directory, max_act_rows=8, progress=False)
 
 
 def _old_binding(current):
@@ -39,9 +66,8 @@ def _empty_fill(model, directory, binding):
 
 @pytest.mark.parametrize("native", [True, False], ids=["native-v2", "bf16-v1-control"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16-load", "fp32-load"])
-def test_source_binding_names_actual_native_decode_contract(tmp_path, native, dtype):
-    root, _expected = _source(tmp_path, native=native)
-    binding = identity.build_source_model_binding(root, dtype=dtype)
+def test_source_binding_names_actual_native_decode_contract(sources, native, dtype):
+    binding = identity.build_source_model_binding(sources[native], dtype=dtype)
     expected = {"schema": V2 if native else V1, "checkpoint": binding["checkpoint"],
                 "effective_dtype": str(dtype)}
     if native:
@@ -50,9 +76,8 @@ def test_source_binding_names_actual_native_decode_contract(tmp_path, native, dt
     assert identity.validate_source_model_binding(binding) == expected
 
 
-def test_native_independent_pickle_refuses_legacy_decoder_binding(tmp_path):
-    root, _expected = _source(tmp_path)
-    current = identity.build_source_model_binding(root, dtype=torch.bfloat16)
+def test_native_independent_pickle_refuses_legacy_decoder_binding(sources):
+    current = identity.build_source_model_binding(sources[True], dtype=torch.bfloat16)
     old = pwc.ProductionWeightCache(weights={}, levers={}, metadata={"source_binding": _old_binding(current)})
     restored = pickle.loads(pickle.dumps(old))
     with pytest.raises(ValueError, match="(?i)(decode|binding|identity).*(rebuild|fresh)"):
@@ -60,9 +85,8 @@ def test_native_independent_pickle_refuses_legacy_decoder_binding(tmp_path):
 
 
 @pytest.mark.parametrize("native", [True, False], ids=["native-refuses", "bf16-trust-control"])
-def test_matching_pickle_does_not_erase_pre_guard_history(tmp_path, native):
-    root, _expected = _source(tmp_path, native=native)
-    binding = identity.build_source_model_binding(root, dtype=torch.bfloat16)
+def test_matching_pickle_does_not_erase_pre_guard_history(sources, native):
+    binding = identity.build_source_model_binding(sources[native], dtype=torch.bfloat16)
     cache = pwc.ProductionWeightCache(weights={}, levers={}, metadata={
         "source_binding": binding,
         pwc.PRE_GUARD_ADMISSION_SIDECAR_KEY: pwc.build_pre_guard_admission(["old.pt"]),
@@ -78,11 +102,11 @@ def test_matching_pickle_does_not_erase_pre_guard_history(tmp_path, native):
 
 @pytest.mark.parametrize("native", [True, False], ids=["native-refuses", "bf16-trust-control"])
 @pytest.mark.parametrize("sidecar", ["missing", "append-only"])
-def test_directory_cannot_reattest_unbound_old_shards(tmp_path, monkeypatch, native, sidecar):
-    root, _expected = _source(tmp_path, native=native)
-    model = _load(root, tmp_path, _cpu_guard(tmp_path, monkeypatch))
+def test_directory_cannot_reattest_unbound_old_shards(tmp_path, monkeypatch, sources, native, sidecar):
+    root = sources[native]
+    model = _load(root, tmp_path, monkeypatch)
     directory = tmp_path / "cache"
-    legacy = _legacy_fill(_TinyChain().eval(), directory, None)
+    legacy = _legacy_fill(directory)
     assert legacy.weights
     path = directory / pwc.RENDER_IDENTITY_SIDECAR_FILENAME
     if sidecar == "missing":
@@ -110,9 +134,9 @@ def test_directory_cannot_reattest_unbound_old_shards(tmp_path, monkeypatch, nat
 
 
 @pytest.mark.parametrize("native", [True, False], ids=["native-v2", "bf16-v1-control"])
-def test_fresh_bound_directory_and_pickle_keep_matching_binding(tmp_path, monkeypatch, native):
-    root, _expected = _source(tmp_path, native=native)
-    model = _load(root, tmp_path, _cpu_guard(tmp_path, monkeypatch))
+def test_fresh_bound_directory_and_pickle_keep_matching_binding(tmp_path, monkeypatch, sources, native):
+    root = sources[native]
+    model = _load(root, tmp_path, monkeypatch)
     binding = identity.build_source_model_binding(root, dtype=torch.bfloat16)
     cache = _empty_fill(model, tmp_path / "cache", binding)
     restored = pickle.loads(pickle.dumps(cache))
@@ -121,10 +145,10 @@ def test_fresh_bound_directory_and_pickle_keep_matching_binding(tmp_path, monkey
     assert pwc.PRE_GUARD_ADMISSION_SIDECAR_KEY not in restored.metadata
 
 
-def test_bf16_payload_with_stale_fp8_config_retains_v1_binding(tmp_path):
+def test_bf16_payload_with_stale_fp8_config_retains_v1_binding(tmp_path, sources):
     from safetensors import safe_open
 
-    root, _expected = _source(tmp_path, native=False)
+    root = shutil.copytree(sources[False], tmp_path / "source")
     config_path = root / "config.json"
     document = json.loads(config_path.read_text())
     document["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [48, 48]}
@@ -139,10 +163,10 @@ def test_bf16_payload_with_stale_fp8_config_retains_v1_binding(tmp_path):
 
 
 @pytest.mark.parametrize("defect", ["missing-grid", "malformed-grid", "missing-scale", "per-tensor"])
-def test_actual_native_headers_cannot_fall_back_to_ordinary_binding(tmp_path, defect):
+def test_actual_native_headers_cannot_fall_back_to_ordinary_binding(tmp_path, sources, defect):
     from safetensors.torch import load_file, save_file
 
-    root, _expected = _source(tmp_path)
+    root = shutil.copytree(sources[True], tmp_path / "source")
     config_path = root / "config.json"
     document = json.loads(config_path.read_text())
     if defect in {"missing-grid", "per-tensor"}:
@@ -171,9 +195,8 @@ def test_actual_native_headers_cannot_fall_back_to_ordinary_binding(tmp_path, de
 
 
 @pytest.mark.parametrize("damage", ["missing-contract", "unknown-contract", "v1-with-contract"])
-def test_binding_parser_requires_versioned_native_contract(tmp_path, damage):
-    root, _expected = _source(tmp_path)
-    binding = identity.build_source_model_binding(root, dtype=torch.bfloat16)
+def test_binding_parser_requires_versioned_native_contract(sources, damage):
+    binding = identity.build_source_model_binding(sources[True], dtype=torch.bfloat16)
     assert binding["schema"] == V2
     if damage == "missing-contract":
         del binding["source_decode"]
@@ -186,10 +209,10 @@ def test_binding_parser_requires_versioned_native_contract(tmp_path, damage):
 
 
 @pytest.mark.parametrize("auxiliary", ["mtp.fc.weight", "model.visual.proj.weight"])
-def test_decoder_binding_does_not_attest_excluded_auxiliary_namespace(tmp_path, auxiliary):
+def test_decoder_binding_does_not_attest_excluded_auxiliary_namespace(tmp_path, sources, auxiliary):
     from safetensors.torch import load_file, save_file
 
-    root, _expected = _source(tmp_path, native=False)
+    root = shutil.copytree(sources[False], tmp_path / "source")
     tensors = {name: value.clone() for name, value in
                load_file(str(root / "model.safetensors")).items()}
     tensors[auxiliary] = torch.ones((2, 2)).to(torch.float8_e4m3fn)

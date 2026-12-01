@@ -15,8 +15,9 @@ below it must still fail closed.
 from __future__ import annotations
 
 import json
+import math
 import pickle
-import sys
+import struct
 
 import pytest
 
@@ -24,7 +25,6 @@ import prismaquant.allocator as alloc
 from prismaquant import footprint as fp
 from prismaquant import format_registry as fr
 from prismaquant.allocator_solver import Candidate, solve_with_promotion
-from test_footprint import _write_safetensors
 
 # ---------------------------------------------------------------------------
 # Solver seam
@@ -103,13 +103,23 @@ _FLOOR_TENSORS = {
 }
 
 
-def _fixture(tmp_path):
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("menu-floor")
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     tensors = dict(_FLOOR_TENSORS)
     for n in _NAMES:
         tensors[f"{n}.weight"] = ("BF16", (_OUT, _IN))
-    _write_safetensors(model_dir / "model-00001.safetensors", tensors)
+    header, end = {}, 0
+    for name, (dtype, shape) in tensors.items():
+        start = end
+        end += 2 * math.prod(shape)
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [start, end]}
+    raw = json.dumps(header).encode()
+    with (model_dir / "model-00001.safetensors").open("wb") as shard:
+        shard.write(struct.pack("<Q", len(raw)) + raw)
+        shard.truncate(shard.tell() + end)
     stats = {
         n: {"h_trace": 1.0 + 0.01 * i, "n_params": _NPARAMS,
             "in_features": _IN, "out_features": _OUT}
@@ -142,8 +152,7 @@ def _nvfp4_artifact_bytes(model_dir, stats):
     return info["floor_bytes"] + body
 
 
-def _run(monkeypatch, tmp_path, probe_p, cost_p, *, budget_bytes,
-         refusal_is_failure=True):
+def _run(tmp_path, probe_p, cost_p, *, budget_bytes, refusal_is_failure=True):
     """Run ``allocator.main``.
 
     A SystemExit refusal is surfaced as an assertion failure by default, so a
@@ -152,7 +161,6 @@ def _run(monkeypatch, tmp_path, probe_p, cost_p, *, budget_bytes,
     """
     lc = tmp_path / "layer_config.json"
     argv = [
-        "allocator",
         "--probe", str(probe_p),
         "--costs", str(cost_p),
         "--formats", "NVFP4,FP8_E4M3",
@@ -164,31 +172,25 @@ def _run(monkeypatch, tmp_path, probe_p, cost_p, *, budget_bytes,
         "--allow-default-profile",
         "--artifact-overhead-reserve-bytes", str(_RESERVE),
     ]
-    monkeypatch.setattr(sys, "argv", argv)
     if refusal_is_failure:
         try:
-            alloc.main()
+            alloc.main(argv)
         except SystemExit as exc:
             raise AssertionError(
                 f"budget of {budget_bytes} bytes was refused although the "
                 f"exact minimum-byte assignment fits it: {exc}") from None
     else:
-        alloc.main()
+        alloc.main(argv)
     selection = json.loads((tmp_path / "selection.json").read_text())
     return selection, json.loads(lc.read_text())
 
 
-def test_cli_budget_fitting_min_byte_assignment_selects_it(
-        monkeypatch, tmp_path):
-    sizing = tmp_path / "sizing"
-    sizing.mkdir()
-    sized_dir, _p, _c, sized_stats = _fixture(sizing)
-    nvfp4_bytes = _nvfp4_artifact_bytes(sized_dir, sized_stats)
+def test_cli_budget_fitting_min_byte_assignment_selects_it(checkpoint, tmp_path):
+    model_dir, probe_p, cost_p, stats = checkpoint
+    nvfp4_bytes = _nvfp4_artifact_bytes(model_dir, stats)
     budget = nvfp4_bytes + _RESERVE + 2_048
 
-    _model_dir, probe_p, cost_p, _stats = _fixture(tmp_path)
-    selection, _cfg = _run(
-        monkeypatch, tmp_path, probe_p, cost_p, budget_bytes=budget)
+    selection, _cfg = _run(tmp_path, probe_p, cost_p, budget_bytes=budget)
 
     assert selection["feasible"] and not selection["below_floor"]
     assert (selection["predicted_whole_artifact_upper_bound_gb"] * fp.GB
@@ -197,16 +199,11 @@ def test_cli_budget_fitting_min_byte_assignment_selects_it(
         pytest.approx(nvfp4_bytes + _RESERVE, abs=1.0))
 
 
-def test_cli_selection_record_reflects_min_byte_floor_rung(
-        monkeypatch, tmp_path):
-    sizing = tmp_path / "sizing"
-    sizing.mkdir()
-    sized_dir, _p, _c, sized_stats = _fixture(sizing)
-    budget = _nvfp4_artifact_bytes(sized_dir, sized_stats) + _RESERVE + 2_048
+def test_cli_selection_record_reflects_min_byte_floor_rung(checkpoint, tmp_path):
+    model_dir, probe_p, cost_p, stats = checkpoint
+    budget = _nvfp4_artifact_bytes(model_dir, stats) + _RESERVE + 2_048
 
-    _model_dir, probe_p, cost_p, _stats = _fixture(tmp_path)
-    selection, _cfg = _run(
-        monkeypatch, tmp_path, probe_p, cost_p, budget_bytes=budget)
+    selection, _cfg = _run(tmp_path, probe_p, cost_p, budget_bytes=budget)
 
     ext = selection["pareto_grid_extension"]
     assert ext["reason"] == "swept_grid_min_target_above_menu_floor"
@@ -222,17 +219,13 @@ def test_cli_selection_record_reflects_min_byte_floor_rung(
         for row in selection["grid"])
 
 
-def test_cli_genuine_below_min_byte_floor_reports_the_exact_floor(
-        monkeypatch, tmp_path):
-    sizing = tmp_path / "sizing"
-    sizing.mkdir()
-    sized_dir, _p, _c, sized_stats = _fixture(sizing)
-    nvfp4_bytes = _nvfp4_artifact_bytes(sized_dir, sized_stats)
+def test_cli_genuine_below_min_byte_floor_reports_the_exact_floor(checkpoint, tmp_path):
+    model_dir, probe_p, cost_p, stats = checkpoint
+    nvfp4_bytes = _nvfp4_artifact_bytes(model_dir, stats)
     budget = nvfp4_bytes + _RESERVE - 5_000
 
-    _model_dir, probe_p, cost_p, _stats = _fixture(tmp_path)
     with pytest.raises(SystemExit, match="below the floor"):
-        _run(monkeypatch, tmp_path, probe_p, cost_p, budget_bytes=budget,
+        _run(tmp_path, probe_p, cost_p, budget_bytes=budget,
              refusal_is_failure=False)
 
     selection = json.loads((tmp_path / "selection.json").read_text())
