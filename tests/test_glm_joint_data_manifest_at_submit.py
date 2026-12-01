@@ -1,7 +1,7 @@
 """Build joint campaign fixtures for kept runtime tests."""
 
 from prismaquant.render_cache_paths import cache_weight_filename
-from prismaquant import tessera_campaign_table as campaign_table
+from prismaquant import tessera_campaign_scope as campaign_scope
 
 import hashlib
 import importlib.util
@@ -215,9 +215,9 @@ def _workspace(scratch: Path) -> dict:
     # The campaign identity is fixed outside the plan: a joint submission names
     # the campaign it belongs to, and the plan's own bound census cannot show
     # that by itself.
-    scope = campaign_table.joint_campaign_scope(json.loads(plan.read_text()))
+    scope = campaign_scope.joint_campaign_scope(json.loads(plan.read_text()))
     campaign_identity = scratch / "campaign-identity.json"
-    campaign_identity.write_text(json.dumps(campaign_table.campaign_identity(scope),
+    campaign_identity.write_text(json.dumps(campaign_scope.campaign_identity(scope),
                                             sort_keys=True))
     return {"plan": plan, "workspace": workspace, "wire_dir": wire_dir,
             "checkpoint": checkpoint, "parts": parts, "names": names,
@@ -290,10 +290,10 @@ def workspace_with_sealed_checkpoint(scratch):
     plan["inputs"]["merged_checkpoint"]["sha256"] = hashlib.sha256(
         checkpoint.read_bytes()).hexdigest()
     plan_path.write_text(json.dumps(plan))
-    fixture["scope"] = campaign_table.joint_campaign_scope(
+    fixture["scope"] = campaign_scope.joint_campaign_scope(
         json.loads(plan_path.read_text()))
     Path(fixture["campaign_identity"]).write_text(json.dumps(
-        campaign_table.campaign_identity(fixture["scope"]), sort_keys=True))
+        campaign_scope.campaign_identity(fixture["scope"]), sort_keys=True))
     return fixture, document["identity_sha256"]
 
 

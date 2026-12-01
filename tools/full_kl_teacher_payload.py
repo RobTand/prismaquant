@@ -727,6 +727,77 @@ def validate_final_logprobs(value: object, *, n_samples: int, vocab_size: int) -
     return value
 
 
+def _verify_gold_producer_identity(
+    slot: str,
+    record: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+    *,
+    canonical_sha,
+) -> list[str]:
+    from prismaquant.shipcard import GOLD_PRODUCER_IDENTITY_SCHEMA
+
+    problems: list[str] = []
+    producer = manifest.get("producer_identity")
+    tool = manifest.get("measurement_tool")
+    try:
+        from tools.serve_fingerprint import (
+            _GOLD_PRODUCER_COMMON_FILES,
+            _GOLD_PRODUCER_TOOL_FILES,
+        )
+        expected_files = sorted(set(
+            _GOLD_PRODUCER_COMMON_FILES + _GOLD_PRODUCER_TOOL_FILES[str(tool)]
+        ))
+    except Exception:
+        expected_files = []
+    if (
+        not isinstance(producer, Mapping)
+        or set(producer) != {
+            "schema", "measurement_tool", "git_commit", "git_tree",
+            "git_dirty", "source_files", "source_files_sha256",
+        }
+        or producer.get("schema") != GOLD_PRODUCER_IDENTITY_SCHEMA
+        or producer.get("measurement_tool") != tool
+        or producer.get("git_commit") != record.get("git_commit")
+        or re.fullmatch(
+            r"(?:[0-9a-f]{40}|[0-9a-f]{64})",
+            str(producer.get("git_commit", "")),
+        ) is None
+        or producer.get("git_dirty") is not False
+        or (
+            producer.get("git_tree") is not None
+            and re.fullmatch(
+                r"(?:[0-9a-f]{40}|[0-9a-f]{64})",
+                str(producer.get("git_tree")),
+            ) is None
+        )
+    ):
+        return [f"{slot}: gold producer is not a clean exact commit identity"]
+    files = producer.get("source_files")
+    if (
+        not expected_files
+        or not isinstance(files, Mapping)
+        or sorted(files) != expected_files
+        or producer.get("source_files_sha256") != canonical_sha(files)
+    ):
+        return [f"{slot}: gold producer source-file closure/digest differs"]
+    for name, identity in files.items():
+        if (
+            not isinstance(name, str)
+            or name.startswith("/")
+            or ".." in Path(name).parts
+            or not isinstance(identity, Mapping)
+            or set(identity) != {"bytes", "sha256"}
+            or isinstance(identity.get("bytes"), bool)
+            or not isinstance(identity.get("bytes"), int)
+            or identity.get("bytes", -1) <= 0
+            or re.fullmatch(r"[0-9a-f]{64}", str(identity.get("sha256", "")))
+            is None
+        ):
+            problems.append(f"{slot}: gold producer source identity is malformed")
+            break
+    return problems
+
+
 def _validate_v2_source(payload: Mapping[str, Any]) -> None:
     _require_sha256(payload.get("wikitext_inputs_sha256"), where="teacher WikiText input file")
     try:
@@ -776,7 +847,6 @@ def _validate_v2_source(payload: Mapping[str, Any]) -> None:
     if not isinstance(producer, Mapping) or set(producer) != {"tools", "prismaquant_source_sha256"}:
         raise TeacherPayloadError("teacher producer identity fields are not closed")
     _require_sha256(producer["prismaquant_source_sha256"], where="teacher source package")
-    from prismaquant.shipcard import _verify_gold_producer_identity
     tools = producer["tools"]
     problems = _verify_gold_producer_identity(
         "streamed teacher", {"git_commit": tools.get("git_commit") if isinstance(tools, Mapping) else None},

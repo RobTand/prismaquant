@@ -20,7 +20,7 @@ import weakref
 from .digests import (
     DIRECT_UTF8_STRICT, LengthFramedSourceSha256, bytes_sha256hex, file_sha256hex,
 )
-from .joint_aura_transition_base import _bound, _require
+from .joint_aura_transition_base import VERIFIERS, _bound, _require
 
 VERSION = "empty_joint_lease_v1"
 SCHEMA = "prismaquant.joint_aura.source_transition.v1"
@@ -399,6 +399,9 @@ def require_verified_transition(value, *, checkpoint_dir, resume, joint_activati
     _unit_roster(checkpoint_dir, json.loads(value._manifest_bytes),
                  receipt["preserved_units"], value.execution_provenance, receipt["adopted_units"])
     return value
+
+
+VERIFIERS[VerifiedTransition] = require_verified_transition
 
 
 def main(argv=None):

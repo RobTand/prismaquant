@@ -33285,7 +33285,7 @@ seals the canonical `roster_digest`.
 `complete_campaign` scope, and a null is never equal to a scope. When the
 header seals null, `create_extension` derives the original campaign's scope
 once from `inputs["original_plan"]` through the one scope builder
-(`tessera_campaign_table.joint_campaign_scope`, which re-hashes every bound
+(`tessera_campaign_scope.joint_campaign_scope`, which re-hashes every bound
 artifact: the merged checkpoint, census, campaign plan, calibration input and
 canonical capture), verifies it with `verify_joint_campaign_scope(...,
 require_scope="complete_campaign", campaign=<frozen identity>)`, stamps
