@@ -27330,23 +27330,20 @@ Rows are written in the codebase's own currency: `output_mse` and **no**
 `predicted_dloss` is already the `½·h_trace·mse` product. Writing the MSE into
 both fields — which the first version of this stage did — prices a Tessera rung
 `h_trace/2` times low against every other format on the menu; a test now pins it.
-Interpolated rows join `cost_entry_is_band_interpolated`'s branch, so they are
-priced from their own output-space fit. Their interpolated-rung guard was
-wired 2026-09-14 as `drop_census_interpolated_within_loo`; the CB-ladder guard
-remains uncalled. It runs in `build_candidates` immediately before
-`reduce_continuous_menu`, on every unit, deferred group members included. An
-interpolated candidate is dropped when a non-interpolated candidate on the same
-unit, in any family, costs no more bytes and sits within
+Interpolated rows enter the `cost_entry_is_band_interpolated` branch and use
+their own output-space fit. In `allocator_candidates.py`, `build_candidates`
+calls `drop_census_interpolated_within_loo` before `reduce_continuous_menu`.
+The guard drops an interpolated candidate if a measured candidate on the same
+unit uses no more bytes and satisfies
 `|log2(dloss_other / dloss_cand)| <= leave_one_anchor_out[unit][family].max_abs_log2_error`.
-The band is the measured error, which is stricter than the campaign's
-`--loo-gate` wherever a surface stopped on its anchor budget. Across a fused or
-packed group a rung drops only when every member is dominated at it, because
-aggregation intersects member menus by name. The guard fails closed when an
-interpolated cell has no finite LOO record, or when the payload has
-interpolated rows and no `leave_one_anchor_out` table. It prints its own
-`[alloc] census LOO band guard:` line and records
-`census_loo_band_dropped` and `census_loo_band.per_unit` in the per-Linear
-menu report. Gate: `tests/test_interpolated_output_mse_pricing.py`.
+The band uses the measured error. It can be narrower than `--loo-gate`.
+Each member of a fused or packed group must have the same measured replacement
+format because group aggregation intersects member menus by name.
+With `preserve_runtime_frontier=True`, the guard keeps every candidate for
+whole-operator timing. Both modes require a LOO table for interpolated cost
+rows and a finite, non-negative band for each interpolated candidate.
+The menu report records `census_loo_band_dropped` and `census_loo_band`.
+`tests/test_interpolated_output_mse_pricing.py` checks the guard.
 
 **Reducing the menu for the DP, and reporting which reduction did it**
 (`allocator_candidates.reduce_continuous_menu`). Two reductions, kept separate

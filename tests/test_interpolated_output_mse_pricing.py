@@ -456,13 +456,88 @@ def test_census_loo_band_is_conjunctive_across_fused_members():
     assert report["census_loo_band"]["kept_by_group_conjunction"] == 1
 
 
+@pytest.mark.parametrize("common_witness", [False, True])
+def test_census_fused_members_require_a_common_measured_witness(common_witness):
+    from prismaquant.allocator_candidates import drop_census_interpolated_within_loo
+
+    units = (_CENSUS_GATE, _CENSUS_UP)
+    _, costs, loo = _census_world(units)
+    interpolated = "TESSERA_E4M3_K1_R1026"
+    shared = "TESSERA_E2M1_K2_R1024"
+    witnesses = {
+        _CENSUS_GATE: {"TESSERA_BF16_K1_R1024"},
+        _CENSUS_UP: {"TESSERA_E4M3_K1_R1024"},
+    }
+    candidates = {}
+    for unit, fmts in witnesses.items():
+        if common_witness:
+            fmts.add(shared)
+            costs[unit][shared] = {"cost_source": "tessera_campaign_measured"}
+        candidates[unit] = [Candidate(interpolated, 4.1, 110, 1.0)] + [
+            Candidate(fmt, 4.0, 100, 1.0) for fmt in sorted(fmts)
+        ]
+
+    alone = drop_census_interpolated_within_loo(candidates, costs, loo)
+    assert {unit: _menu(alone, unit) for unit in units} == witnesses
+    report = {}
+    grouped = drop_census_interpolated_within_loo(
+        candidates, costs, loo, fused_groups=_CENSUS_GROUP, report=report)
+    expected_group_menu = {shared} if common_witness else {interpolated}
+    assert _menu(grouped, _CENSUS_GATE) & _menu(grouped, _CENSUS_UP) == expected_group_menu
+    assert report["census_loo_band_dropped"] == (2 if common_witness else 0)
+    assert report["census_loo_band"]["kept_by_group_conjunction"] == (0 if common_witness else 2)
+
+
+def test_census_loo_preserves_runtime_frontier_and_reports_skip():
+    from prismaquant.allocator_candidates import drop_census_interpolated_within_loo
+
+    candidates, costs, loo = _census_world()
+    report = {}
+    kept = drop_census_interpolated_within_loo(
+        candidates, costs, loo, preserve_runtime_frontier=True, report=report)
+    assert kept == candidates
+    assert kept is not candidates
+    assert kept[_CENSUS_GATE] is not candidates[_CENSUS_GATE]
+    assert report["census_loo_band_dropped"] == 0
+    assert report["census_loo_band"] == {
+        "dropped": 0, "interpolated": 3, "kept_by_group_conjunction": 0,
+        "per_unit": {}, "runtime_frontier_preserved": True,
+        "skipped": "preserve_runtime_frontier",
+    }
+
+
+def test_build_candidates_preserves_interpolated_runtime_route_across_families():
+    from prismaquant.allocator_candidates import build_candidates
+
+    _, costs, loo = _census_world()
+    measured, interpolated = "TESSERA_BF16_K1_R1024", "TESSERA_E4M3_K1_R1026"
+    specs = [fr.get_format(fmt) for fmt in (measured, interpolated)]
+    rows = {spec.name: dict(
+        costs[_CENSUS_GATE][spec.name], output_mse=1e-6,
+        activation_quantized=spec.act_quant_changes_input,
+        activation_contract=spec.act_dtype_name or "a16",
+        currency="output_mse_under_route_activation_contract", hessian_identity={},
+    ) for spec in specs}
+    stats = {_CENSUS_GATE: {"in_features": 12288, "out_features": 4096,
+                            "n_params": 12288 * 4096, "h_trace": 2.0}}
+    options = {"census_loo": loo, "tessera_menu_mode": "research"}
+    default = build_candidates(stats, {_CENSUS_GATE: rows}, specs, **options)
+    assert _menu(default.admitted, _CENSUS_GATE) == {measured, interpolated}
+    assert _menu(default.candidates, _CENSUS_GATE) == {measured}
+    kept = build_candidates(stats, {_CENSUS_GATE: rows}, specs,
+                            preserve_runtime_frontier=True, **options)
+    assert _menu(kept.candidates, _CENSUS_GATE) == {measured, interpolated}
+
+
+@pytest.mark.parametrize("mode", [{}, {"preserve_runtime_frontier": True}],
+                         ids=["default", "runtime"])
 @pytest.mark.parametrize("record", [
     "absent_family", {"error": "fewer than three anchors"},
     {"interior_anchors": 0, "note": "no interior anchor"},
     {"interior_anchors": 2, "max_abs_log2_error": float("nan")},
     "absent_table",
 ])
-def test_census_loo_band_refuses_interpolated_cell_without_loo_record(record):
+def test_census_loo_band_refuses_interpolated_cell_without_loo_record(record, mode):
     from prismaquant.allocator_candidates import (
         CensusLooBandError, drop_census_interpolated_within_loo,
     )
@@ -471,7 +546,7 @@ def test_census_loo_band_refuses_interpolated_cell_without_loo_record(record):
     if record == "absent_table":
         with pytest.raises(CensusLooBandError,
                            match="carries no leave_one_anchor_out table"):
-            drop_census_interpolated_within_loo(candidates, costs, None)
+            drop_census_interpolated_within_loo(candidates, costs, None, **mode)
         # No interpolated row anywhere: an absent table is a no-op.
         measured = {unit: {fmt: row for fmt, row in rows.items()
                            if row["output_mse_measured"]}
@@ -485,10 +560,12 @@ def test_census_loo_band_refuses_interpolated_cell_without_loo_record(record):
         loo[_CENSUS_GATE]["TESSERA_E4M3_K1"] = record
     with pytest.raises(CensusLooBandError,
                        match="no finite leave_one_anchor_out max_abs_log2_error"):
-        drop_census_interpolated_within_loo(candidates, costs, loo)
+        drop_census_interpolated_within_loo(candidates, costs, loo, **mode)
 
 
-def test_census_filter_refuses_non_mapping_loo_without_changes():
+@pytest.mark.parametrize("mode", [{}, {"preserve_runtime_frontier": True}],
+                         ids=["default", "runtime"])
+def test_census_filter_refuses_non_mapping_loo_without_changes(mode):
     import copy
 
     from prismaquant.allocator_candidates import (
@@ -503,7 +580,7 @@ def test_census_filter_refuses_non_mapping_loo_without_changes():
                    f"{type(invalid).__name__}")
         with pytest.raises(CensusLooBandError) as raised:
             drop_census_interpolated_within_loo(
-                candidates, costs, invalid, report=report)
+                candidates, costs, invalid, report=report, **mode)
         assert str(raised.value) == message
         assert (candidates, costs, invalid, report) == before
 
