@@ -11088,6 +11088,7 @@ pq_py_library(
         "//:prismaquant/activation_fair_pricing_cycle",
         ":_rung_allowability_producer",
         "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
     ],
 )
 
