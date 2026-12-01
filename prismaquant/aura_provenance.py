@@ -91,18 +91,26 @@ def checkpoint_git_commit() -> str:
 
 
 def producer_package_sha256(package_root: Path | None = None) -> str:
-    """Hash all producer files, including package data and model profiles."""
+    """Hash all producer files, including package data and model profiles.
+
+    Hashing the whole package tree (rather than a hand-kept import list) keeps
+    source identity fail-closed across every sibling module and data file.
+    """
     return _production_cache_source_profile(package_root)[0]
 
 
 def _production_cache_source_profile(package_root: Path | None = None) -> tuple[str, dict[str, str]]:
-    """Read each file once for the aggregate digest and the checkpoint file map."""
+    """Read each file once for the aggregate digest and the #2218 per-file checkpoint map."""
     root = Path(package_root) if package_root is not None else Path(__file__).resolve().parent
     if not root.is_dir():
         raise RuntimeError(f"production source identity cannot read package root {root}")
     digest = LengthFramedSourceSha256()
     digests: dict[str, str] = {}
-    for path, relative in _production_cache_files(root):
+    try:
+        entries = _production_cache_files(root)
+    except OSError as exc:
+        raise RuntimeError(f"production source identity cannot walk package root {root}") from exc
+    for path, relative in entries:
         try:
             payload = path.read_bytes()
         except OSError as exc:

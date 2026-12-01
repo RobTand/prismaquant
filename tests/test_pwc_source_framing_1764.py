@@ -86,9 +86,27 @@ def test_package_walk_matches_original_paths_and_digests(tmp_path, monkeypatch):
         return scandir(path)
 
     monkeypatch.setattr(os, "scandir", scan)
-    assert cache._production_cache_identity_paths(root) == paths
+    assert cache._production_cache_files(root) == [
+        (p, p.relative_to(root).as_posix()) for p in paths
+    ]
     assert aura_provenance._production_cache_source_profile(root) == (
         _legacy(rows), {name: hashlib.sha256(data).hexdigest() for name, data in rows})
+
+
+def test_package_walk_refuses_unreadable_subdirectory(tmp_path, monkeypatch):
+    root, _ = _fixture(tmp_path, b"binary")
+    blocked = root / "model"
+    scandir = os.scandir
+
+    def failing_scan(path):
+        if Path(path) == blocked:
+            raise PermissionError("synthetic unreadable directory")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", failing_scan)
+    with pytest.raises(RuntimeError, match="production source identity cannot walk package root") as error:
+        cache._production_cache_source_sha256(root)
+    assert isinstance(error.value.__cause__, PermissionError)
 
 
 @pytest.mark.parametrize("missing", (False, True))

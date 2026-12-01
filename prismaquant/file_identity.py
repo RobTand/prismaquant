@@ -19,9 +19,13 @@ def durable_package_path(relative: Path) -> bool:
     return "__pycache__" not in relative.parts and relative.suffix not in {".pyc", ".pyo"}
 
 
+def _reraise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
 def _production_cache_files(root: Path) -> list[tuple[Path, str]]:
     paths = []
-    for directory, dirnames, filenames in os.walk(root):
+    for directory, dirnames, filenames in os.walk(root, onerror=_reraise_walk_error):
         dirnames[:] = [name for name in dirnames if name != "__pycache__"]
         parent = Path(directory)
         prefix = parent.relative_to(root)
@@ -31,10 +35,6 @@ def _production_cache_files(root: Path) -> list[tuple[Path, str]]:
             if durable_package_path(relative) and path.is_file():
                 paths.append((path, relative.as_posix()))
     return sorted(paths)
-
-
-def _production_cache_identity_paths(root: Path) -> list[Path]:
-    return [path for path, _ in _production_cache_files(root)]
 
 
 def file_stat_signature(value: os.stat_result) -> tuple[int, int, int, int, int]:

@@ -104,7 +104,7 @@ from prismaquant.digests import (
     canonical_json,
     text_sha256hex,
 )
-from prismaquant.file_identity import file_stat_signature, _production_cache_identity_paths
+from prismaquant.file_identity import file_stat_signature, _production_cache_files
 from prismaquant.aura_provenance import (  # noqa: F401 -- cache names re-exported
     producer_package_sha256 as _production_cache_source_sha256, _production_cache_source_profile,
 )
@@ -3338,13 +3338,12 @@ def _production_cache_recent_writes(
         else Path(__file__).resolve().parent
     )
     stamped = []
-    for path in _production_cache_identity_paths(root):
+    for path, relative in _production_cache_files(root):
         try:
             stat = path.stat()
         except OSError:
             continue
-        stamped.append((stat.st_mtime_ns, stat.st_size,
-                        path.relative_to(root).as_posix()))
+        stamped.append((stat.st_mtime_ns, stat.st_size, relative))
     stamped.sort(reverse=True)
     newest = "; ".join(
         f"{name} ({size}B, mtime {mtime_ns / 1_000_000_000:.3f})"

@@ -131,7 +131,11 @@ def _assignment_probe_snapshot(probe, snapshots):
 
 
 def validated_assignment_rows(rows):
-    """Check all rows and verify that their borrowed probe data still matches."""
+    """Yield validated rows, then verify borrowed probe dicts did not mutate.
+
+    Callers must exhaust this generator completely so the trailing mutation
+    check executes.
+    """
     observed, snapshots = {}, {}
     for name, row in rows.items():
         probe = row.get("probe_identity") if isinstance(row, Mapping) else None
