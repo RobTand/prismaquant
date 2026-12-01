@@ -23450,6 +23450,10 @@ pq_py_library(
     srcs = [
         "test_stage_b_pass_profile.py",
     ],
+    data = [
+        "//:docs/measurements/pq2932-replay-mode-disposition.md",
+        "test_stage_b_pass_profile.py",
+    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/stage_b_pass_profile",
