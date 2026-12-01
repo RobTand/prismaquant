@@ -507,7 +507,7 @@ def test_the_inventory_carries_its_drift_report(monkeypatch):
     monkeypatch.setattr(
         "prismaquant.tessera_runtime_contract.TESSERA_DEV_PIN_COMMIT", moved)
     inventory = domain.build_inventory(
-        (E4,), ledger_rates=(), structures=("dense",))
+        (E4,), shapes=domain.GLM53_LINEAR_SHAPES[:1], structures=("dense",))
     assert inventory["pin_drift"]["matches"] is False
     assert inventory["pins"]["reader_dev_pin_commit"] == moved
     # And the report puts the drift before the counts, where it cannot be missed.
@@ -519,7 +519,8 @@ def test_the_inventory_carries_its_drift_report(monkeypatch):
 # The report
 # ---------------------------------------------------------------------------
 
-def test_main_prints_the_counts_and_the_audit_verdict(capsys):
+def test_main_prints_the_counts_and_the_audit_verdict(capsys, monkeypatch):
+    monkeypatch.setattr(domain, "build_inventory", _inventory)
     assert domain.main() == 0
     text = capsys.readouterr().out
     assert "count 1793" in text
@@ -533,9 +534,7 @@ def test_main_prints_the_counts_and_the_audit_verdict(capsys):
 # helpers
 # ---------------------------------------------------------------------------
 
-@functools.cache
-def _inventory():
-    return domain.build_inventory()
+_inventory = functools.cache(domain.build_inventory)
 
 
 def _candidate(family, rate, structure):
@@ -781,7 +780,7 @@ def test_the_rate_grammar_is_the_same_bytes_at_every_state():
     assert state["grammar_matches_every_state"]
 
 
-def test_the_two_pins_produce_the_same_wire_for_the_primary_families():
+def test_the_two_pins_produce_the_same_wire_for_the_primary_families(rates):
     """Reader pin and frozen study producer are one answer for E4/BF16.
 
     The brief names ``d403cc5a`` as the frozen producer and ``387eda36`` as the
@@ -804,9 +803,8 @@ def test_the_two_pins_produce_the_same_wire_for_the_primary_families():
     of the same re-pin: its ``export.py`` moved by docstrings only, so the
     wire bytes are the same and the equivalence claim survives verbatim.)
     """
-    for family in domain.PRIMARY_FAMILIES:
-        rates, _ = domain.legal_rates(family, domain.GLM53_LINEAR_SHAPES)
-        for rate in (rates[0], rates[len(rates) // 2], rates[-1]):
+    for family, (legal, _) in rates.items():
+        for rate in (legal[0], legal[len(legal) // 2], legal[-1]):
             account = domain.byte_account(family, rate, (2048, 4096))
             assert account.body_kind == "window"
             assert account.scale_plane == "channel"

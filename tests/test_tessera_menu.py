@@ -166,13 +166,13 @@ def test_e4m3_arity_2_is_refused_by_tessera_not_by_us():
 # ---------------------------------------------------------------------------
 
 SHARD_ENCODE_CASES = [
-    ("TESSERA_E2M1_K1", 512, (64, 512), "LUT", "TCQ"),
-    ("TESSERA_E2M1_K1", 448, (64, 512), "LUT", "TCQ"),
-    ("TESSERA_E2M1_K2", 896, (64, 512), "LUT", "TCQ"),
-    ("TESSERA_E2M1_K2", 700, (64, 512), "LUT", "WINDOW"),
-    ("TESSERA_E4M3_K1", 1024, (64, 512), "CHANNEL", "WINDOW"),
-    ("TESSERA_E4M3_K1", 1023, (64, 512), "CHANNEL", "WINDOW"),
-    ("TESSERA_E4M3_K1", 900, (64, 512), "CHANNEL", "WINDOW"),
+    ("TESSERA_E2M1_K1", 512, (16, 512), "LUT", "TCQ"),
+    ("TESSERA_E2M1_K1", 448, (16, 512), "LUT", "TCQ"),
+    ("TESSERA_E2M1_K2", 896, (16, 512), "LUT", "TCQ"),
+    ("TESSERA_E2M1_K2", 700, (16, 512), "LUT", "WINDOW"),
+    ("TESSERA_E4M3_K1", 1024, (16, 512), "CHANNEL", "WINDOW"),
+    ("TESSERA_E4M3_K1", 1023, (16, 512), "CHANNEL", "WINDOW"),
+    ("TESSERA_E4M3_K1", 900, (16, 512), "CHANNEL", "WINDOW"),
 ]
 
 
@@ -215,10 +215,7 @@ def test_shard_granularity_matches_a_real_encoded_unit(
 
     from tessera.manifest import BodyKind, ScalePlaneKind
 
-    # Preserve the seven original tensors while scheduling each encode separately.
-    generator = torch.Generator().manual_seed(0)
-    for previous in SHARD_ENCODE_CASES[:case_index]:
-        torch.randn(previous[2], generator=generator, dtype=torch.float32)
+    generator = torch.Generator().manual_seed(case_index)
     spec = get_tessera_family(family_name)
     weight = torch.randn(shape, generator=generator, dtype=torch.float32)
     _exported, unit, _forests = encode_linear_planes(
