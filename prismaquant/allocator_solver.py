@@ -6,7 +6,7 @@ re-exports these symbols for backwards compatibility.
 """
 from __future__ import annotations
 
-from .measured_runtime_prices import device_placement_bytes
+from .measured_runtime_prices import RuntimeRankResources, device_placement_bytes
 
 import os
 import time
@@ -309,7 +309,7 @@ def _runtime_float(value, label: str, *, nonnegative: bool = True) -> float:
 
 def solve_runtime_frontier(
     candidates: dict[str, list[Candidate]],
-    resources: Mapping[tuple[str, str], RuntimeResources],
+    resources: Mapping[tuple[str, str], RuntimeResources | RuntimeRankResources],
     *,
     max_memory_bytes: int,
     max_prefill_ms: float,
@@ -418,10 +418,6 @@ def solve_runtime_frontier(
 
     if any(not isinstance(name, str) or not name for name in candidates):
         raise ValueError("candidate unit names must be nonempty strings")
-    # The per-rank spelling, imported here for the same reason the annotation
-    # above is import-time-free: the solver reads two attribute sets off a row,
-    # and which one a row carries decides whether these byte axes exist at all.
-    from .measured_runtime_prices import RuntimeRankResources
     ranked_rows = {key for key, row in resources.items() if isinstance(row, RuntimeRankResources)}
     ranked_world = 0
     if ranked_rows:
