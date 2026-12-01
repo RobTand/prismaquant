@@ -183,32 +183,41 @@ def inside(spec, mode, index, destination):
                 raise ValueError(f'source changed: {path.name}') from None
             return record['sha256']
         return original_hash(path)
-    parts.sha256_file = memoized_hash
-    if mode == 'encode':
-        sys.argv = ['tessera.export_serving', str(source), destination,
-                    '--plan-json', 'plan.json', '--grid', spec['grid'], '--q256', str(spec['q256']),
-                    '--partition', f'{index}/{spec["count"]}',
-                    '--partition-runtime-image', spec['image']]
-        if spec.get('scales'):
-            sys.argv += ['--input-scales', 'scales.safetensors']
-        namespace = runpy.run_module('tessera.export_serving', run_name='pb_tessera_export')
-        namespace['main'].__globals__['git_hash'] = lambda: spec['encoder_commit']
-        namespace['main']()
-        manifest = read_json(Path(destination) / 'tessera_serving_manifest.json')
-        if manifest['export_partition']['identity']['source'] != spec['source_identity']:
-            raise ValueError('producer changed source identity')
-    else:
-        paths = []
-        records = read_json('barrier.json')
-        if len(records) != spec['count'] or [r['index'] for r in records] != list(range(spec['count'])):
-            raise ValueError('assembly requires exactly one receipt for every partition')
-        for part_index, record in enumerate(records):
-            if record['contract'] != spec['contract']:
-                raise ValueError('assembly contract mismatch')
-            path = Path(spec['parts']) / f'part-{part_index:05d}'
-            verify_output_record(path, record)
-            paths.append(path)
-        parts.merge_serving_parts(paths, Path(destination), source)
+    owners = [m for n, m in tuple(sys.modules.items())
+              if n.partition('.')[0] == 'tessera' and getattr(m, 'sha256_file', None) is original_hash]
+    if parts not in owners:
+        owners.append(parts)
+    for owner in owners:
+        owner.sha256_file = memoized_hash
+    try:
+        if mode == 'encode':
+            sys.argv = ['tessera.export_serving', str(source), destination,
+                        '--plan-json', 'plan.json', '--grid', spec['grid'], '--q256', str(spec['q256']),
+                        '--partition', f'{index}/{spec["count"]}',
+                        '--partition-runtime-image', spec['image']]
+            if spec.get('scales'):
+                sys.argv += ['--input-scales', 'scales.safetensors']
+            namespace = runpy.run_module('tessera.export_serving', run_name='pb_tessera_export')
+            namespace['main'].__globals__['git_hash'] = lambda: spec['encoder_commit']
+            namespace['main']()
+            manifest = read_json(Path(destination) / 'tessera_serving_manifest.json')
+            if manifest['export_partition']['identity']['source'] != spec['source_identity']:
+                raise ValueError('producer changed source identity')
+        else:
+            paths = []
+            records = read_json('barrier.json')
+            if len(records) != spec['count'] or [r['index'] for r in records] != list(range(spec['count'])):
+                raise ValueError('assembly requires exactly one receipt for every partition')
+            for part_index, record in enumerate(records):
+                if record['contract'] != spec['contract']:
+                    raise ValueError('assembly contract mismatch')
+                path = Path(spec['parts']) / f'part-{part_index:05d}'
+                verify_output_record(path, record)
+                paths.append(path)
+            parts.merge_serving_parts(paths, Path(destination), source)
+    finally:
+        for owner in owners:
+            owner.sha256_file = original_hash
     check_stamps(source, snapshots)
     record = output_record(destination, spec, index=index if mode == 'encode' else None)
     atomic_json(Path(destination) / 'pb-result.json', record)

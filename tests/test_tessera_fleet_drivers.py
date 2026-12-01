@@ -296,6 +296,7 @@ def test_staged_producers_isolate_siblings_across_roots_and_reloads(tmp_path, st
     assert first_parts.source_inventory(first) == ['first', 'first']
     assert second_parts.source_inventory(second) == ['second', 'second']
 
+    # Distinct file length guarantees Python invalidates any same-second .pyc cache.
     (first / 'src/tessera/checkpoint_identity.py').write_text("MARKER = 'replacement'\n")
     assert model.producer_parts(first).source_inventory(first) == ['replacement', 'first']
     assert first_parts.source_inventory(first) == ['first', 'first']
@@ -329,6 +330,82 @@ def test_staged_producer_reports_missing_serving_parts(tmp_path):
         model.producer_parts(tmp_path)
     assert raised.value.filename == str(path)
     assert _staged_module_names() == before
+
+
+def test_inside_memoizes_reexported_checkpoint_identity_sha256_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    real_verified = model.verified_inputs
+    monkeypatch.setattr(
+        model, 'verified_inputs',
+        lambda src, identity, _cache: real_verified(src, identity, tmp_path / 'cache'),
+    )
+    source, base_identity = _source(tmp_path)
+    source_identity = {**base_identity, 'tensors': {'model.layers.0.w': 'weights'}}
+    parts_dir = tmp_path / 'parts'
+    part0 = parts_dir / 'part-00000'
+    part0.mkdir(parents=True)
+    (part0 / 'wire').write_bytes(b'wire')
+    part_record = {'schema': model.SCHEMA, 'contract': 'c0', 'index': 0, 'count': 1,
+                   'files': {'wire': model.digest_file(part0 / 'wire')}}
+    model.atomic_json(part0 / 'pb-result.json', part_record)
+    model.atomic_json(tmp_path / 'barrier.json', [part_record])
+
+    pkg = tmp_path / 'encoder' / 'src' / 'tessera'
+    pkg.mkdir(parents=True)
+    (pkg / '__init__.py').write_text('')
+    (pkg / 'checkpoint_identity.py').write_text(dedent('''
+        from pathlib import Path
+        RAW_CALLS = []
+
+        def sha256_file(path):
+            RAW_CALLS.append(Path(path).name)
+            return 'raw:' + Path(path).name
+
+        def sha256_files(paths):
+            return [sha256_file(p) for p in paths]
+    '''))
+    (pkg / 'serving_parts.py').write_text(dedent('''
+        from pathlib import Path
+        from .checkpoint_identity import sha256_file, sha256_files
+
+        def source_inventory(source):
+            return {'model.layers.0.w': 'weights'}
+
+        def merge_serving_parts(paths, out, source):
+            out = Path(out)
+            out.mkdir(parents=True, exist_ok=True)
+            other = out / 'other.bin'
+            other.write_bytes(b'x')
+            if (out.parent / 'mutate_source').exists():
+                (Path(source) / 'weights').write_bytes(b'mutated')
+            digests = sha256_files([Path(source) / 'weights', other])
+            (out / 'digests.json').write_text(__import__('json').dumps(digests))
+    '''))
+
+    for key in [k for k in tuple(sys.modules) if k == 'tessera' or k.startswith('tessera.')]:
+        monkeypatch.delitem(sys.modules, key, raising=False)
+    monkeypatch.setattr(sys, 'path', list(sys.path))
+
+    spec = {'source': str(source), 'source_identity': source_identity, 'parts': str(parts_dir),
+            'contract': 'c0', 'count': 1}
+    destination = tmp_path / 'merged'
+    try:
+        model.inside(spec, 'assemble', 0, str(destination))
+        cid = sys.modules['tessera.checkpoint_identity']
+        sp = sys.modules['tessera.serving_parts']
+        digests = model.read_json(destination / 'digests.json')
+        assert digests == [source_identity['files']['weights'], 'raw:other.bin']
+        assert cid.RAW_CALLS == ['other.bin']
+        assert sp.sha256_file is cid.sha256_file
+        assert cid.sha256_file.__name__ == 'sha256_file'
+        (tmp_path / 'mutate_source').write_text('1')
+        with pytest.raises(ValueError, match='source changed: weights'):
+            model.inside(spec, 'assemble', 0, str(tmp_path / 'merged2'))
+        assert sp.sha256_file is cid.sha256_file
+        assert cid.sha256_file.__name__ == 'sha256_file'
+    finally:
+        for key in [k for k in tuple(sys.modules) if k == 'tessera' or k.startswith('tessera.')]:
+            sys.modules.pop(key, None)
 
 
 # --- the whole-model dispatcher, rewired onto the campaign submitter ----------------------
