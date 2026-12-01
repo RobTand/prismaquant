@@ -962,7 +962,7 @@ diff selects, for each modified file, the rules that list it (through
 filegroups), their direct importers and the test-side rules above them, plus
 the tests named after it; a py_test's deps on product rules (programs it starts
 or names) are not a step. Test-side files, files that no test imports, the
-hosted lanes and the 12 readers in `CLOSURE_TESTS` keep the whole closure.
+hosted lanes and the reader in `CLOSURE_TESTS` keep the whole closure.
 Replay of 240 merges on the real query at `3627b0a3`: modified-only merges with
 more than 1000 tests 62.7 % -> 27.3 %, median 1125 -> 149; 13 of 13
 change-caused failures selected; all 46 whole-repository readers selected.
