@@ -19,6 +19,7 @@ test ran, not only what it reported.
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -199,16 +200,25 @@ AUTOLOAD_OFF = (("-p", "pytest_timeout", f"--timeout={BOUND_S}"), {"PYTEST_DISAB
 STATES = {"autoload-on": AUTOLOAD_ON, "autoload-off": AUTOLOAD_OFF}
 
 
+@pytest.fixture(scope="module")
+def hang_sessions(tmp_path_factory):
+    """Run the four hanging-sample sessions at the same time, so that their bounds run out together."""
+    files = {"child": ("sample_hangs.py", "sample_shared.py"), "in-process": ("sample_hangs.py",)}
+    with ThreadPoolExecutor(4) as pool:
+        futures = {(where, state): pool.submit(_session, tmp_path_factory.mktemp("hangs"), *files[where],
+                                               extra=args, environ=environ)
+                   for where in files for state, (args, environ) in STATES.items()}
+    return {key: future.result() for key, future in futures.items()}
+
+
 @pytest.mark.parametrize("state", sorted(STATES))
-def test_a_hanging_test_fails_alone_under_the_declared_per_test_bound(tmp_path, state):
+def test_a_hanging_test_fails_alone_under_the_declared_per_test_bound(hang_sessions, state):
     """The bound applies to each test in the child, not to the module (#1027).
 
     The hang outlasts one bound by itself, so ``test_after`` passes only if the module is not
     bounded as a whole. pytest-timeout is the declared bound (``pyproject.toml`` test extra).
     """
-    args, environ = STATES[state]
-    proc, output, outcomes, out = _session(
-        tmp_path, "sample_hangs.py", "sample_shared.py", extra=args, environ=environ)
+    proc, output, outcomes, out = hang_sessions["child", state]
     assert proc.returncode == 1, output
     assert set(outcomes) == {"test_before", "test_hangs", "test_after", "test_shared"}, output
     kind, message = outcomes["test_hangs"]
@@ -222,9 +232,8 @@ def test_a_hanging_test_fails_alone_under_the_declared_per_test_bound(tmp_path, 
 
 
 @pytest.mark.parametrize("state", sorted(STATES))
-def test_a_hanging_test_in_process_fails_alone_under_the_declared_bound(tmp_path, state):
-    args, environ = STATES[state]
-    proc, output, outcomes, out = _session(tmp_path, "sample_hangs.py", extra=args, environ=environ)
+def test_a_hanging_test_in_process_fails_alone_under_the_declared_bound(hang_sessions, state):
+    proc, output, outcomes, out = hang_sessions["in-process", state]
     assert proc.returncode == 1, output
     assert set(outcomes) == {"test_before", "test_hangs", "test_after"}, output
     assert outcomes["test_hangs"][0] == "failed" and f"Timeout (>{float(BOUND_S)}s)" in outcomes["test_hangs"][1], output
