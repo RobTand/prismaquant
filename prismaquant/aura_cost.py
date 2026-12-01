@@ -2019,10 +2019,7 @@ def compute_aura_cost_streamed(
                         with prefetched_boundary_batches(boundary_storage, batches, layer,
                                 grad_outs[probe_index]) as reverse_batches:
                             for batch_index, batch, boundary_cpu, incoming_cpu in reverse_batches:
-                                if attribution_config is not None:
-                                    # Whole caller-owned batch blocks from the
-                                    # streamed partition's own offsets; never a
-                                    # split of flattened rows.
+                                if joint_lease is not None and joint_lease.attribution_enabled:
                                     joint_lease.note_block(
                                         batch_index,
                                         first_sequence=row_offsets[batch_index],
