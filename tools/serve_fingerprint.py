@@ -1605,7 +1605,8 @@ def git_commit(repo: str | os.PathLike | None = None) -> str | None:
     return git_provenance(repo).get("commit")
 
 
-def gold_producer_identity(measurement_tool: str) -> dict[str, Any]:
+def gold_producer_identity(measurement_tool: str,
+                           root: Path = Path(__file__).resolve().parents[1]) -> dict[str, Any]:
     """Bind a gold number to clean producer code and its exact source bytes."""
     tool_files = _GOLD_PRODUCER_TOOL_FILES.get(measurement_tool)
     if tool_files is None:
@@ -1621,7 +1622,6 @@ def gold_producer_identity(measurement_tool: str) -> dict[str, Any]:
             "gold producer identity requires a proven clean PrismaQuant tree"
         )
 
-    root = Path(__file__).resolve().parents[1]
     names = sorted(set(_GOLD_PRODUCER_COMMON_FILES + tuple(tool_files)))
     source_files: dict[str, dict[str, Any]] = {}
     for name in names:
