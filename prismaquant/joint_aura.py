@@ -145,13 +145,15 @@ def source_execution_identity(model) -> dict:
     return {"schema": SOURCE_EXECUTION_SCHEMA, "modules": modules}
 
 
-def arithmetic_identity(measurement_dtype, projection_backend=None) -> dict:
+def arithmetic_identity(measurement_dtype, projection_backend=None, *, aggregation=joint_aura_rows.WHOLE_DRAW) -> dict:
     from prismaquant.joint_projection_contract import REFERENCE_IDENTITY, validate_projection_backend_identity
     from .matmul_arithmetic import bf16_reduction_stamp
 
     backend_identity = (dict(REFERENCE_IDENTITY) if projection_backend is None
                         else projection_backend.identity)
     validate_projection_backend_identity(backend_identity)
+    if aggregation not in (joint_aura_rows.WHOLE_DRAW, joint_aura_rows.PER_SEQUENCE):
+        raise ValueError(f"unknown joint AURA aggregation {aggregation!r}")
     return {
         "projection_backend": backend_identity,
         "projection_dtype": "torch.float32", "delta_dtype": "torch.float32",
@@ -163,18 +165,18 @@ def arithmetic_identity(measurement_dtype, projection_backend=None) -> dict:
         **bf16_reduction_stamp(),
         "weight_projection": "output_cotangent_fp32_gemm",
         "residual": "X_dW_T+dX_W_T+dX_dW_T",
-        "aggregation": "sum_signed_invocations_then_square",
+        "aggregation": aggregation,
     }
 
 
-def statistics_arithmetic_identity(dtype, backend, replay_regime=None):
+def statistics_arithmetic_identity(dtype, backend, replay_regime=None, *, aggregation=joint_aura_rows.WHOLE_DRAW):
     """The statistics arithmetic, with any non-default Stage B replay regime.
 
     The default regime (``None``) returns the same identity as before regimes
     existed; see :mod:`prismaquant.joint_replay_regime`.
     """
     from .joint_replay_regime import stamp_replay_regime
-    result = arithmetic_identity(dtype, backend)
+    result = arithmetic_identity(dtype, backend, aggregation=aggregation)
     result.update(weight_projection='summed_output_operator_fp32_gemm',
         operator_accumulation='sum_fp32_matrices_in_backward_invocation_order',
         contraction_order='sum_operators_then_project_each_signed_component')
@@ -1104,7 +1106,10 @@ def paired_candidate_difference(entry_a: Mapping, entry_b: Mapping) -> dict:
         raise ValueError("paired joint AURA requires joint rows")
     joint_aura_rows.require_probe_alignment(entry_a, entry_b, where='paired candidate',
         message='paired joint AURA probe alignment mismatch')
-    summary = paired_squared_probe_summary(entry_a["x2_per_probe"], entry_b["x2_per_probe"])
+    if joint_aura_rows.uses_sequence_aggregation(entry_a["joint_operator_identity"]):
+        summary = _paired_assignment_moments([(entry_a, entry_b)], "additive")
+    else:
+        summary = paired_squared_probe_summary(entry_a["x2_per_probe"], entry_b["x2_per_probe"])
     return {**summary, "probe_ids": list(entry_a["probe_ids"]),
             "probe_identity_sha256": entry_a["probe_identity_sha256"],
             "uncertainty_scope": "probe_sampling_conditional_on_fixed_calibration",
@@ -1161,19 +1166,6 @@ def _validated_assignment(rows: Mapping, objective: str) -> dict:
     return ordered
 
 
-def _probe_moments(values: list[float]) -> tuple[float, float]:
-    """Empirical sample SE; the measured calibration remains fixed."""
-    if len(values) < 2 or any(not math.isfinite(value) for value in values):
-        raise ValueError("joint AURA diagnostic requires finite aligned samples")
-    mean = math.fsum(value / len(values) for value in values)
-    # hypot avoids overflow in the sum of squared deviations.
-    stderr = math.hypot(*(value - mean for value in values)) / math.sqrt(
-        len(values) * (len(values) - 1))
-    if not math.isfinite(mean) or not math.isfinite(stderr):
-        raise ValueError("joint AURA diagnostic sample moments overflow")
-    return mean, stderr
-
-
 def _assignment_metadata(rows: Mapping, objective: str) -> dict:
     reference = next(iter(rows.values()))
     identities = {name: row["joint_operator_identity_sha256"]
@@ -1190,6 +1182,18 @@ def _assignment_metadata(rows: Mapping, objective: str) -> dict:
     }
 
 
+def _quadratic_sample(sample, objective):
+    return 0.5 * (math.fsum(x * x for x in sample) if objective == "additive"
+                  else math.fsum(sample) ** 2)
+
+
+def _sequence_samples(rows, price):
+    columns = [joint_aura_rows.signed_sequence_probes(row["signed_per_probe"], row.get("sequence_attribution"))
+               for row in rows]
+    losses = [[price(sample) for sample in zip(*draw, strict=True)] for draw in zip(*columns, strict=True)]
+    return [math.fsum(draw) for draw in losses], joint_aura_rows.row_uncertainty(losses)
+
+
 def signed_probe_quadratic_summary(columns, *, objective: str = "additive") -> dict:
     """Quadratic moments of complete finite unit/probe columns, without pricing.
 
@@ -1204,24 +1208,26 @@ def signed_probe_quadratic_summary(columns, *, objective: str = "additive") -> d
         raise ValueError("joint AURA requires complete aligned unit/probe columns")
     if any(not math.isfinite(value) for column in columns for value in column):
         raise ValueError("joint AURA requires finite signed unit/probe columns")
-    samples = zip(*columns)
-    values = [0.5 * (math.fsum(x * x for x in sample) if objective == "additive"
-                     else math.fsum(sample) ** 2) for sample in samples]
-    mean, stderr = _probe_moments(values)
+    values = [_quadratic_sample(sample, objective) for sample in zip(*columns)]
+    mean, stderr = joint_aura_rows.sample_moments(values)
     return {"mean": mean, "standard_error": stderr, "per_probe": values}
 
 
 def assignment_probe_summary(rows: Mapping, *, objective: str = "additive") -> dict:
     """Summarize one complete assignment on validated, common signed probes.
 
-    ``additive`` is the allocator's sum of local quadratic prices:
-    0.5 sum_i(a_i[k]**2). ``joint_quadratic`` is 0.5 (sum_i a_i[k])**2,
-    retaining cross-unit terms in the baseline's local linearization. Neither
-    updates the background model nor measures held-out assignment quality.
+    The additive objective squares each unit's projection. The joint quadratic
+    objective sums unit projections before squaring. Per-sequence rows apply
+    the objective within each sequence and sum the results for each probe.
     """
     rows = _validated_assignment(rows, objective)
-    moments = signed_probe_quadratic_summary(
-        (row["signed_per_probe"] for row in rows.values()), objective=objective)
+    if joint_aura_rows.uses_sequence_aggregation(next(iter(rows.values()))["joint_operator_identity"]):
+        values, uncertainty = _sequence_samples(rows.values(), lambda sample: _quadratic_sample(sample, objective))
+        mean, stderr = joint_aura_rows.sample_moments(values)
+        moments = {"mean": mean, "standard_error": stderr, "per_probe": values, **uncertainty}
+    else:
+        moments = signed_probe_quadratic_summary(
+            (row["signed_per_probe"] for row in rows.values()), objective=objective)
     return {"schema": "prismaquant.joint_aura.assignment_summary.v1",
             **_assignment_metadata(rows, objective),
             **moments}
@@ -1260,8 +1266,7 @@ def paired_assignment_difference(
                 right['joint_operator_identity_sha256'], where=f'paired assignment {name}',
                 refusal=lambda: ValueError(f'paired joint AURA changed operator identity for the same candidate: {name}'))
         pairs.append((left, right))
-    values = _paired_probe_values(pairs, objective)
-    mean, stderr = _probe_moments(values)
+    moments = _paired_assignment_moments(pairs, objective)
     metadata_a, metadata_b = _assignment_metadata(a, objective), _assignment_metadata(b, objective)
     grouped = {}
     if attribution_groups is not None:
@@ -1271,16 +1276,12 @@ def paired_assignment_difference(
             names = sorted(names)
             if not names or len(names) != len(set(names)) or any(name not in a for name in names):
                 raise ValueError(f"paired attribution group has invalid unit roster: {group}")
-            samples = _paired_probe_values([(a[name], b[name]) for name in names], objective)
-            group_mean, group_stderr = _probe_moments(samples)
-            grouped[group] = {"members": names, "mean_difference": group_mean,
-                              "paired_standard_error": group_stderr,
-                              "difference_per_probe": samples}
+            grouped[group] = {"members": names, **_paired_assignment_moments(
+                [(a[name], b[name]) for name in names], objective)}
     return {
         "schema": "prismaquant.joint_aura.paired_assignment_difference.v1",
         "objective": objective, "cost_currency": joint_aura_rows.JOINT_CURRENCY,
-        "mean_difference": mean, "paired_standard_error": stderr,
-        "difference_per_probe": values, "probe_ids": metadata_a["probe_ids"],
+        **moments, "probe_ids": metadata_a["probe_ids"],
         "probe_identity_sha256": metadata_a["probe_identity_sha256"],
         "assignment_a": metadata_a, "assignment_b": metadata_b,
         "uncertainty_scope": joint_aura_rows.PROBE_UNCERTAINTY_SCOPE, "measurement_status": "research",
@@ -1289,18 +1290,25 @@ def paired_assignment_difference(
     }
 
 
-def _paired_probe_values(pairs, objective):
-    """The single paired-difference arithmetic, also for named subgroups."""
+def _paired_sample(sample, objective, *, squared=False):
+    """Price aligned A, B unit pairs. Keep signed terms until the final sum."""
+    if objective == "additive" and not squared:
+        sample = tuple(x * x for x in sample)
+    signed = (value if i % 2 == 0 else -value for i, value in enumerate(sample))
     if objective == "additive":
-        # Retain raw signed squared terms until fsum, not rounded unit totals.
-        return [math.fsum(sign * 0.5 * row["x2_per_probe"][k]
-                          for pair in pairs for sign, row in zip((1, -1), pair))
-                for k in range(len(pairs[0][0]["probe_ids"]))]
-    values = []
-    for k in range(len(pairs[0][0]["probe_ids"])):
-        delta = math.fsum(sign * row["signed_per_probe"][k]
-                          for pair in pairs for sign, row in zip((1, -1), pair))
-        total = math.fsum(row["signed_per_probe"][k]
-                          for pair in pairs for row in pair)
-        values.append(0.5 * delta * total)
-    return values
+        return math.fsum(0.5 * value for value in signed)
+    return 0.5 * math.fsum(signed) * math.fsum(sample)
+
+
+def _paired_assignment_moments(pairs, objective):
+    rows = [row for pair in pairs for row in pair]
+    uncertainty = {}
+    if joint_aura_rows.uses_sequence_aggregation(rows[0]["joint_operator_identity"]):
+        values, uncertainty = _sequence_samples(rows, lambda sample: _paired_sample(sample, objective))
+    else:
+        key = "x2_per_probe" if objective == "additive" else "signed_per_probe"
+        values = [_paired_sample(sample, objective, squared=True)
+                  for sample in zip(*(row[key] for row in rows))]
+    mean, stderr = joint_aura_rows.sample_moments(values)
+    return {"mean_difference": mean, "paired_standard_error": stderr,
+            "difference_per_probe": values, **uncertainty}

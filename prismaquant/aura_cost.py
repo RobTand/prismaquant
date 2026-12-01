@@ -42,6 +42,7 @@ from prismaquant.routed_experts import (
 from . import aura_checkpoint_journal, aura_provenance
 from .digests import bytes_sha256hex
 from .fla_config_pin import fla_config_identity
+from .joint_aura_rows import PER_SEQUENCE, WHOLE_DRAW
 from .joint_price_step import (AuraUnitMeasurements, JointPriceStep, JointResumeContract,
                                ProbeResumePolicy, RequiredAttribution)
 
@@ -510,6 +511,7 @@ def compute_aura_cost_streamed(
     progress_base: int = 0,
     profile=None,
     sequence_attribution: Mapping[str, object] | None = None,
+    aggregation: str = WHOLE_DRAW,
     head_weight_delta: torch.Tensor | None = None,
 ) -> dict:
     """Layer-streamed KL-adjoint with identity-bound per-Linear shards.
@@ -520,8 +522,10 @@ def compute_aura_cost_streamed(
     unloads the layer.  Thus source weights, gradients, and rendered deltas
     are bounded by one decoder layer; no autograd graph can retain the whole
     model. ``probe_microbatch > 0`` opts joint AURA into complete-sequence
-    partitions with versioned global-row probes. Local signed terms and weight
-    gradients sum across all partitions before squaring; full-vocabulary GPU
+    partitions with versioned global-row probes. By default local signed terms
+    sum across all partitions before squaring. Per-sequence pricing squares
+    each complete sequence separately and requires one row per block.
+    Weight gradients sum across all partitions before squaring. Full-vocabulary GPU
     tensors are bounded by the partition. By default CPU boundaries and shared
     pass state cover the full calibration. Explicit ``boundary_storage`` v1/v2
     stores exact snapshots and rolling cotangents through the existing
@@ -622,6 +626,14 @@ def compute_aura_cost_streamed(
             head.weight.dtype, head_weight_delta.dtype))
     from prismaquant.joint_aura import (
         normalize_sequence_attribution, sequence_attribution_candidates)
+    if aggregation not in (WHOLE_DRAW, PER_SEQUENCE) or (aggregation == PER_SEQUENCE and not joint_activation):
+        raise ValueError(f"invalid streamed AURA aggregation {aggregation!r}")
+    sequence_blocks = aggregation == PER_SEQUENCE and len(calib_ids) > 1
+    if sequence_blocks:
+        if probe_microbatch != 1:
+            raise ValueError("per-sequence pricing requires independent global-row probes with one sequence per block")
+        if sequence_attribution is None:
+            sequence_attribution = {"candidates": "all"}
     attribution_config = normalize_sequence_attribution(sequence_attribution)
     if attribution_config is not None:
         if operator_windows is not None or retained_budget is not None:
@@ -848,6 +860,9 @@ def compute_aura_cost_streamed(
         unit_formats[name] = tuple(planned)
         render_formats[name] = measured
     attribution_keys = sequence_attribution_candidates(attribution_config, render_formats)
+    if sequence_blocks and attribution_keys is not None and attribution_keys != {
+            (name, fmt) for name, formats in render_formats.items() for fmt in formats}:
+        raise ValueError("per-sequence pricing requires signed blocks for every measured candidate")
     if operator_windows is not None and any(not render_formats[name] for name in names):
         raise ValueError('joint operator windows require a measured candidate for every target')
     joint_probe_identity = None
@@ -878,9 +893,10 @@ def compute_aura_cost_streamed(
                               else retained_operator_windows['source_reserve_bytes']))
         from prismaquant.streamed_model_identity import validate_streamed_model_identity
         from prismaquant.joint_aura import SignedJointProjectionLease, JointOperatorStatisticsLease, activation_identity, arithmetic_identity, make_joint_probe_identity, prefetch_joint_cache, source_execution_identity, sequence_attribution_run_identity
-        from prismaquant.joint_aura_rows import joint_identity_sha256, squared_signed, validate_joint_aura_entry, sequence_attribution_sidecar
+        from prismaquant.joint_aura_rows import joint_identity_sha256, validate_joint_aura_entry, sequence_attribution_sidecar
         from prismaquant.production_weight_cache import _cb_cache_tensor_identity
 
+        arithmetic = statistics_arithmetic_identity if operator_windows is not None else arithmetic_identity
         joint_probe_identity = make_joint_probe_identity(
             calibration_ids=calib_ids,
             source_model=validate_streamed_model_identity(model_identity, where="joint AURA"),
@@ -889,8 +905,7 @@ def compute_aura_cost_streamed(
             producer_source_sha256=(aura_provenance.producer_package_sha256() if source_transition is None
                                     else source_transition.measurement_source_sha256),
             source_execution=source_execution_identity(runner.model),
-            arithmetic=(statistics_arithmetic_identity(runner.dtype, joint_projection_backend)
-                        if operator_windows is not None else arithmetic_identity(runner.dtype, joint_projection_backend)),
+            arithmetic=arithmetic(runner.dtype, joint_projection_backend, aggregation=aggregation),
         )
         if operator_windows is not None:
             joint_probe_identity['arithmetic']['operator_windows'] = operator_windows
@@ -1210,10 +1225,13 @@ def compute_aura_cost_streamed(
 
     def completed_sidecar(name, fmt, components):
         key = (name, fmt)
-        if attribution_config is None or key not in attribution_components:
+        per_probe = attribution_components.pop(key, None)
+        if sequence_blocks and fmt in _ZERO_COST_FORMATS:
+            per_probe = [[zero] * len(attribution_blocks) for zero in components]
+        if per_probe is None:
             return None
         return sequence_attribution_sidecar(
-            blocks=attribution_blocks, components_per_probe=attribution_components[key],
+            blocks=attribution_blocks, components_per_probe=per_probe,
             authoritative_totals=[value["total"] for value in components],
             gate_relative=attribution_config["gate_relative"],
             arithmetic_scope="streamed_dense_lease_per_invocation_contractions",
@@ -2019,10 +2037,7 @@ def compute_aura_cost_streamed(
                         with prefetched_boundary_batches(boundary_storage, batches, layer,
                                 grad_outs[probe_index]) as reverse_batches:
                             for batch_index, batch, boundary_cpu, incoming_cpu in reverse_batches:
-                                if attribution_config is not None:
-                                    # Whole caller-owned batch blocks from the
-                                    # streamed partition's own offsets; never a
-                                    # split of flattened rows.
+                                if joint_lease is not None and joint_lease.attribution_enabled:
                                     joint_lease.note_block(
                                         batch_index,
                                         first_sequence=row_offsets[batch_index],
@@ -2100,22 +2115,14 @@ def compute_aura_cost_streamed(
                                 if key in d_weights and not joint_activation:
                                     x2_probe[key].append(0.0)
                         if joint_lease is not None:
-                            for key, terms in joint_lease.finish_probe().items():
-                                joint_components[key].append(terms)
-                                # Same squaring as make_joint_aura_entry: the
-                                # checkpoint reload compares both lists exactly.
-                                value = squared_signed(terms["total"])
-                                s2[key] += value
-                                s4[key] += value * value
-                                x2_probe[key].append(value)
+                            terms = joint_lease.finish_probe()
                             if attribution_config is not None:
-                                # The descriptive sidecar probe: per-invocation
-                                # contractions, a separate arithmetic from the
-                                # authoritative totals above.
                                 captured = joint_lease.finish_attribution()
                                 attribution_blocks = captured["blocks"]
                                 for key, per_block in captured["components"].items():
                                     attribution_components.setdefault(key, []).append(per_block)
+                            price.consume_probe(probe_index, terms, {}, sequence_components=(
+                                captured["components"] if sequence_blocks else None))
                 finally:
                     accumulated_gradients.clear()
                     if joint_lease is not None:
