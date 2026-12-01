@@ -43,6 +43,7 @@ from .digests import (
     DIRECT_UTF8_STRICT, LengthFramedSourceSha256, bytes_sha256hex, file_sha256hex,
 )
 from .joint_aura_transition_base import (
+    VERIFIERS,
     _COMMIT,
     _bound,
     _bytes_identity,
@@ -429,6 +430,9 @@ def require_verified_transition(value, *, checkpoint_dir, resume, joint_activati
             f"receipt={_bytes_identity(receipt['execution'])} "
             f"current={_bytes_identity(execution)}")
     return value
+
+
+VERIFIERS[VerifiedRunTransition] = require_verified_transition
 
 
 def main(argv=None):

@@ -68,6 +68,7 @@ from .digests import (
     DIRECT_UTF8_STRICT, INSERTION_ASCII_SPACED_LAX, LengthFramedSourceSha256, bytes_sha256hex, file_sha256hex,
 )
 from .joint_aura_transition_base import (
+    VERIFIERS,
     _COMMIT,
     _bound,
     _bytes_identity,
@@ -508,6 +509,9 @@ def require_verified_transition(value, *, checkpoint_dir, resume, joint_activati
     _require(_bytes_identity(receipt["execution"]) == _bytes_identity(execution) and
              execution["git_commit"] == value._observed_git_commit, "producer source changed after admission")
     return value
+
+
+VERIFIERS[VerifiedRetainedBudgetTransition] = require_verified_transition
 
 
 def main(argv=None):

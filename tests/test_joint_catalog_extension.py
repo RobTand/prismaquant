@@ -349,14 +349,14 @@ def test_v4_binds_fresh_units_to_the_body_capture(tmp_path, campaign, probe, mon
 
 def _campaign_identity(tmp_path, inputs):
     """The frozen campaign identity an operator seals once, bound by path and digest."""
-    from prismaquant.tessera_campaign_table import (campaign_identity, joint_campaign_scope)
+    from prismaquant.tessera_campaign_scope import (campaign_identity, joint_campaign_scope)
     plan = json.loads(Path(inputs['original_plan']['path']).read_bytes())
     return _write(tmp_path, 'campaign-identity.json', campaign_identity(joint_campaign_scope(plan)))
 
 
 def _expected_scope(inputs, identity):
     """Build the campaign scope from the original plan and identity."""
-    from prismaquant.tessera_campaign_table import (joint_campaign_scope)
+    from prismaquant.tessera_campaign_scope import (joint_campaign_scope)
     plan = json.loads(Path(inputs['original_plan']['path']).read_bytes())
     return {**joint_campaign_scope(plan), 'campaign_identity_sha256': identity['sha256']}
 
@@ -625,7 +625,7 @@ def test_a_tampered_derived_scope_refuses(tmp_path, campaign, probe, change):
     the identity file's fields, the plan's stated digests and counts, and the
     bindings the derivation names. Changed bytes under the bound digest
     refuse before any field is read."""
-    from prismaquant.tessera_campaign_table import (campaign_identity)
+    from prismaquant.tessera_campaign_scope import (campaign_identity)
     inputs, receipt, capture, identity, scope = _scoped_case(tmp_path, campaign, probe)
     bound = create_extension(inputs=inputs, adjoint_capture=capture, output=tmp_path/'extension.json',
                              campaign_identity=identity)

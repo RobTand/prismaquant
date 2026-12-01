@@ -7,5 +7,4 @@
 prismaquant/boundary_control.py	import	tools.serve_fingerprint
 prismaquant/g3_v2.py	import	tools.gold_measurement_fidelity
 prismaquant/ship_gates.py	import	tools.gold_engine_options
-prismaquant/shipcard.py	import	tools.serve_fingerprint
 prismaquant/task_suite.py	import	tools.full_kl_teacher_payload
