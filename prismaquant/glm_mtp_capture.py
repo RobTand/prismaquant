@@ -32,7 +32,6 @@ the body capture carries.
 """
 from __future__ import annotations
 
-import json
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -41,33 +40,17 @@ import torch
 
 from . import glm_mtp
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, indent2_json_file_bytes
+from .glm_mtp_final_hidden import (  # noqa: F401 -- callers read them here
+    FINAL_HIDDEN_SCHEMA, final_hidden_stream, read_bound_json, require_final_hidden_source,
+    sequence_progress,
+)
 
-FINAL_HIDDEN_SCHEMA = "prismaquant.glm_mtp.final_hidden.v1"
 CENSUS_EXTENSION_SCHEMA = "prismaquant.glm_mtp.census_extension.v1"
 #: The scoped attention census (PQ #2579, part of #1842): the body census's
 #: schema over the lifted KDA, MLA and kv_b_proj Linears, bound to the base
 #: draw it names. It lives beside the MTP schema because it reuses the same
 #: derived pattern, not because attention runs on the MTP layer.
 ATTENTION_CENSUS_EXTENSION_SCHEMA = "prismaquant.glm_attention.census_extension.v1"
-
-
-def sequence_progress(label, total):
-    """A reporter that prints about sixteen lines over ``total`` sequences.
-
-    The MTP passes (capture, final hidden, pricing) each walk the whole
-    calibration draw for minutes; this keeps them from running silent.
-    """
-    import time
-
-    started = time.monotonic()
-    step = max(1, int(total) // 16)
-
-    def report(done):
-        if done % step == 0 or done == total:
-            print(f"{label} {done}/{total} sequences, {time.monotonic() - started:.0f} s",
-                  flush=True)
-
-    return report
 
 
 def final_hidden(runner, input_ids, boundary, *, layer: int):
@@ -150,45 +133,6 @@ class MtpCaptureFeed:
 
 
 _json_sha256 = DIRECT_ASCII_STRICT.sha256
-
-
-def read_bound_json(path, expected_sha256):
-    """``(document, sha256)`` of a JSON file whose bytes must hash as expected."""
-    raw = Path(path).read_bytes()
-    digest = bytes_sha256hex(raw)
-    if digest != expected_sha256:
-        raise RuntimeError(f"{path}: sha256 {digest} is not the bound {expected_sha256}")
-    return json.loads(raw), digest
-
-
-def require_final_hidden_source(manifest, canonical_capture, *, where):
-    """Admit CLI hidden states under the canonical capture's source seal.
-
-    Independent captures of the same checkpoint may have different draws,
-    units or generations. Compare their bound source rosters, leaving the
-    caller's calibration equality and each artifact's own integrity strict.
-    """
-    from . import tessera_calibration_cache as cc
-    from .dev_mode import seal_check
-
-    if manifest.get("schema") != FINAL_HIDDEN_SCHEMA:
-        raise RuntimeError(f"{where}: not a GLM MTP final-hidden manifest")
-
-    def source_files(binding):
-        if not isinstance(binding, dict) or not {"path", "sha256"} <= binding.keys():
-            raise RuntimeError(f"{where}: final-hidden source needs a bound canonical capture")
-        capture, _ = read_bound_json(binding["path"], binding["sha256"])
-        source = cc.validate_capture_contract(capture)["identity"]["source_files"]
-        if not isinstance(source, dict):
-            raise RuntimeError(f"{where}: canonical capture source roster is invalid")
-        cc._require_sha256_roster(source, what="final-hidden canonical source")
-        return source
-
-    recorded = source_files((manifest.get("inputs") or {}).get("canonical_capture"))
-    current = source_files(canonical_capture)
-    return seal_check("MTP final-hidden source", recorded, current, where=where,
-        refusal=lambda: RuntimeError(
-            f"{where}: final hidden states were computed from another source model"))
 
 
 def ordered_boundary_records(manifest, n_sequences, *, layer):
@@ -303,40 +247,6 @@ def publish_final_hidden(out_dir, *, session, records, layer, inputs, source_wit
 def final_hidden_session(run_identity):
     """A fresh session for one phase-1 run, bound to what it read."""
     return {"generation": uuid.uuid4().hex, "run_identity_sha256": _json_sha256(run_identity)}
-
-
-def final_hidden_stream(manifest, n_sequences, *, read_ahead_bytes):
-    """``read(index)`` over phase 1's entries, in order, hash-verified.
-
-    Records are checked against their sequence before any read, and the
-    stream refuses an index that is not the next one.
-    """
-    from .joint_adjoint_checkpoints import stream_exact_entry_tensors
-
-    if manifest.get("schema") != FINAL_HIDDEN_SCHEMA:
-        raise RuntimeError("not a GLM MTP final-hidden manifest")
-    by_name = {record["name"]: record for record in manifest["records"]}
-    ordered = []
-    for index in range(int(n_sequences)):
-        record = by_name.get(f"final-hidden-{index}")
-        coordinates = ((record or {}).get("metadata") or {}).get("identity", {}).get("coordinates")
-        if record is None or (coordinates or {}).get("batch") != index:
-            raise RuntimeError(f"final-hidden manifest has no entry for sequence {index}")
-        ordered.append(record)
-    stream = stream_exact_entry_tensors(ordered, expected_session=manifest["session"],
-                                        max_resident_bytes=read_ahead_bytes)
-    state = {"next": 0}
-
-    def read(index):
-        if index != state["next"]:
-            raise RuntimeError(f"final-hidden stream expected sequence {state['next']}, not {index}")
-        record, tensor = next(stream)
-        if record["name"] != f"final-hidden-{index}":
-            raise RuntimeError(f"final-hidden stream yielded {record['name']} for sequence {index}")
-        state["next"] += 1
-        return tensor
-
-    return read, stream
 
 
 def capture_mtp_layer(model, embed_tokens, calibration_ids, read_final_hidden, *, units,

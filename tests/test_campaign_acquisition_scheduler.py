@@ -16,6 +16,7 @@ from prismaquant import tessera_campaign_table as campaign_table
 torch = pytest.importorskip("torch")
 
 from prismaquant import tessera_campaign as campaign
+from prismaquant import tessera_campaign_identity as campaign_identity
 from prismaquant.model_profiles import DefaultProfile
 from prismaquant.production_weight_cache import _cb_cache_tensor_identity
 
@@ -622,7 +623,8 @@ def test_tiered_campaign_encodes_only_uncovered_requested_cells(tmp_path, monkey
         return record
 
     monkeypatch.setattr(cell_measurement, "measure_cells", encode)
-    monkeypatch.setattr(campaign, "_checkpoint_anchor_identity", lambda *a, **k: {})
+    for owner in (campaign, campaign_identity):  # the campaign and its identity holders
+        monkeypatch.setattr(owner, "_checkpoint_anchor_identity", lambda *a, **k: {})
     monkeypatch.setattr(campaign_wire, "checkpoint_wire_record", wire_record)
     monkeypatch.setattr(campaign, "next_anchor_rate", lambda *_: None if interrupted else 1024)
     tier = tmp_path / "tier"

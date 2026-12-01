@@ -46,7 +46,7 @@ def fixture(tmp_path, monkeypatch, *, fail_cell=False, fail_unit=None,
     qualify. The default keeps both units in layer 0, which is what the
     single-layer cases below hold.
     """
-    from prismaquant import tessera_calibration_cache as cc, tessera_campaign as tc
+    from prismaquant import tessera_calibration_cache as cc, tessera_campaign_identity as tc
     from prismaquant import tessera_hessian as th, joint_aura
     from prismaquant.tessera_campaign_table import CampaignAnchor
     names = [f'model.layers.{layer}.{suffix}'
@@ -241,7 +241,7 @@ def test_prepare_overlaps_current_unit_identity_and_drains_before_release(
         tmp_path, monkeypatch, single_io_worker):
     from concurrent import futures
     from threading import Event, current_thread
-    from prismaquant import tessera_campaign as tc, tessera_hessian as th
+    from prismaquant import tessera_campaign_identity as tc, tessera_hessian as th
     from prismaquant.digests import canonical_json_bytes
     from prismaquant.format_registry import get_format
     from prismaquant.production_weight_cache import ProductionWeightCache
@@ -386,7 +386,7 @@ def test_prepare_runs_bounded_host_identity_work_on_the_io_engine(
     from threading import Event, current_thread
     from tessera import cached_unit
     from prismaquant import io_engine, production_weight_cache as pwc
-    from prismaquant import tessera_campaign as tc, tessera_hessian as th
+    from prismaquant import tessera_campaign_identity as tc, tessera_hessian as th
     from prismaquant.digests import canonical_json_bytes
     from prismaquant.format_registry import get_format
 

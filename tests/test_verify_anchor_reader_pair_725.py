@@ -30,7 +30,7 @@ def _anchor_cell(tmp_path):
 
 
 def _patched_verify(monkeypatch, rendered):
-    from prismaquant import tessera_campaign as tc
+    from prismaquant import tessera_campaign_identity as tc
     from tessera import unit_artifact
 
     monkeypatch.setattr(tc, "_checkpoint_anchor_identity",
