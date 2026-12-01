@@ -21,7 +21,7 @@ HIDDEN = INTERMEDIATE = 128
 STACK = f"{LAYERS}.10.mlp.experts"
 MLP = {"gate_proj": (INTERMEDIATE, HIDDEN), "up_proj": (INTERMEDIATE, HIDDEN),
        "down_proj": (HIDDEN, INTERMEDIATE)}
-# The pinned GLM indexer fuses the 128-row key and 32-row weight projections.
+# The pin attests dense gate_up_proj at [12288, 12288] and the GLM indexer at [128, 32]; the indexer is the smallest fused dense module.
 QUANTIZED = {
     **{f"{layer}.self_attn.indexer.{role}": ((rows, HIDDEN), rung)
        for layer, rung in ((L0, 1024), (L1, 896))
@@ -122,9 +122,25 @@ def test_the_supported_path_exports_the_same_bytes(tmp_path):
         pytest.skip("requires TESSERA_REPO to name a Tessera checkout")
     repo = Path(checkout).resolve()
     assert (repo / "src/tessera/export_serving.py").is_file()
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(repo / "src"), str(PQ_ROOT))))
+    pin = json.loads((PQ_ROOT / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json").read_text())
+    contract_bytes = (repo / "src/tessera/serving/runtime_contract.json").read_bytes()
+    assert hashlib.sha256(contract_bytes).hexdigest() == pin["contract_sha256"]
+    if (repo / ".git").exists():
+        head = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        assert head == pin["commit"]
+    base_env = dict(
+        os.environ,
+        OMP_NUM_THREADS="1",
+        MKL_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+    )
+    checkout_pythonpath = os.pathsep.join((str(repo / "src"), str(PQ_ROOT)))
 
-    def run(argv, cwd=repo):
+    def run(argv, cwd=repo, pythonpath=checkout_pythonpath):
+        env = dict(base_env, PYTHONPATH=pythonpath)
         result = subprocess.run([sys.executable, *argv], cwd=cwd, env=env,
                                 capture_output=True, text=True)
         assert result.returncode == 0, result.stdout + result.stderr
@@ -135,7 +151,7 @@ def test_the_supported_path_exports_the_same_bytes(tmp_path):
     run(["-c", LEGACY_EXPORT, repo / "experiments/plan_from_layer_config.py",
          repo / "experiments/export_tessera_serving.py", assignment, src, old_plan, out_old, PQ_ROOT])
     run(["-m", "prismaquant.tessera_plan_writer", assignment, src, new_plan,
-         "--cover", "as-allocated"], cwd=PQ_ROOT)
+         "--cover", "as-allocated"], cwd=PQ_ROOT, pythonpath=str(PQ_ROOT))
     run(["-m", "tessera.export_serving", src, out_new, "--plan-json", new_plan,
          "--device", "cpu", "--no-verify"])
 
