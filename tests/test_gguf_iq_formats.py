@@ -9,9 +9,9 @@ import numpy as np
 import pytest
 import torch
 
-from prismaquant import gguf_iq_formats as iq
 from prismaquant.format_registry import get_format
 from prismaquant.gguf_formats import gguf_pack, gguf_quantize_dequantize
+from prismaquant.gguf_iq_formats import IQ_BLOCK_BYTES
 from prismaquant.layer_config import canonicalize_format
 from prismaquant.serving_profiles import load_serving_profile
 
@@ -49,7 +49,7 @@ def unweighted_qdq():
 
 def test_block_bytes_match_gguf_sizes():
     from gguf.constants import GGML_QUANT_SIZES, GGMLQuantizationType
-    for name, (block, ts) in iq.IQ_BLOCK_BYTES.items():
+    for name, (block, ts) in IQ_BLOCK_BYTES.items():
         qt = getattr(GGMLQuantizationType, name)
         assert GGML_QUANT_SIZES[qt] == (block, ts)
 
@@ -59,7 +59,7 @@ def test_effective_bits_exact(name):
     spec = get_format(name)
     bpw = IQ_BPW[name]
     assert spec.effective_bits_for_shape((64, 1024)) == pytest.approx(bpw, abs=1e-9)
-    block, type_size = iq.IQ_BLOCK_BYTES[name]
+    block, type_size = IQ_BLOCK_BYTES[name]
     assert type_size * 8 / block == pytest.approx(bpw)
     assert spec.memory_bytes_for_shape((64, 1024)) == 64 * 1024 // block * type_size
 
@@ -78,7 +78,7 @@ def test_pack_matches_emulation_bit_exact(name, unweighted_qdq):
     the cost the allocator measures IS the artifact llama.cpp/vLLM serves."""
     w, out = unweighted_qdq(name)
     packed = gguf_pack(w.clone(), name)
-    block, type_size = iq.IQ_BLOCK_BYTES[name]
+    block, type_size = IQ_BLOCK_BYTES[name]
     assert packed.shape == (64, 1024 // block * type_size)
     assert packed.dtype == np.uint8
 
@@ -154,13 +154,7 @@ def test_imatrix_changes_result_and_reduces_weighted_mse(name, unweighted_qdq):
 
 
 @pytest.mark.parametrize("name", ["IQ2_XXS", "IQ2_S", "IQ3_XXS", "IQ4_XS"])
-def test_dead_imatrix_columns_do_not_erase_weights(name, monkeypatch):
-    if name == "IQ2_XXS":
-        monkeypatch.setattr(iq, "_COMPILE_SWEEP", True)
-        for operation in ("_sweep_errs", "_pick_min"):
-            compiled = getattr(iq, operation + "_compiled")()
-            monkeypatch.setattr(iq, operation + "_compiled", lambda compiled=compiled: compiled)
-            monkeypatch.setattr(iq, operation + "_eager", lambda *_: pytest.fail("IQ sweep used eager fallback"))
+def test_dead_imatrix_columns_do_not_erase_weights(name):
     w = _weights(rows=4)
     g = torch.Generator().manual_seed(9)
     qw = torch.rand(1024, generator=g) + 0.05
@@ -199,7 +193,7 @@ def test_batched_cost_path_matches_unbatched(name):
 def test_pack_handles_stacked_expert_tensors():
     w = torch.randn(4, 8, 512)
     packed = gguf_pack(w, "IQ3_XXS")
-    block, type_size = iq.IQ_BLOCK_BYTES["IQ3_XXS"]
+    block, type_size = IQ_BLOCK_BYTES["IQ3_XXS"]
     assert packed.shape == (4, 8, 512 // block * type_size)
 
 
@@ -215,7 +209,7 @@ def test_iq4_nl_is_the_block32_rung():
     """IQ4_NL is the only IQ rung usable when in_features % 256 != 0."""
     w = _weights(cols=1024 + 32)  # multiple of 32, not of 256
     packed = gguf_pack(w, "IQ4_NL")
-    block, type_size = iq.IQ_BLOCK_BYTES["IQ4_NL"]
+    block, type_size = IQ_BLOCK_BYTES["IQ4_NL"]
     assert packed.shape == (64, (1024 + 32) // block * type_size)
     decoded = gguf.quants.dequantize(packed, gguf.GGMLQuantizationType.IQ4_NL)
     emulated = gguf_quantize_dequantize(w, "IQ4_NL").numpy()

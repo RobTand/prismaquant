@@ -110,7 +110,6 @@ def test_the_runner_keeps_the_gate_environment():
                  'PRISMAQUANT_DISABLE_RTN_COMPILE'):
         assert f"{name}='1'" in gate_run and runtime.GATE_ENVIRONMENT[name] == '1'
     assert "CUDA_VISIBLE_DEVICES=''" in gate_run and runtime.GATE_ENVIRONMENT['CUDA_VISIBLE_DEVICES'] == ''
-    assert "PRISMAQUANT_IQ_COMPILE_SWEEP='0'" in gate_run and runtime.GATE_ENVIRONMENT['PRISMAQUANT_IQ_COMPILE_SWEEP'] == '0'
     for name in ('GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL'):
         assert f'{name}: {runtime.GATE_ENVIRONMENT[name]}' in gate
 

@@ -120,9 +120,14 @@ def test_packed_experts_measure_output_mse_from_expert_activation_cache(tmp_path
         },
     )
 
-    monkeypatch.setenv("PRISMAQUANT_DISABLE_RTN_COMPILE", "0")
+    import inspect
+
+    monkeypatch.delenv("PRISMAQUANT_DISABLE_RTN_COMPILE", raising=False)
     nvfp4 = fr.get_format("NVFP4")
-    compiled = fr._make_rtn(nvfp4.act_dtype_name, nvfp4.act_group_size)
+    params = inspect.getclosurevars(
+        inspect.getclosurevars(nvfp4.activation_quantize_dequantize).nonlocals["prepare"].__wrapped__).nonlocals
+    group_size = inspect.getclosurevars(params["_inner_eager"]).nonlocals["group_size"]
+    compiled = fr._make_rtn(params["codebook_name"], group_size, mx_scale=params["mx_scale"])
     nvfp4 = replace(nvfp4, activation_quantize_dequantize=compiled)
     accum: dict = {}
     _measure_packed_experts(model, target_names, [nvfp4, fr.get_format("BF16")],

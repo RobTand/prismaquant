@@ -270,7 +270,7 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
         cpu_env = dict(OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
                        NUMEXPR_NUM_THREADS='1', TORCHINDUCTOR_COMPILE_THREADS='1', MAX_JOBS='1',
                        CUDA_VISIBLE_DEVICES='', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1',
-                       PRISMAQUANT_DISABLE_RTN_COMPILE='1', PRISMAQUANT_IQ_COMPILE_SWEEP='0')
+                       PRISMAQUANT_DISABLE_RTN_COMPILE='1')
         # setup-python exports loader overrides; proof capture must see the actual
         # installed interpreter rather than an ambient dynamic-loader override.
         environment = {name: value for name, value in os.environ.items()
