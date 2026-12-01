@@ -61,6 +61,8 @@
   - `tests/test_duplication_baseline.py::test_image_side_patch_scripts_are_outside_the_scan_and_their_loader_is_not`
   - `tests/test_duplication_baseline.py::test_shared_stdlib_core_has_an_independent_helper_namespace`
 
+- Record why the Stage B replay-mode prerequisite stays open for the next launch (#2932).
+
 - Set `PRISMAQUANT_TESSERA_PREPARE_AHEAD=1` to prepare one next unit during a streaming campaign encode (#2955). Set it to `0` for serial Hessian preparation.
   At base `8af79528d14336852f3cfc48293b21256775a260`, `tests/test_tessera_unit_prepare_ahead.py::test_next_preparation_overlaps_encode` failed at `assert overlap == [True]`. The result was `[False]`.
   The Flux GB10 check passed `tests/test_tessera_unit_prepare_ahead.py::test_cuda_prepared_storage_and_events[encode]` and `tests/test_tessera_unit_prepare_ahead.py::test_cuda_prepared_storage_and_events[unused]`. See `prepare-ahead.log` and `prepare-ahead.xml` in the check output.
