@@ -43,6 +43,7 @@ import ast
 import builtins
 from collections import Counter, defaultdict
 from contextlib import suppress
+from functools import lru_cache
 import importlib.util
 import io
 import json
@@ -210,15 +211,10 @@ def parse(text):
         return None
 
 
-_WALKED = {}
-
-
+@lru_cache(maxsize=32)
 def walk(tree):
-    """ast.walk of a whole parsed file, computed once: every rule reads each file's nodes."""
-    key = id(tree)
-    if key not in _WALKED or _WALKED[key][0] is not tree:
-        _WALKED[key] = (tree, list(ast.walk(tree)))
-    return _WALKED[key][1]
+    """Share the node list across rules without retaining every file's AST."""
+    return list(ast.walk(tree))
 
 
 def leaf(func):
