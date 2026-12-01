@@ -65,6 +65,7 @@ reported as a measurement.
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Mapping, Sequence, TYPE_CHECKING
 
@@ -76,6 +77,7 @@ from .tessera_formats import (
     TesseraFamily,
     TesseraFormatError,
     get_tessera_family,
+    tessera_serving_route,
     validate_body_rate_q256,
     tessera_served_wire_recipe,
 )
@@ -325,6 +327,9 @@ def _finite_values(values: Sequence[float], field: str) -> tuple[float, ...]:
     raise TesseraFormatError(f"{field} requires finite numbers")
 
 
+_CAUCHY_SCHWARZ_REL_TOL = 64.0 * sys.float_info.epsilon
+
+
 @dataclass(frozen=True, slots=True)
 class SecondMomentRateSurface:
     """Estimate joint probe loss from weight energy and signed cross moments."""
@@ -357,6 +362,23 @@ class SecondMomentRateSurface:
             raise TesseraFormatError("anchor_q256 requires at least two integer rungs")
         if any(left >= right for left, right in zip(rates, rates[1:])):
             raise TesseraFormatError("anchor rates must be strictly increasing")
+        routes = [tessera_serving_route(self.family, rung=q) for q in rates]
+        contracts = {route.contract for route in routes}
+        if len(contracts) != 1:
+            raise TesseraFormatError(
+                f"{self.family}: anchor rungs span multiple activation contracts {sorted(contracts)}"
+            )
+        route = routes[0]
+        if self.activation_contract != route.contract:
+            raise TesseraFormatError(
+                f"{self.family}: activation_contract {self.activation_contract!r} disagrees "
+                f"with route contract {route.contract!r}"
+            )
+        if route.activation_source_format is None and activation > 0.0:
+            raise TesseraFormatError(
+                f"{self.family}: unquantized route {route.contract!r} cannot carry "
+                f"positive activation_energy ({activation})"
+            )
         for field in ("anchor_weight_energy", "anchor_cross_moment", "anchor_stderr"):
             values = _finite_values(getattr(self, field), field)
             if len(values) != len(rates):
@@ -366,8 +388,14 @@ class SecondMomentRateSurface:
         if energies[-1] <= 0 or any(left <= right for left, right in zip(energies, energies[1:])):
             raise TesseraFormatError("anchor weight energy must be positive and strictly decreasing")
         for energy, cross in zip(energies, self.anchor_cross_moment):
-            if abs(cross) > self._cross_bound(energy) * (1.0 + 1e-9):
+            bound = self._cross_bound(energy)
+            if bound == 0.0:
+                if cross != 0.0:
+                    raise TesseraFormatError("anchor cross moment exceeds the Cauchy-Schwarz bound")
+            elif not math.isfinite(bound) or abs(cross) / bound > 1.0 + _CAUCHY_SCHWARZ_REL_TOL:
                 raise TesseraFormatError("anchor cross moment exceeds the Cauchy-Schwarz bound")
+            # Fail closed at construction if any anchor loss exceeds finite float64.
+            self._loss(energy, cross)
         if min(self.anchor_stderr) < 0:
             raise TesseraFormatError("anchor_stderr must be nonnegative")
 
@@ -384,7 +412,12 @@ class SecondMomentRateSurface:
         try:
             loss = math.fsum((self.activation_energy, cross, cross, energy)) / (2 * count)
         except OverflowError:
-            loss = math.fsum((self.activation_floor, cross / count, energy / (2 * count)))
+            try:
+                loss = math.fsum((self.activation_floor, cross / count, energy / (2 * count)))
+            except OverflowError as exc:
+                raise TesseraFormatError("second-moment loss exceeds the finite range") from exc
+        if not math.isfinite(loss):
+            raise TesseraFormatError("second-moment loss exceeds the finite range")
         return max(0.0, loss)
 
     @property
@@ -436,8 +469,11 @@ def _probe_dot(left: tuple[float, ...], right: tuple[float, ...]) -> float:
 
 def _probe_stderr(activation: tuple[float, ...], residual: tuple[float, ...]) -> float:
     count = len(activation)
-    if count == 1:
-        return 0.0
+    if count < 2:
+        raise TesseraFormatError(
+            "deriving anchor stderr from probes requires at least two probes; "
+            "refusing to publish zero standard error from a single draw"
+        )
     totals = tuple(a + r for a, r in zip(activation, residual))
     scale = max(map(abs, totals))
     if scale == 0:
@@ -458,6 +494,11 @@ def second_moment_surface_from_probes(
     activation = _finite_values(activation_probes, "activation_probes")
     if not activation:
         raise TesseraFormatError("at least one activation probe is required")
+    if anchor_stderr is None and len(activation) < 2:
+        raise TesseraFormatError(
+            "deriving anchor stderr from probes requires at least two probes; "
+            "supply explicit anchor_stderr or at least two aligned probes"
+        )
     if not isinstance(weight_residual_probes, Mapping) or any(type(q) is not int for q in weight_residual_probes):
         raise TesseraFormatError("weight_residual_probes requires integer rung keys")
     rates = tuple(sorted(weight_residual_probes))
@@ -641,17 +682,26 @@ def leave_one_anchor_out(
         errors.append(row)
         if isinstance(surface, SecondMomentRateSurface):
             row["abs_error"] = abs(predicted - truth)
-            if not (truth > 0 and predicted > 0):
-                continue
-            row["log2_error"] = math.log2(predicted) - math.log2(truth)
+            if truth == 0.0 and predicted == 0.0:
+                row["log2_error"] = 0.0
+                row["rel_error_pct"] = 0.0
+            elif truth == 0.0:
+                row["log2_error"] = math.inf
+                row["rel_error_pct"] = math.inf
+            elif predicted == 0.0:
+                row["log2_error"] = -math.inf
+                row["rel_error_pct"] = -100.0
+            else:
+                row["log2_error"] = math.log2(predicted) - math.log2(truth)
+                row["rel_error_pct"] = (predicted / truth - 1.0) * 100.0
         else:
             row["log2_error"] = math.log2(predicted / truth)
-        row["rel_error_pct"] = (predicted / truth - 1.0) * 100.0
-    magnitudes = sorted(abs(row["log2_error"]) for row in errors if "log2_error" in row)
+            row["rel_error_pct"] = (predicted / truth - 1.0) * 100.0
+    magnitudes = sorted(abs(row["log2_error"]) for row in errors)
     return {
         "interior_anchors": len(errors),
-        "max_abs_log2_error": max(magnitudes, default=None),
-        "median_abs_log2_error": magnitudes[len(magnitudes) // 2] if magnitudes else None,
+        "max_abs_log2_error": max(magnitudes),
+        "median_abs_log2_error": magnitudes[len(magnitudes) // 2],
         "per_anchor": errors,
     }
 
