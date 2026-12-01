@@ -71,8 +71,8 @@ from prismaquant import tessera_campaign_wire as campaign_wire
 
 from prismaquant import tessera_calibration_forward as calibration_forward
 from prismaquant import tessera_cell_measurement as cell_measurement
+from prismaquant.tessera_campaign_scope import CENSUS_SCHEMA
 from prismaquant.tessera_campaign_table import (
-    CENSUS_SCHEMA,
     CURRENCY,
     CampaignAnchor,
     ExpertPopulation,

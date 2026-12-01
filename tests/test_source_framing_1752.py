@@ -7,15 +7,13 @@ import struct
 
 import pytest
 
-from prismaquant import digests
+from prismaquant import (digests, joint_aura_retained_budget_transition, joint_aura_run_transition,
+                         joint_aura_source_transition)
 from source_framing_recording import record_source_frames
 
 
-MODULES = (
-    "prismaquant.joint_aura_source_transition",
-    "prismaquant.joint_aura_run_transition",
-    "prismaquant.joint_aura_retained_budget_transition",
-)
+MODULES = tuple(module.__name__ for module in (
+    joint_aura_source_transition, joint_aura_run_transition, joint_aura_retained_budget_transition))
 # Frozen from the literal legacy recipe by an admitted fixture-generation action.
 GOLDEN = (
     ((), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),

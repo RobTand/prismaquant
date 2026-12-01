@@ -499,14 +499,14 @@ def _pair(tmp_path, campaign, probe):
 
 def _campaign_identity(tmp_path, inputs):
     """The frozen campaign identity an operator seals once, bound by path and digest."""
-    from prismaquant.tessera_campaign_table import (campaign_identity, joint_campaign_scope)
+    from prismaquant.tessera_campaign_scope import (campaign_identity, joint_campaign_scope)
     plan = json.loads(Path(inputs['original_plan']['path']).read_bytes())
     return _write(tmp_path, 'campaign-identity.json', campaign_identity(joint_campaign_scope(plan)))
 
 
 def _expected_scope(inputs, identity):
     """Build the campaign scope from the original plan and identity."""
-    from prismaquant.tessera_campaign_table import (joint_campaign_scope)
+    from prismaquant.tessera_campaign_scope import (joint_campaign_scope)
     plan = json.loads(Path(inputs['original_plan']['path']).read_bytes())
     return {**joint_campaign_scope(plan), 'campaign_identity_sha256': identity['sha256']}
 
