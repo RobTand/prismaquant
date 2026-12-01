@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add a partial full-model eager TP2 and scoped-smoke record for #2982.
+  The record lists open evidence gaps and gives a CPU replay command.
+
 - Record allocator history for one Stage B capture group (#2881).
   The timing record includes tensor layouts, stored batch indices, and allocator peaks.
   Use the Flux GB10 test box for the two allocator unit cases.
