@@ -620,3 +620,10 @@ def test_cuda_trace_carries_kernels_and_the_device_to_host_copy(tmp_path):
     categories = {event.get("cat") for event in events}
     assert "kernel" in categories
     assert any(event.get("cat") == "gpu_memcpy" for event in events)
+
+
+def test_replay_mode_disposition_retains_phase_3_run_roles():
+    record = (Path(__file__).resolve().parents[1] /
+              "docs/measurements/pq2932-replay-mode-disposition.md").read_text(encoding="utf-8")
+    assert "Control: `cd7c4377a9d`" in record
+    assert "Streamed: `232ed70639e`" in record
