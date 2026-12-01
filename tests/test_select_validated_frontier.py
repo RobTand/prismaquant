@@ -151,6 +151,73 @@ def test_select_frontier_best_kl():
     assert [row["label"] for row in frontier] == ["a", "b"]
 
 
+def _budget_rows(*points):
+    return [
+        {"label": str(bpp), "path": f"{bpp}.json", "bpp": bpp, "kl": kl,
+         "artifact_bytes": size, "artifact_byte_scope": (
+             "selection_upper_bound_tensor_payload_plus_operator_non_tensor_reserve"
+         )}
+        for bpp, kl, size in points
+    ]
+
+
+def test_budget_filters_bytes_before_kl_envelope():
+    rows = _budget_rows((4, 1, 101), (5, 2, 100))
+
+    selected, frontier = select_frontier_point(rows, mode="budget", budget_bytes=100)
+
+    assert selected["label"] == "5"
+    assert [row["artifact_bytes"] for row in frontier] == [100]
+
+
+def test_budget_filters_bytes_before_tail_veto():
+    rows = _budget_rows((4, 2, 101), (5, 1, 100))
+    rows[0]["kl_max"], rows[1]["kl_max"] = 3, 4
+
+    selected, frontier = select_frontier_point(
+        rows, mode="budget", budget_bytes=100, tail_veto="kl_max",
+    )
+
+    assert selected["label"] == "5"
+    assert [row["artifact_bytes"] for row in frontier] == [100]
+
+
+def test_budget_compares_large_byte_counts_exactly():
+    cap = 2**53
+    rows = _budget_rows((4, 2, cap), (5, 1, cap + 1))
+
+    selected, frontier = select_frontier_point(rows, mode="budget", budget_bytes=cap)
+
+    assert selected["label"] == "4"
+    assert [row["artifact_bytes"] for row in frontier] == [cap]
+
+
+def test_budget_zero_noise_floor_keeps_strict_kl_improvement():
+    rows = _budget_rows((4, 1, 99), (5, 1 - 5e-13, 100))
+
+    selected, frontier = select_frontier_point(
+        rows, mode="budget", budget_bytes=100, kl_noise_floor=0,
+    )
+
+    assert selected["label"] == "5"
+    assert [row["label"] for row in frontier] == ["4", "5"]
+
+
+@pytest.mark.parametrize("cap, size, error", [
+    (True, 1, "nonnegative integer"),
+    (-1, 1, "nonnegative integer"),
+    (1.0, 1, "nonnegative integer"),
+    ("1", 1, "nonnegative integer"),
+    (1, True, "unpriced"),
+    (1, -1, "unpriced"),
+    (1, 1.0, "unpriced"),
+    (1, "1", "unpriced"),
+])
+def test_budget_requires_integer_caps_and_row_bytes(cap, size, error):
+    with pytest.raises(ValueError, match=error):
+        select_frontier_point(_budget_rows((4, 1, size)), mode="budget", budget_bytes=cap)
+
+
 def test_measured_frontier_can_use_ucb_metric():
     results = [
         {
@@ -652,6 +719,66 @@ def test_budget_selector_requires_reconciled_export_gate(
             validation_path, tmp_path / "layer_config.json",
             tmp_path / "selected_assignment.json", tmp_path / "selection.json",
             "--target-disk-gb", "0.00001", "--tail-veto", "none", mode="budget"))
+
+
+def test_budget_cli_tail_veto_inert_ignores_over_cap_tail_columns(tmp_path):
+    assignment = {"model.layers.0.self_attn.q_proj": "NVFP4"}
+    digest = assignment_serialization_sha256(assignment)
+
+    def _write_candidate(name: str, upper: int, stamped: bool) -> Path:
+        payload: dict = {"assignment": assignment}
+        if stamped:
+            payload["whole_artifact_budget"] = {
+                "schema": "prismaquant.whole_artifact_budget.v2",
+                "scope": "all_regular_files_recursive",
+                "budget_bytes": 10_000,
+                "selection_tensor_payload_bytes": upper - 1_000,
+                "selection_non_tensor_reserve_bytes": 1_000,
+                "selection_whole_artifact_upper_bound_bytes": upper,
+                "selection_assignment_sha256": digest,
+                "selection_contract": (
+                    "tensor_payload_plus_operator_supplied_non_tensor_reserve"
+                ),
+                "final_contract": "stat_all_regular_files_recursive_fail_closed",
+            }
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(payload))
+        return path
+
+    fit_path = _write_candidate("fit", 9_000, stamped=True)
+    over_path = _write_candidate("over", 12_000, stamped=False)
+    validation_path = tmp_path / "validation.json"
+    validation_path.write_text(json.dumps({
+        "results": [
+            {
+                "label": "fit",
+                "path": str(fit_path),
+                "bpp": 4.5,
+                "last_token_kl": 0.02,
+                "assignment_sha256": digest,
+                "whole_artifact_upper_bound_bytes": 9_000,
+            },
+            {
+                "label": "over",
+                "path": str(over_path),
+                "bpp": 5.0,
+                "last_token_kl": 0.01,
+                "kl_max": 0.05,
+                "assignment_sha256": digest,
+                "whole_artifact_upper_bound_bytes": 12_000,
+            },
+        ],
+    }))
+    summary_path = tmp_path / "selection.json"
+
+    assert main(_selector_args(
+        validation_path, tmp_path / "layer_config.json",
+        tmp_path / "selected_assignment.json", summary_path,
+        "--target-disk-gb", "0.00001", "--tail-veto", "kl_max", mode="budget",
+    )) == 0
+    summary = json.loads(summary_path.read_text())
+    assert summary["selected"]["label"] == "fit"
+    assert summary["tail_veto"]["inert_reason"] == "tail_column_absent_on_every_row"
 
 
 def test_selector_drops_a_stale_cb_stamp_on_a_non_cb_assignment(tmp_path):

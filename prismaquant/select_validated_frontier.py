@@ -397,7 +397,7 @@ def tail_veto_inert_reason(rows: Sequence[Mapping], column: str | None) -> str |
     With the veto DEFAULT-ON, a validation JSON written before R9 carries no
     tail column at all: vetoing every row would empty the frontier and turn a
     stale input into a crash. The veto goes inert instead — loudly, never
-    silently — and the run behaves exactly as it did before R9.
+    silently — and selection falls back to the KL envelope alone.
     """
     if column is None:
         return None
@@ -439,10 +439,7 @@ def _artifact_bytes_for_row(row: Mapping) -> int | None:
     ):
         direct = row.get("artifact_bytes")
     if direct is not None:
-        try:
-            return int(direct)
-        except (TypeError, ValueError):
-            return None
+        return direct if type(direct) is int and direct >= 0 else None
     path = row.get("path")
     if not path:
         return None
@@ -457,12 +454,7 @@ def _artifact_bytes_for_row(row: Mapping) -> int | None:
             "selection_upper_bound_"
         ):
             value = payload.get("artifact_bytes")
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    return value if type(value) is int and value >= 0 else None
 
 
 def _row_surrogate(row: Mapping) -> dict:
@@ -567,9 +559,8 @@ def _frontier_from_rows(
     ``tail_eta_auto``). ``"auto"`` on a row with a single calibration repeat is
     a strict 0; the CLI says so out loud.
 
-    ``tail_veto=None`` (and ``--tail-veto none``) is byte-identical to the
-    pre-R9 behavior — no column is read and no row is vetoed. The CLI default
-    is ``kl_max`` (ruled 2026-07-30); vetoed rows are appended to ``vetoed``
+    ``tail_veto=None`` (and ``--tail-veto none``) uses the KL envelope alone.
+    The CLI default is ``kl_max`` (ruled 2026-07-30). Vetoed rows go in ``vetoed``
     with a ``veto_reason`` so a rejection is visible in the summary rather than
     silent.
     """
@@ -586,7 +577,7 @@ def _frontier_from_rows(
     incumbent_tail: float | None = None
     incumbent_row: Mapping | None = None
     for row in rows:
-        if not (row["kl"] < best_kl - floor - 1e-12):
+        if not (row["kl"] < best_kl - floor):
             continue
         if column is not None:
             value = _tail_value(row, column)
@@ -913,6 +904,29 @@ def leave_one_out_kneedle_diagnostic(
     }
 
 
+def _budget_fitting_rows(rows: Sequence[dict], budget_bytes: int | None) -> list[dict]:
+    """Validate and filter measured rows against an exact integer byte cap."""
+    if budget_bytes is None:
+        raise ValueError("--mode budget requires a byte budget "
+                         "(--target-disk-gb)")
+    if type(budget_bytes) is not int or budget_bytes < 0:
+        raise ValueError("budget_bytes must be a nonnegative integer")
+    unpriced = [row["label"] for row in rows if row["artifact_bytes"] is None]
+    if unpriced:
+        raise ValueError(
+            "--mode budget requires an integer whole-artifact upper bound on "
+            f"every measured row. {len(unpriced)} rows are unpriced (e.g. {unpriced[:3]}). "
+            "Run the allocator with --target-disk-gb and "
+            "--artifact-overhead-reserve-bytes to stamp the bound.")
+    fitting = [row for row in rows if row["artifact_bytes"] <= budget_bytes]
+    if not fitting:
+        cheapest = min(row["artifact_bytes"] for row in rows)
+        raise ValueError(
+            f"no measured allocation fits the {budget_bytes}B budget. "
+            f"The cheapest measured artifact is {cheapest}B.")
+    return fitting
+
+
 def select_frontier_point(
     results: Sequence[Mapping],
     *,
@@ -927,9 +941,11 @@ def select_frontier_point(
     tail_veto: str | None = None,
     tail_eta: float | str = 0.0,
     vetoed: list | None = None,
-    budget_bytes: float | None = None,
+    budget_bytes: int | None = None,
 ) -> tuple[dict, list[dict]]:
     rows = measured_rows(results, metric=metric)
+    if mode == "budget" and rows:
+        rows = _budget_fitting_rows(rows, budget_bytes)
     frontier = _frontier_from_rows(
         rows,
         kl_noise_floor=kl_noise_floor,
@@ -939,34 +955,7 @@ def select_frontier_point(
     )
     if not frontier:
         raise ValueError("no finite measured KL/bpp points found")
-    if mode == "budget":
-        # Byte budget = constraint, measured KL = objective (re-vet R1). The
-        # frontier is the KL lower envelope and bytes are monotone in bpp, so
-        # the min-KL fitting FRONTIER row is the min-KL fitting row overall.
-        if budget_bytes is None:
-            raise ValueError("--mode budget requires a byte budget "
-                             "(--target-disk-gb)")
-        unpriced = [row["label"] for row in frontier
-                    if row.get("artifact_bytes") is None]
-        if unpriced:
-            raise ValueError(
-                "--mode budget needs a tensor-payload + non-tensor-reserve "
-                "whole-artifact upper bound on every frontier "
-                f"row; {len(unpriced)} are unpriced (e.g. {unpriced[:3]}). "
-                "Re-run the allocator with --target-disk-gb and an explicit "
-                "--artifact-overhead-reserve-bytes so it stamps the bound into "
-                "Pareto assignment payloads.")
-        fitting = [i for i, row in enumerate(frontier)
-                   if float(row["artifact_bytes"]) <= float(budget_bytes)]
-        if not fitting:
-            cheapest = min(float(row["artifact_bytes"]) for row in frontier)
-            raise ValueError(
-                f"no measured allocation fits the {budget_bytes / 1e9:.3f}GB "
-                f"budget; the cheapest measured artifact is "
-                f"{cheapest / 1e9:.3f}GB. Raise the budget or widen the "
-                "format menu.")
-        idx = min(fitting, key=lambda i: (frontier[i]["kl"], -frontier[i]["bpp"]))
-    elif mode == "best-kl":
+    if mode in {"budget", "best-kl"}:
         idx = min(range(len(frontier)), key=lambda i: (frontier[i]["kl"], frontier[i]["bpp"]))
     elif mode == "saturation":
         idx, _sat = _saturation_pick(frontier, sat_z)
@@ -1056,8 +1045,8 @@ def main(argv: Sequence[str] | None = None) -> int:
              "the reason it is safe on by default — a spurious veto only makes "
              "the pick MORE conservative (a higher-bpp, lower-tail point), and "
              "it is never silent: every refusal is retained in the summary's "
-             "vetoed_rows with its veto_reason. 'none' restores the pre-R9 "
-             "envelope byte-for-byte.",
+             "vetoed_rows with its veto_reason. 'none' disables the tail veto "
+             "and uses the KL envelope alone.",
     )
     parser.add_argument(
         "--tail-eta", type=str, default=DEFAULT_TAIL_ETA,
@@ -1195,7 +1184,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     # What the veto actually did, recorded rather than inferred: whether it
     # could bind at all on this input, and — under 'auto' — the slack each
     # admitted incumbent contributed.
-    tail_inert_reason = tail_veto_inert_reason(diagnostic_rows, tail_veto)
+    tail_rows = (
+        _budget_fitting_rows(diagnostic_rows, requested_budget_bytes)
+        if args.mode == "budget"
+        else diagnostic_rows
+    )
+    tail_inert_reason = tail_veto_inert_reason(tail_rows, tail_veto)
     eta_resolved: list[dict] | None = None
     if tail_veto is not None and tail_inert_reason is None and tail_eta_auto_mode:
         eta_resolved = []

@@ -25392,12 +25392,10 @@ validated 5.31/0.015). They are now one stage:
   computed narrowing, not a hardcoded rung count; skipped loudly if any candidate is unpriced.
   This is what makes byte-budget selection ~3 KL evals rather than 11, and it is why
   `validated-surrogate` defaults **on** under a card and stays opt-in without one.
-* `select_validated_frontier --mode budget --target-disk-gb` picks **min measured KL among the
-  rows whose exact footprint fits**. `measured_rows` gains the `artifact_bytes` column, read
-  from the row or from the allocator payload at `row["path"]`. Bytes are monotone in bpp and
-  the frontier is the KL lower envelope, so the min-KL fitting frontier row is the min-KL
-  fitting row overall. Unpriced rows or an infeasible card are hard errors, never a silent
-  fallback to another pick.
+* `select_validated_frontier --mode budget --target-disk-gb` first applies the exact integer
+  byte cap to each measured row's whole-artifact upper bound. The selector builds the
+  `(bpp, KL)` lower envelope and applies the tail veto only to rows that fit. It picks the
+  lowest KL on that frontier. An unpriced row or a cap that no row fits causes an error.
 
 `footprint.py` reproduces real `metadata.total_size` to 0.00% on three 27B artifacts (`GB = 1e9`);
 `saturation_select.select_under_byte_budget` grids the rungs and the ratchet bisects the
