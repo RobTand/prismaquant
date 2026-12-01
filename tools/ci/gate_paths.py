@@ -89,29 +89,29 @@ def resolve(node, bindings, filename):
             values = {value for base in values or {None} for tail in tails or {None}
                       if (value := join_reference(base, tail)) is not None}
         return values
-    if isinstance(node.func, ast.Attribute):
+    if isinstance(node.func, ast.Attribute) and leaf in {
+            'resolve', 'absolute', 'expanduser', 'joinpath', 'with_name', 'with_suffix', 'glob', 'rglob'}:
         bases = resolve(node.func.value, bindings, filename)
         if leaf in {'resolve', 'absolute', 'expanduser'}:
             return bases
-        if leaf in {'joinpath', 'with_name', 'with_suffix', 'glob', 'rglob'}:
-            if leaf in {'with_name', 'with_suffix'}:
-                bases = {posixpath.dirname(value) for value in bases}
-            if leaf in {'glob', 'rglob'}:
-                return {value.rstrip('/') + '/**' for value in bases}
-            for arg in node.args:
-                tails = resolve(arg, bindings, filename)
-                if leaf == 'with_suffix':
-                    # Filename transformations cannot narrow below the containing directory.
-                    tails = set()
-                bases = {value for base in bases or {None} for tail in tails or {None}
-                         if (value := join_reference(base, tail)) is not None}
-            return bases
+        if leaf in {'with_name', 'with_suffix'}:
+            bases = {posixpath.dirname(value) for value in bases}
+        if leaf in {'glob', 'rglob'}:
+            return {value.rstrip('/') + '/**' for value in bases}
+        for arg in node.args:
+            # A suffix transformation keeps only the containing directory.
+            tails = set() if leaf == 'with_suffix' else resolve(arg, bindings, filename)
+            bases = {value for base in bases or {None} for tail in tails or {None}
+                     if (value := join_reference(base, tail)) is not None}
+        return bases
     return set()
 
 
 def references(tree: ast.AST, path: str) -> set[str]:
     filename = REPOSITORY + '/' + path
     found = set()
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    mask_leaves = (*scopes, ast.Constant, ast.expr_context)
 
     def record(values):
         for value in values:
@@ -128,21 +128,24 @@ def references(tree: ast.AST, path: str) -> set[str]:
                 found.add(posixpath.normpath(posixpath.join(posixpath.dirname(path), value)))
 
     def visit(node, bindings):
-        record(resolve(node, bindings, filename))
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(node, ast.expr):
+            record(resolve(node, bindings, filename))
+        if isinstance(node, scopes):
             local = bindings.copy()
             # Function-local assignments/arguments must not inherit a global directory binding.
             def mask(child):
-                if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
-                    local.pop(child.id, None)
-                if isinstance(child, ast.arg):
-                    local.pop(child.arg, None)
-                if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                if isinstance(child, ast.Name):
+                    if isinstance(child.ctx, ast.Store):
+                        local.pop(child.id, None)
+                elif not isinstance(child, mask_leaves):
+                    if isinstance(child, ast.arg):
+                        local.pop(child.arg, None)
                     for nested in ast.iter_child_nodes(child):
                         mask(nested)
-            for child in ast.iter_child_nodes(node):
+            children = list(ast.iter_child_nodes(node))
+            for child in children:
                 mask(child)
-            for child in ast.iter_child_nodes(node):
+            for child in children:
                 visit(child, local)
             return
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
