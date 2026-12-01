@@ -532,9 +532,9 @@ def test_producer_identity_covers_native_owner_and_diagnostic_sources(monkeypatc
     observed = driver.producer_identity()
     assert observed["gold_source"] == native["gold_source"]
     assert observed["diagnostic_source_files"] == {
-        name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
-        for name in ("experiments/diagnose_exl3_grouped_down_replay.py",
-                     "experiments/exl3_replay_cli.py", "tools/exl3_grouped_down_replay.py")}
+        path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in (ROOT / "experiments/diagnose_exl3_grouped_down_replay.py",
+                     ROOT / "experiments/exl3_replay_cli.py", ROOT / "tools/exl3_grouped_down_replay.py")}
 
 
 @pytest.mark.parametrize("defect", [

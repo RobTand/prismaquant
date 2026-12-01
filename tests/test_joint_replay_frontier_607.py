@@ -24,15 +24,10 @@ if str(ROOT / "tests") not in sys.path:
 import test_glm_joint_data_manifest_at_submit as campaign_fixture  # noqa: E402
 
 
-def _load_by_path(name: str, relative: str):
-    """Load a torch-free module without importing ``prismaquant``."""
-    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-replay = _load_by_path("joint_replay_frontier", "prismaquant/joint_replay_frontier.py")
+_spec = importlib.util.spec_from_file_location(
+    "joint_replay_frontier", ROOT / "prismaquant/joint_replay_frontier.py")
+replay = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(replay)
 
 _canonical_sha256 = campaign_fixture.canonical_sha256
 _workspace_with_sealed_checkpoint = campaign_fixture.workspace_with_sealed_checkpoint
