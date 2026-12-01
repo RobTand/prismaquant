@@ -1,0 +1,35 @@
+{
+  "call_id": "hashlib:prismaquant/allocator.py::main@5513:21",
+  "consumer": {
+    "scope": "prismaquant/allocator.py::main",
+    "input_expression": "DIRECT_ASCII_LAX.text(assignment)",
+    "digest_expression": "bytes_sha256hex(digest_src.encode())[:12]",
+    "encoding": "UTF-8",
+    "uses": [
+      "Detect duplicate assignments.",
+      "Set the digest suffix in the output label."
+    ]
+  },
+  "owner": {
+    "interface": "prismaquant.digests.bytes_sha256hex",
+    "recipe": "hashlib.sha256(data).hexdigest()"
+  },
+  "original_reference": {
+    "census": "docs/audits/digest_site_census_pq1301_2026-10-04.json",
+    "section": "refresh_2540",
+    "source_commit": "30b6231df000726beda55fb6706e641a5cb2ccb0",
+    "source_blob": "89d740550deb704990539e050ad6e7e2c5a7012a",
+    "input_call_id": "sorted-json:prismaquant/allocator.py::main@5512:25",
+    "input_expression": "json.dumps(assignment, sort_keys=True, separators=(\",\", \":\"))",
+    "digest_expression": "hashlib.sha256(digest_src.encode()).hexdigest()[:12]"
+  },
+  "consumer_evidence": {
+    "route_case": "tests/test_live_byte_consumers_2646.py::test_live_byte_digest_routes_2646[site-1]",
+    "value_case": "tests/test_live_byte_consumers_2646.py::test_live_byte_digest_values_2646[site-1]",
+    "case_results": "Both cases passed in the CPU box.",
+    "value_case_scope": "The value case supplies text as digest_src. It checks UTF-8 refusal for a lone surrogate.",
+    "census_section": "live_byte_consumers_2646",
+    "fixture_sha256": "18a216544bbe780f48b2163c67d505c72b563103af4df87938bbfbc60bb30e9c",
+    "outcome_sha256": "cb6a899d95e77aca843849c279e8212e479efc67e2ddea6ec358eb308df874e2"
+  }
+}
