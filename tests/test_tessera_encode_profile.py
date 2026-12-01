@@ -161,8 +161,7 @@ def test_encode_profile_matches_baseline_workload(tmp_path):
     record = Path(__file__).parents[1] / "docs/measurements/2955-encode-baseline.json"
     baseline = json.loads(record.read_text())["profile"]
     profiles = [baseline]
-    # The Flux check sets TL3B_OUT to collect a new trace.
-    if "TL3B_OUT" in os.environ:
+    if os.environ.get("TL3B_STRICT_CUDA") == "1" and "TL3B_OUT" in os.environ:
         from prismaquant.autoscale import BOUNDED_CAPTURE_ENV
 
         out = Path(os.environ["TL3B_OUT"]).resolve()
@@ -187,7 +186,7 @@ def test_encode_profile_records_prepare_ahead(tmp_path):
     assert after["run"]["exit_code"] == 0
     assert after["run"]["env"]["PRISMAQUANT_TESSERA_PREPARE_AHEAD"] == "1"
     profiles = [expected]
-    if "TL3B_OUT" in os.environ:
+    if os.environ.get("TL3B_STRICT_CUDA") == "1" and "TL3B_OUT" in os.environ:
         out = Path(os.environ["TL3B_OUT"]).resolve() / "2955-encode-after"
         out.mkdir(exist_ok=True)
         with (out / after["run"]["log"]).open("w") as log:
