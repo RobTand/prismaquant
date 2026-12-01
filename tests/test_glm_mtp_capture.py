@@ -357,19 +357,19 @@ def test_load_contract_binds_every_tensor_and_the_input(checkpoint):
     loaded, receipt = glm_mtp.load_mtp_layer(
         checkpoint, _text_config(), profile=PROFILE, dtype=torch.float32,
         experts_implementation="eager")
-    contract = glm_mtp.mtp_layer_initialization_contract(loaded, receipt, input_manifest=_input_ref())
+    contract = glm_mtp_capture.mtp_layer_initialization_contract(loaded, receipt, input_manifest=_input_ref())
     assert contract["schema"] == "prismaquant.mtp_layer_initialization.v1"
     assert contract["layer_prefix"] == PREFIX
     assert contract["checkpoint_tensors"] == receipt["tensors"]
     assert contract["experts_implementation"] == "eager"
     assert set(contract["state"]) == set(loaded.state_dict())
     assert validate_source_initialization_contract(contract) == contract
-    assert glm_mtp.mtp_layer_initialization_contract(
+    assert glm_mtp_capture.mtp_layer_initialization_contract(
         loaded, receipt, input_manifest=_input_ref()) == contract
 
     with torch.no_grad():
         loaded.mlp.experts.down_proj[1, 2, 3] += 1.0
-    changed = glm_mtp.mtp_layer_initialization_contract(loaded, receipt, input_manifest=_input_ref())
+    changed = glm_mtp_capture.mtp_layer_initialization_contract(loaded, receipt, input_manifest=_input_ref())
     assert changed["state_sha256"] != contract["state_sha256"]
     assert changed["state"]["mlp.experts.down_proj"] != contract["state"]["mlp.experts.down_proj"]
 
@@ -702,7 +702,7 @@ def test_both_phases_publish_a_capture_a_selected_consumer_accepts(mtp_source):
             env.source, "model.language_model.embed_tokens.weight", source_authentication=owner)
         assert embed_shard == "model.safetensors"
         embed = torch.nn.Embedding.from_pretrained(embed_weight.to(torch.float32))
-        contract = glm_mtp.mtp_layer_initialization_contract(layer, receipt, input_manifest=final_ref)
+        contract = glm_mtp_capture.mtp_layer_initialization_contract(layer, receipt, input_manifest=final_ref)
         wrapper = glm_mtp.MtpCheckpointModel(layer)
         units = glm_mtp.mtp_priced_units(wrapper, PROFILE)
         # The producer's projection of the MTP stack, asked once on the meta
@@ -746,7 +746,7 @@ def test_both_phases_publish_a_capture_a_selected_consumer_accepts(mtp_source):
             source_authentication=owner, calibration=env.canonical["calibration"],
             max_act_rows=MAX_ROWS, rows=rows, hessians=hessians, counts=counts,
             max_abs=maxima,
-            completed_contract=glm_mtp.mtp_layer_initialization_contract(
+            completed_contract=glm_mtp_capture.mtp_layer_initialization_contract(
                 layer, receipt, input_manifest=final_ref))
         authentication = owner.receipt()
         assert census_path.read_bytes() == (json.dumps(census, indent=2, sort_keys=True,

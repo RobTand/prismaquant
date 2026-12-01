@@ -26,7 +26,7 @@ glm5 = pytest.importorskip(
 
 from prismaquant import genuine_weight_initialization  # noqa: E402
 from prismaquant import glm_mtp  # noqa: E402
-from prismaquant.cost_currency import probe_identity_walls_differ  # noqa: E402
+from prismaquant.joint_aura_rows import probe_identity_walls_differ  # noqa: E402
 from prismaquant.kl_fisher import fisher_quadratic_form  # noqa: E402
 
 VOCAB = 97

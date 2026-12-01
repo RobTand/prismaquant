@@ -53,6 +53,43 @@ CENSUS_EXTENSION_SCHEMA = "prismaquant.glm_mtp.census_extension.v1"
 ATTENTION_CENSUS_EXTENSION_SCHEMA = "prismaquant.glm_attention.census_extension.v1"
 
 
+def mtp_layer_initialization_contract(layer, receipt, *, input_manifest):
+    """The MTP capture's source-initialization contract, from the live layer.
+
+    ``receipt`` is :func:`glm_mtp.load_mtp_layer`'s. ``input_manifest`` is the
+    ``{schema, path, sha256}`` of the hidden states the layer runs on. Every
+    tensor is hashed as it is now, so computing this again after the capture
+    shows the forward left the layer as it was loaded.
+    """
+    import transformers
+
+    from prismaquant.stage_a_chain_seed import tensor_payload_sha256
+    from prismaquant.streaming_initialization import (_MTP_LAYER_INITIALIZATION_SCHEMA,
+                                             _initialization_digest,
+                                             validate_mtp_layer_initialization_contract)
+
+    state = {name: {"shape": [int(n) for n in tensor.shape], "dtype": str(tensor.dtype),
+                    "sha256": tensor_payload_sha256(tensor)}
+             for name, tensor in sorted(layer.state_dict().items())}
+    dtypes = sorted({str(t.dtype) for name, t in layer.state_dict().items()
+                     if t.is_floating_point() and not glm_mtp._keeps_fp32(name)})
+    if len(dtypes) != 1:
+        raise RuntimeError(f"MTP layer holds several load dtypes: {dtypes}")
+    model_class = type(layer)
+    return validate_mtp_layer_initialization_contract({
+        "schema": _MTP_LAYER_INITIALIZATION_SCHEMA,
+        "scope": "mtp_layer_checkpoint_load", "status": "completed",
+        "transformers_version": transformers.__version__,
+        "model_class": f"{model_class.__module__}.{model_class.__qualname__}",
+        "dtype": dtypes[0], "layer_prefix": receipt["prefix"],
+        "experts_implementation": str(receipt["experts_implementation"]),
+        "checkpoint_tensors": int(receipt["tensors"]),
+        "state": state, "state_sha256": _initialization_digest(state),
+        "source_map_sha256": _initialization_digest(receipt["source_map"]),
+        "input": {key: input_manifest[key] for key in ("schema", "path", "sha256")},
+    })
+
+
 def final_hidden(runner, input_ids, boundary, *, layer: int):
     """The target's post-final-norm hidden state from the last layer's input.
 
