@@ -331,10 +331,9 @@ def _load_mapped_weights(raw):
     from torch import serialization
 
     with os.fdopen(raw.dup_sealed_fd(), "rb") as held:
-        held.seek(0)
-        if not serialization._is_zipfile(held):
-            raise RuntimeError("PWC mapped weights require a torch.save ZIP archive")
-        mapping = mmap.mmap(held.fileno(), raw.size, access=mmap.ACCESS_COPY)
+        mapping = mmap.mmap(held.fileno(), raw.size, access=mmap.ACCESS_COPY) if raw.size else None
+    if mapping is None or not serialization._is_zipfile(mapping):
+        raise RuntimeError("PWC mapped weights require a torch.save ZIP archive")
     with serialization._open_zipfile_reader(mapping) as archive:
         if serialization._is_torchscript_zip(archive):
             raise RuntimeError("PWC weights-only loading refuses TorchScript archives")
@@ -1500,7 +1499,8 @@ class ProductionWeightCache:
         if window_entry is not None:
             _observed, _buffer, storage_bound, exact = window_entry
             if sealed:
-                with os.fdopen(raw.dup_sealed_fd(), "rb") as archive:
+                raw.require_sealed()
+                with raw.readonly() as archive:
                     storage_bytes = self._window_archive_storage_bytes(archive)
             else:
                 storage_bytes = self._window_archive_storage_bytes(io.BytesIO(raw))

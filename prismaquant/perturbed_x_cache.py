@@ -498,7 +498,7 @@ def torch_archive_storage_bytes(source, *, label='PWC window', metadata_cap=None
                     pickle_name=next(name for name in names if name.endswith('/data.pkl')),
                     label=label, metadata_cap=metadata_cap)
             return total
-    except (OSError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
         raise RuntimeError(f'{label} has an unaccountable Torch archive') from exc
 
 

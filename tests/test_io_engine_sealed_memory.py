@@ -20,11 +20,14 @@ def _no_residency_map(monkeypatch):
 def test_freed_read_ahead_leaves_the_committed_reading(tmp_path):
     cache, keys, each = renders(tmp_path, 4, (16, 16))
     identities = {}
+    offsets = {}
 
     def observe(entry):
         def decode(raw, receipt, staged):
-            result = entry.decoder(raw, receipt, staged)
             with os.fdopen(raw.dup_sealed_fd(), "rb") as held:
+                held.seek(7)
+                result = entry.decoder(raw, receipt, staged)
+                offsets[entry.key] = held.tell()
                 stat = os.fstat(held.fileno())
             device = f"{os.major(stat.st_dev):02x}:{os.minor(stat.st_dev):02x}"
             identities[entry.key] = (device, str(stat.st_ino))
@@ -45,6 +48,7 @@ def test_freed_read_ahead_leaves_the_committed_reading(tmp_path):
         _quiet(stream)
         # Prevent new mappings and inode reuse in this stream until close.
         with stream.paused():
+            assert offsets == dict.fromkeys(keys, 7)
             assert live_keys() == set(keys)
             assert len(set(identities.values())) == len(keys)
             assert stream.reclaim(each) == each
