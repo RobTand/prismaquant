@@ -3,24 +3,13 @@
 The measurement itself needs a GB10 and the pinned image; these are the parts a
 reader has to trust when reading the table, so they are checked here.
 """
-import importlib.util
 import json
 from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load(name, relative):
-    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-sweep = _load("pq_prefill_load_sweep", "experiments/pq_prefill_load_sweep.py")
-runner = _load("pq_frontier_native_runner", "experiments/pq_frontier_native_runner.py")
+from experiments import pq_frontier_native_runner as runner
+from experiments import pq_prefill_load_sweep as sweep
 
 
 def test_bootstrap_interval_covers_the_median_and_is_reproducible():
@@ -79,7 +68,7 @@ def test_table_rows_are_grouped_by_m_and_carry_the_power_fraction():
 
 def test_runner_defaults_to_tessera_harness_and_accepts_a_consumer_module():
     assert runner.DEFAULT_BENCH_MODULE == "experiments.bench_native_operator"
-    source = (ROOT / "experiments/pq_frontier_native_runner.py").read_text()
+    source = Path(runner.__file__).read_text()
     assert "runpy.run_module(args.module" in source
     assert '"--module", args.module' in source
 

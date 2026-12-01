@@ -17,18 +17,18 @@ from unicodedata import normalize
 
 ROOT = Path(__file__).resolve().parents[1]
 CODEC_MODULES = (
-    "prismaquant/native_render_codec.py",
-    "prismaquant/export_batched_gptq.py",
-    "prismaquant/gguf_gptq.py",
-    "prismaquant/kernels/nvfp4_fused.py",
+    ROOT / "prismaquant/native_render_codec.py",
+    ROOT / "prismaquant/export_batched_gptq.py",
+    ROOT / "prismaquant/gguf_gptq.py",
+    ROOT / "prismaquant/kernels/nvfp4_fused.py",
 )
 #: Recipe-taking helpers outside the codec modules whose callers include the
 #: cache fills (the fused-sibling joint global and the render-score records).
 RECIPE_HELPERS = {
-    "prismaquant/export_native_compressed.py": {
+    ROOT / "prismaquant/export_native_compressed.py": {
         "_compute_nvfp4_joint_global", "_compute_layer_joint_nvfp4",
     },
-    "prismaquant/production_weight_cache.py": {
+    ROOT / "prismaquant/production_weight_cache.py": {
         "_render_score_record", "_packed_expert_render_score_record",
     },
 }
@@ -38,12 +38,12 @@ DIAGNOSTIC_ENVIRONMENT = {
 }
 
 
-def _tree(relative: str) -> ast.Module:
-    return ast.parse((ROOT / relative).read_text(encoding="utf-8"))
+def _tree(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8"))
 
 
-def _levers_functions(relative: str, only=None):
-    for node in ast.walk(_tree(relative)):
+def _levers_functions(path: Path, only=None):
+    for node in ast.walk(_tree(path)):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if only is not None and node.name not in only:
@@ -59,13 +59,14 @@ def _levers_functions(relative: str, only=None):
 
 def test_native_numerical_functions_require_their_recipe():
     offenders = []
-    for relative in CODEC_MODULES:
-        for node, kind in _levers_functions(relative):
+    for path in CODEC_MODULES:
+        for node, kind in _levers_functions(path):
             if kind != "required":
-                offenders.append(f"{relative}:{node.lineno} {node.name} ({kind})")
-    for relative, names in RECIPE_HELPERS.items():
+                offenders.append(f"{path.relative_to(ROOT)}:{node.lineno} {node.name} ({kind})")
+    for path, names in RECIPE_HELPERS.items():
+        relative = path.relative_to(ROOT)
         seen = set()
-        for node, kind in _levers_functions(relative, only=names):
+        for node, kind in _levers_functions(path, only=names):
             seen.add(node.name)
             if kind != "required":
                 offenders.append(f"{relative}:{node.lineno} {node.name} ({kind})")
@@ -75,8 +76,9 @@ def test_native_numerical_functions_require_their_recipe():
 
 def test_codec_modules_resolve_no_recipe_and_read_no_numerical_environment():
     offenders = []
-    for relative in CODEC_MODULES:
-        for node in ast.walk(_tree(relative)):
+    for path in CODEC_MODULES:
+        relative = path.relative_to(ROOT)
+        for node in ast.walk(_tree(path)):
             if (isinstance(node, ast.Attribute) and node.attr in {"resolve", "from_record"}
                     and isinstance(node.value, ast.Name)
                     and node.value.id == "NativeRenderLevers"):
@@ -98,15 +100,16 @@ def test_codec_modules_resolve_no_recipe_and_read_no_numerical_environment():
 
 
 def test_every_live_call_site_names_the_recipe():
-    required = {node.name for relative in CODEC_MODULES + tuple(RECIPE_HELPERS)
-                for node, _ in _levers_functions(relative, RECIPE_HELPERS.get(relative))}
+    required = {node.name for path in CODEC_MODULES + tuple(RECIPE_HELPERS)
+                for node, _ in _levers_functions(path, RECIPE_HELPERS.get(path))}
     defined_elsewhere = set()
     owners = set(CODEC_MODULES) | set(RECIPE_HELPERS)
     trees = {}
-    for top in ("prismaquant", "tools", "experiments"):
-        for path in sorted((ROOT / top).rglob("*.py")):
+    for paths in ((ROOT / "prismaquant").rglob("*.py"), (ROOT / "tools").rglob("*.py"),
+                  (ROOT / "experiments").rglob("*.py")):
+        for path in sorted(paths):
             relative = str(path.relative_to(ROOT))
-            find_definitions = top != "experiments" and relative not in owners
+            find_definitions = not relative.startswith("experiments/") and path not in owners
             live = "archive" not in path.parts
             if not (find_definitions or live):
                 continue

@@ -106,9 +106,9 @@ def producer_identity():
     """Bind the native producer and every file in the diagnostic execution path."""
     root = Path(__file__).resolve().parents[1]
     return dict(served.producer_identity(), diagnostic_source_files={
-        name: served.sha256(root / name) for name in (
-            "experiments/diagnose_exl3_grouped_down_replay.py",
-            "experiments/exl3_replay_cli.py", "tools/exl3_grouped_down_replay.py")})
+        path.relative_to(root).as_posix(): served.sha256(path) for path in (
+            root / "experiments/diagnose_exl3_grouped_down_replay.py",
+            root / "experiments/exl3_replay_cli.py", root / "tools/exl3_grouped_down_replay.py")})
 
 
 def _ranked(items, world_size, label):

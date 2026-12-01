@@ -13,14 +13,10 @@ sys.path.insert(0, str(REPOSITORY / "tools"))
 sys.path.insert(0, str(REPOSITORY))
 
 
-def _load(name: str, path: str):
-    spec = importlib.util.spec_from_file_location(name, REPOSITORY / path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-QUANTA = _load("route_quanta_1670", "tools/dispatch_joint_quanta.py")
+_spec = importlib.util.spec_from_file_location(
+    "route_quanta_1670", REPOSITORY / "tools/dispatch_joint_quanta.py")
+QUANTA = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(QUANTA)
 
 from prismaquant import digests as owners  # noqa: E402
 

@@ -1257,11 +1257,6 @@ pq_py_library(
     ],
 )
 
-filegroup(
-    name = "files/.github",
-    srcs = glob([".github/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
 pq_py_library(
     name = "prismaquant/anchored_cost",
     srcs = [
@@ -3232,11 +3227,6 @@ pq_py_library(
         ":prismaquant/source_read_plan",
         "@pq_pip//transformers",
     ],
-)
-
-filegroup(
-    name = "files/research-alloc",
-    srcs = glob(["research-alloc/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
@@ -7399,11 +7389,6 @@ pq_py_library(
     ],
 )
 
-filegroup(
-    name = "files/rotpilot-out",
-    srcs = glob(["rotpilot-out/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
 pq_py_library(
     name = "tools/retire_stage_a_run",
     srcs = [
@@ -7840,11 +7825,6 @@ pq_py_library(
     ],
 )
 
-filegroup(
-    name = "files/pqtel",
-    srcs = glob(["pqtel/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
 pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tests/test_cb_learned_promotion",
     srcs = [
@@ -8127,11 +8107,6 @@ pq_py_library(
 )
 
 filegroup(
-    name = "files/tier2-out",
-    srcs = glob(["tier2-out/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
-filegroup(
     name = "files/prismaquant/model_profiles",
     srcs = glob(["prismaquant/model_profiles/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
@@ -8230,11 +8205,6 @@ pq_py_library(
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
-)
-
-filegroup(
-    name = "files/calib-study",
-    srcs = glob(["calib-study/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
@@ -9345,11 +9315,6 @@ filegroup(
     srcs = glob(["prismaquant/data/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
-filegroup(
-    name = "files/atlas-out",
-    srcs = glob(["atlas-out/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
 pq_py_library(
     name = "archive/hdq_2026-05-14/tests/test_joint_hadamard_format_search",
     srcs = [
@@ -9361,11 +9326,6 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
-)
-
-filegroup(
-    name = "files/paper",
-    srcs = glob(["paper/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
@@ -10817,11 +10777,6 @@ pq_py_library(
     ],
 )
 
-filegroup(
-    name = "files/tools/tessera_fleet",
-    srcs = glob(["tools/tessera_fleet/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
 pq_py_library(
     name = "tools/ci/remote_gate",
     srcs = [
@@ -11108,11 +11063,6 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         "@pq_pip//pytest",
     ],
-)
-
-filegroup(
-    name = "files/tools/flux",
-    srcs = glob(["tools/flux/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 filegroup(
@@ -13366,11 +13316,6 @@ pq_py_library(
     ],
 )
 
-filegroup(
-    name = "files/reports",
-    srcs = glob(["reports/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
 pq_py_library(
     name = "prismaquant/staged_manifest",
     srcs = [
@@ -13980,6 +13925,11 @@ pq_py_library(
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
+)
+
+filegroup(
+    name = "files/archive/polish_2026-05-15",
+    srcs = glob(["archive/polish_2026-05-15/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
