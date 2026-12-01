@@ -17,6 +17,7 @@ from prismaquant import tessera_render
 from prismaquant import tessera_campaign_wire as campaign_wire
 from prismaquant import tessera_calibration_forward as calibration_forward
 from prismaquant import tessera_campaign_table as campaign_table
+from prismaquant.tessera_campaign_scope import CENSUS_SCHEMA
 from prismaquant import tessera_materialization as tm
 from prismaquant import tessera_lane
 from prismaquant import tessera_campaign as tc
@@ -202,7 +203,7 @@ def selection(case, tmp_path):
     output = tmp_path / 'final-layer-config.json'
     tessera_lane.write_allocation_selection_request(request_path, layer_config=config, assignment=assignment,
         cost_path=cost_path, cost_payload=cost, output_path=output)
-    census = dict(schema=campaign_table.CENSUS_SCHEMA, model=str(case.model), nsamples=2, seqlen=4, seed=0,
+    census = dict(schema=CENSUS_SCHEMA, model=str(case.model), nsamples=2, seqlen=4, seed=0,
         layer_stride=1, text_sha256='a'*64, fit_ids_sha256='b'*64,
         counts={n:8 for n in _units()}, max_abs={n:1.0 for n in _units()},
         anchor_groups={'s:'+STACK: _units()}, unit_shapes={n:[N,N] for n in _units()},
