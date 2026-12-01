@@ -187,7 +187,8 @@ def test_h_free_hold_accepts_later_shared_reference_owner(monkeypatch):
     # This isolates the holder's lifetime branch: real H-free producer wires
     # have the same `calibration: None` receipt, while grammar applicability is
     # separately exercised by the producer integration suite.
-    monkeypatch.setattr(tc, "_checkpoint_anchor_identity", lambda *a, **k: {
+    from prismaquant import tessera_campaign_identity
+    monkeypatch.setattr(tessera_campaign_identity, "_checkpoint_anchor_identity", lambda *a, **k: {
         "source": {"sha256": "a" * 64}, "calibration": None, "recipe": {}})
     bound = tc.bind_checkpoint_unit_identity(h_free, source_weight=weight,
         calibration_source=source, projected_unit=None,

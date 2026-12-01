@@ -53,7 +53,7 @@ class ResidentHiddenStates:
     """``read(index)`` over the final-hidden entries for several passes.
 
     The published entries are read through a single-pass verified stream
-    (``glm_mtp_capture.final_hidden_stream``). Each probe, and each statistics
+    (``glm_mtp_final_hidden.final_hidden_stream``). Each probe, and each statistics
     window of a probe, replays every sequence, so the first pass keeps each
     entry on the CPU as it arrives and later passes read those copies. That
     repeated-pass dependency is why the whole column ends up resident (about
@@ -185,7 +185,7 @@ def compute_mtp_cost(model, embed_tokens, lm_head, calibration_ids, hidden_state
     rungs' serialized bytes from the merged campaign table.
     """
     from . import format_registry as fr
-    from .glm_mtp_capture import sequence_progress
+    from .glm_mtp_final_hidden import sequence_progress
     from .joint_aura import activation_identity, source_execution_identity
     from prismaquant.joint_aura_rows import joint_identity_sha256, make_joint_aura_entry, validated_probe_identity
     from .joint_served_activation import joint_activation_maxima
@@ -360,7 +360,7 @@ def run_mtp_scope(runner, *, config, data, production_cache, calibration_ids, ca
     """
     from contextlib import closing
 
-    from . import glm_mtp_capture as cap
+    from . import glm_mtp_final_hidden as hidden
     from .aura_cost import _free_gib
     from .joint_statistics_replay import operator_window_guard
 
@@ -376,12 +376,12 @@ def run_mtp_scope(runner, *, config, data, production_cache, calibration_ids, ca
     if tuple(runner.source_layers) != (layer,):
         raise RuntimeError(f"the source runner holds layers {tuple(runner.source_layers)}, "
                            f"not the MTP layer {layer}")
-    final, _ = cap.read_bound_json(final_ref["path"], final_ref["sha256"])
+    final, _ = hidden.read_bound_json(final_ref["path"], final_ref["sha256"])
     if final["inputs"]["calibration_sha256"] != calibration["calibration_sha256"]:
         raise RuntimeError("the final hidden states were computed on another calibration draw")
     if tuple(calibration_ids.shape)[0] != len(final["records"]):
         raise RuntimeError("the final-hidden entries do not cover the calibration draw")
-    cap.require_final_hidden_source(
+    hidden.require_final_hidden_source(
         final, config["canonical_capture"], where="MTP pricing final hidden")
 
     runner.context.schedule_prefetch(layer)
@@ -415,7 +415,7 @@ def run_mtp_scope(runner, *, config, data, production_cache, calibration_ids, ca
     wire = {name: {fmt: row["wire_bytes"] for fmt, row in rows.items() if "wire_bytes" in row}
             for name, rows in data.payload["costs"].items()}
     guard = operator_window_guard(device, device_bytes=device_bytes)
-    read, stream = cap.final_hidden_stream(final, int(calibration_ids.shape[0]),
+    read, stream = hidden.final_hidden_stream(final, int(calibration_ids.shape[0]),
                                            read_ahead_bytes=int(read_ahead_bytes))
     with closing(stream):
         payload = compute_mtp_cost(
