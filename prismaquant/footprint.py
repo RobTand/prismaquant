@@ -97,6 +97,10 @@ _ST_DTYPE_BYTES = {
 GB = 1_000_000_000.0  # decimal GB, matching index.json total_size reporting
 
 
+def _unit_payload_bytes(spec: fr.FormatSpec, shape: tuple[int, ...]) -> int:
+    return int(spec.memory_bytes_for_shape(shape))
+
+
 def format_tensor_payload_breakdown(
     format_spec_or_name: fr.FormatSpec | str,
     shape: tuple[int, ...],
@@ -117,7 +121,7 @@ def format_tensor_payload_breakdown(
     )
     canonical = fr.canonical_format_name(spec.name)
     dims = tuple(int(dim) for dim in shape)
-    payload_bytes = int(spec.memory_bytes_for_shape(dims))
+    payload_bytes = _unit_payload_bytes(spec, dims)
     return {
         "format": canonical,
         "shape": list(dims),
@@ -902,6 +906,16 @@ def nvfp4_global_sidecar_bytes(
     return per_linear
 
 
+def unit_sidecar_bytes(fmt: str, qname: str, entry: Mapping) -> int:
+    """Return the scalar tensor data bytes outside the additive unit price."""
+    if fmt == "NVFP4":
+        return nvfp4_global_sidecar_bytes(
+            qname, _shape_from_stats(entry),
+            weight_only=bool(entry.get(NVFP4_WEIGHT_ONLY_STATS_KEY, False)),
+        )
+    return 0
+
+
 def assignment_artifact_bytes(
     assignment: Mapping[str, str],
     stats: Mapping[str, dict],
@@ -986,45 +1000,16 @@ def assignment_artifact_bytes(
     # closed form against it below rather than trusting either alone.
     passthrough_spans: dict[str, int] = {}
     unit_name_total = 0
-    # Per-call memos (#1623). A whole-artifact assignment has ~10^4-10^5
-    # members but only a few hundred distinct (format, shape) pairs, and
-    # ``fr.get_format`` re-synthesizes a Tessera rung's spec on every call
-    # (a REGISTRY miss), so an un-memoized loop spent ~16 s per call on
-    # re-deriving the same answers. Both memos live only for THIS call, so
-    # they cannot go stale across a registry / menu change, and the values
-    # are the very numbers the loop computed before.
     canonical_memo: dict[str, str] = {}
+    specs: dict[str, fr.FormatSpec] = {}
     bytes_memo: dict[tuple[str, tuple[int, ...]], int] = {}
 
     def _canonical(fmt: str) -> str:
         if not canonicalize:
             return fmt
-        name = canonical_memo.get(fmt)
-        if name is None:
-            name = canonical_memo[fmt] = fr.canonical_format_name(fmt)
-        return name
-
-    def _format_bytes(name: str, shape: tuple[int, ...]) -> int:
-        key = (name, shape)
-        nbytes = bytes_memo.get(key)
-        if nbytes is None:
-            nbytes = bytes_memo[key] = fr.get_format(
-                name).memory_bytes_for_shape(shape)
-        return nbytes
-
-    # A format whose price leaves the per-unit name bytes to the caller
-    # (Tessera's fused member name, #1609) publishes a `unit_name_bytes` hook
-    # on its shape-rate.  The name rides outside `bytes_memo` (keyed on
-    # (format, shape)); the hook lookup itself is memoized per format so the
-    # registry miss above is not paid per member.
-    name_hook_memo: dict[str, object] = {}
-
-    def _unit_name_bytes(name: str, qname: str, shape: tuple[int, ...]) -> int:
-        if name not in name_hook_memo:
-            name_hook_memo[name] = getattr(
-                fr.get_format(name).bits_for_shape_fn, "unit_name_bytes", None)
-        hook = name_hook_memo[name]
-        return int(hook(qname, shape)) if hook is not None else 0
+        if fmt not in canonical_memo:
+            canonical_memo[fmt] = fr.canonical_format_name(fmt)
+        return canonical_memo[fmt]
 
     if source_manifest is not None:
         passthrough_names = [
@@ -1043,9 +1028,16 @@ def assignment_artifact_bytes(
             continue
         shape = _shape_from_stats(entry)
         name = _canonical(fmt)
+        if name not in specs:
+            specs[name] = fr.get_format(name)
+        spec = specs[name]
+        key = name, shape
+        if key not in bytes_memo:
+            bytes_memo[key] = _unit_payload_bytes(spec, shape)
+        payload = bytes_memo[key]
         if name in SOURCE_PASSTHROUGH_FORMATS and qname in passthrough_spans:
             span = int(passthrough_spans[qname])
-            closed_form = int(_format_bytes(name, shape))
+            closed_form = payload
             if span != closed_form:
                 raise ValueError(
                     f"[footprint] {context}: {qname} is assigned the "
@@ -1059,16 +1051,11 @@ def assignment_artifact_bytes(
                 )
             body_quant += span
         else:
-            body_quant += _format_bytes(name, shape)
-            member_name_bytes = _unit_name_bytes(name, qname, shape)
-            body_quant += member_name_bytes
+            name_bytes = getattr(spec.bits_for_shape_fn, "unit_name_bytes", None)
+            member_name_bytes = name_bytes(qname, shape) if name_bytes else 0
+            body_quant += payload + member_name_bytes
             unit_name_total += member_name_bytes
-        if name == "NVFP4":
-            body_quant += nvfp4_global_sidecar_bytes(
-                qname,
-                shape,
-                weight_only=bool(entry.get(NVFP4_WEIGHT_ONLY_STATS_KEY, False)),
-            )
+        body_quant += unit_sidecar_bytes(name, qname, entry)
         if source_manifest is None:
             reenc_by_name[qname] = reencoded_source_bytes_for_shape(
                 shape, regime)

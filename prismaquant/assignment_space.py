@@ -11,7 +11,7 @@ from .allocator_candidates import (
     serialized_candidate_payload,
 )
 from .allocator_solver import _shape_from_stats, promote_serving_units
-from .footprint import NVFP4_WEIGHT_ONLY_STATS_KEY, nvfp4_global_sidecar_bytes
+from .footprint import unit_sidecar_bytes
 
 if TYPE_CHECKING:
     from .model_profiles import ModelProfile
@@ -136,31 +136,11 @@ class AssignmentSpace:
             # (out, in) shape, so the shape fallback is only for plain rows.
             memory_map = entry.get("_memory_bytes_by_format")
             if isinstance(memory_map, dict) and fmt in memory_map:
-                total += 8.0 * memory_map[fmt]
-                if fmt == "NVFP4":
-                    total += 8.0 * nvfp4_global_sidecar_bytes(
-                        name,
-                        _shape_from_stats(entry),
-                        weight_only=bool(
-                            entry.get(NVFP4_WEIGHT_ONLY_STATS_KEY, False)
-                        ),
-                    )
-                continue
-            shape = _shape_from_stats(entry)
-            payload_bytes, _identity, _sidecar_identity = serialized_candidate_payload(
-                fr.get_format(fmt),
-                shape,
-                qname=name,
-            )
-            total += 8.0 * payload_bytes
-            if fmt == "NVFP4":
-                total += 8.0 * nvfp4_global_sidecar_bytes(
-                    name,
-                    shape,
-                    weight_only=bool(
-                        entry.get(NVFP4_WEIGHT_ONLY_STATS_KEY, False)
-                    ),
-                )
+                payload_bytes = memory_map[fmt]
+            else:
+                payload_bytes, _, _ = serialized_candidate_payload(
+                    fr.get_format(fmt), _shape_from_stats(entry), qname=name)
+            total += 8.0 * (payload_bytes + unit_sidecar_bytes(fmt, name, entry))
         if missing and require_all_stats:
             raise AssertionError(
                 "exact assignment payload has no shape/stats for "
