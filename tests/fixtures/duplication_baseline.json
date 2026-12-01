@@ -111,7 +111,6 @@
   "hashlib:tools/tessera_fleet/model_worker.py::digest_json",
   "hashlib:tools/unit_journal_bench.py::_commit_unit",
   "hashlib:tools/unit_journal_bench.py::cmd_child",
-  "sorted-json:prismaquant/allocator.py::main",
   "sorted-json:prismaquant/anchored_cost.py::_write_allocator_identity",
   "sorted-json:prismaquant/anchored_cost.py::run_allocator_once",
   "sorted-json:prismaquant/container_runtime_identity.py::image_content_sha256",
