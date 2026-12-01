@@ -7778,7 +7778,7 @@ fifteen full-size elementwise ops, including an int64 code tensor.
   of two served-quantiser records goes through one helper,
   `served_quantizer_reuse_differences` (`schema` plus the reuse axes):
   `require_matching_served_quantizer` for retained render scores, and
-  `native_execution_binding.require_reference_quantizer` for a native
+  `native_execution_contract.require_reference_quantizer` for a native
   reference against a joint row, which hashed the whole record before. A
   native reference or Stage B row without `dequant_kernel` can still bind
   a row that carries it. A difference on any reuse axis prevents binding.

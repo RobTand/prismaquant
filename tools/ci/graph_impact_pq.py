@@ -345,11 +345,12 @@ def main(argv=None, *, check_generated=None):
     head_sha = args.head or 'HEAD'
     base_sha = base_revision(args.root, args.base, head=head_sha)
     # Main CI writes the head with --base HEAD to populate the cache for PRs.
+    archived_head = args.head
     if (args.write == 'head' and args.base == 'HEAD' and not args.head and check_generated is None
             and os.environ.get('GRAPH_IMPACT_CACHE') and not git(args.root, 'status', '--porcelain', '--untracked-files=all')):
-        snapshot_at(args.root, base_sha)
+        archived_head = base_sha
     snapshots = {'base': lambda: snapshot_at(args.root, base_sha) if base_sha else None,
-                 'head': lambda: snapshot_at(args.root, args.head) if args.head else checkout_snapshot(args.root, generated=False)[0]}
+                 'head': lambda: snapshot_at(args.root, archived_head) if archived_head else checkout_snapshot(args.root, generated=False)[0]}
     if args.write:  # Two processes build the base and head graphs at the same time.
         if check_generated is not None:
             live, outputs = checkout_snapshot(args.root)

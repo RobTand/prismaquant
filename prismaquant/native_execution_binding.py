@@ -7,7 +7,10 @@ from __future__ import annotations
 import copy
 from prismaquant.joint_aura_rows import joint_identity_sha256
 
-from .native_execution_contract import INPUT_SCHEMA, PHASES, require_panel_match, require_panel_digest, require_native_execution, require_reference_quantizer
+from .native_execution_contract import (
+    INPUT_SCHEMA, PHASES, require_native_execution, require_panel_digest,
+    require_panel_match, require_reference_quantizer,
+)
 from .native_panel_binding import DENSE_EXECUTION_PANEL_SCHEMA as RAW_PANEL_SCHEMA
 
 

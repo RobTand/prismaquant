@@ -8,6 +8,7 @@ from tools.pq_profile_records import (
     workload_status_path,
 )
 
+
 def profile_row_parts(command):
     """Locate the existing row boundary without changing command operands."""
     boundary = 0

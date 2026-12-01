@@ -1488,7 +1488,7 @@ def write_generated(root, *, check, graph=None, outputs=None):
     if check and not stale:
         expected_paths = outputs.keys()
         inventory = subprocess.run(
-            ['git', 'ls-files', '-zt', '--cached', '--others', '--', ':(glob)**/BUILD.bazel', *expected_paths],
+            ['git', 'ls-files', '-zt', '--cached', '--others', '--exclude-standard', '--', ':(glob)**/BUILD.bazel', *expected_paths],
             cwd=root, capture_output=True, check=True).stdout.decode().split('\0')
         tracked_generated_paths = set()
         for entry in filter(None, inventory):
