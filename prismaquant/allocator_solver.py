@@ -6,7 +6,7 @@ re-exports these symbols for backwards compatibility.
 """
 from __future__ import annotations
 
-from .measured_runtime_prices import device_placement_bytes
+from .measured_runtime_prices import RuntimeRankResources, device_placement_bytes
 
 import os
 import time
@@ -309,7 +309,7 @@ def _runtime_float(value, label: str, *, nonnegative: bool = True) -> float:
 
 def solve_runtime_frontier(
     candidates: dict[str, list[Candidate]],
-    resources: Mapping[tuple[str, str], RuntimeResources],
+    resources: Mapping[tuple[str, str], RuntimeResources | RuntimeRankResources],
     *,
     max_memory_bytes: int,
     max_prefill_ms: float,
@@ -418,10 +418,6 @@ def solve_runtime_frontier(
 
     if any(not isinstance(name, str) or not name for name in candidates):
         raise ValueError("candidate unit names must be nonempty strings")
-    # The per-rank spelling, imported here for the same reason the annotation
-    # above is import-time-free: the solver reads two attribute sets off a row,
-    # and which one a row carries decides whether these byte axes exist at all.
-    from .measured_runtime_prices import RuntimeRankResources
     ranked_rows = {key for key, row in resources.items() if isinstance(row, RuntimeRankResources)}
     ranked_world = 0
     if ranked_rows:
@@ -538,7 +534,7 @@ def solve_runtime_frontier(
            for term in ("resident_bytes", "peak_scratch_bytes", "activation_bytes")])
     initial = (0, 0.0, 0.0, 0.0, 0, 0, 0) if not ranked_world else (
         (0, 0.0, 0.0, 0.0) + (0,) * (3 * ranked_world))
-    frontier = [_RuntimeState(initial, ())]
+    frontier = [_RuntimeState(initial, (), workspace=((),) * ranked_world)]
     if max_device_bytes is not None and fixed_device_bytes > max_device_bytes:
         frontier = []
     rank_charge = None
@@ -558,12 +554,16 @@ def solve_runtime_frontier(
                          max(a[6 + 3 * rank], b[6][rank])))
         return head + tuple(tail)
 
+    transition_prefill_floor = 0.0
     for name in names:
         if not frontier:
             break
+        # At this cap every prefix counted toward the transition limit still fits.
+        transition_prefill_floor = max(transition_prefill_floor, max(s.totals[2] for s in frontier))
         pairs = len(frontier) * len(options[name])
         if diag["transitions"] + pairs > max_transitions:
             diag.update(refusal="max_transitions", refused_unit=name,
+                        refusal_min_prefill_ms=transition_prefill_floor,
                         attempted_transitions=diag["transitions"] + pairs)
             raise RuntimeFrontierLimitError(
                 f"runtime frontier at {name!r} requires {diag['transitions'] + pairs} "
@@ -644,6 +644,7 @@ def solve_runtime_frontier(
                     frontier.append(state)
                     if len(frontier) > max_states:
                         diag.update(refusal="max_states", refused_unit=name,
+                                    refusal_min_prefill_ms=max(s.totals[2] for s in frontier),
                                     frontier_size_lower_bound=len(frontier))
                         raise RuntimeFrontierLimitError(
                             f"runtime frontier at {name!r} exceeds max_states={max_states}; "

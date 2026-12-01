@@ -48,7 +48,7 @@ TIMES = {SLOW: 10.0, MID: 5.0, FAST: 4.0}
 M = 2048
 
 
-def _fixture(tmp_path, monkeypatch, *, units=None):
+def _fixture(tmp_path, monkeypatch, *, units=None, shape=(256, 256)):
     from lane_table_fixtures import down_convert_lane_table
     from test_allocator_measured_runtime_cli import _main_fixture
     from test_tessera_scope_endpoints import (
@@ -103,7 +103,7 @@ def _fixture(tmp_path, monkeypatch, *, units=None):
     capture, scales, digest = (_campaign_outputs(tmp_path) if units is None
                               else _campaign_outputs(tmp_path, units=chosen_units))
     _, argv = _main_fixture(tmp_path, units=chosen_units, menu=MENU, target_bits="16",
-                           shape=(256, 256), stats_extra={"router_path": None, "expert_id": None},
+                           shape=shape, stats_extra={"router_path": None, "expert_id": None},
                            activation_max_abs={unit: 448.0 * 6.0 / 37.5 for unit in chosen_units})
     argv = argv[1:argv.index("--measured-runtime-table")]
     model = tmp_path / "model"
@@ -261,6 +261,19 @@ def test_hull_replay_and_export_intake_carry_the_research_standing(tmp_path, mon
     err = capsys.readouterr().err
     assert "build.research_only is True" in err and "prefill_frontier_replay_claim" in err
     assert "nothing was uploaded" in err
+
+
+def test_hull_counts_one_lane_for_two_fused_leaves(tmp_path, monkeypatch):
+    leaves = ("model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj")
+    case = _fixture(tmp_path, monkeypatch, units=leaves, shape=(128, 256))
+    _, doc = _hull(tmp_path, case.argv, "--bootstrap-draws", "20")
+    roster = {p["assignment_sha256"]: p for p in doc["pact_selection"]["roster"]}
+    lanes = {f"{r['family']}_R{r['rate_q256']}": "{symbol}/{decoder}".format(**r["kernel_lane"])
+             for r in json.loads(case.table_path.read_text())["rows"]}
+    assert doc["provenance"]["n_units"] == 1
+    for vertex, fmt in zip(doc["vertices"], (SLOW, MID, FAST), strict=True):
+        assert load_assignment(vertex["assignment_path"]) == dict.fromkeys(leaves, fmt)
+        assert roster[vertex["assignment_sha256"]]["kernel_lanes"] == {lanes[fmt]: 1}
 
 
 def test_replay_refuses_a_moved_shape_table(tmp_path, monkeypatch):

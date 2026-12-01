@@ -136,6 +136,28 @@ def test_exact_bytes_above_float_integer_precision():
     assert result[0].assignment == {"a": "small"}
 
 
+def test_tp1_scalar_prefix_and_ranked_tail_share_one_device_budget():
+    c = candidate("only", 1, 0)
+    ranked = solver.RuntimeRankResources.from_dict({
+        "schema": "prismaquant.runtime_rank_resources.v1", "world_size": 1,
+        "timing_rule": "slowest_rank_median_of_one_whole_owner_apply",
+        "prefill_ms": 1, "decode_ms": 1, "rank_medians_ms": {"prefill": [1], "decode": [1]},
+        "wire_bytes": 1, "wire_sha256": "b" * 64,
+        "ranks": [{"rank": 0, "resident_bytes": 10, "peak_scratch_bytes": 3, "activation_bytes": 6,
+                   "workspace_sha256": "a" * 64, "workspace_resident_bytes": 70,
+                   "bound_sha256": "c" * 64}]}, tensor_parallel=1)
+    resources = {("a", c.fmt): price(c, 1, resident=20, scratch=4, activation=1),
+                 ("b", c.fmt): ranked}
+    # 30 resident + 4 peak scratch + 6 peak activation + 70 workspace + 5 fixed.
+    for budget in (115, 114):
+        result = solver.solve_runtime_frontier(
+            {"a": [c], "b": [c]}, resources, max_memory_bytes=2, max_prefill_ms=2,
+            rank_devices=SimpleNamespace(world_size=1, admits_ranks=True, charge_per_rank=(5,),
+                                         budgets_per_rank=(budget,)))
+        assert [(r.assignment, r.rank_workspace_bytes) for r in result] == (
+            [({"a": "only", "b": "only"}, (70,))] if budget == 115 else [])
+
+
 def test_whole_group_option_remains_atomic():
     c = candidate("group_option", 100, 2)
     c.member_formats = {"q": "W4A8", "k": "W4A8"}

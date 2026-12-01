@@ -95,6 +95,7 @@ REPLAY_SCHEMA = "prismaquant.prefill_frontier.replay.v1"
 PACT_SCHEMA = "prismaquant.pact_frontier.v1"
 CONSTRAINED_GENERATOR = "exact_runtime_frontier_constrained"
 CONSTRAINED_NUMERIC_SEMANTICS = "exact integer bytes; sorted-unit binary64 loss/time sums"
+_AUTO_SEARCH_LIMIT_MAX_BISECT_PROBES = 64
 
 
 class PrefillFrontierError(ValueError):
@@ -443,7 +444,7 @@ def _point_record(record: dict, assignments_dir: Path, *, provenance_stub: dict,
         "assignment_sha256": None,
         "assignment_path": None,
         "solver": {key: diag.get(key) for key in (
-            "frontier_size", "transitions", "refusal",
+            "complete", "frontier_size", "transitions", "refusal", "refusal_min_prefill_ms",
             "refusal_detail", "prefill_slo_breakpoints_ms")},
     }
     if not record["feasible"]:
@@ -570,9 +571,16 @@ def run_sweep(ctx, *, grid: tuple[str, object], assignments_dir: Path,
     # The unconstrained point: no assignment needs more than the table's own
     # maximum, so this solve is what "no prefill SLO" would return, and its
     # attained prefill is the saturation SLO.
-    top_record = ctx.solve(upper_bound, ctx.target_bits)
-    top = _point_record(top_record, assignments_dir, provenance_stub=provenance_stub,
-                    fixed_resource_scope=scope, dispersion=dispersion)
+    solved = {}
+
+    def solve(slo_ms):
+        if slo_ms not in solved:
+            solved[slo_ms] = _point_record(ctx.solve(slo_ms, ctx.target_bits), assignments_dir,
+                                          provenance_stub=provenance_stub,
+                                          fixed_resource_scope=scope, dispersion=dispersion)
+        return solved[slo_ms]
+
+    top = solve(upper_bound)
     saturation = None
     if top["feasible"]:
         saturation = {"slo_ms": float(top["attained_prefill_ms"]),
@@ -581,39 +589,89 @@ def run_sweep(ctx, *, grid: tuple[str, object], assignments_dir: Path,
                       "derived_from": "attained operator-sum prefill of the solve at slo_axis.upper_bound_ms"}
 
     kind, spec = grid
+    proved_infeasible = top["refusal_reason"] in {
+        "no_runtime_frontier_assignment_passed_exact_checks", "fixed_runtime_resources_exceed_budget"}
+    smallest_slo = math.nextafter(0.0, math.inf)
+    first_slo = max(lower_bound, smallest_slo)
     if kind == "explicit":
         requested = list(spec)
-    elif saturation is None:
+    elif proved_infeasible:
         requested = []
     elif kind == "auto":
-        requested = list(top["solver"]["prefill_slo_breakpoints_ms"] or [])
+        def _search_limit_refused(pt):
+            return pt["solver"]["refusal"] in ("max_states", "max_transitions")
+
+        def _below_refusal_floor(pt):
+            floor = pt["solver"]["refusal_min_prefill_ms"]
+            cap = min(fixed_prefill + floor, pt["slo_ms"])
+            while cap - fixed_prefill >= floor and cap > first_slo:
+                cap = math.nextafter(cap, -math.inf)
+            return max(first_slo, cap)
+
+        point = top
+        if point["slo_ms"] > first_slo and _search_limit_refused(point):
+            hi_cap = _below_refusal_floor(point)
+            probe = solve(hi_cap)
+            if not _search_limit_refused(probe) or hi_cap <= first_slo:
+                point = probe
+            else:
+                lo_pt = solve(first_slo)
+                if _search_limit_refused(lo_pt):
+                    point = lo_pt
+                else:
+                    # Search-limit refusal is monotone in the SLO cap: bisect
+                    # between the highest known non-refused cap and the lowest
+                    # known refused cap, bounded to at most 64 probes.
+                    lo = lo_pt["slo_ms"]
+                    hi = probe["slo_ms"]
+                    floor_hi = fixed_prefill + probe["solver"]["refusal_min_prefill_ms"]
+                    if (lo < floor_hi < hi
+                            and floor_hi - fixed_prefill >= probe["solver"]["refusal_min_prefill_ms"]):
+                        hi = floor_hi
+                    for _ in range(_AUTO_SEARCH_LIMIT_MAX_BISECT_PROBES):
+                        if hi <= lo:
+                            break
+                        mid = lo + (hi - lo) * 0.5
+                        if mid <= lo or mid >= hi:
+                            break
+                        candidate = solve(mid)
+                        if _search_limit_refused(candidate):
+                            hi = mid
+                            floor_hi = fixed_prefill + candidate["solver"]["refusal_min_prefill_ms"]
+                            if (lo < floor_hi < hi
+                                    and floor_hi - fixed_prefill >= candidate["solver"]["refusal_min_prefill_ms"]):
+                                hi = floor_hi
+                        else:
+                            lo_pt = candidate
+                            lo = mid
+                    point = lo_pt
+        requested = point["solver"]["prefill_slo_breakpoints_ms"] or []
     else:
-        requested = linear_grid(lower_bound, saturation["slo_ms"], int(spec))
-    grid_ms = sorted({float(value) for value in requested}
-                     | ({saturation["slo_ms"]} if saturation else set()) | {upper_bound})
+        requested = linear_grid(lower_bound, saturation["slo_ms"] if saturation else upper_bound, int(spec))
+    if kind == "auto":
+        grid_ms = set(requested) | {upper_bound}
+        if not requested:
+            grid_ms.add(point["slo_ms"])
+    else:
+        grid_ms = set(requested).union(solved)
+    if saturation:
+        grid_ms.add(saturation["slo_ms"])
     points = []
-    for slo_ms in grid_ms:
-        if slo_ms == upper_bound:
-            points.append(top)
+    for slo_ms in sorted({max(smallest_slo, value) for value in grid_ms}):
+        if proved_infeasible and slo_ms < upper_bound:
+            points.append(_point_record(
+                {"slo_ms": slo_ms, "target_bits": ctx.target_bits, "feasible": False,
+                 "reason": f"unconstrained_point_infeasible:{top['refusal_reason']}"},
+                assignments_dir, provenance_stub=provenance_stub, fixed_resource_scope=scope))
             continue
-        if saturation is None:
-            # Nothing tighter can be feasible when the loosest budget is not.
-            points.append({**_point_record({"slo_ms": slo_ms, "target_bits": ctx.target_bits,
-                                            "feasible": False, "reason": top["refusal_reason"]},
-                                           assignments_dir, provenance_stub=provenance_stub,
-                                           fixed_resource_scope=scope, dispersion=dispersion),
-                           "refusal_reason": f"unconstrained_point_infeasible:{top['refusal_reason']}"})
-            continue
-        record = ctx.solve(slo_ms, ctx.target_bits)
-        points.append(_point_record(record, assignments_dir, provenance_stub=provenance_stub,
-                                    fixed_resource_scope=scope, dispersion=dispersion))
-        point = points[-1]
+        point = solve(slo_ms)
+        points.append(point)
         print(f"[prefill-frontier] slo={slo_ms:.6g} ms: "
               + (f"dloss={point['predicted_dloss']:.6g} prefill={point['attained_prefill_ms']:.6g} ms "
                  f"[{point['attained_prefill_ms_bootstrap']['p2.5']:.6g}, "
                  f"{point['attained_prefill_ms_bootstrap']['p97.5']:.6g}] "
                  f"bits={point['achieved_bits']:.4f} sha={point['assignment_sha256'][:12]}"
-                 if point["feasible"] else f"INFEASIBLE ({point['refusal_reason']})"),
+                 if point["feasible"] else f"REFUSED ({point['refusal_reason']})"),
               flush=True)
 
     from .aura_provenance import (producer_git_commit as _git_commit)
@@ -655,7 +713,7 @@ def run_sweep(ctx, *, grid: tuple[str, object], assignments_dir: Path,
                                        loss_noise_floor=loss_noise_floor, provenance=provenance,
                                        fixed_resource_scope=scope)
     selection_points = sweep_selection_points(points)
-    if selection_points:
+    if saturation is not None and selection_points:
         regime_m = int(ctx.runtime_context["prompt_tokens"])
         document["regime_m"] = regime_m
         document["pact_selection"] = _select(
@@ -758,7 +816,7 @@ def run_hull(ctx, *, assignments_dir: Path, allocator_argv: Sequence[str],
                 "time_interval_ms": [float(entry["operator_sum_ms_bootstrap"]["p2.5"]),
                                      float(entry["operator_sum_ms_bootstrap"]["p97.5"])],
                 "predicted_dloss": float(vertex.predicted_dloss),
-                "kernel_lanes": ctx.pricing.kernel_lane_histogram(assignment),
+                "kernel_lanes": ctx.pricing.kernel_lane_histogram(vertex.assignment),
                 "time_samples": {
                     "samples_per_row": list(entry["operator_sum_ms_bootstrap"]["samples_per_row"]),
                     "distinct_measurements":
@@ -948,7 +1006,7 @@ def replay_hull(document: dict, raw: bytes, digest: str, output: Path) -> None:
     """
     if document.get("research_only") is not True or document.get("certifies_placement") is not False:
         raise PrefillFrontierError("replay requires a research-only, non-placement-certified PACT hull")
-    from .pact_hull import CANDIDATE_GENERATOR
+    from .pact_hull import CANDIDATE_GENERATOR, bounded_probe_weights
     from .allocator_solver import _runtime_float, _runtime_int
     from .runtime_provenance import _equal
     generator = document.get("candidate_generator")
@@ -1047,6 +1105,7 @@ def replay_hull(document: dict, raw: bytes, digest: str, output: Path) -> None:
             selection_input = vertex["finding_probe"]["weights"]
             stamp.update(vertex=_runtime_int(vertex["vertex"], "PACT replay vertex"),
                          probe_weights=list(selection_input))
+            selection_input = bounded_probe_weights(selection_input)
         ctx.emit_replay(selection_input, expected, stamp)
         emitted = True
 
@@ -1096,7 +1155,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--slo-grid", default=None,
                     help="'auto': the exact SLO breakpoints of the unconstrained solve's "
                          "proposal frontier; or an integer N >= 2: N linearly spaced SLOs "
-                         "from the table lower bound to the saturation point.")
+                         "from the table lower bound to the saturation point. If the upper "
+                         "bound hits a search limit, auto probes below each limit and N "
+                         "spans the table bounds.")
     ap.add_argument("--bootstrap-draws", type=int, default=BOOTSTRAP_DRAWS,
                     help="Bootstrap draws for each point's attained-prefill interval, "
                          "resampling each priced row's own samples. Default matches "
@@ -1297,8 +1358,10 @@ def main(argv: Sequence[str] | None = None) -> int:
           f"{document['n_nondominated']} nondominated, "
           f"{document['distinct_assignments']} distinct assignments -> {output}", flush=True)
     if saturation is None:
-        print("[prefill-frontier] INFEASIBLE at the unconstrained point: "
-              f"{document['points'][-1]['refusal_reason']}", file=sys.stderr, flush=True)
+        upper = document["slo_axis"]["upper_bound_ms"]
+        top = next(p for p in document["points"] if p["slo_ms"] == upper)
+        print(f"[prefill-frontier] unconstrained solve refused: {top['refusal_reason']}",
+              file=sys.stderr, flush=True)
         return 2
     print(f"[prefill-frontier] saturation at slo={saturation['slo_ms']:.6g} ms "
           f"(verified={saturation['verified']}); lower bound "
