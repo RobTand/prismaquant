@@ -81,7 +81,7 @@ def _reference_bits(
     return rate * rows * columns
 
 
-def _side_bits(family: str, rung: int, rows: int, columns: int) -> int:
+def _side_bits(family: str, rung: int, rows: int, columns: int, *, unit_id=None) -> int:
     """The container side bits one ``(rows, columns)`` unit pays (#1609).
 
     ``_reference_bits`` is the plane region only.  Since PR #1690 the registry
@@ -93,7 +93,7 @@ def _side_bits(family: str, rung: int, rows: int, columns: int) -> int:
     """
 
     side = int(tessera_tensor_payload_breakdown(
-        (rows, columns), family=family, body_rate_q256=rung,
+        (rows, columns), family=family, body_rate_q256=rung, unit_id=unit_id,
     )["container_side_bytes"])
     assert side > 0
     return 8 * side
@@ -232,7 +232,8 @@ def test_an_allocator_candidate_is_priced_at_its_own_tensor(flipped_e4m3):
             predicted_dloss=1e-3,
         )
         want = (_reference_bits(1024, rows, columns)
-                + _side_bits("TESSERA_E4M3_K1", 1024, rows, columns))
+                + _side_bits("TESSERA_E4M3_K1", 1024, rows, columns,
+                             unit_id="model.layers.0.mlp.down_proj.weight"))
         assert candidate.memory_bytes == math.ceil(want / 8)
         assert candidate.footprint["body_kind"] == "window"
         assert candidate.footprint["window_bits"] == WINDOW_BITS
@@ -288,7 +289,8 @@ def test_an_assignment_footprint_prices_the_unit_at_its_shape(flipped_e4m3):
     # last component of "layer.w" (no ".weight" leaf to strip), as UTF-8.
     name_bytes = len("w".encode("utf-8"))
     want = math.ceil((_reference_bits(1024, rows, columns)
-                      + _side_bits("TESSERA_E4M3_K1", 1024, rows, columns)) / 8)
+                      + _side_bits("TESSERA_E4M3_K1", 1024, rows, columns,
+                                   unit_id="layer.w.weight")) / 8)
     want += name_bytes
     assert report["body_quant_bytes"] == want
     assert report["artifact_bytes"] == 1600 + want

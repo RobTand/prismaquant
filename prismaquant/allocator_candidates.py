@@ -102,12 +102,13 @@ def serialized_candidate_payload(
     shape: tuple[int, ...],
     *,
     qname: str,
+    structure: str | None = None,
 ) -> tuple[int, str | None, str | None]:
     """Return producer payload bytes + identity for one candidate tensor."""
     item = format_tensor_payload_breakdown(
         spec,
         shape,
-        qname=qname,
+        qname=qname, structure=structure,
     )
     return (
         int(item["tensor_payload_bytes"]),
@@ -148,6 +149,8 @@ def _source_bpp_applicability(
     *,
     qname: str,
     source_kind: str | None,
+    structure: str | None = None,
+    tensor_name: str | None = None,
 ) -> FormatApplicability:
     """Apply the exact candidate-payload <= source-payload legality rule.
 
@@ -177,9 +180,7 @@ def _source_bpp_applicability(
         )
 
     candidate_item = format_tensor_payload_breakdown(
-        spec,
-        shape,
-        qname=qname,
+        spec, shape, qname=tensor_name or qname, structure=structure,
     )
     if source_owner.format_name is not None:
         source_item = format_tensor_payload_breakdown(
@@ -397,6 +398,9 @@ def check_format_applicability(
     qname: str | None = None,
     source_kind: str | None = None,
     target_profile: str | None = None,
+    structure: str | None = None,
+    require_structure: bool = False,
+    tensor_name: str | None = None,
 ) -> FormatApplicability:
     """Return whether a Linear shape can legally use a format.
 
@@ -488,10 +492,14 @@ def check_format_applicability(
     )
     if not tp_verdict.legal:
         return tp_verdict
+    if (structure is None and getattr(spec.bits_for_shape_fn, "unit_bytes", None)
+            and (require_structure or not load_serving_profile(target_profile).emulation_only)):
+        raise ValueError(f"{qname}: serving {fmt} requires a unit structure")
     return _source_bpp_applicability(
         shape,
         spec,
         qname=str(qname or "<unnamed Linear>"),
+        structure=structure, tensor_name=tensor_name,
         source_kind=source_kind,
     )
 
@@ -503,6 +511,9 @@ def check_stats_format_applicability(
     qname: str | None = None,
     source_kind: str | None = None,
     target_profile: str | None = None,
+    structure: str | None = None,
+    require_structure: bool = False,
+    tensor_name: str | None = None,
 ) -> FormatApplicability:
     """Stats-entry wrapper for ``check_format_applicability``.
 
@@ -519,6 +530,7 @@ def check_stats_format_applicability(
         format_spec_or_name,
         qname=qname,
         source_kind=source_kind,
+        structure=structure, tensor_name=tensor_name, require_structure=require_structure,
         target_profile=target_profile,
     )
 
@@ -1550,12 +1562,21 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                 entry_fmt = spec.name
             if entry is None or "error" in entry:
                 continue
+            structure = None
+            tensor_name = s.get("_tessera_tensor_name", name)
+            if getattr(spec.bits_for_shape_fn, "unit_bytes", None):
+                if serving_context is not None:
+                    structure = serving_context.structure
+                elif production_allocation:
+                    structure = s.get("_allowability_structure", s.get("unit_structure"))
+                s["_tessera_wire_structure"] = structure
             verdict = check_stats_format_applicability(
                 s,
                 spec,
                 qname=name,
                 source_kind=source_kind,
-                target_profile=target_profile,
+                structure=structure, tensor_name=tensor_name,
+                require_structure=context_by_unit is not None, target_profile=target_profile,
             )
             if not verdict.legal:
                 if mask_records is not None:
@@ -1686,9 +1707,7 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                 serialized_identity,
                 serialized_sidecar_identity,
             ) = serialized_candidate_payload(
-                spec,
-                shape,
-                qname=name,
+                spec, shape, qname=tensor_name, structure=structure,
             )
             s.setdefault("_memory_bytes_by_format", {})[spec.name] = memory_bytes
             if serialized_identity is not None:

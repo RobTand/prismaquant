@@ -8,10 +8,9 @@ from typing import TYPE_CHECKING, TypedDict
 from . import format_registry as fr
 from .allocator_candidates import (
     expand_fused_sibling_assignment, expand_packed_group_assignment,
-    serialized_candidate_payload,
 )
 from .allocator_solver import _shape_from_stats, promote_serving_units
-from .footprint import NVFP4_WEIGHT_ONLY_STATS_KEY, nvfp4_global_sidecar_bytes
+from .footprint import AssignmentByteAccount
 
 if TYPE_CHECKING:
     from .model_profiles import ModelProfile
@@ -119,48 +118,25 @@ class AssignmentSpace:
         """Exact assignment-scope tensor payload.
 
         Candidate memory remains the additive DP proposal cost.  This function
-        is the exact filter/reporting path: NVFP4 global scale tensors are
-        included.
+        includes the global scale tensors for the expanded assignment.
         """
         total = 0.0
         params = 0
+        account = AssignmentByteAccount()
         missing: list[str] = []
-        for name, fmt in assignment.items():
-            entry = self.stats_for(name)
-            if not isinstance(entry, dict):
-                missing.append(name)
-                continue
-            params += int(entry.get("n_params", 0) or 0)
-            # Super-items (packed groups, fused siblings) carry exact
-            # per-format byte sums; their stats entries have no single
-            # (out, in) shape, so the shape fallback is only for plain rows.
-            memory_map = entry.get("_memory_bytes_by_format")
-            if isinstance(memory_map, dict) and fmt in memory_map:
-                total += 8.0 * memory_map[fmt]
-                if fmt == "NVFP4":
-                    total += 8.0 * nvfp4_global_sidecar_bytes(
-                        name,
-                        _shape_from_stats(entry),
-                        weight_only=bool(
-                            entry.get(NVFP4_WEIGHT_ONLY_STATS_KEY, False)
-                        ),
-                    )
-                continue
-            shape = _shape_from_stats(entry)
-            payload_bytes, _identity, _sidecar_identity = serialized_candidate_payload(
-                fr.get_format(fmt),
-                shape,
-                qname=name,
-            )
-            total += 8.0 * payload_bytes
-            if fmt == "NVFP4":
-                total += 8.0 * nvfp4_global_sidecar_bytes(
-                    name,
-                    shape,
-                    weight_only=bool(
-                        entry.get(NVFP4_WEIGHT_ONLY_STATS_KEY, False)
-                    ),
-                )
+        for unit, choice in assignment.items():
+            entry = self.stats_for(unit)
+            # A fused or packed Tessera choice can name several scale owners.
+            members = (self.unit_members(unit, choice)
+                       if entry and (entry.get("_packed_group_members") or entry.get("_fused_siblings"))
+                       and fr.format_family_of(choice) else {unit: choice})
+            for name, fmt in members.items():
+                row = entry if name == unit else self.stats_for(name)
+                if row is None:
+                    missing.append(name)
+                    continue
+                params += int(row.get("n_params", 0) or 0)
+                total += 8.0 * account.unit_bytes(fmt, name, row, _shape_from_stats(row))
         if missing and require_all_stats:
             raise AssertionError(
                 "exact assignment payload has no shape/stats for "
