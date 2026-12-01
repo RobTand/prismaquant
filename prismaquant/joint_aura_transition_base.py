@@ -32,7 +32,7 @@ def _require(ok, message):
 VERIFIERS = {}
 
 
-def require_verified_transition(value, **kwargs):
+def verify_issued_transition(value, **kwargs):
     verify = VERIFIERS.get(type(value))
     _require(verify is not None, "transition must be issued by the verified receipt loader")
     return verify(value, **kwargs)
