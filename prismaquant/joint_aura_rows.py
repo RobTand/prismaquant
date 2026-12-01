@@ -615,9 +615,31 @@ def make_joint_aura_entry(*, operator_identity, probe_identity, signed_component
     return row
 
 
+#: Probe coordinates, draw, token selection, noise layout and KL units are
+#: mathematical data contracts. Only the producer/arithmetic/source remainder
+#: is recorded-versus-running provenance (D32); unknown fields fail closed.
+PROBE_IDENTITY_SEAL_FIELDS = frozenset({
+    'producer_source_sha256', 'arithmetic', 'source_model', 'source_execution'})
+
+
+def probe_identity_walls_differ(left, right) -> bool:
+    """Whether two rows describe different vectors, tokens or mathematical units."""
+    if not isinstance(left, Mapping) or not isinstance(right, Mapping):
+        return left != right
+    left_math = {name: left[name] for name in left if name not in PROBE_IDENTITY_SEAL_FIELDS}
+    right_math = {name: right[name] for name in right if name not in PROBE_IDENTITY_SEAL_FIELDS}
+    return DIRECT_ASCII_STRICT.sha256(left_math) != DIRECT_ASCII_STRICT.sha256(right_math)
+
+
+def probe_identity_seals(identity) -> dict:
+    """Only the D32 source/producer/arithmetic provenance remainder."""
+    if not isinstance(identity, Mapping):
+        return {}
+    return {name: identity.get(name) for name in sorted(PROBE_IDENTITY_SEAL_FIELDS)}
+
+
 def require_probe_alignment(left: Mapping, right: Mapping, *, where: str, message: str) -> None:
     """Separate usable sample dimensions from recorded probe metadata (D32)."""
-    from .cost_currency import probe_identity_seals, probe_identity_walls_differ
     if (joint_identity_sha256(left['probe_ids']) != joint_identity_sha256(right['probe_ids'])
             or probe_identity_walls_differ(left['probe_identity'], right['probe_identity'])):
         raise ValueError(message)

@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
-from .digests import DIRECT_ASCII_STRICT
+from .joint_aura_rows import probe_identity_walls_differ
 
 #: COST_MODE -> the objective currency the run's DP ranks in, read off the
 #: COST_RENDER x COST_OBJECTIVE decomposition `run-pipeline.sh` resolves
@@ -50,31 +50,6 @@ COST_MODE_OBJECTIVE_CURRENCY = {
 
 class CostCurrencyError(RuntimeError):
     """A cost table cannot be ranked in this run's objective currency."""
-
-
-#: Probe coordinates, draw, token selection, noise layout and KL units are
-#: mathematical data contracts. Only the producer/arithmetic/source remainder
-#: is recorded-versus-running provenance (D32); unknown fields fail closed.
-PROBE_IDENTITY_SEAL_FIELDS = frozenset({
-    'producer_source_sha256', 'arithmetic', 'source_model', 'source_execution'})
-
-
-def probe_identity_walls_differ(left, right) -> bool:
-    """Whether two rows describe different vectors, tokens or mathematical units."""
-    if not isinstance(left, Mapping) or not isinstance(right, Mapping):
-        return left != right
-    left_math = {name: left[name] for name in left if name not in PROBE_IDENTITY_SEAL_FIELDS}
-    right_math = {name: right[name] for name in right if name not in PROBE_IDENTITY_SEAL_FIELDS}
-    return DIRECT_ASCII_STRICT.sha256(left_math) != DIRECT_ASCII_STRICT.sha256(right_math)
-
-
-def probe_identity_seals(identity) -> dict:
-    """Only the D32 source/producer/arithmetic provenance remainder."""
-    if not isinstance(identity, Mapping):
-        return {}
-    return {name: identity.get(name) for name in sorted(PROBE_IDENTITY_SEAL_FIELDS)}
-
-
 
 
 def first_joint_probe_identity(costs):

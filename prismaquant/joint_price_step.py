@@ -8,7 +8,7 @@ import re
 
 import torch
 
-from .cost_currency import probe_identity_seals, probe_identity_walls_differ
+from .joint_aura_rows import probe_identity_seals, probe_identity_walls_differ
 from .dev_mode import seal_check
 from .joint_eval_observation import observe_probe
 

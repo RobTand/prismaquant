@@ -637,7 +637,7 @@ def _pairs(prepared):
 def verify_catalog_pair(inputs):
     """Check a proposed overlay without issuing any capture-reuse authority."""
     from .joint_campaign_ledger import roster_digest
-    from .joint_layer_quanta import qname_layer
+    from .qname_layers import qname_layer
     from .production_weight_cache import ProductionWeightCache
     from .joint_head_walk_quanta import PREPARED_SCHEMA, RENDER_COMPARISON_BY_ORIGIN
 
@@ -841,7 +841,7 @@ def _check_capture(header, inputs, original):
     calibration = original["calibration_input"]
     _same(identity.get("calibration_sha256"), calibration["calibration_sha256"], "capture calibration")
     _same(identity.get("calibration_shape"), calibration["shape"], "capture calibration shape")
-    from .joint_layer_quanta import capture_roster_digest
+    from .joint_campaign_ledger import capture_roster_digest
     expected = capture_roster_digest(header, original["formats_by_qname"])
     _same(identity.get("unit_roster_sha256"), expected, "capture qname roster")
     plan = _json(inputs["original_plan"], "original plan")

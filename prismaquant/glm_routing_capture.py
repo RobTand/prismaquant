@@ -102,7 +102,7 @@ def capture_streamed_glm_routes(runner, calibration_ids, *, calibration,
         from .streamed_model_identity import build_streamed_model_identity
         from .joint_aura import source_execution_identity
         from .source_generation import _control, original_source_runtime, validate_original_source_runtime
-        from .tessera_calibration_cache import require_original_source_authority
+        from .source_generation import require_original_source_authority
 
         if source_acquisition is not None:
             raise ValueError("original and legacy DEV/cache acquisition are mutually exclusive")

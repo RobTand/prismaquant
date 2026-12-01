@@ -200,7 +200,7 @@ _PROBE_IDENTITY = {
     ('arithmetic', {'dtype': 'torch.bfloat16', 'execution_partition': {'rows': 4}}, False),
 ])
 def test_row_mathematics_is_separate_from_provenance(field, value, wall):
-    from prismaquant.cost_currency import probe_identity_walls_differ
+    from prismaquant.joint_aura_rows import probe_identity_walls_differ
     assert probe_identity_walls_differ(_PROBE_IDENTITY, {**_PROBE_IDENTITY, field: value}) is wall
 
 

@@ -468,7 +468,7 @@ def build_source_checkpoint_identity(
     if source_authentication is not None:
         if digest_cache_path is not None or streamed_identity_cache_path is not None or extra_shard_paths:
             raise RuntimeError('original checkpoint identity accepts no stat cache or extra roster')
-        from .source_generation import original_checkpoint_description
+        from .tessera_calibration_cache import original_checkpoint_description
 
         descriptor = original_checkpoint_description(source_model, source_authentication)
         shards = [{key: row[key] for key in ('name', 'size', 'sha256')}
@@ -942,7 +942,7 @@ def _original_streamed_identity(runner, source_model, config_dict, mapping, owne
     context = runner.context
     if context.source_snapshot_only or context.source_scope is not None:
         raise RuntimeError('original identity requires a complete body resolution')
-    from .source_generation import original_checkpoint_description
+    from .tessera_calibration_cache import original_checkpoint_description
 
     descriptor = original_checkpoint_description(source_model, owner)
     original = descriptor['config']

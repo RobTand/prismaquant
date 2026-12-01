@@ -1187,7 +1187,7 @@ def run_adjoint_capture_core(
             validate_original_source_runtime,
         )
         from .stage_a_selected_row_diagnostic import load_original_diagnostic_issued_context
-        from .tessera_calibration_cache import require_original_source_authority
+        from .source_generation import require_original_source_authority
 
         required = {"authority_input", "plan_input", "session_preparation_input"}
         if (not isinstance(original_diagnostic_context, dict)
@@ -2467,7 +2467,7 @@ def run_original_diagnostic_capture(authority_input, plan_input, session_prepara
         validate_original_source_runtime,
     )
     from .stage_a_selected_row_diagnostic import load_original_diagnostic_issued_context
-    from .tessera_calibration_cache import require_original_source_authority
+    from .source_generation import require_original_source_authority
 
     owner = source_authentication
     require_diagnostic_original_owner(owner, device="cuda")
