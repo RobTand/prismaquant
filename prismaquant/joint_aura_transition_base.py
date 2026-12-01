@@ -28,6 +28,16 @@ def _require(ok, message):
         raise ValueError(f"joint source transition: {message}")
 
 
+#: Each verified transition type, mapped by its own module to that module's verifier.
+VERIFIERS = {}
+
+
+def require_verified_transition(value, **kwargs):
+    verify = VERIFIERS.get(type(value))
+    _require(verify is not None, "transition must be issued by the verified receipt loader")
+    return verify(value, **kwargs)
+
+
 def _bound(record, label):
     _require(isinstance(record, dict) and set(record) == {"path", "sha256"},
              f"{label} requires independently bound path/SHA256")

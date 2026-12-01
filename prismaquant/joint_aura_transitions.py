@@ -26,8 +26,6 @@ from .digests import bytes_sha256hex
 from .joint_aura_transition_base import _require
 
 _LOADERS = {_resume.VERSION: _resume, _run.VERSION: _run, _budget.VERSION: _budget}
-_VERIFIED = ((_resume.VerifiedTransition, _resume), (_run.VerifiedRunTransition, _run),
-             (_budget.VerifiedRetainedBudgetTransition, _budget))
 #: The plan digest each admitted transition requires of the prepared record.
 #: One entry per verified capability type, stated rather than derived.
 _PREPARED_PLAN = {
@@ -56,13 +54,6 @@ def receipt_version(bound_receipt):
 
 def load_transition(bound_receipt, **kwargs):
     return _LOADERS[receipt_version(bound_receipt)].load_transition(bound_receipt, **kwargs)
-
-
-def require_verified_transition(value, **kwargs):
-    for verified_type, module in _VERIFIED:
-        if type(value) is verified_type:
-            return module.require_verified_transition(value, **kwargs)
-    _require(False, "transition must be issued by the verified receipt loader")
 
 
 def transition_prepared_plan_sha256(value, *, plan_sha256):

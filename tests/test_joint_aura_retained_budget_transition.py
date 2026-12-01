@@ -13,6 +13,7 @@ from prismaquant import joint_aura_retained_budget_transition as transition
 from prismaquant.digests import DIRECT_UTF8_STRICT, file_sha256hex
 from prismaquant import joint_aura_run_transition as run_transition
 from prismaquant import joint_aura_source_transition as resume_transition
+from prismaquant import joint_aura_transition_base as transition_base
 from prismaquant import joint_aura_transitions as transitions
 from prismaquant.production_weight_cache import _production_cache_source_sha256
 from test_joint_aura_streamed import _fixture, _run
@@ -342,7 +343,7 @@ def test_every_other_transition_binds_the_running_plan(sealed):
     cap = sealed["load"]()
     assert transitions.transition_prepared_plan_sha256(cap, plan_sha256="z" * 64) == \
         sealed["prepared_plan"]["sha256"]
-    for verified_type, _ in transitions._VERIFIED:
+    for verified_type in transition_base.VERIFIERS:
         assert verified_type in transitions._PREPARED_PLAN
     other = run_transition.VerifiedRunTransition(b"{}", "p", "s", "d", "c")
     assert transitions.transition_prepared_plan_sha256(other, plan_sha256="z" * 64) == "z" * 64
