@@ -716,7 +716,7 @@ def _reader_rule(entry: Mapping, table: dict) -> Mapping | range:
             raise RungAllowabilityError(f"{family}: measured native TCQ geometry required for every class")
         bounds, step = entry.get("reader_rate_range_q256"), entry.get("reader_rate_step_q256")
         if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
-                or any(type(q) is not int for q in bounds) or bounds[0] > bounds[1]
+                or any(type(q) is not int for q in bounds) or bounds[0] < 1 or bounds[0] > bounds[1]
                 or type(step) is not int or step <= 0):
             raise RungAllowabilityError(f"{family}: valid published reader rate grid required")
         rungs = range(bounds[0], bounds[1] + 1, step)

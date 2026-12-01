@@ -3024,11 +3024,13 @@ An unresolved explicit scope waits. It never becomes an unscoped allowance.
 
 The producer owns geometry classification and the performance menu.
 An explicit v11 allowable-rung rule takes precedence. Without that rule,
-T4 requires v3 native-TCQ geometry and the published reader grid step.
-Each research candidate must match its own priced wire and a measured cell.
-The pinned producer admits dense and routed native span-2 TCQ at R896 for
-the approved build and scope. R768 waits. The served WINDOW L14 wire needs
-its own evidence. Export and serving retain their independent gates.
+T4 requires v3 native-TCQ geometry; the published WINDOW L14 reader grid
+(`reader_rate_range_q256` / `reader_rate_step_q256`) only narrows TCQ
+admission. Each research candidate must match its own priced wire and a
+measured cell. The pinned producer admits dense and routed native span-2
+TCQ at R896 for the approved build and scope. R768 waits. Its missing
+half-bit coverage remains missing. The served WINDOW L14 wire needs its
+own evidence. Export and serving retain their independent gates.
 T8 R1280 remains a quality anchor only.
 
 Qualified neighbouring whole anchors supply the producer's linear chord.
