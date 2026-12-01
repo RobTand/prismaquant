@@ -66,23 +66,12 @@ def _session(tmp_path, *files, extra=(), environ=None):
         output, _ = proc.communicate()
         pytest.fail(f"the sample session ran past 900 s:\n{output[-4000:]}")
     outcomes = {}
-    cases = list(ET.parse(junit).getroot().iter("testcase")) if junit.exists() else []
-    for case in cases:
-        name = case.get("name")
-        failure = case.find("failure")
-        if failure is None:
-            failure = case.find("error")
-        skipped = case.find("skipped")
-        if failure is not None:
-            outcomes[name] = ("failed", (failure.get("message") or "")
-                              + (failure.text or ""))
-        elif skipped is not None:
-            kind = ("xfailed" if skipped.get("type") == "pytest.xfail"
-                    else "skipped")
-            outcomes[name] = (kind, (skipped.get("message") or "")
-                              + (skipped.text or ""))
-        else:
-            outcomes[name] = ("passed", "")
+    for case in ET.parse(junit).getroot().iter("testcase") if junit.exists() else ():
+        failure = next((child for child in case if child.tag in ("failure", "error")), None)
+        result = failure if failure is not None else case.find("skipped")
+        kind = ("passed" if result is None else "failed" if result is failure
+                else "xfailed" if result.get("type") == "pytest.xfail" else "skipped")
+        outcomes[case.get("name")] = (kind, "" if result is None else (result.get("message") or "") + (result.text or ""))
     return proc, output, outcomes, out
 
 
