@@ -68,15 +68,45 @@ def test_package_source_routes_owner(tmp_path, monkeypatch, payload, default_roo
     assert batches == [rows]
 
 
-def test_package_source_preserves_followed_file_symlink(tmp_path, monkeypatch):
-    root, rows = _fixture(tmp_path, b"binary")
+def test_package_walk_matches_original_paths_and_digests(tmp_path, monkeypatch):
+    root, _ = _fixture(tmp_path, b"binary")
     outside = tmp_path / "external.bin"
     outside.write_bytes(b"external target\x00\xff")
-    (root / "alias.dat").symlink_to(outside)
-    rows = sorted([*rows, ("alias.dat", outside.read_bytes())], key=lambda row: Path(row[0]))
-    batches = _spy(monkeypatch)
-    assert cache._production_cache_source_sha256(root) == _legacy(rows)
-    assert batches == [rows]
+    (root / "model.link").symlink_to(outside)
+    (root / "dir.link").symlink_to(root / "model")
+    (root / "broken.link").symlink_to(root / "missing")
+    # model/profile.json sorts before model.link only in path-component order.
+    paths = sorted(p for p in root.rglob("*") if p.is_file()
+                   and "__pycache__" not in p.relative_to(root).parts and p.suffix not in {".pyc", ".pyo"})
+    rows = [(p.relative_to(root).as_posix(), p.read_bytes()) for p in paths]
+    scandir = os.scandir
+
+    def scan(path):
+        assert "__pycache__" not in Path(path).parts
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scan)
+    assert cache._production_cache_files(root) == [
+        (p, p.relative_to(root).as_posix()) for p in paths
+    ]
+    assert aura_provenance._production_cache_source_profile(root) == (
+        _legacy(rows), {name: hashlib.sha256(data).hexdigest() for name, data in rows})
+
+
+def test_package_walk_refuses_unreadable_subdirectory(tmp_path, monkeypatch):
+    root, _ = _fixture(tmp_path, b"binary")
+    blocked = root / "model"
+    scandir = os.scandir
+
+    def failing_scan(path):
+        if Path(path) == blocked:
+            raise PermissionError("synthetic unreadable directory")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", failing_scan)
+    with pytest.raises(RuntimeError, match="production source identity cannot walk package root") as error:
+        cache._production_cache_source_sha256(root)
+    assert isinstance(error.value.__cause__, PermissionError)
 
 
 @pytest.mark.parametrize("missing", (False, True))

@@ -1152,15 +1152,11 @@ def _validated_assignment(rows: Mapping, objective: str) -> dict:
     if any(not isinstance(name, str) or not name for name in rows):
         raise ValueError("joint AURA assignment requires named units")
     ordered = {name: rows[name] for name in sorted(rows)}
-    reference = None
-    for name, row in ordered.items():
-        if not isinstance(row, Mapping) or not joint_aura_rows.validate_joint_aura_entry(row):
-            raise ValueError("joint AURA assignment requires complete joint rows")
+    reference = next(iter(ordered.values()))
+    for name, row in joint_aura_rows.validated_assignment_rows(ordered):
         if row["joint_operator_identity"]["qname"] != name:
             raise ValueError(f"joint AURA assignment operator coordinate mismatch: {name}")
-        if reference is None:
-            reference = row
-        else:
+        if row is not reference:
             joint_aura_rows.require_probe_alignment(row, reference, where=f'assignment {name}',
                 message='joint AURA assignment probe alignment mismatch')
     return ordered

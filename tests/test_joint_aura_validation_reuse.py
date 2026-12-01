@@ -1,34 +1,53 @@
 """Allocator metadata reuse must preserve mutation and digest rejection."""
 from prismaquant import joint_aura_rows
 import copy
+from unittest.mock import patch
 
 import pytest
 
 from prismaquant import joint_aura as joint
-from test_joint_aura_assignment_diagnostics import _row, UNIT_A
+from test_joint_aura_assignment_diagnostics import _row, UNIT_A, UNIT_B
 
 
 def _prepare(row):
-    payload = {"costs": {UNIT_A: {"FP8_E4M3": row}}}
-    joint_aura_rows.prepare_joint_aura_identities(payload)
+    joint_aura_rows.prepare_joint_aura_identities({"costs": {UNIT_A: {"FP8_E4M3": row}}})
     return row
 
 
-def test_shared_identity_validated_once_and_detached(monkeypatch):
-    from prismaquant import streamed_model_identity as cost_streaming_identity
+def _source_validations():
+    from prismaquant import streamed_model_identity as source
+    return patch.object(source, "validate_streamed_model_identity", wraps=source.validate_streamed_model_identity)
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_assignment_checks_equal_probes_once_and_keeps_caller_dicts(shared):
+    a, b = _row(UNIT_A, [1, 2, 3]), _row(UNIT_B, [3, 2, 1])
+    if shared:
+        b["probe_identity"] = a["probe_identity"]
+    probe = b["probe_identity"]
+    rows = {UNIT_A: a, UNIT_B: b}
+    with _source_validations() as validate:
+        assert joint.assignment_probe_summary(rows)["per_probe"] == [5, 4, 5]
+        validate.assert_called_once_with(probe["source_model"], where="joint AURA row")
+    assert b["probe_identity"] is probe and type(probe) is dict
+    validating = joint_aura_rows.validated_assignment_rows(rows)
+    assert next(validating) == (UNIT_A, a)
+    probe["source_model"]["shards"] = tuple(probe["source_model"]["shards"])
+    with pytest.raises(ValueError, match="source shard|probe identity"):
+        list(validating)
+    with pytest.raises(ValueError, match="source shard"):
+        joint.assignment_probe_summary(rows)
+
+
+def test_shared_identity_validated_once_and_detached():
     row = _row(UNIT_A, [1, 2, 3])
     original = row["probe_identity"]
     other = dict(row)
-    calls = []
-    validate = cost_streaming_identity.validate_streamed_model_identity
-    def counted(*args, **kwargs):
-        calls.append(1)
-        return validate(*args, **kwargs)
-    monkeypatch.setattr(cost_streaming_identity, "validate_streamed_model_identity", counted)
-    joint_aura_rows.prepare_joint_aura_identities({"costs": {UNIT_A: {"a": row, "b": other}}})
-    for entry in (row, other, row):
-        assert joint_aura_rows.validate_joint_aura_entry(entry)
-    assert len(calls) == 1
+    with _source_validations() as validate:
+        joint_aura_rows.prepare_joint_aura_identities({"costs": {UNIT_A: {"a": row, "b": other}}})
+        for entry in (row, other, row):
+            assert joint_aura_rows.validate_joint_aura_entry(entry)
+        validate.assert_called_once_with(original["source_model"], where="joint AURA row")
     assert row["probe_identity"] is other["probe_identity"]
     original["source_model"]["shards"][0]["sha256"] = "f" * 64
     assert joint_aura_rows.validate_joint_aura_entry(row)
