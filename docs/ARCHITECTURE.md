@@ -27331,19 +27331,24 @@ Rows are written in the codebase's own currency: `output_mse` and **no**
 both fields — which the first version of this stage did — prices a Tessera rung
 `h_trace/2` times low against every other format on the menu; a test now pins it.
 Interpolated rows enter the `cost_entry_is_band_interpolated` branch and use
-their own output-space fit. In `allocator_candidates.py`, `build_candidates`
-calls `drop_census_interpolated_within_loo` before `reduce_continuous_menu`.
-The guard drops an interpolated candidate if a measured candidate on the same
-unit uses no more bytes and satisfies
+their own output-space fit. Their interpolated-rung guard is wired as
+`drop_census_interpolated_within_loo` (the CB-ladder guard remains uncalled);
+`build_candidates` runs it immediately before `reduce_continuous_menu`, on
+every unit, deferred group members included. The guard drops an interpolated
+candidate if a measured candidate on the same unit uses no more bytes and
+satisfies
 `|log2(dloss_other / dloss_cand)| <= leave_one_anchor_out[unit][family].max_abs_log2_error`.
-The band uses the measured error. It can be narrower than `--loo-gate`.
+The band uses the measured error, which can be narrower than `--loo-gate`.
 Each member of a fused or packed group must have the same measured replacement
 format because group aggregation intersects member menus by name.
-With `preserve_runtime_frontier=True`, the guard keeps every candidate for
-whole-operator timing. Both modes require a LOO table for interpolated cost
-rows and a finite, non-negative band for each interpolated candidate.
-The menu report records `census_loo_band_dropped` and `census_loo_band`.
-`tests/test_interpolated_output_mse_pricing.py` checks the guard.
+With `preserve_runtime_frontier=True` (measured-runtime / PACT runs only;
+baseline-only runs defer `reduce_continuous_menu` via `defer_menu_reduction`
+and still run this guard), the guard keeps every candidate for whole-operator
+timing. Both modes fail closed without a LOO table for interpolated cost rows
+or a finite, non-negative band for each interpolated candidate, print a
+`[alloc] census LOO band guard:` line when interpolated rows are present, and
+record `census_loo_band_dropped` and `census_loo_band` in the menu report.
+Gate: `tests/test_interpolated_output_mse_pricing.py`.
 
 **Reducing the menu for the DP, and reporting which reduction did it**
 (`allocator_candidates.reduce_continuous_menu`). Two reductions, kept separate

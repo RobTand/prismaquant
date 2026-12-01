@@ -665,9 +665,7 @@ def drop_census_interpolated_within_loo(
                 "table: the interpolation error that bounds these predictions "
                 "is unknown, so they cannot be told apart from measured rungs. "
                 "Use the campaign merge's cost.pkl, which writes the table.")
-        if not preserve_runtime_frontier:
-            return candidates
-        loo = {}
+        return candidates
     if not isinstance(loo, Mapping):
         raise CensusLooBandError(
             f"leave_one_anchor_out must be a mapping, got {type(loo).__name__}")
@@ -706,12 +704,20 @@ def drop_census_interpolated_within_loo(
             "interpolation error a prediction cannot be told apart from a "
             "measured rung; refusing rather than letting it compete on noise.")
     if preserve_runtime_frontier:
+        if interpolated:
+            print(
+                f"[alloc] census LOO band guard: preserved all {interpolated} "
+                "interpolated Tessera candidate(s) (preserve_runtime_frontier=True); "
+                "LOO bands validated",
+                flush=True,
+            )
         if report is not None:
             report["census_loo_band_dropped"] = 0
             report["census_loo_band"] = {
                 "dropped": 0,
-                "interpolated": interpolated,
+                "interpolated_candidates": interpolated,
                 "kept_by_group_conjunction": 0,
+                "band": "leave_one_anchor_out[unit][family].max_abs_log2_error",
                 "per_unit": {},
                 "runtime_frontier_preserved": True,
                 "skipped": "preserve_runtime_frontier",

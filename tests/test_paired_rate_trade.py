@@ -795,3 +795,56 @@ def test_unattributable_baseline_member_keeps_fold_composites():
     refused = report["__paired_trades__"]
     assert sum(1 for trade in refused.values() if trade["refused"]) == 3
     assert refused[options[0].fmt]["predicted_dloss"] == options[0].predicted_dloss
+
+
+def test_real_cli_baseline_only_run_still_runs_census_loo_guard(tmp_path, monkeypatch):
+    """A --cost-baseline-assignment run without a runtime table still runs the LOO guard (#5499)."""
+    import json
+    from prismaquant import allocator
+    from prismaquant.layer_config import load_assignment
+    from test_allocator_measured_runtime_cli import _main_fixture, admit_synthetic_table
+
+    admit_synthetic_table(monkeypatch)
+    name, full_argv = _main_fixture(tmp_path, menu={LOW: (0.5, 1), HIGH: (8.5, 2)})
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps({name: HIGH}))
+    monkeypatch.setenv("PRISMAQUANT_COST_UCB_Z", "0")
+
+    guard_calls: list[dict] = []
+    real_guard = ac.drop_census_interpolated_within_loo
+
+    def spy_guard(cands, costs, loo, **kwargs):
+        guard_calls.append(dict(kwargs))
+        return real_guard(cands, costs, loo, **kwargs)
+
+    reduce_calls: list[dict] = []
+    real_reduce = ac.reduce_continuous_menu
+
+    def spy_reduce(cands, stats, **kwargs):
+        reduce_calls.append(dict(kwargs))
+        return real_reduce(cands, stats, **kwargs)
+
+    monkeypatch.setattr(ac, "drop_census_interpolated_within_loo", spy_guard)
+    monkeypatch.setattr(ac, "reduce_continuous_menu", spy_reduce)
+    monkeypatch.setattr(allocator, "reduce_continuous_menu", spy_reduce)
+
+    # Baseline-only (no runtime table): census LOO guard stays active while
+    # build_candidates defers continuous-menu reduction until post-reprice.
+    baseline_only_argv = full_argv[1:full_argv.index("--measured-runtime-table")]
+    allocator.main([*baseline_only_argv, "--cost-baseline-assignment", str(baseline)])
+    assert load_assignment(tmp_path / "layer.json") == {name: LOW}
+    assert len(guard_calls) == 1
+    assert guard_calls[0]["preserve_runtime_frontier"] is False
+    assert reduce_calls[0]["preserve_runtime_frontier"] is False
+    assert frozenset(reduce_calls[0]["defer_reduction"]) == frozenset({name})
+    assert reduce_calls[1].get("preserve_runtime_frontier", False) is False
+
+    # Contrast: with --measured-runtime-table, preserve_runtime_frontier is True.
+    guard_calls.clear()
+    reduce_calls.clear()
+    (tmp_path / "layer.json").unlink()
+    allocator.main([*full_argv[1:], "--cost-baseline-assignment", str(baseline)])
+    assert load_assignment(tmp_path / "layer.json") == {name: LOW}
+    assert len(guard_calls) == 1
+    assert guard_calls[0]["preserve_runtime_frontier"] is True
+    assert reduce_calls[0]["preserve_runtime_frontier"] is True
