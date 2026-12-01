@@ -13,6 +13,8 @@ import pytest
 from tools.generate_transition_rewrites import _hunks, _package_digest, main
 
 ROOT = Path(__file__).resolve().parents[1]
+# The ``hashlib:...::_package_digest`` and ``transition_rewrites_cli`` keys in
+# this fixture are hand-maintained census entries rather than GoldenTable rows.
 FROZEN = json.loads((ROOT / "tests/fixtures/digest_profiles_1301_files.json").read_text(encoding="utf-8"))
 
 
@@ -121,6 +123,32 @@ def test_package_digest_matches_the_frozen_rows(monkeypatch):
                 assert {"returned": repr(_package_digest(files))} == expected, case
                 frame = b"".join(call.args[0] for call in recording.update.call_args_list)
                 assert frame.hex() == row["frame_hex"], case
+
+
+def test_package_digest_delegates_to_length_framed_owner(monkeypatch):
+    import tools.generate_transition_rewrites as generator
+
+    owner_cls = generator.LengthFramedSourceSha256
+    recorded: list[tuple[str, bytes]] = []
+    owner_digests: list[str] = []
+
+    class _OwnerSpy:
+        def __init__(self) -> None:
+            self._inner = owner_cls()
+
+        def update(self, name: str, payload: bytes) -> None:
+            recorded.append((name, payload))
+            self._inner.update(name, payload)
+
+        def hexdigest(self) -> str:
+            digest = self._inner.hexdigest()
+            owner_digests.append(digest)
+            return digest
+
+    monkeypatch.setattr(generator, "LengthFramedSourceSha256", _OwnerSpy)
+    got = _package_digest({"a.py": b"1", "a/b.py": b"2"})
+    assert recorded == [("a/b.py", b"2"), ("a.py", b"1")]
+    assert owner_digests == [got]
 
 
 def test_each_hunk_is_unique_in_both_files():

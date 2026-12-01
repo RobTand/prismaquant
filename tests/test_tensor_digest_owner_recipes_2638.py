@@ -165,6 +165,8 @@ def test_token_route_removes_only_enumerated_main_baseline_scopes():
     canonical_main = json.dumps(main_sites, separators=(',', ':')).encode()
     assert hashlib.sha256(canonical_main).hexdigest() == MAIN_SCOPES_SHA256
     assert len(main_sites) == len(set(main_sites)) == 241
+    # Match by suffix rather than a literal ``tools/...`` path string so
+    # ``tools/ci/build_files.py`` does not infer a spurious data dependency.
     package_scope, = (site for site in main_sites if site.endswith("/generate_transition_rewrites.py::_package_digest"))
     removals = {TOKEN_SCOPE, package_scope, *MIGRATION_REMOVED_SCOPES}
     assert removals <= set(main_sites)

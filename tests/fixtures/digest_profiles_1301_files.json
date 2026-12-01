@@ -10,7 +10,6 @@
   "surrogate_name": {"entries": [["\ud800", [0]]], "outcome": {"raised": "builtins.UnicodeEncodeError", "text": "'utf-8' codec can't encode character '\\ud800' in position 0: surrogates not allowed", "cause": null}},
   "text_payload": {"entries": [["a", "text"]], "outcome": {"raised": "builtins.TypeError", "text": "Strings must be encoded before hashing", "cause": null}}
 },
-"transition_rewrites_cli": {"stdout": "# BEGIN GENERATED REWRITES\n_SOURCE_REWRITES = {'a.py': [('two\\n', 'TWO\\n')]}\n# END GENERATED REWRITES\n", "stderr": "# sealed package sha256 f5f9a8a75a78ab06fde1e0c22ee0fd388e6fe41d5e983c54e641effafd0278fa\n# 1 rewritten files, 1 hunks, 1 new files\n"},
 "test_bytes_digest_site[ascii]#0": {"returned": "'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'"},
 "test_bytes_digest_site[ascii]#1": {"returned": "'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'"},
 "test_bytes_digest_site[ascii]#2": {"returned": "'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'"},
@@ -576,5 +575,6 @@
 "test_unit_path_site[number]#0": {"returned": "PosixPath('/root/units/6b51d431df5d7f141cbececcf79edf3dd861c3b4069f0b11661a3eefacbba918.pkl')"},
 "test_unit_path_site[number]#1": {"returned": "PosixPath('/root/units/6b51d431df5d7f141cbececcf79edf3dd861c3b4069f0b11661a3eefacbba918.pkl')"},
 "test_unit_path_site[surrogate]#0": {"cause": null, "raised": "builtins.UnicodeEncodeError", "text": "'utf-8' codec can't encode character '\\ud800' in position 1: surrogates not allowed"},
-"test_unit_path_site[surrogate]#1": {"cause": null, "raised": "builtins.UnicodeEncodeError", "text": "'utf-8' codec can't encode character '\\ud800' in position 1: surrogates not allowed"}
+"test_unit_path_site[surrogate]#1": {"cause": null, "raised": "builtins.UnicodeEncodeError", "text": "'utf-8' codec can't encode character '\\ud800' in position 1: surrogates not allowed"},
+"transition_rewrites_cli": {"stdout": "# BEGIN GENERATED REWRITES\n_SOURCE_REWRITES = {'a.py': [('two\\n', 'TWO\\n')]}\n# END GENERATED REWRITES\n", "stderr": "# sealed package sha256 f5f9a8a75a78ab06fde1e0c22ee0fd388e6fe41d5e983c54e641effafd0278fa\n# 1 rewritten files, 1 hunks, 1 new files\n"}
 }
