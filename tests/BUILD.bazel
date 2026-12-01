@@ -30238,6 +30238,23 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_tp2_full_model_eager_smoke_manifest_2982_lib",
+    srcs = [
+        "test_tp2_full_model_eager_smoke_manifest_2982.py",
+    ],
+    data = [
+        "//:files",
+        "//tools/bazel:files",
+        ":files",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "test_tessera_lane_requires_lib",
     srcs = [
         "test_tessera_lane_requires.py",
@@ -47593,6 +47610,20 @@ pq_py_test(
     name = "test_stage_identity_digest_routing_1858",
     path = "tests/test_stage_identity_digest_routing_1858.py",
     library = ":test_stage_identity_digest_routing_1858_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_tp2_full_model_eager_smoke_manifest_2982",
+    path = "tests/test_tp2_full_model_eager_smoke_manifest_2982.py",
+    library = ":test_tp2_full_model_eager_smoke_manifest_2982_lib",
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",

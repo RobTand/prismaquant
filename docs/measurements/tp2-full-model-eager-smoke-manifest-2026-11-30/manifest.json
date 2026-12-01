@@ -1,0 +1,42 @@
+{
+  "schema": "prismaquant.tp2_full_model_eager_smoke_manifest.v1",
+  "complete": false,
+  "evidence": {
+    "w1_frozen_allocation": {"unmeasured": "The search did not verify W1's frozen allocation."},
+    "w1_frozen_artifacts": {"unmeasured": "The search did not verify W1's frozen artifacts."},
+    "w2_exact_candidate": {"unmeasured": "The search did not verify W2's exact candidate."},
+    "full_checkpoint": {"unmeasured": "No verified source identifies the full checkpoint."},
+    "per_layer_census": {"unmeasured": "No verified source lists all layers in the checkpoint."},
+    "assignment": {"unmeasured": "No verified source gives the assignment digest."},
+    "encoded_artifacts": {"unmeasured": "No verified source gives the encoded-artifact digests."},
+    "rank0_native_launch": {"unmeasured": "The search did not verify a native launch for rank 0."},
+    "rank0_native_completion": {"unmeasured": "The search did not verify native completion for rank 0."},
+    "rank0_configuration": {"unmeasured": "No verified source gives the configuration of rank 0."},
+    "rank1_native_launch": {"unmeasured": "The search did not verify a native launch for rank 1."},
+    "rank1_native_completion": {"unmeasured": "The search did not verify native completion for rank 1."},
+    "rank1_configuration": {"unmeasured": "No verified source gives the configuration of rank 1."},
+    "actual_reduction_fabric": {"unmeasured": "No verified source identifies the fabric that the run used."},
+    "actual_kv_topology": {"unmeasured": "No verified source gives the actual KV-head topology."},
+    "kv_replication": {"unmeasured": "The actual topology is unknown. KV replication applicability is open."}
+  },
+  "raw_logs": {
+    "rank0": {"unmeasured": "The search did not verify a raw rank 0 log."},
+    "rank1": {"unmeasured": "The search did not verify a raw rank 1 log."},
+    "eager_decode": {"unmeasured": "The search did not verify a raw eager decode smoke log."},
+    "eager_batch": {"unmeasured": "The search did not verify a raw eager batch smoke log."}
+  },
+  "smoke": {
+    "eager_decode": {
+      "status": "not_recorded",
+      "receipt": null,
+      "control": null,
+      "unmeasured": "No verified receipt gives the eager decode cell, rung, shape, regime or residency."
+    },
+    "eager_batch": {
+      "status": "not_recorded",
+      "receipt": null,
+      "control": null,
+      "unmeasured": "No verified receipt gives the eager batch cell, rung, shape, regime or residency."
+    }
+  }
+}
