@@ -297,8 +297,11 @@ partition by the full selected-token count. Compare partitioned execution with
 an explicit full-size positive microbatch reference using that same layout;
 zero is the legacy layout and its finite probe samples differ.
 
-A logical Linear's weight, activation and mixed residuals sum while signed
-across repeated invocations and every calibration partition before squaring.
+By default, a logical Linear's weight, activation and mixed residuals sum while
+signed across repeated invocations and every calibration partition before squaring.
+Opt-in per-sequence pricing sums repeated invocations within each whole sequence,
+then squares and sums over sequences. Multi-sequence prices require independent
+global-row probes and one complete sequence per block.
 Gradient norm and column-energy diagnostics also square only after the complete
 probe gradient is accumulated. Batch size is part of the existing probe
 arithmetic identity as well as execution provenance and checkpoint identity.

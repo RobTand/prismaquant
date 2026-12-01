@@ -823,3 +823,108 @@ def test_sequence_attribution_refuses_an_invalid_relative_gate_without_changes()
             joint.normalize_sequence_attribution(config)
         assert str(exc.value) == "sequence_attribution gate_relative must be a fraction in (0, 1)"
         assert config == before
+
+
+def _sequence_row(draws=((2, -2), (0, 2)), *, unit=UNIT_A, fmt="NVFP4A16"):
+    totals = [sum(draw) for draw in draws]
+    row = _row(unit, totals, fmt=fmt)
+    probe, operator = row["probe_identity"], row["joint_operator_identity"]
+    probe["arithmetic"]["aggregation"] = joint_aura_rows.PER_SEQUENCE
+    probe.update(calibration_shape=[2, 4], token_scope="all", noise_layout={
+        "schema": "prismaquant.kl_fisher.global_row.v1", "global_rows": 2, "sequence_length": 4,
+        "selected_tokens_per_row": 4, "token_scope": "all", "global_token_count": 8, "vocab_size": 23})
+    operator["probe_identity_sha256"] = joint_aura_rows.joint_identity_sha256(probe)
+    sidecar = _sidecar(_blocks((0, 1), (1, 1)),
+                       [[_comps(x, 0, 0) for x in draw] for draw in draws], totals)
+    return joint_aura_rows.make_joint_aura_entry(operator_identity=operator, probe_identity=probe,
+        signed_components=row["signed_components_per_probe"], sequence_attribution=sidecar)
+
+
+def test_two_sequence_prices_and_both_standard_errors():
+    other = "model.layers.1.proj"
+    a = _sequence_row()
+    b = _sequence_row(((1, -1), (0, 1)), fmt="INT8_W8A16")
+    c = _sequence_row(((1, 2), (-1, -1)), unit=other)
+    left, right = {UNIT_A: a, other: c}, {UNIT_A: b, other: c}
+    assert (a["predicted_dloss"], a["predicted_dloss_stderr"], a["row_standard_error"]) == pytest.approx((3, 1, 1))
+    assert a["row_uncertainty_scope"] == "across_independent_calibration_texts_excludes_contiguous_slices_of_one_document"
+    for objective, price, diff in [("additive", (4.75, 1.75, 1.75), (2.25, 0.75, 0.75)),
+                                   ("joint_quadratic", (2.75, 1.75, 2.25), (1.25, 0.75, 1.25))]:
+        summary = joint.assignment_probe_summary(left, objective=objective)
+        assert tuple(summary[k] for k in ("mean", "standard_error", "row_standard_error")) == pytest.approx(price)
+        paired = joint.paired_assignment_difference(left, right, objective=objective)
+        assert tuple(paired[k] for k in ("mean_difference", "paired_standard_error", "row_standard_error")) == pytest.approx(diff)
+    candidate = joint.paired_candidate_difference(a, b)
+    assert candidate["difference_per_probe"] == [3, 1.5]
+    assert candidate["row_standard_error"] == pytest.approx(0.75)
+    assert candidate["paired_standard_error"] == pytest.approx(0.75)
+    grouped = joint.paired_assignment_difference(left, right, attribution_groups={"changed": [UNIT_A]})
+    assert grouped["group_differences"]["changed"]["row_standard_error"] == candidate["row_standard_error"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "no_layout", "wrong_layout", "token_normalization", "no_shape", "one_probe", "coarse", "gap",
+    "no_sidecar", "signed_component", "row_standard_error", "row_uncertainty_scope", "uncertainty_scope",
+    "x2_per_probe", "predicted_dloss", "predicted_dloss_stderr",
+])
+def test_per_sequence_reader_rejects_unproven_draws_and_changed_prices(mutation):
+    row = _sequence_row()
+    probe, op = row["probe_identity"], row["joint_operator_identity"]
+    if mutation == "no_layout":
+        del probe["noise_layout"]
+    elif mutation == "wrong_layout":
+        probe["noise_layout"]["schema"] = "copied_draw"
+    elif mutation == "token_normalization":
+        probe["noise_layout"]["global_token_count"] = 4
+    elif mutation == "no_shape":
+        del probe["calibration_shape"]
+    elif mutation == "one_probe":
+        probe["n_probes"] = 1
+    elif mutation in ("coarse", "gap"):
+        blocks = _blocks((0, 2)) if mutation == "coarse" else _blocks((1, 1))
+        row["sequence_attribution"] = _sidecar(
+            blocks, [[_comps(x, 0, 0)] for x in row["signed_per_probe"]], row["signed_per_probe"], n_sequences=2)
+    elif mutation == "no_sidecar":
+        del row["sequence_attribution"]
+    elif mutation == "signed_component":
+        row["sequence_attribution"]["components_per_probe"][0][0]["weight"] += 1
+    elif mutation.endswith("scope"):
+        del row[mutation]
+    elif mutation == "x2_per_probe":
+        row[mutation][0] = math.nextafter(row[mutation][0], math.inf)
+    else:
+        row[mutation] = math.nextafter(row[mutation], math.inf)
+    row["probe_identity_sha256"] = op["probe_identity_sha256"] = joint_aura_rows.joint_identity_sha256(probe)
+    row["joint_operator_identity_sha256"] = joint_aura_rows.joint_identity_sha256(op)
+    with pytest.raises(ValueError):
+        joint_aura_rows.validate_joint_aura_entry(row)
+
+
+def test_streamed_sequence_resume_and_default_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
+    def run(ids=_TWO_SEQ, microbatch=1, **kwargs):
+        _, _, runner, cache = _streamed_fixture()
+        return aura.compute_aura_cost_streamed(runner, ids, ["FP8_DYNAMIC", "BF16"], n_probes=3,
+            min_free_gib=0, production_cache=cache, joint_activation=True, probe_microbatch=microbatch,
+            model_identity=_model_identity("joint-source"), **kwargs)["costs"]
+    whole = run()
+    assert joint_aura_rows.DIRECT_ASCII_STRICT.encoded(whole) == joint_aura_rows.DIRECT_ASCII_STRICT.encoded(
+        run(aggregation="sum_signed_invocations_then_square"))
+    mode = {"aggregation": "square_per_sequence_then_sum"}
+    for size in (0, 2):
+        with pytest.raises(ValueError, match="independent global-row probes"):
+            run(microbatch=size, **mode)
+    single = run(_TWO_SEQ[:1], microbatch=0, **mode)
+    assert all(r["row_standard_error"] is None for rows in single.values() for r in rows.values())
+    bad = copy.deepcopy(next(iter(single.values()))["BF16"])
+    del bad["row_standard_error"]
+    with pytest.raises(ValueError, match="uncertainty"):
+        joint_aura_rows.validate_joint_aura_entry(bad)
+    first = run(checkpoint_dir=tmp_path, **mode)
+    assert run(checkpoint_dir=tmp_path, resume=True, **mode) == first
+    with pytest.raises(RuntimeError, match="identity mismatch"):
+        run(checkpoint_dir=tmp_path, resume=True)
+    unit = next(iter(first))
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
+    with pytest.raises(ValueError, match="probe alignment"):
+        joint.paired_candidate_difference(whole[unit]["FP8_E4M3"], first[unit]["FP8_E4M3"])

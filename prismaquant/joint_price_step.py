@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+import math
 import re
 
 import torch
@@ -147,7 +148,7 @@ class JointPriceStep:
                     f"joint AURA checkpoint identity mismatch for {name}@{fmt}: {exc}") from exc
         self.rows[name] = dict(rows)
 
-    def consume_probe(self, probe_index, terms, diagnostics):
+    def consume_probe(self, probe_index, terms, diagnostics, *, sequence_components=None):
         from prismaquant.joint_aura_rows import squared_signed
         values = self.measurements
         for name, diagnostic in diagnostics.items():
@@ -160,7 +161,8 @@ class JointPriceStep:
                                            else previous + diagnostic["col_energy"])
         for key, components in terms.items():
             self.components[key].append(components)
-            value = squared_signed(components["total"])
+            value = (squared_signed(components["total"]) if sequence_components is None else
+                     math.fsum(squared_signed(block["total"]) for block in sequence_components[key]))
             values.s2[key] += value
             values.s4[key] += value * value
             values.x2_probe[key].append(value)

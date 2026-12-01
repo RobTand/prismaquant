@@ -147,3 +147,92 @@ def test_joint_consumers_refuse_different_execution_partition(consumer):
             paired_assignment_difference(a, b)
         else:
             assignment_probe_summary({names[0]: a[names[0]], names[1]: b[names[1]]})
+
+
+def test_per_sequence_prices_against_fp64_fisher_and_kl_hessian(record_property):
+    from prismaquant import format_registry as fr
+    from prismaquant.joint_aura import assignment_probe_summary, paired_assignment_difference, paired_candidate_difference
+
+    model, _, runner, cache = _fixture()
+    oracle = type(model)(model.state_dict()).double().eval()
+    formats = ("INT4_W4A16_g128", "INT8_W8A16")
+    directions = {}
+    for name, module in model.named_modules():
+        if name.endswith(".proj"):
+            weight = module.weight.detach()
+            for fmt in formats:
+                rendered = fr.get_format(fmt).quantize_dequantize(weight)
+                cache.weights[name, fmt] = rendered
+                directions[name, fmt] = rendered.double() - weight.double()
+    ids = torch.randint(23, (8, 4), generator=torch.Generator().manual_seed(5511))
+    temperature = 1.4
+
+    def measure(ids, count):
+        return aura.compute_aura_cost_streamed(
+            runner, ids, [*formats, "BF16"], n_probes=count, probe_microbatch=1,
+            temperature=temperature, min_free_gib=0, production_cache=cache, joint_activation=True,
+            aggregation="square_per_sequence_then_sum", model_identity=_model_identity("joint-source"))["costs"]
+
+    def exact(choices):
+        def logits(t):
+            weights = {name + ".weight": oracle.get_submodule(name).weight + t * directions[name, fmt]
+                       for name, fmt in choices.items()}
+            return torch.func.functional_call(oracle, weights, (ids,)).logits / temperature
+
+        zero = torch.zeros((), dtype=torch.float64)
+        z, dz = torch.autograd.functional.jvp(logits, zero, torch.ones_like(zero))
+        p = z.softmax(-1)
+        centered = dz - (p * dz).sum(-1, keepdim=True)
+        fisher = 0.5 * (p * centered.square()).sum(-1).mean()
+        hessian = torch.autograd.functional.hessian(
+            lambda t: (p * (z.log_softmax(-1) - logits(t).log_softmax(-1))).sum(-1).mean(), zero)
+        assert fisher.item() == pytest.approx(0.5 * hessian.item(), rel=1e-11, abs=1e-18)
+        if len(choices) == 1:
+            (name, fmt), = choices.items()
+            row = costs[name][fmt]
+            for seed, blocks in zip(row["probe_ids"][:2], row["sequence_attribution"]["components_per_probe"]):
+                scaled = z.detach().requires_grad_(True)
+                draw = fisher_probe_scalar(scaled, seed=seed, token_scope="all", distribution="rademacher",
+                                           token_count_override=ids.numel(), global_row_offset=0)
+                gradient, = torch.autograd.grad(draw, scaled)
+                recorded = torch.tensor([block["total"] for block in blocks], dtype=torch.float64)
+                torch.testing.assert_close(recorded, (gradient * dz).sum((-2, -1)), rtol=3e-5, atol=2e-9)
+        return fisher.item()
+
+    costs = measure(ids, 96)
+    first, second = costs
+    a, b = formats
+    arm_a = {name: rows[a] for name, rows in costs.items()}
+    arm_b = {**arm_a, first: costs[first][b]}
+    unary_a, unary_b = exact({first: a}), exact({first: b})
+    full_a, full_b = exact({first: a, second: a}), exact({first: b, second: a})
+    unary = arm_a[first]
+
+    def check(mean, se, expected):
+        assert se > 0
+        assert abs(mean - expected) < 4 * se
+
+    check(unary["predicted_dloss"], unary["predicted_dloss_stderr"], unary_a)
+    for objective, reference, difference in [
+        ("additive", unary_a + exact({second: a}), unary_a - unary_b),
+        ("joint_quadratic", full_a, full_a - full_b),
+    ]:
+        price = assignment_probe_summary(arm_a, objective=objective)
+        check(price["mean"], price["standard_error"], reference)
+        pair = paired_assignment_difference(arm_a, arm_b, objective=objective)
+        check(pair["mean_difference"], pair["paired_standard_error"], difference)
+    pair = paired_candidate_difference(unary, arm_b[first])
+    check(pair["mean_difference"], pair["paired_standard_error"], unary_a - unary_b)
+    assert all(row["BF16"]["row_standard_error"] == 0 for row in costs.values())
+
+    def variance_ratio(row):
+        whole = torch.tensor(row["signed_per_probe"], dtype=torch.float64).square()
+        separate = torch.tensor(row["x2_per_probe"], dtype=torch.float64)
+        return (whole.var() / separate.var()).item()
+
+    single = measure(ids[:1], 8)[first][a]
+    assert single["row_standard_error"] is None
+    assert variance_ratio(single) == 1
+    ratio = variance_ratio(unary)
+    record_property("whole_over_per_sequence_probe_variance_S8", ratio)
+    assert ratio > 2

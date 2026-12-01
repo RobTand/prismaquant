@@ -21,6 +21,9 @@ JOINT_AURA_COST_CURRENCY = JOINT_CURRENCY
 
 
 PROBE_UNCERTAINTY_SCOPE = "probe_sampling_conditional_on_fixed_calibration"
+ROW_UNCERTAINTY_SCOPE = "across_independent_calibration_texts_excludes_contiguous_slices_of_one_document"
+WHOLE_DRAW = "sum_signed_invocations_then_square"
+PER_SEQUENCE = "square_per_sequence_then_sum"
 
 
 # The descriptive sidecar never changes the authoritative whole-draw fields.
@@ -37,7 +40,9 @@ SEQUENCE_ATTRIBUTION_GATE_METHOD = (
 SEQUENCE_LEAVEOUT_SCOPE = "descriptive_conditional_fixed_probes"
 
 
-_ROW_UNCERTAINTY_SCOPES = frozenset({PROBE_UNCERTAINTY_SCOPE})
+def uses_sequence_aggregation(identity):
+    arithmetic = identity.get("arithmetic")
+    return isinstance(arithmetic, Mapping) and arithmetic.get("aggregation") == PER_SEQUENCE
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -182,7 +187,7 @@ def validate_joint_aura_entry(entry: Mapping) -> bool:
         if entry.get(key) != value or type(entry.get(key)) is not type(value):
             raise ValueError(f"joint AURA invalid {key}")
     scope = entry.get("uncertainty_scope")
-    if scope is not None and scope not in _ROW_UNCERTAINTY_SCOPES:
+    if scope is not None and scope != PROBE_UNCERTAINTY_SCOPE:
         # A row published under any other label claims an uncertainty the
         # probe stderr cannot support. Legacy rows without the field keep
         # their historical conditional reading; present foreign or
@@ -238,7 +243,9 @@ def validate_joint_aura_entry(entry: Mapping) -> bool:
         arithmetic = operator["arithmetic"]
         from prismaquant.joint_projection_contract import validate_projection_backend_identity
         validate_projection_backend_identity(arithmetic["projection_backend"])
-        if arithmetic != probe["arithmetic"] or arithmetic["projection_dtype"] != "torch.float32" or arithmetic["delta_dtype"] != "torch.float32" or arithmetic["aggregation"] != "sum_signed_invocations_then_square":
+        aggregation = arithmetic["aggregation"]
+        if (arithmetic != probe["arithmetic"] or arithmetic["projection_dtype"] != "torch.float32"
+                or arithmetic["delta_dtype"] != "torch.float32" or aggregation not in (WHOLE_DRAW, PER_SEQUENCE)):
             raise ValueError("invalid projection arithmetic")
         from .joint_replay_regime import replay_regime_of
         replay_regime_of(arithmetic)
@@ -251,17 +258,6 @@ def validate_joint_aura_entry(entry: Mapping) -> bool:
     signed, squared = entry.get("signed_per_probe"), entry.get("x2_per_probe")
     if not expected_ids or ids != expected_ids or not isinstance(signed, list) or not isinstance(squared, list) or len(signed) != len(ids) or len(squared) != len(ids):
         raise ValueError("joint AURA probe alignment mismatch")
-    if any(not math.isfinite(float(a)) or not math.isfinite(float(b)) or not math.isclose(float(b), float(a)**2, rel_tol=1e-12, abs_tol=1e-30) for a, b in zip(signed, squared)):
-        raise ValueError("joint AURA signed/squared sample mismatch")
-    mean = 0.5 * sum(squared) / len(squared)
-    if not math.isclose(float(entry["predicted_dloss"]), mean, rel_tol=1e-12, abs_tol=1e-30):
-        raise ValueError("joint AURA predicted loss differs from aligned samples")
-    stderr = float(entry.get("predicted_dloss_stderr", float("nan")))
-    sample_mean = 2 * mean
-    variance = sum((x - sample_mean)**2 for x in squared) / (len(squared) - 1) if len(squared) > 1 else 0.0
-    expected_stderr = 0.5 * math.sqrt(variance / len(squared))
-    if not math.isfinite(stderr) or stderr < 0 or not math.isclose(stderr, expected_stderr, rel_tol=1e-12, abs_tol=1e-30):
-        raise ValueError("joint AURA invalid probe standard error")
     components = entry.get("signed_components_per_probe")
     if not isinstance(components, list) or len(components) != len(signed):
         raise ValueError("joint AURA incomplete signed components")
@@ -272,7 +268,29 @@ def validate_joint_aura_entry(entry: Mapping) -> bool:
             raise ValueError("joint AURA component/signed sample mismatch")
     sidecar = entry.get("sequence_attribution")
     if sidecar is not None:
-        _validate_sequence_attribution(sidecar, entry)
+        try:
+            _validate_sequence_attribution(sidecar, entry)
+        except (KeyError, TypeError, IndexError) as exc:
+            raise ValueError("joint AURA incomplete sequence attribution") from exc
+    if aggregation == PER_SEQUENCE:
+        samples, loss, stderr, uncertainty = _per_sequence_prices(probe, signed, sidecar)
+        expected = {**uncertainty, "predicted_dloss": loss, "predicted_dloss_stderr": stderr,
+                    "uncertainty_scope": PROBE_UNCERTAINTY_SCOPE}
+        if (squared != samples or any(type(value) is not float for value in squared)
+                or any(key not in entry or type(entry[key]) is not type(value) or entry[key] != value
+                       for key, value in expected.items())):
+            raise ValueError("joint AURA per-sequence price or uncertainty differs from its samples")
+    else:
+        if "row_standard_error" in entry or "row_uncertainty_scope" in entry:
+            raise ValueError("joint AURA whole-draw price cannot publish sequence uncertainty")
+        if any(not math.isfinite(float(a)) or not math.isfinite(float(b)) or not math.isclose(float(b), float(a)**2, rel_tol=1e-12, abs_tol=1e-30) for a, b in zip(signed, squared)):
+            raise ValueError("joint AURA signed/squared sample mismatch")
+        loss, expected_stderr = _loss_moments(squared)
+        if not math.isclose(float(entry["predicted_dloss"]), loss, rel_tol=1e-12, abs_tol=1e-30):
+            raise ValueError("joint AURA predicted loss differs from aligned samples")
+        stderr = float(entry.get("predicted_dloss_stderr", float("nan")))
+        if not math.isfinite(stderr) or stderr < 0 or not math.isclose(stderr, expected_stderr, rel_tol=1e-12, abs_tol=1e-30):
+            raise ValueError("joint AURA invalid probe standard error")
     return True
 
 
@@ -369,13 +387,7 @@ def _attribution_reconciliation_norms(components):
 
 
 def _attribution_value(components_per_probe, block_index, authoritative_totals):
-    """c_i = .5 mean_p a_{p,i} * total_p against the AUTHORITATIVE totals.
-
-    The sum over i reconciles the signed components algebraically: it equals
-    the price when the reconstructed totals equal the authoritative ones, and
-    otherwise carries the published residual — the row never claims the sum
-    is the price.
-    """
+    """Attribute the whole-draw price using each block's product with the signed total."""
     n = len(authoritative_totals)
     return 0.5 * math.fsum(
         components_per_probe[p][block_index]["total"] * float(authoritative_totals[p])
@@ -584,30 +596,106 @@ def sequence_cohort_summary(sidecar, *, first_block_index, block_count):
     }
 
 
+def sample_moments(values: list[float]) -> tuple[float, float]:
+    """Return the sample mean and its empirical standard error."""
+    if len(values) < 2 or any(not math.isfinite(value) for value in values):
+        raise ValueError("joint AURA diagnostic requires finite aligned samples")
+    mean = math.fsum(value / len(values) for value in values)
+    # hypot avoids overflow in the sum of squared deviations.
+    stderr = math.hypot(*(value - mean for value in values)) / math.sqrt(
+        len(values) * (len(values) - 1))
+    if not math.isfinite(mean) or not math.isfinite(stderr):
+        raise ValueError("joint AURA diagnostic sample moments overflow")
+    return mean, stderr
+
+
+def _loss_moments(squared):
+    n = len(squared)
+    if n < 2:
+        raise ValueError("joint AURA requires at least two probes for sampling uncertainty")
+    mean = sum(squared) / n
+    variance = sum((value - mean)**2 for value in squared) / (n - 1)
+    return 0.5 * mean, 0.5 * math.sqrt(variance / n)
+
+
+def signed_sequence_probes(signed, sidecar):
+    """Read signed sequence projections after checking the draw geometry."""
+    if sidecar is None or sidecar["block_geometry"]["n_sequences"] == 1:
+        return ((total,) for total in signed)
+    return (tuple(block["total"] for block in draw) for draw in sidecar["components_per_probe"])
+
+
+def row_uncertainty(samples, *, scale=1.0):
+    """SE of a sum of independent sequence contributions, each averaged over probes."""
+    means = [scale * (math.fsum(column) / len(column)) for column in zip(*samples, strict=True)]
+    count = len(means)
+    stderr = None
+    if count > 1:
+        mean = math.fsum(means) / count
+        stderr = math.sqrt(count / (count - 1)) * math.hypot(*(x - mean for x in means))
+        if not math.isfinite(stderr):
+            raise ValueError("joint AURA sequence standard error must be finite")
+    return {"row_standard_error": stderr, "row_uncertainty_scope": ROW_UNCERTAINTY_SCOPE}
+
+
+def _per_sequence_prices(probe, signed, sidecar):
+    shape = probe.get("calibration_shape")
+    if (not isinstance(shape, (list, tuple)) or len(shape) != 2
+            or any(type(dim) is not int or dim < 1 for dim in shape)):
+        raise ValueError("joint AURA per-sequence pricing requires the priced calibration shape")
+    count, length = shape
+    layout = probe.get("noise_layout")
+    if count > 1 or layout is not None:
+        scope = probe.get("token_scope")
+        tokens = {"all": length, "last": 1, "causal": length - 1}.get(scope, 0) if isinstance(scope, str) else 0
+        # This scalar reader accepts the v1 Fisher wire contract without loading torch.
+        expected = {"schema": "prismaquant.kl_fisher.global_row.v1", "global_rows": count,
+                    "sequence_length": length, "selected_tokens_per_row": tokens,
+                    "global_token_count": count * tokens, "token_scope": scope}
+        if (not isinstance(layout, Mapping) or not tokens
+                or any(type(layout.get(k)) is not type(v) or layout[k] != v for k, v in expected.items())
+                or type(layout.get("vocab_size")) is not int or layout["vocab_size"] < 1):
+            raise ValueError("joint AURA per-sequence pricing requires independent global-row probes")
+    if count > 1:
+        geometry = sidecar.get("block_geometry") if isinstance(sidecar, Mapping) else None
+        # Sidecar validation derives the scope and checks block order and coverage.
+        if (not isinstance(geometry, Mapping) or sidecar.get("scope") != "per_sequence"
+                or geometry.get("n_sequences") != count
+                or geometry.get("calibration_sha256") != probe["calibration_sha256"]):
+            raise ValueError("joint AURA per-sequence pricing requires complete single-sequence blocks")
+    try:
+        squares = [[squared_signed(x) for x in draw] for draw in signed_sequence_probes(signed, sidecar)]
+        samples = [math.fsum(draw) for draw in squares]
+        loss, stderr = sample_moments([0.5 * x for x in samples])
+        return samples, loss, stderr, row_uncertainty(squares, scale=0.5)
+    except (KeyError, TypeError, OverflowError) as exc:
+        raise ValueError("joint AURA requires finite per-sequence probe samples") from exc
+
+
 def make_joint_aura_entry(*, operator_identity, probe_identity, signed_components,
                           sequence_attribution=None):
     """Publish one complete, aligned cost row, also used by checkpoint replay."""
     signed = [float(value["total"]) for value in signed_components]
-    squared = [squared_signed(value) for value in signed]
-    n = len(squared)
-    if not n:
-        raise ValueError("joint AURA needs at least one signed probe")
-    mean = sum(squared) / n
-    variance = sum((value - mean)**2 for value in squared) / (n - 1) if n > 1 else 0.0
+    uncertainty = {}
+    if uses_sequence_aggregation(operator_identity):
+        squared, loss, stderr, uncertainty = _per_sequence_prices(probe_identity, signed, sequence_attribution)
+    else:
+        squared = [squared_signed(value) for value in signed]
+        loss, stderr = _loss_moments(squared)
     row = {
         "cost_currency": JOINT_CURRENCY, "cost_source": "joint_aura",
         "fisher_application_count": 1, "activation_quantization_included": True,
-        "output_mse_measured": False, "predicted_dloss": 0.5 * mean,
-        "predicted_dloss_stderr": 0.5 * math.sqrt(variance / n),
+        "output_mse_measured": False, "predicted_dloss": loss,
+        "predicted_dloss_stderr": stderr,
         "signed_per_probe": signed, "signed_components_per_probe": signed_components,
         "x2_per_probe": squared,
-        "probe_ids": [probe_identity["seed_base"] + k for k in range(n)],
+        "probe_ids": [probe_identity["seed_base"] + k for k in range(len(signed))],
         "probe_identity": probe_identity,
         "probe_identity_sha256": joint_identity_sha256(probe_identity),
         "joint_operator_identity": operator_identity,
         "joint_operator_identity_sha256": joint_identity_sha256(operator_identity),
         "measurement_status": "research",
-        "uncertainty_scope": "probe_sampling_conditional_on_fixed_calibration",
+        "uncertainty_scope": PROBE_UNCERTAINTY_SCOPE, **uncertainty,
     }
     if sequence_attribution is not None:
         row["sequence_attribution"] = sequence_attribution
@@ -626,6 +714,8 @@ def probe_identity_walls_differ(left, right) -> bool:
     """Whether two rows describe different vectors, tokens or mathematical units."""
     if not isinstance(left, Mapping) or not isinstance(right, Mapping):
         return left != right
+    if uses_sequence_aggregation(left) != uses_sequence_aggregation(right):
+        return True
     left_math = {name: left[name] for name in left if name not in PROBE_IDENTITY_SEAL_FIELDS}
     right_math = {name: right[name] for name in right if name not in PROBE_IDENTITY_SEAL_FIELDS}
     return DIRECT_ASCII_STRICT.sha256(left_math) != DIRECT_ASCII_STRICT.sha256(right_math)

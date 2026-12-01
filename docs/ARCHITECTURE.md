@@ -34992,7 +34992,7 @@ A joint AURA cost row can now carry an opt-in
 `sequence_attribution` sidecar: a descriptive decomposition of each
 projection over whole caller-owned blocks of the calibration draw, published
 beside the untouched authoritative whole-draw fields — bitwise, including
-the flag-off controls, and the price stays `0.5 mean_p(total_p**2)` over the
+the flag-off controls, and the default price stays `0.5 mean_p(total_p**2)` over the
 whole draw. The sidecar's arithmetic is a separate reconstruction scope
 (per-invocation contractions against the resident rendered delta), its
 residual against the authoritative totals is published with the gate it must
@@ -35031,14 +35031,35 @@ either buffer is allocated; no guessed headroom is introduced. Both collectors
 reject unknown candidates before capture and require complete probe sidecars
 only for selected rows. Resume refuses a changed attribution selector, even
 in dev mode: requested output coverage is not a producer-source seal. Missing
-selected probes refuse before unit publication. Existing rows remain probe-only;
-this is not the #1962 estimator fix, a repricing, or an issue closure. Design:
+selected probes refuse before unit publication. Whole-draw rows report probe SE only. Design:
 `docs/design/joint_aura_runtime_allocation.md`. Gate:
 `tests/test_joint_sequence_attribution.py` and the spill sidecar tests of
 `tests/test_stageb_one_pass_spill.py`.
 The dense per-invocation oracle explicitly enables calibrated activation
 clipping, matching its independent clamp rather than inheriting a campaign
 or worker process setting. No production activation policy is changed.
+
+### Per-sequence Joint AURA pricing (#5511)
+
+Research callers can set `aggregation="square_per_sequence_then_sum"` in
+`compute_aura_cost_streamed`. For multiple sequences, set `probe_microbatch=1`.
+The producer captures signed components for every priced candidate. The reader
+checks the global-row Fisher layout and requires one whole block per sequence.
+A single sequence uses the signed whole-draw sample and needs no sidecar.
+
+For each probe, the price is half the sum of squared sequence projections.
+The additive objective squares each unit separately. The joint quadratic
+objective sums signed unit projections within each sequence before squaring.
+Paired differences use the same probe and sequence in both assignments.
+The sidecar retains its whole-draw reconciliation and leaveout diagnostics.
+
+`predicted_dloss_stderr` measures probe sampling error on fixed calibration.
+`row_standard_error` measures variation across independent calibration texts.
+It equals `sqrt(S) * sample_sd` of the S globally normalized sequence
+contributions after averaging over probes. Each sequence mean still contains
+sampling noise from the finite probe count. The row error is null for one sequence.
+Contiguous slices of one document do not support this sampling interpretation.
+GPU qualification remains open in #2281 and #2796.
 
 ## Explicit GLM projection source owners
 
