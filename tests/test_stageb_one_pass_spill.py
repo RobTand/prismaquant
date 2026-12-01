@@ -336,9 +336,9 @@ def _quantum(campaign, monkeypatch, *, layer, spill_root=None, ceiling=None,
 
 
 def test_stage_b_capture_memory_record():
-    measurements = Path(__file__).resolve().parents[1] / "docs/measurements"
-    record = (measurements / "pq2883-stage-b-capture-memory.md").read_text()
-    w1 = (measurements / "pq2881-stage-b-allocation-snapshot.md").read_text()
+    root = Path(__file__).resolve().parents[1]
+    record = (root / "docs/measurements/pq2883-stage-b-capture-memory.md").read_text()
+    w1 = (root / "docs/measurements/pq2881-stage-b-allocation-snapshot.md").read_text()
     workspace, = (line.split("|")[-2].strip() for line in w1.splitlines()
                   if line.startswith("| cuBLAS workspace cache |"))
     peak, = (line.split("|")[2].strip() for line in w1.splitlines()

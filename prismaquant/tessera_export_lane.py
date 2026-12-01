@@ -91,6 +91,7 @@ from .digests import (
     indent2_json_file_bytes,
     text_sha256hex,
 )
+from .tessera_menu import PRICED_STATIC_SCALES_SCHEMA
 
 
 #: ``config.json`` keys whose positive value means the checkpoint routes tokens
@@ -1547,12 +1548,6 @@ CAPTURE_CONTEXT_FIELDS, CAPTURE_CONTEXT_FIELDS_SOURCE = _capture_context_fields(
 
 #: The schema string sealed into the digest, Tessera's own spelling.
 HESSIAN_CAPTURE_SHA256_SCHEMA = "tessera.hessian_capture.v1"
-
-#: The block the allocator stamps beside ``tessera_hessian`` when a Tessera
-#: unit is selected: ``{"schema": ..., "units": {unit: input_global_scale}}``,
-#: the static A-side scale VALUE each selected unit's cost row was priced
-#: under (RobTand/prismaquant#204).
-PRICED_STATIC_SCALES_SCHEMA = "prismaquant.tessera_activation_static_scales.v1"
 
 
 def _require_capture_context_roster() -> None:

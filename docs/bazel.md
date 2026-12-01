@@ -200,8 +200,8 @@ loads the main repository only; the bazel-diff path also queries `deps(//...)`, 
 
 The plan takes the whole reverse closure of a file instead when no test names or imports it (one
 step without filegroups reaches no test), or when it is a test-side file (`tests/`, a
-`conftest.py`). The hosted lanes, and the 12 whole-repository readers in `CLOSURE_TESTS` whose
-tree comes through a product module that their `py_test` names or starts, keep the whole
+`conftest.py`). The hosted lanes, and the whole-repository reader in `CLOSURE_TESTS` whose
+tree comes through a product module that its `py_test` names or starts, keep the whole
 closure. The direct path keeps the generated BUILD files in the change set and selects their
 readers, including the test that runs `build_files.py --check`. The plan uses bazel-diff for a
 deletion, a tracked symlink, or a change to any other BUILD, REPO, or WORKSPACE file. A fallback
