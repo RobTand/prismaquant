@@ -46,24 +46,23 @@ def checkpoint(root, *, wrapper=False, indexed=False, unknown=False):
 
 def cli(*args, capsys=None):
     argv = list(map(str, args))
-    if capsys is not None:
-        from prismaquant.day0_model_intake import main
-        return subprocess.CompletedProcess(argv, main(argv), *capsys.readouterr())
-    return subprocess.run([sys.executable, str(ROOT / "tools/day0_model_intake.py"), *argv],
-                          cwd=ROOT, text=True, capture_output=True, timeout=60)
+    if capsys is None:
+        return subprocess.run([sys.executable, str(ROOT / "tools/day0_model_intake.py"), *argv],
+                              cwd=ROOT, text=True, capture_output=True, timeout=60)
+    from prismaquant.day0_model_intake import main
+    return subprocess.CompletedProcess(argv, main(argv), *capsys.readouterr())
 
 
 @pytest.mark.parametrize("wrapper,indexed,profile", [(False, False, "qwen3"), (True, True, "qwen3_5")])
-def test_real_cli_two_layouts(tmp_path, wrapper, indexed, profile):
+def test_real_cli_two_layouts(tmp_path, wrapper, indexed, profile, capsys):
     root = tmp_path / "source"
     _, tensors = checkpoint(root, wrapper=wrapper, indexed=indexed)
     out = tmp_path / "out"
-    run = cli("--checkpoint", root, "--output", out)
+    run = cli("--checkpoint", root, "--output", out, capsys=None if wrapper else capsys)
     assert run.returncode == 0, run.stderr + run.stdout
     report = json.loads((out / "intake.json").read_text())
     draft = json.loads((out / "structure.draft.json").read_text())
-    parsed = ModelStructureSpec.from_dict(draft)
-    assert parsed.match.claims(report["model_type"], report["architectures"])
+    assert ModelStructureSpec.from_dict(draft).match.claims(report["model_type"], report["architectures"])
     assert draft["supported_lanes"] == []
     assert report["profile"] == profile
     assert report["profile_registered"] is True
@@ -151,12 +150,12 @@ def test_intake_refuses_non_object_text_config(tmp_path, capsys):
     assert not out.exists()
 
 
-def test_cpu_preflight_uses_real_tp2_entry_point(tmp_path):
+def test_cpu_preflight_uses_real_tp2_entry_point(tmp_path, capsys):
     root = tmp_path / "source"
     checkpoint(root)
     out = tmp_path / "out"
     run = cli("--checkpoint", root, "--output", out, "--bf16-tp2-preflight",
-              "--runtime-image", "image:explicit", "--runtime-gpus", "all")
+              "--runtime-image", "image:explicit", "--runtime-gpus", "all", capsys=capsys)
     assert run.returncode == 0, run.stderr + run.stdout
     report = json.loads((out / "intake.json").read_text())
     check = report["bf16_tp2"]
@@ -172,20 +171,14 @@ def test_cpu_preflight_uses_real_tp2_entry_point(tmp_path):
 @pytest.fixture
 def hub(tmp_path):
     source = tmp_path / "hub_source"
-    config, tensors = checkpoint(source, indexed=True)
+    config, _ = checkpoint(source, indexed=True)
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
-        def do_HEAD(self):
-            self.respond(False)
-
         def do_GET(self):
-            self.respond(True)
-
-        def respond(self, body):
             requests.append((self.command, self.path))
             names = ["config.json", "model.safetensors.index.json", "model.safetensors"]
             if "/tree/" in self.path:
@@ -205,32 +198,32 @@ def hub(tmp_path):
             self.send_header("ETag", '"' + "2" * 64 + '"')
             self.send_header("X-Repo-Commit", REVISION)
             self.end_headers()
-            if body:
+            if self.command == "GET":
                 self.wfile.write(payload)
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield source, config, requests, f"http://127.0.0.1:{server.server_port}"
-    finally:
-        server.shutdown()
-        thread.join()
-        server.server_close()
+        do_HEAD = do_GET
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield source, config, requests, f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 @pytest.mark.parametrize("bad", [False, True])
-def test_real_metadata_download_stops_before_weights(tmp_path, hub, bad):
+def test_real_metadata_download_stops_before_weights(tmp_path, hub, bad, capsys):
     source, config, requests, endpoint = hub
-    if bad:
-        config["num_hidden_layers"] = 3
-        (source / "config.json").write_text(json.dumps(config))
     out = tmp_path / "out"
     args = ["--model-id", "test/small", "--revision", REVISION, "--download-dir", tmp_path / "download",
             "--hub-endpoint", endpoint, "--output", out]
     if bad:
+        config["num_hidden_layers"] = 3
+        (source / "config.json").write_text(json.dumps(config))
         args += ["--bf16-tp2", "--runtime-image", "image:explicit", "--runtime-gpus", "all"]
-    run = cli(*args)
+    run = cli(*args, capsys=capsys if bad else None)
     assert run.returncode == (1 if bad else 0), run.stderr + run.stdout
     assert any(method == "GET" and path.endswith("config.json") for method, path in requests)
     assert not any(path.endswith("model.safetensors") for _, path in requests)
@@ -244,15 +237,13 @@ def test_real_metadata_download_stops_before_weights(tmp_path, hub, bad):
         assert report["revision"] == REVISION
 
 
-def test_remote_revision_and_runtime_inputs_refuse_before_download(tmp_path, hub):
+def test_remote_revision_and_runtime_inputs_refuse_before_download(tmp_path, hub, capsys):
     _, _, requests, endpoint = hub
-    run = cli("--model-id", "test/small", "--revision", "main", "--hub-endpoint", endpoint,
-              "--download-dir", tmp_path / "download", "--output", tmp_path / "out")
-    assert run.returncode != 0
-    assert "revision" in run.stderr
-    assert not requests
-    run = cli("--model-id", "test/small", "--revision", REVISION, "--hub-endpoint", endpoint,
-              "--download-dir", tmp_path / "download", "--output", tmp_path / "out", "--bf16-tp2")
-    assert run.returncode != 0
-    assert "runtime-image" in run.stderr
-    assert not requests
+    args = ["--model-id", "test/small", "--hub-endpoint", endpoint,
+            "--download-dir", tmp_path / "download", "--output", tmp_path / "out"]
+    for revision, mode, reason in [("main", [], "revision"), (REVISION, ["--bf16-tp2"], "runtime-image")]:
+        with pytest.raises(SystemExit) as exited:
+            cli(*args, "--revision", revision, *mode, capsys=capsys)
+        assert exited.value.code != 0
+        assert reason in capsys.readouterr().err
+        assert not requests

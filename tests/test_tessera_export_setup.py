@@ -2,6 +2,7 @@
 import base64
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import zlib
@@ -10,31 +11,32 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from prismaquant import digests, tessera_plan_writer
+from tools.tessera_fleet import dispatch_model
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def source_fixture(root, layout):
     source = root / layout
     source.mkdir()
-    if layout == "dense":
-        tensors = {f"model.layers.{i}.mlp.down_proj.weight": torch.zeros(32, 32)
-                   for i in range(3)}
-        tensors["model.embed_tokens.weight"] = torch.zeros(32, 32)
-        save_file(tensors, str(source / "model.safetensors"))
-        owners = {name: "model.safetensors" for name in tensors}
-        config = {"architectures": ["Qwen3ForCausalLM"], "num_hidden_layers": 3}
-    else:
-        tensors = {"model.layers.0.mlp.down_proj.weight": torch.zeros(32, 32)}
+    dense = layout == "dense"
+    tensors = {f"model.layers.{i}.mlp.down_proj.weight": torch.zeros(32, 32)
+               for i in (range(3) if dense else (0,))}
+    config = {"architectures": ["Qwen3ForCausalLM"], "num_hidden_layers": 3}
+    if not dense:
         tensors.update({f"model.layers.{i}.mlp.experts.{e}.{role}.weight": torch.zeros(32, 32)
                         for i in (2, 5) for e in range(2)
                         for role in ("gate_proj", "up_proj", "down_proj")})
-        tensors["model.embed_tokens.weight"] = torch.zeros(32, 32)
-        owners = {name: f"weights-{i % 2}.safetensors" for i, name in enumerate(tensors)}
-        for shard in set(owners.values()):
-            save_file({n: t for n, t in tensors.items() if owners[n] == shard}, str(source / shard))
-        (source / "model.safetensors.index.json").write_text(json.dumps({"weight_map": owners}))
         config = {"architectures": ["Qwen3MoeForCausalLM"], "num_hidden_layers": 6,
                   "num_experts": 2, "hidden_size": 32, "moe_intermediate_size": 32}
+    tensors["model.embed_tokens.weight"] = torch.zeros(32, 32)
+    owners = {name: "model.safetensors" if dense else f"weights-{i % 2}.safetensors"
+              for i, name in enumerate(tensors)}
+    for shard in set(owners.values()):
+        save_file({n: t for n, t in tensors.items() if owners[n] == shard}, str(source / shard))
+    if not dense:
+        (source / "model.safetensors.index.json").write_text(json.dumps({"weight_map": owners}))
     (source / "config.json").write_text(json.dumps(config))
     plan = root / f"{layout}-plan.json"
     plan.write_text(json.dumps({name: "BF16" for name in tensors if name.endswith("down_proj.weight")
@@ -42,17 +44,23 @@ def source_fixture(root, layout):
     return source, plan, owners
 
 
-def metadata_cli(source, plan):
-    return subprocess.run([sys.executable, "-m", "tools.tessera_fleet.dispatch_model",
-                           "--dry-run", "--source", str(source), "--plan", str(plan),
-                           "--cpus", "2", "--mem-gb", "6"], cwd=ROOT,
-                          capture_output=True, text=True, timeout=120)
+def metadata_cli(source, plan, *, capsys=None):
+    argv = ["--dry-run", "--source", str(source), "--plan", str(plan), "--cpus", "2", "--mem-gb", "6"]
+    if capsys is None:
+        return subprocess.run([sys.executable, "-m", dispatch_model.__name__, *argv],
+                              cwd=ROOT, capture_output=True, text=True, timeout=120)
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(SystemExit) as exited:
+        patch.setattr(sys, "argv", [dispatch_model.__file__, *argv])
+        runpy.run_path(dispatch_model.__file__, run_name="__main__")
+    code = exited.value.code
+    out, err = capsys.readouterr()
+    # Python writes a string SystemExit code to stderr and exits with status 1.
+    if code is not None and not isinstance(code, int):
+        code, err = 1, err + f"{code}\n"
+    return subprocess.CompletedProcess(argv, code or 0, out, err)
 
 
 def test_dry_run_stdout_uses_indent2_profile(tmp_path, monkeypatch, capsysbinary):
-    from prismaquant import digests
-    from tools.tessera_fleet import dispatch_model
-
     source, plan, _ = source_fixture(tmp_path, "dense")
     argv = ["--dry-run", "--source", str(source), "--plan", str(plan), "--out", "café"]
     source_bytes = str(source.resolve()).encode()
@@ -93,10 +101,10 @@ def test_dry_run_stdout_uses_indent2_profile(tmp_path, monkeypatch, capsysbinary
 
 
 @pytest.mark.parametrize("layout", ["dense", "indexed_experts"])
-def test_real_metadata_dispatch_covers_source_once_and_plans_census(tmp_path, layout):
+def test_real_metadata_dispatch_covers_source_once_and_plans_census(tmp_path, layout, capsys):
     source, plan, owners = source_fixture(tmp_path, layout)
     before = {str(p): p.stat().st_mtime_ns for p in tmp_path.rglob("*")}
-    result = metadata_cli(source, plan)
+    result = metadata_cli(source, plan, capsys=capsys if layout == "dense" else None)
     assert result.returncode == 0, result.stderr
     setup = json.loads(result.stdout)
     assert {str(p): p.stat().st_mtime_ns for p in tmp_path.rglob("*")} == before
@@ -127,24 +135,24 @@ def test_real_metadata_dispatch_covers_source_once_and_plans_census(tmp_path, la
                                            ("kind", "unsupported module kind"),
                                            ("shape", "shape"),
                                            ("architecture", "model profile")])
-def test_metadata_dispatch_refuses_unsupported_source_or_plan(tmp_path, defect, reason):
+def test_metadata_dispatch_refuses_unsupported_source_or_plan(tmp_path, defect, reason, capsys):
     source, plan, owners = source_fixture(tmp_path, "dense")
     if defect == "index":
         (source / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": dict(owners, missing="model.safetensors")}))
-    elif defect == "kind":
-        tensor = "model.layers.0.mlp.conv.weight"
-        weights = {name: torch.zeros(32, 32) for name in owners}
-        weights[tensor] = torch.zeros(32, 32, 3)
+    elif defect in ("kind", "shape"):
+        if defect == "kind":
+            tensor = "model.layers.0.mlp.conv.weight"
+            weights = {name: torch.zeros(32, 32) for name in owners}
+            weights[tensor] = torch.zeros(32, 32, 3)
+        else:
+            tensor = "model.layers.0.mlp.down_proj.weight"
+            weights = {tensor: torch.zeros(32, 33)}
         save_file(weights, str(source / "model.safetensors"))
         plan.write_text(json.dumps({tensor: {"grid": "E4M3", "q256": 1024}}))
-    elif defect == "shape":
-        save_file({"model.layers.0.mlp.down_proj.weight": torch.zeros(32, 33)},
-                  str(source / "model.safetensors"))
-        plan.write_text(json.dumps({"model.layers.0.mlp.down_proj.weight": {"grid": "E4M3", "q256": 1024}}))
     else:
         (source / "config.json").write_text(json.dumps({"architectures": ["UnknownForCausalLM"]}))
-    result = metadata_cli(source, plan)
+    result = metadata_cli(source, plan, capsys=None if defect == "index" else capsys)
     assert result.returncode != 0
     assert reason in result.stderr, result.stderr
 
@@ -156,7 +164,7 @@ def test_real_plan_writer_publishes_the_same_metadata_setup(tmp_path):
                                       for n in owners if ".layers." in n}))
     plan = tmp_path / "written-plan.json"
     setup_path = tmp_path / "setup.json"
-    result = subprocess.run([sys.executable, "-m", "prismaquant.tessera_plan_writer",
+    result = subprocess.run([sys.executable, "-m", tessera_plan_writer.__name__,
                              str(assignment), str(source), str(plan), "--no-uniform-control",
                              "--export-setup-json", str(setup_path)], cwd=ROOT,
                             capture_output=True, text=True, timeout=120)
