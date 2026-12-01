@@ -47,10 +47,7 @@ from prismaquant.nvfp4_activation_contract import (
     ActivationScaleContractError,
     ActivationScalePolicyMismatchError,
 )
-from prismaquant.footprint import (
-    NVFP4_WEIGHT_ONLY_STATS_KEY,
-    nvfp4_global_sidecar_bytes,
-)
+from prismaquant.footprint import unit_sidecar_bytes
 
 KLScope = Literal["last_token", "full_sequence"]
 
@@ -202,14 +199,7 @@ def assignment_bit_total(
             continue
         spec = specs_by_name[fr.canonical_format_name(fmt)]
         total += 8.0 * _memory_bytes_for_format(stats[name], spec)
-        if spec.name == "NVFP4":
-            total += 8.0 * nvfp4_global_sidecar_bytes(
-                str(name),
-                _shape_from_stats(dict(stats[name])),
-                weight_only=bool(
-                    stats[name].get(NVFP4_WEIGHT_ONLY_STATS_KEY, False)
-                ),
-            )
+        total += 8.0 * unit_sidecar_bytes(spec.name, str(name), stats[name])
     return total
 
 
