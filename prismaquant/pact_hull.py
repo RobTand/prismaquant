@@ -52,16 +52,11 @@ the order coordinate had held 458,239 states at unit 47 before a refusal
 truncate. When the budget provably cannot bind -- every unit's largest option
 fits together -- the constraint is vacuous, no term couples two units, and the
 probe's minimum is the sum of per-unit minima: each unit's exact minimiser,
-ties to the smallest format name. Bytes do not enter that key, since no
-assignment can exceed the budget; this is the tie rule the slack probe
-always had (it used to flatten every unit's bytes to its largest option).
+ties to the fewest bytes and then the smallest format name.
 
-"Strictly below" is decided against the float resolution of the sums being
-compared, never a chosen epsilon: a sequential float64 sum of n terms is
-within ``(n − 1)·u·Σ|terms|`` of exact (Higham), with ``u = 2⁻⁵³``; each term
-here is a product (one more rounding), so the resolution is
-``(n + 1)·u·(S_probe + S_segment)`` where ``S = Σ|w_d·d_u| + Σ|w_t·t_u|``.
-Point coordinates are summed with ``math.fsum``.
+The probe normal, point coordinates, and strict orientation tests use exact
+rational arithmetic. Each recorded segment normal is an integer pair with the
+same ratio, so replay can use the exact weights from JSON.
 
 Limits, stated
 --------------
@@ -83,8 +78,6 @@ from .exact_mckp import exact_integer_costs, solve_exact_mckp
 
 SCHEMA = "prismaquant.pact_hull.v1"
 CANDIDATE_GENERATOR = "lower_convex_hull_dichotomic"
-#: Unit roundoff of IEEE-754 binary64, the dtype every cost and time here is.
-FLOAT64_UNIT_ROUNDOFF = 2.0 ** -53
 #: The exact probe's bounds, the same defaults ``solve_runtime_frontier``
 #: has; a caller may raise them (``--pact-max-states`` /
 #: ``--pact-max-transitions``).
@@ -99,14 +92,44 @@ class PactHullError(ValueError):
     """A hull request this module refuses."""
 
 
+def bounded_probe_weights(weights):
+    """Scale integer normals for the replay reader's finite-number check."""
+    if len(weights) == 2 and all(type(w) is int for w in weights):
+        scale = 1 << max(abs(w).bit_length() for w in weights)
+        return tuple(Fraction(w, scale) for w in weights)
+    return weights
+
+
+def _diagnostic_float(value: Fraction) -> float | None:
+    """A report field is null if its exact value exceeds binary64 range."""
+    try:
+        return float(value)
+    except OverflowError:
+        return None
+
+
 @dataclass(frozen=True)
 class HullPoint:
     """One whole assignment, with its exactly summed coordinates."""
 
     assignment: Mapping[str, str]
-    predicted_dloss: float
-    time_ms: float
+    loss: Fraction
+    time: Fraction
     memory_bytes: int
+
+    @property
+    def predicted_dloss(self) -> float:
+        return float(self.loss)
+
+    @property
+    def time_ms(self) -> float:
+        return float(self.time)
+
+    def slope_to(self, faster: HullPoint) -> Fraction:
+        return (faster.loss - self.loss) / (self.time - faster.time)
+
+    def score(self, w_d: int, w_t: int) -> Fraction:
+        return w_d * self.loss + w_t * self.time
 
     def key(self) -> tuple:
         return tuple(sorted(self.assignment.items()))
@@ -117,7 +140,7 @@ class HullProbe:
     """What one solver call was asked and what it answered."""
 
     index: int
-    weights: tuple[float, float]
+    weights: tuple[int, int]
     lambda_dloss_per_ms: float | None
     segment: tuple[int, int] | None
     result: int
@@ -136,7 +159,7 @@ class LowerHull:
     vertices: tuple[HullPoint, ...]
     #: ``edges[i]`` joins ``vertices[i]`` and ``vertices[i + 1]``: its λ (Δloss
     #: per ms) is a diagnostic.
-    edge_lambdas: tuple[float, ...]
+    edge_lambdas: tuple[float | None, ...]
     probes: tuple[HullProbe, ...]
     points: tuple[HullPoint, ...]
     byte_axis: str
@@ -164,8 +187,8 @@ class LowerHull:
             "vertex_probe_ids": [self.finding_probe(v).index for v in self.vertices],
             "edge_lambda_dloss_per_ms": list(self.edge_lambdas),
             "edge_lambda_role": "diagnostic only; never a selection objective",
-            "resolution_rule": "(n_units + 1) * 2**-53 * (S_probe + S_segment), "
-                               "S = sum |w_d*d_u| + sum |w_t*t_u| (float64 sum bound)",
+            "resolution_rule": "exact_dyadic_orientation",
+            "tie_rule": "fewer_bytes",
             "probes": [{
                 "index": p.index, "weights": list(p.weights),
                 "lambda_dloss_per_ms": p.lambda_dloss_per_ms,
@@ -208,13 +231,8 @@ def _solve_weighted(candidates, time_ms, w_d: float, w_t: float, *, byte_axis: s
                     hints: Sequence[Mapping[str, str]] = ()) -> tuple[dict[str, str], dict]:
     """One exact probe: min Σ(w_d·Δloss + w_t·time) subject to bytes ≤ budget.
 
-    Slack byte axis: the constraint is vacuous (every unit's largest option
-    fits together), so nothing couples two units and the minimum of the sum is
-    the sum of per-unit minima. Each unit's answer is its exact minimiser, ties
-    to the smallest format name; bytes do not enter the key. Live byte axis:
-    ``solve_exact_mckp``, whose ``max_states``/``max_transitions`` refusal
-    stands; its key is minimum cost, then fewest bytes, then lexical order.
-    One problem has one byte axis, so every probe of a hull uses one key.
+    A slack byte budget makes the probe separable by unit. A live budget uses
+    the bounded exact knapsack. Both minimize cost, then bytes, then format names.
     ``hints`` are feasible assignments already found (a probed segment's two
     ends); they only tighten the live probe's bound and never change its answer,
     so a replay without them re-derives the same assignment.
@@ -227,7 +245,7 @@ def _solve_weighted(candidates, time_ms, w_d: float, w_t: float, *, byte_axis: s
     if byte_axis == BYTE_AXIS_SLACK:
         assignment = {}
         for unit in sorted(candidates):
-            best = min(candidates[unit], key=lambda c: (cost[(unit, c.fmt)], c.fmt))
+            best = min(candidates[unit], key=lambda c: (cost[(unit, c.fmt)], c.memory_bytes, c.fmt))
             assignment[unit] = best.fmt
         return assignment, {"method": "separable_per_unit_minimum"}
     units = {unit: [(c.fmt, cost[(unit, c.fmt)], int(c.memory_bytes))
@@ -261,7 +279,7 @@ def probe_assignment(candidates: Mapping[str, Sequence[Candidate]],
     the same rule, so the same inputs return the same assignment.
     """
     _check_inputs(candidates, time_ms)
-    w_d, w_t = (float(w) for w in weights)
+    w_d, w_t = weights
     axis, _unit_max, _ = _byte_axis(candidates, max_memory_bytes)
     assignment, _diag = _solve_weighted(
         candidates, time_ms, w_d, w_t, byte_axis=axis,
@@ -292,29 +310,20 @@ def dichotomic_lower_hull(candidates: Mapping[str, Sequence[Candidate]],
     point_index: dict[tuple, int] = {}
     probes: list[HullProbe] = []
 
-    def terms(point: HullPoint, w_d: float, w_t: float) -> tuple[list[float], float]:
-        values = []
-        for unit, fmt in point.assignment.items():
-            values.append(w_d * float(options[unit][fmt].predicted_dloss))
-            values.append(w_t * float(time_ms[(unit, fmt)]))
-        return values, math.fsum(abs(v) for v in values)
-
-    def probe(w_d: float, w_t: float, segment=None) -> int:
+    def probe(w_d: int, w_t: int, segment=None) -> int:
         hints = () if segment is None else tuple(points[i].assignment for i in segment)
         assignment, diag = _solve_weighted(
             candidates, time_ms, w_d, w_t, byte_axis=byte_axis,
             max_memory_bytes=max_memory_bytes, max_states=max_states,
             max_transitions=max_transitions, hints=hints)
-        point = HullPoint(
-            assignment=assignment,
-            predicted_dloss=math.fsum(float(options[u][f].predicted_dloss)
-                                      for u, f in assignment.items()),
-            time_ms=math.fsum(float(time_ms[(u, f)]) for u, f in assignment.items()),
-            memory_bytes=sum(int(options[u][f].memory_bytes) for u, f in assignment.items()))
-        key = point.key()
+        key = tuple(sorted(assignment.items()))
         if key not in point_index:
             point_index[key] = len(points)
-            points.append(point)
+            points.append(HullPoint(
+                assignment=assignment,
+                loss=sum(Fraction(float(options[u][f].predicted_dloss)) for u, f in key),
+                time=sum(Fraction(float(time_ms[u, f])) for u, f in key),
+                memory_bytes=sum(int(options[u][f].memory_bytes) for u, f in key)))
         pid = point_index[key]
         solver = {"method": diag["method"], "frontier_size": diag.get("frontier_size"),
                   "max_fold_size": max(diag.get("frontier_sizes") or [0]),
@@ -325,67 +334,50 @@ def dichotomic_lower_hull(candidates: Mapping[str, Sequence[Candidate]],
         value = segment_value = resolution = below = None
         lam = None
         if segment is not None:
-            a = points[segment[0]]
-            p_terms, p_abs = terms(points[pid], w_d, w_t)
-            a_terms, a_abs = terms(a, w_d, w_t)
-            value, segment_value = math.fsum(p_terms), math.fsum(a_terms)
-            resolution = (n + 1) * FLOAT64_UNIT_ROUNDOFF * (p_abs + a_abs)
-            below = value < segment_value - resolution
-            lam = w_t / w_d
+            score = points[pid].score(w_d, w_t)
+            edge_score = points[segment[0]].score(w_d, w_t)
+            below = score < edge_score
+            value, segment_value, resolution = _diagnostic_float(score), _diagnostic_float(edge_score), 0.0
+            lam = _diagnostic_float(Fraction(w_t, w_d))
         probes.append(HullProbe(len(probes), (w_d, w_t), lam, segment, pid, value,
                                 segment_value, resolution, below, byte_axis, solver))
         return pid
 
-    def dominates(p: HullPoint, q: HullPoint) -> bool:
-        return (p.time_ms <= q.time_ms and p.predicted_dloss <= q.predicted_dloss
-                and (p.time_ms < q.time_ms or p.predicted_dloss < q.predicted_dloss))
-
-    accurate = probe(1.0, 0.0)
-    fast = probe(0.0, 1.0)
+    accurate = probe(1, 0)
+    fast = probe(0, 1)
     stack = [(accurate, fast)]
     while stack:
         ia, ib = stack.pop()
         a, b = points[ia], points[ib]
         # A segment is probed only between two points neither of which
         # weakly dominates the other; otherwise it has no interior normal.
-        if not (a.time_ms > b.time_ms and a.predicted_dloss < b.predicted_dloss):
+        if not (a.time > b.time and a.loss < b.loss):
             continue
-        w_d = a.time_ms - b.time_ms
-        w_t = b.predicted_dloss - a.predicted_dloss
-        before = len(probes)
-        ip = probe(w_d, w_t, segment=(ia, ib))
-        if not probes[before].strictly_below or ip in (ia, ib):
+        slope = a.slope_to(b)
+        ip = probe(slope.denominator, slope.numerator, segment=(ia, ib))
+        if not probes[-1].strictly_below:
             continue
         stack.append((ip, ib))
         stack.append((ia, ip))
 
-    candidates_set = list(range(len(points)))
-    dominated = tuple(i for i in candidates_set
-                      if any(dominates(points[j], points[i]) for j in candidates_set if j != i))
-    kept = [i for i in candidates_set if i not in dominated]
-    # The surviving probe points; a collinear or above-segment probe answer is
-    # a point the search saw, not a vertex, so keep only strict-hull members:
-    # a point is a vertex when it is strictly below the chord of its two
-    # neighbours in time order, at the same float resolution.
-    kept.sort(key=lambda i: (-points[i].time_ms, points[i].predicted_dloss))
-    vertices = list(kept)
-    changed = True
-    while changed and len(vertices) > 2:
-        changed = False
-        for k in range(1, len(vertices) - 1):
-            a, p, b = (points[vertices[k - 1]], points[vertices[k]], points[vertices[k + 1]])
-            w_d, w_t = a.time_ms - b.time_ms, b.predicted_dloss - a.predicted_dloss
-            p_terms, p_abs = terms(p, w_d, w_t)
-            a_terms, a_abs = terms(a, w_d, w_t)
-            if not (math.fsum(p_terms) < math.fsum(a_terms)
-                    - (n + 1) * FLOAT64_UNIT_ROUNDOFF * (p_abs + a_abs)):
-                del vertices[k]
-                changed = True
+    pareto, dominated = [], []
+    for i in sorted(range(len(points)), key=lambda i: (points[i].time, points[i].loss)):
+        if pareto and points[pareto[-1]].loss <= points[i].loss:
+            dominated.append(i)
+        else:
+            pareto.append(i)
+    # From most accurate to fastest, each strict vertex increases the edge slope.
+    vertices = []
+    for i in reversed(pareto):
+        while len(vertices) >= 2:
+            a, p = points[vertices[-2]], points[vertices[-1]]
+            if a.slope_to(p) < p.slope_to(points[i]):
                 break
+            vertices.pop()
+        vertices.append(i)
     hull = tuple(points[i] for i in vertices)
-    lambdas = tuple((hull[k + 1].predicted_dloss - hull[k].predicted_dloss)
-                    / (hull[k].time_ms - hull[k + 1].time_ms) for k in range(len(hull) - 1))
+    lambdas = tuple(_diagnostic_float(a.slope_to(b)) for a, b in zip(hull, hull[1:]))
     return LowerHull(vertices=hull, edge_lambdas=lambdas, probes=tuple(probes),
                      points=tuple(points), byte_axis=byte_axis,
                      max_memory_bytes=int(max_memory_bytes), slack_bound_bytes=slack_bound,
-                     n_units=n, dominated_probe_points=dominated)
+                     n_units=n, dominated_probe_points=tuple(sorted(dominated)))

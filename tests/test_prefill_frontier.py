@@ -127,6 +127,39 @@ def test_explicit_grid_records_infeasible_points_and_keeps_going(tmp_path, monke
     assert doc["n_feasible"] == 3 and doc["saturation"]["verified"] is True
 
 
+@pytest.mark.parametrize("grid", [("--slo-ms", "2,16"), ("--slo-grid", "3"), ("--slo-grid", "auto")])
+@pytest.mark.parametrize("limit,value", [("max_states", 1), ("max_transitions", 4)])
+def test_tighter_slo_can_finish_after_search_limit(tmp_path, monkeypatch, grid, limit, value):
+    admit_synthetic_table(monkeypatch)
+    # The measured-runtime CLI uses the solver's default bounds.
+    solve = sys.modules["prismaquant.allocator_solver"].solve_runtime_frontier
+    monkeypatch.setitem(solve.__kwdefaults__, limit, value)
+    _, argv = _main_fixture(tmp_path, units=UNITS[:2], menu={"FP8_E4M3": (1, 8), "NVFP4": (4, 1)})
+    _, doc = _run(tmp_path, grid, argv[1:argv.index("--slo-prefill-p95-ttft-ms")])
+    points = {p["slo_ms"]: p for p in doc["points"]}
+    assert points[16]["refusal_reason"] == f"exact_search_refused:{limit}"
+    assert points[16]["solver"]["complete"] is False
+    assert doc["saturation"] is None
+    assert points[2]["feasible"]
+    assert load_assignment(points[2]["assignment_path"]) == dict.fromkeys(UNITS[:2], "NVFP4")
+    assert points[2]["predicted_dloss"] == pytest.approx(8)
+    if grid == ("--slo-grid", "3"):
+        assert set(points) == {2, 9, 16}
+
+
+def test_auto_recovers_interior_breakpoint_below_refusal(tmp_path, monkeypatch):
+    admit_synthetic_table(monkeypatch)
+    solve = sys.modules["prismaquant.allocator_solver"].solve_runtime_frontier
+    monkeypatch.setitem(solve.__kwdefaults__, "max_states", 2)
+    _, argv = _main_fixture(tmp_path, units=UNITS[:2], fixed_ms=0.5,
+                            menu={"FP8_E4M3": (1, 8), "NVFP4": (4, 1)})
+    code, doc = _run(tmp_path, ("--slo-grid", "auto"), argv[1:argv.index("--slo-prefill-p95-ttft-ms")])
+    points = {p["slo_ms"]: p for p in doc["points"]}
+    assert code == 2 and points[16.5]["solver"]["refusal"] == "max_states"
+    assert load_assignment(points[9.5]["assignment_path"]) == {UNITS[0]: "FP8_E4M3", UNITS[1]: "NVFP4"}
+    assert points[9.5]["predicted_dloss"] == pytest.approx(5)
+
+
 def test_sweep_point_equals_the_single_solve_at_that_slo(tmp_path, monkeypatch):
     admit_synthetic_table(monkeypatch)
     """A grid point is what one --slo-prefill-p95-ttft-ms run would ship."""
