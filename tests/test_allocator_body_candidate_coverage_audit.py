@@ -9,27 +9,36 @@ import pytest
 
 from prismaquant import allocator
 from prismaquant.layer_config import load_assignment
-from test_allocator_main_enforcement import _write_fixture
 
 
 def _inputs(tmp_path):
-    probe_path, cost_path = _write_fixture(tmp_path)
+    names = [f"model.layers.{i}.self_attn.o_proj" for i in range(4)]
+    probe = {"stats": {
+        name: {"h_trace": 1.0 + 0.1 * i, "n_params": 4096 * 4096, "shape": [4096, 4096]}
+        for i, name in enumerate(names)
+    }, "meta": {"model": None}}
+    formats = {"NVFP4": 1e-4, "FP8_E4M3": 1e-6}
+    payload = {"costs": {
+        name: {fmt: dict(weight_mse=loss * i, output_mse=loss * i,
+                         output_mse_measured=True, predicted_dloss=loss * i)
+               for fmt, loss in formats.items()}
+        for i, name in enumerate(names, 1)
+    }, "meta": {"formats": list(formats)}}
+    probe_path, cost_path = tmp_path / "probe.pkl", tmp_path / "cost.pkl"
     output = tmp_path / "layer_config.json"
     argv = [
         "--probe", str(probe_path), "--costs", str(cost_path),
-        "--formats", "NVFP4,FP8_E4M3", "--target-bits", "8.0",
+        "--formats", ",".join(formats), "--target-bits", "8.0",
         "--pareto-targets", "5.0,8.0", "--layer-config", str(output),
         "--pareto-csv", str(tmp_path / "pareto.csv"),
         "--allow-default-profile",
     ]
-    return probe_path, cost_path, output, argv
+    return probe, payload, probe_path, cost_path, output, argv
 
 
 @pytest.mark.parametrize("gap", ["missing_cost", "all_error", "all_masked"])
 def test_real_main_refuses_an_omitted_mutable_body_unit(tmp_path, gap):
-    probe_path, cost_path, output, argv = _inputs(tmp_path)
-    probe = pickle.loads(probe_path.read_bytes())
-    payload = pickle.loads(cost_path.read_bytes())
+    probe, payload, probe_path, cost_path, output, argv = _inputs(tmp_path)
     name = sorted(probe["stats"])[-1]
     if gap == "missing_cost":
         del payload["costs"][name]
@@ -43,7 +52,7 @@ def test_real_main_refuses_an_omitted_mutable_body_unit(tmp_path, gap):
         payload["costs"][name].pop("FP8_E4M3")
         probe["stats"][name].update(
             n_params=32 * 33, in_features=33, out_features=32, shape=[32, 33])
-        probe_path.write_bytes(pickle.dumps(probe))
+    probe_path.write_bytes(pickle.dumps(probe))
     cost_path.write_bytes(pickle.dumps(payload))
 
     with pytest.raises((SystemExit, ValueError),
@@ -53,13 +62,12 @@ def test_real_main_refuses_an_omitted_mutable_body_unit(tmp_path, gap):
 
 
 def test_real_main_refuses_a_body_unit_dropped_by_profile_filter(tmp_path):
-    probe_path, cost_path, output, argv = _inputs(tmp_path)
-    probe = pickle.loads(probe_path.read_bytes())
-    payload = pickle.loads(cost_path.read_bytes())
+    probe, payload, probe_path, cost_path, output, argv = _inputs(tmp_path)
     name = sorted(probe["stats"])[-1]
     payload["costs"][name] = {
         "FP8_E5M2": payload["costs"][name]["FP8_E4M3"],
     }
+    probe_path.write_bytes(pickle.dumps(probe))
     cost_path.write_bytes(pickle.dumps(payload))
     argv[argv.index("--formats") + 1] += ",FP8_E5M2"
     argv += ["--target-profile", "vllm_packed_moe"]
@@ -76,9 +84,7 @@ def test_real_main_refuses_a_body_unit_dropped_by_profile_filter(tmp_path):
     "complete_body", "pinned_head", "uniform_visual", "fixed_mtp", "unpriced_mtp",
 ])
 def test_real_main_preserves_explicit_fixed_and_exempt_scopes(tmp_path, scope):
-    probe_path, cost_path, output, argv = _inputs(tmp_path)
-    probe = pickle.loads(probe_path.read_bytes())
-    payload = pickle.loads(cost_path.read_bytes())
+    probe, payload, probe_path, cost_path, output, argv = _inputs(tmp_path)
     body_names = set(probe["stats"])
     body_params = sum(row["n_params"] for row in probe["stats"].values())
     extra_name = {
@@ -91,9 +97,9 @@ def test_real_main_preserves_explicit_fixed_and_exempt_scopes(tmp_path, scope):
         probe["stats"][extra_name] = dict(probe["stats"][sorted(body_names)[0]])
         if scope == "fixed_mtp":
             payload["costs"][extra_name] = {"BF16": {"predicted_dloss": 0.0}}
-        probe_path.write_bytes(pickle.dumps(probe))
-        cost_path.write_bytes(pickle.dumps(payload))
 
+    probe_path.write_bytes(pickle.dumps(probe))
+    cost_path.write_bytes(pickle.dumps(payload))
     allocator.main(argv)
     assignment = load_assignment(output)
     assert body_names <= assignment.keys()

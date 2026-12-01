@@ -1,72 +1,62 @@
-"""PQ #1618: the lane roster mirror learns Tessera v45's structure-scoped
-``column_rates_routed_moe`` requirement; PQ #1702 pins v45.
-
-Tessera v45 (tessera#694) moves the fused routed lanes' ``column_rates`` to
-[1..8] and adds ``column_rates_routed_moe: [1..6]``: the routed-expert
-gate/up launch (two tables plus word stages) does not fit sm_121's shared
-memory above rate 6, while the dense / one-table launch reads every rate.
-The decision is Tessera's (``scheme.decide_lane_requirements``); the mirror
-learns the NAME, holds it to a subset of ``column_rates`` as Tessera's
-validator does, and states the unit's STRUCTURE as a plan fact, taken from
-the decision unit's cell and never inferred from bytes.
-
-The installed v56 pin publishes routed rates1..8 and the MMA extension.
-Every leg runs the real unpatched decision core. Historical refusal legs
-use an explicit v45 six-rate predicate and a v44 predicate without the
-routed field; neither is relabelled as the current publisher answer.
-The v56 widening is separately asserted for rates7/8.
-"""
-import copy
+"""Check the pinned fused lanes and the v44 and v45 routed predicates."""
 import dataclasses
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from prismaquant import lane_eligibility as lane
 from prismaquant import tessera_render as render
-
-from tests.test_tessera_lane_requires import (
-    COMPACT_E4M3, E4M3, E4M3_RATE, FUSED_E4M3, FUSED_LANES, GATED_CARRIER, _cell,
-    _parsed_cell, _raw, _row, _table)
+from prismaquant import tessera_runtime_contract as contract
 
 FIELD = "column_rates_routed_moe"
+E4M3 = "TESSERA_E4M3_K1"
+E4M3_RATE = 1024
+GATED_CARRIER = "tessera_e4m3_k1_routed_moe_sm121_decode_resident"
+FUSED_LANES = ("tessera_routed_fused_e4m3", "tessera_routed_fused_value",
+               "tessera_routed_fused_mma_e4m3", "tessera_routed_fused_e2m1")
+COMPACT_E4M3 = ("tessera.native_window_moe.NativeWindowMoE.__call__",
+                "native_window_moe_compact")
+FUSED_E4M3 = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__",
+              "native_routed_fused_window")
 FUSED_LANE = FUSED_LANES[0]
 ROUTED_RATES = [1, 2, 3, 4, 5, 6, 7, 8]
 ALL_RATES = [1, 2, 3, 4, 5, 6, 7, 8]
 
 
+@pytest.fixture(scope="module")
+def contract_bytes():
+    return contract.contract_path().read_bytes()
+
+
 @pytest.fixture
-def payload():
-    return _raw()[0]
+def payload(contract_bytes):
+    return json.loads(contract_bytes)
 
 
-def _fused_only(payload):
-    """A copy whose routed E4M3 decode cell launches ONLY through the fused
-    lane, so a refusal is the cell's refusal.  The pinned cell also names the
-    compact launch, which a refusing lane leaves in place."""
-    moved = copy.deepcopy(payload)
-    cell = _cell(moved, GATED_CARRIER)
-    cell["executes"] = [{"symbol": FUSED_E4M3[0], "decoder": FUSED_E4M3[1]}]
-    return moved
+def _row(payload, name):
+    return {row["module_name_prefix"]: row for row in payload["native_extensions"]}[name]
+
+
+def _table(payload):
+    return lane._parse_table(payload["lane_eligibility"], payload["formats"],
+                             "", "", "x", native_extensions=payload["native_extensions"])
 
 
 def _v44(payload):
-    """A copy whose fused lanes publish v44's predicate: ``column_rates`` [4]
-    and no routed set.  The pop has no default, so a pin whose fused lanes do
-    not publish the field fails here rather than passing vacuously."""
-    moved = copy.deepcopy(payload)
+    """Give the fused lanes v44's predicate with base rate 4 and no routed set."""
     for name in FUSED_LANES:
-        requires = _row(moved, name)["lane"]["requires"]
+        requires = _row(payload, name)["lane"]["requires"]
         requires.pop(FIELD)
         requires["column_rates"] = [4]
     # The MMA extension did not exist at v44; it is not a historical launch.
-    moved["native_extensions"] = [
-        row for row in moved["native_extensions"]
+    payload["native_extensions"] = [
+        row for row in payload["native_extensions"]
         if row["module_name_prefix"] != "tessera_routed_fused_mma_e4m3"]
-    for cell in moved["lane_eligibility"]["cells"]:
+    for cell in payload["lane_eligibility"]["cells"]:
         cell["executes"] = [launch for launch in cell["executes"]
                             if launch["decoder"] != "native_routed_fused_window_e4m3mma"]
-    return moved
+    return payload
 
 
 def _plan_at_rate(monkeypatch, rate):
@@ -83,9 +73,10 @@ def _plan_at_rate(monkeypatch, rate):
 
 
 def _fused_only_cell_and_lanes(payload):
-    table = _table(_fused_only(payload))
-    cell = _parsed_cell(table, GATED_CARRIER)
-    return cell, table.lanes
+    cells = {cell["id"]: cell for cell in payload["lane_eligibility"]["cells"]}
+    cells[GATED_CARRIER]["executes"] = [{"symbol": FUSED_E4M3[0], "decoder": FUSED_E4M3[1]}]
+    table = _table(payload)
+    return next(cell for cell in table.cells if cell.id == GATED_CARRIER), table.lanes
 
 
 def test_the_pinned_fused_lanes_publish_the_field(payload):
@@ -105,21 +96,18 @@ def test_the_pinned_fused_lanes_publish_the_field(payload):
     ([6, 5, 4], ALL_RATES, "ascending"),             # the list grammar still holds
 ])
 def test_the_field_is_held_to_a_subset_of_column_rates(payload, routed, base, needle):
-    moved = copy.deepcopy(payload)
-    requires = _row(moved, FUSED_LANE)["lane"]["requires"]
-    requires[FIELD] = routed
+    requires = _row(payload, FUSED_LANE)["lane"]["requires"]
+    requires[FIELD] = list(routed)
     if base is None:
         del requires["column_rates"]
     with pytest.raises(lane.LaneEligibilityError, match=needle) as info:
-        _table(moved)
+        _table(payload)
     assert FIELD in str(info.value) or needle == "ascending"
 
 
 def _v45_routed_limit(payload):
-    """Retain the original structure-only refusal on an explicit v45 predicate."""
-    moved = copy.deepcopy(payload)
-    _row(moved, FUSED_LANE)["lane"]["requires"][FIELD] = [1, 2, 3, 4, 5, 6]
-    return moved
+    _row(payload, FUSED_LANE)["lane"]["requires"][FIELD] = [1, 2, 3, 4, 5, 6]
+    return payload
 
 
 @pytest.mark.parametrize("rate", [7, 8])
@@ -158,7 +146,7 @@ def test_a_unit_with_no_structure_fact_is_refused_by_name(payload, monkeypatch):
     assert FIELD in why and "structure" in why, why
 
 
-def test_planned_wire_facts_states_structure_only_when_told(payload):
+def test_planned_wire_facts_states_structure_only_when_told():
     assert "structure" not in render.planned_wire_facts(E4M3, E4M3_RATE)
     for structure in ("dense", "routed_moe"):
         assert render.planned_wire_facts(
@@ -175,7 +163,7 @@ def test_a_v44_shaped_table_still_reads_and_decides_as_v44_did(payload):
     table = _table(_v44(payload))
     for claim in table.lanes:
         assert FIELD not in (claim.requires or {})
-    cell = _parsed_cell(table, GATED_CARRIER)
+    cell = next(cell for cell in table.cells if cell.id == GATED_CARRIER)
     for rung, want in ((1024, {COMPACT_E4M3, FUSED_E4M3}), (896, {COMPACT_E4M3})):
         admits, why, launches = lane.cell_rung_launches(cell, rung, table.lanes)
         assert admits, why

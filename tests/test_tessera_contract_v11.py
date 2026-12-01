@@ -20,7 +20,8 @@ def test_active_answer_matches_the_installed_contract():
                                 runtime.contract_answer(_parse(payload))) == []
 
 
-def _payload():
+@pytest.fixture(scope="module")
+def payload_bytes():
     payload = json.loads((Path(__file__).parent / "fixtures/shape_runtime_contract_v60.json").read_bytes())
     for family in payload["formats"]:
         family.pop("allowable_rungs", None)
@@ -41,26 +42,30 @@ def _payload():
             cell["run_tables"] = [list(t) for t in cell["run_tables"]]
         else:
             cell["run_tables"] = []
-    return payload
+    return json.dumps(payload).encode()
+
+
+@pytest.fixture
+def payload(payload_bytes):
+    return json.loads(payload_bytes)
 
 
 def _row(payload):
     return next(e for e in payload["formats"] if e["family"] == "TESSERA_E4M3_K1")
 
 
-def test_v11_preserves_census_and_derives_only_censused_tables():
-    payload = _payload()
+def test_v11_preserves_census_and_derives_only_censused_tables(payload):
     parsed = _parse(payload)
     for raw, cell in zip(payload["lane_eligibility"]["cells"], parsed.cells):
-        assert set(cell.rungs_q256) == set(raw["rungs_q256"])
+        census = set(raw["rungs_q256"])
+        assert set(cell.rungs_q256) == census
         if cell.family != "TESSERA_E4M3_K1":
             assert not cell.covered_rungs_q256
             continue
         tables = {tuple(t) for t in raw["run_tables"]}
         for q in range(255, 2050):
             table = (q//256,) if q%256 == 0 else (q//256, q//256+1)
-            assert cell.covers_rate(q) == (q in raw["rungs_q256"] or
-                                          256 <= q <= 2048 and table in tables)
+            assert cell.covers_rate(q) == (q in census or 256 <= q <= 2048 and table in tables)
 
 
 @pytest.mark.parametrize("mutation,match", [
@@ -76,15 +81,13 @@ def test_v11_preserves_census_and_derives_only_censused_tables():
     (lambda r: r["wire"].update(plane="lut16"), "wire stamp"),
     (lambda r: r["wire"].update(seed=237), "census stamp"),
 ])
-def test_v11_refuses_malformed_or_ununderstood_rule(mutation, match):
-    payload = _payload()
+def test_v11_refuses_malformed_or_ununderstood_rule(mutation, match, payload):
     mutation(_row(payload)["allowable_rungs"])
     with pytest.raises(runtime.TesseraContractError, match=match):
         _parse(payload)
 
 
-def test_v11_cell_cannot_claim_an_uncensused_run_table():
-    payload = _payload()
+def test_v11_cell_cannot_claim_an_uncensused_run_table(payload):
     cell = next(c for c in payload["lane_eligibility"]["cells"]
                 if c["family"] == "TESSERA_E4M3_K1")
     cell["run_tables"] = []
@@ -93,23 +96,19 @@ def test_v11_cell_cannot_claim_an_uncensused_run_table():
 
 
 @pytest.mark.parametrize("rungs", [None, [], [True], [[896]], [896, 896]])
-def test_v11_malformed_census_is_a_named_refusal(rungs):
-    payload = _payload()
+def test_v11_malformed_census_is_a_named_refusal(rungs, payload):
     payload["lane_eligibility"]["cells"][0]["rungs_q256"] = rungs
     with pytest.raises(runtime.TesseraContractError, match="rungs_q256"):
         _parse(payload)
 
 
-def test_v11_does_not_remove_the_plugin_requirement():
-    payload = _payload()
+def test_v11_does_not_remove_the_plugin_requirement(payload):
     del payload["lane_eligibility"]["cells"][0]["requires_plugin"]
     with pytest.raises(runtime.TesseraContractError, match="requires_plugin"):
         _parse(payload)
 
 
-
-def test_v11_exclusions_change_coverage_and_reviewed_answer():
-    payload = _payload()
+def test_v11_exclusions_change_coverage_and_reviewed_answer(payload):
     before = _parse(payload)
     _row(payload)["allowable_rungs"]["excluded_q256"] = [897]
     after = _parse(payload)
@@ -119,8 +118,8 @@ def test_v11_exclusions_change_coverage_and_reviewed_answer():
     assert runtime._answer_drift(runtime.TESSERA_DEV_PIN_ANSWER, runtime.contract_answer(before))
 
 
-def test_v11_coverage_keeps_exact_context_and_compiled_refusal():
-    parsed = _parse(_payload())
+def test_v11_coverage_keeps_exact_context_and_compiled_refusal(payload):
+    parsed = _parse(payload)
     assert parsed.native_cells("TESSERA_E4M3_K1", 897) == ()
     cell = next(c for c in parsed.cells if c.family == "TESSERA_E4M3_K1" and c.covers_rate(897))
     compiled = lane.ServingContext(cell.platform, cell.structure, cell.residency_modes[0],
@@ -128,12 +127,12 @@ def test_v11_coverage_keeps_exact_context_and_compiled_refusal():
     assert parsed.native_cells(cell.family, 897, serving_context=compiled) == ()
 
 
-def test_v11_still_refuses_a_foreign_installed_contract():
-    candidate = _parse(_payload())
-    assert pin.load_tessera_serving_runtime_pin().commit == runtime.TESSERA_DEV_PIN_COMMIT
+def test_v11_still_refuses_a_foreign_installed_contract(payload):
+    candidate = _parse(payload)
+    tracked = pin.load_tessera_serving_runtime_pin()
+    assert tracked.commit == runtime.TESSERA_DEV_PIN_COMMIT
     with pytest.raises(pin.TesseraServingRuntimePinError):
-        pin.require_exact_tessera_runtime_pin(pin.load_tessera_serving_runtime_pin(),
-                                              installed_contract_sha256="0"*64)
+        pin.require_exact_tessera_runtime_pin(tracked, installed_contract_sha256="0"*64)
     assert candidate.lane_schema == "tessera.lane-eligibility.v11"
 
 

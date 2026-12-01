@@ -19,16 +19,13 @@ import threading
 import pytest
 import torch
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import save, save_file
 
 from prismaquant import layer_streaming, residency_shard_reader, staged_tier_policy
 from prismaquant.residency_map import (
-    ENV_VAR, residency_map_key, residency_resolver, reset_residency_resolver_for_tests,
+    ENV_VAR, residency_resolver, reset_residency_resolver_for_tests,
 )
 from prismaquant.residency_shard_reader import staged_shard_opener
-
-MANIFEST = 'c' * 64
-LEAD = 'd' * 64
 
 
 @pytest.fixture(autouse=True)
@@ -39,14 +36,13 @@ def _forget_resolver(monkeypatch):
     reset_residency_resolver_for_tests()
 
 
-def _shard(tmp_path):
+@pytest.fixture(scope='module')
+def shard_bytes():
     """One real safetensors file, wide enough that dtype handling is exercised.
 
     The shapes are chosen so the tensors land at distinct spans; the reader is
     asked for each of them by name and its answer is compared with the pool's.
     """
-    pool = tmp_path / 'pool'
-    pool.mkdir(parents=True, exist_ok=True)
     tensors = {
         'f32': torch.linspace(-3, 3, 256, dtype=torch.float32).reshape(8, 32),
         'bf16': (torch.arange(512, dtype=torch.int32).reshape(16, 32)
@@ -59,9 +55,16 @@ def _shard(tmp_path):
         'flag': (torch.arange(64) % 3 == 0).reshape(8, 8),
         'empty': torch.zeros((0, 4), dtype=torch.float32),
     }
-    path = pool / 'model-00001-of-00002.safetensors'
-    save_file(tensors, str(path))
-    return path, tensors
+    return save(tensors), tuple(tensors)
+
+
+@pytest.fixture
+def shard(tmp_path, shard_bytes):
+    raw, names = shard_bytes
+    path = tmp_path / 'pool' / 'model-00001-of-00002.safetensors'
+    path.parent.mkdir()
+    path.write_bytes(raw)
+    return path, names
 
 
 def _header(path):
@@ -80,13 +83,12 @@ def _stage_root(tmp_path):
     return root
 
 
-def _stage_range(root, path, offset, length, *, blob=None):
+def _stage_range(root, path, offset, length):
     """Stage one byte range as its own immutable object holding exactly that range."""
     directory = root / f'{path.name}.ranges'
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / f'{offset}-{length}'
-    target.write_bytes(path.read_bytes()[offset:offset + length] if blob is None
-                       else blob)
+    target.write_bytes(path.read_bytes()[offset:offset + length])
     return target
 
 
@@ -96,57 +98,46 @@ def _stage_whole(root, path):
     return target
 
 
-_BINDINGS = {}
-
-
-def _sha(raw):
-    return hashlib.sha256(raw).hexdigest()
-
-
-def _write_map(tmp_path, root, rows, *, name='residency.json', manifest_sha256=MANIFEST):
-    """``rows`` is [(declared Path, offset, bytes, staged Path)]; publishes an immutable manifest."""
+def _write_map(tmp_path, root, declared, size, staged):
     from prismaquant.staged_manifest import SCHEMA as STAGED_SCHEMA, publish_staged_json
-    entries, scientific = [], []
-    for declared, offset, size, staged in rows:
-        raw, blob = declared.read_bytes(), staged.read_bytes()
-        assert len(blob) == size
-        entries.append({'source': {'path': str(declared), 'bytes': len(raw), 'sha256': _sha(raw)},
-                        'object': {'path': str(staged), 'bytes': size, 'sha256': _sha(blob)},
-                        'source_offset': offset, 'object_offset': 0, 'length': size,
-                        'sha256': _sha(blob)})
-        scientific.append({'path': str(declared), 'offset': offset, 'bytes': size, 'sha256': _sha(blob)})
-    contract = tmp_path / (name + '.contract')
-    contract_sha = publish_staged_json(contract, {'schema': 'prismaquant.read_contract.v1',
-                                                  'entries': scientific})
-    path = tmp_path / name
+    raw, blob = declared.read_bytes(), staged.read_bytes()
+    assert len(blob) == size
+    blob_sha = hashlib.sha256(blob).hexdigest()
+    source_sha = blob_sha if raw == blob else hashlib.sha256(raw).hexdigest()
+    extent = {'source': {'path': str(declared), 'bytes': len(raw), 'sha256': source_sha},
+              'object': {'path': str(staged), 'bytes': size, 'sha256': blob_sha},
+              'source_offset': 0, 'object_offset': 0, 'length': size, 'sha256': blob_sha}
+    contract = tmp_path / 'residency.json.contract'
+    contract_sha = publish_staged_json(contract, {
+        'schema': 'prismaquant.read_contract.v1',
+        'entries': [{'path': str(declared), 'offset': 0, 'bytes': size, 'sha256': blob_sha}]})
+    path = tmp_path / 'residency.json'
     digest = publish_staged_json(path, {
         'schema': STAGED_SCHEMA, 'read_contract_sha256': contract_sha, 'phase_id': 'shard-reader-fixture',
         'producer': {'source_commit': '1' * 40, 'receipt_sha256': '2' * 64},
         'lifetime': {'mode': 'retained_shared_phase', 'namespace': str(root),
                      'reader_scopes': ['shard-reader-test'],
                      'retention': 'until_all_readers_stopped_or_fenced'},
-        'entries': entries})
-    _BINDINGS[str(path)] = {'path': str(path), 'sha256': digest, 'read_contract_path': str(contract),
-                            'read_contract_sha256': contract_sha}
-    return path
+        'entries': [extent]})
+    return path, digest, contract, contract_sha
 
 
-def _bind(monkeypatch, map_path):
-    binding = _BINDINGS[str(map_path)]
-    monkeypatch.setenv(ENV_VAR, binding['path'])
-    monkeypatch.setenv('PRISMAQUANT_STAGED_MANIFEST_SHA256', binding['sha256'])
-    monkeypatch.setenv('PRISMAQUANT_READ_CONTRACT_SHA256', binding['read_contract_sha256'])
-    monkeypatch.setenv('PRISMAQUANT_READ_CONTRACT_PATH', binding['read_contract_path'])
+def _bind(monkeypatch, binding):
+    path, digest, contract, contract_sha = binding
+    monkeypatch.setenv(ENV_VAR, str(path))
+    monkeypatch.setenv('PRISMAQUANT_STAGED_MANIFEST_SHA256', digest)
+    monkeypatch.setenv('PRISMAQUANT_READ_CONTRACT_SHA256', contract_sha)
+    monkeypatch.setenv('PRISMAQUANT_READ_CONTRACT_PATH', str(contract))
     # Native launch activates the ssd policy before any resolver exists.
     monkeypatch.setattr(staged_tier_policy, '_ACTIVE', frozenset({'ssd'}))
     reset_residency_resolver_for_tests()
     return residency_resolver()
 
 
-def _identical(reader, pool_path, tensors):
+def _identical(reader, pool_path, names):
     """Every tensor the reader hands back equals the pool's, bit for bit."""
     with safe_open(str(pool_path), framework='pt') as reference:
-        for name in sorted(tensors):
+        for name in sorted(names):
             got, want = reader.get_tensor(name), reference.get_tensor(name)
             assert got.dtype == want.dtype, name
             assert got.shape == want.shape, name
@@ -157,14 +148,14 @@ def _identical(reader, pool_path, tensors):
 
 # -- the inert and unmapped paths -------------------------------------------
 
-def test_without_a_map_the_opener_is_the_callers_own(tmp_path):
-    path, _ = _shard(tmp_path)
+def test_without_a_map_the_opener_is_the_callers_own(shard):
+    path, _ = shard
     sentinel = object()
     assert staged_shard_opener(path, sentinel) is sentinel
 
 
-def test_inert_source_open_calls_safe_open_with_the_same_arguments(tmp_path, monkeypatch):
-    path, tensors = _shard(tmp_path)
+def test_inert_source_open_calls_safe_open_with_the_same_arguments(shard, monkeypatch):
+    path, tensors = shard
     calls = []
 
     def recorder(*args, **kwargs):
@@ -179,12 +170,12 @@ def test_inert_source_open_calls_safe_open_with_the_same_arguments(tmp_path, mon
 
 # -- whole-file and range entries -------------------------------------------
 
-def test_a_whole_file_entry_serves_every_tensor(tmp_path, monkeypatch):
-    path, tensors = _shard(tmp_path)
+def test_a_whole_file_entry_serves_every_tensor(tmp_path, monkeypatch, shard):
+    path, tensors = shard
     root = _stage_root(tmp_path)
     staged = _stage_whole(root, path)
     resolver = _bind(monkeypatch, _write_map(
-        tmp_path, root, [(path, 0, path.stat().st_size, staged)]))
+        tmp_path, root, path, path.stat().st_size, staged))
     spans = _header(path)
     with layer_streaming._source_safe_open(str(path), framework='pt') as reader:
         _identical(reader, path, tensors)
@@ -201,7 +192,7 @@ def test_staged_shard_refuses_a_non_object_header_without_writes(tmp_path, monke
     path.write_bytes((8).to_bytes(8, 'little') + b'[]      ')
     root = _stage_root(tmp_path)
     staged = _stage_whole(root, path)
-    resolver = _bind(monkeypatch, _write_map(tmp_path, root, [(path, 0, 16, staged)]))
+    resolver = _bind(monkeypatch, _write_map(tmp_path, root, path, 16, staged))
     source_before, staged_before = path.read_bytes(), staged.read_bytes()
     with staged_shard_opener(path, safe_open)(str(path), framework='pt') as reader:
         with pytest.raises(staged_tier_policy.TierPolicyRefused) as error:
@@ -212,21 +203,20 @@ def test_staged_shard_refuses_a_non_object_header_without_writes(tmp_path, monke
     assert staged.read_bytes() == staged_before
 
 
-def test_an_entry_running_past_the_declared_file_refuses(tmp_path, monkeypatch):
+def test_an_entry_running_past_the_declared_file_refuses(tmp_path, monkeypatch, shard):
     from prismaquant.staged_manifest import ManifestRefused, publish_staged_json
-    path, tensors = _shard(tmp_path)
+    path, _ = shard
     root = _stage_root(tmp_path)
     size = path.stat().st_size
     staged = _stage_whole(root, path)
-    map_path = _write_map(tmp_path, root, [(path, 0, size, staged)])
+    map_path, _, contract, contract_sha = _write_map(tmp_path, root, path, size, staged)
     # The declared file is shorter than the extent claims: the extent no longer fits its source.
     body = json.loads(map_path.read_text())
     body['entries'][0]['source']['bytes'] = size - 1
     shrunk = tmp_path / 'shrunk.json'
-    _BINDINGS[str(shrunk)] = {**_BINDINGS[str(map_path)], 'path': str(shrunk),
-                              'sha256': publish_staged_json(shrunk, body)}
+    digest = publish_staged_json(shrunk, body)
     with pytest.raises(ManifestRefused, match='extent exceeds source/object bounds'):
-        _bind(monkeypatch, shrunk)
+        _bind(monkeypatch, (shrunk, digest, contract, contract_sha))
 
 
 # -- the descriptor-alias seam ----------------------------------------------
@@ -252,12 +242,12 @@ class _AliasOwner:
         os.close(self.fd)
 
 
-def test_the_reader_serves_through_a_descriptor_alias(tmp_path, monkeypatch):
-    path, tensors = _shard(tmp_path)
+def test_the_reader_serves_through_a_descriptor_alias(tmp_path, monkeypatch, shard):
+    path, tensors = shard
     root = _stage_root(tmp_path)
     staged = _stage_whole(root, path)
     resolver = _bind(monkeypatch, _write_map(
-        tmp_path, root, [(path, 0, path.stat().st_size, staged)]))
+        tmp_path, root, path, path.stat().st_size, staged))
     owner = _AliasOwner()
     try:
         context = layer_streaming._source_safe_open(
@@ -272,12 +262,12 @@ def test_the_reader_serves_through_a_descriptor_alias(tmp_path, monkeypatch):
 
 # -- what the reader delegates ----------------------------------------------
 
-def test_keys_metadata_and_slices_come_from_the_declared_file(tmp_path, monkeypatch):
-    path, tensors = _shard(tmp_path)
+def test_keys_metadata_and_slices_come_from_the_declared_file(tmp_path, monkeypatch, shard):
+    path, tensors = shard
     root = _stage_root(tmp_path)
     staged = _stage_whole(root, path)
     _bind(monkeypatch, _write_map(
-        tmp_path, root, [(path, 0, path.stat().st_size, staged)]))
+        tmp_path, root, path, path.stat().st_size, staged))
     with safe_open(str(path), framework='pt') as reference:
         with layer_streaming._source_safe_open(str(path), framework='pt') as reader:
             assert set(reader.keys()) == set(reference.keys())
@@ -288,12 +278,12 @@ def test_keys_metadata_and_slices_come_from_the_declared_file(tmp_path, monkeypa
                 assert got.get_dtype() == residency_shard_reader._SAFETENSORS_DTYPES[want.get_dtype()]
 
 
-def test_a_staged_read_reports_range_hits_and_stage_bytes(tmp_path, monkeypatch):
-    path, tensors = _shard(tmp_path)
+def test_a_staged_read_reports_range_hits_and_stage_bytes(tmp_path, monkeypatch, shard):
+    path, _ = shard
     root = _stage_root(tmp_path)
     staged = _stage_whole(root, path)
     resolver = _bind(monkeypatch, _write_map(
-        tmp_path, root, [(path, 0, path.stat().st_size, staged)]))
+        tmp_path, root, path, path.stat().st_size, staged))
     with layer_streaming._source_safe_open(str(path), framework='pt') as reader:
         reader.get_tensor('f32')
     report = resolver.report()
@@ -304,27 +294,27 @@ def test_a_staged_read_reports_range_hits_and_stage_bytes(tmp_path, monkeypatch)
 
 # -- the resolver's own contract --------------------------------------------
 
-def test_staged_read_still_refuses_a_byte_range(tmp_path, monkeypatch):
+def test_staged_read_still_refuses_a_byte_range(tmp_path, monkeypatch, shard):
     """The whole-file contract is untouched; its two consumers depend on it."""
-    path, _ = _shard(tmp_path)
+    path, _ = shard
     spans = _header(path)
     root = _stage_root(tmp_path)
     start, end = spans['f32']
     staged = _stage_range(root, path, start, end - start)
     resolver = _bind(monkeypatch, _write_map(
-        tmp_path, root, [(path, 0, end - start, staged)]))
+        tmp_path, root, path, end - start, staged))
     assert resolver.staged_read(path) is None
     report = resolver.report()
     assert report['range_misses'] >= 1  # the whole-file span is not inside the declared range
     assert report['bytes_from_stage'] == 0
 
 
-def test_staged_range_refuses_a_backwards_span(tmp_path, monkeypatch):
-    path, _ = _shard(tmp_path)
+def test_staged_range_refuses_a_backwards_span(tmp_path, monkeypatch, shard):
+    path, _ = shard
     root = _stage_root(tmp_path)
     staged = _stage_whole(root, path)
     resolver = _bind(monkeypatch, _write_map(
-        tmp_path, root, [(path, 0, path.stat().st_size, staged)]))
+        tmp_path, root, path, path.stat().st_size, staged))
     with pytest.raises(ValueError):
         resolver.staged_range(path, 64, 8)
 
@@ -339,7 +329,7 @@ def test_the_reader_reads_spans_larger_than_one_page(tmp_path, monkeypatch):
     root = _stage_root(tmp_path)
     staged = _stage_whole(root, path)
     resolver = _bind(monkeypatch, _write_map(
-        tmp_path, root, [(path, 0, path.stat().st_size, staged)]))
+        tmp_path, root, path, path.stat().st_size, staged))
     with layer_streaming._source_safe_open(str(path), framework='pt') as reader:
         _identical(reader, path, big)
     assert resolver.report()['range_hits'] == 1
@@ -451,25 +441,31 @@ def test_the_cuts_cover_the_span_exactly_and_align_to_the_chunk():
                 assert cuts[-1][0] + cuts[-1][1] == offset + count
 
 
-def _big_shard(tmp_path):
+@pytest.fixture(scope='module')
+def big_shard_bytes():
     """A shard whose one tensor is many chunks wide at the sizes below."""
-    pool = tmp_path / 'pool'
-    pool.mkdir(parents=True, exist_ok=True)
     tensors = {'w': torch.arange(1 << 19, dtype=torch.int32).to(torch.float32).reshape(512, 1024)}
-    path = pool / 'model-00001-of-00001.safetensors'
-    save_file(tensors, str(path))
-    return path, tensors
+    return save(tensors), tuple(tensors)
 
 
-def test_a_span_read_on_several_streams_is_the_bytes_one_stream_read(tmp_path, monkeypatch):
+@pytest.fixture
+def big_shard(tmp_path, big_shard_bytes):
+    raw, names = big_shard_bytes
+    path = tmp_path / 'pool' / 'model-00001-of-00001.safetensors'
+    path.parent.mkdir()
+    path.write_bytes(raw)
+    return path, names
+
+
+def test_a_span_read_on_several_streams_is_the_bytes_one_stream_read(tmp_path, monkeypatch, big_shard):
     """The claim the whole change rests on: same bytes, more streams."""
-    path, tensors = _big_shard(tmp_path)
+    path, tensors = big_shard
     root = _stage_root(tmp_path)
     staged = _stage_whole(root, path)
     _use_table(monkeypatch, _mount_table(tmp_path, [
         ('10.100.99.3:/prewarm', str(root), 'nfs4', 'rw,rsize=4096,nconnect=4')]))
     resolver = _bind(monkeypatch, _write_map(
-        tmp_path, root, [(path, 0, path.stat().st_size, staged)]))
+        tmp_path, root, path, path.stat().st_size, staged))
     calls = []
     real = os.preadv
     monkeypatch.setattr(os, 'preadv', lambda fd, bufs, off: (calls.append(off), real(fd, bufs, off))[1])
@@ -480,15 +476,15 @@ def test_a_span_read_on_several_streams_is_the_bytes_one_stream_read(tmp_path, m
     assert len(calls) > 4
 
 
-def test_one_process_wide_pool_carries_every_readers_chunks(tmp_path, monkeypatch):
+def test_one_process_wide_pool_carries_every_readers_chunks(tmp_path, monkeypatch, big_shard):
     """The transports are the client's, not each reader's."""
-    path, _ = _big_shard(tmp_path)
+    path, _ = big_shard
     root = _stage_root(tmp_path)
     staged = _stage_whole(root, path)
     _use_table(monkeypatch, _mount_table(tmp_path, [
         ('10.100.99.3:/prewarm', str(root), 'nfs4', 'rw,rsize=4096,nconnect=4')]))
     _bind(monkeypatch, _write_map(
-        tmp_path, root, [(path, 0, path.stat().st_size, staged)]))
+        tmp_path, root, path, path.stat().st_size, staged))
     threads = set()
     real = os.preadv
 

@@ -12,10 +12,13 @@ import gzip
 import hashlib
 import json
 import os
+import struct
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 for _entry in (ROOT, ROOT / "tools"):
@@ -23,11 +26,20 @@ for _entry in (ROOT, ROOT / "tools"):
         sys.path.insert(0, str(_entry))
 
 from prismaquant import stage_b_prep_io as io  # noqa: E402
+from prismaquant.joint_adjoint_checkpoints import (  # noqa: E402
+    exact_entry_record, write_adjoint_checkpoint,
+)
+from prismaquant.joint_layer_quanta import ADJOINT_CAPTURE_SCHEMA  # noqa: E402
+from prismaquant.perturbed_x_cache import write_exact_activation_cache_entry  # noqa: E402
 from prismaquant.residency_map import ENV_VAR, residency_report  # noqa: E402
 from prismaquant.staged_manifest import READ_ENV  # noqa: E402
+from prepared_input_fixtures import FMT, LAYERS, _execution, _production_pkl, _qnames, _render_files  # noqa: E402
 from staged_native_fixtures import bind, native_staged_state, publish_inputs  # noqa: E402
-from test_stage_b_prep_io_1070 import (  # noqa: E402
-    _recorded_reads, generator_args, prep_fixture, write_submission)
+
+PREFIX = "model.layers."
+SCOPE = {"fixture": "exec-cli"}
+SESSION = {"generation": "fixture-gen-862", "run_identity_sha256": "cd" * 32}
+_RECORDED_READS = None
 
 
 @pytest.fixture(autouse=True)
@@ -54,18 +66,168 @@ def _stage_manifest(tmp_path, monkeypatch, manifest, *, skip=(), corrupt=()):
     return staged
 
 
-def _campaign(tmp_path):
-    pool = tmp_path / "pool"
-    pool.mkdir()
-    campaign, receipt_path, _spans = prep_fixture(pool)
-    metadata = pool / "metadata-generation"
-    submission, manifest, _template = write_submission(
-        pool, campaign, receipt_path, metadata)
+def _write_json(path, data):
+    raw = json.dumps(data).encode()
+    path.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _checkpoint(model):
+    model.mkdir()
+    weight_map = {}
+    prefix = "model.language_model."
+    for layer in LAYERS:
+        counts = {f"{prefix}layers.{layer}.norm.weight": 32,
+                  f"{prefix}layers.{layer}.mlp.weight": 8192}
+        if layer == 0:
+            counts = {f"{prefix}embed_tokens.weight": 4096, **counts}
+        if layer == 3:
+            counts = {f"{prefix}layers.2.extra.weight": 16, **counts,
+                      f"{prefix}norm.weight": 64, "lm_head.weight": 4096}
+        shard = f"layer-{layer}.safetensors"
+        header, offset = {}, 0
+        for name, size in counts.items():
+            header[name] = {"dtype": "U8", "shape": [size],
+                            "data_offsets": [offset, offset + size]}
+            offset += size
+        raw = json.dumps(header).encode()
+        (model / shard).write_bytes(struct.pack("<Q", len(raw)) + raw + bytes(offset))
+        weight_map.update(dict.fromkeys(counts, shard))
+    _write_json(model / "model.safetensors.index.json", {"weight_map": weight_map})
+
+
+@pytest.fixture(scope="module")
+def campaign_inputs(tmp_path_factory):
+    pool = tmp_path_factory.mktemp("stage-b-pool")
+    model = pool / "model"
+    _checkpoint(model)
+    head = model / "head.bin"
+    head.write_bytes(bytes([1]) * 100)
+    calibration = pool / "calib.pt"
+    calibration.write_bytes(bytes(512))
+    production = _production_pkl(pool, _render_files(pool))
+    campaign = dict(plan_path=pool / "plan.json", prepared_path=pool / "prepared.json",
+                    parent_path=pool / "parent.json", derivation=pool / "derivation.json",
+                    partition=pool / "partition.json")
+    campaign["plan_sha"] = _write_json(campaign["plan_path"], {
+        "output_root": str(pool / "campaign"), "model": str(model),
+        "distributed_campaign": {}, "execution": _execution(),
+        "calibration_input": {"path": str(calibration), "sha256": "a" * 64}})
+    campaign["prepared_sha"] = _write_json(campaign["prepared_path"], {
+        "formats_by_qname": {name: [FMT] for layer in LAYERS for name in _qnames(layer)},
+        "production_cache": {"path": str(production),
+                             "sha256": hashlib.sha256(production.read_bytes()).hexdigest()}})
+    entries = [{"path": str(head), "offset": 0, "bytes": 100, "sha256": None}]
+    entries.extend({"path": str(model / f"layer-{layer}.safetensors"),
+                    "offset": 0, "bytes": 200, "sha256": None} for layer in LAYERS)
+    campaign["parent_sha"] = _write_json(campaign["parent_path"], {
+        "schema": "prismaquant.prismabuild.data_manifest.v1",
+        "produced_by": {"plan": str(campaign["plan_path"])}, "mount_prefix": "/mnt/shared",
+        "entries": entries, "entry_count": len(entries), "total_bytes": 900,
+        "annotations": {"campaign_scope": SCOPE, "layers": LAYERS,
+                        "argv": ["python3", "-m", "prismaquant.joint_adjoint_capture",
+                                 "--prepared", str(campaign["prepared_path"]),
+                                 "--prepared-sha256", campaign["prepared_sha"]],
+                        "phases": [{"name": "head", "bytes": 100, "cumulative_bytes": 100},
+                                   *({"name": f"layer-{layer}", "bytes": 200,
+                                      "cumulative_bytes": 300 + 200 * layer} for layer in LAYERS)]}})
+    _write_json(campaign["derivation"], {"chunk_target_bytes": 200, "stride": 2,
+        "ram_window_gib": 160, "max_resident_consumers": 2})
+    _write_json(campaign["partition"], {"windows_by_layer": dict.fromkeys(LAYERS, 2)})
+    space = pool / "adjoint-space"
+    (space / "entries").mkdir(parents=True)
+    tensor = torch.zeros(2, 4)
+    boundary_entries = {}
+    for boundary in LAYERS:
+        rows = []
+        for batch in range(3):
+            slot = f"boundary-{batch}-{boundary}"
+            ref = write_exact_activation_cache_entry(space / "entries", f"{slot}-at-{boundary}",
+                tensor, identity={"session": SESSION, "slot": slot, "kind": "boundary",
+                    "coordinates": {"batch": batch, "boundary": boundary, "probe": None}},
+                max_tensor_bytes=1 << 20, max_file_bytes=1 << 20)
+            rows.append(exact_entry_record(ref))
+        boundary_entries[str(boundary)] = rows
+    coordinates = [(probe, batch) for probe in range(2) for batch in range(3)]
+    checkpoints = [write_adjoint_checkpoint(space, boundary=boundary,
+        session={**SESSION, "kind": "adjoint_checkpoint"},
+        cotangents=dict.fromkeys(coordinates, tensor),
+        shared_adjoint={key: {"scale": 1.0} for key in coordinates},
+        shared_pass={batch: {"mask": [0, 1]} for batch in range(3)})
+        for boundary in (2, 4)]
+    receipt_path = space / "adjoint-capture.json"
+    _write_json(receipt_path, {"schema": ADJOINT_CAPTURE_SCHEMA,
+        "run_identity": {"plan_sha256": campaign["plan_sha"],
+                         "prepared_sha256": campaign["prepared_sha"], "campaign_scope": SCOPE},
+        "stride": {"value": 2, "source": None, "boundaries": [4, 2], "max_chain_layers": 1},
+        "boundary_storage": {"session": SESSION, "policy": {"prefetch_batches": 2},
+                             "directory": str(space / "entries")},
+        "boundary_entries": boundary_entries, "checkpoints": checkpoints, "status": "complete"})
+    return pool, campaign, receipt_path
+
+
+def _generator_args(campaign, receipt_path, metadata):
+    return ["--plan", str(campaign["plan_path"]), "--plan-sha256", campaign["plan_sha"],
+            "--prepared", str(campaign["prepared_path"]), "--prepared-sha256", campaign["prepared_sha"],
+            "--parent-manifest", str(campaign["parent_path"]),
+            "--parent-manifest-sha256", campaign["parent_sha"],
+            "--derivation", str(campaign["derivation"]), "--partition", str(campaign["partition"]),
+            "--adjoint-receipt", str(receipt_path), "--metadata-root", str(metadata),
+            "--executable-readsets", "--source-layers-prefix", PREFIX]
+
+
+@pytest.fixture
+def staged_campaign(tmp_path, campaign_inputs):
+    import stage_b_preparation_submission as sub
+
+    pool, campaign, receipt_path = campaign_inputs
+    metadata = pool / tmp_path.name / "metadata-generation"
+    out = tmp_path / "submission"
+    assert sub.main(["regenerate", *_generator_args(campaign, receipt_path, metadata),
+                     "--out", str(out), "--mount-prefix", str(pool)]) == 0
+    submission = json.loads((out / "submission.json").read_text())
+    manifest = json.loads(gzip.decompress((out / "read-manifest.json.gz").read_bytes()))
     return pool, campaign, receipt_path, metadata, submission, manifest
 
 
-def _strict_argv(pool, campaign, receipt_path, metadata):
-    return generator_args(pool, campaign, receipt_path, metadata) + [
+def _audit(event, args):
+    if _RECORDED_READS is None or event != "open":
+        return
+    path, mode, flags = args
+    if isinstance(path, (str, bytes, os.PathLike)):
+        reads = ("r" in mode or "+" in mode) if isinstance(mode, str) else (
+            flags & os.O_ACCMODE in (os.O_RDONLY, os.O_RDWR))
+        if reads:
+            _RECORDED_READS.append(os.fsdecode(path))
+
+
+sys.addaudithook(_audit)
+
+
+def _recorded_reads(call):
+    global _RECORDED_READS
+    reads = _RECORDED_READS = []
+    real_open = os.open
+
+    def observed_open(path, flags, mode=0o777, *, dir_fd=None):
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        try:
+            if flags & os.O_ACCMODE in (os.O_RDONLY, os.O_RDWR):
+                reads.append(os.readlink(f"/proc/self/fd/{fd}"))
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    try:
+        with patch.object(os, "open", observed_open):
+            return call(), reads
+    finally:
+        _RECORDED_READS = None
+
+
+def _strict_argv(campaign, receipt_path, metadata):
+    return _generator_args(campaign, receipt_path, metadata) + [
         "--data-manifest-sha256", os.environ.get(READ_ENV, 'a' * 64)]
 
 
@@ -79,14 +241,14 @@ def _pool_inputs(opened, pool, metadata):
     return inputs
 
 
-def test_every_input_the_generator_opens_is_a_staged_copy(tmp_path, monkeypatch):
+def test_every_input_the_generator_opens_is_a_staged_copy(tmp_path, monkeypatch, staged_campaign):
     import regenerate_joint_quanta as regen
 
-    pool, campaign, receipt_path, metadata, _submission, manifest = _campaign(tmp_path)
+    pool, campaign, receipt_path, metadata, _submission, manifest = staged_campaign
     staged = _stage_manifest(tmp_path, monkeypatch, manifest)
 
     code, opened = _recorded_reads(lambda: regen.main(
-        _strict_argv(pool, campaign, receipt_path, metadata)))
+        _strict_argv(campaign, receipt_path, metadata)))
     assert code == 0
     assert (metadata / "records" / "records.json").is_file()
     pool_reads = _pool_inputs(opened, pool, metadata)
@@ -107,16 +269,16 @@ def test_every_input_the_generator_opens_is_a_staged_copy(tmp_path, monkeypatch)
     assert report is not None and report["fallbacks"] == []
 
 
-def test_an_unstaged_input_refuses_and_never_reads_the_pool(tmp_path, monkeypatch, capsys):
+def test_an_unstaged_input_refuses_and_never_reads_the_pool(tmp_path, monkeypatch, capsys, staged_campaign):
     import regenerate_joint_quanta as regen
 
-    pool, campaign, receipt_path, metadata, _submission, manifest = _campaign(tmp_path)
+    pool, campaign, receipt_path, metadata, _submission, manifest = staged_campaign
     prepared = json.loads(campaign["prepared_path"].read_text())
     pickle_path = os.path.normpath(prepared["production_cache"]["path"])
     _stage_manifest(tmp_path, monkeypatch, manifest, skip={pickle_path})
 
     code, opened = _recorded_reads(lambda: regen.main(
-        _strict_argv(pool, campaign, receipt_path, metadata)))
+        _strict_argv(campaign, receipt_path, metadata)))
     assert code == regen.EXIT_REFUSED
     err = capsys.readouterr().err
     assert "production cache" in err and "not staged" in err
@@ -124,27 +286,27 @@ def test_an_unstaged_input_refuses_and_never_reads_the_pool(tmp_path, monkeypatc
     assert not _pool_inputs(opened, pool, metadata)
 
 
-def test_a_staged_copy_rewritten_in_place_refuses(tmp_path, monkeypatch, capsys):
+def test_a_staged_copy_rewritten_in_place_refuses(tmp_path, monkeypatch, capsys, staged_campaign):
     """The immutable reader refuses an object changed after publication."""
     import regenerate_joint_quanta as regen
 
-    pool, campaign, receipt_path, metadata, _submission, manifest = _campaign(tmp_path)
+    pool, campaign, receipt_path, metadata, _submission, manifest = staged_campaign
     _stage_manifest(tmp_path, monkeypatch, manifest,
                     corrupt={os.path.normpath(str(receipt_path))})
 
     code, opened = _recorded_reads(lambda: regen.main(
-        _strict_argv(pool, campaign, receipt_path, metadata)))
+        _strict_argv(campaign, receipt_path, metadata)))
     assert code != 0
     assert "Stage A proof" in capsys.readouterr().err
     assert not _pool_inputs(opened, pool, metadata)
 
 
-def test_bytes_that_miss_the_entry_digest_refuse(tmp_path, monkeypatch, capsys):
+def test_bytes_that_miss_the_entry_digest_refuse(tmp_path, monkeypatch, capsys, staged_campaign):
     """The reader hashes what it read, whatever the lease handed it."""
     import regenerate_joint_quanta as regen
     from prismaquant import staged_whole_file
 
-    pool, campaign, receipt_path, metadata, _submission, manifest = _campaign(tmp_path)
+    pool, campaign, receipt_path, metadata, _submission, manifest = staged_campaign
     _stage_manifest(tmp_path, monkeypatch, manifest)
     real = staged_whole_file.read_staged_entry
     receipt = os.path.normpath(str(receipt_path))
@@ -155,25 +317,25 @@ def test_bytes_that_miss_the_entry_digest_refuse(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(staged_whole_file, "read_staged_entry", altered)
     code, _opened = _recorded_reads(lambda: regen.main(
-        _strict_argv(pool, campaign, receipt_path, metadata)))
+        _strict_argv(campaign, receipt_path, metadata)))
     assert code == regen.EXIT_REFUSED
     err = capsys.readouterr().err
     assert "Stage A proof" in err and "staged bytes hash to" in err
 
 
-def test_the_flag_refuses_without_a_residency_map(tmp_path, monkeypatch, capsys):
+def test_the_flag_refuses_without_a_residency_map(monkeypatch, capsys, staged_campaign):
     import regenerate_joint_quanta as regen
 
-    pool, campaign, receipt_path, metadata, _submission, _manifest = _campaign(tmp_path)
+    pool, campaign, receipt_path, metadata, _submission, _manifest = staged_campaign
     monkeypatch.delenv(ENV_VAR, raising=False)
-    code = regen.main(_strict_argv(pool, campaign, receipt_path, metadata))
+    code = regen.main(_strict_argv(campaign, receipt_path, metadata))
     assert code == regen.EXIT_REFUSED
     assert "--residency stage" in capsys.readouterr().err
     assert not metadata.exists()
 
 
-def test_the_submission_declares_every_digest_and_the_strict_flags(tmp_path):
-    _pool, campaign, _receipt, _metadata, submission, manifest = _campaign(tmp_path)
+def test_the_submission_declares_every_digest_and_the_strict_flags(staged_campaign):
+    _pool, campaign, _receipt, _metadata, submission, manifest = staged_campaign
     head = io.head_phase_entries(json.loads(campaign["parent_path"].read_text()))
     head_keys = {(row["path"], row["offset"]) for row in head}
     for entry in manifest["entries"]:

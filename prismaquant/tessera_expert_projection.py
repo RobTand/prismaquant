@@ -43,6 +43,7 @@ import math
 import os
 import subprocess
 import sys
+from heapq import heappop, heappush
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -754,37 +755,13 @@ def select_priced_unit_upgrades(costs: Mapping[str, Mapping[str, Any]],
                                 reserve_bytes: int = 0) -> tuple[dict[str, str], dict]:
     """Spend a hard serialized-byte budget at per-unit routed granularity.
 
-    This is the allocator the D36 ruling asked for (PrismaQuant #2319): the
-    price surface is per unit -- one expert projection's own campaign rows --
-    and the export path used to express picks only whole per layer stack, so
-    a 188,331,767 B headroom bought nothing.  The rule is the corrected
-    derivation's, at unit granularity: repeatedly buy the best priced
-    single-unit upgrade that fits, ordered by ascending ``predicted_dloss``
-    delta per added wire byte (ties by unit name, then format spelling --
-    a total order, so the picks never depend on row insertion order), and
-    stop at the fixed point where no eligible single-unit upgrade fits the
-    remaining headroom.  Nothing here invents an objective, a default rung or
-    a stop-at-zero cutoff: the rows are the menu, the cap is hard.
+    Buy the best single-unit upgrade that fits after each pick.
+    Order upgrades by loss delta per added wire byte, then by unit and format.
+    Each upgrade requires exact loss and byte prices, a different rung on
+    the same Tessera grid, and a positive byte delta.
 
-    ``costs`` is the campaign table ``{unit: {format: row}}``; a unit counts
-    as an upgrade candidate only when its CURRENT format's row and the
-    candidate row both carry exact ``predicted_dloss`` and ``wire_bytes`` and
-    both spellings parse to ONE Tessera grid (same family/body/plane; only
-    the rung differs), with a strictly positive byte delta -- a downgrade or
-    a same-bytes move is not an upgrade.  Units priced only at stack
-    granularity, units whose rows carry no exact price fields, and BF16 or
-    non-Tessera baselines stay grouped exactly where they were.
-    ``byte_budget`` is that hard cap, in PRICE-ROW WIRE DELTA bytes --
-    NOT a whole-artifact claim; ``reserve_bytes`` is an explicit fixed
-    reserve taken off the cap before any pick (metadata/sidecar allowances
-    the caller already owes), refused when it exceeds the budget.
-
-    Returns ``(picks, record)``: ``picks`` maps unit -> new format in pick
-    order, and ``record`` is the spend leg's own receipt -- budget, reserve,
-    spend cap, spent and remaining wire-delta bytes, and the rule -- with
-    ``whole_artifact_bytes_claimed`` false, because the whole-artifact
-    accounting is the export's own exact owner and this record does not
-    speak for it.
+    The budget covers price-row byte deltas after the reserve.
+    Return picks in first-pick order and a receipt for the budget spent.
     """
     if type(byte_budget) is not int:
         raise ExpertProjectionError(
@@ -827,51 +804,68 @@ def select_priced_unit_upgrades(costs: Mapping[str, Mapping[str, Any]],
             continue  # a non-Tessera baseline has no wire rows to climb
         current[unit] = _priced_row(baseline, unit=unit, fmt=fmt)
 
-    current_fmt = {unit: assignment[unit] for unit in current}
-    spent = 0
+    def offers(unit, base_fmt, base_price):
+        base_grid, base_rung = _grid_rung(base_fmt)
+        base_dloss, base_wire = base_price
+        for fmt, row in costs[unit].items():
+            shape = _grid_rung(fmt) if isinstance(fmt, str) else None
+            if shape is None or shape[0] != base_grid or shape[1] == base_rung:
+                continue
+            if not isinstance(row, Mapping):
+                raise ExpertProjectionError(
+                    f"{unit}@{fmt}: cost row is not an object; the per-unit "
+                    "upgrade allocator prices exact campaign rows only")
+            if "predicted_dloss" not in row or "wire_bytes" not in row:
+                continue
+            dloss, wire = _priced_row(row, unit=unit, fmt=fmt)
+            delta = wire - base_wire
+            if delta > 0:
+                yield ((dloss - base_dloss) / delta, unit, fmt), delta, (dloss, wire)
+
+    remaining = spend_cap
     picks: dict[str, str] = {}
     eligible_rows = 0
-    first_scan = True
-    while True:
-        # Exactly one marginal per recompute: after every pick the margins
-        # move (a unit's second step prices from its new rung, and the
-        # remaining headroom shrinks), so a sorted snapshot from before the
-        # pick cannot price the next one.  The single best fitting marginal
-        # wins each round; the loop stops when no eligible priced upgrade
-        # fits -- the fixed point the rule names.
-        best_key = None
-        best_pick = None
-        for unit, (base_dloss, base_wire) in current.items():
-            base_grid, base_rung = _grid_rung(current_fmt[unit])
-            for fmt, row in costs[unit].items():
-                shape = _grid_rung(fmt) if isinstance(fmt, str) else None
-                if shape is None or shape[0] != base_grid or shape[1] == base_rung:
-                    continue  # another grid, or the rung the unit already runs
-                if not isinstance(row, Mapping):
-                    raise ExpertProjectionError(
-                        f"{unit}@{fmt}: cost row is not an object; the per-unit "
-                        "upgrade allocator prices exact campaign rows only")
-                if "predicted_dloss" not in row or "wire_bytes" not in row:
-                    continue  # an aggregated/sampled cell is not an exact price
-                dloss, wire = _priced_row(row, unit=unit, fmt=fmt)
-                delta = wire - base_wire
-                if delta <= 0:
-                    continue  # only upgrades spend the headroom
-                if first_scan:
-                    eligible_rows += 1
-                key = ((dloss - base_dloss) / delta, unit, fmt)
-                if delta <= spend_cap - spent and (
-                        best_key is None or key < best_key):
-                    best_key = key
-                    best_pick = (unit, fmt, delta, dloss, wire)
-        first_scan = False
-        if best_pick is None:
-            break
-        unit, fmt, delta, dloss, wire = best_pick
-        picks[unit] = fmt
-        spent += delta
-        current[unit] = (dloss, wire)
-        current_fmt[unit] = fmt
+    if (all(type(unit) is str for unit in current)
+            and all(isinstance(rows := costs[unit], Mapping) and all(type(fmt) is str for fmt in rows)
+                    for unit in current)):
+        queue = []
+
+        def enqueue(candidates):
+            best = min((offer for offer in candidates if offer[1] <= remaining), default=None)
+            if best is not None:
+                heappush(queue, best)
+
+        for unit, price in current.items():
+            candidates = list(offers(unit, assignment[unit], price))
+            eligible_rows += len(candidates)
+            enqueue(candidates)
+
+        # An offer stays best for its unit until that unit moves or the offer no longer fits.
+        while queue:
+            (_, unit, fmt), delta, price = heappop(queue)
+            if delta <= remaining:
+                remaining -= delta
+                picks[unit] = fmt
+                current[unit] = price
+            enqueue(offers(unit, picks.get(unit, assignment[unit]), current[unit]))
+    else:
+        current_fmt = {unit: assignment[unit] for unit in current}
+        first_scan = True
+        while True:
+            best = None
+            for unit, price in current.items():
+                for offer in offers(unit, current_fmt[unit], price):
+                    if first_scan:
+                        eligible_rows += 1
+                    if offer[1] <= remaining and (best is None or offer[0] < best[0]):
+                        best = offer
+            if best is None:
+                break
+            (_, unit, fmt), delta, price = best
+            remaining -= delta
+            picks[unit] = current_fmt[unit] = fmt
+            current[unit] = price
+            first_scan = False
 
     record = {
         "schema": "prismaquant.priced_unit_upgrades.v1",
@@ -879,8 +873,8 @@ def select_priced_unit_upgrades(costs: Mapping[str, Mapping[str, Any]],
         "byte_budget": byte_budget,
         "reserve_bytes": reserve_bytes,
         "spend_cap_bytes": spend_cap,
-        "spent_wire_delta_bytes": spent,
-        "remaining_wire_delta_bytes": spend_cap - spent,
+        "spent_wire_delta_bytes": spend_cap - remaining,
+        "remaining_wire_delta_bytes": remaining,
         "upgrades": len(picks),
         "eligible_rows": eligible_rows,
         "whole_artifact_bytes_claimed": False,

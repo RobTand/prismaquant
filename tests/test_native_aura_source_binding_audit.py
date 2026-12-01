@@ -15,11 +15,26 @@ from prismaquant import memory_management
 from prismaquant.cost_streaming import build_streamed_causal_lm
 from prismaquant.model_profiles import detect_profile
 from prismaquant.prepriced_cost import validate_native_cost_source_for_model
-from prismaquant.streaming_model import load_resident_source_model, _model_tensor_dtypes
+from prismaquant.streaming_model import _model_tensor_dtypes
 from prismaquant.streamed_model_identity import build_source_model_binding
 from tests.native_source_contract_fixtures import (
     producer_cli_inputs, producer_cpu_guard, producer_source,
 )
+
+
+@pytest.fixture(scope='module')
+def source_checkpoints(tmp_path_factory):
+    root = tmp_path_factory.mktemp('aura-source')
+    checkpoints = {}
+
+    def get(*, native=True):
+        if native not in checkpoints:
+            variant = root / ('native' if native else 'plain')
+            variant.mkdir()
+            checkpoints[native] = producer_source(variant, native=native)
+        return checkpoints[native]
+
+    return get
 
 
 def run_main(tmp_path, args):
@@ -39,8 +54,8 @@ def run_main(tmp_path, args):
     pytest.param(True, torch.float32, marks=pytest.mark.xfail(
         strict=True, raises=RuntimeError, reason='base native streamed FP32 delivery keeps decoded FP8 weights in BF16')),
 ])
-def test_ordinary_aura_final_cells_retain_qualified_source(tmp_path, monkeypatch, streaming, dtype):
-    source, _expected = producer_source(tmp_path)
+def test_ordinary_aura_final_cells_retain_qualified_source(tmp_path, source_checkpoints, monkeypatch, streaming, dtype):
+    source, _expected = source_checkpoints()
     tokens = producer_cli_inputs(monkeypatch)
     binding = build_source_model_binding(source, dtype=dtype)
     profile = detect_profile(str(source))
@@ -70,8 +85,8 @@ def test_ordinary_aura_final_cells_retain_qualified_source(tmp_path, monkeypatch
     (True, False, 'float32'), (True, True, 'auto'),
 ])
 def test_ordinary_aura_main_delivers_declared_values_before_measurement(
-        tmp_path, monkeypatch, streaming, native, dtype):
-    source, expected = producer_source(tmp_path, native=native)
+        tmp_path, source_checkpoints, monkeypatch, streaming, native, dtype):
+    source, expected = source_checkpoints(native=native)
     producer_cli_inputs(monkeypatch)
     guard = producer_cpu_guard(tmp_path, monkeypatch)
     monkeypatch.setattr(memory_management, 'CaptureMemoryGuard', lambda *_args: guard)
@@ -109,8 +124,8 @@ def test_ordinary_aura_main_delivers_declared_values_before_measurement(
 
 
 @pytest.mark.parametrize('mode', ['0', '1'], ids=['certified', 'dev'])
-def test_ordinary_aura_main_supplies_binding_before_journal_restore(tmp_path, monkeypatch, mode):
-    source, _expected = producer_source(tmp_path)
+def test_ordinary_aura_main_supplies_binding_before_journal_restore(tmp_path, source_checkpoints, monkeypatch, mode):
+    source, _expected = source_checkpoints()
     producer_cli_inputs(monkeypatch)
     monkeypatch.setenv('PRISMAQUANT_DEV_MODE', mode)
     checkpoint = tmp_path / 'journal'
@@ -141,12 +156,12 @@ def test_ordinary_aura_main_supplies_binding_before_journal_restore(tmp_path, mo
 
 
 @pytest.mark.parametrize('streaming', [True], ids=['streamed-journal'])
-def test_hub_native_aura_uses_resolved_original_source(tmp_path, monkeypatch, streaming):
+def test_hub_native_aura_uses_resolved_original_source(tmp_path, source_checkpoints, monkeypatch, streaming):
     import huggingface_hub
     from transformers import AutoModelForCausalLM
     from prismaquant import model_profiles
 
-    source, expected = producer_source(tmp_path)
+    source, expected = source_checkpoints()
     producer_cli_inputs(monkeypatch)
     guard = producer_cpu_guard(tmp_path, monkeypatch)
     monkeypatch.setattr(memory_management, 'CaptureMemoryGuard', lambda *_args: guard)
@@ -186,10 +201,10 @@ def test_hub_native_aura_uses_resolved_original_source(tmp_path, monkeypatch, st
 
 
 @pytest.mark.parametrize('dtype', ['float32'])
-def test_native_streamed_fp32_refuses_before_load(tmp_path, monkeypatch, capsys, dtype):
+def test_native_streamed_fp32_refuses_before_load(tmp_path, source_checkpoints, monkeypatch, capsys, dtype):
     from prismaquant import cost_streaming
 
-    source, _expected = producer_source(tmp_path)
+    source, _expected = source_checkpoints()
     producer_cli_inputs(monkeypatch)
 
     def no_load(*_args, **_kwargs):
@@ -208,8 +223,8 @@ def test_native_streamed_fp32_refuses_before_load(tmp_path, monkeypatch, capsys,
 
 @pytest.mark.xfail(strict=True, raises=AssertionError,
                    reason='native streamed FP32 delivery keeps decoded FP8 weights in BF16')
-def test_direct_native_streamed_fp32_delivery_limit(tmp_path):
-    source, expected = producer_source(tmp_path)
+def test_direct_native_streamed_fp32_delivery_limit(tmp_path, source_checkpoints):
+    source, expected = source_checkpoints()
     runner = build_streamed_causal_lm(
         str(source), device=torch.device('cpu'), dtype=torch.float32,
         profile=detect_profile(str(source)), offload_folder=str(tmp_path / 'direct-fp32'),
@@ -228,8 +243,8 @@ def test_direct_native_streamed_fp32_delivery_limit(tmp_path):
         runner.shutdown()
 
 
-def test_ordinary_aura_main_resumes_a_bound_journal(tmp_path, monkeypatch):
-    source, _expected = producer_source(tmp_path)
+def test_ordinary_aura_main_resumes_a_bound_journal(tmp_path, source_checkpoints, monkeypatch):
+    source, _expected = source_checkpoints()
     producer_cli_inputs(monkeypatch)
     checkpoint = tmp_path / 'bound-journal'
     binding = build_source_model_binding(source, dtype=torch.bfloat16)
@@ -261,9 +276,9 @@ def test_ordinary_aura_main_resumes_a_bound_journal(tmp_path, monkeypatch):
     assert seen == ['restored']
 
 
-def test_main_prices_real_production_anchors_from_act_rows(tmp_path, monkeypatch):
+def test_main_prices_real_production_anchors_from_act_rows(tmp_path, source_checkpoints, monkeypatch):
     monkeypatch.setenv('PRISMAQUANT_IDENTITY_GIT_COMMIT', '1' * 40)
-    source, expected = producer_source(tmp_path)
+    source, expected = source_checkpoints()
     producer_cli_inputs(monkeypatch)
     act = tmp_path / 'act'
     act.mkdir()

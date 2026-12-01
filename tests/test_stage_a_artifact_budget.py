@@ -16,9 +16,11 @@ from __future__ import annotations
 from pathlib import Path
 import hashlib
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
+from stage_a_spool_spec import declared_stage_a_argv as _declared
 
 PLAN_SEALED = 446676598784
 RUN_640_GIB = 640 * 1024 ** 3
@@ -48,6 +50,71 @@ def _config(sealed: int = PLAN_SEALED) -> dict:
         "max_resident_bytes": 1 << 24,
         "prefetch_batches": 4,
     }}}
+
+
+def _policy(root, disk, **extra):
+    return {"schema": "prismaquant.aura.boundary_storage.v1", "directory": str(root),
+            "max_resident_bytes": 1 << 24, "max_auxiliary_bytes": 1 << 22,
+            "max_artifact_bytes": disk, "prefetch_batches": 2, **extra}
+
+
+class _Layer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = torch.nn.Linear(16, 16, bias=False)
+        self.resident = False
+
+    def forward(self, hidden_states, **kwargs):
+        assert self.resident
+        return torch.tanh(self.proj(hidden_states))
+
+
+@pytest.fixture
+def runner():
+    from prismaquant.cost_streaming import StreamedCausalLM
+    from prismaquant.model_profiles.default import DefaultProfile
+
+    nn = torch.nn
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(85)
+        model = nn.Module()
+        model.model = base = nn.Module()
+        base.config = SimpleNamespace(layer_types=())
+        base.embed_tokens = nn.Embedding(23, 16)
+        base.layers = nn.ModuleList(_Layer() for _ in range(2))
+        base.norm = nn.Identity()
+        model.lm_head = nn.Linear(16, 23, bias=False)
+        model.eval()
+    context = SimpleNamespace(model=model, base_model=base, layers=base.layers,
+                              layers_prefix="model.layers.", num_layers=2,
+                              device="cpu", dtype=torch.float32, schedule_prefetch=lambda _: None,
+                              install=lambda layer, **kw: setattr(base.layers[layer], "resident", True),
+                              unload=lambda layer: setattr(base.layers[layer], "resident", False))
+    return StreamedCausalLM(context, DefaultProfile(), prefetch_lookahead=1,
+                           require_prefetched_residency=True)
+
+
+def _run_core(root, runner, **overrides):
+    from prismaquant.joint_cost_stage_a import run_adjoint_capture_core
+    from prismaquant.streamed_model_identity import _streamed_identity_record
+
+    execution = {
+        "n_probes": 1, "seed_base": 7000, "probe_microbatch": 0,
+        "boundary_storage": _policy(root / "boundaries", PLAN_SEALED,
+                                    schema="prismaquant.aura.boundary_storage.v2",
+                                    capture_order="layer_major"),
+    }
+    draw = torch.tensor([[1, 2, 3, 4], [4, 3, 2, 1], [2, 3, 4, 1], [3, 4, 1, 2], [1, 3, 2, 4]])
+    identity = _streamed_identity_record(
+        config_dict={"fixture": True}, mapping={"fixture.weight": "fixture.weight"},
+        shards=[{"path": "/fixture/joint-source.safetensors", "size": 1,
+                 "sha256": hashlib.sha256(b"joint-source").hexdigest()}],
+        checkpoint_weight_map=None, source_model="joint-source", resolved_commit=None)
+    return run_adjoint_capture_core(
+        runner, draw, execution=execution, output_root=root / "out", stride=8,
+        source_model_identity=identity, unit_roster_sha256="a" * 64, plan_sha256="d" * 64,
+        prepared_sha256="e" * 64, read_manifest_sha256="f" * 64,
+        implementation_sha256="b" * 64, **overrides)
 
 
 def test_resolve_defaults_to_plan_verbatim(tmp_path):
@@ -152,7 +219,7 @@ def test_estimate_matches_actual_stage_a_retention_math():
     assert RUN_640_GIB > allowed["planning_estimate_bytes"]
 
 
-def test_estimate_counts_remainder_at_true_size_not_ceiling():
+def test_estimate_counts_remainder_at_true_size_not_ceiling(runner):
     """An uneven last batch is smaller than a full one: the hard floor sums
     full groups plus the true remainder geometry, strictly below the naive
     ``ceil`` full-size estimate (which is an UPPER estimate, not a floor).
@@ -161,11 +228,9 @@ def test_estimate_counts_remainder_at_true_size_not_ceiling():
     through the runner's own profile expansion on ``meta`` tensors, the
     same path the run preflight uses -- not a hand constant.
     """
-    from test_layer_major_boundary_capture import fixture
     from prismaquant.joint_cost_stage_a import (
         _stage_a_per_tensor_nbytes, estimate_stage_a_artifact_demand)
 
-    _, _, runner, _ = fixture()
     seqlen = 4
     per_full = _stage_a_per_tensor_nbytes(runner, batch_rows=2, seqlen=seqlen)
     per_rem = _stage_a_per_tensor_nbytes(runner, batch_rows=1, seqlen=seqlen)
@@ -240,12 +305,10 @@ def test_scaled_writer_floor_refusal_mid_guard_and_adequate_override(
         adjoint_space, write_adjoint_checkpoint)
     from prismaquant.joint_cost_stage_a import (
         estimate_stage_a_artifact_demand, preflight_stage_a_artifact_budget)
-    from test_streamed_boundary_artifacts import _policy
     from prismaquant.joint_cost_stage_a import AdjointIdentityRefused
 
     def _owner(root, disk):
-        owner = StreamedBoundaryArtifacts(
-            _policy(root, cap=1 << 24, aux=1 << 22, disk=disk))
+        owner = StreamedBoundaryArtifacts(_policy(root, disk))
         owner.bind({"fixture": "stagea-budget-scaled"}, n_probes=1,
                    published=True)
         return owner
@@ -313,38 +376,15 @@ def test_scaled_writer_floor_refusal_mid_guard_and_adequate_override(
         plan_sealed_bytes=mid_disk)
 
 
-def test_core_carries_override_stamp_and_ceiling(tmp_path, monkeypatch):
+def test_core_carries_override_stamp_and_ceiling(tmp_path, runner):
     """The scaled actual Stage A core threads the override into storage
     policy + receipt provenance without changing probes/seed/guard."""
-    from test_layer_major_boundary_capture import fixture, draw
-    from prismaquant.joint_cost_stage_a import run_adjoint_capture_core
-    from test_streamed_boundary_artifacts import _policy
-
-    _, _, runner, _ = fixture()
-    runner.context.settle_prefetch_layers = lambda layers: None
-    from test_streamed_cost_checkpoints import _model_identity
-    execution = {
-        "n_probes": 1,
-        "seed_base": 7000,
-        "probe_microbatch": 0,
-        "boundary_storage": {
-            **_policy(tmp_path / "core-boundaries", cap=1 << 24,
-                      aux=1 << 22, disk=PLAN_SEALED),
-            "schema": "prismaquant.aura.boundary_storage.v2",
-            "capture_order": "layer_major",
-        },
-    }
     stamp = {"schema": "prismaquant.joint_adjoint_capture.artifact_budget.v1",
              "source": "cli", "unit": "bytes",
              "plan_sealed_bytes": PLAN_SEALED,
              "run_used_bytes": PLAN_SEALED + 1024}
-    receipt = run_adjoint_capture_core(
-        runner, draw(), execution=execution,
-        output_root=tmp_path / "core-out", stride=8,
-        source_model_identity=_model_identity("joint-source"),
-        unit_roster_sha256="a" * 64, plan_sha256="d" * 64,
-        prepared_sha256="e" * 64, read_manifest_sha256="f" * 64,
-        implementation_sha256="b" * 64,
+    receipt = _run_core(
+        tmp_path, runner,
         boundary_artifact_bytes=PLAN_SEALED + 1024,
         artifact_budget_stamp=stamp)
     assert receipt["artifact_budget_override"] == stamp
@@ -354,36 +394,12 @@ def test_core_carries_override_stamp_and_ceiling(tmp_path, monkeypatch):
     assert receipt["run_identity"]["seed_base"] == 7000
 
 
-def test_core_rejects_nonpositive_artifact_bytes(tmp_path, monkeypatch):
-    from test_layer_major_boundary_capture import fixture, draw
-    from prismaquant.joint_cost_stage_a import (
-        AdjointIdentityRefused, run_adjoint_capture_core)
-    from test_streamed_boundary_artifacts import _policy
+def test_core_rejects_nonpositive_artifact_bytes(tmp_path, runner):
+    from prismaquant.joint_cost_stage_a import AdjointIdentityRefused
 
-    _, _, runner, _ = fixture()
-    runner.context.settle_prefetch_layers = lambda layers: None
-    from test_streamed_cost_checkpoints import _model_identity
-    execution = {
-        "n_probes": 1,
-        "seed_base": 7000,
-        "probe_microbatch": 0,
-        "boundary_storage": {
-            **_policy(tmp_path / "core-bad", cap=1 << 24,
-                      aux=1 << 22, disk=PLAN_SEALED),
-            "schema": "prismaquant.aura.boundary_storage.v2",
-            "capture_order": "layer_major",
-        },
-    }
     for bad in (True, 0, -1):
         with pytest.raises(AdjointIdentityRefused):
-            run_adjoint_capture_core(
-                runner, draw(), execution=execution,
-                output_root=tmp_path / f"core-bad-{bad}", stride=8,
-                source_model_identity=_model_identity("joint-source"),
-                unit_roster_sha256="a" * 64, plan_sha256="d" * 64,
-                prepared_sha256="e" * 64, read_manifest_sha256="f" * 64,
-                implementation_sha256="b" * 64,
-                boundary_artifact_bytes=bad)
+            _run_core(tmp_path / f"core-bad-{bad}", runner, boundary_artifact_bytes=bad)
 
 
 def test_stage_a_cli_threads_artifact_flag(tmp_path, monkeypatch):
@@ -422,11 +438,6 @@ def test_stage_a_cli_threads_artifact_flag(tmp_path, monkeypatch):
                          "--prepared-sha256", "e" * 64,
                          "--output-root", str(out)]) == 0
     assert captured["artifact_budget_bytes"] is None
-
-
-def _declared(builder, manifest, campaign, **kwargs):
-    from stage_a_spool_spec import declared_stage_a_argv
-    return declared_stage_a_argv(builder, manifest, campaign, **kwargs)
 
 
 def _dispatcher_argv_fixture(tmp_path, monkeypatch):

@@ -19,7 +19,7 @@ from legacy_capture_fixtures import legacy_capture_mechanism
 
 
 def write_original_layout_checkpoint(model, source):
-    model.save_pretrained(source, safe_serialization=True)
+    model.save_pretrained(source, state_dict={}, save_original_format=False)
     # Exercise the same unpacked/legacy-name checkpoint bridge as the real
     # source, including expert fusion, KDA convolution and mHC renames.
     from safetensors.torch import save_file
@@ -46,6 +46,14 @@ def write_original_layout_checkpoint(model, source):
     save_file(tensors, str(source/'model.safetensors'))
 
 
+@pytest.fixture(scope="module")
+def source(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("glm-source")
+    with torch.random.fork_rng(devices=[]):
+        write_original_layout_checkpoint(_build_tiny_model(), directory)
+    return directory
+
+
 @pytest.fixture
 def glm_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(tmp_path / "staging"))
@@ -58,9 +66,8 @@ def glm_checkpoint(tmp_path, monkeypatch):
     return model, source
 
 
-def test_campaign_glm_checkpoint_has_profile_aware_source_route(glm_checkpoint, tmp_path):
+def test_campaign_glm_checkpoint_has_profile_aware_source_route(source, tmp_path):
     """A GLM campaign must get past model loading through the profile route."""
-    reference, source = glm_checkpoint
     from prismaquant import tessera_campaign as campaign
     # Exercise the production entry point up to its first post-load boundary.
     # This sentinel avoids external producer/calibration work, not model loading.
@@ -446,10 +453,9 @@ def test_streamed_campaign_publishes_original_layout_census_and_capture(
         assert selected['costs'] == resumed['costs']
 
 
-def test_streamed_bf16_keeps_hf_strict_fp32_source_slots(glm_checkpoint, tmp_path):
+def test_streamed_bf16_keeps_hf_strict_fp32_source_slots(source, tmp_path):
     """BF16 forward weights retain HF-declared strict FP32 recurrence state."""
     from transformers import Glm5NextForConditionalGeneration
-    _, source = glm_checkpoint
     reference = Glm5NextForConditionalGeneration.from_pretrained(
         source, dtype=torch.bfloat16, attn_implementation='eager').eval()
     expected = dict([*reference.named_parameters(), *reference.named_buffers()])
@@ -522,10 +528,9 @@ def test_selected_glm_source_copies_dense_and_logical_expert_without_forward(glm
         runner.shutdown()
 
 
-def test_layer_visit_releases_derived_batch_metadata(glm_checkpoint, tmp_path, monkeypatch):
+def test_layer_visit_releases_derived_batch_metadata(source, tmp_path, monkeypatch):
     """A census-size draw must not retain one mask/position table per B1."""
     import weakref
-    _, source = glm_checkpoint
     runner = build_streamed_causal_lm(str(source), device=torch.device('cpu'),
         dtype=torch.float32, offload_folder=str(tmp_path/'metadata-offload'),
         profile=Glm5NextProfile(), max_cache_slots=2, prefetch_workers=1,

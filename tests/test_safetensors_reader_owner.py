@@ -11,13 +11,9 @@ from __future__ import annotations
 
 import json
 import struct
-import sys
 from pathlib import Path
 
 import pytest
-
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
 
 
 def _write_shard(path: Path, *, metadata=True) -> dict:
@@ -42,8 +38,7 @@ def _old_parse(path: Path) -> dict:
         return json.loads(handle.read(length))
 
 
-@pytest.fixture()
-def checkpoint(tmp_path):
+def _checkpoint(tmp_path):
     shard = tmp_path / "model-00001-of-00002.safetensors"
     header = _write_shard(shard)
     other = tmp_path / "model-00002-of-00002.safetensors"
@@ -52,6 +47,11 @@ def checkpoint(tmp_path):
         {"weight_map": {"tensor.a.weight": shard.name,
                         "tensor.b.weight": shard.name}}))
     return tmp_path, shard, header
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    return _checkpoint(tmp_path_factory.mktemp("header-checkpoint"))
 
 
 def test_footprint_header_is_the_inline_parse(checkpoint):
@@ -107,12 +107,12 @@ _MALFORMED_PREFIXES = [
 ])
 @pytest.mark.parametrize("malformed,owner_refusal", _MALFORMED_PREFIXES)
 def test_malformed_header_prefix_is_the_owner_refusal(
-        checkpoint, consumer, malformed, owner_refusal):
+        tmp_path, consumer, malformed, owner_refusal):
     """Each consumer surfaces the container grammar owner's named refusal on
     a genuinely malformed shard — the error boundary a caller actually sees,
     never a bare JSON decode error, a silent raw-size fallback, or a
     swallowed header problem."""
-    directory, shard, _header = checkpoint
+    directory, shard, _header = _checkpoint(tmp_path)
     shard.write_bytes(malformed)
     expected = owner_refusal
     if consumer == "pipeline":
@@ -134,13 +134,13 @@ def test_malformed_header_prefix_is_the_owner_refusal(
 
 
 def test_tp2_header_is_the_inline_parse(checkpoint):
-    import tp2_budget_plan
+    from tools import tp2_budget_plan
     _dir, shard, _header = checkpoint
     assert tp2_budget_plan.read_safetensors_header(shard) == _old_parse(shard)
 
 
 def test_tp2_refusals_stay_header_errors(tmp_path):
-    import tp2_budget_plan
+    from tools import tp2_budget_plan
     truncated = tmp_path / "trunc.safetensors"
     truncated.write_bytes(b"\x01\x02\x03")
     with pytest.raises(tp2_budget_plan.HeaderError):

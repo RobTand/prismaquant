@@ -1,13 +1,15 @@
 """A missing verdict retries once; a test failure is final and cannot be overwritten."""
-import importlib.util
+import json
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location('gate_actions', ROOT / 'tools/ci/gate_actions.py')
-actions = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(actions)
+with pytest.MonkeyPatch.context() as patch:
+    patch.setattr(sys, 'path', sys.path.copy())
+    from tools.ci import gate_actions as actions
 
 PLAN = {'mode': 'full', 'base_sha': 'base', 'head_sha': 'head',
         'population': {'version': 'population'},
@@ -76,7 +78,6 @@ def test_incomplete_or_duplicate_assignments_are_refused(assignments):
 
 
 def cli_fixture(tmp_path):
-    import json
     plan = tmp_path / 'plan.json'; plan.write_text(json.dumps(PLAN))
     durations = tmp_path / 'durations.json'; durations.write_text('{"files":{"a.py":3,"b.py":1}}')
     matrix = tmp_path / 'matrix.json'; matrix.write_text(json.dumps({'shards': 2, 'include': [
@@ -87,44 +88,38 @@ def cli_fixture(tmp_path):
             '--output', str(tmp_path / 'output.json')]
 
 
-def cli(*arguments):
-    import subprocess
-    import sys
-    return subprocess.run([sys.executable, str(ROOT / 'tools/ci/gate_actions.py'), *arguments],
-                          text=True, capture_output=True, check=False)
-
-
 def save_result(tmp_path, index, verdict='pass', attempt=1):
-    import json
     directory = tmp_path / 'artifacts' / f'run-7-a{attempt}-{index}'
     directory.mkdir(parents=True)
     directory.joinpath('result.json').write_text(json.dumps(record('a.py' if index == 0 else 'b.py', verdict)))
     directory.joinpath('junit.xml').write_text('<testsuites/>')
 
 
-def test_retry_cli_uses_artifact_prefix_and_never_retries_recorded_failure(tmp_path):
-    import json
+def test_retry_cli_uses_artifact_prefix_and_never_retries_recorded_failure(tmp_path, capsys):
     arguments = cli_fixture(tmp_path)
     save_result(tmp_path, 0, 'fail')
-    run = cli('retries', *arguments)
-    assert run.returncode == 0, run.stderr
-    assert 'retry=true' in run.stdout
+    code = actions.main(['retries', *arguments])
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert 'retry=true' in out
     assert [row['index'] for row in json.loads((tmp_path / 'output.json').read_text())['include']] == [1]
 
 
 def test_finish_cli_fails_without_records_instead_of_accepting_an_empty_download(tmp_path):
-    run = cli('finish', *cli_fixture(tmp_path))
+    run = subprocess.run(
+        [sys.executable, str(ROOT / 'tools/ci/gate_actions.py'), 'finish', *cli_fixture(tmp_path)],
+        text=True, capture_output=True, check=False,
+    )
     assert run.returncode == 75
     assert 'NO_VERDICT' in run.stdout
 
 
-def test_finish_cli_exports_only_effective_results(tmp_path):
-    import json
+def test_finish_cli_exports_only_effective_results(tmp_path, capsys):
     arguments = cli_fixture(tmp_path)
     save_result(tmp_path, 0)
     save_result(tmp_path, 1, attempt=2)
-    run = cli('finish', *arguments, '--effective-output', str(tmp_path / 'effective'))
-    assert run.returncode == 0, run.stderr
+    code = actions.main(['finish', *arguments, '--effective-output', str(tmp_path / 'effective')])
+    assert code == 0, capsys.readouterr().err
     assert json.loads((tmp_path / 'output.json').read_text())['effective_attempts'] == {'0': 1, '1': 2}
     assert (tmp_path / 'effective/0/junit.xml').is_file()
     assert json.loads((tmp_path / 'effective/1/result.json').read_text())['files'] == ['b.py']
@@ -139,8 +134,7 @@ def test_budget_warnings_survive_aggregation_without_retry():
     assert result['retry_indices'] == [] and result['failed_indices'] == []
 
 
-def test_finish_summary_reports_budget_warnings(tmp_path):
-    import json
+def test_finish_summary_reports_budget_warnings(tmp_path, capsys):
     arguments = cli_fixture(tmp_path)
     save_result(tmp_path, 0)
     save_result(tmp_path, 1)
@@ -150,8 +144,8 @@ def test_finish_summary_reports_budget_warnings(tmp_path):
     result['budget_warnings'] = [warning]
     path.write_text(json.dumps(result))
     summary = tmp_path / 'summary.md'
-    finished = cli('finish', *arguments, '--summary', str(summary))
-    assert finished.returncode == 0, finished.stderr
+    code = actions.main(['finish', *arguments, '--summary', str(summary)])
+    assert code == 0, capsys.readouterr().err
     assert json.loads((tmp_path / 'output.json').read_text())['budget_warnings'] == [warning]
     text = summary.read_text()
     assert 'GATE_PASS' in text and 'budget_warnings' in text

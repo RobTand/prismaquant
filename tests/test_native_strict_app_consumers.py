@@ -12,10 +12,30 @@ from prismaquant.staged_lease import LeaseWindow
 from prismaquant.staged_manifest import load_staged_manifest
 from prismaquant.staged_tier_policy import staged_tier_policy_test_context, TierPolicyRefused
 from staged_native_fixtures import bind, native_staged_state, publish_inputs, sha
-from test_native_strict_reader_contract import _forbid_source
 
 
 pytestmark = pytest.mark.usefixtures('native_staged_state')
+
+
+def _forbid_source(monkeypatch, source):
+    real_open, real_path_open = os.open, Path.open
+    seen = []
+
+    def native(filename, *args, **kwargs):
+        if not isinstance(filename, int) and os.fspath(filename) == str(source):
+            seen.append('os.open')
+            raise AssertionError('strict reader opened canonical source')
+        return real_open(filename, *args, **kwargs)
+
+    def path_open(filename, *args, **kwargs):
+        if filename == source:
+            seen.append('Path.open')
+            raise AssertionError('strict reader opened canonical source')
+        return real_path_open(filename, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'open', native)
+    monkeypatch.setattr(Path, 'open', path_open)
+    return seen
 
 
 @pytest.mark.parametrize('change', ['stable', 'before', 'during', 'missing', 'symlink'])

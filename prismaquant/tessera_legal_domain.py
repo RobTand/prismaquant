@@ -910,9 +910,12 @@ def native_qualification_set(payload: "Mapping[str, object] | None" = None
     A cell whose scope the seam refuses is therefore absent here, which is the
     fail-closed direction.
     """
+    return _native_qualification_set(attested_cells(payload))
+
+
+def _native_qualification_set(cells: Sequence[AttestedCell]) -> frozenset[tuple[str, int, str]]:
     from .tessera_menu import _admission_runtime, _route_admission
 
-    cells = attested_cells(payload)
     if not cells:
         return frozenset()
     try:
@@ -922,6 +925,9 @@ def native_qualification_set(payload: "Mapping[str, object] | None" = None
 
     triples: set[tuple[str, int, str]] = set()
     for cell in cells:
+        key = (cell.family, cell.rate_q256, cell.structure)
+        if key in triples:
+            continue
         name = f"{cell.family}_R{cell.rate_q256}"
         try:
             admission = _route_admission(
@@ -929,7 +935,7 @@ def native_qualification_set(payload: "Mapping[str, object] | None" = None
         except Exception:
             continue
         if admission.attested:
-            triples.add((cell.family, cell.rate_q256, cell.structure))
+            triples.add(key)
     return frozenset(triples)
 
 
@@ -1302,28 +1308,33 @@ def legal_rates(
     divisible by 256 and the arity is one, so the exact-quota grammar closes on
     every integer q256.
     """
-    from .tessera_menu import tessera_shape_legal
-
     spec = get_tessera_family(family)
     lo, hi = family_q256_bounds(spec)
     legal: list[int] = []
     holes: dict[int, tuple[str, ...]] = {}
     for rate in range(lo, hi + 1):
-        refusals = []
-        for shape in shapes:
-            ok, reason = tessera_shape_legal(spec, rate, tuple(shape))
-            if not ok:
-                refusals.append(f"{tuple(shape)}: {reason}")
+        refusals = _shape_refusals(spec, rate, shapes)
         if refusals:
-            holes[rate] = tuple(refusals)
+            holes[rate] = refusals
         else:
             legal.append(rate)
     return tuple(legal), holes
 
 
-def _reader_range(family: str) -> "tuple[int, int] | None":
-    """The pinned contract's declared reader range for a family, or None."""
-    payload = packaged_contract_payload()
+def _shape_refusals(spec, rate, shapes) -> tuple[str, ...]:
+    from .tessera_menu import tessera_shape_legal
+
+    refusals = []
+    for shape in shapes:
+        dims = tuple(shape)
+        ok, reason = tessera_shape_legal(spec, rate, dims)
+        if not ok:
+            refusals.append(f"{dims}: {reason}")
+    return tuple(refusals)
+
+
+def _reader_range(family: str, payload=None) -> "tuple[int, int] | None":
+    payload = packaged_contract_payload() if payload is None else payload
     for row in payload.get("formats") or ():
         if row.get("family") == family:
             span = row.get("reader_rate_range_q256")
@@ -1342,30 +1353,34 @@ def support_facts(
     cells: "Sequence[AttestedCell] | None" = None,
     artifact_scope: str = ARTIFACT_SCOPE,
 ) -> SupportFacts:
-    """The five facts for one candidate, each from the table that answers it.
-
-    Five reads of four different tables, never one read reused.  In particular
-    ``reader_supported`` is the contract's ``reader_rate_range_q256`` and says
-    nothing about attestation; ``native_qualification`` is exact cell
-    membership and says nothing about the reader.
-    """
-    from .tessera_formats import tessera_serving_route
-    from .tessera_menu import tessera_shape_legal
-
+    """Read the five independent facts for one candidate."""
     spec = get_tessera_family(family)
     rate = int(rate_q256)
-    name = f"{spec.name}_R{rate}"
     pins = live_pins()
+    bounds = family_q256_bounds(spec)
+    refusals = _shape_refusals(spec, rate, shapes) if bounds[0] <= rate <= bounds[1] else ()
+    span = _reader_range(spec.name)
+    rows = attested_cells() if cells is None else cells
+    key = (spec.name, rate, structure)
+    matching = tuple(cell for cell in rows
+                     if (cell.family, cell.rate_q256, cell.structure) == key)
+    if native_set is None:
+        native_set = _native_qualification_set(
+            matching if cells is None else tuple(
+                cell for cell in attested_cells()
+                if (cell.family, cell.rate_q256, cell.structure) == key))
+    return _support_facts(
+        spec, rate, structure, pins=pins, bounds=bounds, refusals=refusals,
+        span=span, qualified=key in native_set, matching=matching,
+        artifact_scope=artifact_scope)
 
-    # 1. producer legal --------------------------------------------------
-    lo, hi = family_q256_bounds(spec)
+
+def _support_facts(spec, rate, structure, *, pins, bounds, refusals, span,
+                   qualified, matching, artifact_scope) -> SupportFacts:
+    from .tessera_formats import tessera_serving_route
+
+    lo, hi = bounds
     in_bounds = lo <= rate <= hi
-    refusals = []
-    if in_bounds:
-        for shape in shapes:
-            ok, reason = tessera_shape_legal(spec, rate, tuple(shape))
-            if not ok:
-                refusals.append(f"{tuple(shape)}: {reason}")
     producer = SupportFact(
         name=FACT_PRODUCER_LEGAL,
         value=bool(in_bounds and not refusals),
@@ -1381,8 +1396,6 @@ def support_facts(
         ),
     )
 
-    # 2. reader supported ------------------------------------------------
-    span = _reader_range(spec.name)
     reader = SupportFact(
         name=FACT_READER_SUPPORTED,
         value=bool(span is not None and span[0] <= rate <= span[1]),
@@ -1396,7 +1409,6 @@ def support_facts(
         ),
     )
 
-    # 3. implemented route ------------------------------------------------
     try:
         route = tessera_serving_route(spec, rung=rate)
         has_route = route is not None and route.materialises
@@ -1415,9 +1427,6 @@ def support_facts(
         detail=route_detail,
     )
 
-    # 4. native qualification ---------------------------------------------
-    triples = native_qualification_set() if native_set is None else native_set
-    qualified = (spec.name, rate, structure) in triples
     native = SupportFact(
         name=FACT_NATIVE_QUALIFICATION,
         value=bool(qualified),
@@ -1434,10 +1443,6 @@ def support_facts(
         ),
     )
 
-    # 5. export and served validation --------------------------------------
-    rows = attested_cells() if cells is None else cells
-    matching = [cell for cell in rows if cell.rate_q256 == rate
-                and (cell.family, cell.structure) == (spec.name, structure)]
     with_artifact = [cell for cell in matching if cell.evidence_artifact_id]
     in_scope = [
         cell for cell in with_artifact
@@ -1562,8 +1567,8 @@ class FamilyInventory:
 
 #: The unit structures the contract itself names.  Read from the table rather
 #: than typed, so a new structure joins the ledger by joining the contract.
-def contract_structures() -> tuple[str, ...]:
-    payload = packaged_contract_payload()
+def contract_structures(payload=None) -> tuple[str, ...]:
+    payload = packaged_contract_payload() if payload is None else payload
     lanes = payload.get("lane_eligibility") or {}
     return tuple(sorted(lanes.get("structures") or ()))
 
@@ -1576,29 +1581,28 @@ def build_inventory(
     ledger_rates: "Sequence[int] | None" = None,
     artifact_scope: str = ARTIFACT_SCOPE,
 ) -> dict[str, object]:
-    """The complete legal domain and its five-part support ledger.
+    """Derive the legal domain and attach support facts to selected rates.
 
-    The domain is computed first and without consulting the attestation, so a
-    singleton native set cannot shrink it.  The ledger is then attached; by
-    default only the boundary witnesses and the natively qualified rates carry
-    full :class:`RateCandidate` rows, because the five facts cost a contract
-    read each and 5,634 of them is a campaign, not an inventory.  Pass
-    ``ledger_rates`` to widen it.
-
-    The return value is a plain dict of frozen dataclasses.  **No manifest
-    schema is defined here** -- section 12 gives that to another package, which
-    is expected to wrap this.
+    The ledger covers boundary witnesses, qualified rates and ``ledger_rates``.
+    The legal domain derives from the producer and shape grammar.
     """
     pins = live_pins()
     drift = pin_drift(live=pins)
-    structures = tuple(structures or contract_structures())
-    native_set = native_qualification_set()
-    cells = attested_cells()
+    payload = packaged_contract_payload()
+    structures = tuple(structures or contract_structures(payload))
+    cells = attested_cells(payload)
+    native_set = _native_qualification_set(cells)
+    cells_by_rate = {}
+    for cell in cells:
+        cells_by_rate.setdefault((cell.family, cell.rate_q256, cell.structure), []).append(cell)
 
     inventories: dict[str, FamilyInventory] = {}
     for family in families:
         spec = get_tessera_family(family)
         rates, holes = legal_rates(spec, shapes)
+        legal = set(rates)
+        bounds = family_q256_bounds(spec)
+        reader_span = _reader_range(spec.name, payload)
         transitions = table_width_transitions(spec)
         steps = resolver_transitions(spec, rates, shapes)
         witnesses = boundary_witnesses(spec, rates, transitions)
@@ -1609,16 +1613,18 @@ def build_inventory(
         for structure in structures:
             rows = []
             for rate in wanted:
-                if rate not in set(rates):
+                if rate not in legal:
                     continue
-                facts = support_facts(
-                    spec, rate, structure, shapes=shapes,
-                    native_set=native_set, cells=cells,
+                key = (spec.name, rate, structure)
+                facts = _support_facts(
+                    spec, rate, structure, pins=pins, bounds=bounds, refusals=(),
+                    span=reader_span, qualified=key in native_set,
+                    matching=cells_by_rate.get(key, ()),
                     artifact_scope=artifact_scope,
                 )
                 rows.append(_candidate(spec, rate, structure, facts))
             by_structure[structure] = tuple(rows)
-        lo, hi = family_q256_bounds(spec)
+        lo, hi = bounds
         inventories[spec.name] = FamilyInventory(
             family=spec.name, rate_lo=lo, rate_hi=hi,
             rate_count=len(rates), rates=rates, holes=holes,

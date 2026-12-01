@@ -7,7 +7,9 @@ passes, as the gate accepts pytest's exit 5 for a complete collection. The
 per-test budgets in tools/ci/gate_budget.json produce warnings without changing
 the test verdict. A file Bazel shards
 runs every TEST_TOTAL_SHARDS-th collected test. After the run,
-test.outputs/inventory.json records each node's outcome for parity.
+test.outputs/inventory.json records each passing file's node outcomes.
+When Bazel sets the outputs directory, tl3b_outcomes.json records native
+pytest outcomes and times.
 """
 import json
 import os
@@ -16,10 +18,6 @@ import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
-
-# Import siblings by path: tools/ci has modules with common names.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runtime import checkout_of, prepare_remote_test  # noqa: E402
 
 SHARD_PLUGIN = '''
 import os
@@ -38,6 +36,174 @@ def pytest_collection_modifyitems(items):
         item.user_properties.append(('gate_nodeid', item.nodeid))
 '''
 NO_TESTS_COLLECTED = 5
+GATE_BUDGET_PATH = Path('tools/ci/gate_budget.json')
+
+
+def write_json(path, data):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix('.json.tmp')
+        temporary.write_text(json.dumps(data, separators=(',', ':')), encoding='utf-8')
+        temporary.replace(path)
+    except OSError as error:
+        print(f'cannot write TL3b outcomes to {path}: {error}', file=sys.stderr)
+
+
+def install_tl3b_outcomes(config, snapshot):
+    """Read native reports in the existing pytest process."""
+    from collections import defaultdict
+    from heapq import nlargest
+    from time import perf_counter
+    from weakref import WeakSet
+
+    import pytest
+
+    cpu_check = '--cpu-check' in config.invocation_params.args or os.environ.get('TL3B_CPU_CHECK') == '1'
+
+    def case_times():
+        return {'setup_s': 0.0, 'call_s': 0.0, 'teardown_s': 0.0}
+
+    class Recorder:
+        def __init__(self):
+            self.outcomes = {}
+            self.reasons = []
+            self.collection = defaultdict(float)
+            self.cases = defaultdict(case_times)
+            self.device_skips = WeakSet()
+            self.selected = []
+            self.terminal = set()
+            self.collected = self.collection_error = False
+            self.torch_import_phase = 'none'
+
+        def note_torch(self, phase):
+            if self.torch_import_phase == 'none' and 'torch' in sys.modules:
+                self.torch_import_phase = phase
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_collection(self):
+            self.note_torch('startup')
+            try:
+                return (yield)
+            finally:
+                self.note_torch('collect')
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_make_collect_report(self, collector):
+            test_file = collector.getparent(pytest.File)
+            if test_file is None:
+                return (yield)
+            start = perf_counter()
+            report = yield
+            self.collection[test_file.nodeid] += perf_counter() - start
+            return report
+
+        def pytest_collection_finish(self, session):
+            self.collected = True
+            self.selected = [item.nodeid for item in session.items]
+
+        def pytest_collectreport(self, report):
+            nodeid = report.nodeid
+            if report.failed:
+                self.collection_error = True
+                nodeid += '::<collection>'
+                self.outcomes[nodeid] = 'error'
+            self.save_reason(report, nodeid, 'collect')
+
+        @pytest.hookimpl(wrapper=True)
+        def pytest_fixture_setup(self, fixturedef):
+            try:
+                return (yield)
+            except pytest.skip.Exception as skip:
+                if cpu_check and fixturedef.argname == 'device':
+                    self.device_skips.add(skip)
+                raise
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_runtest_makereport(self, item, call):
+            report = yield
+            self.note_torch('call')
+            nodeid, phase = item.nodeid, call.when
+            self.cases[nodeid][phase + '_s'] += report.duration
+            exc = call.excinfo
+            outcome = 'pass'
+            if exc is not None:
+                pytest_skip = exc.errisinstance(pytest.skip.Exception)
+                unittest = sys.modules.get('unittest')
+                if (hasattr(report, 'wasxfail') or pytest_skip
+                        or unittest is not None and exc.errisinstance(unittest.SkipTest)):
+                    gpu_skip = phase == 'setup' and pytest_skip and exc.value in self.device_skips
+                    outcome = 'gpu-skip' if gpu_skip else 'skip'
+                elif phase == 'call' and exc.errisinstance((AssertionError, pytest.fail.Exception)):
+                    outcome = 'fail'
+                else:
+                    outcome = 'error'
+            self.save_reason(report, nodeid, phase)
+            before = self.outcomes.get(nodeid, 'pass')
+            if before == 'pass' or cpu_check and before in ('skip', 'gpu-skip') and outcome in ('error', 'fail'):
+                self.outcomes[nodeid] = outcome
+            if phase == 'teardown':
+                self.terminal.add(nodeid)
+            return report
+
+        def save_reason(self, report, nodeid, phase):
+            xfail = getattr(report, 'wasxfail', None)
+            if len(self.reasons) >= 100 or report.passed and xfail is None:
+                return
+            if report.failed:
+                outcome = 'failed' if phase == 'call' else 'error'
+            elif report.skipped:
+                outcome = 'skipped' if xfail is None else 'xfailed'
+            else:
+                outcome = 'xpassed'
+            why = report.longrepr
+            message = why[-1] if isinstance(why, tuple) else getattr(getattr(why, 'reprcrash', None), 'message', why)
+            line = str(message or xfail or '').partition('\n')[0]
+            self.reasons.append([nodeid, phase, outcome, ' '.join(line[:512].split())])
+
+        def durations(self):
+            files = defaultdict(lambda: {'collect_s': 0.0, **case_times(), 'cases': 0})
+            for path, seconds in self.collection.items():
+                files[path]['collect_s'] = seconds
+            for nodeid, phases in self.cases.items():
+                file_times = files[nodeid.partition('::')[0]]
+                file_times['cases'] += 1
+                for phase, seconds in phases.items():
+                    file_times[phase] += seconds
+            for file_times in files.values():
+                file_times['total_s'] = sum(seconds for phase, seconds in file_times.items() if phase != 'cases')
+            slowest = nlargest(20, self.cases.items(), key=lambda case: sum(case[1].values()))
+            return {'files': files, 'slowest_cases': [
+                {'nodeid': nodeid, **phases, 'total_s': sum(phases.values())} for nodeid, phases in slowest]}
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_sessionfinish(self, session):
+            finished = not (session.shouldstop or session.shouldfail)
+            complete = (self.collected and finished and not self.collection_error
+                        and len(self.selected) == len(self.outcomes)
+                        and set(self.selected) == self.terminal == self.outcomes.keys())
+            write_json(Path(snapshot), {'outcomes': self.outcomes, 'reasons': self.reasons,
+                                        'durations': self.durations(), 'torch_import_phase': self.torch_import_phase,
+                                        'session_complete': complete, 'cpu_check': cpu_check})
+
+    config.pluginmanager.register(Recorder(), 'bazel-tl3b-outcomes')
+
+
+def publish_tl3b_outcomes(outputs, snapshot, status):
+    fidelity = 'tl3b_native'
+    try:
+        data = json.loads(snapshot.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            raise ValueError('TL3b snapshot must be a JSON object')
+    except (OSError, ValueError) as error:
+        if not isinstance(error, FileNotFoundError):
+            print(f'cannot read TL3b outcomes from {snapshot}: {error}', file=sys.stderr)
+        fidelity = 'incomplete'
+        data = {'outcomes': {}, 'reasons': [], 'durations': {'files': {}, 'slowest_cases': []},
+                'torch_import_phase': 'none', 'cpu_check': False}
+    complete = data.get('session_complete') is True and status in (0, 1, 5)
+    write_json(outputs / 'tl3b_outcomes.json', {**data, 'schema': 'prismaquant.tl3b_outcomes.v1',
+                                               'assertion_fidelity': fidelity, 'exit_code': status,
+                                               'session_complete': complete})
 
 
 def outcomes(junit):
@@ -63,7 +229,7 @@ def budget_overruns(root, junit, path):
     """gate_run's per-test budgets. The gate checks separately that they never grow."""
     sys.path.insert(0, str(root / 'tools/ci'))
     import gate_run
-    config = gate_run._budget_limits(json.loads((root / 'tools/ci/gate_budget.json').read_text()))
+    config = gate_run._budget_limits(json.loads((root / GATE_BUDGET_PATH).read_text()))
     return gate_run._budget_timings(junit, [path], config)
 
 
@@ -75,6 +241,11 @@ def file_verdict(status, nodes):
 
 
 def main():
+    # Import the sibling only in the runner. The pytest plugin keeps its import path.
+    runner_path = Path(__file__).resolve()
+    sys.path.insert(0, str(runner_path.parent))
+    from runtime import checkout_of, prepare_remote_test
+
     root = Path.cwd().resolve()
     if os.environ.get('PQ_BAZEL_LANE') == 'runner':
         # Hosted shards run pytest in a git checkout with its own file modes.
@@ -84,7 +255,17 @@ def main():
     private = Path(os.environ['TEST_TMPDIR'])
     outputs = Path(os.environ.get('TEST_UNDECLARED_OUTPUTS_DIR', private))
     junit = Path(os.environ.get('XML_OUTPUT_FILE') or outputs / 'junit.xml')
-    (private / 'bazel_identity.py').write_text(IDENTITY_PLUGIN)
+    snapshot = None
+    identity = IDENTITY_PLUGIN
+    if 'TEST_UNDECLARED_OUTPUTS_DIR' in os.environ:
+        snapshot = scratch / 'tl3b.json'
+        identity += f'''
+from runpy import run_path
+
+def pytest_configure(config):
+    run_path({str(runner_path)!r})['install_tl3b_outcomes'](config, {str(snapshot)!r})
+'''
+    (private / 'bazel_identity.py').write_text(identity)
     environment['PYTHONPATH'] = str(private) + os.pathsep + environment['PYTHONPATH']
     plugins = ['-p', 'bazel_identity']
     if os.environ.get('TEST_TOTAL_SHARDS'):
@@ -98,6 +279,9 @@ def main():
                '-o', 'cache_dir=' + str(private / 'pytest-cache'), *plugins, *extra]
     try:
         status = subprocess.run(command, cwd=root, env=environment, check=False).returncode
+        if snapshot is not None:
+            # Record pytest's status before the runner reads JUnit and sets its verdict.
+            publish_tl3b_outcomes(outputs, snapshot, status)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     try:

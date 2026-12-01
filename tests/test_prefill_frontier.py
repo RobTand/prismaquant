@@ -32,8 +32,13 @@ DOCUMENT_KEYS = {"schema", "status", "composition", "certifies_p95", "certifies_
 
 def _curve_fixture(tmp_path, **overrides):
     name, argv = _main_fixture(tmp_path, units=UNITS, menu=CURVE_MENU, **overrides)
-    cut = argv.index("--slo-prefill-p95-ttft-ms")
-    return name, argv[1:cut]          # drop the "allocator" prog name and the SLO
+    return name, argv[1:argv.index("--slo-prefill-p95-ttft-ms")]
+
+
+@pytest.fixture(scope="module")
+def curve_args(tmp_path_factory):
+    _, argv = _curve_fixture(tmp_path_factory.mktemp("curve-inputs"))
+    return tuple(argv)
 
 
 def _run(tmp_path, own, allocator_argv):
@@ -42,10 +47,9 @@ def _run(tmp_path, own, allocator_argv):
     return code, json.loads(output.read_text())
 
 
-def test_auto_grid_produces_the_whole_curve_and_a_verified_saturation(tmp_path, monkeypatch):
+def test_auto_grid_produces_the_whole_curve_and_a_verified_saturation(tmp_path, monkeypatch, curve_args):
     admit_synthetic_table(monkeypatch)
-    _, allocator_argv = _curve_fixture(tmp_path)
-    code, doc = _run(tmp_path, ["--slo-grid", "auto"], allocator_argv)
+    code, doc = _run(tmp_path, ["--slo-grid", "auto"], curve_args)
     assert code == 0
     assert doc["schema"] == prefill_frontier.SCHEMA
     assert DOCUMENT_KEYS <= set(doc)
@@ -91,10 +95,9 @@ def test_auto_grid_produces_the_whole_curve_and_a_verified_saturation(tmp_path, 
     assert "p95_ttft_ms" not in provenance["serve_slos_other_axes"]
 
 
-def test_linear_grid_spans_lower_bound_to_saturation(tmp_path, monkeypatch):
+def test_linear_grid_spans_lower_bound_to_saturation(tmp_path, monkeypatch, curve_args):
     admit_synthetic_table(monkeypatch)
-    _, allocator_argv = _curve_fixture(tmp_path)
-    code, doc = _run(tmp_path, ["--slo-grid", "5"], allocator_argv)
+    code, doc = _run(tmp_path, ["--slo-grid", "5"], curve_args)
     assert code == 0
     slos = [point["slo_ms"] for point in doc["points"]]
     assert slos == pytest.approx([3.0, 8.25, 13.5, 18.75, 24.0])
@@ -108,10 +111,9 @@ def test_linear_grid_spans_lower_bound_to_saturation(tmp_path, monkeypatch):
     assert losses == sorted(losses, reverse=True) and len(set(losses)) == len(losses)
 
 
-def test_explicit_grid_records_infeasible_points_and_keeps_going(tmp_path, monkeypatch):
+def test_explicit_grid_records_infeasible_points_and_keeps_going(tmp_path, monkeypatch, curve_args):
     admit_synthetic_table(monkeypatch)
-    _, allocator_argv = _curve_fixture(tmp_path)
-    code, doc = _run(tmp_path, ["--slo-ms", "0.5,3,30"], allocator_argv)
+    code, doc = _run(tmp_path, ["--slo-ms", "0.5,3,30"], curve_args)
     assert code == 0
     by_slo = {point["slo_ms"]: point for point in doc["points"]}
     # Saturation (24) and the table upper bound (24) are always on the grid.
@@ -176,11 +178,10 @@ def test_stale_cost_payload_refuses(tmp_path):
         _run(tmp_path, ["--slo-grid", "auto"], allocator_argv)
 
 
-def test_grid_owns_the_prefill_slo_flag(tmp_path, capsys):
-    _, allocator_argv = _curve_fixture(tmp_path)
+def test_grid_owns_the_prefill_slo_flag(tmp_path, capsys, curve_args):
     with pytest.raises(SystemExit, match="2"):
         _run(tmp_path, ["--slo-grid", "auto"],
-             allocator_argv + ["--slo-prefill-p95-ttft-ms", "5"])
+             (*curve_args, "--slo-prefill-p95-ttft-ms", "5"))
     assert "belongs to the prefill frontier sweep grid" in capsys.readouterr().err
 
 
@@ -287,7 +288,7 @@ def test_module_help_runs_from_a_clean_interpreter():
     assert "--slo-grid" in result.stdout and "--measured-runtime-table" in result.stdout
 
 
-def test_the_document_is_published_through_the_atomic_writer(tmp_path, monkeypatch):
+def test_the_document_is_published_through_the_atomic_writer(tmp_path, monkeypatch, curve_args):
     admit_synthetic_table(monkeypatch)
     """The curve is REPLACED at its own path, so an interrupted run is not a half-file.
 
@@ -303,7 +304,6 @@ def test_the_document_is_published_through_the_atomic_writer(tmp_path, monkeypat
     """
     from prismaquant.cost_stage_checkpoint import atomic_write_bytes as real_writer
 
-    _, allocator_argv = _curve_fixture(tmp_path)
     output = tmp_path / "frontier.json"
     previous = b'{"schema": "prismaquant.prefill_frontier.v1", "previous": true}\n'
     output.write_bytes(previous)
@@ -315,7 +315,7 @@ def test_the_document_is_published_through_the_atomic_writer(tmp_path, monkeypat
 
     monkeypatch.setattr(prefill_frontier, "atomic_write_bytes", recorded)
     code = prefill_frontier.main(["--slo-grid", "auto", "--output", str(output), "--",
-                                  *allocator_argv])
+                                  *curve_args])
     assert code == 0
     assert seen["path"] == output, "the document must go to the requested path"
     document = json.loads(seen["payload"])
@@ -329,5 +329,5 @@ def test_the_document_is_published_through_the_atomic_writer(tmp_path, monkeypat
     monkeypatch.setattr(prefill_frontier, "atomic_write_bytes", dies)
     with pytest.raises(RuntimeError):
         prefill_frontier.main(["--slo-grid", "auto", "--output", str(output), "--",
-                               *allocator_argv])
+                               *curve_args])
     assert output.read_bytes() == published, "an interrupted publication leaves the old curve"

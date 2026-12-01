@@ -8,6 +8,7 @@ same contract in every phase that dispatches it.  Fixtures are cut from the
 real A8 traces (`tests/fixtures/tessera_route_trace_union/PROVENANCE.md`).
 """
 import copy
+from functools import cache
 import json
 import pathlib
 
@@ -30,25 +31,25 @@ def _contract():
     return executes, {f: {"family": f, "grid": g} for f, g in GRIDS.items()}
 
 
-def _load(name):
-    return json.loads((FIXTURE / name).read_text())
+@cache
+def _fixture_bytes(name):
+    return (FIXTURE / name).read_bytes()
 
 
 def _phase(stem, mutate=None):
     """Both ranks of one phase; ``mutate(trace)`` edits each rank's copy."""
-    traces = []
-    for rank in (0, 1):
-        trace = _load(f"{stem}-rank{rank}.json")
-        if mutate is not None:
+    traces = [(f"rank{rank}", json.loads(_fixture_bytes(f"{stem}-rank{rank}.json")))
+              for rank in (0, 1)]
+    if mutate is not None:
+        for _, trace in traces:
             mutate(trace)
-        traces.append((f"rank{rank}", trace))
     return traces
 
 
-def _judge(phases, *, config=None, expected_ranks=2):
+def _judge(phases):
     executes, formats = _contract()
     return gate.compare_artifact_route_traces(
-        phases, expected_ranks=expected_ranks, config=config or _load("config.json"),
+        phases, expected_ranks=2, config=json.loads(_fixture_bytes("config.json")),
         platform="sm_121", executes_by_platform=executes, formats=formats)
 
 
@@ -211,7 +212,7 @@ def test_a_single_phase_covering_the_whole_price_is_the_old_verdict():
     verdict = _judge({"2c": _phase("spec")})
     executes, formats = _contract()
     single = gate.compare_route_traces(
-        _phase("spec"), expected_ranks=2, config=_load("config.json"),
+        _phase("spec"), expected_ranks=2, config=json.loads(_fixture_bytes("config.json")),
         platform="sm_121", executes_by_platform=executes, formats=formats)
     assert single["status"] == gate.AGREE
     assert verdict["status"] == gate.AGREE

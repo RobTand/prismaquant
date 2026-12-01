@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 from prismaquant import cost_stage_checkpoint as journal
 from prismaquant import tessera_campaign as campaign
-from test_tessera_campaign_expert_partitions import roster, selection
 
 
 def test_partition_journal_union_matches_actual_whole_unit_identity(tmp_path, monkeypatch):
@@ -24,7 +23,7 @@ def test_partition_journal_union_matches_actual_whole_unit_identity(tmp_path, mo
     monkeypatch.setattr(campaign.th, "encoder_recipe", lambda: {"recipe": 1})
     monkeypatch.setattr("prismaquant.production_weight_cache._production_cache_source_sha256",
                         lambda: "package")
-    names = sorted(roster()[0])
+    names = [f"expert{expert}.{role}" for expert in range(4) for role in ("down", "gate", "up")]
     formats = ["TESSERA_E4M3_K1_R768", "TESSERA_E4M3_K1_R1024"]
     args = SimpleNamespace(model="fixture", units="whole.json", rate_band="768,768",
                            max_rounds=1, family_restriction=None, source_scope=None)
@@ -42,7 +41,7 @@ def test_partition_journal_union_matches_actual_whole_unit_identity(tmp_path, mo
     row_dirs = {}
     states = {name: {"qname": name, "measured_anchor": 768} for name in names}
     for index in range(2):
-        priced = selection(index)["groups"][0]["partition"]["members"]
+        priced = names[index * 6:(index + 1) * 6]
         row = tmp_path / f"row{index}"
         manifest = row / "cost.anchors.json"
         root, digest, _ = journal.prepare_journal(

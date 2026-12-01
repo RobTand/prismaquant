@@ -6,13 +6,14 @@ import json
 import pytest
 
 from prismaquant import aura_checkpoint_journal, cost_stage_checkpoint
-from experiments.stageb_checkpoint_host_replay import replay
+from experiments.stageb_checkpoint_host_replay import digest, replay
 
 
 def _source(tmp_path, *, cyclic=False):
     root = tmp_path / "published"
     root.mkdir()
     units = []
+    writer = aura_checkpoint_journal.UnitCheckpointWriter(root, "a" * 64)
     for index in range(5):
         name = f"unit-{index}"
         state: dict[str, object] = {
@@ -20,7 +21,9 @@ def _source(tmp_path, *, cyclic=False):
             "identity": {"calibration": "unchanged"}}
         if cyclic:
             state["self"] = state
-        aura_checkpoint_journal.UnitCheckpointWriter(root, "a" * 64).publish(qname=name, state=state)
+        writer.publish(qname=name, state=state)
+        if cyclic:
+            del state["self"]
         units.append({"qname": name,
                       "file": str(cost_stage_checkpoint.unit_path(root, name).relative_to(root))})
     (root / "manifest.json").write_text(json.dumps({"units": units, "identity_sha256": "a" * 64}))
@@ -29,8 +32,9 @@ def _source(tmp_path, *, cyclic=False):
 
 def test_host_replay_checks_bytes_owner_frontier_and_resume(tmp_path):
     source = _source(tmp_path)
-    result = replay(source, tmp_path / "fresh", expected_units=5,
-                    host_windows=2, budget_bytes=32 << 20, max_jobs=2)
+    output = tmp_path / "fresh"
+    budget = dict(expected_units=5, host_windows=2, budget_bytes=32 << 20, max_jobs=2)
+    result = replay(source, output, **budget)
     assert result["units"] == result["durable_resume_skipped"] == 5
     assert result["encoder_calls_shared_io"] == result["encoder_calls_consumer"] == 5
     assert result["baseline_candidate_digests_equal"]
@@ -41,16 +45,19 @@ def test_host_replay_checks_bytes_owner_frontier_and_resume(tmp_path):
     assert not result["original_resolved_window_membership_replayed"]
     assert not result["gpu_overlap_or_speedup_claim"]
     with pytest.raises(FileExistsError):
-        replay(source, tmp_path / "fresh", expected_units=5,
-               host_windows=2, budget_bytes=32 << 20, max_jobs=2)
+        replay(source, output, **budget)
+
+
+@pytest.fixture(scope="module")
+def cyclic_source(tmp_path_factory):
+    source = _source(tmp_path_factory.mktemp("cyclic-checkpoint"), cyclic=True)
+    return source, {path: digest(path) for path in source.rglob("*") if path.is_file()}
 
 
 @pytest.mark.parametrize("failure", [None, "synchronous", "snapshot"])
-def test_decoded_cyclic_sources_retire_without_gc(monkeypatch, tmp_path, failure):
+def test_decoded_cyclic_sources_retire_without_gc(monkeypatch, tmp_path, cyclic_source, failure):
     import gc
 
-    source = _source(tmp_path, cyclic=True)
-    gc.collect()
     decoded_ids = set()
     decode_count = 0
     decode = aura_checkpoint_journal.load_unit
@@ -73,19 +80,21 @@ def test_decoded_cyclic_sources_retire_without_gc(monkeypatch, tmp_path, failure
     elif failure == "snapshot":
         from prismaquant import joint_checkpoint_publication
         monkeypatch.setattr(joint_checkpoint_publication, "snapshot_bound", refuse)
-    from experiments.stageb_checkpoint_host_replay import digest
-    source_hashes = {path: digest(path) for path in source.rglob("*") if path.is_file()}
+    source, source_hashes = cyclic_source
     assert len(source_hashes) == 6  # manifest plus all five nested unit files
+
+    def run():
+        return replay(source, tmp_path / "fresh", expected_units=5,
+                      host_windows=2, budget_bytes=32 << 20, max_jobs=2)
+
     enabled = gc.isenabled()
     gc.disable()
     try:
         if failure:
             with pytest.raises(RuntimeError, match="injected source lease refusal"):
-                replay(source, tmp_path / "fresh", expected_units=5,
-                       host_windows=2, budget_bytes=32 << 20, max_jobs=2)
+                run()
         else:
-            result = replay(source, tmp_path / "fresh", expected_units=5,
-                            host_windows=2, budget_bytes=32 << 20, max_jobs=2)
+            result = run()
             assert result["baseline_candidate_digests_equal"]
             assert result["source_unchanged"]
             assert result["publication"]["charged_bytes"] == 0
@@ -98,7 +107,6 @@ def test_decoded_cyclic_sources_retire_without_gc(monkeypatch, tmp_path, failure
     finally:
         if enabled:
             gc.enable()
-        gc.collect()
 
 
 def test_host_replay_cannot_extend_published_namespace(tmp_path):

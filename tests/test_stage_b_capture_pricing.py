@@ -1,20 +1,26 @@
-"""The retained budget plans the Stage B capture pass the guard charges (PQ #1151).
+"""Price the four-batch Stage B capture that the R13 v6 gate refused (#1151)."""
+from types import MappingProxyType
 
-The R13 layer-044 v6 gate (PB ``d39b475a…``) planned a 93.1 GB peak, and the
-guard then refused its first capture pass: 4 stored batches times the declared
-16 GiB workspace, a charge no plan had priced. These cases carry the R13
-policy's declared owners, so a derivation that admits that capture fails here
-in milliseconds instead of after a checkpoint load.
-"""
 import pytest
 
 from prismaquant.joint_retained_window_plan import (
-    DECLARED_BUDGET_FIELDS, MEASURED_BUDGET_FIELDS, capture_workspace_bytes,
+    DECLARED_BUDGET_FIELDS, MEASURED_BUDGET_FIELDS, RetainedTarget, capture_workspace_bytes,
     derive_retained_window_budget, plan_retained_targets,
 )
-from test_retained_window_budget_derivation import PREFETCH_WORKERS, SCOPE, _roster
 
 GIB = 1 << 30
+PREFETCH_WORKERS = 4
+SCOPE = 'pwc_serialized_upper_bound'
+PREFIX = 'model.language_model.layers'
+# GLM-5.3 Flash roster geometry from plan 0b2cc0066bb612e3.
+ROSTER = MappingProxyType({
+    **{layer: tuple(RetainedTarget(f'{PREFIX}.{layer}.mlp.{role}',
+                                  12288 * 4096 * 8, 905_991_184, 100_665_691, 4 * 12288 * 4096, 5)
+                    for role in ('down_proj', 'gate_proj', 'up_proj')) for layer in range(3)},
+    **{layer: tuple(RetainedTarget(f'{PREFIX}.{layer}.unit.{index}',
+                                  4096 * 2048 * 8, 151_017_852, 16_779_766, 4 * 4096 * 2048, 9)
+                    for index in range(867)) for layer in range(3, 45)},
+})
 #: ``derivation.declared`` of stageb-resource-policy.r13.json (sha 004c8cfa…).
 R13_DECLARED = {
     'auxiliary_reserve_bytes': 2147483648, 'boundary_reserve_bytes': 2281701376,
@@ -28,12 +34,10 @@ RECEIPT = {'action_key': 'a' * 64, 'path': '/receipts/profile.json', 'sha256': '
 
 
 def _derive(**kwargs):
-    declared = dict(R13_DECLARED)
-    if kwargs.get('measured') is not None:
-        for name in MEASURED_BUDGET_FIELDS:
-            declared.pop(name)
+    measured = MEASURED_BUDGET_FIELDS if kwargs.get('measured') is not None else ()
     return derive_retained_window_budget(
-        _roster(), declared=declared, source_bytes=R13_SOURCE_BYTES,
+        ROSTER, declared={name: value for name, value in R13_DECLARED.items() if name not in measured},
+        source_bytes=R13_SOURCE_BYTES,
         prefetch_workers=PREFETCH_WORKERS, host_cap_bytes=R13_HOST_CAP_BYTES,
         footprint_scope=SCOPE, **kwargs)
 
@@ -68,7 +72,7 @@ def test_a_measured_workspace_plans_the_capture_and_names_its_receipt():
         budget.fixed_bytes(R13_SOURCE_BYTES) + 3 * 4 * GIB + budget.retained_render_cap_bytes)
     assert capture['peak_planned_bytes'] <= (budget.physical_limit_bytes
                                              - budget.safety_margin_bytes)
-    windows = [window.peak_planned_bytes for targets in _roster().values()
+    windows = [window.peak_planned_bytes for targets in ROSTER.values()
                for window in plan_retained_targets(
                    targets, budget=budget, source_bytes=R13_SOURCE_BYTES,
                    footprint_scope=SCOPE).windows]
@@ -98,6 +102,6 @@ def test_a_measured_owner_carries_its_receipt(owner, message):
 def test_an_owner_is_declared_or_measured_never_both():
     with pytest.raises(ValueError, match='exactly the declared owners'):
         derive_retained_window_budget(
-            _roster(), declared=dict(R13_DECLARED), source_bytes=R13_SOURCE_BYTES,
+            ROSTER, declared=dict(R13_DECLARED), source_bytes=R13_SOURCE_BYTES,
             prefetch_workers=PREFETCH_WORKERS, host_cap_bytes=R13_HOST_CAP_BYTES,
             footprint_scope=SCOPE, measured=_measured(4 * GIB))

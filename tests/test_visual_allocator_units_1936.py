@@ -53,7 +53,7 @@ def _inputs(tmp_path, monkeypatch):
                                         'provenance': {'cost_mode': 'aura'}}))
     # Source-header census is synthetic too: exercise the late
     # uniform-restamping path without real weights.
-    source_stats = {name: {**copy.deepcopy(probe['stats'][name]), 'source_dtype': 'bf16'}
+    source_stats = {name: {**probe['stats'][name], 'source_dtype': 'bf16'}
                     for name in (VISION, MERGER)}
     monkeypatch.setattr(allocator, 'discover_visual_linear_stats_from_source',
                         lambda _model, **_kwargs: copy.deepcopy(source_stats))
@@ -70,7 +70,7 @@ def _inputs(tmp_path, monkeypatch):
 
 
 def test_explicit_uniform_mode_preserves_the_source_precision_control(tmp_path, monkeypatch):
-    output, _probe = _inputs(tmp_path, monkeypatch)
+    output, _ = _inputs(tmp_path, monkeypatch)
     allocator.main()
     assignment = load_assignment(output)
     assert assignment[VISION] == assignment[MERGER] == 'BF16'

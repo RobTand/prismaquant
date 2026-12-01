@@ -5,11 +5,24 @@ cache, pool or tensor residency mechanism.
 """
 from __future__ import annotations
 
+from sys import modules as _modules
 from collections.abc import Iterator
 from contextlib import contextmanager
 import time
 
-import torch
+
+_this = _modules[__name__]
+
+
+def __getattr__(name):
+    if name != "torch":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import torch
+    return globals().setdefault(name, torch)
+
+
+def __dir__():
+    return sorted(globals().keys() | {"torch"})
 
 
 class IncomingPlaneStream:
@@ -23,6 +36,7 @@ class IncomingPlaneStream:
         self._coordinate_of = coordinate_of
         self._next = 0
         self._layouts = {}
+        torch = _this.torch
         for batch, entry in enumerate(self._entries):
             dtype = getattr(torch, str(entry["dtype"]).removeprefix("torch."), None)
             if not isinstance(dtype, torch.dtype):
@@ -100,3 +114,6 @@ def open_incoming_stream(probe, entries, *, session, max_resident_bytes,
         raise RuntimeError(
             f"probe {int(probe)}'s pass left "
             f"{len(entries) - stream.telemetry['entries']} incoming rows unread")
+
+
+__all__ = [name for name in __dir__() if not name.startswith("_")]

@@ -11,8 +11,6 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
-import torch
-
 _TOOLS_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(_TOOLS_ROOT))
 from prismaquant_source_bootstrap import activate_prismaquant_source
@@ -21,31 +19,40 @@ activate_prismaquant_source()
 
 from prismaquant import digests
 
-try:  # package mode (`python -m tools.measure_vllm_wikitext_ppl`)
-    from .gold_engine_options import (
-        add_gold_engine_arguments,
-        gold_engine_kwargs,
-        gold_provenance,
-        validate_gold_engine_arguments,
-    )
-    from .gold_measurement_fidelity import wikitext_ppl_fidelity
-    from .dsv4_wikitext_inputs import load_wikitext_inputs, wikitext_model_identity
-    from .serve_fingerprint import gold_producer_identity, self_manifest
-    from .spec_decode_guard import refuse_if_spec_decode
-except ImportError:  # script mode (`python /repo/tools/measure_vllm_wikitext_ppl.py`)
-    from gold_engine_options import (  # type: ignore
-        add_gold_engine_arguments,
-        gold_engine_kwargs,
-        gold_provenance,
-        validate_gold_engine_arguments,
-    )
-    from gold_measurement_fidelity import wikitext_ppl_fidelity  # type: ignore
-    from dsv4_wikitext_inputs import load_wikitext_inputs, wikitext_model_identity  # type: ignore
-    from serve_fingerprint import (  # type: ignore
-        gold_producer_identity,
-        self_manifest,
-    )
-    from spec_decode_guard import refuse_if_spec_decode  # type: ignore
+from tools.gold_engine_options import (
+    add_gold_engine_arguments,
+    gold_engine_kwargs,
+    gold_provenance,
+    validate_gold_engine_arguments,
+)
+from tools.gold_measurement_fidelity import wikitext_ppl_fidelity
+from tools.serve_fingerprint import gold_producer_identity, self_manifest
+from tools.spec_decode_guard import refuse_if_spec_decode
+
+
+_WIKITEXT_EXPORTS = {
+    "load_wikitext_inputs",
+    "wikitext_model_identity",
+}
+
+
+def __getattr__(name):
+    if name in globals():
+        return globals()[name]
+    if name == "torch":
+        import torch
+        value = torch
+    elif name in _WIKITEXT_EXPORTS:
+        from tools import dsv4_wikitext_inputs as owner
+        value = getattr(owner, name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return globals().setdefault(name, value)
+
+
+def __dir__():
+    return sorted(globals().keys() | {"torch"} | _WIKITEXT_EXPORTS)
+
 
 #: Set by `_load_llm`; `None` (could not inspect) is refused by the shipcard.
 _SPEC_DECODE_DETECTED: bool | None = None
@@ -178,6 +185,7 @@ def _load_ids(
         )
     if not isinstance(fingerprint, str) or not fingerprint:
         raise RuntimeError("WikiText corpus exposes no immutable fingerprint")
+    torch = __getattr__("torch")
     selected = ids[:n_tokens].to(dtype=torch.long, device="cpu").tolist()
     if len(selected) != n_tokens:
         raise RuntimeError("WikiText selected token prefix has the wrong length")
@@ -211,10 +219,10 @@ def _load_measurement_ids(
             n_tokens=args.n_tokens,
             text_file=args.corpus_text_file,
         )
-    payload = load_wikitext_inputs(
+    payload = __getattr__("load_wikitext_inputs")(
         args.wikitext_inputs,
         expected_tokenizer_identity=tokenizer_attestation,
-        expected_model_identity=wikitext_model_identity(args.model),
+        expected_model_identity=__getattr__("wikitext_model_identity")(args.model),
         expected_sha256=getattr(args, "wikitext_inputs_sha256", None),
     )
     ppl_input = payload["ppl"]
@@ -475,10 +483,7 @@ def main() -> int:
     started = time.monotonic()
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        from .full_kl_teacher_payload import tokenizer_identity
-    except ImportError:
-        from full_kl_teacher_payload import tokenizer_identity  # type: ignore
+    from tools.full_kl_teacher_payload import tokenizer_identity
     tokenizer_attestation = tokenizer_identity(args.model)
     tokenizer = None
     if not args.wikitext_inputs:
@@ -593,6 +598,9 @@ def main() -> int:
     output.write_text(rendered + "\n")
     print(rendered, flush=True)
     return 0
+
+
+__all__ = [name for name in __dir__() if not name.startswith("_")]
 
 
 if __name__ == "__main__":

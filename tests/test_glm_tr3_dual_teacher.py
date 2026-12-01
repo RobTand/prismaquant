@@ -1,5 +1,6 @@
 """Dual-teacher scoring: CPU contracts only (no GPU serve)."""
 import hashlib
+from io import BytesIO
 import sys
 
 import numpy as np
@@ -133,23 +134,26 @@ def test_collect_tp_result2_refusals(mutation, match):
         exp.collect_tp_result2(results, rows=ROWS)
 
 
+def write_window(path, array):
+    with BytesIO() as buffer:
+        np.save(buffer, array)
+        raw = buffer.getvalue()
+    path.write_bytes(raw)
+    return {"path": path.name, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+            "shape": list(array.shape)}
+
+
 def test_host_staging_is_one_window_at_a_time(tmp_path):
-    """Two teachers stage sequentially; the host peak stays at one window, not two."""
+    """Two teachers stage sequentially with a host peak of one window."""
     import tracemalloc
-    arrays = [np.full((256, 4096), v, dtype=np.float32) for v in (1.0, 2.0)]
-    paths = []
-    for i, a in enumerate(arrays):
-        p = tmp_path / f"w{i}.npy"
-        with p.open("wb") as f:
-            np.save(f, a)
-        raw = p.read_bytes()
-        paths.append((p, {"path": p.name, "bytes": len(raw),
-                          "sha256": hashlib.sha256(raw).hexdigest(), "shape": list(a.shape)}))
-    size = paths[0][1]["bytes"]
+
+    windows = [write_window(tmp_path / f"w{i}.npy", np.full((256, 4096), value, dtype=np.float32))
+               for i, value in enumerate((1.0, 2.0))]
+    size = windows[0]["bytes"]
     tracemalloc.start()
     try:
-        for p, d in paths:  # the _resident_window pattern: load, hand off, drop
-            a = served.load_teacher_window(p, d)
+        for descriptor in windows:  # the _resident_window pattern: load, hand off, drop
+            a = served.load_teacher_window(tmp_path / descriptor["path"], descriptor)
             assert a.shape == (256, 4096)
             del a
         peak = tracemalloc.get_traced_memory()[1]
@@ -193,15 +197,8 @@ def test_cli_refuses_incomplete_or_duplicate_teacher2(monkeypatch, extra):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA for resident windows")
 def test_arm_capture_arms_teacher2_when_given(tmp_path):
-    t1, t2, cand = synthetic(6)
-    descriptors = []
-    for i, a in enumerate((t1, t2)):
-        p = tmp_path / f"w{i}.npy"
-        with p.open("wb") as f:
-            np.save(f, a)
-        raw = p.read_bytes()
-        descriptors.append({"path": p.name, "bytes": len(raw),
-                            "sha256": hashlib.sha256(raw).hexdigest(), "shape": list(a.shape)})
+    t1, t2, _ = synthetic(6)
+    descriptors = [write_window(tmp_path / f"w{i}.npy", array) for i, array in enumerate((t1, t2))]
 
     class Model:
         def __init__(self):

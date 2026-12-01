@@ -200,6 +200,36 @@ def test_a_launch_whose_arguments_cannot_be_followed_counts_every_path_and_is_un
     assert 'launch arguments not followed' in found.uncertain['tools/runner.py']
 
 
+def test_git_argv_and_receipt_comparison_do_not_launch_source_files(tmp_path):
+    tests = graph(tmp_path, {
+        'tools/provenance.py': ('"""Run python -m tools.child to read the receipt."""\n'
+                                'import subprocess\n'
+                                'def git(*args):\n    subprocess.run(["git", *args], check=True)\n'
+                                'def matches(argv):\n    return argv == ["python", "-m", "tools.child"]\n'
+                                'def instructions(path):\n    print(f"To read it, run python -m tools.child {path}")\n'
+                                'SOURCES = ("tools/child.py",)\n'),
+        'tools/child.py': 'import tools.child_dep\n', 'tools/child_dep.py': '',
+        'tests/test_receipt.py': 'import tools.provenance\n',
+        'tests/test_child.py': ('import subprocess, sys\n'
+                                'subprocess.run([sys.executable, "-m", "tools.child"], check=True)\n')})
+    receipt = tests.test_files('tests/test_receipt.py')
+    assert 'tools/child.py' in receipt
+    assert 'tools/child_dep.py' not in receipt
+    assert 'tools/child_dep.py' in tests.test_files('tests/test_child.py')
+
+
+def test_package_loader_needs_only_the_initializer_in_its_directory(tmp_path):
+    found = evidence(tmp_path, {
+        'prismaquant/loader.py': ('from importlib.util import spec_from_file_location\n'
+                                  'from pathlib import Path\n'
+                                  'ROOT = Path(__file__).parent / "actual"\n'
+                                  'spec_from_file_location("actual", ROOT / "__init__.py")\n'),
+        'prismaquant/actual/__init__.py': '', 'archive/irrelevant/__init__.py': ''})
+    edges, _ = found.of('prismaquant/loader.py')
+    assert edges == {'prismaquant/actual/__init__.py'}
+    assert 'archive/irrelevant/__init__.py' not in found.runs('prismaquant/loader.py')
+
+
 def test_bare_file_names_count_only_when_a_path_is_built_from_them():
     tree = ast.parse(
         "SCRIPTS = ('worker_loop.py', 'tier_loop.py')\n"
@@ -568,7 +598,7 @@ def write_current_build_outputs(root):
 def test_check_names_each_stale_build_file_and_the_fix(tmp_path, monkeypatch):
     (tmp_path / 'tests').mkdir()
     (tmp_path / 'tests/BUILD.bazel').write_text('old\n')
-    monkeypatch.setattr(build_files, 'generate', lambda root, extra: extra.update({build_files.CYCLE_FILE: '{}\n'})
+    monkeypatch.setattr(build_files, 'generate', lambda root, extra, graph: extra.update({build_files.CYCLE_FILE: '{}\n'})
                         or {'tests': 'new\n', '': 'root\n'})
     with pytest.raises(SystemExit) as stopped:
         build_files.main(['--check', '--root', str(tmp_path)])

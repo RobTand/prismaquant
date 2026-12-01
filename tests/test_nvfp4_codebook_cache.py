@@ -19,7 +19,10 @@ import prismaquant.native_render_codec as _native_render_codec
 
 torch = pytest.importorskip("torch")
 
-from prismaquant import export_native_compressed as enc  # noqa: E402
+
+@pytest.fixture(autouse=True)
+def _isolate_codebook_cache(monkeypatch):
+    monkeypatch.setattr(_native_render_codec, "_NVFP4_CODEBOOK_CACHE", {})
 
 
 def _fresh(device, dtype=torch.float32):
@@ -86,20 +89,20 @@ def test_cache_is_keyed_by_device():
 
 @pytest.mark.skipif(not torch.cuda.is_available(),
                     reason="the production render is a GPU path")
-def test_full_render_is_unchanged_by_the_cache():
+def test_full_render_is_unchanged_by_the_cache(monkeypatch):
     """End-to-end: the same Linear renders identically with and without the cache.
 
     This is the assertion that actually matters. It renders through the real
     production path with the shipping levers (gptq + static_act_order + JSO),
-    once with the cache primed and once with it cleared and monkeypatched back
+    once with the cache primed and once monkeypatched back
     to the original uncached implementation, and requires bitwise equality.
     """
     from prismaquant.production_weight_cache import render_production_weight
 
-    torch.manual_seed(0)
     qname = "probe.linear"
-    w = torch.randn(512, 1024, device="cuda", dtype=torch.bfloat16) * 0.02
-    acts = {qname: torch.randn(128, 1024, device="cuda", dtype=torch.float32)}
+    rng = torch.Generator(device="cuda").manual_seed(0)
+    w = torch.randn(512, 1024, device="cuda", dtype=torch.bfloat16, generator=rng) * 0.02
+    acts = {qname: torch.randn(128, 1024, device="cuda", generator=rng, dtype=torch.float32)}
     levers = {"gptq": True, "static_act_order": True, "joint_scale_opt": True,
               "gptq_damp_sweep": False, "gptq_fixed_damp": 1.0,
               "nvfp4_scale_rule": "joint_mse", "scale_sweep": False}
@@ -108,15 +111,10 @@ def test_full_render_is_unchanged_by_the_cache():
         return render_production_weight(
             w, "NVFP4", qname=qname, activations=acts, levers=levers)
 
+    _native_render_codec._nvfp4_codebook(w.device)
     with_cache = render()
-
-    original = _native_render_codec._nvfp4_codebook
-    try:
-        _native_render_codec._nvfp4_codebook = lambda device, dtype=torch.float32: _fresh(
-            device, dtype)
-        without_cache = render()
-    finally:
-        _native_render_codec._nvfp4_codebook = original
+    monkeypatch.setattr(_native_render_codec, "_nvfp4_codebook", _fresh)
+    without_cache = render()
 
     assert torch.equal(with_cache, without_cache), (
         "the codebook cache changed the rendered weight; that is a rendering "

@@ -13,8 +13,12 @@ from tests.boundary_gate import assert_equal, python_files
 
 
 def tools_imports(source: str) -> list[str]:
+    tree = ast.parse(source)
+    # Python can normalize a non-ASCII identifier to "tools".
+    if "tools" not in source and source.isascii():
+        return []
     found = []
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found += [alias.name for alias in node.names
                       if alias.name.split(".")[0] == "tools"]
@@ -30,6 +34,7 @@ def test_scanner_sees_every_import_form():
               "def f():\n    from tools.d import e\n"
               "from .tools import x\nfrom toolsmith import y\n")
     assert sorted(tools_imports(source)) == ["tools.a", "tools.b", "tools.d"]
+    assert tools_imports("import ｔｏｏｌｓ.a\n") == ["tools.a"]
 
 
 def test_package_imports_of_tools_equal_the_frozen_allowlist():

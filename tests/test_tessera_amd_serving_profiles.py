@@ -42,10 +42,11 @@ mean "nothing was read".
 from __future__ import annotations
 
 import json
+from importlib.resources import as_file
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
-from importlib.resources import as_file
 
 from prismaquant import serving_profiles as sp
 from prismaquant import tessera_render as tr
@@ -59,46 +60,41 @@ AMD_PROFILES = {
 SPEC_DIR = Path(sp.__file__).resolve().parent / "serving_profile_specs"
 
 
-def _packaged() -> dict:
+@pytest.fixture(scope="module")
+def packaged():
+    def freeze(value):
+        if isinstance(value, dict):
+            return MappingProxyType({key: freeze(item) for key, item in value.items()})
+        if isinstance(value, list):
+            return tuple(map(freeze, value))
+        return value
+
     with as_file(tr.tessera_serving_contract_path()) as path:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return freeze(json.loads(path.read_text(encoding="utf-8")))
 
 
-def _families() -> tuple[str, ...]:
-    return tuple(str(row["family"]) for row in _packaged()["formats"])
+def _families(packaged) -> tuple[str, ...]:
+    return tuple(str(row["family"]) for row in packaged["formats"])
 
 
-def _backed_by_contract(platform: str) -> set[str]:
-    entry = _packaged()["lane_eligibility"]["platforms"][platform]["executes"]
+def _backed_by_contract(packaged, platform: str) -> set[str]:
+    entry = packaged["lane_eligibility"]["platforms"][platform]["executes"]
     return {family for family, contract in entry.items() if contract is not None}
 
 
-def _cells_on(platform: str) -> list[dict]:
-    """The packaged cells on one platform. Read, never typed.
-
-    A later contract that mints a ``gfx1151`` cell, or a second rung on
-    ``gfx1201``, moves these tests with it instead of leaving them asserting a
-    roster the runtime has left behind.
-    """
-    return [c for c in _packaged()["lane_eligibility"]["cells"]
+def _cells_on(packaged, platform: str):
+    return [c for c in packaged["lane_eligibility"]["cells"]
             if c["platform"] == platform]
 
 
-def _rung_name(family: str) -> str:
-    """The family's own attested rung, spelled the contract's way.
-
-    Read rather than typed: ``name_pattern`` and ``attested_rungs_q256`` both
-    come off the pinned file, so a release that moves a rung moves this test
-    with it instead of leaving a stale literal that resolves to ``rate=None``
-    and fails for the wrong reason.
-    """
-    row = next(r for r in _packaged()["formats"] if r["family"] == family)
+def _rung_name(packaged, family: str) -> str:
+    row = next(r for r in packaged["formats"] if r["family"] == family)
     return str(row["name_pattern"]).replace(
         "{k}", str(int(row["attested_rungs_q256"][0])))
 
 
-def _version() -> str:
-    return str(_packaged()["versions"]["tessera"])
+def _version(packaged) -> str:
+    return str(packaged["versions"]["tessera"])
 
 
 @pytest.fixture
@@ -118,10 +114,10 @@ def pinned_table():
     sp._reset_eligibility_table_cache()
 
 
-def _tessera_lane() -> "sp.ServingLaneSpec":
+def _tessera_lane(packaged) -> "sp.ServingLaneSpec":
     return sp.ServingLaneSpec(
         id="tessera",
-        formats=tuple(_families()),
+        formats=_families(packaged),
         activation_contract="W16A16",
         fallback_route="none",
         route_status_structures=("dense", "routed_moe"),
@@ -145,13 +141,13 @@ def test_the_profile_is_emulation_only_and_targets_an_exact_device(
 
 
 @pytest.mark.parametrize("profile_id", sorted(AMD_PROFILES))
-def test_the_profile_declares_no_format_ban(profile_id):
+def test_the_profile_declares_no_format_ban(profile_id, packaged):
     """The menu is derived. A ban here would be the band-aid principle 1 vetoes."""
     payload = json.loads(
         (SPEC_DIR / f"{profile_id}.json").read_text(encoding="utf-8"))
     assert not payload.get("format_rules"), payload.get("format_rules")
     assert not payload.get("formats")
-    for family in _families():
+    for family in _families(packaged):
         assert family not in json.dumps(payload.get("format_rules", []))
 
 
@@ -160,19 +156,19 @@ def test_the_profile_declares_no_format_ban(profile_id):
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("profile_id,platform", sorted(AMD_PROFILES.items()))
 def test_the_menu_equals_the_families_the_contract_backs_there(
-        profile_id, platform):
+        profile_id, platform, packaged):
     profile = sp.load_serving_profile(profile_id)
     derived = {
-        family for family in _families()
+        family for family in _families(packaged)
         if platform_backs(family, profile.target_platform)
     }
-    assert derived == _backed_by_contract(platform)
+    assert derived == _backed_by_contract(packaged, platform)
     assert derived == {"TESSERA_BF16_K1"}, sorted(derived)
 
 
 @pytest.mark.parametrize("profile_id,platform", sorted(AMD_PROFILES.items()))
 def test_the_capability_gate_is_what_removes_the_quantized_families(
-        profile_id, platform):
+        profile_id, platform, packaged):
     """Through the seam the allocator actually consults, not a restatement.
 
     ``_capability_gate`` is what the candidate builder calls with the
@@ -185,8 +181,8 @@ def test_the_capability_gate_is_what_removes_the_quantized_families(
     from prismaquant.tessera_formats import get_tessera_family
 
     profile = sp.load_serving_profile(profile_id)
-    backed = _backed_by_contract(platform)
-    for family in _families():
+    backed = _backed_by_contract(packaged, platform)
+    for family in _families(packaged):
         legal, detail = _capability_gate(
             get_tessera_family(family), profile.target_platform)
         assert legal is (family in backed), (family, detail)
@@ -204,20 +200,20 @@ def test_bf16_passthrough_stays_on_the_menu():
 # ---------------------------------------------------------------------------
 # Export fails closed: backing is not a receipt
 # ---------------------------------------------------------------------------
-def test_every_family_resolves_unattested_no_cell_on_gfx1151(pinned_table):
+def test_every_family_resolves_unattested_no_cell_on_gfx1151(pinned_table, packaged):
     """The platform with no receipt: backing prices, it does not ship."""
-    assert not _cells_on("gfx1151"), "gfx1151 has cells; this test moved"
-    lane = _tessera_lane()
-    for family in _families():
+    assert not _cells_on(packaged, "gfx1151"), "gfx1151 has cells; this test moved"
+    lane = _tessera_lane(packaged)
+    for family in _families(packaged):
         status, flags, source = lane.route_status_for(
-            _rung_name(family), platform="gfx1151")
+            _rung_name(packaged, family), platform="gfx1151")
         assert status == ROUTE_STATUS_UNATTESTED, (family, status, source)
-        assert source == f"serving_runtime_contract:{_version()}:no_cell", (
+        assert source == f"serving_runtime_contract:{_version(packaged)}:no_cell", (
             family, source)
         assert flags == ()
 
 
-def test_gfx1201_ships_no_cell_and_answers_no_cell_for_every_family(pinned_table):
+def test_gfx1201_ships_no_cell_and_answers_no_cell_for_every_family(pinned_table, packaged):
     """Since the v31 withdrawals, ``gfx1201`` answers like ``gfx1151``.
 
     Contract v24 attested the first AMD route here (two ``TESSERA_BF16_K1``
@@ -227,19 +223,19 @@ def test_gfx1201_ships_no_cell_and_answers_no_cell_for_every_family(pinned_table
     cell ships and every family answers ``unattested``/``no_cell`` -- the
     same backing-is-not-a-receipt refusal the gfx1151 tests above carry.
     """
-    cells = _cells_on("gfx1201")
+    cells = _cells_on(packaged, "gfx1201")
     assert not cells, [c["id"] for c in cells]
-    lane = _tessera_lane()
-    for family in _families():
+    lane = _tessera_lane(packaged)
+    for family in _families(packaged):
         status, flags, source = lane.route_status_for(
-            _rung_name(family), platform="gfx1201")
+            _rung_name(packaged, family), platform="gfx1201")
         assert status == ROUTE_STATUS_UNATTESTED, (family, status, source)
-        assert source == f"serving_runtime_contract:{_version()}:no_cell", (
+        assert source == f"serving_runtime_contract:{_version(packaged)}:no_cell", (
             family, source)
         assert flags == ()
 
 
-def test_an_unlisted_bf16_rung_on_gfx1201_is_still_unattested(pinned_table):
+def test_an_unlisted_bf16_rung_on_gfx1201_is_still_unattested(pinned_table, packaged):
     """A cell attests a rung, not a family on a device.
 
     The control for the test above, on the shape that carried cells until
@@ -248,29 +244,29 @@ def test_an_unlisted_bf16_rung_on_gfx1201_is_still_unattested(pinned_table):
     ``rung_not_listed`` precisely so a reader can tell which fact was
     absent.
     """
-    lane = _tessera_lane()
+    lane = _tessera_lane(packaged)
     status, flags, source = lane.route_status_for(
         "TESSERA_BF16_K1_R1024", platform="gfx1201")
     assert status == ROUTE_STATUS_UNATTESTED, (status, source)
-    assert source == f"serving_runtime_contract:{_version()}:no_cell", source
+    assert source == f"serving_runtime_contract:{_version(packaged)}:no_cell", source
     assert flags == ()
 
 
-def test_the_same_lane_still_attests_the_sm121_cells(pinned_table):
+def test_the_same_lane_still_attests_the_sm121_cells(pinned_table, packaged):
     """The control: `no_cell` above is about the platform, not a dead lane.
 
     Asked of the family that still ships sm_121 cells (the dense E2M1 pair;
     the BF16 roster is withdrawn), so the attested answer is reachable
     through the very resolver that just refused.
     """
-    lane = _tessera_lane()
+    lane = _tessera_lane(packaged)
     status, _flags, source = lane.route_status_for(
-        _rung_name("TESSERA_E2M1_K2"), platform="sm_121")
+        _rung_name(packaged, "TESSERA_E2M1_K2"), platform="sm_121")
     assert status != ROUTE_STATUS_UNATTESTED, (status, source)
     assert "no_cell" not in source, source
 
 
-def test_the_resolver_reads_the_pin_with_nothing_supplied(pinned_table):
+def test_the_resolver_reads_the_pin_with_nothing_supplied(pinned_table, packaged):
     """#537, from this file's side: no fixture supplies the table any more.
 
     This used to assert the opposite -- that with no contract in hand the
@@ -281,13 +277,13 @@ def test_the_resolver_reads_the_pin_with_nothing_supplied(pinned_table):
     not carry one. ``tests/test_route_status_reads_the_pinned_contract.py``
     owns the full census; this keeps the AMD file honest about its own control.
     """
-    status, _flags, source = _tessera_lane().route_status_for(
-        _rung_name("TESSERA_E2M1_K2"), platform="sm_121")
+    status, _flags, source = _tessera_lane(packaged).route_status_for(
+        _rung_name(packaged, "TESSERA_E2M1_K2"), platform="sm_121")
     assert status != ROUTE_STATUS_UNATTESTED, (status, source)
     assert "absent" not in source, source
 
 
-def test_the_live_seam_finds_no_attesting_cell_on_gfx1151():
+def test_the_live_seam_finds_no_attesting_cell_on_gfx1151(packaged):
     """The same fact through the path production actually runs.
 
     ``tessera_render.tessera_attesting_cells`` is the match predicate behind
@@ -300,20 +296,20 @@ def test_the_live_seam_finds_no_attesting_cell_on_gfx1151():
     """
     from prismaquant.lane_eligibility import ServingContext
 
-    image = str(_packaged()["versions"]["default_serve_image"])
-    assert _packaged()["lane_eligibility"]["platforms"]["gfx1151"][
+    image = str(packaged["versions"]["default_serve_image"])
+    assert packaged["lane_eligibility"]["platforms"]["gfx1151"][
         "serve_image"] is None
-    for family in _families():
+    for family in _families(packaged):
         for structure in ("dense", "routed_moe"):
             context = ServingContext(
                 platform="gfx1151", structure=structure, residency="resident",
                 runtime_image=image, execution_mode="eager")
             assert tr.tessera_attesting_cells(
-                _rung_name(family), serving_context=context) == (), (
+                _rung_name(packaged, family), serving_context=context) == (), (
                     family, structure)
 
 
-def test_the_live_seam_finds_no_attesting_cell_on_gfx1201_either():
+def test_the_live_seam_finds_no_attesting_cell_on_gfx1201_either(packaged):
     """The same fact through the path production actually runs.
 
     ``tessera_render.tessera_attesting_cells`` is the match predicate behind
@@ -328,20 +324,20 @@ def test_the_live_seam_finds_no_attesting_cell_on_gfx1201_either():
     """
     from prismaquant.lane_eligibility import ServingContext
 
-    image = str(_packaged()["versions"]["default_serve_image"])
-    assert _packaged()["lane_eligibility"]["platforms"]["gfx1201"][
+    image = str(packaged["versions"]["default_serve_image"])
+    assert packaged["lane_eligibility"]["platforms"]["gfx1201"][
         "serve_image"] is None
-    for family in _families():
+    for family in _families(packaged):
         for structure in ("dense", "routed_moe"):
             context = ServingContext(
                 platform="gfx1201", structure=structure, residency="resident",
                 runtime_image=image, execution_mode="eager")
             assert tr.tessera_attesting_cells(
-                _rung_name(family), serving_context=context) == (), (
+                _rung_name(packaged, family), serving_context=context) == (), (
                     family, structure)
 
 
-def test_the_live_seam_still_attests_a_sm121_rung():
+def test_the_live_seam_still_attests_a_sm121_rung(packaged):
     """The control for the live seam, so `()` above is about the platform.
 
     The dense E2M1 pair ships on ``sm_121`` under its cell's GLM image, not
@@ -350,11 +346,11 @@ def test_the_live_seam_still_attests_a_sm121_rung():
     """
     from prismaquant.lane_eligibility import ServingContext
 
-    dense = next(c for c in _cells_on("sm_121")
+    dense = next(c for c in _cells_on(packaged, "sm_121")
                  if c["family"] == "TESSERA_E2M1_K2"
                  and c["structure"] == "dense" and c["regime"] == "decode")
     rung = int(dense["rungs_q256"][0])
-    name = str(next(r for r in _packaged()["formats"]
+    name = str(next(r for r in packaged["formats"]
                     if r["family"] == "TESSERA_E2M1_K2")["name_pattern"]
                ).replace("{k}", str(rung))
     context = ServingContext(
@@ -364,15 +360,15 @@ def test_the_live_seam_still_attests_a_sm121_rung():
     assert tr.tessera_attesting_cells(name, serving_context=context) != ()
 
 
-def test_the_contract_declares_gfx1151_and_ships_no_cell_for_it():
+def test_the_contract_declares_gfx1151_and_ships_no_cell_for_it(packaged):
     """Stated once, because the gfx1151 halves above depend on it."""
-    lane_block = _packaged()["lane_eligibility"]
+    lane_block = packaged["lane_eligibility"]
     assert "gfx1151" in lane_block["platforms"]
-    assert not _cells_on("gfx1151")
+    assert not _cells_on(packaged, "gfx1151")
     assert lane_block["platforms"]["gfx1151"]["serve_image"] is None
 
 
-def test_gfx1201_declares_the_platform_ships_no_cell_and_no_serve_image():
+def test_gfx1201_declares_the_platform_ships_no_cell_and_no_serve_image(packaged):
     """Stated once, because the gfx1201 halves above depend on it.
 
     v10's rule reads both ways: a platform's ``serve_image`` is a digest iff
@@ -381,10 +377,10 @@ def test_gfx1201_declares_the_platform_ships_no_cell_and_no_serve_image():
     back together -- two cells and the ROCm digest went, and the platform
     entry is the pre-v24 shape again.
     """
-    lane_block = _packaged()["lane_eligibility"]
+    lane_block = packaged["lane_eligibility"]
     assert "gfx1201" in lane_block["platforms"]
-    assert not _cells_on("gfx1201"), [c["id"] for c in _cells_on("gfx1201")]
+    assert not _cells_on(packaged, "gfx1201"), [c["id"] for c in _cells_on(packaged, "gfx1201")]
     assert lane_block["platforms"]["gfx1201"]["serve_image"] is None
     # The AMD lane is Tessera-16 only, and a cell does not change that: the
     # platform's ``executes`` map is what prices, and it did not move at v24.
-    assert _backed_by_contract("gfx1201") == {"TESSERA_BF16_K1"}
+    assert _backed_by_contract(packaged, "gfx1201") == {"TESSERA_BF16_K1"}

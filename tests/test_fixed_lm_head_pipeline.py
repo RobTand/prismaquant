@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from prismaquant.fixed_head import (
@@ -84,16 +83,10 @@ def test_run_pipeline_wires_head_policy_to_every_native_cache_and_export():
     assert 'EXPORT_PIN_ARGS=(--ignore "${REMAINING_PROFILE_PINS[@]}")' in script
     assert '"${EXPORT_PIN_ARGS[@]}"' in script
 
-    starts = [
-        match.start()
-        for match in re.finditer(
-            r"python3 -m prismaquant[.]build_production_cache \\",
-            script,
-        )
-    ]
-    assert len(starts) == 3
-    for start in starts:
-        block = script[start:script.find("2>&1 | tee", start)]
+    _, *builds = script.split("python3 -m prismaquant.build_production_cache \\")
+    assert len(builds) == 3
+    for build in builds:
+        block = build.partition("2>&1 | tee")[0]
         assert '"${PRODUCTION_CACHE_PIN_ARGS[@]}"' in block
         assert '--activation-cache-dir "${WORK_DIR}/act"' in block
 

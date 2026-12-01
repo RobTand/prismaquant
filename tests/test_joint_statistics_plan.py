@@ -15,11 +15,16 @@ from prismaquant.joint_statistics_plan import plan_joint_statistics_target_windo
 from prismaquant.nvfp4_activation_contract import (
     ActivationScaleContractError, NVFP4_SERVED_ACTIVATION_CONTRACT)
 from prismaquant.routed_experts import PackedExpertProjection
-from test_joint_aura_projection import _spec
 
 
 def linear(rows=4, columns=16):
     return nn.Linear(columns, rows, bias=False, device='meta')
+
+
+def _spec(name, quantizer, *, act_bits=8):
+    return fr.FormatSpec(name=name, weight_bits=8, group_size=0, scale_bits=0,
+                         scale_dtype_name='fp32', weight_element_dtype='int8',
+                         act_bits=act_bits, activation_quantize_dequantize=quantizer)
 
 
 def choices():
@@ -47,7 +52,7 @@ def test_actual_glm_shapes_two_qdq_groups_produce_three_windows_without_allocati
     modules = {f'unit.{index:04}': linear(4096 if index < 289 else 2048,
                                         2048 if index < 289 else 4096)
                for index in range(867)}
-    specs = {name: choices() for name in modules}
+    specs = dict.fromkeys(modules, choices())
     maxima = dict.fromkeys(modules, 1.0)
     backend = prewarm_projection_backend({'name': 'torch'}, device='meta')
     monkeypatch.setattr(torch, 'empty', lambda *a, **k: pytest.fail('planner allocated a tensor'))
@@ -130,7 +135,8 @@ def test_plan_does_not_retain_modules_specs_tensors_or_callables():
         refs = [weakref.ref(value) for value in (module, module.weight, tensor, quantizer, spec)]
         return plan({'unit': module}, {'unit': {'q': spec}}, max_statistics_bytes=512), refs
     result, refs = construct()
-    gc.collect()
+    if any(ref() is not None for ref in refs):
+        gc.collect()
     assert all(ref() is None for ref in refs)
     original = result.identity_sha256
     exported = result.as_dict()

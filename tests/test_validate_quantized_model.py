@@ -85,7 +85,6 @@ def test_request_and_report_use_exact_json_profiles(monkeypatch):
 
 
 class _FakeVLLMHandler(BaseHTTPRequestHandler):
-    # Class-level state so the test can configure per-test.
     mode: str = "healthy"       # "healthy" | "bimodal" | "one_outlier" | ...
     metrics_payload: str = ""
     requests: list[dict] = []
@@ -175,16 +174,19 @@ class _FakeVLLMHandler(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def fake_server():
-    _FakeVLLMHandler.mode = "healthy"
-    _FakeVLLMHandler.metrics_payload = ""
-    _FakeVLLMHandler.requests = []
-    srv = HTTPServer(("127.0.0.1", 0), _FakeVLLMHandler)
-    port = srv.server_address[1]
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    yield f"http://127.0.0.1:{port}"
-    srv.shutdown()
+def fake_server(monkeypatch):
+    monkeypatch.setattr(_FakeVLLMHandler, "mode", "healthy")
+    monkeypatch.setattr(_FakeVLLMHandler, "metrics_payload", "")
+    monkeypatch.setattr(_FakeVLLMHandler, "requests", [])
+    with HTTPServer(("127.0.0.1", 0), _FakeVLLMHandler) as srv:
+        # Shutdown waits for the server poll to return.
+        threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True,
+        ).start()
+        try:
+            yield f"http://127.0.0.1:{srv.server_address[1]}"
+        finally:
+            srv.shutdown()
 
 
 # ----------------------------------------------------------------
@@ -192,7 +194,6 @@ def fake_server():
 # ----------------------------------------------------------------
 
 def test_perplexity_healthy_passes(fake_server):
-    _FakeVLLMHandler.mode = "healthy"
     r = check_perplexity(fake_server, "any", max_ppl=25, max_p99_nll=6, max_mean_nll=3)
     assert r.passed, f"healthy artifact should pass: {r.detail}"
     assert r.metrics["perplexity"] < 25
@@ -244,7 +245,6 @@ def test_perplexity_reports_true_p99_and_max_tail_nll(fake_server):
 # ----------------------------------------------------------------
 
 def test_generation_sanity_passes_when_outputs_long_enough(fake_server):
-    _FakeVLLMHandler.mode = "healthy"
     r = check_generation_sanity(fake_server, "any", min_gen_len=30)
     assert r.passed
 
@@ -297,7 +297,6 @@ def test_perplexity_refuses_to_run_when_spec_decode_detected(fake_server):
     instruction rather than silently mis-reporting."""
     # Healthy logprobs under the hood — the validator should NOT even
     # consult them, because spec-decode detection short-circuits.
-    _FakeVLLMHandler.mode = "healthy"
     _FakeVLLMHandler.metrics_payload = (
         '# HELP vllm:spec_decode_num_drafts_total ...\n'
         'vllm:spec_decode_num_drafts_total{engine="0"} 42.0\n'
@@ -312,7 +311,6 @@ def test_perplexity_refuses_to_run_when_spec_decode_detected(fake_server):
 def test_perplexity_runs_normally_without_spec_decode(fake_server):
     """Sanity: when /metrics has no vllm:spec_decode_* entries, the
     perplexity check runs its usual logic (healthy data passes)."""
-    _FakeVLLMHandler.mode = "healthy"
     _FakeVLLMHandler.metrics_payload = (
         '# some other vllm metric\n'
         'vllm:request_success_total 10.0\n'
@@ -323,9 +321,6 @@ def test_perplexity_runs_normally_without_spec_decode(fake_server):
 
 
 def test_perplexity_bos_token_disables_server_special_tokens(fake_server):
-    _FakeVLLMHandler.mode = "healthy"
-    _FakeVLLMHandler.metrics_payload = ""
-
     r = check_perplexity(
         fake_server,
         "any",
@@ -347,7 +342,6 @@ def test_perplexity_refuses_even_when_metrics_mostly_empty(fake_server):
     """Just the /metrics endpoint containing a single spec_decode
     counter is enough to suspend the check — don't require non-zero
     values or any other context."""
-    _FakeVLLMHandler.mode = "healthy"
     _FakeVLLMHandler.metrics_payload = (
         'vllm:spec_decode_num_drafts_created{engine="0"} 1776869756.0\n'
     )
@@ -363,7 +357,6 @@ def test_perplexity_refuses_even_when_metrics_mostly_empty(fake_server):
 def test_end_to_end_healthy_report_no_spec_decode(fake_server):
     """The no-spec-decode pass: perplexity check runs + passes,
     mtp_acceptance is cleanly skipped (no drafts recorded)."""
-    _FakeVLLMHandler.mode = "healthy"
     _FakeVLLMHandler.metrics_payload = (
         '# healthy serve without spec-decode\n'
         'vllm:request_success_total 0.0\n'
@@ -378,7 +371,6 @@ def test_end_to_end_healthy_report_no_spec_decode(fake_server):
 
 
 def test_run_validation_forwards_bos_controls(fake_server):
-    _FakeVLLMHandler.mode = "healthy"
     _FakeVLLMHandler.metrics_payload = (
         '# healthy serve without spec-decode\n'
         'vllm:request_success_total 0.0\n'
@@ -401,7 +393,6 @@ def test_run_validation_forwards_bos_controls(fake_server):
 
 
 def test_cli_exposes_bos_controls(fake_server, monkeypatch, capsys):
-    _FakeVLLMHandler.mode = "healthy"
     _FakeVLLMHandler.metrics_payload = (
         '# healthy serve without spec-decode\n'
         'vllm:request_success_total 0.0\n'
@@ -428,7 +419,6 @@ def test_end_to_end_spec_decode_forces_perplexity_skip(fake_server):
     diagnostic (it'd return draft-model NLL), but mtp_acceptance
     runs normally. Caller is expected to have run the no-spec-decode
     pass separately for perplexity."""
-    _FakeVLLMHandler.mode = "healthy"
     _FakeVLLMHandler.metrics_payload = (
         'vllm:spec_decode_num_drafts_total{engine="0"} 100.0\n'
         'vllm:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 85.0\n'
@@ -446,7 +436,6 @@ def test_end_to_end_spec_decode_forces_perplexity_skip(fake_server):
 
 def test_end_to_end_bimodal_fails(fake_server):
     _FakeVLLMHandler.mode = "bimodal"
-    _FakeVLLMHandler.metrics_payload = ""
     rep = run_validation(fake_server, "any", wait_seconds=5)
     assert not rep.passed
     ppl_check = next(c for c in rep.checks if c.name == "perplexity")
@@ -474,8 +463,6 @@ def test_server_root_strips_only_a_trailing_v1():
 
 def test_openai_root_spelling_still_reaches_health_and_completions(fake_server):
     """`--base-url .../v1` must work, not hang."""
-    _FakeVLLMHandler.mode = "healthy"
-    _FakeVLLMHandler.metrics_payload = ""
     assert vqm._health_ok(f"{fake_server}/v1") is True
     rep = run_validation(f"{fake_server}/v1", "any", wait_seconds=5)
     assert rep.passed, [c.detail for c in rep.checks if not c.passed]

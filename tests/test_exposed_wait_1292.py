@@ -9,6 +9,8 @@ import hashlib
 import json
 import threading
 import time
+from itertools import count
+from types import SimpleNamespace
 
 import pytest
 
@@ -252,18 +254,27 @@ def _files(tmp_path, groups=3, per_group=2):
     return entries
 
 
-def test_read_stream_records_take_timing_and_load_rate(tmp_path):
+def test_read_stream_records_take_timing_and_load_rate(tmp_path, monkeypatch):
     entries = _files(tmp_path)
     budget = io_engine.FixedBudget(buffer_bytes=SIZE * 4, headroom=SIZE)
+    ticks = count(100_000)
+
+    def seconds():
+        return next(ticks) / 1000
+
+    monkeypatch.setattr(io_engine, "time", SimpleNamespace(
+        time=seconds, monotonic=seconds, perf_counter=seconds))
     seen = []
+    before = seconds()
     with io_engine.read_stream(entries, budget=budget) as stream:
         stream.wait_sink = lambda kind, start, end, info: seen.append(
             (kind, start, end, info))
-        before = time.time()
         for group in range(3):
             stream.take(group)
-            time.sleep(0.02)  # the consumer's work
-        after = time.time()
+            # Advance the clock by 20 ms to represent consumer work.
+            for _ in range(20):
+                next(ticks)
+        after = seconds()
         counters = stream.counters
     taken = counters["groups_taken"]
     assert [row["first_fill"] for row in taken] == [True, False, False]

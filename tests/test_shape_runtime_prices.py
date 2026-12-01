@@ -6,6 +6,7 @@ frozen contract fixture, never the current serving contract. v68 withdraws
 BF16 on IMG-G and changes E2M1 from span-2 to WINDOW L14.
 """
 import copy
+import gzip
 import hashlib
 import json
 import types
@@ -151,12 +152,6 @@ def _glm_table(eligibility, rows=GLM_ROWS, ms=(2048,)):
     doc = _doc([_row(s, shape, fam, rate, m, launch, (t, t * 1.01, t * 0.99))
                 for s, shape, fam, rate, launch, t in rows for m in ms], regimes=ms)
     return srp.admit_shape_table(srp.parse_shape_table(doc), scope=SCOPE, eligibility=eligibility)
-
-
-@pytest.fixture(scope="module")
-def glm_eligibility(eligibility):
-    # Historical v60 scope for the after-#640 bench rows.
-    return eligibility
 
 
 # --------------------------------------------------------------------------- #
@@ -398,14 +393,19 @@ def _candidates(members, fmts=FMTS.values()):
     return candidates, option_members
 
 
-def test_132_units_are_priced_from_the_glm_shape_rows(glm_eligibility, formats):
-    table = _glm_table(glm_eligibility)
+@pytest.fixture(scope="module")
+def glm_pricing(eligibility, formats):
     members, shapes, structure = _glm_units()
-    assert len(members) == 132
     candidates, option_members = _candidates(members)
     pricing = srp.build_shape_runtime_resources(
-        table, candidates, option_members=option_members, member_shapes=shapes,
+        _glm_table(eligibility), candidates, option_members=option_members, member_shapes=shapes,
         member_structure=structure, regime_m=2048, published_formats=formats)
+    return members, pricing
+
+
+def test_132_units_are_priced_from_the_glm_shape_rows(glm_pricing):
+    members, pricing = glm_pricing
+    assert len(members) == 132
     assert len(pricing.resources) == 396 and not pricing.gaps
     assert pricing.operators["L10.experts"] == ROUTED
     assert pricing.operators["L10.shared.gate_up"] == "2048x4096"
@@ -416,9 +416,9 @@ def test_132_units_are_priced_from_the_glm_shape_rows(glm_eligibility, formats):
     assert routed_t4 == pytest.approx(42 * 75.5)
 
 
-def test_an_unpriced_option_is_absent_not_zero(glm_eligibility, formats):
+def test_an_unpriced_option_is_absent_not_zero(eligibility, formats):
     rows = [row for row in GLM_ROWS if not (row[1] == "4096x1024" and row[2] == E2M1)]
-    table = _glm_table(glm_eligibility, rows=rows)
+    table = _glm_table(eligibility, rows=rows)
     members, shapes, structure = _glm_units()
     candidates, option_members = _candidates(members)
     pricing = srp.build_shape_runtime_resources(
@@ -441,8 +441,8 @@ def test_an_unpriced_option_is_absent_not_zero(glm_eligibility, formats):
         thin.time_candidates(only_t4)
 
 
-def test_a_mixed_rate_operator_and_a_passthrough_format_are_gaps(glm_eligibility, formats):
-    table = _glm_table(glm_eligibility)
+def test_a_mixed_rate_operator_and_a_passthrough_format_are_gaps(eligibility, formats):
+    table = _glm_table(eligibility)
     members = {"L10.shared.gate_up": {"m.10.mlp.shared_experts.gate_proj": (2048, 4096),
                                       "m.10.mlp.shared_experts.up_proj": (2048, 4096)}}
     shapes = dict(members["L10.shared.gate_up"])
@@ -462,8 +462,8 @@ def test_a_mixed_rate_operator_and_a_passthrough_format_are_gaps(glm_eligibility
     assert not pricing.resources
 
 
-def test_decode_prices_from_the_m_one_rows_and_an_unmeasured_regime_refuses(glm_eligibility, formats):
-    table = _glm_table(glm_eligibility, ms=(1, 2048))
+def test_decode_prices_from_the_m_one_rows_and_an_unmeasured_regime_refuses(eligibility, formats):
+    table = _glm_table(eligibility, ms=(1, 2048))
     members, shapes, structure = _glm_units()
     candidates, option_members = _candidates(members)
     pricing = srp.build_shape_runtime_resources(
@@ -499,13 +499,8 @@ def test_bootstrap_sum_without_multiplicities_is_unchanged():
         bootstrap_sum(rows, draws=10, seed=1, multiplicities=[1])
 
 
-def test_one_shared_row_is_drawn_once_per_draw(glm_eligibility, formats):
-    table = _glm_table(glm_eligibility)
-    members, shapes, structure = _glm_units()
-    candidates, option_members = _candidates(members)
-    pricing = srp.build_shape_runtime_resources(
-        table, candidates, option_members=option_members, member_shapes=shapes,
-        member_structure=structure, regime_m=2048, published_formats=formats)
+def test_one_shared_row_is_drawn_once_per_draw(glm_pricing):
+    members, pricing = glm_pricing
     routed = {unit: FMTS["T8"] for unit in members if unit.endswith("experts")}
     shared = pricing.operator_sum_bootstrap(routed, draws=400, seed=3)
     one = bootstrap_sum([pricing.prefill[("L10.experts", FMTS["T8"])].samples_ms], draws=400, seed=3)
@@ -520,13 +515,8 @@ def test_the_converter_refuses_without_observations(tmp_path):
         srp.consume_shape_time_observation([], table_id="x")
 
 
-def test_the_kernel_lane_histogram_counts_units_per_priced_lane(glm_eligibility, formats):
-    table = _glm_table(glm_eligibility)
-    members, shapes, structure = _glm_units()
-    candidates, option_members = _candidates(members)
-    pricing = srp.build_shape_runtime_resources(
-        table, candidates, option_members=option_members, member_shapes=shapes,
-        member_structure=structure, regime_m=2048, published_formats=formats)
+def test_the_kernel_lane_histogram_counts_units_per_priced_lane(glm_pricing):
+    members, pricing = glm_pricing
     routed = {unit: FMTS["T8"] for unit in members if unit.endswith("experts")}
     histogram = pricing.kernel_lane_histogram(routed)
     lane = pricing.prefill[("L10.experts", FMTS["T8"])].kernel_lane
@@ -540,8 +530,7 @@ def test_the_kernel_lane_histogram_counts_units_per_priced_lane(glm_eligibility,
 # Tessera observation consumer (tessera.shape_time_observation.v1)
 # --------------------------------------------------------------------------- #
 
-OBS_IMAGE = ("localhost/prismaquant/spark-vllm-nccl230@sha256:"
-             "f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5")
+OBS_IMAGE = IMAGE
 OBS_PRODUCER_TOOL = "a" * 64
 OBS_REPLAY_TOOL = "b" * 64
 OBS_ROUTE = "TESSERA_FP8"
@@ -550,23 +539,11 @@ OBS_LANE = ("tessera::fused_window_dense", "native_fused_window_dense")
 _CHECKER_RESULTS = {}
 
 
-class _NativeChecker:
-    """Controlled double of ``native_results.read_selected_result`` for the checker rows.
-
-    Real native authority refusals are proved on real native records in the slice-5 native job;
-    here each selection token maps to the authenticated SelectedResult the reader would return.
-    """
-    results = {}
-
-
 @pytest.fixture(autouse=True)
 def checker_native_fixture(tmp_path, monkeypatch):
     from prismaquant import native_results
-    _NativeChecker.results = _CHECKER_RESULTS
     _CHECKER_RESULTS.clear()
-    config = tmp_path / "checker-config.json"
-    _obs_write(config, {"schema": srp.CHECKER_CONFIG_SCHEMA, "checkers": []})
-    monkeypatch.setattr(srp, "CHECKER_CONFIG_PATH", config)
+    monkeypatch.setattr(srp, "CHECKER_CONFIG_PATH", tmp_path / "checker-config.json")
 
     def read_selected_result(selection, *, artifact_limits=None):
         entry = _CHECKER_RESULTS.get(selection.get("job_id"))
@@ -586,9 +563,8 @@ def _consume_observations(observations, **kwargs):
 
 
 def _obs_write(path, value, raw=False):
-    path.write_bytes(value if raw else srp.DIRECT_ASCII_STRICT.encoded(value) + b"\n")
-    import hashlib
-    body = path.read_bytes()
+    body = value if raw else srp.DIRECT_ASCII_STRICT.encoded(value) + b"\n"
+    path.write_bytes(body)
     return {"path": str(path), "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
 
 
@@ -598,7 +574,6 @@ def observation_fixture(tmp_path, *, m=512, tp_degree=1, samples=(1.0, 2.0, 3.0,
                         runtime_image=OBS_IMAGE, contract_sha256=OBS_CONTRACT,
                         tessera_commit=OBS_COMMIT):
     """One internal-consistent bound observation, as Tessera#856 emits it."""
-    import statistics
     scope = {"route": route, "grid": grid, "q256": rate_q256, "structure": "dense",
              "mode": "resident", "execution_mode": "eager", "regime": "batch",
              "tp_degree": tp_degree, "requested_platform": "sm_121",
@@ -626,10 +601,8 @@ def observation_fixture(tmp_path, *, m=512, tp_degree=1, samples=(1.0, 2.0, 3.0,
     request_doc = {"producer_identity": producer_b}
     request_b = _obs_write(root / "request.json", request_doc)
     runtime_b = _obs_write(root / "runtime.json", runtime)
-    import gzip
-    with (root / "trace.json.gz").open("wb") as handle:
-        handle.write(gzip.compress(b'{"traceEvents":[{"cat":"kernel","name":"fixture","dur":1.0}]}'))
-    trace_b = _obs_write(root / "trace.json.gz", (root / "trace.json.gz").read_bytes(), raw=True)
+    trace_b = _obs_write(root / "trace.json.gz", gzip.compress(
+        b'{"traceEvents":[{"cat":"kernel","name":"fixture","dur":1.0}]}', mtime=0), raw=True)
     evidence = {
         "runtime": runtime_b, "producer": producer_b, "contract": contract_b, "wire": wire_b,
         "preparation": _obs_write(root / "preparation.json",

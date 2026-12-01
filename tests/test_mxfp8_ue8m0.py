@@ -89,8 +89,8 @@ def _block128_source(n=256, k=256, block=128, seed=0):
         -30, 31, (n // block, k // block), generator=g
     )
     scale = torch.pow(2.0, block_exp.float())
-    dense = scale.repeat_interleave(block, 0).repeat_interleave(block, 1)
-    return codes * dense, block_exp
+    return (codes.reshape(n // block, block, k // block, block)
+            * scale[:, None, :, None]).reshape(n, k), block_exp
 
 
 def _exponents(result) -> torch.Tensor:
@@ -385,24 +385,14 @@ def test_exactness_holds_for_every_e4m3_code_as_the_group_maximum():
     and the min subnormal), across the block exponents a real checkpoint uses.
     """
     codes = _finite_e4m3_codes()
-    n = codes.numel()
+    # Each code sets the maximum or shares a group with the maximum at 448.
+    probe, paired = torch.zeros(2, codes.numel(), GROUP).unbind()
+    probe[:, 0], probe[:, 1], probe[:, 2], probe[:, 3] = codes, 1.125 * 2.0 ** -6, 2.0 ** -9, -codes
+    paired[:, 0], paired[:, 1] = 448.0, codes
     for block_exp in range(-24, 25, 4):
-        scale = 2.0 ** block_exp
-        # (a) each code as the max, with the fragile small values beside it
-        probe = torch.zeros(n, GROUP)
-        probe[:, 0] = codes
-        probe[:, 1] = 1.125 * 2.0 ** -6
-        probe[:, 2] = 2.0 ** -9
-        probe[:, 3] = -codes
-        probe = probe * scale
-        assert torch.equal(mxfp8_ue8m0_qdq(probe).dequant, probe)
-
-        # (b) the full code set swept through the group, max pinned at 448
-        paired = torch.zeros(n, GROUP)
-        paired[:, 0] = 448.0
-        paired[:, 1] = codes
-        paired = paired * scale
-        assert torch.equal(mxfp8_ue8m0_qdq(paired).dequant, paired)
+        for groups in (probe, paired):
+            scaled = groups * (2.0 ** block_exp)
+            assert torch.equal(mxfp8_ue8m0_qdq(scaled).dequant, scaled), block_exp
 
 
 def test_the_stock_mxfp8_encoder_is_the_one_that_cannot_do_this():

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from prismaquant.nvfp4_activation_contract import ActivationScaleContractError
+from prismaquant import production_weight_cache
 from prismaquant import tessera_cell_measurement as cell_measurement
 from prismaquant import tessera_campaign_wire as campaign_wire
 from prismaquant import tessera_calibration_forward as calibration_forward
@@ -20,7 +21,15 @@ OTHER = 'model.layers.0.proj2'
 FAMILY = 'TESSERA_E4M3_K1'
 
 
-def fixture(monkeypatch, tmp_path):
+@pytest.fixture(scope="module")
+def checkpoint_source_sha256():
+    return production_weight_cache._production_cache_source_sha256()
+
+
+@pytest.fixture
+def progress(monkeypatch, tmp_path, checkpoint_source_sha256):
+    monkeypatch.setattr(production_weight_cache, "_production_cache_source_sha256",
+                        lambda: checkpoint_source_sha256)
     campaign, checkpoint, argv, model, inputs = _main_fixture(monkeypatch, tmp_path, priced=True)
     model.model.layers[0].proj2 = copy.deepcopy(model.model.layers[0].proj)
     inputs['menu'] = [SimpleNamespace(format_name=f'{FAMILY}_R{r}', family=FAMILY,
@@ -69,8 +78,8 @@ def states(checkpoint):
     return values
 
 
-def test_permanent_adaptive_rejection_stops_and_journals_successes(monkeypatch, tmp_path):
-    campaign, checkpoint, argv, calls, _controls = fixture(monkeypatch, tmp_path)
+def test_permanent_adaptive_rejection_stops_and_journals_successes(progress, tmp_path):
+    campaign, checkpoint, argv, calls, _controls = progress
     with pytest.raises(RuntimeError, match='no progress'):
         campaign.main(argv)
     counts = Counter(calls)
@@ -82,8 +91,8 @@ def test_permanent_adaptive_rejection_stops_and_journals_successes(monkeypatch, 
     assert not (tmp_path/'cost.pkl').exists()
 
 
-def test_retry_encodes_only_missing_member_and_preserves_prior_prices(monkeypatch, tmp_path):
-    campaign, checkpoint, argv, calls, controls = fixture(monkeypatch, tmp_path)
+def test_retry_encodes_only_missing_member_and_preserves_prior_prices(progress):
+    campaign, checkpoint, argv, calls, controls = progress
     with pytest.raises(RuntimeError, match='no progress'):
         campaign.main(argv)
     before = states(checkpoint)
@@ -101,8 +110,8 @@ def test_retry_encodes_only_missing_member_and_preserves_prior_prices(monkeypatc
     assert not calls
 
 
-def test_successful_refinement_is_unchanged(monkeypatch, tmp_path):
-    campaign, _checkpoint, argv, calls, controls = fixture(monkeypatch, tmp_path)
+def test_successful_refinement_is_unchanged(progress, tmp_path):
+    campaign, _checkpoint, argv, calls, controls = progress
     controls['fail'] = False
     assert campaign.main(argv) == 0
     assert Counter(calls) == Counter((name, rate) for name in (UNIT, OTHER)
@@ -112,8 +121,8 @@ def test_successful_refinement_is_unchanged(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize('kind', ['HessianContractError', 'ActivationScaleContractError'])
-def test_hard_contract_failures_remain_immediate(monkeypatch, tmp_path, kind):
-    campaign, _checkpoint, argv, calls, controls = fixture(monkeypatch, tmp_path)
+def test_hard_contract_failures_remain_immediate(progress, kind):
+    campaign, _checkpoint, argv, calls, controls = progress
     from prismaquant.tessera_render import HessianContractError
     error_type = HessianContractError if kind == 'HessianContractError' else ActivationScaleContractError
     error = error_type('original hard refusal')

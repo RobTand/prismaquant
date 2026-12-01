@@ -1148,22 +1148,8 @@ def test_quantum_matches_single_run_bitwise(tmp_path, monkeypatch):
     tolerance -- because both sides run the same kernels in the same order
     from the same digest-checked bytes.
     """
-    single_root = tmp_path / "single"
-    single = _single_run(single_root, monkeypatch,
-                         checkpoint=single_root / "checkpoints")
-    payload_single, runner_single, _cache, _proofs = single
-
-    output_root = tmp_path / "campaign"
-    runner_a, _ = _stage_a(tmp_path, monkeypatch)
-    context_a = runner_a.context
-    context_a.settle_prefetch_layers = lambda layers: None
-    receipt = run_adjoint_capture_core(
-        runner_a, draw(), execution=_execution(tmp_path),
-        output_root=output_root, stride=2,
-        source_model_identity=_model_identity("joint-source"),
-        unit_roster_sha256=_hex("a"), plan_sha256=_hex("d"),
-        prepared_sha256=_hex("e"), read_manifest_sha256=_hex("f"),
-        implementation_sha256=aura_provenance.producer_package_sha256())
+    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
+    payload_single = single[0]
     # The tail checkpoint exists, boundary entries all survived, receipt not
     # yet sealed on disk by the core (the CLI seals it).
     assert [c["boundary"] for c in receipt["checkpoints"]] == [2]
@@ -1182,7 +1168,7 @@ def test_quantum_matches_single_run_bitwise(tmp_path, monkeypatch):
                     single_row["signed_components_per_probe"], (layer, name, fmt)
                 assert row["x2_per_probe"] == single_row["x2_per_probe"]
         # The journals hold identical measurement envelopes for this layer.
-        verdict = compare_layer(single_root / "checkpoints",
+        verdict = compare_layer(tmp_path / "single" / "checkpoints",
                                 Path(record["output_space"]["checkpoint_dir"]),
                                 layer=layer, qname_filter=None)
         assert verdict["verdict"] == "match", verdict
@@ -1206,7 +1192,6 @@ def test_the_core_refuses_a_live_bf16_flag_the_slice_does_not_record(
                          checkpoint=single_root / "checkpoints")
     output_root = tmp_path / "campaign"
     runner_a, _ = _stage_a(tmp_path, monkeypatch)
-    runner_a.context.settle_prefetch_layers = lambda layers: None
     matmul = torch.backends.cuda.matmul
     saved = matmul.allow_bf16_reduced_precision_reduction
     matmul.allow_bf16_reduced_precision_reduction = True
@@ -1268,7 +1253,6 @@ def _skeleton_until_install(real_fixture, *, layer, skeleton_dtype=None,
 
 def _campaign_receipt(tmp_path, monkeypatch, output_root):
     runner_a, _ = _stage_a(tmp_path, monkeypatch)
-    runner_a.context.settle_prefetch_layers = lambda layers: None
     return run_adjoint_capture_core(
         runner_a, draw(), execution=_execution(tmp_path),
         output_root=output_root, stride=2,
@@ -1276,6 +1260,13 @@ def _campaign_receipt(tmp_path, monkeypatch, output_root):
         unit_roster_sha256=_hex("a"), plan_sha256=_hex("d"),
         prepared_sha256=_hex("e"), read_manifest_sha256=_hex("f"),
         implementation_sha256=aura_provenance.producer_package_sha256())
+
+
+def _campaign_inputs(tmp_path, monkeypatch):
+    single_root = tmp_path / "single"
+    single = _single_run(single_root, monkeypatch, checkpoint=single_root / "checkpoints")
+    output_root = tmp_path / "campaign"
+    return single, output_root, _campaign_receipt(tmp_path, monkeypatch, output_root)
 
 
 def test_the_proof_reads_only_the_shape_off_a_meta_skeleton(tmp_path, monkeypatch):
@@ -1286,11 +1277,7 @@ def test_the_proof_reads_only_the_shape_off_a_meta_skeleton(tmp_path, monkeypatc
     install the proof may compare only the shape; the installed tensor proves
     the dtype and bytes, and the replay is unchanged.
     """
-    single_root = tmp_path / "single"
-    single = _single_run(single_root, monkeypatch,
-                         checkpoint=single_root / "checkpoints")
-    output_root = tmp_path / "campaign"
-    receipt = _campaign_receipt(tmp_path, monkeypatch, output_root)
+    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
     monkeypatch.setitem(globals(), "fixture", _skeleton_until_install(
         fixture, layer=1, skeleton_dtype=torch.float64))
     payload, _record, _counters = _run_quantum(
@@ -1312,11 +1299,7 @@ def test_the_installed_source_still_proves_dtype_and_bytes(tmp_path, monkeypatch
     install, before its first render is consumed, and the refusal names both
     sides.
     """
-    single_root = tmp_path / "single"
-    single = _single_run(single_root, monkeypatch,
-                         checkpoint=single_root / "checkpoints")
-    output_root = tmp_path / "campaign"
-    receipt = _campaign_receipt(tmp_path, monkeypatch, output_root)
+    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
     monkeypatch.setitem(globals(), "fixture", _skeleton_until_install(
         fixture, layer=1, installed_dtype=torch.float64))
     with pytest.raises(RuntimeError) as refused:
@@ -1330,19 +1313,7 @@ def test_the_installed_source_still_proves_dtype_and_bytes(tmp_path, monkeypatch
 
 
 def test_quantum_writes_only_inside_its_output_space(tmp_path, monkeypatch):
-    single_root = tmp_path / "single"
-    single = _single_run(single_root, monkeypatch,
-                         checkpoint=single_root / "checkpoints")
-    output_root = tmp_path / "campaign"
-    runner_a, _ = _stage_a(tmp_path, monkeypatch)
-    runner_a.context.settle_prefetch_layers = lambda layers: None
-    receipt = run_adjoint_capture_core(
-        runner_a, draw(), execution=_execution(tmp_path),
-        output_root=output_root, stride=2,
-        source_model_identity=_model_identity("joint-source"),
-        unit_roster_sha256=_hex("a"), plan_sha256=_hex("d"),
-        prepared_sha256=_hex("e"), read_manifest_sha256=_hex("f"),
-        implementation_sha256=aura_provenance.producer_package_sha256())
+    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
 
     def tree(root):
         return {str(p.relative_to(root)) for p in Path(root).rglob("*")}
@@ -1382,8 +1353,6 @@ def test_band_and_receipt_slices_give_byte_identical_payloads(tmp_path, monkeypa
     single = _single_run(single_root, monkeypatch,
                          checkpoint=single_root / "checkpoints")
     output_root = tmp_path / "campaign"
-    runner_a, _ = _stage_a(tmp_path, monkeypatch)
-    runner_a.context.settle_prefetch_layers = lambda layers: None
     identities = []
     bind = StreamedBoundaryArtifacts.bind
 
@@ -1393,13 +1362,7 @@ def test_band_and_receipt_slices_give_byte_identical_payloads(tmp_path, monkeypa
 
     with monkeypatch.context() as patch:
         patch.setattr(StreamedBoundaryArtifacts, "bind", recorded)
-        receipt = run_adjoint_capture_core(
-            runner_a, draw(), execution=_execution(tmp_path),
-            output_root=output_root, stride=2,
-            source_model_identity=_model_identity("joint-source"),
-            unit_roster_sha256=_hex("a"), plan_sha256=_hex("d"),
-            prepared_sha256=_hex("e"), read_manifest_sha256=_hex("f"),
-            implementation_sha256=aura_provenance.producer_package_sha256())
+        receipt = _campaign_receipt(tmp_path, monkeypatch, output_root)
     receipt = json.loads(json.dumps(receipt))
     band = build_band_receipt(
         output_root=output_root, boundary=2, plan_sha256=_hex("d"),
@@ -1828,16 +1791,7 @@ def test_resolve_handshake_refuses_stale_records(tmp_path, monkeypatch):
 
 
 def test_independent_draw_quantum_records_actual_observations(tmp_path, monkeypatch):
-    single_root = tmp_path / "single"
-    single = _single_run(single_root, monkeypatch, checkpoint=single_root / "checkpoints")
-    output_root = tmp_path / "campaign"
-    runner_a, _cache = _stage_a(tmp_path, monkeypatch)
-    runner_a.context.settle_prefetch_layers = lambda layers: None
-    receipt = run_adjoint_capture_core(
-        runner_a, draw(), execution=_execution(tmp_path), output_root=output_root, stride=2,
-        source_model_identity=_model_identity("joint-source"), unit_roster_sha256=_hex("a"),
-        plan_sha256=_hex("d"), prepared_sha256=_hex("e"), read_manifest_sha256=_hex("f"),
-        implementation_sha256=aura_provenance.producer_package_sha256())
+    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
     panel = {"status": "diagnostic_pilot", "draw": "independent-context-fixture"}
     payload, _record, _counters = _run_quantum(
         tmp_path, monkeypatch, single=single, layer=1, receipt=receipt,

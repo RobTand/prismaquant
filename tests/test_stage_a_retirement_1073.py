@@ -4,6 +4,7 @@ Terminal execution/containment is an explicit offline seam here. The admitted
 native controller proves those boundaries separately. Checkpoint serialization,
 scientific capture, application publication, binding scan and exact unlink are real.
 """
+from functools import cache
 import gzip
 import hashlib
 import json
@@ -20,7 +21,30 @@ from produced_native_fixtures import publication, selected_publications
 from test_stage_a_chain_resume import DIGESTS, TWO, _at, _interrupted, _run, _offline_tier_policy
 
 
-def scientific_case(tmp_path, monkeypatch):
+def _interrupted_successor(root, monkeypatch):
+    _interrupted(root, monkeypatch, implementation=TWO, generation=1002, interrupt=_at(3, 1, 2))
+    return chain_state_path(adjoint_space(root))
+
+
+@pytest.fixture(scope='module')
+def scientific_case_factory(tmp_path_factory):
+    @cache
+    def successor():
+        with pytest.MonkeyPatch.context() as patch:
+            return _interrupted_successor(tmp_path_factory.mktemp('retirement-successor'), patch)
+
+    def build(tmp_path, monkeypatch):
+        return scientific_case(tmp_path, monkeypatch, successor=successor())
+
+    return build
+
+
+@pytest.fixture
+def case(tmp_path, monkeypatch, scientific_case_factory):
+    return scientific_case_factory(tmp_path, monkeypatch)
+
+
+def scientific_case(tmp_path, monkeypatch, *, successor=None):
     root = tmp_path / 'run'
     pub = publication(tmp_path / 'launch', output_prefix=root, group_size=2, tensor_bytes=256,
         payload_max=1 << 28, spool_bytes=1 << 25)
@@ -39,9 +63,8 @@ def scientific_case(tmp_path, monkeypatch):
     assert verified.groups and verified.index['session'] == receipt['boundary_storage']['session']
     checkpoint_paths, _ = retire._checkpoint_planes(space, verified.index['session'])
     assert checkpoint_paths and all(Path(p).is_file() for p in checkpoint_paths)
-    succ_root = tmp_path / 'successor'
-    _interrupted(succ_root, monkeypatch, implementation=TWO, generation=1002, interrupt=_at(3, 1, 2))
-    successor = chain_state_path(adjoint_space(succ_root))
+    if successor is None:
+        successor = _interrupted_successor(tmp_path / 'successor', monkeypatch)
     bindings = tmp_path / 'bindings'; bindings.mkdir()
     monkeypatch.setattr(resume_mod, 'require_producer_contained', lambda producer: None)
     arguments = {'successor_path': successor,
@@ -58,8 +81,7 @@ def snapshot(root):
     return {str(path): path.read_bytes() for path in root.rglob('*') if path.is_file()}
 
 
-def test_a_superseded_scientific_run_retires_exact_selected_files_and_refuses_reuse(tmp_path, monkeypatch):
-    case = scientific_case(tmp_path, monkeypatch)
+def test_a_superseded_scientific_run_retires_exact_selected_files_and_refuses_reuse(case):
     before = snapshot(case.root)
     target = set(case.plan.entry_paths)
     assert target and target < set(before)
@@ -122,8 +144,7 @@ def test_retirement_record_uses_strict_indent1_text(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('kind', ['seed-spec', 'band-by-digest', 'stage-b-slice-gz'])
-def test_a_live_binding_refuses_before_any_unlink(tmp_path, monkeypatch, kind):
-    case = scientific_case(tmp_path, monkeypatch)
+def test_a_live_binding_refuses_before_any_unlink(case, kind):
     if kind == 'seed-spec':
         data = {'checkpoint': {'path': str(case.space / 'checkpoints')}}
     elif kind == 'band-by-digest':
@@ -141,8 +162,7 @@ def test_a_live_binding_refuses_before_any_unlink(tmp_path, monkeypatch, kind):
 
 
 @pytest.mark.parametrize('mode', ['same-identity', 'inside-run', 'live-producer', 'zero-roots', 'missing-selection', 'wrong-producer'])
-def test_every_successor_containment_and_selection_join_precedes_unlink(tmp_path, monkeypatch, mode):
-    case = scientific_case(tmp_path, monkeypatch)
+def test_every_successor_containment_and_selection_join_precedes_unlink(case, tmp_path, monkeypatch, mode):
     args = dict(case.arguments)
     if mode in ('same-identity', 'inside-run'):
         original = chain_state_path(case.space)
@@ -168,8 +188,7 @@ def test_every_successor_containment_and_selection_join_precedes_unlink(tmp_path
     assert not retire.retirement_record_path(case.space).exists()
 
 
-def test_interrupted_retirement_resumes_only_its_immutable_targets(tmp_path, monkeypatch):
-    case = scientific_case(tmp_path, monkeypatch)
+def test_interrupted_retirement_resumes_only_its_immutable_targets(case, monkeypatch):
     original = retire.unlink_owned
     removed = []
     def interrupt(path, *args, **kwargs):
@@ -192,9 +211,8 @@ def test_interrupted_retirement_resumes_only_its_immutable_targets(tmp_path, mon
     assert retire.retirement_record_path(case.space).read_bytes() == sealed
 
 
-def test_a_seed_refuses_an_already_retiring_checkpoint(tmp_path, monkeypatch):
+def test_a_seed_refuses_an_already_retiring_checkpoint(case):
     from prismaquant.stage_a_chain_seed import ChainSeedRefused, _sealed_checkpoint
-    case = scientific_case(tmp_path, monkeypatch)
     manifest = next((case.space / 'checkpoints').glob('*/checkpoint.json'))
     binding = {'path': str(manifest), 'sha256': hashlib.sha256(manifest.read_bytes()).hexdigest()}
     _sealed_checkpoint(binding, 'checkpoint')

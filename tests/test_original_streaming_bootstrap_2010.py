@@ -23,26 +23,29 @@ pytestmark = pytest.mark.own_process
 
 
 def _rebind(m, monkeypatch):
-    m['raws'] = {name: Path(path).read_bytes() for name, path in m['paths'].items()}
+    raws = m['raws'] = {name: Path(path).read_bytes() for name, path in m['paths'].items()}
+    digests = {name: _sha(raw) for name, raw in raws.items()}
+    names = {path: name for name, path in m['paths'].items()}
     for row in m['publisher']['siblings']:
-        raw = m['raws'][row['rfilename']]
+        name = row['rfilename']
+        raw = raws[name]
         row['size'] = len(raw)
         row['blobId'] = hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
         if row.get('lfs'):
-            row['lfs'].update(size=len(raw), sha256=_sha(raw))
+            row['lfs'].update(size=len(raw), sha256=digests[name])
     for row in m['readset']['entries']:
-        raw = Path(row['path']).read_bytes()
-        row.update(bytes=len(raw), sha256=_sha(raw))
+        name = names[row['path']]
+        row.update(bytes=len(raws[name]), sha256=digests[name])
     m['readset']['total_bytes'] = sum(row['bytes'] for row in m['readset']['entries'])
-    m['producer']['files'] = {name: _sha(raw) for name, raw in m['raws'].items()
+    m['producer']['files'] = {name: digest for name, digest in digests.items()
                               if name.endswith('.safetensors')}
-    m['producer']['auxiliary_sha256'] = {name: _sha(raw) for name, raw in m['raws'].items()
+    m['producer']['auxiliary_sha256'] = {name: digest for name, digest in digests.items()
                                        if not name.endswith('.safetensors') and name != 'config.json'}
-    m['producer']['config_sha256'] = _sha(m['raws']['config.json'])
-    m['producer']['tensors'] = json.loads(m['raws']['model.safetensors.index.json'])['weight_map']
+    m['producer']['config_sha256'] = digests['config.json']
+    m['producer']['tensors'] = json.loads(raws['model.safetensors.index.json'])['weight_map']
     m['options']['publisher_input'] = _bound(m['tmp'] / 'model-publisher.json', m['publisher'])
     m['options']['readset_input'] = _bound(m['tmp'] / 'model-readset.json', m['readset'])
-    m['options']['max_material_bytes'] = sum(len(raw) for raw in m['raws'].values())
+    m['options']['max_material_bytes'] = sum(len(raw) for raw in raws.values())
     m['rebinds'] = m.get('rebinds', 0) + 1
     stage = m['tmp'] / f"model-stage-{m['rebinds']}"
     stage.mkdir()

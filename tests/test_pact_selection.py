@@ -28,13 +28,17 @@ TABLE = {"table_sha256": "0" * 64}
 BUDGET = 10**12
 
 
+def _interval(time_ms, half):
+    return [time_ms - half, time_ms + half]
+
+
 def _pt(pid, time_ms, dloss, *, half=None, lanes=None, nbytes=1000):
     return {
         "point_id": pid,
         "assignment_sha256": canonical_sha256({"assignment": pid}),
         "bytes": nbytes,
         "time_ms": time_ms,
-        "time_interval_ms": None if half is None else [time_ms - half, time_ms + half],
+        "time_interval_ms": None if half is None else _interval(time_ms, half),
         "predicted_dloss": dloss,
         "kernel_lanes": lanes,
     }
@@ -288,18 +292,15 @@ def test_pact_selection_refuses_a_missing_endpoint_time_without_changes():
 # -------------------------------------------------- the scratch frontiers
 
 
-def _scratch(name, *, half_fraction=None):
+def _scratch(name):
     with (FIXTURES / name).open() as handle:
-        rows = list(csv.DictReader(handle))
-    points = []
-    for row in rows:
-        t = float(row["t_linear_ms"])
-        half = None if half_fraction is None else t * half_fraction
-        points.append(
-            _pt(row["point"], t, float(row["predicted_dloss"]), half=half,
-                nbytes=int(row["bytes_total"]))
-        )
-    return points
+        return [_pt(row["point"], float(row["t_linear_ms"]), float(row["predicted_dloss"]),
+                    nbytes=int(row["bytes_total"])) for row in csv.DictReader(handle)]
+
+
+def _timed(points, fraction):
+    return [{**point, "time_interval_ms": _interval(point["time_ms"], point["time_ms"] * fraction)}
+            for point in points]
 
 
 def test_balanced_rule_reproduces_point_96_on_the_pre_685_frontier():
@@ -313,13 +314,14 @@ def test_balanced_rule_reproduces_point_96_on_the_pre_685_frontier():
 
 def test_after_685_frontier_reports_and_records_its_verdict():
     scratch = _scratch("pact_frontier_after640_m2048.csv")
+    material_points, flat_points = _timed(scratch, 0.005), _timed(scratch, 0.6)
     record = _select(scratch, allow_unresolved=True)
     assert record["materiality"]["verdict"] == "unresolved"
     assert "no interval" in record["materiality"]["reason"]
     # With labelled fixture intervals the verdict follows the table: a 0.5%
     # bootstrap is far inside the span, a 60% one swallows it.
-    material = _select(_scratch("pact_frontier_after640_m2048.csv", half_fraction=0.005))
+    material = _select(material_points)
     assert material["materiality"]["verdict"] == "material"
-    flat = _select(_scratch("pact_frontier_after640_m2048.csv", half_fraction=0.6))
+    flat = _select(flat_points)
     assert flat["materiality"]["verdict"] == "flat"
     assert flat["picks"]["balanced"]["point_id"] == flat["picks"]["high_accuracy"]["point_id"]

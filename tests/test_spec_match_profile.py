@@ -20,6 +20,8 @@ checkpoint.
 """
 from __future__ import annotations
 
+from types import MappingProxyType
+
 import pytest
 
 from prismaquant.model_profiles import registry as _registry
@@ -101,8 +103,9 @@ CONFIGS: list[tuple[str, list[str]]] = [
 CONFIG_IDS = [f"{mt or '-'}|{','.join(a) or '-'}" for mt, a in CONFIGS]
 
 
-def _spec_for(cls) -> object | None:
-    return load_structure_spec(cls().name)
+@pytest.fixture(scope="module")
+def specs_by_class():
+    return MappingProxyType({cls: load_structure_spec(cls().name) for cls in PROFILE_CLASSES})
 
 
 # ------------------------------------------------------------------ vocabulary
@@ -144,7 +147,7 @@ def test_undeclared_match_claims_nothing():
 
 @pytest.mark.parametrize("cls", PROFILE_CLASSES, ids=[c.__name__ for c in PROFILE_CLASSES])
 @pytest.mark.parametrize("cfg", CONFIGS, ids=CONFIG_IDS)
-def test_spec_verdict_equals_python_verdict(cls, cfg):
+def test_spec_verdict_equals_python_verdict(cls, cfg, specs_by_class):
     """The R8 mitigation, stated as a test.
 
     Every registered profile, every representative config: `spec.match` and
@@ -152,7 +155,7 @@ def test_spec_verdict_equals_python_verdict(cls, cfg):
     of the two has drifted — which is exactly how `qwen3_5_dense.json` lost
     its Moe exclusion while nothing read the field.
     """
-    spec = _spec_for(cls)
+    spec = specs_by_class[cls]
     assert spec is not None, f"{cls.__name__} has no structure spec"
     model_type, archs = cfg
     python_verdict = bool(cls.matches(model_type, archs))
@@ -214,11 +217,11 @@ def test_every_profile_declares_its_own_priority():
             "declaring one")
 
 
-def test_spec_priority_agrees_with_python_priority():
+def test_spec_priority_agrees_with_python_priority(specs_by_class):
     """The spec must carry the same priority as its Python profile — that is
     what lets the Python body be deleted later without changing detection."""
     for cls in PROFILE_CLASSES:
-        spec = _spec_for(cls)
+        spec = specs_by_class[cls]
         assert spec is not None, f"{cls.__name__} has no structure spec"
         assert spec.priority == cls.priority, (
             f"{cls.__name__}: python priority {cls.priority} != spec "

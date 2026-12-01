@@ -19,10 +19,10 @@ PROVENANCE = {"tessera_commit": "c" * 40, "native_profile": ADMISSION["profile"]
               "container_content_sha256": "e" * 64}
 
 
-def request():
+def request(*, mounts=()):
     env = {"TMPDIR": "/old/tmp", "HF_HOME": "/old/hf", "PYTHONPATH": "/workspace"}
     spec = {"container": {"image": "sha256:" + "f" * 64,
-                          "content_sha256": "e" * 64, "mounts": []}, "env": env}
+                          "content_sha256": "e" * 64, "mounts": list(mounts)}, "env": env}
     return {"argv": ["python3", "-m", "tools.tessera_campaign_container", "--spec",
                      json.dumps(spec), "--", "python", "-m", "prismaquant.tessera_campaign",
                      "--out", "/old/cost.pkl", "--cache-dir", "/old/cache",
@@ -33,10 +33,7 @@ def request():
 
 
 def arguments(tmp_path) -> dict:
-    row = request()
-    spec = json.loads(row["argv"][4])
-    spec["container"]["mounts"] = [{"source": str(tmp_path), "target": str(tmp_path), "readonly": False}]
-    row["argv"][4] = json.dumps(spec)
+    row = request(mounts=[{"source": str(tmp_path), "target": str(tmp_path), "readonly": False}])
     rows = [row]
     key = owner.canonical_json_sha256(rows[0], where="fixture request")
     evidence = {"path": "/readonly/reconciliation.json", "sha256": "1" * 64}
@@ -130,12 +127,7 @@ def test_preparation_refusals(tmp_path, change, message):
             row["env"]["PRISMAQUANT_CONTAINER_CACHE_ROOT"] = "/different"
             spec["env"] = row["env"]
             row["argv"][4] = json.dumps(spec)
-        key = owner.canonical_json_sha256(row, where="fixture request")
-        old = kwargs["selected"][0]
-        kwargs["selected"] = [key]
-        kwargs["reconciliation"]["status"] = {key: "unfinished"}
-        kwargs["reconciliation"]["requests_sha256"] = owner.canonical_json_sha256(kwargs["requests"], where="fixture roster")
-        kwargs["readsets"] = {key: kwargs["readsets"][old]}
+        replace_fixture_request(kwargs, row)
     with pytest.raises(RuntimeError, match=message):
         namespace.prepare_namespace_requests(**kwargs)
 
@@ -253,12 +245,7 @@ def test_existing_unbuffered_command_shape(tmp_path):
     kwargs = arguments(tmp_path)
     row = kwargs["requests"][0]
     row["argv"].insert(7, "-u")
-    key = owner.canonical_json_sha256(row, where="fixture request")
-    old = kwargs["selected"][0]
-    kwargs["selected"] = [key]
-    kwargs["reconciliation"]["status"] = {key: "unfinished"}
-    kwargs["reconciliation"]["requests_sha256"] = owner.canonical_json_sha256(kwargs["requests"], where="fixture roster")
-    kwargs["readsets"] = {key: kwargs["readsets"][old]}
+    replace_fixture_request(kwargs, row)
     assert namespace.prepare_namespace_requests(**kwargs)[0]["argv"][7] == "-u"
 
 
@@ -422,16 +409,11 @@ def test_review_guarded_checkout_positive_and_alternate_root_refusal(tmp_path):
         adapter.guarded_import_root(spec, cwd=str(checkout), require_checkout=True)
 
 
-def import_shadow_launch_fixture(tmp_path, monkeypatch, shadow):
-    """Real committed checkout and mounted foreign file; no selection mocks."""
-    checkout = tmp_path / "import-checkout"
-    alternate = tmp_path / "import-alternate"
-    (checkout / "prismaquant").mkdir(parents=True)
+@pytest.fixture(scope="module")
+def shadow_checkout(tmp_path_factory):
+    checkout = tmp_path_factory.mktemp("import-checkout")
+    (checkout / "prismaquant").mkdir()
     (checkout / "prismaquant" / "__init__.py").write_text("# checkout package\n")
-    alternate.mkdir()
-    foreign = alternate / shadow
-    foreign.parent.mkdir(parents=True, exist_ok=True)
-    foreign.write_text("raise AssertionError('foreign source must never execute')\n")
     for argv in (["git", "init", "--quiet", str(checkout)],
                  ["git", "-C", str(checkout), "add", "prismaquant"],
                  ["git", "-C", str(checkout), "-c", "user.name=Fixture",
@@ -439,6 +421,15 @@ def import_shadow_launch_fixture(tmp_path, monkeypatch, shadow):
         subprocess.run(argv, check=True, capture_output=True, timeout=30)
     commit = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
                             check=True, capture_output=True, text=True, timeout=30).stdout.strip()
+    return checkout, commit
+
+
+def import_shadow_launch_fixture(tmp_path, monkeypatch, shadow_checkout, shadow):
+    checkout, commit = shadow_checkout
+    alternate = tmp_path / "import-alternate"
+    foreign = alternate / shadow
+    foreign.parent.mkdir(parents=True)
+    foreign.write_text("raise AssertionError('foreign source must never execute')\n")
     kwargs = arguments(tmp_path)
     kwargs.update(checkout=str(checkout), executed_commit=commit)
     row = kwargs["requests"][0]
@@ -453,14 +444,15 @@ def import_shadow_launch_fixture(tmp_path, monkeypatch, shadow):
     _publish_fixture([row])
     spec = json.loads(row["argv"][4])
     monkeypatch.chdir(checkout)
+    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "0")
     for name, value in row["env"].items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(adapter, "inspect_or_load", lambda *a: pytest.fail("container engine reached past mounted import shadow"))
     return row, spec, foreign
 
 
-def test_import_shadow_source_module_refused_before_docker(tmp_path, monkeypatch):
-    row, spec, foreign = import_shadow_launch_fixture(tmp_path, monkeypatch, "prismaquant.py")
+def test_import_shadow_source_module_refused_before_docker(tmp_path, monkeypatch, shadow_checkout):
+    row, spec, foreign = import_shadow_launch_fixture(tmp_path, monkeypatch, shadow_checkout, "prismaquant.py")
     with pytest.raises(RuntimeError, match="namespace guarded imports.*shadow"):
         adapter.main(["--spec", json.dumps(spec), "--", *row["argv"][6:]])
     assert foreign.read_text() == "raise AssertionError('foreign source must never execute')\n"
@@ -471,8 +463,8 @@ def test_import_shadow_source_module_refused_before_docker(tmp_path, monkeypatch
     "prismaquant/__init__.pyc", "prismaquant/__init__.so",
     "prismaquant/__init__.container-unknown.so",
 ])
-def test_import_shadow_bytecode_native_refused_before_docker(tmp_path, monkeypatch, shadow):
-    row, spec, foreign = import_shadow_launch_fixture(tmp_path, monkeypatch, shadow)
+def test_import_shadow_bytecode_native_refused_before_docker(tmp_path, monkeypatch, shadow_checkout, shadow):
+    row, spec, foreign = import_shadow_launch_fixture(tmp_path, monkeypatch, shadow_checkout, shadow)
     with pytest.raises(RuntimeError, match="namespace guarded imports.*shadow|namespace guarded imports.*native initializer") as error:
         adapter.main(["--spec", json.dumps(spec), "--", *row["argv"][6:]])
     assert str(foreign) in str(error.value)

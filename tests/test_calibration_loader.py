@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import builtins
-import json
+from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
@@ -16,12 +16,11 @@ class _ToyTokenizer:
     def __call__(self, text, return_tensors="pt", truncation=False):
         del return_tensors, truncation
         ids = [max(1, (ord(ch) % 31)) for ch in text]
-        return type("Tokenized", (), {"input_ids": torch.tensor([ids])})
+        return SimpleNamespace(input_ids=torch.tensor([ids]))
 
 
-def test_local_jsonl_calibration_does_not_require_datasets(monkeypatch, tmp_path):
-    path = tmp_path / "calib.jsonl"
-    path.write_text(json.dumps({"text": "abcdefghijklmnopqrstuvwxyz"}) + "\n")
+def _load_without_datasets(monkeypatch, path):
+    path.write_text('{"text": "abcdefghijklmnopqrstuvwxyz"}\n')
 
     real_import = builtins.__import__
 
@@ -32,26 +31,16 @@ def test_local_jsonl_calibration_does_not_require_datasets(monkeypatch, tmp_path
 
     monkeypatch.setattr(builtins, "__import__", guarded_import)
 
-    calib = load_calibration(_ToyTokenizer(), str(path), n_samples=1, seqlen=8)
+    return load_calibration(_ToyTokenizer(), str(path), n_samples=1, seqlen=8)
 
+
+def test_local_jsonl_calibration_does_not_require_datasets(monkeypatch, tmp_path):
+    calib = _load_without_datasets(monkeypatch, tmp_path / "calib.jsonl")
     assert calib.shape == (1, 8)
 
 
 def test_extensionless_bind_mounted_jsonl_stays_local(monkeypatch, tmp_path):
-    path = tmp_path / "dataset"
-    path.write_text(json.dumps({"text": "abcdefghijklmnopqrstuvwxyz"}) + "\n")
-
-    real_import = builtins.__import__
-
-    def guarded_import(name, *args, **kwargs):
-        if name == "datasets":
-            raise ModuleNotFoundError(name)
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", guarded_import)
-
-    calib = load_calibration(_ToyTokenizer(), str(path), n_samples=1, seqlen=8)
-
+    calib = _load_without_datasets(monkeypatch, tmp_path / "dataset")
     assert calib.shape == (1, 8)
 
 

@@ -567,9 +567,8 @@ def test_super_item_menus_match_the_golden():
 
 def test_the_golden_actually_exercises_both_aggregators_and_the_hedge():
     """A golden that recorded nothing would pass the test above forever."""
-    payload = _build_payload()
-    fused = payload["scenarios"]["fused_plain"]["super_items"]
-    packed = payload["scenarios"]["packed_plain"]["super_items"]
+    fused = _scenario_payload(SCENARIOS["fused_plain"]())["super_items"]
+    packed = _scenario_payload(SCENARIOS["packed_plain"]())["super_items"]
     assert len(fused) == 2, sorted(fused)
     assert all(_FUSED_SIBLING_MARKER in n for n in fused)
     assert len(packed) == 2, sorted(packed)
@@ -583,20 +582,16 @@ def test_the_golden_actually_exercises_both_aggregators_and_the_hedge():
 
     # The hedge scenario must actually differ from the unhedged one, or the
     # UCB conversion is untested.
-    plain = payload["scenarios"]["fused_plain"]["super_items"]
-    hedged = payload["scenarios"]["fused_hedged_gained_priced"]["super_items"]
-    assert set(plain) == set(hedged)
-    differs = [
-        name for name in plain
-        if plain[name]["menu"] != hedged[name]["menu"]
-    ]
+    hedged = _scenario_payload(SCENARIOS["fused_hedged_gained_priced"]())["super_items"]
+    assert set(fused) == set(hedged)
+    differs = [name for name in fused if fused[name]["menu"] != hedged[name]["menu"]]
     assert differs, "UCB z / gains / activation pricing changed nothing"
-    for name in plain:
+    for name in fused:
         row = hedged[name]["cost_rows"]["NVFP4"]
         assert float(row["predicted_dloss_stderr"]) > 0.0
 
     # Role-split really splits: 2 layers x 2 roles = 4 units, not 2.
-    split = payload["scenarios"]["packed_role_split_hedged"]["super_items"]
+    split = _scenario_payload(SCENARIOS["packed_role_split_hedged"]())["super_items"]
     assert len(split) == 4, sorted(split)
 
 
@@ -698,19 +693,16 @@ def test_regeneration_refuses_without_an_argued_reason():
 
 
 def test_passthrough_rows_are_not_swallowed_by_either_aggregator():
-    payload = _build_payload()
-    fused = payload["scenarios"]["fused_plain"]
+    fused = _scenario_payload(SCENARIOS["fused_plain"]())
     assert fused["passthrough_rows"] == [
         "model.layers.0.mlp.down_proj",
         "model.layers.0.self_attn.o_proj",
     ]
-    packed = payload["scenarios"]["packed_plain"]
+    packed = _scenario_payload(SCENARIOS["packed_plain"]())
     assert packed["passthrough_rows"] == ["model.layers.0.self_attn.o_proj"]
 
 
 if __name__ == "__main__":  # pragma: no cover - regeneration entry point
-    import sys
-
     if "--regen" not in sys.argv:
         raise SystemExit("pass --regen to rewrite the golden")
     _reason = regen_reason(os.environ)

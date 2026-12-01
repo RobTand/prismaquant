@@ -3,9 +3,11 @@ import copy
 
 import pytest
 
-from prismaquant.native_moe_panel import _calibration_and_capture, _validate_prefix_capture
+from prismaquant.native_moe_panel import (
+    GEOMETRY_VERSION, GLM_SHAPE_FIELDS, GLM_TP_CUT_AXIS,
+    _calibration_and_capture, _validate_prefix_capture, routed_boundary_inputs,
+)
 from prismaquant.joint_aura_rows import joint_identity_sha256
-from test_native_moe_glm_geometry import glm_routing, glm_shape
 
 
 def fixture(layer=3):
@@ -24,7 +26,14 @@ def fixture(layer=3):
                     if key not in {'total_model_layers', 'observed_layers', 'head_state_names', 'state'}}
         contract.update(schema='prismaquant.streaming_initialization.v1',
                         scope='streamed_text_source_forward', num_layers=45)
-    capture={'unit':f'model.language_model.layers.{layer}.mlp.experts','shape':glm_shape(),'model_load_contract':contract,
+    shape = dict(geometry_version=GEOMETRY_VERSION, geometry_id='glm53_next_routed_stack_v1',
+                 source_id='glm5_next', tensor_parallel=1, tensor_parallel_cut_axis=GLM_TP_CUT_AXIS,
+                 n_routed_experts=288, top_k=8, hidden_size=4096, intermediate_size=2048,
+                 shared_experts=1, n_group=1, topk_group=1, topk_method='noaux_tc',
+                 scoring_func='sigmoid', norm_topk_prob=True, routed_scaling_factor=2.5,
+                 swiglu_limit=10.0, gated=True)
+    assert set(shape) == GLM_SHAPE_FIELDS
+    capture={'unit':f'model.language_model.layers.{layer}.mlp.experts','shape':shape,'model_load_contract':contract,
         'producer_source':{'tensors':checkpoint},'replay':{'schema':'prismaquant.glm_routing_boundary_replay.v1',
             'layer':layer,'sample':0,'stop':'before_original_packed_experts_forward'},
         'dev_uncertified':True,'dev_mode':{'PRISMAQUANT_DEV_MODE':'1'},
@@ -55,7 +64,16 @@ def calibration_capture(layer):
     capture, source = fixture(layer)
     calibration = {'schema': 'prismaquant.calibration_input.v1',
                    'calibration_sha256': '1' * 64, 'shape': [512, 512], 'dtype': 'torch.int64'}
-    capture.update(schema='prismaquant.routed_boundary_capture.v1', routing=glm_routing(),
+    routing = dict(activation='silu', scoring_func='sigmoid', renormalize=True,
+        routed_scaling_factor=2.5, apply_router_weight_on_input=False, expert_map=None,
+        input_dtype='torch.bfloat16', topk_weights_dtype='torch.float32', topk_ids_dtype='torch.int32',
+        device='cuda:0', weights_contract='post_renormalization_and_routed_scaling',
+        swiglu_limit=10.0, n_group=1, topk_group=1, topk_method='noaux_tc',
+        source_protocol=dict(router_class='Glm5NextTopKRouter', router_source_sha256='a' * 64,
+            scoring_func='sigmoid', topk_method='noaux_tc', normalization_epsilon=1e-20,
+            correction_bias={'content_sha256': 'b' * 64, 'dtype': 'torch.float32'},
+            expert_bias_affects='selection_only', norm_topk_prob=True))
+    capture.update(schema='prismaquant.routed_boundary_capture.v1', routing=routing,
         calibration_sha256=calibration['calibration_sha256'],
         calibration_shape=calibration['shape'], calibration_dtype=calibration['dtype'],
         runtime_config={'model_type': 'glm5_next'}, capture_source_sha256='c' * 64,
@@ -99,28 +117,37 @@ def test_wrong_prefix_never_reaches_calibration_consumer(wrong):
                                  shape=capture['shape'], routing=capture['routing'])
 
 
-@pytest.mark.parametrize('layer', [3, 8, 43, 44])
-def test_streamed_boundary_round_trips_the_native_intake(layer):
+@pytest.fixture(scope='module')
+def make_boundary_tensors():
     import torch
 
-    from prismaquant.native_moe_panel import routed_boundary_inputs
     from prismaquant.production_weight_cache import _cb_cache_tensor_identity as tensor_identity
 
-    calibration, capture, source = calibration_capture(layer)
-    bias = torch.zeros(288, dtype=torch.float32)
     tensors = {
         'inputs': torch.ones(512, 4096, dtype=torch.bfloat16),
         'top_k_index': torch.arange(8).expand(512, 8).contiguous(),
         'top_k_weights': torch.full((512, 8), 2.5 / 8, dtype=torch.float32),
         'coordinates': torch.stack((torch.zeros(512, dtype=torch.int64), torch.arange(512)), dim=1),
-        'expert_bias': bias,
+        'expert_bias': torch.zeros(288, dtype=torch.float32),
     }
+    identities = {name: tensor_identity(value) for name, value in tensors.items()}
+
+    def fresh():
+        return {name: value.clone() for name, value in tensors.items()}, copy.deepcopy(identities)
+
+    return fresh
+
+
+@pytest.mark.parametrize('layer', [3, 8, 43, 44])
+def test_streamed_boundary_round_trips_the_native_intake(layer, make_boundary_tensors):
+    calibration, capture, source = calibration_capture(layer)
+    tensors, identities = make_boundary_tensors()
     capture.update(schema='prismaquant.native_moe_raw_boundary.v1',
                    profile_role_order=['w1', 'w3', 'w2'], scope='synthetic CPU first-sequence fixture',
-                   tensors={name: tensor_identity(value) for name, value in tensors.items()})
+                   tensors=identities)
     capture['routing']['topk_ids_dtype'] = 'torch.int64'
     capture['routing']['source_protocol']['correction_bias'] = {
-        key: tensor_identity(bias)[key] for key in ('content_sha256', 'dtype')}
+        key: identities['expert_bias'][key] for key in ('content_sha256', 'dtype')}
     manifest = {'schema': 'prismaquant.tessera_calibration_cache.v2', 'status': 'complete',
                 'identity': {'attention_implementation': 'eager',
                              'capture_runtime': capture['capture_runtime'],
@@ -139,7 +166,7 @@ def test_terminal_layer_does_not_weaken_proper_prefix_contract():
     from prismaquant.streaming_model import validate_streaming_prefix_initialization_contract
 
     capture, _ = fixture(43)
-    contract = copy.deepcopy(capture['model_load_contract'])
+    contract = capture['model_load_contract']
     contract['observed_layers'].append(44)
     with pytest.raises(ValueError, match='proper prefix'):
         validate_streaming_prefix_initialization_contract(contract)

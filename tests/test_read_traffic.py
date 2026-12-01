@@ -36,6 +36,14 @@ from prismaquant.model_profiles import detect_profile_with_warning
 #                                                          source total 1104
 # ---------------------------------------------------------------------------
 HIDDEN, INTER, VOCAB, N_EXPERTS, TOPK = 8, 4, 16, 4, 2
+_CONFIG = {
+    "model_type": "qwen3_moe",
+    "architectures": ["Qwen3MoeForCausalLM"],
+    "hidden_size": HIDDEN,
+    "num_hidden_layers": 1,
+    "num_experts": N_EXPERTS,
+    "num_experts_per_tok": TOPK,
+}
 
 _TENSORS: dict[str, tuple[int, ...]] = {
     "model.embed_tokens.weight": (VOCAB, HIDDEN),
@@ -67,12 +75,11 @@ Q_PROJ = "model.layers.0.self_attn.q_proj"
 _ITEMSIZE = {"BF16": 2, "F32": 4, "F8_E4M3": 1, "U8": 1, "I8": 1, "I64": 8}
 
 
-def _write_safetensors(
-    path: Path,
+def _safetensors_bytes(
     tensors: dict[str, tuple[int, ...]],
     dtypes: dict[str, str] | None = None,
-) -> None:
-    """Write a valid safetensors shard; only the header is ever read."""
+) -> bytes:
+    """Build a valid safetensors shard. Readers use its header."""
     header: dict[str, object] = {}
     offset = 0
     for name, shape in tensors.items():
@@ -88,22 +95,21 @@ def _write_safetensors(
         }
         offset += nbytes
     blob = json.dumps(header).encode()
-    path.write_bytes(struct.pack("<Q", len(blob)) + blob + b"\0" * offset)
+    return struct.pack("<Q", len(blob)) + blob + b"\0" * offset
+
+
+@pytest.fixture(scope="module")
+def model_bytes():
+    return _safetensors_bytes(_TENSORS), json.dumps(_CONFIG).encode()
 
 
 @pytest.fixture()
-def model_dir(tmp_path: Path) -> Path:
+def model_dir(tmp_path: Path, model_bytes) -> Path:
     root = tmp_path / "synthetic-moe"
     root.mkdir()
-    _write_safetensors(root / "model.safetensors", _TENSORS)
-    (root / "config.json").write_text(json.dumps({
-        "model_type": "qwen3_moe",
-        "architectures": ["Qwen3MoeForCausalLM"],
-        "hidden_size": HIDDEN,
-        "num_hidden_layers": 1,
-        "num_experts": N_EXPERTS,
-        "num_experts_per_tok": TOPK,
-    }))
+    shard, config = model_bytes
+    (root / "model.safetensors").write_bytes(shard)
+    (root / "config.json").write_bytes(config)
     return root
 
 
@@ -358,15 +364,8 @@ def _tied_model_dir(tmp_path: Path, *, tie_flag: bool | None) -> Path:
     root = tmp_path / f"tied-{tie_flag}"
     root.mkdir()
     tensors = {k: v for k, v in _TENSORS.items() if k != "lm_head.weight"}
-    _write_safetensors(root / "model.safetensors", tensors)
-    config = {
-        "model_type": "qwen3_moe",
-        "architectures": ["Qwen3MoeForCausalLM"],
-        "hidden_size": HIDDEN,
-        "num_hidden_layers": 1,
-        "num_experts": N_EXPERTS,
-        "num_experts_per_tok": TOPK,
-    }
+    (root / "model.safetensors").write_bytes(_safetensors_bytes(tensors))
+    config = dict(_CONFIG)
     if tie_flag is not None:
         config["tie_word_embeddings"] = tie_flag
     (root / "config.json").write_text(json.dumps(config))
@@ -425,8 +424,8 @@ def test_cb_codebook_sidecar_is_resident_not_traffic(model_dir: Path, profile):
     artifact's own ``codebook_file`` declaration, counted as resident, and
     kept out of per-token traffic.
     """
-    _write_safetensors(
-        model_dir / "cb_codebooks.pqcb", {"cb_codebook.ref0.NVFP4_CB_K12": (4, 8)})
+    (model_dir / "cb_codebooks.pqcb").write_bytes(
+        _safetensors_bytes({"cb_codebook.ref0.NVFP4_CB_K12": (4, 8)}))
     (model_dir / "quant_config.json").write_text(
         json.dumps({"codebook_file": "cb_codebooks.pqcb"}))
 
@@ -479,16 +478,8 @@ def test_indexed_lookup_needs_all_three_facts(tmp_path: Path):
     tensors["model.layers.0.tiny_index"] = (4, 2)                #           8
     dtypes["model.layers.0.tiny_index"] = "I8"
 
-    _write_safetensors(root / "model.safetensors", tensors, dtypes)
-    (root / "config.json").write_text(json.dumps({
-        "model_type": "qwen3_moe",
-        "architectures": ["Qwen3MoeForCausalLM"],
-        "hidden_size": HIDDEN,
-        "num_hidden_layers": 1,
-        "num_experts": N_EXPERTS,
-        "num_experts_per_tok": TOPK,
-        "vocab_size": VOCAB,
-    }))
+    (root / "model.safetensors").write_bytes(_safetensors_bytes(tensors, dtypes))
+    (root / "config.json").write_text(json.dumps({**_CONFIG, "vocab_size": VOCAB}))
     (root / "quant_config.json").write_text(json.dumps({
         "config_groups": {
             "group_0": {"targets": ["model.declared_proj"]},
@@ -534,16 +525,9 @@ def test_regex_quantization_target_keeps_integer_weights_in_full_read_traffic(tm
     tensors = dict.fromkeys(
         ("model.declared_proj.cb_qweight", "model.other_proj.cb_qweight"), (VOCAB, 4)
     )
-    _write_safetensors(root / "model.safetensors", {**_TENSORS, **tensors}, dict.fromkeys(tensors, "U8"))
-    (root / "config.json").write_text(json.dumps({
-        "model_type": "qwen3_moe",
-        "architectures": ["Qwen3MoeForCausalLM"],
-        "hidden_size": HIDDEN,
-        "num_hidden_layers": 1,
-        "num_experts": N_EXPERTS,
-        "num_experts_per_tok": TOPK,
-        "vocab_size": VOCAB,
-    }))
+    (root / "model.safetensors").write_bytes(
+        _safetensors_bytes({**_TENSORS, **tensors}, dict.fromkeys(tensors, "U8")))
+    (root / "config.json").write_text(json.dumps({**_CONFIG, "vocab_size": VOCAB}))
     (root / "quant_config.json").write_text(json.dumps({
         "config_groups": {"group_0": {"targets": ["re:model[.]declared_.*"]}},
     }))
@@ -591,15 +575,8 @@ def test_declared_out_of_graph_keys_route_through_the_layer(tmp_path: Path):
     root.mkdir()
     tensors = dict(_TENSORS)
     tensors["model.visual.blocks.0.attn.q.weight"] = (HIDDEN, HIDDEN)  # 128 B
-    _write_safetensors(root / "model.safetensors", tensors)
-    (root / "config.json").write_text(json.dumps({
-        "model_type": "qwen3_moe",
-        "architectures": ["Qwen3MoeForCausalLM"],
-        "hidden_size": HIDDEN,
-        "num_hidden_layers": 1,
-        "num_experts": N_EXPERTS,
-        "num_experts_per_tok": TOPK,
-    }))
+    (root / "model.safetensors").write_bytes(_safetensors_bytes(tensors))
+    (root / "config.json").write_text(json.dumps(_CONFIG))
     profile = detect_profile_with_warning(str(root), entrypoint="test")
 
     projected = npx.NameProjection(profile).checkpoint_to_live(

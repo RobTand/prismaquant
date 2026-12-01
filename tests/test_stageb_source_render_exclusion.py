@@ -19,6 +19,7 @@ import copy
 import gzip
 import hashlib
 import json
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,18 @@ from test_quantum_executable_readset import (
 SOURCE_ROOT = "/fixture/model"
 RENDER_DIR = "/fixture/workspace/rows/row-0086/cache"
 EVIL_SIBLING = "/fixture/model-evil/shard.pt"
+
+
+@pytest.fixture(scope="module")
+def bound_inputs_template(tmp_path_factory):
+    root = tmp_path_factory.mktemp("source-render")
+    return cache(lambda: _bound_inputs(root))
+
+
+@pytest.fixture
+def bound_inputs(bound_inputs_template):
+    record, receipt, parent, _ = bound_inputs_template()
+    return copy.deepcopy((record, receipt, parent))
 
 
 def _insert_parent_entry(parent, phase_name, entry):
@@ -100,8 +113,8 @@ def _non_source(entries):
                     or item["path"].startswith(SOURCE_ROOT + "/"))]
 
 
-def test_chain_and_own_source_phases_stage_no_rendered_cache(tmp_path):
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
+def test_chain_and_own_source_phases_stage_no_rendered_cache(bound_inputs):
+    record, receipt, parent = bound_inputs
     manifest = _build(record, receipt, _mixed_parent(parent),
                       source_model_root=SOURCE_ROOT)
     for name in ("chain-003-source", "own-002-source"):
@@ -121,8 +134,8 @@ def test_chain_and_own_source_phases_stage_no_rendered_cache(tmp_path):
         ("/fixture/model/shard-l2.pt", 0)}
 
 
-def test_string_prefix_sibling_is_not_a_source_path(tmp_path):
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
+def test_string_prefix_sibling_is_not_a_source_path(bound_inputs):
+    record, receipt, parent = bound_inputs
     manifest = _build(record, receipt, _mixed_parent(parent),
                       source_model_root=SOURCE_ROOT)
     staged = (_phase_entries(manifest, "chain-003-source")
@@ -151,9 +164,8 @@ def test_source_selection_matches_component_boundary():
             layers=[], source_model_root="relative/root")
 
 
-def test_render_only_layer_phase_refuses(tmp_path):
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
-    parent = copy.deepcopy(parent)
+def test_render_only_layer_phase_refuses(bound_inputs):
+    record, receipt, parent = bound_inputs
     parent["entries"][3] = {
         "path": f"{RENDER_DIR}/only-render.pt",
         "offset": 0, "bytes": 200, "sha256": None}
@@ -161,8 +173,8 @@ def test_render_only_layer_phase_refuses(tmp_path):
         _build(record, receipt, parent, source_model_root=SOURCE_ROOT)
 
 
-def test_unfiltered_build_reproduces_historical_bytes(tmp_path):
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
+def test_unfiltered_build_reproduces_historical_bytes(bound_inputs):
+    record, receipt, parent = bound_inputs
     legacy = _build(record, receipt, parent)
     filtered = _build(record, receipt, parent,
                       source_model_root=SOURCE_ROOT)
@@ -182,8 +194,8 @@ def _bind_kwargs(record, manifest, root, source_model_root):
         source_model_root=source_model_root)
 
 
-def test_binder_rederives_filtered_manifest_with_root(tmp_path):
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
+def test_binder_rederives_filtered_manifest_with_root(bound_inputs):
+    record, receipt, parent = bound_inputs
     parent = _mixed_parent(parent)
     manifest = _build(record, receipt, parent,
                       source_model_root=SOURCE_ROOT)
@@ -206,8 +218,8 @@ def test_binder_rederives_filtered_manifest_with_root(tmp_path):
             **_bind_kwargs(record, legacy, root, SOURCE_ROOT))
 
 
-def test_emit_forwards_source_model_root(tmp_path):
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
+def test_emit_forwards_source_model_root(tmp_path, bound_inputs):
+    record, receipt, parent = bound_inputs
     parent = _mixed_parent(parent)
     root = str(tmp_path / "run")
     rows = jl.emit_quantum_executable_readsets(

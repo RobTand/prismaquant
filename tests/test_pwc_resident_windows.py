@@ -9,28 +9,35 @@ import torch
 
 from prismaquant import io_engine
 from prismaquant.production_weight_cache import ProductionWeightCache
-from test_pwc_file_load_receipts import make_cache
 
 
-#: The window loader count these tests were written against.
-FIXTURE_WINDOW_WORKERS = 2
+@pytest.fixture(scope='module')
+def make_cache(tmp_path_factory):
+    """Share archive bytes. Give each test its own files and expected tensors."""
+    root = tmp_path_factory.mktemp('window-archives')
+    keys = tuple((f'unit{index}', 'TESSERA_E4M3_K1_R1024') for index in range(5))
+    for index, (name, _) in enumerate(keys):
+        torch.save(torch.arange(16, dtype=torch.bfloat16).reshape(4, 4) + index,
+                   root / f'{name}.pt')
+    archives = tuple((root / f'{name}.pt').read_bytes() for name, _ in keys)
+
+    def build(tmp_path, count=1, *, budget=1024):
+        paths = {key: tmp_path / f'{key[0]}.pt' for key in keys[:count]}
+        for path, archive in zip(paths.values(), archives):
+            path.write_bytes(archive)
+        cache = ProductionWeightCache({key: str(path) for key, path in paths.items()}, {})
+        cache.enable_lru(budget)
+        tensors = {key: torch.arange(16, dtype=torch.bfloat16).reshape(4, 4) + index
+                   for index, key in enumerate(paths)}
+        return cache, paths, tensors
+
+    return build
 
 
 @pytest.fixture
 def workers():
-    """Window loaders that fit the CPUs this process was assigned.
-
-    ``ProductionWeightCache._window_limits`` and ``prefetch`` refuse more
-    loaders than ``len(os.sched_getaffinity(0))``, and that refusal is correct:
-    a shard admitted with one CPU may not open two loaders. A test that
-    hardcodes two asserts on the shard's width, not on the code, so these
-    tests ask for two or for what the shard was given (PQ #1067, as PQ #888
-    did for the operator-window fixture). A resident window's width follows
-    its byte budgets, not its loader count (#693), so its splits hold at
-    either count. A retained window's load quanta are bounded by both, so
-    that test derives its quanta from this count.
-    """
-    return max(1, min(FIXTURE_WINDOW_WORKERS, len(os.sched_getaffinity(0))))
+    """Use up to two loaders within the assigned CPU set (PQ #1067)."""
+    return max(1, min(2, len(os.sched_getaffinity(0))))
 
 
 def _spy_reads(monkeypatch, reads):
@@ -44,21 +51,17 @@ def _spy_reads(monkeypatch, reads):
     monkeypatch.setattr(io_engine, 'load_file', spy)
 
 
-def _retained_cache(tmp_path, count):
-    """``make_cache`` with an LRU that holds ``count`` whole files.
-
-    A retained window charges each file its length, the bound the sealed
-    plan charges (PQ #1210), so its budgets are counted in file lengths; the
-    fixture's tensors store 32 bytes each in equal-length archives.
-    """
+def _retained_cache(make_cache, tmp_path, count):
+    """Set the LRU budget to the total archive length (PQ #1210)."""
     cache, paths, tensors = make_cache(tmp_path, count, budget=1)
-    each = max(path.stat().st_size for path in paths.values())
-    assert all(path.stat().st_size == each for path in paths.values())
+    sizes = tuple(path.stat().st_size for path in paths.values())
+    each = max(sizes)
+    assert all(size == each for size in sizes)
     cache.enable_lru(count * each)
     return cache, paths, tensors, each
 
 
-def test_plan_resolves_aliases_and_bounds_existing_prefetch(tmp_path, monkeypatch, workers):
+def test_plan_resolves_aliases_and_bounds_existing_prefetch(tmp_path, make_cache, monkeypatch, workers):
     cache, paths, expected = make_cache(tmp_path, 5, budget=100000)
     keys = tuple(paths)
     bound = 2 * max(path.stat().st_size for path in paths.values())
@@ -88,7 +91,7 @@ def test_plan_resolves_aliases_and_bounds_existing_prefetch(tmp_path, monkeypatc
     assert calls == list(windows)
 
 
-def test_resident_lookup_refuses_missing_or_evicted_without_load(tmp_path, monkeypatch):
+def test_resident_lookup_refuses_missing_or_evicted_without_load(tmp_path, make_cache, monkeypatch):
     cache, paths, _ = make_cache(tmp_path, 2, budget=32)
     a, b = paths
     cache.get(*a)
@@ -165,7 +168,7 @@ def test_window_accounting_rechecks_rebound_view_storage_and_pickle():
         clone.plan_resident_windows([key], max_resident_bytes=399, max_workers=1)
 
 
-def test_invalid_roster_or_oversize_refuses_before_loading(tmp_path, monkeypatch):
+def test_invalid_roster_or_oversize_refuses_before_loading(tmp_path, make_cache, monkeypatch):
     cache, paths, _ = make_cache(tmp_path)
     key, path = next(iter(paths.items()))
     monkeypatch.setattr(cache, '_load_file_tensor', lambda *args: pytest.fail('hidden load'))
@@ -177,7 +180,7 @@ def test_invalid_roster_or_oversize_refuses_before_loading(tmp_path, monkeypatch
         cache.plan_resident_windows(iter([key]), max_resident_bytes=10000, max_workers=1)
 
 
-def test_selected_release_preserves_unrelated_residents_and_receipts(tmp_path, workers):
+def test_selected_release_preserves_unrelated_residents_and_receipts(tmp_path, make_cache, workers):
     cache, paths, _ = make_cache(tmp_path, 2)
     a, b = paths
     cache.enable_file_load_receipts(max_file_bytes=10000)
@@ -190,7 +193,7 @@ def test_selected_release_preserves_unrelated_residents_and_receipts(tmp_path, w
     assert cache._lru_bytes == 32 and cache._lru_order == [b]
 
 
-def test_window_releases_on_consumer_failure_and_receipt_checks_mutation(tmp_path):
+def test_window_releases_on_consumer_failure_and_receipt_checks_mutation(tmp_path, make_cache):
     cache, paths, _ = make_cache(tmp_path)
     key = next(iter(paths))
     cache.enable_file_load_receipts(max_file_bytes=10000)
@@ -203,7 +206,7 @@ def test_window_releases_on_consumer_failure_and_receipt_checks_mutation(tmp_pat
     assert not cache._file_load_receipts
 
 
-def test_lru_eviction_cannot_yield_partial_window(tmp_path, workers):
+def test_lru_eviction_cannot_yield_partial_window(tmp_path, make_cache, workers):
     cache, paths, _ = make_cache(tmp_path, 2, budget=32)
     with pytest.raises(RuntimeError, match='resident|LRU|budget'):
         with cache.resident_window(tuple(paths), max_resident_bytes=10000, max_workers=workers):
@@ -211,7 +214,7 @@ def test_lru_eviction_cannot_yield_partial_window(tmp_path, workers):
     assert all(isinstance(value, str) for value in cache.weights.values())
 
 
-def test_unrelated_resident_storage_is_in_the_budget_before_load(tmp_path, monkeypatch):
+def test_unrelated_resident_storage_is_in_the_budget_before_load(tmp_path, make_cache, monkeypatch):
     cache, paths, _ = make_cache(tmp_path)
     key, path = next(iter(paths.items()))
     cache.weights[('unrelated', 'FP8')] = torch.zeros(100)[:1]
@@ -221,7 +224,7 @@ def test_unrelated_resident_storage_is_in_the_budget_before_load(tmp_path, monke
             pytest.fail('unrelated backing storage was omitted')
 
 
-def test_nested_window_refuses_without_releasing_outer_owners(tmp_path):
+def test_nested_window_refuses_without_releasing_outer_owners(tmp_path, make_cache):
     cache, paths, _ = make_cache(tmp_path, 2)
     a, b = paths
     with cache.resident_window([a], max_resident_bytes=10000, max_workers=1):
@@ -235,7 +238,7 @@ def test_nested_window_refuses_without_releasing_outer_owners(tmp_path):
     assert all(isinstance(value, str) for value in cache.weights.values())
 
 
-def test_existing_lru_owner_cannot_be_evicted_by_window(tmp_path, monkeypatch):
+def test_existing_lru_owner_cannot_be_evicted_by_window(tmp_path, make_cache, monkeypatch):
     cache, paths, _ = make_cache(tmp_path, 2, budget=32)
     a, b = paths
     old = cache.get(*a)
@@ -247,7 +250,7 @@ def test_existing_lru_owner_cannot_be_evicted_by_window(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('kind', ['compressed', 'opaque', 'legacy', 'symlink'])
-def test_unaccountable_disk_inputs_refuse_without_deserializing(tmp_path, monkeypatch, kind):
+def test_unaccountable_disk_inputs_refuse_without_deserializing(tmp_path, make_cache, monkeypatch, kind):
     cache, paths, _ = make_cache(tmp_path)
     key, path = next(iter(paths.items()))
     if kind == 'compressed':
@@ -274,7 +277,7 @@ def test_unaccountable_tensor_storages_refuse(value):
         cache.plan_resident_windows([('a', 'FP8')], max_resident_bytes=10000, max_workers=1)
 
 
-def test_serialized_buffers_have_a_separate_aggregate_limit(tmp_path, monkeypatch, workers):
+def test_serialized_buffers_have_a_separate_aggregate_limit(tmp_path, make_cache, monkeypatch, workers):
     # The cap is enforced where the width is now decided: the planner splits a
     # key set its serialized budget cannot read at once, and the one-quantum
     # window then refuses that key set rather than reading it (#693).
@@ -295,7 +298,7 @@ def test_serialized_buffers_have_a_separate_aggregate_limit(tmp_path, monkeypatc
                                     max_load_buffer_bytes=size // 2 - 1)
 
 
-def test_page_advice_uses_verified_load_stat_and_cleanup(tmp_path, monkeypatch):
+def test_page_advice_uses_verified_load_stat_and_cleanup(tmp_path, make_cache, monkeypatch):
     from prismaquant import perturbed_x_cache
     cache, paths, _ = make_cache(tmp_path)
     key, path = next(iter(paths.items()))
@@ -312,7 +315,7 @@ def test_page_advice_uses_verified_load_stat_and_cleanup(tmp_path, monkeypatch):
     assert seen == [str(path)] and not cache._file_load_receipts
 
 
-def test_window_load_failure_cleans_partial_prefetch_and_allows_fresh_context(tmp_path, monkeypatch, workers):
+def test_window_load_failure_cleans_partial_prefetch_and_allows_fresh_context(tmp_path, make_cache, monkeypatch, workers):
     cache, paths, _ = make_cache(tmp_path, 2)
     a, b = paths
     original = cache._check_expected_file_sha256
@@ -341,7 +344,7 @@ def test_resident_lookup_of_a_retired_codebook_key_refuses():
         cache.get_resident(*key)
 
 
-def test_existing_disk_loaded_tensor_can_enter_without_enabling_receipts(tmp_path):
+def test_existing_disk_loaded_tensor_can_enter_without_enabling_receipts(tmp_path, make_cache):
     cache, paths, _ = make_cache(tmp_path)
     key = next(iter(paths))
     tensor = cache.get(*key)
@@ -352,7 +355,7 @@ def test_existing_disk_loaded_tensor_can_enter_without_enabling_receipts(tmp_pat
     assert isinstance(cache.weights[key], str)
 
 
-def test_invalidated_window_receipt_cannot_be_bypassed_by_a_second_lookup(tmp_path):
+def test_invalidated_window_receipt_cannot_be_bypassed_by_a_second_lookup(tmp_path, make_cache):
     cache, paths, _ = make_cache(tmp_path)
     key = next(iter(paths))
     with cache.resident_window([key], max_resident_bytes=10000, max_workers=1):
@@ -362,7 +365,7 @@ def test_invalidated_window_receipt_cannot_be_bypassed_by_a_second_lookup(tmp_pa
                 cache.get_resident(*key)
 
 
-def test_window_load_rejects_file_drift_after_preflight(tmp_path, monkeypatch):
+def test_window_load_rejects_file_drift_after_preflight(tmp_path, make_cache, monkeypatch):
     cache, paths, _ = make_cache(tmp_path)
     key, path = next(iter(paths.items()))
     original = cache.prefetch
@@ -387,8 +390,8 @@ def test_selected_release_does_not_adopt_same_named_unverified_file(tmp_path):
     assert cache.get_resident(*key) is tensor
 
 
-def test_retained_window_keeps_more_keys_than_workers_for_repeated_passes(tmp_path, monkeypatch, workers):
-    cache, paths, expected, file_size = _retained_cache(tmp_path, 5)
+def test_retained_window_keeps_more_keys_than_workers_for_repeated_passes(tmp_path, make_cache, monkeypatch, workers):
+    cache, paths, expected, file_size = _retained_cache(make_cache, tmp_path, 5)
     keys = tuple(paths)
     # A resident window is still ONE quantum: it refuses a key set its budgets
     # cannot hold at once. What no longer bounds it is the loader count, so the
@@ -430,8 +433,8 @@ def test_retained_window_keeps_more_keys_than_workers_for_repeated_passes(tmp_pa
     assert not cache._file_load_receipts
 
 
-def test_retained_window_preflights_all_keys_and_serialized_quanta(tmp_path, monkeypatch, workers):
-    cache, paths, _, size = _retained_cache(tmp_path, 3)
+def test_retained_window_preflights_all_keys_and_serialized_quanta(tmp_path, make_cache, monkeypatch, workers):
+    cache, paths, _, size = _retained_cache(make_cache, tmp_path, 3)
     keys = tuple(paths)
     monkeypatch.setattr(io_engine, 'load_file',
                         lambda *args, **kwargs: pytest.fail('preflight loaded a tensor'))
@@ -452,8 +455,8 @@ def test_retained_window_preflights_all_keys_and_serialized_quanta(tmp_path, mon
         max_workers=workers, max_load_buffer_bytes=size) == tuple((key,) for key in keys)
 
 
-def test_retained_window_refuses_late_symlink_before_any_load(tmp_path, monkeypatch):
-    cache, paths, _, size = _retained_cache(tmp_path, 3)
+def test_retained_window_refuses_late_symlink_before_any_load(tmp_path, make_cache, monkeypatch):
+    cache, paths, _, size = _retained_cache(make_cache, tmp_path, 3)
     keys = tuple(paths)
     path = paths[keys[-1]]
     target = path.with_suffix('.original')
@@ -468,7 +471,7 @@ def test_retained_window_refuses_late_symlink_before_any_load(tmp_path, monkeypa
 
 
 def test_retained_window_refuses_compressed_archive_before_deserializing_it(
-        tmp_path, monkeypatch):
+        tmp_path, make_cache, monkeypatch):
     """A compressed archive refuses at its own read, never deserialized.
 
     The window charges each file its length before the first load, which
@@ -477,7 +480,7 @@ def test_retained_window_refuses_compressed_archive_before_deserializing_it(
     accountable load, so it refuses there, before ``torch.load``, and the
     window releases the files it had already loaded.
     """
-    cache, paths, _, _size = _retained_cache(tmp_path, 3)
+    cache, paths, _, _size = _retained_cache(make_cache, tmp_path, 3)
     keys = tuple(paths)
     path = paths[keys[-1]]
     with zipfile.ZipFile(path) as archive:
@@ -504,8 +507,8 @@ def test_retained_window_refuses_compressed_archive_before_deserializing_it(
     assert cache._lru_bytes == 0 and cache._resident_window_files is None
 
 
-def test_retained_window_rechecks_late_file_and_releases_failed_load(tmp_path, monkeypatch):
-    cache, paths, _, size = _retained_cache(tmp_path, 3)
+def test_retained_window_rechecks_late_file_and_releases_failed_load(tmp_path, make_cache, monkeypatch):
+    cache, paths, _, size = _retained_cache(make_cache, tmp_path, 3)
     keys = tuple(paths)
     cache.enable_file_load_receipts(max_file_bytes=size)
     load = io_engine.load_file
@@ -527,8 +530,8 @@ def test_retained_window_rechecks_late_file_and_releases_failed_load(tmp_path, m
     assert cache._resident_window_files is None
 
 
-def test_retained_window_keeps_unrelated_owners_and_refuses_nested(tmp_path):
-    cache, paths, _, size = _retained_cache(tmp_path, 3)
+def test_retained_window_keeps_unrelated_owners_and_refuses_nested(tmp_path, make_cache):
+    cache, paths, _, size = _retained_cache(make_cache, tmp_path, 3)
     a, b, c = paths
     outside = cache.get(*a)
     # The unrelated owner's 32 stored bytes plus the window's two files.
@@ -549,7 +552,7 @@ def test_retained_window_keeps_unrelated_owners_and_refuses_nested(tmp_path):
             pytest.fail('unrelated LRU owner evicted')
 
 
-def test_retained_key_costs_price_only_selected_entries(tmp_path):
+def test_retained_key_costs_price_only_selected_entries(tmp_path, make_cache):
     cache, paths, _ = make_cache(tmp_path, 2, budget=64)
     a, b = paths
     cache.weights[('unselected', 'FP8')] = 'missing-file.pt'
@@ -566,7 +569,7 @@ def test_retained_key_costs_price_only_selected_entries(tmp_path):
 
 
 def test_retained_window_charges_its_loads_once_and_advices_each_file_after_them(
-        tmp_path, monkeypatch):
+        tmp_path, make_cache, monkeypatch):
     """One charge before the first load; page advice once every load is admitted.
 
     The IO engine reads a window's files without a barrier between load
@@ -575,7 +578,7 @@ def test_retained_window_charges_its_loads_once_and_advices_each_file_after_them
     and receipted.
     """
     from prismaquant import perturbed_x_cache
-    cache, paths, _, size = _retained_cache(tmp_path, 3)
+    cache, paths, _, size = _retained_cache(make_cache, tmp_path, 3)
     keys = tuple(paths)
     cache.enable_file_load_receipts(max_file_bytes=size)
     events = []
@@ -608,7 +611,7 @@ def test_retained_window_charges_its_loads_once_and_advices_each_file_after_them
 
 
 def test_retained_window_guard_refusal_releases_read_ahead_and_selected_owners(
-        tmp_path, monkeypatch):
+        tmp_path, make_cache, monkeypatch):
     """A refused window admits nothing, whether its renders were read or not.
 
     A window that reads its own renders is refused before its first read. A
@@ -617,7 +620,7 @@ def test_retained_window_guard_refusal_releases_read_ahead_and_selected_owners(
     drops them when it closes; nothing reaches the cache.
     """
     from prismaquant import perturbed_x_cache
-    cache, paths, _, size = _retained_cache(tmp_path, 3)
+    cache, paths, _, size = _retained_cache(make_cache, tmp_path, 3)
     keys = tuple(paths)
     cache.enable_file_load_receipts(max_file_bytes=size)
     reads, advice, guards = [], [], []
@@ -662,9 +665,9 @@ def test_retained_window_guard_refusal_releases_read_ahead_and_selected_owners(
     assert stream.held_bytes() == 0
 
 
-def test_retained_window_advices_shared_file_once_after_last_read(tmp_path, monkeypatch):
+def test_retained_window_advices_shared_file_once_after_last_read(tmp_path, make_cache, monkeypatch):
     from prismaquant import perturbed_x_cache
-    cache, paths, _, size = _retained_cache(tmp_path, 2)
+    cache, paths, _, size = _retained_cache(make_cache, tmp_path, 2)
     first, last = paths
     shared = ('shared', first[1])
     cache.weights[shared] = str(paths[first])
@@ -680,7 +683,7 @@ def test_retained_window_advices_shared_file_once_after_last_read(tmp_path, monk
     assert advice == [str(paths[first]), str(paths[last])]
 
 
-def test_window_width_follows_the_admitted_bytes_not_the_loader_count(tmp_path, workers):
+def test_window_width_follows_the_admitted_bytes_not_the_loader_count(tmp_path, make_cache, workers):
     """A quantum holds every key its two byte budgets admit (#693).
 
     The joint-AURA walk hands one unit's five renders to the planner under a
@@ -690,8 +693,9 @@ def test_window_width_follows_the_admitted_bytes_not_the_loader_count(tmp_path, 
     """
     cache, paths, expected = make_cache(tmp_path, 5, budget=100000)
     keys = tuple(paths)
-    each = max(path.stat().st_size for path in paths.values())
-    assert all(path.stat().st_size == each for path in paths.values())
+    sizes = tuple(path.stat().st_size for path in paths.values())
+    each = max(sizes)
+    assert all(size == each for size in sizes)
     plenty = 5 * each
 
     # Both budgets admit all five, and the loader count is at most two.
@@ -744,7 +748,7 @@ def test_window_width_follows_the_admitted_bytes_not_the_loader_count(tmp_path, 
             pass
 
 
-def test_window_preflight_scans_each_archive_once_per_lifetime(tmp_path, monkeypatch, workers):
+def test_window_preflight_scans_each_archive_once_per_lifetime(tmp_path, make_cache, monkeypatch, workers):
     """Preflight prices a file's archive storage once, not once per call (#693).
 
     The joint walk reaches the same key three times before it reads anything:

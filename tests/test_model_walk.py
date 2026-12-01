@@ -68,10 +68,13 @@ LINEAR_DECIDE = ClaimRule(
 # ------------------------------------------------------------ acceptance a
 
 
-def test_grouped_einsum_edge_is_discovered():
-    result = walk_model(
-        _meta(GroupedEinsumToy), _toy_inputs(), strict=False)
-    edges = result.edges_for("wo_a")
+@pytest.fixture(scope="module")
+def grouped_walk():
+    return walk_model(_meta(GroupedEinsumToy), _toy_inputs(), strict=False)
+
+
+def test_grouped_einsum_edge_is_discovered(grouped_walk):
+    edges = grouped_walk.edges_for("wo_a")
     assert edges, "the bare-Parameter einsum operand was not discovered"
     edge = edges[0]
     assert edge.op == "einsum"
@@ -192,10 +195,8 @@ def test_unresolved_floating_matmul_operand_fails():
     assert operand.operand_shape == (8, 8)
 
 
-def test_activations_are_not_reported_unresolved():
-    result = walk_model(
-        _meta(GroupedEinsumToy), _toy_inputs(), strict=False)
-    assert not result.unresolved_operands
+def test_activations_are_not_reported_unresolved(grouped_walk):
+    assert not grouped_walk.unresolved_operands
 
 
 # ------------------------------------------------- bias and embedding rules
@@ -274,8 +275,7 @@ def test_trace_coverage_records_the_unexecuted_module():
 # ------------------------------------------- interceptor is mode-agnostic
 
 
-def test_real_execution_discovers_the_same_edges():
-    fake = walk_model(_meta(GroupedEinsumToy), _toy_inputs(), strict=False)
+def test_real_execution_discovers_the_same_edges(grouped_walk):
     real_model = GroupedEinsumToy().eval()
     for p in real_model.parameters():
         p.data.zero_()
@@ -285,13 +285,11 @@ def test_real_execution_discovers_the_same_edges():
     strip = lambda r: [
         (e.param, e.op, e.equation, e.role, e.operand_shape)
         for e in r.edges]
-    assert strip(fake) == strip(real)
+    assert strip(grouped_walk) == strip(real)
 
 
-def test_result_is_json_serializable():
-    result = walk_model(
-        _meta(GroupedEinsumToy), _toy_inputs(), strict=False)
-    payload = json.dumps(result.to_json_dict(), sort_keys=True)
+def test_result_is_json_serializable(grouped_walk):
+    payload = json.dumps(grouped_walk.to_json_dict(), sort_keys=True)
     assert "wo_a" in payload
 
 

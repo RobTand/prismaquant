@@ -1,11 +1,4 @@
-"""Allocator decisions and historical output bytes with explicit pin inputs.
-
-Stock allocation clears the optional Tessera development pin. Tessera allocation
-uses the test-owned v5 contract and clears the requested override too. Layer
-hashes retain every field except the historical Tessera
-contract-version/reviewed-digest normalization. Explicit accounting, assignment
-and installed-pin checks accompany the complete file digests.
-"""
+"""Stock allocator decisions, accounting, and output bytes."""
 from __future__ import annotations
 
 import hashlib
@@ -43,15 +36,6 @@ STOCK_DIGESTS = {
         "7e80038d29a02961ddf43d27ab92268ef5506ac9b9c944308cfdb56c6aa7abcd"
     ),
 }
-def _canonical_tessera_layer(text):
-    payload = json.loads(text)
-    identity = payload["__prismaquant__"]["tessera_dev_pin"]
-    for field in ("contract_version", "reviewed_contract_sha256"):
-        del identity[field]
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=False, allow_nan=False).encode()
-
-
 def _digests(root):
     out = {}
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
@@ -59,8 +43,6 @@ def _digests(root):
         if rel.endswith((".pkl",)) or rel.startswith("model/"):
             continue
         text = path.read_bytes().replace(str(root).encode(), b"<TMP>")
-        if rel == "layer.json":
-            text = _canonical_tessera_layer(text)
         out[rel] = hashlib.sha256(text).hexdigest()
     return out
 

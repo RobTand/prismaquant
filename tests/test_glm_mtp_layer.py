@@ -289,11 +289,13 @@ def test_seed_estimates_the_draft_self_kl_per_row():
     delta = torch.randn(batch, rows, 11, generator=generator) * 3e-3
 
     samples = []
-    for seed in range(10000):
-        z = logits.clone().requires_grad_(True)
-        glm_mtp.mtp_probe_scalar(z, seed=seed, global_row_offset=0, n_sequences=batch).backward()
-        samples.append(float((z.grad * delta).sum()) ** 2)
-    estimate = 0.5 * sum(samples) / len(samples)
+    for first_seed in range(0, 10000, 100):
+        z = logits.expand(100, -1, -1, -1).clone().requires_grad_()
+        probes = [glm_mtp.mtp_probe_scalar(row, seed=seed, global_row_offset=0, n_sequences=batch)
+                  for seed, row in enumerate(z.unbind(), start=first_seed)]
+        torch.stack(probes).sum().backward()
+        samples.extend((z.grad * delta).flatten(1).sum(1).tolist())
+    estimate = 0.5 * sum(value ** 2 for value in samples) / len(samples)
 
     second_order = float(fisher_quadratic_form(logits, delta, token_scope="all"))
     p = logits.log_softmax(-1)

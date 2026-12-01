@@ -7,13 +7,15 @@ import pytest
 
 from prismaquant import select_validated_frontier as selector
 from prismaquant.footprint import assignment_serialization_sha256
-from prismaquant.select_validated_frontier import main
+
+QNAME = "model.layers.0.self_attn.q_proj"
+MEASURED_ASSIGNMENT = {QNAME: "NVFP4"}
+MEASURED_SHA256 = assignment_serialization_sha256(MEASURED_ASSIGNMENT)
 
 
 def _legacy_selection(tmp_path, replacement, identity, *, artifact_bytes=None):
-    qname = "model.layers.0.self_attn.q_proj"
     candidate = tmp_path / "candidate.json"
-    candidate.write_text(json.dumps({"assignment": {qname: replacement}}))
+    candidate.write_text(json.dumps({"assignment": {QNAME: replacement}}))
     validation = tmp_path / "validation.json"
     validation.write_text(json.dumps({
         "results": [{
@@ -39,70 +41,60 @@ def _legacy_selection(tmp_path, replacement, identity, *, artifact_bytes=None):
 
 @pytest.mark.parametrize("replacement", ["NVFP4", "BF16"])
 def test_legacy_frontier_binds_output_to_measured_assignment(tmp_path, replacement):
-    measured_assignment = {"model.layers.0.self_attn.q_proj": "NVFP4"}
-    output_assignment, argv = _legacy_selection(tmp_path, replacement, {
-        "assignment_sha256": assignment_serialization_sha256(measured_assignment),
-    })
+    output_assignment, argv = _legacy_selection(
+        tmp_path, replacement, {"assignment_sha256": MEASURED_SHA256})
 
     if replacement != "NVFP4":
         with pytest.raises(ValueError, match="assignment"):
-            main(argv)
+            selector.main(argv)
         assert not output_assignment.exists()
     else:
-        assert main(argv) == 0
-        emitted = json.loads(output_assignment.read_text())
-        assert emitted["assignment"] == measured_assignment
+        assert selector.main(argv) == 0
+        assert json.loads(output_assignment.read_text())["assignment"] == MEASURED_ASSIGNMENT
 
 
 @pytest.mark.parametrize("replacement", ["NVFP4", "BF16"])
 def test_legacy_frontier_accepts_only_matching_pair_list_identity(tmp_path, replacement):
-    measured_assignment = {"model.layers.0.self_attn.q_proj": "NVFP4"}
     output_assignment, argv = _legacy_selection(tmp_path, replacement, {
-        "assignment_hash": [list(item) for item in sorted(measured_assignment.items())],
+        "assignment_hash": [list(item) for item in sorted(MEASURED_ASSIGNMENT.items())],
     })
     if replacement != "NVFP4":
         with pytest.raises(ValueError, match="assignment"):
-            main(argv)
+            selector.main(argv)
         assert not output_assignment.exists()
     else:
-        assert main(argv) == 0
-        assert json.loads(output_assignment.read_text())["assignment"] == measured_assignment
+        assert selector.main(argv) == 0
+        assert json.loads(output_assignment.read_text())["assignment"] == MEASURED_ASSIGNMENT
 
 
 def test_legacy_frontier_refuses_missing_measurement_identity(tmp_path):
     output_assignment, argv = _legacy_selection(tmp_path, "NVFP4", {})
     with pytest.raises(ValueError, match="assignment"):
-        main(argv)
+        selector.main(argv)
     assert not output_assignment.exists()
 
 
 def test_legacy_frontier_full_sha_is_authoritative_over_pair_list(tmp_path):
-    qname = "model.layers.0.self_attn.q_proj"
-    measured_assignment = {qname: "NVFP4"}
     output_assignment, argv = _legacy_selection(tmp_path, "NVFP4", {
-        "assignment_sha256": assignment_serialization_sha256(measured_assignment),
-        "assignment_hash": [[qname, "BF16"]],
+        "assignment_sha256": MEASURED_SHA256, "assignment_hash": [[QNAME, "BF16"]],
     })
-    assert main(argv) == 0
-    assert json.loads(output_assignment.read_text())["assignment"] == measured_assignment
+    assert selector.main(argv) == 0
+    assert json.loads(output_assignment.read_text())["assignment"] == MEASURED_ASSIGNMENT
 
 
 def test_legacy_frontier_matching_pair_list_cannot_override_wrong_full_sha(tmp_path):
-    qname = "model.layers.0.self_attn.q_proj"
     output_assignment, argv = _legacy_selection(tmp_path, "NVFP4", {
-        "assignment_sha256": assignment_serialization_sha256({qname: "BF16"}),
-        "assignment_hash": [[qname, "NVFP4"]],
+        "assignment_sha256": assignment_serialization_sha256({QNAME: "BF16"}),
+        "assignment_hash": [[QNAME, "NVFP4"]],
     })
     with pytest.raises(ValueError, match="assignment"):
-        main(argv)
+        selector.main(argv)
     assert not output_assignment.exists()
 
 
 def test_legacy_frontier_selected_intake_reads_one_payload(tmp_path, monkeypatch):
-    qname = "model.layers.0.self_attn.q_proj"
-    output_assignment, argv = _legacy_selection(tmp_path, "NVFP4", {
-        "assignment_sha256": assignment_serialization_sha256({qname: "NVFP4"}),
-    }, artifact_bytes=4096)
+    output_assignment, argv = _legacy_selection(
+        tmp_path, "NVFP4", {"assignment_sha256": MEASURED_SHA256}, artifact_bytes=4096)
     candidate = tmp_path / "candidate.json"
     original_load = selector._load_json
     reads = []
@@ -113,6 +105,6 @@ def test_legacy_frontier_selected_intake_reads_one_payload(tmp_path, monkeypatch
         return original_load(path)
 
     monkeypatch.setattr(selector, "_load_json", load_json)
-    assert main(argv) == 0
+    assert selector.main(argv) == 0
     assert len(reads) == 1
-    assert json.loads(output_assignment.read_text())["assignment"] == {qname: "NVFP4"}
+    assert json.loads(output_assignment.read_text())["assignment"] == MEASURED_ASSIGNMENT

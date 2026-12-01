@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+from typing import NamedTuple
 
 import pytest
 
@@ -30,12 +31,7 @@ V39_CONTRACT = {"contract_version": 39}
 
 
 def _execute_plan_driver(script, *, env):
-    """Keep a finite deadline without mistaking cold startup for a refusal.
-
-    The admitted batch exceeded 30 seconds before its Python helpers finished.
-    Runtime and binding assertions below remain authoritative; only the test
-    harness gets a larger, still bounded cold-start allowance.
-    """
+    """Allow the admitted batch's cold start within a finite deadline."""
     return subprocess.run(["bash", "-c", script], env=env,
                           cwd=ROOT, capture_output=True, text=True, timeout=120)
 
@@ -97,10 +93,7 @@ python3() {
   elif [[ "$1" == "-c" ]]; then
     "$PYTEST_PYTHON" "$@"
   elif [[ "$1" == "-m" && "$2" == "prismaquant.tessera_export_lane" ]]; then
-    # The real preflight WRITES the build anchor the arm hands it, and the arm
-    # now reads the priced expert wires' manifest path back out of it
-    # (PrismaQuant #183). A stub that returns 0 without producing the anchor
-    # models a preflight that did not do its job.
+    # Write the build anchor at the path the driver requests (#183).
     echo "TEST_PREFLIGHT_ARGS:$*" >&2
     local previous="" build="" cached=""
     for argument in "$@"; do
@@ -111,9 +104,18 @@ python3() {
       fi
       previous="$argument"
     done
-    # A preflight handed a composed bundle names it back in the anchor.
-    "$PYTEST_PYTHON" -c 'import json, os, sys; from prismaquant.dev_mode import dev_mode_enabled; d = {"cached_encoder_source_proof_mode": "permissive" if dev_mode_enabled() else "strict"}; p = os.environ.get("TEST_PLAN_ASSIGNMENT"); d.update(plan_assignment=p, plan_assignment_sha256=os.environ["TEST_PLAN_DIGEST"]) if p else None; d.update(cached_units=sys.argv[2]) if sys.argv[2] else None; open(sys.argv[1], "w").write(json.dumps(d))' "$build" "$cached"
-    return 0
+    if [[ -z "$cached" ]]; then
+      printf '%s' "$TEST_BUILD_JSON" > "$build"
+    else
+      "$PYTEST_PYTHON" -c '
+import json, os, sys
+from prismaquant.dev_mode import dev_mode_enabled
+anchor = json.loads(os.environ["TEST_BUILD_JSON"])
+anchor.update(cached_units=sys.argv[1],
+              cached_encoder_source_proof_mode="permissive" if dev_mode_enabled() else "strict")
+print(json.dumps(anchor), end="")
+' "$cached" > "$build"
+    fi
   elif [[ "$1" == "-m" && "$2" == "prismaquant.tessera_plan_writer" ]]; then
     echo "TEST_PLAN_WRITER_REACHED:$3" >&2
     return 81
@@ -134,38 +136,35 @@ python3() {
                TESSERA_SERVE_MODE="resident", TESSERA_REPO=str(tmp_path / "producer tree"),
                TARGET_PROFILE_RESOLVED="vllm_tessera", EXPORT_DEVICE="cuda",
                PIPELINE_SCRIPT_DIR=str(ROOT / "prismaquant"),
-               STAGE_SETTINGS_PATH=str(stage_path), PYTEST_PYTHON=sys.executable,
-               TEST_PLAN_ASSIGNMENT=str(derived_path) if derived else "",
-               TEST_PLAN_DIGEST=derived_digest)
+               STAGE_SETTINGS_PATH=str(stage_path), PYTEST_PYTHON=sys.executable)
     env.update(extra_env or {})
+    anchor = {"cached_encoder_source_proof_mode": "strict"}
+    if derived:
+        anchor.update(plan_assignment=str(derived_path), plan_assignment_sha256=derived_digest)
+    env["TEST_BUILD_JSON"] = json.dumps(anchor)
     return _execute_plan_driver(preamble + helper + block, env=env)
 
 
-#: The admitted batch's cold start exceeded the older 30-second harness
-#: deadline before its Python helpers finished (#1963), which is why the
-#: deadline was raised to a larger, still finite allowance.
+class _DriverOutput(NamedTuple):
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+@pytest.fixture(scope="module")
+def compiled_run(tmp_path_factory):
+    root = tmp_path_factory.mktemp("compiled-driver")
+    result = _run(root, extra_env={"PRISMAQUANT_DEV_MODE": "0"})
+    return root, _DriverOutput(result.returncode, result.stdout, result.stderr)
+
+
+# The admitted batch exceeded the old harness deadline during cold start (#1963).
 OBSERVED_COLD_START_S = 30
 
 
 def test_a_finite_deadline_absorbs_cold_start_while_the_driver_refuses_the_old_plan(
         monkeypatch, tmp_path):
-    """The deadline guarantee and the old-plan refusal share one real run.
-
-    A cold start past the older 30-second deadline false-failed the admitted
-    batch, so the harness must allow more without becoming unbounded. Four
-    delayed-startup cases reproduced that start with a real ``sleep 31`` each
-    -- 31 wall-seconds apiece, 124 s of this file's own wall under serial
-    execution -- and only re-asserted binding outcomes the real driver cases
-    below already assert for themselves. Reading the deadline the driver
-    actually applies keeps the same guarantee: a ``None`` or infinite deadline
-    is refused at the harness boundary before the subprocess starts, and the
-    old 30-second budget is caught by the remaining-budget assertion below
-    after the (fast, real) driver run, without spending the wall time.
-
-    The deadline probe and ``refuses_old_plan`` both executed
-    ``_run(tmp_path, changed=True)`` and asserted disjoint properties of that
-    one invocation, so the merge costs no assertion and one fewer driver run.
-    """
+    """Check the actual launch deadline and the refusal in one driver run."""
     requested = {}
     real_run = subprocess.run
 
@@ -199,15 +198,8 @@ def test_actual_driver_refuses_plan_without_independent_allocation_binding(tmp_p
     assert "TEST_EXPORT_REACHED" not in result.stdout
 
 
-def test_identical_allocation_reuses_the_plan_and_the_preflight_writes_expert_units(tmp_path):
-    """One default run proves both the reuse and the no-bundle write.
-
-    ``reuses_plan`` and ``without_a_bundle`` executed the identical
-    ``_run(tmp_path)`` invocation and asserted disjoint lines of its output
-    (the export argv on stdout, the preflight argv on stderr); one real
-    driver execution carries both assertion sets.
-    """
-    result = _run(tmp_path)
+def test_identical_allocation_reuses_the_plan_and_the_preflight_writes_expert_units(compiled_run):
+    _, result = compiled_run
     assert result.returncode == 0, result.stdout + result.stderr
     assert "TEST_EXPORT_REACHED" in result.stdout
     assert "TEST_PLAN_WRITER_REACHED" not in result.stderr
@@ -221,15 +213,11 @@ def test_identical_allocation_reuses_the_plan_and_the_preflight_writes_expert_un
 
 
 @pytest.mark.parametrize("mode,eager", [("eager", "1"), ("compiled", "0")])
-def test_printed_recipes_retain_exact_runtime_scope_and_bound_allocation(tmp_path, mode, eager):
-    """Both printed recipes read one real driver run per mode.
-
-    The serve-recipe and census-recipe tests executed the identical
-    ``_run(tmp_path, mode=mode)`` invocation and asserted disjoint lines of
-    its output; one run carries both assertion sets, so four real driver
-    executions become two.  Every assertion below ran before the merge.
-    """
-    result = _run(tmp_path, mode=mode)
+def test_printed_recipes_retain_exact_runtime_scope_and_bound_allocation(tmp_path, mode, eager, request):
+    if mode == "compiled":
+        tmp_path, result = request.getfixturevalue("compiled_run")
+    else:
+        result = _run(tmp_path, mode=mode)
     assert result.returncode == 0, result.stdout + result.stderr
     command = next(line.split("Serve:", 1)[1].strip() for line in result.stdout.splitlines()
                    if "Serve:" in line)
@@ -313,10 +301,10 @@ def _export_line(result):
                 if line.startswith("TEST_EXPORT_ARGS:"))
 
 
-def test_an_old_pin_export_gets_the_argv_it_got_before_the_authority(tmp_path):
+def test_an_old_pin_export_gets_the_argv_it_got_before_the_authority(tmp_path, compiled_run):
     """A v39 checkout's exporter would refuse the option as unknown."""
     old = _run(tmp_path / "old", contract=V39_CONTRACT)
-    new = _run(tmp_path / "new")
+    new_root, new = compiled_run
     assert old.returncode == 0 == new.returncode, old.stdout + old.stderr
     old_line, new_line = _export_line(old), _export_line(new)
     authority = str(ROOT / "prismaquant" / "tessera_reuse_authority.py")
@@ -324,5 +312,5 @@ def test_an_old_pin_export_gets_the_argv_it_got_before_the_authority(tmp_path):
     assert "--producer-authority" not in old_line
     assert new_line.count(inserted) == 1
     assert f"{inserted} --device cuda" in new_line
-    assert (new_line.replace(inserted, "", 1).replace(str(tmp_path / "new"), "<run>").encode()
+    assert (new_line.replace(inserted, "", 1).replace(str(new_root), "<run>").encode()
             == old_line.replace(str(tmp_path / "old"), "<run>").encode())

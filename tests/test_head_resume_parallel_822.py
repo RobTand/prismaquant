@@ -5,7 +5,7 @@ import threading
 
 from prismaquant import cost_stage_checkpoint as checkpoint
 from prismaquant import tessera_joint_aura as bridge
-from tests.test_tessera_joint_aura import fixture
+from tests.campaign_sample_fixtures import fixture
 
 
 def _overlap(reader):

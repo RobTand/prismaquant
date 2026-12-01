@@ -27,14 +27,20 @@ def corpus_file(tmp_path, lengths):
     return path
 
 
-def shell_skip(tmp_path, corpus, large_cost):
+@pytest.fixture(scope='module')
+def long_corpus(tmp_path_factory):
+    return corpus_file(tmp_path_factory.mktemp('calibration-corpus'), [2048] * 120)
+
+
+def shell_skip(corpus, large_cost):
     source = SCRIPT.read_text()
     start = source.index(': "${VALIDATED_FRONTIER_NSAMPLES:')
     block = source[start:source.index('# Imatrix (column-weight)', start)]
     wrapper = r'''
 set -euo pipefail
 python3() {
-  if [[ "${1:-}" == "-m" && "${2:-}" == "prismaquant.pipeline" ]]; then
+  if [[ "${1:-}" == "-m" && "${2:-}" == "prismaquant.pipeline" &&
+        "${3:-}" == "--held-out-calibration-skip" ]]; then
     "$AUDIT_PYTHON" -c '
 import runpy, sys, torch, transformers
 from types import SimpleNamespace
@@ -51,7 +57,7 @@ runpy.run_module("prismaquant.pipeline", run_name="__main__")
   "$AUDIT_PYTHON" "$@"
 }
 '''
-    env = dict(os.environ, AUDIT_PYTHON=sys.executable, MODEL_PATH='unused',
+    env = dict(os.environ, AUDIT_PYTHON=sys.executable, MODEL_PATH=str(corpus.parent),
                NSAMPLES='32', SEQLEN='1024', DATASET=str(corpus),
                VALIDATED_FRONTIER_DATASET=str(corpus), COST_MODE='aura',
                SELECTION_MODE='validated-surrogate', VALIDATED_FRONTIER_MATERIALIZATION='inplace',
@@ -66,13 +72,13 @@ runpy.run_module("prismaquant.pipeline", run_name="__main__")
 
 
 @pytest.mark.parametrize('large_cost', [False, True])
-def test_default_and_larger_cost_draws_are_held_out(tmp_path, large_cost):
+def test_default_and_larger_cost_draws_are_held_out(long_corpus, large_cost):
     import torch
     from prismaquant.calibration_data import CalibrationRequest, load_calibration, load_validation_calibration
     from prismaquant.perturbed_x_cache import calibration_data_hash
 
-    corpus = corpus_file(tmp_path, [2048] * 120)
-    skip = shell_skip(tmp_path, corpus, large_cost)
+    corpus = long_corpus
+    skip = shell_skip(corpus, large_cost)
     tokenizer = Tokenizer()
     draws = [(32, 1024), (64, 1024) if large_cost else (8, 128),
              (16, 1024) if large_cost else (16, 512)]

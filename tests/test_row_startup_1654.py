@@ -1,25 +1,10 @@
-"""Row startup under a GPU reservation (PQ #1654).
-
-A PACT gamut row sat about 203 s with its GPU idle before its first encode.
-Two of the causes are PrismaQuant's, and these tests pin their fixes:
-
-* **Identity.** A streaming row dispatched without a source-identity proof
-  hashes every shard it reads, whole, on its GPU reservation. The dispatcher
-  used to warn and plan the row anyway; it now refuses, both when it plans and
-  when it is asked to submit a manifest that carries such a row, and it
-  refuses a proof the row itself would refuse at adoption.
-* **Source weights.** The stream head installed the whole layer (13.8 GB) to
-  snapshot its projected expert views, then re-read each one from its shard
-  in one serial pass to compare the two byte for byte. It now snapshots only
-  dense units: a projected unit is a ``meta`` placeholder whose reader thread
-  reads the producer's source tensor -- the tensor the exporter re-reads and
-  the serial check compares against -- and the row prices exactly that.
-"""
+"""Verify that a row reads each projected source weight on its reader (PQ #1654)."""
 from __future__ import annotations
 
+from importlib.metadata import version
 import json
-import pathlib
-import sys
+from pathlib import Path
+from shutil import copytree
 from types import SimpleNamespace
 
 import pytest
@@ -27,28 +12,58 @@ import torch
 
 from prismaquant import tessera_cell_measurement as cell_measurement
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
-
-from test_tessera_row_stream import (COLUMNS, LOAD_POLICY, OUTPUT_FEATURES,
-                                     UNITS,  # noqa: E402
-                                     stream_fixture)
-
-
-# ---------------------------------------------------------------------------
-# Identity: the dispatcher refuses a streaming row with no source proof
-# ---------------------------------------------------------------------------
+COLUMNS, OUTPUT_FEATURES, ROWS = 256, 8, 4
+UNITS = ("model.layers.0.a", "model.layers.0.b", "model.layers.1.c")
+LOAD_POLICY = dict(schema="prismaquant.verified_activation_load.v1",
+                   max_buffer_bytes=1 << 20, max_scratch_bytes=1 << 20)
 
 
-CAPTURE = {"path": "capture.json", "sha256": "c" * 64}
+@pytest.fixture(scope="module")
+def capture(tmp_path_factory):
+    from safetensors.torch import save_file
+    from prismaquant import tessera_calibration_cache as cc, tessera_campaign as campaign
+    from prismaquant.model_profiles import DefaultProfile
+
+    root = tmp_path_factory.mktemp("row-capture")
+    source = root / "source"
+    source.mkdir()
+    (source / "config.json").write_text("{}")
+    save_file({name + ".weight": weight for name, weight in REAL.items()},
+              str(source / "model.safetensors"))
+    args = SimpleNamespace(model=str(source), nsamples=32, seqlen=512, seed=0, layer_stride=1)
+    calibration = campaign.th.calibration_identity("one draw", [torch.ones(1, 256, dtype=torch.long)],
+        fit_tokens=ROWS, source="wikitext-2-raw-v1/train", split_role="calibration",
+        model=args.model, seed=args.seed, nsamples=args.nsamples, seqlen=args.seqlen, fit_tokens_min=ROWS)
+    runtime = dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=version("transformers"))
+    contract = dict(schema="prismaquant.streaming_initialization.v1", status="completed",
+        scope="streamed_text_source_forward", transformers_version=runtime["transformers"],
+        model_class="SyntheticSource", dtype="torch.bfloat16", layers_prefix="model.layers.",
+        num_layers=2, persistent_tensors=3, derived_buffers=0,
+        state_sha256="a" * 64, source_map_sha256="b" * 64)
+    census = campaign.calibration_census(dict.fromkeys(UNITS, ROWS), dict(zip(UNITS, (3., 5., 7.))),
+        args=args, groups=campaign.resolve_anchor_groups(UNITS, profile=DefaultProfile(), expert_members={}),
+        dense_targets=UNITS, expert_targets=[], shapes={name: weight.shape for name, weight in REAL.items()},
+        identity=calibration, model_load_contract=contract, attention_implementation="eager",
+        capture_runtime=runtime)
+    census_path = root / "census.json"
+    census_path.write_text(json.dumps(census))
+    canonical = cc.capture_identity(census_path, calibration=calibration, max_act_rows=ROWS,
+        model_load_contract=contract, attention_implementation="eager")
+    rng = torch.Generator().manual_seed(640)
+    acts = {name: torch.randn(ROWS, COLUMNS, generator=rng) for name in UNITS}
+    hessians = {name: rows.T @ rows + torch.eye(COLUMNS) for name, rows in acts.items()}
+    manifest = Path(cc.publish_capture(root / "capture", census_path=census_path, identity=canonical,
+        acts=acts, hessians=hessians, counts=census["counts"], maxima=census["max_abs"])["path"])
+    return dict(manifest=manifest, capture=manifest.parent, census=census, canonical=canonical,
+                calibration=calibration)
 
 
-SELECTED = ("--streaming", "--calibration-cache", "c.json",
-            "--calibration-cache-sha256", "c" * 64)
+@pytest.fixture
+def writable_capture(tmp_path, capture):
+    root = tmp_path / "capture"
+    copytree(capture["capture"], root)
+    return {**capture, "capture": root, "manifest": root / capture["manifest"].name}
 
-
-# ---------------------------------------------------------------------------
-# Projection: the byte check rides the row stream's readers
-# ---------------------------------------------------------------------------
 
 def _source_shard(tmp_path, tensor):
     from safetensors.torch import save_file
@@ -157,12 +172,11 @@ def _placeholders(names):
                    if name in names else REAL[name].clone()) for name in UNITS}
 
 
-def test_a_placeholder_unit_is_read_once_on_a_reader_and_installed(monkeypatch, tmp_path):
+def test_a_placeholder_unit_is_read_once_on_a_reader_and_installed(monkeypatch, capture):
     import threading
 
     from prismaquant import tessera_calibration_cache as cc
 
-    _campaign, _argv, state = stream_fixture(monkeypatch, tmp_path)
     streamed = set(UNITS[1:])
     weights = _placeholders(streamed)
     events, consumer = [], threading.get_ident()
@@ -179,7 +193,7 @@ def test_a_placeholder_unit_is_read_once_on_a_reader_and_installed(monkeypatch, 
         return REAL[name].clone()
 
     monkeypatch.setattr(cc, "_verified_capture_entry", entry)
-    stream = _loading_stream(state, weights, load)
+    stream = _loading_stream(capture, weights, load)
     stream.plan([[UNITS[1]], [UNITS[0]], [UNITS[2]], [UNITS[1]]])
     stream.admit(0)
     assert events.index(("load", UNITS[1])) < events.index(("entry", UNITS[1]))
@@ -199,8 +213,8 @@ def test_a_placeholder_unit_is_read_once_on_a_reader_and_installed(monkeypatch, 
     assert record["source_weight_reads"] == 2 and record["source_weight_read_seconds"] >= 0
 
 
-def test_row_reread_refuses_a_replaced_capture_file(monkeypatch, tmp_path):
-    _, _, state = stream_fixture(monkeypatch, tmp_path)
+def test_row_reread_refuses_a_replaced_capture_file(writable_capture):
+    state = writable_capture
     weights = _placeholders(set())
     stream = _loading_stream(state, weights, None)
     unit = UNITS[0]
@@ -226,13 +240,11 @@ def test_row_reread_refuses_a_replaced_capture_file(monkeypatch, tmp_path):
         stream.close()
 
 
-def test_placeholder_units_bind_the_receipts_of_the_snapshot_they_replace(monkeypatch, tmp_path):
+def test_placeholder_units_bind_the_receipts_of_the_snapshot_they_replace(capture):
     """The A/B at the row stream: one arm snapshots every weight, the other
     streams two of them; both bind the same bytes into the same receipts and
     leave the encoder the same tensors (PQ #1654)."""
     from prismaquant import tessera_campaign as campaign
-
-    _campaign, _argv, state = stream_fixture(monkeypatch, tmp_path)
 
     def bind(name, *, weight, inputs, hessian, source):
         return campaign._stream_unit_identity(
@@ -242,7 +254,7 @@ def test_placeholder_units_bind_the_receipts_of_the_snapshot_they_replace(monkey
     arms = {}
     for arm, streamed in (("snapshot", set()), ("stream", set(UNITS[1:]))):
         weights = _placeholders(streamed)
-        stream = _loading_stream(state, weights, lambda name: REAL[name].clone(), bind=bind)
+        stream = _loading_stream(capture, weights, lambda name: REAL[name].clone(), bind=bind)
         stream.plan([[name] for name in UNITS])
         for index in range(len(UNITS)):
             stream.admit(index)
@@ -257,13 +269,12 @@ def test_placeholder_units_bind_the_receipts_of_the_snapshot_they_replace(monkey
 
 
 @pytest.mark.parametrize("wrong", ["shape", "dtype", "meta"])
-def test_a_source_read_that_is_not_the_planned_tensor_is_refused(monkeypatch, tmp_path, wrong):
-    _campaign, _argv, state = stream_fixture(monkeypatch, tmp_path)
+def test_a_source_read_that_is_not_the_planned_tensor_is_refused(capture, wrong):
     weights = _placeholders({UNITS[0]})
     real = REAL[UNITS[0]]
     bad = {"shape": real[:OUTPUT_FEATURES // 2].clone(), "dtype": real.to(torch.float32),
            "meta": torch.empty(real.shape, dtype=real.dtype, device="meta")}[wrong]
-    stream = _loading_stream(state, weights, lambda _name: bad)
+    stream = _loading_stream(capture, weights, lambda _name: bad)
     stream.plan([[UNITS[0]]])
     with pytest.raises(RuntimeError, match="not the planned host tensor"):
         stream.admit(0)
@@ -271,16 +282,14 @@ def test_a_source_read_that_is_not_the_planned_tensor_is_refused(monkeypatch, tm
     stream.close()
 
 
-def test_a_placeholder_without_a_reader_is_refused(monkeypatch, tmp_path):
-    _campaign, _argv, state = stream_fixture(monkeypatch, tmp_path)
+def test_a_placeholder_without_a_reader_is_refused(capture):
     with pytest.raises(ValueError, match="require a load_unit reader"):
-        _loading_stream(state, _placeholders({UNITS[2]}), None)
+        _loading_stream(capture, _placeholders({UNITS[2]}), None)
 
 
-def test_the_reader_reserves_a_placeholders_source_bytes(monkeypatch, tmp_path):
-    _campaign, _argv, state = stream_fixture(monkeypatch, tmp_path)
+def test_the_reader_reserves_a_placeholders_source_bytes(capture):
     weights = _placeholders({UNITS[2]})
-    stream = _loading_stream(state, weights, lambda name: REAL[name].clone())
+    stream = _loading_stream(capture, weights, lambda name: REAL[name].clone())
     nbytes = REAL[UNITS[2]].numel() * REAL[UNITS[2]].element_size()
     assert stream.reader_reserve_bytes(UNITS[2]) == stream.reader_reserve_bytes(UNITS[0]) + nbytes
     stream.plan([[UNITS[2]]])
@@ -301,11 +310,11 @@ def test_placeholders_batch_as_the_host_weights_they_stand_for():
         assert cell_measurement.compatible_batches(pending, weights=mixed, batch_size=batch_size) == expected
 
 
-def test_the_preflight_lstats_on_the_io_engine_and_fails_in_name_order(monkeypatch, tmp_path):
+def test_the_preflight_lstats_on_the_io_engine_and_fails_in_name_order(monkeypatch, writable_capture):
     from prismaquant import io_engine
     from prismaquant import tessera_calibration_cache as cc
 
-    _campaign, _argv, state = stream_fixture(monkeypatch, tmp_path)
+    state = writable_capture
     manifest = json.loads(state["manifest"].read_text())
     root, entries = state["manifest"].parent, manifest["entries"]
     submitted = []
@@ -336,10 +345,6 @@ def test_the_preflight_lstats_on_the_io_engine_and_fails_in_name_order(monkeypat
     with pytest.raises(FileNotFoundError):
         preflight(entries)
 
-
-# ---------------------------------------------------------------------------
-# The stream head's weights: dense snapshots, projected placeholders
-# ---------------------------------------------------------------------------
 
 class _Runner:
     """``selected_weight_specs`` and ``snapshot_selected_weights`` over REAL."""

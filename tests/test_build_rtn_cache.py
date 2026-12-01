@@ -31,6 +31,7 @@ def test_staging_writes_use_indent2_dump_profile(tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(digests.JsonProfile, "dump", observe)
+    monkeypatch.setattr(sensitivity_probe, "_STAGED_TEMP_DIRS", [])
     monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(tmp_path))
     quant = tmp_path / "quant"
     quant.mkdir()
@@ -242,7 +243,7 @@ def test_fp8_round_fp16_subnormal_row_preserves_row_max_within_fp8_grid():
 
 
 def test_fp8_round_fp16_ordinary_row_reconstruction_contract():
-    row = torch.tensor([[_ORD_ROW]], dtype=torch.float16).reshape(1, 8)
+    row = torch.tensor([_ORD_ROW], dtype=torch.float16)
     sentry = row.clone()
 
     out = _fp8_round(row)
@@ -276,14 +277,11 @@ def test_fp8_round_fp16_ordinary_row_reconstruction_contract():
 
 
 def test_rtn_fp8_any_shape_fp16_packed_experts_stay_finite_and_row_independent():
-    rows = torch.cat(
-        [
-            torch.zeros(1, 8, dtype=torch.float16),
-            _fp16_subnormal_row(),
-            torch.tensor([[_ORD_ROW]], dtype=torch.float16).reshape(1, 8),
-        ],
-        dim=0,
-    )
+    rows = torch.cat((
+        torch.zeros(1, 8, dtype=torch.float16),
+        _fp16_subnormal_row(),
+        torch.tensor([_ORD_ROW], dtype=torch.float16),
+    ))
     experts = torch.stack([rows, rows * 0.5 + 0.125])  # (2, 3, 8)
     sentry = experts.clone()
 

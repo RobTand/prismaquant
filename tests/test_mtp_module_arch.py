@@ -22,18 +22,17 @@ These tests pin:
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 # Parameter names produced by `prismaquant/mtp_module.py::MtpModule` on the
 # two synthetic configs below, captured from the pre-move tree at HEAD
 # 97af8fa. Frozen deliberately: the point of the gate is that the body
 # moved verbatim, so these must not be regenerated from the new code.
-GOLDEN_DENSE_PARAM_NAMES = {
+COMMON_PARAM_NAMES = frozenset({
     "fc.weight",
     "layers.0.input_layernorm.weight",
-    "layers.0.mlp.down_proj.weight",
-    "layers.0.mlp.gate_proj.weight",
-    "layers.0.mlp.up_proj.weight",
     "layers.0.post_attention_layernorm.weight",
     "layers.0.self_attn.k_norm.weight",
     "layers.0.self_attn.k_proj.weight",
@@ -44,11 +43,15 @@ GOLDEN_DENSE_PARAM_NAMES = {
     "norm.weight",
     "pre_fc_norm_embedding.weight",
     "pre_fc_norm_hidden.weight",
+})
+
+GOLDEN_DENSE_PARAM_NAMES = COMMON_PARAM_NAMES | {
+    "layers.0.mlp.down_proj.weight",
+    "layers.0.mlp.gate_proj.weight",
+    "layers.0.mlp.up_proj.weight",
 }
 
-GOLDEN_MOE_PARAM_NAMES = {
-    "fc.weight",
-    "layers.0.input_layernorm.weight",
+GOLDEN_MOE_PARAM_NAMES = COMMON_PARAM_NAMES | {
     "layers.0.mlp.experts.down_proj",
     "layers.0.mlp.experts.gate_up_proj",
     "layers.0.mlp.gate.weight",
@@ -56,23 +59,11 @@ GOLDEN_MOE_PARAM_NAMES = {
     "layers.0.mlp.shared_expert.gate_proj.weight",
     "layers.0.mlp.shared_expert.up_proj.weight",
     "layers.0.mlp.shared_expert_gate.weight",
-    "layers.0.post_attention_layernorm.weight",
-    "layers.0.self_attn.k_norm.weight",
-    "layers.0.self_attn.k_proj.weight",
-    "layers.0.self_attn.o_proj.weight",
-    "layers.0.self_attn.q_norm.weight",
-    "layers.0.self_attn.q_proj.weight",
-    "layers.0.self_attn.v_proj.weight",
-    "norm.weight",
-    "pre_fc_norm_embedding.weight",
-    "pre_fc_norm_hidden.weight",
 }
 
 
-def _minimal_dense_text_config():
-    """Dense Qwen3.5/3.6 text_config — no num_experts, no num_experts_per_tok."""
-    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
-    return Qwen3_5TextConfig(
+def _minimal_text_config_kwargs():
+    return dict(
         vocab_size=128,
         hidden_size=64,
         intermediate_size=128,
@@ -97,37 +88,22 @@ def _minimal_dense_text_config():
     )
 
 
+def _minimal_dense_text_config():
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    return Qwen3_5TextConfig(**_minimal_text_config_kwargs())
+
+
 def _minimal_moe_text_config():
-    """MoE Qwen3.5/3.6 text_config — has num_experts and num_experts_per_tok."""
     from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (
         Qwen3_5MoeTextConfig,
     )
     return Qwen3_5MoeTextConfig(
-        vocab_size=128,
-        hidden_size=64,
-        intermediate_size=128,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=16,
-        max_position_embeddings=128,
-        rms_norm_eps=1e-6,
-        attention_bias=False,
-        attention_dropout=0.0,
-        attn_output_gate=True,
-        tie_word_embeddings=False,
-        layer_types=["full_attention", "full_attention"],
-        linear_num_key_heads=4,
-        linear_num_value_heads=8,
-        linear_key_head_dim=16,
-        linear_value_head_dim=16,
-        linear_conv_kernel_dim=4,
-        mtp_num_hidden_layers=1,
-        partial_rotary_factor=0.25,
         num_experts=4,
         num_experts_per_tok=2,
         moe_intermediate_size=64,
         shared_expert_intermediate_size=64,
+        **_minimal_text_config_kwargs(),
     )
 
 
@@ -359,8 +335,6 @@ def test_read_mtp_source_state_dict_strips_the_prefix(tmp_path):
     """Generic reader: keyed on `mtp_source_prefix()`, opens only the
     shards that hold MTP keys, and strips the prefix so the keys match
     `build_mtp_module()`'s layout."""
-    import json
-
     import torch
     from safetensors.torch import save_file
 
@@ -381,7 +355,6 @@ def test_read_mtp_source_state_dict_strips_the_prefix(tmp_path):
 
 
 def test_mtp_reader_skips_body_tensors_that_share_the_mtp_shard(tmp_path):
-    import json
     import torch
     from safetensors.torch import save_file
     from prismaquant.model_profiles.qwen3_5 import Qwen3_5Profile
@@ -403,8 +376,6 @@ def test_read_mtp_source_state_dict_empty_when_finetune_stripped_mtp(tmp_path):
     """Finetunes that inherit num_nextn_predict_layers but drop the
     weights must yield {} rather than raise — the probe writes an empty
     shard pickle off that signal (PR #1)."""
-    import json
-
     from prismaquant.model_profiles.qwen3_5 import Qwen3_5Profile
 
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({

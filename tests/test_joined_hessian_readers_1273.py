@@ -21,16 +21,21 @@ def _joined_fixture():
     return _joined
 
 
+@pytest.fixture(scope="module")
+def joined(tmp_path_factory):
+    return _joined_fixture()(tmp_path_factory.mktemp("joined-hessian"))
+
+
 def _bind(path, payload):
     raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
     path.write_bytes(raw)
     return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def test_admission_accepts_two_content_equal_captures(tmp_path):
+def test_admission_accepts_two_content_equal_captures(joined):
     from prismaquant.joint_catalog_extension import admitted_hessian_capture_seals
 
-    costs, references, panel, overlay = _joined_fixture()(tmp_path)
+    costs, references, panel, overlay = joined
     admitted = admitted_hessian_capture_seals(costs, references=references)
     # Only the mapped non-primary seal is admitted; panel rows pass against
     # the provenance by equality, so the primary needs no admission.
@@ -38,11 +43,11 @@ def test_admission_accepts_two_content_equal_captures(tmp_path):
     assert panel["capture_sha256"] not in admitted
 
 
-def test_admission_admits_nothing_on_a_single_seal_table(tmp_path):
+def test_admission_admits_nothing_on_a_single_seal_table(joined):
     from prismaquant.joint_catalog_extension import admitted_hessian_capture_seals
     from tests.test_hessian_identity_content_equal import ADDED_FMT  # noqa
 
-    costs, references, panel, _overlay = _joined_fixture()(tmp_path)
+    costs, _references, _panel, _overlay = joined
     single = {name: {fmt: row for fmt, row in rows.items() if fmt != ADDED_FMT}
               for name, rows in costs.items()}
     assert admitted_hessian_capture_seals(single) == frozenset()
@@ -51,7 +56,7 @@ def test_admission_admits_nothing_on_a_single_seal_table(tmp_path):
 def test_admission_refuses_mixed_content(tmp_path):
     import torch
     from prismaquant.joint_catalog_extension import admitted_hessian_capture_seals
-    from tests.test_hessian_identity_content_equal import ADDED_FMT, UNITS  # noqa
+    from tests.test_hessian_identity_content_equal import UNITS  # noqa
 
     shared_h = torch.eye(2) * 3
     costs, references, _panel, _overlay = _joined_fixture()(
@@ -60,15 +65,10 @@ def test_admission_refuses_mixed_content(tmp_path):
         admitted_hessian_capture_seals(costs, references=references)
 
 
-def _aura_hessian_cases():
-    from prismaquant import tessera_joint_aura as aura
+def test_aura_verifier_admits_overlay_seal(joined):
+    from prismaquant.tessera_joint_aura import _verify_measured_hessian_identity as verify
 
-    return aura._verify_measured_hessian_identity
-
-
-def test_aura_verifier_admits_overlay_seal(tmp_path):
-    verify = _aura_hessian_cases()
-    costs, references, panel, overlay = _joined_fixture()(tmp_path)
+    costs, references, panel, _overlay = joined
     from prismaquant.joint_catalog_extension import admitted_hessian_capture_seals
 
     from tests.test_hessian_identity_content_equal import ADDED_FMT, UNITS  # noqa
@@ -86,7 +86,7 @@ def test_aura_verifier_admits_overlay_seal(tmp_path):
 def test_aura_verifier_refuses_mixed_content_with_original_text(tmp_path):
     import torch
 
-    verify = _aura_hessian_cases()
+    from prismaquant.tessera_joint_aura import _verify_measured_hessian_identity as verify
     from tests.test_hessian_identity_content_equal import ADDED_FMT, UNITS  # noqa
 
     shared_h = torch.eye(2) * 3
@@ -102,7 +102,8 @@ def test_aura_verifier_refuses_mixed_content_with_original_text(tmp_path):
 
 
 def test_aura_verifier_refuses_single_seal_mismatch_with_original_text():
-    verify = _aura_hessian_cases()
+    from prismaquant.tessera_joint_aura import _verify_measured_hessian_identity as verify
+
     row = {"hessian_identity": {
         "applied": False, "supplied": True, "capture_sha256": "0" * 64,
         "text_sha256": "1" * 64, "fit_ids_sha256": "2" * 64, "fit_tokens": 8}}
@@ -135,8 +136,6 @@ def _workspaces(tmp_path, units, *, override=None):
 
 
 def test_aura_accepts_joined_table_end_to_end(tmp_path):
-    import pickle
-
     from prismaquant import tessera_joint_aura as bridge
     from tests.test_tessera_joint_aura import bind, fixture
 
@@ -158,7 +157,6 @@ def test_aura_accepts_joined_table_end_to_end(tmp_path):
 
 
 def test_aura_refuses_mixed_content_end_to_end_with_original_text(tmp_path):
-    import pickle
     import torch
 
     from prismaquant import tessera_joint_aura as bridge

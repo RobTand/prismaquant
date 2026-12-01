@@ -62,7 +62,7 @@ TRIPLE = {"text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64,
 
 def _route(format_name: str):
     family, rung = parse_tessera_format_name(format_name)
-    return tessera_serving_route(family, tessera_wire_recipe(family, rung), rung)
+    return tessera_serving_route(family, rung=rung)
 
 
 @pytest.fixture
@@ -111,9 +111,10 @@ def test_the_two_predicates_coincide_over_the_whole_registry_today():
 def test_the_live_routes_are_unchanged_by_the_derivation():
     assert route_static_activation_contract(_route(W4A4)) is not None
     assert route_static_activation_contract(_route(W8A8)) is None
-    assert route_static_activation_contract(_route(A16)) is None
+    route = _route(A16)
+    assert route_static_activation_contract(route) is None
     # A16's route names no A-side row at all; the accessor must not go looking.
-    assert _route(A16).activation_source_format is None
+    assert route.activation_source_format is None
 
 
 def test_the_accessor_reads_the_row_the_route_names():
@@ -248,39 +249,41 @@ def test_the_resume_guard_follows_the_contract(fp8_gains_a_static_contract):
         dataclasses.replace(anchor, input_global_scale=71.68), {"m.up": 71.68})
 
 
-def _assignment(tmp_path, format_name):
+@pytest.fixture(scope="module")
+def assignment(tmp_path_factory):
     """The minimal weights-only allocation the export gate will read."""
-    path = tmp_path / "layer_config.json"
+    path = tmp_path_factory.mktemp("assignment") / "layer_config.json"
     path.write_text(json.dumps({
         UNIT: {"data_type": "tessera", "bits": 4,
-               "tessera_format": format_name},
+               "tessera_format": W8A8},
         "__prismaquant__": {
             "tessera_hessian": {"supplied": False, **TRIPLE}},
     }))
+    path.chmod(0o444)
     return path
 
 
 def test_the_export_gate_follows_the_contract_not_the_name(
-        tmp_path, fp8_gains_a_static_contract):
+        assignment, fp8_gains_a_static_contract):
     """Otherwise the export ships a unit whose static A-side scale nothing
     bound -- the failure #205 was opened to close, at a different name."""
     from prismaquant import tessera_export_lane as export
 
     with pytest.raises(export.TesseraExportLaneError,
                        match="static activation contract.*--input-scales"):
-        export.require_priced_export_inputs(_assignment(tmp_path, W8A8))
+        export.require_priced_export_inputs(assignment)
 
 
-def test_the_export_gate_still_ignores_a_route_with_no_contract(tmp_path):
+def test_the_export_gate_still_ignores_a_route_with_no_contract(assignment):
     """No fixture: FP8_E4M3 has no contract, so the E4M3 rung needs no file."""
     from prismaquant import tessera_export_lane as export
 
-    report = export.require_priced_export_inputs(_assignment(tmp_path, W8A8))
+    report = export.require_priced_export_inputs(assignment)
     assert report["input_scales_required"] is False
     assert report["static_activation_contract_units"] == 0
 
 
-def test_the_export_gate_does_not_import_the_tessera_package(tmp_path):
+def test_the_export_gate_does_not_import_the_tessera_package(assignment, monkeypatch):
     """``tessera_export_lane`` gates without importing ``tessera`` (its own
     module docstring), so the gate must not reach ``synthesize_tessera_spec``.
 
@@ -288,22 +291,15 @@ def test_the_export_gate_does_not_import_the_tessera_package(tmp_path):
     (``NVFP4``/``FP8_E4M3``) and never a synthesized Tessera spec, which is
     why the export lane uses it rather than ``fr.get_format(<rung>)``.
     """
-    import prismaquant.tessera_render as tr
-
     def _must_not_synthesize(*a, **k):
         raise AssertionError(
             "the export gate reached synthesize_tessera_spec; that pulls the "
             "tessera package into a preflight built not to need it")
 
-    original = tr.synthesize_tessera_spec
-    tr.synthesize_tessera_spec = _must_not_synthesize
-    try:
-        from prismaquant import tessera_export_lane as export
+    monkeypatch.setattr(tessera_render, "synthesize_tessera_spec", _must_not_synthesize)
+    from prismaquant import tessera_export_lane as export
 
-        report = export.require_priced_export_inputs(_assignment(tmp_path, W8A8))
-    finally:
-        tr.synthesize_tessera_spec = original
-    assert report["static_activation_contract_units"] == 0
+    assert export.require_priced_export_inputs(assignment)["static_activation_contract_units"] == 0
 
 
 from priced_model_screen import priced_model_screen  # noqa: F401  (module-scoped model screen)

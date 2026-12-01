@@ -11,8 +11,11 @@ import weakref
 import pytest
 
 from prismaquant.joint_cost_quantum import quantum_runtime_execution
-from prismaquant.tessera_publication import PublicationError, PublicationJob
-from test_stageb_publication_backend_1775 import engine, _pool_publisher, _stage, WAIT
+from prismaquant.io_engine import IOEngine
+from prismaquant.joint_checkpoint_publication import CheckpointPublicationLedger
+from prismaquant.tessera_publication import BoundedPublisher, PublicationError, PublicationJob
+
+WAIT = 10
 
 
 def _expected_unit_bytes(state):
@@ -91,9 +94,7 @@ def test_publication_geometry_refuses_slots_at_the_fixed_encoding_bound():
     assert windows == [{"names": ["unit"]}]
 
 
-def test_single_slot_limit_serializes_without_unbounded_job_credit(engine, tmp_path):
-    from prismaquant.joint_checkpoint_publication import CheckpointPublicationLedger
-
+def test_single_slot_limit_serializes_without_unbounded_job_credit(tmp_path):
     durable = set()
     ledger = CheckpointPublicationLedger(
         checkpoint_writer=aura_checkpoint_journal.UnitCheckpointWriter(tmp_path, "a" * 64),
@@ -111,8 +112,11 @@ def test_single_slot_limit_serializes_without_unbounded_job_credit(engine, tmp_p
         ledger.close()
 
 
-def test_cancel_keeps_running_charge_and_drops_unstarted_payload(engine):
-    publisher = _pool_publisher(engine, budget=16, jobs=3)
+def test_cancel_keeps_running_charge_and_drops_unstarted_payload():
+    engine = IOEngine()
+    engine.width = 1
+    publisher = BoundedPublisher(budget_bytes=16, max_jobs=3, submit_task=engine.submit,
+                                 name="stage-b-checkpoint-publication")
     started, release = threading.Event(), threading.Event()
     writes = []
 
@@ -131,9 +135,11 @@ def test_cancel_keeps_running_charge_and_drops_unstarted_payload(engine):
         writes.append("tail")
 
     try:
-        _stage(publisher, "first", first, charge=8)
+        publisher.reserve(8)
+        publisher.submit(PublicationJob("first", 8, first))
         assert started.wait(WAIT)
-        _stage(publisher, "tail", second, charge=8)
+        publisher.reserve(8)
+        publisher.submit(PublicationJob("tail", 8, second))
         del tail, second
         assert publisher.cancel_pending() == ["tail"]
         assert reference() is None, "cancel returned credit with tail payload held"
@@ -151,7 +157,11 @@ def test_cancel_keeps_running_charge_and_drops_unstarted_payload(engine):
         assert engine.submit(lambda: "reader").result(timeout=WAIT) == "reader"
     finally:
         release.set()
-        publisher.close()
+        try:
+            publisher.close()
+        finally:
+            if engine._pool is not None:
+                engine._pool.shutdown(wait=True)
 
 
 def test_snapshot_graph_refuses_unbounded_or_custom_reducers():
@@ -170,8 +180,6 @@ def test_snapshot_graph_refuses_unbounded_or_custom_reducers():
 
 def test_ledger_refuses_tensor_state_before_deferred_publication(tmp_path):
     import torch
-    from prismaquant.joint_checkpoint_publication import CheckpointPublicationLedger
-
     source = {"tensor": torch.arange(8, dtype=torch.float32)}
     completed = set()
     ledger = CheckpointPublicationLedger(
@@ -206,9 +214,6 @@ def test_construction_bound_refuses_large_shape_before_copying():
 
 
 def test_ledger_reserves_before_snapshot_and_never_borrows_nested_graph(monkeypatch, tmp_path):
-    import prismaquant.aura_cost as aura
-    from prismaquant.joint_checkpoint_publication import CheckpointPublicationLedger
-
     entered, release = threading.Event(), threading.Event()
     consumer = threading.get_ident()
     writers = []
@@ -265,9 +270,6 @@ def test_ledger_reserves_before_snapshot_and_never_borrows_nested_graph(monkeypa
 
 
 def test_encoder_owns_snapshot_before_source_mutates(monkeypatch, tmp_path):
-    import prismaquant.aura_cost as aura
-    from prismaquant.joint_checkpoint_publication import CheckpointPublicationLedger
-
     entered, release = threading.Event(), threading.Event()
     source = {"nested": {"components": [1.0, 2.0]}}
     encode = aura_checkpoint_journal.UnitCheckpointWriter.publish
@@ -304,9 +306,6 @@ def test_encoder_owns_snapshot_before_source_mutates(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("cycle", [False, True])
 def test_owned_encoder_preserves_builtin_alias_bytes(tmp_path, cycle):
-    import prismaquant.aura_cost as aura
-    from prismaquant.joint_checkpoint_publication import CheckpointPublicationLedger
-
     shared = [1.0, 2.0]
     state: dict[str, object] = {"first": shared, "second": shared}
     if cycle:
@@ -328,8 +327,6 @@ def test_owned_encoder_preserves_builtin_alias_bytes(tmp_path, cycle):
 
 
 def test_third_checkpoint_window_publishes_the_held_prefix_before_resumed_windows(monkeypatch, tmp_path):
-    from prismaquant.joint_checkpoint_publication import CheckpointPublicationLedger
-
     entered, release = threading.Event(), threading.Event()
     publish = aura_checkpoint_journal.UnitCheckpointWriter.publish
 
@@ -374,9 +371,6 @@ def test_third_checkpoint_window_publishes_the_held_prefix_before_resumed_window
 
 
 def test_encoder_failure_is_not_a_durable_ack(monkeypatch, tmp_path):
-    import prismaquant.aura_cost as aura
-    from prismaquant.joint_checkpoint_publication import CheckpointPublicationLedger
-
     def fail_encode(writer, **kwargs):
         raise OSError("injected encoder-stage failure")
 

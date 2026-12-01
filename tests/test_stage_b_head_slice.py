@@ -24,6 +24,13 @@ for _entry in (ROOT, ROOT / "tests", ROOT / "tools"):
     if str(_entry) not in sys.path:
         sys.path.insert(0, str(_entry))
 
+from tests.campaign_sample_fixtures import fixture
+from prismaquant.joint_adjoint_checkpoints import exact_entry_record, write_adjoint_checkpoint
+from prismaquant.joint_layer_quanta import (
+    ADJOINT_CAPTURE_SCHEMA, adjoint_binding_fields, bind_adjoint_slice, bind_quantum_executable,
+    build_quantum_executable_manifest, seal_manifest_bytes,
+)
+from prismaquant.perturbed_x_cache import write_exact_activation_cache_entry
 from prismaquant.joint_stage_b_head import (  # noqa: E402
     HEAD_SLICE_SCHEMA,
     HeadSliceRefused,
@@ -72,8 +79,6 @@ def _calibration(root):
 
 def _campaign(tmp_path):
     """The fixture campaign, prepared: plan, completion, PWC and calibration."""
-    from test_tessera_joint_aura import fixture
-
     from prismaquant.aura_provenance import producer_package_sha256 as _aura_source_sha256
     from prismaquant.calibration_data import load_calibration_input
     from prismaquant.production_weight_cache import ProductionWeightCache
@@ -319,9 +324,169 @@ def test_head_reports_the_walks_cumulative_units_once(tmp_path, capsys):
 # --------------------------------------------------------------------------
 
 
-def _head_binding(record, *, layer=2, prepared_sha256=None):
-    from test_quantum_executable_readset import RENDER_PREREQ
+N_PROBES = 2
+N_BATCHES = 3
+PREFETCH_BATCHES = 2
+STRIDED = [2, 4]
+SESSION = {"generation": "fixture-gen-862",
+           "run_identity_sha256": "cd" * 32}
+CALIB = {"path": "/fixture/calib/tokens.pt", "bytes": 512,
+         "sha256": "9" * 64}
+RENDER_PREREQ = {"scope": "pb732", "production_pkl_sha256": "8" * 64,
+                 "unit_roster_sha256": "7" * 64}
 
+
+def _layers():
+    return [0, 1, 2, 3]
+
+
+def _tiny_parent():
+    entries = [{"path": "/fixture/model/shard-h.pt", "offset": 0,
+                "bytes": 100, "sha256": None}]
+    phases = [{"name": "head", "bytes": 100, "cumulative_bytes": 100}]
+    total = 100
+    for layer in _layers():
+        entries.append({"path": f"/fixture/model/shard-l{layer}.pt",
+                        "offset": 0, "bytes": 200, "sha256": None})
+        total += 200
+        phases.append({"name": f"layer-{layer}", "bytes": 200,
+                       "cumulative_bytes": total})
+    return {"schema": "prismaquant.prismabuild.data_manifest.v1",
+            "mount_prefix": "/mnt/shared",
+            "entries": entries, "entry_count": len(entries),
+            "total_bytes": total,
+            "annotations": {
+                "campaign_scope": {"fixture": "exec-862"},
+                "layers": _layers(),
+                "phases": phases}}
+
+
+def _tiny_records(tmp_path):
+    """Actual layer_quanta records (with identity/chunks/read_set)."""
+    from prismaquant.joint_layer_quanta import layer_quanta as _produce
+    parent = _tiny_parent()
+    prepared = {"formats_by_qname": {
+        f"model.layers.{layer}.mlp.gate_proj": {} for layer in _layers()}}
+    out = _produce(
+        {"model": "/fixture/model", "output_root": str(tmp_path / "run"),
+         "distributed_campaign": {}},
+        prepared, parent, chunk_target_bytes=200, stride=2,
+        output_root=str(tmp_path / "run"),
+        plan_path=str(tmp_path / "plan.json"),
+        plan_sha256="0" * 64, prepared_path=str(tmp_path / "prep.json"),
+        prepared_sha256="1" * 64, parent_manifest_sha256="2" * 64,
+        window_partition={"windows_by_layer": {str(n): 2 for n in _layers()}},
+        ram_window_gib=160, max_resident_consumers=2)
+    return out["records"], parent
+
+
+def _write_boundary(space, boundary, batch):
+    ref = write_exact_activation_cache_entry(
+        space / "entries",
+        f"boundary-{batch}-{boundary}-at-{boundary}",
+        torch.zeros(2, 4),
+        identity={"session": dict(SESSION),
+                  "slot": f"boundary-{batch}-{boundary}", "kind": "boundary",
+                  "coordinates": {"batch": batch, "boundary": boundary,
+                                  "probe": None}},
+        max_tensor_bytes=1 << 20, max_file_bytes=1 << 20)
+    return exact_entry_record(ref)
+
+
+def _tiny_receipt(tmp_path, campaign):
+    space = tmp_path / "adjoint"
+    (space / "entries").mkdir(parents=True, exist_ok=True)
+    boundary_entries = {}
+    for boundary in (1, 2, 3):
+        boundary_entries[str(boundary)] = [
+            _write_boundary(space, boundary, batch)
+            for batch in range(N_BATCHES)]
+    checkpoints = []
+    for boundary in STRIDED:
+        checkpoints.append(write_adjoint_checkpoint(
+            space, boundary=boundary,
+            session={"generation": SESSION["generation"],
+                     "kind": "adjoint_checkpoint",
+                     "run_identity_sha256": SESSION["run_identity_sha256"]},
+            cotangents={(p, b): torch.zeros(2, 4) for p in range(N_PROBES)
+                        for b in range(N_BATCHES)},
+            shared_adjoint={(p, b): {"scale": 1.0} for p in range(N_PROBES)
+                            for b in range(N_BATCHES)},
+            shared_pass={b: {"mask": [0, 1]} for b in range(N_BATCHES)}))
+    return {
+        "schema": ADJOINT_CAPTURE_SCHEMA,
+        "run_identity": {"plan_sha256": campaign["plan_sha256"],
+                         "prepared_sha256": campaign["prepared_sha256"],
+                         "campaign_scope": campaign["campaign_scope"]},
+        "stride": {"value": 2, "source": None, "boundaries": sorted(STRIDED, reverse=True),
+                   "max_chain_layers": 1},
+        "boundary_storage": {
+            "session": dict(SESSION),
+            "policy": {"prefetch_batches": PREFETCH_BATCHES},
+            "directory": str(space / "entries")},
+        "boundary_entries": boundary_entries,
+        "checkpoints": checkpoints,
+        "status": "complete",
+    }
+
+
+def _bind_slice(record, receipt, slice_dir, checkpoints=STRIDED):
+    """Re-seal ``record`` bound to its stage-A slice (PQ #993).
+
+    The slice file lands under ``slice_dir`` as its canonical bytes, where
+    the dispatcher's slice gate reads it.
+    """
+    from prismaquant.joint_adjoint_slices import write_adjoint_slice
+    from prismaquant.joint_layer_quanta import canonical_sha256
+    campaign = record["campaign"]
+    adjoint_slice, digest = bind_adjoint_slice(
+        receipt, record["layer"], plan_sha256=campaign["plan_sha256"],
+        prepared_sha256=campaign["prepared_sha256"],
+        scope=campaign["campaign_scope"], checkpoints=checkpoints)
+    slice_path = Path(slice_dir) / f"{record['quantum_id']}.json"
+    write_adjoint_slice(slice_path, adjoint_slice, layer=record["layer"])
+    adjoint = {key: value for key, value in record["adjoint"].items()
+               if key != "receipt_sha256"}
+    adjoint.update(adjoint_binding_fields(adjoint_slice, slice_path=str(slice_path)))
+    record = dict(record, adjoint=adjoint)
+    body = {k: v for k, v in record.items() if k != "identity_sha256"}
+    record["identity_sha256"] = canonical_sha256(body, where="fixture")
+    return record, digest
+
+
+def _layer2(tmp_path):
+    """Layer 2: checkpoint 4, chain [3], two replay windows."""
+    records, parent = _tiny_records(tmp_path)
+    record = next(r for r in records if r["layer"] == 2)
+    assert record["adjoint"]["checkpoint_boundary"] == 4
+    assert record["adjoint"]["chain_layers"] == [3]
+    receipt = _tiny_receipt(tmp_path, record["campaign"])
+    return record, receipt, parent
+
+
+@pytest.fixture(scope="module")
+def bound_readset(tmp_path_factory):
+    """Record bound to its receipt with resealed identity, plus manifest."""
+    tmp_path = tmp_path_factory.mktemp("head-readset")
+    root = "/mnt/shared/run"
+    record, receipt, parent = _layer2(tmp_path)
+    record, _ = _bind_slice(record, receipt, tmp_path / "adjoint-slices")
+    manifest = build_quantum_executable_manifest(
+        record, receipt, parent, strided_boundaries=STRIDED,
+        n_probes=N_PROBES, calib=dict(CALIB),
+        render_prerequisite=dict(RENDER_PREREQ))
+    wire_sha = hashlib.sha256(seal_manifest_bytes(manifest)).hexdigest()
+    kwargs = dict(
+        manifest=manifest,
+        manifest_path=f"{root}/layer-quanta/adjoint/bound-readsets/"
+                      "layer-002.executable.json.gz",
+        manifest_sha256=wire_sha, output_root=root,
+        strided_boundaries=STRIDED, n_probes=N_PROBES,
+        calib=dict(CALIB), render_prerequisite=dict(RENDER_PREREQ))
+    return record, receipt, parent, kwargs
+
+
+def _head_binding(record, *, layer=2, prepared_sha256=None):
     root = "/mnt/shared/run/layer-quanta/head-slices"
     return {"path": f"{root}/layer-{layer:03d}.json", "sha256": "a" * 64,
             "bytes": 900, "schema": HEAD_SLICE_SCHEMA,
@@ -334,14 +499,9 @@ def _head_binding(record, *, layer=2, prepared_sha256=None):
                  "sha256": RENDER_PREREQ["production_pkl_sha256"], "bytes": 5000}]}
 
 
-def _bound_pair(tmp_path):
-    from test_quantum_executable_readset import (
-        CALIB, N_PROBES, RENDER_PREREQ, STRIDED, _bound_inputs)
-    from prismaquant.joint_layer_quanta import (
-        bind_quantum_executable, build_quantum_executable_manifest,
-        seal_manifest_bytes)
-
-    record, receipt, parent, kwargs = _bound_inputs(tmp_path)
+@pytest.fixture(scope="module")
+def bound_pair(bound_readset):
+    record, receipt, parent, kwargs = bound_readset
     plain = bind_quantum_executable(record, receipt, parent, **kwargs)
     head = _head_binding(record)
     manifest = build_quantum_executable_manifest(
@@ -354,8 +514,8 @@ def _bound_pair(tmp_path):
     return plain, sliced, kwargs["manifest"], manifest, head
 
 
-def test_record_differs_only_in_fields_that_name_the_slice(tmp_path):
-    plain, sliced, _, _, head = _bound_pair(tmp_path)
+def test_record_differs_only_in_fields_that_name_the_slice(bound_pair):
+    plain, sliced, _, _, head = bound_pair
     changed = {key for key in set(plain) | set(sliced) if plain.get(key) != sliced.get(key)}
     assert changed == {"executable_readset", "identity_sha256"}
     old, new = plain["executable_readset"], sliced["executable_readset"]
@@ -371,8 +531,8 @@ def test_record_differs_only_in_fields_that_name_the_slice(tmp_path):
     assert new["phases"] == old["phases"]
 
 
-def test_head_phase_declares_the_slice_and_its_files(tmp_path):
-    _, _, plain_manifest, manifest, head = _bound_pair(tmp_path)
+def test_head_phase_declares_the_slice_and_its_files(bound_pair):
+    _, _, plain_manifest, manifest, head = bound_pair
     phase = manifest["read_plan"]["phases"][0]
     assert phase["name"] == "head"
     paths = [manifest["entries"][i]["path"] for i in phase["entry_indices"]]
@@ -398,12 +558,8 @@ def test_head_phase_declares_the_slice_and_its_files(tmp_path):
      "unknown or repeated"),
     (lambda head: head.update(schema="other"), "foreign schema"),
 ])
-def test_manifest_refuses_a_foreign_head_binding(tmp_path, mutation, message):
-    from test_quantum_executable_readset import (
-        CALIB, N_PROBES, RENDER_PREREQ, STRIDED, _bound_inputs)
-    from prismaquant.joint_layer_quanta import build_quantum_executable_manifest
-
-    record, receipt, parent, _ = _bound_inputs(tmp_path)
+def test_manifest_refuses_a_foreign_head_binding(bound_readset, mutation, message):
+    record, receipt, parent, _ = bound_readset
     head = _head_binding(record)
     mutation(head)
     with pytest.raises(ValueError, match=message):

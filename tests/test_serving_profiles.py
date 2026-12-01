@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import prismaquant.native_render_codec as _native_render_codec
-
 import dataclasses
 
 import pytest
@@ -501,6 +499,7 @@ def test_compressed_tensors_lane_declaration_matches_exporter_behaviour():
     can never silently diverge from what the exporter really does."""
     import torch
 
+    from prismaquant import native_render_codec
     from prismaquant.native_render_levers import NativeRenderLevers
     from prismaquant.source_format_contracts import PASSTHROUGH_SOURCE_REQUIREMENTS
     import prismaquant.export_native_compressed as enc
@@ -551,13 +550,13 @@ def test_compressed_tensors_lane_declaration_matches_exporter_behaviour():
             # a passthrough is NEVER quantized by the weight codec.
             if fmt not in emittable:
                 with pytest.raises(ValueError):
-                    _native_render_codec.quantize_2d(w, fmt, levers=recipe)
+                    native_render_codec.quantize_2d(w, fmt, levers=recipe)
             continue
         if fmt in emittable:
-            assert _native_render_codec.quantize_2d(w, fmt, levers=recipe), fmt
+            assert native_render_codec.quantize_2d(w, fmt, levers=recipe), fmt
         else:
             with pytest.raises(ValueError):
-                _native_render_codec.quantize_2d(w, fmt, levers=recipe)
+                native_render_codec.quantize_2d(w, fmt, levers=recipe)
 
 
 def test_gguf_lane_declaration_matches_the_exporters_own_gate():
@@ -746,14 +745,13 @@ def test_the_serve_dispatch_table_help_does_not_name_a_path_that_is_gone():
     """
     from pathlib import Path
 
-    import prismaquant.allocator as allocator_module
     from prismaquant.serve_dispatch_table import example_table_path
 
     assert example_table_path() is None
-    root = Path(allocator_module.__file__).parent
-    assert not (root / "serve_dispatch_tables").exists()
+    allocator = Path(__file__).resolve().parents[1] / "prismaquant/allocator.py"
+    assert not (allocator.parent / "serve_dispatch_tables").exists()
 
-    source = (root / "allocator.py").read_text()
+    source = allocator.read_text()
     marker = '"--serve-dispatch-table"'
     start = source.index(marker)
     end = source.index('ap.add_argument("--serve-workload-mix"', start)

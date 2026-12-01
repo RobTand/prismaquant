@@ -15,7 +15,7 @@ import pytest
 
 from prismaquant import tessera_joint_aura
 from prismaquant.cost_stage_checkpoint import canonical_json_sha256, write_unit
-from test_tessera_joint_aura import bind, fixture
+from tests.campaign_sample_fixtures import bind, fixture
 
 
 def test_the_loader_parses_the_checkpoint_with_the_interned_reader(tmp_path, monkeypatch):
@@ -33,7 +33,7 @@ def test_the_loader_parses_the_checkpoint_with_the_interned_reader(tmp_path, mon
     assert set(data.formats_by_qname) == set(names)
 
 
-def _rewritten_checkpoint(tmp_path, config, edit):
+def _rewritten_checkpoint(config, edit):
     path = Path(config["merged_checkpoint"]["path"])
     manifest = json.loads(path.read_text())
     identity = manifest["identity"]
@@ -49,14 +49,14 @@ def _rewritten_checkpoint(tmp_path, config, edit):
     # Rebind the file's own SHA, so the refusal under test is the SEAL and not
     # the artifact check that would otherwise fire first.
     config["merged_checkpoint"] = bind(path)
-    return name, manifest, identity
+    return manifest, identity
 
 
 @pytest.mark.parametrize("edit", ["menu", "scale", "hessian"])
 def test_a_rewritten_identity_value_refuses_at_the_recomputed_seal(tmp_path, edit):
     config, _names, _fmt, _payload, _states = fixture(tmp_path)
     stale = json.loads(Path(config["merged_checkpoint"]["path"]).read_text())["identity_sha256"]
-    _name, manifest, identity = _rewritten_checkpoint(tmp_path, config, edit)
+    manifest, identity = _rewritten_checkpoint(config, edit)
     assert manifest["identity_sha256"] == stale, "the recorded seal was not the one under test"
     assert canonical_json_sha256(identity, where="fixture") != stale, "the edit changed nothing"
     with pytest.raises(ValueError, match="checkpoint seal"):

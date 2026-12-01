@@ -21,8 +21,6 @@ Three properties pin the fix:
 
 from __future__ import annotations
 
-import pytest
-
 from prismaquant import tessera_joint_aura
 
 
@@ -118,9 +116,9 @@ def test_every_unit_commitment_reaches_the_reclaim(monkeypatch, tmp_path):
     monkeypatch.setattr(
         tessera_joint_aura, "_reclaim_head_walk_allocator",
         lambda device, **_: calls.append(device), raising=True)
-    from tests.test_tessera_joint_aura import fixture
+    from tests.campaign_sample_fixtures import fixture
 
-    config, names, _fmt, _payload, _states = fixture(tmp_path)
+    config, *_ = fixture(tmp_path)
     result = tessera_joint_aura.load_measured_anchor_input(
         config, verify_payloads=False, progress_phase=None)
     assert len(result.cells) >= 2

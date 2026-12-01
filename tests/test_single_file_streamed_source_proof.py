@@ -10,33 +10,37 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import save
 
 from prismaquant import streamed_model_identity as cost_streaming_identity
 from prismaquant import tessera_calibration_cache as cc
 from prismaquant.digests import canonical_json_sha256
 
 
+_TENSOR_NAMES = ("lm_head.weight", "model.layers.0.proj.weight", "model.mtp.layers.0.proj.weight")
+
+
+@pytest.fixture(scope="module")
+def single_file_bytes():
+    return save({name: torch.ones(2, 2, dtype=torch.bfloat16) for name in _TENSOR_NAMES},
+                metadata={"fixture": "single"})
+
+
 @pytest.fixture
-def single_file_source_checkpoint(tmp_path, monkeypatch):
-    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
+def single_file_source_checkpoint(tmp_path, single_file_bytes):
     root = tmp_path / "source"
     root.mkdir()
     (root / "config.json").write_text("{}")
-    tensors = {
-        "lm_head.weight": torch.ones(2, 2, dtype=torch.bfloat16),
-        "model.layers.0.proj.weight": torch.ones(2, 2, dtype=torch.bfloat16),
-        "model.mtp.layers.0.proj.weight": torch.ones(2, 2, dtype=torch.bfloat16),
-    }
-    save_file(tensors, str(root / "model.safetensors"), metadata={"fixture": "single"})
-    complete_map = dict.fromkeys(sorted(tensors), "model.safetensors")
+    shard = root / "model.safetensors"
+    shard.write_bytes(single_file_bytes)
+    complete_map = dict.fromkeys(_TENSOR_NAMES, shard.name)
     # The live decoder intentionally omits the auxiliary MTP namespace.
-    live_map = {name: name for name in tensors if ".mtp." not in name}
+    live_map = {name: name for name in _TENSOR_NAMES if ".mtp." not in name}
     runner = SimpleNamespace(
         model=SimpleNamespace(config=SimpleNamespace(to_dict=lambda: {"model_type": "fixture"})),
         context=SimpleNamespace(
             weight_ckpt=live_map,
-            weight_shard=dict.fromkeys(live_map, root / "model.safetensors"),
+            weight_shard=dict.fromkeys(live_map, shard),
         ),
     )
     return root, runner, complete_map
@@ -122,7 +126,7 @@ def test_resealed_single_file_map_tampering_is_refused(
 ):
     root, runner, expected = single_file_source_checkpoint
     cache, _ = _build_single_file_proof_fixture(root, runner, tmp_path)
-    mapping = copy.deepcopy(expected)
+    mapping = expected.copy()
     if tamper == "omit_auxiliary":
         mapping.pop("model.mtp.layers.0.proj.weight")
     elif tamper == "wrong_shard":

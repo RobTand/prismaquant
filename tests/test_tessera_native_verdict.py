@@ -11,16 +11,21 @@ from prismaquant.tessera_formats import get_tessera_family
 from tests.tessera_metadata_fixture import install_metadata
 
 
-@pytest.fixture
-def reference(monkeypatch):
-    payload = json.loads(runtime.installed_runtime_snapshot().raw)
-    row = next(cell for cell in payload["lane_eligibility"]["cells"]
+@pytest.fixture(scope="module")
+def installed_reference():
+    raw = runtime.installed_runtime_snapshot().raw
+    row = next(cell for cell in json.loads(raw)["lane_eligibility"]["cells"]
                if cell["family"] == "TESSERA_E2M1_K2" and cell["structure"] == "dense")
-    context = ServingContext(
+    return raw, ServingContext(
         platform=row["platform"], structure=row["structure"], residency="resident",
         runtime_image=row["runtime"]["image"], execution_mode="eager")
-    snapshot = install_metadata(monkeypatch, payload)
-    return payload, snapshot, context
+
+
+@pytest.fixture
+def reference(monkeypatch, installed_reference):
+    raw, context = installed_reference
+    payload = json.loads(raw)
+    return payload, install_metadata(monkeypatch, payload), context
 
 
 @pytest.mark.parametrize("dev_pin", [False, True])

@@ -48,6 +48,7 @@ from prismaquant.stage_a_chain_seed import (
     tensor_payload_sha256,
 )
 from prismaquant.stage_a_head import STAGE_A_HEAD_SCHEMA
+from tests.campaign_sample_fixtures import bind as _bind, fixture, sha as _sha
 
 from test_joint_cost_quantum_runtime import _boundary_policy, _execution
 from test_layer_major_boundary_capture import draw
@@ -71,14 +72,6 @@ def _offline_tier_policy():
     deactivate_staged_tier_policy_for_tests()
 
 
-def _sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-
-
-def _bind(path):
-    return {"path": str(path), "sha256": _sha(path)}
-
-
 def _calibration(root):
     """The chain tests' draw as a pinned calibration file."""
     from safetensors.torch import save_file
@@ -97,11 +90,8 @@ def _calibration(root):
 
 def _campaign(tmp_path, *, implementation):
     """The Tessera fixture campaign, prepared under ``PLAN`` by ``implementation``."""
-    from test_tessera_joint_aura import fixture
-
     from prismaquant.calibration_data import load_calibration_input
     from prismaquant.tessera_joint_aura import load_measured_anchor_input
-
     inputs, names, _, payload, _ = fixture(tmp_path)
     calib_path = _calibration(tmp_path)
     _, calibration = load_calibration_input(
@@ -449,7 +439,6 @@ def _capsule(base, monkeypatch, *, frontier, identity, record):
     """R9's forward pass, contained after ``frontier``, frozen into a capsule
     that publishes ``identity`` and names its campaign ``record``."""
     from prismaquant import joint_forward_resume as recovery_mod
-    from test_joint_forward_resume import _bound
     from produced_native_fixtures import recovery_publication, selected_publications
 
     base.mkdir(parents=True, exist_ok=True)
@@ -473,7 +462,7 @@ def _capsule(base, monkeypatch, *, frontier, identity, record):
         specification, selected_publications(monkeypatch))
     recovery_mod.build_forward_recovery(selection=selection, specification=specification,
         output=capsule, frontier=frontier)
-    return _bound(capsule)
+    return _bind(capsule)
 
 
 def _source(tmp_path, monkeypatch):
@@ -514,10 +503,6 @@ def test_a_capsule_whose_campaign_record_changed_refuses(tmp_path, monkeypatch):
     assert not (adjoint_space(tmp_path / "A") / "checkpoints").exists()
 
 
-def _pin(path):
-    return {"path": str(path), "sha256": _sha(path)}
-
-
 def _manifest(root, boundary):
     return checkpoint_directory(adjoint_space(root), boundary) / "checkpoint.json"
 
@@ -525,10 +510,10 @@ def _manifest(root, boundary):
 def test_a_seed_completes_without_the_walk(tmp_path, monkeypatch):
     source = _source(tmp_path, monkeypatch)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
-    spec = {"schema": SEED_SPEC_SCHEMA, "checkpoint": _pin(_manifest(source.root, 4)),
+    spec = {"schema": SEED_SPEC_SCHEMA, "checkpoint": _bind(_manifest(source.root, 4)),
             "capsule": dict(source.capsule), "through": 2,
             "implementation_compatibility": {"from": TWO, "to": THREE},
-            "compare": _pin(_manifest(source.root, 2))}
+            "compare": _bind(_manifest(source.root, 2))}
     scratch = tmp_path / "seed"
     result = _capture(source.campaign, scratch, monkeypatch, implementation=THREE,
                       config_root=source.root, generation=SEED_GENERATION,

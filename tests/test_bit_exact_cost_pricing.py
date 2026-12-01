@@ -74,15 +74,7 @@ def _random_activations():
 
 
 def test_registry_act_bits_declaration_matches_activation_callable():
-    """act_quant_changes_input <=> activation_quantize_dequantize is NOT the
-    identity, for every registered format.
-
-    This is the dtype-level fact the bit-exact short-circuit relies on; pin it
-    against the actual callables so the registry cannot drift. Note the
-    equivalence is stated over the PROPERTY, not over ``act_bits is None``
-    directly: a weight-only format may declare either ``None`` or ``>= 16``
-    (see FormatSpec.act_quant_changes_input), and both are passthrough.
-    """
+    """Check that each registered activation callable matches its declaration."""
     x = _random_activations()
     for name, spec in sorted(fr.REGISTRY.items()):
         out = spec.activation_quantize_dequantize(x.clone())
@@ -156,13 +148,12 @@ def test_activation_quant_predicate_has_one_definition():
     for path in sorted(root.rglob("*.py")):
         if path.name in allowed:
             continue
-        for lineno, line in enumerate(
-                path.read_text().splitlines(), start=1):
-            if "act_bits" not in line:
-                continue
-            if "is not None" in line or "< 16" in line:
-                offenders.append(
-                    f"{path.relative_to(root)}:{lineno}: {line.strip()}")
+        source = path.read_text()
+        if "act_bits" in source:
+            offenders.extend(
+                f"{path.relative_to(root)}:{lineno}: {line.strip()}"
+                for lineno, line in enumerate(source.splitlines(), start=1)
+                if "act_bits" in line and ("is not None" in line or "< 16" in line))
     assert not offenders, (
         "use FormatSpec.act_quant_changes_input instead of re-deriving the "
         "predicate from act_bits:\n" + "\n".join(offenders))

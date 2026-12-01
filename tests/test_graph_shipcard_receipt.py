@@ -4,17 +4,35 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant.shipcard import open_shipcard, verify
+from prismaquant.shipcard import SHIPCARD_FILENAME, open_shipcard, verify, weight_stat_attestation
 from prismaquant.shipcard_slots import make_record
 from tests.graph_receipt_fixtures import graph_fixture
 
 
-def test_graph_smoke_without_equality_receipt_is_refused(tmp_path):
-    model = tmp_path / "artifact"
+@pytest.fixture(scope="module")
+def artifact_bytes(tmp_path_factory):
+    model = tmp_path_factory.mktemp("graph-template") / "artifact"
     model.mkdir()
     (model / "config.json").write_text('{"model_type":"qwen3"}')
     (model / "model.safetensors").write_bytes(b"owned tiny weights")
     card = open_shipcard(model, build={"achieved_bpp": {"value": 4.75}})
+    return json.dumps(card), tuple((p.name, p.read_bytes()) for p in model.iterdir()
+                                   if p.name != SHIPCARD_FILENAME)
+
+
+@pytest.fixture
+def artifact(tmp_path, artifact_bytes):
+    raw_card, files = artifact_bytes
+    model = tmp_path / "artifact"
+    model.mkdir()
+    for name, raw in files:
+        (model / name).write_bytes(raw)
+    return model, dict(json.loads(raw_card), model_dir=str(model),
+                       weight_stat_attestation=weight_stat_attestation(model))
+
+
+def test_graph_smoke_without_equality_receipt_is_refused(artifact):
+    model, card = artifact
     slot = "native_export.graph"
     card["slots"][slot] = make_record(
         slot=slot, tool="validate_native_export.py", passed=True,
@@ -26,13 +44,10 @@ def test_graph_smoke_without_equality_receipt_is_refused(tmp_path):
     assert any(p.startswith(slot + ":") and "receipt" in p for p in problems), problems
 
 
-def graph_card(tmp_path, *, owner=None):
-    model = tmp_path / "artifact"
-    model.mkdir()
-    (model / "config.json").write_text('{"model_type":"qwen3"}')
-    (model / "model.safetensors").write_bytes(b"owned tiny weights")
-    card = open_shipcard(model, build={"achieved_bpp": {"value": 4.75}})
-    record, receipt = graph_fixture(model, owner=owner)
+@pytest.fixture
+def graph_card(artifact):
+    model, card = artifact
+    record, receipt = graph_fixture(model, model_sha=card["model_sha"])
     card["slots"]["native_export.graph"] = record
     return model, card, record, receipt
 
@@ -48,8 +63,8 @@ def boundary_verifier(monkeypatch):
     return calls
 
 
-def test_producer_record_reaches_lane_verifier(tmp_path, boundary_verifier):
-    model, card, record, receipt = graph_card(tmp_path)
+def test_producer_record_reaches_lane_verifier(graph_card, boundary_verifier):
+    model, card, record, receipt = graph_card
     assert verify(card, model_dir=model, required=["native_export.graph"]) == []
     assert boundary_verifier == [(receipt, {
         **record["metrics"]["serve_scope"], "arm": "fixture-graph"})]
@@ -62,8 +77,8 @@ def test_producer_record_reaches_lane_verifier(tmp_path, boundary_verifier):
     "rank_transport", "rank_image", "generation", "action", "arm",
     "commit", "tool", "speculation", "config_bytes",
 ])
-def test_producer_binding_refuses_before_numerical_rule(tmp_path, boundary_verifier, damage):
-    model, card, record, receipt = graph_card(tmp_path)
+def test_producer_binding_refuses_before_numerical_rule(graph_card, boundary_verifier, damage):
+    model, card, record, receipt = graph_card
     metrics = record["metrics"]
     observed = metrics["graph_observation"]
     path = Path(metrics["graph_receipt_path"])
@@ -109,8 +124,8 @@ def test_producer_binding_refuses_before_numerical_rule(tmp_path, boundary_verif
     assert boundary_verifier == []
 
 
-def test_same_config_other_weights_cannot_rebind_producer_record(tmp_path, boundary_verifier):
-    model, card, record, _ = graph_card(tmp_path)
+def test_same_config_other_weights_cannot_rebind_producer_record(tmp_path, graph_card, boundary_verifier):
+    model, card, record, _ = graph_card
     other = tmp_path / "other"
     other.mkdir()
     (other / "config.json").write_bytes((model / "config.json").read_bytes())
@@ -123,11 +138,11 @@ def test_same_config_other_weights_cannot_rebind_producer_record(tmp_path, bound
     assert boundary_verifier == []
 
 
-def test_partial_graph_record_ingests_without_qualifying_missing_slots(tmp_path, boundary_verifier):
+def test_partial_graph_record_ingests_without_qualifying_missing_slots(tmp_path, graph_card, boundary_verifier):
     from prismaquant.release_receipts import ingest_receipts
     from prismaquant.shipcard import load_shipcard, write_shipcard
 
-    model, card, record, _ = graph_card(tmp_path)
+    model, card, record, _ = graph_card
     card["slots"]["native_export.graph"] = None
     path = model / "shipcard.json"
     write_shipcard(path, card)
@@ -142,12 +157,12 @@ def test_partial_graph_record_ingests_without_qualifying_missing_slots(tmp_path,
     assert "native_export.eager: UNFILLED" in report["problems"]
 
 
-def test_missing_compatible_verifier_refuses(tmp_path, monkeypatch):
+def test_missing_compatible_verifier_refuses(graph_card, monkeypatch):
     from prismaquant import tessera_lane
     import sys
     import types
 
-    model, card, record, receipt = graph_card(tmp_path)
+    model, card, record, receipt = graph_card
     package = types.ModuleType("tessera")
     package.graph_receipt = types.SimpleNamespace(SCHEMA=receipt["schema"], verify=lambda *args: None)
     monkeypatch.setitem(sys.modules, "tessera", package)
@@ -155,10 +170,10 @@ def test_missing_compatible_verifier_refuses(tmp_path, monkeypatch):
     assert any("missing shared population_refusal" in problem for problem in problems), problems
 
 
-def test_missing_lane_hook_refuses(tmp_path, monkeypatch):
+def test_missing_lane_hook_refuses(graph_card, monkeypatch):
     from prismaquant import lane_spec
 
-    model, card, _, _ = graph_card(tmp_path)
+    model, card, _, _ = graph_card
     original = lane_spec.single_lane_hook
     monkeypatch.setattr(lane_spec, "single_lane_hook", lambda name:
                         None if name == "graph_equality_verify" else original(name))
@@ -170,8 +185,8 @@ def test_missing_lane_hook_refuses(tmp_path, monkeypatch):
     ("fabric", []), ("image", {}), ("speculative_tokens", True),
     ("compilation_config", []), ("model_config_sha256", None),
 ])
-def test_malformed_scope_returns_refusal(tmp_path, boundary_verifier, field, value):
-    model, card, record, _ = graph_card(tmp_path)
+def test_malformed_scope_returns_refusal(graph_card, boundary_verifier, field, value):
+    model, card, record, _ = graph_card
     record["metrics"]["serve_scope"][field] = value
     problems = verify(card, model_dir=model, required=["native_export.graph"])
     assert any(field in problem for problem in problems), problems
@@ -179,8 +194,8 @@ def test_malformed_scope_returns_refusal(tmp_path, boundary_verifier, field, val
 
 
 @pytest.mark.parametrize("damage", ["nonfinite_compilation", "nonfinite_operators", "null_operators", "duplicate_operators", "unresolved_input"])
-def test_malformed_observed_settings_return_refusal(tmp_path, boundary_verifier, damage):
-    model, card, record, _ = graph_card(tmp_path)
+def test_malformed_observed_settings_return_refusal(graph_card, boundary_verifier, damage):
+    model, card, record, _ = graph_card
     observed = record["metrics"]["graph_observation"]
     if damage == "nonfinite_compilation":
         observed["compilation_config"]["mode"] = float("nan")
@@ -198,10 +213,10 @@ def test_malformed_observed_settings_return_refusal(tmp_path, boundary_verifier,
 
 
 @pytest.mark.parametrize("part", ["compilation_config", "resolved", "operators"])
-def test_observed_compilation_preserves_json_types(tmp_path, boundary_verifier, part):
+def test_observed_compilation_preserves_json_types(graph_card, boundary_verifier, part):
     from tests.graph_receipt_fixtures import replace_receipt
 
-    model, card, record, receipt = graph_card(tmp_path)
+    model, card, record, receipt = graph_card
     observed = record["metrics"]["graph_observation"]
     record["metrics"]["serve_scope"]["compilation_config"]["mode"] = 1
     observed["compilation_config"]["mode"] = 1
@@ -219,8 +234,8 @@ def test_observed_compilation_preserves_json_types(tmp_path, boundary_verifier, 
     assert boundary_verifier == []
 
 
-def test_compilation_operators_cannot_contradict_equality_arm(tmp_path, boundary_verifier):
-    model, card, record, _ = graph_card(tmp_path)
+def test_compilation_operators_cannot_contradict_equality_arm(graph_card, boundary_verifier):
+    model, card, record, _ = graph_card
     record["metrics"]["graph_observation"]["resolved"]["compilation_config"]["custom_ops"] = ["different"]
     problems = verify(card, model_dir=model, required=["native_export.graph"])
     assert any("operator" in problem for problem in problems), problems
@@ -228,9 +243,9 @@ def test_compilation_operators_cannot_contradict_equality_arm(tmp_path, boundary
 
 
 @pytest.mark.parametrize("native,mismatch", [(True, False), (True, True), (False, False)])
-def test_equality_linkage_accepts_native_and_recorded_producers(tmp_path, boundary_verifier, native, mismatch):
+def test_equality_linkage_accepts_native_and_recorded_producers(graph_card, boundary_verifier, native, mismatch):
     from tests.graph_receipt_fixtures import replace_receipt
-    model, card, record, receipt = graph_card(tmp_path)
+    model, card, record, receipt = graph_card
     if native:
         arm = receipt["arms"][0]
         arm.pop("pb_action")
@@ -247,9 +262,9 @@ def test_equality_linkage_accepts_native_and_recorded_producers(tmp_path, bounda
 
 
 @pytest.mark.parametrize("mismatch", [False, True])
-def test_equality_linkage_both_producer_fields_uses_job_id(tmp_path, boundary_verifier, mismatch):
+def test_equality_linkage_both_producer_fields_uses_job_id(graph_card, boundary_verifier, mismatch):
     from tests.graph_receipt_fixtures import replace_receipt
-    model, card, record, receipt = graph_card(tmp_path)
+    model, card, record, receipt = graph_card
     arm = receipt["arms"][0]
     recorded_id = arm.pop("pb_action")
     arm["pb_action"] = recorded_id if mismatch else "different-recorded-id"
@@ -264,11 +279,11 @@ def test_equality_linkage_both_producer_fields_uses_job_id(tmp_path, boundary_ve
         assert len(boundary_verifier) == 1
 
 
-def test_window_ingest_refuses_nonstring_route_source_phase(tmp_path, boundary_verifier):
+def test_window_ingest_refuses_nonstring_route_source_phase(tmp_path, graph_card, boundary_verifier):
     from prismaquant.release_receipts import ingest_receipts
     from prismaquant.shipcard import write_shipcard
 
-    model, card, record, _ = graph_card(tmp_path)
+    model, card, record, _ = graph_card
     card["slots"]["native_export.graph"] = None
     path = model / "shipcard.json"
     write_shipcard(path, card)

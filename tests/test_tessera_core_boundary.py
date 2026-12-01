@@ -45,6 +45,8 @@ import fnmatch
 import re
 from collections import Counter
 
+import pytest
+
 from tests.boundary_gate import assert_equal, code_strings, escape, python_files
 
 CORE = (
@@ -101,41 +103,35 @@ def _called(node: ast.Call) -> str | None:
     return None
 
 
-def core_findings(source: str) -> list[tuple[str, str]]:
-    tree = ast.parse(source)
-    found: list[tuple[str, str]] = []
+def findings(tree: ast.AST, *, core=True, private=True):
+    core_found, private_found = [], []
     for node in ast.walk(tree):
-        found += [("import", module) for module, _ in _imports(node)
-                  if _lane_module(module)]
-        if isinstance(node, ast.Call) and _called(node) == _PREDICATE:
-            found.append(("call", _PREDICATE))
-    found += [("literal", escape(text)) for _, text in code_strings(tree)
-              if _LITERAL.match(text) or text.startswith("TESSERA_")]
-    return found
-
-
-def private_findings(source: str) -> list[tuple[str, str]]:
-    found: list[tuple[str, str]] = []
-    for node in ast.walk(ast.parse(source)):
         for module, names in _imports(node):
-            if not _lane_module(module) or module.split(".")[0] == "tessera":
+            if not _lane_module(module):
                 continue
-            found += [("private-import", f"{module}.{name}") for name in names
-                      if name.startswith("_") and not name.startswith("__")]
-    return found
+            if core:
+                core_found.append(("import", module))
+            if private and module.split(".")[0] != "tessera":
+                private_found.extend(("private-import", f"{module}.{name}") for name in names
+                                     if name.startswith("_") and not name.startswith("__"))
+        if core and isinstance(node, ast.Call) and _called(node) == _PREDICATE:
+            core_found.append(("call", _PREDICATE))
+    if core:
+        core_found.extend(("literal", escape(text)) for _, text in code_strings(tree)
+                          if _LITERAL.match(text) or text.startswith("TESSERA_"))
+    return core_found, private_found
 
 
-def scan() -> tuple[Counter, Counter]:
-    core: Counter = Counter()
-    private: Counter = Counter()
+@pytest.fixture(scope="module")
+def scan():
+    core, private = [], []
     for rel, source in python_files("prismaquant"):
-        if is_core(rel):
-            for kind, value in core_findings(source):
-                core[f"{rel}\t{kind}\t{value}"] += 1
-        if not is_lane(rel):
-            for kind, value in private_findings(source):
-                private[f"{rel}\t{kind}\t{value}"] += 1
-    return core, private
+        check_core, check_private = is_core(rel), not is_lane(rel)
+        if check_core or check_private:
+            core_found, private_found = findings(ast.parse(source), core=check_core, private=check_private)
+            core.extend(f"{rel}\t{kind}\t{value}" for kind, value in core_found)
+            private.extend(f"{rel}\t{kind}\t{value}" for kind, value in private_found)
+    return tuple(core), tuple(private)
 
 
 def test_scanner_sees_every_reference_form():
@@ -152,7 +148,8 @@ def test_scanner_sees_every_reference_form():
         "        return b'TESSERA_', 'tessera.uniform_control.v1', f'{name}TESSERA_X'\n"
         "X = ('xTESSERA_', 'tessera.no_version', '_TESSERA_OK')\n"
     )
-    assert sorted(core_findings(source)) == [
+    core, private = findings(ast.parse(source))
+    assert sorted(core) == [
         ("call", _PREDICATE), ("call", _PREDICATE),
         ("import", "..tessera_formats"), ("import", ".tessera_menu"),
         ("import", ".tessera_runtime.pin"), ("import", "prismaquant.tessera_campaign"),
@@ -160,8 +157,8 @@ def test_scanner_sees_every_reference_form():
         ("literal", "TESSERA_"), ("literal", "TESSERA_X"),
         ("literal", "tessera.uniform_control.v1"),
     ]
-    assert private_findings(source) == [("private-import", ".tessera_menu._bound")]
-    assert private_findings("from tessera.x import _y\nfrom .joint import _z\n") == []
+    assert private == [("private-import", ".tessera_menu._bound")]
+    assert findings(ast.parse("from tessera.x import _y\nfrom .joint import _z\n"))[1] == []
 
 
 def test_core_set_is_the_declared_fence():
@@ -175,15 +172,15 @@ def test_core_set_is_the_declared_fence():
     assert not is_lane("prismaquant/glm_mtp_capture.py")
 
 
-def test_core_lane_references_equal_the_frozen_allowlist():
-    core, _ = scan()
-    assert_equal(core, "tessera_core.txt",
+def test_core_lane_references_equal_the_frozen_allowlist(scan):
+    core, _ = scan
+    assert_equal(Counter(core), "tessera_core.txt",
                  "reach the Tessera lane through a declared seam (lane_spec, "
                  "serving_profile_specs, the format registry), not a core import")
 
 
-def test_private_lane_imports_equal_the_frozen_allowlist():
-    _, private = scan()
-    assert_equal(private, "tessera_private.txt",
+def test_private_lane_imports_equal_the_frozen_allowlist(scan):
+    _, private = scan
+    assert_equal(Counter(private), "tessera_private.txt",
                  "a helper other modules need is not private to the lane: give "
                  "it a public name in a neutral module")

@@ -77,6 +77,11 @@ def qwen38_2p4t_native_proxy():
     }
 
 
+@pytest.fixture(scope="module")
+def per_expert_pattern():
+    return re.compile(Qwen3_5Profile().per_expert_moe_regex().removeprefix("re:"))
+
+
 def test_qwen36_moe_profile_keeps_packed_expert_units():
     profile = profile_from_config({
         "model_type": "qwen3_6_moe_text",
@@ -293,7 +298,7 @@ def test_qwen36_35b_census_pins_packed_and_shared_expert_shapes(
 
 
 def test_qwen36_35b_per_expert_vllm_names_cover_the_full_census(
-    qwen36_35b_census,
+    qwen36_35b_census, per_expert_pattern,
 ):
     c = qwen36_35b_census
     names = [
@@ -303,11 +308,8 @@ def test_qwen36_35b_per_expert_vllm_names_cover_the_full_census(
         for expert in range(c["experts"])
         for projection in ("gate", "up", "down")
     ]
-    regex = re.compile(
-        Qwen3_5Profile().per_expert_moe_regex().removeprefix("re:")
-    )
     assert len(names) == 40 * 256 * 3 == 30_720
-    assert all(regex.fullmatch(name) for name in names)
+    assert all(map(per_expert_pattern.fullmatch, names))
 
 
 @pytest.mark.parametrize("name", [
@@ -316,11 +318,8 @@ def test_qwen36_35b_per_expert_vllm_names_cover_the_full_census(
     "language_model.model.layers.0.mlp.experts.0.down_proj",
     "language_model.model.layers.39.mlp.experts.255.gate_proj",
 ])
-def test_qwen_moe_per_expert_regex_covers_native_and_wrapper_vllm_names(name):
-    regex = re.compile(
-        Qwen3_5Profile().per_expert_moe_regex().removeprefix("re:")
-    )
-    assert regex.fullmatch(name)
+def test_qwen_moe_per_expert_regex_covers_native_and_wrapper_vllm_names(name, per_expert_pattern):
+    assert per_expert_pattern.fullmatch(name)
 
 
 @pytest.mark.parametrize("name", [
@@ -328,11 +327,8 @@ def test_qwen_moe_per_expert_regex_covers_native_and_wrapper_vllm_names(name):
     "layers.0.mlp.experts.0.gate_proj",
     "model.layers.0.mlp.shared_expert.gate_proj",
 ])
-def test_qwen_moe_per_expert_regex_rejects_non_vllm_or_shared_names(name):
-    regex = re.compile(
-        Qwen3_5Profile().per_expert_moe_regex().removeprefix("re:")
-    )
-    assert not regex.fullmatch(name)
+def test_qwen_moe_per_expert_regex_rejects_non_vllm_or_shared_names(name, per_expert_pattern):
+    assert not per_expert_pattern.fullmatch(name)
 
 
 @pytest.mark.parametrize("architectures", [

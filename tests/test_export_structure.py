@@ -28,10 +28,10 @@ def _index(root, weight_map, size=5):
     return path
 
 
-def _artifact(root):
+def _artifact(root, *, size=5):
     a = _shard(root, "a.safetensors", {"a": 2})
     b = _shard(root, "b.safetensors", {"b": 3})
-    _index(root, {"a": a.name, "b": b.name})
+    _index(root, {"a": a.name, "b": b.name}, size)
     return a, b
 
 
@@ -191,8 +191,7 @@ def test_cli_json_and_failure(tmp_path, capsys):
 
 @pytest.mark.parametrize("size", [None, True, -1, "5", 5.0])
 def test_size_comparison_requires_nonnegative_integer(tmp_path, size):
-    a, b = _artifact(tmp_path)
-    _index(tmp_path, {"a": a.name, "b": b.name}, size)
+    _artifact(tmp_path, size=size)
     with pytest.raises(ValueError, match="total_size"):
         verify_export_structure(tmp_path, index_size_basis="data")
 

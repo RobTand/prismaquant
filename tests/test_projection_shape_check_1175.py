@@ -22,6 +22,7 @@ selects the fused kernel:
 from __future__ import annotations
 import hashlib
 import json
+import pickle
 import struct
 import sys
 from pathlib import Path
@@ -37,17 +38,17 @@ for _entry in (ROOT, ROOT / "tools"):
         sys.path.insert(0, str(_entry))
 
 from prismaquant import joint_layer_quanta as jl  # noqa: E402
-from prismaquant import joint_projection_backend as backend  # noqa: E402
+from prismaquant.joint_adjoint_checkpoints import exact_entry_record, write_adjoint_checkpoint  # noqa: E402
+from prismaquant.joint_adjoint_slices import write_adjoint_slice  # noqa: E402
 from prismaquant.layer_streaming import streaming_source_plan  # noqa: E402
-from test_quantum_executable_readset import (  # noqa: E402
-    CALIB, N_PROBES, RENDER_PREREQ, STRIDED, _bind_slice, _layers,
-    _tiny_parent, _tiny_receipt,
-)
-from test_readset_coverage_1095 import _head_source  # noqa: E402
-from test_stageb_prepared_render_inputs import _rebound_record_receipt  # noqa: E402
-from test_stageb_readset_source_coverage import (  # noqa: E402
-    PREFIX, _source_model, _with_source_paths,
-)
+from prismaquant.perturbed_x_cache import write_exact_activation_cache_entry  # noqa: E402
+
+LAYERS = range(4)
+STRIDED = (2, 4)
+N_PROBES, N_BATCHES = 2, 3
+CALIB = {"path": "/fixture/calib/tokens.pt", "bytes": 512, "sha256": "9" * 64}
+RENDER_PREREQ = {"scope": "pb732", "production_pkl_sha256": "8" * 64,
+                 "unit_roster_sha256": "7" * 64}
 
 #: GLM-5.3-Flash (hidden 4096, moe_intermediate 2048): the routed and shared
 #: expert projections of one MoE layer, as its checkpoint headers state them.
@@ -76,6 +77,58 @@ FUSED = {"name": joint_projection_contract.FUSED_NAME,
 
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _source_model(root):
+    root.mkdir()
+    weight_map = {}
+    for layer in LAYERS:
+        prefix = f"model.language_model.layers.{layer}."
+        weights = [(prefix + "norm.weight", 32), (prefix + "mlp.weight", 8192)]
+        if layer == 0:
+            weights.insert(0, ("model.language_model.embed_tokens.weight", 4096))
+        if layer == 3:
+            weights.insert(0, ("model.language_model.layers.2.extra.weight", 16))
+            weights += [("model.language_model.norm.weight", 64), ("lm_head.weight", 4096)]
+        # Write in source order so the layer that crosses shards keeps its span.
+        header, offset = {}, 0
+        for name, size in weights:
+            header[name] = {"dtype": "U8", "shape": [size], "data_offsets": [offset, offset + size]}
+            offset += size
+        raw = json.dumps(header).encode()
+        shard = f"layer-{layer}.safetensors"
+        (root / shard).write_bytes(struct.pack("<Q", len(raw)) + raw + bytes(offset))
+        weight_map.update(dict.fromkeys(header, shard))
+    (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    return streaming_source_plan(str(root), layers_prefix="model.layers.", layers=LAYERS)
+
+
+def _adjoint_artifacts(space):
+    session = {"generation": "fixture-gen-862", "run_identity_sha256": "cd" * 32}
+    tensor = torch.zeros(2, 4)
+    entries = {}
+    for boundary in (1, 2, 3):
+        entries[str(boundary)] = []
+        for batch in range(N_BATCHES):
+            slot = f"boundary-{batch}-{boundary}"
+            ref = write_exact_activation_cache_entry(
+                space / "entries", f"{slot}-at-{boundary}", tensor,
+                identity={"session": session, "slot": slot, "kind": "boundary",
+                          "coordinates": {"batch": batch, "boundary": boundary, "probe": None}},
+                max_tensor_bytes=1 << 20, max_file_bytes=1 << 20)
+            entries[str(boundary)].append(exact_entry_record(ref))
+    samples = [(p, b) for p in range(N_PROBES) for b in range(N_BATCHES)]
+    return {"schema": jl.ADJOINT_CAPTURE_SCHEMA, "status": "complete",
+            "stride": {"value": 2, "source": None, "boundaries": [4, 2], "max_chain_layers": 1},
+            "boundary_storage": {"session": session, "policy": {"prefetch_batches": 2},
+                                 "directory": str(space / "entries")},
+            "boundary_entries": entries,
+            "checkpoints": [write_adjoint_checkpoint(
+                space, boundary=boundary, session={**session, "kind": "adjoint_checkpoint"},
+                cotangents=dict.fromkeys(samples, tensor),
+                shared_adjoint={key: {"scale": 1.0} for key in samples},
+                shared_pass={b: {"mask": [0, 1]} for b in range(N_BATCHES)})
+                for boundary in STRIDED]}
 
 
 def _header_only_checkpoint(root: Path, tensors: dict) -> Path:
@@ -127,43 +180,71 @@ def _prepared_inputs(record, files):
     }
 
 
-def _campaign(tmp_path, *, projection_backend):
+@pytest.fixture(scope="module")
+def dispatch_inputs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("projection-inputs")
+    source_plan = _source_model(root / "model")
+    _header_only_checkpoint(root / "glm", GLM_TARGETS)
+    return root, pickle.dumps((source_plan, _adjoint_artifacts(root / "adjoint"), _render_files(root)))
+
+
+def _campaign(tmp_path, dispatch_inputs, *, projection_backend):
     """A dispatch layout: one executable layer-2 row over GLM-shaped targets."""
-    source, spans = _source_model(tmp_path)
-    checkpoint = _header_only_checkpoint(tmp_path / "glm", GLM_TARGETS)
+    assets, raw = dispatch_inputs
+    source_plan, receipt, renders = pickle.loads(raw)
+    source = assets / "model"
     root = str(tmp_path / "run")
     execution = {"operator_windows": {"prefetch_workers": 4}}
     if projection_backend is not None:
         execution["projection_backend"] = projection_backend
-    plan = {"model": str(checkpoint), "output_root": root, "distributed_campaign": {},
+    plan = {"model": str(assets / "glm"), "output_root": root, "distributed_campaign": {},
             "source_prefetch": {"prefetch_lookahead": 1, "prefetch_workers": 1},
             "execution": execution}
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps(plan, sort_keys=True))
     prepared_path = tmp_path / "prep.json"
     prepared_path.write_text(json.dumps({"formats_by_qname": {
-        f"model.layers.{layer}.mlp.gate_proj": {} for layer in _layers()}},
+        f"model.layers.{layer}.mlp.gate_proj": {} for layer in LAYERS}},
         sort_keys=True))
-    parent = _tiny_parent()
+    parent = {"schema": "prismaquant.prismabuild.data_manifest.v1", "mount_prefix": "/mnt/shared",
+              "entries": [{"path": "/fixture/model/shard-h.pt", "offset": 0, "bytes": 100, "sha256": None}]
+              + [{"path": f"/fixture/model/shard-l{layer}.pt", "offset": 0, "bytes": 200, "sha256": None}
+                 for layer in LAYERS], "entry_count": 5, "total_bytes": 900,
+              "annotations": {"campaign_scope": {"fixture": "exec-862"}, "layers": list(LAYERS),
+                              "phases": [{"name": "head", "bytes": 100, "cumulative_bytes": 100}]
+                              + [{"name": f"layer-{layer}", "bytes": 200, "cumulative_bytes": 300 + 200 * layer}
+                                 for layer in LAYERS]}}
     records = jl.layer_quanta(
         {**plan, "model": "/fixture/model"}, json.loads(prepared_path.read_text()), parent,
         chunk_target_bytes=200, stride=2, output_root=root,
         plan_path=str(plan_path), plan_sha256=_sha(plan_path),
         prepared_path=str(prepared_path), prepared_sha256=_sha(prepared_path),
         parent_manifest_sha256="2" * 64,
-        window_partition={"windows_by_layer": {str(n): 2 for n in _layers()}},
+        window_partition={"windows_by_layer": {str(n): 2 for n in LAYERS}},
         ram_window_gib=160, max_resident_consumers=2)["records"]
     record = next(r for r in records if r["layer"] == 2)
-    receipt = _tiny_receipt(tmp_path, record["campaign"])
-    record, _ = _bind_slice(record, receipt, tmp_path / "adjoint-slices")
-    record, receipt = _rebound_record_receipt(record, receipt)
-    parent = _with_source_paths(parent, source)
-    head = _head_source(streaming_source_plan(
-        str(source), layers_prefix=PREFIX, layers=range(4)))
-    prepared = _prepared_inputs(record, _render_files(tmp_path))
+    campaign = record["campaign"]
+    digests = {key: campaign[key] for key in ("plan_sha256", "prepared_sha256")}
+    receipt["run_identity"] = {**digests, "campaign_scope": campaign["campaign_scope"]}
+    slice_args = dict(**digests, scope=campaign["campaign_scope"], checkpoints=STRIDED)
+    adjoint_slice, digest = jl.bind_adjoint_slice(receipt, 2, **slice_args)
+    slice_path = tmp_path / "adjoint-slices/layer-002.json"
+    write_adjoint_slice(slice_path, adjoint_slice, layer=2)
+    record["adjoint"].pop("receipt_sha256", None)
+    record["adjoint"].update(jl.adjoint_binding_fields(adjoint_slice, slice_path=str(slice_path)))
+    record.pop("identity_sha256")
+    record["identity_sha256"] = jl.canonical_sha256(record, where="fixture")
+    receipt.update(digests)
+    _, confirmed = jl.bind_adjoint_slice(receipt, 2, **slice_args)
+    assert confirmed == record["adjoint"]["slice_sha256"] == digest
+    for layer in LAYERS:
+        parent["entries"][layer + 1]["path"] = str(source / f"layer-{layer}.safetensors")
+    head = {"layers_prefix": source_plan["layers_prefix"], "tensors": source_plan["head_tensors"],
+            "spans": source_plan["head_spans"]}
+    prepared = _prepared_inputs(record, renders)
     inputs = dict(strided_boundaries=STRIDED, n_probes=N_PROBES,
                   calib=dict(CALIB), render_prerequisite=dict(RENDER_PREREQ),
-                  layer_source_spans=spans, head_source=head,
+                  layer_source_spans=source_plan["layer_spans"], head_source=head,
                   prepared_inputs=prepared)
     manifest = jl.build_quantum_executable_manifest(record, receipt, parent, **inputs)
     wire = jl.seal_manifest_bytes(manifest)
@@ -209,8 +290,8 @@ def _shape_lines(out):
             if line.startswith("[DEV-MODE]") and "joint projection qualified shape" in line]
 
 
-def test_certified_mode_refuses_glm_shapes_before_the_row_runs(tmp_path, dispatch, capsys):
-    argv = _campaign(tmp_path, projection_backend=FUSED)
+def test_certified_mode_refuses_glm_shapes_before_the_row_runs(tmp_path, dispatch, capsys, dispatch_inputs):
+    argv = _campaign(tmp_path, dispatch_inputs, projection_backend=FUSED)
     gateway = dispatch.FakeGateway()
     code = dispatch.main([arg for arg in argv if arg != "--dry-run"], _gateway=gateway,
                          _coverage=lambda rows: [])
@@ -227,8 +308,8 @@ def test_certified_mode_refuses_glm_shapes_before_the_row_runs(tmp_path, dispatc
         assert str(tuple(shape)) in captured.err
 
 
-def test_dev_mode_prints_the_glm_shapes_and_publishes(tmp_path, dispatch, monkeypatch, capsys):
-    argv = _campaign(tmp_path, projection_backend=FUSED)
+def test_dev_mode_prints_the_glm_shapes_and_publishes(tmp_path, dispatch, monkeypatch, capsys, dispatch_inputs):
+    argv = _campaign(tmp_path, dispatch_inputs, projection_backend=FUSED)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     code, out, err = _main(dispatch, argv, capsys)
     assert code == 0, err
@@ -246,8 +327,8 @@ def test_dev_mode_prints_the_glm_shapes_and_publishes(tmp_path, dispatch, monkey
 
 
 @pytest.mark.parametrize("dev", ["0", "1"])
-def test_the_reference_backend_accepts_every_shape(tmp_path, dispatch, monkeypatch, capsys, dev):
-    argv = _campaign(tmp_path, projection_backend=None)
+def test_the_reference_backend_accepts_every_shape(tmp_path, dispatch, monkeypatch, capsys, dev, dispatch_inputs):
+    argv = _campaign(tmp_path, dispatch_inputs, projection_backend=None)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", dev)
     code, out, err = _main(dispatch, argv, capsys)
     assert code == 0, err

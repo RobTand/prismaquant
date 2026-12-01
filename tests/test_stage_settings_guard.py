@@ -69,19 +69,23 @@ def test_every_declared_stage_projects_cleanly_from_the_full_settings():
         assert set(doc["artifacts"][stage]) == {mk for mk, _ in keys}
 
 
-def test_run_pipeline_supplies_every_declared_setting():
+@pytest.fixture(scope="module")
+def pipeline_script():
+    return (ROOT / "prismaquant" / "run-pipeline.sh").read_text()
+
+
+def test_run_pipeline_supplies_every_declared_setting(pipeline_script):
     """The shell must supply a value for every source pipeline.py declares,
     either in STAGE_SETTINGS_ENV or as a late override at the call site. A
     declared-but-unsupplied key is what the guard hard-fails on, so pin it."""
-    script = (ROOT / "prismaquant" / "run-pipeline.sh").read_text()
-    block = script.split("STAGE_SETTINGS_ENV=(", 1)[1].split("\n)", 1)[0]
+    block = pipeline_script.split("STAGE_SETTINGS_ENV=(", 1)[1].split("\n)", 1)[0]
     supplied = set(re.findall(r'"([A-Z0-9_]+)=', block))
     # RENDER_ENV_SETTINGS is spliced in by reference.
-    render_block = script.split("RENDER_ENV_SETTINGS=(", 1)[1].split("\n)", 1)[0]
+    render_block = pipeline_script.split("RENDER_ENV_SETTINGS=(", 1)[1].split("\n)", 1)[0]
     supplied |= set(re.findall(r'"([A-Z0-9_]+)=', render_block))
     # Late-computed values passed as overrides at their call sites.
     supplied |= set(re.findall(r'require_stage_settings [^\n]*\\?\n?\s*"([A-Z0-9_]+)=',
-                               script))
+                               pipeline_script))
     declared = {
         source
         for keys in pipeline.STAGE_SETTINGS_KEYS.values()
@@ -93,9 +97,8 @@ def test_run_pipeline_supplies_every_declared_setting():
         "exit 2 on a partial key set")
 
 
-def test_every_guarded_stage_id_in_the_shell_is_declared():
-    script = (ROOT / "prismaquant" / "run-pipeline.sh").read_text()
-    used = set(re.findall(r'require_stage_settings "[^"]+" ([a-z0-9-]+)', script))
+def test_every_guarded_stage_id_in_the_shell_is_declared(pipeline_script):
+    used = set(re.findall(r'require_stage_settings "[^"]+" ([a-z0-9-]+)', pipeline_script))
     assert used, "no guard call sites found"
     unknown = sorted(used - set(pipeline.STAGE_SETTINGS_KEYS))
     assert not unknown, f"undeclared settings-hash stages: {unknown}"
@@ -466,11 +469,14 @@ def test_approved_resource_owners_name_real_implementations():
     assert len(owners) >= 2, owners
     for resource, allowed in pipeline.APPROVED_RESOURCE_OWNERS.items():
         assert allowed, f"{resource}: approves no owner, so it governs nothing"
-    sources = [f.read_text(encoding="utf-8")
-               for f in (ROOT / "prismaquant").rglob("*.py")]
+    missing = owners.copy()
+    for path in (ROOT / "prismaquant").rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        missing = {owner for owner in missing if f"class {owner}" not in source}
+        if not missing:
+            break
     for owner in owners:
-        assert any(f"class {owner}" in text for text in sources), (
-            f"{owner} has no implementation in the tree")
+        assert owner not in missing, f"{owner} has no implementation in the tree"
 
 
 def test_the_owners_the_mapping_approves_are_the_owners_the_stages_declare():

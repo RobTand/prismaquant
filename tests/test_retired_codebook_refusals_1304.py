@@ -33,13 +33,8 @@ from prismaquant import format_registry as fr
 from prismaquant import schemas
 
 RETIRED = ("NVFP4_CB_K16", "FP8_CB_K28", "nvfp4_cb_k1", "FP8_CB_K48")
-STATS = {
-    "model.layers.0.mlp.down_proj": {
-        "n_params": 64 * 256,
-        "in_features": 256,
-        "out_features": 64,
-    },
-}
+QNAME = "model.layers.0.mlp.down_proj"
+STATS = {QNAME: {"n_params": 64 * 256, "in_features": 256, "out_features": 64}}
 
 
 def _registry(name, _tmp_path):
@@ -48,7 +43,7 @@ def _registry(name, _tmp_path):
 
 def _footprint_assignment_bytes(name, _tmp_path):
     footprint.assignment_artifact_bytes(
-        {"model.layers.0.mlp.down_proj": name},
+        {QNAME: name},
         STATS,
         source_total_bytes=2 * 64 * 256,
         source_manifest=None,
@@ -57,19 +52,13 @@ def _footprint_assignment_bytes(name, _tmp_path):
 
 
 def _footprint_tensor_payload(name, _tmp_path):
-    footprint.format_tensor_payload_breakdown(
-        name, (64, 256), qname="model.layers.0.mlp.down_proj"
-    )
+    footprint.format_tensor_payload_breakdown(name, (64, 256), qname=QNAME)
 
 
-def _export_coercion(name, tmp_path):
-    from prismaquant.export_native_compressed import (
-        _coerce_runtime_legal_assignment,
-    )
+def _export_coercion(name, request):
+    from prismaquant.export_native_compressed import _coerce_runtime_legal_assignment
 
-    _coerce_runtime_legal_assignment(
-        str(tmp_path), {"model.layers.0.mlp.down_proj": name}
-    )
+    _coerce_runtime_legal_assignment(str(request.getfixturevalue("tmp_path")), {QNAME: name})
 
 
 def _codebook_entry(name):
@@ -90,14 +79,14 @@ def _layer_config_scheme(name, _tmp_path):
     canonicalize_format(_codebook_entry(name))
 
 
-def _layer_config_file(name, tmp_path):
+def _layer_config_file(name, request):
     import json
 
     from prismaquant.layer_config import load_assignment
 
-    path = tmp_path / "layer_config.json"
+    path = request.getfixturevalue("tmp_path") / "layer_config.json"
     path.write_text(json.dumps({
-        "model.layers.0.mlp.down_proj": _codebook_entry(name),
+        QNAME: _codebook_entry(name),
         "model.layers.0.mlp.up_proj": name,
     }))
     load_assignment(path)
@@ -109,7 +98,7 @@ def _cost_payload_menu(name, _tmp_path):
 
 def _cost_payload_row(name, _tmp_path):
     schemas.validate_cost_payload({
-        "costs": {"model.layers.0.mlp.down_proj": {
+        "costs": {QNAME: {
             "NVFP4": {"predicted_dloss": 1.0},
             name: {"predicted_dloss": 0.5},
         }},
@@ -117,13 +106,13 @@ def _cost_payload_row(name, _tmp_path):
     })
 
 
-def _cost_shard_merge(name, tmp_path):
+def _cost_shard_merge(name, request):
     from prismaquant.incremental_measure_quant_cost import merge_cost_pickles
 
+    tmp_path = request.getfixturevalue("tmp_path")
     shard = tmp_path / "shard.pkl"
     shard.write_bytes(pickle.dumps({
-        "costs": {"model.layers.0.mlp.down_proj": {
-            name: {"weight_mse": 1.0}}},
+        "costs": {QNAME: {name: {"weight_mse": 1.0}}},
         "formats": [name],
         "meta": {},
     }))
@@ -132,11 +121,9 @@ def _cost_shard_merge(name, tmp_path):
 
 
 def _selection_layer_config(name, _tmp_path):
-    from prismaquant.select_validated_frontier import (
-        _layer_config_from_assignment,
-    )
+    from prismaquant.select_validated_frontier import _layer_config_from_assignment
 
-    _layer_config_from_assignment({"model.layers.0.mlp.down_proj": name})
+    _layer_config_from_assignment({QNAME: name})
 
 
 def _cache_lookup(name, _tmp_path):
@@ -144,37 +131,34 @@ def _cache_lookup(name, _tmp_path):
 
     from prismaquant.production_weight_cache import ProductionWeightCache
 
-    qname = "model.layers.0.mlp.down_proj"
-    cache = ProductionWeightCache({(qname, name): torch.zeros(2, 2)}, {})
-    cache.get(qname, name)
+    cache = ProductionWeightCache({(QNAME, name): torch.zeros(2, 2)}, {})
+    cache.get(QNAME, name)
 
 
-def _cache_prefetch(name, tmp_path):
+def _cache_prefetch(name, request):
     import torch
 
     from prismaquant.production_weight_cache import ProductionWeightCache
 
-    qname = "model.layers.0.mlp.down_proj"
-    shard = tmp_path / "stale.pt"
+    shard = request.getfixturevalue("tmp_path") / "stale.pt"
     torch.save(torch.zeros(2, 2), shard)
-    cache = ProductionWeightCache({(qname, name): str(shard)}, {})
-    cache.prefetch([(qname, name)], max_workers=1)
+    cache = ProductionWeightCache({(QNAME, name): str(shard)}, {})
+    cache.prefetch([(QNAME, name)], max_workers=1)
 
 
 def _cache_assignment_keys(name, _tmp_path):
     from prismaquant.production_weight_cache import ProductionWeightCache
 
-    ProductionWeightCache({}, {}).assignment_keys(
-        {"model.layers.0.mlp.down_proj": name})
+    ProductionWeightCache({}, {}).assignment_keys({QNAME: name})
 
 
 def _reprice(name, _tmp_path):
     from prismaquant.per_row_pricing import reprice_assignment
 
     reprice_assignment(
-        {"model.layers.0.mlp.down_proj": name},
+        {QNAME: name},
         STATS,
-        {"model.layers.0.mlp.down_proj": {name: {"predicted_dloss": 1.0}}},
+        {QNAME: {name: {"predicted_dloss": 1.0}}},
         activation_pricing=None,
     )
 
@@ -224,9 +208,9 @@ READERS = [
 
 @pytest.mark.parametrize("name", RETIRED)
 @pytest.mark.parametrize("reader", READERS)
-def test_reader_refuses_a_retired_codebook_rung(reader, name, tmp_path):
+def test_reader_refuses_a_retired_codebook_rung(reader, name, request):
     with pytest.raises(fr.RetiredFormatError) as info:
-        reader(name, tmp_path)
+        reader(name, request)
     assert fr.RETIRED_CODEBOOK_ARCHIVE in str(info.value)
 
 
@@ -263,8 +247,7 @@ def test_a_tessera_rung_never_reaches_a_codebook_path(name):
     # sidecar (the codebook branch was the only sidecar producer).
     spec = fr.get_format(name)
     assert spec.family not in {"nvfp4_cb", "fp8_cb"}
-    row = footprint.format_tensor_payload_breakdown(
-        name, (64, 256), qname="model.layers.0.mlp.down_proj")
+    row = footprint.format_tensor_payload_breakdown(name, (64, 256), qname=QNAME)
     assert row["format"] == name
     assert row["tensor_payload_bytes"] > 0
     assert row["sidecar_payload_bytes"] == 0
@@ -296,14 +279,14 @@ def test_the_codebook_only_paths_are_gone():
 def test_a_cost_row_stamped_by_the_retired_ladder_refuses(source):
     # The RD-ladder interpolation that stamped these was part of the codebook
     # lane (#1345). The Tessera campaign's fitted rows keep their own stamp.
-    payload = {"costs": {"model.layers.0.mlp.down_proj": {"NVFP4": {
+    payload = {"costs": {QNAME: {"NVFP4": {
         "weight_mse": 1.0, "output_mse_measured": False,
         "cost_source": source}}}, "formats": ["NVFP4"]}
     with pytest.raises(fr.RetiredFormatError) as info:
         schemas.validate_cost_payload(payload, "cost.pkl")
     assert fr.RETIRED_CODEBOOK_ARCHIVE in str(info.value)
     assert "cost.pkl" in str(info.value)
-    payload["costs"]["model.layers.0.mlp.down_proj"]["NVFP4"]["cost_source"] = (
+    payload["costs"][QNAME]["NVFP4"]["cost_source"] = (
         "tessera_campaign_interpolated")
     schemas.validate_cost_payload(payload, "cost.pkl")
 
@@ -313,7 +296,7 @@ def test_a_cost_row_stamped_by_the_retired_ladder_refuses(source):
     "key", ["format_plan_identity_sha256", "source_format_plan_identity_sha256"])
 def test_a_cost_table_bound_to_a_format_plan_refuses(part, key):
     # The source-class format plan left with the codebook lane (#1345).
-    payload = {"costs": {"model.layers.0.mlp.down_proj": {"NVFP4": {
+    payload = {"costs": {QNAME: {"NVFP4": {
         "weight_mse": 1.0}}}, "formats": ["NVFP4"], part: {key: "f" * 64}}
     with pytest.raises(fr.RetiredFormatError) as info:
         schemas.validate_cost_payload(payload, "cost.pkl")

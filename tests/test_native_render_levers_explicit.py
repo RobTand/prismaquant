@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from unicodedata import normalize
 
 ROOT = Path(__file__).resolve().parents[1]
 CODEC_MODULES = (
@@ -56,17 +57,6 @@ def _levers_functions(relative: str, only=None):
                 yield node, "required" if default is None else "defaulted"
 
 
-def _required_recipe_functions() -> dict[str, set[str]]:
-    found: dict[str, set[str]] = {}
-    for relative in CODEC_MODULES:
-        for node, kind in _levers_functions(relative):
-            found.setdefault(node.name, set()).add(relative)
-    for relative, names in RECIPE_HELPERS.items():
-        for node, kind in _levers_functions(relative, only=names):
-            found.setdefault(node.name, set()).add(relative)
-    return found
-
-
 def test_native_numerical_functions_require_their_recipe():
     offenders = []
     for relative in CODEC_MODULES:
@@ -108,47 +98,57 @@ def test_codec_modules_resolve_no_recipe_and_read_no_numerical_environment():
 
 
 def test_every_live_call_site_names_the_recipe():
-    required = _required_recipe_functions()
+    required = {node.name for relative in CODEC_MODULES + tuple(RECIPE_HELPERS)
+                for node, _ in _levers_functions(relative, RECIPE_HELPERS.get(relative))}
     defined_elsewhere = set()
     owners = set(CODEC_MODULES) | set(RECIPE_HELPERS)
-    for top in ("prismaquant", "tools"):
+    trees = {}
+    for top in ("prismaquant", "tools", "experiments"):
         for path in sorted((ROOT / top).rglob("*.py")):
             relative = str(path.relative_to(ROOT))
-            if relative in owners:
+            find_definitions = top != "experiments" and relative not in owners
+            live = "archive" not in path.parts
+            if not (find_definitions or live):
                 continue
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in required:
-                    defined_elsewhere.add(node.name)
-    names = set(required) - defined_elsewhere
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source)
+            if find_definitions:
+                defined_elsewhere.update(
+                    node.name for node in ast.walk(tree)
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name in required
+                )
+            # Python normalizes identifiers before placing them in the AST.
+            if live:
+                source = normalize("NFKC", source)
+                if any(name in source for name in required):
+                    trees[relative] = tree
+    names = required - defined_elsewhere
     assert {"quantize_2d", "quantize_dequantize_nvfp4", "gptq_fields",
             "_compute_nvfp4_joint_global"} <= names
 
     offenders = []
-    for top in ("prismaquant", "tools", "experiments"):
-        for path in sorted((ROOT / top).rglob("*.py")):
-            if "archive" in path.parts:
+    for relative, tree in trees.items():
+        aliases = {}
+        calls = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                calls.append(node)
+            elif (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)):
+                value = node.value
+                target = (value.attr if isinstance(value, ast.Attribute)
+                          else value.id if isinstance(value, ast.Name) else None)
+                if target in names:
+                    aliases[node.targets[0].id] = target
+        for node in calls:
+            func = node.func
+            name = (func.attr if isinstance(func, ast.Attribute)
+                    else func.id if isinstance(func, ast.Name) else None)
+            name = aliases.get(name, name) if isinstance(func, ast.Name) else name
+            if name not in names:
                 continue
-            relative = str(path.relative_to(ROOT))
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            aliases = {}
-            for node in ast.walk(tree):
-                if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                        and isinstance(node.targets[0], ast.Name)):
-                    value = node.value
-                    target = (value.attr if isinstance(value, ast.Attribute)
-                              else value.id if isinstance(value, ast.Name) else None)
-                    if target in names:
-                        aliases[node.targets[0].id] = target
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                func = node.func
-                name = (func.attr if isinstance(func, ast.Attribute)
-                        else func.id if isinstance(func, ast.Name) else None)
-                name = aliases.get(name, name) if isinstance(func, ast.Name) else name
-                if name not in names:
-                    continue
-                keywords = {keyword.arg for keyword in node.keywords}
-                if "levers" not in keywords and None not in keywords:
-                    offenders.append(f"{relative}:{node.lineno} {name}")
+            keywords = {keyword.arg for keyword in node.keywords}
+            if "levers" not in keywords and None not in keywords:
+                offenders.append(f"{relative}:{node.lineno} {name}")
     assert not offenders, "call sites must pass levers=:\n" + "\n".join(offenders)
