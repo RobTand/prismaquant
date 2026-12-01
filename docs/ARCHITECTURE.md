@@ -35056,8 +35056,9 @@ The sidecar retains its whole-draw reconciliation and leaveout diagnostics.
 `predicted_dloss_stderr` measures probe sampling error on fixed calibration.
 `row_standard_error` measures variation across independent calibration texts.
 It equals `sqrt(S) * sample_sd` of the S globally normalized sequence
-contributions after averaging over probes. Each sequence mean still contains
-sampling noise from the finite probe count. The row error is null for one sequence.
+contributions after averaging over probes. Each sequence mean still contains sampling noise from the finite probe count.
+Do not add `row_standard_error` and `predicted_dloss_stderr` in quadrature; the row error already contains probe noise.
+The row error is null for one sequence.
 Contiguous slices of one document do not support this sampling interpretation.
 GPU qualification remains open in #2281 and #2796.
 

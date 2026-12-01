@@ -619,7 +619,7 @@ def _loss_moments(squared):
 
 
 def signed_sequence_probes(signed, sidecar):
-    """Read signed sequence projections after checking the draw geometry."""
+    """Yield per-probe tuples of signed sequence projections (callers validate draw geometry)."""
     if sidecar is None or sidecar["block_geometry"]["n_sequences"] == 1:
         return ((total,) for total in signed)
     return (tuple(block["total"] for block in draw) for draw in sidecar["components_per_probe"])
@@ -658,11 +658,17 @@ def _per_sequence_prices(probe, signed, sidecar):
             raise ValueError("joint AURA per-sequence pricing requires independent global-row probes")
     if count > 1:
         geometry = sidecar.get("block_geometry") if isinstance(sidecar, Mapping) else None
+        reconciliation = sidecar.get("reconciliation") if isinstance(sidecar, Mapping) else None
+        gate_relative = reconciliation.get("gate_relative") if isinstance(reconciliation, Mapping) else None
         # Sidecar validation derives the scope and checks block order and coverage.
         if (not isinstance(geometry, Mapping) or sidecar.get("scope") != "per_sequence"
                 or geometry.get("n_sequences") != count
                 or geometry.get("calibration_sha256") != probe["calibration_sha256"]):
             raise ValueError("joint AURA per-sequence pricing requires complete single-sequence blocks")
+        if (type(gate_relative) not in (int, float)
+                or not math.isfinite(float(gate_relative))
+                or float(gate_relative) > 1e-3):
+            raise ValueError("joint AURA per-sequence pricing requires reconciliation gate_relative <= 1e-3")
     try:
         squares = [[squared_signed(x) for x in draw] for draw in signed_sequence_probes(signed, sidecar)]
         samples = [math.fsum(draw) for draw in squares]

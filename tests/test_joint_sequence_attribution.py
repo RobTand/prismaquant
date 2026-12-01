@@ -864,8 +864,8 @@ def test_two_sequence_prices_and_both_standard_errors():
 
 @pytest.mark.parametrize("mutation", [
     "no_layout", "wrong_layout", "token_normalization", "no_shape", "one_probe", "coarse", "gap",
-    "no_sidecar", "signed_component", "row_standard_error", "row_uncertainty_scope", "uncertainty_scope",
-    "x2_per_probe", "predicted_dloss", "predicted_dloss_stderr",
+    "loose_gate", "no_sidecar", "signed_component", "row_standard_error", "row_uncertainty_scope",
+    "uncertainty_scope", "x2_per_probe", "predicted_dloss", "predicted_dloss_stderr",
 ])
 def test_per_sequence_reader_rejects_unproven_draws_and_changed_prices(mutation):
     row = _sequence_row()
@@ -884,6 +884,11 @@ def test_per_sequence_reader_rejects_unproven_draws_and_changed_prices(mutation)
         blocks = _blocks((0, 2)) if mutation == "coarse" else _blocks((1, 1))
         row["sequence_attribution"] = _sidecar(
             blocks, [[_comps(x, 0, 0)] for x in row["signed_per_probe"]], row["signed_per_probe"], n_sequences=2)
+    elif mutation == "loose_gate":
+        sidecar = row["sequence_attribution"]
+        row["sequence_attribution"] = _sidecar(
+            sidecar["block_geometry"]["blocks"], sidecar["components_per_probe"],
+            row["signed_per_probe"], n_sequences=2, gate_relative=0.99)
     elif mutation == "no_sidecar":
         del row["sequence_attribution"]
     elif mutation == "signed_component":

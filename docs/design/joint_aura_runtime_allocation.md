@@ -201,8 +201,7 @@ Each sidecar reports its reconstruction scope and block membership.
 Both paths resolve the selector against the exact measured roster before
 capture. Resume refuses a changed attribution selector, even in dev mode,
 because reusing another requested measurement surface would ignore the
-instrument request, not merely waive a producer-source seal. Only selected
-rows require sidecars; missing selected probes refuse before unit publication.
+instrument request, not merely waive a producer-source seal. Under default whole-draw aggregation, only selected rows require sidecars; missing selected probes refuse before unit publication. Under opt-in `square_per_sequence_then_sum` aggregation with `S > 1`, every priced candidate requires a per-sequence sidecar (`reconciliation.gate_relative <= 1e-3`).
 Existing rows remain probe-only. This mechanism does not close #1962's
 estimator question or reprice a model.
 
