@@ -1395,7 +1395,7 @@ class _CaptureSourceSafeOpen:
         try:
             from safetensors import safe_open
             if factory is safe_open:
-                from .residency_shard_reader import DescriptorShardReader
+                from .mapped_weights import DescriptorShardReader
                 factory = DescriptorShardReader
             self.context = factory(self.state['fd'], *args, **kwargs)
             owner._check_file(self.name, self.state)

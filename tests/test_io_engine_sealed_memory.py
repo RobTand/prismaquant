@@ -78,3 +78,13 @@ def test_sealed_read_ahead_ignores_unrelated_cgroup_allocations(tmp_path, monkey
     monkeypatch.setitem(namespace, "READING_GRAIN", 1)
     monkeypatch.setitem(namespace, "_committed", committed)
     test_freed_read_ahead_leaves_the_committed_reading(tmp_path)
+
+
+def test_private_file_view_rejects_length_past_file_end(tmp_path):
+    from prismaquant.io_buffers import private_file_view
+
+    path = tmp_path / "short.bin"
+    path.write_bytes(b"abcd")
+    with path.open("rb") as handle:
+        with pytest.raises(ValueError, match="exceeds file size"):
+            private_file_view(handle.fileno(), 8)

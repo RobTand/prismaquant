@@ -88,6 +88,9 @@ def private_file_view(fd: int, size: int) -> memoryview:
     """Map a file privately. The last buffer alias releases the pages without a descriptor."""
     if size <= 0:
         raise ValueError("private mapping needs a positive size")
+    st_size = os.fstat(fd).st_size
+    if size > st_size:
+        raise ValueError(f"private mapping size {size} exceeds file size {st_size}")
     addr = _mmap(None, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_PRIVATE, fd, 0)
     if addr in (None, 0, ctypes.c_void_p(-1).value):
         error = ctypes.get_errno()

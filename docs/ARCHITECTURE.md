@@ -13576,7 +13576,7 @@ reads the safetensors header through that descriptor. Its first nonempty tensor
 read maps the file privately. Tensor storage keeps the mapping alive after
 the reader closes, with no open descriptor per mapping.
 
-In the original staged design, the header comes from the declared file, each tensor's payload comes from the
+When a staging policy is active, the header comes from the declared file, each tensor's payload comes from the
 staged range covering its whole span, and a span straddling two ranges or
 covered by none reads the pool — never partial bytes. `keys()`, `metadata()`
 and `get_slice()` delegate to the pool handle. The two bare `safe_open` calls

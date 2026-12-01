@@ -23,6 +23,7 @@ def load_mapped_weights(raw):
         with serialization._open_zipfile_reader(reader) as archive:
             if serialization._is_torchscript_zip(archive):
                 raise RuntimeError("PWC weights-only loading refuses TorchScript archives")
+            # Do not call view.release(): Torch retains this view to keep the mapping alive.
             storage = torch.frombuffer(view, dtype=torch.uint8).untyped_storage()
             # Newer Torch also uses this keyword for sparse-storage validation.
             options = {"weights_only": True} if "weights_only" in signature(serialization._load).parameters else {}
@@ -86,7 +87,7 @@ class _ShardSlice:
 
 
 class DescriptorShardReader:
-    """PyTorch safetensors on a borrowed FD. Each tensor owns its private mapping."""
+    """PyTorch safetensors on a borrowed FD. Decoded tensors share one private mapping."""
 
     def __init__(self, fd, framework, device="cpu"):
         if framework not in ("pt", "pytorch"):
@@ -152,7 +153,7 @@ class DescriptorShardReader:
         if start == end:
             tensor = torch.empty(shape, dtype=dtype)
         else:
-            # Torch holds a reference to the mapping until the last storage alias dies.
+            # Torch retains self._mapping until the last storage alias dies; never call .release() on it.
             if self._mapping is None:
                 self._mapping = private_file_view(self._fd, self._size)
             tensor = torch.frombuffer(self._mapping, dtype=torch.uint8, offset=start, count=end - start)
