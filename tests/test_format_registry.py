@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -344,19 +346,28 @@ def test_producer_format_list_filters_eligibility_and_family(monkeypatch):
     assert fr.list_producer_formats("missing") == []
 
 
-def test_disabled_compile_keeps_grouped_fp4_activation_values_and_input(monkeypatch):
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+def test_grouped_fp4_activation_values_and_input(monkeypatch, compiled):
     def forbidden(*args, **kwargs):
         pytest.fail("The factory or quantizer called torch.compile.")
 
-    monkeypatch.setattr(torch, "compile", forbidden)
+    compile_rtn = Mock(wraps=torch.compile if compiled else forbidden)
+    monkeypatch.setattr(torch, "compile", compile_rtn)
     x = torch.tensor([[0.4] * 15 + [6.0] + [0.8] * 15 + [12.0]], dtype=torch.float32, device="cpu")
     before = x.clone()
     expected = torch.tensor([[0.5] * 15 + [6.0] + [1.0] * 15 + [12.0]], device="cpu")
-    for setting in ("1", "true", "yes", "on", " ON "):
-        monkeypatch.setenv("PRISMAQUANT_DISABLE_RTN_COMPILE", setting)
-        result = fr._make_rtn("fp4_e2m1", 16)(x)
+    for setting in (None,) if compiled else ("1", "true", "yes", "on", " ON "):
+        if setting is None:
+            monkeypatch.delenv("PRISMAQUANT_DISABLE_RTN_COMPILE", raising=False)
+        else:
+            monkeypatch.setenv("PRISMAQUANT_DISABLE_RTN_COMPILE", setting)
+        rtn = fr._make_rtn("fp4_e2m1", 16)
+        result = rtn(x)
         assert torch.equal(result, expected)
-        assert result.dtype == x.dtype
-        assert result.shape == x.shape
-        assert result.data_ptr() != x.data_ptr()
-        assert torch.equal(x, before)
+        assert result.dtype == x.dtype and result.shape == x.shape
+        assert result.data_ptr() != x.data_ptr() and torch.equal(x, before)
+        if compiled:
+            batch = torch.randn(4, 32, dtype=torch.float32, generator=torch.Generator().manual_seed(23))
+            with_outlier = torch.cat([batch, 1000.0 * torch.ones(1, 32)], dim=0)
+            assert torch.equal(rtn(batch), rtn(with_outlier)[:4])
+    assert compile_rtn.call_count == int(compiled)
