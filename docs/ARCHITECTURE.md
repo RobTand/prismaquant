@@ -5393,8 +5393,8 @@ qualification.
 
 Re-stamped 2026-09-29 (PQ #1753, Refs #1504, `sol/pq-tessera-2`):
 CPU footprint and menu geometry resolve the existing served recipe when a
-serving structure is declared. Dense and routed E2M1x2 units use the
-producer's served L14 WINDOW recipe at sub-cap rates and at R896.
+serving structure is declared. In particular, E2M1x2 routed sub-cap units
+use the producer's span-2 TCQ recipe, not the research WINDOW recipe.
 `tessera_tensor_payload_breakdown`, `tessera_exact_bits_for_shape`, and
 `byte_account` accept `structure`; a context-scoped menu carries that same
 structure through whole-unit, TP-shard and byte checks. No structure preserves
@@ -5402,6 +5402,19 @@ research accounting, and an explicit footprint recipe remains authoritative.
 Unattested served wires are refused by the existing resolver. Production
 rendering, producer accounting, encoded bytes, pin and ship gates are unchanged.
 This is CPU recipe/geometry consistency, not GPU or serving qualification.
+
+Re-stamped 2026-12-01 (PQ #5496):
+`TesseraShapeRate` candidate pricing, `AssignmentByteAccount`, and
+`assignment_artifact_bytes` (`serving=True|False|None`, memoized per
+`(format, shape, structure)` with O(1) logical `unit_id` text-length deltas)
+price every Tessera unit on its structure-scoped served wire recipe (dense and
+routed E2M1x2 resolve the pinned L14 WINDOW recipe at sub-cap rates and R896;
+explicit research pricing keeps native TCQ; per-unit pricing passes
+`refuse_unattested=False` so admission masks unattested rungs per unit).
+Manifest byte sizing uses the logical source `unit_id`, and static-A4 sidecar
+accounting charges one 4-byte F32 `trellis_input_global_scale` per dense fused
+module (and unfused dense unit) and one `input_global_scale` per routed expert
+projection, matching `tessera.export_serving` spans in CPU tests.
 
 Re-stamped 2026-09-29 (PQ #1761, routed backfill admission regression):
 checkpoint presence does not require a load-all row head. The failed
