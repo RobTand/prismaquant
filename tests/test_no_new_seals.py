@@ -84,6 +84,7 @@ MODULES = (
     "prismaquant/stage_a_chain_split.py",
     "prismaquant/stage_inputs.py",
     "prismaquant/tessera_acquisition_inputs.py",
+    "prismaquant/tessera_campaign_scope.py",
     "prismaquant/tessera_campaign_table.py",
     "prismaquant/tessera_joint_aura.py",
     "prismaquant/tessera_joint_eval_panel.py",
@@ -292,9 +293,9 @@ ALLOWLIST = {
         1, INTEGRITY, "slice bytes against the digest"),
     ("prismaquant/tessera_campaign_table.py", "selection_stack_samples"): (
         1, INTEGRITY, "the declared sampling-size vector digest matches the replayed draw"),
-    ("prismaquant/tessera_campaign_table.py", "_bound_digest"): (
+    ("prismaquant/tessera_campaign_scope.py", "_bound_digest"): (
         1, INTEGRITY, "a file's bytes against its bound digest"),
-    ("prismaquant/tessera_campaign_table.py", "verify_joint_campaign_scope"): (
+    ("prismaquant/tessera_campaign_scope.py", "verify_joint_campaign_scope"): (
         1, STRUCTURE, "the campaign identity has the expected schema"),
     ("prismaquant/tessera_campaign_table.py", "merge_checkpoint"): (
         2, AMBIGUOUS, "rows merged into one checkpoint agree on identity and unit inputs"),

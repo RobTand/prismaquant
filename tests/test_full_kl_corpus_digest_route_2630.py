@@ -64,8 +64,8 @@ _BASE_FILES = {
             "sha256": "c11176b862278e5e8248f4c6e417c7b27317808e7e475632d9d1c3c300d0f774",
         },
         "full_kl_teacher_payload.py": {
-            "bytes": 55452,
-            "sha256": "6be0b005ef3977ff49aae774b1a59a93fa2b391d1a5d65cda53c940fcc9195c4",
+            "bytes": 57933,
+            "sha256": "382aa3413f7c46b56cf5bd63a05bf1a75b650d47aa208f53169f439cf4223b6c",
         },
         "gold_engine_options.py": {
             "bytes": 18196,
