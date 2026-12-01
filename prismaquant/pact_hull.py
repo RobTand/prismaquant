@@ -24,8 +24,9 @@ How it is generated (dichotomic parametric search)
 --------------------------------------------------
 1. Probe the two endpoints: minimum Δloss, and minimum time.
 2. For an adjacent pair (A, B) with t_A > t_B and d_A < d_B, probe the
-   weighted sum ``w_d·Δloss + w_t·time`` with ``w_d = t_A − t_B`` and
-   ``w_t = d_B − d_A`` (the segment's normal, so A and B score the same).
+   weighted sum ``w_d·Δloss + w_t·time`` with the exact reduced integer normal
+   ``(w_d, w_t)`` proportional to ``(t_A − t_B, d_B − d_A)`` (so A and B score
+   identically in exact rational arithmetic).
 3. A result strictly below the segment is a new vertex; recurse on both
    halves. Otherwise AB is a hull edge.
 
@@ -226,7 +227,7 @@ def _byte_axis(candidates, max_memory_bytes: int) -> tuple[str, dict[str, int], 
     return axis, unit_max, slack_bound
 
 
-def _solve_weighted(candidates, time_ms, w_d: float, w_t: float, *, byte_axis: str,
+def _solve_weighted(candidates, time_ms, w_d: int | float | Fraction, w_t: int | float | Fraction, *, byte_axis: str,
                     max_memory_bytes: int, max_states: int, max_transitions: int,
                     hints: Sequence[Mapping[str, str]] = ()) -> tuple[dict[str, str], dict]:
     """One exact probe: min Σ(w_d·Δloss + w_t·time) subject to bytes ≤ budget.
@@ -269,7 +270,7 @@ def _solve_weighted(candidates, time_ms, w_d: float, w_t: float, *, byte_axis: s
 
 
 def probe_assignment(candidates: Mapping[str, Sequence[Candidate]],
-                     time_ms: Mapping[tuple[str, str], float], weights: Sequence[float], *,
+                     time_ms: Mapping[tuple[str, str], float], weights: Sequence[int | float | Fraction], *,
                      max_memory_bytes: int, max_states: int = DEFAULT_MAX_STATES,
                      max_transitions: int = DEFAULT_MAX_TRANSITIONS) -> dict[str, str]:
     """Re-run ONE recorded probe: the assignment those weights select.

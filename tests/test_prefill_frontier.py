@@ -140,6 +140,7 @@ def test_tighter_slo_can_finish_after_search_limit(tmp_path, monkeypatch, grid, 
     assert points[16]["refusal_reason"] == f"exact_search_refused:{limit}"
     assert points[16]["solver"]["complete"] is False
     assert doc["saturation"] is None
+    assert "pact_selection" not in doc
     assert points[2]["feasible"]
     assert load_assignment(points[2]["assignment_path"]) == dict.fromkeys(UNITS[:2], "NVFP4")
     assert points[2]["predicted_dloss"] == pytest.approx(8)
@@ -156,8 +157,41 @@ def test_auto_recovers_interior_breakpoint_below_refusal(tmp_path, monkeypatch):
     code, doc = _run(tmp_path, ("--slo-grid", "auto"), argv[1:argv.index("--slo-prefill-p95-ttft-ms")])
     points = {p["slo_ms"]: p for p in doc["points"]}
     assert code == 2 and points[16.5]["solver"]["refusal"] == "max_states"
+    assert doc["saturation"] is None and "pact_selection" not in doc
     assert load_assignment(points[9.5]["assignment_path"]) == {UNITS[0]: "FP8_E4M3", UNITS[1]: "NVFP4"}
     assert points[9.5]["predicted_dloss"] == pytest.approx(5)
+
+
+def test_auto_bisects_multi_step_search_limit_within_bounded_solves(tmp_path, monkeypatch):
+    admit_synthetic_table(monkeypatch)
+    solver_mod = sys.modules["prismaquant.allocator_solver"]
+    orig_solve = solver_mod.solve_runtime_frontier
+    calls = 0
+
+    def wrapped(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        kwargs["max_states"] = 6
+        return orig_solve(*args, **kwargs)
+
+    monkeypatch.setattr(solver_mod, "solve_runtime_frontier", wrapped)
+    units = tuple(f"model.layers.{i}.self_attn.o_proj" for i in range(6))
+    _, argv = _main_fixture(tmp_path, units=units, menu=CURVE_MENU)
+    code, doc = _run(tmp_path, ("--slo-grid", "auto"), argv[1:argv.index("--slo-prefill-p95-ttft-ms")])
+    points = {p["slo_ms"]: p for p in doc["points"]}
+    assert code == 2
+    assert doc["saturation"] is None
+    assert "pact_selection" not in doc
+    assert points[48.0]["solver"]["refusal"] == "max_states"
+    # Multi-step refusal enters bounded bisection rather than unbounded step-down.
+    assert 4 <= calls <= prefill_frontier._AUTO_SEARCH_LIMIT_MAX_BISECT_PROBES + 16
+    feasible = [p for p in doc["points"] if p["feasible"]]
+    # At max_states=6 on 6 units with {1, 2, 8} ms options, 11 ms keeps <=6 states
+    # per fold (5*2=10, 8+4*1=12>11), while 12 ms exceeds 6 states at fold 4.
+    assert {p["slo_ms"] for p in feasible} == {6.0, 7.0, 8.0, 9.0, 10.0, 11.0}
+    # Intermediate bisection probes must not pollute the document points.
+    assert all(p["attained_prefill_ms"] == p["slo_ms"] for p in feasible)
+    assert set(points) == {6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 48.0}
 
 
 def test_sweep_point_equals_the_single_solve_at_that_slo(tmp_path, monkeypatch):

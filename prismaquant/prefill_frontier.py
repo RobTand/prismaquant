@@ -95,6 +95,7 @@ REPLAY_SCHEMA = "prismaquant.prefill_frontier.replay.v1"
 PACT_SCHEMA = "prismaquant.pact_frontier.v1"
 CONSTRAINED_GENERATOR = "exact_runtime_frontier_constrained"
 CONSTRAINED_NUMERIC_SEMANTICS = "exact integer bytes; sorted-unit binary64 loss/time sums"
+_AUTO_SEARCH_LIMIT_MAX_BISECT_PROBES = 64
 
 
 class PrefillFrontierError(ValueError):
@@ -597,20 +598,62 @@ def run_sweep(ctx, *, grid: tuple[str, object], assignments_dir: Path,
     elif proved_infeasible:
         requested = []
     elif kind == "auto":
-        point = top
-        while (point["slo_ms"] > first_slo
-               and point["solver"]["refusal"] in ("max_states", "max_transitions")):
-            # Every prefix that witnessed this refusal still fits at the floor.
-            # Try the largest SLO below it, accounting for fixed-charge rounding.
-            floor = point["solver"]["refusal_min_prefill_ms"]
-            cap = min(fixed_prefill + floor, point["slo_ms"])
-            while cap - fixed_prefill >= floor:
+        def _search_limit_refused(pt):
+            return pt["solver"]["refusal"] in ("max_states", "max_transitions")
+
+        def _below_refusal_floor(pt):
+            floor = pt["solver"]["refusal_min_prefill_ms"]
+            cap = min(fixed_prefill + floor, pt["slo_ms"])
+            while cap - fixed_prefill >= floor and cap > first_slo:
                 cap = math.nextafter(cap, -math.inf)
-            point = solve(max(first_slo, cap))
+            return max(first_slo, cap)
+
+        point = top
+        if point["slo_ms"] > first_slo and _search_limit_refused(point):
+            hi_cap = _below_refusal_floor(point)
+            probe = solve(hi_cap)
+            if not _search_limit_refused(probe) or hi_cap <= first_slo:
+                point = probe
+            else:
+                lo_pt = solve(first_slo)
+                if _search_limit_refused(lo_pt):
+                    point = lo_pt
+                else:
+                    # Search-limit refusal is monotone in the SLO cap: bisect
+                    # between the highest known non-refused cap and the lowest
+                    # known refused cap, bounded to at most 64 probes.
+                    lo = lo_pt["slo_ms"]
+                    hi = probe["slo_ms"]
+                    floor_hi = fixed_prefill + probe["solver"]["refusal_min_prefill_ms"]
+                    if (lo < floor_hi < hi
+                            and floor_hi - fixed_prefill >= probe["solver"]["refusal_min_prefill_ms"]):
+                        hi = floor_hi
+                    for _ in range(_AUTO_SEARCH_LIMIT_MAX_BISECT_PROBES):
+                        if hi <= lo:
+                            break
+                        mid = lo + (hi - lo) * 0.5
+                        if mid <= lo or mid >= hi:
+                            break
+                        candidate = solve(mid)
+                        if _search_limit_refused(candidate):
+                            hi = mid
+                            floor_hi = fixed_prefill + candidate["solver"]["refusal_min_prefill_ms"]
+                            if (lo < floor_hi < hi
+                                    and floor_hi - fixed_prefill >= candidate["solver"]["refusal_min_prefill_ms"]):
+                                hi = floor_hi
+                        else:
+                            lo_pt = candidate
+                            lo = mid
+                    point = lo_pt
         requested = point["solver"]["prefill_slo_breakpoints_ms"] or []
     else:
         requested = linear_grid(lower_bound, saturation["slo_ms"] if saturation else upper_bound, int(spec))
-    grid_ms = set(requested).union(solved)
+    if kind == "auto":
+        grid_ms = set(requested) | {upper_bound}
+        if not requested:
+            grid_ms.add(point["slo_ms"])
+    else:
+        grid_ms = set(requested).union(solved)
     if saturation:
         grid_ms.add(saturation["slo_ms"])
     points = []
@@ -670,7 +713,7 @@ def run_sweep(ctx, *, grid: tuple[str, object], assignments_dir: Path,
                                        loss_noise_floor=loss_noise_floor, provenance=provenance,
                                        fixed_resource_scope=scope)
     selection_points = sweep_selection_points(points)
-    if selection_points:
+    if saturation is not None and selection_points:
         regime_m = int(ctx.runtime_context["prompt_tokens"])
         document["regime_m"] = regime_m
         document["pact_selection"] = _select(
