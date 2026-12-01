@@ -5400,8 +5400,8 @@ qualification.
 
 Re-stamped 2026-09-29 (PQ #1753, Refs #1504, `sol/pq-tessera-2`):
 CPU footprint and menu geometry resolve the existing served recipe when a
-serving structure is declared. In particular, E2M1x2 routed sub-cap units
-use the producer's span-2 TCQ recipe, not the research WINDOW recipe.
+serving structure is declared. Dense and routed E2M1x2 units use the
+producer's served L14 WINDOW recipe at sub-cap rates and at R896.
 `tessera_tensor_payload_breakdown`, `tessera_exact_bits_for_shape`, and
 `byte_account` accept `structure`; a context-scoped menu carries that same
 structure through whole-unit, TP-shard and byte checks. No structure preserves

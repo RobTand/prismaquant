@@ -313,7 +313,8 @@ def test_the_allocator_prices_a_tessera_rung(family, q256, bpp):
     # plane region (#1609); peel them off through the accountant's own field
     # so this still compares the plane-region price with the ladder.
     side = float(_side_bpp(dict(tessera_tensor_payload_breakdown(
-        SHAPE, family=get_tessera_family(family), body_rate_q256=q256
+        SHAPE, family=get_tessera_family(family), body_rate_q256=q256,
+        unit_id="layers.0.mlp.gate_proj.weight",
     ))))
     assert side > 0
     plane_bpp = candidate.bits_per_param - side
@@ -718,7 +719,7 @@ def test_the_route_travels_with_the_price_and_it_needs_the_plane():
 def test_current_bf16_default_reach_metadata_round_trips_at_partial_shape():
     wire = tessera_wire_recipe("TESSERA_BF16_K1", 1024)
     out = tessera_tensor_payload_breakdown((8192, 128),
-        family="TESSERA_BF16_K1", body_rate_q256=1024, recipe=wire)
+        family="TESSERA_BF16_K1", body_rate_q256=1024, recipe=wire, unit_id="kda.weight")
     assert out["channel_sigma"] == wire.channel_sigma
     assert validate_tessera_tensor_payload_breakdown(out) == out
     candidate = build_tessera_allocator_candidate("kda", (8192, 128),
@@ -739,3 +740,115 @@ def test_recorded_window_reach_fields_survive_exact_byte_revalidation(seed, wind
     assert out["window_sigma"] == window_sigma
     assert out["channel_sigma"] == channel_sigma
     assert validate_tessera_tensor_payload_breakdown(out) == out
+
+
+@pytest.mark.parametrize("structure,rung,table_size", [
+    ("dense", 768, 16384), ("routed_moe", 768, 16384),
+    ("dense", 896, 16384), ("routed_moe", 896, 16384), (None, 768, 4096),
+    (None, 896, None),
+])
+def test_named_price_covers_the_pinned_writer(structure, rung, table_size):
+    from prismaquant import format_registry as fr
+    from tessera.export import encode_linear_planes
+    from tessera.fused import pack_fused
+    from tessera.container import parse
+    from tessera.encoder_identity import _fixture_weight
+
+    family = get_tessera_family("TESSERA_E2M1_K2")
+    shape = (64, 32)
+    role = "down_proj"
+    name = "model." + "long_module." * 12 + role + ".weight"
+    wire = tessera_formats.tessera_served_wire_recipe(family, rung, structure=structure)
+    weight = _fixture_weight().reshape(shape)
+    exported, _, _ = encode_linear_planes(
+        weight, grid=family.payload_grid(), q256=rung, name=name, verify=False,
+        body=wire.body, span=wire.span, scale_plane=wire.scale_plane,
+        window_bits=wire.window_bits, window_seed=wire.window_seed,
+        window_sigma=wire.window_sigma, channel_sigma=wire.channel_sigma)
+    actual = parse(exported.blob)
+    assert actual.manifest.branch.unit_id == name
+    price = tessera_tensor_payload_breakdown(
+        shape, family=family, body_rate_q256=rung, structure=structure,
+        unit_id=name, member_name=role)
+    rate = fr.get_format(f"{family.name}_R{rung}").bits_for_shape_fn
+    assert rate.unit_bytes(shape, name, structure) == price["total_bytes"] - len(role)
+    assert price["body_kind"] == ("window" if table_size else "tcq")
+    if table_size:
+        assert price["alphabet_bytes"] == table_size
+    assert price["payload_bytes"] == len(actual.plane_region)
+    assert validate_tessera_tensor_payload_breakdown(price) == price
+    blob = pack_fused([(role, shape[0], exported.blob)])
+    assert 0 <= price["total_bytes"] - len(blob) <= price["ratio_slack_bytes"]
+    short = tessera_tensor_payload_breakdown(
+        shape, family=family, body_rate_q256=rung, structure=structure,
+        unit_id=role, member_name=role)
+    # Both IDs use ASCII. Only the long ID needs a two-byte varint length.
+    assert price["total_bytes"] - short["total_bytes"] == len(name) - len(role) + 1
+
+
+def test_packed_gate_up_prices_each_exported_expert_projection():
+    from prismaquant import format_registry as fr
+
+    spec = fr.get_format("TESSERA_E2M1_K2_R768")
+    rate = spec.bits_for_shape_fn
+    parent = "model.layers.1.mlp.experts"
+    expected = 0
+    keys = set()
+    for expert in range(11):
+        for role in ("gate_proj", "up_proj"):
+            module = f"{parent}.{expert}.{role}"
+            unit = tessera_tensor_payload_breakdown(
+                (64, 128), family=rate.family, body_rate_q256=768,
+                structure="routed_moe", unit_id=module + ".weight")
+            expected += unit["total_bytes"]
+            keys.add(module + ".input_global_scale")
+    name = parent + ".gate_up_proj"
+    shape = (11, 128, 128)
+    assert rate.unit_bytes(shape, name, "routed_moe") == expected
+    assert set(rate.input_scale_keys(name, shape, "routed_moe", None)) == keys
+
+
+def test_a4_scale_keys_match_the_pinned_serving_writer(tmp_path, monkeypatch):
+    import json
+    import struct
+    import sys
+    from pathlib import Path
+    from prismaquant import format_registry as fr
+    from tessera import export_serving
+    from tessera.encoder_identity import _fixture_weight
+
+    src = tmp_path / "source"
+    src.mkdir()
+    out = tmp_path / "out"
+    dense = "model.layers.0.mlp"
+    stack = "model.layers.1.mlp.experts"
+    dense_roles = [f"{dense}.{role}.weight" for role in ("gate_proj", "up_proj")]
+    routed = [f"{stack}.0.{role}.weight" for role in ("gate_proj", "up_proj", "down_proj")]
+    config = {"architectures": ["TestForCausalLM"], "num_hidden_layers": 2,
+              "hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 1}
+    (src / "config.json").write_text(json.dumps(config))
+    row = _fixture_weight().reshape(-1)[:256]
+    tensors = {key: row.repeat(32 if key in dense_roles else 256, 1).bfloat16()
+               for key in dense_roles + routed}
+    export_serving.save_serving_shard(tensors, src / "model.safetensors")
+    donor = tmp_path / "scales.safetensors"
+    export_serving.save_serving_shard(
+        {key.removesuffix(".weight") + ".input_global_scale": row.new_ones(1)
+         for key in tensors}, donor)
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(dict.fromkeys([*dense_roles, stack], {"grid": "E2M1x2", "q256": 896})))
+    pin = Path(tessera_formats.__file__).with_name("tessera_runtime") / "tessera_serving_runtime_pin.json"
+    monkeypatch.setenv("TESSERA_GIT", json.loads(pin.read_text())["commit"])
+    monkeypatch.setattr(sys, "argv", ["export_serving", str(src), str(out), "--grid", "E2M1x2",
+                        "--q256", "896", "--device", "cpu", "--no-verify", "--input-scales",
+                        str(donor), "--plan-json", str(plan), "--allow-unrouted", "--allow-unserveable"])
+    export_serving.main()
+    with (out / "model.safetensors").open("rb") as file:
+        header = json.loads(file.read(struct.unpack("<Q", file.read(8))[0]))
+    spans = {key: row["data_offsets"][1] - row["data_offsets"][0]
+             for key, row in header.items() if key.endswith("input_global_scale")}
+    assert spans == {dense + ".gate_up_proj.trellis_input_global_scale": 4,
+                     **{key.removesuffix(".weight") + ".input_global_scale": 4 for key in routed}}
+    rate = fr.get_format("TESSERA_E2M1_K2_R896").bits_for_shape_fn
+    assert {scale for name, tensor in tensors.items() for scale in rate.input_scale_keys(
+        name, tensor.shape, "dense" if name in dense_roles else "routed_moe", None)} == spans.keys()

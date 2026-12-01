@@ -679,6 +679,7 @@ def synthesize_tessera_spec(
     """
     from . import format_registry as fr
     from .tessera_footprint import TesseraShapeRate
+    from .tessera_lane import input_scale_module
     from .tessera_formats import (
         artifact_bpp, route_static_activation_contract, scale_plane_name,
         tessera_serving_route,
@@ -703,7 +704,7 @@ def synthesize_tessera_spec(
     # 2048x4096 one), and nothing prices bytes with it.
     bpp = artifact_bpp(family, rung, recipe=wire, shape=_LABEL_SHAPE)
     exact_rate = None
-    shape_rate = TesseraShapeRate(family.name, rung, wire)
+    shape_rate = TesseraShapeRate(family.name, rung, wire, input_scale_module)
     # Descriptive fields for the scale plane the wire carries.  ``s6b`` is an
     # E8M0 byte per 32 plus a nibble per 16; ``lut16`` is a nibble per 16
     # indexing a per-unit E4M3 table; ``channel`` is one fp16 per output row

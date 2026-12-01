@@ -274,11 +274,35 @@ def allocation_serving_target(args, *, target_platform):
     return serving_target_from_args(args, target_platform=target_platform)
 
 
+def input_scale_module(tensor, *, architecture=None, config=None, tensor_names=None):
+    """Return the dense module whose input scale the pinned exporter writes."""
+    from tessera.metadata import fused_module
+
+    fused = fused_module(tensor, architecture, config=config, tensor_names=tensor_names)
+    return fused[0] if fused else tensor.removesuffix(".weight")
+
+
 def allocation_contexts(serving_target, stats, profile):
     """Each unit's serving context under ``serving_target``, or ``None``."""
     from .tessera_serving_scope import context_by_unit_from_stats
 
-    return context_by_unit_from_stats(serving_target, stats, profile)
+    contexts = context_by_unit_from_stats(serving_target, stats, profile)
+    if contexts is None:
+        return None
+    names = {name: name.removesuffix(".weight") + ".weight" for name in contexts}
+    if profile is not None:
+        names = {name: profile.source_tensor_name(tensor) for name, tensor in names.items()}
+    source_names = set(names.values())
+    architecture = next(iter(profile.declared_architectures()), None) if profile else None
+    for name, tensor in names.items():
+        row = stats[name]
+        row["_tessera_tensor_name"] = tensor
+        row["_tessera_wire_structure"] = contexts[name].structure
+        if contexts[name].structure == "dense":
+            row["_tessera_scale_module"] = input_scale_module(
+                tensor, architecture=architecture, config=getattr(profile, "_declared_config", None),
+                tensor_names=source_names)
+    return contexts
 
 
 def allocation_unit_structure(unit, profile, *, stats=None):
