@@ -488,7 +488,7 @@ def test_census_fused_members_require_a_common_measured_witness(common_witness):
     assert report["census_loo_band"]["kept_by_group_conjunction"] == (0 if common_witness else 2)
 
 
-def test_census_loo_preserves_runtime_frontier_and_reports_skip():
+def test_census_loo_preserves_runtime_frontier_and_reports_skip(capsys):
     from prismaquant.allocator_candidates import drop_census_interpolated_within_loo
 
     candidates, costs, loo = _census_world()
@@ -498,10 +498,17 @@ def test_census_loo_preserves_runtime_frontier_and_reports_skip():
     assert kept == candidates
     assert kept is not candidates
     assert kept[_CENSUS_GATE] is not candidates[_CENSUS_GATE]
+    lines = [line for line in capsys.readouterr().out.splitlines()
+             if line.startswith("[alloc] census LOO band guard:")]
+    assert len(lines) == 1 and "preserved all 3 interpolated" in lines[0]
     assert report["census_loo_band_dropped"] == 0
     assert report["census_loo_band"] == {
-        "dropped": 0, "interpolated": 3, "kept_by_group_conjunction": 0,
-        "per_unit": {}, "runtime_frontier_preserved": True,
+        "dropped": 0,
+        "interpolated_candidates": 3,
+        "kept_by_group_conjunction": 0,
+        "band": "leave_one_anchor_out[unit][family].max_abs_log2_error",
+        "per_unit": {},
+        "runtime_frontier_preserved": True,
         "skipped": "preserve_runtime_frontier",
     }
 
@@ -529,15 +536,63 @@ def test_build_candidates_preserves_interpolated_runtime_route_across_families()
     assert _menu(kept.candidates, _CENSUS_GATE) == {measured, interpolated}
 
 
-@pytest.mark.parametrize("mode", [{}, {"preserve_runtime_frontier": True}],
-                         ids=["default", "runtime"])
+def test_census_loo_band_runtime_mode_validates_loo_and_is_noop_on_stock():
+    import copy
+
+    from prismaquant.allocator_candidates import (
+        CensusLooBandError, drop_census_interpolated_within_loo,
+    )
+
+    candidates, costs, loo = _census_world()
+    with pytest.raises(CensusLooBandError,
+                       match="carries no leave_one_anchor_out table"):
+        drop_census_interpolated_within_loo(
+            candidates, costs, None, preserve_runtime_frontier=True)
+
+    # Stock/measured-only table with loo=None is a no-op with no spurious report.
+    measured = {unit: {fmt: row for fmt, row in rows.items()
+                       if row["output_mse_measured"]}
+                for unit, rows in costs.items()}
+    stock_report = {"existing": True}
+    assert drop_census_interpolated_within_loo(
+        candidates, measured, None, report=stock_report,
+        preserve_runtime_frontier=True) is candidates
+    assert stock_report == {"existing": True}
+
+    for invalid in ([], "invalid", 1):
+        report = {"keep": True}
+        before = copy.deepcopy((candidates, costs, invalid, report))
+        with pytest.raises(CensusLooBandError,
+                           match=f"leave_one_anchor_out must be a mapping, got {type(invalid).__name__}"):
+            drop_census_interpolated_within_loo(
+                candidates, costs, invalid, report=report,
+                preserve_runtime_frontier=True)
+        assert (candidates, costs, invalid, report) == before
+
+    for record in (
+        "absent_family",
+        {"error": "fewer than three anchors"},
+        {"interior_anchors": 0, "note": "no interior anchor"},
+        {"interior_anchors": 2, "max_abs_log2_error": float("nan")},
+    ):
+        bad_loo = copy.deepcopy(loo)
+        if record == "absent_family":
+            del bad_loo[_CENSUS_GATE]["TESSERA_E4M3_K1"]
+        else:
+            bad_loo[_CENSUS_GATE]["TESSERA_E4M3_K1"] = record
+        with pytest.raises(CensusLooBandError,
+                           match="no finite leave_one_anchor_out max_abs_log2_error"):
+            drop_census_interpolated_within_loo(
+                candidates, costs, bad_loo, preserve_runtime_frontier=True)
+
+
 @pytest.mark.parametrize("record", [
     "absent_family", {"error": "fewer than three anchors"},
     {"interior_anchors": 0, "note": "no interior anchor"},
     {"interior_anchors": 2, "max_abs_log2_error": float("nan")},
     "absent_table",
 ])
-def test_census_loo_band_refuses_interpolated_cell_without_loo_record(record, mode):
+def test_census_loo_band_refuses_interpolated_cell_without_loo_record(record):
     from prismaquant.allocator_candidates import (
         CensusLooBandError, drop_census_interpolated_within_loo,
     )
@@ -546,7 +601,7 @@ def test_census_loo_band_refuses_interpolated_cell_without_loo_record(record, mo
     if record == "absent_table":
         with pytest.raises(CensusLooBandError,
                            match="carries no leave_one_anchor_out table"):
-            drop_census_interpolated_within_loo(candidates, costs, None, **mode)
+            drop_census_interpolated_within_loo(candidates, costs, None)
         # No interpolated row anywhere: an absent table is a no-op.
         measured = {unit: {fmt: row for fmt, row in rows.items()
                            if row["output_mse_measured"]}
@@ -560,12 +615,10 @@ def test_census_loo_band_refuses_interpolated_cell_without_loo_record(record, mo
         loo[_CENSUS_GATE]["TESSERA_E4M3_K1"] = record
     with pytest.raises(CensusLooBandError,
                        match="no finite leave_one_anchor_out max_abs_log2_error"):
-        drop_census_interpolated_within_loo(candidates, costs, loo, **mode)
+        drop_census_interpolated_within_loo(candidates, costs, loo)
 
 
-@pytest.mark.parametrize("mode", [{}, {"preserve_runtime_frontier": True}],
-                         ids=["default", "runtime"])
-def test_census_filter_refuses_non_mapping_loo_without_changes(mode):
+def test_census_filter_refuses_non_mapping_loo_without_changes():
     import copy
 
     from prismaquant.allocator_candidates import (
@@ -580,7 +633,7 @@ def test_census_filter_refuses_non_mapping_loo_without_changes(mode):
                    f"{type(invalid).__name__}")
         with pytest.raises(CensusLooBandError) as raised:
             drop_census_interpolated_within_loo(
-                candidates, costs, invalid, report=report, **mode)
+                candidates, costs, invalid, report=report)
         assert str(raised.value) == message
         assert (candidates, costs, invalid, report) == before
 

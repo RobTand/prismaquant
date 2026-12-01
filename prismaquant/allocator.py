@@ -2805,9 +2805,11 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         rung_allowability=rung_allowability,
         allowability_m=args.pact_regime,
         allowability_tensor_parallel=args.pact_tensor_parallel or 1,
-        defer_menu_reduction=packed_members_deferred | fused_members_deferred,
-        **({"preserve_runtime_frontier": True}
-           if runtime_frontier_candidates or cost_baseline_assignment is not None else {}),
+        defer_menu_reduction=(
+            frozenset(stats) if cost_baseline_assignment is not None
+            else packed_members_deferred | fused_members_deferred
+        ),
+        **({"preserve_runtime_frontier": True} if runtime_frontier_candidates else {}),
     )
     candidates = body_build.candidates
     costs = body_build.cost_rows
