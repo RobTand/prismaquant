@@ -9606,6 +9606,7 @@
     "//tests:test_tessera_lane_v10_lib",
     "//tests:test_tessera_pin_answer_cells_lib",
     "//tests:test_tessera_pin_views_lib",
+    "//tests:test_tessera_plan_bytes_equal",
     "//tests:test_tessera_production_admission_lib",
     "//tests:test_tessera_public_metadata_api_lib",
     "//tests:test_tessera_routed_e2m1_admission_lib",
