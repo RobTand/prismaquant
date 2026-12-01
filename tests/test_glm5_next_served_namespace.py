@@ -16,7 +16,7 @@ import pytest
 
 from prismaquant.model_profiles.default import DefaultProfile
 from prismaquant.model_profiles.glm5_next import Glm5NextProfile
-from prismaquant.model_profiles.registry import profile_from_config
+from prismaquant.model_profiles.registry import detect_profile, profile_from_config
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BAL_CONFIG = ROOT / "tests" / "fixtures" / "tessera_route_trace_1490" / "config.json"
@@ -27,8 +27,13 @@ def _text(first, count):
     return {"text_config": {"num_hidden_layers": first, "num_nextn_predict_layers": count}}
 
 
-def test_the_bal_config_puts_the_draft_at_layer_45():
-    config = json.loads(BAL_CONFIG.read_text())
+@pytest.fixture(scope="module")
+def bal_config_text():
+    return BAL_CONFIG.read_text()
+
+
+def test_the_bal_config_puts_the_draft_at_layer_45(bal_config_text):
+    config = json.loads(bal_config_text)
     profile = profile_from_config(config)
     assert isinstance(profile, Glm5NextProfile)
     assert profile.mtp_draft_layer_range(config) == range(45, 46)
@@ -103,10 +108,10 @@ def test_a_profile_with_no_map_is_the_identity():
     assert profile_from_config({}).served_module_name(name, {}) == name
 
 
-def test_the_map_imports_no_serving_runtime():
+def test_the_map_imports_no_serving_runtime(bal_config_text):
     """The attestation travels as cited data; the test never imports vLLM."""
     before = "vllm" in sys.modules
-    config = json.loads(BAL_CONFIG.read_text())
+    config = json.loads(bal_config_text)
     profile = profile_from_config(config)
     for target in ("model.language_model.layers.45.mlp.experts",
                    "model.language_model.layers.3.mlp.experts"):
@@ -114,17 +119,13 @@ def test_the_map_imports_no_serving_runtime():
     assert ("vllm" in sys.modules) == before
 
 
-# ---------------------------------------------------------------------------
 # One source for "which layers are MTP": the streamed loader's drop rule
-# ---------------------------------------------------------------------------
 def _glm_config(first, count):
     return {"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"],
             **_text(first, count)}
 
 
 def test_detection_declares_the_config_and_the_loader_drops_its_draft_range(tmp_path):
-    from prismaquant.model_profiles.registry import detect_profile
-
     (tmp_path / "config.json").write_text(json.dumps(_glm_config(10, 1)))
     profile = detect_profile(str(tmp_path))
     assert isinstance(profile, Glm5NextProfile)
@@ -138,8 +139,6 @@ def test_detection_declares_the_config_and_the_loader_drops_its_draft_range(tmp_
 
 
 def test_a_config_given_to_detection_is_the_one_declared(tmp_path):
-    from prismaquant.model_profiles.registry import detect_profile
-
     (tmp_path / "config.json").write_text(json.dumps(_glm_config(45, 1)))
     profile = detect_profile(str(tmp_path), config=_glm_config(3, 2))
     assert profile.is_mtp_checkpoint_key("model.language_model.layers.4.self_attn.o_proj.weight")

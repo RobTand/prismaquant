@@ -1,18 +1,134 @@
 """CPU gates for explicit adoption; no mutation of external checkpoints."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import copy
 import hashlib
 import json
 from pathlib import Path
 import pickle
+from types import SimpleNamespace
 
 import pytest
+import torch
+import torch.nn as nn
 
 from prismaquant import aura_checkpoint_journal, aura_provenance, cost_stage_checkpoint
+from prismaquant import aura_cost as aura
 from prismaquant import joint_aura_source_transition as transition
+from prismaquant.cost_streaming import StreamedCausalLM
 from prismaquant.digests import DIRECT_UTF8_STRICT, file_sha256hex
-from test_joint_aura_streamed import _fixture, _run
+from prismaquant.model_profiles.default import DefaultProfile
+from prismaquant.production_weight_cache import ProductionWeightCache
+from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA
+from prismaquant.streaming_model import StreamingContext
+
+
+class _FakeStreamingContext:
+    """Logical one-layer residency context for exact CPU contract tests."""
+
+    walk_layers = StreamingContext.walk_layers
+
+    def __init__(self, model):
+        self.model = model
+        self.base_model = model.model
+        self.layers = model.model.layers
+        self.layers_prefix = "model.layers."
+        self.num_layers = len(self.layers)
+        self.device = torch.device("cpu")
+        self.dtype = next(model.parameters()).dtype
+        self.active: set[int] = set()
+        self.install_calls = 0
+
+    def install(self, layer, *, require_prefetched=False, prefetch_following=True):
+        self.install_calls += 1
+        self.active.add(int(layer))
+        self.layers[int(layer)]._fixture_stream_resident = True
+        return "fixture"
+
+    def unload(self, layer):
+        self.active.discard(int(layer))
+        self.layers[int(layer)]._fixture_stream_resident = False
+        return 0
+
+    def schedule_prefetch(self, layer):
+        return None
+
+    def observe_source_waits(self, sink):
+        # This logical CPU fixture schedules no Futures and blocks on none.
+        assert callable(sink)
+        return nullcontext()
+
+    def shutdown(self):
+        self.active.clear()
+
+
+class _DenseLayer(nn.Module):
+    def __init__(self, width=16):
+        super().__init__()
+        self.proj = nn.Linear(width, width, bias=False)
+
+    def forward(self, hidden_states, **_kwargs):
+        assert getattr(self, "_fixture_stream_resident", False)
+        return torch.tanh(self.proj(hidden_states))
+
+
+class _DenseTinyLM(nn.Module):
+    def __init__(self, layers):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.config = SimpleNamespace(layer_types=())
+        self.model.embed_tokens = nn.Embedding(23, 16)
+        self.model.layers = nn.ModuleList(_DenseLayer() for _ in range(layers))
+        self.model.norm = nn.Identity()
+        self.lm_head = nn.Linear(16, 23, bias=False)
+
+
+def _model_identity(label: str):
+    shard_digest = hashlib.sha256(label.encode()).hexdigest()
+    value = {
+        "config": {"fixture": True},
+        "weight_map": {"fixture.weight": "fixture.weight"},
+        "shards": [{
+            "path": f"/fixture/{label}.safetensors",
+            "size": 1,
+            "sha256": shard_digest,
+        }],
+    }
+    return {
+        "schema": STREAMED_MODEL_IDENTITY_SCHEMA,
+        "source": label,
+        "resolved_commit": None,
+        "content_sha256": cost_stage_checkpoint.canonical_json_sha256(
+            value, where="fixture streamed model identity"
+        ),
+        **value,
+    }
+
+
+def _fixture(layers=2):
+    torch.manual_seed(85)
+    model = _DenseTinyLM(layers).eval()
+    context = _FakeStreamingContext(model)
+    runner = StreamedCausalLM(context, DefaultProfile())
+    weights = {
+        (name, fmt): module.weight.detach().clone() + 0.03125
+        for name, module in model.named_modules() if name.endswith(".proj")
+        for fmt in ("FP8_E4M3", "NVFP4A16")
+    }
+    cache = ProductionWeightCache(weights=weights, levers={}, activation_max_abs={
+        name: 1.0 for name, _ in weights
+    })
+    return model, context, runner, cache
+
+
+def _run(runner, cache, **kwargs):
+    return aura.compute_aura_cost_streamed(
+        runner, torch.tensor([[1, 2, 3, 4]]),
+        ["FP8_DYNAMIC", "NVFP4A16", "BF16"], n_probes=3,
+        min_free_gib=0, production_cache=cache, joint_activation=True,
+        model_identity=_model_identity("joint-source"), **kwargs,
+    )
 
 
 def _write_json(path, value):
@@ -20,20 +136,38 @@ def _write_json(path, value):
     return {"path": str(path), "sha256": file_sha256hex(path)}
 
 
-def _build_adopted(tmp_path, monkeypatch, *, layers=2):
+@pytest.fixture(scope="module")
+def original_checkpoints(tmp_path_factory):
+    cache = {}
+
+    def create(layers):
+        if layers not in cache:
+            root = tmp_path_factory.mktemp("original-checkpoints")
+            _, _, runner, weights = _fixture(layers=layers)
+            expected = _run(runner, weights, checkpoint_dir=root)
+            manifest = (root / "manifest.json").read_bytes()
+            kept = cost_stage_checkpoint.unit_path(root, f"model.layers.{layers - 1}.proj")
+            cache[layers] = expected, manifest, kept.read_bytes()
+        return cache[layers]
+
+    return create
+
+
+def _build_adopted(tmp_path, monkeypatch, original_checkpoints, *, layers=2):
     old_git, old_source, new_git, new_source = "1" * 40, "2" * 64, "3" * 40, "4" * 64
-    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: old_git)
-    monkeypatch.setattr(aura_provenance, "producer_package_sha256", lambda: old_source)
     root = tmp_path / "checkpoints"
-    _, _, runner, cache = _fixture()
-    expected = _run(runner, cache, checkpoint_dir=root)
-    manifest = json.loads((root / "manifest.json").read_bytes())
+    with monkeypatch.context() as source:
+        source.setattr(aura_provenance, "checkpoint_git_commit", lambda: old_git)
+        source.setattr(aura_provenance, "producer_package_sha256", lambda: old_source)
+        expected, manifest_bytes, kept_bytes = original_checkpoints(layers)
+    root.mkdir()
+    (root / "manifest.json").write_bytes(manifest_bytes)
+    manifest = json.loads(manifest_bytes)
     pending = cost_stage_checkpoint.unit_path(root, "model.layers.0.proj")
-    for i in range(layers - 1):
-        cost_stage_checkpoint.unit_path(root, f"model.layers.{i}.proj").unlink()
     kept_name = f"model.layers.{layers - 1}.proj"
     kept = cost_stage_checkpoint.unit_path(root, kept_name)
-    kept_bytes = kept.read_bytes()
+    kept.parent.mkdir()
+    kept.write_bytes(kept_bytes)
     envelope = pickle.loads(kept_bytes)
     preserved = [{"qname": kept_name, "file": kept.relative_to(root).as_posix(),
                   "sha256": file_sha256hex(kept), "bytes": len(kept_bytes),
@@ -70,21 +204,13 @@ def _build_adopted(tmp_path, monkeypatch, *, layers=2):
 
 
 @pytest.fixture
-def adopted(tmp_path, monkeypatch):
-    return _build_adopted(tmp_path, monkeypatch)
+def adopted(tmp_path, monkeypatch, original_checkpoints):
+    return _build_adopted(tmp_path, monkeypatch, original_checkpoints)
 
 
 @pytest.fixture
-def adopted_three(tmp_path, monkeypatch):
-    from test_streamed_cost_checkpoints import _DenseTinyLM, _DenseLayer
-    original_init = _DenseTinyLM.__init__
-    def init(self, state=None, **kwargs):
-        original_init(self, None, **kwargs)
-        self.model.layers.append(_DenseLayer())
-        if state is not None:
-            self.load_state_dict(state)
-    monkeypatch.setattr(_DenseTinyLM, "__init__", init)
-    return _build_adopted(tmp_path, monkeypatch, layers=3)
+def adopted_three(tmp_path, monkeypatch, original_checkpoints):
+    return _build_adopted(tmp_path, monkeypatch, original_checkpoints, layers=3)
 
 
 @pytest.mark.parametrize("mutation", ["other_file", "math", "glue", "missing_module", "extra_file"])
@@ -237,7 +363,7 @@ def test_two_interruptions_different_pb_heads_preserve_exact_costs(adopted_three
         if kwargs["qname"] == "model.layers.1.proj":
             raise TimeoutError("second admitted action reached deadline")
     monkeypatch.setattr(aura_checkpoint_journal.UnitCheckpointWriter, "publish", stop_after_middle)
-    _, _, runner, cache = _fixture()
+    _, _, runner, cache = _fixture(layers=3)
     with pytest.raises(TimeoutError, match="deadline"):
         _run(runner, cache, checkpoint_dir=data["root"], resume=True, source_transition=cap)
     middle = cost_stage_checkpoint.unit_path(data["root"], "model.layers.1.proj")
@@ -252,7 +378,7 @@ def test_two_interruptions_different_pb_heads_preserve_exact_costs(adopted_three
     data["receipt"].update(second)
     next_cap = data["load"]()
     monkeypatch.setattr(aura_checkpoint_journal.UnitCheckpointWriter, "publish", writer)
-    _, _, runner, cache = _fixture()
+    _, _, runner, cache = _fixture(layers=3)
     result = _run(runner, cache, checkpoint_dir=data["root"], resume=True, source_transition=next_cap)
     assert result["costs"] == data["expected"]["costs"]
     assert data["kept"].read_bytes() == data["kept_bytes"]
@@ -266,7 +392,7 @@ def test_two_interruptions_different_pb_heads_preserve_exact_costs(adopted_three
         output=data["root"].parent / "transition-third.json", predecessor=dict(second))
     data["receipt"].update(third)
     final_cap = data["load"]()
-    _, context, runner, cache = _fixture()
+    _, context, runner, cache = _fixture(layers=3)
     final = _run(runner, cache, checkpoint_dir=data["root"], resume=True, source_transition=final_cap)
     assert final["costs"] == data["expected"]["costs"]
     assert context.install_calls == 0

@@ -18,6 +18,7 @@ that module defines its kernels with ``@triton.jit`` at import; they are marked
 ``needs_triton`` and skip on hosted CPU CI (#1224). The rest run everywhere.
 """
 import copy
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -64,16 +65,17 @@ def modeling(monkeypatch):
     return module
 
 
+@pytest.fixture(scope="module")
+def image_build():
+    path = EVIDENCE / "image-build-result.json"
+    return str(path), hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 @pytest.fixture
-def bound_model(tmp_path, monkeypatch, modeling):
-    """A model bound to the GLM derivative, as ``test_glm_source_derivative`` binds one."""
-    build = json.loads((EVIDENCE / "image-build-result.json").read_text())
-    path = tmp_path / "build.json"
-    path.write_text(json.dumps(build, sort_keys=True))
-    import hashlib
+def bound_model(monkeypatch, modeling, image_build):
+    path, digest = image_build
     policy = dict(schema=derivative.SCHEMA, version=derivative.VERSION,
-                  image_build=dict(path=str(path),
-                                   sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+                  image_build=dict(path=path, sha256=digest))
     current = dict(declaration=derivative.declaration(), gates={"unit": {"lower_bound": -5}},
                    image_content_sha256=derivative.CORRECTED_IMAGE_CONTENT_SHA256)
     monkeypatch.setattr(derivative, "_observe", lambda *_: copy.deepcopy(current))
@@ -354,7 +356,8 @@ def _kernel(counts=None, identity=None):
 
 
 @needs_triton
-def test_a_kda_layer_pass_runs_the_kernel_once_forward_and_once_per_backward():
+def test_a_kda_layer_pass_runs_the_kernel_once_forward_and_once_per_backward(monkeypatch):
+    monkeypatch.setattr(kda_chunk, "_COUNTS", dict.fromkeys(kda_chunk._COUNTS, 0))
     admitted = _kernel(ONE_PASS)
     with admitted.layer_pass(kda_layer(), site="target", layer=3):
         assert admitted._dispatch.active
@@ -382,7 +385,8 @@ def test_a_kda_layer_pass_runs_the_kernel_once_forward_and_once_per_backward():
 
 
 @needs_triton
-def test_a_pass_of_a_layer_without_kda_runs_in_the_dispatch_and_calls_no_kernel():
+def test_a_pass_of_a_layer_without_kda_runs_in_the_dispatch_and_calls_no_kernel(monkeypatch):
+    monkeypatch.setattr(kda_chunk, "_COUNTS", dict.fromkeys(kda_chunk._COUNTS, 0))
     dense = torch.nn.Sequential(torch.nn.Linear(2, 2))
     admitted = _kernel()
     with admitted.layer_pass(dense, site="target", layer=39):

@@ -8,11 +8,13 @@ that ``test_tessera_core_boundary`` does not scan.
 from __future__ import annotations
 
 import ast
+from unicodedata import normalize
 
 from tests.boundary_gate import python_files
 
-OWNER = "prismaquant.tessera_campaign_table"
-OWNER_PATH = "prismaquant/tessera_campaign_table.py"
+TABLE = "tessera_campaign_table"
+OWNER = f"prismaquant.{TABLE}"
+OWNER_PATH = OWNER.replace(".", "/") + ".py"
 
 
 def _private(name: str) -> bool:
@@ -20,7 +22,10 @@ def _private(name: str) -> bool:
 
 
 def private_reaches(rel: str, source: str) -> list[str]:
-    package = rel[:-3].replace("/", ".").rpartition(".")[0]
+    # Python normalizes identifiers. A relative import can get the name from its path.
+    if TABLE not in rel and TABLE not in normalize("NFKC", source):
+        return []
+    package = rel[:-3].replace("/", ".").rpartition(".")[0].split(".")
     aliases, found = set(), []
     tree = ast.parse(source)
     for node in ast.walk(tree):
@@ -30,17 +35,17 @@ def private_reaches(rel: str, source: str) -> list[str]:
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
             if node.level:
-                parts = package.split(".")
-                parts = parts[:len(parts) - node.level + 1]
-                base = ".".join(parts + ([node.module] if node.module else []))
+                base = ".".join(package[:len(package) - node.level + 1]
+                                + ([base] if base else []))
             if base == OWNER:
                 found += [alias.name for alias in node.names if _private(alias.name)]
-            elif base + ".tessera_campaign_table" == OWNER:
+            elif f"{base}.{TABLE}" == OWNER:
                 aliases.update(alias.asname or alias.name for alias in node.names
-                               if alias.name == "tessera_campaign_table")
-    found += [node.attr for node in ast.walk(tree)
-              if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
-              and node.value.id in aliases and _private(node.attr)]
+                               if alias.name == TABLE)
+    if aliases:
+        found += [node.attr for node in ast.walk(tree)
+                  if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                  and node.value.id in aliases and _private(node.attr)]
     return found
 
 
@@ -51,6 +56,9 @@ def test_scanner_sees_imports_and_attribute_reads():
     assert private_reaches("tools/x.py", source) == ["_a", "_c"]
     assert private_reaches("prismaquant/y.py",
                            "from .tessera_campaign_table import _e\n") == ["_e"]
+    assert private_reaches("tools/x.py", source.replace("table", "tabl\uff45")) == ["_a", "_c"]
+    assert private_reaches("prismaquant/tessera_campaign_table/y.py",
+                           "from . import _g\n") == ["_g"]
 
 
 def test_no_module_reaches_a_private_campaign_table_name():

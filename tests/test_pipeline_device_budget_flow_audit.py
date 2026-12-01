@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 
@@ -23,52 +22,52 @@ import test_allocator_serve_constraints as fixture
 SCRIPT = Path.cwd() / "prismaquant" / "run-pipeline.sh"
 
 
-def _driver_sections():
+@pytest.fixture(scope="module")
+def driver_script():
     text = SCRIPT.read_text()
     preflight = text[text.index(': "${SERVE_DISPATCH_TABLE:=}"'):
                      text.index('PROBE_PATH="${WORK_DIR}/artifacts/probe.pkl"')]
     start = text.index("# 3. Allocator")
     allocator = text[start:text.index("# 4. Production cache", start)]
-    return preflight, allocator
+    arrays = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)\[@\]", allocator)))
+    declarations = "\n".join(f"{name}=()" for name in arrays)
+    script = rf"""set -euo pipefail
+{declarations}
+python3() {{
+  printf '%s\0' "$@" > "$TEST_TRACE"
+  command {shlex.quote(sys.executable)} "$@" --threads 1
+}}
+""" + preflight + allocator
+    variables = set(re.findall(r"\$\{?([A-Z][A-Z0-9_]*)", script))
+    return script, variables - {"HOME", "PATH", "CODEX_HOME", "PYTHONPATH", "TMPDIR"}
 
 
-def _run_driver(tmp_path, *, budget=None, context="none"):
+@pytest.fixture(scope="module")
+def driver_inputs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("driver-inputs")
     model, probe, costs, stats = fixture._fixture(
-        tmp_path, nvfp4_dloss=1e-4, fp8_dloss=1e-6,
+        root, nvfp4_dloss=1e-4, fp8_dloss=1e-6,
     )
     (model / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
     fp8_bytes, _ = fixture._artifact_bytes(model, "FP8_E4M3", stats)
     nvfp4_bytes, _ = fixture._artifact_bytes(model, "NVFP4", stats)
-    table = fixture._dispatch_table(tmp_path, nvfp4_prefill=1.0, fp8_prefill=1.0)
+    table = fixture._dispatch_table(root, nvfp4_prefill=1.0, fp8_prefill=1.0)
+    return model, probe, costs, table, fp8_bytes, nvfp4_bytes
+
+
+@pytest.fixture
+def run_driver(tmp_path, driver_script, driver_inputs):
+    model, probe, costs, table, fp8_bytes, nvfp4_bytes = driver_inputs
+    script, variables = driver_script
     work = tmp_path / "work"
     (work / "artifacts").mkdir(parents=True)
     (work / "logs").mkdir()
-    copied_probe = work / "artifacts" / "probe.pkl"
-    shutil.copyfile(probe, copied_probe)
-    trace = tmp_path / "allocator-argv.json"
-    preflight, allocator = _driver_sections()
-    arrays = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)\[@\]", allocator)))
-    declarations = "\n".join(f"{name}=()" for name in arrays)
-    python = shlex.quote(sys.executable)
-    recorder = (
-        "import json,os,sys; "
-        "open(os.environ['TEST_TRACE'],'w').write(json.dumps(sys.argv[1:]))"
-    )
-    preamble = f"""set -euo pipefail
-{declarations}
-python3() {{
-  command {python} -c {shlex.quote(recorder)} "$@"
-  command {python} "$@" --threads 1
-}}
-"""
-    env = os.environ.copy()
-    referenced = set(re.findall(r"\$\{?([A-Z][A-Z0-9_]*)", preflight + allocator))
-    for name in referenced - {"HOME", "PATH", "CODEX_HOME", "PYTHONPATH", "TMPDIR"}:
-        env[name] = ""
-    requested_budget = (nvfp4_bytes + 3010 if budget == "fits_nvfp4" else budget)
-    env.update({
+    trace = tmp_path / "allocator-argv"
+    env = {
+        **os.environ,
+        **dict.fromkeys(variables, ""),
         "WORK_DIR": str(work), "MODEL_PATH": str(model),
-        "PROBE_PATH": str(copied_probe), "COST_PATH": str(costs),
+        "PROBE_PATH": str(probe), "COST_PATH": str(costs),
         "SELECTION_MODE": "surrogate",
         "FORMATS": "NVFP4,FP8_E4M3", "TARGET_BITS": "16",
         "TARGET_PROFILE": "vllm_packed_moe", "TARGET_PROFILE_DEFAULT": "vllm_packed_moe",
@@ -76,32 +75,38 @@ python3() {{
         "ARTIFACT_OVERHEAD_RESERVE_BYTES": str(fixture._OVERHEAD_RESERVE),
         "PARETO_TARGETS": "4.6,8.2", "VISUAL_FORMAT": "BF16", "MTP_FORMAT": "BF16",
         "LM_HEAD_FORMAT_CANONICAL": "BF16", "TEST_TRACE": str(trace),
-        "SERVE_DISPATCH_TABLE": str(table) if context in {"table", "complete"} else "",
-        "SERVE_WORKLOAD_MIX": "prefill:dense=1.0" if context in {"mix", "complete"} else "",
-        "SERVE_DEVICE_BUDGET_BYTES": "" if requested_budget is None else str(requested_budget),
         "SERVE_KV_BYTES": "1000", "SERVE_PEAK_SCRATCH_BYTES": "2000",
         "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
         "NUMEXPR_NUM_THREADS": "1", "CUDA_VISIBLE_DEVICES": "",
-    })
-    result = subprocess.run(
-        ["bash", "-c", preamble + preflight + allocator], cwd=SCRIPT.parents[1],
-        env=env, text=True, capture_output=True, timeout=180, check=False,
-    )
-    argv = json.loads(trace.read_text()) if trace.exists() else None
-    return result, argv, work, requested_budget
+    }
+
+    def run(*, budget=None, context="none"):
+        requested_budget = nvfp4_bytes + 3010 if budget == "fits_nvfp4" else budget
+        result = subprocess.run(
+            ["bash", "-c", script], cwd=SCRIPT.parents[1],
+            env=dict(env,
+                     SERVE_DISPATCH_TABLE=str(table) if context in {"table", "complete"} else "",
+                     SERVE_WORKLOAD_MIX="prefill:dense=1.0" if context in {"mix", "complete"} else "",
+                     SERVE_DEVICE_BUDGET_BYTES="" if requested_budget is None else str(requested_budget)),
+            text=True, capture_output=True, timeout=180, check=False,
+        )
+        argv = list(map(os.fsdecode, trace.read_bytes().split(b"\0")[:-1])) if trace.exists() else None
+        return result, argv, work, requested_budget
+
+    return run
 
 
 @pytest.mark.parametrize("context", ["none", "mix"])
-def test_driver_refuses_explicit_budget_without_dispatch_table(tmp_path, context):
-    result, argv, work, _ = _run_driver(tmp_path, budget=1, context=context)
+def test_driver_refuses_explicit_budget_without_dispatch_table(run_driver, context):
+    result, argv, work, _ = run_driver(budget=1, context=context)
 
     assert result.returncode != 0, (result.stdout, result.stderr, argv)
     assert "budget" in (result.stdout + result.stderr).lower()
     assert not (work / "artifacts" / "layer_config.json").exists()
 
 
-def test_driver_without_budget_preserves_actual_unconstrained_selection(tmp_path):
-    result, argv, work, _ = _run_driver(tmp_path)
+def test_driver_without_budget_preserves_actual_unconstrained_selection(run_driver):
+    result, argv, work, _ = run_driver()
 
     assert result.returncode == 0, (result.stdout, result.stderr, argv)
     assert "--serve-device-budget-bytes" not in argv
@@ -112,8 +117,8 @@ def test_driver_without_budget_preserves_actual_unconstrained_selection(tmp_path
             if name != "__prismaquant__"} == {"fp8_e4m3"}
 
 
-def test_driver_keeps_existing_table_without_mix_budget_refusal(tmp_path):
-    result, argv, work, _ = _run_driver(tmp_path, budget=1, context="table")
+def test_driver_keeps_existing_table_without_mix_budget_refusal(run_driver):
+    result, argv, work, _ = run_driver(budget=1, context="table")
 
     assert result.returncode != 0, (result.stdout, result.stderr, argv)
     assert argv[argv.index("--serve-device-budget-bytes") + 1] == "1"
@@ -121,8 +126,8 @@ def test_driver_keeps_existing_table_without_mix_budget_refusal(tmp_path):
     assert not (work / "artifacts" / "layer_config.json").exists()
 
 
-def test_driver_complete_context_enforces_actual_memory_budget(tmp_path):
-    result, argv, work, budget = _run_driver(tmp_path, budget="fits_nvfp4", context="complete")
+def test_driver_complete_context_enforces_actual_memory_budget(run_driver):
+    result, argv, work, budget = run_driver(budget="fits_nvfp4", context="complete")
 
     assert result.returncode == 0, (result.stdout, result.stderr, argv)
     assert argv[argv.index("--serve-device-budget-bytes") + 1] == str(budget)

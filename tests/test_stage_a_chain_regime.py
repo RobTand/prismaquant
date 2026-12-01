@@ -18,6 +18,7 @@ sample group with one backward per probe on the retained graph
 """
 from __future__ import annotations
 
+from functools import cache
 import hashlib
 import json
 from types import SimpleNamespace
@@ -476,6 +477,8 @@ def test_the_quantum_chain_runs_the_slice_regime_bitwise(tmp_path, monkeypatch):
     from prismaquant.joint_cost_quantum import QuantumIdentityRefused
     from test_joint_cost_quantum_runtime import _run_quantum, _single_run
 
+    monkeypatch.setattr(aura_provenance, "producer_package_sha256",
+                        cache(aura_provenance.producer_package_sha256))
     single_root = tmp_path / "single"
     single = _single_run(single_root, monkeypatch, checkpoint=single_root / "checkpoints")
     output_root = tmp_path / "campaign"

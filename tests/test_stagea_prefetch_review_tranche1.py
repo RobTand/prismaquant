@@ -15,9 +15,8 @@ implementation first (red), then the fix (green):
    a coverage miss and never falls through to payload reading. The owning
    future therefore holds CancelledError, and teardown drains without
    masking the primary capture failure.
-3. Handoffs use poll-entry/resolver events, not sleeps; timing margins
-   are stated as generous bounds against a 30 s production-shaped bound,
-   not as determinism claims.
+3. Entry, landing and cancellation use events. A 30 s bound lets the
+   fake read return if neither landing nor cancellation arrives.
 """
 from __future__ import annotations
 
@@ -41,11 +40,10 @@ def _tensors(L: int):
         (LAYER_BYTES // 4,), float(L), dtype=torch.float32)}
 
 
-def _make_ctx(monkeypatch, reader, *, num_layers=8, workers=1):
-    monkeypatch.setattr(streaming_model, "_read_layer_to_device", reader)
+def _make_ctx():
     ctx = object.__new__(StreamingContext)
     ctx.layers_prefix = "model.layers."
-    ctx.num_layers = num_layers
+    ctx.num_layers = 8
     ctx.weight_shard = {}
     ctx.weight_ckpt = {}
     ctx.buffer_dtypes = {}
@@ -56,7 +54,7 @@ def _make_ctx(monkeypatch, reader, *, num_layers=8, workers=1):
     ctx.concat_merger = None
     ctx.source_authentication = None
     ctx.estimated_layer_bytes = LAYER_BYTES
-    ctx.prefetch_workers = workers
+    ctx.prefetch_workers = 1
     ctx.prefetch_min_available_bytes = 0
     ctx.prefetch_memory_skips = 0
     ctx.prefetch_delivered_unretained = 0
@@ -70,11 +68,11 @@ def _make_ctx(monkeypatch, reader, *, num_layers=8, workers=1):
     ctx._staged_wait_cancel = threading.Event()
     ctx.layer_cache = LayerCache(max_bytes=64 * LAYER_BYTES, max_entries=None)
     ctx.max_cache_slots = ctx.layer_cache.max_entries
-    ctx.prefetch_pool = ThreadPoolExecutor(max_workers=workers)
+    ctx.prefetch_pool = ThreadPoolExecutor(max_workers=1)
     return ctx
 
 
-def _blocking_reader(ctx, entered, landed, L_wanted):
+def _blocking_reader(monkeypatch, ctx, entered, landed, L_wanted):
     """A staged-wait-shaped read honoring the implementation's event source.
 
     Mirrors production on both sides of the revision: when the legacy
@@ -86,26 +84,26 @@ def _blocking_reader(ctx, entered, landed, L_wanted):
     """
     from prismaquant import layer_streaming as ls
 
+    ready = threading.Event()
+    own = getattr(ctx, "_staged_wait_cancel", None)
+    legacy = getattr(ls, "_STAGED_WAIT_CANCEL", None)
+    events = tuple(event for event in (landed, own, legacy) if event is not None)
+
+    def notify_after(set_event):
+        def notify():
+            set_event()
+            ready.set()
+        return notify
+
+    for event in events:
+        monkeypatch.setattr(event, "set", notify_after(event.set))
+
     def reader(prefix, *args, **kwargs):
         L = int(prefix.rstrip(".").rsplit(".", 1)[-1])
         assert L == L_wanted
         entered.set()
-        own = getattr(ctx, "_staged_wait_cancel", None)
-        legacy = getattr(ls, "_STAGED_WAIT_CANCEL", None)
-        deadline = time.monotonic() + BOUND_S
-        while not landed.is_set():
-            if time.monotonic() >= deadline:
-                break
-            if legacy is not None and legacy.is_set():
-                break
-            if own is not None:
-                if own.wait(0.2):
-                    break
-            elif legacy is not None:
-                if legacy.wait(0.2):
-                    break
-            else:
-                time.sleep(0.2)
+        if not any(event.is_set() for event in events):
+            ready.wait(BOUND_S)
         if landed.is_set():
             return _tensors(L)
         if own is not None and own.is_set():
@@ -119,32 +117,17 @@ def _blocking_reader(ctx, entered, landed, L_wanted):
 def test_context_shutdown_does_not_abort_other_context(monkeypatch):
     entered_a, entered_b = threading.Event(), threading.Event()
     landed_a, landed_b = threading.Event(), threading.Event()
-    # Placeholders replaced once each context exists (the reader closes
-    # over its own context).
-    refs = {}
-
-    def make_reader(tag, entered, landed):
-        def reader(prefix, *args, **kwargs):
-            return _blocking_reader(
-                refs[tag], entered, landed,
-                1 if tag == "a" else 2)(prefix, *args, **kwargs)
-        return reader
-
-    ctx_a = _make_ctx(monkeypatch, None, workers=1)
-    ctx_b = _make_ctx(monkeypatch, None, workers=1)
-    refs["a"], refs["b"] = ctx_a, ctx_b
-    # Bind each context to its own blocking reader (monkeypatch is
-    # module-global, so serialize: A first, then rebind for B after A is
-    # shut down and joined).
+    ctx_a, ctx_b = _make_ctx(), _make_ctx()
+    # Rebind the module's reader after A enters its wait.
     monkeypatch.setattr(
         streaming_model, "_read_layer_to_device",
-        make_reader("a", entered_a, landed_a))
+        _blocking_reader(monkeypatch, ctx_a, entered_a, landed_a, 1))
     fut_a = ctx_a.schedule_prefetch(1)
     assert fut_a is not None
     assert entered_a.wait(timeout=10.0), "context A worker never started"
     monkeypatch.setattr(
         streaming_model, "_read_layer_to_device",
-        make_reader("b", entered_b, landed_b))
+        _blocking_reader(monkeypatch, ctx_b, entered_b, landed_b, 2))
     fut_b = ctx_b.schedule_prefetch(2)
     assert fut_b is not None
     assert entered_b.wait(timeout=10.0), "context B worker never started"
@@ -179,12 +162,10 @@ def test_context_shutdown_does_not_abort_other_context(monkeypatch):
 
 def test_shutdown_does_not_mask_primary_capture_failure(monkeypatch):
     entered, landed = threading.Event(), threading.Event()
-    refs = {}
-    ctx = _make_ctx(monkeypatch, None, workers=1)
-    refs["c"] = ctx
+    ctx = _make_ctx()
     monkeypatch.setattr(
         streaming_model, "_read_layer_to_device",
-        _blocking_reader(ctx, entered, landed, 1))
+        _blocking_reader(monkeypatch, ctx, entered, landed, 1))
     fut = ctx.schedule_prefetch(1)
     assert fut is not None
     assert entered.wait(timeout=10.0), "worker never started"

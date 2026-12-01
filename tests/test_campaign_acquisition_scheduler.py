@@ -2,6 +2,7 @@
 
 import errno
 from copy import deepcopy
+from functools import cache
 from types import SimpleNamespace
 
 import pytest
@@ -55,21 +56,26 @@ def arguments(**changes):
     return SimpleNamespace(**values)
 
 
-@pytest.fixture
-def domain():
+@cache
+def _research_menu():
     pytest.importorskip("tessera")
     from prismaquant.tessera_menu import expand_tessera_menu
+    return tuple(expand_tessera_menu((32, 256), mode="research"))
+
+
+@pytest.fixture
+def domain():
+    research_menu = _research_menu()
     names = [f"model.layers.0.self_attn.{leaf}" for leaf in ("q_proj", "k_proj", "v_proj")]
     names += ["model.layers.1.mlp.down_proj"]
     profile = DefaultProfile()
     groups = campaign.resolve_anchor_groups(names, profile=profile, expert_members={})
     weights = {name: torch.arange(32 * 256, dtype=torch.float32).reshape(32, 256).to(torch.bfloat16)
                for name in names}
-    menu = expand_tessera_menu((32, 256), mode="research")
-    menus = {name: menu for name in names}
+    menus = {name: list(research_menu) for name in names}
     rates = {name: {} for name in names}
     for name in names:
-        for rung in menu:
+        for rung in research_menu:
             rates[name].setdefault(rung.family, set()).add(rung.body_rate_q256)
     grids, _ = campaign.anchor_group_rate_grids(groups, rates,
         encode_structure=None, projected_units={})

@@ -29,7 +29,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "tessera_activation_quantizers_v2
 
 def _payload():
     """The block as Tessera publishes it, before this reader touches it."""
-    return copy.deepcopy(json.loads(FIXTURE.read_text()))
+    return json.loads(FIXTURE.read_text())
 
 
 def _table(payload=None):
@@ -371,7 +371,7 @@ GLM_IMAGE = ("192.168.1.107/prismaquant/glm53-nope-sm121@sha256:"
 
 def _v34():
     """Tessera contract v34's block, verbatim, before this reader touches it."""
-    return copy.deepcopy(json.loads(V34.read_text()))
+    return json.loads(V34.read_text())
 
 
 def _entries(payload):

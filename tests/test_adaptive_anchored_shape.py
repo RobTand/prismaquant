@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import cache
 import math
 
 import pytest
@@ -10,12 +11,23 @@ from prismaquant.adaptive_anchored_shape import AdaptiveAnchoredCurve
 from prismaquant.anchored_shape import AnchoredShapeError
 
 
+@cache
 def _start(*, checks_per_interval=1, max_measurements=9, mode="value"):
     return AdaptiveAnchoredCurve.start(
         tuple(range(9)), {0: 100.0, 8: 1.0}, mode=mode,
         relative_tolerance=0.10, max_measurements=max_measurements,
         checks_per_interval=checks_per_interval,
     )
+
+
+def _small_curve(endpoints, *, coordinates=(0, 2, 4), mode="value", **options):
+    return AdaptiveAnchoredCurve.start(
+        coordinates, endpoints, mode=mode, relative_tolerance=0.0, max_measurements=3, **options,
+    )
+
+
+def _bounds(intervals):
+    return [(item.left_coordinate, item.right_coordinate) for item in intervals]
 
 
 def _request(curve):
@@ -30,18 +42,14 @@ def test_curvature_failure_refines_then_keeps_real_anchors_exact():
     curve = curve.record_measurement(4, 40.0)
     assert curve.measurement_count == 3
     assert not curve.accepted_intervals
-    assert [(item.left_coordinate, item.right_coordinate) for item in curve.unverified_intervals] == [
-        (0, 4), (4, 8),
-    ]
+    assert _bounds(curve.unverified_intervals) == [(0, 4), (4, 8)]
 
     curve, second = _request(curve)
     assert second.coordinate == 2
     assert second.prediction == 70.0
     curve = curve.record_measurement(2, 75.0)
     assert curve.predict(2) == 75.0
-    assert [(item.left_coordinate, item.right_coordinate) for item in curve.accepted_intervals] == [
-        (0, 4),
-    ]
+    assert _bounds(curve.accepted_intervals) == [(0, 4)]
 
     curve, third = _request(curve)
     assert third.coordinate == 6
@@ -52,9 +60,7 @@ def test_curvature_failure_refines_then_keeps_real_anchors_exact():
     assert curve.predict(6) == 12.0
     assert curve.predict(8) == 1.0
     assert curve.measurement_count == 5
-    assert [(item.left_coordinate, item.right_coordinate) for item in curve.unverified_intervals] == [
-        (4, 6), (6, 8),
-    ]
+    assert _bounds(curve.unverified_intervals) == [(4, 6), (6, 8)]
 
 
 def test_midpoint_pass_is_empirical_evidence_not_whole_domain_validation():
@@ -83,9 +89,7 @@ def test_two_sentinels_catch_a_shape_midpoint_would_miss():
     assert math.isclose(second.prediction, 25.75)
     curve = curve.record_measurement(6, 10.0)
     assert not curve.accepted_intervals
-    assert [(item.left_coordinate, item.right_coordinate) for item in curve.unverified_intervals] == [
-        (0, 3), (3, 6), (6, 8),
-    ]
+    assert _bounds(curve.unverified_intervals) == [(0, 3), (3, 6), (6, 8)]
 
 
 def test_pending_probe_cannot_be_rerevealed_or_replaced():
@@ -106,9 +110,7 @@ def test_measurement_budget_counts_actual_unique_reveals_and_leaves_brackets_unv
     unchanged, next_probe = curve.request_next()
     assert unchanged is curve
     assert next_probe is None
-    assert [(item.left_coordinate, item.right_coordinate) for item in curve.unverified_intervals] == [
-        (0, 4), (4, 8),
-    ]
+    assert _bounds(curve.unverified_intervals) == [(0, 4), (4, 8)]
 
 
 def test_first_of_two_checks_at_cap_remains_unverified():
@@ -116,9 +118,7 @@ def test_first_of_two_checks_at_cap_remains_unverified():
     curve = curve.record_measurement(probe.coordinate, probe.prediction)
     assert curve.budget_exhausted
     assert not curve.accepted_intervals
-    assert [(item.left_coordinate, item.right_coordinate) for item in curve.unverified_intervals] == [
-        (0, 8),
-    ]
+    assert _bounds(curve.unverified_intervals) == [(0, 8)]
     unchanged, next_probe = curve.request_next()
     assert unchanged is curve
     assert next_probe is None
@@ -141,10 +141,7 @@ def test_direct_state_cannot_drop_unmeasured_coverage_but_exact_steps_are_termin
     with pytest.raises(AnchoredShapeError, match="cover the candidate domain"):
         replace(unfinished, _active_intervals=())
 
-    terminal = AdaptiveAnchoredCurve.start(
-        (0, 1, 2), {0: 16.0, 2: 1.0}, mode="value",
-        relative_tolerance=0.0, max_measurements=3,
-    )
+    terminal = _small_curve({0: 16.0, 2: 1.0}, coordinates=(0, 1, 2))
     terminal, probe = _request(terminal)
     terminal = terminal.record_measurement(probe.coordinate, 8.0)
     assert terminal.all_candidates_measured
@@ -190,11 +187,7 @@ def test_adaptive_curve_refuses_boolean_coordinates():
 
 
 def test_opt_in_allows_flat_and_increasing_measurements_without_changing_refinement():
-    flat = AdaptiveAnchoredCurve.start(
-        (0, 2, 4), {0: 5.0, 4: 5.0}, mode="value",
-        relative_tolerance=0.0, max_measurements=3,
-        require_strict_decrease=False,
-    )
+    flat = _small_curve({0: 5.0, 4: 5.0}, require_strict_decrease=False)
     pending_flat, flat_probe = _request(flat)
     assert pending_flat.require_strict_decrease is False
     assert flat_probe.coordinate == 2
@@ -202,56 +195,35 @@ def test_opt_in_allows_flat_and_increasing_measurements_without_changing_refinem
     assert [flat.predict(coordinate) for coordinate in (0, 2, 4)] == [5.0, 5.0, 5.0]
     assert flat.all_candidates_measured
 
-    increasing = AdaptiveAnchoredCurve.start(
-        (0, 2, 4, 6, 8), {0: 1.0, 8: 4.0}, mode="value",
-        relative_tolerance=0.10, max_measurements=3,
-        require_strict_decrease=False,
-    )
-    pending_increasing, increasing_probe = _request(increasing)
-    repeat_pending, repeat_probe = _request(
-        AdaptiveAnchoredCurve.start(
+    def start_increasing():
+        return AdaptiveAnchoredCurve.start(
             (0, 2, 4, 6, 8), {0: 1.0, 8: 4.0}, mode="value",
-            relative_tolerance=0.10, max_measurements=3,
-            require_strict_decrease=False,
+            relative_tolerance=0.10, max_measurements=3, require_strict_decrease=False,
         )
-    )
+
+    pending_increasing, increasing_probe = _request(start_increasing())
+    repeat_pending, repeat_probe = _request(start_increasing())
     assert repeat_pending.require_strict_decrease is False
     assert increasing_probe == repeat_probe
     increasing = pending_increasing.record_measurement(increasing_probe.coordinate, 4.0)
     assert [increasing.predict(coordinate) for coordinate in (0, 4, 8)] == [1.0, 4.0, 4.0]
     assert increasing.require_strict_decrease is False
     assert increasing.budget_exhausted
-    assert [(item.left_coordinate, item.right_coordinate) for item in increasing.unverified_intervals] == [
-        (0, 4), (4, 8),
-    ]
+    assert _bounds(increasing.unverified_intervals) == [(0, 4), (4, 8)]
 
 
 def test_strict_decrease_flag_must_be_a_boolean_and_revalidates_direct_states():
     with pytest.raises(AnchoredShapeError, match="require_strict_decrease"):
-        AdaptiveAnchoredCurve.start(
-            (0, 2, 4), {0: 5.0, 4: 1.0}, mode="value",
-            relative_tolerance=0.0, max_measurements=3,
-            require_strict_decrease=1,
-        )
+        _small_curve({0: 5.0, 4: 1.0}, require_strict_decrease=1)
 
-    relaxed = AdaptiveAnchoredCurve.start(
-        (0, 2, 4), {0: 5.0, 4: 5.0}, mode="value",
-        relative_tolerance=0.0, max_measurements=3,
-        require_strict_decrease=False,
-    )
+    relaxed = _small_curve({0: 5.0, 4: 5.0}, require_strict_decrease=False)
     with pytest.raises(AnchoredShapeError, match="nonmonotone"):
         replace(relaxed, require_strict_decrease=True)
 
 
 def test_modes_exact_anchors_and_request_order_are_deterministic():
-    log_curve = AdaptiveAnchoredCurve.start(
-        (0, 2, 4), {4: 1.0, 0: 16.0}, mode="log2",
-        relative_tolerance=0.0, max_measurements=3,
-    )
-    value_curve = AdaptiveAnchoredCurve.start(
-        (0, 2, 4), {0: 16.0, 4: 1.0}, mode="value",
-        relative_tolerance=0.0, max_measurements=3,
-    )
+    log_curve = _small_curve({4: 1.0, 0: 16.0}, mode="log2")
+    value_curve = _small_curve({0: 16.0, 4: 1.0})
     assert log_curve.predict(2) == 4.0
     assert value_curve.predict(2) == 8.5
     a_state, a_probe = log_curve.request_next()

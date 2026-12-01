@@ -8,11 +8,13 @@ from __future__ import annotations
 import copy
 import json
 
+from functools import cache
 from pathlib import Path
 from types import MappingProxyType
 
 import pytest
 
+from _rung_allowability_producer import ExternalProducer
 from prismaquant import allocator
 from prismaquant.rung_allowability import RungAllowability, RungAllowabilityError
 from prismaquant.tessera_runtime_contract import contract_path
@@ -25,7 +27,6 @@ DENSE_SHAPE = {"kernel_kind": "dense", "rows": 4, "columns": 8}
 
 def _needs_producer(monkeypatch):
     from prismaquant import rung_allowability
-    from _rung_allowability_producer import ExternalProducer
     producer = ExternalProducer()
     monkeypatch.setattr(rung_allowability, "_producer_api", lambda: producer)
     monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "research")
@@ -297,7 +298,8 @@ def _allocator_mtp_inputs(tmp_path, payload, *, rate=896, runtime_image=None):
 def test_allocator_mtp_uses_the_same_scoped_input(tmp_path, monkeypatch):
     from prismaquant import format_registry as registry
 
-    payload, owner, unit = _direct_mtp_case(monkeypatch)
+    payload, unit = _direct_mtp_payload(896)
+    owner = _cost_owner(monkeypatch, shape=(64, 128))
     monkeypatch.setattr(registry, "format_is_producer_eligible", lambda *a, **k: True)
     args, target, profile = _allocator_mtp_inputs(tmp_path, payload)
     _, selected = allocator._select_mtp(args, serving_target=target, profile=profile,
@@ -406,18 +408,27 @@ def test_legacy_producer_needs_only_original_api(tmp_path, monkeypatch):
     assert not owner.allows(1026)
 
 
-def _cost_owner(monkeypatch):
-    owner = _owner("v3-timing.json", monkeypatch)
-    whole = _owner("v3-whole.json", monkeypatch)
-    table = copy.deepcopy(owner._table)
+@cache
+def _cost_table_json(shape):
+    table = json.loads((V3FIX / "v3-timing.json").read_text())
     table["scope"]["rung_max"] = 1024
     pending = _first_row(table, 898)
-    table["rungs"].extend({**copy.deepcopy(pending), "rung": rung} for rung in range(899, 1024))
-    table["rungs"].append(copy.deepcopy(_first_row(whole._table, 1024)))
-    table["geometry_classes"] = owner._producer.measured_geometry_classes(table)
-    return RungAllowability(owner.format, owner.kernel_build, 1, "synthetic cost mechanics",
-        table, owner._producer, MappingProxyType({row["rung"]: True for row in table["rungs"]}),
-        frozenset(row["rung"] for row in table["rungs"]))
+    table["rungs"].extend({**pending, "rung": rung} for rung in range(899, 1024))
+    table["rungs"].append(_first_row(json.loads((V3FIX / "v3-whole.json").read_text()), 1024))
+    if shape is not None:
+        evidence = [m["evidence"] for row in table["rungs"] for m in row["measurements"]]
+        for entry in table["scope"]["shapes"] + evidence:
+            entry["rows"], entry["columns"] = shape
+    table["geometry_classes"] = ExternalProducer().measured_geometry_classes(table)
+    return json.dumps(table)
+
+
+def _cost_owner(monkeypatch, *, shape=None):
+    producer = _needs_producer(monkeypatch)
+    table = json.loads(_cost_table_json(shape))
+    rungs = {row["rung"]: True for row in table["rungs"]}
+    return RungAllowability(FAMILY, MappingProxyType(dict(table["kernel_build"])),
+        1, "synthetic cost mechanics", table, producer, MappingProxyType(rungs), frozenset(rungs))
 
 
 def _body_costs(unit="u"):
@@ -552,7 +563,7 @@ def test_real_surface_prediction_uses_the_qualified_neighbour_chord(monkeypatch)
 def test_independent_mtp_selector_uses_chord_prices_and_bound_wire_bytes(monkeypatch):
     from prismaquant.glm_mtp_selection import select_mtp_rungs, _recompute_recorded_quality
     from test_glm_mtp_selection import _row, _probe, ROUTED, PARAMS, CONSTANTS
-    owner = _mtp_cost_owner(monkeypatch)
+    owner = _cost_owner(monkeypatch, shape=(64, 128))
     unit = ROUTED[0]
     from canonical_quality_fixtures import scope_for
     probe = _probe()
@@ -646,17 +657,6 @@ def test_unknown_parallel_cut_waits_and_invalid_known_cut_refuses(monkeypatch):
             shape=(5, 8), structure="dense", m=8, tensor_parallel=2)
 
 
-def _mtp_cost_owner(monkeypatch):
-    owner = _cost_owner(monkeypatch)
-    def shape(table):
-        for entry in table["scope"]["shapes"]:
-            entry["rows"], entry["columns"] = 64, 128
-        for row in table["rungs"]:
-            for measurement in row["measurements"]:
-                measurement["evidence"]["rows"], measurement["evidence"]["columns"] = 64, 128
-    return _mutated(owner, shape)
-
-
 def _direct_mtp_payload(rate, *, unit=None):
     from test_glm_mtp_selection import _row, _probe, ROUTED, PARAMS
     from canonical_quality_fixtures import scope_for
@@ -673,12 +673,6 @@ def _direct_mtp_payload(rate, *, unit=None):
     return payload, unit
 
 
-def _direct_mtp_case(monkeypatch, rate=896):
-    owner = _mtp_cost_owner(monkeypatch)
-    payload, unit = _direct_mtp_payload(rate)
-    return payload, owner, unit
-
-
 @pytest.mark.parametrize("native", [None, lambda _unit, _rung: True], ids=["absent", "always_true"])
 @pytest.mark.parametrize("problem", ["held", "unmeasured", "outside_menu", "missing_structure",
     "missing_m", "missing_routing", "wrong_m", "wrong_shape", "wrong_routing", "unknown_parallel_cut"])
@@ -686,7 +680,8 @@ def test_direct_mtp_canonical_admission_cannot_be_bypassed(monkeypatch, problem,
     from prismaquant.glm_mtp_selection import select_mtp_rungs
     from test_glm_mtp_selection import CONSTANTS, PARAMS
     rate = 1280 if problem == "outside_menu" else 896
-    payload, owner, unit = _direct_mtp_case(monkeypatch, rate)
+    payload, unit = _direct_mtp_payload(rate)
+    owner = _cost_owner(monkeypatch, shape=(64, 128))
     if problem in {"held", "unmeasured"}:
         def change(table):
             row = _first_row(table, rate)
@@ -731,7 +726,8 @@ def test_direct_mtp_canonical_admission_cannot_be_bypassed(monkeypatch, problem,
 def test_direct_mtp_allowed_scope_and_native_gate_intersect(monkeypatch, rate, structure, world):
     from prismaquant.glm_mtp_selection import select_mtp_rungs
     from test_glm_mtp_selection import CONSTANTS, PARAMS
-    payload, owner, unit = _direct_mtp_case(monkeypatch, rate)
+    payload, unit = _direct_mtp_payload(rate)
+    owner = _cost_owner(monkeypatch, shape=(64, 128))
     if world == 2:
         def rank_shape(table):
             for shape in table["scope"]["shapes"]:

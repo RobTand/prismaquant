@@ -50,6 +50,23 @@ MIXED_MESSAGE = "'<' not supported between instances of 'str' and 'int'"
 OBJECT_MESSAGE = "Object of type object is not JSON serializable"
 
 
+@pytest.fixture
+def run_split(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        stage_a_chain_resume, "read_chain_state",
+        lambda space: {"run_identity": {"n_probes": 1}, "n_batches": 1})
+    monkeypatch.setattr(
+        stage_a_chain_split, "join_split_checkpoint",
+        lambda space, boundary, **_kwargs: {"boundary": boundary})
+
+    def run(value, *options):
+        monkeypatch.setattr(stage_a_chain_split, "join_receipt", lambda space, record: value)
+        return stage_a_chain_split.main(["--output-root", "work", "--boundary", "2", *options])
+
+    return run
+
+
 @pytest.mark.parametrize(
     "value, file_bytes, stdout_bytes, message",
     [
@@ -60,15 +77,7 @@ OBJECT_MESSAGE = "Object of type object is not JSON serializable"
     ],
 )
 def test_split_publication_profile_calls(
-        tmp_path, monkeypatch, capsysbinary, value, file_bytes, stdout_bytes, message):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        stage_a_chain_resume, "read_chain_state",
-        lambda space: {"run_identity": {"n_probes": 1}, "n_batches": 1})
-    monkeypatch.setattr(
-        stage_a_chain_split, "join_split_checkpoint",
-        lambda space, boundary, **_kwargs: {"boundary": boundary})
-    monkeypatch.setattr(stage_a_chain_split, "join_receipt", lambda space, record: value)
+        tmp_path, monkeypatch, capsysbinary, run_split, value, file_bytes, stdout_bytes, message):
     original = JsonProfile.text
     calls = []
 
@@ -77,14 +86,12 @@ def test_split_publication_profile_calls(
         return original(self, candidate)
 
     monkeypatch.setattr(JsonProfile, "text", recording)
-    argv = ["--output-root", "work", "--boundary", "2", "--receipt", "receipt.json"]
-
     if message is None:
-        assert stage_a_chain_split.main(argv) == 0
+        assert run_split(value, "--receipt", "receipt.json") == 0
         expected_names = [FILE_PROFILE, STDOUT_PROFILE]
     else:
         with pytest.raises(TypeError) as raised:
-            stage_a_chain_split.main(argv)
+            run_split(value, "--receipt", "receipt.json")
         assert type(raised.value) is TypeError
         assert str(raised.value) == message
         assert raised.value.__cause__ is None
@@ -119,46 +126,28 @@ def test_census_owner_routes_give_the_literal_nonfinite_bytes():
 
 
 @pytest.mark.parametrize("mixed", [False, True], ids=["nonfinite", "mixed"])
-def test_split_stdout_receipt_without_file(tmp_path, monkeypatch, capsysbinary, mixed):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        stage_a_chain_resume, "read_chain_state",
-        lambda space: {"run_identity": {"n_probes": 1}, "n_batches": 1})
-    monkeypatch.setattr(
-        stage_a_chain_split, "join_split_checkpoint",
-        lambda space, boundary, **_kwargs: {"boundary": boundary})
+def test_split_stdout_receipt_without_file(monkeypatch, capsysbinary, run_split, mixed):
     value = {1: "number", "x": "text"} if mixed else RICH
-    monkeypatch.setattr(stage_a_chain_split, "join_receipt", lambda space, record: value)
     monkeypatch.setattr(
         stage_a_chain_split, "atomic_write_bytes", lambda *_: pytest.fail("Do not write a receipt file."))
-    argv = ["--output-root", "work", "--boundary", "2"]
 
     if mixed:
         with pytest.raises(TypeError) as raised:
-            stage_a_chain_split.main(argv)
+            run_split(value)
         assert str(raised.value) == MIXED_MESSAGE
     else:
-        assert stage_a_chain_split.main(argv) == 0
+        assert run_split(value) == 0
 
     captured = capsysbinary.readouterr()
     assert captured.out == (b"" if mixed else RICH_STDOUT)
     assert captured.err == b""
 
 
-def test_split_receipt_write_failure_stops_stdout(tmp_path, monkeypatch, capsysbinary):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        stage_a_chain_resume, "read_chain_state",
-        lambda space: {"run_identity": {"n_probes": 1}, "n_batches": 1})
-    monkeypatch.setattr(
-        stage_a_chain_split, "join_split_checkpoint",
-        lambda space, boundary, **_kwargs: {"boundary": boundary})
-    monkeypatch.setattr(stage_a_chain_split, "join_receipt", lambda space, record: RICH)
+def test_split_receipt_write_failure_stops_stdout(tmp_path, capsysbinary, run_split):
     (tmp_path / "blocked").write_bytes(b"keep\n")
-    argv = ["--output-root", "work", "--boundary", "2", "--receipt", "blocked/receipt.json"]
 
     with pytest.raises(FileExistsError):
-        stage_a_chain_split.main(argv)
+        run_split(RICH, "--receipt", "blocked/receipt.json")
 
     assert (tmp_path / "blocked").read_bytes() == b"keep\n"
     captured = capsysbinary.readouterr()

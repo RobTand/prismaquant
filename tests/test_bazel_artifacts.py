@@ -1,16 +1,17 @@
 """Remote cutover children never receive credentials; uploads require a full scan."""
 from __future__ import annotations
 
-import importlib.util
+import io
 import os
-
-import pytest
+import platform
+import tarfile
 from pathlib import Path
 
+import pytest
+
+from tools.ci import bazel_artifacts as artifacts
+
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location('pq_bazel_artifacts', ROOT / 'tools/ci/bazel_artifacts.py')
-artifacts = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(artifacts)
 
 
 @pytest.fixture(autouse=True)
@@ -133,9 +134,6 @@ def test_scanner_core_remains_byte_identical_to_pr_a():
 
 @pytest.mark.parametrize('machine', ['x86_64', 'aarch64'])
 def test_scanner_bootstrap_uses_verified_python_without_pip(tmp_path, monkeypatch, capsys, machine):
-    import io
-    import platform
-    import tarfile
     monkeypatch.setattr(artifacts.sys, 'version_info', (3, 12, 0))
     monkeypatch.setattr(platform, 'machine', lambda: machine)
     monkeypatch.setattr(platform, 'system', lambda: 'Linux')
@@ -180,9 +178,6 @@ def test_scanner_bootstrap_is_a_noop_on_python314(monkeypatch):
 @pytest.mark.parametrize('failure', ['download', 'integrity', 'extract', 'executable', 'platform'])
 def test_scanner_bootstrap_refuses_unverified_runtime_without_private_diagnostics(
         monkeypatch, capsys, failure):
-    import io
-    import platform
-    import tarfile
     monkeypatch.setattr(artifacts.sys, 'version_info', (3, 12, 0))
     monkeypatch.setattr(platform, 'system', lambda: 'Linux')
     monkeypatch.setattr(platform, 'machine', lambda: 'unknown' if failure == 'platform' else 'x86_64')
@@ -233,16 +228,9 @@ def test_cli_refusal_names_a_fixed_phase_without_exception_values(tmp_path, monk
     assert 'private-path-token-and-query' not in output.err + output.out
 
 
-@pytest.fixture
-def runtime_archive(tmp_path, monkeypatch):
+@pytest.fixture(scope='module')
+def runtime_archive_bytes():
     import hashlib
-    import io
-    import platform
-    import tarfile
-    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
-    monkeypatch.setattr(artifacts.sys, 'version_info', (3, 12, 0))
-    monkeypatch.setattr(platform, 'system', lambda: 'Linux')
-    monkeypatch.setattr(platform, 'machine', lambda: 'x86_64')
     # Match the observed 34,580,370-byte archive transfer and truncated shape.
     source = io.BytesIO()
     with tarfile.open(fileobj=source, mode='w:gz') as bundle:
@@ -250,7 +238,15 @@ def runtime_archive(tmp_path, monkeypatch):
         item.size, item.mode = 8, 0o755
         bundle.addfile(item, io.BytesIO(b'fixture!'))
     raw = source.getvalue().ljust(34580370, b'\0')
-    digest = hashlib.sha256(raw).hexdigest()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+@pytest.fixture
+def runtime_archive(monkeypatch, runtime_archive_bytes):
+    raw, digest = runtime_archive_bytes
+    monkeypatch.setattr(artifacts.sys, 'version_info', (3, 12, 0))
+    monkeypatch.setattr(platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(platform, 'machine', lambda: 'x86_64')
     monkeypatch.setattr(artifacts, 'PYTHON_RUNTIME_SHA256', {'x86_64': digest})
     return raw, digest
 
@@ -263,7 +259,6 @@ def runtime_archive(tmp_path, monkeypatch):
 def test_runtime_archive_truncation_guard_at_bootstrap_boundary(
         runtime_archive, tmp_path, monkeypatch, capsys, fault, failures, passes, attempts):
     import http.client
-    import io
     from types import SimpleNamespace
     raw, digest = runtime_archive
     upload = tmp_path / 'upload'
@@ -329,7 +324,6 @@ def test_runtime_archive_truncation_guard_at_bootstrap_boundary(
 @pytest.mark.parametrize('machine', ['x86_64', 'aarch64'])
 def test_runtime_archive_cache_verifies_every_hit_and_refetches_corruption(
         runtime_archive, monkeypatch, machine):
-    import platform
     raw, digest = runtime_archive
     monkeypatch.setattr(platform, 'machine', lambda: machine)
     monkeypatch.setattr(artifacts, 'PYTHON_RUNTIME_SHA256', {machine: digest})
@@ -431,7 +425,7 @@ def test_runtime_slow_drip_refuses_within_original_wall_deadline(
             pass
 
     server = HTTPServer(('127.0.0.1', 0), SlowDrip)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
     thread.start()
     url = f'http://127.0.0.1:{server.server_port}/pinned-runtime'
     started = time.monotonic()
@@ -472,7 +466,7 @@ def test_runtime_proxy_connect_refreshes_budget_before_tls_handshake(
             pass
 
     server = HTTPServer(('127.0.0.1', 0), Proxy)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
     thread.start()
     readinto = artifacts.RuntimeDeadlineReader.readinto
 

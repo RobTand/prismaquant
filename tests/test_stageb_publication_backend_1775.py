@@ -10,7 +10,6 @@ import weakref
 
 import pytest
 
-from prismaquant import aura_cost
 from prismaquant.io_engine import IOEngine
 from prismaquant.tessera_publication import (
     BoundedPublisher, PublicationError, PublicationJob,
@@ -44,61 +43,64 @@ def _stage(pub, key, publish, charge=1):
     pub.submit(PublicationJob(key, charge, publish))
 
 
+def _observe_wait(pub, monkeypatch, observe):
+    wait = pub._cond.wait
+
+    def observed_wait():
+        observe()
+        return wait()
+
+    monkeypatch.setattr(pub._cond, "wait", observed_wait)
+
+
 def test_success_releases_payload_before_reusable_credit(monkeypatch):
-    pub = BoundedPublisher(budget_bytes=8)
     held = _Payload()
     reference = weakref.ref(held)
     observed = []
     release = threading.Event()
-    notify = pub._cond.notify_all
 
-    def credit():
-        if pub._published and pub._charged == 0:
-            observed.append(reference() is None)
-        notify()
+    with BoundedPublisher(budget_bytes=8) as pub:
+        notify = pub._cond.notify_all
 
-    monkeypatch.setattr(pub._cond, "notify_all", credit)
-    def publish(payload=held):
-        assert release.wait(WAIT)
+        def credit():
+            if pub._published and pub._charged == 0:
+                observed.append(reference() is None)
+            notify()
 
-    pub.reserve(8)
-    pub.submit(PublicationJob("unit", 8, publish))
-    del publish, held
-    release.set()
-    try:
-        assert pub.drain() == ["unit"]
-    finally:
+        def publish(payload=held):
+            assert release.wait(WAIT)
+
+        monkeypatch.setattr(pub._cond, "notify_all", credit)
+        pub.reserve(8)
+        pub.submit(PublicationJob("unit", 8, publish))
+        del publish, held
         release.set()
-        pub.close()
+        assert pub.drain() == ["unit"]
     assert observed and all(observed), "credit returned while payload was still held"
 
 
 def test_failure_does_not_retain_payload_in_traceback():
-    pub = BoundedPublisher(budget_bytes=8)
     held = _Payload()
     reference = weakref.ref(held)
 
     def fail(payload=held):
         raise OSError("injected publication failure")
 
-    pub.reserve(8)
-    pub.submit(PublicationJob("unit", 8, fail))
-    del fail, held
-    try:
+    with BoundedPublisher(budget_bytes=8) as pub:
+        pub.reserve(8)
+        pub.submit(PublicationJob("unit", 8, fail))
+        del fail, held
         with pytest.raises(PublicationError):
             pub.drain()
-    finally:
-        pub.close()
     assert reference() is None, "stored failure traceback retained uncharged payload"
     assert isinstance(pub.failure, OSError)
 
 
 def test_pool_backend_is_fifo_and_leaves_idle_worker_for_reads(engine, tmp_path):
-    pub = _pool_publisher(engine)
     order, worker_names = [], []
     path = tmp_path / "read.bin"
     path.write_bytes(b"verified source")
-    try:
+    with _pool_publisher(engine) as pub:
         # No publication task waits indefinitely for the first job.
         assert engine.submit(path.read_bytes).result(WAIT) == b"verified source"
         for index in range(3):
@@ -113,8 +115,6 @@ def test_pool_backend_is_fifo_and_leaves_idle_worker_for_reads(engine, tmp_path)
         assert engine.submit(path.read_bytes).result(WAIT) == b"verified source"
         _stage(pub, 3, lambda: order.append(3))
         assert pub.drain() == [3]
-    finally:
-        pub.close()
     # Closing a publisher must not shut down its shared execution backend.
     assert engine.submit(path.read_bytes).result(WAIT) == b"verified source"
 
@@ -145,9 +145,10 @@ def test_pool_failure_reports_prefix_and_drops_tail(engine):
     assert engine.submit(lambda: "read remains live").result(WAIT) == "read remains live"
 
 
-def test_zero_byte_jobs_have_bounded_unreaped_completions(engine):
+def test_zero_byte_jobs_have_bounded_unreaped_completions(engine, monkeypatch):
     pub = _pool_publisher(engine, jobs=1)
     reserved, waiting = threading.Event(), threading.Event()
+    _observe_wait(pub, monkeypatch, waiting.set)
     errors = []
     worker = None
     try:
@@ -157,7 +158,6 @@ def test_zero_byte_jobs_have_bounded_unreaped_completions(engine):
 
         def next_reservation():
             try:
-                waiting.set()
                 pub.reserve(0)
                 reserved.set()
                 pub.release(0)
@@ -167,7 +167,7 @@ def test_zero_byte_jobs_have_bounded_unreaped_completions(engine):
         worker = threading.Thread(target=next_reservation)
         worker.start()
         assert waiting.wait(WAIT)
-        assert not reserved.wait(0.1), "unreaped completion exceeded the job bound"
+        assert not reserved.is_set(), "unreaped completion exceeded the job bound"
         assert pub.completed() == ["first"]
         assert reserved.wait(WAIT)
         worker.join(WAIT)
@@ -183,8 +183,7 @@ def test_pool_submission_failure_releases_reservation():
     def unavailable(task):
         raise RuntimeError("executor unavailable")
 
-    pub = BoundedPublisher(budget_bytes=8, max_jobs=1, submit_task=unavailable)
-    try:
+    with BoundedPublisher(budget_bytes=8, max_jobs=1, submit_task=unavailable) as pub:
         pub.reserve(8)
         with pytest.raises(PublicationError):
             pub.submit(PublicationJob("unit", 8, lambda: None))
@@ -193,21 +192,15 @@ def test_pool_submission_failure_releases_reservation():
         assert pub.stats()["charged_bytes"] == 0
         with pytest.raises(PublicationError):
             pub.drain()
-    finally:
-        pub.close()
 
 
 def test_cancelled_pool_task_fails_without_hanging():
     pending = Future()
-    pub = BoundedPublisher(budget_bytes=8, max_jobs=1,
-                            submit_task=lambda task: pending)
-    try:
+    with BoundedPublisher(budget_bytes=8, max_jobs=1, submit_task=lambda task: pending) as pub:
         _stage(pub, "unit", lambda: pytest.fail("cancelled job ran"))
         assert pending.cancel()
         with pytest.raises(PublicationError):
             pub.drain()
-    finally:
-        pub.close()
     assert pub.stats()["charged_bytes"] == 0
 
 
@@ -292,12 +285,12 @@ def test_shared_drain_yields_after_its_job_bound(engine):
             reader.result(timeout=WAIT)
 
 
-def test_close_waits_across_rearmed_owned_drains(engine):
+def test_close_waits_across_rearmed_owned_drains(engine, monkeypatch):
     pub = _pool_publisher(engine, budget=8, jobs=2)
     first, second, third = (threading.Event() for _ in range(3))
     release_first, release_second, release_third = (
         threading.Event() for _ in range(3))
-    closing, closed = threading.Event(), threading.Event()
+    closing, rearmed, closed = (threading.Event() for _ in range(3))
     closer = None
 
     def held(began, release):
@@ -305,7 +298,6 @@ def test_close_waits_across_rearmed_owned_drains(engine):
         assert release.wait(WAIT)
 
     def close():
-        closing.set()
         pub.close()
         closed.set()
 
@@ -317,12 +309,17 @@ def test_close_waits_across_rearmed_owned_drains(engine):
         assert second.wait(WAIT)
         assert pub.completed() == ["first"]
         _stage(pub, "third", lambda: held(third, release_third))
+        with pub._cond:
+            initial_task = next(iter(pub._tasks))
+        _observe_wait(pub, monkeypatch,
+                      lambda: (closing if initial_task in pub._tasks else rearmed).set())
         closer = threading.Thread(target=close)
         closer.start()
         assert closing.wait(WAIT)
         release_second.set()
         assert third.wait(WAIT)
-        assert not closed.wait(0.1), "close joined only the first dispatch"
+        assert rearmed.wait(WAIT), "close joined only the first dispatch"
+        assert not closed.is_set()
         release_third.set()
         assert closed.wait(WAIT)
         closer.join(WAIT)
@@ -337,10 +334,11 @@ def test_close_waits_across_rearmed_owned_drains(engine):
             closer.join(WAIT)
 
 
-def test_pool_byte_bound_blocks_before_next_staging(engine):
+def test_pool_byte_bound_blocks_before_next_staging(engine, monkeypatch):
     pub = _pool_publisher(engine, budget=8)
     began, release = threading.Event(), threading.Event()
     waiting, staged = threading.Event(), threading.Event()
+    _observe_wait(pub, monkeypatch, waiting.set)
     worker = None
     errors = []
 
@@ -350,7 +348,6 @@ def test_pool_byte_bound_blocks_before_next_staging(engine):
 
     def second():
         try:
-            waiting.set()
             _stage(pub, "second", lambda: None, charge=8)
             staged.set()
         except BaseException as exc:
@@ -362,7 +359,7 @@ def test_pool_byte_bound_blocks_before_next_staging(engine):
         worker = threading.Thread(target=second)
         worker.start()
         assert waiting.wait(WAIT)
-        assert not staged.wait(0.1)
+        assert not staged.is_set()
         release.set()
         assert staged.wait(WAIT)
         worker.join(WAIT)

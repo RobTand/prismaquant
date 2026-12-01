@@ -12,24 +12,83 @@ accepted only when every other part of the identity is uniform and each
 secondary row's unit carries the same H content in both reference files.
 """
 import copy
+from importlib.metadata import version
 import json
 import pickle
+import shutil
 
 import pytest
 
 from prismaquant.tessera_menu import assert_uniform_hessian_identity
-from tests.test_joint_catalog_extension import (_EXTRA_DENSE, _canonical_capture,
-                                                _workspace_hessian)
 
 PANEL_FMT = 'TESSERA_E4M3_K1_R1024'
 ADDED_FMT = 'TESSERA_E2M1_K2_R896'
 UNITS = ['model.layers.0.mlp.experts.0.down_proj', 'model.layers.0.mlp.experts.1.down_proj']
+_EXTRA_DENSE = 'model.layers.0.mlp.shared_expert.down_proj'
 KWARG = 'ldl,ldl_block,refit_gauss_seidel,refit_metric,refit_reach_floor'
+TRIPLE = dict(text_sha256='a' * 64, fit_ids_sha256='b' * 64, fit_tokens=4096)
 
 
-def _joined(tmp_path, *, override=None):
+@pytest.fixture(scope='module')
+def canonical_capture(tmp_path_factory):
+    return _canonical_capture(tmp_path_factory.mktemp('joined-hessian'))
+
+
+def _canonical_capture(root):
+    import torch
+    from prismaquant import tessera_calibration_cache as cc
+
+    names = [*UNITS, _EXTRA_DENSE]
+    model = root/'source'
+    model.mkdir(parents=True)
+    (model/'config.json').write_text('{}')
+    (model/'model.safetensors').write_bytes(b'fixture')
+    transformers = version('transformers')
+    load = dict(schema='prismaquant.pretrained_initialization.v1',
+                scope='checkpoint_missing_state', status='completed',
+                transformers_version=transformers)
+    counts = dict.fromkeys(names, 5)
+    maxima = dict.fromkeys(names, 4.0)
+    census = root/'census.json'
+    census.write_text(json.dumps(dict(
+        model=str(model), counts=counts, max_abs=maxima, layer_stride=1,
+        unit_shapes={name: [3, 2] for name in names},
+        anchor_groups={'u:'+name: [name] for name in names},
+        model_load_contract=load, attention_implementation='eager',
+        capture_runtime=dict(torch=torch.__version__, cuda=torch.version.cuda,
+                             transformers=transformers))))
+    calibration = dict(TRIPLE, model=str(model), seqlen=8, source='fixture')
+    hessians = {name: torch.eye(2)*(3+i) for i, name in enumerate(names)}
+    identity = cc.capture_identity(census, calibration=calibration, max_act_rows=2,
+                                   model_load_contract=load, attention_implementation='eager')
+    record = cc.publish_capture(root/'capture', census_path=census, identity=identity,
+        acts={name: torch.ones(2, 2) for name in names}, hessians=hessians,
+        counts=counts, maxima=maxima)
+    return record, census, calibration, hessians, counts
+
+
+def _workspace_hessian(root, canonical, units, *, census_copy=False, override=None):
+    from prismaquant import tessera_calibration_cache as cc, tessera_campaign as tc
+
+    record, census, calibration, hessians, counts = canonical
+    root.mkdir()
+    if census_copy:
+        census = shutil.copyfile(census, root/'census.json')
+    policy = dict(schema='tessera.hessian_reference_load.v1', max_metadata_bytes=1024**2,
+                  max_file_bytes=1024**2, max_hessian_bytes=1024**2)
+    path, _, digest = tc.write_export_inputs(root,
+        hessians={**{name: hessians[name] for name in units}, **(override or {})},
+        hessian_rows=counts, hessian_identity=calibration, static_scales={},
+        static_scale_policy='fixture',
+        hessian_reference=dict(canonical_capture=record, census_path=census, load_policy=policy))
+    binding = cc.hessian_reference_binding(record['sha256'], cc.sha256(census))
+    row = dict(TRIPLE, supplied=True, capture_sha256=digest, reference_binding=binding)
+    return row, dict(row, capture_path=str(path))
+
+
+def _joined(tmp_path, *, override=None, canonical=None):
     """A panel over every unit and an overlay over the routed units, from one capture."""
-    shared = _canonical_capture(tmp_path/'canonical', [*UNITS, _EXTRA_DENSE])
+    shared = _canonical_capture(tmp_path/'canonical') if canonical is None else canonical
     panel_row, panel = _workspace_hessian(tmp_path/'panel', shared, [*UNITS, _EXTRA_DENSE])
     overlay_row, overlay = _workspace_hessian(tmp_path/'overlay', shared, UNITS, census_copy=True,
                                               override=override)
@@ -46,9 +105,9 @@ def _joined(tmp_path, *, override=None):
     return costs, references, panel, overlay
 
 
-def test_two_captures_with_equal_unit_content_are_accepted(tmp_path):
+def test_two_captures_with_equal_unit_content_are_accepted(tmp_path, canonical_capture):
     from prismaquant.tessera_menu import project_hessian_identity
-    costs, references, panel, overlay = _joined(tmp_path)
+    costs, references, panel, overlay = _joined(tmp_path, canonical=canonical_capture)
     identity = assert_uniform_hessian_identity(costs, references=references)
     # Export binds the table's own capture; the overlay rows are named per row.
     assert identity['capture_sha256'] == panel['capture_sha256']
@@ -65,8 +124,8 @@ def test_two_captures_with_equal_unit_content_are_accepted(tmp_path):
     assert stamp['capture_sha256'] == panel['capture_sha256']
 
 
-def test_two_captures_without_reference_files_are_refused(tmp_path):
-    costs, _references, _panel, overlay = _joined(tmp_path)
+def test_two_captures_without_reference_files_are_refused(tmp_path, canonical_capture):
+    costs, _references, _panel, overlay = _joined(tmp_path, canonical=canonical_capture)
     with pytest.raises(ValueError, match='mixes Hessian identities') as error:
         assert_uniform_hessian_identity(costs)
     assert 'no reference file' in str(error.value)
@@ -76,10 +135,11 @@ def test_two_captures_without_reference_files_are_refused(tmp_path):
         assert_uniform_hessian_identity(costs, references=references)
 
 
-def test_one_unit_with_different_content_is_refused_by_name(tmp_path):
+def test_one_unit_with_different_content_is_refused_by_name(tmp_path, canonical_capture):
     import torch
     shared_h = torch.eye(2)*3  # UNITS[0]'s committed H in the canonical fixture
-    costs, references, _panel, _overlay = _joined(tmp_path, override={UNITS[0]: shared_h*7})
+    costs, references, _panel, _overlay = _joined(
+        tmp_path, override={UNITS[0]: shared_h*7}, canonical=canonical_capture)
     with pytest.raises(ValueError, match='Hessian content differs') as error:
         assert_uniform_hessian_identity(costs, references=references)
     assert f'{UNITS[0]}[{ADDED_FMT}]' in str(error.value)
@@ -87,8 +147,8 @@ def test_one_unit_with_different_content_is_refused_by_name(tmp_path):
 
 
 @pytest.mark.parametrize('change', ['triple', 'kwarg', 'reference_binding'])
-def test_a_different_draw_kwarg_or_binding_is_still_refused(tmp_path, change):
-    costs, references, _panel, _overlay = _joined(tmp_path)
+def test_a_different_draw_kwarg_or_binding_is_still_refused(tmp_path, change, canonical_capture):
+    costs, references, _panel, _overlay = _joined(tmp_path, canonical=canonical_capture)
     ident = costs[UNITS[0]][ADDED_FMT]['hessian_identity']
     if change == 'triple':
         ident['fit_ids_sha256'] = 'f'*64
@@ -100,17 +160,17 @@ def test_a_different_draw_kwarg_or_binding_is_still_refused(tmp_path, change):
         assert_uniform_hessian_identity(costs, references=references)
 
 
-def test_a_secondary_unit_absent_from_the_primary_file_is_refused(tmp_path):
-    costs, references, _panel, overlay = _joined(tmp_path)
+def test_a_secondary_unit_absent_from_the_primary_file_is_refused(tmp_path, canonical_capture):
+    costs, references, _panel, overlay = _joined(tmp_path, canonical=canonical_capture)
     costs['model.layers.9.mlp.experts.0.down_proj'] = {
         ADDED_FMT: copy.deepcopy(costs[UNITS[0]][ADDED_FMT])}
     with pytest.raises(ValueError, match='commits no Hessian'):
         assert_uniform_hessian_identity(costs, references=references)
 
 
-def test_a_single_capture_return_is_unchanged(tmp_path):
+def test_a_single_capture_return_is_unchanged(tmp_path, canonical_capture):
     from prismaquant.tessera_menu import project_hessian_identity
-    costs, references, _panel, _overlay = _joined(tmp_path)
+    costs, references, _panel, _overlay = _joined(tmp_path, canonical=canonical_capture)
     for rows in costs.values():
         rows.pop(ADDED_FMT, None)
     plain = assert_uniform_hessian_identity(costs)
@@ -126,10 +186,10 @@ def _bind(path, payload):
     return {'path': str(path), 'sha256': hashlib.sha256(raw).hexdigest()}
 
 
-def test_references_resolve_through_the_bound_catalog_extension_chain(tmp_path):
+def test_references_resolve_through_the_bound_catalog_extension_chain(tmp_path, canonical_capture):
     """joint table -> catalog extension -> extended plan -> overlay catalog -> overlay cost."""
     from prismaquant.joint_catalog_extension import hessian_references
-    _costs, _references, panel, overlay = _joined(tmp_path)
+    _costs, _references, panel, overlay = _joined(tmp_path, canonical=canonical_capture)
     cost = _bind(tmp_path/'overlay-cost.pkl', pickle.dumps({'provenance': {'hessian': overlay}}))
     catalog = _bind(tmp_path/'catalog.json', {'cost': cost})
     plan = _bind(tmp_path/'plan.json', {'inputs': {'candidate_overlay': catalog}})
@@ -149,17 +209,22 @@ def test_references_resolve_through_the_bound_catalog_extension_chain(tmp_path):
 
 
 @pytest.mark.parametrize('change', [None, 'unselected', 'primary_value', 'not_hex'])
-def test_export_binds_rebound_units_to_the_primary_reference(tmp_path, change):
+def test_export_binds_rebound_units_to_the_primary_reference(tmp_path, change, canonical_capture):
     """Export reads one reference file; the per-unit seal map must be well formed."""
     from prismaquant import tessera_export_lane as export
-    from tests.test_tessera_priced_export_inputs import _assignment
-    _costs, _references, panel, overlay = _joined(tmp_path)
-    assignment = _assignment(tmp_path, formats={name: PANEL_FMT for name in UNITS},
-                             capture_sha256=panel['capture_sha256'])
-    payload = json.loads(assignment.read_text())
-    block = payload['__prismaquant__']['tessera_hessian']
-    block['reference_binding'] = panel['reference_binding']
-    block['unit_capture_sha256'] = {UNITS[0]: overlay['capture_sha256']}
+    _costs, _references, panel, overlay = _joined(tmp_path, canonical=canonical_capture)
+    assignment = tmp_path / 'layer_config.json'
+    payload = {name: dict(data_type='tessera', bits=4, tessera_format=PANEL_FMT) for name in UNITS}
+    block = dict(TRIPLE, supplied=True, capture_sha256=panel['capture_sha256'],
+                 reference_binding=panel['reference_binding'],
+                 unit_capture_sha256={UNITS[0]: overlay['capture_sha256']})
+    payload['__prismaquant__'] = {
+        'tessera_hessian': block,
+        'tessera_activation_static_scales': {
+            'schema': export.PRICED_STATIC_SCALES_SCHEMA, 'units': {},
+            'input_global_scale_policy': 'legacy_6_over_calibration_amax.v1',
+        },
+    }
     if change == 'unselected':
         block['unit_capture_sha256'][_EXTRA_DENSE] = overlay['capture_sha256']
     elif change == 'primary_value':

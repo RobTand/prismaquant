@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 
 
-def package(tmp_path, *, escaping=False):
+def package(tmp_path, *, escaping=False, marker='reader'):
     root = tmp_path / 'tessera'; root.mkdir()
-    (root / '__init__.py').write_text('MARKER = "reader"\n')
+    (root / '__init__.py').write_text(f'MARKER = "{marker}"\n')
     (root / 'cached_unit.py').write_text('def verify_cached_unit(*args): return __name__, args\n')
     (root / 'unit_artifact.py').write_text(
         ('import tessera\n' if escaping else '') +
@@ -20,16 +20,21 @@ def package(tmp_path, *, escaping=False):
     return {'path': str(root), 'source_sha256': digest.hexdigest()}
 
 
+def remove_namespace(namespace):
+    for name in tuple(sys.modules):
+        if name == namespace or name.startswith(namespace + '.'):
+            del sys.modules[name]
+    sys.meta_path[:] = [finder for finder in sys.meta_path
+                        if getattr(finder, 'namespace', None) != namespace]
+
+
 def test_declared_reader_uses_shared_sha256_grammar(tmp_path, monkeypatch):
     __tracebackhide__ = True
     from prismaquant.tessera_reader import load_declared_reader
     consumer = sys.modules['prismaquant.tessera_reader']
     owner = sys.modules['prismaquant.digests']
-    declared = package(tmp_path)
-    root = Path(declared['path'])
-    (root / '__init__.py').write_text('MARKER = "grammar-routing"\n')
-    profiles, _ = consumer._source_tree_profiles(root)
-    declared['source_sha256'] = profiles[owner.SOURCE_TREE_V1]
+    declared = package(tmp_path, marker='grammar-routing')
+    profiles, _ = consumer._source_tree_profiles(Path(declared['path']))
     namespace = 'tessera_reader_' + profiles[owner.SOURCE_TREE_V2]
     assert namespace not in sys.modules
     real_predicate = owner.is_sha256hex
@@ -49,33 +54,25 @@ def test_declared_reader_uses_shared_sha256_grammar(tmp_path, monkeypatch):
                          profiles[owner.SOURCE_TREE_V2],
                          declared['source_sha256']], 'wrapper did not record the owner calls'
     finally:
-        for name in tuple(sys.modules):
-            if name == namespace or name.startswith(namespace + '.'):
-                del sys.modules[name]
-        sys.meta_path[:] = [finder for finder in sys.meta_path
-                            if getattr(finder, 'namespace', None) != namespace]
+        remove_namespace(namespace)
+
+
+@pytest.fixture(scope='module')
+def grammar_source(tmp_path_factory):
+    from prismaquant.tessera_reader import SOURCE_TREE_V2, _source_tree_profiles
+    declared = package(tmp_path_factory.mktemp('grammar'), marker='grammar-controls')
+    profiles, _ = _source_tree_profiles(Path(declared['path']))
+    return declared['path'], declared['source_sha256'], 'tessera_reader_' + profiles[SOURCE_TREE_V2]
 
 
 @pytest.fixture
-def grammar_package(tmp_path):
-    from prismaquant.tessera_reader import load_declared_reader
-    consumer = sys.modules[load_declared_reader.__module__]
-    owner = sys.modules['prismaquant.digests']
-    declared = package(tmp_path)
-    root = Path(declared['path'])
-    (root / '__init__.py').write_text('MARKER = "grammar-controls"\n')
-    profiles, _ = consumer._source_tree_profiles(root)
-    declared['source_sha256'] = profiles[owner.SOURCE_TREE_V1]
-    namespace = 'tessera_reader_' + profiles[owner.SOURCE_TREE_V2]
+def grammar_package(grammar_source):
+    path, digest, namespace = grammar_source
     assert namespace not in sys.modules
     try:
-        yield declared
+        yield {'path': path, 'source_sha256': digest}
     finally:
-        for name in tuple(sys.modules):
-            if name == namespace or name.startswith(namespace + '.'):
-                del sys.modules[name]
-        sys.meta_path[:] = [finder for finder in sys.meta_path
-                            if getattr(finder, 'namespace', None) != namespace]
+        remove_namespace(namespace)
 
 
 @pytest.mark.parametrize('kind', ['plain', 'subclass'])
@@ -168,13 +165,16 @@ def test_reader_namespace_preserves_primary_and_binds_actual_sources(tmp_path):
                    if name == 'tessera' or name.startswith('tessera.'))
     declared = package(tmp_path)
     reader = load_declared_reader(declared)
-    assert reader.identity['source_sha256'] == declared['source_sha256']
-    assert reader.read_unit_artifact(b'x')[0].startswith('tessera_reader_')
-    assert reader.verify_cached_unit(b'x', {}, {})[0].startswith('tessera_reader_')
-    assert sys.modules['tessera'] is tessera
-    assert all(sys.modules.get(name) is module for name, module in primary.items())
-    reader.identity['source_sha256'] = '0' * 64
-    assert load_declared_reader(declared).identity['source_sha256'] == declared['source_sha256']
+    try:
+        assert reader.identity['source_sha256'] == declared['source_sha256']
+        assert reader.read_unit_artifact(b'x')[0].startswith('tessera_reader_')
+        assert reader.verify_cached_unit(b'x', {}, {})[0].startswith('tessera_reader_')
+        assert sys.modules['tessera'] is tessera
+        assert all(sys.modules.get(name) is module for name, module in primary.items())
+        reader.identity['source_sha256'] = '0' * 64
+        assert load_declared_reader(declared).identity['source_sha256'] == declared['source_sha256']
+    finally:
+        remove_namespace(reader.identity['namespace'])
 
 
 def test_reader_refuses_conflicting_legacy_profile_before_import(grammar_package):

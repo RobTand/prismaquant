@@ -17,6 +17,12 @@ from prismaquant.model_profiles.qwen3_5 import Qwen3_5Profile
 from prismaquant.production_weight_cache import ProductionWeightCache
 
 
+@pytest.fixture(autouse=True)
+def _eager_cpu_kernels():
+    with torch.compiler.set_stance("force_eager"):
+        yield
+
+
 class _TwoLinear(nn.Module):
     def __init__(self):
         super().__init__()

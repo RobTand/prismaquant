@@ -100,9 +100,8 @@ def _scope_nodes(node: ast.AST):
 
 
 def _scope_aliases(node: ast.AST, inherited: dict[str, set[str]]) -> dict[str, set[str]]:
-    nodes = list(_scope_nodes(node))
     imports, assignments, local = [], [], set()
-    for child in nodes:
+    for child in _scope_nodes(node):
         if isinstance(child, (ast.Import, ast.ImportFrom)):
             imports.append(child)
             local.update(a.asname or a.name.split(".")[0] for a in child.names)
@@ -130,12 +129,14 @@ def _scope_aliases(node: ast.AST, inherited: dict[str, set[str]]) -> dict[str, s
                     for member in _MP_CALLEES:
                         aliases.setdefault(member, set()).add(f"multiprocessing.{member}")
             aliases.setdefault(name, set()).add(target)
-    # Fixed-point resolution follows simple constructor/context aliases without
-    # executing source. Lexical locals do not leak into sibling functions.
-    for _ in range(len(assignments)):
+    # Count empty bindings too. They replace the default resolution for a name.
+    for _ in assignments:
+        before = sum(map(len, aliases.values()), len(aliases))
         for names, value in assignments:
             for name in names:
                 aliases.setdefault(name, set()).update(_qualified(value, aliases))
+        if sum(map(len, aliases.values()), len(aliases)) == before:
+            break
     return aliases
 
 

@@ -1,33 +1,14 @@
-"""Static prepared-input route: existing prepared renders as staged inputs (PQ #917).
+"""Check the prepared-render route through the builder, binder and CLI (PQ #917).
 
-Pre-fix RED (PB action ``8c7c53b534d1`` / ``5d8dd89f6ca7``, 2 failed):
-the executable manifest declared calibration, checkpoint, chain/own
-source and boundary replay reads but no phase for the existing prepared
-rendered weights the strict PWC reader must load inside each retained
-window, and production dispatcher ``main`` refused every executable row
-through the normal CLI. These tests assert the desired end state through
-existing APIs only.
-
-GREEN route: the builder seals an explicit prepared-input mode (one
-``render-{w:02d}`` phase per retained window, before that window's
-replays, bound to the sealed prepared/production-pickle digest and
-roster), the binder carries the sealed membership into the bound record
-block, and production ``main`` accepts exactly that complete contract
-through the normal CLI + bound files + FakeGateway. Legacy
-sequencing-only rows and malformed/foreign prepared contracts keep the
-typed ``ExecutableBindingUnsupported`` refusal. The strict-PWC
-acceptance fixture below serves two real retained windows through the
-existing immutable materializer, native resolver and PWC:
-phase entry precedes each window's file opens, payload bytes come from
-stage with ``bytes_from_pool == 0``, serving records carry pin IDs, and
-reader windows close after their loads join.
+The strict PWC tests use the real materializer and native resolver. They
+check that each phase starts before file opens and serves bytes from stage.
+They also check for pin IDs and verify that reader windows close after loads.
 """
 from __future__ import annotations
 
 from prismaquant import joint_quantum_row as quantum_row
 
 import copy
-import gzip
 import hashlib
 import json
 import os
@@ -52,7 +33,6 @@ from test_quantum_executable_readset import (
 from prismaquant.staged_manifest import load_staged_manifest
 from prismaquant.staged_tier_policy import staged_tier_policy_test_context
 from staged_native_fixtures import bind, native_staged_state, publish_inputs
-from test_native_strict_reader_contract import _forbid_source
 
 
 @pytest.fixture(autouse=True)
@@ -64,6 +44,18 @@ WINDOW_PAIRS = (
     (0, (("unit-w00-a", "FMT-A"), ("unit-w00-b", "FMT-A"))),
     (1, (("unit-w01-a", "FMT-A"), ("unit-w01-b", "FMT-A"))),
 )
+
+
+@pytest.fixture(scope="module")
+def sealed_checkpoint_inputs(tmp_path_factory):
+    inputs = _bound_inputs(tmp_path_factory.mktemp("stageb"))
+    Path(inputs[0]["campaign"]["plan_path"]).write_text("{}")
+    return json.dumps(inputs)
+
+
+@pytest.fixture
+def bound_inputs(sealed_checkpoint_inputs):
+    return json.loads(sealed_checkpoint_inputs)
 
 
 def _render_files(tmp_path):
@@ -145,9 +137,10 @@ def _spill_spec(ceiling, *, regime=None):
             "env": env}
 
 
-def _bind_prepared(tmp_path, root, *, replay_mode=None, spill_bound=None):
+def _bind_prepared(tmp_path, root, *, replay_mode=None, spill_bound=None,
+                   inputs=None):
     """Real builder + real binder prepared-input sealing (no hand-seal)."""
-    record, receipt, parent, kwargs = _bound_inputs(tmp_path, root=root)
+    record, receipt, parent, _ = inputs or _bound_inputs(tmp_path, root=root)
     record, receipt = _rebound_record_receipt(record, receipt)
     files = _render_files(tmp_path)
     prepared = _prepared_inputs(record, files)
@@ -157,7 +150,7 @@ def _bind_prepared(tmp_path, root, *, replay_mode=None, spill_bound=None):
         render_prerequisite=dict(RENDER_PREREQ),
         prepared_inputs=prepared, replay_mode=replay_mode)
     wire = jl.seal_manifest_bytes(manifest)
-    manifest_path = Path(kwargs["manifest_path"])
+    manifest_path = Path(jl.bound_readset_directory(root)) / "layer-002.executable.json.gz"
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_bytes(wire)
     bound = jl.bind_quantum_executable(
@@ -172,7 +165,7 @@ def _bind_prepared(tmp_path, root, *, replay_mode=None, spill_bound=None):
 
 
 def _dispatch_prepared(tmp_path, monkeypatch, *, replay_mode=None,
-                       spill_bound=None):
+                       spill_bound=None, inputs=None):
     """Normal-CLI dispatch layout around the binder-sealed row.
 
     A spill-sealed row seals ``spill_bound`` (a small valid one by default)
@@ -189,25 +182,30 @@ def _dispatch_prepared(tmp_path, monkeypatch, *, replay_mode=None,
             {"container": {"image": "sha256:" + "0" * 64}, "env": {}}))
     monkeypatch.setattr(dispatch, "SPEC_PATH", spec)
     root = str(tmp_path / "run")
-    bound, receipt, parent, manifest, files, prepared = _bind_prepared(
-        tmp_path, root, replay_mode=replay_mode, spill_bound=spill_bound)
-    records = tmp_path / "records"
-    records.mkdir(parents=True)
-    (records / "layer-002.json").write_text(json.dumps(bound))
+    bound, receipt, _parent, manifest, _files, _prepared = _bind_prepared(
+        tmp_path, root, replay_mode=replay_mode, spill_bound=spill_bound, inputs=inputs)
     plan = Path(bound["campaign"]["plan_path"])
     if not plan.exists():
-        plan.write_text("{}")  # the row reads its plan before publishing
+        plan.write_text("{}")  # The dispatcher reads the plan before it publishes.
+    records, receipt_path, out = _dispatch_layout(tmp_path, bound, receipt)
+    return dispatch, bound, receipt, manifest, records, receipt_path, out
+
+
+def _dispatch_layout(tmp_path, bound, receipt):
+    records = tmp_path / "records"
+    records.mkdir()
+    (records / "layer-002.json").write_text(json.dumps(bound))
     receipt_path = tmp_path / "adjoint-capture.json"
     receipt_path.write_text(json.dumps(receipt))
     out = tmp_path / "out"
     out.mkdir()
-    return dispatch, bound, receipt, manifest, records, receipt_path, out
+    return records, receipt_path, out
 
 
 # -- builder ---------------------------------------------------------------
 
-def test_builder_declares_one_render_phase_per_retained_window(tmp_path):
-    record, receipt, parent, kwargs = _bound_inputs(tmp_path)
+def test_builder_declares_one_render_phase_per_retained_window(tmp_path, bound_inputs):
+    record, receipt, parent, _ = bound_inputs
     files = _render_files(tmp_path)
     manifest = jl.build_quantum_executable_manifest(
         record, receipt, parent, strided_boundaries=STRIDED,
@@ -236,8 +234,8 @@ def test_builder_declares_one_render_phase_per_retained_window(tmp_path):
         assert len(window["members"]) == len(window["entry_indices"]) == 2
 
 
-def test_builder_keeps_legacy_bytes_without_prepared_inputs(tmp_path):
-    record, receipt, parent, kwargs = _bound_inputs(tmp_path)
+def test_builder_keeps_legacy_bytes_without_prepared_inputs(bound_inputs):
+    record, receipt, parent, kwargs = bound_inputs
     manifest = jl.build_quantum_executable_manifest(
         record, receipt, parent, strided_boundaries=STRIDED,
         n_probes=N_PROBES, calib=dict(CALIB),
@@ -250,8 +248,8 @@ def test_builder_keeps_legacy_bytes_without_prepared_inputs(tmp_path):
     assert manifest == kwargs["manifest"]
 
 
-def test_builder_refuses_foreign_prepared_roster(tmp_path):
-    record, receipt, parent, _kwargs = _bound_inputs(tmp_path)
+def test_builder_refuses_foreign_prepared_roster(tmp_path, bound_inputs):
+    record, receipt, parent, _ = bound_inputs
     files = _render_files(tmp_path)
     prepared = _prepared_inputs(record, files)
     prepared["unit_roster_sha256"] = "0" * 64
@@ -263,8 +261,8 @@ def test_builder_refuses_foreign_prepared_roster(tmp_path):
             prepared_inputs=prepared)
 
 
-def test_builder_refuses_uncovered_window(tmp_path):
-    record, receipt, parent, _kwargs = _bound_inputs(tmp_path)
+def test_builder_refuses_uncovered_window(tmp_path, bound_inputs):
+    record, receipt, parent, _ = bound_inputs
     files = _render_files(tmp_path)
     prepared = _prepared_inputs(record, files)
     prepared["windows"] = prepared["windows"][:1]
@@ -276,10 +274,10 @@ def test_builder_refuses_uncovered_window(tmp_path):
             prepared_inputs=prepared)
 
 
-def test_binder_carries_prepared_membership_into_record(tmp_path):
+def test_binder_carries_prepared_membership_into_record(tmp_path, bound_inputs):
     root = str(tmp_path / "run")
     bound, _receipt, _parent, manifest, _files, _prepared = _bind_prepared(
-        tmp_path, root)
+        tmp_path, root, inputs=bound_inputs)
     block = bound["executable_readset"]
     announced = manifest["annotations"]["prepared_input"]
     carried = block["prepared_input"]
@@ -328,9 +326,9 @@ def test_prepared_membership_against_resolved_windows():
 # -- production dispatch ----------------------------------------------------
 
 def test_dispatch_main_accepts_complete_prepared_input_contract(
-        tmp_path, monkeypatch, capsys):
-    (dispatch, bound, _receipt, manifest, records, receipt_path,
-     out) = _dispatch_prepared(tmp_path, monkeypatch)
+        tmp_path, monkeypatch, capsys, bound_inputs):
+    (dispatch, bound, _receipt, _manifest, records, receipt_path,
+     out) = _dispatch_prepared(tmp_path, monkeypatch, inputs=bound_inputs)
     gateway = dispatch.FakeGateway()
     code = dispatch.main(
         ["--timeout-s", "3600", "--records", str(records), "--output-root", str(out),
@@ -352,36 +350,28 @@ def test_dispatch_main_accepts_complete_prepared_input_contract(
 
 
 def test_dispatch_main_still_refuses_legacy_sequencing_row(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, bound_inputs):
     import dispatch_joint_quanta as dispatch
     spec = tmp_path / "spec.json"
     spec.write_text(json.dumps(
         {"container": {"image": "sha256:" + "0" * 64}, "env": {}}))
     monkeypatch.setattr(dispatch, "SPEC_PATH", spec)
-    record, receipt, parent, kwargs = _bound_inputs(
-        tmp_path, root=str(tmp_path / "run"))
+    record, receipt, parent, kwargs = bound_inputs
     record, receipt = _rebound_record_receipt(record, receipt)
     manifest = jl.build_quantum_executable_manifest(
         record, receipt, parent, strided_boundaries=STRIDED,
         n_probes=N_PROBES, calib=dict(CALIB),
         render_prerequisite=dict(RENDER_PREREQ))
     wire = jl.seal_manifest_bytes(manifest)
-    kwargs = dict(kwargs, manifest=manifest,
-                      manifest_sha256=hashlib.sha256(
-                          wire).hexdigest())
     assert "prepared_input" not in manifest["annotations"]
-    manifest_path = Path(kwargs["manifest_path"])
+    root = str(tmp_path / "run")
+    manifest_path = Path(jl.bound_readset_directory(root)) / "layer-002.executable.json.gz"
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_bytes(jl.seal_manifest_bytes(manifest))
-    bound = jl.bind_quantum_executable(
-        record, receipt, parent, **kwargs)
-    records = tmp_path / "records"
-    records.mkdir(parents=True)
-    (records / "layer-002.json").write_text(json.dumps(bound))
-    receipt_path = tmp_path / "adjoint-capture.json"
-    receipt_path.write_text(json.dumps(receipt))
-    out = tmp_path / "out"
-    out.mkdir()
+    manifest_path.write_bytes(wire)
+    bound = jl.bind_quantum_executable(record, receipt, parent, **dict(
+        kwargs, manifest=manifest, manifest_path=str(manifest_path), output_root=root,
+        manifest_sha256=hashlib.sha256(wire).hexdigest()))
+    records, receipt_path, out = _dispatch_layout(tmp_path, bound, receipt)
     gateway = dispatch.FakeGateway()
     code = dispatch.main(
         ["--timeout-s", "3600", "--records", str(records), "--output-root", str(out),
@@ -393,9 +383,9 @@ def test_dispatch_main_still_refuses_legacy_sequencing_row(
 
 
 def test_dispatch_refuses_foreign_prepared_roster(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, bound_inputs):
     (dispatch, bound, _receipt, manifest, records, receipt_path,
-     out) = _dispatch_prepared(tmp_path, monkeypatch)
+     out) = _dispatch_prepared(tmp_path, monkeypatch, inputs=bound_inputs)
     tampered = copy.deepcopy(manifest)
     tampered["annotations"]["prepared_input"][
         "production_pkl_sha256"] = "0" * 64
@@ -416,10 +406,10 @@ def test_dispatch_refuses_foreign_prepared_roster(
 
 
 def test_dispatch_refuses_mover_reference_shaped_contract(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, bound_inputs):
     """A valid-looking produced mover reference is not a read capability."""
     (dispatch, bound, _receipt, manifest, records, receipt_path,
-     out) = _dispatch_prepared(tmp_path, monkeypatch)
+     out) = _dispatch_prepared(tmp_path, monkeypatch, inputs=bound_inputs)
     impostor = copy.deepcopy(manifest)
     impostor["annotations"]["prepared_input"] = {
         "schema": "prismabuild.produced_output_batch.v1",
@@ -466,8 +456,19 @@ def test_strict_pwc_serves_two_windows_with_phase_order(
     files = _render_files(tmp_path)
     cache, resolver, _binding = _leased_renders(
         tmp_path, monkeypatch, files)
-    source_opens = [_forbid_source(monkeypatch, Path(row["path"]))
-                    for row in files.values()]
+    source_paths = {row["path"] for row in files.values()}
+    source_opens = []
+
+    def guard_source(open_file):
+        def guarded(path, *args, **kwargs):
+            if not isinstance(path, int) and os.fspath(path) in source_paths:
+                source_opens.append(path)
+                raise AssertionError("strict reader opened canonical source")
+            return open_file(path, *args, **kwargs)
+        return guarded
+
+    monkeypatch.setattr(os, "open", guard_source(os.open))
+    monkeypatch.setattr(Path, "open", guard_source(Path.open))
     order: list[str] = []
     current = {"phase": "none"}
     real_load = io_engine.load_file
@@ -516,7 +517,7 @@ def test_strict_pwc_serves_two_windows_with_phase_order(
     assert report["bytes_from_stage"] > 0
     assert report["serving_tiers"] and all(
         tier["pin_id"] for tier in report["serving_tiers"])
-    assert all(not opened for opened in source_opens)
+    assert not source_opens
     assert resolver._windows == 0
     descriptors = [fd for fd, _signature in resolver._fds.values()]
     assert descriptors

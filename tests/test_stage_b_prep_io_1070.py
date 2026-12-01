@@ -79,17 +79,7 @@ def generator_args(tmp_path, campaign, receipt_path, metadata_root):
 
 
 def submission_args(tmp_path, campaign, receipt_path, metadata_root, out):
-    return ["regenerate",
-            "--plan", str(campaign["plan_path"]), "--plan-sha256", campaign["plan_sha"],
-            "--prepared", str(campaign["prepared_path"]),
-            "--prepared-sha256", campaign["prepared_sha"],
-            "--parent-manifest", str(campaign["parent_path"]),
-            "--parent-manifest-sha256", campaign["parent_sha"],
-            "--derivation", str(campaign["derivation"]),
-            "--partition", str(campaign["partition"]),
-            "--adjoint-receipt", str(receipt_path),
-            "--executable-readsets", "--source-layers-prefix", PREFIX,
-            "--metadata-root", str(metadata_root),
+    return ["regenerate", *generator_args(tmp_path, campaign, receipt_path, metadata_root),
             "--out", str(out), "--mount-prefix", str(tmp_path)]
 
 
@@ -104,6 +94,18 @@ def write_submission(tmp_path, campaign, receipt_path, metadata_root, **kwargs):
     manifest = json.loads(gzip.decompress((out / "read-manifest.json.gz").read_bytes()))
     template = json.loads((out / "template.json").read_text())
     return submission, manifest, template
+
+
+@pytest.fixture(scope="module")
+def prepared_inputs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("stage-b-preparation")
+    return root, *prep_fixture(root)
+
+
+@pytest.fixture(scope="module")
+def prepared_submission(prepared_inputs):
+    root, campaign, receipt_path, _ = prepared_inputs
+    return write_submission(root, campaign, receipt_path, root / "metadata-generation")
 
 
 # -- read coverage, measured -------------------------------------------------
@@ -150,25 +152,24 @@ def _recorded_reads(call):
     return result, seen
 
 
-def test_the_manifest_declares_every_file_the_generator_opens(tmp_path):
+def test_the_manifest_declares_every_file_the_generator_opens(prepared_inputs, prepared_submission):
     import regenerate_joint_quanta as regen
 
-    campaign, receipt_path, _spans = prep_fixture(tmp_path)
-    metadata = tmp_path / "metadata-generation"
-    submission, manifest, _template = write_submission(
-        tmp_path, campaign, receipt_path, metadata)
+    root, campaign, receipt_path, _spans = prepared_inputs
+    metadata = root / "metadata-generation"
+    submission, manifest, _template = prepared_submission
     declared = {entry["path"] for entry in manifest["entries"]}
     assert submission["reads"] == {"entries": manifest["entry_count"],
                                    "bytes": manifest["total_bytes"]}
 
     code, opened = _recorded_reads(lambda: regen.main(
-        generator_args(tmp_path, campaign, receipt_path, metadata)))
+        generator_args(root, campaign, receipt_path, metadata)))
     assert code == 0
     assert (metadata / "records" / "records.json").is_file()
     inputs = set()
     for raw in opened:
         path = Path(os.path.normpath(os.path.abspath(raw)))
-        if not path.is_relative_to(tmp_path) or path.is_dir():
+        if not path.is_relative_to(root) or path.is_dir():
             continue
         # The run's own outputs, read back to check what it just published.
         if path.is_relative_to(metadata):
@@ -179,10 +180,9 @@ def test_the_manifest_declares_every_file_the_generator_opens(tmp_path):
     assert not undeclared, f"read but not in the data manifest: {undeclared}"
 
 
-def test_the_manifest_carries_the_header_ranges_the_generator_reads(tmp_path):
-    campaign, receipt_path, _spans = prep_fixture(tmp_path)
-    _submission, manifest, _template = write_submission(
-        tmp_path, campaign, receipt_path, tmp_path / "metadata-generation")
+def test_the_manifest_carries_the_header_ranges_the_generator_reads(prepared_inputs, prepared_submission):
+    _, campaign, _, _ = prepared_inputs
+    _submission, manifest, _template = prepared_submission
     plan = json.loads(campaign["plan_path"].read_text())
     reads = streaming_source_plan(plan["model"], layers_prefix=PREFIX,
                                   layers=range(4))["header_reads"]
@@ -268,8 +268,8 @@ def test_the_read_manifest_keeps_one_phase_without_widening_native_read_gates(tm
             produced_by={}, annotations={})
 
 
-def test_source_plan_header_reads_name_the_index_and_each_header(tmp_path):
-    campaign, _receipt, spans = prep_fixture(tmp_path)
+def test_source_plan_header_reads_name_the_index_and_each_header(prepared_inputs):
+    _, campaign, _receipt, spans = prepared_inputs
     model = json.loads(campaign["plan_path"].read_text())["model"]
     plan = streaming_source_plan(model, layers_prefix=PREFIX, layers=range(4))
     reads = plan["header_reads"]
@@ -311,12 +311,12 @@ def test_the_template_is_write_only_with_a_zero_window(tmp_path):
         io.preparation_payload_ceiling(0)
 
 
-def test_the_submission_directory_stays_outside_the_metadata_root(tmp_path):
+def test_the_submission_directory_stays_outside_the_metadata_root(prepared_inputs):
     import stage_b_preparation_submission as sub
 
-    campaign, receipt_path, _spans = prep_fixture(tmp_path)
-    metadata = tmp_path / "metadata-generation"
-    assert sub.main(submission_args(tmp_path, campaign, receipt_path, metadata,
+    root, campaign, receipt_path, _spans = prepared_inputs
+    metadata = root / "refused-metadata-generation"
+    assert sub.main(submission_args(root, campaign, receipt_path, metadata,
                                     metadata / "submission")) == 3
     assert not metadata.exists()
 

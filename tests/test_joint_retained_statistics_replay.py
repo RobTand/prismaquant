@@ -24,9 +24,10 @@ FORMATS = ('FP8_E4M3', 'NVFP4A16')
 
 
 def _fixture(tmp_path):
-    torch.manual_seed(17)
-    modules = {name: torch.nn.Linear(16, 16, bias=False).eval()
-               for name in ('first', 'second')}
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(17)
+        modules = {name: torch.nn.Linear(16, 16, bias=False).eval()
+                   for name in ('first', 'second')}
     for module in modules.values():
         module.weight.requires_grad_(False)
     specs = {name: {fmt: fr.get_format(fmt) for fmt in FORMATS}
@@ -218,7 +219,7 @@ def _backward(modules, *, probe_index, final, lease):
     loss.backward()
 
 
-def _run_retained(modules, specs, cache, policy, budget, **options):
+def _run_retained(modules, specs, cache, policy, budget, *, consume_hook=None, **options):
     calls, consumed, records = [], [], []
     def backward(*, probe_index, final, lease):
         calls.append((probe_index, final))
@@ -227,6 +228,8 @@ def _run_retained(modules, specs, cache, policy, budget, **options):
         records.append((name, fmt))
     def consume(probe_index, terms, diagnostics, receipt):
         consumed.append((probe_index, terms, diagnostics, receipt))
+        if consume_hook is not None:
+            consume_hook(probe_index, receipt['window_index'])
     result = observe_and_project_retained_windows(
         modules, specs, cache, policy, retained_budget=budget,
         n_probes=4, source_bytes=1 << 12, backward=backward,
@@ -422,30 +425,26 @@ def _assert_same_bytes(actual, expected):
 
 
 def _run_with(tmp_path, render_cache=None, consume_hook=None):
-    tmp_path.mkdir(parents=True, exist_ok=True)
     modules, specs, cache, paths, policy, budget = _fixture(tmp_path)
-    consumed, records, reads = [], [], []
-
-    def backward(*, probe_index, final, lease):
-        _backward(modules, probe_index=probe_index, final=final, lease=lease)
-
-    def record(name, fmt, source, rendered):
-        records.append((name, fmt))
-
-    def consume(probe_index, terms, diagnostics, receipt):
-        consumed.append((probe_index, terms, diagnostics, receipt))
-        if consume_hook is not None:
-            consume_hook(probe_index, receipt['window_index'])
-
-    observe_and_project_retained_windows(
-        modules, specs, cache, policy, retained_budget=budget,
-        n_probes=4, source_bytes=1 << 12, backward=backward,
-        record_operator=record, consume_probe=consume,
-        collect_col_energy=True, backend=None, render_cache=render_cache)
+    _, _, consumed, records = _run_retained(
+        modules, specs, cache, policy, budget, render_cache=render_cache, consume_hook=consume_hook)
     return _by_probe(consumed), records, paths
 
 
-def test_a_device_render_cache_changes_no_signed_component(tmp_path, monkeypatch):
+@pytest.fixture(scope='module')
+def compare_with_uncached(tmp_path_factory):
+    plain, records, _ = _run_with(tmp_path_factory.mktemp('uncached-replay'))
+    recorded = tuple(records)
+
+    def compare(cached):
+        _assert_same_bytes(cached, plain)
+        return recorded
+
+    return compare
+
+
+def test_a_device_render_cache_changes_no_signed_component(
+        tmp_path, monkeypatch, compare_with_uncached):
     """Renders kept across a window's probes give the uncached run's bytes.
 
     Each window's first probe copies its two renders and keeps them; the
@@ -455,11 +454,9 @@ def test_a_device_render_cache_changes_no_signed_component(tmp_path, monkeypatch
     """
     loaded = []
     _spy_reads(monkeypatch, loaded)
-    plain, plain_records, _paths = _run_with(tmp_path / 'plain')
-    loaded.clear()
     render_cache = RetainedRenderDeviceCache(lambda: 1 << 30)
-    cached, records, paths = _run_with(tmp_path / 'cached', render_cache)
-    _assert_same_bytes(cached, plain)
+    cached, records, paths = _run_with(tmp_path, render_cache)
+    plain_records = compare_with_uncached(cached)
     assert Counter(records) == Counter(plain_records) == Counter({key: 2 for key in paths})
     assert Counter(loaded) == Counter(str(path) for path in paths.values())
     render_bytes = 16 * 16 * 4
@@ -470,28 +467,25 @@ def test_a_device_render_cache_changes_no_signed_component(tmp_path, monkeypatch
     assert render_cache.last_window_peak_bytes == 2 * render_bytes
 
 
-def test_a_render_cache_without_headroom_is_the_uncached_path(tmp_path):
-    plain, _records, _paths = _run_with(tmp_path / 'plain')
+def test_a_render_cache_without_headroom_is_the_uncached_path(tmp_path, compare_with_uncached):
     render_cache = RetainedRenderDeviceCache(lambda: 0)
-    cached, _records, _paths = _run_with(tmp_path / 'refused', render_cache)
-    _assert_same_bytes(cached, plain)
+    cached, _records, _paths = _run_with(tmp_path, render_cache)
+    compare_with_uncached(cached)
     # Every probe but each window's last asked to keep, and was refused.
     assert render_cache.counters['hits'] == render_cache.counters['admitted'] == 0
     assert render_cache.counters['misses'] == 2 * 2 * 4
     assert render_cache.counters['refused'] == 2 * 2 * 3
 
 
-def test_a_reclaimed_render_is_copied_again_with_the_same_bytes(tmp_path):
-    plain, _records, _paths = _run_with(tmp_path / 'plain')
+def test_a_reclaimed_render_is_copied_again_with_the_same_bytes(tmp_path, compare_with_uncached):
     render_cache = RetainedRenderDeviceCache(lambda: 1 << 30)
 
     def reclaim_after_probe_one(probe_index, window_index):
         if probe_index == 1:
             assert render_cache.reclaim(1) == 16 * 16 * 4
 
-    cached, _records, _paths = _run_with(tmp_path / 'reclaimed', render_cache,
-                                         reclaim_after_probe_one)
-    _assert_same_bytes(cached, plain)
+    cached, _records, _paths = _run_with(tmp_path, render_cache, reclaim_after_probe_one)
+    compare_with_uncached(cached)
     counters = render_cache.counters
     # One render of each window dropped after probe 1, copied and kept
     # again at probe 2.

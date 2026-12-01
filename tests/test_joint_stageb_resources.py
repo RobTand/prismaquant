@@ -83,6 +83,12 @@ def _inputs(tmp_path, monkeypatch, *, added=None, activation_formats=None):
 LIMITS = dict(host_bytes=16 << 20, physical_bytes=64 << 20, gpu_bytes=48 << 20)
 
 
+@pytest.fixture(autouse=True)
+def isolate_policy_cache(monkeypatch):
+    from prismaquant import joint_stageb_resources
+    monkeypatch.setattr(joint_stageb_resources, '_VERIFIED', {})
+
+
 def test_resource_cli_writes_bound_policy_and_refuses_replacement(tmp_path, monkeypatch, capsys):
     from prismaquant.joint_stageb_resources import main
 
@@ -114,16 +120,19 @@ def test_resource_cli_writes_bound_policy_and_refuses_replacement(tmp_path, monk
 
 
 @pytest.fixture
+def resource_inputs(tmp_path, monkeypatch):
+    return _inputs(tmp_path, monkeypatch)
+
+
+@pytest.fixture
 def resource_fixture(tmp_path, monkeypatch):
     inputs, plan, _names = _inputs(tmp_path, monkeypatch)
-    catalog, activation = inputs['candidate_overlay'], inputs['served_activation_policy']
-    limits = LIMITS
-    policy = derive_policy(inputs, **limits)
+    policy = derive_policy(inputs, **LIMITS)
     policy_binding = bound(tmp_path/'resources.json', policy)
     extended = copy.deepcopy(plan)
     extended['execution']['retained_operator_windows']['budget'] = policy['budget']
-    extended['inputs']['candidate_overlay'] = catalog
-    extended['served_activation_policy'] = activation
+    extended['inputs']['candidate_overlay'] = inputs['candidate_overlay']
+    extended['served_activation_policy'] = inputs['served_activation_policy']
     extended['stage_b_resource_policy'] = policy_binding
     return inputs, plan, extended, policy_binding, policy
 
@@ -172,7 +181,6 @@ def test_resource_derivation_fixes_indivisible_delta_and_preserves_science(resou
     assert require_plan_resources(original, extended, inputs['original_plan'], inputs['original_prepared']) == policy
 
 
-
 def test_resource_geometry_progress_goes_to_stderr(resource_fixture, capsys):
     """PQ #1087: ``verify_policy`` runs inside ``dispatch_joint_quanta
     --dry-run``, whose stdout must parse as one JSON document. The geometry
@@ -183,6 +191,7 @@ def test_resource_geometry_progress_goes_to_stderr(resource_fixture, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "resource geometry: reused sealed observations for" in captured.err
+
 
 @pytest.mark.parametrize('field', ['seed_base', 'n_probes', 'probe_microbatch', 'source_derivative'])
 def test_resource_exception_cannot_change_scientific_execution(resource_fixture, field):
@@ -232,7 +241,6 @@ def test_extended_catalog_reads_original_capture_namespace_without_rewriting_it(
 def test_worker_resource_verification_uses_sealed_geometry_without_render_stats(resource_fixture, monkeypatch):
     from prismaquant import joint_stageb_resources as resources
     _, _, _, binding, policy = resource_fixture
-    resources._VERIFIED.clear()
     original = resources._bound_stat_fence
     def metadata_only(path):
         assert path.suffix != '.pt', 'worker repeated whole-catalog render stats'
@@ -254,8 +262,7 @@ def test_a_measured_capture_rides_the_policy_and_its_rederivation(resource_fixtu
     inputs, _original, _extended, _binding, legacy = resource_fixture
     assert 'capture' not in legacy and 'capture' not in legacy['derivation']
     assert 'workspace_reserve_bytes' in legacy['derivation']['declared']
-    limits = dict(host_bytes=16 << 20, physical_bytes=64 << 20, gpu_bytes=48 << 20)
-    policy = derive_policy(inputs, **limits, capture=_capture(4, 2 << 20))
+    policy = derive_policy(inputs, **LIMITS, capture=_capture(4, 2 << 20))
     assert policy['capture'] == _capture(4, 2 << 20)
     assert policy['budget']['workspace_reserve_bytes'] == 2 << 20
     derivation = policy['derivation']
@@ -271,11 +278,10 @@ def test_a_measured_capture_rides_the_policy_and_its_rederivation(resource_fixtu
         verify_policy(bound(tmp_path / 'forged-capture.json', forged))
 
 
-def test_a_capture_that_does_not_fit_refuses_the_policy(resource_fixture):
-    inputs, *_ = resource_fixture
-    limits = dict(host_bytes=16 << 20, physical_bytes=64 << 20, gpu_bytes=48 << 20)
+def test_a_capture_that_does_not_fit_refuses_the_policy(resource_inputs):
+    inputs, *_ = resource_inputs
     with pytest.raises(RuntimeError, match='capture pass at capture_batch 4 plans'):
-        derive_policy(inputs, **limits, capture=_capture(4, 16 << 20))
+        derive_policy(inputs, **LIMITS, capture=_capture(4, 16 << 20))
 
 
 def test_a_host_held_cotangent_plane_is_priced_into_the_render_bound(resource_fixture, tmp_path):
@@ -283,13 +289,12 @@ def test_a_host_held_cotangent_plane_is_priced_into_the_render_bound(resource_fi
     from prismaquant.joint_retained_window_plan import HOST_RESIDENT_BUDGET_FIELDS
     inputs, _original, _extended, _binding, legacy = resource_fixture
     assert 'cotangent' not in legacy and 'cotangent' not in legacy['derivation']
-    limits = dict(host_bytes=16 << 20, physical_bytes=64 << 20, gpu_bytes=48 << 20)
     plane = 6 << 20
-    policy = derive_policy(inputs, **limits, cotangent={'host_plane_bytes': plane})
+    policy = derive_policy(inputs, **LIMITS, cotangent={'host_plane_bytes': plane})
     assert policy['cotangent'] == {'host_plane_bytes': plane}
     budget = policy['budget']
     resident = sum(budget[name] for name in HOST_RESIDENT_BUDGET_FIELDS)
-    assert budget['retained_render_cap_bytes'] + resident + plane <= limits['host_bytes']
+    assert budget['retained_render_cap_bytes'] + resident + plane <= LIMITS['host_bytes']
     assert verify_policy(bound(tmp_path / 'plane.json', policy)) == policy
     forged = copy.deepcopy(policy)
     forged['cotangent']['host_plane_bytes'] = 1
@@ -297,15 +302,13 @@ def test_a_host_held_cotangent_plane_is_priced_into_the_render_bound(resource_fi
         verify_policy(bound(tmp_path / 'forged-plane.json', forged))
 
 
-def test_a_cotangent_plane_that_exhausts_the_host_refuses_the_policy(resource_fixture):
-    inputs, *_ = resource_fixture
-    limits = dict(host_bytes=16 << 20, physical_bytes=64 << 20, gpu_bytes=48 << 20)
+def test_a_cotangent_plane_that_exhausts_the_host_refuses_the_policy(resource_inputs):
+    inputs, *_ = resource_inputs
     with pytest.raises(RuntimeError, match='cotangent plane'):
-        derive_policy(inputs, **limits, cotangent={'host_plane_bytes': 16 << 20})
+        derive_policy(inputs, **LIMITS, cotangent={'host_plane_bytes': 16 << 20})
 
 
 def test_the_receipt_is_read_once_for_its_bytes_and_digest(tmp_path):
-    import hashlib
     from prismaquant.joint_stageb_resources import workspace_from_receipt
     from prismaquant.stage_b_workspace_profile import SCHEMA, write_profile
 
@@ -342,8 +345,7 @@ def test_a_priced_chain_rides_the_policy_and_its_rederivation(resource_fixture, 
     inputs, _original, _extended, _binding, legacy = resource_fixture
     assert 'chain' not in legacy and 'chain' not in legacy['derivation']
     assert not any(key.startswith('chain_') for key in legacy['budget'])
-    limits = dict(host_bytes=16 << 20, physical_bytes=64 << 20, gpu_bytes=48 << 20)
-    policy = derive_policy(inputs, **limits, chain=_chain(2 << 20))
+    policy = derive_policy(inputs, **LIMITS, chain=_chain(2 << 20))
     assert policy['chain'] == _chain(2 << 20)
     assert policy['budget']['chain_workspace_reserve_bytes'] == 2 << 20
     assert policy['budget']['chain_layers'] == [9]
@@ -359,16 +361,15 @@ def test_a_priced_chain_rides_the_policy_and_its_rederivation(resource_fixture, 
     with pytest.raises(ValueError, match='independent resource derivation'):
         verify_policy(bound(tmp_path / 'forged-chain.json', forged))
     # A declared owner states itself and carries no receipt.
-    declared = derive_policy(inputs, **limits, chain=_chain(2 << 20, source='declared'))
+    declared = derive_policy(inputs, **LIMITS, chain=_chain(2 << 20, source='declared'))
     assert declared['derivation']['chain']['shapes']['routed']['source'] == 'declared'
     assert 'receipt' not in declared['derivation']['chain']['shapes']['routed']
 
 
-def test_a_chain_that_does_not_fit_refuses_the_policy(resource_fixture):
-    inputs, *_ = resource_fixture
-    limits = dict(host_bytes=16 << 20, physical_bytes=64 << 20, gpu_bytes=48 << 20)
+def test_a_chain_that_does_not_fit_refuses_the_policy(resource_inputs):
+    inputs, *_ = resource_inputs
     with pytest.raises(RuntimeError, match="chain layer shape 'routed' at batch 4 .* device"):
-        derive_policy(inputs, **limits, chain=_chain((47 << 20) + 1))
+        derive_policy(inputs, **LIMITS, chain=_chain((47 << 20) + 1))
 
 
 def _roll(layer, *, failure=None, admission=True):

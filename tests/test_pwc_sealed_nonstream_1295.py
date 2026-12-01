@@ -5,15 +5,18 @@ import pytest
 import torch
 
 from prismaquant.io_engine import SealedBuffer
-from test_pwc_file_load_receipts import make_cache
+from prismaquant.production_weight_cache import ProductionWeightCache
 
 
 @pytest.mark.parametrize('load_style', ['receipt-prefetch', 'digest-get'])
 def test_bounded_pwc_decode_is_sealed_and_mapping_outlives_buffer(
     tmp_path, monkeypatch, load_style
 ):
-    cache, paths, tensors = make_cache(tmp_path)
-    key, path = next(iter(paths.items()))
+    key, path = ('unit0', 'TESSERA_E4M3_K1_R1024'), tmp_path / 'unit0.pt'
+    expected_tensor = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
+    torch.save(expected_tensor, path)
+    cache = ProductionWeightCache(weights={key: str(path)}, levers={})
+    cache.enable_lru(1024)
     original_bytes = path.read_bytes()
     expected_sha = hashlib.sha256(original_bytes).hexdigest()
     decoded = []
@@ -32,7 +35,7 @@ def test_bounded_pwc_decode_is_sealed_and_mapping_outlives_buffer(
                                       max_file_bytes=len(original_bytes))
     tensor = cache.get(*key)
     assert isinstance(tensor, torch.Tensor)
-    assert torch.equal(tensor, tensors[key])
+    assert torch.equal(tensor, expected_tensor)
     assert len(decoded) == 1
     assert isinstance(decoded[0], SealedBuffer), 'bounded PWC load copied verified bytes'
     with pytest.raises(RuntimeError, match='sealed io buffer is closed'):

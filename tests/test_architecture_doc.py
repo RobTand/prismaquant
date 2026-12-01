@@ -8,15 +8,18 @@ this file only makes silent drift of the enumerable facts impossible.
 
 import json
 import re
+from functools import cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@cache
 def _doc() -> str:
     return (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
 
 
+@cache
 def _pipeline() -> str:
     return (ROOT / "prismaquant" / "run-pipeline.sh").read_text(encoding="utf-8")
 

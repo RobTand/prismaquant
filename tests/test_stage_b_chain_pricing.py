@@ -18,11 +18,13 @@ layer 42, 2026-09-24): layer 44 (KDA attention, routed MoE) and layer 43
 """
 import inspect
 import json
+from functools import cache
+from types import MappingProxyType
 
 import pytest
 
 from prismaquant.joint_retained_window_plan import (
-    EXECUTION_SCHEMA, RetainedWindowBudget, derive_retained_window_budget,
+    EXECUTION_SCHEMA, ChainRetainedWindowBudget, RetainedWindowBudget, derive_retained_window_budget,
     normalize_retained_execution, plan_retained_targets,
 )
 from test_retained_window_budget_derivation import PREFETCH_WORKERS, SCOPE, _roster
@@ -62,12 +64,17 @@ def _dsa(measured=DSA_43, **kwargs):
     return _owner([3, 7, 43], measured, **kwargs)
 
 
+@cache
+def _chain_roster():
+    return MappingProxyType({layer: tuple(targets) for layer, targets in _roster().items()})
+
+
 def _derive(**kwargs):
     """The R13 declared owners at policy c03fc00e's 96 GiB physical bound."""
     declared = dict(R13_DECLARED, physical_limit_bytes=PHYSICAL)
     declared.pop('workspace_reserve_bytes')
     return derive_retained_window_budget(
-        _roster(), declared=declared, source_bytes=R13_SOURCE_BYTES,
+        _chain_roster(), declared=declared, source_bytes=R13_SOURCE_BYTES,
         prefetch_workers=PREFETCH_WORKERS, host_cap_bytes=R13_HOST_CAP_BYTES,
         footprint_scope=SCOPE, measured=_measured(4 * GIB), capture_batch=4, **kwargs)
 
@@ -105,7 +112,7 @@ def test_the_derivation_plans_the_chain_phase_per_layer_shape():
     assert chain['device_peak_bytes'] == budget.chain_device_peak_bytes() == 72410464256
     assert chain['device_margin_bytes'] == DEVICE - 72410464256 == 603979776
     assert chain['peak_planned_bytes'] == budget.chain_peak_bytes() == 86944190464
-    windows = [window.peak_planned_bytes for targets in _roster().values()
+    windows = [window.peak_planned_bytes for targets in _chain_roster().values()
                for window in plan_retained_targets(
                    targets, budget=budget, source_bytes=R13_SOURCE_BYTES,
                    footprint_scope=SCOPE).windows]
@@ -184,8 +191,6 @@ def test_without_a_chain_the_budget_and_record_are_the_ones_before():
 
 
 def test_the_budget_carries_the_priced_chain_layers_and_refuses_any_other():
-    from prismaquant.joint_retained_window_plan import ChainRetainedWindowBudget
-
     budget, record = _derive(**_chain({'kda': _kda(), 'dsa': _dsa()}))
     assert budget.chain_layers == (3, 4, 5, 6, 7, 43, 44)
     assert record['chain']['shapes']['kda']['layers'] == [4, 5, 6, 44]
@@ -243,7 +248,6 @@ def test_the_measurement_tool_declares_the_headroom_owner_when_the_plan_prices_n
 
     import prismaquant.joint_adjoint_slices as slices
     from experiments.stage_b_capture_workspace_profile import declare_chain_owner
-    from prismaquant.joint_retained_window_plan import ChainRetainedWindowBudget
     from prismaquant.stage_b_workspace_profile import CHAIN_OWNER_ENV
 
     monkeypatch.setattr(slices, 'chain_regime_of', lambda _identity: dict(REGIME))

@@ -838,7 +838,7 @@ def build_adjoint_manifest(plan: Mapping, parent_manifest: Mapping,
     head_entries = entries[head["entry_begin"]:head["entry_end"]]
     head_walk_dropped = None
     if plan.get("inputs") is not None:
-        from .tessera_joint_aura import head_walk_read_set, is_head_walk_read
+        from .joint_head_walk_quanta import head_walk_read_set, is_head_walk_read
         read_set = head_walk_read_set(plan["inputs"])
         walk = [entry for entry in head_entries
                 if is_head_walk_read(entry["path"], read_set)]

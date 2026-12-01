@@ -19,7 +19,12 @@ is the real one those gates produce. Nothing here is GPU evidence.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+import pickle
+from datetime import datetime, timedelta, timezone
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,14 +32,109 @@ import pytest
 
 from prismaquant import allocator, prefill_frontier
 from prismaquant.measured_runtime_prices import (
-    PROVENANCE_CONTEXT_SCHEMA, PROVENANCE_IDENTITY_KIND, PROVENANCE_TABLE_SCHEMA,
+    CONTEXT_SCHEMA, SCHEMA, PROVENANCE_CONTEXT_SCHEMA, PROVENANCE_IDENTITY_KIND, PROVENANCE_TABLE_SCHEMA,
     RuntimePriceError, RuntimeResources, SHAPE_ONLY_SCOPE, shape_only_fixed_resources,
 )
 from prismaquant.serve_constraints import (
     ServeConstraintError, ServeSLOs, evaluate_measured_assignment,
 )
-from test_allocator_measured_runtime_cli import _resources
-from test_prefill_frontier import _curve_fixture
+
+
+CURVE_MENU = {"FP8_E4M3": (1.0, 8.0), "FP8_E5M2": (2.0, 2.0), "NVFP4": (4.0, 1.0)}
+UNITS = tuple(f"model.layers.{layer}.self_attn.o_proj" for layer in range(3))
+
+
+def _resources(**updates):
+    return dict(prefill_ms=0.0, decode_ms=0.0, serialized_bytes=0, resident_bytes=0,
+                activation_bytes=0, peak_scratch_bytes=0, kv_bytes=0) | updates
+
+
+@cache
+def _curve_inputs():
+    import torch
+    from prismaquant.allocator_candidates import serialized_candidate_payload
+    from prismaquant.cost_stage_checkpoint import canonical_json_sha256
+    from prismaquant.joint_aura import activation_identity, arithmetic_identity
+    from prismaquant.joint_aura_rows import joint_identity_sha256, make_joint_aura_entry
+    from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA
+    from prismaquant.transient_charge_boundary import BOUNDARY_V1
+
+    formats = list(CURVE_MENU)
+    shape = (64, 64)
+    content = {"config": {"fixture": True}, "weight_map": {"fixture.weight": "fixture.weight"},
+               "shards": [{"path": "/fixture/synthetic.safetensors", "size": 1, "sha256": "a" * 64}]}
+    source = {"schema": STREAMED_MODEL_IDENTITY_SCHEMA, "source": "synthetic",
+              "resolved_commit": None, **content,
+              "content_sha256": canonical_json_sha256(content, where="synthetic CLI fixture")}
+    arithmetic = arithmetic_identity(torch.float32)
+    probe = {"schema": "prismaquant.joint_aura.probes.v2", "seed_base": 0,
+             "n_probes": 3, "calibration_sha256": "c" * 64,
+             "producer_source_sha256": "d" * 64, "source_model": source,
+             "distribution": "rademacher", "normalization": "global_kl_fisher",
+             "temperature": 1.0, "arithmetic": arithmetic}
+    context = {"schema": CONTEXT_SCHEMA, "transient_charge_boundary": BOUNDARY_V1,
+               "serving_context": {"platform": "sm_121", "structure": "dense", "residency": "resident",
+                                   "runtime_image": "fixture@sha256:" + "a" * 64, "execution_mode": "eager"},
+               "gpu_identity": "synthetic", "runtime_sha256": "a" * 64,
+               "source_sha256": source["content_sha256"], "calibration_sha256": "c" * 64,
+               "prompt_tokens": 16, "batch_size": 1, "tensor_parallel": 1, "graph_mode": "eager",
+               "operator_routes": {unit: {fmt: f"synthetic-{fmt}" for fmt in formats} for unit in UNITS}}
+    receipt = b"Synthetic CPU test fixture, not GPU measurement evidence.\n"
+    receipt_sha = hashlib.sha256(receipt).hexdigest()
+    costs = {unit: {} for unit in UNITS}
+    rows = []
+    for unit in UNITS:
+        for fmt, (loss, milliseconds) in CURVE_MENU.items():
+            spec = allocator.fr.get_format(fmt)
+            operator = {"schema": "prismaquant.joint_aura.operator.v2", "qname": unit,
+                        "format": fmt, "probe_identity_sha256": joint_identity_sha256(probe),
+                        "source_weight": {"content_sha256": "a" * 64, "shape": list(shape),
+                                          "dtype": "torch.float32", "logical_bytes": 16384},
+                        "rendered_weight": {"content_sha256": "b" * 64, "shape": list(shape),
+                                            "dtype": "torch.float32", "logical_bytes": 16384},
+                        "activation": activation_identity(spec, {}, unit), "arithmetic": arithmetic}
+            component = dict(weight=math.sqrt(2 * loss), activation=0.0,
+                             mixed=0.0, total=math.sqrt(2 * loss))
+            entry = make_joint_aura_entry(operator_identity=operator, probe_identity=probe,
+                                         signed_components=[component.copy() for _ in range(3)])
+            costs[unit][fmt] = entry
+            serialized, _, _ = serialized_candidate_payload(spec, shape, qname=unit)
+            rows.append({"unit": unit, "format": fmt,
+                "binding": {"member_formats": {unit: fmt}, "member_shapes": {unit: list(shape)},
+                    "member_operator_identity_sha256": {unit: entry["joint_operator_identity_sha256"]},
+                    "operator_route": context["operator_routes"][unit][fmt]},
+                "resources": _resources(prefill_ms=milliseconds, decode_ms=None,
+                                        serialized_bytes=serialized, resident_bytes=16384),
+                "prefill": {"method": "cuda_events", "samples_ms": [milliseconds] * 3,
+                    "warmup_iterations": 3, "receipt_path": "synthetic-receipt.txt",
+                    "receipt_sha256": receipt_sha}, "decode": None})
+    probe_bytes = pickle.dumps({"stats": {unit: {"h_trace": 1.0, "n_params": 4096,
+        "in_features": 64, "out_features": 64} for unit in UNITS}, "meta": {"model": None}})
+    cost_bytes = pickle.dumps({"costs": costs, "meta": {"formats": formats},
+        "provenance": {"cost_mode": "aura", "joint_activation": True,
+                       "cost_currency": "joint_aura_predicted_dloss"}})
+    now = datetime.now(timezone.utc)
+    table = {"schema": SCHEMA, "table_id": "synthetic-only", "status": "proposal_data",
+             "composition": "sequential_operator_sum", "context": context,
+             "cost_sha256": hashlib.sha256(cost_bytes).hexdigest(),
+             "measured_at": (now - timedelta(days=1)).isoformat(),
+             "valid_until": (now + timedelta(days=1)).isoformat(), "fixed_assignment": {},
+             "fixed_resources": _resources(), "fixed_resources_receipt_path": "synthetic-receipt.txt",
+             "fixed_resources_receipt_sha256": receipt_sha, "rows": rows}
+    return (("probe.pkl", probe_bytes), ("costs.pkl", cost_bytes),
+            ("synthetic-receipt.txt", receipt), ("runtime.json", json.dumps(table).encode()),
+            ("context.json", json.dumps(context).encode()))
+
+
+def _curve_fixture(tmp_path):
+    for name, content in _curve_inputs():
+        (tmp_path / name).write_bytes(content)
+    return UNITS[0], ["--probe", str(tmp_path / "probe.pkl"), "--costs", str(tmp_path / "costs.pkl"),
+        "--formats", ",".join(CURVE_MENU), "--allow-default-profile", "--target-bits", "9",
+        "--pareto-targets", "9", "--layer-config", str(tmp_path / "layer.json"),
+        "--pareto-csv", str(tmp_path / "pareto.csv"), "--pareto-output-dir", str(tmp_path / "seeds"),
+        "--measured-runtime-table", str(tmp_path / "runtime.json"),
+        "--measured-runtime-context", str(tmp_path / "context.json")]
 
 #: What `admit_fixed_resources` says about a v2 table that names no transient
 #: charge boundary, wrapped in the gate's own preamble (D37: the boundary is
@@ -231,9 +331,10 @@ def test_the_scope_refuses_a_table_whose_fixed_charge_is_admitted(tmp_path, monk
 
 def test_the_evaluator_withholds_the_device_sum_under_a_scope():
     common = dict(option_assignments={("u", "A"): {"u": "A"}},
-                  resources={("u", "A"): _resources(prefill_ms=3, decode_ms=2, resident_bytes=800,
-                                                    activation_bytes=40, peak_scratch_bytes=20)},
-                  fixed_assignment={}, fixed_resources=_resources(),
+                  resources={("u", "A"): RuntimeResources(prefill_ms=3, decode_ms=2, resident_bytes=800,
+                                                               activation_bytes=40, peak_scratch_bytes=20,
+                                                               serialized_bytes=0)},
+                  fixed_assignment={}, fixed_resources=RuntimeResources(**_resources()),
                   table_identity={"synthetic": True})
     verdict = evaluate_measured_assignment({"u": "A"}, slos=ServeSLOs(p95_ttft_ms=4),
                                            fixed_resource_scope=SHAPE_ONLY_SCOPE, **common)

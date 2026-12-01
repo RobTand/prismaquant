@@ -9,17 +9,14 @@ from __future__ import annotations
 
 import ast
 import json
-import sys
 from pathlib import Path
-from types import MappingProxyType
+from copy import deepcopy
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
+from tools import duplication_inventory as inventory
 
-import duplication_inventory as inventory  # noqa: E402
-
+ROOT = inventory.ROOT
 
 CONSOLIDATED_HELPERS = [
     ("file_sha256hex", "prismaquant/digests.py"),
@@ -40,11 +37,18 @@ DIGEST_FREE = [
 ]
 
 
+@pytest.fixture(scope="module")
+def top_level_functions():
+    return tuple(
+        (path.relative_to(ROOT).as_posix(), frozenset(
+            node.name for node in ast.parse(path.read_text(encoding="utf-8")).body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))))
+        for path in inventory._files(ROOT))
+
+
 @pytest.mark.parametrize("name,owner", CONSOLIDATED_HELPERS)
-def test_a_consolidated_helper_is_defined_only_in_its_owner(name, owner):
-    assert [path.relative_to(ROOT).as_posix() for path in inventory._files(ROOT)
-            if any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
-                   for node in ast.parse(path.read_text(encoding="utf-8")).body)] == [owner]
+def test_a_consolidated_helper_is_defined_only_in_its_owner(name, owner, top_level_functions):
+    assert [path for path, names in top_level_functions if name in names] == [owner]
 
 
 @pytest.mark.parametrize("module", DIGEST_FREE)
@@ -54,12 +58,17 @@ def test_a_digest_free_module_has_no_primitive_digest_site(module):
 
 
 @pytest.fixture(scope="module")
-def root_inventory():
-    """One read-only root report; synthetic tests scan only their tmp roots."""
-    return MappingProxyType(inventory.scan())
+def _root_inventory():
+    return inventory.scan()
 
 
-def _baseline():
+@pytest.fixture
+def root_inventory(_root_inventory):
+    return deepcopy(_root_inventory)
+
+
+@pytest.fixture
+def baseline():
     return json.loads(inventory.BASELINE.read_text(encoding="utf-8"))
 
 
@@ -87,17 +96,16 @@ def test_scanner_finds_a_renamed_copy_and_ignores_same_file_pairs(tmp_path):
 
 
 @pytest.mark.parametrize("empty", [False, True])
-def test_duplication_only_shrinks(root_inventory, empty):
+def test_duplication_only_shrinks(root_inventory, empty, baseline):
     live = {key: type(value)() for key, value in root_inventory.items()} if empty else root_inventory
-    assert not inventory.growth(_baseline(), live), "new duplication: reuse the existing owner"
+    assert not inventory.growth(baseline, live), "new duplication: reuse the existing owner"
 
 
-def test_must_differ_pairs_are_live_and_give_a_reason():
+def test_must_differ_pairs_are_live_and_give_a_reason(baseline):
     """A pair kept as two implementations says why, and still exists (#1302)."""
-    base = _baseline()
-    pairs = {tuple(p) for p in base["near_duplicates"]}
+    pairs = {tuple(p) for p in baseline["near_duplicates"]}
     seen = set()
-    for row in base.get("must_differ", []):
+    for row in baseline.get("must_differ", []):
         assert set(row) == {"pair", "reason"}, row
         pair = tuple(row["pair"])
         assert pair in pairs, f"must_differ names a pair the baseline lacks: {pair}"

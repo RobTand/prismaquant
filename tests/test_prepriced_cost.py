@@ -10,25 +10,22 @@ import sys
 
 import pytest
 
+from prismaquant.prepriced_cost import validate_prepriced_cost, verify_prepriced_cost_report
 
-@pytest.fixture
-def bf16_source(tmp_path):
+
+@pytest.fixture(scope="module")
+def bf16_source(tmp_path_factory):
     import torch
     from safetensors.torch import save_file
     from prismaquant.streamed_model_identity import source_model_decode_contract
 
-    root = tmp_path / "exact source"
+    root = tmp_path_factory.mktemp("prepriced-source") / "exact source"
     root.mkdir()
     (root / "config.json").write_text(json.dumps({"model_type": "llama"}))
     save_file({"model.layers.0.self_attn.o_proj.weight": torch.ones(4, 4, dtype=torch.bfloat16)},
               str(root / "model.safetensors"))
     assert source_model_decode_contract(root) is None
     return str(root)
-
-
-def _api():
-    from prismaquant import prepriced_cost
-    return prepriced_cost
 
 
 def _payload(model, mode="aura"):
@@ -49,7 +46,7 @@ def _write(tmp_path, payload):
 
 
 def _validate(model, path, **kwargs):
-    return _api().validate_prepriced_cost(
+    return validate_prepriced_cost(
         path, cost_mode=kwargs.pop("cost_mode", "aura"),
         model=model, **kwargs)
 
@@ -246,7 +243,7 @@ def test_verification_rejects_malformed_receipt(tmp_path):
     report = tmp_path / "receipt.json"
     report.write_text(json.dumps({"path": "relative.pkl", "sha256": "missing"}))
     with pytest.raises(ValueError, match="report"):
-        _api().verify_prepriced_cost_report(report)
+        verify_prepriced_cost_report(report)
 
 
 @pytest.mark.parametrize("alias", ["file", "parent"])
@@ -276,4 +273,4 @@ def test_reverification_refuses_original_input_symlink_retarget(tmp_path, alias,
     # The old resolved file is unchanged, but the driver's original --costs
     # argument now consumes different bytes. Hashing only report.path misses it.
     with pytest.raises(ValueError, match="path|sha256"):
-        _api().verify_prepriced_cost_report(receipt)
+        verify_prepriced_cost_report(receipt)

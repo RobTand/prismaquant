@@ -10,26 +10,24 @@ import prismaquant.streaming_model as streaming
 @pytest.mark.parametrize('backend', [None, 'eager'])
 def test_streaming_skeleton_preserves_requested_or_default_backend(tmp_path, monkeypatch, resolved_class, backend):
     config = Qwen2Config(hidden_size=32, intermediate_size=64, num_hidden_layers=1,
-        num_attention_heads=4, num_key_value_heads=2, vocab_size=64)
-    config.architectures = ['Qwen2ForCausalLM']
-    source = tmp_path / 'source'
+        num_attention_heads=4, num_key_value_heads=2, vocab_size=64,
+        architectures=['Qwen2ForCausalLM'])
+    source, stage = tmp_path / 'source', tmp_path / 'stage'
     config.save_pretrained(source)
-    stage = tmp_path / 'stage'
     stage.mkdir()
     monkeypatch.setenv('PRISMAQUANT_TMPDIR', str(stage))
-    expected = AutoModelForCausalLM.from_config(config).config._attn_implementation
+    expected = (AutoModelForCausalLM.from_config(config).config._attn_implementation
+                if backend is None else backend)
     if resolved_class:
         monkeypatch.setattr(streaming, '_skeleton_config_and_class',
             lambda cfg, **kwargs: (cfg, Qwen2ForCausalLM))
     class BuiltSkeleton(Exception):
         pass
-    observed = {}
     def stop_after_build(model):
-        observed['backend'] = model.config._attn_implementation
-        raise BuiltSkeleton()
+        raise BuiltSkeleton(model.config._attn_implementation)
     monkeypatch.setattr(streaming, '_get_layer_list', stop_after_build)
     kwargs = {} if backend is None else {'attn_implementation': backend}
-    with pytest.raises(BuiltSkeleton):
+    with pytest.raises(BuiltSkeleton) as observed:
         streaming._build_streaming_context(str(source), device=torch.device('cpu'),
             dtype=torch.bfloat16, offload_folder=str(tmp_path / 'offload'), layers_per_shard=1, **kwargs)
-    assert observed['backend'] == (backend if backend is not None else expected)
+    assert observed.value.args[0] == expected

@@ -40,7 +40,29 @@ from prismaquant.joint_adjoint_checkpoints import (
     write_adjoint_checkpoint,
 )
 from prismaquant.joint_quantum_handoff import _shared_pass_entries, handoff_read_entries
-from test_referenced_adjoint_checkpoint import BOUNDARY, _owner, _session, _tensors
+from prismaquant.streamed_boundary_artifacts import BOUNDARY_STORAGE_SCHEMA, StreamedBoundaryArtifacts
+
+BOUNDARY = 5
+
+
+def _owner(space):
+    owner = StreamedBoundaryArtifacts({
+        "schema": BOUNDARY_STORAGE_SCHEMA, "directory": str(space / "exact-boundaries"),
+        "max_resident_bytes": 1 << 22, "max_auxiliary_bytes": 1 << 20,
+        "max_artifact_bytes": 1 << 24, "prefetch_batches": 2,
+    })
+    owner.bind({"fixture": "referenced-checkpoint"}, n_probes=2)
+    return owner
+
+
+def _session(owner):
+    return {"generation": owner.session["generation"], "kind": "adjoint_checkpoint",
+            "run_identity_sha256": owner.session["run_identity_sha256"]}
+
+
+def _tensors():
+    return {(0, 0): torch.arange(16, dtype=torch.float32).reshape(4, 4),
+            (1, 0): torch.full((2, 2), 3.0)}
 
 
 def _shared():
@@ -77,9 +99,17 @@ def _equal_states(left, right):
             assert a == b, key
 
 
-def test_packed_and_unpacked_checkpoints_load_identically(tmp_path, monkeypatch):
-    v2_space, _, v2 = _write(tmp_path / "v2", monkeypatch, packed=False)
-    v3_space, _, v3 = _write(tmp_path / "v3", monkeypatch, packed=None)
+@pytest.fixture(scope="module")
+def sealed_pair(tmp_path_factory):
+    root = tmp_path_factory.mktemp("sealed-pair")
+    with pytest.MonkeyPatch.context() as patch:
+        v2_space, _, v2 = _write(root / "v2", patch, packed=False)
+        v3_space, _, v3 = _write(root / "v3", patch, packed=None)
+    return root, (v2_space, v2), (v3_space, v3)
+
+
+def test_packed_and_unpacked_checkpoints_load_identically(sealed_pair):
+    _, (v2_space, v2), (v3_space, v3) = sealed_pair
     assert v2["schema"] == ADJOINT_CHECKPOINT_REFERENCED_SCHEMA
     assert v3["schema"] == ADJOINT_CHECKPOINT_PACKED_SCHEMA
     assert checkpoint_is_referenced(v3) and checkpoint_is_packed(v3)
@@ -113,12 +143,11 @@ def test_packed_and_unpacked_checkpoints_load_identically(tmp_path, monkeypatch)
             assert bytes(members[row["name"]]) == Path(row["path"]).read_bytes()
 
 
-def test_the_record_changes_only_in_named_fields(tmp_path, monkeypatch):
+def test_the_record_changes_only_in_named_fields(sealed_pair):
     """The band slice carries this record verbatim; nothing else moves."""
-    _, _, v2 = _write(tmp_path / "v2", monkeypatch, packed=False)
-    _, _, v3 = _write(tmp_path / "v3", monkeypatch, packed=None)
-    normal_v2 = json.loads(json.dumps(v2).replace(str(tmp_path / "v2"), "ROOT"))
-    normal_v3 = json.loads(json.dumps(v3).replace(str(tmp_path / "v3"), "ROOT"))
+    root, (_, v2), (_, v3) = sealed_pair
+    normal_v2 = json.loads(json.dumps(v2).replace(str(root / "v2"), "ROOT"))
+    normal_v3 = json.loads(json.dumps(v3).replace(str(root / "v3"), "ROOT"))
     assert set(normal_v2) == set(normal_v3)
     changed = {key for key in normal_v2 if normal_v2[key] != normal_v3[key]}
     assert changed == {"schema", "shared_state_entries", "cotangent_sha256"}
@@ -327,10 +356,9 @@ def test_a_packed_record_names_exactly_one_pack(tmp_path, monkeypatch):
             checkpoint_manifest_entry(mutated)
 
 
-def test_band_serial_stages_the_pack_whole(tmp_path, monkeypatch):
+def test_band_serial_stages_the_pack_whole(sealed_pair):
     """The handoff-load phase reads the pack row; v2 still reads per file."""
-    _, _, v2 = _write(tmp_path / "v2", monkeypatch, packed=False)
-    _, _, v3 = _write(tmp_path / "v3", monkeypatch, packed=None)
+    _, (_, v2), (_, v3) = sealed_pair
     assert _shared_pass_entries(v3) == v3["shared_state_entries"]
     assert [row["name"] for row in _shared_pass_entries(v2)] == sorted(
         f"shared-pass-{b}" for b in range(12))

@@ -61,27 +61,31 @@ class _RoutingLayer(nn.Module):
             'derived', torch.zeros(2, dtype=torch.float32), persistent=False)
 
 
-def _source_layer(tmp_path):
-    """A meta skeleton plus the shard it streams from, shaped the way
-    `materialize_tensors_streaming` has them at the layer loop."""
+def _skeleton():
     model = nn.Module()
     model.layers = nn.ModuleList([_RoutingLayer()])
+    return model
+
+
+@pytest.fixture(scope="module")
+def source(tmp_path_factory):
+    model = _skeleton()
     with torch.no_grad():
         model.layers[0].proj.weight.copy_(torch.eye(2))
-    path = tmp_path / 'source.safetensors'
-    state = {name: value.contiguous()
-             for name, value in model.state_dict().items()}
-    save_file(state, str(path))
-    names = list(state)
-    model.to_empty(device='meta')
-    shards = {name: str(path) for name in names}
-    keys = {name: name for name in names}
-    return model, shards, keys
+    path = tmp_path_factory.mktemp('buffer-source') / 'source.safetensors'
+    save_file(model.state_dict(), str(path))
+    return path
 
 
-def _emit_layer(tmp_path, *, buffer_dtypes):
+def _emit_layer(source, *, preserve_buffers=True):
     """Run the export's read -> install -> passthrough-emit sequence."""
-    model, shards, keys = _source_layer(tmp_path)
+    with torch.device('meta'):
+        model = _skeleton()
+    keys = {name: name for name in model.state_dict()}
+    shards = dict.fromkeys(keys, str(source))
+    buffer_dtypes = {name: value.dtype
+                     for name, value in model.named_buffers(remove_duplicate=False)
+                     } if preserve_buffers else None
     source_dtype_by_name = _build_source_dtype_map(shards, keys)
     tensors = _read_layer_to_device(
         'layers.0.', shards, keys, torch.bfloat16, torch.device('cpu'),
@@ -105,15 +109,9 @@ def _emit_layer(tmp_path, *, buffer_dtypes):
     return out
 
 
-def _declared(tmp_path):
-    model, _, _ = _source_layer(tmp_path)
-    return {name: value.dtype
-            for name, value in model.named_buffers(remove_duplicate=False)}
-
-
-def test_export_emits_source_buffer_bytes(tmp_path):
+def test_export_emits_source_buffer_bytes(source):
     """The FP32 router bias survives the export read bit-identically."""
-    emitted = _emit_layer(tmp_path, buffer_dtypes=_declared(tmp_path))
+    emitted = _emit_layer(source)
     bias = emitted['layers.0.expert_bias']
     assert bias.dtype == torch.float32
     assert torch.equal(
@@ -124,20 +122,19 @@ def test_export_emits_source_buffer_bytes(tmp_path):
     assert 'layers.0.derived' not in emitted
 
 
-def test_export_still_narrows_parameters_to_the_recipe_dtype(tmp_path):
+def test_export_still_narrows_parameters_to_the_recipe_dtype(source):
     """Buffer preservation must not widen the parameter policy."""
-    emitted = _emit_layer(tmp_path, buffer_dtypes=_declared(tmp_path))
+    emitted = _emit_layer(source)
     assert emitted['layers.0.proj.weight'].dtype == torch.bfloat16
 
 
-def test_a_narrowed_bias_changes_routing(tmp_path):
+def test_a_narrowed_bias_changes_routing(source):
     """Why the loss is not cosmetic. The same emit run WITHOUT the declared
     map relabels the bias FP32 on the way out -- `_passthrough_tensor`
     restores the dtype -- but the two experts have already been collapsed
     onto one BF16 value, and the expert the source ranked first loses."""
-    narrowed = _emit_layer(tmp_path, buffer_dtypes=None)['layers.0.expert_bias']
-    preserved = _emit_layer(
-        tmp_path, buffer_dtypes=_declared(tmp_path))['layers.0.expert_bias']
+    narrowed = _emit_layer(source, preserve_buffers=False)['layers.0.expert_bias']
+    preserved = _emit_layer(source)['layers.0.expert_bias']
     # Both are FP32 on the wire: the dtype survives, the values do not.
     assert narrowed.dtype == preserved.dtype == torch.float32
     assert not torch.equal(narrowed, preserved)

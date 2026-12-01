@@ -4,7 +4,7 @@ The literals below come from the unedited tools. The catalog builder runs end
 to end on a one-unit fixture. A patch of ``catalog_view`` swaps the catalog for
 ``EDGE``, so that the bytes do not depend on paths, inodes or times.
 
-CPU-only; every file is in ``tmp_path``.
+The builder reads a common input tree. Each test owns its output file.
 """
 from __future__ import annotations
 
@@ -12,22 +12,18 @@ import json
 import pickle
 import re
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
-
-from prismaquant import format_registry as fr  # noqa: E402
-from prismaquant.cost_stage_checkpoint import canonical_json_sha256, unit_path, write_unit  # noqa: E402
-from prismaquant.digests import JsonProfile, bytes_sha256hex as sha  # noqa: E402
-from prismaquant.joint_aura import activation_identity  # noqa: E402
-from prismaquant.joint_catalog_extension import added_format_recipes  # noqa: E402
-from prismaquant.tessera_joint_aura import STAGE  # noqa: E402
-from tools import assemble_t4_overlay as assemble  # noqa: E402
-from tools import build_t4_overlay_catalog as builder  # noqa: E402
+from prismaquant import format_registry as fr
+from prismaquant.cost_stage_checkpoint import canonical_json_sha256, unit_path, write_unit
+from prismaquant.digests import JsonProfile, bytes_sha256hex as sha
+from prismaquant.joint_aura import activation_identity
+from prismaquant.joint_catalog_extension import added_format_recipes
+from prismaquant.tessera_joint_aura import STAGE
+from tools import assemble_t4_overlay as assemble
+from tools import build_t4_overlay_catalog as builder
 
 QNAME = "model.language_model.layers.3.mlp.experts.7.down_proj"
 OLDFMT = "TESSERA_E4M3_K1_R1024"
@@ -60,12 +56,9 @@ def _write(path, raw):
     return {"path": str(path), "sha256": sha(raw)}
 
 
-def _render_path(row_dir, fmt):
-    return row_dir / "cache" / (QNAME.replace("/", "__").replace(".", "_") + "__" + fmt + ".pt")
-
-
-def _fixture(root):
-    """The R13 layout under a ``--census-base`` of ``root / 'base'``: one unit, one format."""
+@pytest.fixture(scope="module")
+def catalog_inputs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("catalog-inputs")
     maxima = {QNAME: 0.75}
     old_identity = {**IDENTITY, "recipe": {"old": True}}
     verified = {"wire_sha256": "9" * 64, "source_weight": {"shape": [16, 16]},
@@ -86,7 +79,7 @@ def _fixture(root):
     fmt = builder.FMT
     wire = workspace / "wires" / f"{fmt}.tsr"
     _write(wire, b"w" * 100)
-    _write(_render_path(root / "e2m1-row", fmt), b"r" * 200)
+    _write(root / "e2m1-row" / "cache" / f"{QNAME.replace('.', '_')}__{fmt}.pt", b"r" * 200)
     record = {"file": wire.name, "blob_bytes": 100,
               "identity": {**IDENTITY, "encoder_source_sha256": "8" * 64, "recipe": added_format_recipes()(fmt)}}
     scale = activation_identity(fr.get_format(fmt), maxima, QNAME)["input_global_scale"]
@@ -111,13 +104,12 @@ def _fixture(root):
            json.dumps({"rows": [{"dir": str(root / "e2m1-row"), "members": [QNAME]}]}).encode())
     _write(base / builder.REFERENCE_PLAN.relative_to(builder.BASE),
            json.dumps({"rows": [{"dir": str(ref_dir), "members": [QNAME]}]}).encode())
-    proof = _write(root / "proof.json", b'{"fixture": "proof"}\n')
-    return prepared_path, base, proof
+    proof = root / "proof.json"
+    return prepared_path, base, proof, _write(proof, b'{"fixture": "proof"}\n')["sha256"]
 
 
-def _build(tmp_path, monkeypatch, before_publish=None):
-    """Run the builder ``main`` with ``EDGE`` as the catalog; return the out path and the catalog object."""
-    prepared, base, proof = _fixture(tmp_path)
+def _build(tmp_path, monkeypatch, catalog_inputs, *, occupied=False):
+    prepared, base, proof, proof_sha = catalog_inputs
     out = tmp_path / "out" / "catalog.json"
     seen = []
 
@@ -125,11 +117,12 @@ def _build(tmp_path, monkeypatch, before_publish=None):
         seen.append(catalog)
         catalog.clear()
         catalog.update(EDGE)
-        if before_publish:
-            before_publish(out)
+        if occupied:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"kept\n")
 
-    monkeypatch.setattr(builder, "PROOF", Path(proof["path"]))
-    monkeypatch.setattr(builder, "PROOF_SHA256", proof["sha256"])
+    monkeypatch.setattr(builder, "PROOF", proof)
+    monkeypatch.setattr(builder, "PROOF_SHA256", proof_sha)
     monkeypatch.setattr(builder, "catalog_view", view)
     monkeypatch.setattr(builder, "catalog_sources", lambda catalog: [0])
     monkeypatch.setattr(sys, "argv", ["build_t4_overlay_catalog.py", "--out", str(out), "--prepared",
@@ -162,8 +155,8 @@ def test_t4_catalog_assembler_publish_bytes_and_refusals(tmp_path):
     assert not fresh.exists() and stale.read_bytes() == b"stale"
 
 
-def test_t4_catalog_builder_bytes_and_stdout(tmp_path, monkeypatch, capsysbinary):
-    out, _ = _build(tmp_path, monkeypatch)
+def test_t4_catalog_builder_bytes_and_stdout(tmp_path, monkeypatch, capsysbinary, catalog_inputs):
+    out, _ = _build(tmp_path, monkeypatch, catalog_inputs)
     builder.main()
     raw = out.read_bytes()
     assert raw == CATALOG_BYTES, repr(raw)
@@ -175,12 +168,8 @@ def test_t4_catalog_builder_bytes_and_stdout(tmp_path, monkeypatch, capsysbinary
         f'"status": "edge-status"}}\n').encode()
 
 
-def test_t4_catalog_builder_refusal_leaves_the_file_alone(tmp_path, monkeypatch, capsysbinary):
-    def occupy(out):
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(b"kept\n")
-
-    out, _ = _build(tmp_path, monkeypatch, occupy)
+def test_t4_catalog_builder_refusal_leaves_the_file_alone(tmp_path, monkeypatch, capsysbinary, catalog_inputs):
+    out, _ = _build(tmp_path, monkeypatch, catalog_inputs, occupied=True)
     with pytest.raises(FileExistsError) as busy:
         builder.main()
     assert str(busy.value) == f"[Errno 17] File exists: '{out}'" and busy.value.__cause__ is None
@@ -188,7 +177,7 @@ def test_t4_catalog_builder_refusal_leaves_the_file_alone(tmp_path, monkeypatch,
     assert capsysbinary.readouterr().out == b""
 
 
-def test_t4_catalog_profile_calls(tmp_path, monkeypatch):
+def test_t4_catalog_profile_calls(tmp_path, monkeypatch, catalog_inputs):
     calls = []
     real = JsonProfile.text
 
@@ -200,6 +189,6 @@ def test_t4_catalog_profile_calls(tmp_path, monkeypatch):
     assemble.doc(EDGE)
     assert [(name, value is EDGE) for name, value in calls] == [("direct-ascii-indent2-lax", True)]
     del calls[:]
-    out, seen = _build(tmp_path, monkeypatch)
+    _, seen = _build(tmp_path, monkeypatch, catalog_inputs)
     builder.main()
     assert [name for name, value in calls if value is seen[0]] == ["direct-ascii-lax"]

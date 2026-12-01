@@ -13,6 +13,8 @@ from prismaquant import cost_stage_checkpoint as checkpoint
 STAGE = "cost"
 QNAME = "layers.é.weight"
 IDENTITY = "a" * 64
+EMPTY_PAYLOAD = pickle.dumps({}, protocol=pickle.HIGHEST_PROTOCOL)
+EMPTY_SHA256 = hashlib.sha256(EMPTY_PAYLOAD).hexdigest()
 
 
 def _state(case: str) -> dict[str, object]:
@@ -24,15 +26,17 @@ def _state(case: str) -> dict[str, object]:
     return {"z": shared, "a": shared, "last": 3}
 
 
-def _legacy_envelope(state: object) -> tuple[bytes, dict[str, object]]:
-    payload = pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL)
-    return payload, {
+def _legacy_envelope(state: object = None, **overrides) -> dict[str, object]:
+    payload = EMPTY_PAYLOAD if state is None else pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL)
+    digest = EMPTY_SHA256 if state is None else hashlib.sha256(payload).hexdigest()
+    return {
         "schema": "prismaquant.cost_stage_checkpoint.unit.v1",
         "stage": STAGE,
         "qname": QNAME,
         "identity_sha256": IDENTITY,
-        "payload_sha256": hashlib.sha256(payload).hexdigest(),
+        "payload_sha256": digest,
         "payload": payload,
+        **overrides,
     }
 
 
@@ -55,7 +59,8 @@ def _forbid_loads(_payload: bytes) -> object:
 @pytest.mark.parametrize("case", ["empty", "nested", "insertion-sharing"])
 def test_writer_preserves_exact_inner_and_outer_pickle_bytes(tmp_path: Path, case: str):
     state = _state(case)
-    payload, expected = _legacy_envelope(state)
+    expected = _legacy_envelope(state)
+    payload = expected["payload"]
     checkpoint.write_unit(
         tmp_path, stage=STAGE, qname=QNAME, identity_sha256=IDENTITY, state=state,
     )
@@ -74,7 +79,7 @@ def test_writer_preserves_exact_inner_and_outer_pickle_bytes(tmp_path: Path, cas
 @pytest.mark.parametrize("case", ["empty", "nested", "insertion-sharing"])
 def test_reader_accepts_independent_legacy_envelopes(tmp_path: Path, case: str):
     state = _state(case)
-    _payload, envelope = _legacy_envelope(state)
+    envelope = _legacy_envelope(state)
     actual = _read(_write_envelope(tmp_path, envelope))
     assert actual == state
     assert list(actual) == list(state)
@@ -86,11 +91,8 @@ def test_reader_accepts_independent_legacy_envelopes(tmp_path: Path, case: str):
 def test_metadata_mismatch_precedes_payload_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str,
 ):
-    _payload, envelope = _legacy_envelope({})
-    envelope[field] = "wrong"
-    envelope["payload"] = None
-    envelope["payload_sha256"] = "wrong"
-    path = _write_envelope(tmp_path, envelope)
+    path = _write_envelope(tmp_path, _legacy_envelope(payload=None, payload_sha256="wrong",
+                                                       **{field: "wrong"}))
     monkeypatch.setattr(checkpoint.pickle, "loads", _forbid_loads)
     with pytest.raises(RuntimeError) as error:
         _read(path)
@@ -105,9 +107,7 @@ def test_metadata_mismatch_precedes_payload_validation(
 def test_nonbytes_payload_refusal_precedes_deserialization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: object,
 ):
-    _raw, envelope = _legacy_envelope({})
-    envelope["payload"] = payload
-    path = _write_envelope(tmp_path, envelope)
+    path = _write_envelope(tmp_path, _legacy_envelope(payload=payload))
     monkeypatch.setattr(checkpoint.pickle, "loads", _forbid_loads)
     with pytest.raises(RuntimeError) as error:
         _read(path)
@@ -119,10 +119,7 @@ def test_nonbytes_payload_refusal_precedes_deserialization(
 
 
 def test_digest_refusal_precedes_state_unpickle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    _payload, envelope = _legacy_envelope({})
-    envelope["payload"] = b"not a pickle"
-    envelope["payload_sha256"] = "0" * 64
-    path = _write_envelope(tmp_path, envelope)
+    path = _write_envelope(tmp_path, _legacy_envelope(payload=b"not a pickle", payload_sha256="0" * 64))
     monkeypatch.setattr(checkpoint.pickle, "loads", _forbid_loads)
     with pytest.raises(RuntimeError) as error:
         _read(path)
@@ -134,10 +131,8 @@ def test_digest_refusal_precedes_state_unpickle(tmp_path: Path, monkeypatch: pyt
 
 
 def test_corrupt_state_preserves_wrapped_pickle_error(tmp_path: Path):
-    _payload, envelope = _legacy_envelope({})
-    envelope["payload"] = b"not a pickle"
-    envelope["payload_sha256"] = hashlib.sha256(b"not a pickle").hexdigest()
-    path = _write_envelope(tmp_path, envelope)
+    path = _write_envelope(tmp_path, _legacy_envelope(
+        payload=b"not a pickle", payload_sha256=hashlib.sha256(b"not a pickle").hexdigest()))
     with pytest.raises(RuntimeError) as error:
         _read(path)
     assert str(error.value) == (
@@ -148,8 +143,7 @@ def test_corrupt_state_preserves_wrapped_pickle_error(tmp_path: Path):
 
 
 def test_nonmapping_state_refusal_stays_exact(tmp_path: Path):
-    _payload, envelope = _legacy_envelope([1, 2])
-    path = _write_envelope(tmp_path, envelope)
+    path = _write_envelope(tmp_path, _legacy_envelope([1, 2]))
     with pytest.raises(RuntimeError) as error:
         _read(path)
     assert str(error.value) == (
@@ -159,9 +153,8 @@ def test_nonmapping_state_refusal_stays_exact(tmp_path: Path):
     assert error.value.__cause__ is None
 
 
-def test_writer_routes_only_the_exact_payload_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    state = _state("insertion-sharing")
-    expected, _envelope = _legacy_envelope(state)
+@pytest.fixture
+def hashed_payloads(monkeypatch):
     seen: list[bytes] = []
 
     def owner(payload: bytes) -> str:
@@ -169,21 +162,20 @@ def test_writer_routes_only_the_exact_payload_bytes(tmp_path: Path, monkeypatch:
         return hashlib.sha256(payload).hexdigest()
 
     monkeypatch.setattr(checkpoint, "bytes_sha256hex", owner)
+    return seen
+
+
+def test_writer_routes_only_the_exact_payload_bytes(tmp_path: Path, hashed_payloads):
+    state = _state("insertion-sharing")
+    expected = _legacy_envelope(state)["payload"]
     checkpoint.write_unit(
         tmp_path, stage=STAGE, qname=QNAME, identity_sha256=IDENTITY, state=state,
     )
-    assert seen == [expected]
+    assert hashed_payloads == [expected]
 
 
-def test_reader_routes_only_the_stored_payload_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    payload, envelope = _legacy_envelope(_state("nested"))
+def test_reader_routes_only_the_stored_payload_bytes(tmp_path: Path, hashed_payloads):
+    envelope = _legacy_envelope(_state("nested"))
     path = _write_envelope(tmp_path, envelope)
-    seen: list[bytes] = []
-
-    def owner(raw: bytes) -> str:
-        seen.append(raw)
-        return hashlib.sha256(raw).hexdigest()
-
-    monkeypatch.setattr(checkpoint, "bytes_sha256hex", owner)
     assert _read(path) == _state("nested")
-    assert seen == [payload]
+    assert hashed_payloads == [envelope["payload"]]

@@ -15,6 +15,7 @@ a summary table.
 """
 import math
 import random
+from types import MappingProxyType
 
 import pytest
 
@@ -23,6 +24,8 @@ from prismaquant.tessera_rate_surface import (
     StackRateSample,
     fit_stack_transfer_law,
     predict_stack_rates,
+    selective_encode_plan,
+    stack_transfer_regret_gate,
 )
 from prismaquant.tessera_formats import TesseraFormatError
 
@@ -59,12 +62,11 @@ def _stack(name, *, base, sampled, noise, rng, level=0.0):
     order = {projection: rng.sample(range(experts), experts)
              for projection in PROJECTIONS}
     reference = {
-        expert: {projection: 2.0 ** base[projection][order[projection][expert]]
-                 for projection in PROJECTIONS}
+        expert: MappingProxyType({p: 2.0 ** base[p][order[p][expert]] for p in PROJECTIONS})
         for expert in range(experts)}
     sampled_mse = {}
     for rate in TARGETS:
-        sampled_mse[rate] = {}
+        by_expert = {}
         for expert in range(experts):
             row = {}
             for projection in PROJECTIONS:
@@ -73,16 +75,17 @@ def _stack(name, *, base, sampled, noise, rng, level=0.0):
                     intercept + level
                     + slope * math.log2(reference[expert][projection])
                     + rng.gauss(0.0, noise))
-            sampled_mse[rate][expert] = row
+            by_expert[expert] = MappingProxyType(row)
+        sampled_mse[rate] = MappingProxyType(by_expert)
     return StackRateSample(
         stack=name,
         projections=PROJECTIONS,
         experts=tuple(range(experts)),
         weights=None,
         reference_q256=REFERENCE,
-        reference_mse=reference,
+        reference_mse=MappingProxyType(reference),
         sampled_experts=tuple(sorted(sampled)),
-        sampled_mse=sampled_mse,
+        sampled_mse=MappingProxyType(sampled_mse),
         currency="output_mse_under_route_activation_contract",
     )
 
@@ -103,7 +106,7 @@ def _base(rng, experts):
             for index, projection in enumerate(PROJECTIONS)}
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def population():
     """Twelve synthetic stacks of 48 experts, with 9 sampled per stack.
 
@@ -115,11 +118,11 @@ def population():
     base = _base(rng, 48)
     stacks = {}
     for index in range(12):
-        sampled = rng.sample(range(48), 9)
-        stacks[f"s:layer{index}"] = _stack(
-            f"s:layer{index}", base=base, sampled=sampled, noise=0.05,
+        name = f"s:layer{index}"
+        stacks[name] = _stack(
+            name, base=base, sampled=rng.sample(range(48), 9), noise=0.05,
             rng=rng, level=0.03 * (index - 5.5))
-    return stacks
+    return MappingProxyType(stacks)
 
 
 def test_the_pooled_fit_recovers_the_planted_slopes(population):
@@ -257,12 +260,6 @@ def test_weights_reproduce_the_campaign_total_convention(population):
 # and the regret gate over the campaign's own bootstrap (as a decision).
 # Neither encodes, allocates, or serves; the driver changes are next.
 # --------------------------------------------------------------------------
-from prismaquant.tessera_rate_surface import (  # noqa: E402
-    selective_encode_plan,
-    stack_transfer_regret_gate,
-)
-
-
 def _small_population(noise, stacks=4, experts=24, sampled=6, seed=20260918):
     rng = random.Random(seed)
     base = _base(rng, experts)

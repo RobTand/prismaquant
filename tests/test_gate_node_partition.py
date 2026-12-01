@@ -29,6 +29,17 @@ def assignments():
                             3, unknown_seconds=2, node_durations=NODES)
 
 
+@pytest.fixture
+def gate_root(tmp_path, monkeypatch):
+    (tmp_path / 'tests').mkdir()
+    budget = tmp_path / 'tools/ci/gate_budget.json'
+    budget.parent.mkdir(parents=True)
+    budget.write_text('{"seconds":20,"slow":{}}')
+    (tmp_path / 'pytest.ini').write_text('[pytest]\naddopts = -p xdist -p timeout\nmarkers = own_cgroup\n')
+    monkeypatch.setenv('PYTEST_DISABLE_PLUGIN_AUTOLOAD', '1')
+    return tmp_path
+
+
 def test_heavy_file_splits_but_ordinary_files_stay_whole():
     rows = assignments()
     owners = rows[0]['node_partition']['owners'][FILE]
@@ -56,22 +67,18 @@ def test_all_shards_recompute_identical_assignment_despite_input_order_and_hash_
 
 
 @pytest.mark.parametrize('changed', ['added', 'removed'])
-def test_live_collection_runs_each_node_once_after_duration_inventory_changes(tmp_path, changed):
-    (tmp_path / 'tests').mkdir()
-    (tmp_path / 'tools/ci').mkdir(parents=True)
-    (tmp_path / 'tools/ci/gate_budget.json').write_text('{"seconds":20,"slow":{}}')
-    (tmp_path / 'pytest.ini').write_text('[pytest]\n')
+def test_live_collection_runs_each_node_once_after_duration_inventory_changes(gate_root, changed):
     cases = list(range(7)) if changed == 'added' else list(range(5))
-    (tmp_path / FILE).write_text('import pytest\n'
+    (gate_root / FILE).write_text('import pytest\n'
         f'@pytest.mark.parametrize("case", {cases!r}, ids=str)\n'
         'def test_case(case): assert case >= 0\n')
-    (tmp_path / 'tests/test_light.py').write_text('def test_light(): pass\n')
+    (gate_root / 'tests/test_light.py').write_text('def test_light(): pass\n')
     plan = {'mode': 'full', 'head_sha': 'head', 'base_sha': None, 'population': {'version': 'population'},
             'selected': [{'path': FILE}, {'path': 'tests/test_light.py'}], 'deselect': []}
     rows, records, executed = assignments(), {}, []
     for row in rows:
-        index = row['index']; output = tmp_path / f'result-{index}.json'; junit = tmp_path / f'junit-{index}.xml'
-        code = runner.run_plan(plan, assignment=row, root=tmp_path, output=output, junit=junit,
+        index = row['index']; output = gate_root / f'result-{index}.json'; junit = gate_root / f'junit-{index}.xml'
+        code = runner.run_plan(plan, assignment=row, root=gate_root, output=output, junit=junit,
                                workers=1, affinity={0})
         assert code == 0, output.read_text()
         records[index] = json.loads(output.read_text())
@@ -123,12 +130,8 @@ def test_new_nodes_without_any_recorded_node_cost_still_have_one_owner():
     assert sorted(owned) == sorted(nodes)
 
 
-def test_split_cgroup_and_quarantine_keep_exact_execution_coverage(tmp_path):
-    (tmp_path / 'tests').mkdir()
-    (tmp_path / 'tools/ci').mkdir(parents=True)
-    (tmp_path / 'tools/ci/gate_budget.json').write_text('{"seconds":20,"slow":{}}')
-    (tmp_path / 'pytest.ini').write_text('[pytest]\nmarkers = own_cgroup\n')
-    (tmp_path / FILE).write_text('import pytest\n'
+def test_split_cgroup_and_quarantine_keep_exact_execution_coverage(gate_root):
+    (gate_root / FILE).write_text('import pytest\n'
         'def test_plain(): pass\n'
         '@pytest.mark.own_cgroup\ndef test_scoped(): pass\n'
         'def test_quarantined(): assert False\n')
@@ -148,9 +151,9 @@ def test_split_cgroup_and_quarantine_keep_exact_execution_coverage(tmp_path):
             kwargs['env'] = environment
         return subprocess.run(command, **kwargs)
     for row in rows:
-        output = tmp_path / f"result-{row['index']}.json"
-        code = runner.run_plan(plan, assignment=row, root=tmp_path, output=output,
-            junit=tmp_path / f"junit-{row['index']}.xml", workers=1, affinity={0}, execute=execute)
+        output = gate_root / f"result-{row['index']}.json"
+        code = runner.run_plan(plan, assignment=row, root=gate_root, output=output,
+            junit=gate_root / f"junit-{row['index']}.xml", workers=1, affinity={0}, execute=execute)
         assert code == 0, output.read_text()
         records[row['index']] = json.loads(output.read_text())
     result = actions.assess_attempts(plan, rows, {1: records})

@@ -21,20 +21,27 @@ from experiments import measure_glm_tr3_vllm as served
 from experiments import authenticate_glm_tr3_source as authentication
 
 
-def test_native_restart_kv_capacity_does_not_invalidate_qualification():
+@pytest.fixture(scope="module")
+def runtime_records():
     fixtures = Path(__file__).parent / "fixtures" / "glm_tr3_runtime"
-    qualified = json.loads((fixtures / "qualified-runtime.json").read_text())["runtime_binding"]
-    restarted = json.loads((fixtures / "restarted-runtime.json").read_text())["runtime_binding"]
+    return tuple((fixtures / name).read_bytes() for name in ("qualified-runtime.json", "restarted-runtime.json"))
+
+
+@pytest.fixture
+def runtime_bindings(runtime_records):
+    return tuple(json.loads(raw)["runtime_binding"] for raw in runtime_records)
+
+
+def test_native_restart_kv_capacity_does_not_invalidate_qualification(runtime_bindings):
+    qualified, restarted = runtime_bindings
     assert qualified != restarted  # Actual attempt 07 versus attempt 08 allocations.
     original = copy.deepcopy((qualified, restarted))
     assert served.qualification_runtime_matches(qualified, restarted)
     assert (qualified, restarted) == original
 
 
-def test_runtime_mismatch_diagnostics_are_normalized_bounded_and_specific():
-    fixtures = Path(__file__).parent / "fixtures" / "glm_tr3_runtime"
-    qualified = json.loads((fixtures / "qualified-runtime.json").read_text())["runtime_binding"]
-    restarted = json.loads((fixtures / "restarted-runtime.json").read_text())["runtime_binding"]
+def test_runtime_mismatch_diagnostics_are_normalized_bounded_and_specific(runtime_bindings):
+    qualified, restarted = runtime_bindings
     assert served.qualification_runtime_differences(qualified, restarted) == []
     restarted["teacher_sha256"] = "different"
     restarted["worker_runtime"][0]["attention_runtime"][3]["backend"] = "renamed.backend"
@@ -77,10 +84,8 @@ def test_invalid_runtime_shape_diagnostic_identifies_side_and_path():
     "rank", "backend", "backend_source", "unknown_backend", "module", "missing_cache",
     "teacher", "candidate", "producer", "context", "logits_layout", "tp", "missing_binding",
 ])
-def test_native_restart_still_refuses_noncapacity_changes(field):
-    fixtures = Path(__file__).parent / "fixtures" / "glm_tr3_runtime"
-    qualified = json.loads((fixtures / "qualified-runtime.json").read_text())["runtime_binding"]
-    restarted = json.loads((fixtures / "restarted-runtime.json").read_text())["runtime_binding"]
+def test_native_restart_still_refuses_noncapacity_changes(runtime_bindings, field):
+    qualified, restarted = runtime_bindings
     attention = restarted["worker_runtime"][0]["attention_runtime"][3]
     cache = attention["allocated_kv_cache"]
     if field in ("dtype", "device"):

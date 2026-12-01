@@ -54,10 +54,10 @@ from test_model_walk import (
     _toy_inputs,
 )
 
-FULLY_CLAIMED = [
+FULLY_CLAIMED = (
     ClaimRule("pin", WO_A_PIN_REASON, name_regex=r"^wo_a$"),
     LINEAR_DECIDE,
-]
+)
 
 
 def _run_pipeline_script() -> str:
@@ -65,24 +65,27 @@ def _run_pipeline_script() -> str:
     return (root / "prismaquant" / "run-pipeline.sh").read_text()
 
 
-def _walked(**kwargs):
-    model = kwargs.pop("model", None) or _meta(GroupedEinsumToy)
-    return walk_model(
-        model, kwargs.pop("example_inputs", _toy_inputs()),
-        claim_rules=kwargs.pop("claim_rules", FULLY_CLAIMED),
-        strict=False, **kwargs)
+@pytest.fixture(scope="module")
+def claimed_walk():
+    return walk_model(_meta(GroupedEinsumToy), _toy_inputs(),
+                      claim_rules=FULLY_CLAIMED, strict=False)
+
+
+@pytest.fixture(scope="module")
+def unclaimed_walk():
+    return walk_model(_meta(GroupedEinsumToy), _toy_inputs(),
+                      claim_rules=[LINEAR_DECIDE], strict=False)
 
 
 # ---------------------------------------------------------------- gate
 
 
-def test_gate_refuses_unclaimed_matmul_fed_node_with_name_and_op():
+def test_gate_refuses_unclaimed_matmul_fed_node_with_name_and_op(unclaimed_walk):
     """THE acceptance test: no claim rule for wo_a -> the gate refuses, with
     the node named and the op cited, as STRUCTURED fields. Removing the gate
     function (or either wiring) turns this file red."""
-    result = _walked(claim_rules=[LINEAR_DECIDE])
-    assert result.failures, "walk must report the unclaimed einsum operand"
-    verdict = evaluate_walk_gate(result)
+    assert unclaimed_walk.failures, "walk must report the unclaimed einsum operand"
+    verdict = evaluate_walk_gate(unclaimed_walk)
     assert verdict.refused
     assert "unclaimed_node" in verdict.refusal_kinds
     entry = {
@@ -93,28 +96,27 @@ def test_gate_refuses_unclaimed_matmul_fed_node_with_name_and_op():
     }
     assert entry in verdict.provenance["unclaimed_matmul_fed_nodes"]
     with pytest.raises(WalkGateRefusal) as excinfo:
-        require_walk_coverage(result)
+        require_walk_coverage(unclaimed_walk)
     # The human-facing message names what the structured fields already say.
     assert "wo_a" in str(excinfo.value)
     assert "einsum" in str(excinfo.value)
 
 
-def test_fully_claimed_model_passes_the_gate():
-    result = _walked()
-    assert result.ok
-    verdict = evaluate_walk_gate(result)
+def test_fully_claimed_model_passes_the_gate(claimed_walk):
+    assert claimed_walk.ok
+    verdict = evaluate_walk_gate(claimed_walk)
     assert not verdict.refused
     assert verdict.provenance["refusal_kinds"] == []
     counts = verdict.provenance["claims_by_disposition"]
     assert counts == {"decide": 1, "pin": 1, "exclude": 0}
-    require_walk_coverage(result)  # does not raise
+    require_walk_coverage(claimed_walk)  # does not raise
 
 
-def test_unknown_failure_kind_refuses_fail_closed():
+def test_unknown_failure_kind_refuses_fail_closed(claimed_walk):
     """The TP catch-all: a failure kind this gate version does not know must
     refuse rather than pass. A future 'tp_group_boundary_misaligned' category
     makes even an UNUPGRADED gate loud."""
-    result = dataclasses.replace(_walked(), failures=(
+    result = dataclasses.replace(claimed_walk, failures=(
         WalkFailure(
             kind="tp_group_boundary_misaligned",
             node="model.layers.0.mlp.experts.gate_up_proj",
@@ -130,7 +132,7 @@ def test_unknown_failure_kind_refuses_fail_closed():
     assert "tp_group_boundary_misaligned" in verdict.refusal_reason
 
 
-def test_override_excuses_trace_incompleteness_only():
+def test_override_excuses_trace_incompleteness_only(unclaimed_walk):
     aborted = evaluate_walk_gate(None, trace_status="incomplete")
     assert aborted.refused
     assert aborted.provenance["refused"] is aborted.refused
@@ -148,34 +150,32 @@ def test_override_excuses_trace_incompleteness_only():
     }
 
     # ...but an override can NEVER excuse a claim failure.
-    unclaimed = _walked(claim_rules=[LINEAR_DECIDE])
-    still_refused = evaluate_walk_gate(unclaimed, override_reason="try me")
+    still_refused = evaluate_walk_gate(unclaimed_walk, override_reason="try me")
     assert still_refused.refused
     assert still_refused.provenance["refused"] is still_refused.refused
     assert "unclaimed_node" in still_refused.refusal_kinds
     assert still_refused.provenance.get("override_excused_trace_only") is None
 
 
-def test_verdict_is_independent_of_prose_detail_strings():
+def test_verdict_is_independent_of_prose_detail_strings(unclaimed_walk):
     """House rule: the gate branches on structured fields, never prose."""
-    base = _walked(claim_rules=[LINEAR_DECIDE])
-    shouted = dataclasses.replace(base, failures=tuple(
+    shouted = dataclasses.replace(unclaimed_walk, failures=tuple(
         dataclasses.replace(f, detail=f.detail.upper() + "!!!")
-        for f in base.failures))
-    assert evaluate_walk_gate(base).provenance == \
+        for f in unclaimed_walk.failures))
+    assert evaluate_walk_gate(unclaimed_walk).provenance == \
         evaluate_walk_gate(shouted).provenance
 
 
-def test_byte_accounting_declares_total_logical_convention():
-    verdict = evaluate_walk_gate(_walked())
+def test_byte_accounting_declares_total_logical_convention(claimed_walk):
+    verdict = evaluate_walk_gate(claimed_walk)
     accounting = verdict.provenance["byte_accounting"]
     assert accounting["convention"] == "total_logical_tensor_bytes"
     assert "shard_policy" in accounting  # the named, reserved TP seam
     assert verdict.provenance["decision_unit"] == "whole_logical_tensor"
 
 
-def test_scope_is_structured_and_stamped():
-    verdict = evaluate_walk_gate(_walked(), scope={
+def test_scope_is_structured_and_stamped(claimed_walk):
+    verdict = evaluate_walk_gate(claimed_walk, scope={
         "profile": "qwen3", "rules_source": "profile"})
     assert verdict.provenance["scope"]["profile"] == "qwen3"
 
@@ -203,23 +203,21 @@ def test_per_device_bytes_seam():
 # --------------------------------------------------- artifact extensions
 
 
-def test_save_load_roundtrip_preserves_the_result_payload(tmp_path):
-    result = _walked()
-    provenance = result.provenance
+def test_save_load_roundtrip_preserves_the_result_payload(tmp_path, claimed_walk):
+    provenance = claimed_walk.provenance
     assert provenance is not None
-    path = save_walk(result, tmp_path / "walk.json", provenance=provenance)
+    path = save_walk(claimed_walk, tmp_path / "walk.json", provenance=provenance)
     loaded = load_walk(path, expect_claim_rules=FULLY_CLAIMED)
     assert isinstance(loaded, LoadedWalk)
     assert json.dumps(loaded.result.to_json_dict(), sort_keys=True) == \
-        json.dumps(result.to_json_dict(), sort_keys=True)
-    assert loaded.provenance.execution == result.execution
+        json.dumps(claimed_walk.to_json_dict(), sort_keys=True)
+    assert loaded.provenance.execution == claimed_walk.execution
     assert loaded.provenance.rules_digest_matches(FULLY_CLAIMED)
 
 
-def test_load_walk_refuses_foreign_schema(tmp_path):
-    result = _walked()
-    path = save_walk(result, tmp_path / "walk.json",
-                     provenance=result.provenance)
+def test_load_walk_refuses_foreign_schema(tmp_path, claimed_walk):
+    path = save_walk(claimed_walk, tmp_path / "walk.json",
+                     provenance=claimed_walk.provenance)
     payload = json.loads(path.read_text())
     payload["schema"] = "prismaquant.model_walk.v999"
     path.write_text(json.dumps(payload))
@@ -227,10 +225,9 @@ def test_load_walk_refuses_foreign_schema(tmp_path):
         load_walk(path)
 
 
-def test_load_walk_refuses_execution_mismatch(tmp_path):
-    result = _walked()
-    path = save_walk(result, tmp_path / "walk.json",
-                     provenance=result.provenance)
+def test_load_walk_refuses_execution_mismatch(tmp_path, claimed_walk):
+    path = save_walk(claimed_walk, tmp_path / "walk.json",
+                     provenance=claimed_walk.provenance)
     payload = json.loads(path.read_text())
     payload["provenance"]["execution"] = "real"
     path.write_text(json.dumps(payload))
@@ -238,10 +235,9 @@ def test_load_walk_refuses_execution_mismatch(tmp_path):
         load_walk(path)
 
 
-def test_load_walk_refuses_different_claim_rules_digest(tmp_path):
-    result = _walked()
-    path = save_walk(result, tmp_path / "walk.json",
-                     provenance=result.provenance)
+def test_load_walk_refuses_different_claim_rules_digest(tmp_path, claimed_walk):
+    path = save_walk(claimed_walk, tmp_path / "walk.json",
+                     provenance=claimed_walk.provenance)
     other_rules = [ClaimRule("pin", "different policy", name_regex=".*")]
     with pytest.raises(ValueError, match="different claim rules"):
         load_walk(path, expect_claim_rules=other_rules)
@@ -249,9 +245,8 @@ def test_load_walk_refuses_different_claim_rules_digest(tmp_path):
     load_walk(path, expect_claim_rules=FULLY_CLAIMED)
 
 
-def test_provenance_is_captured_at_trace_time():
-    result = _walked()
-    prov = result.provenance
+def test_provenance_is_captured_at_trace_time(claimed_walk):
+    prov = claimed_walk.provenance
     assert prov is not None
     assert prov.execution == "fake"
     # Explicit inputs are recorded by digest of their shapes/dtypes...
@@ -285,18 +280,17 @@ def test_provenance_is_captured_at_trace_time():
     assert "test_model_walk_export_gate.py:" in identity["location"]
 
 
-def test_to_json_dict_stays_deterministic_with_provenance_attached():
-    first = _walked()
+def test_to_json_dict_stays_deterministic_with_provenance_attached(claimed_walk):
     second = walk_model(
         _meta(GroupedEinsumToy), _toy_inputs(),
         claim_rules=FULLY_CLAIMED, strict=False)
-    assert first.provenance is not None
+    assert claimed_walk.provenance is not None
     assert second.provenance is not None
-    assert json.dumps(first.to_json_dict(), sort_keys=True) == \
+    assert json.dumps(claimed_walk.to_json_dict(), sort_keys=True) == \
         json.dumps(second.to_json_dict(), sort_keys=True)
     # The envelope carries the timestamps; the payload above never does.
-    blob = json.dumps(first.to_json_dict())
-    assert first.provenance.created_utc[:4] not in blob
+    blob = json.dumps(claimed_walk.to_json_dict())
+    assert claimed_walk.provenance.created_utc[:4] not in blob
 
 
 # ------------------------------------------- R5 sweep: claim-rule families
@@ -498,10 +492,10 @@ def tiny_qwen3_dir(tmp_path_factory):
 
 
 def test_cli_passes_clean_checkpoint_and_writes_structured_report(
-        tiny_qwen3_dir):
+        tiny_qwen3_dir, tmp_path):
     from prismaquant.model_walk import main
 
-    out = tiny_qwen3_dir / "model_walk.json"
+    out = tmp_path / "model_walk.json"
     rc = main(["--model", str(tiny_qwen3_dir),
                "--output", str(out), "--rules", "profile"])
     assert rc == 0
@@ -517,10 +511,10 @@ def test_cli_passes_clean_checkpoint_and_writes_structured_report(
         r["predicate"] for r in report["provenance"]["claim_rules"])
 
 
-def test_cli_refuses_when_no_rules_claim_the_model(tiny_qwen3_dir):
+def test_cli_refuses_when_no_rules_claim_the_model(tiny_qwen3_dir, tmp_path):
     from prismaquant.model_walk import main
 
-    out = tiny_qwen3_dir / "refuse.json"
+    out = tmp_path / "refuse.json"
     rc = main(["--model", str(tiny_qwen3_dir),
                "--output", str(out), "--rules", "none"])
     assert rc == 2

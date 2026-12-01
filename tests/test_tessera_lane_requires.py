@@ -1,39 +1,19 @@
-"""The lane PREDICATE: ``native_extensions[].lane.requires``, consumed.
+"""Check the published requirements for each Tessera decoder lane.
 
-Tessera's contract v20 (its #264) publishes, on every ``native_extensions[]``
-row, a ``lane`` block: the ``decoder`` the extension serves and -- for the
-window-GEMV kernel -- ``requires``, the predicate a unit's WIRE must satisfy
-for that kernel to read it: column rates, window bits, body, plane, no release
-overrides, no diagonals, no rotation, no start state, a scalar grid.  The
-loader refuses a unit that fails it.  A producer that SELECTED such a unit
-would ship an artifact whose serve substitutes another decoder or refuses,
-and it would find out at serve time -- the defect ``lane_eligibility`` exists
-to stop, one field over.
+The loader can refuse weights that violate ``native_extensions[].lane.requires``.
+PrismaQuant derives wire facts from its encoder recipe and decoration settings
+and calls Tessera's decision function. The menu, development contract and
+per-unit export use the same gate.
 
-One rule, one home.  The DECISION is Tessera's
-(``tessera.metadata.decide_lane_requirements``) and is called, never
-restated: nothing in this repository spells "rates must be in [1, 2, 4]".
-PrismaQuant's half is the FACTS -- ``tessera_render.planned_wire_facts``,
-the wire this producer's encoder is going to write for a family at a rung,
-read off the same recipe and the same decoration constants
-``render_tessera_weight`` encodes with -- and the READER, which parses the
-predicate closed at Tessera's own vocabulary and refuses by name whatever it
-does not understand.  ``lane_eligibility.cell_lane_admits`` is the gate, and
-every admission leg reads it: the menu (``tessera_attesting_cells``), the
-development contract (``TesseraContract.native_cells``) and the per-unit
-export gate (``resolve_unit_route``).
-
-The pinned table carries fused routed extension lanes. These tests check
-their exact cell roster and admitted plans. Synthetic lane-only carriers
-also exercise refusal without a compact fallback, including a plan whose
-rate is outside the claimed lane's requirements.
+The pinned table supplies the fused routed cells and their admitted plans.
+Synthetic cells exercise refusal when a decoder has no compact fallback.
 """
 import copy
 import dataclasses
+from functools import cache
 import hashlib
 import json
 from types import SimpleNamespace
-from importlib.resources import as_file
 
 from tests.tessera_metadata_fixture import install_metadata
 import pytest
@@ -118,14 +98,18 @@ def _gated_carrier(payload):
 
 
 def _raw() -> tuple[dict, str]:
-    with as_file(contract.contract_path()) as path:
-        raw = path.read_bytes()
+    raw = contract.contract_path().read_bytes()
     return json.loads(raw), hashlib.sha256(raw).hexdigest()
 
 
+@pytest.fixture(scope="module")
+def contract_bytes():
+    return contract.contract_path().read_bytes()
+
+
 @pytest.fixture
-def payload():
-    return _raw()[0]
+def payload(contract_bytes):
+    return json.loads(contract_bytes)
 
 
 def _table(payload):
@@ -355,19 +339,31 @@ def test_the_development_contract_reads_the_same_grammar(payload):
 # ---------------------------------------------------------------------------
 # The facts: what this producer plans is what its encoder writes
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("name, family, rate", [
+PLANNED_CASES = pytest.mark.parametrize("name, family, rate", [
     (E4M3_NAME, E4M3, E4M3_RATE),
     (BF16_NAME, BF16, BF16_RATE),
 ])
-def test_planned_wire_facts_are_the_facts_the_encoded_bytes_carry(name, family, rate):
+
+
+@pytest.fixture(scope="module")
+def encode_plan():
+    @cache
+    def encode(name):
+        generator = torch.Generator().manual_seed(0)
+        weight = torch.randn(4, 512, dtype=torch.bfloat16, generator=generator)
+        unit, forests = render._encode_planned_unit(weight, name)
+        return weight, unit, forests
+    return encode
+
+
+@PLANNED_CASES
+def test_planned_wire_facts_are_the_facts_the_encoded_bytes_carry(name, family, rate, encode_plan):
     """Principle 8: the gate decides on the plan, the export writes the bytes,
     and the two must be one object.  Read the facts off a unit encoded by the
     render path itself, in Tessera's OWN byte-side vocabulary."""
     from tessera.decode import reconstruct_unit
 
-    torch.manual_seed(0)
-    weight = torch.randn(4, 512, dtype=torch.bfloat16)
-    unit, forests = render._encode_planned_unit(weight, name)
+    weight, unit, forests = copy.deepcopy(encode_plan(name))
     spec, _rung = render.parse_tessera_format_name(name)
     planned = render.planned_wire_facts(family, rate)
     assert set(unit.rates) == set(planned["rates"])
@@ -387,18 +383,13 @@ def test_planned_wire_facts_are_the_facts_the_encoded_bytes_carry(name, family, 
         .to(dtype=weight.dtype))
 
 
-@pytest.mark.parametrize("name, family, rate", [
-    (E4M3_NAME, E4M3, E4M3_RATE),
-    (BF16_NAME, BF16, BF16_RATE),
-])
-def test_planned_wire_facts_equal_the_producers_byte_derived_facts(name, family, rate):
+@PLANNED_CASES
+def test_planned_wire_facts_equal_the_producers_byte_derived_facts(name, family, rate, encode_plan):
     """Principle 14: the producer's own byte-side reader, where its serving
     package is installed beside the tests, derives exactly the planned facts
     from a unit the render path encoded."""
     scheme = pytest.importorskip("tessera.serving.scheme")
-    torch.manual_seed(0)
-    weight = torch.randn(4, 512, dtype=torch.bfloat16)
-    unit, _forests = render._encode_planned_unit(weight, name)
+    unit = copy.deepcopy(encode_plan(name)[1])
     spec, _rung = render.parse_tessera_format_name(name)
     on_bytes = scheme.wire_facts_of_parsed(
         SimpleNamespace(unit=unit, grid=render._grid_for(spec)))

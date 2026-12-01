@@ -117,38 +117,90 @@ def test_policy_refuses_dependency_mutation_during_verification(policy_fixture, 
 
 
 def test_handoff_keeps_qualified_activation_but_exports_priced_group_value(policy_fixture, tmp_path, monkeypatch):
-    from test_tessera_joint_allocation import fixture
-    from test_joint_aura_assignment_diagnostics import _rebuild
-    from prismaquant import joint_catalog_extension
-    from prismaquant.tessera_joint_allocation import bind_allocation_payload
+    import torch
+    from tessera.cached_unit import tensor_identity
+    from prismaquant import joint_aura, joint_aura_rows, joint_catalog_extension
+    from prismaquant.cost_stage_checkpoint import canonical_json_sha256
+    from prismaquant.production_weight_cache import _cb_cache_tensor_identity
+    from prismaquant.streamed_model_identity import _streamed_identity_record
+    from prismaquant.tessera_joint_allocation import PREPARED_SCHEMA, bind_allocation_payload
+
     bound, policy, cache, names = policy_fixture
-    joint, data, prepared, metadata, kwargs = fixture(names)
-    oldfmt = 'TESSERA_E4M3_K1_R1024'
     cache.weights = {(n, FORMAT): '/synthetic' for n in names}
     activate_policy(cache, bound)
+    source = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    original_weight = tensor_identity(source)
+    source_weight = _cb_cache_tensor_identity(source)
+    assert original_weight['sha256'] != source_weight['content_sha256']
+    source_model = _streamed_identity_record(
+        config_dict={'fixture': 'assignment diagnostics'}, mapping={'fixture.weight': 'fixture.safetensors'},
+        shards=[{'path': '/fixture/fixture.safetensors', 'size': 1, 'sha256': 'a'*64}],
+        checkpoint_weight_map=None, source_model='/fixture/model', resolved_commit=None)
+    arithmetic = dict(joint_aura.arithmetic_identity(torch.float32), served_activation_policy=bound)
+    probe = {'schema': 'prismaquant.joint_aura.probes.v2', 'seed_base': 237000, 'n_probes': 4,
+             'calibration_sha256': 'c'*64, 'producer_source_sha256': 'd'*64,
+             'source_model': source_model, 'distribution': 'rademacher', 'normalization': 'global_kl_fisher',
+             'temperature': 1.0, 'arithmetic': arithmetic, 'calibration_shape': [2, 4],
+             'calibration_dtype': 'torch.int64'}
+    probe_digest = joint_aura_rows.joint_identity_sha256(probe)
+    costs, cells, receipts, anchors = {}, {}, {}, {}
     for name in names:
         qualified = activation_identity(format_registry.get_format(FORMAT), cache.activation_max_abs, name)
         priced = activation_identity(format_registry.get_format(FORMAT), joint_activation_maxima(cache), name)
-        def change_probe(probe):
-            probe['arithmetic']['served_activation_policy'] = bound
-        def change_operator(operator):
-            operator.update(format=FORMAT, activation=priced,
-                served_activation_policy=operator_policy_record(bound, policy, name, FORMAT, qualified))
-        joint['costs'][name][FORMAT] = _rebuild(joint['costs'][name].pop(oldfmt),
-            probe_change=change_probe, operator_change=change_operator)
-        joint['costs'][name]['BF16'] = _rebuild(joint['costs'][name]['BF16'], probe_change=change_probe)
-        receipt = metadata['verified_cells'].pop((name, oldfmt))
-        receipt['activation'] = qualified
-        metadata['verified_cells'][name, FORMAT] = receipt
-        data.cells[name, FORMAT] = data.cells.pop((name, oldfmt))
-        anchor = data.payload['costs'][name].pop(oldfmt)
-        anchor['input_global_scale'] = qualified['input_global_scale']
-        data.payload['costs'][name][FORMAT] = anchor
-        data.formats_by_qname[name] = (FORMAT, 'BF16')
-        prepared['formats_by_qname'][name] = [FORMAT, 'BF16']
-    joint['formats'] = [FORMAT, 'BF16']
-    prepared['served_activation_policy'] = bound
-    joint['provenance']['served_activation_policy'] = bound
+        rendered = dict(source_weight, content_sha256=joint_aura_rows.joint_identity_sha256(
+            {'render': name, 'format': 'TESSERA_E4M3_K1_R1024'}))
+        base = dict(schema='prismaquant.joint_aura.operator.v2', qname=name,
+                    probe_identity_sha256=probe_digest, source_weight=source_weight, arithmetic=arithmetic)
+        operators = {
+            FORMAT: dict(base, format=FORMAT, rendered_weight=rendered, activation=priced,
+                         served_activation_policy=operator_policy_record(bound, policy, name, FORMAT, qualified)),
+            'BF16': dict(base, format='BF16', rendered_weight=source_weight,
+                         activation=activation_identity(format_registry.get_format('BF16'), {}, name)),
+        }
+        costs[name] = {
+            fmt: joint_aura_rows.make_joint_aura_entry(
+                operator_identity=copy.deepcopy(operator), probe_identity=copy.deepcopy(probe),
+                signed_components=[dict(weight=value, activation=0.0, mixed=0.0, total=value)
+                                   for value in signed])
+            for (fmt, operator), signed in zip(operators.items(), ([1., -2., 3., -4.], [0.] * 4))
+        }
+        record = {'blob_sha256': 'a'*64, 'identity': {'unit': name, 'source': original_weight}}
+        cells[name, FORMAT] = dict(record=record, render_origin='encoded')
+        receipts[name, FORMAT] = dict(source_weight=source_weight, rendered_weight=rendered,
+            activation=qualified, wire_sha256=record['blob_sha256'], render_origin='encoded',
+            render_comparison='independent_render_vs_wire',
+            encoding_identity_sha256=canonical_json_sha256(record['identity'], where='fixture encoding'))
+        anchors[name] = {FORMAT: dict(input_global_scale=qualified['input_global_scale'],
+            hessian_identity={'supplied': True, 'applied': True}, tessera_family='TESSERA_E4M3_K1',
+            tessera_body_rate_q256=1024, wire_bytes=16, activation_contract='fp8_e4m3',
+            activation_quantized=True, output_mse=999.)}
+    roster = {name: (FORMAT, 'BF16') for name in names}
+    inputs = {'merged_cost': {'path': '/fixture/anchors.pkl', 'sha256': 'd'*64}}
+    draw = dict(fit_ids_sha256='f'*64, seed=0, nsamples=2, seqlen=4)
+    calibration = dict(calibration_sha256='c'*64, shape=[2, 4], provenance=draw)
+    original = dict(model='/fixture/model', nsamples=2, seqlen=4, layer_stride=1, max_act_rows=4,
+                    hessian=dict(supplied=True, capture_sha256='e'*64, calibration_identity=draw),
+                    activation_static_scales={'units': {}, 'policy': 'fixture'}, wire_dir='/fixture/wire',
+                    calibration_cache={'path': '/fixture/capture', 'sha256': '1'*64})
+    data = SimpleNamespace(inputs=inputs, formats_by_qname=roster, cells=cells,
+        payload={'costs': anchors, 'provenance': original},
+        census={'unit_shapes': {name: [2, 2] for name in names}},
+        manifest={'identity': {'units': {name: {'weight': original_weight} for name in names}}})
+    census = dict(render_origins={'encoded': len(names), 'synthesized_from_wire': 0},
+                  render_comparisons={'independent_render_vs_wire': len(names), 'wire_round_trip_only': 0})
+    shared = dict(schema=PREPARED_SCHEMA, reader_identity={'fixture': 'reader'},
+                  projection_backend=arithmetic['projection_backend'], **census)
+    kwargs = dict(plan_sha256='2'*64, prepared_binding={'path': '/fixture/prepared.json', 'sha256': 'c'*64})
+    prepared = dict(shared, status='complete', plan_sha256=kwargs['plan_sha256'],
+        source_model_identity=source_model, calibration_input=calibration, measured_cells=len(names),
+        formats_by_qname={name: list(fmts) for name, fmts in roster.items()}, served_activation_policy=bound)
+    metadata = dict(shared, inputs=inputs, verified_cells=receipts)
+    joint = dict(schema='prismaquant.aura_cost.v1', costs=costs, formats=[FORMAT, 'BF16'],
+        stats={name: dict(h_trace=1., n_params=4, in_features=2, out_features=2) for name in names},
+        provenance=dict(cost_mode='aura', joint_activation=True, served_activation_policy=bound,
+            cost_currency='joint_aura_predicted_dloss', tessera_joint_anchors=dict(
+                plan_sha256=kwargs['plan_sha256'], prepared=kwargs['prepared_binding'], inputs=inputs,
+                calibration_input=calibration, measured_cells=len(names), **census)))
     # This test isolates the handoff from the independently tested full
     # capture/extension authenticator, and verifies that gate is still called.
     checked = []

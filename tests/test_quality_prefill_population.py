@@ -8,7 +8,9 @@ its own.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -51,7 +53,7 @@ def _profile():
     return Glm5NextProfile()
 
 
-def synthetic_counts(layers, *, experts: int = 8) -> dict[str, int]:
+def synthetic_counts(layers=range(3, 45), *, experts: int = 8) -> dict[str, int]:
     """Census-shaped counts in the source spelling the real census uses."""
     counts: dict[str, int] = {}
     for layer in layers:
@@ -70,10 +72,29 @@ def synthetic_counts(layers, *, experts: int = 8) -> dict[str, int]:
     return counts
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def full_roster():
-    layers = tuple(range(3, 45))
-    return build_roster(counts=synthetic_counts(layers), profile=_profile())
+    roster = build_roster(counts=synthetic_counts(), profile=_profile())
+    return replace(roster, shared_units=MappingProxyType(roster.shared_units),
+                   routed_stacks=MappingProxyType(roster.routed_stacks),
+                   routed_units=MappingProxyType(roster.routed_units),
+                   counts=MappingProxyType(roster.counts))
+
+
+@pytest.fixture(scope="module")
+def selection(full_roster):
+    result = select_population(roster=full_roster, source_sha256=SOURCE_SHA)
+    return replace(result, exposure=MappingProxyType(result.exposure))
+
+
+@pytest.fixture(scope="module")
+def wide_domain():
+    return RateDomain(family="E4M3_K1", rates=tuple(range(256, 1281)), transition_rates=(600, 601))
+
+
+@pytest.fixture(scope="module")
+def wide_rate_set(wide_domain):
+    return build_mandatory_rate_set(domain=wide_domain, source_sha256=SOURCE_SHA)
 
 
 # ---------------------------------------------------------------- roster ---
@@ -117,8 +138,7 @@ def test_stratum_i_uses_thirds_i_mod_3_and_i_plus_1_mod_3():
     ]
 
 
-def test_selection_records_the_thirds_it_used(full_roster):
-    selection = select_population(roster=full_roster, source_sha256=SOURCE_SHA)
+def test_selection_records_the_thirds_it_used(selection):
     for stratum in selection.strata:
         assert (stratum.pilot_third, stratum.confirmation_third) == stratum_thirds(
             stratum.index
@@ -140,35 +160,25 @@ def test_selection_reproduces_byte_for_byte(full_roster):
     encode = lambda value: json.dumps(  # noqa: E731
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode("utf-8")
-    assert encode(population_freeze_payload(one)) == encode(
-        population_freeze_payload(two)
-    )
+    encoded = encode(population_freeze_payload(one))
+    assert encoded == encode(population_freeze_payload(two))
     assert population_freeze_digest(one) == population_freeze_digest(two)
     # And a roster rebuilt from the same counts reproduces it too.
-    rebuilt = build_roster(
-        counts=synthetic_counts(tuple(range(3, 45))), profile=_profile()
-    )
+    rebuilt = build_roster(counts=synthetic_counts(), profile=_profile())
     three = select_population(roster=rebuilt, source_sha256=SOURCE_SHA)
-    assert encode(population_freeze_payload(three)) == encode(
-        population_freeze_payload(one)
-    )
+    assert encode(population_freeze_payload(three)) == encoded
 
 
-def test_rate_set_reproduces_byte_for_byte():
-    domain = RateDomain(
-        family="E4M3_K1", rates=tuple(range(256, 1281)), transition_rates=(600, 601)
-    )
-    one = build_mandatory_rate_set(domain=domain, source_sha256=SOURCE_SHA)
-    two = build_mandatory_rate_set(domain=domain, source_sha256=SOURCE_SHA)
-    assert one == two
-    assert one.screen_policy_id == SCREEN_POLICY_ID
+def test_rate_set_reproduces_byte_for_byte(wide_domain, wide_rate_set):
+    rebuilt = build_mandatory_rate_set(domain=wide_domain, source_sha256=SOURCE_SHA)
+    assert wide_rate_set == rebuilt
+    assert wide_rate_set.screen_policy_id == SCREEN_POLICY_ID
 
 
 # ---------------------------------------------- criterion 2: disjointness ---
 
 
-def test_pilot_and_confirmation_are_disjoint_for_all_six_strata(full_roster):
-    selection = select_population(roster=full_roster, source_sha256=SOURCE_SHA)
+def test_pilot_and_confirmation_are_disjoint_for_all_six_strata(selection):
     assert len(selection.strata) == 6
     for stratum in selection.strata:
         pilot = set(stratum.pilot_unit_ids)
@@ -197,17 +207,14 @@ def test_l10_and_l20_shared_down_never_appear_in_a_confirmation_set(full_roster)
             )
 
 
-def test_the_l10_l20_exclusion_actually_bites():
+def test_the_l10_l20_exclusion_actually_bites(full_roster):
     """Without the exclusion, an excluded unit would win some seed's draw."""
-    roster = build_roster(
-        counts=synthetic_counts(tuple(range(3, 45))), profile=_profile()
-    )
-    excluded = confirmation_exclusions(roster)
-    stratum = roster.stratum("shared_down")
+    excluded = confirmation_exclusions(full_roster)
+    stratum = full_roster.stratum("shared_down")
     _pilot_third, confirmation_third = stratum_thirds(stratum.index)
     pool = [
-        roster.shared_units[(layer, stratum.projection)]
-        for layer in thirds(roster.layers)[confirmation_third]
+        full_roster.shared_units[(layer, stratum.projection)]
+        for layer in thirds(full_roster.layers)[confirmation_third]
     ]
     assert excluded & set(pool), "the fixture must put an excluded unit in the pool"
     would_have_won = {
@@ -262,12 +269,8 @@ def test_refusal_never_shortens_a_draw():
 # --------------------------------------- criterion 6: min(16, remaining) ---
 
 
-def test_interior_draw_is_min_16_when_more_than_16_remain():
-    domain = RateDomain(
-        family="E4M3_K1", rates=tuple(range(256, 1281)), transition_rates=(600, 601)
-    )
-    rate_set = build_mandatory_rate_set(domain=domain, source_sha256=SOURCE_SHA)
-    big = [s for s in rate_set.strata if s.remaining_legal_rate_count > INTERIOR_DRAW_TARGET]
+def test_interior_draw_is_min_16_when_more_than_16_remain(wide_rate_set):
+    big = [s for s in wide_rate_set.strata if s.remaining_legal_rate_count > INTERIOR_DRAW_TARGET]
     assert big
     for stratum in big:
         assert len(stratum.drawn) == INTERIOR_DRAW_TARGET
@@ -295,11 +298,8 @@ def test_mandatory_neighbours_are_legal_not_plus_or_minus_one():
     assert mandatory_rates(domain) == (256, 599, 600, 602, 1024)
 
 
-def test_interior_boundaries_include_transitions_and_256_multiples():
-    domain = RateDomain(
-        family="E4M3_K1", rates=tuple(range(256, 1281)), transition_rates=(600, 601)
-    )
-    assert interior_boundaries(domain) == (256, 512, 600, 601, 768, 1024, 1280)
+def test_interior_boundaries_include_transitions_and_256_multiples(wide_domain):
+    assert interior_boundaries(wide_domain) == (256, 512, 600, 601, 768, 1024, 1280)
 
 
 def test_rate_domain_refuses_a_transition_outside_the_legal_domain():
@@ -411,10 +411,9 @@ def test_changing_the_seed_changes_the_selection(full_roster):
     assert picks_zero != picks_one
 
 
-def test_changing_the_source_sha_changes_the_selection(full_roster):
-    zero = select_population(roster=full_roster, source_sha256=SOURCE_SHA)
+def test_changing_the_source_sha_changes_the_selection(full_roster, selection):
     other = select_population(roster=full_roster, source_sha256=OTHER_SOURCE_SHA)
-    assert population_freeze_digest(zero) != population_freeze_digest(other)
+    assert population_freeze_digest(selection) != population_freeze_digest(other)
 
 
 def test_stable_rank_is_by_digest_then_canonical_id():
@@ -456,8 +455,7 @@ def test_stable_rank_is_by_digest_then_canonical_id():
 # ------------------------------------------------------ exposure ledger ---
 
 
-def test_exposure_ledger_shows_a_pilot_unit_to_a_later_purpose(full_roster):
-    selection = select_population(roster=full_roster, source_sha256=SOURCE_SHA)
+def test_exposure_ledger_shows_a_pilot_unit_to_a_later_purpose(selection):
     for stratum in selection.strata:
         for draw in stratum.pilot:
             assert PURPOSE_PILOT in selection.exposure[draw.unit_id]
@@ -465,14 +463,13 @@ def test_exposure_ledger_shows_a_pilot_unit_to_a_later_purpose(full_roster):
             assert "confirmation" in selection.exposure[draw.unit_id]
 
 
-def test_prior_exposure_is_visible_and_unexposed_units_are_preferred(full_roster):
+def test_prior_exposure_is_visible_and_unexposed_units_are_preferred(full_roster, selection):
     stratum = full_roster.stratum("shared_gate")
     pilot_third = thirds(full_roster.layers)[stratum_thirds(stratum.index)[0]]
     pool = [
         full_roster.shared_units[(layer, stratum.projection)] for layer in pilot_third
     ]
-    baseline = select_population(roster=full_roster, source_sha256=SOURCE_SHA)
-    chosen = baseline.stratum("shared_gate").pilot_unit_ids[0]
+    chosen = selection.stratum("shared_gate").pilot_unit_ids[0]
     ledger = ExposureLedger({chosen: ["historical_exposure"]})
     assert ledger.is_exposed(chosen)
     steered = select_population(
@@ -485,8 +482,7 @@ def test_prior_exposure_is_visible_and_unexposed_units_are_preferred(full_roster
     assert fresh in pool
 
 
-def test_routed_draws_carry_a_high_and_a_low_quartile_member(full_roster):
-    selection = select_population(roster=full_roster, source_sha256=SOURCE_SHA)
+def test_routed_draws_carry_a_high_and_a_low_quartile_member(selection):
     for stratum_id in ("routed_gate", "routed_up", "routed_down"):
         stratum = selection.stratum(stratum_id)
         for draws in (stratum.pilot, stratum.confirmation):

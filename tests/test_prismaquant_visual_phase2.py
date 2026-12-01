@@ -28,7 +28,6 @@ def _isolate_export_inputs():
 import prismaquant.native_render_codec as _native_render_codec
 
 import json
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -41,99 +40,56 @@ from prismaquant.sensitivity_probe import (
 )
 
 
-class TestStageMultimodalPreservesVisionConfig(unittest.TestCase):
-    """stage_multimodal must keep vision_config / audio_config intact,
-    vs stage_text_only which strips them."""
+@pytest.fixture(scope="class")
+def multimodal_source(tmp_path_factory):
+    src = tmp_path_factory.mktemp("visual-source")
+    (src / "config.json").write_text(json.dumps({
+        "architectures": ["Qwen36ForConditionalGeneration"],
+        "model_type": "qwen36_vl",
+        "vision_config": {"depth": 27, "hidden_size": 1280, "num_heads": 16},
+        "text_config": {"num_hidden_layers": 48, "hidden_size": 4096, "model_type": "qwen36_text"},
+        "image_token_id": 151655,
+    }))
+    (src / "tokenizer_config.json").write_text("{}")
+    return str(src)
 
-    def _write_multimodal_config(self, td: Path) -> None:
-        cfg = {
-            "architectures": ["Qwen36ForConditionalGeneration"],
-            "model_type": "qwen36_vl",
-            "vision_config": {
-                "depth": 27,
-                "hidden_size": 1280,
-                "num_heads": 16,
-            },
-            "text_config": {
-                "num_hidden_layers": 48,
-                "hidden_size": 4096,
-                "model_type": "qwen36_text",
-            },
-            "image_token_id": 151655,
-        }
-        with open(td / "config.json", "w") as f:
-            json.dump(cfg, f)
-        # Need at least one other file so symlink copy path runs.
-        (td / "tokenizer_config.json").write_text("{}")
 
-    def test_vision_config_preserved(self):
-        with tempfile.TemporaryDirectory() as src_dir:
-            src = Path(src_dir)
-            self._write_multimodal_config(src)
-            staged = stage_multimodal(str(src))
-            self.assertNotEqual(staged, str(src))
-            with open(Path(staged) / "config.json") as f:
-                cfg = json.load(f)
-            self.assertIn("vision_config", cfg)
-            self.assertEqual(cfg["vision_config"]["depth"], 27)
-            self.assertIn("text_config", cfg)
-            self.assertIn("image_token_id", cfg)
-            # Architectures aren't rewritten for the multimodal path.
-            self.assertEqual(cfg["architectures"],
-                             ["Qwen36ForConditionalGeneration"])
+class TestStageMultimodalPreservesVisionConfig:
+    def test_vision_config_preserved(self, multimodal_source):
+        staged = stage_multimodal(multimodal_source)
+        assert staged != multimodal_source
+        cfg = json.loads((Path(staged) / "config.json").read_text())
+        assert "vision_config" in cfg
+        assert cfg["vision_config"]["depth"] == 27
+        assert "text_config" in cfg
+        assert "image_token_id" in cfg
+        assert cfg["architectures"] == ["Qwen36ForConditionalGeneration"]
 
-    def test_other_files_symlinked(self):
-        with tempfile.TemporaryDirectory() as src_dir:
-            src = Path(src_dir)
-            self._write_multimodal_config(src)
-            staged = Path(stage_multimodal(str(src)))
-            # tokenizer_config should be symlinked, not copied.
-            link = staged / "tokenizer_config.json"
-            self.assertTrue(link.exists())
-            self.assertTrue(link.is_symlink())
+    def test_other_files_symlinked(self, multimodal_source):
+        link = Path(stage_multimodal(multimodal_source)) / "tokenizer_config.json"
+        assert link.exists()
+        assert link.is_symlink()
 
-    def test_pure_text_checkpoint_is_passthrough(self):
-        # stage_multimodal on a checkpoint without any multimodal keys
-        # should return the source path unchanged — no symlink tree
-        # needed.
-        with tempfile.TemporaryDirectory() as src_dir:
-            src = Path(src_dir)
-            with open(src / "config.json", "w") as f:
-                json.dump({"model_type": "qwen2", "hidden_size": 4096}, f)
-            staged = stage_multimodal(str(src))
-            self.assertEqual(staged, str(src))
+    def test_pure_text_checkpoint_is_passthrough(self, tmp_path):
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen2", "hidden_size": 4096}))
+        assert stage_multimodal(str(tmp_path)) == str(tmp_path)
 
-    def test_stage_text_only_vs_multimodal_diverge_on_vision(self):
-        # stage_text_only strips vision_config; stage_multimodal keeps it.
-        with tempfile.TemporaryDirectory() as src_dir:
-            src = Path(src_dir)
-            self._write_multimodal_config(src)
-            mm = stage_multimodal(str(src))
-            txt = stage_text_only(str(src))
-            with open(Path(mm) / "config.json") as f:
-                cfg_mm = json.load(f)
-            with open(Path(txt) / "config.json") as f:
-                cfg_txt = json.load(f)
-            self.assertIn("vision_config", cfg_mm)
-            self.assertNotIn("vision_config", cfg_txt)
+    def test_stage_text_only_vs_multimodal_diverge_on_vision(self, multimodal_source):
+        mm = stage_multimodal(multimodal_source)
+        txt = stage_text_only(multimodal_source)
+        cfg_mm = json.loads((Path(mm) / "config.json").read_text())
+        cfg_txt = json.loads((Path(txt) / "config.json").read_text())
+        assert "vision_config" in cfg_mm
+        assert "vision_config" not in cfg_txt
 
-    def test_staging_uses_configured_temp_parent(self):
-        with (
-            tempfile.TemporaryDirectory() as src_dir,
-            tempfile.TemporaryDirectory() as tmp_dir,
-        ):
-            src = Path(src_dir)
-            temp_parent = Path(tmp_dir).resolve()
-            self._write_multimodal_config(src)
-            with mock.patch.dict(
-                "os.environ",
-                {"PRISMAQUANT_TMPDIR": str(temp_parent), "TMPDIR": ""},
-            ):
-                mm = Path(stage_multimodal(str(src))).resolve()
-                txt = Path(stage_text_only(str(src))).resolve()
-
-            self.assertTrue(mm.is_relative_to(temp_parent))
-            self.assertTrue(txt.is_relative_to(temp_parent))
+    def test_staging_uses_configured_temp_parent(self, multimodal_source, tmp_path, monkeypatch):
+        temp_parent = tmp_path.resolve()
+        monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(temp_parent))
+        monkeypatch.setenv("TMPDIR", "")
+        mm = Path(stage_multimodal(multimodal_source)).resolve()
+        txt = Path(stage_text_only(multimodal_source)).resolve()
+        assert mm.is_relative_to(temp_parent)
+        assert txt.is_relative_to(temp_parent)
 
 
 class TestQuantize2DVisualActivationsRoundtrip(unittest.TestCase):

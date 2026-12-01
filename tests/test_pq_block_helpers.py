@@ -13,6 +13,7 @@ import torch
 from safetensors.torch import save_file
 from tessera.alphabet import E4M3_GRID
 from tessera.export import encode_linear_planes, served_recipe
+from tessera.fixture_build import fixture_build
 from tessera.fused import pack_fused
 from tessera.unit_artifact import parse_unit_artifact
 
@@ -49,7 +50,9 @@ def make_synthetic_parents(directory):
 
 @pytest.fixture(scope="module")
 def synthetic_parents(tmp_path_factory):
-    return make_synthetic_parents(tmp_path_factory.mktemp("research-parents"))
+    # The synthetic parents use real recipes and omit the producer stamp.
+    with fixture_build():
+        return make_synthetic_parents(tmp_path_factory.mktemp("research-parents"))
 
 
 def test_trial_json_preserves_order_unicode_and_newline(tmp_path):

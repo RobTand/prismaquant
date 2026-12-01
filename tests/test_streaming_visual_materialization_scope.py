@@ -42,9 +42,9 @@ about how much vision was read.  This is the same contract the streamed
 visual tower ... on meta" (`docs/ARCHITECTURE.md`, "Multimodal-forced export
 skeleton").
 
-Everything here is synthetic and CPU-only: a tiny real Qwen2-VL checkpoint (one
-text layer, hidden 32, one vision block) written to `tmp_path`.  Qwen2-VL is
-used because transformers builds it in exactly the v5 umbrella layout the
+The tests run on CPU with a synthetic Qwen2-VL checkpoint. Each test gets a
+private copy with one text layer, hidden size 32, and one vision block.
+Transformers builds Qwen2-VL in exactly the v5 umbrella layout the
 campaign hit -- `model.model.visual` beside `model.model.language_model`, base
 prefix `model.language_model`, root `lm_head` -- so the fixture reproduces the
 failing shape without a glm5_next checkpoint, container or vendored modelling.
@@ -52,7 +52,9 @@ Nothing below is Qwen2-VL-specific.
 """
 from __future__ import annotations
 
+from functools import cache
 import json
+from shutil import copytree
 
 import pytest
 import torch
@@ -69,9 +71,6 @@ VISUAL_PREFIX = "model.visual"
 LAYERS_PREFIX = "model.language_model.layers."
 
 
-# --------------------------------------------------------------------------
-# Fixture: a tiny real multimodal-umbrella checkpoint
-# --------------------------------------------------------------------------
 def _vl_config():
     config_cls = getattr(transformers, "Qwen2VLConfig", None)
     if config_cls is None or not hasattr(
@@ -107,7 +106,7 @@ def _vl_config():
     return config
 
 
-def _write_vl_ckpt(tmp_path, name: str) -> str:
+def _write_vl_ckpt(directory):
     """Write config + one real safetensors shard holding every tensor the
     declared architecture asks for.
 
@@ -118,8 +117,6 @@ def _write_vl_ckpt(tmp_path, name: str) -> str:
 
     from prismaquant.streaming_model import build_streaming_skeleton
 
-    directory = tmp_path / name
-    directory.mkdir(parents=True, exist_ok=True)
     _vl_config().save_pretrained(str(directory))
 
     skeleton = build_streaming_skeleton(
@@ -141,12 +138,20 @@ def _write_vl_ckpt(tmp_path, name: str) -> str:
             t.numel() * t.element_size() for t in tensors.values())},
         "weight_map": {key: shard for key in tensors},
     }, indent=2))
-    return str(directory)
+    return directory
 
 
-# --------------------------------------------------------------------------
-# Driver: build the real context, recording which prefixes were read
-# --------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def vl_template(tmp_path_factory):
+    # Build under the function-scoped runtime resets on first use.
+    return cache(lambda: _write_vl_ckpt(tmp_path_factory.mktemp("vl_template")))
+
+
+@pytest.fixture
+def vl_checkpoint(tmp_path, vl_template):
+    return str(copytree(vl_template(), tmp_path / "vl"))
+
+
 def _build(tmp_path, monkeypatch, path, *, force_multimodal_skeleton):
     from prismaquant import streaming_model as sm
     from prismaquant.model_profiles import detect_profile
@@ -186,15 +191,11 @@ def _visual_reads(reads: list[str]) -> list[str]:
     return [p for p in reads if p.startswith(VISUAL_PREFIX + ".")]
 
 
-# --------------------------------------------------------------------------
-# The reported failure
-# --------------------------------------------------------------------------
 def test_forced_multimodal_skeleton_reads_no_visual_tensors(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, vl_checkpoint):
     """A profile that can only be CONSTRUCTED multimodally must not, by that
     fact alone, pull the vision namespace into the run's readset."""
-    path = _write_vl_ckpt(tmp_path, "vl_forced")
-    context, reads = _build(tmp_path, monkeypatch, path,
+    context, reads = _build(tmp_path, monkeypatch, vl_checkpoint,
                             force_multimodal_skeleton=True)
     try:
         assert _visual_reads(reads) == [], (
@@ -206,11 +207,10 @@ def test_forced_multimodal_skeleton_reads_no_visual_tensors(
 
 
 def test_forced_multimodal_skeleton_still_builds_the_umbrella_skeleton(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, vl_checkpoint):
     """The half that must NOT change: construction still takes the declared
     multimodal class, so the body/head names resolve as the campaign's do."""
-    path = _write_vl_ckpt(tmp_path, "vl_shape")
-    context, _reads = _build(tmp_path, monkeypatch, path,
+    context, _reads = _build(tmp_path, monkeypatch, vl_checkpoint,
                              force_multimodal_skeleton=True)
     try:
         assert type(context.model).__name__ == "Qwen2VLForConditionalGeneration"
@@ -228,7 +228,8 @@ def test_forced_multimodal_skeleton_still_builds_the_umbrella_skeleton(
         context.shutdown()
 
 
-def test_the_construction_half_of_the_flip_is_load_bearing(tmp_path, monkeypatch):
+def test_the_construction_half_of_the_flip_is_load_bearing(
+        tmp_path, monkeypatch, vl_checkpoint):
     """Control on the OTHER axis: without the profile flip this very
     checkpoint cannot be constructed at all at the pinned transformers.
 
@@ -239,6 +240,5 @@ def test_the_construction_half_of_the_flip_is_load_bearing(tmp_path, monkeypatch
     which is the same shape as glm5_next's declared
     `requires_multimodal_skeleton()`.
     """
-    path = _write_vl_ckpt(tmp_path, "vl_textonly")
     with pytest.raises(RuntimeError, match="cannot build a text-only skeleton"):
-        _build(tmp_path, monkeypatch, path, force_multimodal_skeleton=False)
+        _build(tmp_path, monkeypatch, vl_checkpoint, force_multimodal_skeleton=False)

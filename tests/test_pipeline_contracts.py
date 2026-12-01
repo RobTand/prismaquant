@@ -17,6 +17,8 @@ from prismaquant.pipeline import (
     write_pipeline_spec,
 )
 
+_SOURCE = ArtifactSpec("source", "model", provided=True)
+
 
 def test_metric_gate_selects_only_improved_linears():
     gate = MetricGateSpec(
@@ -231,46 +233,30 @@ def test_pipeline_cli_writes_validated_default_spec(tmp_path):
     assert loaded.metadata["render_mechanisms"] == ["gptq"]
 
 
-def test_pipeline_validation_rejects_parallel_rendered_weight_cache():
-    spec = PipelineSpec(
-        id="bad",
-        artifacts=(ArtifactSpec("source", "model", provided=True),),
+def _validate_cache(spec_id, stage_name, output, resource, owner):
+    return PipelineSpec(
+        id=spec_id,
+        artifacts=(_SOURCE,),
         stages=(PipelineStageSpec(
-            name="bad.cache",
+            name=stage_name,
             component="bad",
             inputs=("source",),
-            outputs=("cache",),
-            resources=(ResourceContract(
-                resource="rendered_weights",
-                owner="AdHocCache",
-                residency="required",
-            ),),
+            outputs=(output,),
+            resources=(ResourceContract(resource=resource, owner=owner, residency="required"),),
         ),),
-    )
+    ).validate()
 
-    result = spec.validate()
+
+def test_pipeline_validation_rejects_parallel_rendered_weight_cache():
+    result = _validate_cache("bad", "bad.cache", "cache", "rendered_weights", "AdHocCache")
     assert result.ok is False
     assert any("rendered_weights must use" in error for error in result.errors)
 
 
 def test_pipeline_validation_rejects_parallel_activation_cache():
-    spec = PipelineSpec(
-        id="bad-activation-cache",
-        artifacts=(ArtifactSpec("source", "model", provided=True),),
-        stages=(PipelineStageSpec(
-            name="bad.activation",
-            component="bad",
-            inputs=("source",),
-            outputs=("acts",),
-            resources=(ResourceContract(
-                resource="perturbed_activations",
-                owner="AdHocActivationCache",
-                residency="required",
-            ),),
-        ),),
+    result = _validate_cache(
+        "bad-activation-cache", "bad.activation", "acts", "perturbed_activations", "AdHocActivationCache",
     )
-
-    result = spec.validate()
     assert result.ok is False
     assert any("perturbed_activations must use" in error for error in result.errors)
 
@@ -279,7 +265,7 @@ def test_pipeline_validation_requires_inputs_to_be_available_in_order():
     spec = PipelineSpec(
         id="bad-order",
         artifacts=(
-            ArtifactSpec("source", "model", provided=True),
+            _SOURCE,
             ArtifactSpec("late", "payload"),
         ),
         stages=(

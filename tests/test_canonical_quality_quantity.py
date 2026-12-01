@@ -31,14 +31,7 @@ def anchor_rows(*, currency=joint_aura_rows.JOINT_CURRENCY, producer="d", upper_
 
 
 def owner_for_rows(monkeypatch):
-    owner = _cost_owner(monkeypatch)
-    def change(table):
-        for shape in table["scope"]["shapes"]:
-            shape["rows"], shape["columns"] = 64, 128
-        for row in table["rungs"]:
-            for measurement in row["measurements"]:
-                measurement["evidence"]["rows"], measurement["evidence"]["columns"] = 64, 128
-    return _mutated(owner, change)
+    return _cost_owner(monkeypatch, shape=(64, 128))
 
 
 def nontrivial_calibration(fmt):

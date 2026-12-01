@@ -15,33 +15,17 @@ measurement and serving-container encodings retain their existing boundaries.
 
 from __future__ import annotations
 
-import importlib.util
+import hashlib
 import json
 from pathlib import Path
-import sys
 
 import pytest
 
-REPOSITORY = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPOSITORY / "tools"))
-sys.path.insert(0, str(REPOSITORY))
-
-
-def _load(name: str, path: str):
-    spec = importlib.util.spec_from_file_location(name, REPOSITORY / path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-PPL = _load("twin_ppl_1646", "tools/measure_vllm_wikitext_ppl.py")
-
-from prismaquant.shipcard import _canonical_json  # noqa: E402
-import hashlib  # noqa: E402
+from prismaquant.shipcard import _canonical_json
+from tools import measure_vllm_wikitext_ppl as PPL
 
 GOLDENS = json.loads(
-    (REPOSITORY / "tests" / "fixtures"
-     / "digest_canonical_twins_1646.json").read_text())
+    (Path(__file__).parent / "fixtures" / "digest_canonical_twins_1646.json").read_text())
 
 PPL_INPUTS = [
     {"model": "m", "ppl": 12.5, "u": "héllo✓"},

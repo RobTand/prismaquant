@@ -11,6 +11,7 @@ sidecar means a pre-guard directory: warn, do not refuse.
 from __future__ import annotations
 
 import json
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -67,7 +68,8 @@ def _fill(model, calib_ids, cache_dir, **kwargs):
         "progress": False,
     }
     params.update(kwargs)
-    return fill_production_weight_cache(model, calib_ids, **params)
+    with torch.compiler.set_stance("force_eager"):
+        return fill_production_weight_cache(model, calib_ids, **params)
 
 
 def _sidecar(cache_dir):
@@ -76,80 +78,59 @@ def _sidecar(cache_dir):
     return cache_dir / pwc.RENDER_IDENTITY_SIDECAR_FILENAME
 
 
-def test_resume_refuses_different_render_scope(tmp_path, monkeypatch):
-    _fake_render_env(monkeypatch)
-    calib_ids = torch.tensor([[0, 1]], dtype=torch.long)
-    _fill(_TinyTwoLinear(), calib_ids, tmp_path)
+@pytest.fixture(scope="module")
+def rendered_cache(tmp_path_factory):
+    root = tmp_path_factory.mktemp("rendered-cache")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PRISMAQUANT_DEV_MODE", "0")
+        _fake_render_env(patch)
+        _fill(_TinyTwoLinear(), torch.tensor([[0, 1]], dtype=torch.long), root)
+    return root
 
+
+@pytest.fixture
+def resume_dir(tmp_path, rendered_cache, monkeypatch):
+    _fake_render_env(monkeypatch)
+    shutil.copytree(rendered_cache, tmp_path, dirs_exist_ok=True)
+    return tmp_path
+
+
+def _resume(cache_dir, calibration=((0, 1),), **kwargs):
+    ids = torch.tensor(calibration, dtype=torch.long)
+    return _fill(_TinyTwoLinear(), ids, cache_dir, **kwargs)
+
+
+def test_resume_refuses_different_render_scope(resume_dir):
     with pytest.raises(ValueError, match="render_scope") as exc_info:
-        _fill(
-            _TinyTwoLinear(),
-            calib_ids,
-            tmp_path,
-            render_assignment={"l1": "NVFP4"},
-        )
+        _resume(resume_dir, render_assignment={"l1": "NVFP4"})
 
     assert "rebuild this directory" in str(exc_info.value)
 
 
-def test_resume_refuses_different_render_subset(tmp_path, monkeypatch):
-    _fake_render_env(monkeypatch)
-    calib_ids = torch.tensor([[0, 1]], dtype=torch.long)
-    _fill(_TinyTwoLinear(), calib_ids, tmp_path)
-
+def test_resume_refuses_different_render_subset(resume_dir):
     with pytest.raises(ValueError, match="rendered_pairs") as exc_info:
-        _fill(
-            _TinyTwoLinear(),
-            calib_ids,
-            tmp_path,
-            render_qnames=["l1"],
-        )
+        _resume(resume_dir, render_qnames=["l1"])
 
     assert "rebuild this directory" in str(exc_info.value)
 
 
-def test_resume_refuses_different_hooked_enumeration(tmp_path, monkeypatch):
-    _fake_render_env(monkeypatch)
-    calib_ids = torch.tensor([[0, 1]], dtype=torch.long)
-    _fill(_TinyTwoLinear(), calib_ids, tmp_path)
-
+def test_resume_refuses_different_hooked_enumeration(resume_dir):
     with pytest.raises(ValueError, match="hooked_qnames") as exc_info:
-        _fill(
-            _TinyTwoLinear(),
-            calib_ids,
-            tmp_path,
-            qnames=["l1", "l2", "lm_head"],
-        )
+        _resume(resume_dir, qnames=["l1", "l2", "lm_head"])
 
     assert "rebuild this directory" in str(exc_info.value)
 
 
-def test_resume_refuses_different_levers(tmp_path, monkeypatch):
-    _fake_render_env(monkeypatch)
-    calib_ids = torch.tensor([[0, 1]], dtype=torch.long)
-    _fill(_TinyTwoLinear(), calib_ids, tmp_path)
-
+def test_resume_refuses_different_levers(resume_dir):
     with pytest.raises(ValueError, match="levers") as exc_info:
-        _fill(
-            _TinyTwoLinear(),
-            calib_ids,
-            tmp_path,
-            levers={"gptq": True, "scale_sweep": False},
-        )
+        _resume(resume_dir, levers={"gptq": True, "scale_sweep": False})
 
     assert "rebuild this directory" in str(exc_info.value)
 
 
-def test_resume_refuses_different_calibration(tmp_path, monkeypatch):
-    _fake_render_env(monkeypatch)
-    _fill(_TinyTwoLinear(), torch.tensor([[0, 1]], dtype=torch.long), tmp_path)
-
+def test_resume_refuses_different_calibration(resume_dir):
     with pytest.raises(ValueError, match="calib_hash") as exc_info:
-        _fill(
-            _TinyTwoLinear(),
-            torch.tensor([[2, 3]], dtype=torch.long),
-            tmp_path,
-        )
+        _resume(resume_dir, ((2, 3),))
 
     assert "rebuild this directory" in str(exc_info.value)
 
@@ -265,14 +246,12 @@ def test_preguard_directory_warns_and_adopts_identity(
     assert ("l1", "NVFP4") in cache.weights
 
 
-def test_corrupt_sidecar_refuses_fail_closed(tmp_path, monkeypatch):
-    _fake_render_env(monkeypatch)
+def test_corrupt_sidecar_refuses_fail_closed(resume_dir):
     calib_ids = torch.tensor([[0, 1]], dtype=torch.long)
-    _fill(_TinyTwoLinear(), calib_ids, tmp_path)
-    _sidecar(tmp_path).write_text('{"schema": "bogus"')
+    _sidecar(resume_dir).write_text('{"schema": "bogus"')
 
     with pytest.raises(ValueError, match="rebuild this directory"):
-        _fill(_TinyTwoLinear(), calib_ids, tmp_path)
+        _fill(_TinyTwoLinear(), calib_ids, resume_dir)
 
 
 _V1_SIDECAR_KEYS = {
@@ -289,15 +268,11 @@ _V1_SIDECAR_KEYS = {
 }
 
 
-def test_legacy_v1_sidecar_without_admission_field_still_resumes(
-    tmp_path, monkeypatch
-):
+def test_legacy_v1_sidecar_without_admission_field_still_resumes(resume_dir):
     import prismaquant.production_weight_cache as pwc
 
-    _fake_render_env(monkeypatch)
     calib_ids = torch.tensor([[0, 1]], dtype=torch.long)
-    _fill(_TinyTwoLinear(), calib_ids, tmp_path)
-    raw = json.loads(_sidecar(tmp_path).read_text())
+    raw = json.loads(_sidecar(resume_dir).read_text())
     # Hand-built v1: exactly the ten pre-admission fields, spelled out as a
     # literal, with none of the new keys. The hook digest is recomputed
     # through the hash helper rather than copied, so the dict is not a
@@ -317,9 +292,9 @@ def test_legacy_v1_sidecar_without_admission_field_still_resumes(
     assert set(legacy) == _V1_SIDECAR_KEYS
     assert pwc.PRE_GUARD_ADMISSION_SIDECAR_KEY not in legacy
     pwc.validate_production_cache_render_identity(legacy)
-    _sidecar(tmp_path).write_text(json.dumps(legacy, indent=2, sort_keys=True))
+    _sidecar(resume_dir).write_text(json.dumps(legacy, indent=2, sort_keys=True))
 
-    second = _fill(_TinyTwoLinear(), calib_ids, tmp_path)
+    second = _fill(_TinyTwoLinear(), calib_ids, resume_dir)
 
     assert ("l1", "NVFP4") in second.weights
     assert ("l2", "NVFP4") in second.weights
@@ -459,18 +434,16 @@ def test_trust_admission_causes_no_false_mismatch(tmp_path, monkeypatch):
     assert _sidecar(tmp_path).read_bytes() == guarded_bytes
 
 
-def test_malformed_trust_admission_refuses_fail_closed(tmp_path, monkeypatch):
+def test_malformed_trust_admission_refuses_fail_closed(resume_dir):
     import prismaquant.production_weight_cache as pwc
 
-    _fake_render_env(monkeypatch)
     calib_ids = torch.tensor([[0, 1]], dtype=torch.long)
-    _fill(_TinyTwoLinear(), calib_ids, tmp_path)
-    raw = json.loads(_sidecar(tmp_path).read_text())
+    raw = json.loads(_sidecar(resume_dir).read_text())
     raw[pwc.PRE_GUARD_ADMISSION_SIDECAR_KEY] = {"admitted_on_trust": True}
-    _sidecar(tmp_path).write_text(json.dumps(raw, indent=2, sort_keys=True))
+    _sidecar(resume_dir).write_text(json.dumps(raw, indent=2, sort_keys=True))
 
     with pytest.raises(ValueError, match="rebuild this directory"):
-        _fill(_TinyTwoLinear(), calib_ids, tmp_path)
+        _fill(_TinyTwoLinear(), calib_ids, resume_dir)
 
 
 # ------------------- the resolved activation-scale policy (#227)

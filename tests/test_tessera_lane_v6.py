@@ -32,9 +32,6 @@ invented.
 """
 from tests.tessera_metadata_fixture import install_metadata
 
-from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
-
-import copy
 import hashlib
 import json
 
@@ -57,27 +54,28 @@ MOE_DECODE = "tessera_e4m3_k1_routed_moe_sm121_decode_resident"
 MOE_BATCH = "tessera_e4m3_k1_routed_moe_sm121_batch_resident"
 
 
-def _raw() -> tuple[dict, str]:
+@pytest.fixture(scope="module")
+def raw_contract():
     with as_file(contract.contract_path()) as path:
-        raw = path.read_bytes()
-    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+        return path.read_bytes()
+
+
+@pytest.fixture(scope="module")
+def quoted_contract(raw_contract):
+    """Keep the quoted v37 evidence in a snapshot of the installed contract."""
+    return (json.dumps(with_quoted_evidence(json.loads(raw_contract))),
+            hashlib.sha256(raw_contract).hexdigest())
 
 
 @pytest.fixture
-def payload():
-    """The installed table with the quoted v37 routed evidence spliced on.
-
-    Contract v38 re-minted the routed cells ``route_only`` (no KL, smoke
-    ``not_recorded``); the evidence grammar below is read on the evidence v37
-    published, quoted from outside the document (``tessera_withdrawn_v38``).
-    """
-    return with_quoted_evidence(_raw()[0])
+def payload(quoted_contract):
+    return json.loads(quoted_contract[0])
 
 
 @pytest.fixture
-def table(payload):
+def table(payload, quoted_contract):
     return lane._parse_table(payload["lane_eligibility"], payload["formats"],
-                             "", "", _raw()[1],
+                             "", "", quoted_contract[1],
                              native_extensions=payload["native_extensions"])
 
 
@@ -185,51 +183,41 @@ def test_the_cells_do_not_all_share_the_default_serve_image(payload):
 
 
 def test_a_runtime_block_missing_the_versions_is_refused(payload):
-    broken = copy.deepcopy(payload)
-    _cell(broken, MOE_DECODE)["runtime"].pop("vllm")
+    _cell(payload, MOE_DECODE)["runtime"].pop("vllm")
     with pytest.raises(lane.LaneEligibilityError, match="missing field"):
-        lane._parse_table(broken["lane_eligibility"], broken["formats"], "", "", "x",
-                          native_extensions=broken["native_extensions"])
+        _table_of(payload)
 
 
 def test_a_cell_with_no_evidence_block_is_refused(payload):
-    broken = copy.deepcopy(payload)
-    _cell(broken, MOE_DECODE).pop("evidence")
+    _cell(payload, MOE_DECODE).pop("evidence")
     with pytest.raises(lane.LaneEligibilityError, match="missing field"):
-        lane._parse_table(broken["lane_eligibility"], broken["formats"], "", "", "x",
-                          native_extensions=broken["native_extensions"])
+        _table_of(payload)
 
 
 def test_the_grade_is_derived_from_the_entries_never_read_as_written(payload):
-    broken = copy.deepcopy(payload)
-    _cell(broken, MOE_BATCH)["evidence"]["grade"] = "kl_full_vocab"
+    _cell(payload, MOE_BATCH)["evidence"]["grade"] = "kl_full_vocab"
     with pytest.raises(lane.LaneEligibilityError,
                        match="the grade is read off the entries"):
-        lane._parse_table(broken["lane_eligibility"], broken["formats"], "", "", "x",
-                          native_extensions=broken["native_extensions"])
+        _table_of(payload)
 
 
 def test_a_bound_scored_in_another_regime_is_another_cells_evidence(payload):
-    broken = copy.deepcopy(payload)
-    _cell(broken, MOE_BATCH)["evidence"]["kl"][0]["regime"] = "decode"
+    _cell(payload, MOE_BATCH)["evidence"]["kl"][0]["regime"] = "decode"
     with pytest.raises(lane.LaneEligibilityError,
                        match="is not the cell's regime"):
-        lane._parse_table(broken["lane_eligibility"], broken["formats"], "", "", "x",
-                          native_extensions=broken["native_extensions"])
+        _table_of(payload)
 
 
 def test_an_unknown_smoke_status_is_refused_never_read_as_passing(payload):
-    broken = copy.deepcopy(payload)
-    _cell(broken, MOE_DECODE)["evidence"]["smoke"]["status"] = "looked_fine"
+    _cell(payload, MOE_DECODE)["evidence"]["smoke"]["status"] = "looked_fine"
     with pytest.raises(lane.LaneEligibilityError, match="smoke.status must be one of"):
-        lane._parse_table(broken["lane_eligibility"], broken["formats"], "", "", "x",
-                          native_extensions=broken["native_extensions"])
+        _table_of(payload)
 
 
 # ---------------------------------------------------------------------------
 # The gate
 # ---------------------------------------------------------------------------
-def test_the_installed_table_admits_every_cell_on_its_own_recorded_smoke(table):
+def test_the_installed_table_admits_every_cell_on_its_own_recorded_smoke(table, raw_contract):
     """v21: the routed-MoE smoke reads ``recorded`` and nothing is refused."""
     for cell in table.cells:
         assert cell.evidence.smoke_status == lane.EVIDENCE_SMOKE_RECORDED or \
@@ -241,7 +229,7 @@ def test_the_installed_table_admits_every_cell_on_its_own_recorded_smoke(table):
         assert moe.evidence.smoke_receipt == (
             "docs/measurements/moe-smoke-recorded-2026-09-05.md")
     # the recorded smoke above is the quoted v37 evidence; v38 ships none.
-    assert set(shipped_routed_smoke_statuses(_raw()[0]).values()) == {"not_recorded"}
+    assert set(shipped_routed_smoke_statuses(json.loads(raw_contract)).values()) == {"not_recorded"}
 
 
 def test_the_routed_moe_cells_were_refused_on_the_smoke_v17_through_v20_published(payload):
@@ -337,15 +325,14 @@ def test_the_development_menu_reads_the_same_predicate(payload):
 
 
 def test_the_renderer_names_the_evidence_when_it_refuses(payload, table, monkeypatch):
-    formats = {row["family"]: row for row in payload["formats"]}
-
     install_metadata(monkeypatch, payload)
     verdict = render.tessera_lane_admission(
         NAME, serving_context=_moe_context(payload))
     admitted, reason = verdict.admitted, verdict.reason
     assert admitted, reason
-    historical = _table_of(_with_repetitive_smoke(payload))
-    install_metadata(monkeypatch, _with_repetitive_smoke(payload))
+    historical = _with_repetitive_smoke(payload)
+    _table_of(historical)
+    install_metadata(monkeypatch, historical)
     verdict = render.tessera_lane_admission(
         NAME, serving_context=_moe_context(payload))
     admitted, reason = verdict.admitted, verdict.reason

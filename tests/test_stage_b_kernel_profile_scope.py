@@ -11,6 +11,10 @@ These tests drive the real layer quantum over the spill suite's fixture, with
 """
 from __future__ import annotations
 
+import io
+import subprocess
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -57,8 +61,19 @@ def sessions(monkeypatch):
 def _run(campaign, monkeypatch, tmp_path, *, spill):
     _clear_output(campaign, 0)
     kwargs = dict(spill_root=_spill_root(tmp_path), ceiling=1 << 30) if spill else {}
-    payload, run = _quantum(campaign, monkeypatch, layer=0, **kwargs)
+    popen = subprocess.Popen
+    power_process = Mock(stdout=io.StringIO("40\n"), poll=Mock(return_value=None))
+
+    def launch(args, *positional, **keywords):
+        if args[0] == "nvidia-smi":
+            return power_process
+        return popen(args, *positional, **keywords)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", launch)
+        payload, run = _quantum(campaign, patch, layer=0, **kwargs)
     assert payload is not None, _chain(run.error)
+    power_process.terminate.assert_called_once()
     return run.counters_block
 
 
@@ -104,7 +119,7 @@ def test_a_chain_sum_that_was_not_measured_stays_none():
                                   windows=[])
     counters = core.QuantumCounters(quantum_id="layer-000", identity_sha256="0" * 64,
                                     chunks=[{"name": "c", "start_bytes": 0, "end_bytes": 1}],
-                                    frontier=frontier)
+                                  frontier=frontier, sampler=core.GpuPowerSampler())
     counters.chain_step(layers=1, backwards=1, wall_s=1.0, kernel_active_s=None)
     counters.chain_step(layers=1, backwards=1, wall_s=1.0, kernel_active_s=2.0)
     block = counters.finish(units_done=0, units_total=0)

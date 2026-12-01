@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
-from pathlib import Path
 import pickle
 
 import pytest
@@ -12,8 +10,8 @@ import torch
 
 from prismaquant.joint_retained_window_plan import EXECUTION_SCHEMA, RetainedWindowBudget
 from prismaquant.production_weight_cache import ProductionWeightCache
-from test_joint_operator_windows import policy as operator_policy
-from test_layer_major_boundary_capture import policy as boundary_policy
+from prepared_input_fixtures import _execution
+from tools import derive_retained_window_budget as tool
 
 
 UNIT = "model.layers.0.q_proj"
@@ -22,12 +20,6 @@ MIB = 1024**2
 
 
 def test_budget_derivation_refuses_to_replace_its_input_plan(tmp_path):
-    repository = Path(__file__).resolve().parents[1]
-    spec = importlib.util.spec_from_file_location(
-        "budget_size_cache_audit", repository / "tools/derive_retained_window_budget.py",
-    )
-    tool = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(tool)
     plan = tmp_path / "plan.json"
     plan.write_bytes(b"input plan must survive")
     with pytest.raises(SystemExit) as error:
@@ -72,12 +64,7 @@ def _prepared(directory, dtype):
     "same_preparation", "different_preparation", "changed_render_file", "unrelated_prior_entry",
 ])
 def test_size_cache_does_not_change_current_preparation_derivation(tmp_path, case):
-    repository = Path(__file__).resolve().parents[1]
-    spec = importlib.util.spec_from_file_location(
-        "budget_size_cache_audit", repository / "tools/derive_retained_window_budget.py",
-    )
-    tool = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(tool)
+    policy = _execution()
     budget = RetainedWindowBudget(
         physical_limit_bytes=64*MIB, safety_margin_bytes=MIB,
         metadata_reserve_bytes=MIB, runtime_reserve_bytes=MIB,
@@ -94,10 +81,10 @@ def test_size_cache_does_not_change_current_preparation_derivation(tmp_path, cas
                 "schema": EXECUTION_SCHEMA, "budget": budget.as_dict(),
                 "source_reserve_bytes": MIB, "source_loading_reserve_bytes": MIB,
             },
-            "operator_windows": operator_policy(
-                max_statistics_bytes=MIB, max_candidate_bytes=MIB, prefetch_workers=1,
-            ),
-            "boundary_storage": boundary_policy(tmp_path / "boundaries"),
+            "operator_windows": policy["operator_windows"],
+            "boundary_storage": {**policy["boundary_storage"],
+                                 "directory": str(tmp_path / "boundaries"),
+                                 "max_resident_bytes": 1280, "max_artifact_bytes": 16*MIB},
         },
     })
     census = _write(tmp_path / "census.json", {

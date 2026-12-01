@@ -230,7 +230,9 @@ def test_oversized_replacement_never_reads_beyond_the_declared_record(tmp_path, 
               "units_done": 1, "units_total": 1,
               "counters": {"path": "/producer/counters.json", "sha256": "a" * 64, "bytes": 100}}
     completion = _completion(result, path, wire)
-    path.write_bytes(b"x" * (pilot.QUANTUM_RECORD_MAX_BYTES + 17))
+    with path.open("wb") as stream:
+        stream.write(b"x" * (len(wire) + 1))
+        stream.truncate(pilot.QUANTUM_RECORD_MAX_BYTES + 17)
     original_open = Path.open
     observed = []
 
@@ -256,7 +258,6 @@ def test_oversized_replacement_never_reads_beyond_the_declared_record(tmp_path, 
     def opened(self, *args, **kwargs):
         handle = original_open(self, *args, **kwargs)
         return TrackedRead(handle) if self == path and args and args[0] == "rb" else handle
-
 
     original_read_bytes = Path.read_bytes
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sys
 
 import numpy as np
@@ -30,10 +31,11 @@ def _write_unsealed_inputs(tmp_path, *, currency="wrong_currency", altered_ancho
              counts=np.asarray([7, 7, 11]), rates=np.asarray([832, 960, 1088]),
              values=values, wire_bytes=np.asarray([[832, 960, 1088]] * 3))
     npz = dataset / "sparse_rate_dataset.npz"
-    manifest = {"schema": audit.DATASET_SCHEMA, "currency": currency, "npz_sha256": _sha(npz)}
+    npz_sha = _sha(npz)
+    manifest = {"schema": audit.DATASET_SCHEMA, "currency": currency, "npz_sha256": npz_sha}
     (dataset / "manifest.json").write_text(json.dumps(manifest))
     plan = {"schema": audit.STUDY_SCHEMA, "stage": "development", "currency": currency,
-            "identity": {"dataset_npz_sha256": _sha(npz),
+            "identity": {"dataset_npz_sha256": npz_sha,
                          "dataset_manifest_sha256": _sha(dataset / "manifest.json")}}
     (study / "plan.json").write_text(json.dumps(plan))
     predictions = values.copy()
@@ -46,15 +48,27 @@ def _write_unsealed_inputs(tmp_path, *, currency="wrong_currency", altered_ancho
     return dataset, study
 
 
-def test_good_sealed_artifact_is_audited_with_its_measured_currency(tmp_path, monkeypatch):
-    dataset, study = _write_unsealed_inputs(tmp_path, currency=audit.CURRENCY, altered_anchor=False)
-    seal = tmp_path / "seal.json"
-    create_seal(dataset, study, seal)
-    out = tmp_path / "audit"
-    monkeypatch.setattr(sys, "argv", ["audit", "--dataset", str(dataset), "--study", str(study),
-                                        "--seal", str(seal), "--out", str(out)])
+@pytest.fixture(scope="module")
+def sealed_study(tmp_path_factory):
+    root = tmp_path_factory.mktemp("sealed-study")
+    dataset, study = _write_unsealed_inputs(root, currency=audit.CURRENCY, altered_anchor=False)
+    create_seal(dataset, study, root / "seal.json")
+    return root
+
+
+@pytest.fixture
+def audit_study(tmp_path, monkeypatch, sealed_study):
+    shutil.copytree(sealed_study, tmp_path, dirs_exist_ok=True)
+    monkeypatch.setattr(sys, "argv", [
+        "audit", "--dataset", str(tmp_path / "dataset"), "--study", str(tmp_path / "study"),
+        "--seal", str(tmp_path / "seal.json"), "--out", str(tmp_path / "audit"),
+    ])
+    return tmp_path
+
+
+def test_good_sealed_artifact_is_audited_with_its_measured_currency(audit_study):
     audit.main()
-    payload = json.loads((out / "allocation_audit.json").read_text())
+    payload = json.loads((audit_study / "audit/allocation_audit.json").read_text())
     assert payload["currency"] == audit.CURRENCY
     assert payload["objective_label"] == "scalar_output_mse_allocation_regret_proxy"
 
@@ -71,29 +85,21 @@ def test_study_seal_refuses_wrong_currency(tmp_path):
         create_seal(dataset, study, tmp_path / "seal.json")
 
 
-def test_audit_refuses_prediction_change_after_sealing(tmp_path, monkeypatch):
-    dataset, study = _write_unsealed_inputs(tmp_path, currency=audit.CURRENCY, altered_anchor=False)
-    seal = tmp_path / "seal.json"
-    create_seal(dataset, study, seal)
-    with np.load(study / "model.npz", allow_pickle=False) as archive:
+def test_audit_refuses_prediction_change_after_sealing(audit_study):
+    model = audit_study / "study/model.npz"
+    with np.load(model, allow_pickle=False) as archive:
         predictions, truth = archive["predictions"], archive["truth"]
     predictions[0, 0] *= 2
-    np.savez(study / "model.npz", predictions=predictions, truth=truth)
-    monkeypatch.setattr(sys, "argv", ["audit", "--dataset", str(dataset), "--study", str(study),
-                                        "--seal", str(seal), "--out", str(tmp_path / "audit")])
+    np.savez(model, predictions=predictions, truth=truth)
     with pytest.raises(audit.AllocationAuditError, match="seal study binding"):
         audit.main()
 
 
-def test_audit_refuses_stale_model_roster_after_sealing(tmp_path, monkeypatch):
-    dataset, study = _write_unsealed_inputs(tmp_path, currency=audit.CURRENCY, altered_anchor=False)
-    seal = tmp_path / "seal.json"
-    create_seal(dataset, study, seal)
-    report = json.loads((study / "report.json").read_text())
+def test_audit_refuses_stale_model_roster_after_sealing(audit_study):
+    path = audit_study / "study/report.json"
+    report = json.loads(path.read_text())
     report["models"].append({"model": "other", "anchors": [832, 1088]})
-    (study / "report.json").write_text(json.dumps(report))
-    monkeypatch.setattr(sys, "argv", ["audit", "--dataset", str(dataset), "--study", str(study),
-                                        "--seal", str(seal), "--out", str(tmp_path / "audit")])
+    path.write_text(json.dumps(report))
     with pytest.raises(audit.AllocationAuditError, match="study model artifact missing"):
         audit.main()
 

@@ -1,5 +1,6 @@
 import torch
 
+from prismaquant import render_score
 from prismaquant.render_score import (
     RenderMechanismSpec,
     gate_render_candidate,
@@ -89,7 +90,8 @@ def test_builtin_mechanism_order_uses_operation_semantics():
     )
 
 
-def test_plugin_mechanism_can_declare_phase_and_dependency():
+def test_plugin_mechanism_can_declare_phase_and_dependency(monkeypatch):
+    monkeypatch.setattr(render_score, "_REGISTRY", render_score._REGISTRY.copy())
     register_render_mechanism(RenderMechanismSpec(
         name="unit_test_post_scale_polish",
         operation="post_scale_polish",
@@ -110,5 +112,4 @@ def test_plugin_mechanism_can_declare_phase_and_dependency():
 
 
 def test_the_uncalled_render_helpers_stay_deleted():
-    from prismaquant import render_score
     assert not {"output_error_distribution_stats", "render_mechanism"} & set(vars(render_score))

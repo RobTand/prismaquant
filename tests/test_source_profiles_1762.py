@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import hashlib
 from importlib import metadata
-import importlib.util
+import io
 import json
 from pathlib import Path
+import shutil
 import sys
+import tarfile
 
 import pytest
 
 from prismaquant import digests, runtime_provenance, tessera_reader
-from test_runtime_provenance import relation_fixture, relation_load
+from prismaquant.measured_runtime_prices import RuntimePriceError, identity_sha256, parse_runtime_context
 
 V1 = 'prismaquant.source_tree.v1'
 V2 = 'prismaquant.source_tree.v2'
@@ -104,15 +106,14 @@ def test_gate_refuses_malformed_or_unrecognized_profiles(bad):
 
 
 def test_reader_reports_legacy_framing_and_dual_profiles(tmp_path):
-    from test_tessera_reader_namespace import package
-    declared = package(tmp_path)
-    root = Path(declared['path'])
-    # Do not share a process-global reader memo with the original namespace
-    # regression's byte-identical package at a different temporary path.
-    with (root / '__init__.py').open('a') as handle:
-        handle.write('# source-profile metadata regression\n')
+    root = tmp_path / 'tessera'
+    root.mkdir()
+    (root / '__init__.py').write_text('MARKER = "reader"\n# source-profile metadata regression\n')
+    (root / 'cached_unit.py').write_text('def verify_cached_unit(*args): return __name__, args\n')
+    (root / 'unit_artifact.py').write_text(
+        'def read_unit_artifact(*args, **kwargs): return __name__, args, kwargs\n')
     both = tessera_reader._source_tree_profiles(root)[0]
-    declared['source_sha256'] = both[V1]
+    declared = {'path': str(root), 'source_sha256': both[V1]}
     namespace = 'tessera_reader_' + both[V2]
     assert namespace not in sys.modules
     try:
@@ -134,6 +135,147 @@ def test_reader_reports_legacy_framing_and_dual_profiles(tmp_path):
                 sys.meta_path.remove(finder)
 
 
+class Evidence:
+    def __init__(self, root):
+        self.root = root
+
+    def raw(self, name, raw):
+        path = self.root / name
+        path.write_bytes(raw)
+        return {"path": name, "sha256": hashlib.sha256(raw).hexdigest()}
+
+    def put(self, name, value):
+        return self.raw(name, json.dumps(value, sort_keys=True).encode())
+
+    def get(self, reference):
+        return json.loads((self.root / reference["path"]).read_bytes())
+
+    def replace(self, reference, value):
+        reference.update(self.put(reference["path"], value))
+
+
+@pytest.fixture(scope="module")
+def relation_inputs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("source-profile-evidence")
+    evidence = Evidence(root)
+    context = {
+        "schema": "prismaquant.measured_runtime_context.v2",
+        "runtime_identity_kind": "prismaquant.runtime_provenance_relation.v1",
+        "serving_context": {"platform": "sm_121", "structure": "dense",
+            "residency": "resident", "runtime_image": "example.invalid/runtime@sha256:" + "a" * 64,
+            "execution_mode": "eager"},
+        "gpu_identity": "synthetic-gpu", "runtime_sha256": "b" * 64,
+        "source_sha256": "c" * 64, "calibration_sha256": "d" * 64,
+        "prompt_tokens": 512, "batch_size": 1, "tensor_parallel": 1,
+        "graph_mode": "eager", "operator_routes": {"layer": {"FP8": "synthetic"}},
+    }
+
+    manifest = evidence.put("image-manifest.json", {"schemaVersion": 2,
+        "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+        "config": {"digest": "sha256:" + "8" * 64}})
+    image = "example.invalid/runtime@sha256:" + manifest["sha256"]
+    context["serving_context"]["runtime_image"] = image
+    image_id = "sha256:" + "8" * 64
+    served_artifact = root / "served-artifact"
+    served_artifact.mkdir()
+    (served_artifact / "tessera_serving_manifest.json").write_text(json.dumps(
+        {"modules": {"synthetic-module": {"family": "TESSERA_BF16"}}}))
+    config = evidence.put("config.json", {"runtime_image": image, "engine_args": {}, "environment": {},
+        "artifact": {"path": str(served_artifact), "scope": "synthetic served artifact"}})
+    package_files = {name: {"sha256": hashlib.sha256(name.encode()).hexdigest(), "bytes": len(name)}
+                     for name in ("__init__.py", "cached_unit.py", "serving/runtime_contract.json")}
+    source_files = {name: name.encode() for name in package_files}
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, raw in dict(source_files, **{"_dev/example.py": b"synthetic development source"}).items():
+            info = tarfile.TarInfo("src/tessera/" + name)
+            info.size = len(raw)
+            archive.addfile(info, io.BytesIO(raw))
+    archive_ref = evidence.raw("plugin.tar", buffer.getvalue())
+    installed_digest = hashlib.sha256()
+    for name, raw in sorted(source_files.items()):
+        if name.endswith(".py"):
+            installed_digest.update(name.encode() + b"\0" + raw + b"\0")
+    installed_sha256 = installed_digest.hexdigest()
+    installation = {"registry_base": image, "launcher_declared_image_id": image_id, "core_manifest_sha256": "1" * 64,
+                    "core_files_unchanged": 42, "plugin_files": package_files, "plugin_source_commit": "2" * 40,
+                    "plugin_archive_sha256": archive_ref["sha256"], "plugin_entrypoints": {"tessera": "tessera.serving:register"}}
+    installer = evidence.put("installation.json", installation)
+    package = {"schema": "tessera.loaded_package_identity.v1", "package_path": "/installed/tessera",
+               "installer_evidence_sha256": installer["sha256"], "encoder_source_sha256": installed_sha256,
+               "package_files": package_files, "package_files_unchanged_from_installer": True,
+               "module_identity_errors": [], "loaded_tessera_modules": {
+                   name: {"file": "/installed/tessera/" + filename, "origin": "/installed/tessera/" + filename,
+                          "sha256": package_files[filename]["sha256"]}
+                   for name, filename in (("tessera", "__init__.py"), ("tessera.cached_unit", "cached_unit.py"))}}
+    post_package = evidence.put("package.json", package)
+    runs = {}
+    for name, scope in (("native", "native_operator"), ("engine", "full_engine")):
+        binary = evidence.raw(name + "-observer.so", (name + " observer bytes").encode())
+        source = evidence.raw(name + "-observer.cpp", b"synthetic collector source")
+        build = evidence.put(name + "-build.json", {"source_sha256": source["sha256"], "output_sha256": binary["sha256"]})
+        harness = evidence.raw(name + "-harness.py", b"synthetic harness source")
+        analysis = evidence.raw(name + "-analysis.py", b"synthetic analysis source")
+        loaded_path = "/measurement/" + name + "-observer.so"
+        base = {"schema": "tessera.native_dense_runtime.v1", "image": image,
+                "execution": {"mode": "resident", "execution_mode": "eager", "tensor_parallel": 1},
+                "gpu": {"uuid": "synthetic-gpu", "capability": [12, 1]},
+                "versions": {"torch": "synthetic"}, "arithmetic": {"tf32": False},
+                "source": {"tessera_package_sha256": installed_sha256,
+                           "runtime_contract_sha256": package_files["serving/runtime_contract.json"]["sha256"],
+                           "harness_sha256": harness["sha256"]},
+                "image_declaration": {"record": {"refused": False, "present": True, "gated": True,
+                    "pinned": image, "required": image, "reason": "pinned",
+                    "resolved_reference": image, "requested": image,
+                    "repo_digests": [image], "local_id": image_id, "selection": {"configuration_sha256": config["sha256"]}}},
+                "native_libraries": {"/usr/lib/libtorch.so": "5" * 64, loaded_path: binary["sha256"]}}
+        observer = {"library_sha256": binary["sha256"], "loaded_path": loaded_path, "analysis_source_sha256": analysis["sha256"]}
+        sources = {"harness_sha256": harness}
+        if scope == "native_operator":
+            base["resource_collector"] = observer
+            raw = base
+            sources["resource_analysis_source_sha256"] = analysis
+            audit = {"native_returncode": 0, "manifest_sha256": "1" * 64, "stock_files_unchanged": 42}
+        else:
+            raw = {"schema": "tessera.full_engine_runtime.v1", "base": base,
+                   "actual_execution": base["execution"], "configuration_sha256": config["sha256"],
+                   "loaded_package": package, "execution": {"engine_args": {}, "environment": {}},
+                   "source": {"full_engine_worker_sha256": harness["sha256"]},
+                   "instrumentation": {"resource_collector": observer}}
+            sources["full_engine_worker_sha256"] = harness
+            base["native_libraries"]["/usr/lib/engine-extra.so"] = "6" * 64
+            audit = {"core_audit_" + phase: {"manifest_sha256": "1" * 64, "unchanged_files": 42}
+                     for phase in ("before", "after")}
+        runs[name] = {"scope": scope, "runtime_field": None, "runtime": evidence.put(name + "-runtime.json", raw),
+                      "installation": dict(installer), "post_core": evidence.put(name + "-audit.json", audit),
+                      "post_package": dict(post_package),
+                      "instrumentation": {"artifacts": {}, "libraries": [{"role": "resource_collector", "loaded_path": loaded_path,
+                          "artifact": binary, "source": source, "build_receipt": build}], "python_sources": sources}}
+    relation = {"schema": "prismaquant.runtime_provenance_relation.v1", "configuration": config, "image_manifest": manifest, "runs": runs,
+                "package_source": {"archive": archive_ref, "prefix": "src/tessera", "excluded_files": ["_dev/example.py"]},
+                "full_engine_run_id": "engine", "production_dependencies": [{"native_run_id": "native",
+                    "native_path": "/usr/lib/libtorch.so", "full_engine_path": "/usr/lib/libtorch.so", "sha256": "5" * 64}],
+                "full_engine_extra_libraries": {"/usr/lib/engine-extra.so": {"sha256": "6" * 64, "scope": "full_engine"}}}
+    return root, json.dumps((relation, context))
+
+
+@pytest.fixture
+def relation_fixture(tmp_path, relation_inputs):
+    root, raw = relation_inputs
+    for file in root.iterdir():
+        if file.is_file():
+            shutil.copyfile(file, tmp_path / file.name)
+    relation, context = json.loads(raw)
+    return Evidence(tmp_path), relation, context
+
+
+def relation_load(fixture):
+    evidence, relation, context = fixture
+    context = dict(context, runtime_sha256=identity_sha256(relation))
+    return runtime_provenance.load_runtime_relation(
+        evidence.put("relation.json", relation), context=parse_runtime_context(context), root=evidence.root)
+
+
 def test_runtime_relation_preserves_record_and_reports_legacy(relation_fixture):
     _, record, _ = relation_fixture
     old = json.dumps(record, sort_keys=True)
@@ -144,7 +286,6 @@ def test_runtime_relation_preserves_record_and_reports_legacy(relation_fixture):
 
 
 def test_runtime_relation_v2_mismatch_is_not_a_legacy_pass(relation_fixture):
-    from prismaquant.measured_runtime_prices import RuntimePriceError
     evidence, record, _ = relation_fixture
     run = record['runs']['native']
     package = evidence.get(run['post_package'])
@@ -161,7 +302,6 @@ def test_runtime_relation_v2_mismatch_is_not_a_legacy_pass(relation_fixture):
 
 @pytest.mark.parametrize('kind', ['malformed_v2', 'unknown_profile', 'incoherent_v1'])
 def test_runtime_relation_refuses_bad_advertised_package_profiles(relation_fixture, kind):
-    from prismaquant.measured_runtime_prices import RuntimePriceError
     evidence, record, _ = relation_fixture
     ref = record['runs']['native']['post_package']
     package = evidence.get(ref)

@@ -32,10 +32,6 @@ KDA_GATE = (8192, 128)
 SMALL_128 = (64, 128)
 
 
-def _grid_name(spec) -> str:
-    return spec.base if spec.arity == 1 else f"{spec.base}x{spec.arity}"
-
-
 def test_the_census_menu_prices_the_kda_gate_shape():
     """The reproduction: PB d3f57e6c's call, which raised before the fix."""
     menu = expand_tessera_menu(KDA_GATE, mode=MENU_READABLE)
@@ -64,9 +60,8 @@ def test_the_breakdown_prices_what_the_exporter_writes_at_128_columns(
     rows, columns = SMALL_128
     spec.column_schedule(rung, columns, recipe=tessera_wire_recipe(family, rung))
     torch.manual_seed(11)
-    exported = encode_linear(
-        torch.randn(rows, columns), grid=grid_for_name(grid), q256=rung
-    ).exact_bytes
+    payload_grid = grid_for_name(grid)
+    exported = encode_linear(torch.randn(rows, columns), grid=payload_grid, q256=rung).exact_bytes
     breakdown = tessera_tensor_payload_breakdown(
         SMALL_128, family=family, body_rate_q256=rung
     )
@@ -75,7 +70,7 @@ def test_the_breakdown_prices_what_the_exporter_writes_at_128_columns(
             == exported), (family, rung)
     serving = tessera_tensor_payload_breakdown(
         SMALL_128, family=family, body_rate_q256=rung,
-        recipe=served_recipe(grid_for_name(grid), rung))
+        recipe=served_recipe(payload_grid, rung))
     assert unit_wire_bits(grid, rung, rows, columns) == 8 * serving["payload_bytes"]
 
 
@@ -88,14 +83,15 @@ def test_every_rung_at_the_kda_gate_shape_is_tesseras_price_or_tesseras_refusal(
     rows, columns = KDA_GATE
     priced = refused = 0
     for spec in menu_families():
-        grid = _grid_name(spec)
+        grid = spec.base if spec.arity == 1 else f"{spec.base}x{spec.arity}"
+        payload_grid = grid_for_name(grid)
         lo, hi = spec.mathematical_q256_bounds
         for rung in range(lo, hi + 1):
             legal, why = tessera_shape_legal(spec, rung, KDA_GATE)
             try:
                 breakdown = tessera_tensor_payload_breakdown(
                     KDA_GATE, family=spec.name, body_rate_q256=rung,
-                    recipe=served_recipe(grid_for_name(grid), rung)
+                    recipe=served_recipe(payload_grid, rung)
                 )
             except TesseraFormatError:
                 assert not legal, (spec.name, rung, "menu admits, accountant refuses")

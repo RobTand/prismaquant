@@ -209,12 +209,13 @@ def _slice_file(campaign, record) -> tuple[Path, dict]:
     return rel, json.loads(gzip.decompress(raw).decode())
 
 
-@pytest.fixture
-def staged(produced, campaign, tmp_path):
+@pytest.fixture(scope="module")
+def staged(produced, campaign, tmp_path_factory):
     """Materialize each persisted producer slice without a substitute readset."""
+    root = tmp_path_factory.mktemp('staged-chain')
     bindings = {}
     for record in produced['records']:
-        directory = tmp_path / record['quantum_id']
+        directory = root / record['quantum_id']
         directory.mkdir()
         path, manifest = _slice_file(campaign, record)
         files, ranges = {}, {}

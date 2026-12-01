@@ -14,10 +14,17 @@ from test_tessera_row_stream import (COLUMNS, LOAD_POLICY, OUTPUT_FEATURES,
                                      UNITS, stream_fixture)
 
 
-def _stream(monkeypatch, tmp_path, *, check=None):
-    _campaign, _argv, state = stream_fixture(monkeypatch, tmp_path)
+@pytest.fixture(scope="module")
+def capture(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PRISMAQUANT_DEV_MODE", "0")
+        _, _, state = stream_fixture(patch, tmp_path_factory.mktemp("startup-capture"))
+    return state
+
+
+def _stream(state, *, check=None):
     manifest = state["manifest"]
-    stream = RowStream(capture_path=manifest, expected_sha256=cc.sha256(manifest),
+    return RowStream(capture_path=manifest, expected_sha256=cc.sha256(manifest),
         expected_identity=state["canonical"], census=state["census"], names=UNITS,
         policy=LOAD_POLICY,
         weights={name: torch.ones(OUTPUT_FEATURES, COLUMNS, dtype=torch.bfloat16)
@@ -25,11 +32,10 @@ def _stream(monkeypatch, tmp_path, *, check=None):
         hessian_identity=state["calibration"],
         bind=lambda name, **kwargs: (None, {"weight": name}),
         threads=1, batch_size=1, device="cpu", memo_capacity=1, resource_check=check)
-    return stream, state
 
 
-def test_row_stream_refuses_partial_expected_receipts(monkeypatch, tmp_path):
-    stream, _ = _stream(monkeypatch, tmp_path)
+def test_row_stream_refuses_partial_expected_receipts(capture):
+    stream = _stream(capture)
     try:
         with pytest.raises(ValueError) as exc:
             stream.expect_identities({UNITS[0]: {"weight": {}, "scoring_rows": {}, "hessian": {}}})
@@ -38,7 +44,7 @@ def test_row_stream_refuses_partial_expected_receipts(monkeypatch, tmp_path):
         stream.close()
 
 
-def test_prime_starts_a_reserved_read_without_collecting_or_rereading(monkeypatch, tmp_path):
+def test_prime_starts_a_reserved_read_without_collecting_or_rereading(monkeypatch, capture):
     checks, reads = [], Counter()
     started = threading.Event()
     original = cc._verified_capture_entry
@@ -50,8 +56,7 @@ def test_prime_starts_a_reserved_read_without_collecting_or_rereading(monkeypatc
         return original(path, name, **kwargs)
 
     monkeypatch.setattr(cc, "_verified_capture_entry", verified)
-    stream, state = _stream(monkeypatch, tmp_path,
-                            check=lambda label, **kw: checks.append((label, kw.get("reserve_bytes", 0))))
+    stream = _stream(capture, check=lambda label, **kw: checks.append((label, kw.get("reserve_bytes", 0))))
     try:
         stream.prime([UNITS[0]])
         assert started.wait(5), "the first verified read still waits for admit"
@@ -64,19 +69,19 @@ def test_prime_starts_a_reserved_read_without_collecting_or_rereading(monkeypatc
         assert stream.stats["rereads"] == 0
         peak = stream.stats["peak_resident_units"]
         assert peak is not None and peak <= 2
-        census = state["census"]
+        census = capture["census"]
         assert isinstance(census, dict)
         assert stream.observed_counts() == census["counts"]
         execution = {}
-        cc.prefetch_capture(state["manifest"], expected_identity=state["canonical"],
-            census=state["census"], names=UNITS, device="cpu",
+        cc.prefetch_capture(capture["manifest"], expected_identity=capture["canonical"],
+            census=census, names=UNITS, device="cpu",
             verified_load_policy=LOAD_POLICY, load_execution=execution)
         assert stream.load_execution() == execution
     finally:
         stream.close()
 
 
-def test_prime_checks_the_memory_budget_before_any_submission(monkeypatch, tmp_path):
+def test_prime_checks_the_memory_budget_before_any_submission(monkeypatch, capture):
     reads = []
     monkeypatch.setattr(cc, "_verified_capture_entry", lambda *a, **k: reads.append(a))
 
@@ -84,7 +89,7 @@ def test_prime_checks_the_memory_budget_before_any_submission(monkeypatch, tmp_p
         assert kwargs["reserve_bytes"] > 0
         raise RuntimeError("test row memory budget refused")
 
-    stream, _ = _stream(monkeypatch, tmp_path, check=refuse)
+    stream = _stream(capture, check=refuse)
     try:
         with pytest.raises(RuntimeError, match="test row memory budget refused"):
             stream.prime([UNITS[0]])
@@ -93,8 +98,8 @@ def test_prime_checks_the_memory_budget_before_any_submission(monkeypatch, tmp_p
         stream.close()
 
 
-def test_prime_is_one_batch_and_must_match_the_first_plan(monkeypatch, tmp_path):
-    stream, _ = _stream(monkeypatch, tmp_path)
+def test_prime_is_one_batch_and_must_match_the_first_plan(capture):
+    stream = _stream(capture)
     try:
         with pytest.raises(ValueError, match="one batch"):
             stream.prime(UNITS[:2])
@@ -126,7 +131,7 @@ def test_a_new_head_starts_first_reads_before_run_identity(monkeypatch, tmp_path
     assert campaign.main(argv) == 0
 
 
-def test_first_admit_reserves_the_primed_promise_and_the_ahead_window(monkeypatch, tmp_path):
+def test_first_admit_reserves_the_primed_promise_and_the_ahead_window(monkeypatch, capture):
     started, release = threading.Event(), threading.Event()
     original = cc._verified_capture_entry
     checks = []
@@ -138,7 +143,7 @@ def test_first_admit_reserves_the_primed_promise_and_the_ahead_window(monkeypatc
         return original(path, name, **kwargs)
 
     monkeypatch.setattr(cc, "_verified_capture_entry", verified)
-    stream, _ = _stream(monkeypatch, tmp_path)
+    stream = _stream(capture)
 
     def check(label, **kwargs):
         if label == "before_row_stream_admit:0":

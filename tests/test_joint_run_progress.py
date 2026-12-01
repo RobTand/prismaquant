@@ -16,16 +16,10 @@ the writer called the helper:
   passed nothing", which is a window that never advances and never releases.
 """
 import json
-import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-
 from prismaquant import joint_run_progress as jrp
-
-REPO = Path(__file__).resolve().parents[1]
 
 
 class Clock:
@@ -316,16 +310,8 @@ def test_the_interval_must_be_finite_and_positive():
             jrp.interval_seconds({jrp.INTERVAL_ENV: bad})
 
 
-# -- submission and reporter phase agreement -------------------------------
-# The read-set builders' use of ``layer_phase_name`` is held where they are
-# built: tests/test_glm_joint_data_manifest_at_submit.py (run and export)
-# replaces the function and requires the declared phases to follow it.
-
-
-# -- the durable boundary ----------------------------------------------------
-
-def test_every_published_entry_file_moves_the_count(tmp_path):
-    """The hook is at publication, which is where a unit becomes durable."""
+@pytest.fixture
+def boundary_storage(tmp_path):
     torch = pytest.importorskip("torch")
     from prismaquant.streamed_boundary_artifacts import BOUNDARY_STORAGE_SCHEMA, StreamedBoundaryArtifacts
 
@@ -334,11 +320,17 @@ def test_every_published_entry_file_moves_the_count(tmp_path):
         "max_resident_bytes": 1 << 24, "max_auxiliary_bytes": 1 << 24,
         "max_artifact_bytes": 1 << 24, "prefetch_batches": 1})
     storage.bind({"source_model": "fixture"}, n_probes=1)
+    return storage, torch.zeros(4)
+
+
+def test_every_published_entry_file_moves_the_count(boundary_storage):
+    """The hook is at publication, which is where a unit becomes durable."""
+    storage, tensor = boundary_storage
     recorder, clock, progress = reporter(layers=3, partitions=2)
     storage.watch_progress(progress)
     for boundary in range(3):
         for batch in range(2):
-            storage.write(torch.zeros(4), batch_index=batch, boundary_index=boundary)
+            storage.write(tensor, batch_index=batch, boundary_index=boundary)
     assert storage.telemetry["written_entries"] == 6
     assert progress.units == 6
     assert progress.phase == "layer-2"
@@ -347,14 +339,7 @@ def test_every_published_entry_file_moves_the_count(tmp_path):
     assert recorder.records[-1] == ("layer-2", 6)
 
 
-def test_a_storage_with_no_reporter_behaves_exactly_as_before(tmp_path):
-    torch = pytest.importorskip("torch")
-    from prismaquant.streamed_boundary_artifacts import BOUNDARY_STORAGE_SCHEMA, StreamedBoundaryArtifacts
-
-    storage = StreamedBoundaryArtifacts({
-        "schema": BOUNDARY_STORAGE_SCHEMA, "directory": str(tmp_path / "exact"),
-        "max_resident_bytes": 1 << 24, "max_auxiliary_bytes": 1 << 24,
-        "max_artifact_bytes": 1 << 24, "prefetch_batches": 1})
-    storage.bind({"source_model": "fixture"}, n_probes=1)
-    storage.write(torch.zeros(4), batch_index=0, boundary_index=0)
+def test_a_storage_with_no_reporter_behaves_exactly_as_before(boundary_storage):
+    storage, tensor = boundary_storage
+    storage.write(tensor, batch_index=0, boundary_index=0)
     assert storage.telemetry["written_entries"] == 1

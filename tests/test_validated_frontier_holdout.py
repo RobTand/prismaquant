@@ -1,14 +1,21 @@
 """Selection excludes the checked fit prefix of the actual captured draw."""
 
-from prismaquant.calibration_data import CalibrationRequest, load_validation_calibration
-from prismaquant import calibration_data
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-import json
-from tests.test_calibration_draw_packing import PositionTokenizer
+from prismaquant import calibration_data
+from prismaquant.calibration_data import CalibrationRequest, load_validation_calibration
+
+
+class PositionTokenizer:
+    eos_token_id = 999
+
+    def __call__(self, text, **kwargs):
+        return SimpleNamespace(input_ids=torch.tensor([
+            [int(value) for value in text.split(",")]], dtype=torch.long))
 
 
 def _args(**kw):
@@ -19,14 +26,6 @@ def _args(**kw):
     )
     base.update(kw)
     return SimpleNamespace(**base)
-
-
-def _fake_loader(record):
-    def fake(tokenizer, source, n_samples, seqlen, *, calib_seed=42):
-        record.append({"n": n_samples, "seed": calib_seed})
-        # deterministic, prefix-stable: window i = [i*seqlen, ...)
-        return torch.arange(n_samples * seqlen).reshape(n_samples, seqlen)
-    return fake
 
 
 def test_skip_first_uses_the_actual_owned_fit_and_selection_windows(tmp_path):
@@ -48,7 +47,12 @@ def test_skip_first_uses_the_actual_owned_fit_and_selection_windows(tmp_path):
 
 def test_skip_first_threads_seed_and_repeats(monkeypatch):
     calls = []
-    monkeypatch.setattr(calibration_data, "load_calibration", _fake_loader(calls))
+
+    def fake_loader(tokenizer, source, n_samples, seqlen, *, calib_seed=42):
+        calls.append({"n": n_samples, "seed": calib_seed})
+        return torch.arange(n_samples * seqlen).reshape(n_samples, seqlen)
+
+    monkeypatch.setattr(calibration_data, "load_calibration", fake_loader)
     reps = load_validation_calibration(
         None, CalibrationRequest.from_namespace(_args(calib_repeats=3, calib_skip_first=2, calib_seed=7))).selection_repeats
     assert len(reps) == 3

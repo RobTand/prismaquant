@@ -46,32 +46,22 @@ def candidate(
     )
 
 
-def roster():
-    return [
-        candidate("c.boundary.0256", mandatory=True),
-        candidate("c.boundary.0512", mandatory=True),
-        candidate("c.interior.0300", interior=True),
-        candidate("c.spare.0310"),
-        candidate("c.spare.0320"),
-        candidate("c.spare.0330"),
-        candidate("c.a16.0340", route="a16w4"),
-        candidate("c.a16.0350", route="a16w4"),
-    ]
+ROSTER = (
+    candidate("c.boundary.0256", mandatory=True),
+    candidate("c.boundary.0512", mandatory=True),
+    candidate("c.interior.0300", interior=True),
+    candidate("c.spare.0310"),
+    candidate("c.spare.0320"),
+    candidate("c.spare.0330"),
+    candidate("c.a16.0340", route="a16w4"),
+    candidate("c.a16.0350", route="a16w4"),
+)
+CAPS = ScreenCaps(max_retained_candidates=16, max_composite_options=32, max_tasks_per_phase=64)
 
 
-def apply(entries=None, **overrides):
-    kwargs = {
-        "caps": ScreenCaps(
-            max_retained_candidates=16,
-            max_composite_options=32,
-            max_tasks_per_phase=64,
-        ),
-        "source_sha256": SOURCE,
-        "audit_count": 2,
-        "decision_id": "screen.pilot.01",
-    }
-    kwargs.update(overrides)
-    return apply_coverage_first_v1(roster() if entries is None else entries, **kwargs)
+def apply(entries=ROSTER, **overrides):
+    arguments = dict(caps=CAPS, source_sha256=SOURCE, audit_count=2, decision_id="screen.pilot.01")
+    return apply_coverage_first_v1(entries, **(arguments | overrides))
 
 
 def test_the_module_imports_no_rng():
@@ -116,7 +106,7 @@ def test_each_route_class_keeps_a_representative():
 def test_every_candidate_gets_exactly_one_disposition():
     result = apply()
     ids = [entry["candidate_id"] for entry in result.decision["dispositions"]]
-    assert sorted(ids) == sorted(c.candidate_id for c in roster())
+    assert sorted(ids) == sorted(c.candidate_id for c in ROSTER)
     assert len(ids) == len(set(ids))
 
 
@@ -135,13 +125,13 @@ def test_the_decision_is_reproducible_from_the_same_inputs():
 
 def test_input_order_does_not_change_the_ledger():
     forward = apply()
-    backward = apply(list(reversed(roster())))
+    backward = apply(list(reversed(ROSTER)))
     assert forward.identity_sha256() == backward.identity_sha256()
     assert forward.audit == backward.audit
 
 
 def test_a_missing_uncertainty_refuses_rather_than_writing_zero():
-    entries = roster()
+    entries = list(ROSTER)
     entries[3] = candidate("c.spare.0310", uncertainty=None)
     with pytest.raises(ScreenError, match="Unknown uncertainty is not zero"):
         apply(entries)
@@ -205,13 +195,13 @@ def test_a_tasks_per_phase_overflow_refuses():
 
 def test_a_dominance_screen_refuses_while_a_runtime_price_is_unknown():
     with pytest.raises(ScreenError, match="An unmeasured route is not a slow route"):
-        refuse_dominance_screen(roster())
+        refuse_dominance_screen(ROSTER)
 
 
 def test_a_dominance_screen_is_allowed_once_every_runtime_price_exists():
     priced = [
         candidate(c.candidate_id, route=c.route_class, runtime_known=True)
-        for c in roster()
+        for c in ROSTER
     ]
     refuse_dominance_screen(priced)
 
@@ -235,7 +225,7 @@ def test_the_audit_draw_is_stable_across_seeds_only_by_declaration():
 
 
 def test_a_duplicate_candidate_id_refuses():
-    entries = roster() + [candidate("c.spare.0310")]
+    entries = (*ROSTER, candidate("c.spare.0310"))
     with pytest.raises(ScreenError, match="duplicate candidate id"):
         apply(entries)
 

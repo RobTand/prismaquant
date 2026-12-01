@@ -20,8 +20,7 @@ def test_core_uses_context_owner_without_invented_model_path(material, monkeypat
     from test_stage_a_selected_row_diagnostic import _execution_one
     from test_stage_a_chain_resume import _run
     import torch
-    owner = _owner(material)
-    try:
+    with _owner(material) as owner:
         def runner_factory():
             runner = _dense_runner()
             runner.device = torch.device("cuda")
@@ -33,14 +32,11 @@ def test_core_uses_context_owner_without_invented_model_path(material, monkeypat
             _run(root, monkeypatch, execution=execution, runner_factory=runner_factory,
                  selected_row_diagnostic=_spec(draw(), execution))
         assert not root.exists()
-    finally:
-        owner.close()
 
 
 def test_actual_original_owner_still_refuses_cuda_before_reads(material, monkeypatch):
     from prismaquant import gpu_guard
-    owner = _owner(material)
-    try:
+    with _owner(material) as owner:
         monkeypatch.setattr(gpu_guard, "require_cuda_hot_path",
                             lambda *a: pytest.fail("CUDA path reached before source device refusal"))
         with pytest.raises(stage_a.AdjointIdentityRefused, match="GPU loads/transfers are not qualified"):
@@ -50,21 +46,17 @@ def test_actual_original_owner_still_refuses_cuda_before_reads(material, monkeyp
                 source_authentication=owner,
                 selected_row_diagnostic=_spec(draw(), {"seed_base": 7000}))
         assert not (material["tmp"] / "uncreated").exists()
-    finally:
-        owner.close()
 
 
 def test_enclosing_api_threads_same_owner_and_owned_profile(material, monkeypatch):
     """Only wiring is tested: CUDA admission/backend/model calls are CPU stubs."""
     from prismaquant import cost_streaming, layer_streaming, model_profiles, tessera_joint_aura
-    owner = _owner(material)
-    try:
+    with _owner(material) as owner:
         campaign = _campaign(material["tmp"] / "campaign", implementation=ONE)
         root = material["tmp"] / "diagnostic"
         config = _config(campaign, root)
         config["model"] = str(owner.root)
-        config["execution"]["n_probes"] = 1
-        config["execution"]["probe_microbatch"] = 1
+        config["execution"].update(n_probes=1, probe_microbatch=1)
         _entry(monkeypatch, implementation=ONE, walk=False, generation=1030)
         observed = []
         # Explicit test-local device gate override; no actual CUDA load or qualification.
@@ -101,8 +93,6 @@ def test_enclosing_api_threads_same_owner_and_owned_profile(material, monkeypatc
         import json
         receipt = json.loads((adjoint_space(root) / RECEIPT_NAME).read_text())
         assert receipt["original_source_material"] == result["original_source_material"]
-    finally:
-        owner.close()
 
 
 @pytest.mark.parametrize('cache', ['source_identity_cache', 'source_digest_cache'])
