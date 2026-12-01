@@ -804,9 +804,8 @@ def test_native_tcq_only_admits_the_measured_wire_and_cell(native_tcq, kind, row
     assert not bound.admits("attested")
     assert not bound.measured_allowable
     assert "differs from the served wire" in bound.detail
-    served_structure = "routed_moe" if kind == "routed" else kind
     served_scope = native_tcq.scope_for_unit(
-        name, unit="u", shape=(rows, 4096), structure=served_structure, m=1, routing=routing)
+        name, unit="u", shape=(rows, 4096), structure=kind, m=1, routing=routing)
     assert served_scope["recipe"]["body"] == "window"
     perturbations = [
         (768, {}, "unlisted rung; performance_admission_not_established"),
@@ -818,7 +817,7 @@ def test_native_tcq_only_admits_the_measured_wire_and_cell(native_tcq, kind, row
         (896, {"columns": None}, "unmeasured_shape_or_M_scope"),
         (896, {"m": 16}, "missing_actual_measurement"),
     ]
-    if kind == "routed":
+    if kind == "routed_moe":
         perturbations.append((896, {"routing": None}, "unmeasured_shape_or_M_scope"))
     for rung, changes, expected in perturbations:
         changed = {**scope, **changes}
