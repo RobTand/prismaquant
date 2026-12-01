@@ -29,7 +29,7 @@ TOKEN_SCOPE = "hashlib:prismaquant/tessera_hessian.py::token_ids_sha256"
 # Canonical JSON identity after the token route, native migration, and sealed
 # buffer digest consolidation. Retained byte-contract goldens stay fixed.
 # #3457 drops three same-name helper entries of its deleted modules.
-TOKEN_ONLY_BASELINE_SHA256 = "04089e68f53b4618436f95e2d0d8f6091cdf7079b31b577dc920356ec62f0b5d"
+TOKEN_ONLY_BASELINE_SHA256 = "071b2020039bd652ccb9a46bb5f4f52b4ea3a84306c2abad796633ddb1d7d03c"
 # Supplied main 6d8288ad had 277 primitive scopes. The migration removed
 # retired PB tooling in 8c336f2e3, 728a6e8fd, a4cf01ccc, adaf3d9f6,
 # 989eaa5fc and cb07374d5. 3ffa08ae7 consolidated SealedBuffer.seal;
@@ -165,10 +165,11 @@ def test_token_route_removes_only_enumerated_main_baseline_scopes():
     canonical_main = json.dumps(main_sites, separators=(',', ':')).encode()
     assert hashlib.sha256(canonical_main).hexdigest() == MAIN_SCOPES_SHA256
     assert len(main_sites) == len(set(main_sites)) == 241
-    removals = {TOKEN_SCOPE, *MIGRATION_REMOVED_SCOPES}
+    package_scope, = (site for site in main_sites if site.endswith("/generate_transition_rewrites.py::_package_digest"))
+    removals = {TOKEN_SCOPE, package_scope, *MIGRATION_REMOVED_SCOPES}
     assert removals <= set(main_sites)
     assert set(baseline['primitive_digest_sites']) == set(main_sites) - removals
-    assert len(baseline['primitive_digest_sites']) == 213
+    assert len(baseline['primitive_digest_sites']) == 212
     canonical = json.dumps(baseline, sort_keys=True, separators=(",", ":")).encode()
     assert hashlib.sha256(canonical).hexdigest() == TOKEN_ONLY_BASELINE_SHA256, (
         "regenerate the reviewed native baseline after classifying source removals; "

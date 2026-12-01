@@ -1,5 +1,8 @@
 {
 "hashlib:tools\/generate_transition_rewrites.py::_package_digest@40:13": {
+  "empty_map": {"entries": [], "outcome": {"returned": "'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'"}, "frame_hex": ""},
+  "one_record_with_nuls": {"entries": [["a", [120, 0, 98, 0, 121]]], "outcome": {"returned": "'e817278ecfc2ccb3326cc5e5e5bb25cc4c726ab6ac4c66bf05b55a64c0ffcd36'"}, "frame_hex": "000000016100000000000000057800620079"},
+  "two_records": {"entries": [["a", [120]], ["b", [121]]], "outcome": {"returned": "'bd7ae9a9949344483a8b1c2bf794dbd7c2449b53af3908d954e6142a1ea89a0a'"}, "frame_hex": "00000001610000000000000001780000000162000000000000000179"},
   "unicode": {"entries": [["a/\u00e9", [0, 255]], ["a.\u96ea", [1, 2]]], "outcome": {"returned": "'7d4fdfd51f7238f9052504a4824718185b92a4340e5b8af1c6dfb4aa1d20b6bb'"}, "frame_hex": "00000004612fc3a9000000000000000200ff00000005612ee99baa00000000000000020102"},
   "short_payload": {"entries": [["a/\u00e9", [0, 255]], ["a.\u96ea", [1]]], "outcome": {"returned": "'752e5929a57e27a019ff1089860792e5a54d4e23f6b7c42ea98cefe698360bd2'"}, "frame_hex": "00000004612fc3a9000000000000000200ff00000005612ee99baa000000000000000101"},
   "omitted_tail": {"entries": [["a/\u00e9", [0, 255]]], "outcome": {"returned": "'3457a5036530090060baaff18b39a085d3638fd3c3d91c819e3be771dafa3cf7'"}, "frame_hex": "00000004612fc3a9000000000000000200ff"},
@@ -7,6 +10,7 @@
   "surrogate_name": {"entries": [["\ud800", [0]]], "outcome": {"raised": "builtins.UnicodeEncodeError", "text": "'utf-8' codec can't encode character '\\ud800' in position 0: surrogates not allowed", "cause": null}},
   "text_payload": {"entries": [["a", "text"]], "outcome": {"raised": "builtins.TypeError", "text": "Strings must be encoded before hashing", "cause": null}}
 },
+"transition_rewrites_cli": {"stdout": "# BEGIN GENERATED REWRITES\n_SOURCE_REWRITES = {'a.py': [('two\\n', 'TWO\\n')]}\n# END GENERATED REWRITES\n", "stderr": "# sealed package sha256 f5f9a8a75a78ab06fde1e0c22ee0fd388e6fe41d5e983c54e641effafd0278fa\n# 1 rewritten files, 1 hunks, 1 new files\n"},
 "test_bytes_digest_site[ascii]#0": {"returned": "'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'"},
 "test_bytes_digest_site[ascii]#1": {"returned": "'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'"},
 "test_bytes_digest_site[ascii]#2": {"returned": "'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'"},
