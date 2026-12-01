@@ -1059,7 +1059,11 @@ def assignment_artifact_bytes(
     account = AssignmentByteAccount()
     canonical_memo: dict[str, str] = {}
     specs: dict[str, fr.FormatSpec] = {}
+    # Memoize per-(format, shape) and Tessera per-(format, shape, structure)
+    # base pricing across tens of thousands of MoE Linears (#1623); Tessera
+    # adds only the O(1) logical unit_id text-length delta per member.
     bytes_memo: dict[tuple[str, tuple[int, ...]], int] = {}
+    tessera_base_memo: dict[tuple[str, tuple[int, ...], str | None], tuple[int, int]] = {}
 
     def _canonical(fmt: str) -> str:
         if not canonicalize:
@@ -1089,7 +1093,16 @@ def assignment_artifact_bytes(
             specs[name] = fr.get_format(name)
         spec = specs[name]
         tensor = entry.get("_tessera_tensor_name", qname)
-        if getattr(spec.bits_for_shape_fn, "unit_bytes", None):
+        base_pricing = getattr(spec.bits_for_shape_fn, "base_unit_pricing", None)
+        if base_pricing is not None:
+            structure = unit_wire_structure(entry, name, serving=serving)
+            tkey = (name, shape, structure)
+            if tkey not in tessera_base_memo:
+                tessera_base_memo[tkey] = base_pricing(shape, structure)
+            base_bytes, placeholder_len = tessera_base_memo[tkey]
+            payload = spec.bits_for_shape_fn.unit_bytes_from_base(
+                shape, tensor, base_bytes, placeholder_len)
+        elif getattr(spec.bits_for_shape_fn, "unit_bytes", None):
             structure = unit_wire_structure(entry, name, serving=serving)
             payload = _unit_payload_bytes(spec, shape, tensor, structure)
         else:

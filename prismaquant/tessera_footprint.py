@@ -635,6 +635,16 @@ def _exact_bits_for_shape(
     return Fraction(int(payload["total_bytes"]) * 8)
 
 
+@lru_cache(maxsize=256)
+def _canonical_text_encoded_len(utf8_len: int) -> int:
+    """Encoded byte length of a ``Writer.text`` field of ``utf8_len`` UTF-8 bytes."""
+    return len(_CanonicalWriter().text("a" * utf8_len).bytes)
+
+
+def _unit_id_delta_bytes(unit_id: str, placeholder_encoded_len: int) -> int:
+    return _canonical_text_encoded_len(len(unit_id.encode("utf-8"))) - placeholder_encoded_len
+
+
 def tessera_exact_bits_for_shape(
     family: "str | TesseraFamily",
     body_rate_q256: int,
@@ -694,20 +704,20 @@ def tessera_exact_bits_for_shape(
     rows, columns = dims[-2], dims[-1]
     wire = (tessera_served_wire_recipe(spec, body_rate_q256, structure=structure)
             if recipe is None else recipe)
-    if unit_id is not None and len(dims) == 3:
-        return sum(tessera_exact_bits_for_shape(
-            spec, body_rate_q256, matrix, recipe=wire, unit_id=name)
-            for name, matrix in _logical_units(unit_id, dims))
     bits = _exact_bits_for_shape(
         spec.name, int(body_rate_q256), rows, columns, wire,
     )
-    if unit_id is not None:
-        # BranchIdentity writes this field once with Writer.text. Keep the
-        # layout cache shared by all names with the same recipe and shape.
-        placeholder = spec.format_name(body_rate_q256, recipe=wire)
-        bits += 8 * (len(_CanonicalWriter().text(unit_id).bytes)
-                     - len(_CanonicalWriter().text(placeholder).bytes))
-    return experts * bits
+    if unit_id is None:
+        return experts * bits
+    # BranchIdentity writes unit_id once with Writer.text. Keep the layout cache
+    # shared across all units with the same (recipe, shape) and add only each
+    # logical unit's encoded text-length delta.
+    placeholder = spec.format_name(body_rate_q256, recipe=wire)
+    placeholder_len = _canonical_text_encoded_len(len(placeholder.encode("utf-8")))
+    return sum(
+        bits + 8 * _unit_id_delta_bytes(name, placeholder_len)
+        for name, _ in _logical_units(unit_id, dims)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -730,13 +740,56 @@ class TesseraShapeRate:
             self.family, self.body_rate_q256, shape, recipe=self.recipe,
         )
 
+    def _resolved_wire(self, structure):
+        # Pricing runs before per-unit admission masking in build_candidates;
+        # keep unattested structures non-fatal here (matching tessera_render)
+        # so admission masks that rung per unit instead of aborting the run.
+        if structure is None:
+            return self.recipe
+        return tessera_served_wire_recipe(
+            self.family, self.body_rate_q256, structure=structure,
+            refuse_unattested=False)
+
+    def base_unit_pricing(self, shape: Sequence[int], structure) -> tuple[int, int]:
+        """Per-matrix base bytes and placeholder text length for (shape, structure)."""
+        dims = tuple(int(d) for d in shape)
+        if len(dims) not in (2, 3):
+            raise TesseraFormatError(
+                f"{self.family}: an exact Tessera size needs a 2-D Linear weight or "
+                f"a 3-D (experts, out, in) stack of them, got shape {dims}"
+            )
+        if len(dims) == 3 and dims[0] <= 0:
+            raise TesseraFormatError(
+                f"{self.family}: a packed stack needs at least one expert, got "
+                f"shape {dims}"
+            )
+        wire = self._resolved_wire(structure)
+        spec = get_tessera_family(self.family)
+        bits = _exact_bits_for_shape(
+            spec.name, int(self.body_rate_q256), dims[-2], dims[-1], wire,
+        )
+        base_bytes = (int(bits) + 7) // 8
+        placeholder = spec.format_name(self.body_rate_q256, recipe=wire)
+        placeholder_len = _canonical_text_encoded_len(len(placeholder.encode("utf-8")))
+        return base_bytes, placeholder_len
+
+    def unit_bytes_from_base(
+        self,
+        shape: Sequence[int],
+        tensor_name: str,
+        base_bytes: int,
+        placeholder_len: int,
+    ) -> int:
+        """Price a unit from memoised ``base_unit_pricing`` plus its logical ID delta."""
+        return sum(
+            base_bytes + _unit_id_delta_bytes(name, placeholder_len)
+            for name, _ in _logical_units(tensor_name, shape)
+        )
+
     def unit_bytes(self, shape, tensor_name, structure):
         """Price each logical exporter unit on its selected wire."""
-        wire = (self.recipe if structure is None else tessera_served_wire_recipe(
-            self.family, self.body_rate_q256, structure=structure))
-        return int(tessera_exact_bits_for_shape(
-            self.family, self.body_rate_q256, shape, recipe=wire,
-            unit_id=strip_weight_leaf(tensor_name) + ".weight")) // 8
+        base_bytes, placeholder_len = self.base_unit_pricing(shape, structure)
+        return self.unit_bytes_from_base(shape, tensor_name, base_bytes, placeholder_len)
 
     def input_scale_keys(self, tensor_name, shape, structure, dense_module):
         for name, _ in _logical_units(tensor_name, shape):
@@ -760,13 +813,12 @@ def _logical_units(tensor_name, shape):
         yield module + ".weight", shape
         return
     experts, rows, columns = shape
-    stack, _, role = module.rpartition(".")
-    roles = ("gate_proj", "up_proj") if role == "gate_up_proj" else (role,)
-    if experts < 1 or rows % len(roles):
+    if experts < 1:
         raise TesseraFormatError(f"{tensor_name}: invalid packed shape {shape}")
+    stack, sep, role = module.rpartition(".")
     for expert in range(experts):
-        for projection in roles:
-            yield f"{stack}.{expert}.{projection}.weight", (rows // len(roles), columns)
+        name = f"{stack}.{expert}.{role}.weight" if sep else f"{module}.{expert}.weight"
+        yield name, (rows, columns)
 
 
 def tessera_member_name_bytes(tensor_name: str, shape: Sequence[int]) -> int:

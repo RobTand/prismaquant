@@ -283,7 +283,13 @@ def input_scale_module(tensor, *, architecture=None, config=None, tensor_names=N
 
 
 def allocation_contexts(serving_target, stats, profile):
-    """Each unit's serving context under ``serving_target``, or ``None``."""
+    """Resolve each unit's serving context under ``serving_target``, or ``None``.
+
+    When contexts are resolved, stamps each ``stats[name]`` entry with
+    ``_tessera_tensor_name`` (source tensor ID), ``_tessera_wire_structure``,
+    and (for dense units) ``_tessera_scale_module`` so candidate pricing,
+    attribution, and assignment footprint accounting share one scope.
+    """
     from .tessera_serving_scope import context_by_unit_from_stats
 
     contexts = context_by_unit_from_stats(serving_target, stats, profile)
