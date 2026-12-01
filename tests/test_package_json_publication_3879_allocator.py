@@ -9,7 +9,7 @@ import torch
 from safetensors.torch import save_file
 
 from prismaquant import allocator
-from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_LAX, JsonProfile
+from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_LAX, JsonProfile, git_blob_sha1hex
 from prismaquant.serve_dispatch_table import SCHEMA
 
 _DIGESTS = (
@@ -212,3 +212,32 @@ def test_allocator_publication_profile_calls(case, monkeypatch):
         trace = [(compact, _DIGESTS[site]) if isinstance(site, int)
                  else (indent, _DIGESTS[expected[site]]) for site in _ORDER]
     assert calls == trace
+
+
+def test_allocator_current_census():
+    root = Path(__file__).resolve().parents[1]
+    census = json.loads((root / "docs/audits/digest_site_census_pq1301_2026-10-04.json").read_bytes())
+    assert "current_1301" in census
+    current = census["current_1301"]
+    source = "prismaquant/allocator.py"
+    owner = "prismaquant/digests.py"
+    sources = {source: (root / source).read_bytes(), owner: (root / owner).read_bytes()}
+    lines = sources[source].splitlines()
+    for recorded, historical in (("completed_calls", "calls"),
+                                 ("incomplete_supplemental_calls", "supplemental_calls")):
+        rows = current[recorded]
+        original = [row for row in census["refresh_2540"][historical] if row["file"] == source]
+        assert rows.keys() == {row["id"] for row in original}
+        previous = (0, 0)
+        for old in sorted(original, key=lambda item: item["line"]):
+            row = rows[old["id"]]
+            assert row["owner_route"] == old["owner"]["route"]
+            line, column = row["current_location"]
+            assert previous < (line, column)
+            previous = line, column
+            callee = row["owner_route"].removeprefix("prismaquant.digests.")
+            assert lines[line - 1][column:].startswith(f"{callee}(".encode())
+    for path, data in sources.items():
+        identity = current["source_blobs"][path]
+        assert identity["sha256"] == sha256(data).hexdigest()
+        assert identity["git_blob"] == git_blob_sha1hex(data)
