@@ -73,8 +73,9 @@ def _random_activations():
     return torch.randn(4, 512, dtype=torch.float32) * 3.1
 
 
-def test_registry_act_bits_declaration_matches_activation_callable():
+def test_registry_act_bits_declaration_matches_activation_callable(monkeypatch):
     """Check that each registered activation callable matches its declaration."""
+    monkeypatch.setenv("PRISMAQUANT_DISABLE_RTN_COMPILE", "0")
     x = _random_activations()
     for name, spec in sorted(fr.REGISTRY.items()):
         out = spec.activation_quantize_dequantize(x.clone())
@@ -86,6 +87,9 @@ def test_registry_act_bits_declaration_matches_activation_callable():
             assert not torch.equal(out, x), (
                 f"{name}: act_bits={spec.act_bits} declares activation "
                 "quantization, but the callable is the identity")
+        if name in {"MXFP4", "MXFP8_E5M2"}:
+            compiled = fr._make_rtn(spec.act_dtype_name, spec.act_group_size, mx_scale=True)
+            assert torch.equal(compiled(x.clone()), out), name
 
 
 def test_act_bits_16_is_a_passthrough_declaration(monkeypatch):
