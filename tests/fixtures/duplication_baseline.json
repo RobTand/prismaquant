@@ -61,7 +61,6 @@
   "hashlib:tools/duplication_inventory.py::_shingles",
   "hashlib:tools/exl3_grouped_down_replay.py::_hash",
   "hashlib:tools/full_kl_teacher_payload.py::tensor_descriptor",
-  "hashlib:tools/generate_transition_rewrites.py::_package_digest",
   "hashlib:tools/inspect_t4_binding.py::main",
   "hashlib:tools/joint_prepare_startup_probe.py::main",
   "hashlib:tools/measure_served_gold.py::_calibration_contract",

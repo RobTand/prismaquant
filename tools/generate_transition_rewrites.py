@@ -28,24 +28,22 @@ from __future__ import annotations
 
 import argparse
 import difflib
-import hashlib
 import pprint
+import runpy
 import subprocess
 import sys
 from pathlib import Path
 
+_DIGEST_SOURCE = Path(__file__).resolve().parents[1] / "prismaquant/digests.py"
+LengthFramedSourceSha256 = runpy.run_path(str(_DIGEST_SOURCE))["LengthFramedSourceSha256"]
+
 
 def _package_digest(files):
     """The complete-package hash every transition's ``source_proof`` computes."""
-    digest = hashlib.sha256()
-    # source_proof sorts Path objects component-wise, not POSIX strings:
-    # a/b.py precedes a.py. Preserve that order for directory and Git inputs.
+    digest = LengthFramedSourceSha256()
+    # source_proof sorts path components, so a/b.py precedes a.py.
     for name, payload in sorted(files.items(), key=lambda item: Path(item[0])):
-        encoded = name.encode()
-        digest.update(len(encoded).to_bytes(4, "big"))
-        digest.update(encoded)
-        digest.update(len(payload).to_bytes(8, "big"))
-        digest.update(payload)
+        digest.update(name, payload)
     return digest.hexdigest()
 
 
