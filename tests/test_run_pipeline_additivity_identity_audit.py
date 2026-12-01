@@ -6,6 +6,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -223,9 +224,15 @@ def test_bound_record_rejects_changed_inputs(tmp_path, drift):
     assert pipeline.assignment_kl_measurement(record, assignment, document, **kwargs) is None
 
 
+@pytest.fixture
+def validator_workspace():
+    with TemporaryDirectory(dir="/var/tmp") as directory:
+        yield Path(directory)
+
+
 @pytest.mark.parametrize("purpose", ["additivity", "selection", "held-out-selection",
                                      "changed-additivity", "many-additivity"])
-def test_additivity_request_runs_real_validator_intake(tmp_path, monkeypatch, capsys, purpose):
+def test_additivity_request_runs_real_validator_intake(validator_workspace, monkeypatch, capsys, purpose):
     import pickle
     import torch
     import transformers
@@ -236,6 +243,7 @@ def test_additivity_request_runs_real_validator_intake(tmp_path, monkeypatch, ca
     from prismaquant.streamed_model_identity import build_source_model_binding
     from tests.test_run_pipeline_consumed_positions_audit import Tokenizer
 
+    tmp_path = validator_workspace
     values, settings = measurement_environment(tmp_path)
     model_path = tmp_path / "model"
     model_path.mkdir()
