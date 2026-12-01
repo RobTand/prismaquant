@@ -273,7 +273,7 @@ def candidate_rung_admission(name, *, target_profile=None, serving_context=None,
 
 
 def unit_allowability_scope(fmt, unit, stats, serving_context, rung_allowability, *,
-                            m=None, tensor_parallel=1):
+                            m=None, tensor_parallel=1, research_spec=None):
     """Use the shared owner for body, auxiliary and final scope."""
     from .rung_allowability import owner_for_format
     owner = owner_for_format(rung_allowability, fmt)
@@ -281,9 +281,11 @@ def unit_allowability_scope(fmt, unit, stats, serving_context, rung_allowability
         return None
     structure = (stats.get("_allowability_structure", stats.get("unit_structure")) if serving_context is None
                  else serving_context.structure)
+    # A research candidate carries the same wire for admission, rendering and byte pricing.
+    wire = research_spec.bits_for_shape_fn.recipe if owner.scoped and research_spec is not None else None
     return owner.scope_for_unit(fmt, unit=unit, shape=_shape_from_stats(stats),
         structure=structure, m=m, tensor_parallel=tensor_parallel,
-        routing=stats.get("routing"))
+        routing=stats.get("routing"), wire=wire)
 
 
 def require_assignment_rung_allowability(assignment, *, target_profile,
@@ -1604,7 +1606,8 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
 
                 unit_scope = unit_allowability_scope(
                     spec.name, name, s, serving_context, rung_allowability,
-                    m=allowability_m, tensor_parallel=allowability_tensor_parallel)
+                    m=allowability_m, tensor_parallel=allowability_tensor_parallel,
+                    research_spec=None if production_allocation else spec)
                 if unit_scope is not None:
                     s.setdefault("_rung_allowability_scope_by_format", {})[spec.name] = unit_scope
                 cache_key = (spec.name, context_key,

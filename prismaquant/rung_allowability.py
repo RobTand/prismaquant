@@ -1,6 +1,6 @@
 """D41 index reader; the pure Tessera producer owns measurement admission.
 
-Allocation intersects that admission with the existing v11 allowable-rung rule.
+Allocation intersects producer admission with the published reader rule.
 Missing evidence waits; this input is not an identity seal or a serving claim.
 
 The v3 candidate join (PQ #2364) scopes admission to the unit priced: actual
@@ -431,7 +431,7 @@ class RungAllowability:
     source_path: str
     _table: dict = field(repr=False)
     _producer: object = field(repr=False)
-    _rule: Mapping = field(repr=False)
+    _rule: Mapping | range = field(repr=False)
     _rungs: frozenset[int] = field(repr=False)
     _refusals: dict = field(default_factory=dict, repr=False, compare=False)
     _cells: dict = field(default_factory=dict, repr=False, compare=False)
@@ -440,7 +440,7 @@ class RungAllowability:
 
     def scope_for_unit(self, format_name: str, *, unit: str, shape,
                        structure: str | None, m: int | None = None,
-                       tensor_parallel: int = 1, routing: str | None = None) -> dict | None:
+                       tensor_parallel: int = 1, routing: str | None = None, wire=None) -> dict | None:
         """Retain actual geometry and the independently observed activation build."""
         if self._table["schema"] != V3_SCHEMA:
             return None
@@ -466,12 +466,11 @@ class RungAllowability:
             local = tuple(int(value) for value in operator.split("x"))
         else:
             local = rank_local_member_shapes({unit: shape}, tensor_parallel=tensor_parallel)[unit]
-        wire = tessera_served_wire_recipe(family, rung, structure=structure,
-                                         refuse_unattested=False)
-        recipe = wire.to_config()
+        if wire is None:
+            wire = tessera_served_wire_recipe(family, rung, structure=structure, refuse_unattested=False)
         return {"kernel_kind": structure, "rows": local[0], "columns": local[1],
                 "m": m, "routing": routing,
-                "activation_contract": self.kernel_build["activation_contract"], "recipe": recipe}
+                "activation_contract": self.kernel_build["activation_contract"], "recipe": wire.to_config()}
 
     def refusal(self, rung: int, *, scope: Mapping | None = None) -> str:
         """The owning admission verdict for one rung, optionally scoped.
@@ -491,6 +490,14 @@ class RungAllowability:
 
     def _decide(self, rung: int, scope_key: tuple | None) -> str:
         call = {}
+        if isinstance(self._rule, range):
+            if (scope_key is None or None in scope_key[:4]
+                    or (_producer_kind(scope_key[0]) == "routed" and scope_key[4] is None)):
+                return "unmeasured_shape_or_M_scope"
+            if scope_key[5] is None:
+                return "unmeasured_activation_scope"
+            if scope_key[6] is None:
+                return "unmeasured_recipe_scope"
         if scope_key is not None:
             if self._table.get("schema") != V3_SCHEMA:
                 return "scoped_policy_requires_v3_table"
@@ -515,7 +522,10 @@ class RungAllowability:
             if rung not in self._rungs:
                 reason = "unlisted rung; " + reason
         else:
-            reason = "" if rung in self._rule else "excluded by the published allowable_rungs rule"
+            if rung in self._rule:
+                return ""
+            reason = ("outside the published reader rate grid" if isinstance(self._rule, range)
+                      else "excluded by the published allowable_rungs rule")
         return reason
 
     def _resolve_cells(self, scope_key: tuple) -> tuple:
@@ -687,6 +697,38 @@ def _selected_table(root, index, family, expected_kernel_build, producer):
     return version, path, table
 
 
+def _reader_rule(entry: Mapping, table: dict) -> Mapping | range:
+    family = entry["family"]
+    scope = table["scope"]
+    if "allowable_rungs" in entry:
+        rule = _allowable_rung_tables(entry, f"formats[{family}]")
+        if not rule:
+            raise RungAllowabilityError(f"{family}: existing v11 allowable_rungs rule required")
+        step = entry["allowable_rungs"]["step_q256"]
+        rungs = MappingProxyType(rule)
+    else:
+        if (family != "TESSERA_E2M1_K2" or entry.get("kind") != "tessera_wire"
+                or entry.get("grid") != "E2M1x2" or table["schema"] != V3_SCHEMA):
+            raise RungAllowabilityError(f"{family}: v11 allowable_rungs or a v3 native TCQ table required")
+        classes = [row["identity"] for row in table["geometry_classes"]]
+        if not classes or any(cell["decoder_kind"] != "native_tcq" or cell["recipe"].get("body") != "tcq"
+                              for cell in classes):
+            raise RungAllowabilityError(f"{family}: measured native TCQ geometry required for every class")
+        bounds, step = entry.get("reader_rate_range_q256"), entry.get("reader_rate_step_q256")
+        if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
+                or any(type(q) is not int for q in bounds) or bounds[0] < 1 or bounds[0] > bounds[1]
+                or type(step) is not int or step <= 0):
+            raise RungAllowabilityError(f"{family}: valid published reader rate grid required")
+        rungs = range(bounds[0], bounds[1] + 1, step)
+        if max(bounds[0], scope["rung_min"]) > min(bounds[1], scope["rung_max"]):
+            raise RungAllowabilityError("table is outside the published reader rate grid")
+        if (scope["rung_min"] - bounds[0]) % step:
+            raise RungAllowabilityError("table is off the published reader rate grid")
+    if scope["grid_step_q256"] != step:
+        raise RungAllowabilityError("table step differs from the published true q256 grid step")
+    return rungs
+
+
 def load_rung_allowability(root: str | Path, *, format_entry: Mapping,
                            expected_kernel_build: Mapping) -> RungAllowability:
     """Validate through the producer, then select the current version only.
@@ -709,11 +751,7 @@ def load_rung_allowability(root: str | Path, *, format_entry: Mapping,
                    if not callable(getattr(producer, name, None))]
         if missing:
             raise RungAllowabilityError(f"canonical v3 capabilities required: {', '.join(missing)}")
-    rule = _allowable_rung_tables(format_entry, f"formats[{family}]")
-    if not rule:
-        raise RungAllowabilityError(f"{family}: existing v11 allowable_rungs rule required")
-    if table["scope"]["grid_step_q256"] != format_entry["allowable_rungs"]["step_q256"]:
-        raise RungAllowabilityError("table step differs from the published true q256 grid step")
+    rule = _reader_rule(format_entry, table)
     current_index = read_allowability_json(index_path)
     producer.validate_index(current_index)
     if current_index != index:
@@ -727,6 +765,6 @@ def load_rung_allowability(root: str | Path, *, format_entry: Mapping,
         seal_check("D41 publication identity", index, current_index,
                    where=str(index_path), refusal=RungAllowabilityError)
     return RungAllowability(family, MappingProxyType(dict(expected_kernel_build)), version,
-                           str(path), table, producer, MappingProxyType(rule),
+                           str(path), table, producer, rule,
                            frozenset(row["rung"] for row in table["rungs"]),
                            index_source_path=str(index_path))
