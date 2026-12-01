@@ -7,7 +7,6 @@ dichotomic generator must return exactly those vertices, for a slack budget
 (the byte axis is flattened) and for binding ones (real bytes stay live).
 """
 import itertools
-import math
 import random
 from fractions import Fraction
 
@@ -149,20 +148,26 @@ def test_hull_refuses_invalid_operator_times_without_input_changes():
             {k: v for k, v in valid_times.items() if k != ("u0", "A")}
 
 
-def test_the_resolution_is_the_float64_sum_bound():
+def test_reported_orientation_matches_exact_weighted_scores():
     candidates, time_ms = _problem(5)
     hull = pact_hull.dichotomic_lower_hull(candidates, time_ms, max_memory_bytes=10**9)
-    n = hull.n_units
+    losses = {(u, c.fmt): Fraction(c.predicted_dloss) for u, options in candidates.items()
+              for c in options}
+    assert hull.as_dict()["resolution_rule"] == "exact_dyadic_orientation"
     for p in hull.probes:
         if p.segment is None:
             assert p.resolution is None and p.lambda_dloss_per_ms is None
             continue
-        a = hull.points[p.segment[0]]
         w_d, w_t = p.weights
-        scale = math.fsum(abs(w_d * [c for c in candidates[u] if c.fmt == f][0].predicted_dloss)
-                          + abs(w_t * time_ms[(u, f)]) for u, f in a.assignment.items())
-        assert p.resolution >= (n + 1) * 2.0 ** -53 * scale
-        assert p.lambda_dloss_per_ms == pytest.approx(w_t / w_d)
+
+        def score(i):
+            return sum(w_d * losses[key] + w_t * Fraction(time_ms[key])
+                       for key in hull.points[i].assignment.items())
+
+        left, right = p.segment
+        assert score(left) == score(right)
+        assert p.strictly_below == (score(p.result) < score(left))
+        assert p.resolution == 0 and p.lambda_dloss_per_ms == pytest.approx(w_t / w_d)
 
 
 def test_a_live_probe_over_its_state_bound_is_refused_with_its_measured_growth():
@@ -226,3 +231,43 @@ def test_a_probe_prices_every_option_exactly():
         assert pact_hull._byte_axis(candidates, budget)[0] == axis
         assert pact_hull.probe_assignment(candidates, time_ms, (1.0, 1.0),
                                           max_memory_bytes=budget) == {"u0": "Q", "u1": "X"}
+
+
+def test_hull_keeps_strict_dyadic_vertex_even_when_reported_sums_round():
+    candidates = {"u": [Candidate("A", 0, 1, 1), Candidate("B", 0, 1, 2 - 2**-52),
+                        Candidate("C", 0, 1, 3)]}
+    times = {("u", "A"): 3, ("u", "B"): 2, ("u", "C"): 1}
+    for offset in (0, 2**54):
+        candidates["fixed"] = [Candidate("X", 0, 0, offset)]
+        times["fixed", "X"] = offset
+        hull = pact_hull.dichotomic_lower_hull(candidates, times, max_memory_bytes=1)
+        assert [p.assignment["u"] for p in hull.vertices] == ["A", "B", "C"]
+        for p in hull.vertices:
+            assert pact_hull.probe_assignment(candidates, times, hull.finding_probe(p).weights,
+                                              max_memory_bytes=1) == p.assignment
+
+
+@pytest.mark.parametrize("budget", [3, 20])
+def test_hull_coordinate_ties_prefer_fewer_bytes_then_format(budget):
+    candidates = {"u": [Candidate(fmt, 0, size, loss) for fmt, size, loss in
+                        [("A", 3, 1), ("C", 2, 1), ("B", 2, 1), ("D", 20, 4)]]}
+    times = {("u", c.fmt): c.predicted_dloss for c in candidates["u"]}
+    hull = pact_hull.dichotomic_lower_hull(candidates, times, max_memory_bytes=budget)
+    assert [p.assignment for p in hull.vertices] == [{"u": "B"}]
+    assert hull.vertices[0].memory_bytes == 2
+    assert hull.as_dict()["tie_rule"] == "fewer_bytes"
+
+
+def test_exact_normal_larger_than_binary64_replays():
+    tiny = 2**-1074
+    candidates = {"u": [Candidate("A", 0, 1, tiny), Candidate("B", 0, 1, 0.5),
+                        Candidate("C", 0, 1, 2)]}
+    times = {("u", "A"): 3, ("u", "B"): 1, ("u", "C"): tiny}
+    hull = pact_hull.dichotomic_lower_hull(candidates, times, max_memory_bytes=1)
+    assert [p.assignment["u"] for p in hull.vertices] == ["A", "B", "C"]
+    weights = hull.finding_probe(hull.vertices[1]).weights
+    assert max(weights) > 2**1024
+    bounded = pact_hull.bounded_probe_weights(weights)
+    assert all(0 < w <= 1 for w in bounded)
+    assert bounded[0] * weights[1] == bounded[1] * weights[0]
+    assert pact_hull.probe_assignment(candidates, times, bounded, max_memory_bytes=1) == {"u": "B"}
