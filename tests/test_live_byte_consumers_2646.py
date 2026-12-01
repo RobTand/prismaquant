@@ -147,3 +147,14 @@ def test_live_byte_digest_routes_2646(site, monkeypatch):
     bindings['bytes_sha256hex'] = observe
     outcomes = _outcomes(site, monkeypatch)
     assert calls and calls == [value for outcome in outcomes for value in outcome['input_hex']]
+
+
+def test_allocator_pareto_record_3038(monkeypatch):
+    path = Path(__file__).parent / 'fixtures/digest_1301/allocator_pareto_3038.json'
+    record = json.loads(path.read_bytes())
+    original = 'hashlib.sha256(digest_src.encode()).hexdigest()[:12]'
+    assert record['original_reference']['digest_expression'] == original
+    evidence = record['consumer_evidence']
+    assert evidence['fixture_sha256'] == _record_hash(FIXTURE)
+    site = (1, 'digest_src', {'hashlib': hashlib}, compile(original, '<original Pareto digest>', 'eval'))
+    assert evidence['outcome_sha256'] == _record_hash(_outcomes(site, monkeypatch))

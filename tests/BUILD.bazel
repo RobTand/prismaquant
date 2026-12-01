@@ -2616,6 +2616,10 @@ pq_py_library(
     srcs = [
         "test_live_byte_consumers_2646.py",
     ],
+    data = [
+        "fixtures/digest_1301/allocator_pareto_3038.json",
+        "test_live_byte_consumers_2646.py",
+    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/allocator_cycle",
