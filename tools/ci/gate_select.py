@@ -244,7 +244,8 @@ def create_plan(root: Path, changed: list[str], *, durations: dict,
         not (root / path).is_file() and not (path.startswith('docs/') and path.endswith(('.md', '.rst'))) and
         path not in {'README.md', 'CHANGELOG.md', 'LICENSE'} or
         path.startswith(('prismaquant/', 'tools/')) and not path.endswith(('.py', '.md', '.rst')))
-    if mode == 'full' or triggers:
+    empty_index = mode == 'full' or bool(triggers)
+    if empty_index:
         names = index if index is not None else (
             path.relative_to(root).as_posix() for path in sorted((root / 'tests').rglob('*.py')))
         index = {name: (set(), set()) for name in names}
@@ -293,7 +294,7 @@ def create_plan(root: Path, changed: list[str], *, durations: dict,
         if why:
             reasons[name] = why
             explained.update(imported | referenced)
-    reverse = helper_importers(index, changed, existing=helper_graph)
+    reverse = (helper_graph or {}) if empty_index else helper_importers(index, changed, existing=helper_graph)
     pending = sorted(set(reasons) |
                      {path for path in changed if path.startswith('tests/')})
     seen = set(pending)
@@ -359,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--mode', choices=['selection', 'full'], default='selection')
     parser.add_argument('--files-output', type=Path, help='newline-separated files for a CI splitter')
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--check', action='store_true', help='validate the plan without printing it')
     parser.add_argument('--summary', type=Path)
     args = parser.parse_args(argv)
     root = args.root.resolve()
@@ -373,11 +375,12 @@ def main(argv: list[str] | None = None) -> int:
     plan = create_plan(root, changed, durations=load_gate_json(root / 'tools/ci/gate_durations.json'),
                        mode=args.mode)
     plan.update(base_sha=args.base, head_sha=args.head)
-    output = json.dumps(plan, indent=2) + '\n'
-    if args.output:
-        args.output.write_text(output)
-    else:
-        print(output, end='')
+    if args.output or not args.check:
+        output = json.dumps(plan, indent=2) + '\n'
+        if args.output:
+            args.output.write_text(output)
+        else:
+            print(output, end='')
     if args.files_output:
         args.files_output.write_text(''.join(row['path'] + '\n' for row in plan['selected']))
     if args.summary:

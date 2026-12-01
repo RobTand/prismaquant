@@ -6,9 +6,9 @@ calls, workload launch or row signal. The owner joins this observer after the
 workload. Output never enters a wire, cost row or anchor identity.
 """
 import argparse
-from tools.pq_admitted_profile import PROFILE_LOCAL_ROOT
-from tools.pq_profile_artifact import file_sha256hex, load_profile_source, profile_digests
-from tools.pq_profile_artifact import publish_profile, validate_netdata_window
+from tools.pq_profile_records import PROFILE_LOCAL_ROOT
+from tools.pq_profile_records import file_sha256hex, load_profile_source, profile_digests
+from tools.pq_profile_records import publish_profile, validate_netdata_window
 import json
 import math
 import os

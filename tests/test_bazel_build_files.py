@@ -638,7 +638,7 @@ def test_check_rejects_retired_generated_build(indexed_repository, tracked):
     root = indexed_repository
     write_current_build_outputs(root)
     path = 'retired/BUILD.bazel'
-    write(root, {path: build_files.HEADER})
+    write(root, {path: 'package(default_visibility = ["//visibility:private"])\n'})
     if tracked:
         git(root, 'add', path)
     with pytest.raises(SystemExit, match=path):
@@ -692,16 +692,20 @@ def test_files_a_module_globs_below_its_own_directory_are_library_data(tmp_path)
     assert 'prismaquant/other.py' not in data
 
 
-def test_a_module_that_imports_a_computed_name_depends_on_modules_its_data_names(tmp_path):
+@pytest.mark.parametrize('operand,expected', [
+    ('spec.plugin', {'prismaquant/tessera_lane.py'}),
+    ('name', {'prismaquant/tessera_lane.py', 'prismaquant/evaluator.py'}),
+])
+def test_lane_plugin_reads_only_its_field_and_other_loaders_keep_all_data_names(tmp_path, operand, expected):
     found = evidence(tmp_path, {
-        'prismaquant/lane_spec.py': ('import json\nfrom importlib import import_module\nfrom pathlib import Path\n'
+        'prismaquant/lane_spec.py': ('from importlib import import_module\nfrom pathlib import Path\n'
                                      '_SPEC_DIR = Path(__file__).resolve().parent / "lane_specs"\n'
-                                     'def plugin(name):\n'
-                                     '    spec = json.loads((_SPEC_DIR / f"{name}.json").read_text())\n'
-                                     '    return import_module(spec["plugin"])\n'),
-        'prismaquant/lane_specs/tessera.json': '{"plugin": "prismaquant.tessera_lane"}',
-        'prismaquant/tessera_lane.py': ''})
-    assert 'prismaquant/tessera_lane.py' in found.of('prismaquant/lane_spec.py')[0]
+                                     'SPECS = list(_SPEC_DIR.glob("*.json"))\n'
+                                     f'def plugin(spec, name): return import_module({operand})\n'),
+        'prismaquant/lane_specs/tessera.json': ('{"plugin":"prismaquant.tessera_lane",'
+                                                '"kl_evaluator":{"entrypoint":"prismaquant.evaluator:main"}}'),
+        'prismaquant/tessera_lane.py': '', 'prismaquant/evaluator.py': ''})
+    assert found.of('prismaquant/lane_spec.py')[0] == expected
 
 
 def test_a_test_that_loads_a_module_by_path_depends_on_its_library(tmp_path):

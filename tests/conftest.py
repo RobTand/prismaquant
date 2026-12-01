@@ -118,7 +118,7 @@ def _restore_profile_detection_globals():
       *inside* ``_resolve``'s ``except Exception: continue``, which merely
       DEMOTED the profile that matched and let detection fall through to
       ``DefaultProfile`` -- silent, and the reason #197 was so hard to see.
-    * ``prismaquant.vendored._QWEN3_REGISTERED`` -- once True, ``register_qwen3``
+    * ``prismaquant.vendored.registration._QWEN3_REGISTERED`` -- once True, ``register_qwen3``
       returns before the ``OVERRIDE_ERRORS.pop()`` that a successful override
       performs, so a stray ``"qwen3"`` entry can never self-heal.
     * ``registry._REGISTERED``, ``_REGISTRY_GENERATION`` and
@@ -160,7 +160,7 @@ def _restore_profile_detection_globals():
     with pytest.MonkeyPatch.context() as registrations:
         registries = _first_load(registrations, "prismaquant.model_profiles.registry",
                                  snapshot_registry)
-        vendoreds = _first_load(registrations, "prismaquant.vendored", snapshot_vendored)
+        vendoreds = _first_load(registrations, "prismaquant.vendored.registration", snapshot_vendored)
         try:
             yield
         finally:

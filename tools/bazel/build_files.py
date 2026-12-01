@@ -62,7 +62,7 @@ import warnings
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:] = [entry for entry in sys.path if Path(entry).resolve() != ROOT]
 sys.path.append(str(ROOT))
-from prismaquant.digests import length_framed_bytes_sha256, text_sha256hex  # noqa: E402
+from prismaquant.digests import bytes_sha256hex, length_framed_bytes_sha256, text_sha256hex  # noqa: E402
 # Bazel packages that hold modules. Every other file belongs to the root
 # package: an import cycle joins prismaquant/ and tools/ (tools/serve_fingerprint.py),
 # and no target can span packages. tools/bazel is written by hand.
@@ -614,7 +614,9 @@ class SourceCache:
             except OSError:
                 self.directory = None
                 return
-            self.tool_hash = tool_hash(ROOT)
+            analyzers = (__file__, GATE_SELECT.__file__, gate_paths.__file__, sys.modules['prismaquant.digests'].__file__)
+            self.tool_hash = length_framed_bytes_sha256(
+                (Path(file).read_bytes() for file in analyzers), prefix=tool_hash(ROOT).encode())
             self.interpreter_hash = interpreter_hash()
 
     def read(self, group, root, path, collect, *, encoding=None, errors=None):
@@ -627,12 +629,21 @@ class SourceCache:
             key = length_framed_bytes_sha256(
                 (*map(str.encode, header), source), prefix=b'graph-impact-file')
             entry = self.directory / key
-            try:
-                return marshal.loads(entry.read_bytes())
-            except (EOFError, OSError, ValueError, TypeError):
-                value = collect(path, stream.read())
+            return self.cached_record(entry, key.encode(), lambda: collect(path, stream.read()))
+
+    def cached_record(self, entry, key, collect, validate=lambda value: True):
+        try:
+            header, checksum, payload = entry.read_bytes().split(b'\n', 2)
+            if header == key and checksum == bytes_sha256hex(payload).encode():
+                value = marshal.loads(payload)
+                if validate(value):
+                    return value
+        except (OSError, EOFError, ValueError, TypeError, KeyError):
+            pass
+        value = collect()
+        payload = marshal.dumps(value)
         with suppress(OSError):
-            self.write(entry, marshal.dumps(value))
+            self.write(entry, b'\n'.join((key, bytes_sha256hex(payload).encode(), payload)))
         return value
 
     def write(self, entry, payload):
@@ -689,7 +700,7 @@ def source_facts(path, source, paths):
     test_side = is_test_side(path)
     launched, uncertain = (set(), False) if test_side else launched_references(tree, path, paths, bindings)
     names, loaders, references, launched_modules = set(), set(), set(), set()
-    dynamic, child_pytest = False, False
+    dynamic, child_pytest, lane_plugins = False, False, False
     for index, each in enumerate(trees):
         names |= statement_imports(each, path)
         found, loaded, unnamed = loader_evidence(each, path, paths, bindings if index == 0 else None)
@@ -697,6 +708,8 @@ def source_facts(path, source, paths):
         loaders |= loaded
         if index == 0:
             dynamic = bool(unnamed)
+            lane_plugins = (path == 'prismaquant/lane_spec.py' and dynamic
+                            and all(paths.dotted(node) == 'spec.plugin' for node in unnamed))
         references |= paths.references(each, path)
         found, child = module_launches(each, opaque_launch=uncertain)
         launched_modules |= found
@@ -712,7 +725,7 @@ def source_facts(path, source, paths):
     return {
         'facts': [*map(sorted, (names, loaders, references, sibling_names(tree), launched, launched_modules)),
                   child_pytest],
-        'dynamic': dynamic, 'uncertain_launch': uncertain, 'built_names': sorted(built_names),
+        'dynamic': dynamic, 'lane_plugins': lane_plugins, 'uncertain_launch': uncertain, 'built_names': sorted(built_names),
         'sys_paths': [[sorted(values), opaque] for values, opaque in sys_paths],
         'named_paths': sorted({name for node in strings if '.py' in node.value and id(node) not in text
                                for name in EMBEDDED_PY_PATH.findall(node.value)}),
@@ -730,7 +743,7 @@ class Evidence:
     rule, not to build with.
     """
 
-    def __init__(self, root, files, *, launch_rule=True, gate_select=None):
+    def __init__(self, root, files, *, launch_rule=True, gate_select=None, cache=None):
         self.root, self.files, self.file_set = Path(root), list(files), set(files)
         self.launch_rule = launch_rule
         self.gate_select = gate_select or GATE_SELECT
@@ -742,7 +755,8 @@ class Evidence:
         self.build_files = {f'{package}/BUILD.bazel'.lstrip('/')
                             for package in ('', *PACKAGES, HANDWRITTEN[0].rstrip('/'))}
         self.uncertain = defaultdict(set)
-        self.cache = SourceCache(os.environ.get('GRAPH_IMPACT_CACHE') if gate_select is None else None)
+        self.pattern_matches, self.test_module_sets = {}, {}
+        self.cache = cache or SourceCache(os.environ.get('GRAPH_IMPACT_CACHE') if gate_select is None else None)
         self.trees, self.syntax = {}, {}
         for path in self.modules + self.scripts:
             syntax = self.cache.read('evidence', self.root, path,
@@ -918,8 +932,12 @@ class Evidence:
             # The whole repository is read; exact names still say what is run or imported.
             return exact, set(self.files) - exact
         patterns = {reference for reference in anchored if '**' in reference}
-        matched = ({path for path in self.files if self.gate_paths.gate_path_matches(path, patterns)}
-                   if patterns else set())
+        matched = set()
+        for pattern in patterns:
+            if pattern not in self.pattern_matches:
+                self.pattern_matches[pattern] = {file for file in self.files
+                                                 if self.gate_paths.gate_path_matches(file, {pattern})}
+            matched.update(self.pattern_matches[pattern])
         return exact, matched - exact
 
     def of(self, path):
@@ -950,7 +968,7 @@ class Evidence:
             if DYNAMIC_IMPORT_NOT_FOLLOWED in self.uncertain.get(path, ()):
                 # A module that imports a name it computes may take it from the
                 # data it reads: lane_spec imports each lane_specs/*.json plugin.
-                modules |= self.data_named_modules(data)
+                modules |= self.data_named_modules(data, lane_plugins=self.syntax[path]['lane_plugins'])
         modules.discard(path)
         return modules, data
 
@@ -969,14 +987,18 @@ class Evidence:
         return {file for file in self.files
                 if any(file.startswith(directory + '/') for directory in directories)}
 
-    def data_named_modules(self, data, test_side=False):
+    def data_named_modules(self, data, test_side=False, *, lane_plugins=False):
         """Repository modules named in structured data files: by a dotted string,
         or, for a test's own data, by a .py path."""
         found = set()
         for file in data:
             if file.endswith(DATA_SUFFIXES) and (self.root / file).is_file():
                 text = (self.root / file).read_text(errors='replace')
-                for name in DATA_MODULE_NAME.findall(text):
+                if lane_plugins and PurePosixPath(file).parent == PurePosixPath('prismaquant/lane_specs') and file.endswith('.json'):
+                    names = [str(json.loads(text).get('plugin') or '').strip()]
+                else:
+                    names = DATA_MODULE_NAME.findall(text)
+                for name in names:
                     found |= {module for module in self.imported(name) if not is_test_side(module)}
                 if test_side:
                     found |= {name for name in EMBEDDED_PY_PATH.findall(text)
@@ -1020,9 +1042,11 @@ class Evidence:
         Test files it names by path, when it runs a child pytest: the child
         imports them.
         """
+        if path in self.test_module_sets:
+            return self.test_module_sets[path]
         syntax, facts = self.syntax.get(path), self.facts[path]
         if syntax is None:
-            return set()
+            return frozenset()
         found = set()
         for name in syntax['test_names']:
             found |= self.imported(name)
@@ -1036,7 +1060,8 @@ class Evidence:
             exact, _ = self.referenced(facts.references)
             found |= {file for file in exact if is_test(file)}
         found.discard(path)
-        return found
+        self.test_module_sets[path] = frozenset(found)
+        return self.test_module_sets[path]
 
     def run_by_path(self, closure):
         """Modules the code in `closure` runs: .py paths production code launches,
@@ -1437,14 +1462,19 @@ def render_package(package, targets):
     return '\n'.join(lines)
 
 
-def write_generated(root, *, check, graph=None):
+def generated_outputs(root, graph=None):
     extra = {}
     try:
         generated = generate(root, extra=extra, graph=graph)
     except GenerationError as error:
         sys.exit(f'Cannot generate BUILD files: {error}')
-    outputs = {(PurePosixPath(package) / 'BUILD.bazel').as_posix(): text
+    return {(PurePosixPath(package) / 'BUILD.bazel').as_posix(): text
                for package, text in generated.items()} | extra
+
+
+def write_generated(root, *, check, graph=None, outputs=None):
+    if outputs is None:
+        outputs = generated_outputs(root, graph)
     stale = set()
     for name, text in outputs.items():
         path = root / name
@@ -1461,16 +1491,10 @@ def write_generated(root, *, check, graph=None):
             ['git', 'ls-files', '-zt', '--cached', '--others', '--', ':(glob)**/BUILD.bazel', *expected_paths],
             cwd=root, capture_output=True, check=True).stdout.decode().split('\0')
         tracked_generated_paths = set()
-        header = HEADER.encode()
         for entry in filter(None, inventory):
             status, name = entry[0], entry[2:]
-            if name not in expected_paths:
-                path = root / name
-                if name == HANDWRITTEN[0] + 'BUILD.bazel' or not path.is_file():
-                    continue
-                with path.open('rb') as stream:
-                    if stream.read(len(header)) != header:
-                        continue
+            if name == HANDWRITTEN[0] + 'BUILD.bazel' and status != '?':
+                continue
             (stale if status == '?' else tracked_generated_paths).add(name)
         stale |= expected_paths ^ tracked_generated_paths
     if stale:
