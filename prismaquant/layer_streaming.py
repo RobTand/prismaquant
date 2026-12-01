@@ -24,7 +24,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import CancelledError, ThreadPoolExecutor, wait as wait_futures
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import torch
@@ -1708,7 +1708,7 @@ def _split_pairs(pairs: list[tuple[str, str]],
 
 
 def _advise_consumed_safetensors_pages(shard: str, keys: list[str],
-                                     expected_stat=None) -> None:
+                                     expected_stat=None, source_authentication=None) -> None:
     """Release complete consumed payload pages; caller owns copy/map lifetime.
 
     This is best-effort kernel advice, not a cache or an admission allowance.
@@ -1716,8 +1716,12 @@ def _advise_consumed_safetensors_pages(shard: str, keys: list[str],
     """
     if not hasattr(os, 'posix_fadvise') or not hasattr(os, 'POSIX_FADV_DONTNEED'):
         return
-    fd = os.open(shard, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-    try:
+    with ExitStack() as lease:
+        if source_authentication is None:
+            fd = os.open(shard, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            lease.callback(os.close, fd)
+        else:
+            fd = lease.enter_context(source_authentication.authenticated_fd(shard))
         source_stat = os.fstat(fd)
         if not stat.S_ISREG(source_stat.st_mode):
             return
@@ -1754,8 +1758,6 @@ def _advise_consumed_safetensors_pages(shard: str, keys: list[str],
             last = (end // page) * page
             if first < last:
                 os.posix_fadvise(fd, first, last - first, os.POSIX_FADV_DONTNEED)
-    finally:
-        os.close(fd)
 
 
 def _await_layer_readset(by_shard, *, source_authentication=None,
@@ -2003,8 +2005,7 @@ def _read_layer_to_device(prefix: str,
             # Reached only on a successful chunk: its map is closed, copies
             # completed and CPU views released. Other readers may still run.
             _advise_consumed_safetensors_pages(
-                shard if source_authentication is None else source_authentication.descriptor_path(shard),
-                [key for _, key in pairs], source_stats[shard])
+                shard, [key for _, key in pairs], source_stats[shard], source_authentication)
         return local
 
     _await_layer_readset(by_shard, source_authentication=source_authentication,

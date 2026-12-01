@@ -57,12 +57,10 @@ _FAILED_ORIGINAL_COPY_LOCK = threading.Lock()
 
 
 def sha256(path, *, resource_check=None, release_read_pages=False, file_descriptor=None):
-    # A descriptor alias opens the already owned object, never its possibly
-    # replaced source pathname. The ordinary full-capture path is unchanged.
     if file_descriptor is not None and (type(file_descriptor) is not int or file_descriptor < 0):
         raise ValueError('source hash descriptor must be an open file descriptor')
-    read_path = Path(path) if file_descriptor is None else Path(f'/proc/self/fd/{file_descriptor}')
-    with read_path.open('rb') as handle:
+    with (Path(path).open('rb') if file_descriptor is None else
+          open(file_descriptor, 'rb', closefd=False)) as handle:
         if resource_check is not None or release_read_pages or file_descriptor is not None:
             original = os.fstat(handle.fileno())
             if release_read_pages and not stat.S_ISREG(original.st_mode):
@@ -72,13 +70,13 @@ def sha256(path, *, resource_check=None, release_read_pages=False, file_descript
             while True:
                 if resource_check is not None:
                     resource_check(f'before_capture_hash:{Path(path).name}')
-                block = handle.read(SOURCE_HASH_BLOCK_BYTES)
+                block = (handle.read(SOURCE_HASH_BLOCK_BYTES) if file_descriptor is None else
+                         os.pread(file_descriptor, SOURCE_HASH_BLOCK_BYTES, consumed))
                 if not block:
                     after = os.fstat(handle.fileno())
                     named = Path(path).stat()
-                    if any(getattr(original, key) != getattr(actual, key)
-                           for actual in (after, named) for key in
-                           ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')):
+                    if any(file_stat_signature(original) != file_stat_signature(actual)
+                           for actual in (after, named)):
                         raise RuntimeError('source changed during guarded capture hashing')
                     return digest.hexdigest()
                 digest.update(block)
@@ -375,14 +373,13 @@ def streamed_identity_proof_digests(root, cache_path, source_files=None, *, live
     return digests, bytes_sha256hex(raw)
 
 
-def _original_bootstrap_json(path):
-    """Decode only an already-authenticated original-material descriptor."""
+def _original_bootstrap_json(raw):
+    """Decode authenticated original-material bytes with unique keys."""
     from .schemas import strict_json_loads
 
-    with open(path, 'rb') as handle:
-        return strict_json_loads(handle.read(),
-            duplicate=lambda key: RuntimeError(f'original bootstrap duplicate key {key}'),
-            constant=lambda name: RuntimeError(f'original bootstrap invalid constant {name}'))
+    return strict_json_loads(raw,
+        duplicate=lambda key: RuntimeError(f'original bootstrap duplicate key {key}'),
+        constant=lambda name: RuntimeError(f'original bootstrap invalid constant {name}'))
 
 
 class CaptureSourceAuthentication:
@@ -815,7 +812,7 @@ class CaptureSourceAuthentication:
                         observed = git_blob_sha1hex(view)
                     if observed != row.git_blob:
                         raise RuntimeError(f'{name}: delivered auxiliary differs from publisher Git object')
-                fd = os.open(buffer.path, os.O_RDONLY | os.O_CLOEXEC)
+                fd = buffer.dup_sealed_fd()
                 state = dict(fd=fd, before=os.fstat(fd), buffer=buffer, sha256=row.sha256,
                              sha256_source='publisher_bound_kernel_sealed_delivery', payload_reads=0,
                              lock=threading.Lock(), readers=0, storages={})
@@ -855,10 +852,6 @@ class CaptureSourceAuthentication:
         except BaseException:
             os.close(fd)
             raise
-
-    def _source_read_path(self, state):
-        """The held object used by JSON, header and tensor readers alike."""
-        return f"/proc/self/fd/{state['fd']}"
 
     def _close_source_state(self, state):
         os.close(state['fd'])
@@ -1162,11 +1155,15 @@ class CaptureSourceAuthentication:
             self._reader_started(state)
         try:
             self._authenticate(name, state)
-            if self._original is not None:
-                result = _original_bootstrap_json(self._source_read_path(state))
-            else:
-                with open(self._source_read_path(state), 'rb') as handle:
-                    result = json.load(handle)
+            size = state['before'].st_size
+            raw = bytearray()
+            while len(raw) < size:
+                chunk = os.pread(state['fd'], min(size - len(raw), SOURCE_HASH_BLOCK_BYTES), len(raw))
+                if not chunk:
+                    raise RuntimeError('source JSON ended before its declared size')
+                raw.extend(chunk)
+            text = raw.decode('utf-8')
+            result = _original_bootstrap_json(text) if self._original is not None else json.loads(text)
             self._check_file(name, state)
             return result
         finally:
@@ -1187,12 +1184,20 @@ class CaptureSourceAuthentication:
         self._check_file(name, state)
         return state['before']
 
-    def descriptor_path(self, path):
-        name, state = self._file(path)
-        self._check_file(name, state)
-        if state['sha256'] is None:
-            raise RuntimeError('source payload descriptor has not been authenticated')
-        return self._source_read_path(state)
+    @contextmanager
+    def authenticated_fd(self, path):
+        """Keep the checked descriptor open for the duration of a payload operation."""
+        with self._lock:
+            name, state = self._file(path)
+            self._check_file(name, state)
+            if state['sha256'] is None:
+                raise RuntimeError('source payload descriptor has not been authenticated')
+            self._reader_started(state)
+        try:
+            yield state['fd']
+        finally:
+            with self._lock:
+                self._reader_finished(state)
 
     def receipt(self):
         self.require_unchanged()
@@ -1387,7 +1392,11 @@ class _CaptureSourceSafeOpen:
         self.context = None
         self._slices = []
         try:
-            self.context = factory(owner._source_read_path(self.state), *args, **kwargs)
+            from safetensors import safe_open
+            if factory is safe_open:
+                from .residency_shard_reader import DescriptorShardReader
+                factory = DescriptorShardReader
+            self.context = factory(self.state['fd'], *args, **kwargs)
             owner._check_file(self.name, self.state)
         except BaseException as exc:
             try:

@@ -93,9 +93,8 @@ class SealedBuffer:
     they are freed when the last descriptor and mapping go. The bytes are
     hashed on the one pass that reads them, then the memfd is sealed against
     every write, so the bytes a decoder sees are the bytes the digest names.
-    A decoder maps it instead of copying it (``path`` names the memfd for
-    ``torch.load(..., mmap=True)``, a private copy-on-write view): the decoded
-    tensor owns the pages, and dropping the tensor returns them.
+    The decoder maps the descriptor privately. The decoded tensor owns its
+    mapping until the last storage alias is released.
     """
 
     __slots__ = ("size", "_fd", "_map")
@@ -156,15 +155,15 @@ class SealedBuffer:
 
     def require_sealed(self) -> None:
         """Require actual kernel write/grow/shrink/seal protection, not a flag."""
-        if self._fd is None or kernel_seal_bits(self._fd) & _SEALS != _SEALS:
-            raise RuntimeError("original material lacks required kernel seals")
-
-    @property
-    def path(self) -> str:
-        """A path that opens this memfd (``/proc/self/fd``), for decoders that map files."""
         if self._fd is None:
             raise RuntimeError("sealed io buffer is closed")
-        return f"/proc/self/fd/{self._fd}"
+        if kernel_seal_bits(self._fd) & _SEALS != _SEALS:
+            raise RuntimeError("original material lacks required kernel seals")
+
+    def dup_sealed_fd(self) -> int:
+        """Return a close-on-exec duplicate. The caller owns the descriptor."""
+        self.require_sealed()
+        return fcntl.fcntl(self._fd, fcntl.F_DUPFD_CLOEXEC, 0)
 
     @contextmanager
     def readonly(self):

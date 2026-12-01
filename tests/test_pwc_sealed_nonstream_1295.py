@@ -39,7 +39,7 @@ def test_bounded_pwc_decode_is_sealed_and_mapping_outlives_buffer(
     assert len(decoded) == 1
     assert isinstance(decoded[0], SealedBuffer), 'bounded PWC load copied verified bytes'
     with pytest.raises(RuntimeError, match='sealed io buffer is closed'):
-        _ = decoded[0].path
+        decoded[0].dup_sealed_fd()
     receipt = cache.file_load_receipt(key, tensor)
     assert receipt['sha256'] == expected_sha
     assert receipt['bytes'] == len(original_bytes)
@@ -48,3 +48,19 @@ def test_bounded_pwc_decode_is_sealed_and_mapping_outlives_buffer(
     assert path.read_bytes() == original_bytes
     with pytest.raises(RuntimeError, match='receipt|changed'):
         cache.file_load_receipt(key, tensor)
+
+
+def test_only_sealed_bytes_can_be_borrowed_and_the_duplicate_owns_its_lifetime():
+    import os
+    buffer = SealedBuffer(3)
+    try:
+        buffer.fill_bytes(b'abc')
+        with pytest.raises(RuntimeError, match='seals'):
+            buffer.dup_sealed_fd()
+        buffer.seal()
+        with os.fdopen(buffer.dup_sealed_fd(), 'rb') as held:
+            assert not os.get_inheritable(held.fileno())
+            buffer.close()
+            assert held.read() == b'abc'
+    finally:
+        buffer.close()

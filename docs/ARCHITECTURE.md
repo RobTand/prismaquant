@@ -3989,7 +3989,7 @@ the existing source JSON, layer/head and cache-header reader seams enter finite
 whole-file material windows for the qualified original owner. Its private
 bootstrap resolves the profile from strict owned config/index metadata, applies
 the existing pure text-only rules and uses the existing stock AutoConfig adapter
-over a privately sealed derived config. Explicit cache headroom, slots and
+over a private, temporary copy of the verified config. Explicit cache headroom, slots and
 prefetch workers are required. Slots and worker counts use the shared exact-int
 contract with minimum one before bootstrap; booleans, integer subclasses,
 strings (including `auto` and empty), nonintegers, zero and negatives refuse.
@@ -7090,9 +7090,8 @@ four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
   mapping, one SHA-256 over those pages, then `F_SEAL_WRITE`, `GROW`,
   `SHRINK` and `SEAL`, so nothing can change the bytes the digest names.
   The PWC decoder (`_decode_file_tensor`, `production_weight_cache.py:1351`)
-  parses the archive through the memfd and loads the tensor with
-  `torch.load(..., mmap=True)` from `/proc/self/fd/N`, a private mapping of
-  the verified pages with no copy; the engine closes the descriptor after
+  gives the Torch weights-only ZIP reader a private mapping of the sealed
+  descriptor. Tensor storage shares those pages. The engine closes the descriptor after
   the decoder returns, and the tensor's mapping keeps the pages until the
   tensor is dropped. A decoded render therefore holds exactly its file's
   pages, so the stream charges it its file length (it no longer measures
@@ -13576,7 +13575,7 @@ before it wraps anything. (Since PQ #874 `staged_range` is a thin spelling over
 whole-file consumers depend on it. `prismaquant/residency_shard_reader.py` is
 the reader at `layer_streaming._source_safe_open`, a drop-in for `safe_open`
 including through `source_authentication.safe_open(opener, path)`, which hands
-the opener `/proc/self/fd/<fd>` rather than the declared path: the header
+the opener its held descriptor. In the original staged design, the header
 always comes from the declared file, each tensor's payload comes from the
 staged range covering its whole span, and a span straddling two ranges or
 covered by none reads the pool — never partial bytes. `keys()`, `metadata()`

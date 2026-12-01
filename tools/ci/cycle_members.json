@@ -6288,6 +6288,7 @@
     "//:experiments/pq322_anchor_file_io_ab",
     "//:experiments/pq322_anchor_verify_ab",
     "//:experiments/pq322_anchor_wire_qualification",
+    "//:experiments/profile_expert_routing_1931",
     "//:experiments/pwc_window_width_ab_693",
     "//:experiments/qdq_constant_residency",
     "//:experiments/qdq_projection_source_capture",

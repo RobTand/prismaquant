@@ -1626,20 +1626,11 @@ def _direct_io_alignment(fd):
     what file offsets and lengths must be multiples of. Refuses as
     :func:`_direct_io_block` does.
     """
-    import ctypes
-    statx_dioalign, at_empty_path = 0x2000, 0x1000
-    libc = ctypes.CDLL(None, use_errno=True)
-    statx = getattr(libc, 'statx', None)
-    if statx is None:
-        raise RuntimeError("Stage B spill needs statx(STATX_DIOALIGN) for direct I/O")
-    statx.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint,
-                      ctypes.c_void_p]
-    buf = ctypes.create_string_buffer(256)
-    if statx(fd, b'', at_empty_path, statx_dioalign, buf) != 0:
-        err = ctypes.get_errno()
-        raise OSError(err, f"statx on the Stage B spill: {os.strerror(err)}")
-    raw = buf.raw
-    mask = int.from_bytes(raw[0:4], 'little')
+    from .file_identity import descriptor_statx
+
+    statx_dioalign = 0x2000
+    raw = descriptor_statx(fd, statx_dioalign)
+    mask = int.from_bytes(raw[:4], 'little')
     memory = int.from_bytes(raw[152:156], 'little')
     offset = int.from_bytes(raw[156:160], 'little')
     if not mask & statx_dioalign or not memory or not offset:

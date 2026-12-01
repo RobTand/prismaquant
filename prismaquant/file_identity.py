@@ -43,6 +43,21 @@ def file_stat_signature(value: os.stat_result) -> tuple[int, int, int, int, int]
             value.st_mtime_ns, value.st_ctime_ns)
 
 
+def descriptor_statx(fd, mask):
+    """Read Linux struct statx for an open descriptor with AT_EMPTY_PATH."""
+    import ctypes
+
+    call = getattr(ctypes.CDLL(None, use_errno=True), "statx", None)
+    if call is None:
+        raise OSError("libc does not provide statx")
+    call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+    buf = ctypes.create_string_buffer(256)
+    if call(fd, b"", 0x1000, mask, buf) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return buf.raw
+
+
 @contextmanager
 def capture_writer_identity(handle, paths, identities, *, directory_fd):
     """Retain only aliases of the held writer, including a failed partial file."""

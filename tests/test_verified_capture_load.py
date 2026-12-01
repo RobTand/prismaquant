@@ -98,8 +98,7 @@ def test_prefetch_reads_selected_artifact_bytes_once(read_only_capture, monkeypa
     def counting(original):
         def opened(path, *args, **kwargs):
             result = original(path, *args, **kwargs)
-            actual = Path(os.readlink(f'/proc/self/fd/{path}')) if isinstance(path, int) else Path(path)
-            if actual == artifact:
+            if os.path.samestat(os.fstat(result.fileno()), artifact.stat()):
                 count['opens'] += 1
                 return Counted(result)
             return result

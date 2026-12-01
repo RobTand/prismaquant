@@ -325,6 +325,27 @@ class _WindowTrackedWeights(dict):
         return dict, (dict(self),)
 
 
+def _load_mapped_weights(raw):
+    """Feed the sealed file's private storage to Torch's weights-only ZIP loader."""
+    import mmap
+    from torch import serialization
+
+    with os.fdopen(raw.dup_sealed_fd(), "rb") as held:
+        held.seek(0)
+        if not serialization._is_zipfile(held):
+            raise RuntimeError("PWC mapped weights require a torch.save ZIP archive")
+        mapping = mmap.mmap(held.fileno(), raw.size, access=mmap.ACCESS_COPY)
+    with serialization._open_zipfile_reader(mapping) as archive:
+        if serialization._is_torchscript_zip(archive):
+            raise RuntimeError("PWC weights-only loading refuses TorchScript archives")
+        storage = torch.frombuffer(mapping, dtype=torch.uint8).untyped_storage()
+        # Newer Torch also uses this keyword for sparse-storage validation.
+        from inspect import signature
+        options = {"weights_only": True} if "weights_only" in signature(serialization._load).parameters else {}
+        return serialization._load(archive, "cpu", serialization._weights_only_unpickler,
+                                   overall_storage=storage, encoding="utf-8", **options)
+
+
 @dataclass
 class ProductionWeightCache:
     """Dict-like cache of production-faithful dequantized weights.
@@ -1464,8 +1485,8 @@ class ProductionWeightCache:
         raises ``StagedReadRefused``, which falls back like a read fence does.
 
         A bounded PWC read arrives as an ``io_engine.SealedBuffer`` (PQ #1291):
-        the archive is parsed through the memfd and the tensor is loaded with
-        ``mmap=True`` from it, so the tensor maps the verified pages instead of
+        the archive is parsed through the memfd. The weights-only ZIP reader
+        uses private mapped storage, so the tensor maps the verified pages instead of
         copying them into a ``torch`` allocation. This changes the live
         allocation class; allocator retention after eviction depends on the
         workload and is not established by the controlled CPU fixture. The
@@ -1479,7 +1500,7 @@ class ProductionWeightCache:
         if window_entry is not None:
             _observed, _buffer, storage_bound, exact = window_entry
             if sealed:
-                with open(raw.path, "rb") as archive:
+                with os.fdopen(raw.dup_sealed_fd(), "rb") as archive:
                     storage_bytes = self._window_archive_storage_bytes(archive)
             else:
                 storage_bytes = self._window_archive_storage_bytes(io.BytesIO(raw))
@@ -1494,7 +1515,7 @@ class ProductionWeightCache:
                         'staged archive storage exceeds the window charge')
                 raise RuntimeError('PWC window archive storage exceeds its charged bound')
         if sealed:
-            tensor = torch.load(raw.path, mmap=True, map_location="cpu", weights_only=True)
+            tensor = _load_mapped_weights(raw)
         else:
             tensor = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
         if not isinstance(tensor, torch.Tensor):

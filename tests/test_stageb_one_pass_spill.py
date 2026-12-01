@@ -16,6 +16,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import errno
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -1054,17 +1055,33 @@ def _clear_output(campaign, layer):
                   ignore_errors=True)
 
 
-def _open_under(root):
-    root = str(Path(root).resolve())
-    found = []
-    for fd in os.listdir("/proc/self/fd"):
-        try:
-            target = os.readlink(f"/proc/self/fd/{fd}")
-        except OSError:
-            continue
-        if target.startswith(root):
-            found.append(target)
-    return found
+@pytest.fixture
+def open_under(monkeypatch):
+    """Observe the actual unnamed spill files and the lifetime of their descriptors."""
+    import tempfile
+    opened = []
+    original = tempfile.TemporaryFile
+
+    def observe(*args, **kwargs):
+        handle = original(*args, **kwargs)
+        if kwargs.get("dir") is not None:
+            fd = handle.fileno()
+            opened.append((Path(kwargs["dir"]).resolve(), fd, os.fstat(fd)))
+        return handle
+
+    def live(root):
+        for directory, fd, original_stat in opened:
+            if directory.is_relative_to(root.resolve()):
+                try:
+                    if os.path.samestat(os.fstat(fd), original_stat):
+                        return True
+                except OSError as error:
+                    if error.errno != errno.EBADF:
+                        raise
+        return False
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", observe)
+    return live
 
 
 def _chain(error):
@@ -1118,7 +1135,7 @@ def _spill_root(tmp_path, *, needs_direct_io=True):
 
 @pytest.mark.parametrize("threads,small", [(True, True), (False, False)],
                          ids=["threaded-small-buffers", "inline-default-buffers"])
-def test_spill_replay_is_bitwise_the_windowed_replay(campaign, monkeypatch, tmp_path,
+def test_spill_replay_is_bitwise_the_windowed_replay(open_under, campaign, monkeypatch, tmp_path,
                                                      threads, small):
     from tools.compare_joint_layer_gate import compare_layer
 
@@ -1192,7 +1209,7 @@ def test_spill_replay_is_bitwise_the_windowed_replay(campaign, monkeypatch, tmp_
                                 layer=layer, qname_filter=None)
         assert verdict["verdict"] == "match", verdict
         assert verdict["matched"] == verdict["units_shared"] == len(windowed["units"])
-        assert os.listdir(spill_root) == [] and not _open_under(spill_root)
+        assert os.listdir(spill_root) == [] and not open_under(spill_root)
         evidence[layer] = {
             "windows": windows, "n_probes": N_PROBES, "device": str(campaign.device),
             "windowed": windowed, "spill": spilled, "compare_layer": verdict,
@@ -1392,7 +1409,7 @@ def test_a_device_render_cache_changes_no_byte_of_the_quantum(
         assert reads["render_cache_peak_bytes_held"] > 0
 
 
-def test_spill_resume_after_partial_completion_is_bitwise(campaign, monkeypatch,
+def test_spill_resume_after_partial_completion_is_bitwise(open_under, campaign, monkeypatch,
                                                          tmp_path):
     layer = 1
     spill_root = _spill_root(tmp_path)
@@ -1418,7 +1435,7 @@ def test_spill_resume_after_partial_completion_is_bitwise(campaign, monkeypatch,
                               ceiling=1 << 30)
     assert payload is None and "injected failure" in _chain(state.error)
     # The scratch is gone after the failure: no name, no open descriptor.
-    assert os.listdir(spill_root) == [] and not _open_under(spill_root)
+    assert os.listdir(spill_root) == [] and not open_under(spill_root)
     from prismaquant.cost_stage_checkpoint import (unit_path as _aura_unit_checkpoint_path)
 
     layer_names = [name for window in campaign.preflight[layer]
@@ -1437,7 +1454,7 @@ def test_spill_resume_after_partial_completion_is_bitwise(campaign, monkeypatch,
     assert replay_block["layer_passes"] == N_PROBES
     resumed = _evidence(campaign, layer, payload)
     assert resumed == windowed
-    assert os.listdir(spill_root) == [] and not _open_under(spill_root)
+    assert os.listdir(spill_root) == [] and not open_under(spill_root)
     _report(f"resume-{campaign.device.type}",
             {"windowed": windowed, "resumed": resumed,
              "committed_before_failure": committed,
@@ -1525,7 +1542,7 @@ def test_resume_splits_a_restored_row_probe_identity(campaign, monkeypatch, caps
 
 
 @pytest.mark.parametrize("probe", [1, N_PROBES - 1])
-def test_spill_refuses_an_input_that_differs_at_a_later_probe(campaign, monkeypatch,
+def test_spill_refuses_an_input_that_differs_at_a_later_probe(open_under, campaign, monkeypatch,
                                                               tmp_path, probe):
     """One flipped bit in one input of a later probe fails the capture (#1030).
 
@@ -1555,7 +1572,7 @@ def test_spill_refuses_an_input_that_differs_at_a_later_probe(campaign, monkeypa
                               ceiling=1 << 30)
     assert payload is None and injected["done"]
     assert f"probe {probe} input differs from probe 0" in _chain(state.error)
-    assert os.listdir(spill_root) == [] and not _open_under(spill_root)
+    assert os.listdir(spill_root) == [] and not open_under(spill_root)
 
 
 def test_only_probe_zero_inputs_reach_the_host(campaign, monkeypatch, tmp_path):
@@ -1600,7 +1617,7 @@ def _bf16_expert_fixture():
     return model, context, runner
 
 
-def test_spill_keeps_the_executable_readset_phase_order(tmp_path, monkeypatch):
+def test_spill_keeps_the_executable_readset_phase_order(open_under, tmp_path, monkeypatch):
     """Spill mode on a bound executable readset: phases, reads and records.
 
     The executable-readset acceptance harness drives the real quantum with
@@ -1684,7 +1701,7 @@ def test_spill_keeps_the_executable_readset_phase_order(tmp_path, monkeypatch):
         phases._drive_quantum(tmp_path, monkeypatch, setup, layer=0, resume=False,
                               replay_mode="spill", spill_ceiling=1 << 30)
     assert not constructed
-    assert os.listdir(spill_root) == [] and not _open_under(spill_root)
+    assert os.listdir(spill_root) == [] and not open_under(spill_root)
     shutil.rmtree(record0["output_space"]["root"], ignore_errors=True)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     events_s, manifest_s, payload_s, _ = phases._drive_quantum(
@@ -1708,7 +1725,7 @@ def test_spill_keeps_the_executable_readset_phase_order(tmp_path, monkeypatch):
             - manifest_s["read_plan"]["read_bytes"]) == (n_windows - 1) * own_run
     assert target_reads(events_w) == n_windows * target_reads(events_s) > 0
     assert rows(payload_s) == rows(payload_w)
-    assert os.listdir(spill_root) == [] and not _open_under(spill_root)
+    assert os.listdir(spill_root) == [] and not open_under(spill_root)
 
     # Partial resume in spill mode: window 0 is committed, so every probe is
     # captured in window zero's slot with no retained window open, and
@@ -1732,7 +1749,7 @@ def test_spill_keeps_the_executable_readset_phase_order(tmp_path, monkeypatch):
     assert captures and max(captures) < min(opens), (captures, opens)
     assert target_reads(events_p) == target_reads(events_s)
     assert rows(payload_p) == rows(payload_w)
-    assert os.listdir(spill_root) == [] and not _open_under(spill_root)
+    assert os.listdir(spill_root) == [] and not open_under(spill_root)
     _report("executable-readset-spill", {
         "windows": n_windows, "windowed_target_reads": target_reads(events_w),
         "spill_target_reads": target_reads(events_s),
@@ -1743,7 +1760,7 @@ def test_spill_keeps_the_executable_readset_phase_order(tmp_path, monkeypatch):
     (None, "positive PRISMAQUANT_STAGE_B_SPILL_MAX_BYTES"),
     ("1", "needs"),
 ])
-def test_spill_ceiling_refuses_before_any_gpu_work(campaign, monkeypatch, tmp_path,
+def test_spill_ceiling_refuses_before_any_gpu_work(open_under, campaign, monkeypatch, tmp_path,
                                                    ceiling, message):
     layer = 0
     spill_root = _spill_root(tmp_path, needs_direct_io=False)
@@ -1753,7 +1770,7 @@ def test_spill_ceiling_refuses_before_any_gpu_work(campaign, monkeypatch, tmp_pa
     assert payload is None and message in _chain(state.error)
     # Refused before the chain: no layer was installed, no checkpoint read.
     assert state.context.install_calls == 0
-    assert os.listdir(spill_root) == [] and not _open_under(spill_root)
+    assert os.listdir(spill_root) == [] and not open_under(spill_root)
 
 
 def _observations(monkeypatch):
@@ -1782,7 +1799,7 @@ def _token_totals(seen):
     return totals
 
 
-def test_batched_spill_capture_is_stamped_and_reruns_bitwise(campaign, monkeypatch,
+def test_batched_spill_capture_is_stamped_and_reruns_bitwise(open_under, campaign, monkeypatch,
                                                              tmp_path):
     """capture_batch=2: two stored batches per layer pass, stamped rows.
 
@@ -1822,7 +1839,7 @@ def test_batched_spill_capture_is_stamped_and_reruns_bitwise(campaign, monkeypat
         assert replay["regime"]["capture_batch"] == 2
         assert replay["row_local_qdq"] == [["FP8_E4M3", WIDTH], ["FP8_E4M3", INTER]]
         assert len(set(replay["spill"]["records_per_probe"])) == 1
-        assert os.listdir(spill_root) == [] and not _open_under(spill_root)
+        assert os.listdir(spill_root) == [] and not open_under(spill_root)
         runs.append((_evidence(campaign, layer, payload), _token_totals(seen)))
     assert runs[0][0] == runs[1][0]
     assert runs[0][0]["identity"] != single_evidence["identity"]
@@ -1932,6 +1949,7 @@ def test_partial_capture_group_orders_targets_and_cotangents_and_cleans_up(
 
 
 def test_partial_capture_group_spills_in_order_and_closes_on_backward_error(
+        open_under,
         tmp_path_factory, monkeypatch, tmp_path):
     from prismaquant.joint_adjoint_checkpoints import PlaneHostStaging
 
@@ -1945,7 +1963,7 @@ def test_partial_capture_group_spills_in_order_and_closes_on_backward_error(
     def record_target(self, name, x, selected, *, capture_batch):
         record(self, name, x, selected, capture_batch=capture_batch)
         if self._probe == 1:
-            assert _open_under(root)
+            assert open_under(root)
             interrupted.append((self, self._writer))
             raise fault
         if ".shared_expert." in name:
@@ -1982,7 +2000,7 @@ def test_partial_capture_group_spills_in_order_and_closes_on_backward_error(
     assert spill.telemetry["write_calls"] > 0
     assert not writer.is_alive()
     assert all(not window.dedupe for window in spill._windows)
-    assert not _open_under(root) and not list(root.iterdir())
+    assert not open_under(root) and not list(root.iterdir())
 
 
 def test_capture_pass_charges_the_planned_workspace_per_stored_batch(campaign, monkeypatch,
@@ -2059,6 +2077,7 @@ def _relative_frobenius(left, right):
     "capture_batch=2,accumulation=operator_gemm,chunk_rows=7",
 ])
 def test_operator_gemm_replay_matches_the_invocation_counts_and_reruns_bitwise(
+        open_under,
         campaign, monkeypatch, tmp_path, regime):
     """One GEMM per operator over a Linear's spilled rows, chunked.
 
@@ -2098,7 +2117,7 @@ def test_operator_gemm_replay_matches_the_invocation_counts_and_reruns_bitwise(
         assert telemetry["accumulation"] == "operator_gemm"
         assert telemetry["chunk_rows"] == expected["chunk_rows"]
         assert telemetry["row_chunks"] > 0
-        assert os.listdir(spill_root) == [] and not _open_under(spill_root)
+        assert os.listdir(spill_root) == [] and not open_under(spill_root)
         runs.append((_evidence(campaign, layer, payload), list(seen), list(matrices)))
     assert runs[0][0] == runs[1][0]
     assert all(torch.equal(a[key], b[key]) for a, b in zip(runs[0][2], runs[1][2])
@@ -2127,6 +2146,7 @@ def test_capture_batch_that_splits_a_read_window_refuses_before_any_gpu_work(
 
 
 def test_batched_capture_refuses_shared_pass_state_before_the_chain(
+        open_under,
         campaign, monkeypatch, tmp_path):
     monkeypatch.setattr(Lfm2MoeProfile, "isolated_layer_pass_state",
                         lambda self, captured, layer: {"shared_kv": object()})
@@ -2137,7 +2157,7 @@ def test_batched_capture_refuses_shared_pass_state_before_the_chain(
     assert payload is None
     assert "carries shared pass state" in _chain(state.error)
     assert state.context.install_calls == 0
-    assert os.listdir(spill_root) == [] and not _open_under(spill_root)
+    assert os.listdir(spill_root) == [] and not open_under(spill_root)
 
 
 def _published_plane(handoff):
@@ -2263,7 +2283,7 @@ def test_spill_root_refuses_shared_and_memory_filesystems(root, message):
         StageBSpillScratch(directory=root, max_bytes=1 << 20, nbytes=1024)
 
 
-def test_spill_scratch_is_unnamed_and_bounded(tmp_path):
+def test_spill_scratch_is_unnamed_and_bounded(open_under, tmp_path):
     from prismaquant.perturbed_x_cache import StageBSpillScratch
 
     root = _spill_root(tmp_path)
@@ -2276,7 +2296,7 @@ def test_spill_scratch_is_unnamed_and_bounded(tmp_path):
         reserve = 3000 + 2 * (512 + block)
         assert scratch.capacity == reserve + (-reserve) % block
         assert os.listdir(root) == []
-        assert _open_under(root)
+        assert open_under(root)
         source = spill_mod._aligned_buffer(2 * block, block, False)
         assert source.data_ptr() % block == 0
         source.copy_(torch.arange(2 * block).remainder(251).to(torch.uint8))
@@ -2304,7 +2324,7 @@ def test_spill_scratch_is_unnamed_and_bounded(tmp_path):
             scratch.allocate(scratch.capacity)
     finally:
         scratch.close()
-    assert not _open_under(root) and os.listdir(root) == []
+    assert not open_under(root) and os.listdir(root) == []
     # The payload alone over the ceiling refuses before a file exists.
     with pytest.raises(RuntimeError, match="ceiling is 100"):
         StageBSpillScratch(directory=root, max_bytes=100, nbytes=101)
@@ -2315,7 +2335,7 @@ def test_spill_scratch_is_unnamed_and_bounded(tmp_path):
     with pytest.raises(ValueError, match="power of two"):
         StageBSpillScratch(directory=root, max_bytes=1 << 20, nbytes=4096,
                            alignment=768)
-    assert not _open_under(root) and os.listdir(root) == []
+    assert not open_under(root) and os.listdir(root) == []
 
 
 def test_a_spill_buffer_is_charged_what_the_host_allocator_holds():

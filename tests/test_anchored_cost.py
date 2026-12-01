@@ -713,10 +713,11 @@ from pathlib import Path
 import sys
 
 output = Path(sys.argv[1])
-inherited = Path(sys.argv[2])
+inherited = int(sys.argv[2])
 (output / "layer_config.json").write_text(json.dumps({"unit": "A1"}))
 (output / "selection.json").write_text(json.dumps({"feasible": True}))
-(output / "inherited.bin").write_bytes(inherited.read_bytes())
+with open(inherited, "rb") as held:
+    (output / "inherited.bin").write_bytes(held.read())
 """)
     payload = tmp_path / "payload.bin"
     payload.write_bytes(b"exact inherited bytes")
@@ -726,7 +727,7 @@ inherited = Path(sys.argv[2])
         run_allocator_once(
             command=(
                 sys.executable, str(script), str(output),
-                f"/proc/self/fd/{descriptor}",
+                str(descriptor),
             ),
             output_dir=output,
             pass_fds=(descriptor,),
