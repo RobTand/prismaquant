@@ -4083,6 +4083,7 @@ pq_py_library(
         ":prismaquant/calibration_data",
         ":prismaquant/cluster_campaign",
         ":prismaquant/compressed_route_sweep_gate",
+        ":prismaquant/contract_checks",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",

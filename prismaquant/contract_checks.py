@@ -8,6 +8,9 @@ import re
 from typing import Any, NoReturn
 
 
+def _optional_str(value: object) -> str | None:
+    return None if value is None else str(value)
+
 
 def unique_json_object(
     duplicate: Callable[[str], BaseException],

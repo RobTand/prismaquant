@@ -5277,7 +5277,6 @@
     "//tests:test_day0_model_intake_lib",
     "//tests:test_doc_claims_driver_truth_lib",
     "//tests:test_docs_staleness_lib",
-    "//tests:test_duplication_baseline_lib",
     "//tests:test_gate_select_lib",
     "//tests:test_graph_impact_pq_history_lib",
     "//tests:test_guarded_read_digest_retention_2637_lib",

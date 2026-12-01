@@ -26956,9 +26956,9 @@ pq_py_library(
         "test_duplication_baseline.py",
     ],
     data = [
+        "//:prismaquant/contract_checks.py",
         "//:prismaquant/digests.py",
         "//:prismaquant/joint_prewarm_phases.py",
-        "//:prismaquant/model_profiles/structure.py",
         "//:prismaquant/nvfp4_activation_contract.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/stage_a_chain_resume.py",
@@ -26974,6 +26974,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/contract_checks",
         "//:prismaquant/digests",
         "//:prismaquant/joint_prewarm_phases",
         "//:prismaquant/serving_runtime_patch_set",
@@ -43765,9 +43766,6 @@ pq_py_test(
         "//:tools/pq_profile_child",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
-    ],
-    data = [
-        "//:files/prismaquant/model_profiles/specs",
     ],
     shard_count = 2,
     timeout = "moderate",
