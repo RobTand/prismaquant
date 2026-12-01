@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 import fcntl
 import io
 import mmap
 import os
 from pathlib import Path
+import weakref
 
 from .digests import bytes_sha256hex
 
@@ -49,7 +51,6 @@ def _create_memfd(name: str, flags: int) -> int:
     global _LIBC_MEMFD_CREATE
     if hasattr(os, "memfd_create"):
         return os.memfd_create(name, flags)
-    import ctypes
 
     if _LIBC_MEMFD_CREATE is None:
         libc = ctypes.CDLL(None, use_errno=True)
@@ -71,6 +72,95 @@ def _create_memfd(name: str, flags: int) -> int:
 def kernel_seal_bits(fd: int) -> int:
     """The kernel's actual seal bits on an open memfd (``F_GET_SEALS``)."""
     return fcntl.fcntl(fd, _F_GET_SEALS)
+
+
+_libc = ctypes.CDLL(None, use_errno=True)
+_mmap = _libc.mmap
+_mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
+                  ctypes.c_int, ctypes.c_long)
+_mmap.restype = ctypes.c_void_p
+_munmap = _libc.munmap
+_munmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+_munmap.restype = ctypes.c_int
+
+
+def private_file_view(fd: int, size: int) -> memoryview:
+    """Map a file privately. The last buffer alias releases the pages without a descriptor."""
+    if size <= 0:
+        raise ValueError("private mapping needs a positive size")
+    addr = _mmap(None, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_PRIVATE, fd, 0)
+    if addr in (None, 0, ctypes.c_void_p(-1).value):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    try:
+        buf = (ctypes.c_ubyte * size).from_address(addr)
+        view = memoryview(buf).cast("B")
+        finalizer = weakref.finalize(buf, _munmap, addr, size)
+    except BaseException:
+        _munmap(addr, size)
+        raise
+    finalizer.atexit = False  # A live tensor can still use its pages during shutdown.
+    return view
+
+
+class MemoryViewReader(io.RawIOBase):
+    """Read-only access to one private buffer, with no full-copy fallback."""
+    def __init__(self, buffer, *, max_copy_bytes):
+        self._view = memoryview(buffer).toreadonly()
+        self._position = 0
+        self._max_copy_bytes = max_copy_bytes
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        self._checkClosed()
+        return self._position
+
+    def seek(self, offset, whence=0):
+        self._checkClosed()
+        if whence not in (0, 1, 2):
+            raise ValueError('invalid verified-buffer seek origin')
+        position = offset + (0 if whence == 0 else self._position if whence == 1 else len(self._view))
+        if position < 0:
+            raise ValueError('negative verified-buffer seek')
+        self._position = position
+        return position
+
+    def read(self, size=-1):
+        self._checkClosed()
+        available = max(0, len(self._view) - self._position)
+        size = available if size is None or size < 0 else min(size, available)
+        if size > self._max_copy_bytes:
+            raise RuntimeError('verified-buffer copying read exceeds scratch budget; readinto required')
+        result = bytes(self._view[self._position:self._position+size])
+        self._position += size
+        return result
+
+    def readinto(self, target):
+        self._checkClosed()
+        output = memoryview(target).cast('B')
+        try:
+            size = min(len(output), max(0, len(self._view)-self._position))
+            output[:size] = self._view[self._position:self._position+size]
+            self._position += size
+            return size
+        finally:
+            output.release()
+
+    def close(self):
+        if not self.closed:
+            self._view.release()
+            self._view = None
+        super().close()
+
+
+def _require_kernel_seals(fd):
+    if kernel_seal_bits(fd) & _SEALS != _SEALS:
+        raise RuntimeError("original material lacks required kernel seals")
 
 
 class SealedBuffer:
@@ -157,13 +247,20 @@ class SealedBuffer:
         """Require actual kernel write/grow/shrink/seal protection, not a flag."""
         if self._fd is None:
             raise RuntimeError("sealed io buffer is closed")
-        if kernel_seal_bits(self._fd) & _SEALS != _SEALS:
-            raise RuntimeError("original material lacks required kernel seals")
+        _require_kernel_seals(self._fd)
 
     def dup_sealed_fd(self) -> int:
         """Return a close-on-exec duplicate. The caller owns the descriptor."""
-        self.require_sealed()
-        return fcntl.fcntl(self._fd, fcntl.F_DUPFD_CLOEXEC, 0)
+        fd = self._fd
+        if fd is None:
+            raise RuntimeError("sealed io buffer is closed")
+        dup = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)
+        try:
+            _require_kernel_seals(dup)
+            return dup
+        except BaseException:
+            os.close(dup)
+            raise
 
     @contextmanager
     def readonly(self):

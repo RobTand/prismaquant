@@ -16,7 +16,6 @@ import dataclasses
 import hashlib
 import json
 import os
-import errno
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -1059,29 +1058,45 @@ def _clear_output(campaign, layer):
 def open_under(monkeypatch):
     """Observe the actual unnamed spill files and the lifetime of their descriptors."""
     import tempfile
+    from descriptor_observers import open_file_stats
+
     opened = []
     original = tempfile.TemporaryFile
 
     def observe(*args, **kwargs):
         handle = original(*args, **kwargs)
         if kwargs.get("dir") is not None:
-            fd = handle.fileno()
-            opened.append((Path(kwargs["dir"]).resolve(), fd, os.fstat(fd)))
+            opened.append((Path(kwargs["dir"]).resolve(), os.fstat(handle.fileno())))
         return handle
 
     def live(root):
-        for directory, fd, original_stat in opened:
-            if directory.is_relative_to(root.resolve()):
-                try:
-                    if os.path.samestat(os.fstat(fd), original_stat):
-                        return True
-                except OSError as error:
-                    if error.errno != errno.EBADF:
-                        raise
-        return False
+        root = root.resolve()
+        originals = [info for directory, info in opened if directory.is_relative_to(root)]
+        return any(os.path.samestat(info, original_stat)
+                   for info in open_file_stats() for original_stat in originals)
 
     monkeypatch.setattr(tempfile, "TemporaryFile", observe)
     return live
+
+
+def test_stage_b_spill_reports_missing_statx(monkeypatch):
+    import ctypes
+    from prismaquant.perturbed_x_cache import _direct_io_alignment
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: object())
+    with pytest.raises(RuntimeError, match=r"Stage B spill needs statx\(STATX_DIOALIGN\)"):
+        _direct_io_alignment(-1)
+
+
+def test_spill_observer_finds_duplicate_after_original_closes(open_under, tmp_path):
+    import tempfile
+    with tempfile.TemporaryFile(dir=tmp_path) as spill:
+        duplicate = os.dup(spill.fileno())
+    try:
+        assert open_under(tmp_path)
+    finally:
+        os.close(duplicate)
+    assert not open_under(tmp_path)
 
 
 def _chain(error):

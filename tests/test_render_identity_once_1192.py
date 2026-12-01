@@ -399,14 +399,14 @@ def test_a_bad_file_refuses_its_window_and_leaves_nothing_resident(tmp_path, dam
         target.unlink()
         expected = (FileNotFoundError, str(target.absolute()))
     loads = []
-    original = pwc._load_mapped_weights
+    original = pwc.load_mapped_weights
 
     def counted_load(source, *args, **kwargs):
         loads.append(bytes(source))
         return original(source, *args, **kwargs)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(pwc, "_load_mapped_weights", counted_load)
+        patch.setattr(pwc, "load_mapped_weights", counted_load)
         with pytest.raises(expected[0]) as caught:
             with cache.retained_window(list(paths), max_resident_bytes=1 << 20,
                                        max_workers=1, max_load_buffer_bytes=1 << 20):

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from prismaquant import residency_shard_reader as shard
+from prismaquant import safetensors_header as shard
 from prismaquant import source_read_plan as source
 
 

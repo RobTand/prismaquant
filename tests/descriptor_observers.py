@@ -1,9 +1,11 @@
 """Observe file operations against fixture-owned paths and descriptors."""
 import builtins
+import errno
 from contextlib import contextmanager
 import io
 import os
 from pathlib import Path
+import resource
 from unittest.mock import patch
 
 
@@ -67,3 +69,15 @@ def fixture_path(fd, root):
         except FileNotFoundError:
             continue
     raise AssertionError(f"unidentified descriptor {fd} in fixture {root}")
+
+
+def open_file_stats():
+    """Inspect low-numbered open descriptors, including duplicates of an observed file."""
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    limit = 4096 if soft == resource.RLIM_INFINITY else min(soft, 4096)
+    for fd in range(limit):
+        try:
+            yield os.fstat(fd)
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise

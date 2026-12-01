@@ -1171,6 +1171,7 @@ class CaptureSourceAuthentication:
                 self._reader_finished(state)
 
     def safe_open(self, factory, path, *args, **kwargs):
+        """Open the declared path. A custom factory receives a borrowed integer file descriptor."""
         if self._original is not None:
             from safetensors import safe_open
 

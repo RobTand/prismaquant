@@ -168,8 +168,8 @@ def _prepare(binding, stack, guard):
                 del weight
             guard.check('after_source_tensor')
     capture_buffer = sealed(binding['capture'], 'capture')
-    from prismaquant.production_weight_cache import _load_mapped_weights
-    payload = _load_mapped_weights(capture_buffer)
+    from prismaquant.production_weight_cache import load_mapped_weights
+    payload = load_mapped_weights(capture_buffer)
     x = payload['inputs']
     if (payload['name'] != binding['capture']['name'] or payload['source'] != 'tessera_campaign_prefix_f32_v1'
             or x.shape != (512, 4096) or x.dtype != torch.float32

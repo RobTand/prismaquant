@@ -8,6 +8,7 @@ tuple; it never builds its own from the ``stat_result``.
 """
 from __future__ import annotations
 
+import errno
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -49,7 +50,7 @@ def descriptor_statx(fd, mask):
 
     call = getattr(ctypes.CDLL(None, use_errno=True), "statx", None)
     if call is None:
-        raise OSError("libc does not provide statx")
+        raise OSError(errno.ENOSYS, "libc does not provide statx")
     call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
     buf = ctypes.create_string_buffer(256)
     if call(fd, b"", 0x1000, mask, buf) != 0:

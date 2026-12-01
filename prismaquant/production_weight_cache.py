@@ -86,6 +86,7 @@ import torch
 import torch.nn as nn
 
 import prismaquant.native_render_codec as _native_render_codec
+from .mapped_weights import load_mapped_weights
 from . import name_projection
 from .native_render_levers import NativeRenderLevers
 from .render_cache_paths import (
@@ -323,26 +324,6 @@ class _WindowTrackedWeights(dict):
     def __reduce__(self):
         # The index is process-local bookkeeping, regenerated on demand.
         return dict, (dict(self),)
-
-
-def _load_mapped_weights(raw):
-    """Feed the sealed file's private storage to Torch's weights-only ZIP loader."""
-    import mmap
-    from torch import serialization
-
-    with os.fdopen(raw.dup_sealed_fd(), "rb") as held:
-        mapping = mmap.mmap(held.fileno(), raw.size, access=mmap.ACCESS_COPY) if raw.size else None
-    if mapping is None or not serialization._is_zipfile(mapping):
-        raise RuntimeError("PWC mapped weights require a torch.save ZIP archive")
-    with serialization._open_zipfile_reader(mapping) as archive:
-        if serialization._is_torchscript_zip(archive):
-            raise RuntimeError("PWC weights-only loading refuses TorchScript archives")
-        storage = torch.frombuffer(mapping, dtype=torch.uint8).untyped_storage()
-        # Newer Torch also uses this keyword for sparse-storage validation.
-        from inspect import signature
-        options = {"weights_only": True} if "weights_only" in signature(serialization._load).parameters else {}
-        return serialization._load(archive, "cpu", serialization._weights_only_unpickler,
-                                   overall_storage=storage, encoding="utf-8", **options)
 
 
 @dataclass
@@ -1515,7 +1496,7 @@ class ProductionWeightCache:
                         'staged archive storage exceeds the window charge')
                 raise RuntimeError('PWC window archive storage exceeds its charged bound')
         if sealed:
-            tensor = _load_mapped_weights(raw)
+            tensor = load_mapped_weights(raw)
         else:
             tensor = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
         if not isinstance(tensor, torch.Tensor):

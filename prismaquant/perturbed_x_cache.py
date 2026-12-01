@@ -46,6 +46,7 @@ from prismaquant.memory_management import (
 from prismaquant.nvfp4_activation_contract import (
     require_matching_input_global_scale,
 )
+from .io_buffers import MemoryViewReader
 from .digests import DIRECT_ASCII_LAX, DIRECT_ASCII_STRICT
 from .file_identity import file_stat_signature
 from .tensor_digests import tensor_hash_update as _tensor_hash_update
@@ -557,61 +558,6 @@ def normalize_verified_activation_load(config):
     return dict(config)
 
 
-class _VerifiedBufferReader(io.RawIOBase):
-    """Read-only access to one private buffer, with no full-copy fallback."""
-    def __init__(self, buffer, *, max_copy_bytes):
-        self._view = memoryview(buffer).toreadonly()
-        self._position = 0
-        self._max_copy_bytes = max_copy_bytes
-
-    def readable(self):
-        return True
-
-    def seekable(self):
-        return True
-
-    def tell(self):
-        self._checkClosed()
-        return self._position
-
-    def seek(self, offset, whence=0):
-        self._checkClosed()
-        if whence not in (0, 1, 2):
-            raise ValueError('invalid verified-buffer seek origin')
-        position = offset + (0 if whence == 0 else self._position if whence == 1 else len(self._view))
-        if position < 0:
-            raise ValueError('negative verified-buffer seek')
-        self._position = position
-        return position
-
-    def read(self, size=-1):
-        self._checkClosed()
-        available = max(0, len(self._view) - self._position)
-        size = available if size is None or size < 0 else min(size, available)
-        if size > self._max_copy_bytes:
-            raise RuntimeError('verified-buffer copying read exceeds scratch budget; readinto required')
-        result = bytes(self._view[self._position:self._position+size])
-        self._position += size
-        return result
-
-    def readinto(self, target):
-        self._checkClosed()
-        output = memoryview(target).cast('B')
-        try:
-            size = min(len(output), max(0, len(self._view)-self._position))
-            output[:size] = self._view[self._position:self._position+size]
-            self._position += size
-            return size
-        finally:
-            output.release()
-
-    def close(self):
-        if not self.closed:
-            self._view.release()
-            self._view = None
-        super().close()
-
-
 def bounded_cpu_float32_isfinite(tensor, *, max_scratch_bytes):
     """Validate a resident canonical tensor with two scalar reduction outputs.
 
@@ -863,7 +809,7 @@ def load_verified_activation_cache_entry(path, *, expected_sha256, policy,
         unchanged(descriptor)
         if digest.hexdigest() != expected_sha256:
             raise RuntimeError('verified activation file checksum mismatch')
-        reader = _VerifiedBufferReader(raw, max_copy_bytes=min(scratch//8, 128*1024))
+        reader = MemoryViewReader(raw, max_copy_bytes=min(scratch//8, 128*1024))
         archive_storage = torch_archive_storage_bytes(reader, label='verified activation load',
                                                       metadata_cap=scratch,
                                                       max_storage_bytes=max_storage_bytes)
@@ -1626,10 +1572,16 @@ def _direct_io_alignment(fd):
     what file offsets and lengths must be multiples of. Refuses as
     :func:`_direct_io_block` does.
     """
+    import errno
     from .file_identity import descriptor_statx
 
     statx_dioalign = 0x2000
-    raw = descriptor_statx(fd, statx_dioalign)
+    try:
+        raw = descriptor_statx(fd, statx_dioalign)
+    except OSError as exc:
+        if exc.errno == errno.ENOSYS:
+            raise RuntimeError("Stage B spill needs statx(STATX_DIOALIGN) for direct I/O") from exc
+        raise
     mask = int.from_bytes(raw[:4], 'little')
     memory = int.from_bytes(raw[152:156], 'little')
     offset = int.from_bytes(raw[156:160], 'little')
@@ -1950,7 +1902,7 @@ def _read_exact_entry(ref, *, path, signature, source, source_before, lease_fd,
     if running.hexdigest() != ref.sha256 or _activation_file_signature(path) != signature:
         raise RuntimeError("exact activation entry checksum changed")
     body = memoryview(raw)[:ref.file_bytes]
-    reader = _VerifiedBufferReader(body, max_copy_bytes=ref.file_bytes)
+    reader = MemoryViewReader(body, max_copy_bytes=ref.file_bytes)
     try:
         payload = torch.load(reader, map_location="cpu", weights_only=True)
     finally:

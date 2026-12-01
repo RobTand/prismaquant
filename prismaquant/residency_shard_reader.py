@@ -12,17 +12,16 @@ from .mount_facts import MountFacts, find_mount
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 import errno
 import json
-import mmap
 import os
 import re
-import stat
 import threading
 import time
 
 import torch
 
 from .file_identity import file_stat_signature
-from .source_read_plan import safetensors_prefix_length
+from .mapped_weights import DescriptorShardReader, _checked_shard_span, _SAFETENSORS_DTYPES, _ShardSlice
+from .safetensors_header import MAX_HEADER_BYTES, _read_shard_header, safetensors_prefix_length
 from .residency_map import RANGE_HIT, RANGE_UNDECLARED, residency_resolver
 from .staged_tier_policy import policy_is_active, refuse_pool_bulk_read
 from .staged_lease import LeaseRefused, acquire_entry_window
@@ -39,19 +38,6 @@ def await_staged_spans(resolver, wanted, *, cancel=None):
         if entry is None:
             return verdict
     return RANGE_HIT
-
-
-try:
-    # safetensors' own dtype table, so the reader reads the format's spelling
-    # rather than asserting one of its own. Without it no tensor is served
-    # from the stage; a hand-rolled table would drift silently.
-    from safetensors.torch import _TYPES as _SAFETENSORS_DTYPES
-except ImportError:  # pragma: no cover - a safetensors that moved the table
-    _SAFETENSORS_DTYPES = None
-
-# The same bound ``layer_streaming._advise_consumed_safetensors_pages`` puts on
-# the same structure.
-MAX_HEADER_BYTES = 100_000_000
 
 
 #: The environment's override for the number of concurrent reads one staged
@@ -165,39 +151,6 @@ def _cuts(offset: int, count: int, chunk: int) -> list[tuple[int, int]]:
     return cuts
 
 
-def _read_shard_header(path: str) -> tuple[dict, int, int]:
-    """The shard's header, its payload base, and the declared file's length.
-
-    Prefix decode and bounds use the source-read-plan owner. This reader
-    keeps its descriptor acquisition, regular-file fence, exact body-length
-    and JSON-object checks, refusal messages, and finally-close contract;
-    the best-effort consumed-page advice reader has a different policy.
-    """
-    handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
-    try:
-        return _descriptor_header(handle)
-    finally:
-        os.close(handle)
-
-
-def _descriptor_header(handle, *, loads=json.loads):
-    info = os.fstat(handle)
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("source shard is not a regular file")
-    raw = os.pread(handle, 8, 0)
-    header_bytes = safetensors_prefix_length(
-        raw, info.st_size, max_bytes=MAX_HEADER_BYTES,
-        short_error="source shard has no safetensors header length",
-        range_error="source shard header length is out of range")
-    blob = os.pread(handle, header_bytes, 8)
-    if len(blob) != header_bytes:
-        raise ValueError("source shard header is shorter than it declares")
-    header = loads(blob)
-    if type(header) is not dict:
-        raise ValueError("source shard header is not an object")
-    return header, 8 + header_bytes, info.st_size
-
-
 def _pread_into(fd: int, view: memoryview, offset: int) -> None:
     """Fill ``view`` from ``offset``, in as many reads as the kernel needs.
 
@@ -250,127 +203,6 @@ def _read_span(fd: int, count: int, offset: int,
     if failure is not None:
         raise failure
     return buffer
-
-
-# The Rust reader also recognizes packed formats absent from safetensors.torch._TYPES.
-_EXTRA_DTYPE_BITS = {"F4": 4, "F6_E2M3": 6, "F6_E3M2": 6, "F8_E8M0": 8}
-
-
-def _checked_shard_span(row, base, size, *, native=False):
-    if type(row) is not dict or type(row.get("dtype")) is not str:
-        return None
-    code = row["dtype"]
-    dtype = _SAFETENSORS_DTYPES.get(code)
-    bits = dtype.itemsize * 8 if dtype is not None else (_EXTRA_DTYPE_BITS.get(code) if native else None)
-    offsets, shape = row.get("data_offsets"), row.get("shape")
-    if (bits is None or type(offsets) is not list or len(offsets) != 2
-            or type(shape) is not list
-            or any(type(dim) is not int or not 0 <= dim < 2**64 for dim in shape)):
-        return None
-    begin, end = offsets
-    if (type(begin) is not int or type(end) is not int
-            or not 0 <= begin <= end <= size - base):
-        return None
-    count = 1
-    for dim in shape:
-        count *= dim
-        if count >= 2**64:
-            return None
-    if count * bits != (end - begin) * 8 or count * bits >= 2**64:
-        return None
-    return base + begin, base + end, dtype, tuple(shape)
-
-
-class _ShardSlice:
-    """Serve shape and dtype from the header until an index requests bytes."""
-
-    def __init__(self, read, dtype, shape):
-        self._read = read
-        self._dtype = dtype
-        self._shape = tuple(shape)
-
-    def get_shape(self):
-        return list(self._shape)
-
-    def get_dtype(self):
-        return self._dtype
-
-    def __getitem__(self, index):
-        return self._read(index)
-
-
-class DescriptorShardReader:
-    """PyTorch safetensors on a borrowed FD. Each tensor owns its private mapping."""
-
-    def __init__(self, fd, framework, device="cpu"):
-        if framework not in ("pt", "pytorch"):
-            raise ValueError("capture source requires a PyTorch safetensors reader")
-        from .contract_checks import strict_json_loads
-
-        def decode(blob):
-            return strict_json_loads(blob.decode("utf-8"), duplicate=ValueError, constant=ValueError)
-
-        header, base, size = _descriptor_header(fd, loads=decode)
-        self._metadata = header.pop("__metadata__", None)
-        if self._metadata is not None and (type(self._metadata) is not dict
-                or any(type(v) is not str for v in self._metadata.values())):
-            raise ValueError("invalid safetensors metadata")
-        self._spans = {}
-        for name, row in header.items():
-            span = _checked_shard_span(row, base, size, native=True)
-            if span is None:
-                raise ValueError(f"invalid safetensors span for {name}")
-            self._spans[name] = (*span, row["dtype"])
-        cursor = base
-        for start, end, *_ in sorted(self._spans.values(), key=lambda span: span[:2]):
-            if cursor != start:
-                raise ValueError("safetensors data offsets must cover the payload exactly")
-            cursor = end
-        if cursor != size:
-            raise ValueError("safetensors payload length differs from its header")
-        self._fd, self._size, self._device = fd, size, device
-        self._mapping = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_args):
-        self._fd = self._mapping = None
-
-    def keys(self):
-        return sorted(self._spans)
-
-    def metadata(self):
-        return None if self._metadata is None else dict(self._metadata)
-
-    def get_slice(self, name):
-        _, _, _, shape, code = self._spans[name]
-        return _ShardSlice(lambda index: self._read(name, index), code, shape)
-
-    def get_tensor(self, name):
-        return self._read(name, Ellipsis)
-
-    def _read(self, name, index):
-        start, end, dtype, shape, code = self._spans[name]
-        if dtype is None:
-            if code == "F4" and shape and shape[-1] % 2 == 0:
-                dtype = getattr(torch, "float4_e2m1fn_x2", None)
-                shape = (*shape[:-1], shape[-1] // 2)
-            elif code == "F8_E8M0":
-                dtype = getattr(torch, "float8_e8m0fnu", None)
-            if dtype is None:
-                raise ValueError(f"PyTorch cannot decode {code} with shape {shape}")
-        if start == end:
-            tensor = torch.empty(shape, dtype=dtype)
-        else:
-            # Torch holds a reference to the mapping until the last storage alias dies.
-            if self._mapping is None:
-                self._mapping = mmap.mmap(self._fd, self._size, access=mmap.ACCESS_COPY)
-            tensor = torch.frombuffer(self._mapping, dtype=torch.uint8, offset=start, count=end - start)
-            tensor = tensor.view(dtype).reshape(shape)
-        if index is not Ellipsis:
-            tensor = tensor[index]
-        return tensor if self._device == "cpu" else tensor.to(self._device)
 
 
 class StagedShardReader:

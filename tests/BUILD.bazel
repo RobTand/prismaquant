@@ -15950,6 +15950,7 @@ pq_py_library(
     deps = [
         "//:experiments/glm_tr3_full_vocab",
         "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/residency_map",
         "//:prismaquant/staged_manifest",
         "//:tools/g3job/g3_lib",
@@ -18227,7 +18228,10 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/io_engine",
+        "//:prismaquant/residency_shard_reader",
+        ":descriptor_observers",
         "@pq_pip//pytest",
+        "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
 )
@@ -29882,6 +29886,7 @@ pq_py_library(
         "//:tools/__init__",
         "//:tools/compare_joint_layer_gate",
         "//:tools/tessera_campaign_container",
+        ":descriptor_observers",
         ":handoff_emitter_stub",
         ":test_joint_cost_quantum_runtime_lib",
         ":test_joint_operator_windows_lib",
@@ -41436,7 +41441,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/residency_shard_reader",
+        "//:prismaquant/safetensors_header",
         "//:prismaquant/source_read_plan",
         "@pq_pip//pytest",
     ],
