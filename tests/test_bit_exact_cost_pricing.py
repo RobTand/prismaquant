@@ -96,10 +96,14 @@ def test_registry_act_bits_declaration_matches_activation_callable(monkeypatch):
                 inspect.getclosurevars(fn).nonlocals["prepare"].__wrapped__).nonlocals
             group_size = inspect.getclosurevars(params["_inner_eager"]).nonlocals["group_size"]
             if group_size != 0:
+                monkeypatch.setenv("PRISMAQUANT_DISABLE_RTN_COMPILE", "1")
+                eager = fr._make_rtn(params["codebook_name"], group_size, mx_scale=params["mx_scale"])
                 monkeypatch.delenv("PRISMAQUANT_DISABLE_RTN_COMPILE", raising=False)
                 compiled = fr._make_rtn(params["codebook_name"], group_size, mx_scale=params["mx_scale"])
-                assert torch.equal(compiled(x.clone()), out), name
-                assert torch.equal(compiled(with_outlier.clone())[:x.shape[0]], out), name
+                expected = eager(x.clone())
+                assert torch.equal(out, expected), name
+                assert torch.equal(compiled(x.clone()), expected), name
+                assert torch.equal(compiled(with_outlier.clone())[:x.shape[0]], expected), name
                 compiled_checked.add(name)
     assert {"NVFP4", "MXFP4", "MXFP8_E5M2"} <= compiled_checked
 
