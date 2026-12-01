@@ -3865,6 +3865,13 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/rank_placement",
+    srcs = [
+        "prismaquant/rank_placement.py",
+    ],
+)
+
+pq_py_library(
     name = "experiments/campaign_seed_rebind_timing",
     srcs = [
         "experiments/campaign_seed_rebind_timing.py",
@@ -4160,6 +4167,7 @@ pq_py_library(
         ":prismaquant/qname_layers",
         ":prismaquant/qnames",
         ":prismaquant/quality_prefill_population",
+        ":prismaquant/rank_placement",
         ":prismaquant/record_fields",
         ":prismaquant/render_cache_paths",
         ":prismaquant/render_score",
@@ -5519,6 +5527,17 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/aura_cost_cycle",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_exact_v2",
+    srcs = [
+        "prismaquant/pact_exact_v2.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/rank_placement",
     ],
 )
 
