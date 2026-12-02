@@ -23020,6 +23020,7 @@ pq_py_library(
         "@pq_pip//huggingface_hub",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
 )

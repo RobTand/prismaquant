@@ -43,11 +43,11 @@ def _fixture(monkeypatch):
     model.model.layers = torch.nn.ModuleList(torch.nn.Module() for _ in UNITS)
     generator = torch.Generator().manual_seed(186)
     for index in range(2):
-        linear = torch.nn.Linear(256, 8, bias=False, dtype=torch.bfloat16)
+        linear = torch.nn.Linear(64, 8, bias=False, dtype=torch.bfloat16)
         with torch.no_grad():
             linear.weight.copy_(torch.randn(linear.weight.shape, generator=generator))
         model.model.layers[index].proj = linear
-    rows = torch.randn(4, 256, generator=torch.Generator().manual_seed(183))
+    rows = torch.randn(4, 64, generator=torch.Generator().manual_seed(183))
 
     from transformers import AutoModelForCausalLM
     monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained",
