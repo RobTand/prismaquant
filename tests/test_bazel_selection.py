@@ -4,6 +4,7 @@ from __future__ import annotations
 from functools import cache
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -711,7 +712,7 @@ def test_revision_planner_binds_real_git_sources_and_retains_full_fallback(
         outputs.extend((stdout, stderr))
         if launch_fails:
             raise OSError(build_stderr)
-        stderr.write(build_stderr + '\n')
+        os.write(stderr.fileno(), (build_stderr + '\n').encode())
         return build
 
     def assert_joined():
@@ -800,6 +801,8 @@ def test_revision_planner_binds_real_git_sources_and_retains_full_fallback(
         assert [message in detail for message in diagnostics] == [build_fails or launch_fails, query_fails]
         if query_fails and (build_fails or launch_fails):
             assert detail.index(diagnostics[0]) < detail.index(query_stderr)
+        assert (diagnostics[0] + '\nrevision graph query is incomplete or unavailable' in detail) == (
+            query_fails and (build_fails or launch_fails))
         output = capsys.readouterr()
         assert all(message not in output.out + output.err for message in (build_stderr, query_stderr))
         return
