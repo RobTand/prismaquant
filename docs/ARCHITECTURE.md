@@ -8073,11 +8073,10 @@ forward inputs.
   not declare, a covering entry that fails a hard check, and every refusal of
   the landing record end the wait at once. Each refusal is still
   `staged-not-serving`.
-- **One deadline.** A window has one bound, however many resolvers its
-  missing entries span. `prefetch_exact_activation_cache_entries` and
-  `read_exact_entry_tensors` take `deadline`, and
-  `stream_exact_entry_tensors` passes the loader's own, so a checkpoint entry
-  the reader waits for again does not start a second bound.
+- **Current window reads.** The landing protocol above predates immutable
+  readsets. With the tier policy active, `stream_exact_entry_tensors` checks
+  coverage once per window. Then `read_exact_entry_tensors` calls
+  `prefetch_exact_activation_cache_entries` to verify the window.
 
 Gates: the #1204 tests in `tests/test_strict_reader_tier_enforcement.py`. No
 format, pipeline default, stage or ship gate changes.
