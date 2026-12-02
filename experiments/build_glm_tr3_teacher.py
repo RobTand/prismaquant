@@ -34,8 +34,8 @@ def producer_identity():
                                  for name in ("glm_tr3_full_vocab.py", "build_glm_tr3_teacher.py",
                                               "measure_glm_tr3_vllm.py", "glm_full_capture_profile.py",
                                               "workspace_netdata.py")},
-            "measurement_tool_files": {
-                "tools/gold_measurement_fidelity.py": sha256(ROOT / "tools/gold_measurement_fidelity.py")}}
+            "measurement_tool_files": {path.relative_to(ROOT).as_posix(): sha256(path) for path in (
+                ROOT / "tools/gold_measurement_fidelity.py", ROOT / "prismaquant/measurement_fidelity.py")}}
 
 
 def require_reference_binding(binding, identity, model):
