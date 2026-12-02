@@ -7,6 +7,7 @@ QDQ is the same owner used by PerturbedActivationCache and assignment KL.
 from __future__ import annotations
 from prismaquant import joint_aura_rows
 
+from collections import defaultdict
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
@@ -604,6 +605,18 @@ class SignedJointProjectionLease:
         return result
 
 
+def _materialize_scalars(scalars):
+    groups = defaultdict(list)
+    for key, scalar in scalars.items():
+        # FP32 represents both finiteness flag values exactly.
+        dtype = torch.float32 if scalar.dtype == torch.bool else scalar.dtype
+        groups[scalar.device, dtype].append(key)
+    values = {}
+    for keys in groups.values():
+        values.update(zip(keys, torch.stack([scalars[key] for key in keys]).cpu().tolist()))
+    return values
+
+
 class JointOperatorStatisticsLease(SignedJointProjectionLease):
     """Opt-in, one-probe deferred contraction using the shared source observers.
 
@@ -611,7 +624,8 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
     of candidate count. After baseline backwards finish, seal observation,
     release this lease's source references, and project caller-owned resident
     candidate dW quanta. The caller's ProductionWeightCache owns candidate
-    prefetch and its physical budget. No candidate tensor is retained here.
+    prefetch and its physical budget. The lease holds only candidate scalars
+    until the projection seal checks coverage and finiteness.
 
     ``max_statistics_bytes`` covers FP32 operator matrices only. Baseline
     source/activations/cotangents, GEMM inputs and temporary matrices, source
@@ -652,7 +666,7 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
         # over every held matrix there made each hook O(held keys) (PQ #1395).
         self._resident_statistics_bytes = 0
         self._activation_terms = {}
-        self._results = {}
+        self._projection_scalars = {}
         self._pending_backwards = 0
         self._observation_inputs = {}
         self._observed_tokens = {name: 0 for name in self.modules}
@@ -684,6 +698,11 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
     def _clear_operators(self):
         self._operators.clear()
         self._resident_statistics_bytes = 0
+
+    def _release_projections(self):
+        self._clear_operators()
+        self._activation_terms.clear()
+        self._projection_scalars.clear()
 
     def arithmetic_identity(self, measurement_dtype):
         return statistics_arithmetic_identity(measurement_dtype, self.projection_backend)
@@ -721,7 +740,7 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
         self._phase, self.active = 'failed', False
         self._remove_observers()
         self.modules.clear()
-        self._clear_operators()
+        self._release_projections()
         self._release_observation_inputs()
 
     @torch.no_grad()
@@ -836,15 +855,23 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
             raise RuntimeError("joint statistics observations are not active")
         if self._pending_backwards:
             raise RuntimeError("joint statistics has pending backward observations")
-        for name, module in self.modules.items():
-            self._require_source(name, module.weight)
-            for index, (spec, _) in enumerate(self.groups[name]):
-                operator = self._operators.get((name, index))
-                value = (float(self._projection_product_sum(operator, module.weight.float()))
-                         if operator is not None else 0.)
-                if not math.isfinite(value):
+        try:
+            scalars = {}
+            for name, module in self.modules.items():
+                self._require_source(name, module.weight)
+                for index in range(len(self.groups[name])):
+                    key = (name, index)
+                    operator = self._operators.get(key)
+                    if operator is not None:
+                        scalars[key] = self._projection_product_sum(operator, module.weight.float())
+            values = _materialize_scalars(scalars)
+            for name, index in scalars:
+                if not math.isfinite(values[name, index]):
                     raise RuntimeError(f"joint statistics nonfinite activation projection for {name}")
-                self._activation_terms[(name, index)] = value
+            self._activation_terms = values
+        except BaseException:
+            self._fail_observation()
+            raise
         self._remove_observers()
         self.modules.clear()
         self._phase, self.active = 'ready', False
@@ -862,31 +889,36 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
             raise RuntimeError('joint statistics diagnostics require a ready observation seal')
         if type(collect_col_energy) is not bool:
             raise ValueError('joint statistics column-energy request must be boolean')
-        result = {}
+        result, traces = {}, {}
         for name, (shape, _) in self._geometry.items():
             operator = self._operators.get((name, None))
+            row = {'g_trace': 0.0}
             if operator is None:
-                row = {'g_trace': 0.0}
                 if collect_col_energy:
                     row['col_energy'] = torch.zeros(shape[1], dtype=torch.float32, device='cpu')
             else:
                 squared = operator.square()
-                trace = float(squared.sum())
-                if not math.isfinite(trace):
-                    raise RuntimeError(f'joint statistics nonfinite diagnostic for {name}')
-                row = {'g_trace': trace}
+                traces[name] = squared.sum()
                 if collect_col_energy:
                     row['col_energy'] = squared.sum(dim=0).to('cpu', copy=True)
-                    if not bool(torch.isfinite(row['col_energy']).all()):
-                        raise RuntimeError(f'joint statistics nonfinite column diagnostic for {name}')
                 del squared
             result[name] = row
             row['observed_tokens'] = self._observed_tokens[name]
             row['observed_calls'] = self._observed_calls[name]
+        values = _materialize_scalars(traces)
+        for name in traces:
+            trace = values[name]
+            if not math.isfinite(trace):
+                raise RuntimeError(f'joint statistics nonfinite diagnostic for {name}')
+            row = result[name]
+            row['g_trace'] = trace
+            if collect_col_energy and not bool(torch.isfinite(row['col_energy']).all()):
+                raise RuntimeError(f'joint statistics nonfinite column diagnostic for {name}')
         return result
 
     @torch.no_grad()
     def project(self, delta_weights):
+        """Queue one candidate quantum. The projection seal checks finiteness."""
         if self._phase != 'ready':
             raise RuntimeError("joint statistics is not ready for candidate projection")
         if not isinstance(delta_weights, Mapping) or not delta_weights:
@@ -895,7 +927,7 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
         for key, delta in delta_weights.items():
             if key not in self._format_groups:
                 raise ValueError(f"joint statistics unknown candidate {key}")
-            if key in self._results:
+            if key in self._projection_scalars:
                 raise ValueError(f"joint statistics duplicate candidate {key}")
             shape, device = self._geometry[key[0]]
             if (not isinstance(delta, torch.Tensor) or tuple(delta.shape) != shape
@@ -907,37 +939,46 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
         if candidate_bytes > self.max_candidate_bytes:
             raise RuntimeError("joint statistics candidate storage exceeds candidate budget")
         # Commit scalar results only after the whole quantum succeeds.
-        results = {}
+        queued = {}
         for key, delta in delta_weights.items():
-            name, fmt = key
+            name = key[0]
             group = self._format_groups[key]
             dw = delta.float()
             gw = self._operators.get((name, None))
             ga = self._operators.get((name, group))
-            if gw is None and not bool(torch.isfinite(dw).all()):
-                raise RuntimeError(f"joint statistics nonfinite unrouted candidate for {key}")
-            weight = float(self._projection_product_sum(gw, dw)) if gw is not None else 0.
-            activation = self._activation_terms[(name, group)]
-            mixed = float(self._projection_product_sum(ga, dw)) if ga is not None else 0.
-            total = weight + activation + mixed
-            if not all(math.isfinite(value) for value in (weight, activation, mixed, total)):
-                raise RuntimeError(f"joint statistics nonfinite signed projection for {key}")
-            results[key] = dict(weight=weight, activation=activation, mixed=mixed, total=total)
-        self._results.update(results)
-        self.telemetry['projected_candidates'] += len(results)
+            weight = self._projection_product_sum(gw, dw) if gw is not None else None
+            mixed = self._projection_product_sum(ga, dw) if ga is not None else None
+            finite = torch.isfinite(dw).all() if gw is None else None
+            queued[key] = (weight, mixed, finite)
+        self._projection_scalars.update(queued)
+        self.telemetry['projected_candidates'] += len(queued)
         self.telemetry['peak_candidate_storage_bytes'] = max(
             self.telemetry['peak_candidate_storage_bytes'], candidate_bytes)
-        return {key: dict(value) for key, value in results.items()}
 
     def finish_projections(self):
+        """Return signed terms after coverage and finiteness checks pass."""
         if self._phase != 'ready':
             raise RuntimeError("joint statistics is not ready to seal projections")
-        if set(self._results) != set(self._format_groups):
-            raise RuntimeError("joint statistics candidate coverage is incomplete")
-        result = {key: dict(value) for key, value in self._results.items()}
-        self._clear_operators()
-        self._activation_terms.clear()
-        self._results.clear()
+        self._phase = 'failed'
+        try:
+            if self._projection_scalars.keys() != self._format_groups.keys():
+                raise RuntimeError("joint statistics candidate coverage is incomplete")
+            values = _materialize_scalars({
+                (key, index): scalar for key, scalars in self._projection_scalars.items()
+                for index, scalar in enumerate(scalars) if scalar is not None})
+            result = {}
+            for key in self._projection_scalars:
+                if not values.get((key, 2), True):
+                    raise RuntimeError(f"joint statistics nonfinite unrouted candidate for {key}")
+                weight = values.get((key, 0), 0.)
+                activation = self._activation_terms.get((key[0], self._format_groups[key]), 0.)
+                mixed = values.get((key, 1), 0.)
+                total = weight + activation + mixed
+                if not all(math.isfinite(value) for value in (weight, activation, mixed, total)):
+                    raise RuntimeError(f"joint statistics nonfinite signed projection for {key}")
+                result[key] = dict(weight=weight, activation=activation, mixed=mixed, total=total)
+        finally:
+            self._release_projections()
         self._phase = 'complete'
         return result
 
@@ -948,9 +989,7 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
         super().__exit__(*_args)
         self.modules.clear()
         self._release_observation_inputs()
-        self._clear_operators()
-        self._activation_terms.clear()
-        self._results.clear()
+        self._release_projections()
         self._phase = 'closed'
 
 

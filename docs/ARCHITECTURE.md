@@ -17952,6 +17952,13 @@ arithmetic differs from norms of BF16 leaf gradients; a caller must identify
 that difference and admit one matrix scratch separately. This accessor alone
 does not enable streamed replay. Gate: `tests/test_joint_operator_diagnostics.py`.
 
+The observation seal and diagnostics each copy a batch of reduced scalars per
+device and dtype. `project` validates each candidate quantum and retains only
+scalar tensors. `finish_projections` checks coverage and copies the queued
+scalars to the host before it validates finiteness and returns signed terms.
+A failed projection seal releases the queued scalars and operators. Replay
+consumes the probe's terms only after its seal succeeds.
+
 Re-stamped (2026-09-08, `feat/joint-statistics-target-windows`) for whole-target
 operator-statistics planning (#385). The planner and both existing joint
 projection leases share one target-validation and activation-group requirement
