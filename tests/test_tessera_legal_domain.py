@@ -17,6 +17,7 @@ import dataclasses
 import functools
 import json
 import os
+from copy import deepcopy
 from fractions import Fraction
 
 import pytest
@@ -35,21 +36,32 @@ BF = "TESSERA_BF16_K1"
 E2 = "TESSERA_E2M1_K2"
 
 
-# ---------------------------------------------------------------------------
-# Criterion 1: the counts
-# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def domain_walks():
+    """Reuse the immutable per-rate geometry in the unpatched GLM walks."""
+    cached = {name: functools.cache(getattr(domain, name))
+              for name in ("_shape_refusals", "schedule_signature")}
+
+    def run(derive, *args):
+        with pytest.MonkeyPatch.context() as patch:
+            for name, walk in cached.items():
+                patch.setattr(domain, name, walk)
+            return derive(*args)
+
+    return run
+
 
 @pytest.fixture(scope="module")
-def rates():
-    """``{family: (legal rates, holes)}`` at the real GLM shapes.
-
-    Module-scoped because the walk asks Tessera's own Bresenham scheduler for
-    every one of 5,634 rates at five shapes.
-    """
+def rate_walks(domain_walks):
     return {
-        family: domain.legal_rates(family, domain.GLM53_LINEAR_SHAPES)
+        family: domain_walks(domain.legal_rates, family, domain.GLM53_LINEAR_SHAPES)
         for family in domain.PRIMARY_FAMILIES
     }
+
+
+@pytest.fixture
+def rates(rate_walks):
+    return deepcopy(rate_walks)
 
 
 @pytest.mark.parametrize(
@@ -151,9 +163,8 @@ def test_boundary_witnesses_cover_both_sides_of_every_transition():
         assert required in witnesses, required
 
 
-def test_every_candidate_carries_its_own_table_width():
+def test_every_candidate_carries_its_own_table_width(inventory):
     """The inventory row's width is the recipe's width, per rate."""
-    inventory = _inventory()
     for entry in inventory["families"].values():
         for rows in entry.candidates_by_structure.values():
             for candidate in rows:
@@ -165,7 +176,7 @@ def test_every_candidate_carries_its_own_table_width():
 # Criterion 3: R4096 is flagged, not admitted
 # ---------------------------------------------------------------------------
 
-def test_r4096_is_a_window_channel_artifact_and_not_source_bf16_passthrough():
+def test_r4096_is_a_window_channel_artifact_and_not_source_bf16_passthrough(inventory):
     """The domain endpoint decodes to BF16 and is not a copy of the source.
 
     Three separate assertions because they are three separate claims, and
@@ -173,7 +184,7 @@ def test_r4096_is_a_window_channel_artifact_and_not_source_bf16_passthrough():
     prevent: ``terminal_format == "BF16"`` says the decoded tile is BF16, and
     it does NOT say the wire carried the source bytes.
     """
-    candidate = _candidate(BF, 4096, "dense")
+    candidate = _candidate(inventory, BF, 4096, "dense")
     assert candidate.representation == "WINDOW body over a CHANNEL scale plane"
     assert candidate.terminal_format == "BF16"
     assert candidate.source_bf16_passthrough is False
@@ -182,9 +193,8 @@ def test_r4096_is_a_window_channel_artifact_and_not_source_bf16_passthrough():
     assert "not a copy of the source bytes" in candidate.passthrough_note
 
 
-def test_no_bf16_candidate_anywhere_claims_source_passthrough():
+def test_no_bf16_candidate_anywhere_claims_source_passthrough(inventory):
     """Not only the endpoint: every BF16 rung carries the flag."""
-    inventory = _inventory()
     entry = inventory["families"][BF]
     seen = 0
     for rows in entry.candidates_by_structure.values():
@@ -219,7 +229,7 @@ def test_support_facts_has_exactly_the_five_named_fields():
         assert not hasattr(domain.SupportFacts, forbidden), forbidden
 
 
-def test_the_five_facts_disagree_on_a_natively_qualified_candidate():
+def test_the_five_facts_disagree_on_a_natively_qualified_candidate(inventory):
     """E4M3 R896 routed: producer/reader/route/native yes, served-validation no.
 
     A candidate whose five facts all agreed would prove nothing.  This one is
@@ -229,7 +239,7 @@ def test_the_five_facts_disagree_on_a_natively_qualified_candidate():
     v31 withdrawals; routed R1024 until contract v38 moved the routed pair's
     claim to R896 under the same cell ids.)
     """
-    facts = _candidate(E4, 896, "routed_moe").support
+    facts = _candidate(inventory, E4, 896, "routed_moe").support
     assert facts.disagree()
     assert facts.producer_legal.value is True
     assert facts.reader_supported.value is True
@@ -275,10 +285,10 @@ def test_producer_legal_and_reader_supported_genuinely_diverge_on_the_control(
     assert attested.reader_supported.value is True
 
 
-def test_every_fact_names_the_table_that_answered_it():
+def test_every_fact_names_the_table_that_answered_it(inventory):
     """Principle 14: a fact is derived from a table, and says which one."""
     for family, rate in ((E4, 1024), (BF, 4096)):
-        for fact in _candidate(family, rate, "dense").support.facts():
+        for fact in _candidate(inventory, family, rate, "dense").support.facts():
             assert fact.source, fact.name
             assert "tessera" in fact.source.lower(), (fact.name, fact.source)
             assert fact.detail, fact.name
@@ -288,7 +298,12 @@ def test_every_fact_names_the_table_that_answered_it():
 # Native qualification is exact membership, and does not shrink the domain
 # ---------------------------------------------------------------------------
 
-def test_native_qualification_is_exactly_the_reviewed_primary_cells():
+@pytest.fixture(scope="module")
+def native_qualification():
+    return domain.native_qualification_set()
+
+
+def test_native_qualification_is_exactly_the_reviewed_primary_cells(native_qualification):
     """Project the reviewed pin's cells, not a second hand-maintained roster.
 
     The independently reviewed v56 answer carries finite census rungs AND
@@ -302,23 +317,21 @@ def test_native_qualification_is_exactly_the_reviewed_primary_cells():
     assert cells and all(cell[8] == 'device_qualified' for cell in cells)
     expected = {(cell[2], rate, cell[3]) for cell in cells
                 for rate in set(cell[5]) | set(cell[-1]["covered_rungs_q256"])}
-    triples = domain.native_qualification_set()
-    primary = {t for t in triples if t[0] in domain.PRIMARY_FAMILIES}
+    primary = {t for t in native_qualification if t[0] in domain.PRIMARY_FAMILIES}
     assert primary == expected
-    assert (E2, 896, "routed_moe") in triples
+    assert (E2, 896, "routed_moe") in native_qualification
     assert (BF, 3585, "dense") not in primary
 
 
-def test_the_native_set_does_not_shrink_the_legal_domain(rates):
+def test_the_native_set_does_not_shrink_the_legal_domain(rates, native_qualification):
     """The count is computed without the attestation and is unaffected by it.
 
     Natively qualified rates form a proper subset of the 5,634-element legal
     domain, whose walk never reads attestation. Widening the v39 cell roster
     does not change the wire grammar or collapse it to an attested-only menu.
     """
-    triples = domain.native_qualification_set()
     qualified_rates = {
-        (family, rate) for (family, rate, _s) in triples
+        (family, rate) for (family, rate, _s) in native_qualification
         if family in domain.PRIMARY_FAMILIES
     }
     total = sum(len(legal) for legal, _holes in rates.values())
@@ -519,8 +532,8 @@ def test_the_inventory_carries_its_drift_report(monkeypatch):
 # The report
 # ---------------------------------------------------------------------------
 
-def test_main_prints_the_counts_and_the_audit_verdict(capsys, monkeypatch):
-    monkeypatch.setattr(domain, "build_inventory", _inventory)
+def test_main_prints_the_counts_and_the_audit_verdict(capsys, monkeypatch, inventory):
+    monkeypatch.setattr(domain, "build_inventory", lambda: inventory)
     assert domain.main() == 0
     text = capsys.readouterr().out
     assert "count 1793" in text
@@ -530,15 +543,18 @@ def test_main_prints_the_counts_and_the_audit_verdict(capsys, monkeypatch):
     assert text.index("Pin drift") < text.index("Legal rate domain")
 
 
-# ---------------------------------------------------------------------------
-# helpers
-# ---------------------------------------------------------------------------
-
-_inventory = functools.cache(domain.build_inventory)
+@pytest.fixture(scope="module")
+def build_inventory(domain_walks):
+    return functools.cache(lambda: domain_walks(domain.build_inventory))
 
 
-def _candidate(family, rate, structure):
-    for candidate in _inventory()["families"][family].candidates_by_structure[structure]:
+@pytest.fixture
+def inventory(build_inventory):
+    return deepcopy(build_inventory())
+
+
+def _candidate(inventory, family, rate, structure):
+    for candidate in inventory["families"][family].candidates_by_structure[structure]:
         if candidate.rate_q256 == rate:
             return candidate
     raise AssertionError(f"{family}_R{rate} on {structure} is not in the ledger")
@@ -564,7 +580,7 @@ def test_the_provider_type_is_package_c_s_own_class():
 
 
 @pytest.fixture(scope="module")
-def public_domains():
+def public_domains(domain_walks):
     """Derive each public result once; consumers own mutable payload dicts."""
     results = {}
 
@@ -572,8 +588,8 @@ def public_domains():
         if family not in results:
             # Both public entry points run independently, not from each other's
             # stored answer. RateDomain and its tuple members are immutable.
-            results[family] = (domain.legal_rate_domain(family),
-                               domain.rate_domain_payload(family))
+            results[family] = (domain_walks(domain.legal_rate_domain, family),
+                               domain_walks(domain.rate_domain_payload, family))
         provided, payload = results[family]
         return provided, dict(payload)
 
@@ -622,11 +638,9 @@ def test_rate_domain_refuses_a_payload_whose_arrays_arrived_as_lists(public_doma
         domain.RateDomain(**payload)
 
 @pytest.fixture(scope="module")
-def resolved_transitions():
+def resolved_transitions(domain_walks):
     """Share immutable results of the real resolver's default-rate path."""
-    from functools import lru_cache
-
-    return lru_cache(maxsize=None)(domain.resolver_transitions)
+    return functools.cache(lambda family: domain_walks(domain.resolver_transitions, family))
 
 
 def test_a_transition_names_the_first_rate_of_the_new_regime(resolved_transitions):
@@ -810,9 +824,8 @@ def test_the_two_pins_produce_the_same_wire_for_the_primary_families(rates):
             assert account.scale_plane == "channel"
 
 
-def test_the_report_names_the_source_state_the_numbers_came_from():
+def test_the_report_names_the_source_state_the_numbers_came_from(inventory):
     """A reader of the report can tell which Tessera bytes produced the counts."""
-    inventory = _inventory()
     state = inventory["tessera_source_state"]
     assert state["state"] in domain.TESSERA_EQUIVALENT_SOURCE_STATES
     report = domain.format_report(inventory)
