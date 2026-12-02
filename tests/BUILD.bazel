@@ -7536,6 +7536,28 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_pact_exact_v2_lib",
+    srcs = [
+        "test_pact_exact_v2.py",
+    ],
+    data = [
+        "//:prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
+        "fixtures/pact_glm53_e4m3_prefix_1584.json",
+        "test_pact_exact_v2.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/pact_exact_v2",
+        "//:prismaquant/rank_placement",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "test_head_resume_progress_822_lib",
     srcs = [
         "test_head_resume_progress_822.py",
@@ -20342,6 +20364,7 @@ pq_py_test(
         "//:prismaquant/native_panel_kind.py",
         "//:prismaquant/native_receipt_table.py",
         "//:prismaquant/native_row_admission.py",
+        "//:prismaquant/pact_exact_v2.py",
         "//:prismaquant/pact_frontier_profile.py",
         "//:prismaquant/pact_hull.py",
         "//:prismaquant/pipeline.py",
@@ -29329,6 +29352,7 @@ pq_py_test(
         "//:prismaquant/native_panel_kind.py",
         "//:prismaquant/native_receipt_table.py",
         "//:prismaquant/native_row_admission.py",
+        "//:prismaquant/pact_exact_v2.py",
         "//:prismaquant/pact_frontier_profile.py",
         "//:prismaquant/pact_hull.py",
         "//:prismaquant/pipeline.py",
@@ -34349,6 +34373,7 @@ pq_py_test(
         "//:prismaquant/native_panel_kind.py",
         "//:prismaquant/native_receipt_table.py",
         "//:prismaquant/native_row_admission.py",
+        "//:prismaquant/pact_exact_v2.py",
         "//:prismaquant/pact_frontier_profile.py",
         "//:prismaquant/pact_hull.py",
         "//:prismaquant/pipeline.py",
@@ -41241,6 +41266,21 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_pact_exact_v2",
+    path = "tests/test_pact_exact_v2.py",
+    library = ":test_pact_exact_v2_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_default_rope_2418_lib",
     srcs = [
@@ -41671,6 +41711,7 @@ pq_py_test(
         "//:prismaquant/native_panel_kind.py",
         "//:prismaquant/native_receipt_table.py",
         "//:prismaquant/native_row_admission.py",
+        "//:prismaquant/pact_exact_v2.py",
         "//:prismaquant/pact_frontier_profile.py",
         "//:prismaquant/pact_hull.py",
         "//:prismaquant/pipeline.py",

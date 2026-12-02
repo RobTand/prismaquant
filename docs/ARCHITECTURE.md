@@ -2594,8 +2594,9 @@ Re-stamped 2026-10-14: measured assignment evaluation includes the declared
 non-step transient peak in its one-device placement obligation, using the
 same maximum as the exact frontier. Absence remains an absent measurement.
 
-Re-stamped 2026-10-14: `measured_runtime_prices.device_placement_bytes` owns
+Re-stamped 2026-10-14: `rank_placement.device_placement_bytes` owns
 one-device resource composition for the exact frontier and assignment evaluator.
+`measured_runtime_prices` re-exports the function.
 Per-rank admission and shape-only withholding retain their separate contracts.
 
 Re-stamped 2026-10-14: staged pin release now uses the same topmost mount
@@ -25201,6 +25202,61 @@ cap although the weighted hull contains only the endpoints.
 
 CPU controls: `tests/test_pact_constrained.py`, the existing PACT replay tests
 and `tests/test_allocator_runtime_frontier.py`.
+
+**PACT v2 integer solver (PQ #5514).** `prismaquant/pact_exact_v2.py` accepts
+a priced execution plan in physical block order. The existing v1 CLI and replay
+use `allocator_solver.solve_runtime_frontier`. V2 currently has a Python entry
+point. Its caller binds one whole-block menu, the directed edges of each phase
+and a checkpoint price for each reachable active family set.
+
+`price_assignment` walks the original signed prices. It charges each module's
+resident bytes across phases once. It charges each fixed or selected backing
+identity once. A checkpoint key contains the selected `("family", None, name)`
+markers, including preloaded families. Each rank keeps separate scratch and
+activation maxima. `prismaquant/rank_placement.py` composes the step charge
+and the off-step peak.
+The placement rule records gross graph-pool bytes and their overlap with each
+charged peak. The binder owns the evidence for disjoint backing spans.
+`exact_column` converts decimal tokens and binary64 values to integer ticks.
+Include phase prices and the latency cap in the same column with the workload weights. A baseline supplies its cap through its signed workload ticks.
+
+`solve_pact_v2` shifts each additive factor by its reachable minimum.
+A bucket keeps a phase's exit class only at a boundary where a resolved edge reads it.
+A pooled zero decision covers all reachable pairs on its edge.
+Optimum search adjusts one rational multiplier at a time for wire, workload ticks and capped resident bytes per rank.
+A placement cap also bounds the resident bytes on that rank.
+Each multiplier selects a complete assignment. The solver tries single-block changes to reduce excess or improve feasible loss.
+It checks each incumbent against the original signed prices and all caps.
+Up to ten multiplier vectors supply exact integer suffix bounds. Equal-loss prefixes remain eligible for canonical selection.
+Frontier search filters all terminal buckets together. Equal published vectors use logical member names in lexical order.
+
+The results distinguish a complete solution, infeasibility, missing coverage and a search limit. A limit returns no points.
+The default limits allow 100,000 retained states and 8,000,000 transitions across menu construction, family-set coverage and search.
+A separate limit allows 8,000,000 pair comparisons across all generic skyline scans, including the terminal scan.
+The binder omits phases with zero workload weight. Residency and commingling require separately bound prices.
+
+On 2026-12-01, the GLM-5.3 additive probe supplied 132 units and 544 options.
+Its SHA-256 was `099795071f0994e54924fdce8c43c1230ad59c5c96ff8ed30e25206b261e4e95`.
+Both optimum runs used 155,654,821,737 wire bytes and the uniform-R960 latency cap of 81,825,618,834 ticks at 16,777,216 ticks/ms.
+
+| Flux job on dl380g10 | Solver result | Transitions | Pruned by bound | Peak states | Peak RSS (KiB) | Solve time (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f5q1Xd9sYUw` | `search_limit` at block 105 | 8,000,000 | 570,183 | 93,175 | 292,436 | 202.9197 |
+| `f5qQTcwaYYw` | `complete` | 81,090 | 49,022 | 607 | 24,820 | 1.0344 |
+
+Both jobs exited 0. The revised solver selected 155,565,350,912 wire bytes and 49,121,035,549 workload ticks.
+Its exact loss was 110481283254640474267 / 2361183241434822606848.
+An independent search indexed by wire alone found the same minimum and the same 132 formats. Its winner met the latency cap.
+[Previous run](/mnt/shared/flux-jobs/pact-5514-scale-ec6B2UfP/stdout) ·
+[Run command](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/run-scale) ·
+[Cap binding](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/scale.py) ·
+[Result](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/stdout) ·
+[Independent assignment](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/reference.json) ·
+[CPU samples before](/mnt/shared/flux-jobs/pact-5514-profile-before-RPoLosPi/cpu-profile.json) ·
+[CPU samples after](/mnt/shared/flux-jobs/pact-5514-profile-after-04Z7gvWw/cpu-profile.json) ·
+[Netdata CPU and I/O](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/netdata.json)
+
+CPU controls run in `tests/test_pact_exact_v2.py`.
 
 **PACT selection record (2026-09-28, PQ #1585).**
 `prismaquant/pact_selection.py` turns one frontier per regime M into three
