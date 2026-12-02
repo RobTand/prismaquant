@@ -16,12 +16,12 @@ if [[ -z ${FLUX_JOB_ID:-} ]]; then
     flux submit -n1 --resources-shape="slot/[core=${CORES:-4};memory=${MEM:-12}]" --requires=x86_64 \
         -t "${WALL:-60m}" --job-name="$label" --cwd="$out" --input=/dev/null '--env=-*' \
         --env=HOME=/home/rob --env=PATH=/usr/bin:/bin --env=OUT="$out" --env=FLUX_F58_FORCE_ASCII=1 \
-        --env=CORES="${CORES:-4}" --output="$out/stdout" --error="$out/stderr" \
-        /bin/bash "$out/payload.sh" "$repo" "${@:2}" > "$out/jobid"
+        --output="$out/stdout" --error="$out/stderr" \
+        /bin/bash "$out/payload.sh" "$repo" "${@:2}" "${CORES:-4}" > "$out/jobid"
     echo "job=$(cat "$out/jobid") receipts=$out"
     exit
 fi
-repo=$1 red=$2 head=$3 base=$4
+repo=$1 red=$2 head=$3 base=$4 CORES=$5
 scratch=/var/tmp/pq-5644-$FLUX_JOB_ID
 mkdir -m 700 "$scratch"
 trap 'rc=$?; cd /; rm -rf -- "$scratch"; echo "$rc" > "$OUT/exit"; exit "$rc"' EXIT

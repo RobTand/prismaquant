@@ -275,6 +275,30 @@ mod tests {
     }
 
     #[test]
+    fn request_floats_parse_exactly() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut values = Vec::new();
+        while values.len() < 200_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let value = f64::from_bits(state);
+            if value.is_finite() {
+                values.push(value);
+            }
+        }
+        let rows: Vec<String> = values.iter().map(|v| format!("[1,{v:?},\"a\"]")).collect();
+        let text = format!(
+            "{{\"schema\":\"{REQUEST}\",\"pareto\":true,\"max_pairs\":1,\"menus\":[[{}]]}}",
+            rows.join(",")
+        );
+        let parsed: Request = serde_json::from_str(&text).unwrap();
+        for (row, value) in parsed.menus[0].iter().zip(&values) {
+            assert_eq!(row.1.to_bits(), value.to_bits());
+        }
+    }
+
+    #[test]
     fn invalid_input_fails_closed() {
         let big = menu(&[(i64::MAX, 1.0, "a")]);
         assert!(fold(&request(true, 10, vec![big.clone(), big])).is_err());
