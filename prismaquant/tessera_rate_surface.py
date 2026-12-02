@@ -649,12 +649,15 @@ def rate_surface_solver_menu(
 
 def leave_one_anchor_out(
     surface: TesseraRateSurface | SecondMomentRateSurface,
+    *, observed_dloss: Mapping[int, float] | None = None,
 ) -> dict[str, object]:
     """Predict each interior anchor from the remaining anchors.
 
     Second-moment surfaces report absolute error for every prediction and
     relative errors when both losses are positive. Keep both endpoints to
     avoid extrapolation. Use :func:`allocation_regret` to check the decision.
+    Supply validated row losses to score holdouts against the original observations.
+    Expanding a small measured loss into second moments can lose it to cancellation.
     """
 
     if len(surface.anchor_q256) < 3:
@@ -677,6 +680,10 @@ def leave_one_anchor_out(
                                       anchor_dloss=omit(measured), **anchors)
         rate = surface.anchor_q256[index]
         truth = measured[index]
+        if observed_dloss is not None:
+            truth, = _finite_values((observed_dloss.get(rate),), f"observed_dloss[{rate}]")
+            if truth < 0 or (truth == 0 and not isinstance(surface, SecondMomentRateSurface)):
+                raise TesseraFormatError(f"invalid observed loss at rung {rate}")
         predicted = kept.predict(rate)
         row = dict(q256=float(rate), true_dloss=truth, predicted_dloss=predicted)
         errors.append(row)
