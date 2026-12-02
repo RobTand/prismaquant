@@ -19,8 +19,8 @@ torch = pytest.importorskip("torch")
 UNIT = "model.layers.0.proj"
 
 
-def _main_fixture(monkeypatch, tmp_path, *, priced=False, unit=UNIT,
-                  format_name="TESSERA_E4M3_K1_R1024", profile=None, out_features=8):
+def _main_fixture(monkeypatch, tmp_path, *, priced=False, unit=UNIT, profile=None,
+                  format_name="TESSERA_E4M3_K1_R1024", in_features=256, out_features=8):
     from prismaquant import model_profiles, tessera_campaign, tessera_render
     from prismaquant.model_profiles import DefaultProfile
     model = torch.nn.Module()
@@ -31,7 +31,7 @@ def _main_fixture(monkeypatch, tmp_path, *, priced=False, unit=UNIT,
     for component in path[:-1]:
         setattr(owner, component, torch.nn.Module())
         owner = getattr(owner, component)
-    linear = torch.nn.Linear(256, out_features, bias=False, dtype=torch.bfloat16)
+    linear = torch.nn.Linear(in_features, out_features, bias=False, dtype=torch.bfloat16)
     setattr(owner, path[-1], linear)
     with torch.no_grad():
         linear.weight.copy_(
@@ -39,8 +39,8 @@ def _main_fixture(monkeypatch, tmp_path, *, priced=False, unit=UNIT,
     inputs = {
         "tokens": [torch.ones(1, 256, dtype=torch.long)],
         "text": "one draw",
-        "rows": torch.randn(4, 256, generator=torch.Generator().manual_seed(183)),
-        "hessian": torch.eye(256),
+        "rows": torch.randn(4, in_features, generator=torch.Generator().manual_seed(183)),
+        "hessian": torch.eye(in_features),
         # The calibration maximum behind the unit's static input_global_scale;
         # a scoring input of every W4A4 row, bound like the rows themselves.
         "max_abs": 3.0,
@@ -103,7 +103,7 @@ def test_main_refuses_unbound_checkpoint_before_accepting_anchors(
 
 
 def _fresh_priced_campaign(monkeypatch, tmp_path, *, hessian=False):
-    fixture = _main_fixture(monkeypatch, tmp_path, priced=True)
+    fixture = _main_fixture(monkeypatch, tmp_path, priced=True, in_features=64)
     campaign, checkpoint, argv, _model, _inputs = fixture
     if hessian:
         argv[argv.index("--hessian") + 1] = "require"
@@ -153,7 +153,7 @@ def priced_campaign(monkeypatch, tmp_path, _completed_priced_campaigns):
             with path.open("xb") as handle:
                 handle.write(data)
             assert path.read_bytes() == data
-        fixture = _main_fixture(monkeypatch, tmp_path, priced=True)
+        fixture = _main_fixture(monkeypatch, tmp_path, priced=True, in_features=64)
         if hessian:
             fixture[2][fixture[2].index("--hessian") + 1] = "require"
         return fixture, _priced_cost_payload(tmp_path)
@@ -174,7 +174,7 @@ def test_main_bootstraps_loo_from_two_endpoints(
 ):
     """One/two requested initial anchors still refine when there is room."""
     campaign, _checkpoint, argv, _model, inputs = _main_fixture(
-        monkeypatch, tmp_path, priced=True)
+        monkeypatch, tmp_path, priced=True, in_features=64)
     family = "TESSERA_E4M3_K1"
     inputs["menu"] = [SimpleNamespace(
         format_name=f"{family}_R{rate}", family=family,
@@ -602,7 +602,7 @@ def test_direct_campaign_publishes_resumes_and_seeds_the_measured_price(
                _architecture_profile("glm_test_architecture", "Glm5NextForConditionalGeneration"))
     campaign, checkpoint, argv, _model, _inputs = _main_fixture(
         monkeypatch, tmp_path, priced=True, unit=name, format_name=format_name,
-        profile=profile)
+        profile=profile, in_features=64)
     if profile_kind == "production":
         argv.extend(["--allow-pinned", name, "--pinned-roster-only"])
     assert campaign.main(argv) == 0
@@ -695,7 +695,7 @@ def test_non_glm_campaign_with_kv_b_proj_leaf_has_no_direct_cache_charge(
     name = "model.layers.0.self_attn.kv_b_proj"
     profile = _architecture_profile("future_mla", "FutureMLAForCausalLM")
     campaign, checkpoint, argv, model, _inputs = _main_fixture(
-        monkeypatch, tmp_path, priced=True, unit=name, profile=profile)
+        monkeypatch, tmp_path, priced=True, unit=name, profile=profile, in_features=64)
     recipe = cell_measurement.CellRecipe.prepare(qname=name, format_name="TESSERA_E4M3_K1_R1024",
         activation_kwargs_for=None, hessian_required=False, static_input_scale=None, profile=profile)
     assert recipe.direct_contract is None

@@ -21,9 +21,9 @@ GLM = SimpleNamespace(name="glm5_next",
 #: retained dtype, the module and role its wire decodes as). The shapes differ,
 #: as they do in the model, so the compatibility planner batches each apart.
 DIRECT_CONSUMERS = {
-    "indexer.weights_proj": ((32, 64), "a32", torch.float32,
+    "indexer.weights_proj": ((8, 64), "a32", torch.float32,
                              "indexer.wk_weights_proj", "weights_proj"),
-    "kv_b_proj": ((64, 64), "a16", torch.bfloat16, "kv_b_proj", "kv_b_proj"),
+    "kv_b_proj": ((16, 64), "a16", torch.bfloat16, "kv_b_proj", "kv_b_proj"),
 }
 
 
