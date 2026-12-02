@@ -103,7 +103,7 @@ class _DominanceBudget:
         return all(a <= b for a, b in zip(prior.vector, vector))
 
 
-def _skyline(ordered: Iterable[_Choice], budget: _DominanceBudget) -> list[_Choice]:
+def _tuple_skyline(ordered: Iterable[_Choice], budget: _DominanceBudget) -> list[_Choice]:
     """A dominator precedes its competitor in (vector, assignment) order."""
     buckets = defaultdict(list)
     minima = {}
@@ -200,7 +200,7 @@ def compose_enumerated_domain(
                                    price.binding.operator_route))
         if not attempts:
             return FusedPruneResult("coverage_error", group_name, (), 0, survivors, {"reason": "no_bindings"})
-        skyline = _skyline(sorted(choices, key=_Choice.order), _DominanceBudget(max_dominance_checks))
+        skyline = _tuple_skyline(sorted(choices, key=_Choice.order), _DominanceBudget(max_dominance_checks))
         return _complete_group(group_name, skyline, len(phases), attempts, survivors, "measured_whole_tuple", skipped)
     except _SearchLimit as exc:
         return exc.result(group_name, attempts, survivors)
@@ -248,7 +248,7 @@ def compose_factorized_domain(
                 vector = (alt.loss, alt.wire_bytes, *alt.resident_bytes, *alt.latency_deltas)
                 choices.append(_Choice(vector, ((role, alt.fmt),), alt.continuation_key,
                                        alt.lane_predicate_state))
-            frontiers[role] = _skyline(sorted(choices, key=_Choice.order), budget)
+            frontiers[role] = _tuple_skyline(sorted(choices, key=_Choice.order), budget)
         survivors = tuple(map(len, frontiers.values()))
         partials = [_Choice((0,) * (2 + ranks) + base_ticks, (), (), initial_state)]
 
@@ -276,7 +276,7 @@ def compose_factorized_domain(
                 raise _SearchLimit({"max_extensions": max_extensions})
             remaining = roles[depth:]
             streams = (extensions(prefix, options, remaining) for prefix in partials)
-            partials = _skyline(merge(*streams, key=_Choice.order), budget)
+            partials = _tuple_skyline(merge(*streams, key=_Choice.order), budget)
             if not partials:
                 break
         return _complete_group(group_name, partials, len(phases), attempts, survivors,
