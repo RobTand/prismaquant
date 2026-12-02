@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [profile.release]
 panic = "abort"

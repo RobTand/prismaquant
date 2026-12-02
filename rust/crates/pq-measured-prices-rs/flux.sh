@@ -80,17 +80,12 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
                 PYTHONPATH=$tree "$python" "$bench" "$@" > "$OUT/bench-$label.json"
             fi
         }
-        for op in parse price compose; do
-            for units in 400 4000; do
-                run "$scratch/base" "before-$op-$units" python "$op" --units "$units"
-                run "$scratch/head" "after-$op-$units" kernel "$op" --units "$units"
-                run "$scratch/head" "headpy-$op-$units" python "$op" --units "$units"
-            done
+        for rows in 16 128; do
+            run "$scratch/base" "before-bootstrap-$rows" python bootstrap --rows "$rows" --repeats 5
+            run "$scratch/head" "after-bootstrap-$rows" kernel bootstrap --rows "$rows" --repeats 5
         done
-        for units in 16 128; do
-            run "$scratch/base" "before-bootstrap-$units" python bootstrap --units "$units" --repeats 3
-            run "$scratch/head" "after-bootstrap-$units" kernel bootstrap --units "$units" --repeats 3
-        done ;;
+        run "$scratch/base" before-roundtrip python roundtrip --repeats 20
+        run "$scratch/head" after-roundtrip kernel roundtrip --repeats 20 ;;
     static)
         GATE_BASE=$base GATE_HEAD=$head tools/ci/static_checks.sh 2>&1 | tee "$OUT/static_checks.log"
         "$python" tools/bazel/build_files.py --check 2>&1 | tee "$OUT/build_files_check.log"

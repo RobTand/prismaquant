@@ -1,4 +1,4 @@
-"""Process boundary to the standalone measured-price kernels (``pq-measured-prices-rs``).
+"""Process boundary to the standalone measured-price kernel (``pq-measured-prices-rs``).
 
 Opt-in: ``PRISMAQUANT_MEASURED_PRICES_RS`` names the binary and
 ``PRISMAQUANT_MEASURED_PRICES_RS_SHA256`` pins its bytes. With neither set the
@@ -76,18 +76,3 @@ def bootstrap(samples_per_row, *, draws: int, seed: int, offset_ms, multipliciti
         "multiplicities": None if multiplicities is None else list(multiplicities)})
     return tuple(reply["values"]) if reply and reply["status"] == "ok" else None
 
-
-def measurement_medians(items) -> list[float | None] | None:
-    """Per item: the sample median of an operator measurement the kernel accepts.
-
-    ``None`` entries are declines (and absent measurements): the caller parses
-    those with the Python reference. The whole result is None when no kernel is
-    configured.
-    """
-    reply = _exchange({"op": "measurements", "items": list(items)})
-    if reply is None:
-        return None
-    medians = reply.get("medians")
-    if reply["status"] != "ok" or not isinstance(medians, list) or len(medians) != len(items):
-        raise RuntimeError("pq-measured-prices-rs returned a malformed measurements reply")
-    return medians

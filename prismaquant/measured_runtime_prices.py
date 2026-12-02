@@ -785,16 +785,6 @@ class MeasuredRuntimeTable:
                 "valid_until": self.valid_until, "n_rows": len(self.rows)}
 
 
-def _row_measurement(payload: Mapping, median: float | None) -> tuple[OperatorMeasurement, float]:
-    """A row's measurement and median; ``median`` is set only when the kernel accepted ``payload``."""
-    if median is None:
-        measurement = OperatorMeasurement.from_dict(payload)
-        return measurement, measurement.median_ms
-    return OperatorMeasurement(payload["method"], tuple(map(float, payload["samples_ms"])),
-                               payload["warmup_iterations"], payload["receipt_path"],
-                               payload["receipt_sha256"]), median
-
-
 def parse_measured_runtime_table(payload: Mapping, *, expected_context: RuntimeContext,
                                  expected_cost_sha256: str, now: datetime | None = None,
                                  source_path: str = "") -> MeasuredRuntimeTable:
@@ -840,12 +830,7 @@ def parse_measured_runtime_table(payload: Mapping, *, expected_context: RuntimeC
         raise RuntimePriceError("rows must be a nonempty list")
     rows = []
     seen = set()
-    # Medians of the measurements the Rust kernel accepts, two slots per row;
-    # None (declined, absent or no kernel) takes the Python reference below.
-    medians = measured_prices_rs.measurement_medians(
-        [raw.get(name) if isinstance(raw, Mapping) else None
-         for raw in payload["rows"] for name in ("prefill", "decode")]) or [None] * (2 * len(payload["rows"]))
-    for index, raw in enumerate(payload["rows"]):
+    for raw in payload["rows"]:
         _object(raw, ("unit", "format", "binding", "resources", "prefill", "decode"), "runtime row")
         unit, fmt = _string(raw["unit"], "unit"), _string(raw["format"], "format")
         key = unit, fmt
@@ -857,10 +842,9 @@ def parse_measured_runtime_table(payload: Mapping, *, expected_context: RuntimeC
             raise RuntimePriceError(f"operator route mismatch for {key}")
         resources = parse_row_resources(raw["resources"], tensor_parallel=context.tensor_parallel,
                                         where=f"runtime row {key} resources")
-        prefill, prefill_ms = _row_measurement(raw["prefill"], medians[2 * index])
-        decode, decode_ms = (_row_measurement(raw["decode"], medians[2 * index + 1])
-                             if raw["decode"] is not None else (None, None))
-        if resources.prefill_ms != prefill_ms or resources.decode_ms != decode_ms:
+        prefill = OperatorMeasurement.from_dict(raw["prefill"])
+        decode = OperatorMeasurement.from_dict(raw["decode"]) if raw["decode"] is not None else None
+        if resources.prefill_ms != prefill.median_ms or resources.decode_ms != (decode.median_ms if decode else None):
             raise RuntimePriceError(f"{key}: resource times must equal medians of measured operator samples")
         rows.append(MeasuredRuntimeRow(unit, fmt, binding, resources, prefill, decode))
     provenance, receipt_bindings = None, ()

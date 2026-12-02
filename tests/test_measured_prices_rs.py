@@ -11,9 +11,7 @@ import pytest
 
 from prismaquant import measured_prices_rs as bridge
 from prismaquant.digests import bytes_sha256hex
-from prismaquant.measured_runtime_prices import (
-    bootstrap_sum, parse_measured_runtime_table, parse_runtime_context)
-from tests.test_measured_runtime_prices import NOW, SHA, payload  # noqa: F401 (fixture)
+from prismaquant.measured_runtime_prices import bootstrap_sum
 
 ROWS = [[1.0, 2.5, 3.0], [0.5, 0.7, 0.9, 1.1]]
 REPLIES = {
@@ -84,16 +82,3 @@ def test_inputs_outside_the_exact_subset_never_reach_the_kernel(tmp_path, monkey
         pass
     assert not seen.exists()
 
-
-def test_declined_measurements_take_the_python_path(tmp_path, monkeypatch, payload):  # noqa: F811
-    context = parse_runtime_context(payload["context"])
-    reference = parse_measured_runtime_table(payload, expected_context=context, expected_cost_sha256=SHA, now=NOW)
-    medians = "print(json.dumps({'schema': 'prismaquant.measured_prices.result.v1', 'status': 'ok', 'medians': %s}))"
-    for reply in ("[None, None, None, None]", "[2.0, None, 6.0, None]"):
-        kernel(tmp_path, monkeypatch, medians % reply)
-        table = parse_measured_runtime_table(payload, expected_context=context, expected_cost_sha256=SHA, now=NOW)
-        assert table.identity() == reference.identity() and table.rows == reference.rows
-    # A kernel median that disagrees with the declared resource time is refused.
-    kernel(tmp_path, monkeypatch, medians % "[2.5, None, 6.0, None]")
-    with pytest.raises(Exception, match="resource times must equal medians"):
-        parse_measured_runtime_table(payload, expected_context=context, expected_cost_sha256=SHA, now=NOW)

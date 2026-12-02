@@ -58,11 +58,17 @@ impl Mt {
 
     fn next_u32(&mut self) -> u32 {
         if self.index >= N {
-            for k in 0..N {
-                let y = (self.state[k] & 0x8000_0000) | (self.state[(k + 1) % N] & 0x7fff_ffff);
-                let mag = if y & 1 == 1 { 0x9908_b0df } else { 0 };
-                self.state[k] = self.state[(k + M) % N] ^ (y >> 1) ^ mag;
+            let twist = |upper: u32, lower: u32| {
+                let y = (upper & 0x8000_0000) | (lower & 0x7fff_ffff);
+                (y >> 1) ^ if y & 1 == 1 { 0x9908_b0df } else { 0 }
+            };
+            for k in 0..N - M {
+                self.state[k] = self.state[k + M] ^ twist(self.state[k], self.state[k + 1]);
             }
+            for k in N - M..N - 1 {
+                self.state[k] = self.state[k + M - N] ^ twist(self.state[k], self.state[k + 1]);
+            }
+            self.state[N - 1] = self.state[M - 1] ^ twist(self.state[N - 1], self.state[0]);
             self.index = 0;
         }
         let mut y = self.state[self.index];
