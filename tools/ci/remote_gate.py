@@ -207,7 +207,7 @@ def cancel_runs(client, invocation_ids):
                 client.call('CancelExecutions', {'invocation_id': target}, timeout=60)
             except RemoteError:
                 failed.append(target)
-        print(('Remote Bazel shard not cancelled: ' if failed else 'Remote Bazel shard cancelled: ')
+        print(('Remote Bazel run not cancelled: ' if failed else 'Remote Bazel run cancelled: ')
               + invocation_id, flush=True)
 
 

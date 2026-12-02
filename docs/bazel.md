@@ -135,7 +135,7 @@ on GitHub-hosted runners.
 PR fallback submits six amd64 shards. For an impacted PR, each shard budget is
 one sixth of the full eligible test count or estimated test time. The planner
 runs the selection itself if it fits both budgets. A selection with only build
-rules also runs in the planner. The inline run shares the planner's timeout.
+rules also runs in the planner. The 55-minute planner timeout includes inline execution.
 Empty selections submit no execution work.
 For larger selections, the planner divides each selected total by its budget
 and rounds up. It takes the greater count, capped at six and at the number of
@@ -143,9 +143,9 @@ selected tests. Each child runs one partition. Post-merge records and
 development runs submit one shard at a time. Each amd64 shard sets `--jobs` to
 36 divided by its batch size, rounded down, with a maximum of 16: 6 for a
 six-shard PR gate and 16 for a record shard. Each arm64
-shard uses `--jobs=16`. The shard request cap remains 55 minutes and the controller's
-per-shard await deadline remains 58 minutes. Mergify's `checks_timeout` and merge
-conditions stay unchanged.
+shard uses `--jobs=16`. Each child runner has a 55-minute request cap and a
+58-minute controller deadline. GitHub allows 140 minutes for the job.
+Mergify applies its separate 90-minute check timeout.
 
 `tools/ci/gate_durations.json` records the sum of executor seconds across test
 shards from amd64 post-merge records. The generator splits tests above 60 seconds

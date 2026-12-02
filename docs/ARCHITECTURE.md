@@ -979,7 +979,8 @@ bazel-diff base half in the head workspace (`git read-tree`) on its warm
 Bazel server. The controller polls the plan every 2 s and submits shard runs
 with `wait_until: QUEUED`; shard awaits keep 15 s and the 58-minute deadline.
 
-As of 2026-12-02, Remote Bazel PR runner count, PQ #5601.
+As of 2026-12-02: Remote Bazel PR runner count, PQ #5601.
+Source: `tools/ci/bazel_selection.py`, `tools/ci/bazel_gate.py`, and `tools/ci/remote_gate.py`.
 The planner uses the eligible test count and estimated test time to size
 impacted PR selections. It runs work that fits both budgets in its own runner.
 For larger selections, it assigns up to six child shards. The controller
