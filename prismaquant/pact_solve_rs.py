@@ -8,11 +8,12 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from .contract_checks import strict_json_loads
+from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, FILE_BLOCK_BYTES, chunks_sha256hex, is_sha256hex
 
 REQUEST = "prismaquant.pact_solve.request.v1"
 RESULT = "prismaquant.pact_solve.result.v1"
+_response = Contract(ValueError, "invalid pact-solve-rs response: ")
 _COUNTERS = {"transitions", "coverage_transitions", "tuple_extensions", "peak_states", "pruned_by_bound", "dominance_checks"}
 
 
@@ -76,42 +77,37 @@ def _exchange(request):
                              constant=lambda n: ValueError(f"invalid solver number {n}")), digest
 
 
-def _require(ok, message):
-    if not ok:
-        raise ValueError(f"invalid pact-solve-rs response: {message}")
-
-
 def solve(problem, goal, limits, baseline, reprice):
     request, position = _wire(problem, goal, limits, baseline)
     doc, digest = _exchange(request)
-    _require(type(doc) is dict and doc.keys() == {"schema", "status", "first_refusal", "points", "counters"}
+    _response.require(type(doc) is dict and doc.keys() == {"schema", "status", "first_refusal", "points", "counters"}
              and doc["schema"] == RESULT, "schema")
     status, refusal, points, counters = (doc[k] for k in ("status", "first_refusal", "points", "counters"))
-    _require(status in ("complete", "infeasible", "search_limit", "coverage_error"), "status")
+    _response.require(status in ("complete", "infeasible", "search_limit", "coverage_error"), "status")
     complete = status in ("complete", "infeasible")
-    _require(type(points) is list and (status == "complete") == bool(points) and
+    _response.require(type(points) is list and (status == "complete") == bool(points) and
              (goal != "optimum" or len(points) <= 1), "point count")
-    _require(refusal is None if complete else isinstance(refusal, str) and refusal, "refusal")
-    _require(type(counters) is dict and counters.keys() == _COUNTERS and
+    _response.require(refusal is None if complete else isinstance(refusal, str) and refusal, "refusal")
+    _response.require(type(counters) is dict and counters.keys() == _COUNTERS and
              all(type(v) is int and v >= 0 for v in counters.values()), "counters")
-    _require(counters["tuple_extensions"] == problem.plan.tuple_extensions and
+    _response.require(counters["tuple_extensions"] == problem.plan.tuple_extensions and
              counters["transitions"] + counters["coverage_transitions"] + counters["tuple_extensions"] <= limits.max_transitions
              and counters["dominance_checks"] <= limits.max_dominance_checks and
              counters["peak_states"] <= limits.max_states + (status == "search_limit") and
              counters["pruned_by_bound"] <= counters["transitions"], "budget")
     verified = []
     for p in points:
-        _require(type(p) is dict and p.keys() == {"choices", "vector", "phases", "peaks", "identities"}, "point fields")
+        _response.require(type(p) is dict and p.keys() == {"choices", "vector", "phases", "peaks", "identities"}, "point fields")
         menus = problem.plan.blocks
         choices = p["choices"]
-        _require(type(choices) is list and len(choices) == len(menus) and
+        _response.require(type(choices) is list and len(choices) == len(menus) and
                  all(type(i) is int and 0 <= i < len(m) for m, i in zip(menus, choices)), "whole-block selection")
         assignment = tuple(sorted(pair for m, i in zip(menus, choices) for pair in m[i].assignment))
         total = reprice(problem.plan, assignment)
         expected = dict(choices=choices, vector=total.vector, phases=total.phase_ticks,
                         peaks=total.scratch_peak + total.activation_peak, identities=sorted(position[k] for k in total.identities))
-        _require(DIRECT_ASCII_STRICT.encoded(p) == DIRECT_ASCII_STRICT.encoded(expected) and problem.caps.admits(total),
+        _response.require(DIRECT_ASCII_STRICT.encoded(p) == DIRECT_ASCII_STRICT.encoded(expected) and problem.caps.admits(total),
                  "signed prices or original caps")
-        _require(not verified or verified[-1][1].vector < total.vector, "frontier order")
+        _response.require(not verified or verified[-1][1].vector < total.vector, "frontier order")
         verified.append((assignment, total))
     return dict(status=status, complete=complete, first_refusal=refusal, solver_binary_sha256=digest, **counters), verified

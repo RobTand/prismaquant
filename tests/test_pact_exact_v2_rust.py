@@ -1,6 +1,7 @@
 """Check the Rust process boundary on the pure-Python test lane."""
 from dataclasses import replace
 import fcntl
+from fractions import Fraction
 import json
 import os
 import shlex
@@ -10,17 +11,19 @@ import pytest
 
 from prismaquant import pact_solve_rs as adapter
 from prismaquant.digests import bytes_sha256hex
-from prismaquant.pact_exact_v2 import Caps, Limits, PactV2Problem, solve_pact_v2
+from prismaquant.pact_exact_v2 import Caps, Limits, PactV2Problem, PlacementRule, PricedBlockOption, PricedExecutionPlan, solve_pact_v2
 from tests.pact_v2_fixtures import historical_frontier_inputs
 from prismaquant.pact_v2_binder import solve_and_publish_v2
-from tests.test_pact_exact_v2 import option, plan
 
 
 @pytest.fixture
 def problem():
     n = 2**170
-    o = option("x", "A", wire=n, loss=-n, ticks=(n+1,))
-    return PactV2Problem(plan([o]), Caps(n, (0,), (0,), n+1), 1, 1)
+    lane = (("stock", "linear"),)
+    option = PricedBlockOption((("x", "A"),), -n, n, (0,), (0,), (0,), frozenset(), (n+1,), lane, lane)
+    plan = PricedExecutionPlan(((option,),), (), frozenset(), {}, {frozenset(): (0,)},
+                               0, (0,), PlacementRule((0,)), (Fraction(1),), "wire-test")
+    return PactV2Problem(plan, Caps(n, (0,), (0,), n+1), 1, 1)
 
 
 def reply(problem):
