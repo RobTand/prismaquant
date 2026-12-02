@@ -743,6 +743,19 @@ def test_a_test_that_loads_a_module_by_path_depends_on_its_library(tmp_path):
 
 
 def test_a_directory_a_test_names_brings_its_files_and_a_top_level_one_does_not(tmp_path):
+    found = evidence(tmp_path, {
+        'tests/test_copy.py': ('import shutil\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\n'
+                               'SOURCE = ROOT / "tests" / "fixture-data" / "figure"\n'
+                               'TOP = ROOT / "docs"\n'),
+        'tests/fixture-data/figure/a.json': '{}', 'tests/fixture-data/figure/b.json': '{}',
+        'tests/fixture-data/figure2/a.json': '{}', 'docs/x.md': ''})
+    data = found.of('tests/test_copy.py')[1]
+    assert {'tests/fixture-data/figure/a.json', 'tests/fixture-data/figure/b.json'} <= data
+    assert 'docs/x.md' not in data
+    assert 'tests/fixture-data/figure2/a.json' in data
+
+
+def test_a_single_directory_literal_brings_only_its_descendants(tmp_path):
     (tmp_path / 'tests/fixture-data/empty').mkdir(parents=True)
     found = evidence(tmp_path, {
         'tests/test_copy.py': ('import shutil\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\n'
@@ -753,6 +766,15 @@ def test_a_directory_a_test_names_brings_its_files_and_a_top_level_one_does_not(
     data = found.of('tests/test_copy.py')[1]
     assert data == {'tests/test_copy.py', 'tests/fixture-data/figure/a.json', 'tests/fixture-data/figure/nested/b.json'}
     assert found.directory_files({'tests/fixture-data/empty', 'tests/fixture-data/figure/a.json'}) == set()
+
+
+def test_globs_match_bracket_and_question_mark_directory_segments(tmp_path):
+    b = 'glob-fixture/b/input.json'
+    c = 'glob-fixture/c/nested/input.json'
+    z = 'glob-fixture/z/input.json'
+    found = evidence(tmp_path, dict.fromkeys([b, c, z, 'glob-fixture/long/input.json'], '{}'))
+    assert found.referenced({'glob-fixture/[bc]/**'}) == (set(), {b, c})
+    assert found.referenced({'glob-fixture/?/**'}) == (set(), {b, c, z})
 
 
 def test_a_py_path_inside_a_longer_string_is_a_reference(tmp_path):
