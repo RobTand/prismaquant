@@ -75,7 +75,7 @@ def _panel(rng: random.Random):
     observations = []
     for u in range(rng.randint(1, 6)):
         level = rng.uniform(-5, 5)
-        for key in rng.sample(sorted(features), rng.randint(1, n_keys)):
+        for key in rng.sample(sorted(features), 1 if rng.random() < 0.04 else rng.randint(2, n_keys)):
             value = 10.0 ** max(-300.0, min(300.0, level + sum(s * f for s, f in zip(slope, features[key]))))
             if rng.random() < 0.05:
                 value = rng.choice(EXTREMES[:4])  # the positive finite extremes
