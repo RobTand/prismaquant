@@ -265,6 +265,81 @@ def validate_table(payload):
             self.assertIsNot(consumer._producer_api, original)
         self.assertIs(consumer._producer_api, original)
 
+    def test_reused_worker_keeps_isolation_digest_checks_and_recovers(self):
+        owned_keys = []
+
+        def cleanup_owned():
+            for key in owned_keys:
+                proc = adapter._WORKERS.pop(key, None)
+                if proc is not None:
+                    adapter._close_worker(proc)
+
+        self.addCleanup(cleanup_owned)
+        path = self._supply()
+        good_key = (sys.executable, str(path), self.declared["sha256"])
+        owned_keys.append(good_key)
+        producer = adapter.ExternalProducer(reuse_worker=True)
+        with patch.object(adapter.subprocess, "Popen", wraps=adapter.subprocess.Popen) as popen:
+            self.assertEqual(producer.validate_index({"index": 1}), {"index": 1})
+            self.assertEqual(producer.validate_table({"table": 2}), {"table": 2})
+            with self.assertRaisesRegex(ValueError, "canonical refusal"):
+                producer.validate_index({"refusal": "canonical refusal"})
+            self.assertEqual(producer.evidence["source_sha256"], self.declared["sha256"])
+            self.assertEqual(producer.evidence["forbidden_imports"], [])
+            self.assertEqual(producer.admit_rung({"table": 2}, rung=1024),
+                             {"payload": {"table": 2}, "kwargs": {"rung": 1024}})
+        self.assertEqual(popen.call_count, 1)
+        self.assertIn(good_key, adapter._WORKERS)
+
+        # In-child SHA-256 verification refuses tamper between parent check and dispatch,
+        # evicts the dead worker, and allows a fresh worker once source is restored.
+        original_meta = adapter.metadata_source
+
+        def tamper_after_parent_check():
+            resolved = original_meta()
+            path.write_bytes(SOURCE + b"\n# tampered before worker read\n")
+            return resolved
+
+        with patch.object(adapter, "metadata_source", side_effect=tamper_after_parent_check):
+            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                producer.validate_table({})
+        self.assertIsNone(producer.evidence)
+        self.assertNotIn(good_key, adapter._WORKERS)
+
+        path.write_bytes(SOURCE)
+        self.assertEqual(producer.validate_table({"recovered": True}), {"recovered": True})
+        self.assertIn(good_key, adapter._WORKERS)
+
+        # Forbidden import inside reused worker refuses and evicts only its own key.
+        bad = (b"def validate_table(payload):\n"
+               b"    try:\n        __import__('torch')\n    except ImportError:\n        pass\n"
+               b"    return payload\n")
+        bad_sha = hashlib.sha256(bad).hexdigest()
+        self.declared["sha256"] = bad_sha
+        bad_path = self._supply(bad, name="bad_worker.py")
+        bad_key = (sys.executable, str(bad_path), bad_sha)
+        owned_keys.append(bad_key)
+        with self.assertRaisesRegex(RuntimeError, "forbidden producer import.*torch"):
+            producer.validate_table({})
+        self.assertIsNone(producer.evidence)
+        self.assertNotIn(bad_key, adapter._WORKERS)
+        self.assertIn(good_key, adapter._WORKERS)
+
+        # Non-JSON stdout while the child remains alive must stop the worker without blocking.
+        noisy = (b"def validate_table(payload):\n"
+                 b"    print('not-json', flush=True)\n"
+                 b"    return payload\n")
+        noisy_sha = hashlib.sha256(noisy).hexdigest()
+        self.declared["sha256"] = noisy_sha
+        noisy_path = self._supply(noisy, name="noisy_worker.py")
+        noisy_key = (sys.executable, str(noisy_path), noisy_sha)
+        owned_keys.append(noisy_key)
+        with self.assertRaises(RuntimeError):
+            producer.validate_table({})
+        self.assertIsNone(producer.evidence)
+        self.assertNotIn(noisy_key, adapter._WORKERS)
+        self.assertIn(good_key, adapter._WORKERS)
+
 
 if __name__ == "__main__":
     unittest.main()
