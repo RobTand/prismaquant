@@ -623,11 +623,10 @@ def test_missing_qualified_chord_never_drops_the_actual_unit(monkeypatch):
             [registry.get_format(fmt)], target_profile="research", rung_allowability={FAMILY: owner}).candidates
 
 
-def test_explicit_candidate_index_uses_actual_schema_without_active_index_changes(tmp_path, monkeypatch):
+def test_explicit_candidate_index_uses_actual_schema_without_active_index_changes(tmp_path):
     import shutil
     from prismaquant.rung_allowability import load_rung_allowability
     from test_rung_allowability import FIXTURE, _formats
-    _needs_producer(monkeypatch)
     root = tmp_path / "publication"
     shutil.copytree(FIXTURE, root)
     active = (root / "index.json").read_bytes()
@@ -642,6 +641,12 @@ def test_explicit_candidate_index_uses_actual_schema_without_active_index_change
         expected_kernel_build=table["kernel_build"])
     assert owner.scoped
     assert owner.allows(896, scope={"kernel_kind": "dense", "rows": 4, "columns": 8, "m": 8})
+    assert "outside_performant_menu" in owner.refusal(1280, scope=DENSE_SHAPE)
+    price = owner.chord_cost(f"{FAMILY}_R1152", unit="u", costs={
+        f"{FAMILY}_R{q}": {"predicted_dloss": value, "quality_scope": _anchor(rate=q)}
+        for q, value in [(1024, 1.0), (1280, 0.5)]})
+    assert price["canonical_quality"]["anchors"] == [1024, 1280]
+    assert price["predicted_dloss"] == 0.75
     assert owner.provenance()["index_source_path"] == str(candidate)
     assert (root / "index.json").read_bytes() == active
 
@@ -755,3 +760,126 @@ def test_direct_mtp_allowed_scope_and_native_gate_intersect(monkeypatch, rate, s
     assert refused["assignment"] == {unit: "BF16"}
     assert refused["unattested_rungs"] == {name: 1}
 
+
+
+T4 = "TESSERA_E2M1_K2"
+
+
+@pytest.fixture
+def native_tcq(monkeypatch):
+    from prismaquant.lane_eligibility import load_published_formats
+    from prismaquant.rung_allowability import load_rung_allowability
+    from tessera.rung_allowability import E2M1_K2_PERFORMANT_MENU
+    monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "research")
+    build = dict(id=E2M1_K2_PERFORMANT_MENU["kernel_build_id"], architecture="sm_121",
+                 library_variant="native_span2", activation_contract=E2M1_K2_PERFORMANT_MENU["activation_contract"])
+    return load_rung_allowability(V3FIX / "t4_consumer",
+        format_entry=load_published_formats(contract_path=contract_path())[T4], expected_kernel_build=build)
+
+
+@pytest.mark.parametrize("kind,rows,routing,cell", [
+    ("dense", 4096, "none", "dense:o_proj:M1"),
+    ("routed_moe", 1024, "balanced", "routed:gate_up:M1"),
+])
+def test_native_tcq_only_admits_the_measured_wire_and_cell(native_tcq, kind, rows, routing, cell):
+    from prismaquant import allocator_candidates as candidates
+    from tessera.export import TCQ_RECIPE
+    name = f"{T4}_R896"
+    scope = dict(kernel_kind=kind, rows=rows, columns=4096, m=1, routing=routing,
+                 activation_contract=native_tcq.kernel_build["activation_contract"], recipe=TCQ_RECIPE.to_config())
+    assert native_tcq.allows(896, scope=scope)
+    timing = native_tcq.canonical_time(896, cell_id=cell)
+    assert timing["measurement"]["kernel_time_us"] == 10
+    decode = timing["measurement"]["geometry"]["decode_width"]
+    assert (decode["run_widths"], decode["arity"]) == ([7], 2)
+    assert not timing["serving_qualification_inherited"]
+    assert not timing["native_qualification_inherited"]
+    options = dict(target_profile="research", rung_allowability={T4: native_tcq})
+    admitted = candidates.candidate_rung_admission(name, allowability_scope=scope, **options)
+    assert admitted.admits("research") and not admitted.admits("attested")
+    cells = json.loads(contract_path().read_text())["lane_eligibility"]["cells"]
+    image = next(c["runtime"]["image"] for c in cells if c["family"] == T4 and c["structure"] == kind)
+    context = _serving_context(kind, runtime_image=image)
+    bound = candidates.candidate_rung_admission(name, allowability_scope=scope, serving_context=context, **options)
+    assert not bound.admits("attested")
+    assert not bound.measured_allowable
+    assert "differs from the served wire" in bound.detail
+    served_scope = native_tcq.scope_for_unit(
+        name, unit="u", shape=(rows, 4096), structure=kind, m=1, routing=routing)
+    assert served_scope["recipe"]["body"] == "window"
+    perturbations = [
+        (768, {}, "unlisted rung; performance_admission_not_established"),
+        (896, {"m": None}, "unmeasured_shape_or_M_scope"),
+        (896, {"recipe": None}, "unmeasured_recipe_scope"),
+        (896, {"recipe": served_scope["recipe"]}, "unmeasured_recipe_scope"),
+        (896, {"activation_contract": "other"}, "unmeasured_activation_scope"),
+        (896, {"rows": rows + 1}, "unmeasured_shape_or_M_scope"),
+        (896, {"columns": None}, "unmeasured_shape_or_M_scope"),
+        (896, {"m": 16}, "missing_actual_measurement"),
+    ]
+    if kind == "routed_moe":
+        perturbations.append((896, {"routing": None}, "unmeasured_shape_or_M_scope"))
+    for rung, changes, expected in perturbations:
+        changed = {**scope, **changes}
+        assert native_tcq.refusal(rung, scope=changed) == expected
+        assert not candidates.candidate_rung_admission(f"{T4}_R{rung}", allowability_scope=changed,
+                                                       **options).admits("research")
+
+
+def test_native_tcq_exact_allocator_frontier(native_tcq):
+    from prismaquant import allocator_candidates as candidates, format_registry as registry, pact_hull
+    from types import SimpleNamespace
+    name = f"{T4}_R896"
+    dense = "model.layers.0.self_attn.o_proj"
+    routed = [f"model.layers.0.mlp.experts.0.{role}_proj" for role in ("gate", "up")]
+    rows = {dense: 4096, **dict.fromkeys(routed, 1024)}
+    # Pinned TCQ wire sizes include each logical weight ID in the manifest.
+    byte_cost = {dense: 8_389_977, routed[0]: 2_098_509, routed[1]: 2_098_507}
+    stats = {unit: dict(in_features=4096, out_features=n, n_params=4096 * n,
+                        unit_structure="dense" if unit == dense else "routed_moe",
+                        routing="none" if unit == dense else "balanced") for unit, n in rows.items()}
+    stats["lm_head"] = dict(in_features=4096, out_features=65536, n_params=4096 * 65536)
+    costs = {unit: {name: {"predicted_dloss": 1.0}} for unit in rows}
+    spec = registry.get_format(name)
+    owners = {T4: native_tcq}
+    built = candidates.build_candidates(stats, costs, [spec], target_profile="research",
+                                         rung_allowability=owners, allowability_m=1)
+    assert set(built.candidates) == set(rows)
+    for unit, (option,) in built.candidates.items():
+        assert option.fmt == name and option.memory_bytes == byte_cost[unit]
+        assert option.memory_bytes > rows[unit] * 4096 // 2 * 7 // 8
+    profile = SimpleNamespace(fused_sibling_group=dict.fromkeys(routed, "gate_up_proj").get)
+    grouped, _, menu = candidates.aggregate_fused_siblings(
+        stats, built.cost_rows, [spec], built.candidates, profile)
+    assert len(menu) == 2
+    group = next(unit for unit in menu if unit != dense)
+    assert set(grouped[group]["_fused_siblings"]) == set(routed)
+    # These positive operator costs are synthetic. They carry no serving qualification.
+    times = {(unit, option.fmt): 0.02 for unit, options in menu.items() for option in options}
+    budget = sum(byte_cost.values())
+    hull = pact_hull.dichotomic_lower_hull(menu, times, max_memory_bytes=budget)
+    assert hull.vertices
+    for point in hull.vertices:
+        selected = candidates.expand_fused_sibling_assignment(dict(point.assignment), grouped)
+        assert selected == dict.fromkeys(rows, name)
+        assert point.memory_bytes == budget
+        bpp, _ = allocator.compute_achieved(stats, selected, {name: spec}, built.candidates)
+        assert bpp == 8 * budget / (6144 * 4096)
+        scopes = allocator._final_allowability_scopes(selected, None, stats, owners, m=1, research_specs={name: spec})
+        candidates.require_assignment_rung_allowability(selected, target_profile="research",
+            rung_allowability=owners, allowability_scope_by_unit=scopes)
+    with pytest.raises(pact_hull.PactHullError, match="no assignment fits"):
+        pact_hull.dichotomic_lower_hull(menu, times, max_memory_bytes=budget - 1)
+
+
+def test_surface_cannot_price_window_bytes_with_native_tcq_evidence(native_tcq):
+    from prismaquant.tessera_rate_surface import TesseraRateSurface, densify_rate_surface
+    from tessera.export import TCQ_RECIPE
+    shape = (4096, 4096)
+    anchors = {q: _anchor(shape=shape, family=T4, format=f"{T4}_R{q}", rate=q) for q in (768, 896)}
+    surface = TesseraRateSurface("u", T4, "tight", "served_kl", (768, 896),
+        (1.0, 0.5), (0.1, 0.1), allowability=native_tcq, anchor_scopes=anchors)
+    scope = dict(kernel_kind="dense", rows=4096, columns=4096, m=1,
+                 activation_contract=native_tcq.kernel_build["activation_contract"], recipe=TCQ_RECIPE.to_config())
+    assert native_tcq.allows(896, scope=scope)
+    assert not densify_rate_surface(surface, shape, q256_values=[896], allowability_scope=scope)

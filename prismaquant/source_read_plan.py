@@ -36,13 +36,10 @@ import io
 import json
 import os
 import re
-import struct
 from pathlib import Path
 from collections.abc import Callable, Iterable, Mapping, Sequence
 
-#: A safetensors header is a u64 length and that many bytes of JSON. This
-#: bound mirrors ``layer_streaming``; each reader keeps its own refusal policy.
-SAFETENSORS_HEADER_MAX_BYTES = 100_000_000
+from .safetensors_header import MAX_HEADER_BYTES as SAFETENSORS_HEADER_MAX_BYTES, safetensors_prefix_length
 
 #: A span is ``(shard path, start, end)`` in absolute file offsets.
 Span = tuple[str, int, int]
@@ -171,26 +168,6 @@ def check_sealed_selection(selection: Mapping[str, Sequence[tuple[str, str]]],
             f"the {what} this loader selects differs from the one the read "
             f"manifest declares: selected {selected}, declared {declared}; "
             "refusing before the first read (PQ #1095)")
-
-
-def safetensors_prefix_length(raw: bytes, size: int, *, max_bytes: int,
-                              short_error: str, range_error: str | Callable[[int], str]) -> int:
-    """Decode a bounded u64 prefix; acquisition and refusal text stay local.
-
-    Callers supply exactly the eight prefix bytes, not the header body. The
-    explicit bound and messages preserve each reader's existing contract.
-    A callable range message receives the decoded unsigned length only on
-    refusal; existing literal messages remain unchanged.
-    """
-    if len(raw) != 8:
-        raise ValueError(short_error)
-    (length,) = struct.unpack("<Q", raw)
-    if not 0 < length <= min(max_bytes, size - 8):
-        message = (range_error(length)
-                   if callable(range_error) and not isinstance(range_error, str)
-                   else range_error)
-        raise ValueError(message)
-    return length
 
 
 def safetensors_header_length(handle, path: str, size: int) -> int:

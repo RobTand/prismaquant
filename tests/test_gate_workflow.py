@@ -60,7 +60,10 @@ def test_remote_planner_uses_queue_aware_refs():
         assert stop['steps'][0]['run'] == 'gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY"'
     assert jobs['hosted']['if'] == remote['if'] and 'needs' not in jobs['hosted']
     steps = {step.get('id'): step for step in remote['steps']}
-    assert steps['refs']['with']['action'] == 'scopes-git-refs'
+    program, arguments = steps['refs']['run'].split(' git-refs ')
+    assert arguments == '--event "$GITHUB_EVENT_PATH" --base-mode "$GATE_GRAPH_BASE_MODE"'
+    assert program + ' pr --base "$BASE" --head "$HEAD"' in steps['controller']['run']
+    assert remote['steps'][0]['with']['ref'] == jobs['hosted']['with']['head'] == '${{ github.event.pull_request.head.sha }}'
     assert steps['controller']['env']['BASE'] == '${{ steps.refs.outputs.base }}'
     assert steps['controller']['env']['HEAD'] == '${{ steps.refs.outputs.head }}'
     assert 'remote_gate.py pr' in steps['controller']['run']

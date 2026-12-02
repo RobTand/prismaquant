@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 
@@ -22,6 +23,53 @@ IMAGE = ('docker://gcr.io/flame-public/rbe-ubuntu24-04@sha256:'
          '5f0c01e5f6d79e58d7a996330de33aa38ce599bf8431eaf27521e7602daadf50')
 SCHEMA = 'prismaquant.bazel-gate.v1'
 RESULT = 'gate-result.json'
+GIT_SHA = r'[0-9a-f]{40}'
+
+
+def _require_git_sha(value):
+    if not isinstance(value, str) or not re.fullmatch(GIT_SHA, value):
+        raise RemoteError('Gate revisions must be full lowercase Git SHAs')
+    return value
+
+
+def _batch_base(head_ref, head, body):
+    def git(*args):
+        return subprocess.run(['git', *args], capture_output=True)
+
+    if not isinstance(head_ref, str) or '\0' in head_ref:
+        raise RemoteError('Invalid Mergify note ref')
+    ref = 'refs/notes/mergify/' + head_ref
+    if git('check-ref-format', ref).returncode:
+        raise RemoteError('Invalid Mergify note ref')
+    metadata = None
+    if git('fetch', '--no-tags', '--quiet', 'origin', f'+{ref}:{ref}').returncode == 0:
+        note = git('notes', '--ref=' + ref, 'show', head)
+        if note.returncode == 0:
+            metadata = note.stdout.decode('utf-8')
+    if metadata is None and isinstance(body, str):
+        block = re.search(r'^```yaml[ \t]*\r?\n(.*?)^```[ \t]*\r?$', body, re.MULTILINE | re.DOTALL)
+        metadata = block[1] if block else None
+    # Mergify emits this scalar once, at the top level of its YAML mapping.
+    values = re.findall(r'^checking_base_sha[ \t]*:(.*)$', metadata or '', re.MULTILINE)
+    if len(values) == 1:
+        match = re.fullmatch(rf"""[ \t]+(["']?)({GIT_SHA})\1[ \t]*\r?""", values[0])
+        if match:
+            return match[2]
+    raise RemoteError('Invalid or missing Mergify checking_base_sha')
+
+
+def resolve_git_refs(event, base_mode):
+    """Select the base for the PR head that gate.yml checks out."""
+    try:
+        pr = event['pull_request']
+        head = _require_git_sha(pr['head']['sha'])
+        if base_mode == 'pr':
+            return _require_git_sha(pr['base']['sha']), head
+        if base_mode == 'batch':
+            return _batch_base(pr['head']['ref'], head, pr.get('body')), head
+    except (KeyError, TypeError) as error:
+        raise RemoteError('Missing pull request refs') from error
+    raise RemoteError('Unknown gate base mode')
 
 
 @contextlib.contextmanager
@@ -44,6 +92,7 @@ def run_request(args):
                '--branch', args.branch]
     return {'repo': args.repo, 'branch': args.branch, 'commit_sha': args.head,
             'steps': [{'run': 'python3 ' + shlex.join(command)}],
+            'env': {'PYTHONDONTWRITEBYTECODE': '1'},
             'platform_properties': {
                 'EstimatedCPU': '4', 'EstimatedMemory': '8GB', 'EstimatedFreeDiskBytes': '50GB',
                 'container-image': IMAGE, 'workload-isolation-type': 'firecracker',
@@ -68,7 +117,7 @@ def shard_request(args, architecture, index, manifest_uri, manifest_sha256,
                 'partition_sha256': partition_sha256,
                 'require_execution': require_execution, 'selection': selection}
     request['steps'] = [{'run': 'python3 tools/ci/bazel_gate.py shard'}]
-    request['env'] = {'PQ_BAZEL_SHARD': json.dumps(manifest, separators=(',', ':'))}
+    request['env']['PQ_BAZEL_SHARD'] = json.dumps(manifest, separators=(',', ':'))
     # Each Run returns once queued; the controller awaits every shard's own completion.
     request['timeout'], request['wait_until'] = '55m', 'QUEUED'
     return request
@@ -351,19 +400,37 @@ def parse_result(raw, head):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['pr', 'main'])
-    parser.add_argument('--base', required=True)
-    parser.add_argument('--head', required=True)
-    parser.add_argument('--branch', required=True)
-    parser.add_argument('--repo', default='https://github.com/RobTand/prismaquant')
-    parser.add_argument('--timeout', type=int, default=55, choices=range(1, 56))
-    parser.add_argument('--output', type=Path, required=True)
+    modes = parser.add_subparsers(dest='mode', required=True)
+    refs = modes.add_parser('git-refs', help='Resolve the base and head for a PR gate')
+    refs.add_argument('--event', type=Path, required=True)
+    refs.add_argument('--base-mode', choices=('pr', 'batch'), required=True)
+    gate = modes.add_parser('pr', aliases=['main'])
+    gate.add_argument('--base', required=True)
+    gate.add_argument('--head', required=True)
+    gate.add_argument('--branch', required=True)
+    gate.add_argument('--repo', default='https://github.com/RobTand/prismaquant')
+    gate.add_argument('--timeout', type=int, default=55, choices=range(1, 56))
+    gate.add_argument('--output', type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.mode == 'git-refs':
+        try:
+            base, head = resolve_git_refs(json.loads(args.event.read_bytes()), args.base_mode)
+            lines = f'base={base}\nhead={head}\n'
+            if output := os.environ.get('GITHUB_OUTPUT'):
+                with Path(output).open('a') as stream:
+                    stream.write(lines)
+            print(lines, end='')
+            return 0
+        except RemoteError as error:
+            print(error, file=sys.stderr)
+        except (OSError, ValueError):
+            print('Cannot read or publish gate refs', file=sys.stderr)
+        return 1
     upload = args.output
     phase = 'upload-precondition'
     try:
-        if any(not re.fullmatch('[0-9a-f]{40}', revision) for revision in (args.base, args.head)):
-            raise RemoteError('queue-aware source revisions are invalid')
+        _require_git_sha(args.base)
+        _require_git_sha(args.head)
         upload.mkdir(parents=True, exist_ok=True)
         if upload.is_symlink() or list(upload.iterdir()):
             raise RemoteError('controller upload directory is not empty')

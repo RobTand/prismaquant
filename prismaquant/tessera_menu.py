@@ -666,6 +666,11 @@ def _route_admission(
         if allowability.format != family.name:
             raise TesseraMenuError(f"{name}: allowability table belongs to another format")
         measured_reason = allowability.refusal(rung, scope=allowability_scope)
+        if not measured_reason and serving_context is not None and (allowability_scope or {}).get("recipe"):
+            served = tessera_served_wire_recipe(family, rung, structure=serving_context.structure,
+                                                refuse_unattested=False)
+            if allowability_scope["recipe"] != served.to_config():
+                measured_reason = "allowability recipe differs from the served wire"
         measured_allowable = not measured_reason
     recipe = tessera_wire_recipe(family, rung)
     route = tessera_serving_route(family, recipe, rung)

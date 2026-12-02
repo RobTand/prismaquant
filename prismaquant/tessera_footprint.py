@@ -24,7 +24,7 @@ audited back to the planes it was priced from.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from fractions import Fraction
 from functools import lru_cache
@@ -151,9 +151,9 @@ def _container_side_bytes(
     Built by encoding a placeholder ``tessera.manifest.Manifest`` of the unit's
     own shape and rung with Tessera's writer, then adding the container header
     and the TSRFUSE1 framing that is not the member name.  Every field that
-    depends on weights is a fixed-width digest, so the manifest length is
-    shape-determined except for the ratios (a scale plane's global scale and a
-    reach sigma), which are priced at the codec's widest ratio.  Returns
+    depends on weights is a fixed-width digest or a ratio. The supplied unit
+    ID and geometry determine the other fields. The ratios (a global scale and a
+    reach sigma) are priced at the codec's widest ratio. Returns
     ``(side_bytes_without_member_name, ratio_slack_bytes)``.
     """
     def _as(cls, obj, **extra):
@@ -258,6 +258,7 @@ def tessera_tensor_payload_breakdown(
     recipe=None,
     structure: "str | None" = None,
     member_name: "str | None" = None,
+    unit_id: str | None = None,
 ) -> dict[str, object]:
     """Exact serialized bytes for one 2-D Linear weight at one Tessera rung.
 
@@ -265,11 +266,9 @@ def tessera_tensor_payload_breakdown(
     plane bytes, the canonical manifest, the container header and the TSRFUSE1
     framing, each sized by Tessera's own writer (``_container_side_bytes``).
     That side figure is an upper bound with a few bytes of slack -- the
-    manifest is shape-determined but for the ratio fields, which are priced at
-    the codec's widest.  ``member_name`` is the tensor's name inside the fused
-    blob; it is not shape-determined, so the caller supplies it and it is priced
-    exactly.  Left unset, the name is not priced (``member_name_priced`` is
-    False) and the caller adds ``member_name_bytes`` for its own name.
+    codec bounds the ratio fields. The manifest stores the logical tensor name
+    in ``unit_id``. Shape-only callers use the format name for that field. The
+    enclosing fused frame adds the UTF-8 bytes of ``member_name`` when supplied.
 
     ``recipe`` -- a ``tessera.export.WireRecipe`` -- is the wire being priced,
     and an explicit recipe remains authoritative. Otherwise ``structure``
@@ -290,6 +289,8 @@ def tessera_tensor_payload_breakdown(
     root would price a rung the artifact does not contain.
     """
     spec = get_tessera_family(family)
+    if unit_id is not None and (not isinstance(unit_id, str) or not unit_id):
+        raise TesseraFormatError("unit_id must be a nonempty tensor name")
     if recipe is not None and (span is not None or scale_plane is not None):
         raise TesseraFormatError(
             "name a recipe or the span/scale_plane scalars, not both"
@@ -528,7 +529,7 @@ def tessera_tensor_payload_breakdown(
                               cap=cap, arity=spec.arity, span=span)
 
     route = tessera_serving_route(spec, wire, rung)
-    unit_id = spec.format_name(rung, recipe=wire)
+    format_name = spec.format_name(rung, recipe=wire)
     arrangement = (
         ArrangementMode.BRESENHAM
         if rates == TesseraFamily.column_schedule(spec, rung, columns, recipe=wire)
@@ -538,7 +539,7 @@ def tessera_tensor_payload_breakdown(
         spec=spec, wire=wire, rung=rung, geometry=geometry,
         rates=rates, arrangement=arrangement, planes=planes, record=record,
         plane=plane, body=body, span=span, window_bits=window_bits,
-        unit_id=unit_id,
+        unit_id=format_name if unit_id is None else unit_id,
     )
     member_name_bytes = (
         len(member_name.encode("utf-8")) if member_name is not None else 0)
@@ -549,7 +550,8 @@ def tessera_tensor_payload_breakdown(
     breakdown = {
         "schema": TESSERA_TENSOR_PAYLOAD_SCHEMA,
         "wire_schema": "prismaquant.tessera.v1",
-        "format": spec.format_name(rung, recipe=wire),
+        "format": format_name,
+        **({} if unit_id is None else {"unit_id": unit_id}),
         "family": spec.name,
         "grid": spec.base,
         "arity": spec.arity,
@@ -633,6 +635,16 @@ def _exact_bits_for_shape(
     return Fraction(int(payload["total_bytes"]) * 8)
 
 
+@lru_cache(maxsize=256)
+def _canonical_text_encoded_len(utf8_len: int) -> int:
+    """Encoded byte length of a ``Writer.text`` field of ``utf8_len`` UTF-8 bytes."""
+    return len(_CanonicalWriter().text("a" * utf8_len).bytes)
+
+
+def _unit_id_delta_bytes(unit_id: str, placeholder_encoded_len: int) -> int:
+    return _canonical_text_encoded_len(len(unit_id.encode("utf-8"))) - placeholder_encoded_len
+
+
 def tessera_exact_bits_for_shape(
     family: "str | TesseraFamily",
     body_rate_q256: int,
@@ -640,6 +652,7 @@ def tessera_exact_bits_for_shape(
     *,
     recipe=None,
     structure: "str | None" = None,
+    unit_id: str | None = None,
 ) -> Fraction:
     """Exact serialized bits for one Tessera tensor, planes included.
 
@@ -691,8 +704,19 @@ def tessera_exact_bits_for_shape(
     rows, columns = dims[-2], dims[-1]
     wire = (tessera_served_wire_recipe(spec, body_rate_q256, structure=structure)
             if recipe is None else recipe)
-    return experts * _exact_bits_for_shape(
+    bits = _exact_bits_for_shape(
         spec.name, int(body_rate_q256), rows, columns, wire,
+    )
+    if unit_id is None:
+        return experts * bits
+    # BranchIdentity writes unit_id once with Writer.text. Keep the layout cache
+    # shared across all units with the same (recipe, shape) and add only each
+    # logical unit's encoded text-length delta.
+    placeholder = spec.format_name(body_rate_q256, recipe=wire)
+    placeholder_len = _canonical_text_encoded_len(len(placeholder.encode("utf-8")))
+    return sum(
+        bits + 8 * _unit_id_delta_bytes(name, placeholder_len)
+        for name, _ in _logical_units(unit_id, dims)
     )
 
 
@@ -709,15 +733,92 @@ class TesseraShapeRate:
     family: str
     body_rate_q256: int
     recipe: object
+    input_scale_module: Callable[[str], str] | None = None
 
     def __call__(self, shape: Sequence[int]) -> Fraction:
         return tessera_exact_bits_for_shape(
             self.family, self.body_rate_q256, shape, recipe=self.recipe,
         )
 
+    def _resolved_wire(self, structure):
+        # Pricing runs before per-unit admission masking in build_candidates;
+        # keep unattested structures non-fatal here (matching tessera_render)
+        # so admission masks that rung per unit instead of aborting the run.
+        if structure is None:
+            return self.recipe
+        return tessera_served_wire_recipe(
+            self.family, self.body_rate_q256, structure=structure,
+            refuse_unattested=False)
+
+    def base_unit_pricing(self, shape: Sequence[int], structure) -> tuple[int, int]:
+        """Per-matrix base bytes and placeholder text length for (shape, structure)."""
+        dims = tuple(int(d) for d in shape)
+        if len(dims) not in (2, 3):
+            raise TesseraFormatError(
+                f"{self.family}: an exact Tessera size needs a 2-D Linear weight or "
+                f"a 3-D (experts, out, in) stack of them, got shape {dims}"
+            )
+        if len(dims) == 3 and dims[0] <= 0:
+            raise TesseraFormatError(
+                f"{self.family}: a packed stack needs at least one expert, got "
+                f"shape {dims}"
+            )
+        wire = self._resolved_wire(structure)
+        spec = get_tessera_family(self.family)
+        bits = _exact_bits_for_shape(
+            spec.name, int(self.body_rate_q256), dims[-2], dims[-1], wire,
+        )
+        base_bytes = (int(bits) + 7) // 8
+        placeholder = spec.format_name(self.body_rate_q256, recipe=wire)
+        placeholder_len = _canonical_text_encoded_len(len(placeholder.encode("utf-8")))
+        return base_bytes, placeholder_len
+
+    def unit_bytes_from_base(
+        self,
+        shape: Sequence[int],
+        tensor_name: str,
+        base_bytes: int,
+        placeholder_len: int,
+    ) -> int:
+        """Price a unit from memoised ``base_unit_pricing`` plus its logical ID delta."""
+        return sum(
+            base_bytes + _unit_id_delta_bytes(name, placeholder_len)
+            for name, _ in _logical_units(tensor_name, shape)
+        )
+
+    def unit_bytes(self, shape, tensor_name, structure):
+        """Price each logical exporter unit on its selected wire."""
+        base_bytes, placeholder_len = self.base_unit_pricing(shape, structure)
+        return self.unit_bytes_from_base(shape, tensor_name, base_bytes, placeholder_len)
+
+    def input_scale_keys(self, tensor_name, shape, structure, dense_module):
+        for name, _ in _logical_units(tensor_name, shape):
+            if structure == "routed_moe" or len(shape) == 3:
+                yield name.removesuffix(".weight") + ".input_global_scale"
+            else:
+                if dense_module is None:
+                    if self.input_scale_module is None:
+                        raise TesseraFormatError("dense input scale needs the producer's module resolver")
+                    dense_module = self.input_scale_module(name)
+                yield dense_module + ".trellis_input_global_scale"
+
     def unit_name_bytes(self, tensor_name: str, shape: Sequence[int]) -> int:
         """The fused member-name bytes the format price leaves to the unit."""
         return tessera_member_name_bytes(tensor_name, shape)
+
+
+def _logical_units(tensor_name, shape):
+    module = strip_weight_leaf(tensor_name)
+    if len(shape) != 3:
+        yield module + ".weight", shape
+        return
+    experts, rows, columns = shape
+    if experts < 1:
+        raise TesseraFormatError(f"{tensor_name}: invalid packed shape {shape}")
+    stack, sep, role = module.rpartition(".")
+    for expert in range(experts):
+        name = f"{stack}.{expert}.{role}.weight" if sep else f"{module}.{expert}.weight"
+        yield name, (rows, columns)
 
 
 def tessera_member_name_bytes(tensor_name: str, shape: Sequence[int]) -> int:
@@ -730,10 +831,8 @@ def tessera_member_name_bytes(tensor_name: str, shape: Sequence[int]) -> int:
     per expert, each naming the same role.  Priced exactly from the name the
     caller holds; nothing is guessed.
     """
-    dims = tuple(int(d) for d in shape)
-    experts = dims[0] if len(dims) == 3 else 1
-    role = strip_weight_leaf(str(tensor_name)).rsplit(".", 1)[-1]
-    return experts * len(role.encode("utf-8"))
+    return sum(len(strip_weight_leaf(name).rsplit(".", 1)[-1].encode("utf-8"))
+               for name, _ in _logical_units(tensor_name, shape))
 
 
 def validate_tessera_tensor_payload_breakdown(
@@ -765,6 +864,7 @@ def validate_tessera_tensor_payload_breakdown(
         alphabet_bytes=int(copied.get("alphabet_bytes", 0)),
         sidecar_header_bytes=int(copied.get("sidecar_header_bytes", 0)),
         member_name=copied.get("member_name"),
+        unit_id=copied.get("unit_id"),
         # A report written before minor 1 carries none of these fields and
         # means the wire of its day; one written after names what it priced.
         # The recipe is rebuilt from the report rather than looked up, so a

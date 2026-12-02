@@ -403,10 +403,6 @@
    "prismaquant/serving_profiles.py",
    "prismaquant/validation_harness.py"
   ],
-  "_optional_str": [
-   "prismaquant/model_profiles/structure.py",
-   "prismaquant/serving_profiles.py"
-  ],
   "_parse": [
    "prismaquant/joint_replay_regime.py",
    "prismaquant/tessera_runtime_contract.py"

@@ -127,7 +127,7 @@ def _synthetic_producer_admitted(monkeypatch):
 
 def _main_fixture(tmp_path, *, fixed_ms=0.0, units=("model.layers.0.self_attn.o_proj",),
                   menu=DEFAULT_MENU, target_bits="9", shape=(64, 64),
-                  stats_extra=None, activation_max_abs=None):
+                  stats_extra=None, activation_max_abs=None, structure=None):
     """Synthetic probe/cost/table/context files plus the allocator argv.
 
     ``units`` are the Linears priced (each with the same ``menu``); ``menu``
@@ -204,7 +204,7 @@ def _main_fixture(tmp_path, *, fixed_ms=0.0, units=("model.layers.0.self_attn.o_
     for unit in units:
         for fmt, (_loss, milliseconds) in menu.items():
             serialized, _, _ = serialized_candidate_payload(
-                allocator.fr.get_format(fmt), shape, qname=unit)
+                allocator.fr.get_format(fmt), shape, qname=unit, structure=structure)
             table_rows.append({"unit": unit, "format": fmt,
                 "binding": {"member_formats": {unit: fmt},
                     "member_operator_identity_sha256": {unit: rows_by_unit[unit][fmt]["joint_operator_identity_sha256"]},

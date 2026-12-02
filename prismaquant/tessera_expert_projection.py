@@ -757,8 +757,8 @@ def select_priced_unit_upgrades(costs: Mapping[str, Mapping[str, Any]],
 
     Buy the best single-unit upgrade that fits after each pick.
     Order upgrades by loss delta per added wire byte, then by unit and format.
-    Each upgrade requires exact loss and byte prices, a different rung on
-    the same Tessera grid, and a positive byte delta.
+    Each upgrade requires exact prices, a different rung on the same grid,
+    a positive byte delta, and a finite reduction in predicted loss.
 
     The budget covers price-row byte deltas after the reserve.
     Return picks in first-pick order and a receipt for the budget spent.
@@ -819,8 +819,9 @@ def select_priced_unit_upgrades(costs: Mapping[str, Mapping[str, Any]],
                 continue
             dloss, wire = _priced_row(row, unit=unit, fmt=fmt)
             delta = wire - base_wire
-            if delta > 0:
-                yield ((dloss - base_dloss) / delta, unit, fmt), delta, (dloss, wire)
+            loss_saved = base_dloss - dloss
+            if delta > 0 and loss_saved > 0.0:
+                yield (-loss_saved / delta, unit, fmt), delta, (dloss, wire)
 
     remaining = spend_cap
     picks: dict[str, str] = {}

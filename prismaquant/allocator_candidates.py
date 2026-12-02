@@ -102,12 +102,13 @@ def serialized_candidate_payload(
     shape: tuple[int, ...],
     *,
     qname: str,
+    structure: str | None = None,
 ) -> tuple[int, str | None, str | None]:
     """Return producer payload bytes + identity for one candidate tensor."""
     item = format_tensor_payload_breakdown(
         spec,
         shape,
-        qname=qname,
+        qname=qname, structure=structure,
     )
     return (
         int(item["tensor_payload_bytes"]),
@@ -148,6 +149,8 @@ def _source_bpp_applicability(
     *,
     qname: str,
     source_kind: str | None,
+    structure: str | None = None,
+    tensor_name: str | None = None,
 ) -> FormatApplicability:
     """Apply the exact candidate-payload <= source-payload legality rule.
 
@@ -177,9 +180,7 @@ def _source_bpp_applicability(
         )
 
     candidate_item = format_tensor_payload_breakdown(
-        spec,
-        shape,
-        qname=qname,
+        spec, shape, qname=tensor_name or qname, structure=structure,
     )
     if source_owner.format_name is not None:
         source_item = format_tensor_payload_breakdown(
@@ -272,7 +273,7 @@ def candidate_rung_admission(name, *, target_profile=None, serving_context=None,
 
 
 def unit_allowability_scope(fmt, unit, stats, serving_context, rung_allowability, *,
-                            m=None, tensor_parallel=1):
+                            m=None, tensor_parallel=1, research_spec=None):
     """Use the shared owner for body, auxiliary and final scope."""
     from .rung_allowability import owner_for_format
     owner = owner_for_format(rung_allowability, fmt)
@@ -280,9 +281,11 @@ def unit_allowability_scope(fmt, unit, stats, serving_context, rung_allowability
         return None
     structure = (stats.get("_allowability_structure", stats.get("unit_structure")) if serving_context is None
                  else serving_context.structure)
+    # A research candidate carries the same wire for admission, rendering and byte pricing.
+    wire = research_spec.bits_for_shape_fn.recipe if owner.scoped and research_spec is not None else None
     return owner.scope_for_unit(fmt, unit=unit, shape=_shape_from_stats(stats),
         structure=structure, m=m, tensor_parallel=tensor_parallel,
-        routing=stats.get("routing"))
+        routing=stats.get("routing"), wire=wire)
 
 
 def require_assignment_rung_allowability(assignment, *, target_profile,
@@ -397,6 +400,9 @@ def check_format_applicability(
     qname: str | None = None,
     source_kind: str | None = None,
     target_profile: str | None = None,
+    structure: str | None = None,
+    require_structure: bool = False,
+    tensor_name: str | None = None,
 ) -> FormatApplicability:
     """Return whether a Linear shape can legally use a format.
 
@@ -488,10 +494,14 @@ def check_format_applicability(
     )
     if not tp_verdict.legal:
         return tp_verdict
+    if (structure is None and getattr(spec.bits_for_shape_fn, "unit_bytes", None)
+            and (require_structure or not load_serving_profile(target_profile).emulation_only)):
+        raise ValueError(f"{qname}: serving {fmt} requires a unit structure")
     return _source_bpp_applicability(
         shape,
         spec,
         qname=str(qname or "<unnamed Linear>"),
+        structure=structure, tensor_name=tensor_name,
         source_kind=source_kind,
     )
 
@@ -503,6 +513,9 @@ def check_stats_format_applicability(
     qname: str | None = None,
     source_kind: str | None = None,
     target_profile: str | None = None,
+    structure: str | None = None,
+    require_structure: bool = False,
+    tensor_name: str | None = None,
 ) -> FormatApplicability:
     """Stats-entry wrapper for ``check_format_applicability``.
 
@@ -519,6 +532,7 @@ def check_stats_format_applicability(
         format_spec_or_name,
         qname=qname,
         source_kind=source_kind,
+        structure=structure, tensor_name=tensor_name, require_structure=require_structure,
         target_profile=target_profile,
     )
 
@@ -638,36 +652,18 @@ def drop_census_interpolated_within_loo(
     *,
     fused_groups: Mapping[object, Collection[str]] | None = None,
     report: dict | None = None,
+    preserve_runtime_frontier: bool = False,
 ) -> dict[str, list[Candidate]]:
-    """Drop census-interpolated rungs a measured rung matches within the fit's own error.
+    """Drop interpolated rungs that have a measured replacement within the LOO band.
 
-    A ``tessera_campaign_interpolated`` row is a prediction through one
-    family's measured anchors on one unit. The campaign measured how wrong that
-    prediction is: ``leave_one_anchor_out[unit][family]["max_abs_log2_error"]``
-    is the worst error when an interior anchor was held out and re-predicted.
-    A Δloss gap smaller than that error is not evidence, so an interpolated
-    candidate is dropped when a candidate on the same unit that is NOT
-    interpolated, in any family, is
+    A measured replacement uses no more bytes and falls within the unit and
+    family's measured ``max_abs_log2_error`` in log2 Δloss. A fused or packed
+    group requires the same measured format to meet both conditions on every
+    member because group aggregation intersects the menus by format name.
 
-      * no larger in ``memory_bytes``, and
-      * within that band in log2 Δloss:
-        ``|log2(other.predicted_dloss / cand.predicted_dloss)| <= band``.
-
-    A genuine trade survives: a rung materially cheaper in bytes or materially
-    better in Δloss stays on the menu.
-
-    The band is the measured error, which is stricter than the campaign's
-    ``--loo-gate`` wherever a surface stopped on its anchor budget instead of
-    on the gate.
-
-    ``fused_groups`` names units a later aggregation intersects by format
-    name (fused siblings, packed serving groups). Dropping a rung from one
-    member removes it from the group, so a rung is dropped from a group only
-    when EVERY member is dominated within band at that rung.
-
-    Fails closed when an interpolated cell on the menu has no usable LOO
-    record, or when ``loo`` is absent and any row in ``costs`` is
-    interpolated.
+    Require a LOO table for interpolated cost rows and a valid band for each
+    interpolated candidate. With ``preserve_runtime_frontier``, keep all
+    candidates after these checks for whole-operator timing.
     """
     if loo is None:
         interpolated_rows = sum(
@@ -690,7 +686,7 @@ def drop_census_interpolated_within_loo(
 
     interpolated = 0
     missing: list[str] = []
-    dominated: dict[str, set[str]] = {}
+    dominated_witnesses: dict[str, dict[str, set[str]]] = {}
     for name, cands in candidates.items():
         rows = costs.get(name, {})
         measured = [
@@ -706,14 +702,14 @@ def drop_census_interpolated_within_loo(
             band = _census_loo_band(loo, name, family)
             if band is None:
                 missing.append(f"{name}@{cand.fmt} (family {family})")
-                continue
-            if any(
-                other.memory_bytes <= cand.memory_bytes
-                and _within_log2_band(other.predicted_dloss,
-                                      cand.predicted_dloss, band)
-                for other in measured
-            ):
-                dominated.setdefault(name, set()).add(cand.fmt)
+            elif not preserve_runtime_frontier:
+                witnesses = {
+                    other.fmt for other in measured
+                    if other.memory_bytes <= cand.memory_bytes
+                    and _within_log2_band(other.predicted_dloss, cand.predicted_dloss, band)
+                }
+                if witnesses:
+                    dominated_witnesses.setdefault(name, {})[cand.fmt] = witnesses
     if missing:
         raise CensusLooBandError(
             f"{len(missing)} {priced_cell.TESSERA_INTERPOLATED_COST_SOURCE} candidate(s) "
@@ -721,6 +717,26 @@ def drop_census_interpolated_within_loo(
             f"(unit, family) (first: {missing[0]}). Without the measured "
             "interpolation error a prediction cannot be told apart from a "
             "measured rung; refusing rather than letting it compete on noise.")
+    if preserve_runtime_frontier:
+        if interpolated:
+            print(
+                f"[alloc] census LOO band guard: preserved all {interpolated} "
+                "interpolated Tessera candidate(s) (preserve_runtime_frontier=True); "
+                "LOO bands validated",
+                flush=True,
+            )
+        if report is not None:
+            report["census_loo_band_dropped"] = 0
+            report["census_loo_band"] = {
+                "dropped": 0,
+                "interpolated_candidates": interpolated,
+                "kept_by_group_conjunction": 0,
+                "band": "leave_one_anchor_out[unit][family].max_abs_log2_error",
+                "per_unit": {},
+                "runtime_frontier_preserved": True,
+                "skipped": "preserve_runtime_frontier",
+            }
+        return {name: list(cands) for name, cands in candidates.items()}
 
     group_of: dict[str, tuple[str, ...]] = {}
     for members in (fused_groups or {}).values():
@@ -730,13 +746,15 @@ def drop_census_interpolated_within_loo(
                 group_of[member] = present
     drop: dict[str, set[str]] = {}
     kept_by_group = 0
-    for name, fmts in dominated.items():
+    for name, fmts in dominated_witnesses.items():
         members = group_of.get(name)
         if members is None:
             drop[name] = set(fmts)
             continue
-        shared = {f for f in fmts
-                  if all(f in dominated.get(m, ()) for m in members)}
+        shared = {
+            fmt for fmt in fmts
+            if set.intersection(*(dominated_witnesses.get(m, {}).get(fmt, set()) for m in members))
+        }
         kept_by_group += len(fmts) - len(shared)
         drop[name] = shared
 
@@ -758,8 +776,8 @@ def drop_census_interpolated_within_loo(
         print(
             f"[alloc] census LOO band guard: dropped {dropped} of "
             f"{interpolated} interpolated Tessera candidate(s) on "
-            f"{len(per_unit)} unit(s) ({kept_by_group} kept because a group "
-            "sibling is not dominated at that rung); band = each (unit, "
+            f"{len(per_unit)} unit(s) ({kept_by_group} kept because the group "
+            "lacks a common measured witness); band = each (unit, "
             "family)'s measured leave_one_anchor_out max_abs_log2_error, "
             "stricter than --loo-gate where a surface stopped on anchor budget",
             flush=True,
@@ -1546,12 +1564,21 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                 entry_fmt = spec.name
             if entry is None or "error" in entry:
                 continue
+            structure = None
+            tensor_name = s.get("_tessera_tensor_name", name)
+            if getattr(spec.bits_for_shape_fn, "unit_bytes", None):
+                if serving_context is not None:
+                    structure = serving_context.structure
+                elif production_allocation:
+                    structure = s.get("_allowability_structure", s.get("unit_structure"))
+                s["_tessera_wire_structure"] = structure
             verdict = check_stats_format_applicability(
                 s,
                 spec,
                 qname=name,
                 source_kind=source_kind,
-                target_profile=target_profile,
+                structure=structure, tensor_name=tensor_name,
+                require_structure=context_by_unit is not None, target_profile=target_profile,
             )
             if not verdict.legal:
                 if mask_records is not None:
@@ -1579,7 +1606,8 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
 
                 unit_scope = unit_allowability_scope(
                     spec.name, name, s, serving_context, rung_allowability,
-                    m=allowability_m, tensor_parallel=allowability_tensor_parallel)
+                    m=allowability_m, tensor_parallel=allowability_tensor_parallel,
+                    research_spec=None if production_allocation else spec)
                 if unit_scope is not None:
                     s.setdefault("_rung_allowability_scope_by_format", {})[spec.name] = unit_scope
                 cache_key = (spec.name, context_key,
@@ -1682,9 +1710,7 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                 serialized_identity,
                 serialized_sidecar_identity,
             ) = serialized_candidate_payload(
-                spec,
-                shape,
-                qname=name,
+                spec, shape, qname=tensor_name, structure=structure,
             )
             s.setdefault("_memory_bytes_by_format", {})[spec.name] = memory_bytes
             if serialized_identity is not None:
@@ -1781,11 +1807,6 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
             "activation path is the identity (BF16, FP8_SOURCE, NVFP4A16, "
             "MXFP8A16) in the format menu."
         )
-    # A census-interpolated rung that a measured rung matches within the
-    # interpolator's own measured leave-one-anchor-out error is noise, not a
-    # trade. Runs on every unit, deferred group members included: the group
-    # conjunction is what keeps a member's drop from shrinking the group's
-    # name intersection.
     admitted = out
     out = drop_census_interpolated_within_loo(
         admitted,
@@ -1793,6 +1814,7 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
         census_loo,
         fused_groups=census_loo_groups,
         report=tessera_menu_report,
+        preserve_runtime_frontier=preserve_runtime_frontier,
     )
     # Continuous Tessera rungs, reduced to what this DP can distinguish. A
     # no-op on a menu with no Tessera rung in it (see reduce_continuous_menu).

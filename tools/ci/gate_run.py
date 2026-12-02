@@ -267,13 +267,14 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
         record['budget'] = {'status': 'pending', 'baseline_sha': plan.get('base_sha')}
         workers = worker_count(workers, affinity=affinity)
         record['workers'] = workers
-        environment = dict(os.environ, OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
-                           NUMEXPR_NUM_THREADS='1', TORCHINDUCTOR_COMPILE_THREADS='1', MAX_JOBS='1',
-                           CUDA_VISIBLE_DEVICES='')
+        cpu_env = dict(OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
+                       NUMEXPR_NUM_THREADS='1', TORCHINDUCTOR_COMPILE_THREADS='1', MAX_JOBS='1',
+                       CUDA_VISIBLE_DEVICES='', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1',
+                       PRISMAQUANT_DISABLE_RTN_COMPILE='1')
         # setup-python exports loader overrides; proof capture must see the actual
         # installed interpreter rather than an ambient dynamic-loader override.
-        environment = {name: value for name, value in environment.items()
-                       if not name.startswith('LD_') and name not in {'BUILDBUDDY_API_KEY', 'MERGIFY_TOKEN'}}
+        environment = {name: value for name, value in os.environ.items()
+                       if not name.startswith('LD_') and name not in {'BUILDBUDDY_API_KEY', 'MERGIFY_TOKEN'}} | cpu_env
         collection_path = junit.with_suffix('.collection.json')
         collection_path.unlink(missing_ok=True)
         environment['GATE_COLLECTION_REPORT'] = str(collection_path.resolve())
@@ -285,8 +286,9 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
         environment['PYTHONPATH'] = str(Path(__file__).resolve().parent) + os.pathsep + environment.get('PYTHONPATH', '')
         junit.parent.mkdir(parents=True, exist_ok=True)
         profile = ['-X', 'importtime'] if os.environ.get('GATE_PROFILE_STARTUP') == '1' else []
-        command = [sys.executable, *profile, '-m', 'pytest', '-n', str(workers), '--dist=worksteal',
-                   '-q', '-ra', '--timeout=600', '-m', 'not own_cgroup', '-p', 'gate_collect', '--rootdir=' + str(root), '--junitxml=' + str(junit), '-o', 'junit_family=xunit1',
+        command = [sys.executable, *profile, '-m', 'pytest', '-p', 'pytest_timeout', '-p', 'xdist',
+                   '-n', str(workers), '--dist=worksteal', '-q', '-ra', '--timeout=600',
+                   '-m', 'not own_cgroup', '-p', 'gate_collect', '--rootdir=' + str(root), '--junitxml=' + str(junit), '-o', 'junit_family=xunit1',
                    str(root)]
         print('GATE_PYTEST_START', flush=True)
         result = execute(command, cwd=root, env=environment, check=False)
@@ -298,17 +300,15 @@ def run_plan(plan: dict, *, root: Path, output: Path, junit: Path,
             scoped_junit = junit.with_suffix('.cgroup.xml')
             scoped_collection = junit.with_suffix('.cgroup.collection.json')
             scoped_collection.unlink(missing_ok=True)
-            scoped_env = {key: value for key, value in environment.items() if key in {
-                'HOME', 'PATH', 'TMPDIR', 'PYTHONPATH', 'CUDA_VISIBLE_DEVICES',
-                'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
-                'NUMEXPR_NUM_THREADS', 'TORCHINDUCTOR_COMPILE_THREADS', 'MAX_JOBS'}}
+            scoped_env = {key: environment[key] for key in ('HOME', 'PATH', 'TMPDIR', 'PYTHONPATH')
+                          if key in environment} | cpu_env
             scoped_env.update(GATE_ASSIGNED_FILES=json.dumps(own_files),
                               GATE_DESELECT_NODEIDS=environment['GATE_DESELECT_NODEIDS'],
                               GATE_COLLECTION_REPORT=str(scoped_collection.resolve()))
             if partition:
                 scoped_env['GATE_NODE_PARTITION'] = json.dumps(partition)
-            scoped_command = [sys.executable, '-m', 'pytest', '-q', '-ra', '--timeout=600',
-                '-m', 'own_cgroup', '-p', 'no:xdist', '-p', 'gate_collect', '--rootdir=' + str(root),
+            scoped_command = [sys.executable, '-m', 'pytest', '-p', 'pytest_timeout', '-q', '-ra', '--timeout=600',
+                '-m', 'own_cgroup', '-p', 'gate_collect', '--rootdir=' + str(root),
                 '--junitxml=' + str(scoped_junit), '-o', 'junit_family=xunit1',
                 str(root)]
             scoped = execute(['sudo', '-n', 'systemd-run', '--scope', '--quiet', '--',

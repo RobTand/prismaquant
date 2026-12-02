@@ -156,7 +156,8 @@ def mocked_cuda_reader(path, monkeypatch, *, direct=False, failure=None,
             if failure == 'event_sync' and chunk['keys'][0] == 'selected_0':
                 raise RuntimeError('event sync failed')
 
-    def advise(shard, keys, expected_stat):
+    def advise(shard, keys, expected_stat, source_authentication):
+        assert source_authentication is None
         chunk = next(chunk for chunk in chunks if chunk['keys'] == keys)
         assert all(ref() is None for ref in chunk['staged'])
         chunk['events'].append('advise')

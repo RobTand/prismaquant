@@ -1857,12 +1857,14 @@ def load_streaming_auto_config(source_model: str, staged_model: str, *,
 
 
 def _streaming_auto_config_from_bytes(source_model, raw, *, resource_check=None):
-    """The existing stock AutoConfig adapter over privately sealed config bytes."""
+    """The existing stock AutoConfig adapter over verified config bytes."""
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
     from transformers import AutoConfig
-    from .io_engine import SealedBuffer
+    from tempfile import NamedTemporaryFile
 
+    if not isinstance(raw, bytes):
+        raise ValueError("streaming AutoConfig requires immutable config bytes")
     config_dict = json.loads(raw)
     if config_dict.get("configuration_files"):
         raise RuntimeError("undeclared configuration-file indirection is unsupported")
@@ -1873,17 +1875,12 @@ def _streaming_auto_config_from_bytes(source_model, raw, *, resource_check=None)
     if resource_check is not None:
         from .memory_management import reserve_allocation
         reserve_allocation(resource_check, 'before_original_bootstrap_derived_config', cpu_bytes=len(raw))
-    buffer = SealedBuffer(len(raw))
-    try:
-        buffer.fill_bytes(raw)
-        buffer.seal()
-        # Stock HF chooses its class/defaults and retains the original root;
-        # only the local configuration-file input is redirected.
+    with NamedTemporaryFile(suffix=".json") as config:
+        config.write(raw)
+        config.flush()
         return AutoConfig.from_pretrained(
             source_model, trust_remote_code=False, local_files_only=True,
-            _configuration_file=buffer.path)
-    finally:
-        buffer.close()
+            _configuration_file=config.name)
 
 
 def _streaming_auto_model_options(config):

@@ -290,3 +290,35 @@ def test_d32_does_not_suspend_two_data_digest_comparability(tmp_path, monkeypatc
         with pytest.raises(ValueError, match="upstream source roster"):
             G.source_identity_check({"source_model_identity_sha256": "a" * 64}, "a" * 64,
                                     path, prepared.sha256_file(path), {}, tmp_path)
+
+
+@pytest.mark.parametrize("planned_header", [True, False])
+def test_authenticated_reads_use_the_declared_shard_and_borrow_its_descriptor(
+        tmp_path, monkeypatch, planned_header):
+    import g3_readset
+    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+
+    q, tensors, row = fixture(tmp_path)
+    shard = tmp_path / "model.safetensors"
+    reads = g3_readset.SourceReads(tmp_path, ["a8_w"], {0: [row]})
+    if not planned_header:
+        reads.entries.clear()
+    omitted = q + ".weight"
+    retained, = tensors.keys() - {omitted}
+    digest = hashlib.sha256(shard.read_bytes()).hexdigest()
+    identity = dict(source_files={shard.name: digest}, census_sha256="a" * 64)
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
+    def forbid_reopen(*args, **kwargs):
+        pytest.fail("authenticated G3 reader reopened the shard path")
+    monkeypatch.setattr(g3_readset, "shard_header", forbid_reopen)
+    monkeypatch.setattr(g3_readset, "safe_open", forbid_reopen)
+    with CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256="b" * 64) as owner:
+        with reads.open(shard, framework="pt", source_authentication=owner) as reader:
+            assert set(reader.keys()) == set(tensors)
+            value = reader.get_tensor(retained)
+            placeholder = reader.get_tensor(omitted)
+            assert placeholder.shape == tensors[omitted].shape and placeholder.dtype == tensors[omitted].dtype
+        verified, = owner.receipt()["verified_files"]
+    assert torch.equal(value, tensors[retained])
+    assert verified["sha256"] == digest and verified["bytes_hashed"] == shard.stat().st_size
+    assert reads.stats == dict(omitted_tensors=1, omitted_bytes=16, source_tensors=1, source_bytes=32)

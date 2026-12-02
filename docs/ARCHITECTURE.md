@@ -2594,8 +2594,9 @@ Re-stamped 2026-10-14: measured assignment evaluation includes the declared
 non-step transient peak in its one-device placement obligation, using the
 same maximum as the exact frontier. Absence remains an absent measurement.
 
-Re-stamped 2026-10-14: `measured_runtime_prices.device_placement_bytes` owns
+Re-stamped 2026-10-14: `rank_placement.device_placement_bytes` owns
 one-device resource composition for the exact frontier and assignment evaluator.
+`measured_runtime_prices` re-exports the function.
 Per-rank admission and shape-only withholding retain their separate contracts.
 
 Re-stamped 2026-10-14: staged pin release now uses the same topmost mount
@@ -3023,8 +3024,15 @@ Body, independent MTP, final assignments and logical surfaces use that scope.
 An unresolved explicit scope waits. It never becomes an unscoped allowance.
 
 The producer owns geometry classification and the performance menu.
-Its missing half-bit coverage remains missing. T4 remains unadmitted under
-its current policy. T8 R1280 remains a quality anchor, not a menu option.
+An explicit v11 allowable-rung rule takes precedence. Without that rule,
+T4 requires v3 native-TCQ geometry; the published WINDOW L14 reader grid
+(`reader_rate_range_q256` / `reader_rate_step_q256`) only narrows TCQ
+admission. Each research candidate must match its own priced wire and a
+measured cell. The pinned producer admits dense and routed native span-2
+TCQ at R896 for the approved build and scope. R768 waits. Its missing
+half-bit coverage remains missing. The served WINDOW L14 wire needs its
+own evidence. Export and serving retain their independent gates.
+T8 R1280 remains a quality anchor only.
 
 Qualified neighbouring whole anchors supply the producer's linear chord.
 Both scientific currencies retain their actual quantity through the price owner.
@@ -3989,7 +3997,7 @@ the existing source JSON, layer/head and cache-header reader seams enter finite
 whole-file material windows for the qualified original owner. Its private
 bootstrap resolves the profile from strict owned config/index metadata, applies
 the existing pure text-only rules and uses the existing stock AutoConfig adapter
-over a privately sealed derived config. Explicit cache headroom, slots and
+over a private, temporary copy of the verified config. Explicit cache headroom, slots and
 prefetch workers are required. Slots and worker counts use the shared exact-int
 contract with minimum one before bootstrap; booleans, integer subclasses,
 strings (including `auto` and empty), nonintegers, zero and negatives refuse.
@@ -5402,6 +5410,19 @@ research accounting, and an explicit footprint recipe remains authoritative.
 Unattested served wires are refused by the existing resolver. Production
 rendering, producer accounting, encoded bytes, pin and ship gates are unchanged.
 This is CPU recipe/geometry consistency, not GPU or serving qualification.
+
+Re-stamped 2026-12-01 (PQ #5496):
+`TesseraShapeRate` candidate pricing, `AssignmentByteAccount`, and
+`assignment_artifact_bytes` (`serving=True|False|None`, memoized per
+`(format, shape, structure)` with O(1) logical `unit_id` text-length deltas)
+price every Tessera unit on its structure-scoped served wire recipe (dense and
+routed E2M1x2 resolve the pinned L14 WINDOW recipe at sub-cap rates and R896;
+explicit research pricing keeps native TCQ; per-unit pricing passes
+`refuse_unattested=False` so admission masks unattested rungs per unit).
+Manifest byte sizing uses the logical source `unit_id`, and static-A4 sidecar
+accounting charges one 4-byte F32 `trellis_input_global_scale` per dense fused
+module (and unfused dense unit) and one `input_global_scale` per routed expert
+projection, matching `tessera.export_serving` spans in CPU tests.
 
 Re-stamped 2026-09-29 (PQ #1761, routed backfill admission regression):
 checkpoint presence does not require a load-all row head. The failed
@@ -7086,19 +7107,15 @@ four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
   The sums are unchanged; a guard with no device envelope still charges the
   sum to its cgroup cap.
 - **Owned bytes, sealed and mapped.** A stream reads each file into a memfd
-  the engine owns (`SealedBuffer`, `:107`): `preadv` into a populated shared
+  the engine owns (`SealedBuffer` in `prismaquant/io_buffers.py`): `preadv` into a populated shared
   mapping, one SHA-256 over those pages, then `F_SEAL_WRITE`, `GROW`,
   `SHRINK` and `SEAL`, so nothing can change the bytes the digest names.
-  The PWC decoder (`_decode_file_tensor`, `production_weight_cache.py:1351`)
-  parses the archive through the memfd and loads the tensor with
-  `torch.load(..., mmap=True)` from `/proc/self/fd/N`, a private mapping of
-  the verified pages with no copy; the engine closes the descriptor after
-  the decoder returns, and the tensor's mapping keeps the pages until the
-  tensor is dropped. A decoded render therefore holds exactly its file's
-  pages, so the stream charges it its file length (it no longer measures
-  storage bytes), and freeing it returns them to the cgroup at once. The
-  mapping is private: a write copies pages into anonymous memory and never
-  reaches the sealed bytes. No Stage B consumer writes a render; the
+  The PWC decoder (`_decode_file_tensor`, `production_weight_cache.py:1456`)
+  gives the Torch weights-only ZIP reader a private mapping of the sealed file.
+  The engine closes its descriptor after decoding. The mapping keeps the pages
+  until the last storage alias dies and holds no file descriptor. The stream
+  charges each decoded render its file length. A write copies the affected
+  pages into anonymous memory and preserves the sealed bytes. No Stage B consumer writes a render; the
   identity read at a window's first probe and at its close
   (`resident_render_identity`, PQ #1348) compares the tensor's version
   counter with the one recorded at load, so a `torch` write in place fails
@@ -13573,17 +13590,20 @@ adopted or forgotten — and `stages(declared)`, the cheap question a reader ask
 before it wraps anything. (Since PQ #874 `staged_range` is a thin spelling over
 `staged_range_outcome`, which carries *why* a lookup found nothing; see the
 2026-09-20 stamp.) `staged_read`'s own contract is untouched; its two
-whole-file consumers depend on it. `prismaquant/residency_shard_reader.py` is
-the reader at `layer_streaming._source_safe_open`, a drop-in for `safe_open`
-including through `source_authentication.safe_open(opener, path)`, which hands
-the opener `/proc/self/fd/<fd>` rather than the declared path: the header
-always comes from the declared file, each tensor's payload comes from the
+whole-file consumers depend on it. At `layer_streaming._source_safe_open`,
+`source_authentication.safe_open(opener, path)` lends the opener an integer
+file descriptor. `DescriptorShardReader` in `prismaquant/mapped_weights.py`
+reads the safetensors header through that descriptor. Its first nonempty tensor
+read maps the file privately. Tensor storage keeps the mapping alive after
+the reader closes, with no open descriptor per mapping.
+
+When a staging policy is active, the header comes from the declared file, each tensor's payload comes from the
 staged range covering its whole span, and a span straddling two ranges or
 covered by none reads the pool — never partial bytes. `keys()`, `metadata()`
 and `get_slice()` delegate to the pool handle. The two bare `safe_open` calls
 outside the seam (`layer_streaming.py`'s per-expert pack and
-`streaming_model._estimate_layer_cache_bytes`) now go through it. With no map,
-or none naming the shard, the opener **is** `safe_open` and nothing wraps.
+`streaming_model._estimate_layer_cache_bytes`) now go through it. When staging is inactive
+and no authentication owner is present, the caller uses `safe_open` directly.
 `residency_report()` gains `range_hits` and `range_misses`, and `range_hits` is
 counted inside `hits`. **The fences here are structural, not a digest**: a
 shard read takes one tensor's span out of a multi-gigabyte range and the map's
@@ -20128,7 +20148,8 @@ EXL3 cap was arithmetically empty. Three owners move together:
   (ties by unit then format; a total order, so row insertion order never
   moves a pick), until no eligible single-unit upgrade fits. Same grid only
   -- a stack's units keep their family/body/plane and differ only in rung;
-  downgrades, same-bytes moves, BF16/non-Tessera baselines and units priced only at stack
+  downgrades, same-bytes moves, non-improving moves (zero or negative
+  predicted-loss reduction, `#5498`), BF16/non-Tessera baselines and units priced only at stack
   granularity stay grouped where they were. An explicit `reserve_bytes` comes
   off the cap before any pick. The record states its currency
   (`price_row_wire_delta_bytes`) and sets `whole_artifact_bytes_claimed`
@@ -25063,6 +25084,15 @@ PACT's candidates, and `prefill_frontier` drives it when the allocator argv
 names `--pact-shape-table`. The output is a `prismaquant.pact_frontier.v1`
 document.
 
+The scoped PACT quality resolver in `pact_quality_resolver.py` prices interior
+rungs from measured Joint AURA anchors, and `fused_tuple_pruner.py` composes
+heterogeneous `TSRFUSE1` per-member fused tuples with bounded per-role
+dominance pruning. `QualityPrice.max_abs_log2_error` gives
+the largest absolute log2 prediction error on a held-out anchor in the same
+scope. `max_loo_abs_log2_error` sets an optional inclusive ceiling for
+predictions. Measured anchors retain their published loss and standard error
+when the fit fails or exceeds that ceiling.
+
 - **Why a hull loses no pick.** Every PACT selection rule maximises an affine
   function of (time, Δloss): argmin Δloss, argmin time, and
   `select_development_point`'s chord distance in coordinates normalised by the
@@ -25201,6 +25231,94 @@ cap although the weighted hull contains only the endpoints.
 
 CPU controls: `tests/test_pact_constrained.py`, the existing PACT replay tests
 and `tests/test_allocator_runtime_frontier.py`.
+
+**PACT v2 integer solver (PQ #5514).** `prismaquant/pact_exact_v2.py` accepts
+a priced execution plan in physical block order. The existing v1 CLI and replay
+use `allocator_solver.solve_runtime_frontier`. V2 currently has a Python entry
+point. Its caller binds one whole-block menu, the directed edges of each phase
+and a checkpoint price for each reachable active family set.
+
+`price_assignment` walks the original signed prices. It charges each module's
+resident bytes across phases once. It charges each fixed or selected backing
+identity once. A checkpoint key contains the selected `("family", None, name)`
+markers, including preloaded families. Each rank keeps separate scratch and
+activation maxima. `prismaquant/rank_placement.py` composes the step charge
+and the off-step peak.
+The placement rule records gross graph-pool bytes and their overlap with each
+charged peak. The binder owns the evidence for disjoint backing spans.
+`exact_column` converts decimal tokens and binary64 values to integer ticks.
+Include phase prices and the latency cap in the same column with the workload weights. A baseline supplies its cap through its signed workload ticks.
+
+`solve_pact_v2` shifts each additive factor by its reachable minimum.
+A bucket keeps a phase's exit class only at a boundary where a resolved edge reads it.
+A pooled zero decision covers all reachable pairs on its edge.
+Optimum search adjusts one rational multiplier at a time for wire, workload ticks and capped resident bytes per rank.
+A placement cap also bounds the resident bytes on that rank.
+Each multiplier selects a complete assignment. The solver tries single-block changes to reduce excess or improve feasible loss.
+It checks each incumbent against the original signed prices and all caps.
+Up to ten multiplier vectors supply exact integer suffix bounds. Equal-loss prefixes remain eligible for canonical selection.
+Frontier search filters all terminal buckets together. Equal published vectors use logical member names in lexical order.
+
+The results distinguish a complete solution, infeasibility, missing coverage and a search limit. A limit returns no points.
+The default limits allow 100,000 retained states and 8,000,000 transitions across menu construction, family-set coverage and search.
+A separate limit allows 8,000,000 pair comparisons across all generic skyline scans, including the terminal scan.
+
+`prismaquant/pact_v2_binder.py` joins scoped quality prices and expanded fused tuples to a commingling receipt.
+The physical schedule declares its ordered blocks, shared-input sites, per-phase edges, byte scope and placement rule.
+Each operator binding lists its logical members in the receipt's role order.
+Each block uses one input alias per participating rank.
+Consecutive operators on different aliases need separate blocks and a priced edge.
+
+An option with a site key supplies the sum of its isolated split readers' times for that phase.
+The binder adds the signed site residual Ψ once.
+Whole-tuple measurements and fused lane models already include the site effect.
+The binder checks the reachable site keys, directed launch pairs and active family sets before applying caps.
+A missing price or a hold returns `coverage_error` with zero points.
+An edge with only equivalent-zero pairs uses the solver's pooled zero factor.
+
+The workload gives an integer count at each M and a positive denominator per request, step or token.
+Only positive counts require a unique receipt phase and a price.
+The decode and prefill objectives each require one active phase with unit weight.
+The receipt supplies the allowed M values.
+Isolated operator times, signed receipt ticks and the latency cap share one exact integer scale.
+
+A full resident census supplies private and shared backing bytes per rank.
+The schedule's fixed resident bytes must cover each rank's captured modules outside the block menus.
+They can also cover fixed memory outside the census.
+A backing shared with a fixed module counts once through its backing identity.
+
+A decoded-copy census adds its measured backings to the option's declared non-decoded resident bytes.
+A whole-option resident price from the tuple pruner already includes those backings.
+The binder counts them once across all phases and blocks.
+
+`solve_and_publish_v2` reads the pinned schedule, receipt and workload and returns a `prismaquant.pact_frontier.v2` proposal.
+`workload_sha256` hashes the canonical JSON of the published workload.
+`workload_file_sha256` hashes the original file bytes and is null for an inline workload.
+Replay checks the frontier file digest and solves again from those inputs under the original caps and limits.
+The caller can replay any published point by ID. Measured KL and whole-artifact byte admission remain with `select_validated_frontier`.
+
+On 2026-12-01, the GLM-5.3 additive probe supplied 132 units and 544 options.
+Its SHA-256 was `099795071f0994e54924fdce8c43c1230ad59c5c96ff8ed30e25206b261e4e95`.
+Both optimum runs used 155,654,821,737 wire bytes and the uniform-R960 latency cap of 81,825,618,834 ticks at 16,777,216 ticks/ms.
+
+| Flux job on dl380g10 | Solver result | Transitions | Pruned by bound | Peak states | Peak RSS (KiB) | Solve time (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `f5q1Xd9sYUw` | `search_limit` at block 105 | 8,000,000 | 570,183 | 93,175 | 292,436 | 202.9197 |
+| `f5qQTcwaYYw` | `complete` | 81,090 | 49,022 | 607 | 24,820 | 1.0344 |
+
+Both jobs exited 0. The revised solver selected 155,565,350,912 wire bytes and 49,121,035,549 workload ticks.
+Its exact loss was 110481283254640474267 / 2361183241434822606848.
+An independent search indexed by wire alone found the same minimum and the same 132 formats. Its winner met the latency cap.
+[Previous run](/mnt/shared/flux-jobs/pact-5514-scale-ec6B2UfP/stdout) ·
+[Run command](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/run-scale) ·
+[Cap binding](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/scale.py) ·
+[Result](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/stdout) ·
+[Independent assignment](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/reference.json) ·
+[CPU samples before](/mnt/shared/flux-jobs/pact-5514-profile-before-RPoLosPi/cpu-profile.json) ·
+[CPU samples after](/mnt/shared/flux-jobs/pact-5514-profile-after-04Z7gvWw/cpu-profile.json) ·
+[Netdata CPU and I/O](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/netdata.json)
+
+CPU controls run in `tests/test_pact_exact_v2.py`.
 
 **PACT selection record (2026-09-28, PQ #1585).**
 `prismaquant/pact_selection.py` turns one frontier per regime M into three
@@ -27328,23 +27446,25 @@ Rows are written in the codebase's own currency: `output_mse` and **no**
 `predicted_dloss` is already the `½·h_trace·mse` product. Writing the MSE into
 both fields — which the first version of this stage did — prices a Tessera rung
 `h_trace/2` times low against every other format on the menu; a test now pins it.
-Interpolated rows join `cost_entry_is_band_interpolated`'s branch, so they are
-priced from their own output-space fit. Their interpolated-rung guard was
-wired 2026-09-14 as `drop_census_interpolated_within_loo`; the CB-ladder guard
-remains uncalled. It runs in `build_candidates` immediately before
-`reduce_continuous_menu`, on every unit, deferred group members included. An
-interpolated candidate is dropped when a non-interpolated candidate on the same
-unit, in any family, costs no more bytes and sits within
+Interpolated rows enter the `cost_entry_is_band_interpolated` branch and use
+their own output-space fit. Their interpolated-rung guard is wired as
+`drop_census_interpolated_within_loo` (the CB-ladder guard remains uncalled);
+`build_candidates` runs it immediately before `reduce_continuous_menu`, on
+every unit, deferred group members included. The guard drops an interpolated
+candidate if a measured candidate on the same unit uses no more bytes and
+satisfies
 `|log2(dloss_other / dloss_cand)| <= leave_one_anchor_out[unit][family].max_abs_log2_error`.
-The band is the measured error, which is stricter than the campaign's
-`--loo-gate` wherever a surface stopped on its anchor budget. Across a fused or
-packed group a rung drops only when every member is dominated at it, because
-aggregation intersects member menus by name. The guard fails closed when an
-interpolated cell has no finite LOO record, or when the payload has
-interpolated rows and no `leave_one_anchor_out` table. It prints its own
-`[alloc] census LOO band guard:` line and records
-`census_loo_band_dropped` and `census_loo_band.per_unit` in the per-Linear
-menu report. Gate: `tests/test_interpolated_output_mse_pricing.py`.
+The band uses the measured error, which can be narrower than `--loo-gate`.
+Each member of a fused or packed group must have the same measured replacement
+format because group aggregation intersects member menus by name.
+With `preserve_runtime_frontier=True` (measured-runtime / PACT runs only;
+baseline-only runs defer `reduce_continuous_menu` via `defer_menu_reduction`
+and still run this guard), the guard keeps every candidate for whole-operator
+timing. Both modes fail closed without a LOO table for interpolated cost rows
+or a finite, non-negative band for each interpolated candidate, print a
+`[alloc] census LOO band guard:` line when interpolated rows are present, and
+record `census_loo_band_dropped` and `census_loo_band` in the menu report.
+Gate: `tests/test_interpolated_output_mse_pricing.py`.
 
 **Reducing the menu for the DP, and reporting which reduction did it**
 (`allocator_candidates.reduce_continuous_menu`). Two reductions, kept separate
@@ -31087,7 +31207,7 @@ flowchart TD
 
 | Registry | Where | Holds |
 |---|---|---|
-| Model structure | `model_profiles/<arch>.py` (`ModelProfile` subclass) + `model_profiles/specs/<name>.json` (`ModelStructureSpec`, schema `prismaquant.model_structure.v1`, `structure.py:20`) | detection (`match`, `priority`), naming across five name spaces, routed-expert packed/unpacked layout and format groups, `concat_merges` (N→1 source concatenations, below), pinned/passthrough names, staging, shard regexes, probe skips, `default_serving_profile`, `supported_lanes`/`preferred_lane` |
+| Model structure | `model_profiles/<arch>.py` (`ModelProfile` subclass) + `model_profiles/specs/<name>.json` (`ModelStructureSpec`, schema `prismaquant.model_structure.v1`, `structure.py:23`) | detection (`match`, `priority`), naming across five name spaces, routed-expert packed/unpacked layout and format groups, `concat_merges` (N→1 source concatenations, below), pinned/passthrough names, staging, shard regexes, probe skips, `default_serving_profile`, `supported_lanes`/`preferred_lane` |
 | Serving constraints | `serving_profiles.py` + `serving_profile_specs/<id>.json` (schema `prismaquant.serving_profile.v1`) | per-format allow/deny rules with name conditions, shape rules, runtime shape validators, runtime package requirements; `extends` composition (`serving_profiles.py:557-609`) |
 | Pipeline contract | `pipeline.py` | almost nothing — `target_profile` as a kwarg (`:644`), run metadata (`:688`), CLI passthrough (`:1115`, `:1151`), one `model.structure_graph` stage spec (`:877-884`). Zero architecture names, which is correct: the contract layer should not know models (§3.6) |
 

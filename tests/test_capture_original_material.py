@@ -142,14 +142,18 @@ def test_same_sealed_object_serves_header_json_and_tensors_despite_pool_mutation
     owner = _owner(m)
     with owner.material_window([m['root'] / 'one.safetensors', m['root'] / 'one.safetensors']):
         with owner.safe_open(safe_open, m['root'] / 'one.safetensors', framework='pt') as reader:
-            path = owner.descriptor_path(m['root'] / 'one.safetensors')
-            assert os.readlink(path).startswith('/memfd:')
+            with owner.authenticated_fd(m['root'] / 'one.safetensors') as fd:
+                identity = os.fstat(fd)
+                from prismaquant.io_engine import _SEALS, kernel_seal_bits
+                assert kernel_seal_bits(fd) & _SEALS == _SEALS
+                assert not os.path.samestat(identity, os.stat(m['paths']['one.safetensors']))
             Path(m['paths']['one.safetensors']).write_bytes(b'x' * len(m['raws']['one.safetensors']))
             Path(m['staged'][m['paths']['one.safetensors']]).write_bytes(b'y' * len(m['raws']['one.safetensors']))
             assert reader.keys() == ['w']
             value = reader.get_tensor('w')
             torch.testing.assert_close(value, torch.arange(32, dtype=torch.float32).reshape(4, 8))
-            assert owner.descriptor_path(m['root'] / 'one.safetensors') == path
+            with owner.authenticated_fd(m['root'] / 'one.safetensors') as fd:
+                assert os.path.samestat(identity, os.fstat(fd))
         del value
     with owner.material_window([m['root'] / 'config.json']):
         Path(m['paths']['config.json']).write_text('bad mutable config')
@@ -164,9 +168,7 @@ def test_kernel_seals_refuse_write_grow_and_shrink(material):
     m = material
     with _owner(m) as owner:
         with owner.material_window([m['root'] / 'one.safetensors']):
-            path = owner.descriptor_path(m['root'] / 'one.safetensors')
-            fd = os.open(path, os.O_RDWR)
-            try:
+            with owner.authenticated_fd(m['root'] / 'one.safetensors') as fd:
                 assert kernel_seal_bits(fd) & _SEALS == _SEALS
                 for mutate in (lambda: os.pwrite(fd, b'x', 0),
                                lambda: os.ftruncate(fd, 1),
@@ -174,8 +176,6 @@ def test_kernel_seals_refuse_write_grow_and_shrink(material):
                     with pytest.raises(OSError) as error:
                         mutate()
                     assert error.value.errno == errno.EPERM
-            finally:
-                os.close(fd)
 
 
 @pytest.mark.parametrize('failure', ['wrong-digest', 'truncated', 'cancelled', 'torn-copy'])
@@ -299,7 +299,8 @@ def test_concurrent_overlapping_windows_share_material_until_both_release(materi
     def borrow():
         try:
             with owner.material_window([m['root'] / 'one.safetensors']):
-                paths.append(owner.descriptor_path(m['root'] / 'one.safetensors'))
+                with owner.authenticated_fd(m['root'] / 'one.safetensors') as fd:
+                    paths.append(os.fstat(fd))
                 entered.set()
                 assert release.wait(10)
         except BaseException as error:
@@ -309,7 +310,8 @@ def test_concurrent_overlapping_windows_share_material_until_both_release(materi
     try:
         assert entered.wait(10)
         with owner.material_window([m['root'] / 'one.safetensors']):
-            assert owner.descriptor_path(m['root'] / 'one.safetensors') == paths[0]
+            with owner.authenticated_fd(m['root'] / 'one.safetensors') as fd:
+                assert os.path.samestat(paths[0], os.fstat(fd))
         assert owner.material_live_bytes == len(m['raws']['one.safetensors'])
     finally:
         release.set()
@@ -342,7 +344,7 @@ def test_accounting_failure_closes_sealed_material_without_delivery(material, mo
             pytest.fail('accounting failure returned accepted material')
     assert len(buffers) == 1
     with pytest.raises(RuntimeError, match='closed'):
-        _ = buffers[0].path
+        buffers[0].dup_sealed_fd()
     assert owner.material_live_bytes == 0
     owner.close()
 

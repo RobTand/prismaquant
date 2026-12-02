@@ -51,7 +51,7 @@ import re
 import time as _time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -115,7 +115,7 @@ from .fixed_head import (
 from .footprint import (
     NVFP4_WEIGHT_ONLY_STATS_KEY,
     assignment_serialization_sha256,
-    nvfp4_global_sidecar_bytes,
+    AssignmentByteAccount,
     whole_artifact_budget_stamp,
 )
 from .visual_linears import (  # noqa: F401 -- re-exported: callers and tests read them here
@@ -827,12 +827,13 @@ def _mtp_rung_attestation(serving_target, profile):
 
 
 def _final_allowability_scopes(assignment, context_by_unit, stats, rung_allowability, *,
-                              m=None, tensor_parallel=1):
+                              m=None, tensor_parallel=1, research_specs=None):
     """Retain each final unit's exact scope, including fixed and auxiliary units."""
     from .allocator_candidates import unit_allowability_scope
     return {name: unit_allowability_scope(fmt, name, stats.get(name, {}),
                 None if context_by_unit is None else context_by_unit.get(name),
-                rung_allowability, m=m, tensor_parallel=tensor_parallel)
+                rung_allowability, m=m, tensor_parallel=tensor_parallel,
+                research_spec=None if research_specs is None else research_specs.get(fmt))
             for name, fmt in assignment.items()}
 
 
@@ -1054,6 +1055,7 @@ def _build_bit_attribution(
     body_tensor_bits = 0.0
     body_params = 0
 
+    account = AssignmentByteAccount()
     for name, fmt in assignment_expanded.items():
         if _is_mtp_linear(name) or _is_visual_linear(name, profile):
             continue
@@ -1068,22 +1070,12 @@ def _build_bit_attribution(
         if cand is not None:
             bits = 8.0 * cand.memory_bytes
             pred_dloss = float(getattr(cand, "predicted_dloss", 0.0))
-        elif isinstance(entry, dict):
-            mem_map = entry.get("_memory_bytes_by_format")
-            if isinstance(mem_map, dict) and fmt in mem_map:
-                bits = 8.0 * mem_map[fmt]
-            elif fmt in format_specs and n_params:
-                shape = _shape_from_stats(entry)
-                bits = format_specs[fmt].effective_bits_for_shape(shape) * n_params
-
-        if bits is not None and fmt == "NVFP4" and isinstance(entry, dict):
-            bits += 8.0 * nvfp4_global_sidecar_bytes(
-                name,
-                _shape_from_stats(entry),
-                weight_only=bool(
-                    entry.get(NVFP4_WEIGHT_ONLY_STATS_KEY, False)
-                ),
-            )
+        if isinstance(entry, dict) and (
+                cand is not None or fmt in (entry.get("_memory_bytes_by_format") or {})
+                or (fmt in format_specs and n_params)):
+            bits = 8.0 * account.unit_bytes(
+                fmt, name, entry, _shape_from_stats(entry), spec=format_specs.get(fmt),
+                payload=cand.memory_bytes if cand is not None else None)
 
         bpp = (bits / n_params) if (bits is not None and n_params) else None
         block_id = block_id_from_qname(name)
@@ -2804,9 +2796,11 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         rung_allowability=rung_allowability,
         allowability_m=args.pact_regime,
         allowability_tensor_parallel=args.pact_tensor_parallel or 1,
-        defer_menu_reduction=packed_members_deferred | fused_members_deferred,
-        **({"preserve_runtime_frontier": True}
-           if runtime_frontier_candidates or cost_baseline_assignment is not None else {}),
+        defer_menu_reduction=(
+            frozenset(stats) if cost_baseline_assignment is not None
+            else packed_members_deferred | fused_members_deferred
+        ),
+        **({"preserve_runtime_frontier": True} if runtime_frontier_candidates else {}),
     )
     candidates = body_build.candidates
     costs = body_build.cost_rows
@@ -3091,31 +3085,10 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         int(entry.get("n_params", 0) or 0) for entry in fixed_stats.values()
     )
 
-    def _bits_for_stats_entry(entry: dict, fmt: str, qname: str) -> float:
-        shape = _shape_from_stats(entry)
-        payload_bytes, _identity, _sidecar_identity = serialized_candidate_payload(
-            fr.get_format(fmt),
-            shape,
-            qname=qname,
-        )
-        global_bytes = (
-            nvfp4_global_sidecar_bytes(
-                qname,
-                shape,
-                weight_only=bool(
-                    entry.get(NVFP4_WEIGHT_ONLY_STATS_KEY, False)
-                ),
-            )
-            if fmt == "NVFP4"
-            else 0
-        )
-        return 8.0 * (payload_bytes + global_bytes)
-
-    fixed_total_bits = sum(
-        _bits_for_stats_entry(fixed_stats[name], fmt, name)
-        for name, fmt in fixed_format_assignment.items()
-        if name in fixed_stats
-    )
+    fixed_bytes = AssignmentByteAccount()
+    fixed_total_bits = 8 * sum(
+        fixed_bytes.unit_bytes(fixed_format_assignment[name], name, row, _shape_from_stats(row))
+        for name, row in fixed_stats.items() if name in fixed_format_assignment)
     fixed_total_dloss = sum(
         float(cand.predicted_dloss)
         for cand in fixed_chosen_candidates.values()
@@ -3334,7 +3307,6 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     measured_runtime_resources = {}
     measured_option_assignments = {}
     if measured_runtime_table is not None:
-        from dataclasses import replace
         from .measured_runtime_prices import (
             RuntimeBinding, build_runtime_resources, rank_local_member_shapes,
             reconcile_serving_unit_rows,
@@ -3437,7 +3409,9 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             shape_table = admit_shape_table(load_shape_table(args.pact_shape_table),
                                             scope=pact_scope, eligibility=pact_eligibility)
             member_shapes, member_structure = {}, {}
+            operator_options = {}
             for unit, options in sorted(candidates.items()):
+                operator_options[unit] = []
                 for option in options:
                     members = assignment_space.unit_members(unit, option.fmt)
                     pact_option_members[(unit, option.fmt)] = members
@@ -3450,12 +3424,16 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                         member_shapes[name] = _shape_from_stats(entry)
                         member_structure[name] = lane.allocation_unit_context(
                             tessera_serving_target, name, model_profile).structure
+                    # One PACT option represents one served operator, including its shared scales.
+                    payload = assignment_space.payload(members, require_all_stats=True)
+                    operator_options[unit].append(replace(option,
+                        memory_bytes=int(payload["bits_total"]) // 8, bits_per_param=payload["bits_per_param"]))
             pact_pricing = build_shape_runtime_resources(
-                shape_table, candidates, option_members=pact_option_members,
+                shape_table, operator_options, option_members=pact_option_members,
                 member_shapes=member_shapes, member_structure=member_structure,
                 regime_m=args.pact_regime, published_formats=pact_formats,
                 rung_allowability=rung_allowability)
-            pact_candidates = pact_pricing.time_candidates(candidates)
+            pact_candidates = pact_pricing.time_candidates(operator_options)
         except (ShapeRuntimeError, ValueError, KeyError, LookupError) as exc:
             raise SystemExit(f"[alloc] ERROR: PACT shape table: {exc}") from None
         gaps = pact_pricing.gap_report()
@@ -3715,7 +3693,8 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         final_scope_stats = assignment_space.scope_stats()
         final_scopes = _final_allowability_scopes(
             assignment_expanded, tessera_context_by_unit, final_scope_stats, rung_allowability,
-            m=args.pact_regime, tensor_parallel=args.pact_tensor_parallel or 1)
+            m=args.pact_regime, tensor_parallel=args.pact_tensor_parallel or 1,
+            research_specs=format_specs if load_serving_profile(target_profile).emulation_only else None)
         require_assignment_rung_allowability(assignment_expanded, target_profile=target_profile,
             context_by_unit=tessera_context_by_unit, rung_allowability=rung_allowability,
             allowability_scope_by_unit=final_scopes)

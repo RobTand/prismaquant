@@ -47,9 +47,7 @@ jobs:
       with:
         python-version: '3.14'
     - id: refs
-      uses: Mergifyio/gha-mergify-ci@392d123d84a27960993927aec1f2cbb059fb95c1
-      with:
-        action: scopes-git-refs
+      run: python tools/ci/remote_gate.py git-refs --event "$GITHUB_EVENT_PATH" --base-mode "$GATE_GRAPH_BASE_MODE"
     - name: Run source-bound Remote Bazel controller
       id: controller
       env:

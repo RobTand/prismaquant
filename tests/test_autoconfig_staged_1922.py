@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -85,29 +86,27 @@ def test_indirect_or_dynamic_config_is_not_an_undeclared_fallback(checkpoint, tm
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_config_buffer_closes_on_stock_return_or_failure(checkpoint, tmp_path, monkeypatch, fail):
+def test_private_config_is_removed_on_stock_return_or_failure(checkpoint, tmp_path, monkeypatch, fail):
     import os
     from transformers import AutoConfig
-    from prismaquant import io_engine
 
-    root, _cfg, manifest = _config(checkpoint)
+    root, cfg, manifest = _config(checkpoint)
     _activate(tmp_path, monkeypatch, manifest)
     _deny_pool_opens(monkeypatch, root)
     paths = []
-    original = io_engine.SealedBuffer
+    original = AutoConfig.from_pretrained
 
-    class TrackedBuffer(original):
-        def __init__(self, size):
-            super().__init__(size)
-            paths.append(self.path)
-
-    monkeypatch.setattr(io_engine, "SealedBuffer", TrackedBuffer)
-    if fail:
-        def rejected(*args, **kwargs):
-            assert kwargs["_configuration_file"] == paths[-1]
-            assert os.path.isfile(paths[-1])
+    def observed(source, **kwargs):
+        path = Path(kwargs["_configuration_file"])
+        paths.append(path)
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert json.loads(path.read_bytes()) == cfg
+        if fail:
             raise ValueError("stock config rejected")
-        monkeypatch.setattr(AutoConfig, "from_pretrained", rejected)
+        return original(source, **kwargs)
+
+    monkeypatch.setattr(AutoConfig, "from_pretrained", observed)
+    if fail:
         with pytest.raises(ValueError, match="stock config rejected"):
             streaming_model.load_streaming_auto_config(str(root), str(root), local_files_only=True)
     else:
