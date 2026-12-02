@@ -419,7 +419,7 @@ impl<'a> Fold<'a> {
         offset[2] = req.weighted(&phase_floor);
         let mut formats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let fixed = mask(&req.fixed_ids);
-        let mut local = Mask::zero();
+        
         let mut seen = Mask::zero();
         let mut shared = fixed.clone();
         for menu in &req.blocks {
@@ -435,7 +435,7 @@ impl<'a> Fold<'a> {
         }
         let families = (Mask::one() << req.families.len()) - 1u32;
         shared |= &families;
-        local |= &seen - (&seen & &shared);
+        let local = &seen - (&seen & &shared);
         let digits: Vec<_> = formats
             .into_iter()
             .rev()
@@ -468,7 +468,8 @@ impl<'a> Fold<'a> {
                     code: o.assignment.iter().map(|(k, v)| &digit[&(k, v)]).sum(),
                 });
             }
-            let floor = minima(m.iter().map(|o| &o.sums));
+            let mut floor = minima(m.iter().map(|o| &o.sums));
+            floor[2] = req.weighted(&minima(menu.iter().map(|o| &o.phases)));
             offset = plus(&offset, &floor);
             for o in &mut m {
                 o.sums = minus(&o.sums, &floor);

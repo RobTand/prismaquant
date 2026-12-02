@@ -202,3 +202,15 @@ def one_block(root, wire, option, **schedule_args):
     schedule = PhysicalSchedule(ComminglingScope.parse(wire["scope"]).digest(), "quantizable_wire", ((option,),),
                                 dict.fromkeys(wire["scope"]["phases"], ()), 0, (0,)*ranks, PlacementRule((0,)*ranks))
     return Case(root, wire, replace(schedule, **schedule_args))
+
+
+def historical_frontier_inputs(tmp_path):
+    wire = receipt_fixture(tmp_path)
+    menu = []
+    for loss, size, rung in ((0, 1, 1024), (1, 0, 512)):
+        key = f"op-{rung}"
+        register(wire, key, op_row(BF, "x", ("x",), (rung,)))
+        menu.append(BlockOption({"x": BF+f"_R{rung}"}, loss, size, {D: 0}, (OperatorUse(key, "x", ("x",)),),
+                                (0,), (0,), (0,)))
+    wire["checkpoint_rows"] = [dict(phase=D, active_set=[BF], price=price(0))]
+    return one_block(tmp_path, wire, menu[0], blocks=(tuple(menu),)).inputs(goal="frontier")
