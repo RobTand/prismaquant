@@ -26,10 +26,17 @@ if not (pathlib.Path(__file__).resolve().parents[1] / "tools").is_dir():
 
 from tools import gold_headless_peer
 
-#: A real repository module with public names and no heavy imports, so the
-#: namespace copy is proven against something that actually exists rather than
-#: against a stub built to pass.
-DRIVER = "tools.gold_measurement_fidelity"
+
+@pytest.fixture
+def peer_driver(tmp_path, monkeypatch):
+    """Load a driver from the checkout declared by this peer."""
+    path = tmp_path / "pq_peer_worker.py"
+    path.write_text("def capture_source():\n    return __file__\n")
+    monkeypatch.setenv(gold_headless_peer.ROOT_ENV, str(tmp_path))
+    monkeypatch.setenv(gold_headless_peer.DRIVER_ENV, path.stem)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    yield path
+    sys.modules.pop(path.stem, None)
 
 
 @pytest.fixture
@@ -53,22 +60,20 @@ def fake_vllm_cli(monkeypatch):
 
 
 def test_the_drivers_public_names_reach_the_module_that_becomes_mp_main(
-    monkeypatch, fake_vllm_cli,
+    peer_driver, fake_vllm_cli,
 ):
     """The whole point: a spawned worker re-imports THIS file, so the driver's
     callables must be resolvable as globals of it."""
-    monkeypatch.setenv(gold_headless_peer.DRIVER_ENV, DRIVER)
     gold_headless_peer.main(["serve", "/models/stub", "--node-rank", "1",
                              "--headless"])
-    assert gold_headless_peer.full_kl_fidelity is not None
+    assert pathlib.Path(gold_headless_peer.capture_source()) == peer_driver
     assert fake_vllm_cli["argv"][0] == "vllm"
 
 
 def test_stock_argv_is_passed_through_unchanged_under_a_vllm_argv0(
-    monkeypatch, fake_vllm_cli,
+    peer_driver, fake_vllm_cli,
 ):
     """The peer must be a stock serve in every respect except its namespace."""
-    monkeypatch.setenv(gold_headless_peer.DRIVER_ENV, DRIVER)
     arguments = ["serve", "/models/stub", "--node-rank", "1", "--headless",
                  "--tensor-parallel-size", "2", "--enforce-eager"]
     gold_headless_peer.main(list(arguments))
@@ -88,31 +93,31 @@ def test_an_unnamed_driver_refuses_instead_of_launching_a_bare_serve(
 
 
 def test_no_serve_arguments_refuses_rather_than_starting_an_empty_cli(
-    monkeypatch, fake_vllm_cli,
+    peer_driver, fake_vllm_cli,
 ):
-    monkeypatch.setenv(gold_headless_peer.DRIVER_ENV, DRIVER)
     with pytest.raises(SystemExit):
         gold_headless_peer.main([])
     assert "argv" not in fake_vllm_cli
 
 
-def test_the_namespace_copy_leaves_the_launching_modules_identity_alone():
+def test_the_namespace_copy_leaves_the_launching_modules_identity_alone(peer_driver):
     """Copying `__name__`/`__file__` from the driver would destroy exactly the
     `__mp_main__` identity this launcher exists to establish."""
     namespace = {"__name__": "__main__", "__file__": "/peer/launcher.py"}
     copied = gold_headless_peer.load_driver_namespace(
-        DRIVER,
-        root=pathlib.Path(__file__).resolve().parents[1],
+        peer_driver.stem,
+        root=peer_driver.parent,
         namespace=namespace,
     )
-    assert "full_kl_fidelity" in copied
+    assert "capture_source" in copied
+    assert pathlib.Path(namespace["capture_source"]()) == peer_driver
     assert not any(name.startswith("__") for name in copied)
     assert namespace["__name__"] == "__main__"
     assert namespace["__file__"] == "/peer/launcher.py"
 
 
 def test_the_spawned_workers_reimport_gets_the_driver_namespace(
-    monkeypatch, fake_vllm_cli,
+    peer_driver, fake_vllm_cli,
 ):
     """The mechanism itself, exercised the way multiprocessing exercises it.
 
@@ -128,10 +133,9 @@ def test_the_spawned_workers_reimport_gets_the_driver_namespace(
     """
     import runpy
 
-    monkeypatch.setenv(gold_headless_peer.DRIVER_ENV, DRIVER)
     produced = runpy.run_path(
         gold_headless_peer.__file__, run_name="__mp_main__")
-    assert "full_kl_fidelity" in produced
+    assert pathlib.Path(produced["capture_source"]()) == peer_driver
     assert "argv" not in fake_vllm_cli
 
 
@@ -143,7 +147,7 @@ def test_importing_without_the_driver_variable_stays_inert(monkeypatch):
     monkeypatch.delenv(gold_headless_peer.DRIVER_ENV, raising=False)
     produced = runpy.run_path(
         gold_headless_peer.__file__, run_name="__mp_main__")
-    assert "full_kl_fidelity" not in produced
+    assert "capture_source" not in produced
     assert produced["_DRIVER"] == ""
 
 
