@@ -566,6 +566,31 @@ def test_four_axes_with_signed_suffix_prices_match_cartesian_product(seed):
         assert compare(bound, caps)
 
 
+@pytest.mark.parametrize("charge", ["shared_wire", "shared_resident", "checkpoint", "edge", "placement"])
+def test_terminal_charge_keeps_the_only_cheap_feasible_prefix(charge):
+    # The first option saves one loss tick but spends four units of the tested resource.
+    shared = ("backing", 0, "shared")
+    priced = charge.startswith("shared")
+    size = charge in ("shared_resident", "placement")
+    timed = charge in ("checkpoint", "edge")
+    prefix = [option("a", "A", wire=4 if charge == "shared_wire" else 0,
+                     resident=(4 if size else 0,), ticks=(4 if timed else 0,)), option("a", "B", loss=1)]
+    later = [option("b", "A", needs=[shared] if priced else [])]
+    cheap = option("c", "A", needs=[shared] if priced else [A], entry=(("op", "a"),),
+                   scratch=(6 if charge == "placement" else 0,))
+    other = option("c", "B", loss=20, entry=(("op", "b"),))
+    bound = plan(prefix, later, [cheap, other],
+                 prices={A: (0, (0,)), shared: (6 if charge == "shared_wire" else 0, (6 if size and priced else 0,))},
+                 checkpoint={EMPTY: (-2,), frozenset({A}): (4 if charge == "checkpoint" else -2,)})
+    if charge == "edge":
+        close = EdgeFactor(0, "exit", 2, "end", {(("op", "a"), ("stock", "end")): 2,
+                                                 (("op", "b"), ("stock", "end")): -1}, multiplicity=2)
+        bound = replace(bound, edges=(*bound.edges, close))
+    caps = Caps(6 if charge == "shared_wire" else 100, (6,) if charge == "shared_resident" else None,
+                (6,) if charge == "placement" else None, 4 if charge == "checkpoint" else 2 if charge == "edge" else 100)
+    assert compare(bound, caps)[0][1] == (("a", "B"), ("b", "A"), ("c", "A"))
+
+
 def test_four_dimensional_antichain_and_duplicate_ties_fit_a_subquadratic_budget():
     n = 256
     rng = random.Random(5574)
@@ -585,7 +610,8 @@ def test_four_dimensional_antichain_and_duplicate_ties_fit_a_subquadratic_budget
 def test_full_horizon_repair_prices_56_swaps_before_search():
     from prismaquant.pact_exact_v2 import _Bounds, _Fold
     names = [f"b{i:03}" for i in range(112)]
-    menus = [[option(name, "A", resident=(2,)), option(name, "B", ticks=(2,), loss=1)] for name in names]
+    menus = [[option(name, "A", resident=(2,)), option(name, "B", ticks=(2,), loss=1),
+              option(name, "C", loss=1000)] for name in names]
     bound = plan(*menus)
     caps = Caps(0, (112,), None, 112)
     expected = tuple((name, "A" if i < 56 else "B") for i, name in enumerate(names))
@@ -595,6 +621,8 @@ def test_full_horizon_repair_prices_56_swaps_before_search():
     result = solve(bound, caps, limits=Limits(max_dominance_checks=8000))
     winner, = result.points
     assert (winner.assignment, winner.totals.loss) == (expected, 56)
+    control = solve(bound, caps, limits=Limits(use_lagrangian=False, max_dominance_checks=8_000))
+    assert control.status == "search_limit" and control.dominance_checks == 8_000
 
 
 def test_twenty_glm53_blocks_match_a_separate_wire_indexed_reference():

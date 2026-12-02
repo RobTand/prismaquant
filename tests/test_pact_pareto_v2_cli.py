@@ -174,6 +174,12 @@ def test_diagnostic_without_assignments(menu, status):
     assert doc["points"] == [] and not list(directory.glob("*"))
 
 
+def test_frontier_stops_at_the_cli_dominance_budget(menu):
+    doc, _, _, _ = run_cli(menu, goal="frontier", limits=Limits(max_dominance_checks=1), status="search_limit")
+    assert doc["points"] == [] and doc["counters"]["dominance_checks"] == 1
+    assert "max_dominance_checks" in doc["first_refusal"]
+
+
 def test_cli_refuses_missing_mixed_and_invalid_inputs(menu, capsys):
     _, argv = cli_inputs(menu)
     with pytest.raises(SystemExit):
