@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Use the shared byte digest for the runtime snapshot closure (#2628).
+  The standalone tool keeps the same entry order and JSON bytes.
 - Use the shared byte digest for five serve fingerprint identities (#2627).
   The standalone tool loads the owner from the source tree.
 

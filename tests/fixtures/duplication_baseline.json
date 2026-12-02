@@ -75,7 +75,6 @@
   "hashlib:tools/prepare_dsv4_wikitext_inputs.py::_load_corpus",
   "hashlib:tools/prepare_dsv4_wikitext_inputs.py::main",
   "hashlib:tools/prepare_extended_joint_quanta.py::bind",
-  "hashlib:tools/prismaquant_runtime_snapshot.py::_closure_sha256",
   "hashlib:tools/prismaquant_runtime_snapshot.py::_file_sha256",
   "hashlib:tools/profile_stage_b_head.py::load_record",
   "hashlib:tools/provision_tessera_pin.py::expected_identity",

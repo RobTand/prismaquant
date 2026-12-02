@@ -141,7 +141,10 @@ def _stage(workdir: Path, tool: str, with_pin: bool = False) -> Path:
         pin = root / PIN_RELATIVE
         pin.parent.mkdir(parents=True)
         shutil.copy2(REPO / PIN_RELATIVE, pin)
-        shutil.copy2(REPO / DIGEST_RELATIVE, root / DIGEST_RELATIVE)
+    if with_pin or tool == "tools/prismaquant_runtime_snapshot.py":
+        owner = root / DIGEST_RELATIVE
+        owner.parent.mkdir(exist_ok=True)
+        shutil.copy2(REPO / DIGEST_RELATIVE, owner)
     return root
 
 
@@ -220,6 +223,25 @@ def test_snapshot_manifest_loader_runs_without_the_package(tmp_path: Path) -> No
                         _SNAP_REFUSE,
                         _write(root, "d.json", '{"a": 1, "a": 2}'))
     assert "SNAP-DUP-OK" in out
+
+
+def test_snapshot_closure_refuses_missing_digest_owner(tmp_path: Path) -> None:
+    tool = "tools/prismaquant_runtime_snapshot.py"
+    root = _stage(tmp_path, tool)
+    owner = root / DIGEST_RELATIVE
+    _run_isolated(root, tool, (
+        "import hashlib\n"
+        "assert mod._closure_sha256([]) == hashlib.sha256(b'[]').hexdigest()\n"
+    ), owner)
+    owner.unlink()
+    _run_isolated(root, tool, (
+        "try:\n"
+        "    mod._closure_sha256([])\n"
+        "except OSError as exc:\n"
+        "    assert Path(exc.filename) == Path(payload)\n"
+        "else:\n"
+        "    raise AssertionError('accepted a missing digest owner')\n"
+    ), owner)
 
 
 def test_container_identity_loader_runs_without_the_package(tmp_path: Path) -> None:

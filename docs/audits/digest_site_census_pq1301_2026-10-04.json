@@ -137996,6 +137996,16 @@
       "hashlib:tools/serve_fingerprint.py::_decode_record_sha256@1500:19": "Check the decoded digest width against SHA-256 metadata."
     }
   },
+  "reconciliation_2628": {
+    "layout": "The tracked digest owner travels in git archive runtime snapshots. The tool loads it by source path with no package import.",
+    "verification": "tests/test_stdlib_tools_no_package_1605.py::test_snapshot_closure_refuses_missing_digest_owner",
+    "completed_calls": {
+      "hashlib:tools/prismaquant_runtime_snapshot.py::_closure_sha256@167:11": "prismaquant.digests.bytes_sha256hex"
+    },
+    "retained_calls": {
+      "hashlib:tools/prismaquant_runtime_snapshot.py::_file_sha256@98:13": "Read in 8 MiB blocks and wrap read errors in SnapshotError with their cause."
+    }
+  },
   "reconciliation_2635": {
     "schema": "prismaquant.digest_reconciliation_2635.v1",
     "inspected_commit": "05b62b4742793a2188abd4ed041fc4d46fd6c2c0",
