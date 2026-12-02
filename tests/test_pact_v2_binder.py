@@ -500,3 +500,89 @@ def test_rank_missing_the_requested_rung_still_owns_its_shard(tmp_path):
     doc = one_block(tmp_path, wire, option).run(caps=WorkloadCaps(10, (5, 0), None, 1))
     assert (doc["status"], doc["points"]) == ("coverage_error", [])
     assert "missing physical rank owner" in doc["first_refusal"]
+
+
+def test_multilayer_schedule_binds_repeated_boundary_classes_and_refuses_id_collision(tmp_path):
+    """A multi-layer trace repeating shared boundary classes prices every occurrence and replays byte-identically."""
+    wire = receipt_fixture(tmp_path)
+    # Two layers x two blocks (qkv -> o -> qkv -> o) sharing two boundary classes: qkv->o (2x) and o->qkv (1x).
+    for fam, tag in ((BF, "bf16"), (FP8, "fp8")):
+        register(wire, f"{tag}/qkv", op_row(fam, "l0.qkv", ("q",), (1024,), alias="qkv/in") | {"modules": ["l0.qkv", "l1.qkv"]})
+        register(wire, f"{tag}/o", op_row(fam, "l0.o", ("o",), (1024,), alias="o/in") | {"modules": ["l0.o", "l1.o"]})
+    lanes = {tag: wire["scope"]["operators"][f"{tag}/qkv"]["launches"][D] for tag in ("bf16", "fp8")}
+    qkv_o_prices = {("bf16", "bf16"): 11, ("fp8", "fp8"): 11, ("bf16", "fp8"): 37, ("fp8", "bf16"): 41}
+    o_qkv_prices = {("bf16", "bf16"): 15, ("fp8", "fp8"): 15, ("bf16", "fp8"): 23, ("fp8", "bf16"): 29}
+    for (left_tag, right_tag), ticks in qkv_o_prices.items():
+        wire["boundary_rows"].append(dict(phase=D, edge="qkv->o", left=lanes[left_tag], right=lanes[right_tag],
+                                          price=price(ticks)))
+    for (left_tag, right_tag), ticks in o_qkv_prices.items():
+        wire["boundary_rows"].append(dict(phase=D, edge="o->qkv", left=lanes[left_tag], right=lanes[right_tag],
+                                          price=price(ticks)))
+    for active in ([BF], [FP8], [BF, FP8]):
+        wire["checkpoint_rows"].append(dict(phase=D, active_set=active, price=price(100)))
+
+    def block_menu(layer_idx, role_key, member_name, *, bf16_loss=10, fp8_loss=1):
+        module = f"l{layer_idx}.{role_key}"
+        return (
+            BlockOption({member_name: BF + "_R1024"}, bf16_loss, 100, {D: "0.001"},
+                        (OperatorUse(f"bf16/{role_key}", module, (member_name,)),), None, (0,), (0,),
+                        non_decoded_resident=(100,)),
+            BlockOption({member_name: FP8 + "_R1024"}, fp8_loss, 100, {D: "0.001"},
+                        (OperatorUse(f"fp8/{role_key}", module, (member_name,)),), None, (0,), (0,),
+                        non_decoded_resident=(100,)),
+        )
+
+    blocks = (
+        block_menu(0, "qkv", "l0.q"),
+        block_menu(0, "o", "l0.o"),
+        block_menu(1, "qkv", "l1.q"),
+        block_menu(1, "o", "l1.o"),
+    )
+    edges = {D: (TraceEdge("qkv->o", 0, 1), TraceEdge("o->qkv", 1, 2), TraceEdge("qkv->o", 2, 3))}
+    case = one_block(tmp_path, wire, blocks[0][0], blocks=blocks, edges=edges)
+    # Uniform FP8 minimizes loss (4), with 4*1000 isolated + (11 + 15 + 11) edges + 100 checkpoint = 4137 ticks.
+    caps = WorkloadCaps(400, (10_000_000,), None, "0.005")
+    inputs = case.inputs(caps=caps)
+    doc = solve_and_publish_v2(**inputs)
+    point = best(doc)
+    assert point["loss"] == 4
+    assert point["phase_ticks"] == [4137]
+    assert [e["edge_id"] for e in point["breakdown"]["edges"]] == ["qkv->o@0:0->1", "o->qkv", "qkv->o@2:2->3"]
+    assert [e["ticks"] for e in point["breakdown"]["edges"]] == [11, 15, 11]
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    replayed = replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=point["point_id"], **inputs)
+    assert (replayed.point_id, replayed.assignment_sha256) == (point["point_id"], point["assignment_sha256"])
+
+    # Mixed-family optimum: the two qkv->o occurrences bind different lane pairs ((bf16, fp8)=37 vs (fp8, fp8)=11).
+    mixed_blocks = (block_menu(0, "qkv", "l0.q", bf16_loss=1, fp8_loss=10), *blocks[1:])
+    mixed_schedule = replace(case.schedule, blocks=mixed_blocks)
+    mixed_inputs = case.inputs(caps=caps, schedule=mixed_schedule)
+    mixed_doc = solve_and_publish_v2(**mixed_inputs)
+    mixed_pt = best(mixed_doc)
+    assert mixed_pt["loss"] == 4
+    assert mixed_pt["phase_ticks"] == [4163]
+    assert [e["ticks"] for e in mixed_pt["breakdown"]["edges"]] == [37, 15, 11]
+    assert [e["launches"] for e in mixed_pt["breakdown"]["edges"]] == [
+        [lanes["bf16"], lanes["fp8"]], [lanes["fp8"], lanes["fp8"]], [lanes["fp8"], lanes["fp8"]],
+    ]
+    mixed_raw = DIRECT_ASCII_STRICT.encoded(mixed_doc)
+    mixed_replay = replay_pareto_v2(mixed_doc, mixed_raw, bytes_sha256hex(mixed_raw),
+                                    point_id=mixed_pt["point_id"], **mixed_inputs)
+    assert mixed_replay.assignment_sha256 == mixed_pt["assignment_sha256"]
+    # Tightening latency to 4150 ticks prices out the 37-tick cross-family edge (4163 > 4150), forcing uniform FP8 (4137).
+    tight_pt = best(case.run(caps=replace(caps, latency_ms="0.00415"), schedule=mixed_schedule))
+    assert (tight_pt["loss"], tight_pt["phase_ticks"]) == (13, [4137])
+    assert [e["ticks"] for e in tight_pt["breakdown"]["edges"]] == [11, 15, 11]
+
+    # Collision guard (both orders): an explicit edge matching a generated disambiguated ID fails closed at pact_exact_v2.
+    for edge_name in ("qkv->o@0:0->1", "qkv->o@1:1->2"):
+        for left_tag, right_tag in qkv_o_prices:
+            wire["boundary_rows"].append(dict(phase=D, edge=edge_name, left=lanes[left_tag], right=lanes[right_tag],
+                                              price=price(0)))
+    for colliding_edges in (
+        (TraceEdge("qkv->o", 0, 1), TraceEdge("qkv->o@0:0->1", 1, 2), TraceEdge("qkv->o", 2, 3)),
+        (TraceEdge("qkv->o@1:1->2", 0, 1), TraceEdge("qkv->o", 1, 2), TraceEdge("qkv->o", 2, 3)),
+    ):
+        refused = case.run(caps=caps, schedule=replace(case.schedule, edges={D: colliding_edges}))
+        assert (refused["status"], refused["points"]) == ("coverage_error", [])
+        assert "duplicate edge" in refused["first_refusal"]
