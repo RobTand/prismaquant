@@ -125,13 +125,13 @@ def _routed_receipts(cell, *, world_size, samples=None, residents=None, scratch=
     # is set once, before either digest is taken: a receipt may not carry a
     # different runtime than the panel it was frozen against.
     panel["runtime"]["collective"] = collective or _collective(world_size)
+    binding = {"panel": panel, "panel_sha256": identity_sha256(panel),
+               "runtime": panel["runtime"], "runtime_sha256": identity_sha256(panel["runtime"])}
+    receipt = {key: value for key, value in receipt.items() if key not in binding}
+    trace_sha256 = identity_sha256(trace)
     receipts = []
     for rank in range(world_size):
-        rank_receipt = copy.deepcopy(receipt)
-        rank_receipt["runtime"] = panel["runtime"]
-        rank_receipt["runtime_sha256"] = identity_sha256(panel["runtime"])
-        rank_receipt["panel"] = panel
-        rank_receipt["panel_sha256"] = identity_sha256(panel)
+        rank_receipt = {**copy.deepcopy(receipt), **binding}
         phase_records = {}
         for phase in ("prefill", "decode"):
             bound = {"status": "complete_operator_bound",
@@ -145,7 +145,7 @@ def _routed_receipts(cell, *, world_size, samples=None, residents=None, scratch=
                      "rank": rank, "world_size": world_size, "peers": None,
                      "resident_bytes": residents[rank], "workspace_resident_bytes": WORKSPACE_BYTES,
                      "workspace_sha256": panel["workspace_sha256"],
-                     "trace_sha256": identity_sha256(trace),
+                     "trace_sha256": trace_sha256,
                      "phases": phase_records}
         rank_receipt["resources"] = resources
         rank_receipt["latency_scope"] = _scope(world_size) if scopes is None else scopes[rank]
@@ -468,8 +468,8 @@ def _fake_identity(name, dims, dtype="torch.bfloat16"):
 
 
 def _sealed_cell(joined_cell, *, phases=None):
-    """The routed cell as the native intake prices it: one token, sealed wires."""
-    inputs, preflight, rows = (copy.deepcopy(part) for part in joined_cell)
+    """Bind one token and sealed wires into the caller's private cell."""
+    inputs, preflight, rows = joined_cell
     phases = _one_token_phases() if phases is None else phases
     inputs["phases"] = phases
     inputs["routing_capture"]["phases"] = phases
@@ -904,8 +904,8 @@ def _glm_quality_template():
 
     def prepare():
         if not baseline:
-            baseline.append(_glm_cell())
-        return baseline[0]
+            baseline.append(pickle.dumps(_glm_cell()))
+        return pickle.loads(baseline[0])
 
     return prepare
 
@@ -913,8 +913,7 @@ def _glm_quality_template():
 @pytest.fixture
 def glm_quality_cell(tmp_path, _glm_quality_template):
     """Private object graph and freshly bound private files for every mutation."""
-    template, (cache_bytes, completion) = _glm_quality_template()
-    inputs, preflight, rows = copy.deepcopy(template)
+    (inputs, preflight, rows), (cache_bytes, completion) = _glm_quality_template()
     cache_path = tmp_path / "qualified-production.pkl"
     cache_path.write_bytes(cache_bytes)
     path = tmp_path / "qualified-completion.json"
