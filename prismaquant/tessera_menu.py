@@ -1064,7 +1064,7 @@ def _shard_geometry(
         raise TesseraMenuError(f"schedule: {exc}") from exc
     return _ShardGeometry(
         body_bits=_BodyShape((rows // spec.arity, int(cols))),
-        rates=tuple(int(r) for r in rates),
+        rates=rates,
         # A window body has no super-symbols; ``encode_linear`` resolves the
         # span to 1 there and so does ``render_tessera_weight``.
         span=1 if body is BodyKind.WINDOW else int(recipe.span),
@@ -1517,7 +1517,7 @@ def expand_tessera_menu(
             # from the A4 menu the day the forest was charged (#126), and
             # would have dropped every family's cap rung from its own route.
             ceiling = admission.act_bits if max_act_bits is None else max_act_bits
-            if ceiling is not None and Fraction(int(rung), Q256_UNIT) > int(ceiling):
+            if ceiling is not None and rung > int(ceiling) * Q256_UNIT:
                 continue
             out.append(MenuRung(
                 format_name=name,

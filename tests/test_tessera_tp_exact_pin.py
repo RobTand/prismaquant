@@ -1,5 +1,6 @@
 """The serving pin supplies TP facts independently of the optional dev pin."""
 import json
+from functools import cache
 
 import pytest
 
@@ -7,6 +8,16 @@ from prismaquant import tessera_menu as menu
 from prismaquant import tessera_runtime_contract as runtime
 from prismaquant.lane_eligibility import ServingContext
 from prismaquant.tessera_serving_runtime_pin import require_pinned_tessera_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cache_pure_tessera_layout_scalars():
+    from tessera import layout
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(layout, "_body_bits", cache(layout._body_bits))
+        patch.setattr(layout, "completion_capacity", cache(layout.completion_capacity))
+        yield
 
 
 @pytest.fixture
@@ -33,18 +44,12 @@ def test_exact_serving_pin_attests_only_the_published_tp_ceiling(pinned_payload,
 
 
 def test_tp2_menu_keeps_only_the_same_scoped_native_rungs(pinned_payload):
-    cell = next(row for row in pinned_payload["lane_eligibility"]["cells"]
-                if row["family"] == "TESSERA_E2M1_K2" and row["structure"] == "dense")
-    context = ServingContext(
-        platform=cell["platform"], structure=cell["structure"],
-        residency="resident", runtime_image=cell["runtime"]["image"],
-        execution_mode="eager")
-    shape = (2048, 1024)
+    context = _dense_e2m1_context(pinned_payload)
 
     whole = menu.expand_tessera_menu(
-        shape, mode=menu.MENU_ATTESTED, serving_context=context)
+        SHAPE, mode=menu.MENU_ATTESTED, serving_context=context)
     sharded = menu.expand_tessera_menu(
-        shape, mode=menu.MENU_ATTESTED, tp_degree=2,
+        SHAPE, mode=menu.MENU_ATTESTED, tp_degree=2,
         parallel_kind=menu.PARALLEL_COLUMN, serving_context=context)
 
     assert whole
@@ -52,7 +57,7 @@ def test_tp2_menu_keeps_only_the_same_scoped_native_rungs(pinned_payload):
         row.format_name for row in whole if row.family == "TESSERA_E4M3_K1"]
     assert all(row.admission.attested for row in sharded)
     assert menu.expand_tessera_menu(
-        shape, mode=menu.MENU_ATTESTED, tp_degree=2,
+        SHAPE, mode=menu.MENU_ATTESTED, tp_degree=2,
         parallel_kind=menu.PARALLEL_COLUMN) == []
 
 
@@ -104,16 +109,26 @@ def _dense_e2m1_context(payload):
         execution_mode="eager")
 
 
-def _families(rows):
-    return {row.family for row in rows}
-
-
 @pytest.fixture
 def refused_row_axis(pinned_payload, monkeypatch):
     from tests.tessera_metadata_fixture import install_metadata
 
     install_metadata(monkeypatch, _refusing_row_axis(pinned_payload))
     return _dense_e2m1_context(pinned_payload)
+
+
+@pytest.fixture(scope="module")
+def whole_menus():
+    return {}
+
+
+@pytest.fixture
+def whole(refused_row_axis, whole_menus):
+    key = runtime.installed_runtime_snapshot(), refused_row_axis
+    if key not in whole_menus:
+        whole_menus[key] = tuple(menu.expand_tessera_menu(
+            SHAPE, mode=menu.MENU_ATTESTED, serving_context=refused_row_axis))
+    return whole_menus[key]
 
 
 def test_exact_pin_publishes_the_refused_axis_to_direct_callers(refused_row_axis):
@@ -128,10 +143,8 @@ def test_exact_pin_publishes_the_refused_axis_to_direct_callers(refused_row_axis
 
 @pytest.mark.parametrize("require_attested_world", [False, True])
 def test_exact_pin_refused_axis_refuses_a_tp2_column_cut(
-        refused_row_axis, require_attested_world):
-    rung = next(row for row in menu.expand_tessera_menu(
-        SHAPE, mode=menu.MENU_ATTESTED, serving_context=refused_row_axis)
-        if row.family == E2M1).body_rate_q256
+        whole, require_attested_world):
+    rung = next(row.body_rate_q256 for row in whole if row.family == E2M1)
 
     legal, reason = menu.tessera_tp_legal(
         E2M1, rung, SHAPE, tp_degree=2, parallel_kind=menu.PARALLEL_COLUMN,
@@ -143,9 +156,7 @@ def test_exact_pin_refused_axis_refuses_a_tp2_column_cut(
         assert reason == f"tp_axis_refused:{E2M1}:{E2M1}:row"
 
 
-def test_exact_pin_tp2_menu_drops_only_the_refused_cut(refused_row_axis):
-    whole = menu.expand_tessera_menu(
-        SHAPE, mode=menu.MENU_ATTESTED, serving_context=refused_row_axis)
+def test_exact_pin_tp2_menu_drops_only_the_refused_cut(refused_row_axis, whole):
     column = menu.expand_tessera_menu(
         SHAPE, mode=menu.MENU_ATTESTED, tp_degree=2,
         parallel_kind=menu.PARALLEL_COLUMN, serving_context=refused_row_axis)
@@ -153,7 +164,7 @@ def test_exact_pin_tp2_menu_drops_only_the_refused_cut(refused_row_axis):
         SHAPE, mode=menu.MENU_ATTESTED, tp_degree=2,
         parallel_kind=menu.PARALLEL_ROW, serving_context=refused_row_axis)
 
-    assert E2M1 in _families(whole)
+    assert E2M1 in {r.family for r in whole}
     assert [r.format_name for r in column] == [
         r.format_name for r in whole if r.family != E2M1]
     assert [r.format_name for r in row] == [
@@ -164,9 +175,7 @@ def test_exact_pin_tp2_menu_drops_only_the_refused_cut(refused_row_axis):
     (1, menu.PARALLEL_COLUMN), (2, menu.PARALLEL_NONE),
 ])
 def test_exact_pin_refused_axis_is_not_asked_without_a_cut(
-        refused_row_axis, tp_degree, parallel_kind):
-    whole = menu.expand_tessera_menu(
-        SHAPE, mode=menu.MENU_ATTESTED, serving_context=refused_row_axis)
+        refused_row_axis, whole, tp_degree, parallel_kind):
     controlled = menu.expand_tessera_menu(
         SHAPE, mode=menu.MENU_ATTESTED, tp_degree=tp_degree,
         parallel_kind=parallel_kind, serving_context=refused_row_axis)

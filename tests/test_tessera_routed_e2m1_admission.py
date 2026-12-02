@@ -1,10 +1,9 @@
 """Contract v69 admits whole TP1 E2M1 R896 units within each cell's scope."""
 import json
 from dataclasses import replace
+from functools import cache
 
 from tests.tessera_metadata_fixture import install_metadata
-
-from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 
 import pytest
 
@@ -22,15 +21,14 @@ ROUTED = "routed_moe"
 
 def _packaged_reference():
     """The dense and the routed E2M1 cells the pinned contract carries."""
-    snapshot = installed_runtime_snapshot()
-    table, formats = snapshot.eligibility, snapshot.published_formats
+    table = contract.installed_runtime_snapshot().eligibility
     dense = [cell for cell in table.cells if cell.family == FAMILY and cell.structure == "dense"]
     routed = [cell for cell in table.cells if cell.family == FAMILY and cell.structure == ROUTED]
     assert dense, "the pinned contract attests no dense E2M1_K2 cell; this test's premise moved"
     assert routed, (
         "the pinned contract attests no routed E2M1_K2 cell (it did from contract "
         "v28); this test's premise moved")
-    return table, formats, dense, routed
+    return table, dense, routed
 
 
 def _context(cell, structure):
@@ -45,7 +43,7 @@ def _context(cell, structure):
 def test_routed_e2m1_admits_without_start_state_on_the_pinned_contract(monkeypatch, dev_pin):
     monkeypatch.delenv(contract.TESSERA_DEV_PIN_ENV, raising=False)
     require_pinned_tessera_runtime()  # The real pin, no substitute.
-    _table, _formats, dense, routed = _packaged_reference()
+    _table, dense, routed = _packaged_reference()
     dense_context = _context(dense[0], "dense")
     routed_context = _context(routed[0], ROUTED)
     if dev_pin:
@@ -74,7 +72,7 @@ def test_a_contract_without_routed_e2m1_refuses_it_with_no_producer_change(monke
     """Drop the routed E2M1 cells and the same read answers unattested."""
     monkeypatch.delenv(contract.TESSERA_DEV_PIN_ENV, raising=False)
     require_pinned_tessera_runtime()
-    table, formats, _dense, routed = _packaged_reference()
+    table, _dense, routed = _packaged_reference()
     routed_context = _context(routed[0], ROUTED)
 
     def is_routed_e2m1(cell):
@@ -90,8 +88,7 @@ def test_a_contract_without_routed_e2m1_refuses_it_with_no_producer_change(monke
     else:
         kept = tuple(cell for cell in table.cells if not is_routed_e2m1(cell))
         assert len(kept) < len(table.cells)
-        altered = replace(table, cells=kept)
-        payload = json.loads(installed_runtime_snapshot().raw)
+        payload = json.loads(contract.installed_runtime_snapshot().raw)
         payload["lane_eligibility"]["cells"] = [
             cell for cell in payload["lane_eligibility"]["cells"]
             if not (cell["family"] == FAMILY and cell["structure"] == ROUTED)]
@@ -112,12 +109,16 @@ def test_readable_menu_spans_a4_a8_a16_on_a_routed_unit_and_stamps_the_gap(monke
     activation contract; only the attestation differs, and it is stamped."""
     monkeypatch.delenv(contract.TESSERA_DEV_PIN_ENV, raising=False)
     require_pinned_tessera_runtime()
-    table, _formats, _dense, routed = _packaged_reference()
+    table, _dense, routed = _packaged_reference()
     routed_context = _context(routed[0], ROUTED)
     families = [get_tessera_family(name)
                 for name in (FAMILY, "TESSERA_E4M3_K1", "TESSERA_BF16_K1")]
     shape = (2048, 4096)  # one GLM-5.3-Flash routed expert projection
 
+    from tessera import layout
+
+    monkeypatch.setattr(layout, "_body_bits", cache(layout._body_bits))
+    monkeypatch.setattr(layout, "completion_capacity", cache(layout.completion_capacity))
     readable = menu.expand_tessera_menu(shape, mode=menu.MENU_READABLE, families=families,
                                         serving_context=routed_context)
     by_name = {rung.format_name: rung for rung in readable}
