@@ -1704,6 +1704,11 @@ pq_py_test(
     path = "tests/test_bazel_remote_gate.py",
     library = ":test_bazel_remote_gate_lib",
     deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -35185,6 +35190,11 @@ pq_py_test(
     path = "tests/test_bazel_artifacts.py",
     library = ":test_bazel_artifacts_lib",
     deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "long",

@@ -252,10 +252,10 @@ merges. Bisect only the targets that failed, not the whole suite:
 Upload scanning runs in-process under Python 3.14 with stdlib `compression.zstd`.
 The vendored scanner remains unchanged. The upload boundary refuses every
 `not scanned` diagnostic, including scanner exit zero, and refuses a missing
-Python 3.14 runtime or zstd decoder. Remote requests enter through the runner's
-Python 3.12, then provision managed Python 3.14.0 with uv 0.9.5 before fetching a
-manifest or running a shard. Bootstrap children receive an allowlisted environment
-without credentials. The parent replaces its own interpreter before scanning.
+Python 3.14 runtime or zstd decoder. A runner that starts on Python 3.12
+replaces its interpreter with pinned CPython 3.14.0 before it fetches a manifest
+or runs a shard. The bootstrap verifies the archive before extraction and checks
+the full installed tree before use. The cache stays outside the upload directory.
 Only valid UTF-8 JSON receipts are uploaded.
 Raw execution logs, BEP, archives and other diagnostics stay private on the
 runner. Renaming a binary artifact to `.json` does not make it eligible.
