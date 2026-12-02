@@ -775,8 +775,10 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/layer_config",
+        ":prismaquant/pact_v2_promotion",
         ":prismaquant/saturation_select",
     ],
 )
@@ -4902,6 +4904,22 @@ pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/prismaquant/gridbook_execution_contract",
     srcs = [
         "archive/gridbook_lane_2026-09-02/prismaquant/gridbook_execution_contract.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_v2_promotion",
+    srcs = [
+        "prismaquant/pact_v2_promotion.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/contract_checks",
+        ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/digests",
+        ":prismaquant/layer_config",
+        "@pq_pip//tessera_quant",
     ],
 )
 
