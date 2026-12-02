@@ -137823,7 +137823,7 @@
     "source_evidence": {
      "stage-a": {
       "definitions": {"prismaquant/stage_a_chain_seed.py": ["tensor_payload_sha256"]},
-      "ast_sha256": "c66e01577e29c08e32776230774d7af61081d0b62756dbac08a8a3bcdd6144f8"
+      "ast_sha256": "d98d6780cd956f3f82ca4c4fcd3cb4c4c94de7f86d205b06918254b236b50312"
      },
      "codebook": {
       "definitions": {"prismaquant/production_weight_cache.py": ["_cb_cache_tensor_identity", "_TENSOR_DIGEST_CHUNK_BYTES"]},
@@ -137835,7 +137835,7 @@
      },
      "export": {
       "definitions": {"prismaquant/tessera_export_lane.py": ["hessian_capture_sha256", "HESSIAN_CAPTURE_SHA256_SCHEMA", "PRICED_HESSIAN_IDENTITY_FIELDS", "CAPTURE_CONTEXT_FIELDS", "_capture_context_fields", "_tessera_capture_context", "_require_capture_context_roster", "_is_hessian_reference", "_tessera_capture_seal", "_crosscheck_capture_seal"]},
-      "ast_sha256": "66e725e3e2380eb42c27b4e6a7f26b5b43aa0478abef44904e5c3125e102e31c"
+      "ast_sha256": "f486f5945e56ec2c37c01839eb17685ab9fc728f70f773659eb2018013cf76ff"
      },
      "token": {
       "definitions": {"prismaquant/tessera_hessian.py": ["token_ids_sha256"]},
@@ -137860,6 +137860,7 @@
     "calls": [
      {
       "historical_id": "hashlib:prismaquant/stage_a_chain_seed.py::tensor_payload_sha256@421:13",
+      "byte_state_route": "prismaquant.digests.IncrementalSha256",
       "caller": "stage-a",
       "owner": "tensor-comparison",
       "disposition": "retain",
@@ -137899,6 +137900,7 @@
      },
      {
       "historical_id": "hashlib:prismaquant/tessera_export_lane.py::hessian_capture_sha256@1605:13",
+      "byte_state_route": "prismaquant.digests.IncrementalSha256",
       "caller": "export",
       "owner": "host-bytes",
       "disposition": "retain",
@@ -137916,6 +137918,7 @@
      },
      {
       "historical_id": "hashlib:prismaquant/tessera_export_lane.py::hessian_capture_sha256@1611:15",
+      "byte_state_route": "prismaquant.digests.IncrementalSha256",
       "caller": "export",
       "owner": "host-bytes",
       "disposition": "retain",

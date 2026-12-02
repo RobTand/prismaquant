@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Use the shared incremental SHA-256 state for Stage A seed payloads and
+  Hessian capture identities (#2638). The callers keep their chunk and frame rules.
 - Route the remaining raw byte digests in the diverse calibration builder
   and T4 binding inspection through the shared owner (part of #2646).
 - Route the Fisher probe seed, campaign counter stream, and handoff head
