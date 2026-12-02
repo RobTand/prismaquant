@@ -252,3 +252,47 @@ pub fn dex(aura: &[f64], weight: &[f64]) -> Result<(Vec<f64>, f64, f64), Refusal
     }
     Ok((diff, rms, worst))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Two units, three rungs on a log-linear law: log10(v) = level - 0.5 * feature.
+    fn panel() -> (Vec<u32>, Vec<u32>, Vec<f64>, Vec<f64>) {
+        let law = |level: f64, f: f64| 10f64.powf(level - 0.5 * f);
+        let units = vec![0, 0, 0, 1, 1, 1];
+        let keys = vec![0, 1, 2, 0, 1, 2];
+        let values = vec![law(0.0, 0.0), law(0.0, 1.0), law(0.0, 2.0), law(1.0, 0.0), law(1.0, 1.0), law(1.0, 2.0)];
+        (units, keys, values, vec![0.0, 1.0, 2.0])
+    }
+
+    #[test]
+    fn recovers_the_log_linear_law() {
+        let (u, k, v, f) = panel();
+        let fit = fit(&u, &k, &v, &f, 1, 0).unwrap_or_else(|r| unreachable_refusal(r));
+        assert_eq!((fit.rank, fit.n_units), (1, 2));
+        assert!(fit.coefficients.iter().all(|c| (c + 0.5).abs() < 1e-12));
+        assert!(fit.log_shape.iter().zip([0.0, -0.5, -1.0]).all(|(a, b)| (a - b).abs() < 1e-12));
+    }
+
+    fn unreachable_refusal(r: Refusal) -> Fit {
+        Fit { coefficients: vec![f64::from(r as i32)], log_shape: Vec::new(), rank: 0, n_units: 0 }
+    }
+
+    #[test]
+    fn refuses_like_the_reference() {
+        let (u, k, v, f) = panel();
+        assert_eq!(fit(&u[..5], &k[..5], &v[..5], &f, 1, 0), Err(Refusal::ShortUnit));
+        assert_eq!(fit(&u, &k, &v, &[1.0, 1.0, 1.0], 1, 0), Err(Refusal::Rank));
+        assert_eq!(fit(&[0, 0, 0, 0], &[0, 1, 2, 2], &v[..4], &f, 1, 0), Err(Refusal::Duplicate));
+        assert_eq!(fit(&u, &k, &v, &f, 1, 9), Err(Refusal::Args));
+        assert_eq!(fit(&u, &k, &[v[0], 0.0, v[2], v[3], v[4], v[5]], &f, 1, 0), Err(Refusal::Args));
+    }
+
+    #[test]
+    fn dex_refuses_zero_and_nonpositive_ratios() {
+        assert_eq!(dex(&[1.0], &[0.0]), Err(Refusal::Arithmetic));
+        assert_eq!(dex(&[0.0], &[1.0]), Err(Refusal::Arithmetic));
+        assert_eq!(dex(&[100.0, 10.0], &[1.0, 1.0]).map(|(d, _, w)| (d, w)), Ok((vec![2.0, 1.0], 2.0)));
+    }
+}

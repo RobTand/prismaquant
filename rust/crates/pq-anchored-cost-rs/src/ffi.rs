@@ -112,3 +112,29 @@ pub unsafe extern "C" fn pqac_dex(
         copy(out_stats, &[rms, worst])
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_pointers_refuse_instead_of_crashing() {
+        let code = unsafe {
+            pqac_fit_shape(
+                1,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                1,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(code, Refusal::Args as i32);
+        assert_eq!(pqac_abi_version(), ABI_VERSION);
+    }
+}
