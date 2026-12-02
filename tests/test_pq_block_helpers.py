@@ -185,3 +185,25 @@ def test_conditional_fit_prices_include_cross_block_residual():
     moment = torch.tensor([[2.0, 1.0], [1.0, 2.0]])
     prices = conditional_fit_prices(source, baseline, [baseline, source], moment, 2, 1, 1)
     np.testing.assert_array_equal(prices, [[0.0, -2.0]] * 4)
+
+
+def test_block_trial_decodes_verified_role_and_source_files(tmp_path):
+    hessian = torch.tensor([[4., 2.], [2., 1.]])
+    path = tmp_path / "fit.pt"
+    torch.save(dict(name=QNAME, role="fit", hessian=hessian, count=1, max_abs=2.,
+                    inputs=None, prefix_sample_ids=torch.empty(0, dtype=torch.int64)), path)
+    receipt = dict(file=path.name, bytes=path.stat().st_size, sha256=file_sha256hex(path),
+                   count=1, hessian_shape=[2, 2])
+    manifest = {"manifest": {"units": {QNAME: {"fit": receipt}}}}
+    role = trial.load_role_payload(tmp_path, QNAME, manifest, "fit", [0, 1], True)
+    assert torch.equal(role["hessian"], hessian)
+    assert role["sha256"] == receipt["sha256"] and role["tensors_loaded"]
+
+    weight = torch.tensor([[1, 2], [-3, 4]], dtype=torch.bfloat16)
+    shard = tmp_path / "source.safetensors"
+    key = QNAME + ".weight"
+    save_file({key: weight}, str(shard))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {key: shard.name}}))
+    source = trial.load_source_weight(tmp_path, QNAME)
+    assert torch.equal(source["tensor"], weight)
+    assert source["source_file_sha256"] == file_sha256hex(shard)

@@ -1,6 +1,7 @@
 """Actual shipped caller's directory-creation boundary; admitted execution only."""
 import os
 from pathlib import Path
+from descriptor_observers import fixture_path
 import pytest
 from prismaquant.stage_a_produced_output import BoundaryProducedPublication, build_boundary_template, publish_document
 from produced_native_fixtures import selected_publications
@@ -49,7 +50,7 @@ def test_actual_byte_caller_refuses_before_foreign_mkdir(tmp_path, monkeypatch, 
     original=os.mkdir
     def observed(path,*args,**kwargs):
         parent = kwargs.get('dir_fd')
-        actual = Path(os.readlink(f'/proc/self/fd/{parent}')) / path if parent is not None else Path(path)
+        actual = fixture_path(parent, tmp_path) / path if parent is not None else Path(path)
         # mkdir follows parent components, but never its final component.
         actual = actual.parent.resolve(strict=False) / actual.name
         if actual == foreign or foreign in actual.parents:

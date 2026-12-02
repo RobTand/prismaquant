@@ -430,6 +430,23 @@ def test_nonqualifying_runtime_control_is_independently_selected(authority_case)
         sg.validate_original_source_runtime(changed, binding)
 
 
+def test_original_material_decoder_provenance_truthful_and_strict(authority_case):
+    observed = authority_case['packet']['runtime']
+    assert observed['material_pipeline']['decoder'] == sg.ORIGINAL_MATERIAL_DECODER == (
+        'prismaquant.mapped_weights.DescriptorShardReader')
+
+    historical = copy.deepcopy(observed)
+    historical['material_pipeline']['decoder'] = 'safetensors.safe_open'
+    assert sg.validate_original_source_runtime(historical, historical) == historical
+    with pytest.raises(RuntimeError, match='observed original source runtime'):
+        sg.validate_original_source_runtime(observed, historical)
+
+    bogus = copy.deepcopy(observed)
+    bogus['material_pipeline']['decoder'] = 'custom.unadmitted_decoder'
+    with pytest.raises(RuntimeError, match='original whole-file decoder/cast pipeline'):
+        sg.validate_original_source_runtime(bogus, bogus)
+
+
 def _seal(monkeypatch, capsys, mode, join, refusal):
     """Run one D32 seal under ``mode``; return the ``[DEV-MODE]`` output it printed.
 

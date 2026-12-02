@@ -80,7 +80,9 @@ class SourceReads:
 
     def open(self, path, *, source_authentication=None, **kwargs):
         if source_authentication is not None:
-            return source_authentication.safe_open(self.open, path, **kwargs)
+            def factory(fd, **options):
+                return _SourceOpen(self, path, options, descriptor=fd)
+            return source_authentication.safe_open(factory, path, **kwargs)
         return _SourceOpen(self, path, kwargs)
 
     def install(self):
@@ -96,12 +98,32 @@ class SourceReads:
 
 
 class _SourceOpen:
-    def __init__(self, reads, path, kwargs):
+    def __init__(self, reads, path, kwargs, *, descriptor=None):
+        if isinstance(path, int):
+            raise TypeError("G3 source reads require the declared shard path")
         self.reads, self.path, self.kwargs = reads, path, kwargs
+        self.descriptor = descriptor
+        self.original = None
         self.header = reads.entries.get(os.path.relpath(path, reads.model))
         if self.header is None:
-            self.header = shard_header(path)
-        self.original = None
+            if descriptor is None:
+                self.header = shard_header(path)
+            else:
+                reader = self._source_reader()
+                self.header = {}
+                for name in reader.keys():
+                    start, end, _, shape, code = reader.tensor_span(name)
+                    self.header[name] = dict(offset=start, bytes=end-start, dtype=_TYPES[code], shape=list(shape))
+
+    def _source_reader(self):
+        if self.original is None:
+            if self.descriptor is None:
+                self.original = safe_open(self.path, **self.kwargs)
+            else:
+                from prismaquant.mapped_weights import DescriptorShardReader
+                self.original = DescriptorShardReader(self.descriptor, **self.kwargs)
+            self.original.__enter__()
+        return self.original
 
     def __enter__(self):
         return self
@@ -126,10 +148,7 @@ class _SourceOpen:
         raw = staged_range(self.path, entry['offset'], entry['bytes'])
         if raw is not None:
             return torch.frombuffer(raw, dtype=entry["dtype"]).reshape(entry["shape"]).to(self.kwargs.get("device", "cpu"))
-        if self.original is None:
-            self.original = safe_open(self.path, **self.kwargs)
-            self.original.__enter__()
-        return self.original.get_tensor(name)
+        return self._source_reader().get_tensor(name)
 
 
 def build_manifest(reads, arms, by_layer, roots, teachers, window_ids, *, mount_prefix='/mnt/shared', setup_files=()):

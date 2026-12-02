@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import platform
 import re
 import socket
@@ -47,7 +48,6 @@ from pathlib import Path, PurePosixPath
 
 import numpy as np
 import torch
-from safetensors import safe_open
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -56,6 +56,7 @@ if str(ROOT) not in sys.path:
 from prismaquant.digests import INSERTION_ASCII_SPACED_LAX, bytes_sha256hex, canonical_json_sha256, file_sha256hex  # noqa: E402
 from prismaquant.qnames import DOTTED_LAYER_QNAME  # noqa: E402
 from prismaquant.io_engine import load_file  # noqa: E402
+from prismaquant.mapped_weights import DescriptorShardReader, load_mapped_weights  # noqa: E402
 from prismaquant.residency_map import bind_residency_manifest, residency_report  # noqa: E402
 from prismaquant.staged_tier_policy import activate_staged_tier_policy  # noqa: E402
 from tools.pq_block_concentration import (  # noqa: E402
@@ -355,7 +356,7 @@ def load_role_payload(capture_root: Path, qname: str, layer_manifest: dict,
               f"{receipt['bytes']}")
 
     def decode_role(raw, observed, staged):
-        return torch.load(raw.path, map_location="cpu", weights_only=True, mmap=True), None
+        return load_mapped_weights(raw), None
 
     payload, load_observed = load_file(path, receipt["bytes"],
         binding=receipt["sha256"], decode=decode_role, sealed=True)
@@ -513,7 +514,7 @@ def load_source_weight(source_root: Path, qname: str) -> dict:
               "source key")
     shard_path = source_root / shard
     def decode_source(raw, observed, staged):
-        with safe_open(raw.path, framework="pt", device="cpu") as handle:
+        with os.fdopen(raw.dup_sealed_fd(), "rb") as held, DescriptorShardReader(held.fileno(), "pt") as handle:
             return handle.get_tensor(key), None
     tensor, observed = load_file(shard_path, shard_path.stat().st_size,
         binding=INPUT_DIGESTS.get(str(shard_path)), decode=decode_source, sealed=True)
