@@ -22,7 +22,7 @@ CONSOLIDATED_HELPERS = [
     ("file_sha256hex", "prismaquant/digests.py"),
     ("_canon_fmt", "prismaquant/streaming_production_cache.py"),
     ("nvfp4_activation_qdq_served", "prismaquant/nvfp4_activation_contract.py"),
-    ("_optional_str", "prismaquant/model_profiles/structure.py"),
+    ("_optional_str", "prismaquant/contract_checks.py"),
     ("sha256", "prismaquant/tessera_calibration_cache.py"),
     ("sha", "tools/benchmarks/joint_validation_pair.py"),
 ]

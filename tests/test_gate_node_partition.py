@@ -35,8 +35,7 @@ def gate_root(tmp_path, monkeypatch):
     budget = tmp_path / 'tools/ci/gate_budget.json'
     budget.parent.mkdir(parents=True)
     budget.write_text('{"seconds":20,"slow":{}}')
-    (tmp_path / 'pytest.ini').write_text('[pytest]\naddopts = -p xdist -p timeout\nmarkers = own_cgroup\n')
-    monkeypatch.setenv('PYTEST_DISABLE_PLUGIN_AUTOLOAD', '1')
+    (tmp_path / 'pytest.ini').write_text('[pytest]\nmarkers = own_cgroup\n')
     return tmp_path
 
 
