@@ -33,6 +33,16 @@ def _load_json(path: str | Path):
     return json.loads(Path(path).read_text())
 
 
+def _read_cached_json(path: str | Path, cache: dict[str, object] | None):
+    key = str(path)
+    if cache is not None and key in cache:
+        return cache[key]
+    payload = _load_json(path)
+    if cache is not None:
+        cache[key] = payload
+    return payload
+
+
 def _refuse_proposal(payload) -> None:
     for standing in assignment_standing(payload):
         if ("schema" in standing or standing.get("selection_status") == "proposal"
@@ -476,6 +486,7 @@ def measured_rows(
     results: Sequence[Mapping],
     *,
     metric: str = "kl",
+    _source_cache: dict[str, object] | None = None,
 ) -> list[dict]:
     """Return finite measured KL/bpp rows sorted by bpp."""
     _refuse_proposal(results)
@@ -484,7 +495,7 @@ def measured_rows(
         _refuse_proposal(row)
         path = row.get("path")
         try:
-            source = _load_json(path) if path else None
+            source = _read_cached_json(path, _source_cache) if path else None
         except (OSError, ValueError, TypeError):
             source = None
         _refuse_proposal(source)
@@ -948,8 +959,9 @@ def select_frontier_point(
     tail_eta: float | str = 0.0,
     vetoed: list | None = None,
     budget_bytes: int | None = None,
+    _source_cache: dict[str, object] | None = None,
 ) -> tuple[dict, list[dict]]:
-    rows = measured_rows(results, metric=metric)
+    rows = measured_rows(results, metric=metric, _source_cache=_source_cache)
     if mode == "budget" and rows:
         rows = _budget_fitting_rows(rows, budget_bytes)
     frontier = _frontier_from_rows(
@@ -1137,6 +1149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError:
             parser.error(
                 f"--tail-eta must be a number or 'auto', got {args.tail_eta!r}")
+    source_cache: dict[str, object] = {}
     vetoed_rows: list[dict] = []
     selected, frontier = select_frontier_point(
         results,
@@ -1152,6 +1165,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tail_eta=tail_eta_arg,
         vetoed=vetoed_rows,
         budget_bytes=requested_budget_bytes,
+        _source_cache=source_cache,
     )
     saturation = None
     if args.mode == "saturation":
@@ -1171,7 +1185,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         kl_noise_floor=args.kl_noise_floor,
     )
     knee_cmp = kneedle_comparison(frontier)
-    diagnostic_rows = measured_rows(results, metric=args.metric)
+    diagnostic_rows = measured_rows(
+        results, metric=args.metric, _source_cache=source_cache,
+    )
     loo = (
         leave_one_out_kneedle_diagnostic(
             frontier,
@@ -1237,7 +1253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
     else:
         # Historical validation rows predate the persisted base+candidate merge.
-        selected_payload = _load_json(selected["path"])
+        selected_payload = _read_cached_json(selected["path"], source_cache)
         assignment = _assignment_from_payload(
             selected_payload, where=str(selected["path"]),
         )
