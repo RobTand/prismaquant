@@ -2702,9 +2702,7 @@ def _read_projected_unit(name, unit, *, model_path, source, release_source_pages
         if release_source_pages:
             from .layer_streaming import _advise_consumed_safetensors_pages
             _advise_consumed_safetensors_pages(
-                str(path) if source_authentication is None
-                else source_authentication.descriptor_path(path),
-                [unit['source_tensor']], source_stat)
+                str(path), [unit['source_tensor']], source_stat, source_authentication)
     return weight, release
 
 

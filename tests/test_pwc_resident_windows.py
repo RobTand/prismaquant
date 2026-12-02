@@ -477,7 +477,7 @@ def test_retained_window_refuses_compressed_archive_before_deserializing_it(
     The window charges each file its length before the first load, which
     bounds any uncompressed archive's storage, and parses each archive once,
     on the bytes its loader read (PQ #1210). A compressed archive is not an
-    accountable load, so it refuses there, before ``torch.load``, and the
+    accountable load, so it refuses before the weights-only ZIP decoder, and the
     window releases the files it had already loaded.
     """
     cache, paths, _, _size = _retained_cache(make_cache, tmp_path, 3)
@@ -491,17 +491,17 @@ def test_retained_window_refuses_compressed_archive_before_deserializing_it(
     cache.enable_lru(sum(p.stat().st_size for p in paths.values()))
     budget = sum(p.stat().st_size for p in paths.values())
     loads = []
-    original = torch.load
+    original = torch.serialization._load
     def counted_load(*args, **kwargs):
         loads.append(True)
         return original(*args, **kwargs)
-    monkeypatch.setattr(torch, 'load', counted_load)
+    monkeypatch.setattr(torch.serialization, '_load', counted_load)
     with pytest.raises(RuntimeError, match='uncompressed Torch archive'):
         with cache.retained_window(keys, max_resident_bytes=budget,
                 max_workers=1, max_load_buffer_bytes=10000):
             pytest.fail('unaccountable file admitted')
     # One loader, one key per quantum: the first two loaded, the third never
-    # reached ``torch.load``.
+    # reached the weights-only ZIP decoder.
     assert len(loads) == 2
     assert all(isinstance(cache.weights[key], str) for key in keys)
     assert cache._lru_bytes == 0 and cache._resident_window_files is None

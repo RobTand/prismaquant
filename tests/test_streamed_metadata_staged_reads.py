@@ -1,13 +1,12 @@
 """Streamed metadata is served from immutable staged extents, never the pool."""
 from __future__ import annotations
 
-import builtins
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 
+from descriptor_observers import deny_pool_opens
 import pytest
 
 from prismaquant import layer_streaming, staged_whole_file
@@ -57,20 +56,7 @@ def _deny_pool_opens(monkeypatch, root, *, names=(
         "config.json", "model.safetensors.index.json")):
     paths = {str(root / name) for name in names}
 
-    def guard(original):
-        def opened(path, *args, **kwargs):
-            if isinstance(path, (str, bytes, os.PathLike)):
-                value = os.fsdecode(os.fspath(path))
-                if not os.path.isabs(value) and kwargs.get('dir_fd') is not None:
-                    value = os.path.join(os.readlink(f"/proc/self/fd/{kwargs['dir_fd']}"), value)
-                if os.path.abspath(value) in paths:
-                    raise AssertionError(f"undeclared pool metadata open: {value}")
-            return original(path, *args, **kwargs)
-        return opened
-
-    monkeypatch.setattr(builtins, "open", guard(builtins.open))
-    monkeypatch.setattr(io, "open", guard(io.open))
-    monkeypatch.setattr(os, "open", guard(os.open))
+    deny_pool_opens(monkeypatch, paths)
 
 
 def test_canonical_guard_observes_a_relative_open(checkpoint, monkeypatch):

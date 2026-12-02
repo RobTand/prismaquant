@@ -2947,6 +2947,7 @@ pq_py_library(
         ":prismaquant/g3_exl3",
         ":prismaquant/gpu_guard",
         ":prismaquant/io_engine",
+        ":prismaquant/mapped_weights",
         ":tools/__init__",
         ":tools/build_streamed_full_kl_teacher",
         ":tools/full_kl_teacher_payload",
@@ -3801,6 +3802,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/mapped_weights",
+    srcs = [
+        "prismaquant/mapped_weights.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/io_buffers",
+        ":prismaquant/safetensors_header",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "experiments/glm_original_graph_source",
     srcs = [
         "experiments/glm_original_graph_source.py",
@@ -4142,6 +4158,7 @@ pq_py_library(
         ":prismaquant/glm_source_derivative",
         ":prismaquant/gpu_guard",
         ":prismaquant/incremental_shards",
+        ":prismaquant/io_buffers",
         ":prismaquant/io_engine",
         ":prismaquant/io_spans",
         ":prismaquant/joint_adjoint_slices",
@@ -4156,6 +4173,7 @@ pq_py_library(
         ":prismaquant/kernels/nvfp4_served_dequant",
         ":prismaquant/kl_fisher",
         ":prismaquant/layer_config",
+        ":prismaquant/mapped_weights",
         ":prismaquant/matmul_arithmetic",
         ":prismaquant/memory_management",
         ":prismaquant/model_profiles/vllm_registry",
@@ -4324,6 +4342,13 @@ pq_py_library(
     ],
     deps = [
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/safetensors_header",
+    srcs = [
+        "prismaquant/safetensors_header.py",
     ],
 )
 
@@ -4891,6 +4916,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/io_engine",
+        ":prismaquant/mapped_weights",
         ":prismaquant/qnames",
         ":prismaquant/residency_map",
         ":prismaquant/staged_tier_policy",
@@ -4900,7 +4926,6 @@ pq_py_library(
         ":tools/pq_block_reference_wire",
         ":tools/pq_block_trial_math",
         "@pq_pip//numpy",
-        "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
@@ -5482,13 +5507,13 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/file_identity",
+        ":prismaquant/mapped_weights",
         ":prismaquant/mount_facts",
         ":prismaquant/residency_map",
-        ":prismaquant/source_read_plan",
+        ":prismaquant/safetensors_header",
         ":prismaquant/staged_lease",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",
-        "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
 )
@@ -10197,6 +10222,10 @@ pq_py_library(
     srcs = [
         "prismaquant/source_read_plan.py",
     ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/safetensors_header",
+    ],
 )
 
 pq_py_library(
@@ -11744,6 +11773,7 @@ pq_py_library(
         ":prismaquant/calibration_data",
         ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/memory_management",
+        ":prismaquant/residency_shard_reader",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
@@ -12417,6 +12447,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/io_engine",
         ":prismaquant/residency_map",
+        ":prismaquant/residency_shard_reader",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",
         "@pq_pip//safetensors",
@@ -14620,10 +14651,10 @@ pq_py_library(
         ":prismaquant/joint_run_progress",
         ":prismaquant/memory_management",
         ":prismaquant/residency_map",
+        ":prismaquant/residency_shard_reader",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",
         ":prismaquant/tessera_calibration_forward",
-        "@pq_pip//safetensors",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
