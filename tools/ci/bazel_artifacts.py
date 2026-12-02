@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import importlib.util
 import io
 import http.client
@@ -9,8 +10,8 @@ import json
 import os
 import platform
 import sys
-import shutil
 import socket
+import stat
 import tarfile
 import tempfile
 import time
@@ -18,7 +19,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from prismaquant.digests import bytes_sha256hex
+from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex, file_sha256hex
 
 CHILD_ENVIRONMENT = {'PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL',
                      'BAZELISK_HOME', 'JAVA_HOME'}
@@ -31,9 +32,13 @@ SCANNER_SPEC.loader.exec_module(scanner)
 API = 'https://app.buildbuddy.io/api/v1/'
 REFUSAL_DETAIL = 'plan-refusal.json'
 PYTHON_RUNTIME_RELEASE = '20251014'
-PYTHON_RUNTIME_SHA256 = {
-    'x86_64': '493c477b4a88bb1ea2f6c6f57fa0e88ffbe55d9e7b1405c4699f2d41c04eb154',
-    'aarch64': '7dbb43b742c040835a277318355fb359b41e509dbf4fbb614da38005a9290e16',
+PYTHON_RUNTIME_EXECUTABLE = 'python/bin/python3.14'
+# Archive SHA-256 and manifest SHA-256 after extraction with tarfile's data filter.
+PYTHON_RUNTIME_PINS = {
+    'x86_64': ('493c477b4a88bb1ea2f6c6f57fa0e88ffbe55d9e7b1405c4699f2d41c04eb154',
+               '50b0a19ef53268a0e4afd7a54a11403606e70f756b02339e071e9cf323c044f4'),
+    'aarch64': ('7dbb43b742c040835a277318355fb359b41e509dbf4fbb614da38005a9290e16',
+                '4e96737a751963e54339832538e83111e00a9a7dd61ae7df86337d0be00824ce'),
 }
 
 
@@ -207,16 +212,32 @@ def download_runtime_archive(url, fetch, wall=120):
         return content
 
 
-def runtime_archive(url, digest, fetch):
-    """Reuse only digest-verified archives, with atomic concurrent publication."""
+@contextlib.contextmanager
+def locked_runtime_cache():
     cache = Path.home() / '.cache/prismaquant/scan-runtime'
     if directory := os.environ.get('BUILDBUDDY_ARTIFACTS_DIRECTORY'):
-        if cache.resolve().is_relative_to(Path(directory).resolve()):
+        root, upload = cache.resolve(), Path(directory).resolve()
+        if root.is_relative_to(upload) or upload.is_relative_to(root):
             raise RuntimeError('runtime cache overlaps uploads')
-    cache.mkdir(parents=True, exist_ok=True)
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o7022:
+            raise RuntimeError('unsafe runtime cache owner or permissions')
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield cache
+    finally:
+        os.close(fd)
+
+
+def runtime_archive(cache, url, digest, fetch):
+    """Return only digest-verified archive bytes."""
     archive = cache / (digest + '.tar.gz')
     try:
-        with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
+        with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise RuntimeError('unsafe runtime archive type')
             content = stream.read()
     except FileNotFoundError:
         content = None
@@ -239,42 +260,82 @@ def runtime_archive(url, digest, fetch):
     return content
 
 
+def runtime_tree_digest(tree, archive_digest):
+    """Hash every path, file mode, file content and symlink target in the tree."""
+    entries = {}
+    uid = os.getuid()
+    try:
+        root = tree.lstat()
+        if not stat.S_ISDIR(root.st_mode) or root.st_uid != uid or root.st_mode & 0o7022:
+            return None
+        for path in tree.rglob('*'):
+            info = path.lstat()
+            mode = info.st_mode
+            if info.st_uid != uid:
+                return None
+            if stat.S_ISLNK(mode):
+                entry = ['link', os.readlink(path)]
+            elif mode & 0o7022:
+                return None
+            elif stat.S_ISDIR(mode):
+                entry = ['dir']
+            elif stat.S_ISREG(mode) and info.st_nlink == 1:
+                entry = ['file', stat.S_IMODE(mode), file_sha256hex(path)]
+            else:
+                return None
+            entries[path.relative_to(tree).as_posix()] = entry
+    except OSError:
+        return None
+    return DIRECT_ASCII_STRICT.sha256({'archive_sha256': archive_digest, 'entries': entries})
+
+
 def require_scan_python(*, fetch=None, execute=None):
     """Verify a standalone runtime without pip, then replace the keyed parent."""
     if sys.version_info[:2] == (3, 14):
         print('Scanner runtime active: Python 3.14', flush=True)
         return
     execute = os.execv if execute is None else execute
-    bootstrap = None
     phase = 'platform'
     try:
         machine = platform.machine()
-        if platform.system() != 'Linux' or machine not in PYTHON_RUNTIME_SHA256:
+        if platform.system() != 'Linux' or machine not in PYTHON_RUNTIME_PINS:
             raise ValueError('unsupported bootstrap platform')
+        digest, tree_digest = PYTHON_RUNTIME_PINS[machine]
         url = ('https://github.com/astral-sh/python-build-standalone/releases/download/'
                + PYTHON_RUNTIME_RELEASE + '/cpython-3.14.0%2B' + PYTHON_RUNTIME_RELEASE
                + '-' + machine + '-unknown-linux-gnu-install_only_stripped.tar.gz')
-        phase = 'download'
-        content = runtime_archive(url, PYTHON_RUNTIME_SHA256[machine], fetch)
-        phase = 'integrity'
-        if bytes_sha256hex(content) != PYTHON_RUNTIME_SHA256[machine]:
-            raise ValueError('runtime checksum mismatch')
-        phase = 'extract'
-        bootstrap = Path(tempfile.mkdtemp(prefix='pq-scanner-bootstrap-'))
-        with tarfile.open(fileobj=io.BytesIO(content), mode='r:gz') as archive:
-            archive.extractall(bootstrap, filter='data')
-        phase = 'executable'
-        python = str(bootstrap / 'python/bin/python3.14')
-        if not Path(python).is_file():
-            raise ValueError('runtime executable unavailable')
-        phase = 'exec'
-        print('Scanner runtime verified: pinned Python 3.14.0', flush=True)
-        execute(python, [python, *sys.argv])
-        raise RuntimeError('runtime replacement returned')
+        phase = 'cache'
+        with locked_runtime_cache() as cache:
+            install = cache / f'cpython-3.14-v1-{machine}-{digest}'
+            python = str(install / PYTHON_RUNTIME_EXECUTABLE)
+            if runtime_tree_digest(install, digest) != tree_digest or not os.access(python, os.X_OK):
+                phase = 'download'
+                content = runtime_archive(cache, url, digest, fetch)
+                phase = 'extract'
+                with tempfile.TemporaryDirectory(dir=cache, prefix='.runtime-') as scratch:
+                    stage = Path(scratch) / 'tree'
+                    stage.mkdir(mode=0o700)
+                    with tarfile.open(fileobj=io.BytesIO(content), mode='r:gz') as archive:
+                        archive.extractall(stage, filter='data')
+                    for directory, _, _ in os.walk(stage):
+                        os.chmod(directory, 0o700)
+                    phase = 'executable'
+                    executable = stage / PYTHON_RUNTIME_EXECUTABLE
+                    if not executable.is_file() or not os.access(executable, os.X_OK):
+                        raise ValueError('runtime executable unavailable')
+                    phase = 'integrity'
+                    if runtime_tree_digest(stage, digest) != tree_digest:
+                        raise ValueError('runtime tree checksum mismatch')
+                    phase = 'publish'
+                    with contextlib.suppress(FileNotFoundError):
+                        install.rename(Path(scratch) / 'rejected')
+                    stage.replace(install)
+            phase = 'exec'
+            print('Scanner runtime verified: pinned Python 3.14.0', flush=True)
+            execute(python, [python, '-B', *sys.argv])
+            raise RuntimeError('runtime replacement returned')
     except (OSError, ValueError, TypeError, tarfile.TarError, RuntimeError,
             http.client.HTTPException) as error:
-        if bootstrap is not None:
-            shutil.rmtree(bootstrap, ignore_errors=True)
         detail = ''
         if isinstance(error, RuntimeDownloadError):
             detail = f'; category={error.category}; attempts={error.attempts}'
