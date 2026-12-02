@@ -59,7 +59,7 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
         # The same suite again with the kernel configured, so every table and bootstrap goes through it.
         export_kernel
         "$python" -m pytest -q -p no:cacheprovider "${suite[@]}" 2>&1 | tee "$OUT/pytest-kernel.log"
-        "$python" "$crate/differential.py" | tee "$OUT/differential.json" ;;
+        PYTHONPATH=$PWD "$python" "$crate/differential.py" | tee "$OUT/differential.json" ;;
     red)
         # The new test must fail on the base tree (no bridge module) and pass on the head.
         cp tests/test_measured_prices_rs.py "$scratch/base/tests/"
