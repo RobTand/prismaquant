@@ -512,6 +512,15 @@ class LegacyNulSourceSha256:
         return self._digest.hexdigest()
 
 
+def provisioning_tree_sha256(records: Iterable[tuple[str, bytes]]) -> str:
+    """Hash caller-ordered UTF-8 paths, NUL, ASCII content SHA-256, and LF."""
+    return chunks_sha256hex(
+        chunk
+        for name, payload in records
+        for chunk in (name.encode("utf-8"), b"\0", bytes_sha256hex(payload).encode("ascii"), b"\n")
+    )
+
+
 SOURCE_TREE_V1 = "prismaquant.source_tree.v1"
 SOURCE_TREE_V2 = "prismaquant.source_tree.v2"
 
