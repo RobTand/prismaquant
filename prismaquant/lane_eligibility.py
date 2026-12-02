@@ -148,6 +148,7 @@ from pathlib import Path
 from typing import Any, Literal, Mapping, Protocol, Sequence
 
 from . import record_fields
+from .digests import canonical_json_sha256
 
 
 #: Schema of the eligibility table PrismaQuant consumes, published by Tessera's
@@ -305,7 +306,13 @@ LANE_ELIGIBILITY_SCHEMAS = frozenset({
 #: The residency vocabulary in Tessera's v4 flag grammar. Each format row
 #: publishes the subset its route supports; no cell can widen that subset.
 TESSERA_RESIDENCY_MODES = frozenset({"resident", "streamed"})
-TESSERA_EXECUTION_MODES = frozenset({"eager", "compiled"})
+TESSERA_EXECUTION_MODES = ("eager", "compiled")
+TESSERA_GRAPH_MODES = ("none", "full_replay")
+_FAMILY_ACTIVATIONS = {
+    "TESSERA_E2M1_K2": ("e2m1_group16_ue4m3_static", "e2m1_group16_ue4m3_dynamic_t2"),
+    "TESSERA_E4M3_K1": ("fp8_per_token_dynamic", "e4m3_per_row_unfloored_t2"),
+    "TESSERA_BF16_K1": ("bf16_unquantized",),
+}
 _LAUNCH_SCHEMAS = frozenset({
     LANE_ELIGIBILITY_SCHEMA_TESSERA_V4,
 } | SCOPED_LANE_SCHEMAS)
@@ -560,8 +567,14 @@ class ServingContext:
     runtime_image: str
     execution_mode: str
     kernel_build: str | None = None
+    activation_contract: str | None = None
+    graph_mode: str = "none"
 
     def __post_init__(self) -> None:
+        if self.graph_mode == "cuda_graph":
+            object.__setattr__(self, "graph_mode", "full_replay")
+        if self.graph_mode not in TESSERA_GRAPH_MODES:
+            raise LaneEligibilityError("serving_context.graph_mode must be none or full_replay")
         for name, value in self.as_dict().items():
             if not isinstance(value, str) or not value.strip() or value != value.strip():
                 raise LaneEligibilityError(f"serving_context.{name} must be a non-empty string")
@@ -577,15 +590,18 @@ class ServingContext:
 
     def as_dict(self) -> dict[str, str]:
         values = asdict(self)
-        if self.kernel_build is None:
-            values.pop("kernel_build")
+        for name in ("kernel_build", "activation_contract"):
+            if values[name] is None:
+                values.pop(name)
+        if self.graph_mode == "none":
+            values.pop("graph_mode")
         return values
 
-    def key(self) -> tuple[str, ...]:
+    def key(self) -> tuple[tuple[str, str], ...]:
         values = self.as_dict()
         if self.kernel_build is not None:
             values.pop("runtime_image")
-        return tuple(values.values())
+        return tuple(values.items())
 
 
 #: The default of every serving-code check: read the tracked pin's digest
@@ -661,6 +677,8 @@ def cell_matches_serving_context(
         and ((cell_kernel_build(cell) == context.kernel_build)
              if context.kernel_build is not None else cell.runtime_image == context.runtime_image)
         and context.execution_mode in cell.execution_modes
+        and cell_matches_activation_scope(
+            cell, activation_contract=context.activation_contract, graph_mode=context.graph_mode)
         and cell_serving_code_admits(cell, serving_source_sha256)[0]
     )
 
@@ -2089,6 +2107,8 @@ class EligibilityCell:
     covered_rungs_q256: tuple[int, ...] = ()
     run_tables: tuple[tuple[int, ...], ...] | None = None
     runtime_kernel_build: str = ""
+    graph_mode: str = "none"
+    legacy_activation_contract: str = ""
 
     @classmethod
     def from_dict(
@@ -2102,6 +2122,7 @@ class EligibilityCell:
         covered_rungs_q256: tuple[int, ...] = (),
         run_tables: tuple[tuple[int, ...], ...] | None = None,
         allowable: Mapping[int, tuple[int, ...]] | None = None,
+        legacy_activation_contract: str = "",
     ) -> "EligibilityCell":
         if not isinstance(payload, Mapping):
             raise LaneEligibilityError(f"{where} must be a JSON object")
@@ -2157,8 +2178,8 @@ class EligibilityCell:
 
         activation_contract = ""
         if is_trellis:
-            activation_contract = str(payload["activation_contract"])
-            if not activation_contract:
+            activation_contract = payload["activation_contract"]
+            if not isinstance(activation_contract, str) or not activation_contract.strip():
                 raise LaneEligibilityError(
                     f"{where}.activation_contract must name the contract this "
                     "route executes; an empty one attests nothing")
@@ -2246,6 +2267,8 @@ class EligibilityCell:
             covered_rungs_q256=covered_rungs_q256,
             run_tables=run_tables,
             runtime_kernel_build=parse_kernel_build(payload.get("runtime", {}), where),
+            graph_mode=payload.get("runtime", {}).get("graph_mode", "none"),
+            legacy_activation_contract=legacy_activation_contract,
         )
 
     @property
@@ -2336,6 +2359,8 @@ class EligibilityCell:
             }
             if self.runtime_kernel_build:
                 payload["runtime"]["kernel_build"] = self.runtime_kernel_build
+            if self.graph_mode != "none":
+                payload["runtime"]["graph_mode"] = self.graph_mode
             if self.runtime_serving_source_sha256:
                 # Emitted only when the cell names its code, so a cell that
                 # names none serializes exactly as it did before v41.
@@ -2368,6 +2393,7 @@ class PlatformEntry:
     arch: Any
     serve_image: "str | None"
     executes: Mapping[str, "str | None"]
+    activation_contracts: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     def backs(self, family: str) -> bool:
         """Does the pinned runtime execute ``family`` natively on this device?"""
@@ -2375,18 +2401,34 @@ class PlatformEntry:
 
     def answer(self) -> dict[str, Any]:
         """The projection a reviewer reads, in a stable order."""
-        return {
+        payload = {
             "backend": self.backend,
             self.arch_key: self.arch,
             "serve_image": self.serve_image,
             "executes": {k: self.executes[k] for k in sorted(self.executes)},
         }
+        if self.activation_contracts:
+            payload["activation_contracts"] = {
+                k: list(self.activation_contracts[k]) for k in sorted(self.activation_contracts)
+            }
+        return payload
+
+
+def _activation_ids(ids: Any, compatible: Sequence[str], where: str) -> tuple[str, ...]:
+    if (not isinstance(ids, list)
+            or any(not isinstance(i, str) or i not in compatible for i in ids)
+            or len(set(ids)) != len(ids)):
+        raise LaneEligibilityError(f"{where} must list distinct compatible activation IDs")
+    return tuple(ids)
 
 
 def _parse_platform_entries(
     platforms_block: Mapping[str, Any],
     contracts_by_family: Mapping[str, "str | None"],
     where: str,
+    *,
+    compatible_by_family: Mapping[str, tuple[str, ...]],
+    require_activations: bool,
 ) -> dict[str, PlatformEntry]:
     """The v10 platform grammar, transcribed from the publisher's validator.
 
@@ -2408,7 +2450,7 @@ def _parse_platform_entries(
                 "cannot see that a family is published unbacked here -- which "
                 "is the whole point of the axis, and why v10 is not additive")
         backend = entry.get("backend")
-        if backend not in PLATFORM_BACKENDS:
+        if not isinstance(backend, str) or backend not in PLATFORM_BACKENDS:
             raise LaneEligibilityError(
                 f"{at}.backend must be one of {sorted(PLATFORM_BACKENDS)}, got "
                 f"{backend!r}; the device type cannot answer it, because a "
@@ -2426,9 +2468,21 @@ def _parse_platform_entries(
                 "spellings under one key is two devices sharing an identity")
         _require_keys(
             entry, at,
-            required={"backend", arch_key, "serve_image", "executes"},
-            optional=set(PLATFORM_OPTIONAL_KEYS),
+            required={"backend", arch_key, "serve_image", "executes"}
+            | ({"activation_contracts"} if require_activations else set()),
+            optional=set(PLATFORM_OPTIONAL_KEYS) | {"activation_contracts"},
         )
+        arch = entry[arch_key]
+        has_activations = "activation_contracts" in entry
+        if has_activations:
+            if backend == "cuda" and (not isinstance(arch, list) or len(arch) != 2
+                                      or any(type(v) is not int or v < 0 for v in arch)):
+                raise LaneEligibilityError(f"{at}.compute_capability must contain two integers")
+            if backend == "hip" and (not isinstance(arch, str) or not arch or ":" in arch):
+                raise LaneEligibilityError(f"{at}.gcn_arch must be a bare architecture name")
+            for name in PLATFORM_OPTIONAL_KEYS & entry.keys():
+                if type(entry[name]) is not int or entry[name] <= 0:
+                    raise LaneEligibilityError(f"{at}.{name} must be a positive integer")
         serve_image = entry["serve_image"]
         if serve_image is not None and (
                 not isinstance(serve_image, str)
@@ -2458,14 +2512,26 @@ def _parse_platform_entries(
                     "A platform entry does not get to name a contract the "
                     "dispatch does not run: the value is DERIVED from the route "
                     "or it is a claim about a runtime nobody read")
+        activations = {}
+        if has_activations:
+            supported = entry["activation_contracts"]
+            if not isinstance(supported, Mapping) or supported.keys() != contracts_by_family.keys():
+                raise LaneEligibilityError(f"{at}.activation_contracts must name every format family")
+            for family, default in contracts_by_family.items():
+                label = f"{at}.activation_contracts[{family!r}]"
+                ids = _activation_ids(supported[family], compatible_by_family[family], label)
+                if (default in ids) != (executes[family] is not None):
+                    raise LaneEligibilityError(f"{label} disagrees with executes about the legacy operator")
+                activations[family] = ids
         entries[str(key)] = PlatformEntry(
             key=str(key),
             backend=str(backend),
             arch_key=arch_key,
-            arch=entry[arch_key],
+            arch=arch,
             serve_image=serve_image,
             executes={str(f): (None if v is None else str(v))
                       for f, v in executes.items()},
+            activation_contracts=activations,
         )
     return entries
 
@@ -2517,7 +2583,8 @@ class EligibilityTable:
         """Whether the pinned contract publishes a codec for this family."""
         return family in self.families
 
-    def platform_executes(self, family: str, platform: str) -> "str | None":
+    def platform_executes(self, family: str, platform: str, *,
+                          activation_contract: str | None = None) -> "str | None":
         """The contract this platform executes ``family`` by, or the third state.
 
         Returns the family's route contract when the platform backs it,
@@ -2533,11 +2600,18 @@ class EligibilityTable:
         entry = self.platform_entries.get(platform)
         if entry is None:
             return PLATFORM_EXECUTES_UNSTATED
-        return entry.executes.get(family, PLATFORM_EXECUTES_UNSTATED)
+        legacy = entry.executes.get(family, PLATFORM_EXECUTES_UNSTATED)
+        default = legacy if legacy is not None else _FAMILY_ACTIVATIONS.get(family, (None,))[0]
+        if activation_contract is None or activation_contract == default:
+            return legacy
+        if family not in entry.activation_contracts:
+            return PLATFORM_EXECUTES_UNSTATED
+        return activation_contract if activation_contract in entry.activation_contracts[family] else None
 
-    def platform_backs(self, family: str, platform: str) -> bool:
+    def platform_backs(self, family: str, platform: str, *,
+                       activation_contract: str | None = None) -> bool:
         """Fail-closed: only a published non-null contract is backing."""
-        executed = self.platform_executes(family, platform)
+        executed = self.platform_executes(family, platform, activation_contract=activation_contract)
         return executed is not None and executed != PLATFORM_EXECUTES_UNSTATED
 
     def provenance(self) -> dict[str, Any]:
@@ -2602,6 +2676,7 @@ class RegimeRoute:
     runtime_image: str = ""
     execution_mode: str = ""
     kernel_build: str = ""
+    graph_mode: str = "none"
     #: v6 evidence, carried so a shipcard says WHICH grade attested this
     #: regime (principle 12). Recorded, never gated on: see
     #: :func:`cell_evidence_admits`.
@@ -2639,6 +2714,8 @@ class RegimeRoute:
             payload["execution_mode"] = self.execution_mode
         if self.kernel_build:
             payload["kernel_build"] = self.kernel_build
+        if self.graph_mode != "none":
+            payload["graph_mode"] = self.graph_mode
         if self.evidence_grade:
             payload["evidence_grade"] = self.evidence_grade
             payload["evidence_smoke"] = self.evidence_smoke
@@ -2736,6 +2813,8 @@ def resolve_unit_route(
     execution_mode: str | None = None,
     serving_source_sha256: Any = PINNED_SERVING_SOURCE,
     kernel_build: str | None = None,
+    activation_contract: str | None = None,
+    graph_mode: str = "none",
 ) -> UnitRoute:
     """Resolve one unit's route status against the pinned eligibility table.
 
@@ -2809,7 +2888,8 @@ def resolve_unit_route(
     is_v4 = table.schema in _LAUNCH_SCHEMAS
     is_scoped = table.schema in SCOPED_LANE_SCHEMAS
     if not is_scoped and (
-            runtime_image is not None or execution_mode is not None or kernel_build is not None):
+            runtime_image is not None or execution_mode is not None or kernel_build is not None
+            or graph_mode != "none"):
         return UnitRoute(
             facts=facts, route_status=ROUTE_STATUS_UNATTESTED, in_scope=True,
             unattested_reason=legacy_runtime_scope_refusal(table.schema))
@@ -2831,7 +2911,7 @@ def resolve_unit_route(
             serving_context = ServingContext(
                 platform=platform, structure=facts.structure, residency=residency,
                 runtime_image=runtime_image, execution_mode=execution_mode,
-                kernel_build=kernel_build)
+                kernel_build=kernel_build, activation_contract=activation_contract, graph_mode=graph_mode)
         except LaneEligibilityError as exc:
             return UnitRoute(facts=facts, route_status=ROUTE_STATUS_UNATTESTED,
                              in_scope=True, unattested_reason=str(exc))
@@ -2842,6 +2922,7 @@ def resolve_unit_route(
         and cell.family == facts.payload_family
         and cell.structure == facts.structure
         and (not is_v4 or residency in cell.residency_modes)
+        and (is_scoped or cell_matches_activation_scope(cell, activation_contract=activation_contract))
         and (not is_scoped or cell_matches_serving_context(
             cell, serving_context, serving_source_sha256=None))
         and cell.covers_rung(facts)
@@ -2933,6 +3014,7 @@ def resolve_unit_route(
             runtime_image=str(runtime_image) if is_scoped else "",
             execution_mode=str(execution_mode) if is_scoped else "",
             kernel_build=kernel_build or "",
+            graph_mode=best.graph_mode,
             evidence_grade=best.evidence.grade if best.evidence else "",
             evidence_smoke=best.evidence.smoke_status if best.evidence else "",
             evidence_attribution=(
@@ -3043,7 +3125,8 @@ def native_rung_cells(
         and cell.native
         and (ignore_evidence or cell_evidence_admits(cell)[0])
         and (ignore_evidence or cell_lane_admits(cell, int(rate_q256), population.lanes)[0])
-        and (not scoped or cell_matches_serving_context(cell, serving_context))
+        and (cell_matches_serving_context(cell, serving_context)
+             if scoped else cell_matches_activation_scope(cell))
     )
     if scoped and {cell.regime for cell in matched} != set(population.regimes):
         return ()
@@ -3163,9 +3246,13 @@ def eligibility_table_from_contract(
                 "predicates exist but are not published."
             ),
         )
+    contract_version = contract.get("contract_version", 0)
+    if type(contract_version) is not int:
+        raise LaneEligibilityError(f"{path}.contract_version must be an integer")
     return _parse_table(
         block, contract.get("formats", ()), version, commit, sha256,
-        native_extensions=contract.get("native_extensions"))
+        native_extensions=contract.get("native_extensions"),
+        activation_axis=contract_version >= 72)
 
 
 def load_eligibility_table(
@@ -3380,7 +3467,7 @@ def _published_families(formats: Any) -> tuple[frozenset[str], frozenset[str]]:
 
 
 def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
-                 *, native_extensions: Any) -> EligibilityTable:
+                 *, native_extensions: Any, activation_axis: bool = False) -> EligibilityTable:
     """Read a ``lane_eligibility`` block beside the ``native_extensions`` it launches through.
 
     ``native_extensions`` is the contract's own table, or ``None`` when the
@@ -3420,19 +3507,26 @@ def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
             f"{where}.platforms must be a non-empty JSON object keyed by "
             "platform id")
     platforms = tuple(str(p) for p in platforms_block)
+    families, trellis_families = _published_families(formats)
+    format_by_family = {str(e["family"]): e for e in formats}
+    contracts_by_family = {family: row.get("activation_contract")
+                           for family, row in format_by_family.items()}
+    compatible_by_family = {}
+    for family, row in format_by_family.items():
+        default = contracts_by_family[family]
+        compatible = _FAMILY_ACTIVATIONS.get(family, ())
+        if activation_axis or "activation_contracts" in row:
+            if not compatible or default != compatible[0] or row.get("activation_contracts") != list(compatible):
+                raise LaneEligibilityError(
+                    f"formats[{family}].activation_contracts must list the compatible IDs with the legacy default")
+        compatible_by_family[family] = compatible
     platform_entries: dict[str, PlatformEntry] = {}
     if str(block["schema"]) in PLATFORM_AXIS_LANE_SCHEMAS:
-        # The family -> executed-contract map the entries are checked against,
-        # read off the same ``formats[]`` rows the rest of this parse uses.
-        contracts_by_family = {
-            str(entry["family"]): (
-                None if entry.get("activation_contract") is None
-                else str(entry["activation_contract"]))
-            for entry in formats
-            if isinstance(entry, Mapping) and entry.get("family")
-        }
         platform_entries = _parse_platform_entries(
-            platforms_block, contracts_by_family, where)
+            platforms_block, contracts_by_family, where, compatible_by_family=compatible_by_family,
+            require_activations=activation_axis)
+    elif activation_axis:
+        raise LaneEligibilityError(f"{where}.platforms must publish the activation_contracts axis")
 
     regimes = tuple(str(r) for r in block["regimes"])
     if not regimes or len(set(regimes)) != len(regimes):
@@ -3449,7 +3543,6 @@ def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
             f"{where}.structures names {unknown}, which this repository has no "
             f"dispatch path for; the known set is {sorted(STRUCTURES)}")
 
-    families, trellis_families = _published_families(formats)
     schema = str(block["schema"])
     is_v4 = schema in _LAUNCH_SCHEMAS
     is_scoped = schema in SCOPED_LANE_SCHEMAS
@@ -3468,7 +3561,6 @@ def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
                     f"residencies {sorted(TESSERA_RESIDENCY_MODES)}")
             family_modes[family] = tuple(modes)
 
-    format_by_family = {str(e["family"]): e for e in formats}
     allowable = ({family: _allowable_rung_tables(entry, f"formats[{family}]")
                   for family, entry in format_by_family.items()}
                  if schema in _RULE_COVERAGE_SCHEMAS else {})
@@ -3489,7 +3581,8 @@ def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
             cell, at, trellis_families=trellis_families, schema=schema,
             residency_modes=family_modes.get(family, ()),
             covered_rungs_q256=covered, run_tables=tables,
-            allowable=allowable.get(family)))
+            allowable=allowable.get(family),
+            legacy_activation_contract=contracts_by_family.get(family) or ""))
     cells = tuple(cells)
 
     for cell in cells:
@@ -3511,6 +3604,13 @@ def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
                 f"published in runtime_contract.formats "
                 f"({sorted(families)}); a lane cell for a codec the runtime "
                 "does not publish attests a route to nothing")
+        entry = platform_entries.get(cell.platform)
+        if (entry and entry.activation_contracts
+                and cell.activation_contract not in entry.activation_contracts[cell.family]):
+            raise LaneEligibilityError(
+                f"{where}.cells[{cell.id!r}].activation_contract is outside the platform's supported IDs")
+        if activation_axis:
+            _check_derived_cell_id(cell, where)
     ids = [cell.id for cell in cells]
     if len(set(ids)) != len(ids):
         raise LaneEligibilityError(f"{where}.cells ids must be unique")
@@ -3594,7 +3694,8 @@ def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
         for cell in cells:
             for mode in cell.residency_modes:
                 for execution in cell.execution_modes if is_scoped else ("",):
-                    base = (cell.platform, cell.family, cell.structure, cell.regime, mode, execution)
+                    base = (cell.platform, cell.family, cell.structure, cell.regime, mode, execution,
+                            cell.activation_contract, cell.graph_mode)
                     keys = (("image", cell.runtime_image, base),
                             ("build", cell_kernel_build(cell), base)) if is_scoped else (("unscoped", base),)
                     for scope in keys:
@@ -3638,11 +3739,48 @@ def cell_kernel_build(cell: Any) -> str:
     return getattr(cell, "runtime_kernel_build", "") or "legacy:" + cell.id
 
 
+def cell_matches_activation_scope(
+    cell: Any, *, activation_contract: str | None = None, graph_mode: str = "none",
+) -> bool:
+    """Match the requested activation and graph scope or their legacy defaults."""
+    legacy = (getattr(cell, "legacy_activation_contract", "")
+              or _FAMILY_ACTIVATIONS.get(getattr(cell, "family", ""), ("",))[0])
+    requested = legacy if activation_contract is None else activation_contract
+    return (getattr(cell, "activation_contract", legacy) == requested
+            and getattr(cell, "graph_mode", "none") == graph_mode)
+
+
+def _check_derived_cell_id(cell: EligibilityCell, where: str) -> None:
+    parts = [cell.family.lower(), cell.structure, cell.platform.replace("_", ""), cell.regime]
+    if len(cell.residency_modes) != len(TESSERA_RESIDENCY_MODES):
+        parts.extend(cell.residency_modes)
+    if cell.activation_contract != cell.legacy_activation_contract:
+        parts.append(cell.activation_contract)
+    if cell.graph_mode != "none":
+        parts.append(cell.graph_mode)
+    expected = "_".join(parts)
+    scope = {"image": cell.runtime_image,
+             "execution_modes": list(_canonical_execution_modes(cell.execution_modes))}
+    suffix = canonical_json_sha256(scope, where=f"{where}.cells[{cell.id!r}].runtime")
+    if cell.id not in (expected, f"{expected}_runtime_{suffix}"):
+        raise LaneEligibilityError(f"{where}.cells[{cell.id!r}].id must derive from the cell scope ({expected})")
+
+
+def cell_kernel_key(cell: Any) -> tuple:
+    """Identify a kernel build and its complete execution scope."""
+    return (cell_kernel_build(cell), cell.structure, cell.platform, cell.family, cell.regime,
+            cell.residency_modes, _canonical_execution_modes(cell.execution_modes),
+            getattr(cell, "activation_contract", ""),
+            getattr(cell, "graph_mode", "none"))
+
+
 def cell_key_compatibility(cells) -> dict[str, tuple]:
     """Map historical receipt names to build and module-kind keys."""
-    return {cell.id: (cell_kernel_build(cell), cell.structure,
-            cell.platform, cell.family, cell.regime, cell.residency_modes,
-            cell.execution_modes) for cell in cells}
+    return {cell.id: cell_kernel_key(cell) for cell in cells}
+
+
+def _canonical_execution_modes(modes: Sequence[str]) -> tuple[str, ...]:
+    return tuple(mode for mode in TESSERA_EXECUTION_MODES if mode in modes)
 
 
 def parse_runtime_scope(payload: Any, where: str, *, require_versions: bool = False
@@ -3663,8 +3801,10 @@ def parse_runtime_scope(payload: Any, where: str, *, require_versions: bool = Fa
     required = {"image", "execution_modes"}
     if require_versions:
         required |= {"vllm", "torch"}
-    _require_keys(payload, where, required=required, optional={"kernel_build"})
+    _require_keys(payload, where, required=required, optional={"kernel_build", "graph_mode", *RUNTIME_CODE_KEYS})
     parse_kernel_build(payload, where)
+    if payload.get("graph_mode", "none") not in TESSERA_GRAPH_MODES:
+        raise LaneEligibilityError(f"{where}.graph_mode must be none or full_replay")
     image = payload["image"]
     if not isinstance(image, str) or not _DIGEST_IMAGE.fullmatch(image):
         raise LaneEligibilityError(
@@ -3685,7 +3825,7 @@ def parse_runtime_scope(payload: Any, where: str, *, require_versions: bool = Fa
                 raise LaneEligibilityError(
                     f"{where}.{name} must be the non-empty version string this "
                     f"cell was measured under, got {value!r}")
-    return image, tuple(modes), str(vllm), str(torch_version)
+    return image, _canonical_execution_modes(modes), str(vllm), str(torch_version)
 
 
 #: The code half of a cell's ``runtime`` block (Tessera contract v41), spelled

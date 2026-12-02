@@ -20,7 +20,6 @@ def _context(**changed):
 
 def test_scope_identity_is_immutable_and_serializes_every_axis():
     context = _context()
-    assert context.key() == tuple(context.as_dict().values())
     assert context.as_dict() == {
         "platform": "sm_121", "structure": "dense", "residency": "resident",
         "runtime_image": "example/runtime@sha256:" + "a" * 64,
@@ -29,6 +28,17 @@ def test_scope_identity_is_immutable_and_serializes_every_axis():
     assert hash(context) == hash(_context())
     with pytest.raises(FrozenInstanceError):
         context.execution_mode = "compiled"
+
+
+def test_activation_and_graph_modes_cannot_share_a_cache_key():
+    assert _context(activation_contract="full_replay").key() != _context(graph_mode="full_replay").key()
+    assert _context(graph_mode="cuda_graph").key() == _context(graph_mode="full_replay").key()
+
+
+def test_explicit_kernel_build_keys_ignore_only_the_image():
+    image = "example/rebuilt@sha256:" + "b" * 64
+    assert _context(kernel_build="build").key() == _context(kernel_build="build", runtime_image=image).key()
+    assert _context(kernel_build=image).key() != _context(runtime_image=image).key()
 
 
 @pytest.mark.parametrize("field,value", [
