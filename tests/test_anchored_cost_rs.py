@@ -106,7 +106,7 @@ def test_fit_kernel_matches_python_bit_for_bit_and_refuses_together(lib):
         assert _bits(*log_shape.values()) == _bits(*fit.log_shape_by_key.values())
         assert (rank, n_units) == (fit.design_rank, fit.n_units)
     assert rs.calls["fit"] - before == accepted > CASES // 10
-    print(f"fit parity: {CASES} cases, {accepted} accepted, {CASES - accepted} refused together")
+    print(f"fit parity: {CASES} cases, {accepted} bit-identical, {CASES - accepted} refused together")
 
 
 def _floats(rng: random.Random, n: int) -> list[float]:
@@ -130,6 +130,7 @@ def test_dex_kernel_matches_the_reference_diagnostic(lib):
         accepted += 1
         assert fast is not None and _bits(*fast[0], fast[1], fast[2]) == _bits(*diff, rms, worst)
     assert rs.calls["dex"] - before == accepted > CASES // 10
+    print(f"dex parity: {CASES} cases, {accepted} bit-identical, {CASES - accepted} refused together")
 
 
 @needs_lib
@@ -152,6 +153,7 @@ def test_extrapolate_kernel_matches_the_reference_loop(lib):
         accepted += 1
         assert fast is not None and _bits(*fast[0], *fast[1]) == _bits(*(r for r, _ in cells), *(v for _, v in cells))
     assert rs.calls["extrapolate"] - before == accepted > CASES // 10
+    print(f"extrapolate parity: {CASES} cases, {accepted} bit-identical, {CASES - accepted} refused together")
 
 
 @pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_lib)])
