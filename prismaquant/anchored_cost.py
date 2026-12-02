@@ -960,23 +960,24 @@ def _engine_disagreement(what: str) -> AnchoredCostError:
 
 
 def _fit_shape(
-    panel: Sequence[LogShapeObservation],
+    rows: Sequence[tuple[str, str, float]],
     features: Mapping[str, Sequence[float]],
     reference_key: str,
 ) -> SharedLogShape:
     """Rust fit when selected. A Rust refusal re-runs the reference, which raises."""
     lib = anchored_cost_rs.engine()
     if lib is not None:
-        fast = anchored_cost_rs.fit_shape(
-            lib, [o.unit for o in panel], [o.key for o in panel],
-            [o.value for o in panel], features, reference_key,
-        )
+        units, keys, values = zip(*rows) if rows else ((), (), ())
+        fast = anchored_cost_rs.fit_shape(lib, units, keys, values, features, reference_key)
         if fast is not None:
             coefficients, log_shape, rank, n_units = fast
             return SharedLogShape(
-                coefficients, reference_key, log_shape, rank, n_units, len(panel),
+                coefficients, reference_key, log_shape, rank, n_units, len(rows),
             )
-    fit = fit_centered_log_shape(panel, features, reference_key=reference_key)
+    fit = fit_centered_log_shape(
+        [LogShapeObservation(*row) for row in rows], features,
+        reference_key=reference_key,
+    )
     if lib is not None:
         raise _engine_disagreement("the shape fit")
     return fit
@@ -1065,7 +1066,7 @@ def _fit_currency(
     widths = {len(candidate.shape_features) for candidate in candidates}
     if len(widths) != 1:
         raise AnchoredCostError("segment candidates use mixed shape bases")
-    panel: list[LogShapeObservation] = []
+    panel: list[tuple[str, str, float]] = []
     for observation in observations:
         if observation.format_name not in by_format:
             raise AnchoredCostError(
@@ -1079,9 +1080,10 @@ def _fit_currency(
             raise AnchoredCostError(
                 f"{currency_name} fit requires positive finite cells"
             )
-        panel.append(LogShapeObservation(
-            observation.qname, observation.format_name, value,
-        ))
+        if not (isinstance(observation.qname, str) and observation.qname.strip()):
+            # The shared observation type owns the label refusal and its timing.
+            LogShapeObservation(observation.qname, observation.format_name, value)
+        panel.append((observation.qname, observation.format_name, value))
     reference = min(candidates, key=lambda item: (
         item.bits, item.coordinate, item.format_name,
     ))
