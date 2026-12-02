@@ -781,7 +781,7 @@ def _validate_unit_measurements(
                 f"unit {unit_name!r} mixes target profiles; servability "
                 "decisions are not one comparable allocator domain"
             )
-        seen_addresses: dict[tuple[object, ...], str] = {}
+        seen_addresses: set[tuple[object, ...]] = set()
         for record in unit_records:
             address = (
                 record.family,
@@ -789,14 +789,13 @@ def _validate_unit_measurements(
                 record.layout,
                 record.pre_render_recipe_identity_sha256,
             )
-            previous = seen_addresses.get(address)
-            if previous is not None:
+            if address in seen_addresses:
                 raise TesseraFormatError(
                     f"unit {unit_name!r} has duplicate Trellis pre-render "
                     f"recipe/address {record.pre_render_recipe_identity_sha256}; "
                     "aggregate repeated measurements upstream"
                 )
-            seen_addresses[address] = record.identity_sha256
+            seen_addresses.add(address)
     return materialized
 
 
