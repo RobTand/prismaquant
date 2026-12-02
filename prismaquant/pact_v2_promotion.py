@@ -13,13 +13,18 @@ from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .layer_config import (
     LAYER_CONFIG_META_KEY,
     PACT_V2_ASSIGNMENT_SCHEMA,
+    PACT_V2_RECEIPT_PIN,
     PACT_V2_SERVED_VALIDATION_SCHEMA,
+    SERVED_VALIDATION_KEY,
     canonicalize_format,
     layer_config_metadata,
 )
 
-SERVED_VALIDATION_KEY = "pact_v2_served_validation"
 _INPUTS_KEY = "pact_v2_served_validation_inputs"
+_ADMITTED_META_KEYS = frozenset({
+    "selection_status", "research_only", "certifies_placement", "certifies_p95", "proposal_provenance",
+    SERVED_VALIDATION_KEY, _INPUTS_KEY,
+})
 _DIGEST_FIELDS = (
     "frontier_sha256", "point_id", "assignment_sha256", "scope_digest", "proposal_config_sha256",
     "exported_wire_sha256", "runtime_contract_sha256", "teacher_logits_sha256",
@@ -98,7 +103,9 @@ class PactV2ServedValidation:
         for field in _METRICS.values():
             values[field] = _receipt_metric(values[field], field, positive=field in ("payload_bpp", "ppl"))
         tail = _check.exact_mapping(values["kl_tail"], keys=_TAIL_FIELDS, where="kl_tail")
-        values["kl_tail"] = {name: _receipt_metric(tail[name], name) for name in tail}
+        tail = {name: _receipt_metric(tail[name], name) for name in tail}
+        _check.require(tail["kl_p95"] <= tail["kl_p99"] <= tail["kl_max"], "kl_tail requires kl_p95 <= kl_p99 <= kl_max")
+        values["kl_tail"] = tail
         for name in ("live_resident_bytes", "solver_resident_by_rank", "resident_cap_bytes"):
             if name != "resident_cap_bytes" or values[name] is not None:
                 values[name] = _rank_bytes(values[name], name)
@@ -159,9 +166,8 @@ def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_
         _check.require(cap is not None or live == solver, f"rank {rank} resident byte delta requires a resident cap")
 
     return {**assignment, LAYER_CONFIG_META_KEY: {
-        **meta, "schema": PACT_V2_SERVED_VALIDATION_SCHEMA,
-        "selection_status": "validated", "research_only": False, "certifies_placement": True,
-        "proposal_provenance": meta.get("proposal_provenance", meta),
+        "selection_status": "validated", "research_only": False, "certifies_placement": False, "certifies_p95": False,
+        "proposal_provenance": meta,
         SERVED_VALIDATION_KEY: receipt._summary(bytes_sha256hex(receipt_raw)),
         _INPUTS_KEY: {"proposal_json": proposal.decode("utf-8"), "receipt_json": receipt_raw.decode("utf-8"),
                       "max_resident_delta_bytes": tolerance},
@@ -175,8 +181,9 @@ def _pinned_validation_input(path: str | Path, sha256: str, where: str) -> bytes
     return data
 
 
-def _check_frontier(path: str | Path, receipt: PactV2ServedValidation) -> None:
-    raw = _pinned_validation_input(path, receipt.frontier_sha256, "frontier")
+def _check_frontier(path: str | Path, sha256: str, receipt: PactV2ServedValidation) -> None:
+    raw = _pinned_validation_input(path, sha256, "frontier")
+    _check.require(receipt.frontier_sha256 == sha256, "receipt frontier_sha256 mismatch")
     doc = _check.mapping(_validation_json(raw), where="frontier")
     _check.require(doc.get("schema") == "prismaquant.pact_frontier.v2" and doc.get("status") == "complete"
                    and doc.get("scope_digest") == receipt.scope_digest, "frontier schema, status, or scope differs")
@@ -200,22 +207,21 @@ def _check_frontier(path: str | Path, receipt: PactV2ServedValidation) -> None:
 
 def admit_served_pact_v2_proposal(
     proposal_config: str | Path, served_validation_receipt: str | Path, output: str | Path, *,
-    proposal_config_sha256: str, served_validation_receipt_sha256: str, expected_teacher_sha256: str | None = None,
-    max_resident_delta_bytes: int = 0, frontier: str | Path | None = None,
-    expected_runtime_contract_sha256: str | None = None,
+    proposal_config_sha256: str, served_validation_receipt_sha256: str, frontier: str | Path,
+    frontier_sha256: str, expected_teacher_sha256: str, expected_runtime_contract_sha256: str,
+    expected_exported_wire_sha256: str, max_resident_delta_bytes: int = 0,
 ) -> Path:
     """Verify the pinned inputs and publish a new config with served standing."""
     proposal = _pinned_validation_input(proposal_config, proposal_config_sha256, "proposal config")
     receipt_raw = _pinned_validation_input(served_validation_receipt, served_validation_receipt_sha256, "receipt")
     receipt = PactV2ServedValidation.parse(receipt_raw)
     for expected, field in ((expected_teacher_sha256, "teacher_logits_sha256"),
-                            (expected_runtime_contract_sha256, "runtime_contract_sha256")):
-        if expected is not None:
-            _check.require(_check.sha256(expected, where=f"expected {field}") == getattr(receipt, field),
-                           f"{field} mismatch")
-    if frontier is not None:
-        _check_frontier(frontier, receipt)
+                            (expected_runtime_contract_sha256, "runtime_contract_sha256"),
+                            (expected_exported_wire_sha256, "exported_wire_sha256")):
+        _check.require(_check.sha256(expected, where=f"expected {field}") == getattr(receipt, field),
+                       f"{field} mismatch")
     validated = _validated_config(proposal, receipt, receipt_raw, max_resident_delta_bytes)
+    _check_frontier(frontier, frontier_sha256, receipt)
     output = Path(output).absolute()
     _check.require(publish_new_bytes(output, DIRECT_ASCII_STRICT.encoded(validated), nofollow=True),
                    f"cannot overwrite {output}")
@@ -227,10 +233,8 @@ def validated_pact_v2_receipt(payload) -> PactV2ServedValidation | None:
     meta = layer_config_metadata(payload)
     if not (meta.get("schema") == PACT_V2_SERVED_VALIDATION_SCHEMA or meta.get("selection_status") == "validated"
             or SERVED_VALIDATION_KEY in meta or _INPUTS_KEY in meta):
-        replay = meta.get("prefill_frontier_replay")
-        _check.require(not isinstance(replay, Mapping) or replay.get("selection_status") != "proposal",
-                       "PACT v2 replay requires served validation")
         return None
+    _check.exact_mapping(meta, keys=_ADMITTED_META_KEYS, where="admitted metadata")
     inputs = _check.exact_mapping(meta.get(_INPUTS_KEY), where=_INPUTS_KEY,
                                  keys=frozenset({"proposal_json", "receipt_json", "max_resident_delta_bytes"}))
     proposal, receipt_raw = (inputs[key] for key in ("proposal_json", "receipt_json"))
@@ -241,27 +245,27 @@ def validated_pact_v2_receipt(payload) -> PactV2ServedValidation | None:
     expected_meta = expected[LAYER_CONFIG_META_KEY]
     _check.require(DIRECT_ASCII_STRICT.sha256(_flat_assignment(payload)) == receipt.assignment_sha256,
                    "admitted assignment_sha256 mismatch")
-    _check.require(expected_meta.keys() <= meta.keys() and
-                   DIRECT_ASCII_STRICT.encoded({k: meta[k] for k in expected_meta}) ==
-                   DIRECT_ASCII_STRICT.encoded(expected_meta), "admitted metadata differs from the pinned inputs")
+    _check.require(DIRECT_ASCII_STRICT.encoded(meta) == DIRECT_ASCII_STRICT.encoded(expected_meta),
+                   "admitted metadata differs from the pinned inputs")
     return receipt
 
 
 def build_validated_frontier_row(admitted_config_path: str | Path, *, label: str) -> dict:
-    receipt = validated_pact_v2_receipt(_validation_json(Path(admitted_config_path).read_bytes()))
+    payload = _validation_json(Path(admitted_config_path).read_bytes())
+    receipt = validated_pact_v2_receipt(payload)
     _check.require(receipt is not None, "layer config requires admitted PACT v2 standing")
-    return {"label": label, "path": str(admitted_config_path), **receipt.frontier_metrics()}
+    return {"label": label, "path": str(admitted_config_path), "assignment_sha256": receipt.assignment_sha256,
+            PACT_V2_RECEIPT_PIN: payload[LAYER_CONFIG_META_KEY][SERVED_VALIDATION_KEY]["receipt_sha256"],
+            **receipt.frontier_metrics()}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify a served PACT v2 proposal for frontier selection.")
-    for flag in ("proposal-config", "served-validation-receipt", "output"):
+    for flag in ("proposal-config", "served-validation-receipt", "frontier", "output"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
-    for flag in ("proposal-config-sha256", "served-validation-receipt-sha256"):
+    for flag in ("proposal-config-sha256", "served-validation-receipt-sha256", "frontier-sha256",
+                 "expected-teacher-sha256", "expected-runtime-contract-sha256", "expected-exported-wire-sha256"):
         parser.add_argument(f"--{flag}", required=True)
-    parser.add_argument("--expected-teacher-sha256")
-    parser.add_argument("--expected-runtime-contract-sha256")
-    parser.add_argument("--frontier", type=Path, help="Check the frontier file against the receipt and solver totals.")
     parser.add_argument("--max-resident-delta-bytes", type=int, default=0,
                         help="Set the permitted byte difference per rank. A nonzero difference requires a resident cap.")
     try:

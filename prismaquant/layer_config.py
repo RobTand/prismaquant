@@ -31,6 +31,8 @@ def strip_weight(name: str) -> str:
 LAYER_CONFIG_META_KEY = "__prismaquant__"
 PACT_V2_ASSIGNMENT_SCHEMA = "prismaquant.pact_v2_assignment.v1"
 PACT_V2_SERVED_VALIDATION_SCHEMA = "prismaquant.pact_v2_served_validation.v1"
+SERVED_VALIDATION_KEY = "pact_v2_served_validation"
+PACT_V2_RECEIPT_PIN = "served_validation_receipt_sha256"
 
 
 def is_layer_config_meta_key(name: str) -> bool:
@@ -45,10 +47,20 @@ def layer_config_metadata(payload: Mapping) -> dict:
 
 def assignment_standing_fields(payload: Mapping) -> dict:
     fields = {k: payload[k] for k in ("research_only", "certifies_placement", "selection_status") if k in payload}
-    if payload.get("schema") in (
+    if "prefill_frontier_replay" in payload:
+        fields["prefill_frontier_replay"] = True
+    schema = PACT_V2_SERVED_VALIDATION_SCHEMA if SERVED_VALIDATION_KEY in payload else payload.get("schema")
+    if schema in (
         "prismaquant.pact_frontier.v2", PACT_V2_ASSIGNMENT_SCHEMA, PACT_V2_SERVED_VALIDATION_SCHEMA,
     ):
-        fields["schema"] = payload["schema"]
+        fields["schema"] = schema
+    if schema == PACT_V2_SERVED_VALIDATION_SCHEMA:
+        receipt = payload.get(SERVED_VALIDATION_KEY)
+        if isinstance(receipt, Mapping):
+            fields[PACT_V2_RECEIPT_PIN] = receipt.get("receipt_sha256")
+            fields["assignment_sha256"] = receipt.get("assignment_sha256")
+        else:
+            fields.update((k, payload[k]) for k in (PACT_V2_RECEIPT_PIN, "assignment_sha256") if k in payload)
     return fields
 
 

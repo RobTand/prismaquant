@@ -12960,8 +12960,11 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/layer_config",
         "//:prismaquant/pact_v2_promotion",
         "//:prismaquant/select_validated_frontier",
+        "//:prismaquant/tessera_export_lane_cycle",
+        "//:prismaquant/validate_assignments_kl",
         "@pq_pip//pytest",
     ],
 )

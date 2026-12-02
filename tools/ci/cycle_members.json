@@ -8065,6 +8065,7 @@
     "//tests:test_no_secret_on_command_line_lib",
     "//tests:test_package_model_runtime_lib",
     "//tests:test_pact_allocator_replay_lib",
+    "//tests:test_pact_v2_promotion_lib",
     "//tests:test_pipeline_device_budget_flow_audit",
     "//tests:test_pipeline_prepriced_additivity_tail_audit",
     "//tests:test_pq2979_bf16_handoff_disposition_lib",
