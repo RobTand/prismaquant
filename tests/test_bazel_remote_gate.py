@@ -6,6 +6,8 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -15,6 +17,96 @@ remote = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(remote)
 HEAD = 'a' * 40
 BASE = 'b' * 40
+
+
+def refs_event(body=None, head=HEAD, base=BASE):
+    return {'pull_request': {'base': {'sha': base},
+                             'head': {'sha': head, 'ref': 'mergify/merge-queue/test'},
+                             'merge_commit_sha': 'c' * 40, 'body': body}}
+
+
+def test_canary_uses_event_base_and_checked_out_pr_head():
+    event = refs_event(f'```yaml\nchecking_base_sha: {"d" * 40}\n```')
+    assert remote.resolve_git_refs(event, 'pr') == (BASE, HEAD)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('base', None), ('base', BASE.upper()), ('base', BASE[:-1]),
+    ('head', HEAD + '0'), ('head', HEAD + '\n'), ('head', 1),
+])
+def test_pr_refs_require_full_lowercase_shas(field, value):
+    event = refs_event(**{field: value})
+    with pytest.raises(remote.RemoteError):
+        remote.resolve_git_refs(event, 'pr')
+    if field == 'head':
+        with pytest.raises(remote.RemoteError):
+            remote.resolve_git_refs(event, 'batch')
+
+
+def test_batch_fetches_note_for_event_head_then_uses_body_if_remote_note_disappears(tmp_path, monkeypatch):
+    def git(*args):
+        return subprocess.check_output(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                                        '-c', 'commit.gpgsign=false', *args], text=True).strip()
+
+    monkeypatch.chdir(tmp_path)
+    git('init', '-q')
+    git('commit', '--allow-empty', '-qm', 'batch head')
+    head = git('rev-parse', 'HEAD')
+    event = refs_event(f'Batch\r\n```yaml\r\n---\r\nchecking_base_sha: "{BASE}"\r\n...\r\n```\r\n',
+                       head=head, base='e' * 40)
+    ref = 'refs/notes/mergify/' + event['pull_request']['head']['ref']
+    git('notes', '--ref=' + ref, 'add', '-m', f"checking_base_sha: '{'d' * 40}'", head)
+    git('clone', '-q', '--no-local', '.', 'checkout')
+    monkeypatch.chdir(tmp_path / 'checkout')
+    assert remote.resolve_git_refs(event, 'batch') == ('d' * 40, head)
+    git('-C', '..', 'notes', '--ref=' + ref, 'add', '-f', '-m', 'checking_base_sha: invalid', head)
+    with pytest.raises(remote.RemoteError, match='checking_base_sha'):
+        remote.resolve_git_refs(event, 'batch')
+    git('-C', '..', 'update-ref', '-d', ref)
+    assert remote.resolve_git_refs(event, 'batch') == (BASE, head)
+
+
+@pytest.mark.parametrize('body', [
+    None, f'checking_base_sha: {BASE}', f'```text\nchecking_base_sha: {BASE}\n```',
+    f'```yaml\nchecking_base_sha: {BASE}', f'```yaml\nnested:\n  checking_base_sha: {BASE}\n```',
+    f'```yaml\nchecking_base_sha: {BASE.upper()}\n```', f'```yaml\nchecking_base_sha:{BASE}\n```',
+    f'```yaml\nchecking_base_sha: "{BASE}\n```',
+    f'```yaml\nchecking_base_sha: {BASE}\nchecking_base_sha: {HEAD}\n```',
+])
+def test_batch_refuses_invalid_metadata_even_with_a_valid_pr_base(body, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(remote.RemoteError, match='checking_base_sha'):
+        remote.resolve_git_refs(refs_event(body), 'batch')
+
+
+def test_batch_rejects_invalid_note_ref_before_using_body():
+    event = refs_event(f'```yaml\nchecking_base_sha: {BASE}\n```')
+    event['pull_request']['head']['ref'] += ':refs/heads/other'
+    with pytest.raises(remote.RemoteError, match='ref'):
+        remote.resolve_git_refs(event, 'batch')
+
+
+def test_git_refs_cli_appends_outputs_only_after_validation(tmp_path, monkeypatch):
+    output, event = tmp_path / 'outputs', tmp_path / 'event.json'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+    output.write_text('prior=value\n')
+    command = [sys.executable, '-I', '-S', str(SPEC.origin), 'git-refs', '--event', str(event),
+               '--base-mode', 'pr']
+    event.write_text(json.dumps(refs_event()))
+    result = subprocess.run(command, cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f'base={BASE}\nhead={HEAD}\n'
+    expected = 'prior=value\n' + result.stdout
+    assert output.read_text() == expected
+    for payload in ('{', '{}', json.dumps(refs_event(head=HEAD + '\nunwanted=true'))):
+        event.write_text(payload)
+        result = subprocess.run(command, cwd=tmp_path, text=True, capture_output=True)
+        assert result.returncode != 0 and result.stdout == '' and 'unwanted' not in result.stderr
+        assert output.read_text() == expected
+    monkeypatch.delenv('GITHUB_OUTPUT')
+    command[-1] = 'batch'
+    event.write_text(json.dumps(refs_event(f'```yaml\nchecking_base_sha: {BASE}\n```', base='c' * 40)))
+    assert subprocess.check_output(command, cwd=tmp_path, text=True) == f'base={BASE}\nhead={HEAD}\n'
 
 
 def arguments(mode='pr'):

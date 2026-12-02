@@ -60,7 +60,10 @@ def test_remote_planner_uses_queue_aware_refs_and_requires_scope_upload():
         assert stop['steps'][0]['run'] == 'gh run cancel "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY"'
     assert jobs['hosted']['if'] == remote['if'] and 'needs' not in jobs['hosted']
     steps = {step.get('id'): step for step in remote['steps']}
-    assert steps['refs']['with']['action'] == 'scopes-git-refs'
+    program, arguments = steps['refs']['run'].split(' git-refs ')
+    assert arguments == '--event "$GITHUB_EVENT_PATH" --base-mode "$GATE_GRAPH_BASE_MODE"'
+    assert program + ' pr --base "$BASE" --head "$HEAD"' in steps['controller']['run']
+    assert remote['steps'][0]['with']['ref'] == jobs['hosted']['with']['head'] == '${{ github.event.pull_request.head.sha }}'
     assert steps['scopes']['with']['action'] == 'scopes-upload'
     assert steps['scopes']['with']['token'] == '${{ secrets.MERGIFY_TOKEN }}'
     assert steps['controller']['env']['BASE'] == '${{ steps.refs.outputs.base }}'
