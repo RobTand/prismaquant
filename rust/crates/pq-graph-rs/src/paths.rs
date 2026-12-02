@@ -462,8 +462,10 @@ impl<'a> SourceOrderVisitor<'a> for References<'_> {
     }
 
     fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
-        if let AnyNodeRef::InterpolatedStringLiteralElement(literal) = node {
-            self.record(literal.value.as_ref());
+        if let AnyNodeRef::TString(template) = node {
+            for literal in template.elements.literals() {
+                self.record(literal.value.as_ref());
+            }
         } else if let AnyNodeRef::InterpolatedElement(element) = node
             && let Some(spec) = &element.format_spec
         {
