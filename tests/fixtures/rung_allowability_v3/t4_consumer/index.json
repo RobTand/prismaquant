@@ -1,0 +1,19 @@
+{
+  "schema": "fleet.rung_allowability.index.v2",
+  "formats": {
+    "TESSERA_E2M1_K2": {
+      "kernel_builds": {
+        "native_span2-sm_121-f01b61f906b7d7fe": {
+          "current_version": 1,
+          "versions": {
+            "1": {
+              "path": "table.json",
+              "table_schema": "fleet.rung_allowability.v3",
+              "table_status": "partial"
+            }
+          }
+        }
+      }
+    }
+  }
+}

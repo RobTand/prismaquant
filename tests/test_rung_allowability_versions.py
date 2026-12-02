@@ -236,3 +236,132 @@ def test_v2_zero_width_point_is_explicit_not_a_positive_placeholder(publication,
     geometry["alignment"]["plane_bytes"]["code_nibbles"] = 256
     with pytest.raises(ValueError, match="POINT|zero-width"):
         api.validate_table(table)
+
+
+T4_FIXTURE = FIXTURE.parent / "rung_allowability_v3" / "t4_consumer"
+T4 = "TESSERA_E2M1_K2"
+
+
+@pytest.fixture
+def t4_input(tmp_path, formats):
+    import shutil
+    shutil.copytree(T4_FIXTURE, tmp_path, dirs_exist_ok=True)
+    table = json.loads((tmp_path / "table.json").read_text())
+    return tmp_path, table, formats[T4]
+
+
+def _load_t4(root, table, entry, **build_changes):
+    (root / "table.json").write_text(json.dumps(table))
+    return reader.load_rung_allowability(root, format_entry=entry,
+        expected_kernel_build={**table["kernel_build"], **build_changes})
+
+
+def _dense_tcq_scope(table):
+    cell = next(m for m in table["rungs"][-1]["measurements"] if m["kernel_kind"] == "dense")
+    return dict(kernel_kind="dense", rows=4096, columns=4096, m=1,
+                activation_contract=table["kernel_build"]["activation_contract"],
+                recipe=cell["geometry"]["recipe"])
+
+
+def test_native_tcq_requires_matching_reader_step_and_build(t4_input):
+    root, table, entry = t4_input
+    assert "allowable_rungs" not in entry
+    assert _load_t4(root, table, entry).allows(896, scope=_dense_tcq_scope(table))
+    with pytest.raises(reader.RungAllowabilityError, match="kernel_build is stale"):
+        _load_t4(root, table, entry, architecture="sm_120")
+    table["scope"]["grid_step_q256"] = 2
+    with pytest.raises(reader.RungAllowabilityError, match="table step differs"):
+        _load_t4(root, table, entry)
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("kind", "other", "v3 native TCQ"), ("grid", "E4M3", "v3 native TCQ"),
+    ("allowable_rungs", None, "existing v11 allowable_rungs rule required"),
+    ("reader_rate_range_q256", None, "valid published reader rate grid"),
+    ("reader_rate_range_q256", [True, 1024], "valid published reader rate grid"),
+    ("reader_rate_range_q256", [0, 1024], "valid published reader rate grid"),
+    ("reader_rate_range_q256", [-5, 1024], "valid published reader rate grid"),
+    ("reader_rate_range_q256", [896, 768], "valid published reader rate grid"),
+    ("reader_rate_range_q256", [128, 768], "outside the published reader rate grid"),
+    ("reader_rate_step_q256", None, "valid published reader rate grid"),
+    ("reader_rate_step_q256", True, "valid published reader rate grid"),
+    ("reader_rate_step_q256", 0, "valid published reader rate grid"),
+])
+def test_native_tcq_refuses_invalid_format_metadata(t4_input, field, value, reason):
+    root, table, entry = t4_input
+    changed = dict(entry)
+    if value is None and field != "allowable_rungs":
+        del changed[field]
+    else:
+        changed[field] = value
+    with pytest.raises(reader.RungAllowabilityError, match=reason):
+        _load_t4(root, table, changed)
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("timing", "measured kernel time/path"), ("empty", "measured native TCQ geometry"),
+    ("mixed", "measured native TCQ geometry"), ("wire", "measured native TCQ geometry"),
+    ("schema", "v3 native TCQ table"),
+])
+def test_native_tcq_refuses_invalid_publication(t4_input, change, reason):
+    from tessera import rung_allowability as producer
+    root, table, entry = t4_input
+    measurements = table["rungs"][0]["measurements"]
+    if change == "timing":
+        measurements[0]["kernel_time_us"] = None
+    elif change == "schema":
+        table["schema"] = "fleet.rung_allowability.v2"
+        index = json.loads((root / "index.json").read_text())
+        index["formats"][T4]["kernel_builds"][table["kernel_build"]["id"]]["versions"]["1"][
+            "table_schema"] = table["schema"]
+        (root / "index.json").write_text(json.dumps(index))
+    else:
+        if change == "empty":
+            measurements.clear()
+        elif change == "wire":
+            measurements[0]["geometry"]["recipe"]["body"] = "window"
+        else:
+            window = json.loads((T4_FIXTURE.parent / "v3-whole.json").read_text())
+            geometry = window["rungs"][0]["measurements"][0]["geometry"]
+            geometry["decode_width"].update(run_widths=[7], arity=2, value_bits=4)
+            measurements[0]["geometry"] = geometry
+        table["geometry_classes"] = producer.measured_geometry_classes(table)
+    with pytest.raises(ValueError, match=reason):
+        _load_t4(root, table, entry)
+
+
+def test_native_reader_grid_intersects_each_producer_verdict(t4_input):
+    root, table, entry = t4_input
+    row = table["rungs"][0]
+    table["scope"]["rung_min"] = 895
+    table["rungs"].insert(0, dict(row, rung=895, measurements=[]))
+    scope = _dense_tcq_scope(table)
+    assert _load_t4(root, table, entry).allows(896, scope=scope)
+    owner = _load_t4(root, table, dict(entry, reader_rate_range_q256=[128, 895]))
+    assert owner.refusal(896, scope=scope) == "outside the published reader rate grid"
+    table["rungs"].pop(0)
+    table["scope"].update(rung_min=896, grid_step_q256=2)
+    with pytest.raises(reader.RungAllowabilityError, match="off the published reader rate grid"):
+        _load_t4(root, table, dict(entry, reader_rate_range_q256=[129, 1024], reader_rate_step_q256=2))
+
+
+def test_native_explicit_rule_takes_precedence(t4_input, formats):
+    root, table, entry = t4_input
+    rule = {**formats[FAMILY]["allowable_rungs"], "code_arity": 2, "range_q256": [768, 896],
+            "wire": _dense_tcq_scope(table)["recipe"], "run_tables": [[6]], "excluded_run_tables": [], "excluded_q256": []}
+    owner = _load_t4(root, table, dict(entry, allowable_rungs=rule))
+    assert owner.refusal(896, scope={"kernel_kind": "dense", "rows": 4096, "columns": 4096,
+                                     "m": 1}) == "excluded by the published allowable_rungs rule"
+
+
+def test_window_family_cannot_fall_back_to_reader_range(tmp_path, formats):
+    entry = dict(formats[FAMILY])
+    del entry["allowable_rungs"]
+    table = json.loads((T4_FIXTURE.parent / "v3-whole.json").read_text())
+    index = json.loads((T4_FIXTURE / "index.json").read_text())
+    selected = index["formats"].pop(T4)["kernel_builds"].popitem()[1]
+    selected["versions"]["1"]["table_status"] = table["table_status"]
+    index["formats"][FAMILY] = {"kernel_builds": {table["kernel_build"]["id"]: selected}}
+    (tmp_path / "index.json").write_text(json.dumps(index))
+    with pytest.raises(reader.RungAllowabilityError, match="v3 native TCQ table required"):
+        _load_t4(tmp_path, table, entry)
