@@ -16,7 +16,7 @@ import re
 
 ENGINE_ENV, LIB_ENV, SHA_ENV = "PQ_ANCHORED_COST_ENGINE", "PQ_ANCHORED_COST_RS_LIB", "PQ_ANCHORED_COST_RS_SHA256"
 ABI_VERSION = 1
-calls = {"fit": 0, "dex": 0, "extrapolate": 0}  # successful kernel calls: proof the engine ran
+calls = {"fit": 0, "dex": 0}  # successful kernel calls: proof the engine ran
 _loaded: dict[tuple[str, str], ctypes.CDLL] = {}
 _P, _S = ctypes.c_void_p, ctypes.c_size_t
 
@@ -32,8 +32,7 @@ def _load(path: str, sha: str) -> ctypes.CDLL:
     lib.pqac_abi_version.restype = ctypes.c_uint32
     if lib.pqac_abi_version() != ABI_VERSION:
         raise RuntimeError("pq-anchored-cost-rs ABI version differs")
-    signatures = {"fit_shape": [_S, _P, _P, _P, _S, _S, _P, _S, _P, _P, _P],
-                  "dex": [_S, *[_P] * 4], "extrapolate": [_S, *[_P] * 5]}
+    signatures = {"fit_shape": [_S, _P, _P, _P, _S, _S, _P, _S, _P, _P, _P], "dex": [_S, *[_P] * 4]}
     for name, argtypes in signatures.items():
         fn = getattr(lib, f"pqac_{name}")
         fn.restype, fn.argtypes = ctypes.c_int32, argtypes
@@ -96,12 +95,3 @@ def dex(lib, aura, weight):
     calls["dex"] += 1
     return list(diff), stats[0], stats[1]
 
-
-def extrapolate(lib, numerators, denominators, anchors):
-    """``(ratios, values)`` or None for flat per-candidate arrays."""
-    n, d, a = _doubles(numerators), _doubles(denominators), _doubles(anchors)
-    ratios, values = array("d", bytes(8 * len(n))), array("d", bytes(8 * len(n)))
-    if lib.pqac_extrapolate(len(n), _addr(n), _addr(d), _addr(a), _addr(ratios), _addr(values)):
-        return None
-    calls["extrapolate"] += 1
-    return list(ratios), list(values)

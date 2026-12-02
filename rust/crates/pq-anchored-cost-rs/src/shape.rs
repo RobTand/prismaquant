@@ -252,28 +252,3 @@ pub fn dex(aura: &[f64], weight: &[f64]) -> Result<(Vec<f64>, f64, f64), Refusal
     }
     Ok((diff, rms, worst))
 }
-
-/// Anchor-times-ratio pricing for one flat run of candidates; the first invalid cell refuses.
-pub fn extrapolate(
-    num: &[f64],
-    den: &[f64],
-    anchor: &[f64],
-) -> Result<(Vec<f64>, Vec<f64>), Refusal> {
-    if num.len() != den.len() || num.len() != anchor.len() {
-        return Err(Refusal::Args);
-    }
-    let (mut ratios, mut values) = (Vec::with_capacity(num.len()), Vec::with_capacity(num.len()));
-    for ((n, d), a) in num.iter().zip(den).zip(anchor) {
-        if *n <= 0.0 || *d <= 0.0 {
-            return Err(Refusal::Arithmetic);
-        }
-        let ratio = n / d;
-        let value = a * ratio;
-        if !value.is_finite() || value < 0.0 {
-            return Err(Refusal::Arithmetic);
-        }
-        ratios.push(ratio);
-        values.push(value);
-    }
-    Ok((ratios, values))
-}

@@ -1009,52 +1009,6 @@ def _dex_differences(
     )
 
 
-def _extrapolate_python(
-    items: Sequence[tuple[ShapeFit, AnchorScalar, Sequence[CandidateSpec]]],
-) -> list[tuple[float, float]]:
-    cells: list[tuple[float, float]] = []
-    for fit, anchor, candidates in items:
-        for candidate in candidates:
-            ratio = fit.ratio(candidate.format_name, anchor.format_name)
-            value = anchor.predicted_dloss * ratio
-            if not math.isfinite(value) or value < 0.0:
-                raise AnchoredCostError("extrapolated AURA is invalid")
-            cells.append((ratio, value))
-    return cells
-
-
-def _extrapolate(
-    items: Sequence[tuple[ShapeFit, AnchorScalar, Sequence[CandidateSpec]]],
-) -> list[tuple[float, float]]:
-    """Anchor level times within-segment ratio, per candidate, in plan order."""
-    lib = anchored_cost_rs.engine()
-    if lib is not None:
-        numerators: list[float] = []
-        denominators: list[float] = []
-        anchor_levels: list[float] = []
-        try:
-            for fit, anchor, candidates in items:
-                base = fit.g_by_format[anchor.format_name]
-                for candidate in candidates:
-                    numerators.append(fit.g_by_format[candidate.format_name])
-                    denominators.append(base)
-                    anchor_levels.append(anchor.predicted_dloss)
-        except KeyError:
-            pass  # the reference names the missing format
-        else:
-            if not numerators:
-                return []
-            fast = anchored_cost_rs.extrapolate(
-                lib, numerators, denominators, anchor_levels,
-            )
-            if fast is not None:
-                return list(zip(*fast))
-    cells = _extrapolate_python(items)
-    if lib is not None:
-        raise _engine_disagreement("extrapolation")
-    return cells
-
-
 def _fit_currency(
     observations: Sequence[ShapeObservation],
     candidates: Sequence[CandidateSpec],
@@ -1238,18 +1192,6 @@ def lower_convex_hull(
     )
 
 
-def _extrapolation_items(
-    plan: Sequence[tuple[UnitSpec, Sequence[tuple[
-        SegmentKey, tuple[CandidateSpec, ...], AnchorScalar, ShapeFit,
-    ]]]],
-) -> list[tuple[ShapeFit, AnchorScalar, tuple[CandidateSpec, ...]]]:
-    return [
-        (fit, anchor, candidates)
-        for _unit, segments in plan
-        for _segment, candidates, anchor, fit in segments
-    ]
-
-
 def price_anchored_candidates(
     units: Sequence[UnitSpec],
     plugin: AnchoredFormatPlugin,
@@ -1262,61 +1204,45 @@ def price_anchored_candidates(
         _plugin_provenance(plugin)["arm_identity"],
         where="anchored pricing production arm",
     )
-    # Pass 1 checks every unit/segment in reference order; pass 2 prices all of
-    # their candidates in one engine call.
-    plan: list[tuple[UnitSpec, list[tuple[
-        SegmentKey, tuple[CandidateSpec, ...], AnchorScalar, ShapeFit,
-    ]]]] = []
-    try:
-        for unit in sorted(units, key=lambda item: item.qname):
-            segments: list[tuple[
-                SegmentKey, tuple[CandidateSpec, ...], AnchorScalar, ShapeFit,
-            ]] = []
-            plan.append((unit, segments))
-            for segment, candidates in sorted(candidates_by_segment(unit, plugin).items()):
-                anchor = anchors.get((unit.qname, segment))
-                if anchor is None or anchor.segment != segment:
-                    raise AnchoredCostError(
-                        f"{unit.qname}/{segment.stamp}: no same-segment real anchor"
-                    )
-                expected_request = RenderRequest(
-                    unit.qname, segment, anchor.format_name, "anchor",
-                )
-                if (
-                    anchor.qname != unit.qname
-                    or anchor.receipt.request != expected_request
-                    or anchor.receipt.arm_identity_sha256 != plugin_arm_sha
-                ):
-                    raise AnchoredCostError(
-                        "anchor receipt qname/request/production arm differs"
-                    )
-                legal = {candidate.format_name for candidate in candidates}
-                if anchor.format_name not in legal:
-                    raise AnchoredCostError("anchor lies across equivalence boundary")
-                fit = fits.get(segment)
-                if fit is None or fit.segment != segment:
-                    raise AnchoredCostError("fit lies across equivalence boundary")
-                if (
-                    fit.shape_fit_currency != AURA_CURRENCY
-                    or fit.arm_identity_sha256 != plugin_arm_sha
-                    or fit.payload_identity_sha256
-                    != anchor.receipt.payload_identity_sha256
-                ):
-                    raise AnchoredCostError(
-                        "fit and anchor do not share one AURA render identity"
-                    )
-                segments.append((segment, candidates, anchor, fit))
-    except Exception:
-        # A single pass raises an earlier cell's invalid extrapolation before
-        # this later refusal; price the checked prefix first to keep that order.
-        _extrapolate(_extrapolation_items(plan))
-        raise
-    cells = iter(_extrapolate(_extrapolation_items(plan)))
-    for unit, segments in plan:
+    for unit in sorted(units, key=lambda item: item.qname):
         priced: list[PricedCell] = []
-        for segment, candidates, anchor, fit in segments:
+        for segment, candidates in sorted(candidates_by_segment(unit, plugin).items()):
+            anchor = anchors.get((unit.qname, segment))
+            if anchor is None or anchor.segment != segment:
+                raise AnchoredCostError(
+                    f"{unit.qname}/{segment.stamp}: no same-segment real anchor"
+                )
+            expected_request = RenderRequest(
+                unit.qname, segment, anchor.format_name, "anchor",
+            )
+            if (
+                anchor.qname != unit.qname
+                or anchor.receipt.request != expected_request
+                or anchor.receipt.arm_identity_sha256 != plugin_arm_sha
+            ):
+                raise AnchoredCostError(
+                    "anchor receipt qname/request/production arm differs"
+                )
+            legal = {candidate.format_name for candidate in candidates}
+            if anchor.format_name not in legal:
+                raise AnchoredCostError("anchor lies across equivalence boundary")
+            fit = fits.get(segment)
+            if fit is None or fit.segment != segment:
+                raise AnchoredCostError("fit lies across equivalence boundary")
+            if (
+                fit.shape_fit_currency != AURA_CURRENCY
+                or fit.arm_identity_sha256 != plugin_arm_sha
+                or fit.payload_identity_sha256
+                != anchor.receipt.payload_identity_sha256
+            ):
+                raise AnchoredCostError(
+                    "fit and anchor do not share one AURA render identity"
+                )
             for candidate in candidates:
-                ratio, value = next(cells)
+                ratio = fit.ratio(candidate.format_name, anchor.format_name)
+                value = anchor.predicted_dloss * ratio
+                if not math.isfinite(value) or value < 0.0:
+                    raise AnchoredCostError("extrapolated AURA is invalid")
                 priced.append(PricedCell(
                     unit.qname,
                     candidate,

@@ -3,7 +3,7 @@ name = "pq-anchored-cost-rs"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Anchored AURA cost fit and extrapolation kernels for prismaquant.anchored_cost"
+description = "Anchored AURA cost shape-fit and residual kernels for prismaquant.anchored_cost"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

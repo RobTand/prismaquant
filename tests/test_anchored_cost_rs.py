@@ -4,19 +4,17 @@ Kernel tests need the built library: set ``PQ_ANCHORED_COST_RS_LIB`` and its SHA
 """
 from __future__ import annotations
 
-from dataclasses import replace
 import math
 import os
 import random
 import struct
-from types import SimpleNamespace
 
 import pytest
 
-from prismaquant import anchored_cost, anchored_cost_rs as rs
+from prismaquant import anchored_cost_rs as rs
 from prismaquant.anchored_cost import (
-    AnchoredCostError, RenderRequest, ScalarRenderResult, SegmentKey, ShapeFit, ShapeObservation,
-    anchors_from_results, fit_segment_shape, plan_anchor_requests, price_anchored_candidates,
+    RenderRequest, ScalarRenderResult, ShapeObservation, anchors_from_results, fit_segment_shape,
+    plan_anchor_requests, price_anchored_candidates,
 )
 from prismaquant.anchored_shape import AnchoredShapeError, LogShapeObservation, fit_centered_log_shape
 from test_anchored_cost import (
@@ -135,31 +133,8 @@ def test_dex_kernel_matches_the_reference_diagnostic(lib):
     print(f"dex parity: {CASES} cases, {accepted} bit-identical, {CASES - accepted} refused together")
 
 
-@needs_lib
-def test_extrapolate_kernel_matches_the_reference_loop(lib):
-    rng, accepted, before = random.Random(5649), 0, rs.calls["extrapolate"]
-    segment = SegmentKey("f", "r", "e")
-    for _ in range(CASES):
-        names = [f"c{i}" for i in range(rng.randint(1, 5))]
-        g = dict(zip(names, _floats(rng, len(names))))
-        anchor = SimpleNamespace(format_name=rng.choice(names), predicted_dloss=_floats(rng, 1)[0])
-        fit = ShapeFit(segment, g, names[0], (1.0,), 1, 1, 1, 2, "a" * 64, "b" * 64, "c" * 64)
-        candidates = [SimpleNamespace(format_name=name) for name in names]
-        fast = rs.extrapolate(lib, [g[n] for n in names], [g[anchor.format_name]] * len(names),
-                              [anchor.predicted_dloss] * len(names))
-        try:
-            cells = anchored_cost._extrapolate_python([(fit, anchor, candidates)])
-        except AnchoredCostError:
-            assert fast is None
-            continue
-        accepted += 1
-        assert fast is not None and _bits(*fast[0], *fast[1]) == _bits(*(r for r, _ in cells), *(v for _, v in cells))
-    assert rs.calls["extrapolate"] - before == accepted > CASES // 10
-    print(f"extrapolate parity: {CASES} cases, {accepted} bit-identical, {CASES - accepted} refused together")
-
-
 @pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_lib)])
-def test_public_api_agrees_across_engines_and_keeps_refusal_order(monkeypatch, engine):
+def test_public_api_agrees_across_engines(monkeypatch, engine):
     units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
     requests = plan_anchor_requests(units, plugin)
     anchors = anchors_from_results(requests, _render_receipts(requests, plugin))
@@ -170,15 +145,7 @@ def test_public_api_agrees_across_engines_and_keeps_refusal_order(monkeypatch, e
     fits = _fits(units, plugin)
     assert (fits, price_anchored_candidates(units, plugin, anchors, fits)) == expected
     assert (rs.calls != before) == (engine == "rust")
-    segment = next(iter(fits))
-    broken = {**fits, segment: replace(fits[segment], g_by_format={**fits[segment].g_by_format, "A1": 0.0})}
-    unanchored = {key: value for key, value in anchors.items() if key[0] != "unit.1"}
-    # An earlier unit's invalid extrapolation outranks a later unit's missing anchor...
-    with pytest.raises(AnchoredCostError, match="not strictly positive"):
-        price_anchored_candidates(units, plugin, unanchored, broken)
-    # ...and a missing earlier anchor outranks nothing later.
-    with pytest.raises(AnchoredCostError, match="no same-segment real anchor"):
-        price_anchored_candidates(units, plugin, {k: v for k, v in anchors.items() if k[0] != "unit.0"}, broken)
+
 
 
 @pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_lib)])

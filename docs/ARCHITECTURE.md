@@ -24278,6 +24278,18 @@ ordinary single-basis families can declare one trivial class, while a future pla
 declare a different partition without changing the mechanism. This turns the learned/lattice
 seam defect from a campaign convention into a checked plugin contract.
 
+As of: 2026-12-02, opt-in Rust engine, PQ #5647.
+Source: `rust/crates/pq-anchored-cost-rs`, `prismaquant/anchored_cost_rs.py` and
+`prismaquant/anchored_cost.py` (`_fit_shape`, `_dex_differences`). The crate holds the
+centered log-shape fit (with `rank_and_solve`) and the weight-MSE residual diagnostic. It ports
+`math.fsum` and calls the C library's `log10`, so every result matches the Python reference bit for bit.
+Receipts, hashing, plugin calls, validation and pricing stay in Python. Set `PQ_ANCHORED_COST_RS_LIB` and its
+`PQ_ANCHORED_COST_RS_SHA256` to select Rust (`PQ_ANCHORED_COST_ENGINE` is `auto`, `python` or `rust`; `rust`
+refuses when the library is missing). The default is Python. The Rust kernels never word an error: when one
+refuses, Python re-runs its reference, which raises the native error; a refusal the reference accepts raises
+`AnchoredCostError`. The Rust price path was measured slower than Python and is not wired. See the
+[parity and benchmark report](measurements/2026-12-02-pq-anchored-cost-rs-benchmark.md).
+
 `prismaquant.dsv4_aura_cb_reprice`, launched by the frozen
 `tools/run_aura_cb_reprice.sh`, is the acceptance driver wiring the DSv4 profile, the CB mapping plugin,
 and the **112.690 GB exact-byte budget** into that mechanism. It remains a one-shot campaign

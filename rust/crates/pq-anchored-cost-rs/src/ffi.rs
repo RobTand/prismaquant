@@ -112,27 +112,3 @@ pub unsafe extern "C" fn pqac_dex(
         copy(out_stats, &[rms, worst])
     })
 }
-
-/// Price `n` candidates as `anchor * (num / den)`; the first invalid cell refuses the whole run.
-///
-/// # Safety
-/// Every pointer must address the stated number of elements of its type.
-#[no_mangle]
-pub unsafe extern "C" fn pqac_extrapolate(
-    n: usize,
-    num: *const f64,
-    den: *const f64,
-    anchor: *const f64,
-    out_ratio: *mut f64,
-    out_value: *mut f64,
-) -> i32 {
-    status(|| {
-        // SAFETY: forwarded caller contract.
-        let (num, den, anchor) = unsafe { (input(num, n)?, input(den, n)?, input(anchor, n)?) };
-        let (ratios, values) = shape::extrapolate(num, den, anchor)?;
-        // SAFETY: forwarded caller contract.
-        let (out_ratio, out_value) = unsafe { (output(out_ratio, n)?, output(out_value, n)?) };
-        copy(out_ratio, &ratios)?;
-        copy(out_value, &values)
-    })
-}
