@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["crates/pact-solve-rs"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.88"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[workspace.dependencies]
+anyhow = "=1.0.104"
+indexmap = "=2.14.2"
+num = "=0.4.3"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["arbitrary_precision"] }
+smallvec = { version = "=1.16.4", features = ["serde"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+overflow-checks = true

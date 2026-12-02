@@ -1,0 +1,219 @@
+#![forbid(unsafe_code)]
+mod bounds;
+mod integer;
+mod model;
+mod skyline;
+
+use anyhow::{Result, ensure};
+use bounds::Bounds;
+use indexmap::IndexMap;
+use integer::{Values, ZERO, plus, zeros};
+use model::{Budget, Counters, Fold, Goal, Mask, Point, Request, maxima};
+use num::Zero;
+use serde::Serialize;
+use skyline::{Row, skyline};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+#[derive(Serialize)]
+struct Reply {
+    schema: &'static str,
+    status: &'static str,
+    first_refusal: Option<String>,
+    counters: Counters,
+    points: Vec<Point>,
+}
+
+fn search(req: &Request, b: &mut Budget) -> Result<Vec<Point>> {
+    ensure!(
+        b.stats.tuple_extensions <= b.limits.max_transitions,
+        "max_transitions during block menu construction"
+    );
+    b.retain(1, 0)?;
+    let start = Instant::now();
+    let f = Fold::new(req, b)?;
+    let folded = Instant::now();
+    let optimum = req.goal == Goal::Optimum;
+    let mut bounds = Bounds::new(&f, optimum && req.limits.use_lagrangian);
+    let priced = Instant::now();
+    let mut skyline_time = Duration::ZERO;
+    let n = f.menus.len();
+    let seed = Row {
+        sums: f.seed.clone(),
+        code: Zero::zero(),
+        peaks: zeros(2 * req.placement.fixed.len()),
+    };
+    let mut front = IndexMap::from([((f.fixed.clone(), 0usize), vec![seed])]);
+    for (i, menu) in f.menus.iter().enumerate() {
+        let mut candidates: IndexMap<(Mask, usize), Vec<Row>> = IndexMap::new();
+        for ((ids, exit), rows) in front {
+            let moves: Vec<_> = menu
+                .iter()
+                .enumerate()
+                .map(|(k, o)| ((&ids | &o.needs, o.exit), f.sums(&ids, i, exit, k)))
+                .collect();
+            let mut slots = vec![None; menu.len()];
+            for old in rows {
+                for (k, (o, (key, sums))) in menu.iter().zip(&moves).enumerate() {
+                    b.extend(i, false)?;
+                    let sums = plus(&old.sums, sums);
+                    let peaks: Values = old
+                        .peaks
+                        .iter()
+                        .zip(&o.peaks)
+                        .map(|(x, y)| x.max(y).clone())
+                        .collect();
+                    if !bounds.fits(&sums, &peaks, i + 1) {
+                        continue;
+                    }
+                    if bounds.loses(&sums, i + 1, o.exit) {
+                        b.stats.pruned_by_bound += 1;
+                        continue;
+                    }
+                    if optimum
+                        && i + 1 == n
+                        && bounds
+                            .incumbent
+                            .as_ref()
+                            .is_none_or(|v| &sums[0] + &f.offset[0] < *v)
+                    {
+                        let v = f.terminal(&sums, &peaks, &key.0, o.exit);
+                        if f.gaps(&v).iter().all(|z| z <= &ZERO) {
+                            bounds.incumbent = Some(v[0].clone());
+                        }
+                    }
+                    let slot = *slots[k].get_or_insert_with(|| {
+                        let e = candidates.entry(key.clone());
+                        let index = e.index();
+                        e.or_default();
+                        index
+                    });
+                    candidates[slot].push(Row {
+                        sums,
+                        peaks,
+                        code: &old.code + &o.code,
+                    });
+                }
+            }
+        }
+        front = IndexMap::new();
+        let mut kept = 0;
+        let t = Instant::now();
+        for (key, rows) in candidates {
+            let axes = if optimum {
+                bounds.active(maxima(rows.iter().map(|r| &r.sums)), &key.0, i + 1)
+            } else {
+                (1..f.offset.len()).collect()
+            };
+            let rows = skyline(rows, axes, b, i)?;
+            kept += rows.len();
+            b.retain(kept.min(req.limits.max_states.saturating_add(1)), i)?;
+            front.insert(key, rows);
+        }
+        skyline_time += t.elapsed();
+        if front.is_empty() {
+            break;
+        }
+    }
+    let mut terminal = Vec::new();
+    for ((ids, exit), rows) in front {
+        for r in rows {
+            let v = f.terminal(&r.sums, &r.peaks, &ids, exit);
+            if f.gaps(&v).iter().all(|z| z <= &ZERO) {
+                terminal.push(Row {
+                    sums: v,
+                    code: r.code,
+                    peaks: Values::new(),
+                });
+            }
+        }
+    }
+    let winners = if optimum {
+        terminal.into_iter().min().into_iter().collect()
+    } else {
+        let ranks = req.placement.fixed.len();
+        let mut axes: Vec<_> = (1..3 + ranks).collect();
+        for j in 3..3 + ranks {
+            if terminal.first().is_some_and(|first| {
+                let delta = &first.sums[j + ranks] - &first.sums[j];
+                terminal
+                    .iter()
+                    .any(|r| &r.sums[j + ranks] - &r.sums[j] != delta)
+            }) {
+                axes.push(j + ranks);
+            }
+        }
+        skyline(terminal, axes, b, n)?
+    };
+    let mut points = Vec::new();
+    for r in winners {
+        let p = f.price(&f.indices(r.code));
+        ensure!(
+            p.vector == r.sums,
+            "folded terminal disagrees with original signed prices"
+        );
+        points.push(p);
+    }
+    if std::env::var_os("PACT_SOLVE_RS_PROFILE").is_some() {
+        eprintln!(
+            "pact-solve-rs fold={:?} bounds_incumbent={:?} search={:?} skyline_within_search={:?}",
+            folded - start,
+            priced - folded,
+            priced.elapsed(),
+            skyline_time
+        );
+    }
+    Ok(points)
+}
+fn run() -> Result<()> {
+    let req: Request = serde_json::from_reader(io::stdin().lock())?;
+    req.validate()?;
+    let mut budget = Budget {
+        limits: &req.limits,
+        stats: Counters {
+            tuple_extensions: req.tuple_extensions,
+            ..Default::default()
+        },
+    };
+    let (status, first_refusal, points) = match search(&req, &mut budget) {
+        Ok(p) => (
+            if p.is_empty() {
+                "infeasible"
+            } else {
+                "complete"
+            },
+            None,
+            p,
+        ),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.starts_with("max_") {
+                "search_limit"
+            } else if msg.starts_with("missing checkpoint price") {
+                "coverage_error"
+            } else {
+                return Err(e);
+            };
+            (status, Some(msg), vec![])
+        }
+    };
+    serde_json::to_writer(
+        io::stdout().lock(),
+        &Reply {
+            schema: "prismaquant.pact_solve.result.v1",
+            status,
+            first_refusal,
+            counters: budget.stats,
+            points,
+        },
+    )?;
+    Ok(())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("pact-solve-rs: {e:#}");
+        std::process::exit(2);
+    }
+}
