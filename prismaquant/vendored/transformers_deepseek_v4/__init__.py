@@ -11,17 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import TYPE_CHECKING
+import sys
 
 from ...utils import _LazyModule
 from ...utils.import_utils import define_import_structure
 
-
-if TYPE_CHECKING:
-    from .configuration_deepseek_v4 import *
-    from .modeling_deepseek_v4 import *
-else:
-    import sys
-
-    _file = globals()["__file__"]
-    sys.modules[__name__] = _LazyModule(__name__, _file, define_import_structure(_file), module_spec=__spec__)
+_file = globals()["__file__"]
+sys.modules[__name__] = _LazyModule(__name__, _file, define_import_structure(_file), module_spec=__spec__)
