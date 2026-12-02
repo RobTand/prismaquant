@@ -87,14 +87,14 @@ def mutate(rng, good):
     value = copy.deepcopy(good)
     for _ in range(rng.choice((0, 1, 1, 2))):
         field = rng.choice(list(good) + ["extra"])
-        samples = value["samples_ms"]
+        samples = value.get("samples_ms", [])
         choice = rng.randrange(14)
         if choice in (2, 3) and not (isinstance(samples, list) and samples):
             continue
         if choice == 0:
             value["method"] = rng.choice(("cuda_events", "gpu_profiler", "wall", "", 7, None))
         elif choice == 1:
-            value["samples_ms"] = samples[:rng.randint(0, 4)]
+            value["samples_ms"] = list(samples)[:rng.randint(0, 4)] if isinstance(samples, (list, tuple)) else []
         elif choice in (2, 3):
             samples[rng.randrange(len(samples))] = rng.choice(
                 (0, 0.0, -0.0, -1.5, 5, 2**53, 2**53 + 1, 2**60, 10**400, True, False, None, "1.0", [1.0], 1e308, 5e-324))
@@ -111,7 +111,7 @@ def mutate(rng, good):
             value["extra"] = 1
         elif choice == 9:
             value[field if field != "extra" else "extra2"] = rng.choice((None, 1, [], {}))
-        elif choice == 10:
+        elif choice == 10 and isinstance(samples, list):
             value["samples_ms"] = tuple(samples)
         else:
             continue
