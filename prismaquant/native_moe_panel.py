@@ -1534,7 +1534,7 @@ def freeze_moe_panel(inputs, preflight, cost_rows, *, cost_sha256,
         raise ValueError("native MoE runtime binding must cover exactly all declared members")
     first = rows[members[0]["unit"]]
     probe, request = first["probe_identity"], inputs["probe_request"]
-    from .native_execution_binding import require_reference_quantizer
+    from .native_execution_contract import require_reference_quantizer
     reference_quantizer = require_reference_quantizer(inputs, members[0]["activation"], probe)
     if (source_execution_qualification_path is None) != (source_execution_qualification_sha256 is None):
         raise ValueError("source execution qualification requires paired file and digest")
@@ -1690,7 +1690,7 @@ def consume_moe_receipt(path, *, expected_sha256, expected_panel, memory_trace_p
     _equal(bytes_sha256hex(raw), _sha(expected_sha256, "receipt"), "receipt file")
     receipt = json.loads(raw)
     if receipt.get("schema") == "prismaquant.native_moe_late_binding.v1":
-        from .native_panel_kind import resolve_execution_binding
+        from .native_panel_binding import resolve_execution_binding
         receipt = resolve_execution_binding(receipt, expected_panel)
     if (receipt.get("schema") != "tessera.native_moe_operator_receipt.v1"
             or receipt.get("status") != "timing_admissible"):

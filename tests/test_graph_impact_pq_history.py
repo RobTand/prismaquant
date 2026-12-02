@@ -150,6 +150,27 @@ def test_main_cache_primer_keeps_dirty_head_inputs(repo, monkeypatch, cache_flag
     assert base['reach']['tests/test_a.py'] == ['prismaquant/__init__.py', 'prismaquant/owner.py']
 
 
+def test_checkout_cache_checks_actual_generated_bytes_and_both_source_inventories(repo, tmp_path, monkeypatch, cache_flags):
+    monkeypatch.setenv('GRAPH_IMPACT_CACHE', str(tmp_path / 'cache'))
+    _, outputs = pq.checkout_snapshot(repo)
+    for name, text in outputs.items():
+        put(repo, name, text)
+    git(repo, 'add', *outputs)
+    before, expected = pq.checkout_snapshot(repo)
+    with monkeypatch.context() as patches:
+        patches.setattr(pq.build, 'generated_outputs', lambda *args: pytest.fail('rebuilt warm outputs'))
+        assert pq.checkout_snapshot(repo) == (before, expected)
+        build = repo / 'BUILD.bazel'
+        build.write_bytes(build.read_bytes().replace(b'\n', b'\r\n'))
+        with pytest.raises(SystemExit, match='stale: BUILD.bazel'):
+            pq.build.write_generated(repo, check=True, outputs=pq.checkout_snapshot(repo)[1])
+    put(repo, 'tools/untracked.py', 'import hashlib\nVALUE = hashlib.sha256(b"x")\n')
+    after, _ = pq.checkout_snapshot(repo)
+    assert after['duplication']['primitive_digest_sites'] == ['hashlib:tools/untracked.py::<module>']
+    put(repo, 'tests/test_a.py', 'def test_empty(): pass\n')
+    assert pq.checkout_snapshot(repo)[0]['reach']['tests/test_a.py'] == []
+
+
 def test_warm_cache_preserves_surrogate_code_points(repo, monkeypatch, cache_flags):
     source = 'tests/test_a.py'
     target = 'tests/test_\U0001f600.py'

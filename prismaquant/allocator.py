@@ -4380,7 +4380,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
 
         def _pact_baseline() -> tuple[dict, dict]:
             """Resolve the complete comparison assignment to unique priced DP choices."""
-            from .prefill_frontier import load_pact_baseline
+            from .pact_baseline import load_pact_baseline
 
             expanded, binding = load_pact_baseline(
                 Path(args.pact_baseline_assignment), args.pact_baseline_sha256,

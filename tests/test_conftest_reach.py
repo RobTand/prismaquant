@@ -131,7 +131,7 @@ import sys
 POLICY = "prismaquant.staged_tier_policy"
 SERVED = "prismaquant.nvfp4_activation_contract"
 REGISTRY = "prismaquant.model_profiles.registry"
-VENDORED = "prismaquant.vendored"
+VENDORED = "prismaquant.vendored.registration"
 PRISTINE = {}
 
 
@@ -139,7 +139,7 @@ def test_a_leaks_state_into_modules_it_loads_itself():
     assert not [name for name in (POLICY, SERVED, REGISTRY, VENDORED) if name in sys.modules]
     from prismaquant import nvfp4_activation_contract as served
     from prismaquant import staged_tier_policy as policy
-    import prismaquant.vendored as vendored
+    import prismaquant.vendored.registration as vendored
     from prismaquant.model_profiles import registry
 
     PRISTINE.update(registered=list(registry._REGISTERED),
@@ -159,7 +159,7 @@ def test_a_leaks_state_into_modules_it_loads_itself():
 def test_b_starts_clean():
     from prismaquant import nvfp4_activation_contract as served
     from prismaquant import staged_tier_policy as policy
-    import prismaquant.vendored as vendored
+    import prismaquant.vendored.registration as vendored
     from prismaquant.model_profiles import registry
 
     assert policy._ACTIVE is None and policy._OWNER is None and policy._STACK == []

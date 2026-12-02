@@ -7,6 +7,7 @@ previous metric's meaning while the full Bazel graph adds reach, U and SCCs.
 from __future__ import annotations
 
 import ast
+from collections import deque
 import importlib.util
 import json
 import math
@@ -147,10 +148,35 @@ def named_files(source: str) -> set[str]:
     return set(PY_LITERAL.findall(source))
 
 
+def lexical_facts(path, source):
+    return imported_names(source, path), named_files(source)
+
+
+def propagate_masks(masks, edges):
+    """Propagate source bits only to importers whose dependencies changed."""
+    reverse = {}
+    for path, targets in edges.items():
+        for target in targets:
+            reverse.setdefault(target, set()).add(path)
+    pending, queued = deque(masks), set(masks)
+    while pending:
+        path = pending.popleft()
+        queued.remove(path)
+        mask = masks[path]
+        for target in edges[path]:
+            mask |= masks.get(target, 0)
+        if mask != masks[path]:
+            masks[path] = mask
+            for parent in reverse.get(path, set()) - queued:
+                pending.append(parent)
+                queued.add(parent)
+    return masks
+
+
 class ImportGraph:
     """Module edges, and the files each module names as leaves, for one tree."""
 
-    def __init__(self, root: Path, evidence: str = 'imports'):
+    def __init__(self, root: Path, evidence: str = 'imports', *, cache=None):
         if evidence not in {'imports', 'gate'}:
             raise ValueError('evidence must be imports or gate')
         self.root, self.evidence = Path(root), evidence
@@ -165,11 +191,14 @@ class ImportGraph:
             self.by_name.setdefault(PurePosixPath(path).name, set()).add(path)
         self.edges: dict[str, set[str]] = {}
         self.leaves: dict[str, set[str]] = {}
+        cache = cache or build_files.SourceCache(None)
         for path in self.files:
-            source = (self.root / path).read_text(encoding='utf-8', errors='replace')
             if evidence == 'imports':
-                self.edges[path], self.leaves[path] = self._import_evidence(source, path)
+                names, files = cache.read(
+                    'legacy-imports', self.root, path, lexical_facts, encoding='utf-8', errors='replace')
+                self.edges[path], self.leaves[path] = self._import_evidence(names, files, path)
             else:
+                source = (self.root / path).read_text(encoding='utf-8', errors='replace')
                 self.edges[path], self.leaves[path] = self._gate_evidence(source, path)
 
     def resolve(self, name: str) -> set[str]:
@@ -184,9 +213,9 @@ class ImportGraph:
         return {path for path in self.by_name.get(tail.name, ())
                 if path == literal or path.endswith('/' + literal.lstrip('./'))}
 
-    def _import_evidence(self, source: str, path: str) -> tuple[set[str], set[str]]:
-        edges = set().union(*(self.resolve(name) for name in imported_names(source, path)))
-        named = set().union(*(self._suffix_matches(literal) for literal in named_files(source)))
+    def _import_evidence(self, names, files, path: str) -> tuple[set[str], set[str]]:
+        edges = set().union(*(self.resolve(name) for name in names))
+        named = set().union(*(self._suffix_matches(literal) for literal in files))
         edges |= {file for file in named if is_source(file)}
         return edges - {path}, named - edges - {path}
 
@@ -218,24 +247,13 @@ class ImportGraph:
     def source_closures(self) -> tuple[list[str], dict[str, int]]:
         """Each module's transitive source dependencies, as a bit mask over source modules.
 
-        A fixed point over the edges: cycles need no special case, and a
-        leaf contributes its own bit without its imports.
+        A leaf contributes its own bit without its imports.
         """
         sources = [path for path in self.files if is_source(path)]
         bit = {path: 1 << index for index, path in enumerate(sources)}
         own = {path: bit.get(path, 0) | sum(bit.get(leaf, 0) for leaf in self.leaves[path])
                for path in self.files}
-        masks = dict(own)
-        changed = True
-        while changed:
-            changed = False
-            for path in self.files:
-                mask = own[path]
-                for target in self.edges[path]:
-                    mask |= masks[target]
-                if mask != masks[path]:
-                    masks[path], changed = mask, True
-        return sources, masks
+        return sources, propagate_masks(own, self.edges)
 
 
 def gate_population(root: Path) -> list[str]:
@@ -253,9 +271,9 @@ def nearest_rank(values: list[float], fraction: float) -> float:
     return ordered[max(0, math.ceil(fraction * len(ordered)) - 1)] if ordered else 0.0
 
 
-def measure_fanout(root: Path = ROOT, evidence: str = 'imports', population: list[str] | None = None) -> dict:
+def measure_fanout(root: Path = ROOT, evidence: str = 'imports', population: list[str] | None = None, *, cache=None) -> dict:
     """The fan-out of every source module over the gate population, and its summary."""
-    graph = ImportGraph(root, evidence)
+    graph = ImportGraph(root, evidence, cache=cache)
     population = gate_population(root) if population is None else population
     sources, masks = graph.source_closures()
     dependents = dict.fromkeys(sources, 0)

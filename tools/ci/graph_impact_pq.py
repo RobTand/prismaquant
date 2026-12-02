@@ -11,11 +11,9 @@ original evidence, so migrating to the fuller generator cannot erase a gain.
 from __future__ import annotations
 
 import argparse
-from collections import deque
 import io
 import json
 import locale
-import marshal
 import os
 from pathlib import Path
 import pickle
@@ -30,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:] = [entry for entry in sys.path if Path(entry).resolve() != ROOT]
 sys.path.append(str(ROOT))
 
-from prismaquant.digests import bytes_sha256hex, file_sha256hex
+from prismaquant.digests import bytes_sha256hex, file_sha256hex, length_framed_bytes_sha256
 from tools import duplication_inventory
 from tools.bazel import build_files as build
 from tools.ci import graph_impact as core
@@ -75,22 +73,7 @@ def load_snapshot(root, *, files=None, population=None, source_roots=SOURCE_ROOT
     # interface projected onto source files, with no separate evidence rules.
     masks = {path: bit.get(path, 0) | sum(bit.get(target, 0) for target in graph.data[path])
              for path in evidence.modules}
-    reverse = {}
-    for source, targets in combined.items():
-        for target in targets:
-            reverse.setdefault(target, set()).add(source)
-    pending, queued = deque(evidence.modules), set(evidence.modules)
-    while pending:
-        source = pending.popleft()
-        queued.remove(source)
-        mask = masks[source]
-        for target in combined[source]:
-            mask |= masks.get(target, bit.get(target, 0))
-        if mask != masks[source]:
-            masks[source] = mask
-            for parent in reverse.get(source, set()) - queued:
-                pending.append(parent)
-                queued.add(parent)
+    legacy_fanout.propagate_masks(masks, combined)
     tests = {}
     for test in population:
         mask = 0
@@ -118,7 +101,7 @@ def load_snapshot(root, *, files=None, population=None, source_roots=SOURCE_ROOT
                                      if build.is_test_side(a) and build.is_test(b)),
         'conftest_source_imports': sorted(f'{a} -> {b}' for a, b in edges if build.is_conftest(a) and b in sources)}
     if legacy:
-        old = legacy_fanout.measure_fanout(root, population=population)
+        old = legacy_fanout.measure_fanout(root, population=population, cache=evidence.cache)
         live.update({key: old[key] for key in LEGACY_TOLERANCES})
         # Both evidence sources describe this revision, never a stored list.
         for key in live['edge_groups']:
@@ -143,6 +126,10 @@ def ratchet_digests(root):
 
 
 def check(before, after, baseline_path, allowlist_path, *, changed_tests=(), write_baseline=False):
+    # The core tests membership once per source and test. Its wire format uses lists.
+    for live in (before, after):
+        if live is not None:
+            live['reach'] = {test: frozenset(files) for test, files in live['reach'].items()}
     baseline = numeric_baseline(json.loads(baseline_path.read_text()))
     # A write records each minimum over the base, the head and the prior record.
     kept = record(after, record(before, baseline)) if write_baseline and before is not None else baseline
@@ -276,39 +263,69 @@ def archived_snapshot(root, tree_sha, *, legacy):
         return live
 
 
-def snapshot_at(root, revision, *, legacy=True):
-    tree = git(root, 'rev-parse', revision + '^{tree}')
-    directory = os.environ.get('GRAPH_IMPACT_CACHE') if legacy else None
-    if not directory:
-        return archived_snapshot(root, tree, legacy=legacy)
-    cache = build.SourceCache(directory)
+def snapshot_record(root, cache, identity, collect, validate):
     if cache.directory is None:
-        return archived_snapshot(root, tree, legacy=legacy)
-    attributes = root / git(root, 'rev-parse', '--git-path', 'info/attributes')
-    paths = {__file__, build.__file__, duplication_inventory.__file__}
+        return collect()
+    try:
+        attributes = root / git(root, 'rev-parse', '--git-path', 'info/attributes')
+    except subprocess.CalledProcessError:
+        return collect()
+    paths = {__file__, build.__file__, duplication_inventory.__file__, legacy_fanout.__file__, core.__file__,
+             build.GATE_SELECT.__file__, build.gate_paths.__file__, sys.modules['prismaquant.digests'].__file__}
     paths.update(source for name, module in sys.modules.copy().items()
                  if name.startswith('tools.ci.') and (source := getattr(module, '__file__', None)))
-    analyzers = sorted((str(path), file_sha256hex(path)) for path in {Path(p).resolve() for p in paths})
-    key = json.dumps([SNAPSHOT_SCHEMA, tree, cache.tool_hash, cache.interpreter_hash, analyzers,
+    analyzers = sorted((Path(path).name, file_sha256hex(path)) for path in paths)
+    key = json.dumps([SNAPSHOT_SCHEMA, identity, cache.tool_hash, cache.interpreter_hash, analyzers,
                       file_sha256hex(attributes) if attributes.is_file() else None,
                       sys.platform, platform.machine(), locale.getpreferredencoding(False)]).encode()
     entry = cache.directory / ('snapshot-' + bytes_sha256hex(key))
-    try:
-        header, checksum, payload = entry.read_bytes().split(b'\n', 2)
-        if header == key and checksum == bytes_sha256hex(payload).encode():
-            live = marshal.loads(payload)
-            if isinstance(live, dict) and isinstance(live.get('reach'), dict) and (
-                    {'recorded_baseline', 'recorded_allowlist', 'recorded_inputs'} <= live.keys()):
-                return live
-    except (EOFError, OSError, ValueError, TypeError):
-        pass
-    live = archived_snapshot(root, tree, legacy=legacy)
-    payload = marshal.dumps(live)
-    try:
-        cache.write(entry, b'\n'.join((key, bytes_sha256hex(payload).encode(), payload)))
-    except OSError:
-        pass
-    return live
+    return cache.cached_record(entry, key, collect, validate)
+
+
+def valid_snapshot(live):
+    return (isinstance(live, dict) and isinstance(live.get('reach'), dict)
+            and {'components', 'contents', 'duplication', 'edge_groups', 'edges', 'loc', 'dependents',
+                 'test_packages', 'u_pct', 'loc_u_pct', 'scc_max', 'reach_median', 'reach_p90',
+                 'reach_max', 'test_count', *LEGACY_TOLERANCES} <= live.keys())
+
+
+def snapshot_at(root, revision, *, legacy=True):
+    tree = git(root, 'rev-parse', revision + '^{tree}')
+    cache = build.SourceCache(os.environ.get('GRAPH_IMPACT_CACHE') if legacy else None)
+    return snapshot_record(root, cache, tree, lambda: archived_snapshot(root, tree, legacy=legacy),
+                           lambda live: valid_snapshot(live) and
+                           {'recorded_baseline', 'recorded_allowlist', 'recorded_inputs'} <= live.keys())
+
+
+def checkout_snapshot(root, *, generated=True):
+    files = files_in(root)
+    cache = build.SourceCache(os.environ.get('GRAPH_IMPACT_CACHE'))
+
+    def collect():
+        graph = build.Graph(build.Evidence(root, files, cache=cache))
+        return load_snapshot(root, graph=graph), build.generated_outputs(root, graph) if generated else {}
+
+    if cache.directory is None:
+        return collect()
+    # Git's tree omits untracked Python in the legacy scans and checkout filters
+    # can change tracked bytes. Hash the exact inventories and bytes each reader sees.
+    extra = set(legacy_fanout.python_files(root))
+    for name in (build.PIP_MODULES, 'tools/bazel/test_inputs.bzl', 'tools/ci/gate_durations.json'):
+        if (root / name).is_file():
+            extra.add(name)
+    def frames():
+        yield os.fsencode('\0'.join(files))
+        for name in sorted(set(files) | extra):
+            yield os.fsencode(name)
+            yield (root / name).read_bytes()
+    tree = length_framed_bytes_sha256(frames(), prefix=b'working-checkout')
+    outputs = {str(Path(package) / 'BUILD.bazel') for package in ('', *build.PACKAGES)} | {build.CYCLE_FILE}
+    if not generated:
+        outputs.clear()
+    return snapshot_record(root, cache, ['checkout', tree, generated], collect,
+                           lambda item: isinstance(item, tuple) and len(item) == 2 and valid_snapshot(item[0])
+                           and isinstance(item[1], dict) and item[1].keys() == outputs
+                           and all(isinstance(value, str) for value in item[1].values()))
 
 
 def main(argv=None, *, check_generated=None):
@@ -330,16 +347,15 @@ def main(argv=None, *, check_generated=None):
     # Main CI writes the head with --base HEAD to populate the cache for PRs.
     archived_head = args.head
     if (args.write == 'head' and args.base == 'HEAD' and not args.head and check_generated is None
-            and os.environ.get('GRAPH_IMPACT_CACHE') and not git(args.root, 'status', '--porcelain')):
+            and os.environ.get('GRAPH_IMPACT_CACHE') and not git(args.root, 'status', '--porcelain', '--untracked-files=all')):
         archived_head = base_sha
     snapshots = {'base': lambda: snapshot_at(args.root, base_sha) if base_sha else None,
-                 'head': lambda: snapshot_at(args.root, archived_head) if archived_head else load_snapshot(args.root)}
+                 'head': lambda: snapshot_at(args.root, archived_head) if archived_head else checkout_snapshot(args.root, generated=False)[0]}
     if args.write:  # Two processes build the base and head graphs at the same time.
         if check_generated is not None:
-            graph = build.Graph(build.Evidence(args.root, files_in(args.root)))
-            live = load_snapshot(args.root, graph=graph)
+            live, outputs = checkout_snapshot(args.root)
             try:
-                check_generated(root=args.root, build_check=lambda: build.write_generated(args.root, check=True, graph=graph))
+                check_generated(root=args.root, build_check=lambda: build.write_generated(args.root, check=True, outputs=outputs))
             except RuntimeError as error:
                 sys.exit(str(error))
         else:

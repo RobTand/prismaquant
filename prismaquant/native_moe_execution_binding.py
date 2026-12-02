@@ -3,7 +3,7 @@ import copy
 from .joint_aura import require_native_source_execution
 from prismaquant.joint_aura_rows import joint_identity_sha256
 
-from .native_panel_kind import (
+from .native_panel_binding import (
     MOE_EXECUTION_PANEL_SCHEMA as RAW_PANEL_SCHEMA, member_execution_identity,
 )
 
@@ -14,8 +14,8 @@ from .native_panel_kind import (
 
 def freeze_execution_panel(inputs,preflight,*,source_sha256):
     from . import native_moe_panel as owner
-    from .native_operator_panel import _equal,_sha,operator_route_identity
-    _sha(source_sha256,'source model')
+    from .native_execution_contract import require_panel_match,require_panel_digest,operator_route_identity
+    require_panel_digest(source_sha256,'source model')
     if inputs.get('schema')!=owner.INPUT_SCHEMA or preflight.get('schema')!='tessera.native_moe_preflight.v1':
         raise ValueError('whole MoE execution requires prepared inputs and native preflight')
     if preflight.get('status')!='untimed_preparation':
@@ -23,29 +23,29 @@ def freeze_execution_panel(inputs,preflight,*,source_sha256):
     members=owner._member_roster(inputs['unit'],inputs['members'],inputs['shape'])
     owner._calibration_and_capture(inputs['calibration'],inputs['routing_capture'],
         unit=inputs['unit'],shape=inputs['shape'],routing=inputs['routing'])
-    _equal(inputs['routing_capture_sha256'],joint_identity_sha256(inputs['routing_capture']),'routing capture')
-    from .native_execution_binding import require_reference_quantizer
+    require_panel_match(inputs['routing_capture_sha256'],joint_identity_sha256(inputs['routing_capture']),'routing capture')
+    from .native_execution_contract import require_reference_quantizer
     reference=require_reference_quantizer(inputs,members[0]['activation'])
     operator=preflight['operator']
-    _equal(operator['members'],[owner._native_member_identity(m) for m in members],'native members')
+    require_panel_match(operator['members'],[owner._native_member_identity(m) for m in members],'native members')
     for key in ('shape','routing','profile_role_order','routing_capture_sha256','serving_config_sha256'):
-        _equal(operator[key],inputs[key],'native '+key)
+        require_panel_match(operator[key],inputs[key],'native '+key)
     for key in ('native_tensors','scheme','config'):
-        _equal((operator if key=='config' else preflight)[key+'_sha256'],joint_identity_sha256(operator[key]),key+' digest')
-    _equal(preflight['runtime_sha256'],joint_identity_sha256(preflight['runtime']),'runtime digest')
-    _equal(preflight['runtime']['image'],inputs['runtime_image'],'runtime image')
-    _equal(preflight['runtime']['execution'],inputs['execution'],'runtime execution')
+        require_panel_match((operator if key=='config' else preflight)[key+'_sha256'],joint_identity_sha256(operator[key]),key+' digest')
+    require_panel_match(preflight['runtime_sha256'],joint_identity_sha256(preflight['runtime']),'runtime digest')
+    require_panel_match(preflight['runtime']['image'],inputs['runtime_image'],'runtime image')
+    require_panel_match(preflight['runtime']['execution'],inputs['execution'],'runtime execution')
     owner._workspace_identity(preflight['workspace'])
-    _equal(preflight['workspace_sha256'],joint_identity_sha256(preflight['workspace']),'workspace digest')
+    require_panel_match(preflight['workspace_sha256'],joint_identity_sha256(preflight['workspace']),'workspace digest')
     route=operator['declared_route'];owner.validate_compact_native_route(inputs,route)
     execution=require_native_source_execution(inputs['routing_capture'].get('source_execution'),unit=inputs['unit'])
     phases={}
     for phase in owner.PHASES:
         expected=inputs['phases'][phase]
         owner._transport_identity(expected)
-        _equal(operator['phases'][phase]['transport'],expected['transport'],phase+' transport')
+        require_panel_match(operator['phases'][phase]['transport'],expected['transport'],phase+' transport')
         for key in ('input','topk_ids','topk_weights'):
-            _equal(expected[key],inputs['routing_capture']['phases'][phase][key],phase+' capture '+key)
+            require_panel_match(expected[key],inputs['routing_capture']['phases'][phase][key],phase+' capture '+key)
         phases[phase]={**expected,'expected_route':route}
     binding={'member_formats':{m['unit']:m['format'] for m in members},
         'member_execution_identity_sha256':{m['unit']:joint_identity_sha256(member_execution_identity(m)) for m in members},

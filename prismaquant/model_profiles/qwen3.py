@@ -147,6 +147,6 @@ class Qwen3Profile(ModelProfile):
         # This registration targets only model_type=qwen3.  Calling it while
         # handling qwen3_moe is harmless and leaves the installed MoE class
         # untouched.
-        from ..vendored import register_qwen3
+        from ..vendored.registration import register_qwen3
 
         register_qwen3()

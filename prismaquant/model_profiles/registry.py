@@ -131,7 +131,7 @@ def _refuse_dead_vendored_override(model_type: str) -> None:
     refuses to ship.
     """
     try:
-        from prismaquant.vendored import OVERRIDE_ERRORS
+        from prismaquant.vendored.registration import OVERRIDE_ERRORS
     except Exception:  # noqa: BLE001 - vendored package absent entirely
         return
     detail = OVERRIDE_ERRORS.get(str(model_type))

@@ -27,7 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from prismaquant.digests import DIRECT_ASCII_SPACED_LAX  # noqa: E402
-from tools.pq_profile_artifact import validate_netdata_window  # noqa: E402
+from tools.pq_profile_records import validate_netdata_window  # noqa: E402
 
 REQUIRED_CONTEXTS = {"system.cpu", "system.ram", "system.io",
                      "nvidia_smi.gpu_power_draw"}

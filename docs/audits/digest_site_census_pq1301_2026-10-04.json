@@ -138209,7 +138209,7 @@
   "current_1301": {
     "scope": "This record covers the allocator calls from refresh_2540. The independent #2544 audit remains open.",
     "source_blobs": {
-      "prismaquant/allocator.py": {"git_blob":"06114ef96ca85af3cf195382b368e7e07abed4b0","sha256":"ee04ba5d52de0a7c440bae5b5708391f8cf49603c5900247bda24ab583880411"},
+      "prismaquant/allocator.py": {"git_blob":"2f6314c1f6f484ff91f11adc12663c49279cb5fb","sha256":"78ffc8e36a0c2fcf08d6a5479fd7b28104c28561f250cf2838a7f208b14d5f45"},
       "prismaquant/digests.py": {"git_blob":"1605597e60e82ba7534e8d85ee689e68c6e898df","sha256":"0e75e660ecff36efa5c27426dbe65823ad566b1ee12758cf44a49e317bfd92a7"}
     },
     "location_format": "Each location gives the line and zero-based byte column in prismaquant/allocator.py.",

@@ -44,6 +44,7 @@ import fnmatch
 import json
 from dataclasses import dataclass, field
 from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -622,18 +623,11 @@ def format_family_by_id(family_id: str) -> LaneFormatFamily:
     raise KeyError(f"no lane declares format family {family_id!r}")
 
 
-@lru_cache(maxsize=None)
-def _import_plugin(module_path: str):
-    from importlib import import_module
-
-    return import_module(module_path)
-
-
 def lane_plugin(lane_id: str):
     """The lane's plugin module, imported on first use, or ``None``."""
     for spec in _declared_lane_specs():
         if spec.id == lane_id:
-            return None if spec.plugin is None else _import_plugin(spec.plugin)
+            return None if spec.plugin is None else import_module(spec.plugin)
     raise KeyError(f"unknown lane {lane_id!r}; known lanes: {lane_spec_names()}")
 
 
@@ -663,7 +657,7 @@ def lane_hooks(name: str) -> tuple[tuple[str, Any], ...]:
     for spec in _declared_lane_specs():
         if spec.plugin is None:
             continue
-        hook = getattr(_import_plugin(spec.plugin), name, None)
+        hook = getattr(import_module(spec.plugin), name, None)
         if hook is not None:
             found.append((spec.id, hook))
     return tuple(found)
