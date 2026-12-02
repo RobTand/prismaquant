@@ -5411,6 +5411,19 @@ Unattested served wires are refused by the existing resolver. Production
 rendering, producer accounting, encoded bytes, pin and ship gates are unchanged.
 This is CPU recipe/geometry consistency, not GPU or serving qualification.
 
+Re-stamped 2026-12-01 (PQ #5496):
+`TesseraShapeRate` candidate pricing, `AssignmentByteAccount`, and
+`assignment_artifact_bytes` (`serving=True|False|None`, memoized per
+`(format, shape, structure)` with O(1) logical `unit_id` text-length deltas)
+price every Tessera unit on its structure-scoped served wire recipe (dense and
+routed E2M1x2 resolve the pinned L14 WINDOW recipe at sub-cap rates and R896;
+explicit research pricing keeps native TCQ; per-unit pricing passes
+`refuse_unattested=False` so admission masks unattested rungs per unit).
+Manifest byte sizing uses the logical source `unit_id`, and static-A4 sidecar
+accounting charges one 4-byte F32 `trellis_input_global_scale` per dense fused
+module (and unfused dense unit) and one `input_global_scale` per routed expert
+projection, matching `tessera.export_serving` spans in CPU tests.
+
 Re-stamped 2026-09-29 (PQ #1761, routed backfill admission regression):
 checkpoint presence does not require a load-all row head. The failed
 `ff0b43a5` checkout predates #1613's streaming-resume fix and selected the
