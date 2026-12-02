@@ -8,7 +8,7 @@ from pathlib import Path
 import weakref
 
 import torch
-from safetensors import safe_open
+from prismaquant.residency_shard_reader import DescriptorShardReader
 from safetensors.torch import save_file
 
 
@@ -53,7 +53,7 @@ def main():
         source = alias = pinned = result = event = stream = None
         try:
             buffer.require_sealed()
-            with safe_open(buffer.path,framework='pt',device='cpu') as handle:
+            with os.fdopen(buffer.dup_sealed_fd(), 'rb') as held, DescriptorShardReader(held.fileno(), 'pt') as handle:
                 source = handle.get_tensor('weight')
                 alias = source[5:]
             reference = weakref.ref(source)

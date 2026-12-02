@@ -219,7 +219,7 @@ def test_file_and_roster_races_refuse(runtime_layout, monkeypatch, axis):
     def racing_digest(handle, **kwargs):
         nonlocal fired
         result = digest(handle, **kwargs)
-        if not fired and Path(handle.name).name == target.name:
+        if not fired and os.path.samestat(os.fstat(handle.fileno()), target.stat()):
             fired = True
             if axis == 'replace':
                 replacement = root / 'replacement'
@@ -243,15 +243,7 @@ def test_file_and_roster_races_refuse(runtime_layout, monkeypatch, axis):
                     'origin': str(target), 'locations': [], 'loader': 'source', 'cached': None}
         return result
 
-    # fdopen exposes an integer name, so identify its actual open descriptor.
-    def descriptor_digest(handle, **kwargs):
-        class LocatedHandle:
-            name = os.readlink(f'/proc/self/fd/{handle.fileno()}')
-            def __getattr__(self, name):
-                return getattr(handle, name)
-        return racing_digest(LocatedHandle(), **kwargs)
-
-    monkeypatch.setattr(nr, 'file_digest_sha256hex', descriptor_digest)
+    monkeypatch.setattr(nr, 'file_digest_sha256hex', racing_digest)
     with pytest.raises((ValueError, OSError), match='changed|raced|No such file'):
         observe()
     assert fired
@@ -346,7 +338,7 @@ def test_growth_during_bounded_descriptor_read_refuses(runtime_layout, monkeypat
                     self.fired = True
                     with target.open('ab') as writer: writer.write(b'grew during read')
                 return chunk
-        if os.readlink(f'/proc/self/fd/{handle.fileno()}') == str(target):
+        if os.path.samestat(os.fstat(handle.fileno()), target.stat()):
             return original(GrowingHandle(), **kwargs)
         return original(handle, **kwargs)
     monkeypatch.setattr(nr, 'file_digest_sha256hex', grow)
@@ -413,7 +405,7 @@ def test_directory_replacement_during_hash_refuses(runtime_layout, monkeypatch):
     def replace(handle, **kwargs):
         nonlocal fired
         result = original(handle, **kwargs)
-        if not fired and os.readlink(f'/proc/self/fd/{handle.fileno()}').endswith('/reviewpkg/numerics.py'):
+        if not fired and os.path.samestat(os.fstat(handle.fileno()), (root/'reviewpkg/numerics.py').stat()):
             fired = True
             old = root / 'reviewpkg/data'
             replacement = root / 'replacement-data'
@@ -581,3 +573,17 @@ def test_transient_roster_mutation_refuses_after_names_are_restored(runtime_layo
     with pytest.raises(ValueError, match='roster changed'):
         observe()
     assert fired
+
+
+def test_missing_statx_mount_identity_refuses(tmp_path, monkeypatch):
+    path = tmp_path / 'library.so'
+    path.touch()
+
+    def missing(fd, mask):
+        assert os.path.samestat(os.fstat(fd), path.stat())
+        assert mask == 0x1000
+        return bytes(256)
+
+    monkeypatch.setattr(nr, 'descriptor_statx', missing)
+    with pytest.raises(ValueError, match='mount ID'):
+        nr._mount_device(path)

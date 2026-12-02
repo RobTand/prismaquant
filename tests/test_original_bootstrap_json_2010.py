@@ -49,11 +49,11 @@ def test_original_json_reader_reuses_the_strict_bootstrap_decoder(material, monk
         real = cc._original_bootstrap_json
         called = []
 
-        def decode(path):
-            called.append(Path(path))
-            return real(path)
+        def decode(text):
+            called.append(text)
+            return real(text)
 
         monkeypatch.setattr(cc, '_original_bootstrap_json', decode)
         with owner.material_window([material['root'] / 'config.json']):
             assert owner.read_json(material['root'] / 'config.json') == {'model_type': 'fixture'}
-            assert called == [Path(owner.descriptor_path(material['root'] / 'config.json'))]
+            assert called == [material['raws']['config.json'].decode('utf-8')]
