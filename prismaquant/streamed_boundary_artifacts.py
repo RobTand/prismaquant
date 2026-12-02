@@ -304,8 +304,9 @@ class StreamedBoundaryArtifacts:
     does. Only completed signed cost shards are resumable measurement state.
     """
 
-    def __init__(self, config):
+    def __init__(self, config, *, observe_wait=nullcontext):
         self.config = normalize_boundary_storage(config)
+        self.observe_wait = observe_wait
         self.identity = {key: value for key, value in self.config.items() if key != "directory"}
         self.session = None
         self.directory = None
@@ -750,10 +751,11 @@ class StreamedBoundaryArtifacts:
         retained = self._retained_debt()
         if retained is not None:
             data["retained"] = retained
-        path = self.status_path()
-        path.parent.mkdir(exist_ok=True)
-        atomic_write_bytes(path,
-            (json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n").encode())
+        with self.observe_wait("boundary-publication"):
+            path = self.status_path()
+            path.parent.mkdir(exist_ok=True)
+            atomic_write_bytes(path,
+                (json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n").encode())
 
     def checkpoint_cotangent_sink(self, records):
         """Optional sealed local workspace for one quantum's cotangent plane."""
@@ -947,11 +949,13 @@ class StreamedBoundaryArtifacts:
         write_directory = self.directory / "entries"
         write_identity = self._entry_directory_identity if self._produced is not None else None
         if self._local_output_spool is not None:
-            write_directory, write_identity = self._local_output_spool.writer_directory(produced_group["batch_id"])
+            with self.observe_wait("boundary-write"):
+                write_directory, write_identity = self._local_output_spool.writer_directory(produced_group["batch_id"])
         self._reserve(nbytes)
         torch = _this.torch
         try:
-            with torch.profiler.record_function("aura.exact_activation.write"):
+            with (self.observe_wait("boundary-write"),
+                  torch.profiler.record_function("aura.exact_activation.write")):
                 # The local file is provisional. Copy publication fsyncs and
                 # verifies canonical bytes; own readback verifies exact bytes.
                 reference = write_exact_activation_cache_entry(write_directory, name, tensor,
@@ -985,15 +989,8 @@ class StreamedBoundaryArtifacts:
             if complete and self._local_output_spool is not None:
                 self._local_output_spool.submit(produced_group["batch_id"],
                     lifetime=self._produced_plan["origin_lifetime"] or "retain")
-            elif complete and self._produced_plan["write_only"]:
-                # Written straight to its canonical paths, so it commits at
-                # its origin now. Through the spool it commits once its
-                # export is acknowledged (``settle_local_output``).
+            elif complete:
                 self._produced_commit_origin(produced_group)
-            if complete and read_back:
-                # Complete direct groups publish here. Spool IO already owns
-                # publication; no read follows the final unread roll.
-                self._publish_complete_produced_group(produced_group)
         self.telemetry["written_entries"] += 1
         self.telemetry["written_tensor_bytes"] += nbytes
         self.telemetry["live_artifact_bytes"] += reference.file_bytes
@@ -1050,7 +1047,8 @@ class StreamedBoundaryArtifacts:
     def settle_local_output(self):
         """Join owned copies and require durable manifests before completion."""
         if self._local_output_spool is not None:
-            self._local_output_spool.drain(release=True)
+            with self.observe_wait("boundary-publication"):
+                self._local_output_spool.drain(release=True)
             self._produced_flush_deferred_unlinks(final=True)
             self._commit_local_output_progress()
         for group in list(self._produced_groups.values()):
@@ -1062,14 +1060,15 @@ class StreamedBoundaryArtifacts:
             return group["origin_ref"]
         batch_id = group["batch_id"]
         lifetime = self._produced_plan["origin_lifetime"] or "retain"
-        if self._local_output_spool is not None:
-            out = self._local_output_spool.commit_origin(batch_id, lifetime=lifetime)
-            from .stage_a_produced_output import read_bound_document
-            descriptors = read_bound_document(out['ref'])['entries']
-        else:
-            descriptors = [self._produced.descriptor_for(ref, producer_generation=batch_id)
-                           for ref in group["references"]]
-            out = self._produced.commit_origin(batch_id=batch_id, descriptors=descriptors, lifetime=lifetime)
+        with self.observe_wait("boundary-publication"):
+            if self._local_output_spool is not None:
+                out = self._local_output_spool.commit_origin(batch_id, lifetime=lifetime)
+                from .stage_a_produced_output import read_bound_document
+                descriptors = read_bound_document(out['ref'])['entries']
+            else:
+                descriptors = [self._produced.descriptor_for(ref, producer_generation=batch_id)
+                               for ref in group["references"]]
+                out = self._produced.commit_origin(batch_id=batch_id, descriptors=descriptors, lifetime=lifetime)
         group["origin_ref"] = dict(out["ref"])
         group["published"] = out["ref"]
         group["manifest_digest"] = self._produced.manifest_digest_for(descriptors)
@@ -1353,7 +1352,8 @@ class StreamedBoundaryArtifacts:
     def _produced_await_copy_before_unlink(self, reference):
         _key, group = self._produced_group_for(reference)
         if group is not None and self._local_output_spool is not None:
-            self._local_output_spool.await_group(group["batch_id"], where="before-unlink")
+            with self.observe_wait("boundary-publication"):
+                self._local_output_spool.await_group(group["batch_id"], where="before-unlink")
 
     def _reclaim_produced_origin_if_final(self, reference):
         _key, group = self._produced_group_for(reference)
@@ -2173,7 +2173,8 @@ class StreamedBoundaryArtifacts:
             "staging_timeout_s": staging_timeout_s, "window_groups": window_groups,
             "read_groups": read_groups, "write_only": publication.write_only,
             "origin_lifetime": origin_lifetime, "dispose_on_failure": dispose_on_failure}
-        self._local_output_spool = ProducedOutputSpool.from_publication(publication)
+        self._local_output_spool = ProducedOutputSpool.from_publication(
+            publication, observe_wait=self.observe_wait)
         if self._local_output_spool is not None and not self._published:
             raise RuntimeError("local output spool requires a published owner")
         if self._local_output_spool is not None and not publication.write_only:
@@ -2200,7 +2201,8 @@ class StreamedBoundaryArtifacts:
 
     def _join_produced_copies(self):
         if self._local_output_spool is not None:
-            self._local_output_spool.join_copies()
+            with self.observe_wait("boundary-publication"):
+                self._local_output_spool.join_copies()
 
     @staticmethod
     def _produced_group_key(*, kind, batch_index, boundary_index, probe_index, group_size):
@@ -2294,12 +2296,6 @@ class StreamedBoundaryArtifacts:
             self._produced_retained_reads = references
         return len(references)
 
-    def _publish_complete_produced_group(self, group):
-        # The spool's existing IO future publishes complete groups. Direct
-        # writers publish on this thread, with no scheduling or funding state.
-        if self._local_output_spool is None:
-            self._produced_commit_origin(group)
-
     def produced_group_records(self):
         return [{"batch_id": group["batch_id"], "entries": len(group["references"]),
             "manifest_digest": group["manifest_digest"], "retired": group["retired"],
@@ -2376,12 +2372,13 @@ class StreamedBoundaryArtifacts:
             self._entry_identity(reference)
         foreign = tuple(ref for ref in references
                         if ref in self._forward_inputs or ref in self._attached_forward_inputs)
-        if foreign:
-            from .joint_forward_resume import await_forward_inputs
-            await_forward_inputs(foreign)
-        owned = tuple(ref for ref in references if ref not in foreign)
-        torch = _this.torch
         with ExitStack() as stack:
+            if foreign:
+                from .joint_forward_resume import await_forward_inputs
+                with self.observe_wait("boundary-read"):
+                    await_forward_inputs(foreign)
+            owned = tuple(ref for ref in references if ref not in foreign)
+            torch = _this.torch
             local = {}
             if self._local_output_spool is not None:
                 self._local_output_spool.prepare_reads(owned)
@@ -2397,20 +2394,21 @@ class StreamedBoundaryArtifacts:
                         raise RuntimeError("readback cannot consume an incomplete group")
                     self._produced_commit_origin(group)
                     local[ref] = Path(ref.path)
-            with torch.profiler.record_function("aura.exact_activation.prefetch"):
-                if self._scratch is None:
-                    from .perturbed_x_cache import EntryReadScratch
-                    self._scratch = EntryReadScratch()
-                context = prefetch_exact_activation_cache_entries(references, durable=False,
-                    expected_session=self.session, max_tensor_bytes=self.config["max_resident_bytes"],
-                    residency_check=self._reserve, scratch=self._scratch, local_paths=local,
-                    session_for_reference=(lambda ref: self._entry_identity(ref)["session"])
-                        if self._forward_inputs or self._attached_forward_inputs else None)
-                window = stack.enter_context(context)
-            if local:
-                self.telemetry["produced_local_windows"] += 1
-                self.telemetry["produced_local_reads"] += len(local)
-                self.telemetry["produced_local_read_bytes"] += sum(ref.file_bytes for ref in local)
+            with self.observe_wait("boundary-read"):
+                with torch.profiler.record_function("aura.exact_activation.prefetch"):
+                    if self._scratch is None:
+                        from .perturbed_x_cache import EntryReadScratch
+                        self._scratch = EntryReadScratch()
+                    context = prefetch_exact_activation_cache_entries(references, durable=False,
+                        expected_session=self.session, max_tensor_bytes=self.config["max_resident_bytes"],
+                        residency_check=self._reserve, scratch=self._scratch, local_paths=local,
+                        session_for_reference=(lambda ref: self._entry_identity(ref)["session"])
+                            if self._forward_inputs or self._attached_forward_inputs else None)
+                    window = stack.enter_context(context)
+                if local:
+                    self.telemetry["produced_local_windows"] += 1
+                    self.telemetry["produced_local_reads"] += len(local)
+                    self.telemetry["produced_local_read_bytes"] += sum(ref.file_bytes for ref in local)
             self._active_window = window
             self.telemetry["prefetch_windows"] += 1
             self.telemetry["read_tensor_bytes"] += sum(ref.tensor_bytes for ref in references)
@@ -2458,9 +2456,10 @@ class StreamedBoundaryArtifacts:
             self._release_unpublished_prewrites(failing=exc is not None)
             if (self._produced is not None and self._published and
                     (exc is None or self._produced.declaration['checkpoint_exit'] is not None)):
-                self._produced.finalize(Path(self._produced.producer['record_dir']) /
-                    'produced-result.json', checkpoint_exit=(None if exc is None else
-                        self._produced.declaration['checkpoint_exit']))
+                with self.observe_wait("boundary-publication"):
+                    self._produced.finalize(Path(self._produced.producer['record_dir']) /
+                        'produced-result.json', checkpoint_exit=(None if exc is None else
+                            self._produced.declaration['checkpoint_exit']))
         except BaseException as error:
             self._status = "failed"
             cleanup_error = error
