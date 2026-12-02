@@ -33,8 +33,9 @@ The scanner uses Linux `openat2` to keep file access inside the checkout and
 refuse symbolic links. Unexpected file inspection errors stop the inventory.
 The scanner rejects Python sources larger than 16 MiB and bounds syntax
 nesting before and after parsing. It stages changed outputs and backups
-before replacement. Each replacement is atomic. On failure it attempts to
-restore earlier destinations and reports the rollback result.
+before replacement. Each replacement is atomic. On failure it compares the
+published bytes before restoring an earlier destination. It keeps the backup
+and reports its name if rollback finds a concurrent edit.
 
 ## Results
 
@@ -56,7 +57,8 @@ measurements preceded the directory lookup change described below.
 The cold check was 47.5 times faster. Its peak RSS decreased from 371 MiB
 to 104 MiB. The warm check was 44.1 times faster.
 
-A two-core run also measured Python with a populated `GRAPH_IMPACT_CACHE`.
+A two-core run with an earlier Rust binary also measured Python with a populated
+`GRAPH_IMPACT_CACHE`.
 The first Python check took 88.72 s and populated the cache. The Rust
 measurements in this run also used two cores.
 
@@ -67,8 +69,8 @@ measurements in this run also used two cores.
 | `--graph-json` | Python with cache | 10.75 | 10.42 | 0.23 | 174,224 |
 | `--graph-json` | Rust | 3.47 | 5.14 | 0.17 | 96,956 |
 
-The final implementation repeated the cold and warm Rust commands on two
-cores. It also repeated the byte comparisons against the Python outputs.
+Job `f61zkCNuyod` repeated the cold and warm Rust commands on two cores
+with the pre-review binary. It also compared the output bytes with Python.
 
 | Command | Pass | Wall (s) | User CPU (s) | System CPU (s) | Peak RSS (KiB) |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -134,7 +136,7 @@ assignment, event log, stdout, and stderr.
 | `profile-rust` | `f61oEHDeUeB` | Rust phase profile and Netdata |
 | `prefix-probe-4` | `f61uz6LPhV9` | Directory lookup benchmark and graph parity passed |
 | `profile-rust-final` | `f61w6qxJMbd` | Rust phase profile after directory lookup change |
-| `final-native-2` | `f61zkCNuyod` | Final Rust tests, Clippy, output parity, and timings passed |
+| `final-native-2` | `f61zkCNuyod` | Pre-review Rust tests, Clippy, output parity, and two-core timings passed |
 | `cargo-workspaces` | `f628DCJuyxT` | Both crates resolved in separate Cargo workspaces |
 
 Receipt directory `/mnt/shared/flux-migration/ci-speed/pq-graph-rs.I1r0Ks`.
@@ -164,12 +166,19 @@ The corrected unit tests passed in `f62S3r8dHqq`. The full re-review suite
 keeps its exact-head receipt under
 `/mnt/shared/flux-migration/ci-speed/pq-graph-recheck.zXMGn6/exact-head`.
 
+The next review suite records its regression, exact-head, and BuildBuddy
+receipts under `/mnt/shared/flux-jobs/pq-5610-rereview-L26PRzWb`.
+
 BuildBuddy job `f623Q6rohrf` exited 1 during interpreter setup. The default
-runner Python lacked `Path.is_relative_to`. The retry payload verifies and
-starts the repository's pinned Python 3.14.0 directly. The shared development
-slot remained occupied during the retry window. The BuildBuddy check is
-outstanding. Both checks and all 182 Python tests passed on Flux.
-[BuildBuddy invocation](https://app.buildbuddy.io/invocation/1e601c0c-54c0-4584-b38c-f9127ed25102)
+runner Python lacked `Path.is_relative_to`.
+[First BuildBuddy invocation](https://app.buildbuddy.io/invocation/1e601c0c-54c0-4584-b38c-f9127ed25102)
+
+BuildBuddy relay `f62bZWxWzq5` passed both checks on
+`efe328f395a3910cef1852e83b05d8cbcaaee469`. The generator check verified and
+used the pinned Python 3.14.0. Bazel ran the generator test without its
+result cache.
+[Generator check](https://app.buildbuddy.io/invocation/82c3df19-fc90-453e-ad5f-c56ef2194d89)
+and [Bazel test](https://app.buildbuddy.io/invocation/9b42a4b6-709e-4820-8de6-968ac9822115).
 
 ## Tessera reuse
 

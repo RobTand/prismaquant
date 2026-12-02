@@ -32,7 +32,8 @@ static DATA_MODULE: LazyLock<Regex> = LazyLock::new(|| {
 
 pub fn git(root: &Path, args: &[&str]) -> Result<String> {
     let result = Command::new("git").args(args).current_dir(root).output()?;
-    if !result.status.success() {
+    // Git can report an unreadable directory and still return a successful exit status.
+    if !result.status.success() || !result.stderr.is_empty() {
         bail!(
             "git {}: {}",
             args.join(" "),

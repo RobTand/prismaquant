@@ -2,7 +2,8 @@ use std::borrow::Cow;
 
 use ruff_python_ast::visitor::source_order::{self as visit, SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{
-    AnyNodeRef, Expr, ExprContext, ExprRef, FStringPart, Number, Operator, Stmt,
+    AnyNodeRef, Expr, ExprContext, ExprRef, FStringPart, InterpolatedStringElements, Number,
+    Operator, Stmt,
 };
 use ruff_text_size::Ranged;
 
@@ -49,45 +50,74 @@ enum FStringPiece<'a> {
     Interpolation,
 }
 
+#[derive(Default)]
+struct FStringPieces<'a> {
+    pieces: Vec<FStringPiece<'a>>,
+    pending: Cow<'a, str>,
+}
+
+impl<'a> FStringPieces<'a> {
+    fn append(&mut self, text: &'a str) {
+        if self.pending.is_empty() {
+            self.pending = Cow::Borrowed(text);
+        } else if !text.is_empty() {
+            self.pending.to_mut().push_str(text);
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            self.pieces
+                .push(FStringPiece::Literal(std::mem::take(&mut self.pending)));
+        }
+    }
+
+    fn add_elements(&mut self, elements: &'a InterpolatedStringElements, source: &'a str) {
+        for element in elements {
+            if let Some(literal) = element.as_literal() {
+                self.append(literal.value.as_ref());
+            } else if let Some(interpolation) = element.as_interpolation() {
+                if let Some(debug) = &interpolation.debug_text {
+                    self.append(&debug.leading);
+                    self.append(&source[interpolation.expression.range()]);
+                    self.append(&debug.trailing);
+                }
+                self.flush();
+                self.pieces.push(FStringPiece::Interpolation);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<FStringPiece<'a>> {
+        self.flush();
+        self.pieces
+    }
+}
+
 fn fstring_pieces<'a>(
     value: &'a ruff_python_ast::FStringValue,
     source: &'a str,
 ) -> Vec<FStringPiece<'a>> {
-    fn append<'a>(pending: &mut Cow<'a, str>, text: &'a str) {
-        if pending.is_empty() {
-            *pending = Cow::Borrowed(text);
-        } else if !text.is_empty() {
-            pending.to_mut().push_str(text);
-        }
-    }
-    let mut pieces = Vec::new();
-    let mut pending = Cow::Borrowed("");
+    let mut pieces = FStringPieces::default();
     for part in value {
         match part {
-            FStringPart::Literal(s) => append(&mut pending, s.as_str()),
-            FStringPart::FString(f) => {
-                for element in &f.elements {
-                    if let Some(s) = element.as_literal() {
-                        append(&mut pending, s.value.as_ref());
-                    } else if let Some(interpolation) = element.as_interpolation() {
-                        if let Some(debug) = &interpolation.debug_text {
-                            append(&mut pending, &debug.leading);
-                            append(&mut pending, &source[interpolation.expression.range()]);
-                            append(&mut pending, &debug.trailing);
-                        }
-                        if !pending.is_empty() {
-                            pieces.push(FStringPiece::Literal(std::mem::take(&mut pending)));
-                        }
-                        pieces.push(FStringPiece::Interpolation);
-                    }
-                }
-            }
+            FStringPart::Literal(s) => pieces.append(s.as_str()),
+            FStringPart::FString(f) => pieces.add_elements(&f.elements, source),
         }
     }
-    if !pending.is_empty() {
-        pieces.push(FStringPiece::Literal(pending));
+    pieces.finish()
+}
+
+fn fstring_reference(pieces: &[FStringPiece<'_>]) -> Option<String> {
+    match pieces {
+        [] => Some(String::new()),
+        [FStringPiece::Interpolation, ..] => None,
+        [FStringPiece::Literal(text)] => Some(text.to_string()),
+        [FStringPiece::Literal(prefix), ..] => prefix
+            .rsplit_once('/')
+            .filter(|(dir, _)| !dir.is_empty())
+            .map(|(dir, _)| format!("{dir}/**")),
     }
-    pieces
 }
 
 pub fn fstring_literals<'a>(
@@ -206,20 +236,9 @@ pub fn resolve(expr: &Expr, bindings: &Bindings, filename: &str, source: &str) -
             }
             Set::default()
         }
-        ExprRef::FString(node) => {
-            let mut pieces = fstring_pieces(&node.value, source).into_iter();
-            match pieces.next() {
-                None => one(""),
-                Some(FStringPiece::Interpolation) => Set::default(),
-                Some(FStringPiece::Literal(prefix)) if pieces.as_slice().is_empty() => {
-                    one(prefix.into_owned())
-                }
-                Some(FStringPiece::Literal(prefix)) => prefix
-                    .rsplit_once('/')
-                    .filter(|(dir, _)| !dir.is_empty())
-                    .map_or_else(Set::default, |(dir, _)| one(format!("{dir}/**"))),
-            }
-        }
+        ExprRef::FString(node) => fstring_reference(&fstring_pieces(&node.value, source))
+            .into_iter()
+            .collect(),
         ExprRef::Call(node) => {
             let kind = leaf(&node.func);
             let args = &node.arguments.args;
@@ -443,8 +462,18 @@ impl<'a> SourceOrderVisitor<'a> for References<'_> {
     }
 
     fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
-        if let AnyNodeRef::InterpolatedStringLiteralElement(literal) = node {
-            self.record(literal.value.as_ref());
+        if let AnyNodeRef::InterpolatedStringFormatSpec(spec) = node {
+            let mut pieces = FStringPieces::default();
+            pieces.add_elements(&spec.elements, self.source);
+            let pieces = pieces.finish();
+            if let Some(reference) = fstring_reference(&pieces) {
+                self.record(&reference);
+            }
+            for piece in pieces {
+                if let FStringPiece::Literal(text) = piece {
+                    self.record(&text);
+                }
+            }
         }
         TraversalSignal::Traverse
     }

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
@@ -175,6 +176,7 @@ impl Output {
                 output: self,
                 name,
                 stat,
+                retain: Cell::new(false),
             };
             if let Some(mode) = mode {
                 fs::fchmod(&fd, mode)?;
@@ -201,6 +203,7 @@ pub struct Staged<'a> {
     output: &'a Output,
     name: String,
     stat: fs::Stat,
+    retain: Cell<bool>,
 }
 
 impl Staged<'_> {
@@ -215,27 +218,60 @@ impl Staged<'_> {
         Ok(())
     }
 
-    pub fn rollback(&self, original: Option<&Staged<'_>>) -> Result<()> {
+    pub fn rollback(&self, original: Option<&Staged<'_>>, published: &[u8]) -> Result<()> {
         let output = self.output;
-        let current = match fs::statat(&output.dir, &output.name, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(Errno::NOENT) if original.is_none() => return Ok(()),
-            result => result?,
+        let restore = || -> Result<()> {
+            let file = match regular(&output.dir, Path::new(&output.name)) {
+                Err(error)
+                    if original.is_none()
+                        && error.downcast_ref::<Errno>() == Some(&Errno::NOENT) =>
+                {
+                    return Ok(());
+                }
+                result => result?,
+            };
+            let before = fs::fstat(&file)?;
+            ensure!(
+                (before.st_dev, before.st_ino) == (self.stat.st_dev, self.stat.st_ino)
+                    && equivalent(file, published)?,
+                "destination changed after publication"
+            );
+            let current = fs::statat(&output.dir, &output.name, AtFlags::SYMLINK_NOFOLLOW)?;
+            ensure!(
+                (
+                    current.st_dev,
+                    current.st_ino,
+                    current.st_ctime,
+                    current.st_ctime_nsec
+                ) == (
+                    before.st_dev,
+                    before.st_ino,
+                    before.st_ctime,
+                    before.st_ctime_nsec
+                ),
+                "destination changed during rollback verification"
+            );
+            if let Some(backup) = original {
+                backup.publish()?;
+            } else {
+                fs::unlinkat(&output.dir, &output.name, AtFlags::empty())?;
+            }
+            Ok(())
         };
-        ensure!(
-            (current.st_dev, current.st_ino) == (self.stat.st_dev, self.stat.st_ino),
-            "destination changed after publication"
-        );
-        if let Some(backup) = original {
-            backup.publish()?;
-        } else {
-            fs::unlinkat(&output.dir, &output.name, AtFlags::empty())?;
-        }
-        Ok(())
+        restore().map_err(|error| {
+            if let Some(backup) = original {
+                backup.retain.set(true);
+                return error.context(format!("backup retained as {}", backup.name));
+            }
+            error
+        })
     }
 }
 
 impl Drop for Staged<'_> {
     fn drop(&mut self) {
-        let _ = fs::unlinkat(&self.output.dir, self.name.as_str(), AtFlags::empty());
+        if !self.retain.get() {
+            let _ = fs::unlinkat(&self.output.dir, self.name.as_str(), AtFlags::empty());
+        }
     }
 }

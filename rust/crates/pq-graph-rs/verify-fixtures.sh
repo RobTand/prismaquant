@@ -27,9 +27,13 @@ if (
 ):
     register_plugin()
 """,
-    "prismaquant/guard_private.py": """import prismaquant.guard_live
+    "prismaquant/guard_private.py": """import prismaquant.guard_bytes
 if __name__ == "__ma" "in__":
     register_private()
+""",
+    "prismaquant/guard_bytes.py": """import prismaquant.guard_live
+if __name__ == b"__ma" b"in__":
+    register_bytes()
 """,
     "tools/runner.py": """import runpy
 from pathlib import Path
@@ -55,6 +59,7 @@ spec = load("tool", Path(__file__).with_name("target.py"))
     "input/nul.py": "# hidden \0\n",
     "input/bom.py": "\uFEFFimport sys\n",
     "numerator/config.json": "{}\n",
+    "nested/config.json": "{}\n",
     "tests/plugin.py": "def plugin(): pass\n",
     "tests/test_root.py": """import tools.runner
 import runpy
@@ -67,6 +72,7 @@ runpy.run_module("prismaquant.plugin")
     "tests/test_import.py": 'import subprocess\nsubprocess.run(["python", "-c", f"import " "prismaquant.foo"])\n',
     "tests/test_launch.py": 'import subprocess\nsubprocess.run(f"python -m " "prismaquant.driver")\n',
     "tests/test_debug.py": 'result = f"{numerator/denominator=}"\n',
+    "tests/test_debug_spec.py": 'result = f"{value:{nested/denominator=}}"\n',
 }
 for name, source in files.items():
     path = root / name
@@ -107,6 +113,7 @@ assert "prismaquant/foo.py" in graph["edges"]["tools/wide.py"]
 assert "prismaquant/foo.py" in graph["edges"]["tests/test_import.py"]
 assert "prismaquant/driver.py" in graph["edges"]["tests/test_launch.py"]
 assert "numerator/config.json" in graph["data"]["tests/test_debug.py"]
+assert "nested/config.json" in graph["data"]["tests/test_debug_spec.py"]
 assert graph["sys_path_roots"] == []
 assert graph["uncertain"]["tools/paths.py"] == ["sys.path entry not followed"]
 assert "tools/extensionless" in graph["tests"]["tests/test_root.py"]["programs"]
@@ -116,5 +123,6 @@ assert cycles["prismaquant/guard_live.py"]["whole"] == (
     "a call statement at import; a register call at import"
 )
 assert cycles["prismaquant/guard_private.py"]["whole"] is None
+assert cycles["prismaquant/guard_bytes.py"]["whole"] is None
 print("Edge, string, path, and cycle fixture parity passed")
 PY

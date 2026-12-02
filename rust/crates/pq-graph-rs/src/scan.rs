@@ -875,11 +875,27 @@ fn whole_target(body: &[Stmt], source: &str) -> Option<String> {
         leaf(func).contains("register")
     }
     fn main_guard(expr: &Expr, source: &str) -> bool {
-        Generator::new(&Default::default(), LineEnding::Lf)
+        const MAIN: &str = "__main__";
+        if Generator::new(&Default::default(), LineEnding::Lf)
             .with_mode(CodegenMode::AstUnparse)
             .expr(expr)
-            .contains("__main__")
-            || strings(&nodes(expr), source).any(|(_, literal)| literal.contains("__main__"))
+            .contains(MAIN)
+        {
+            return true;
+        }
+        let condition = nodes(expr);
+        strings(&condition, source).any(|(_, literal)| literal.contains(MAIN))
+            || condition.iter().any(|node| {
+                let Node::ExprBytesLiteral(bytes) = node else {
+                    return false;
+                };
+                bytes
+                    .value
+                    .bytes()
+                    .collect::<Vec<_>>()
+                    .windows(MAIN.len())
+                    .any(|part| part == MAIN.as_bytes())
+            })
     }
     impl<'a> SourceOrderVisitor<'a> for ImportTime<'_> {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
@@ -1021,13 +1037,24 @@ fn bounded_nesting(source: &str) -> bool {
         peak: usize,
         yield_floor: usize,
         lambda_headers: usize,
+        prefix_depth: usize,
+        sibling_operators: u8,
         quoted: bool,
     }
     let mut lexer = ruff_python_parser::lexer::lex(source, ruff_python_parser::Mode::Module);
     let mut frames = vec![Frame::default()];
     let (mut depth, mut indentation) = (0_usize, 0_usize);
+    let mut after_async = false;
     loop {
         let token = lexer.next_token();
+        if matches!(token, Comment | NonLogicalNewline) {
+            continue;
+        }
+        // Ruff recovers from an unexpected token after async by parsing another statement.
+        if after_async && !matches!(token, Def | For | With) {
+            return false;
+        }
+        after_async = token == Async;
         let at_root = frames.len() == 1;
         let frame = frames.last_mut().unwrap();
         match token {
@@ -1058,20 +1085,39 @@ fn bounded_nesting(source: &str) -> bool {
             Comma if frame.lambda_headers == 0 => {
                 frame.peak = frame.peak.max(depth);
                 depth = frame.floor.max(frame.yield_floor);
+                frame.prefix_depth = 0;
+                frame.sibling_operators = 0;
             }
             Lambda => {
                 frame.lambda_headers += 1;
+                frame.prefix_depth += 1;
                 depth += 1;
             }
             Colon => frame.lambda_headers = frame.lambda_headers.saturating_sub(1),
             Yield => {
+                frame.prefix_depth += 1;
                 depth += 1;
                 frame.yield_floor = depth;
             }
-            Dot | Plus | Minus | Star | DoubleStar | Slash | DoubleSlash | Percent | Vbar
-            | Amper | LeftShift | RightShift | CircumFlex | At | Not | Tilde | If | Await => {
-                depth += 1
+            If => {
+                frame.prefix_depth += 1;
+                depth += 1;
             }
+            Or | And | EqEqual | NotEqual | Less | LessEqual | Greater | GreaterEqual | Is | In => {
+                // Ruff stores the operands of Boolean operations and comparisons as siblings.
+                let operator = match token {
+                    Or => 1,
+                    And => 2,
+                    _ => 4,
+                };
+                frame.sibling_operators = (frame.sibling_operators & (operator - 1)) | operator;
+                frame.peak = frame.peak.max(depth);
+                depth = frame.floor.max(frame.yield_floor)
+                    + frame.prefix_depth
+                    + frame.sibling_operators.count_ones() as usize;
+            }
+            Dot | Plus | Minus | Star | DoubleStar | Slash | DoubleSlash | Percent | Vbar
+            | Amper | LeftShift | RightShift | CircumFlex | At | Not | Tilde | Await => depth += 1,
             _ => {}
         }
         // Keep the deepest sibling and count only the active expression chain.
@@ -1212,6 +1258,44 @@ pub fn scan(path: &str, source: &str) -> Option<Facts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_wide_boolean_preserves_later_imports() {
+        let source = format!(
+            "result = ({}conditions.last)\nimport prismaquant.foo\n",
+            "conditions.item or ".repeat(128)
+        );
+        let facts = scan("tools/driver.py", &source).expect("the or operands are siblings");
+        assert!(facts.names.contains("prismaquant.foo"));
+    }
+
+    #[test]
+    fn v2_caps_async_recovery_before_parsing() {
+        let source = format!("{}def f(): pass\n", "async ".repeat(256));
+        assert!(!bounded_nesting(&source));
+        assert!(scan("tools/driver.py", &source).is_none());
+        assert!(scan("tools/driver.py", "async def f(): pass\n").is_some());
+    }
+
+    #[test]
+    fn v2_main_guard_folds_adjacent_bytes() {
+        let facts = scan(
+            "tools/plugins.py",
+            "if __name__ == b\"__ma\" b\"in__\":\n    register_private()\n",
+        )
+        .unwrap();
+        assert_eq!(facts.whole, None);
+    }
+
+    #[test]
+    fn v2_debug_format_spec_contributes_a_directory_prefix() {
+        let facts = scan(
+            "tests/test_driver.py",
+            r#"result = f"{value:{numerator/denominator=}}""#,
+        )
+        .unwrap();
+        assert!(facts.references.contains("numerator/**"));
+    }
 
     #[test]
     fn recheck_wide_literals_preserve_later_imports() {

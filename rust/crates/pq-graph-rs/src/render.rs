@@ -721,7 +721,9 @@ fn publish_changes(
         if let Err(error) = publish(file) {
             let mut failures = Vec::new();
             for (index, (replacement, original)) in staged[..i].iter().enumerate().rev() {
-                if let Err(error) = replacement.rollback(original.as_ref()) {
+                if let Err(error) =
+                    replacement.rollback(original.as_ref(), changed[index].text.as_bytes())
+                {
                     failures.push(format!("{}: {error:#}", changed[index].name));
                 }
             }
@@ -740,6 +742,67 @@ fn publish_changes(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn v2_rollback_preserves_an_in_place_edit_and_the_backup() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        let first = root.join("BUILD.bazel");
+        fs::write(&first, "previous output")?;
+        let checkout = Checkout::open(root)?;
+        let output = checkout.output("BUILD.bazel")?;
+        let original = output.backup(output.mode()?)?;
+        let replacement = output.stage(b"generated text", output.mode()?)?;
+        replacement.publish()?;
+        fs::write(&first, "someone's edit")?;
+
+        let error = replacement
+            .rollback(original.as_ref(), b"generated text")
+            .unwrap_err();
+        drop(original);
+        assert_eq!(fs::read_to_string(first)?, "someone's edit");
+        let backup = fs::read_dir(root)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b".pq-graph-")
+            })
+            .expect("the backup survives rollback failure");
+        assert_eq!(fs::read_to_string(backup.path())?, "previous output");
+        assert!(format!("{error:#}").contains(backup.file_name().to_string_lossy().as_ref()));
+        Ok(())
+    }
+
+    #[test]
+    fn v2_check_rejects_an_unreadable_build_inventory() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        let hidden = root.join("hidden");
+        fs::write(root.join("BUILD.bazel"), "expected")?;
+        git(root, &["init", "-q"])?;
+        git(root, &["add", "BUILD.bazel"])?;
+        fs::create_dir(&hidden)?;
+        fs::write(hidden.join("BUILD.bazel"), "extra")?;
+        let permissions = fs::metadata(&hidden)?.permissions();
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000))?;
+        let result = write_generated(
+            root,
+            &BTreeMap::from([("BUILD.bazel", "expected".into())]),
+            true,
+        );
+        fs::set_permissions(hidden, permissions)?;
+        let error = format!(
+            "{:#}",
+            result.expect_err("the BUILD inventory was incomplete")
+        );
+        assert!(error.contains("could not open directory") && error.contains("hidden"));
+        Ok(())
+    }
 
     #[test]
     fn recheck_publish_failure_rolls_back_files_and_absence() -> Result<()> {
