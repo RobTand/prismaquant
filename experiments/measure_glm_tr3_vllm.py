@@ -25,8 +25,11 @@ import hashlib
 import inspect
 import io
 import json
+import math
+import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,7 +43,8 @@ import torch
 
 from experiments.glm_tr3_full_vocab import (
     CONTEXT_LENGTH, LOGITS_LAYOUTS, PANEL_SHA256, TOKENIZER_SHA256, VOCAB_SIZE, WINDOW_COUNT,
-    PromptLogitsCapture, bound_json, cached_checkpoint_identity, collect_tp_result, collect_tp_result2, load_panel, sha256, summarize_panel,
+    PromptLogitsCapture, bound_json, bound_json_bytes, cached_checkpoint_identity,
+    collect_tp_result, collect_tp_result2, load_panel, sha256, summarize_panel,
 )
 from experiments.build_glm_tr3_teacher import producer_identity
 from tools.full_kl_teacher_payload import atomic_json_write, canonical_sha256, tokenizer_identity
@@ -544,16 +548,40 @@ def _paired_runtime(binding, execution_mode):
     workers = binding["observed_worker_configuration"]
     runtime = binding["worker_runtime"]
     if (type(tp) is not int or tp < 1 or len(workers) != tp or len(runtime) != tp
-            or any(row["rank"] != rank for rows in (workers, runtime) for rank, row in enumerate(rows))
-            or any(row["world_size"] != tp for row in runtime)):
+            or any(type(row["rank"]) is not int or row["rank"] != rank
+                   for rows in (workers, runtime) for rank, row in enumerate(rows))
+            or any(type(row["world_size"]) is not int or row["world_size"] != tp for row in runtime)):
         raise ValueError("dump lacks complete TP rank evidence")
+    if any(type(engine[key]) is not int for key in (
+            "max_model_len", "max_num_batched_tokens", "max_num_seqs", "max_logprobs", "nnodes",
+            "node_rank", "master_port", "kv_cache_memory_bytes") if key in engine):
+        raise ValueError("requested engine geometry must use integers")
+    for worker in runtime:
+        for attention in worker["attention_runtime"]:
+            cache = attention["allocated_kv_cache"]
+            if cache is not None and any(type(size) is not int for size in cache["shape"]):
+                raise ValueError("allocated KV geometry must use integer dimensions")
     observed = [binding["observed_engine_configuration"], *(row["configuration"] for row in workers)]
     for configuration in observed:
+        if any(type(configuration[group][key]) is not int for group, keys in (
+                ("model_config", ("max_model_len",)),
+                ("scheduler_config", ("max_num_seqs", "max_num_batched_tokens")),
+                ("parallel_config", ("pipeline_parallel_size", "data_parallel_size")),
+        ) for key in keys):
+            raise ValueError("observed engine or worker geometry must use integers")
         if (configuration["model_config"].pop("enforce_eager") is not eager
                 or ("compilation_config" in configuration) == eager
                 or canonical_sha256(configuration.pop("compilation_config", None)) != canonical_sha256(declared)):
             raise ValueError("observed engine or worker compilation differs from the declared execution mode")
     return mode, binding
+
+
+def _require_kl_vectors(vectors, *, count, rows):
+    if (not isinstance(vectors, list) or len(vectors) != count
+            or any(not isinstance(vector, list) or len(vector) != rows
+                   or any(type(value) not in (int, float) or not math.isfinite(value) for value in vector)
+                   for vector in vectors)):
+        raise ValueError("invalid per-position KL vector")
 
 
 def _paired_dump(dump):
@@ -567,8 +595,12 @@ def _paired_dump(dump):
         binding = dump["runtime_binding"]
         mode, shared = _paired_runtime(binding, dump.get("execution_mode", binding.get("execution_mode", "eager")))
         image = binding["serve_image"]
-        if not _IMMUTABLE_IMAGE.fullmatch(image) or dump["serve_manifest"]["image"] != image:
+        manifest = dump["serve_manifest"]
+        if not _IMMUTABLE_IMAGE.fullmatch(image) or manifest["image"] != image:
             raise ValueError("dump must bind one immutable serve image")
+        producer = binding.get("producer_identity")
+        if not isinstance(producer, dict) or not producer:
+            raise ValueError("dump lacks a producer identity")
         identity = binding["candidate_identity"]
         identity_fields = {key: identity[key] for key in ("schema", "shards", "metadata")}
         configs = [row["sha256"] for row in identity["metadata"] if row["name"] == "config.json"]
@@ -578,12 +610,14 @@ def _paired_dump(dump):
             raise ValueError("dump lacks a content-bound checkpoint and config digest")
         cal = dump["calibration_contract"]
         fidelity = tr3_kl_fidelity(vocab_size=VOCAB_SIZE, n_windows=count, seqlen=CONTEXT_LENGTH)
+        fidelity_sha = canonical_sha256(fidelity)
         if (cal["schema"] != "prismaquant.glm_tr3_gold_calibration.v1"
                 or cal["panel_sha256"] != PANEL_SHA256 or binding["panel_sha256"] != PANEL_SHA256
                 or cal["tokenizer_sha256"] != TOKENIZER_SHA256
                 or cal["teacher_sha256"] != binding["teacher_sha256"]
                 or not re.fullmatch(r"[0-9a-f]{64}", cal["teacher_sha256"])
-                or cal["measurement_fidelity"] != fidelity or dump["measurement_fidelity"] != fidelity
+                or canonical_sha256(cal["measurement_fidelity"]) != fidelity_sha
+                or canonical_sha256(dump["measurement_fidelity"]) != fidelity_sha
                 or dump["calibration_contract_sha256"] != canonical_sha256(cal)
                 or not dump["teacher_source_execution"]):
             raise ValueError("invalid TR3 calibration or measurement fidelity")
@@ -592,11 +626,13 @@ def _paired_dump(dump):
         if (len(windows) != count or len(vectors) != count or len(calls) != count
                 or len(dump["prompt_alignment"]) != count):
             raise ValueError("dump lacks the complete TR3 window population")
-        summarize_panel(cal, vectors)
+        _require_kl_vectors(vectors, count=count, rows=rows)
         tp, layout = binding["engine_kwargs"]["tensor_parallel_size"], binding["logits_layout"]
         for index, (window, vector, reports) in enumerate(zip(windows, vectors, calls)):
             window_id = f"final-{index:04d}"
-            if window["window_id"] != window_id or window["prediction_positions"] != rows:
+            positions = window["prediction_positions"]
+            if (window["window_id"] != window_id or type(positions) is not int or positions != rows
+                    or any(not isinstance(window[key], str) for key in ("domain", "document_id"))):
                 raise ValueError("dump differs from the TR3 window order or population")
             collect_tp_result([{**report, "values": vector if report["rank"] == 0 else None}
                                for report in reports], window_id=window_id, world_size=tp,
@@ -607,11 +643,13 @@ def _paired_dump(dump):
             second = dump["second_teacher_full_vocabulary_kl"]
             if list(second) != [teacher2] or not second[teacher2]["teacher_source_execution"]:
                 raise ValueError("invalid second teacher provenance")
-            summarize_panel(cal, second[teacher2]["per_position_kl"])
+            _require_kl_vectors(second[teacher2]["per_position_kl"], count=count, rows=rows)
             second_sources = second[teacher2]["teacher_source_execution"]
         elif "second_teacher_full_vocabulary_kl" in dump:
             raise ValueError("second teacher has no runtime binding")
-    except (AttributeError, KeyError, TypeError) as exc:
+        if canonical_sha256(manifest.get("runtime_binding")) != canonical_sha256(binding):
+            raise ValueError("manifest runtime binding differs from its scorer dump")
+    except (AttributeError, KeyError, OverflowError, TypeError) as exc:
         raise ValueError("incomplete or malformed TR3 scorer dump") from exc
     return mode, shared, configs[0], second_sources
 
@@ -922,6 +960,10 @@ def measure(args):
             llm.apply_model(remove_capture)
 
 
+def _open_pair_input(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
 def _pair_dumps(argv):
     parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} pair-dumps")
     parser.add_argument("compiled", type=Path)
@@ -933,8 +975,15 @@ def _pair_dumps(argv):
     try:
         if args.output.resolve() in (args.compiled.resolve(), args.eager.resolve()):
             raise ValueError("pairing receipt and input dumps need distinct paths")
-        compiled = bound_json(args.compiled, args.compiled_sha256)
-        eager = bound_json(args.eager, args.eager_sha256)
+        with (open(args.compiled, "rb", opener=_open_pair_input) as first,
+              open(args.eager, "rb", opener=_open_pair_input) as second):
+            left, right = os.fstat(first.fileno()), os.fstat(second.fileno())
+            if not all(stat.S_ISREG(info.st_mode) for info in (left, right)):
+                raise ValueError("each input dump must be a regular file")
+            if os.path.samestat(left, right):
+                raise ValueError("compiled and eager inputs refer to the same file")
+            compiled = bound_json_bytes(first.read(), args.compiled_sha256, path=args.compiled)
+            eager = bound_json_bytes(second.read(), args.eager_sha256, path=args.eager)
         receipt = check_paired_execution_dumps(compiled, eager)
         if receipt["compiled_sha256"] != canonical_sha256(compiled):
             raise ValueError("compiled and eager input paths are reversed")

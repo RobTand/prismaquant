@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import inspect
+import os
 import runpy
 import subprocess
 import sys
@@ -1404,6 +1405,7 @@ def tr3_execution_dumps(fake_measure, runtime_bindings, monkeypatch):
     teacher_record["windows"] = windows
     monkeypatch.setattr(served, "load_panel", lambda *a, **kw: (panel, inputs[:1] * 25))
     monkeypatch.setattr(served, "summarize_panel", exp.summarize_panel)
+    monkeypatch.setattr(served, "self_manifest", lambda image, extra: {"image": image, **extra})
     candidate = runtime_bindings[0]["candidate_identity"]
     monkeypatch.setattr(served, "cached_checkpoint_identity", lambda *a: candidate)
 
@@ -1468,6 +1470,7 @@ def test_tr3_pair_dumps_accepts_legacy_stamps_and_refuses_drift(tr3_execution_du
     assert receipt == served.check_paired_execution_dumps(eager, compiled)
     compiled["runtime_binding"]["engine_kwargs"]["model"] = "/another/checkpoint/mount"
     compiled["runtime_binding"]["worker_runtime"][0]["attention_runtime"][0]["allocated_kv_cache"]["shape"][0] = 12
+    compiled["serve_manifest"]["runtime_binding"] = copy.deepcopy(compiled["runtime_binding"])
     assert served.check_paired_execution_dumps(compiled, eager)["passed"] is True
     with pytest.raises(ValueError, match="one compiled and one eager"):
         served.check_paired_execution_dumps(compiled, compiled)
@@ -1489,3 +1492,70 @@ def test_tr3_pair_dumps_accepts_legacy_stamps_and_refuses_drift(tr3_execution_du
         mutate(bad)
         with pytest.raises(ValueError, match=match):
             served.check_paired_execution_dumps(bad, eager)
+
+
+@pytest.mark.parametrize(("kind", "error"), [
+    ("symlink", "symbolic links"), ("fifo", "regular file"), ("hardlink", "same file"),
+])
+def test_tr3_pair_dumps_refuses_unsafe_inputs(tmp_path, kind, error):
+    compiled, eager, output = (tmp_path / name for name in ("compiled", "eager", "pair"))
+    compiled.write_bytes(b"not a JSON dump")
+    if kind == "symlink":
+        eager.symlink_to(compiled)
+    elif kind == "hardlink":
+        eager.hardlink_to(compiled)
+    else:
+        os.mkfifo(eager)
+    result = subprocess.run(
+        [sys.executable, str(Path(served.__file__).resolve()), "pair-dumps", str(compiled), str(eager),
+         "--compiled-sha256", "0" * 64, "--eager-sha256", "1" * 64, "--output", str(output)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 2 and error in result.stderr
+    assert not output.exists()
+
+
+def test_tr3_pair_dumps_requires_exact_tp_integers(tr3_execution_dumps):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    mutations = [
+        lambda d: d["runtime_binding"]["worker_runtime"][1].update(rank=True),
+        lambda d: d["runtime_binding"]["observed_worker_configuration"][0].update(rank=False),
+        lambda d: d["runtime_binding"]["worker_runtime"][0].update(world_size=2.0),
+        lambda d: d["rank_calls"][0][1].update(rank=True),
+        lambda d: d["rank_calls"][0][0].update(world_size=2.0),
+        lambda d: d["rank_calls"][0][0]["calls"][0].__setitem__(0, True),
+    ]
+    for mutate in mutations:
+        bad = copy.deepcopy(compiled)
+        mutate(bad)
+        bad["serve_manifest"]["runtime_binding"] = copy.deepcopy(bad["runtime_binding"])
+        with pytest.raises(ValueError, match="rank|geometry"):
+            served.check_paired_execution_dumps(bad, eager)
+
+
+@pytest.mark.parametrize("value", [True, float("nan"), float("inf"), float("-inf")])
+def test_tr3_pair_dumps_refuses_invalid_kl_samples(tr3_execution_dumps, value):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    compiled["per_position_kl"][0][0] = value
+    with pytest.raises(ValueError, match="vector"):
+        served.check_paired_execution_dumps(compiled, eager)
+
+
+def test_tr3_pair_dumps_requires_producer_identity(tr3_execution_dumps):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    for dump in (compiled, eager):
+        del dump["runtime_binding"]["producer_identity"]
+        del dump["serve_manifest"]["runtime_binding"]["producer_identity"]
+    with pytest.raises(ValueError, match="producer identity"):
+        served.check_paired_execution_dumps(compiled, eager)
+
+
+def test_tr3_pair_dumps_requires_matching_manifest_binding(tr3_execution_dumps):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    compiled["serve_manifest"]["runtime_binding"]["engine_kwargs"]["enforce_eager"] = True
+    with pytest.raises(ValueError, match="manifest runtime binding"):
+        served.check_paired_execution_dumps(compiled, eager)

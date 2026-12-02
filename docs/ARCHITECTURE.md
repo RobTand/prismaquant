@@ -5963,9 +5963,11 @@ format, lane or ship gate changes. Gates: `tests/test_glm_tr3_full_vocab.py`,
 
 Re-stamped 2026-12-02 for PQ #2566. The TR3 scorer records `execution_mode`
 on qualification and batch KL dumps. Its `pair-dumps` command takes a compiled
-dump, an eager dump, their file SHA-256 values, and an output path. It checks the
-sealed calibration, full window population, checkpoint identity, and every TP rank.
-It compares the runtime bindings with the same rules as qualification replay.
+dump, an eager dump, their file SHA-256 values, and an output path. It opens each
+input as a distinct regular file without following symbolic links. It checks the
+sealed calibration, finite KL vectors, checkpoint and producer identities, and
+every TP rank. Each serve manifest must agree with its dump's runtime binding.
+The command compares both runtime bindings with the rules for qualification replay.
 The pairing receipt binds the input files, declared image, and full `config.json`
 digest. Each eager control takes its own pair with the compiled dump.
 
