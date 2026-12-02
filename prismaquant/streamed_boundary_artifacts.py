@@ -989,15 +989,8 @@ class StreamedBoundaryArtifacts:
             if complete and self._local_output_spool is not None:
                 self._local_output_spool.submit(produced_group["batch_id"],
                     lifetime=self._produced_plan["origin_lifetime"] or "retain")
-            elif complete and self._produced_plan["write_only"]:
-                # Written straight to its canonical paths, so it commits at
-                # its origin now. Through the spool it commits once its
-                # export is acknowledged (``settle_local_output``).
+            elif complete:
                 self._produced_commit_origin(produced_group)
-            if complete and read_back:
-                # Complete direct groups publish here. Spool IO already owns
-                # publication; no read follows the final unread roll.
-                self._publish_complete_produced_group(produced_group)
         self.telemetry["written_entries"] += 1
         self.telemetry["written_tensor_bytes"] += nbytes
         self.telemetry["live_artifact_bytes"] += reference.file_bytes
@@ -2300,12 +2293,6 @@ class StreamedBoundaryArtifacts:
             self._produced_retained_read_context = context
             self._produced_retained_reads = references
         return len(references)
-
-    def _publish_complete_produced_group(self, group):
-        # The spool's existing IO future publishes complete groups. Direct
-        # writers publish on this thread, with no scheduling or funding state.
-        if self._local_output_spool is None:
-            self._produced_commit_origin(group)
 
     def produced_group_records(self):
         return [{"batch_id": group["batch_id"], "entries": len(group["references"]),
