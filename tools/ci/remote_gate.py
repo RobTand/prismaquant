@@ -44,6 +44,7 @@ def run_request(args):
                '--branch', args.branch]
     return {'repo': args.repo, 'branch': args.branch, 'commit_sha': args.head,
             'steps': [{'run': 'python3 ' + shlex.join(command)}],
+            'env': {'PYTHONDONTWRITEBYTECODE': '1'},
             'platform_properties': {
                 'EstimatedCPU': '4', 'EstimatedMemory': '8GB', 'EstimatedFreeDiskBytes': '50GB',
                 'container-image': IMAGE, 'workload-isolation-type': 'firecracker',
@@ -68,7 +69,7 @@ def shard_request(args, architecture, index, manifest_uri, manifest_sha256,
                 'partition_sha256': partition_sha256,
                 'require_execution': require_execution, 'selection': selection}
     request['steps'] = [{'run': 'python3 tools/ci/bazel_gate.py shard'}]
-    request['env'] = {'PQ_BAZEL_SHARD': json.dumps(manifest, separators=(',', ':'))}
+    request['env']['PQ_BAZEL_SHARD'] = json.dumps(manifest, separators=(',', ':'))
     # Each Run returns once queued; the controller awaits every shard's own completion.
     request['timeout'], request['wait_until'] = '55m', 'QUEUED'
     return request

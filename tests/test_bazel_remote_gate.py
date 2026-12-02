@@ -35,6 +35,7 @@ def test_runner_keeps_its_cloud_placement_and_four_cpu_size(mode, monkeypatch):
     assert request['steps'][0]['run'].startswith(
         'python3 tools/ci/bazel_selection.py plan --mode ' + mode)
     assert request['wait_until'] == 'STARTED'
+    assert request.get('env', {}).get('PYTHONDONTWRITEBYTECODE') == '1'
 
 
 def test_empty_refs_cannot_start_a_remote_gate():
@@ -119,12 +120,14 @@ def verified_shard(index):
 class ShardClient:
     def __init__(self, *, status='COMPLETE_INVOCATION_STATUS', missing=False, wrong_head=False):
         self.calls = []
+        self.environments = []
         self.status, self.missing, self.wrong_head = status, missing, wrong_head
 
     def call(self, method, body, **kwargs):
         self.calls.append(method)
         index = self.calls.count('Run') - 1
         if method == 'Run':
+            self.environments.append(body['env'])
             return {'invocation_id': f'parent-{index}'}
         if method == 'GetInvocation':
             assert body['selector']['invocation_id'] == f'parent-{index}'
@@ -161,6 +164,7 @@ def test_full_runs_use_serial_subhour_requests_and_own_result_artifacts():
     found = remote.submit_shards(client, requests, HEAD, clock=lambda: 1)
     assert found == [verified_shard(0), verified_shard(1)]
     assert client.calls == ['Run', 'GetInvocation', 'GetFile'] * 2
+    assert [env.get('PYTHONDONTWRITEBYTECODE') for env in client.environments] == ['1', '1']
 
 
 @pytest.mark.parametrize('fault', ['missing', 'disconnected', 'wrong_head'])
@@ -358,6 +362,7 @@ def test_shard_enters_the_gate_before_its_python314_bootstrap():
         'bytestream://remote.buildbuddy.io/manifest', 'c' * 64, 'd' * 64)
     assert request['steps'] == [{'run': 'python3 tools/ci/bazel_gate.py shard'}]
     assert request['wait_until'] == 'QUEUED'  # a Run does not wait for its runner to start
+    assert request['env'].get('PYTHONDONTWRITEBYTECODE') == '1'
 
 
 def test_verified_shard_records_feed_the_exact_union_aggregator():
@@ -499,7 +504,8 @@ class PlannedGateClient(ManifestClient):
         self.manifest_bytes = json.dumps(document).encode()
 
     def call(self, method, body, **kwargs):
-        if method == 'Run' and 'env' not in body:
+        if (method == 'Run'
+                and body['steps'][0]['run'].startswith('python3 tools/ci/bazel_selection.py plan ')):
             self.plan_calls.append(method)
             assert not self.events
             assert body['commit_sha'] == HEAD

@@ -6,6 +6,7 @@ the graph declares. These tests pin each evidence rule on a small tree.
 from __future__ import annotations
 
 import ast
+from glob import glob
 import importlib.util
 import json
 from pathlib import Path
@@ -28,6 +29,30 @@ def write(root, sources):
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).write_text(text)
     return sorted(sources)
+
+
+def test_bazel_tools_globs_exclude_generated_files(tmp_path):
+    build = ROOT / 'tools/bazel/BUILD.bazel'
+    write(tmp_path, {'BUILD.bazel': '', 'runtime.py': '',
+                     '__pycache__/foo.cpython-312.pyc': ''})
+    exclusions, exported, groups = [], [], {}
+
+    def expand(include, exclude=()):
+        exclusions.append(list(exclude))
+        assert include == ['**']
+        files = glob('**/*', root_dir=tmp_path, recursive=True)
+        excluded = {path for pattern in exclude
+                    for path in glob(pattern, root_dir=tmp_path, recursive=True)}
+        return sorted(path for path in files if path not in excluded and (tmp_path / path).is_file())
+
+    scope = dict.fromkeys(('load', 'package', 'platform', 'py_library'), lambda *args, **kwargs: None)
+    scope.update(glob=expand, exports_files=exported.extend,
+                 filegroup=lambda name, srcs: groups.update({name: srcs}))
+    exec(compile(build.read_text(), str(build), 'exec'), scope)
+
+    assert exported == ['BUILD.bazel', 'runtime.py']
+    assert groups['files'] == ['runtime.py']
+    assert exclusions == [build_files.GLOB_EXCLUDE] * 2
 
 
 def evidence(tmp_path, sources, **options):
