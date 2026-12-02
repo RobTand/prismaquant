@@ -64,7 +64,10 @@ reported as a measurement.
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import subprocess
 import sys
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Mapping, Sequence, TYPE_CHECKING
@@ -108,6 +111,39 @@ __all__ = [
 
 PROVENANCE_MEASURED = "measured"
 PROVENANCE_INTERPOLATED = "interpolated"
+
+
+# ---------------------------------------------------------------------------
+# Rust core (rust/crates/pq-rate-surface-rs)
+# ---------------------------------------------------------------------------
+#
+# ``PQ_RATE_SURFACE_RS`` names the ``pq-rate-surface-rs`` binary. Unset, every function
+# below runs its Python reference. Set, the binary computes the same numbers bit for bit
+# (differential-tested against this module) and REFUSES, with exit 2, whatever the reference
+# would raise on or compute from non-finite values; a refusal returns None here and the
+# Python reference runs, so it owns every exception. Any other failure is loud.
+
+def _rs_call(op: str, build) -> dict | None:
+    binary = os.environ.get("PQ_RATE_SURFACE_RS")
+    if not binary:
+        return None
+    try:
+        request = json.dumps({"op": op, **build()}, allow_nan=False)
+    except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+        return None  # data the Rust core does not take: the reference decides
+    done = subprocess.run([binary], input=request, capture_output=True, text=True)
+    if done.returncode == 2:
+        return None
+    if done.returncode:
+        raise RuntimeError(f"pq-rate-surface-rs exit {done.returncode}: {done.stderr.strip()}")
+    return json.loads(done.stdout)
+
+
+def _rs_floats(values) -> list[float]:
+    values = list(values)
+    if any(type(v) is not float for v in values):
+        raise TypeError("the Rust core takes float64 values")
+    return values
 
 
 def uniform_column_schedule(
@@ -723,6 +759,16 @@ def _greedy_allocate(score: Mapping[str, Mapping[int, float]],
     only for separable convex per-unit curves; the regret comparison stays
     valid because both arms run this same rule.
     """
+    names = sorted(score)
+    unit = lambda name: dict(rates=sorted(score[name]), score=_rs_floats(score[name][r] for r in sorted(score[name])),
+                             bytes=[unit_bytes[name][r] for r in sorted(score[name])])
+    out = _rs_call("greedy", lambda: dict(budget=byte_budget, units=[unit(name) for name in names]))
+    if out is not None:
+        return {name: sorted(score[name])[i] for name, i in zip(names, out["chosen"])}
+    return _greedy_allocate_reference(score, unit_bytes, byte_budget)
+
+
+def _greedy_allocate_reference(score, unit_bytes, byte_budget):
     chosen: dict[str, int] = {}
     for unit_name in sorted(score):
         rates = sorted(score[unit_name])
@@ -791,12 +837,16 @@ def allocation_regret(
     if type(byte_budget) is not int or byte_budget <= 0:
         raise TesseraFormatError("byte_budget must be a positive integer")
 
+    names = list(surfaces)
+    plain = all(type(surfaces[n]) is TesseraRateSurface and surfaces[n].allowability is None for n in names)
+    out = plain and _rs_call("chord", lambda: dict(surfaces=[dict(
+        q=list(surfaces[n].anchor_q256), d=_rs_floats(surfaces[n].anchor_dloss), rungs=list(truth[n])) for n in names]))
     predicted_score = {
-        unit_name: {
+        unit_name: dict(zip(truth[unit_name], out["predicted"][i])) if out else {
             rate: surfaces[unit_name].predict(rate)
             for rate in truth[unit_name]
         }
-        for unit_name in surfaces
+        for i, unit_name in enumerate(names)
     }
     on_interpolated = _greedy_allocate(predicted_score, unit_bytes, byte_budget)
     on_truth = _greedy_allocate(truth, unit_bytes, byte_budget)
@@ -1342,35 +1392,42 @@ def stack_transfer_regret_gate(
                 f"{name}: no byte cost for rung(s) {missing}; regret at a byte "
                 "budget is meaningless without the bytes")
 
-    base_predicted, truths = _transfer_score_draws(samples, draws, seed)
-    draw_scores = list(truths)
-
-    def regrets_at(budget: int) -> list[float]:
-        values = []
-        for truth in draw_scores:
-            on_predicted = _greedy_allocate(base_predicted, unit_bytes, budget)
-            on_truth = _greedy_allocate(truth, unit_bytes, budget)
-            loss_predicted = math.fsum(
-                truth[unit][rate] for unit, rate in on_predicted.items())
-            loss_truth = math.fsum(
-                truth[unit][rate] for unit, rate in on_truth.items())
-            values.append((loss_predicted / loss_truth - 1.0) * 100.0)
-        return sorted(values)
-
-    ordered = regrets_at(byte_budget)
     cheapest = sum(min(unit_bytes[name][rate] for rate in menus[name])
                    for name in samples)
+    scaled = {str(factor): max(1, int(byte_budget * factor)) for factor in factors}
+    budgets = [byte_budget, *(b for b in scaled.values() if b >= cheapest)]
+    fitted = _rs_transfer(samples, unit_bytes, draws, seed, reference, targets, budgets)
+    if fitted is None:
+        base_predicted, truths = _transfer_score_draws(samples, draws, seed)
+        draw_scores = list(truths)
+
+        def regrets_at(budget: int) -> list[float]:
+            values = []
+            for truth in draw_scores:
+                on_predicted = _greedy_allocate(base_predicted, unit_bytes, budget)
+                on_truth = _greedy_allocate(truth, unit_bytes, budget)
+                loss_predicted = math.fsum(
+                    truth[unit][rate] for unit, rate in on_predicted.items())
+                loss_truth = math.fsum(
+                    truth[unit][rate] for unit, rate in on_truth.items())
+                values.append((loss_predicted / loss_truth - 1.0) * 100.0)
+            return sorted(values)
+
+        curves = [regrets_at(budget) for budget in budgets]
+        predicted_assignment = _greedy_allocate(base_predicted, unit_bytes, byte_budget)
+    else:
+        curves, predicted_assignment = fitted
+    ordered = curves.pop(0)
     sensitivity = {}
-    for factor in factors:
-        budgeted = max(1, int(byte_budget * factor))
+    for label, budgeted in scaled.items():
         if budgeted < cheapest:
-            sensitivity[str(factor)] = {
+            sensitivity[label] = {
                 "byte_budget": budgeted,
                 "feasible": False,
             }
             continue
-        curve = regrets_at(budgeted)
-        sensitivity[str(factor)] = {
+        curve = curves.pop(0)
+        sensitivity[label] = {
             "byte_budget": budgeted,
             "feasible": True,
             "p50_regret_pct": _percentile(curve, 50.0),
@@ -1393,9 +1450,46 @@ def stack_transfer_regret_gate(
         "p90_regret_pct": p90,
         "max_regret_pct_observed": ordered[-1],
         "passes": bool(p90 <= max_regret_pct),
-        "predicted_assignment": _greedy_allocate(base_predicted, unit_bytes, byte_budget),
+        "predicted_assignment": predicted_assignment,
         "sensitivity": sensitivity,
     }
+
+
+def _rs_transfer(samples, unit_bytes, draws, seed, reference, targets, budgets):
+    """Fit, resample and score the transfer gate in Rust: (sorted regret curve per budget, assignment)."""
+    import random
+
+    names = sorted(samples)
+    first = samples[names[0]]
+    if any(s.projections != first.projections or s.currency != first.currency or s.target_q256 != tuple(targets)
+           or type(s.reference_q256) is not int for s in samples.values()):
+        return None  # the reference raises or prices rungs the shared menu does not
+
+    menu = sorted((reference, *targets))
+
+    def stack(name):
+        s = samples[name]
+        place = {expert: index for index, expert in enumerate(s.experts)}
+        return dict(
+            reference=[_rs_floats(float(s.reference_mse[e][p]) for p in s.projections) for e in s.experts],
+            weights=_rs_floats(s.weight(e) for e in s.experts),
+            sampled=[place[e] for e in s.sampled_experts],
+            rows=[[_rs_floats(float(s.sampled_mse[r][e][p]) for p in s.projections) for e in s.sampled_experts]
+                  for r in targets],
+            bytes=[unit_bytes[name][r] for r in menu])
+
+    def build():
+        rng = random.Random(seed)
+        # choices() over positions consumes the same stream as choices() over the experts themselves.
+        resamples = [[rng.choices(range(n), k=n) for n in map(len, (samples[name].sampled_experts for name in names))]
+                     for _ in range(draws)]
+        return dict(reference_q256=reference, targets=list(targets), menu=menu, budgets=budgets,
+                    stacks=[stack(name) for name in names], draws=resamples)
+
+    out = _rs_call("transfer_regret", build)
+    if out is None:
+        return None
+    return out["regrets"], {name: menu[i] for name, i in zip(names, out["predicted_assignment"])}
 
 
 def _validate_transfer_gate(byte_budget, draws, max_regret_pct, budget_sensitivity):

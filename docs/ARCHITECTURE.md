@@ -1,5 +1,19 @@
 # PrismaQuant Architecture
 
+Re-stamped 2026-12-02 for PQ #5643. Source: `rust/crates/pq-rate-surface-rs`, `prismaquant/tessera_rate_surface.py`
+(`_rs_call`, `_rs_transfer`, `_greedy_allocate`, `allocation_regret`, `stack_transfer_regret_gate`).
+The CPU core of the rate surface has a Rust twin: a standalone crate (own empty `[workspace]`, own `Cargo.lock`,
+no root `rust/Cargo.toml`) that builds one binary. It reads one JSON request on stdin and writes one JSON result.
+It computes three things: the log2 chord between anchors, the greedy byte allocation, and the stack transfer regret
+gate (pooled slope fit, resampled intercepts, per-draw totals, regret). `fsum`, `log2` and `pow` repeat CPython's
+operations, so results equal the Python reference bit for bit. The binary refuses with exit 2 on anything the
+reference raises on or computes from a non-finite value; the Python caller then runs its reference, which owns every
+exception. `PQ_RATE_SURFACE_RS` names the binary. Unset, nothing changes. `random.Random` still draws the resamples
+in Python, so the seed contract is unchanged. `production_stack_transfer_regret_gate` and `densify_rate_surface` stay
+in Python: the first needs per-cell outputs, the second is dominated by schedule and candidate building.
+The Python reference is the differential oracle (`tests/test_tessera_rate_surface.py`). Measurements:
+`docs/measurements/2026-12-02-pq-rate-surface-rs-benchmark.md`.
+
 Re-stamped 2026-11-20 for PQ #2900. Source: `tessera_campaign_table.py` (`StackExpertSample.reference_q256`, `_stack_rate_evidence`).
 
 Re-stamped 2026-11-16 for PQ #3720. Source: the v69 pin, reviewed answer, and routed E2M1 admission tests.

@@ -8,6 +8,9 @@ signed weight-activation cross-moment across W4A4, W4A8, and W4A16 regimes.
 """
 
 import math
+import os
+import random
+import subprocess
 import sys
 
 import pytest
@@ -343,3 +346,101 @@ def test_leave_one_anchor_out_observed_dloss_paths():
     for bad in ({}, {512: -0.1}):
         with pytest.raises(TesseraFormatError):
             rates.leave_one_anchor_out(moment, observed_dloss=bad)
+
+
+# --- Rust core differential oracle: the Python reference is the oracle, bit for bit (#5643) ---------------
+
+RS = os.environ.get("PQ_RATE_SURFACE_RS")
+needs_rs = pytest.mark.skipif(not RS, reason="PQ_RATE_SURFACE_RS names the built pq-rate-surface-rs binary")
+
+
+def _stack(rng, name, experts, targets, projections, spread, weighted):
+    frame = tuple(range(experts))
+    sampled = tuple(sorted(rng.sample(frame, rng.randint(3, experts))))
+    level = lambda: 2.0 ** (rng.uniform(-spread, spread) - 6)
+    reference = {e: {p: level() for p in projections} for e in frame}
+    drop = {r: rng.uniform(0.5, 1.5) for r in targets}
+    sampled_mse = {r: {e: {p: min(1e300, max(1e-300, reference[e][p] ** drop[r] * 2.0 ** rng.uniform(-1, 1))) for p in projections}
+                       for e in sampled} for r in targets}
+    weights = {e: rng.uniform(-0.5 if weighted == "negative" else 0.1, 2.0) for e in frame} if weighted else None
+    return rates.StackRateSample(name, projections, frame, 960, reference, sampled, sampled_mse, weights, "c")
+
+
+def _gate_case(seed):
+    rng = random.Random(seed)
+    targets = (640, 768, 896)[: rng.randint(1, 3)]
+    projections = ("down", "gate", "up")[: rng.randint(1, 3)]
+    spread = rng.choice((2.0, 8.0, 500.0, 1000.0))
+    weighted = rng.choice((None, "positive", "negative"))
+    records = {f"s{i}": _stack(rng, f"s{i}", rng.randint(4, 9), targets, projections, spread, weighted)
+               for i in range(rng.randint(2, 4))}
+    menu = (*targets, 960)
+    unit_bytes = {n: {r: r * rng.randint(900, 1100) + rng.choice((0, 0, 7)) for r in menu} for n in records}
+    cheap = sum(min(unit_bytes[n].values()) for n in records)
+    full = sum(max(unit_bytes[n].values()) for n in records)
+    budget = int(cheap + rng.uniform(-0.05, 1.1) * (full - cheap))
+    return records, dict(unit_bytes=unit_bytes, byte_budget=max(budget, 1), draws=rng.choice((50, 64)), seed=seed)
+
+
+def _outcome(call):
+    try:
+        return "ok", call()
+    except Exception as exc:  # refusals and overflows must also match the reference
+        return type(exc).__name__, str(exc)
+
+
+def _both(monkeypatch, call):
+    monkeypatch.delenv("PQ_RATE_SURFACE_RS", raising=False)
+    want = _outcome(call)
+    monkeypatch.setenv("PQ_RATE_SURFACE_RS", RS)
+    return want, _outcome(call)
+
+
+def test_python_reference_never_spawns_the_rust_core(monkeypatch):
+    monkeypatch.delenv("PQ_RATE_SURFACE_RS", raising=False)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("spawned"))
+    records, kwargs = _gate_case(1)
+    assert _outcome(lambda: rates.stack_transfer_regret_gate(records, **kwargs))[0] in {"ok", "TesseraFormatError"}
+
+
+@needs_rs
+def test_transfer_gate_runs_in_rust_and_matches_python_bit_for_bit(monkeypatch):
+    calls, run = [], subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(1) or run(*a, **k))
+    outcomes = []
+    for seed in range(120):
+        records, kwargs = _gate_case(seed)
+        want, got = _both(monkeypatch, lambda: rates.stack_transfer_regret_gate(records, **kwargs))
+        assert got == want, seed
+        outcomes.append(want[0])
+    assert outcomes.count("ok") > 60 and len(set(outcomes)) > 1  # parity holds on passes and on refusals
+    assert len(calls) >= 120
+
+
+@needs_rs
+def test_greedy_and_chord_match_python_bit_for_bit(monkeypatch):
+    for seed in range(200):
+        rng = random.Random(seed)
+        names = [f"u{i}" for i in range(rng.randint(1, 5))]
+        grid = sorted(rng.sample(range(256, 2048, 16), 5))
+        sizes = {n: {q: q * rng.randint(1, 3) + rng.randint(0, 9) for q in grid} for n in names}
+        truth = {n: {q: 2.0 ** (-i * rng.uniform(0.2, 2) + rng.choice((0, 0, 1e-9))) for i, q in enumerate(grid)}
+                 for n in names}
+        surfaces = {n: rates.TesseraRateSurface(n, "TESSERA_E2M1_K1", "tight", "c", tuple(grid[:3]),
+                    tuple(truth[n][q] for q in grid[:3]), (0.1,) * 3) for n in names}
+        truth = {n: {q: v for q, v in truth[n].items() if q <= grid[2]} for n in names}
+        sizes = {n: {q: sizes[n][q] for q in truth[n]} for n in names}
+        budget = rng.randint(sum(min(s.values()) for s in sizes.values()) - 2, sum(max(s.values()) for s in sizes.values()))
+        want, got = _both(monkeypatch, lambda: rates.allocation_regret(surfaces, truth, unit_bytes=sizes, byte_budget=budget))
+        assert got == want, seed
+        want, got = _both(monkeypatch, lambda: rates._greedy_allocate(truth, sizes, budget))
+        assert got == want, seed
+
+
+@needs_rs
+def test_unfit_input_is_refused_to_the_python_reference(monkeypatch):
+    records, kwargs = _gate_case(3)
+    kwargs["unit_bytes"] = {n: {r: float(b) for r, b in row.items()} for n, row in kwargs["unit_bytes"].items()}
+    want, got = _both(monkeypatch, lambda: rates.stack_transfer_regret_gate(records, **kwargs))
+    assert got == want
+    assert subprocess.run([RS], input="{", capture_output=True, text=True).returncode == 2
