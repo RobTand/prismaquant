@@ -695,7 +695,7 @@ def _glm_cell():
     """One whole GLM routed owner at TP2, in the producer's own input shape."""
     from prismaquant import native_moe_panel as panel
     from prismaquant.joint_aura import arithmetic_identity
-    from prismaquant.joint_aura_rows import make_joint_aura_entry
+    from prismaquant.joint_aura_rows import make_joint_aura_entry, validated_probe_identity
 
     shape, routing = _glm_shape(), _glm_routing()
     activation = {"schema": "prismaquant.joint_aura.activation.v1", "quantizes_input": True,
@@ -733,20 +733,20 @@ def _glm_cell():
     model = {"schema": "prismaquant.streamed_model.identity.v1", "source": "/fixture",
              "resolved_commit": None, "content_sha256": identity_sha256(value), **value}
     arithmetic = arithmetic_identity(torch.bfloat16)
-    probe = {"schema": "prismaquant.joint_aura.probes.v2", "source_model": model,
-             "calibration_sha256": "1" * 64, "calibration_shape": [1, 2],
-             "calibration_dtype": "torch.int64", "producer_source_sha256": "2" * 64,
-             "n_probes": 3, "seed_base": 7, "token_scope": "causal", "distribution": "rademacher",
-             "normalization": "global_kl_fisher", "temperature": 1.0, "arithmetic": arithmetic,
-             "source_execution": copy.deepcopy(source_execution)}
-    probe_digest = identity_sha256(probe)
+    raw_probe = {"schema": "prismaquant.joint_aura.probes.v2", "source_model": model,
+                 "calibration_sha256": "1" * 64, "calibration_shape": [1, 2],
+                 "calibration_dtype": "torch.int64", "producer_source_sha256": "2" * 64,
+                 "n_probes": 3, "seed_base": 7, "token_scope": "causal", "distribution": "rademacher",
+                 "normalization": "global_kl_fisher", "temperature": 1.0, "arithmetic": arithmetic,
+                 "source_execution": copy.deepcopy(source_execution)}
+    probe_digest = identity_sha256(raw_probe)
+    probe = validated_probe_identity(raw_probe)
     rows = {}
     for member in members:
         joint = {"schema": "prismaquant.joint_aura.operator.v2", "qname": member["unit"],
-                 "format": FORMAT,
-                 **{key: member[key] for key in ("source_weight", "rendered_weight", "activation")},
+                 "format": FORMAT, "source_weight": member["source_weight"],
+                 "rendered_weight": member["quality_rendered_weight"], "activation": member["activation"],
                  "arithmetic": arithmetic, "probe_identity_sha256": probe_digest}
-        joint["rendered_weight"] = member["quality_rendered_weight"]
         rows[member["unit"]] = make_joint_aura_entry(
             operator_identity=joint, probe_identity=probe,
             signed_components=[{"weight": value, "activation": 0.0, "mixed": 0.0, "total": value}
