@@ -26,6 +26,18 @@ from .pact_v2_binder import (
 check = Contract(prefix="PACT builder: ")
 
 
+def _candidate_pairs(value, *, where) -> tuple[tuple[str, str], ...]:
+    check.require(isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)),
+                  f"{where} must be a sequence")
+    pairs = []
+    for pair in value:
+        check.require(isinstance(pair, Sequence) and not isinstance(pair, (str, bytes, bytearray)) and len(pair) == 2,
+                      f"{where} entries must be [tag, format] pairs")
+        tag, fmt = pair
+        pairs.append((check.string(tag, where="candidate prefix"), check.string(fmt, where="candidate format")))
+    return tuple(pairs)
+
+
 @dataclass(frozen=True)
 class BlockTopology:
     """Members follow the operator's role order. Each additional reader names its own module and members.
@@ -42,6 +54,7 @@ class BlockTopology:
     operator_suffix: str
     sites: Mapping[str, tuple[SiteKey, ...]] = field(default_factory=dict)
     additional_readers: tuple[OperatorUse, ...] = ()
+    candidate_formats: tuple[tuple[str, str], ...] | None = None
 
     def __post_init__(self):
         check.integer(self.layer_index, where="layer_index", minimum=0)
@@ -96,6 +109,8 @@ class ModelTopology:
             fields["sites"] = check.mapping(fields.get("sites", {}), where="sites")
             fields["additional_readers"] = tuple(OperatorUse(**check.mapping(r, where="additional reader"))
                                                 for r in fields.get("additional_readers", ()))
+            if fields.get("candidate_formats") is not None:
+                fields["candidate_formats"] = _candidate_pairs(fields["candidate_formats"], where="block candidate_formats")
             return BlockTopology(**fields)
 
         return cls(**(data | {"blocks": tuple(map(block, data["blocks"])),
@@ -281,10 +296,12 @@ def build_physical_schedule(
     topology: ModelTopology, receipt: ComminglingReceipt, b2_losses: Mapping[str, Mapping[str, Number]],
     wire_bytes: Mapping[tuple[str, str], int], isolated_phase_ms: Mapping[tuple[str, str], Number],
     *, resident_bytes: Mapping[tuple[str, str], tuple[int, ...]] | None = None,
-    candidate_formats: Sequence[tuple[str, str]], byte_scope: str, expected_scope_digest: str | None = None,
+    candidate_formats: Sequence[tuple[str, str]] | None = None, byte_scope: str, expected_scope_digest: str | None = None,
 ) -> BuiltSchedule:
     """Price only the listed modules and members. Wire entries contain whole quantizable frame bytes.
 
+    A block with no candidate_formats inherits the schedule-level menu.
+    Uniform references use the formats that every block offers.
     For a nonzero fixed_wire, fixed_wire_manifest maps each fixed module to its attested Tessera format.
     The wire table must give those frames' byte counts. Their sum must equal fixed_wire.
     Each named reader supplies one measured invocation time under the receipt's timing rule, including for TP.
@@ -299,23 +316,35 @@ def build_physical_schedule(
     check.integer(topology.fixed_wire, where="fixed_wire", minimum=0)
     check.require(isinstance(topology.fixed_families, (list, tuple)) and
                   set(topology.fixed_families) <= {op.family for op in scope.operators.values()}, "unknown fixed_families")
-    formats = [check.string(name, where="candidate format") for _, name in candidate_formats]
-    tags = [check.string(tag, where="candidate prefix") for tag, _ in candidate_formats]
-    check.require(formats and len(set(formats)) == len(formats) == len(set(tags)), "empty or duplicate candidates")
     check.require(topology.blocks, "empty block topology")
-    readers = [r for block in topology.blocks for r in block.readers]
-    modules = {r.module for r in readers}
-    members = [m for r in readers for m in r.members]
+    menus = []
+    for i, block in enumerate(topology.blocks):
+        candidates = candidate_formats if block.candidate_formats is None else block.candidate_formats
+        where = f"block {i} candidate_formats"
+        check.require(candidates, f"{where} is empty or missing")
+        pairs = _candidate_pairs(candidates, where=where)
+        menu = {fmt: tag for tag, fmt in pairs}
+        check.require(len(menu) == len(pairs) == len(set(menu.values())), f"{where} has duplicate candidates")
+        for fmt in menu:
+            check.require(parse_tessera_format_name(fmt) is not None, f"invalid Tessera format {fmt!r}")
+        menus.append(menu)
+    readers = [(r, menu.keys()) for block, menu in zip(topology.blocks, menus) for r in block.readers]
+    modules = {r.module for r, _ in readers}
+    members = [m for r, _ in readers for m in r.members]
     check.require(len(modules) == len(readers), "duplicate block module")
     check.require(len(set(members)) == len(members), "duplicate B2 member")
     edges = topology.trace_edges()
     check.require(not (b2_losses.keys() - set(members)), "B2 unit outside quantizable topology")
+    for reader, formats in readers:
+        for member in reader.members:
+            row = check.mapping(b2_losses.get(member, {}), where=f"B2 losses for {member!r}")
+            check.require(row.keys() <= formats, f"B2 loss for {member!r} outside candidate formats")
     prices = _MeasuredOptions(receipt, b2_losses, wire_bytes, isolated_phase_ms, resident_bytes)
     fixed_wire, manifest_families, manifest_owners = prices.fixed_frame_bytes(topology.fixed_wire_manifest, modules)
     check.require(fixed_wire == topology.fixed_wire,
                   f"fixed_wire {topology.fixed_wire} differs from fixed_wire_manifest total {fixed_wire}")
     fixed_families = tuple(sorted(set(topology.fixed_families) | manifest_families))
-    cells = {(module, fmt) for module in modules for fmt in formats}
+    cells = {(reader.module, fmt) for reader, formats in readers for fmt in formats}
     check.require(not (wire_bytes.keys() - cells - topology.fixed_wire_manifest.items()),
                   "wire bytes outside quantizable topology or candidate formats")
     if resident_bytes is not None:
@@ -325,13 +354,13 @@ def build_physical_schedule(
     fixed_owners = [*manifest_owners, *unlisted_fixed]
     fixed_capture = prices.census(fixed_owners) if fixed_owners else (0,) * len(fixed)
     check.require(all(n >= c for n, c in zip(fixed, fixed_capture)), "fixed resident bytes below census")
-    blocks = [[] for _ in topology.blocks]
+    priced = [{fmt: prices.option(block, tag, fmt) for fmt, tag in menu.items()}
+              for block, menu in zip(topology.blocks, menus)]
     uniform = {}
-    for tag, fmt in candidate_formats:
-        check.require(parse_tessera_format_name(fmt) is not None, f"invalid Tessera format {fmt!r}")
-        options = [prices.option(block, tag, fmt) for block in topology.blocks]
-        for menu, option in zip(blocks, options):
-            menu.append(asdict(option))
+    for fmt in priced[0]:
+        if not all(fmt in menu for menu in priced):
+            continue
+        options = [menu[fmt] for menu in priced]
         if prices.full_census:
             selected = [(u.operator, u.module) for o in options for u in o.operators]
             captured = prices.census([*selected, *fixed_owners])
@@ -342,6 +371,7 @@ def build_physical_schedule(
                             resident_bytes=sum(resident), resident_by_rank=resident,
                             loss_b2=str(sum(Fraction(o.loss) for o in options)),
                             isolated_ms={p: str(sum(Fraction(o.phase_ms[p]) for o in options)) for p in scope.phases})
+    blocks = [[asdict(option) for option in menu.values()] for menu in priced]
     schedule = dict(scope_digest=digest, byte_scope=byte_scope, blocks=blocks, edges=dict.fromkeys(scope.phases, edges),
                     fixed_wire=fixed_wire, fixed_resident=fixed, fixed_families=fixed_families,
                     placement={"fixed": (0,) * len(fixed)}, fixed_launches={p: {} for p in scope.phases}, tuple_extensions=0)
