@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Route the remaining raw byte digests in the diverse calibration builder
+  and T4 binding inspection through the shared owner (part of #2646).
 - Route the Fisher probe seed, campaign counter stream, and handoff head
   through the shared raw SHA-256 recipe (part of #2663).
 - Use the shared byte digest for the runtime snapshot closure (#2628).

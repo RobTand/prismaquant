@@ -138019,6 +138019,15 @@
       "hashlib:prismaquant/sample_parallel_probe_contract.py::activation_priority_key@90:13": "archive/sample_parallel_probe_2026-10-15"
     }
   },
+  "reconciliation_2646_live": {
+    "route": "prismaquant.digests.bytes_sha256hex",
+    "completed_calls": [
+      "hashlib:tools/build_diverse_calibration.py::_json_digest@137:11",
+      "hashlib:tools/build_diverse_calibration.py::_sha256_text@132:11",
+      "hashlib:tools/inspect_t4_binding.py::main@12:211"
+    ],
+    "reference": "1b9cfab01 records the original digest outcomes. Tests replay the calibration text and JSON and the inspection tool's keyed journal lookup."
+  },
   "reconciliation_2635": {
     "schema": "prismaquant.digest_reconciliation_2635.v1",
     "inspected_commit": "05b62b4742793a2188abd4ed041fc4d46fd6c2c0",
