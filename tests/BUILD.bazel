@@ -12953,6 +12953,23 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_pact_v2_promotion_lib",
+    srcs = [
+        "test_pact_v2_promotion.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/layer_config",
+        "//:prismaquant/pact_v2_promotion",
+        "//:prismaquant/select_validated_frontier",
+        "//:prismaquant/tessera_export_lane_cycle",
+        "//:prismaquant/validate_assignments_kl",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_production_cache_append_identity",
     path = "tests/test_production_cache_append_identity.py",
@@ -20621,6 +20638,7 @@ pq_py_test(
         "//:prismaquant/pact_quality_resolver.py",
         "//:prismaquant/pact_v2_binder.py",
         "//:prismaquant/pact_v2_cli.py",
+        "//:prismaquant/pact_v2_promotion.py",
         "//:prismaquant/pact_v2_schedule_builder.py",
         "//:prismaquant/per_row_pricing.py",
         "//:prismaquant/pipeline.py",
@@ -23844,6 +23862,21 @@ pq_py_library(
         "//:prismaquant/select_validated_frontier",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_pact_v2_promotion",
+    path = "tests/test_pact_v2_promotion.py",
+    library = ":test_pact_v2_promotion_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
@@ -29688,6 +29721,7 @@ pq_py_test(
         "//:prismaquant/pact_quality_resolver.py",
         "//:prismaquant/pact_v2_binder.py",
         "//:prismaquant/pact_v2_cli.py",
+        "//:prismaquant/pact_v2_promotion.py",
         "//:prismaquant/pact_v2_schedule_builder.py",
         "//:prismaquant/per_row_pricing.py",
         "//:prismaquant/pipeline.py",
@@ -34785,6 +34819,7 @@ pq_py_test(
         "//:prismaquant/pact_quality_resolver.py",
         "//:prismaquant/pact_v2_binder.py",
         "//:prismaquant/pact_v2_cli.py",
+        "//:prismaquant/pact_v2_promotion.py",
         "//:prismaquant/pact_v2_schedule_builder.py",
         "//:prismaquant/per_row_pricing.py",
         "//:prismaquant/pipeline.py",
@@ -42187,6 +42222,7 @@ pq_py_test(
         "//:prismaquant/pact_quality_resolver.py",
         "//:prismaquant/pact_v2_binder.py",
         "//:prismaquant/pact_v2_cli.py",
+        "//:prismaquant/pact_v2_promotion.py",
         "//:prismaquant/pact_v2_schedule_builder.py",
         "//:prismaquant/per_row_pricing.py",
         "//:prismaquant/pipeline.py",
