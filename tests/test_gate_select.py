@@ -79,7 +79,8 @@ def test_literal_import_module_name_keyword_selects_dependents(tmp_path):
         'tests/test_direct.py', 'tests/test_indirect.py', 'tests/test_helper.py',
         'tests/test_dynamic_alias.py', 'tests/test_dynamic_from.py',
         'tests/test_dynamic_positional.py'}
-    assert selected(plan(root, ['prismaquant/sub.py'])) == {'tests/test_dynamic_relative.py'}
+    relative = selected(plan(root, ['prismaquant/sub.py']))
+    assert relative == {'tests/test_dynamic_relative.py'}, sorted(relative)
 
 
 def test_changed_test_and_literal_path(tmp_path):
