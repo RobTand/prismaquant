@@ -852,9 +852,10 @@ def test_a4_scale_keys_and_weight_spans_match_the_pinned_serving_writer(tmp_path
     import sys
     from pathlib import Path
     from prismaquant import format_registry as fr
-    from tessera import export_serving
+    from tessera import encode, export_serving
+    from tessera.cached_unit import tensor_identity
     from tessera.container import parse
-    from tessera.encoder_identity import _fixture_weight
+    from tessera.encoder_identity import _fixture_weight, encoder_fixture_id
     from tessera.fused import pack_fused, parse_fused
 
     src = tmp_path / "source"
@@ -888,6 +889,21 @@ def test_a4_scale_keys_and_weight_spans_match_the_pinned_serving_writer(tmp_path
     monkeypatch.setattr(sys, "argv", ["export_serving", str(src), str(out), "--grid", "E2M1x2",
                         "--q256", "896", "--device", "cpu", "--no-verify", "--input-scales",
                         str(donor), "--plan-json", str(plan), "--allow-unrouted", "--allow-unserveable"])
+    # All roles of each shape have identical weights. Reuse exact trellis answers across roles.
+    encoder_fixture_id()
+    solve = encode.viterbi_window
+    windows = {}
+
+    def reuse_window(targets, vectors, window_bits, rate, *, weights=None, **options):
+        inputs = tuple(tensor_identity(t)["sha256"] if t is not None else None
+                       for t in (targets, vectors, weights))
+        key = (window_bits, rate, inputs, tuple(sorted(options.items())))
+        if key not in windows:
+            windows[key] = solve(targets, vectors, window_bits, rate, weights=weights, **options)
+        states, error = windows[key]
+        return states.clone(), error
+
+    monkeypatch.setattr(encode, "viterbi_window", reuse_window)
     export_serving.main()
     shard = out / "model.safetensors"
     with shard.open("rb") as file:
@@ -914,6 +930,15 @@ def test_a4_scale_keys_and_weight_spans_match_the_pinned_serving_writer(tmp_path
     assert {scale for name, tensor in tensors.items() for scale in rate.input_scale_keys(
         name, tensor.shape, "dense" if name in dense_all else "routed_moe", None)} == spans.keys()
 
+    def unit_price(uid, role):
+        structure = "dense" if uid in dense_all else "routed_moe"
+        shape = tuple(tensors[uid].shape)
+        breakdown = tessera_tensor_payload_breakdown(
+            shape, family=rate.family, body_rate_q256=896,
+            structure=structure, unit_id=uid, member_name=role)
+        priced = rate.unit_bytes(shape, uid, structure) + rate.unit_name_bytes(uid, shape)
+        return shape, breakdown, priced
+
     # Check every exported dense & routed Tessera wire container: manifest
     # unit_id, exact plane-region bytes, and total span within ratio_slack_bytes.
     seen_units = set()
@@ -927,37 +952,20 @@ def test_a4_scale_keys_and_weight_spans_match_the_pinned_serving_writer(tmp_path
                 uid = parsed.manifest.branch.unit_id
                 assert uid in tensors
                 seen_units.add(uid)
-                structure = "dense" if uid in dense_all else "routed_moe"
-                shape = tuple(tensors[uid].shape)
-                breakdown = tessera_tensor_payload_breakdown(
-                    shape, family=rate.family, body_rate_q256=896,
-                    structure=structure, unit_id=uid, member_name=member.name)
-                priced = rate.unit_bytes(shape, uid, structure) + rate.unit_name_bytes(uid, shape)
+                shape, breakdown, priced = unit_price(uid, member.name)
                 assert priced == breakdown["total_bytes"]
                 assert len(parsed.plane_region) == breakdown["payload_bytes"]
                 single_blob = pack_fused([(member.name, shape[0], member.blob)])
                 assert 0 <= priced - len(single_blob) <= breakdown["ratio_slack_bytes"]
-            if len(members) == 1:
-                uid = parse(members[0].blob).manifest.branch.unit_id
-                structure = "dense" if uid in dense_all else "routed_moe"
-                shape = tuple(tensors[uid].shape)
-                breakdown = tessera_tensor_payload_breakdown(
-                    shape, family=rate.family, body_rate_q256=896,
-                    structure=structure, unit_id=uid, member_name=members[0].name)
-                priced = rate.unit_bytes(shape, uid, structure) + rate.unit_name_bytes(uid, shape)
-                assert 0 <= priced - len(blob) <= breakdown["ratio_slack_bytes"]
+                if len(members) == 1:
+                    assert 0 <= priced - len(blob) <= breakdown["ratio_slack_bytes"]
         else:
             parsed = parse(blob)
             uid = parsed.manifest.branch.unit_id
             assert uid in tensors
             seen_units.add(uid)
-            structure = "dense" if uid in dense_all else "routed_moe"
-            shape = tuple(tensors[uid].shape)
             role = uid.removesuffix(".weight").rsplit(".", 1)[-1]
-            breakdown = tessera_tensor_payload_breakdown(
-                shape, family=rate.family, body_rate_q256=896,
-                structure=structure, unit_id=uid, member_name=role)
-            priced = rate.unit_bytes(shape, uid, structure) + rate.unit_name_bytes(uid, shape)
+            shape, breakdown, priced = unit_price(uid, role)
             assert priced == breakdown["total_bytes"]
             assert len(parsed.plane_region) == breakdown["payload_bytes"]
             assert 0 <= priced - len(pack_fused([(role, shape[0], blob)])) <= breakdown["ratio_slack_bytes"]

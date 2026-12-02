@@ -864,7 +864,7 @@ def _forest_bytes(spec: "TesseraFamily", rung: int, columns: int, wire) -> int:
     raw grammar error propagate out of the byte gate instead.
     """
     rates = _schedule_rates(spec, rung, columns, wire)
-    return sum(forest_plane_bytes(rates, family_rate_cap(spec, wire)))
+    return sum(forest_plane_bytes(tuple(set(rates)), family_rate_cap(spec, wire)))
 
 
 #: A **TCQ** step scores ``2**payload_bits`` anchors, so on that body the code
@@ -1225,8 +1225,12 @@ def family_q256_bounds(
 ) -> tuple[int, int]:
     """Inclusive per-position q256 bounds on the BODY under ``recipe``."""
     fam = get_tessera_family(spec)
+    cap = family_rate_cap(fam, recipe)
+    if type(fam.arity) is int and Q256_UNIT % fam.arity == 0:
+        step = Q256_UNIT // fam.arity
+        return step, step * cap
     lo = Fraction(Q256_UNIT, fam.arity)
-    hi = Fraction(family_rate_cap(fam, recipe) * Q256_UNIT, fam.arity)
+    hi = Fraction(cap * Q256_UNIT, fam.arity)
     if lo.denominator != 1 or hi.denominator != 1:
         raise TesseraFormatError(
             f"{fam.name}: arity {fam.arity} does not divide the q256 grid "
