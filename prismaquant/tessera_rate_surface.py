@@ -572,7 +572,7 @@ def densify_rate_surface(
                 if (allowability_scope or {}).get(axis) not in (None, actual.get(axis)):
                     raise TesseraFormatError(f"quality surface {axis} differs from the actual unit shape")
             actual = {**actual, **(allowability_scope or {})}
-            if not allowability.allows(rate, scope=actual):
+            if actual.get("recipe") != wire.to_config() or not allowability.allows(rate, scope=actual):
                 continue
         schedule = (
             schedule_for(columns, rate)
