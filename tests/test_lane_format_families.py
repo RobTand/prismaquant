@@ -35,6 +35,40 @@ def _minimal_lane(**extra) -> dict:
     }
 
 
+def test_glm_ownership_requires_one_declared_lane(monkeypatch):
+    from prismaquant import glm_fused_ownership as ownership
+
+    tessera = lane_spec.load_lane_spec("tessera")
+    other = LaneSpec.from_dict(_minimal_lane(plugin=tessera.plugin))
+    for specs, error in [((), "No declared lane"), ((tessera, other), "all provide")]:
+        monkeypatch.setattr(ownership, "declared_lane_specs", lambda: specs)
+        with pytest.raises(LookupError, match=error):
+            ownership.glm_fused_ownership_provider()
+
+
+def test_glm_ownership_rejects_a_module_without_the_declared_hooks(monkeypatch, tmp_path):
+    from prismaquant import glm_fused_ownership as ownership
+
+    (tmp_path / "custom.lane.json").write_text('{"provider": "json"}')
+    monkeypatch.setattr(ownership, "_PROVIDERS", tmp_path)
+    monkeypatch.setattr(ownership, "_ownership_modules", ownership._ownership_modules.__wrapped__)
+    spec = LaneSpec.from_dict(_minimal_lane(plugin="custom.lane"))
+    monkeypatch.setattr(ownership, "declared_lane_specs", lambda: (spec,))
+    with pytest.raises(LookupError, match="declares 'json'.*lacks 'glm_fused_sibling_group'"):
+        ownership.glm_fused_ownership_provider()
+
+
+@pytest.mark.parametrize("document", ['{', '[]', '{}', '{"provider": 1}', '{"provider": "  "}'])
+def test_glm_ownership_names_invalid_provider_declarations(monkeypatch, tmp_path, document):
+    from prismaquant import glm_fused_ownership as ownership
+
+    (tmp_path / "custom.lane.json").write_text(document)
+    monkeypatch.setattr(ownership, "_PROVIDERS", tmp_path)
+    monkeypatch.setattr(ownership, "_ownership_modules", ownership._ownership_modules.__wrapped__)
+    with pytest.raises(ValueError, match=r"custom\.lane\.json.*provider"):
+        ownership.glm_fused_ownership_provider()
+
+
 def test_tessera_lane_declares_its_family_and_plugin():
     spec = lane_spec.load_lane_spec("tessera")
     assert spec.plugin == "prismaquant.tessera_lane"
@@ -83,7 +117,7 @@ def test_overlapping_family_prefixes_are_refused(monkeypatch):
         LaneSpec.from_dict({**_minimal_lane(plugin="y", format_families=[
             {"id": "b", "name_prefix": "FOURTH_X_"}]), "id": "fifth"}),
     )
-    monkeypatch.setattr(lane_spec, "_declared_lane_specs", lambda: specs)
+    monkeypatch.setattr(lane_spec, "declared_lane_specs", lambda: specs)
     lane_spec.format_families.cache_clear()
     try:
         with pytest.raises(ValueError, match="one name must have one owner"):
@@ -154,5 +188,5 @@ def test_layer_config_meta_prefixes_come_from_the_lanes():
 def test_lane_specs_parse_through_the_declared_registry():
     raw = {p.stem: json.loads(p.read_text()) for p in
            (ROOT / "prismaquant" / "lane_specs").glob("*.json")}
-    ids = {spec.id for spec in lane_spec._declared_lane_specs()}
+    ids = {spec.id for spec in lane_spec.declared_lane_specs()}
     assert ids == {payload["id"] for payload in raw.values()}

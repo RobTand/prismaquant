@@ -38,6 +38,23 @@ print('METADATA-OK')
     assert result.stdout.strip() == 'METADATA-OK'
 
 
+def test_wheel_contains_declared_glm_ownership_provider(tmp_path, monkeypatch):
+    from shutil import copyfile
+    from zipfile import ZipFile
+
+    from setuptools.build_meta import build_wheel
+
+    root = Path(__file__).resolve().parents[1]
+    declaration = "prismaquant/lane_specs/glm_fused_ownership/prismaquant.tessera_lane.json"
+    for source in (root / "pyproject.toml", root / "MANIFEST.in", root / "README.md", root / declaration):
+        destination = tmp_path / source.relative_to(root)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        copyfile(source, destination)
+    monkeypatch.chdir(tmp_path)
+    with ZipFile(tmp_path / build_wheel(str(tmp_path))) as wheel:
+        assert wheel.read(declaration) == (root / declaration).read_bytes()
+
+
 def test_streaming_skeleton_initializes_checkpoint_policy_before_construction():
     import torch
     from transformers import Qwen3Config

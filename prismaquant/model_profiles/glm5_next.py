@@ -175,6 +175,7 @@ from __future__ import annotations
 
 import re
 
+from ..glm_fused_ownership import glm_fused_ownership_provider
 from .base import ModelProfile, _read_config_alias_with_fallback
 
 # Body-indexed nextn/MTP block. transformers refuses these keys
@@ -329,15 +330,6 @@ class Glm5NextProfile(ModelProfile):
         return values
 
 
-    @staticmethod
-    def _fused_ownership_lane():
-        from ..lane_spec import single_lane_plugin
-
-        owner = single_lane_plugin("glm_fused_sibling_group")
-        if owner is None:
-            raise LookupError("No declared lane provides GLM fused ownership")
-        return owner
-
     def _needs_declared_config(self, linear_qname: str) -> bool:
         leaf = linear_qname.rsplit(".", 1)[-1]
         if leaf not in _CONFIG_GATED_KDA_LEAVES:
@@ -349,11 +341,11 @@ class Glm5NextProfile(ModelProfile):
             raise ValueError(
                 f"glm5_next: {linear_qname!r} needs the declared config.json document; "
                 "a hand-built profile declares none")
-        owner = self._fused_ownership_lane()
+        owner = glm_fused_ownership_provider()
         return owner.glm_fused_sibling_group(linear_qname, config=self._declared_config)
 
     def fused_sibling_leaf_mapping(self) -> dict[str, tuple[str, ...]]:
-        return self._fused_ownership_lane().glm_fused_sibling_leaf_mapping()
+        return glm_fused_ownership_provider().glm_fused_sibling_leaf_mapping()
 
     def is_dense_parameter_owner(self, name, module) -> bool:
         if super().is_dense_parameter_owner(name, module):

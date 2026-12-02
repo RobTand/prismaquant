@@ -2616,8 +2616,8 @@ back. Code moved without change.
 
 Re-stamped 2026-10-16: Tessera metadata compatibility uses public stdlib-only
 `tessera.metadata` API v1. The producer owns smoke grammar, lane requirements,
-fused ownership and ordered GLM groups. `tessera_lane` retains checkpoint-name
-normalization and its existing leaf mapping. Scoped route receipts replay
+fused ownership and ordered GLM groups. `tessera_glm_ownership` normalizes
+checkpoint names and provides the GLM leaf mapping. Scoped route receipts replay
 carried launcher declarations through `tessera.image_metadata` with explicit
 receipt inputs. Shape guards, refusal payloads and exact replay equality remain
 active. Package-root resource traversal reads the exact packaged JSON.
@@ -35822,8 +35822,10 @@ The `glm_mtp_skeleton` module builds the GLM draft layer and its checkpoint sour
 Capture receipts retain the public layer type `prismaquant.glm_mtp.Glm5NextMtpLayer`.
 The model runtime and the streaming validator share checkpoint initialization evidence through `source_load_contract`.
 
-The GLM profile uses the declared lane plugin for fused ownership.
-The Tessera lane reads fused members from the runtime's dense_ownership module.
+GLM ownership uses the plugin named in each validated lane spec.
+The plugin's `lane_specs/glm_fused_ownership/<plugin>.json` names its ownership module.
+Exactly one configured lane must supply a provider.
+Tessera declares `tessera_glm_ownership`, which reads fused members from `tessera.metadata`.
 It uses the existing parsed source config to identify KDA layers and standalone MLA queries.
 No second unit schema or member table exists in PrismaQuant.
 The campaign inventories dense parameter owners before it applies profile pins.
