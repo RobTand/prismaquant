@@ -31,7 +31,8 @@ class BlockTopology:
     """Members follow the operator's role order. Each additional reader names its own module and members.
 
     Operator names in this descriptor, including site readers, are suffixes of a candidate's prefix.
-    Site keys have the binder's order: site, ordered reader suffixes, ordered quantizer aliases.
+    A site key gives the site, ordered reader suffixes and ordered quantizer aliases.
+    One site description per phase binds the corresponding readers on each participating rank.
     """
     layer_index: int
     group_name: str
@@ -73,6 +74,7 @@ class ModelTopology:
     fixed_wire: int = 0
     fixed_resident: tuple[int, ...] = (0,)
     fixed_families: tuple[str, ...] = ()
+    fixed_wire_manifest: Mapping[str, str] = field(default_factory=dict)
 
     def trace_edges(self):
         edges = []
@@ -87,12 +89,17 @@ class ModelTopology:
 
     @classmethod
     def from_json(cls, data):
-        def block(b):
-            extra = tuple(OperatorUse(**r) for r in b.get("additional_readers", ()))
-            return BlockTopology(**(b | {"additional_readers": extra}))
+        data = check.mapping(data, where="topology")
+
+        def block(raw):
+            fields = dict(check.mapping(raw, where="block"))
+            fields["sites"] = check.mapping(fields.get("sites", {}), where="sites")
+            fields["additional_readers"] = tuple(OperatorUse(**check.mapping(r, where="additional reader"))
+                                                for r in fields.get("additional_readers", ()))
+            return BlockTopology(**fields)
 
         return cls(**(data | {"blocks": tuple(map(block, data["blocks"])),
-                              "edges": tuple(EdgeTopology(**e) for e in data["edges"])}))
+                              "edges": tuple(EdgeTopology(**check.mapping(e, where="edge")) for e in data["edges"])}))
 
 
 def build_sequential_topology(layer_specs: Sequence[Sequence[BlockTopology]],
@@ -149,15 +156,55 @@ class _MeasuredOptions:
         return self.receipt.resident_bytes_by_rank(phase=next(iter(self.scope.phases)), selected=owners,
                                                    decoded_only=not self.full_census)
 
+    def frame_bytes(self, module, fmt):
+        return check.integer(_price_entry(self.wire, (module, fmt), "wire bytes"), where="Tessera frame bytes", minimum=1)
+
+    def fixed_frame_bytes(self, manifest, modules):
+        """Join fixed quantizable modules to their attested formats and exact wire entries."""
+        manifest = check.mapping(manifest, where="fixed_wire_manifest")
+        check.require(manifest.keys().isdisjoint(modules), "fixed_wire_manifest overlaps a block module")
+        total = 0
+        for module, fmt in manifest.items():
+            parsed = parse_tessera_format_name(fmt)
+            ranks = self.shards.get(module)
+            check.require(parsed and ranks, f"unattested fixed Tessera frame {module}/{fmt}")
+            family, rung = parsed
+            for choices in ranks.values():
+                matches = [rungs for name, rungs in choices if name == family.name and rungs == (rung,) * len(rungs)]
+                check.require(len(matches) == 1, f"unattested or ambiguous fixed Tessera frame {module}/{fmt}")
+            total += self.frame_bytes(module, fmt)
+        return total
+
+    def rank_operator(self, op, modules, rank):
+        choices = {self.shards[m].get(rank, {}).get((op.family, op.reference_rungs)) for m in modules}
+        check.require(len(choices) == 1 and None not in choices, f"ambiguous or missing rank {rank} operator for {modules}")
+        key = choices.pop()
+        check.require(self.scope.operators[key].role_order == op.role_order, f"{key}: rank role order differs")
+        return key
+
     def bindings(self, reader, key, fmt, alias):
         op = _price_entry(self.scope.operators, key, "operator")
         check.require(reader.module in op.modules and op.alias == alias, f"{key}: module or input alias differs from scope")
         check.require(len(reader.members) == len(op.role_order) and all(fmt == f"{op.family}_R{r}" for r in op.reference_rungs),
                       f"{key}: format or role order width differs from scope")
-        for rank, choices in sorted(self.shards[reader.module].items()):
-            shard = _price_entry(choices, (op.family, op.reference_rungs), f"rank {rank} operator for {reader.module}")
-            check.require(self.scope.operators[shard].role_order == op.role_order, f"{shard}: rank role order differs")
-            yield OperatorUse(shard, reader.module, reader.members)
+        for rank in sorted(self.shards[reader.module]):
+            yield OperatorUse(self.rank_operator(op, (reader.module,), rank), reader.module, reader.members)
+
+    def site_keys(self, block, tag, groups):
+        modules = {f"{tag}/{r.operator}": (r.module,) for r in block.readers}
+        sites = {}
+        for phase, entries in dict(block.sites).items():
+            check.require(phase in self.scope.phases, f"unknown site phase {phase}")
+            keys = [(site, tuple(f"{tag}/{s}" for s in suffixes), tuple(aliases)) for site, suffixes, aliases in entries]
+            if len(keys) == 1 and len(groups) > 1:
+                site, labels, aliases = keys[0]
+                readers = [(k, _price_entry(self.scope.operators, k, "site reader")) for k in labels]
+                inputs = {(op.rank, op.alias) for _, op in readers}
+                check.require(len(inputs) == 1 and inputs <= groups.keys(), f"{phase}/{site}: mismatched site input")
+                keys = [(site, tuple(self.rank_operator(op, modules.get(k, op.modules), rank) for k, op in readers), aliases)
+                        for rank, _ in sorted(groups)]
+            sites[phase] = tuple(keys)
+        return sites
 
     def isolated_times(self, keys, sites):
         times = {}
@@ -193,7 +240,7 @@ class _MeasuredOptions:
                 groups[op.rank, op.alias].append((use, op))
             uses.extend(bindings)
             cell = reader.module, fmt
-            wire += check.integer(_price_entry(self.wire, cell, "wire bytes"), where="wire bytes", minimum=0)
+            wire += self.frame_bytes(*cell)
             if self.resident is not None:
                 declared = _rank_bytes(_price_entry(self.resident, cell, "resident bytes"), ranks, "resident bytes")
                 captured = self.census((u.operator, u.module) for u in bindings)
@@ -205,9 +252,7 @@ class _MeasuredOptions:
                           "input alias or member ownership differs across ranks")
         traces = {tuple((ops[0][1].launches[p], ops[-1][1].launches[p]) for p in self.scope.phases) for ops in groups.values()}
         check.require(len(traces) == 1, "rank traces have different boundary launches")
-        sites = {p: tuple((site, tuple(f"{tag}/{s}" for s in suffixes), tuple(aliases))
-                          for site, suffixes, aliases in keys) for p, keys in dict(block.sites).items()}
-        check.require(not (sites.keys() - self.scope.phases.keys()), "unknown site phase")
+        sites = self.site_keys(block, tag, groups)
         captured = self.census((u.operator, u.module) for u in uses)
         resident = tuple(n + c for n, c in zip(extra, captured))
         option = BlockOption(assignment, _schedule_number(loss), wire, self.isolated_times(timing_keys, sites),
@@ -224,6 +269,8 @@ def build_physical_schedule(
 ) -> BuiltSchedule:
     """Price only the listed modules and members. Wire entries contain whole quantizable frame bytes.
 
+    For a nonzero fixed_wire, fixed_wire_manifest maps each fixed module to its attested Tessera format.
+    The wire table must give those frames' byte counts. Their sum must equal fixed_wire.
     Each named reader supplies one measured invocation time under the receipt's timing rule, including for TP.
     All shards bind by rank, module, family and reference rungs. Charge wire once per module.
     With a site, sum its isolated reader times. The binder adds the signed site residual.
@@ -247,13 +294,20 @@ def build_physical_schedule(
     check.require(len(set(members)) == len(members), "duplicate B2 member")
     edges = topology.trace_edges()
     check.require(not (b2_losses.keys() - set(members)), "B2 unit outside quantizable topology")
+    prices = _MeasuredOptions(receipt, b2_losses, wire_bytes, isolated_phase_ms, resident_bytes)
+    fixed_wire = prices.fixed_frame_bytes(topology.fixed_wire_manifest, modules)
+    check.require(fixed_wire == topology.fixed_wire,
+                  f"fixed_wire {topology.fixed_wire} differs from fixed_wire_manifest total {fixed_wire}")
     cells = {(module, fmt) for module in modules for fmt in formats}
-    check.require(not (wire_bytes.keys() - cells), "wire bytes outside quantizable topology or candidate formats")
+    check.require(not (wire_bytes.keys() - cells - topology.fixed_wire_manifest.items()),
+                  "wire bytes outside quantizable topology or candidate formats")
     if resident_bytes is not None:
         check.require(not (resident_bytes.keys() - cells), "resident bytes outside topology or candidate formats")
-    prices = _MeasuredOptions(receipt, b2_losses, wire_bytes, isolated_phase_ms, resident_bytes)
     fixed_owners = [(k, m) for k, op in scope.operators.items() for m in op.modules if m not in modules]
-    fixed_capture = prices.census(fixed_owners) if prices.full_census else (0,) * len(fixed)
+    fixed_capture = [0] * len(fixed)
+    for backing in receipt.resident_inventory:
+        if any(owner.module not in modules for owner in backing.owners):
+            fixed_capture[backing.rank] += backing.byte_count
     check.require(all(n >= c for n, c in zip(fixed, fixed_capture)), "fixed resident bytes below census")
     blocks = [[] for _ in topology.blocks]
     uniform = {}
@@ -268,12 +322,12 @@ def build_physical_schedule(
             resident = [n - c + s for n, c, s in zip(fixed, fixed_capture, captured)]
         else:
             resident = list(map(sum, zip(fixed, *(o.resident_bytes for o in options))))
-        uniform[fmt] = dict(wire_bytes=topology.fixed_wire + sum(o.wire_bytes for o in options),
+        uniform[fmt] = dict(wire_bytes=fixed_wire + sum(o.wire_bytes for o in options),
                             resident_bytes=sum(resident), resident_by_rank=resident,
                             loss_b2=str(sum(Fraction(o.loss) for o in options)),
                             isolated_ms={p: str(sum(Fraction(o.phase_ms[p]) for o in options)) for p in scope.phases})
     schedule = dict(scope_digest=digest, byte_scope=byte_scope, blocks=blocks, edges=dict.fromkeys(scope.phases, edges),
-                    fixed_wire=topology.fixed_wire, fixed_resident=fixed, fixed_families=topology.fixed_families,
+                    fixed_wire=fixed_wire, fixed_resident=fixed, fixed_families=topology.fixed_families,
                     placement={"fixed": (0,) * len(fixed)}, fixed_launches={p: {} for p in scope.phases}, tuple_extensions=0)
     raw = DIRECT_ASCII_STRICT.encoded(schedule)
     return BuiltSchedule(json.loads(raw), raw, bytes_sha256hex(raw), uniform)
@@ -309,6 +363,7 @@ def assemble_commingling_receipt(*, scope, ticks_per_ms, evidence, inventory_bas
 
     Each row has its v1 identity fields and an observation with mean_ms, ci95_ms, matched_aa_q95_ms,
     evidence and aa_evidence. A checkpoint observation may also contain a held_out summary in ms.
+    Round CI endpoints outward and the matched band inward. Mixed checkpoints require an equivalent held-out interval.
     A missing interval or band is null. A failed held-out comparison withdraws the fitted interval.
     """
     parsed = ComminglingScope.parse(scope)
@@ -322,8 +377,11 @@ def assemble_commingling_receipt(*, scope, ticks_per_ms, evidence, inventory_bas
         check.sha256(ref.sha256, where=f"{name}.sha256")
         check.integer(ref.byte_count, where=f"{name}.byte_count", minimum=1)
     inventory = [asdict(r) if isinstance(r, ResidentInventoryRow) else r for r in resident_inventory]
-    _resident_inventory(inventory, parsed, inventory_basis, evidence)
-    check.require(inventory_basis != "resident_tensors" or "resident_tensors" in evidence, "missing census evidence")
+    backings = _resident_inventory(inventory, parsed, inventory_basis, evidence)
+    if inventory_basis == "resident_tensors":
+        check.require("resident_tensors" in evidence, "missing census evidence")
+        check.require(all(r.evidence == "resident_tensors" for r in backings),
+                      "full census backings require resident_tensors evidence")
 
     def rows(kind, observations):
         result = []
@@ -340,7 +398,9 @@ def assemble_commingling_receipt(*, scope, ticks_per_ms, evidence, inventory_bas
                 check.require(kind is CheckpointRow, "held_out requires a checkpoint observation")
                 if classify_interval(*_observed_interval_ms(**held_out))[0] != "equivalent_zero":
                     bounds = None
-            width = None if band is None else ceil(band * ticks_per_ms)
+            elif kind is CheckpointRow and len(identity["active_set"]) >= 2:
+                bounds = None
+            width = None if band is None else floor(band * ticks_per_ms)
             status, admitted = classify_interval(estimate, bounds, width)
             price = LatencyPrice(estimate, bounds, width, source, aa_source, status, admitted)
             if kind is CheckpointRow:
@@ -367,13 +427,17 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        spec = PinnedFile(args.inputs, args.inputs_sha256).read_json()
+        spec = dict(check.mapping(PinnedFile(args.inputs, args.inputs_sha256).read_json(), where="inputs"))
         receipt = load_commingling_penalties(args.receipt, expected_sha256=args.receipt_sha256,
-                                             expected_scope=spec.pop("expected_scope"))
+                                             expected_scope=check.mapping(spec.pop("expected_scope"), where="expected_scope"))
         topology = ModelTopology.from_json(spec.pop("topology"))
-        for name in ("wire_bytes", "resident_bytes", "isolated_phase_ms"):
-            if spec.get(name) is not None:
-                spec[name] = {(outer, inner): v for outer, row in spec[name].items() for inner, v in row.items()}
+        for name in ("b2_losses", "wire_bytes", "isolated_phase_ms", "resident_bytes"):
+            if name == "resident_bytes" and spec.get(name) is None:
+                continue
+            table = check.mapping(spec[name], where=name)
+            rows = {k: check.mapping(v, where=f"{name}.{k}") for k, v in table.items()}
+            if name != "b2_losses":
+                spec[name] = {(outer, inner): v for outer, row in rows.items() for inner, v in row.items()}
         built = build_physical_schedule(topology, receipt, **spec)
         print(write_physical_schedule(built, args.output).sha256)
     except (KeyError, OSError, TypeError, ValueError) as exc:

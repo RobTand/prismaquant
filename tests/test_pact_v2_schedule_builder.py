@@ -23,6 +23,7 @@ from tests.pact_v2_fixtures import BF, D, FP4, FP8, PHASES, op_row, pin, receipt
 
 A, B = BF + "_R1024", FP4 + "_R896"
 CANDIDATES = (("a", A), ("b", B))
+FIXED_FRAME = ("adapter", A)
 
 
 def observation(mean, **changes):
@@ -43,16 +44,17 @@ def case(root, *, hybrid=False, ranks=1):
         layers = [[block(i, "pair", f"q{i}", f"k{i}"), block(i, "out", f"o{i}")] for i in range(2)]
         a_members = {"q0", "k0"}
     topology = build_sequential_topology(layers, lambda l, r: f"{l.group_name}/{r.group_name}",
-                                         fixed_wire=5, fixed_resident=(13,) * ranks)
+                                         fixed_wire=5, fixed_resident=(13,) * ranks, fixed_wire_manifest={"adapter": A})
     template = receipt_fixture(root, ranks=ranks)
     scope, evidence = template["scope"], template["evidence"]
+    scope["operators"]["output"] = op_row("stock", "lm_head", ("logits",), (1024,))
     if hybrid:
         scope.update(structure="routed_moe", routing_trace_sha256="a"*64, routing_histogram={"bank": 3})
-    losses, wire, isolated, backings, shared = {}, {}, {}, [], [[] for _ in range(ranks)]
+    losses, wire, isolated, backings, shared = {}, {FIXED_FRAME: 5}, {}, [], [[] for _ in range(ranks)]
     for rank in range(ranks):
         fixed = f"fixed{rank}"
-        scope["operators"][fixed] = op_row(BF, "norm", ("norm",), (1024,), rank=rank)
-        shared[rank].append(dict(module="norm", operator=fixed, tensor="table"))
+        scope["operators"][fixed] = op_row(BF, "adapter", ("proj",), (1024,), rank=rank)
+        shared[rank].append(dict(module="adapter", operator=fixed, tensor="table"))
         for group in topology.blocks:
             for reader in group.readers:
                 for tag, fmt in CANDIDATES:
@@ -82,11 +84,15 @@ def case(root, *, hybrid=False, ranks=1):
                 boundaries.append(dict(phase=p, edge=edge_id, left=[left+"/kernel", p+"/decoder"],
                     right=[right+"/kernel", p+"/decoder"], observation=observation("0.03" if left == right else "0.07")))
         for families in ([BF], [FP4], [FP4, BF]):
-            checkpoints.append(dict(phase=p, active_set=families, observation=observation("-0.02")))
+            fit = observation("-0.02")
+            if len(families) > 1:
+                fit["held_out"] = dict(mean_ms=0, ci95_ms=["-0.01", "0.01"], matched_aa_q95_ms="0.01")
+            checkpoints.append(dict(phase=p, active_set=families, observation=fit))
         if hybrid:
-            for tag, _ in CANDIDATES:
-                sites.append(dict(phase=p, site="branch", readers=[f"{tag}/shared", f"{tag}/routed"], aliases=["q", "q"],
-                                  observation=observation("-0.04")))
+            for rank, (tag, _) in product(range(ranks), CANDIDATES):
+                prefix = f"{rank}/{tag}" if rank else tag
+                sites.append(dict(phase=p, site="branch", readers=[f"{prefix}/shared", f"{prefix}/routed"],
+                                  aliases=["q", "q"], observation=observation("-0.04")))
     receipt_args = dict(scope=scope, ticks_per_ms=100, evidence=evidence, inventory_basis="resident_tensors",
                         resident_inventory=[r | {"evidence": "resident_tensors"} for r in backings],
                         boundary_rows=boundaries, site_rows=sites, checkpoint_rows=checkpoints)
@@ -103,7 +109,7 @@ def open_receipt(root, args):
     return source, receipt
 
 
-@pytest.mark.parametrize("hybrid,ranks", [(False, 1), (False, 2), (True, 1)])
+@pytest.mark.parametrize("hybrid,ranks", [(False, 1), (False, 2), (True, 1), (True, 2)])
 def test_physical_trace_solves_and_replays(tmp_path, hybrid, ranks):
     observations, tables = case(tmp_path, hybrid=hybrid, ranks=ranks)
     receipt_pin, receipt = open_receipt(tmp_path, observations)
@@ -115,11 +121,13 @@ def test_physical_trace_solves_and_replays(tmp_path, hybrid, ranks):
     entries = list(tables["wire_bytes"].items())
     rng.shuffle(entries)
     assert build_physical_schedule(receipt=receipt, **(tables | {"wire_bytes": dict(entries)})).raw_bytes == built.raw_bytes
-    declared = {cell: tuple((37 if cell[1] == A else 25) + rank for rank in range(ranks)) for cell in tables["wire_bytes"]}
+    declared = {cell: tuple((37 if cell[1] == A else 25) + rank for rank in range(ranks))
+                for cell in tables["wire_bytes"] if cell != FIXED_FRAME}
     assert build_physical_schedule(receipt=receipt, resident_bytes=declared, **tables).raw_bytes == built.raw_bytes
     schedule = write_physical_schedule(built, tmp_path / "new" / "schedule.json")
     assert schedule.sha256 == bytes_sha256hex(schedule.path.read_bytes()) == DIRECT_ASCII_STRICT.sha256(built.schedule)
-    assert PhysicalSchedule.read(schedule).scope_digest == ComminglingScope.parse(observations["scope"]).digest()
+    physical = PhysicalSchedule.read(schedule)
+    assert physical.scope_digest == ComminglingScope.parse(observations["scope"]).digest()
     args = dict(schedule=schedule, receipt=receipt_pin, expected_scope=observations["scope"], workload=decode_workload(),
                 caps=WorkloadCaps(85, None, None, 10), objective="decode_ms")
     doc = solve_and_publish_v2(**args)
@@ -127,6 +135,8 @@ def test_physical_trace_solves_and_replays(tmp_path, hybrid, ranks):
     point, = doc["points"]
     if hybrid:
         assignment = dict(c=B, q=A, k=A, s=B, r=B)
+        readers = [labels for _, labels, _ in physical.blocks[-1][1].sites[D]]
+        assert readers == [("b/shared", "b/routed"), ("1/b/shared", "1/b/routed")][:ranks]
         assert point["breakdown"]["blocks"][-1]["site_ticks"] == [{"branch": -4}]
         assert point["phase_ticks"] == [708]
     else:
@@ -144,9 +154,16 @@ def test_physical_trace_solves_and_replays(tmp_path, hybrid, ranks):
     raw = DIRECT_ASCII_STRICT.encoded(doc)
     replay = replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=point["point_id"], **args)
     assert replay.assignment_sha256 == DIRECT_ASCII_STRICT.sha256(assignment)
+    if hybrid and ranks == 2:
+        rows = observations["site_rows"]
+        rows.remove(next(r for r in rows if r["phase"] == D and r["readers"] == ["1/b/shared", "1/b/routed"]))
+        partial, _ = open_receipt(tmp_path, observations)
+        refused = solve_and_publish_v2(**(args | {"receipt": partial}))
+        assert refused["status"] == "coverage_error" and "1/b/routed" in refused["first_refusal"]
 
 
-def test_held_out_checkpoint_uses_unrounded_equivalence_band(tmp_path):
+@pytest.mark.parametrize("held_out", ["absent", "null", "outside_band"])
+def test_mixed_checkpoint_requires_held_out_equivalence(tmp_path, held_out):
     observations, tables = case(tmp_path)
     row = next(r for r in observations["checkpoint_rows"] if r["phase"] == D and len(r["active_set"]) == 2)
     summary = dict(mean_ms="0.0101", ci95_ms=["-0.0101", "0.0101"], matched_aa_q95_ms="0.0101")
@@ -154,7 +171,12 @@ def test_held_out_checkpoint_uses_unrounded_equivalence_band(tmp_path):
     _, admitted = open_receipt(tmp_path, observations)
     key = frozenset((BF, FP4))
     assert next(r.price for r in admitted.checkpoint_rows if (r.phase, r.key) == (D, key)).admitted_ticks == -2
-    summary["ci95_ms"][1] = "0.0102"
+    if held_out == "absent":
+        del row["observation"]["held_out"]
+    elif held_out == "null":
+        row["observation"]["held_out"] = None
+    else:
+        summary["ci95_ms"][1] = "0.0102"
     source, receipt = open_receipt(tmp_path, observations)
     held = next(r.price for r in receipt.checkpoint_rows if (r.phase, r.key) == (D, key))
     assert (held.status, held.interval_ticks, held.admitted_ticks) == ("hold", None, None)
@@ -179,28 +201,56 @@ def test_measured_intervals_round_outward_and_keep_signed_prices(tmp_path):
         assert (price.status, price.interval_ticks, price.admitted_ticks) == expected
 
 
+@pytest.mark.parametrize("mean,ci,band,bounds", [("0.0101", ["0.0100", "0.0102"], "0.0101", (1, 2)),
+                                                 ("-0.0101", ["-0.0102", "-0.0100"], "0.0101", (-2, -1)),
+                                                 ("0.0199", ["0.0198", "0.0200"], "0.0199", (1, 2))])
+def test_subtick_overlap_stays_on_hold(tmp_path, mean, ci, band, bounds):
+    args, _ = case(tmp_path)
+    args["boundary_rows"] = args["boundary_rows"][:1]
+    args["boundary_rows"][0]["observation"] = observation(mean, ci95_ms=ci, matched_aa_q95_ms=band)
+    _, receipt = open_receipt(tmp_path, args)
+    price = receipt.boundary_rows[0].price
+    assert (price.status, price.admitted_ticks, price.interval_ticks, price.aa_band_ticks) == ("hold", None, bounds, 1)
+
+
+def test_full_census_refuses_a_backing_from_other_pinned_evidence(tmp_path):
+    args, _ = case(tmp_path)
+    args["resident_inventory"][0]["evidence"] = "trials"
+    with pytest.raises(ValueError, match="resident_tensors evidence"):
+        assemble_commingling_receipt(**args)
+
+
 @pytest.mark.parametrize("state,decoded", [("unset", 12), ("0", 0), ("1", 12)])
-def test_three_states_bind_only_attested_decoded_bytes(tmp_path, state, decoded):
-    wire = receipt_fixture(tmp_path)
+def test_three_states_bind_selected_and_fixed_decoded_bytes_by_rank(tmp_path, state, decoded):
+    wire = receipt_fixture(tmp_path, ranks=2)
     scope = wire["scope"]
     scope["tessera_e4m3_decode_once"] = state
     scope["operators"]["e/mod"] = op_row(FP8, "w", ("w",), (1024,)) | {"role_rows": [2], "columns": 2}
-    rows = [dict(rank=0, backing=name, byte_count=size, evidence="trials",
-                 owners=[dict(operator="e/mod", module="w", tensor=name)])
-            for name, size in (("decoded.weight", 4), ("decoded.scale", 8))] if decoded else []
+    scope["operators"]["pinned"] = op_row(FP8, "other", ("other",), (1024,), rank=1) | {"role_rows": [3], "columns": 4}
+    rows = [dict(rank=rank, backing=name, byte_count=size, evidence="trials",
+                 owners=[dict(operator=key, module=module, tensor=name)])
+            for rank, key, module, weight, scale in [(0, "e/mod", "w", 4, 8), (1, "pinned", "other", 12, 12)]
+            for name, size in (("decoded.weight", weight), ("decoded.scale", scale))] if decoded else []
     args = dict(scope=scope, ticks_per_ms=100, evidence=wire["evidence"], inventory_basis="decoded_copy_only",
                 resident_inventory=rows)
     _, receipt = open_receipt(tmp_path, args)
     fmt = FP8 + "_R1024"
     block = BlockTopology(0, "g", "w", ("w",), "input", "mod")
-    tables = dict(topology=build_sequential_topology([[block]], lambda *_: "unused"), candidate_formats=[("e", fmt)],
+    fixed = 24 if decoded else 0
+    topology = build_sequential_topology([[block]], lambda *_: "unused", fixed_resident=(0, fixed))
+    tables = dict(candidate_formats=[("e", fmt)],
                   byte_scope="frame", wire_bytes={("w", fmt): 10}, b2_losses={"w": {fmt: 0.1}},
                   isolated_phase_ms={(p, "e/mod"): Decimal("0.1") for p in PHASES})
-    built = build_physical_schedule(receipt=receipt, resident_bytes={("w", fmt): (10+decoded,)}, **tables)
-    assert built.uniform_reference_stats[fmt] == dict(resident_bytes=10+decoded, resident_by_rank=[10+decoded],
+    resident = {("w", fmt): (10+decoded, 0)}
+    built = build_physical_schedule(topology, receipt, resident_bytes=resident, **tables)
+    assert built.uniform_reference_stats[fmt] == dict(resident_bytes=10+decoded+fixed, resident_by_rank=[10+decoded, fixed],
         wire_bytes=10, loss_b2=str(Fraction.from_float(0.1)), isolated_ms=dict.fromkeys(PHASES, "1/10"))
+    if decoded:
+        for underpriced in ((0, 0), (100, 23)):
+            with pytest.raises(ValueError, match="fixed resident bytes below census"):
+                build_physical_schedule(replace(topology, fixed_resident=underpriced), receipt, resident_bytes=resident, **tables)
     with pytest.raises(ValueError, match="requires explicit resident bytes"):
-        build_physical_schedule(receipt=receipt, **tables)
+        build_physical_schedule(topology, receipt, **tables)
     for flag in (False, True):
         with pytest.raises(ValueError, match="tessera_e4m3_decode_once"):
             assemble_commingling_receipt(**(args | {"scope": scope | {"tessera_e4m3_decode_once": flag}}))
@@ -210,19 +260,28 @@ def test_builder_refuses_unpriced_or_ambiguous_inputs(tmp_path):
     obs, tables = case(tmp_path)
     _, receipt = open_receipt(tmp_path, obs)
     topology, losses, wire, times = (tables[k] for k in ("topology", "b2_losses", "wire_bytes", "isolated_phase_ms"))
+    cells = wire.keys() - {FIXED_FRAME}
     for changes, message in [
         (dict(b2_losses={k: v for k, v in losses.items() if k != "k0"}), "missing B2 unit"),
         (dict(b2_losses=losses | {"k0": {A: 1}}), "missing B2 loss"),
         (dict(b2_losses=losses | {"k0": {A: "-0.1", B: 100}}), "negative loss"),
         (dict(b2_losses=losses | {"k0": {A: float("nan"), B: 0}}), "finite price"),
         (dict(wire_bytes={k: v for k, v in wire.items() if k != ("0.pair", A)}), "missing wire bytes"),
+        (dict(wire_bytes=wire | {("0.pair", A): 0}), "frame bytes must be an integer in \\[1,"),
+        (dict(wire_bytes=wire | {FIXED_FRAME: 0}), "frame bytes must be an integer in \\[1,"),
+        (dict(topology=replace(topology, fixed_wire_manifest={})), "fixed_wire_manifest total 0"),
+        (dict(wire_bytes=wire | {FIXED_FRAME: 6}), "fixed_wire_manifest total 6"),
+        (dict(topology=replace(topology, fixed_wire_manifest={"lm_head": A}), wire_bytes=wire | {("lm_head", A): 5}),
+         "unattested or ambiguous fixed Tessera frame"),
+        (dict(topology=replace(topology, fixed_wire_manifest={"adapter": B})), "unattested or ambiguous fixed Tessera frame"),
+        (dict(topology=replace(topology, fixed_wire_manifest={"0.pair": A})), "overlaps a block module"),
         (dict(wire_bytes=wire | {("fixed.head", A): 100}), "outside quantizable topology"),
         (dict(isolated_phase_ms={k: v for k, v in times.items() if k != (D, "a/out")}), "missing isolated phase timing"),
         (dict(isolated_phase_ms=times | {(D, "a/out"): -1}), "negative loss or timing"),
         (dict(isolated_phase_ms=times | {(D, "a/out"): "Infinity"}), "finite price"),
         (dict(candidate_formats=[("missing", A), CANDIDATES[1]]), "missing operator"),
-        (dict(resident_bytes={k: (0,) for k in wire}), "differ from census"),
-        (dict(resident_bytes={k: (0, 0) for k in wire}), "tensor_parallel"),
+        (dict(resident_bytes={k: (0,) for k in cells}), "differ from census"),
+        (dict(resident_bytes={k: (0, 0) for k in cells}), "tensor_parallel"),
         (dict(expected_scope_digest="0"*64), "scope digest mismatch"),
         (dict(topology=replace(topology, blocks=topology.blocks*2)), "duplicate block module"),
         (dict(topology=replace(topology, edges=(EdgeTopology("end", 0, 4),))), "edge index"),
@@ -232,7 +291,7 @@ def test_builder_refuses_unpriced_or_ambiguous_inputs(tmp_path):
             build_physical_schedule(receipt=receipt, **(tables | changes))
 
 
-def test_module_cli_publishes_exact_pinned_bytes(tmp_path):
+def test_module_cli_publishes_pinned_bytes_and_refuses_malformed_price_tables(tmp_path):
     observations, tables = case(tmp_path, hybrid=True)
     source, receipt = open_receipt(tmp_path, observations)
     spec = tables | dict(expected_scope=observations["scope"], topology=asdict(tables["topology"]))
@@ -241,10 +300,15 @@ def test_module_cli_publishes_exact_pinned_bytes(tmp_path):
         for (outer, inner), v in spec[name].items():
             nested.setdefault(outer, {})[inner] = v
         spec[name] = nested
-    inputs, output = pin(tmp_path, "inputs", spec), tmp_path / "schedule.json"
-    result = subprocess.run([sys.executable, "-m", "prismaquant.pact_v2_schedule_builder", "--inputs", inputs.path,
-        "--inputs-sha256", inputs.sha256, "--receipt", source.path, "--receipt-sha256", source.sha256, "--output", output],
-        capture_output=True, text=True, check=True)
+    def run(document, path):
+        inputs = pin(tmp_path, "inputs", document)
+        return subprocess.run([sys.executable, "-m", "prismaquant.pact_v2_schedule_builder", "--inputs", inputs.path,
+            "--inputs-sha256", inputs.sha256, "--receipt", source.path, "--receipt-sha256", source.sha256, "--output", path],
+            capture_output=True, text=True)
+
+    output = tmp_path / "schedule.json"
+    result = run(spec, output)
+    assert result.returncode == 0, result.stderr
     built = build_physical_schedule(receipt=receipt, **tables)
     assert output.read_bytes() == built.raw_bytes and result.stdout.strip() == built.sha256
     assert json.loads(built.raw_bytes) == built.schedule
@@ -253,3 +317,9 @@ def test_module_cli_publishes_exact_pinned_bytes(tmp_path):
     with pytest.raises(ValueError, match="existing schedule differs"):
         write_physical_schedule(built, output)
     assert output.read_bytes() == b"prior schedule"
+    invalid_output = tmp_path / "invalid.json"
+    for document, field in [([], "inputs"), (spec | {"wire_bytes": []}, "wire_bytes"),
+                            (spec | {"wire_bytes": {"0.conv": []}}, "wire_bytes.0.conv")]:
+        rejected = run(document, invalid_output)
+        assert rejected.returncode == 2 and f"{field} must be an object" in rejected.stderr
+        assert not rejected.stdout and not invalid_output.exists()
