@@ -149,6 +149,9 @@ from typing import Any, Literal, Mapping, Protocol, Sequence
 
 from . import record_fields
 from .digests import canonical_json_sha256
+from .activation_operators import (
+    FAMILY_ACTIVATIONS as _FAMILY_ACTIVATIONS, candidate_activation, weight_format,
+)
 
 
 #: Schema of the eligibility table PrismaQuant consumes, published by Tessera's
@@ -308,11 +311,6 @@ LANE_ELIGIBILITY_SCHEMAS = frozenset({
 TESSERA_RESIDENCY_MODES = frozenset({"resident", "streamed"})
 TESSERA_EXECUTION_MODES = ("eager", "compiled")
 TESSERA_GRAPH_MODES = ("none", "full_replay")
-_FAMILY_ACTIVATIONS = {
-    "TESSERA_E2M1_K2": ("e2m1_group16_ue4m3_static", "e2m1_group16_ue4m3_dynamic_t2"),
-    "TESSERA_E4M3_K1": ("fp8_per_token_dynamic", "e4m3_per_row_unfloored_t2"),
-    "TESSERA_BF16_K1": ("bf16_unquantized",),
-}
 _LAUNCH_SCHEMAS = frozenset({
     LANE_ELIGIBILITY_SCHEMA_TESSERA_V4,
 } | SCOPED_LANE_SCHEMAS)
@@ -3191,6 +3189,15 @@ def native_rung_verdict(
     """Decide the shape-free native rung policy before its independent pin."""
     from .tessera_serving_runtime_pin import TESSERA_SERVING_PLUGIN_NAME
 
+    operator = candidate_activation(name)
+    if operator is not None:
+        from dataclasses import replace
+
+        if serving_context is None:
+            return NativeRungVerdict('context_missing', f"{name}: an explicit activation_contract requires serving context")
+        if serving_context.activation_contract not in (None, operator):
+            return NativeRungVerdict('activation_mismatch', f"{name}: conflicts with the serving context activation_contract")
+        serving_context = replace(serving_context, activation_contract=operator)
     if not table.present:
         return NativeRungVerdict('table_absent', 'no packaged Tessera serving contract is readable' + (f' ({table.absent_reason})' if table.absent_reason else ''))
     family, _k, rate = resolve_payload_rung(name, published_formats=formats)
@@ -3364,7 +3371,7 @@ def resolve_payload_rung(
     if published_formats is None:
         published_formats = load_published_formats()
 
-    upper = str(format_name).upper()
+    upper = weight_format(str(format_name)).upper()
     candidates = sorted(
         ((_name_prefix(entry), str(fam), entry)
          for fam, entry in published_formats.items()),

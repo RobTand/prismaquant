@@ -396,3 +396,40 @@ def test_activation_qdq_device_change_is_refused_without_cuda():
 
 
 from priced_model_screen import priced_model_screen  # noqa: F401  (module-scoped model screen)
+
+
+def test_two_term_joint_pricing_keeps_fp32_residual_without_a_scale(monkeypatch):
+    from dataclasses import replace
+
+    from prismaquant.exact_activation_contract import fp8_two_term_qdq
+    from prismaquant.joint_aura import activation_identity
+    from prismaquant.activation_operators import FP8_T2
+
+    monkeypatch.setenv("PRISMAQUANT_PROD_ACT_SCALES", "1")
+    name = "layer"
+    fmt = "TESSERA_E4M3_K1_R1024@" + FP8_T2
+    spec = replace(_spec(fmt, fp8_two_term_qdq), activation_contract=FP8_T2)
+    x = torch.tensor([[448., 432., 426.]], dtype=torch.bfloat16)
+    weight = torch.tensor([[0., 0., 2.]], dtype=x.dtype)
+    delta = torch.tensor([[0., 0., 1.]])
+    module = _linear(weight).bfloat16()
+    maximum = {name: .1}
+    receipt = activation_identity(spec, maximum, name)
+    assert receipt["activation_contract"] == FP8_T2
+    assert receipt["input_global_scale"] is None
+    assert receipt["activation_max_abs"] is None
+    assert receipt["clip_enabled"] is False
+
+    # The high term maps 432 to 448 and 426 to 416 at scale 1.
+    # The low term has peak 16 and rounds residual 10 / scale to code 288.
+    # The FP32 result is closer to 426 than to 428, so BF16 loses the delta.
+    low_scale = torch.tensor(16. / 448, dtype=torch.float32)
+    qx = torch.tensor([[448., 432., 416. + 288 * low_scale.item()]])
+    gradient = torch.ones(1, 1, dtype=x.dtype)
+    with SignedJointProjectionLease({name: module}, {name: {fmt: spec}},
+                                    {(name, fmt): delta}, activation_max_abs=maximum) as lease:
+        lease.begin_probe()
+        module(x).backward(gradient)
+        observed = lease.finish_probe()[name, fmt]
+    _assert_projection(observed, _oracle(weight, delta, x, qx, gradient))
+    assert observed["activation"] > .5

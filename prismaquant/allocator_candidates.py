@@ -2359,7 +2359,8 @@ def _fused_group_licence(licence) -> "tuple[str, frozenset[str]]":
         )
     shared = frozenset(
         field for field in FUSED_MODULE_RUNG_FIELDS
-        if licence.licence_for(field) == "shared"
+        if ((field != "activation_contract" or field in licence.fields)
+            and licence.licence_for(field) == "shared")
     )
     rate = str(licence.licence_for(FUSED_MODULE_RATE_FIELD))
     if rate == "shared":

@@ -646,6 +646,14 @@ def family_hook(family: LaneFormatFamily, name: str):
     return hook
 
 
+def weight_format_name(name: str) -> str:
+    """Resolve a candidate to the name that owns its weight render."""
+    if "@" not in name:
+        return name
+    family = format_family_for_name(name)
+    return name if family is None else family_hook(family, "weight_format_name")(name)
+
+
 def lane_hooks(name: str) -> tuple[tuple[str, Any], ...]:
     """``(lane id, hook)`` for every lane plugin that provides ``name``.
 

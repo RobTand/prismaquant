@@ -552,6 +552,8 @@ def require_unit_assignment(selected: Mapping[str, str], stack_of: Mapping[str, 
     MIXED stack, the complete ``{unit: format}`` member map.  A stack-uniform
     world returns an empty ``unit_rungs`` and never consults the capability.
     """
+    from .activation_operators import candidate_activation
+
     by_stack: dict[str, dict[str, str]] = {}
     for name, fmt in selected.items():
         stack = stack_of.get(name)
@@ -570,6 +572,8 @@ def require_unit_assignment(selected: Mapping[str, str], stack_of: Mapping[str, 
                 f"{len(unselected)} of its {len(planned)} projected units are not "
                 f"selected for Tessera (first: {unselected[0]})")
         distinct = sorted(set(members.values()))
+        if len({candidate_activation(fmt) for fmt in distinct}) > 1:
+            raise ExpertProjectionError(f"{stack}: routed stack must share one activation_contract")
         if len(distinct) == 1:
             stack_formats[stack] = distinct[0]
             continue
@@ -780,6 +784,7 @@ def select_priced_unit_upgrades(costs: Mapping[str, Mapping[str, Any]],
     spend_cap = byte_budget - reserve_bytes
 
     from functools import cache
+    from .activation_operators import candidate_activation
     from .tessera_formats import parse_tessera_format_name
 
     @cache
@@ -788,7 +793,7 @@ def select_priced_unit_upgrades(costs: Mapping[str, Mapping[str, Any]],
         if parsed is None:
             return None
         spec, rung = parsed
-        return (spec.base + ("" if spec.arity == 1 else f"x{spec.arity}"), int(rung))
+        return (spec.base + ("" if spec.arity == 1 else f"x{spec.arity}"), int(rung), candidate_activation(fmt))
 
     current: dict[str, tuple[float, int]] = {}
     for unit, fmt in assignment.items():
@@ -805,11 +810,11 @@ def select_priced_unit_upgrades(costs: Mapping[str, Mapping[str, Any]],
         current[unit] = _priced_row(baseline, unit=unit, fmt=fmt)
 
     def offers(unit, base_fmt, base_price):
-        base_grid, base_rung = _grid_rung(base_fmt)
+        base_grid, base_rung, operator = _grid_rung(base_fmt)
         base_dloss, base_wire = base_price
         for fmt, row in costs[unit].items():
             shape = _grid_rung(fmt) if isinstance(fmt, str) else None
-            if shape is None or shape[0] != base_grid or shape[1] == base_rung:
+            if shape is None or shape[0] != base_grid or shape[1] == base_rung or shape[2] != operator:
                 continue
             if not isinstance(row, Mapping):
                 raise ExpertProjectionError(

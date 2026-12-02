@@ -688,7 +688,11 @@ def synthesize_tessera_spec(
     parsed = parse_tessera_format_name(name)
     if parsed is None:
         return None
+    from .activation_operators import FP8_T2, NVFP4_T2, candidate_activation, candidate_format, weight_format
+
     family, rung = parsed
+    name = candidate_format(name)
+    operator = candidate_activation(name)
     wire = _render_wire_recipe(
         family, rung, recipe=recipe,
         structure=None if serving_context is None else serving_context.structure,
@@ -777,6 +781,13 @@ def synthesize_tessera_spec(
             else dataclasses.replace(source_contract, measured_as_served=True)
         )
 
+    if operator in (FP8_T2, NVFP4_T2):
+        from .exact_activation_contract import fp8_two_term_qdq
+        from .nvfp4_activation_contract import nvfp4_two_term_qdq
+
+        activation_qdq = fp8_two_term_qdq if operator == FP8_T2 else nvfp4_two_term_qdq
+        static_activation_contract = None
+
     # The layer_config entry, which is how an allocation survives the trip to
     # disk and back.  ``schemas.validate_layer_config_payload`` requires
     # ``data_type``, and ``layer_config.canonicalize_format`` has to be able to
@@ -791,7 +802,8 @@ def synthesize_tessera_spec(
         cfg = {
             "data_type": "tessera",
             "bits": -(-bpp.numerator // bpp.denominator),
-            "tessera_format": name,
+            "tessera_format": weight_format(name),
+            **({"activation_contract": operator} if operator is not None else {}),
             "tessera_family": family.name,
             "tessera_body_rate_q256": int(rung),
             "tessera_body": str(getattr(wire.body, "name", wire.body)),
@@ -827,7 +839,8 @@ def synthesize_tessera_spec(
         act_group_size=route.act_group_size,
         family=family.name,
         min_capability_sm=route.min_capability_sm,
-        quantize_dequantize=tessera_quantize_dequantize(name, wire),
+        quantize_dequantize=tessera_quantize_dequantize(weight_format(name), wire),
+        activation_contract=operator,
         activation_quantize_dequantize=activation_qdq,
         static_activation_contract=static_activation_contract,
         # The lane capabilities its family declares (``lane_specs/tessera.json``),
@@ -1168,7 +1181,9 @@ def _tessera_unit_encode_kwargs(format_name, *, activation_kwargs,
             "not one that is applied and unrecorded."
         )
 
-    kwargs = dict(grid=_grid_for(family), q256=int(rung), name=format_name,
+    from .activation_operators import weight_format
+
+    kwargs = dict(grid=_grid_for(family), q256=int(rung), name=weight_format(format_name),
                   verify=bool(verify),
                   **{key: getattr(wire, key) for key in RECIPE_ENCODE_KEYS})
     if activation_kwargs:

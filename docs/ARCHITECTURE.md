@@ -35308,3 +35308,33 @@ The producer reads direct weights with projection_routes.direct_consumer_weight.
 The runtime and producer use the same folded T-16 arithmetic.
 The publication cache preserves the DSA head values in FP32.
 Its publication byte charge uses four bytes per element; other units keep the existing BF16 cache path.
+
+### Tessera Wave 2C Order 3 activation choices
+
+Joint AURA prices each candidate by `(weight_recipe, q256, activation_contract)`.
+The optional `activation_candidates` map in a joint plan names the operator choices for each qualified weight format.
+Omission selects the family's legacy T1 operator. Candidate keys include the T2 operator ID.
+The same weight recipe and rate share one render, one wire digest, and one weight cache entry.
+
+For T2, Joint AURA computes `dx = QDQ_ID(x) - x` in FP32 before it computes the activation and mixed projections.
+Each term uses its own row scale across the full logical input width.
+Dynamic NVFP4 also uses UE4M3 scales for each group of 16 values.
+Unfloored FP8 uses its input directly for E4M3FN encoding when the FP32 row scale rounds to zero.
+
+Each quantized `tessera.serving_plan.v1` entry can carry an `activation_contract`.
+The q/k/v and gate/up members of a fused module must share the same operator.
+A routed stack has one operator for both GEMMs. Each `unit_q256` entry carries only an integer rate.
+The `PASSTHROUGH` and `BF16` strings carry no activation field.
+A BF16 grid entry can name only `bf16_unquantized`.
+The exporter writes `quant_method: tessera` for a T1-only plan.
+Any T2 module or stack selects `quant_method: tessera_activation_v1` for the checkpoint.
+
+Dynamic NVFP4 omits `trellis_input_global_scale` on dense modules and both routed input scales and expert ratios on routed stacks.
+Static T1 requires its calibrated scales. Relative to static NVFP4, the dynamic choice saves 4 resident bytes per dense module per rank.
+A routed stack with E experts saves `12E + 8` resident bytes per rank.
+The dense resident total already includes the static input scale when it is present.
+Contract v74 describes these choices. Export and serving still require evidence for the selected operator and target.
+
+A v3 `row_terms_v1` receipt on gfx1151 or gfx1201 can use null image and vLLM fields.
+The platform must publish a null `serve_image`, and all contracts in that receipt must describe ROCm row terms.
+Verification uses the explicit bare-metal scope and the measured kernel build.

@@ -1115,6 +1115,7 @@ def main(argv=None, *, finalize_publication=True) -> int:
         # (no writes); the probe count comes from the sealed plan, never a
         # knob. Refusal writes nothing.
         try:
+            from prismaquant.joint_served_activation import pricing_formats
             from prismaquant.tessera_joint_eval_panel import evaluation_execution, evaluation_formats
             execution = evaluation_execution(plan)
             n_probes = execution.get("n_probes") \
@@ -1247,7 +1248,8 @@ def main(argv=None, *, finalize_publication=True) -> int:
                     raise ValueError(
                         "the prepared completion names no unit roster: "
                         "refusing")
-                formats_by_qname = evaluation_formats(plan, formats_by_qname)
+                formats_by_qname = evaluation_formats(plan, pricing_formats(
+                    formats_by_qname, plan.get("activation_candidates")))
                 from prismaquant.joint_cost_quantum import (
                     derive_layer_prepared_inputs,
                 )

@@ -3104,7 +3104,11 @@ def execute(command, config, *, plan_sha256, prepared=None, resume=False,
                     max_render_bytes=config["max_render_bytes"]))
             result["wire_validation"] = HISTORICAL_WIRE_VALIDATION
             from .tessera_joint_eval_panel import evaluation_formats
-            measurement_formats = evaluation_formats(config, data.formats_by_qname)
+            from .joint_served_activation import pricing_formats
+            from .activation_operators import weight_format
+
+            measurement_formats = evaluation_formats(config, pricing_formats(
+                data.formats_by_qname, config.get("activation_candidates")))
             _live_targets(runner, measurement_formats)
             formats = list(dict.fromkeys(fmt for values in measurement_formats.values() for fmt in values))
             expected_rows = measurement_formats
@@ -3115,8 +3119,8 @@ def execute(command, config, *, plan_sha256, prepared=None, resume=False,
                 payload = run_mtp_scope(runner, config=config, data=data, production_cache=cache,
                     calibration_ids=eval_ids, calibration=calibration, source_model=source,
                     projection_backend=projection_backend, operator_windows=operator_policy,
-                    device_bytes=declared_device_bytes)
-                expected_rows = {name: priced_formats(fmts) for name, fmts in data.formats_by_qname.items()}
+                    device_bytes=declared_device_bytes, measurement_formats=measurement_formats)
+                expected_rows = {name: priced_formats(fmts) for name, fmts in measurement_formats.items()}
             else:
                 payload = compute_aura_cost_streamed(runner, eval_ids.to(runner.device), formats,
                     n_probes=execution["n_probes"], probe_microbatch=execution["probe_microbatch"],
@@ -3128,8 +3132,9 @@ def execute(command, config, *, plan_sha256, prepared=None, resume=False,
                     # rather than restarting at zero, which is a regression and
                     # buys no time.
                     progress_base=data.progress_committed,
-                    prepared_render_identities={pair: cache.metadata["verified_cells"][pair]["rendered_weight"]
-                                                for pair in data.cells},
+                    prepared_render_identities={
+                        (name, fmt): cache.metadata["verified_cells"][name, weight_format(fmt)]["rendered_weight"]
+                        for name, formats in measurement_formats.items() for fmt in formats if fmt != "BF16"},
                     joint_projection_backend=projection_backend,
                     boundary_storage=execution.get("boundary_storage"),
                     **({"operator_windows": operator_policy} if operator_policy is not None else {}),

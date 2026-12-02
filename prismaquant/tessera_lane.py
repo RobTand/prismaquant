@@ -43,6 +43,12 @@ def is_tessera_format_name(name: object) -> bool:
 
 # -- format family hooks (format_registry) ---------------------------------
 
+def weight_format_name(name: str) -> str:
+    from .activation_operators import weight_format
+
+    return weight_format(name)
+
+
 def synthesize_format(canonical: str):
     """A ``FormatSpec`` for one Tessera rung, or ``None`` for a non-rung."""
     from .tessera_render import synthesize_tessera_spec

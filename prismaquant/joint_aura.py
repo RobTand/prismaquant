@@ -55,7 +55,8 @@ def activation_identity(spec, activation_max_abs: Mapping, qname: str) -> dict:
     from .joint_served_activation import format_activation_maxima
     activation_max_abs = format_activation_maxima(activation_max_abs, spec)
     changes = spec.act_quant_changes_input
-    maximum = _activation_max_abs_lookup(activation_max_abs, qname) if changes else None
+    operator = spec.activation_contract
+    maximum = _activation_max_abs_lookup(activation_max_abs, qname) if changes and operator is None else None
     if maximum is not None and not math.isfinite(float(maximum)):
         raise ValueError(f"joint AURA activation maximum is nonfinite for {qname}")
     contract = spec.static_activation_contract if changes else None
@@ -69,6 +70,7 @@ def activation_identity(spec, activation_max_abs: Mapping, qname: str) -> dict:
                  else spec.activation_quantize_dequantize)
     return {
         "schema": "prismaquant.joint_aura.activation.v1",
+        **({"activation_contract": operator} if operator is not None else {}),
         "quantizes_input": bool(changes),
         "act_bits": spec.act_bits,
         "act_dtype_name": spec.act_dtype_name,
@@ -81,8 +83,8 @@ def activation_identity(spec, activation_max_abs: Mapping, qname: str) -> dict:
         } if contract is not None else None),
         "activation_max_abs": float(maximum) if maximum is not None else None,
         "input_global_scale": static_scale,
-        "clip_enabled": bool(changes and static_scale is None and env_truthy("PRISMAQUANT_PROD_ACT_SCALES", default=True)),
-        "served_scales_enabled": served,
+        "clip_enabled": bool(changes and operator is None and static_scale is None and env_truthy("PRISMAQUANT_PROD_ACT_SCALES", default=True)),
+        "served_scales_enabled": served if operator is None else False,
     }
 
 
@@ -550,8 +552,8 @@ class SignedJointProjectionLease:
                 d_operator = None
                 activation = torch.zeros((), device=x.device)
                 if spec.act_quant_changes_input:
-                    quantized = _activation_qdq(x, spec, self.activation_max_abs, name)
-                    if not isinstance(quantized, torch.Tensor) or quantized.shape != x.shape or quantized.device != x.device or quantized.dtype != x.dtype:
+                    quantized = _activation_qdq(x, spec, self.activation_max_abs, name, fp32=True)
+                    if not isinstance(quantized, torch.Tensor) or quantized.shape != x.shape or quantized.device != x.device or quantized.dtype != (torch.float32 if spec.activation_contract else x.dtype):
                         raise RuntimeError(f"joint AURA QDQ changed residency/dtype/shape for {name}")
                     dx = quantized.reshape_as(x2).float() - x2
                     d_operator = g2.T @ dx
@@ -788,9 +790,9 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
         for index, (spec, _) in enumerate(self.groups[name]):
             if not spec.act_quant_changes_input:
                 continue
-            quantized = _activation_qdq(x, spec, self.activation_max_abs, name)
+            quantized = _activation_qdq(x, spec, self.activation_max_abs, name, fp32=True)
             if (not isinstance(quantized, torch.Tensor) or quantized.shape != x.shape
-                    or quantized.device != x.device or quantized.dtype != x.dtype):
+                    or quantized.device != x.device or quantized.dtype != (torch.float32 if spec.activation_contract else x.dtype)):
                 raise RuntimeError(f"joint statistics QDQ changed residency/dtype/shape for {name}")
             dx = quantized.reshape_as(x2).float() - x2
             self._accumulate((name, index), g2.T @ dx)
@@ -1024,9 +1026,9 @@ class JointBlockAttributionLease:
         weight_value = float(self._product_sum(gw, self._delta_ref))
         activation_value = mixed_value = 0.0
         if self.spec.act_quant_changes_input:
-            quantized = _activation_qdq(x, self.spec, self.activation_max_abs, name)
+            quantized = _activation_qdq(x, self.spec, self.activation_max_abs, name, fp32=True)
             if (not isinstance(quantized, torch.Tensor) or quantized.shape != x.shape
-                    or quantized.device != x.device or quantized.dtype != x.dtype):
+                    or quantized.device != x.device or quantized.dtype != (torch.float32 if self.spec.activation_contract else x.dtype)):
                 raise RuntimeError(
                     f"joint block attribution QDQ changed residency/dtype/shape for {name}")
             dx = quantized.reshape_as(x2).float() - x2

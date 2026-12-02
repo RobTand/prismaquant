@@ -104,7 +104,8 @@ from .joint_quantum_handoff import (
 from prismaquant.joint_quantum_row import (HANDOFF_LOAD_PHASE, PROGRESS_GRACE_FLAG)
 from .tessera_joint_aura import restores_activation_scale_env
 from .joint_run_progress import log_progress
-from .joint_served_activation import (activate_policy, bind_joint_served_quantizer,
+from .activation_operators import weight_format
+from .joint_served_activation import (activate_policy, bind_joint_served_quantizer, pricing_formats,
     joint_activation_maxima, operator_policy_record)
 
 
@@ -1285,7 +1286,7 @@ def _verified_render_shapes(verified: Mapping, names, render_formats: Mapping
     for name in names:
         shapes = set()
         for fmt in render_formats[name]:
-            cell = verified.get((name, fmt))
+            cell = verified.get((name, weight_format(fmt)))
             if not isinstance(cell, dict):
                 raise ValueError(
                     f"prepared renders hold no verified cell for "
@@ -1416,7 +1417,7 @@ def derive_layer_prepared_inputs(record: dict, *, execution: Mapping,
         members = []
         entries = []
         for qname in window["names"]:
-            for fmt in render_formats[qname]:
+            for fmt in dict.fromkeys(map(weight_format, render_formats[qname])):
                 key = production_cache.resolve_key(qname, fmt)
                 if key is None:
                     raise ValueError(
@@ -2106,7 +2107,7 @@ def run_layer_quantum_core(
     # installed tensor, per layer, before its first render is consumed (PQ
     # #1102; the run's ``_require_installed_render_sources`` since 20dede4a).
     for name, fmt in sorted(expected_pairs):
-        value = prepared_render_identities[(name, fmt)]["rendered_weight"]
+        value = prepared_render_identities[(name, weight_format(fmt))]["rendered_weight"]
         source = linears[name].weight
         if (value.get("shape") != list(source.shape)
                 or not isinstance(value.get("dtype"), str)
@@ -2737,7 +2738,7 @@ def run_layer_quantum_core(
             }
             if activation_policy is not None and fmt != "BF16":
                 policy_record = operator_policy_record(
-                    *activation_policy, name, fmt, prepared_render_identities[name, fmt]["activation"])
+                    *activation_policy, name, fmt, prepared_render_identities[name, weight_format(fmt)]["activation"])
                 if policy_record is not None:
                     joint_operators[(name, fmt)]["served_activation_policy"] = policy_record
             joint_components.setdefault((name, fmt), [])
@@ -4104,7 +4105,8 @@ def run_layer_quantum(
             digest_cache_bytes = None
 
         from .tessera_joint_eval_panel import evaluation_formats, select_evaluation
-        formats_by_qname = evaluation_formats(config, formats_by_qname)
+        formats_by_qname = evaluation_formats(config, pricing_formats(
+            formats_by_qname, config.get("activation_candidates")))
         result["encoding_calibration_input"] = calibration
         ids, calibration, eval_panel = select_evaluation(ids, calibration, config)
         result["calibration_input"] = calibration

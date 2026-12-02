@@ -348,7 +348,7 @@ def compute_mtp_cost(model, embed_tokens, lm_head, calibration_ids, hidden_state
 
 def run_mtp_scope(runner, *, config, data, production_cache, calibration_ids, calibration,
                   source_model, projection_backend, operator_windows, device_bytes,
-                  read_ahead_bytes=256 << 20, progress=None) -> dict:
+                  read_ahead_bytes=256 << 20, progress=None, measurement_formats=None) -> dict:
     """``tessera_joint_aura run`` over the ``mtp`` source scope.
 
     ``runner`` is the scoped source runner, whose model is the MTP layer
@@ -412,8 +412,11 @@ def run_mtp_scope(runner, *, config, data, production_cache, calibration_ids, ca
                                         requires_grad=False)
     del embed_weight, head_weight
 
-    wire = {name: {fmt: row["wire_bytes"] for fmt, row in rows.items() if "wire_bytes" in row}
-            for name, rows in data.payload["costs"].items()}
+    from .activation_operators import weight_format
+
+    formats = data.formats_by_qname if measurement_formats is None else measurement_formats
+    wire = {name: {fmt: data.payload["costs"][name][weight_format(fmt)]["wire_bytes"]
+                   for fmt in priced_formats(choices)} for name, choices in formats.items()}
     guard = operator_window_guard(device, device_bytes=device_bytes)
     read, stream = hidden.final_hidden_stream(final, int(calibration_ids.shape[0]),
                                            read_ahead_bytes=int(read_ahead_bytes))
@@ -421,7 +424,7 @@ def run_mtp_scope(runner, *, config, data, production_cache, calibration_ids, ca
         payload = compute_mtp_cost(
             model, embed, lm_head, calibration_ids,
             ResidentHiddenStates(read, int(calibration_ids.shape[0])),
-            production_cache=production_cache, formats_by_qname=data.formats_by_qname,
+            production_cache=production_cache, formats_by_qname=formats,
             wire_bytes=wire, census=data.census, profile=runner.profile,
             n_probes=config["execution"]["n_probes"], seed_base=config["execution"]["seed_base"],
             source_model=source_model, projection_backend=projection_backend,

@@ -149,6 +149,7 @@ class FormatSpec:
     # rather than falling back to it. ``requires_production_render(name)``
     # answers the same question for a bare name without synthesizing a spec.
     requires_production_render: bool = False
+    activation_contract: str | None = None
 
     @property
     def act_quant_changes_input(self) -> bool:

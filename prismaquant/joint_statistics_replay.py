@@ -219,7 +219,7 @@ def retained_window_keys(window_names, specs, cache, *, completed_names=()):
         if any(key is None for key in keys):
             missing = [pair for pair, key in zip(requested, keys) if key is None]
             raise RuntimeError(f'retained joint PWC candidate entry missing: {missing}')
-        result.append((index, keys))
+        result.append((index, tuple(dict.fromkeys(keys))))
     return result
 
 
@@ -458,7 +458,7 @@ def retained_admission_targets(statistics_plan, specs, cache, *, prefetch_worker
         if any(key is None for key in keys):
             missing = [pair for pair, key in zip(requested, keys) if key is None]
             raise RuntimeError(f'retained joint PWC candidate entry missing: {missing}')
-        keys_by_name[target.name] = keys
+        keys_by_name[target.name] = tuple(dict.fromkeys(keys))
         requested_by_name[target.name] = requested
     selected_keys = tuple(key for target in statistics_plan.targets
                           for key in keys_by_name[target.name])
@@ -789,7 +789,7 @@ def observe_and_project_retained_windows(
                                     delta.sub_(source)
                                 else:
                                     delta = render_cache.delta(
-                                        (name, fmt),
+                                        cache.resolve_key(name, fmt),
                                         (rendered if rendered is not None else
                                          partial(cache.get_resident, name, fmt)),
                                         source, keep=keep)

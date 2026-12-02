@@ -565,6 +565,11 @@ def check_tessera_activation_agreement(name, route, cell_contracts) -> None:
         )
     if not distinct:
         return
+    from .activation_operators import FP8_T2, NVFP4_T2, candidate_activation
+
+    operator = candidate_activation(name)
+    if (operator is not None or distinct[0] in (FP8_T2, NVFP4_T2)) and operator != distinct[0]:
+        raise TesseraMenuError(f"{name}: priced activation_contract disagrees with {distinct[0]!r}")
     try:
         bits, group = cell_activation_projection(distinct[0])
     except TesseraContractError as exc:
@@ -650,6 +655,8 @@ def _route_admission(
     when the exact pin refuses matched cells. Shape and shard accounting stay
     with their geometry owners.
     """
+    from dataclasses import replace
+    from .activation_operators import candidate_activation
     from .tessera_render import (
         snapshot_rung_admission, tessera_rung_is_serialisable,
     )
@@ -658,6 +665,11 @@ def _route_admission(
     if parsed is None:
         raise TesseraMenuError(f"{name!r} is not a Tessera format name")
     family, rung = parsed
+    operator = candidate_activation(name)
+    if serving_context is not None and operator is not None:
+        if serving_context.activation_contract not in (None, operator):
+            raise TesseraMenuError(f"{name}: conflicts with the serving context activation_contract")
+        serving_context = replace(serving_context, activation_contract=operator)
     measured_allowable = None
     measured_reason = ""
     if require_allowability and allowability is None:
@@ -704,6 +716,8 @@ def _route_admission(
              if serving_context is not None else contract.native_cells(family.name, rung))
             if not legacy_scope_reason and contract.governs(family.name) else ()
         )
+        if operator is not None and serving_context is None:
+            cells = ()
         if cells:
             status, flags = _attested_cell_conditions(name, cells)
             detail = (
@@ -758,7 +772,7 @@ def _route_admission(
         format_name=name,
         evidence_grades=tuple(sorted(grades.items())),
         payload_family=family.name,
-        activation_contract=route.contract,
+        activation_contract=operator or route.contract,
         terminal_format=route.terminal_format,
         act_bits=route.act_bits,
         act_group_size=route.act_group_size,
@@ -2167,10 +2181,15 @@ def priced_static_scales(assignment: "Mapping[str, str]",
         resolve_input_global_scale_policy, routed_static_scale_grouping,
     )
 
+    from .activation_operators import candidate_activation, requires_input_global_scale
+
     units: dict[str, float] = {}
     for name, fmt in sorted((assignment or {}).items()):
         fmt = str(fmt)
         if parse_tessera_format_name(fmt) is None:
+            continue
+        operator = candidate_activation(fmt)
+        if operator is not None and not requires_input_global_scale(operator):
             continue
         rows = (costs or {}).get(name)
         row = rows.get(fmt) if isinstance(rows, Mapping) else None

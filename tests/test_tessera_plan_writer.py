@@ -561,3 +561,52 @@ def test_the_surface_imports_from_the_package_not_experiments():
     surface = writer.tessera_surface()
     assert surface.quantizable is module.quantizable
     assert surface.module_scheme_key is serving_plan.module_scheme_key
+
+
+@pytest.mark.parametrize("members", [QKV, GATE_UP])
+def test_two_term_fused_members_share_one_activation(members):
+    from prismaquant.activation_operators import FP8_T2
+
+    config = {name.removesuffix(".weight"): "TESSERA_E4M3_K1_R1024" for name in members}
+    options = dict(cover="as-allocated", allow_disagreement=True, surface=_surface(),
+                   with_control=False)
+    plan, provenance = writer.build_serving_plan(config, DENSE, **options)
+    assert provenance["quant_method"] == "tessera"
+    assert all(plan[name] == {"grid": "E4M3", "q256": 1024} for name in members)
+    selected = {"tessera_format": "TESSERA_E4M3_K1_R1024", "activation_contract": FP8_T2}
+    config[members[0].removesuffix(".weight")] = selected
+    with pytest.raises(writer.PlanError, match="fused siblings must share one activation_contract"):
+        writer.build_serving_plan(config, DENSE, **options)
+    config = dict.fromkeys(config, selected)
+    plan, provenance = writer.build_serving_plan(config, DENSE, **options)
+    assert provenance["quant_method"] == "tessera_activation_v1"
+    assert all(plan[name] == {"grid": "E4M3", "q256": 1024, "activation_contract": FP8_T2}
+               for name in members)
+    assert all(entry == "BF16" for name, entry in plan.items() if name not in members)
+
+
+def test_two_term_routed_operator_belongs_to_the_stack():
+    from prismaquant.activation_operators import NVFP4_T2
+
+    names = tuple(STACK_TENSORS)
+    layout = {STACK: "unpacked_per_expert"}
+    modules = {name: {"grid": "E2M1x2", "q256": 896, "activation_contract": NVFP4_T2}
+               for name in names}
+    stacked = writer.stack_plan(modules, {STACK: names}, layout)
+    assert stacked == {STACK: {**modules[names[0]], "source_layout": layout[STACK]}}
+    assert writer.checkpoint_quant_method(stacked) == "tessera_activation_v1"
+    modules[names[0]].pop("activation_contract")
+    with pytest.raises(writer.PlanError, match="routed stack must share one activation_contract"):
+        writer.stack_plan(modules, {STACK: names}, layout)
+
+
+def test_residency_delta_counts_one_fused_scale_and_one_stack():
+    from prismaquant.activation_operators import NVFP4_T2
+
+    static = {"grid": "E2M1x2", "q256": 896}
+    dynamic = {**static, "activation_contract": NVFP4_T2}
+    plan = {**dict.fromkeys(QKV, dynamic), **dict.fromkeys(GATE_UP, static),
+            STACK: dict(dynamic, source_layout="unpacked_per_expert")}
+    report = writer.static_activation_residency(plan, {STACK: {"experts": 8}}, _surface())
+    assert report == {"static_input_scale_bytes_per_rank": 4,
+                      "resident_bytes_delta_from_legacy_per_rank": -108}

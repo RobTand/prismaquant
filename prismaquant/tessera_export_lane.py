@@ -84,6 +84,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Sequence
+from dataclasses import replace
 
 from .digests import (
     DIRECT_ASCII_SPACED_LAX,
@@ -980,6 +981,7 @@ def selected_cached_units_manifest(assignment: Mapping[str, str], metadata: Mapp
         locate_expert_wire,
     )
     from .tessera_formats import parse_tessera_format_name
+    from .activation_operators import candidate_activation, weight_format
     from tessera.cached_unit import ENCODING_INPUT_SCHEMA, INPUT_SCHEMA
 
     provenance = handoff.get("provenance", {})
@@ -1068,8 +1070,9 @@ def selected_cached_units_manifest(assignment: Mapping[str, str], metadata: Mapp
                 raise TesseraExportLaneError(f"{name}: selected {fmt} is not a Tessera cached wire")
             family, q256 = parsed
             row = handoff["costs"][name].get(fmt)
-            measured_row = data.payload["costs"][name].get(fmt)
-            cell = data.cells.get((name, fmt))
+            base = weight_format(fmt)
+            measured_row = data.payload["costs"][name].get(base)
+            cell = data.cells.get((name, base))
             if (not isinstance(row, Mapping) or not isinstance(measured_row, Mapping)
                     or cell is None or measured_row.get("output_mse_measured") is not True):
                 raise TesseraExportLaneError(
@@ -1090,18 +1093,19 @@ def selected_cached_units_manifest(assignment: Mapping[str, str], metadata: Mapp
             if record["identity"].get("encoder_source_sha256") != data.manifest["identity"]["encoder_source_sha256"]:
                 if not rooted:
                     raise TesseraExportLaneError(f"{name}@{fmt}: selected wire encoder differs from checkpoint seal")
-                accepted = require_selected_catalog_cell(data, name, fmt, validation=validation,
+                accepted = require_selected_catalog_cell(data, name, base, validation=validation,
                                                          fences=fences)
                 adoptions[name] = accepted["adoption"]
-                if policy is None:
-                    raise TesseraExportLaneError(f"{name}: added A4 selection needs the accepted served activation policy")
-                scale = require_priced_activation(policy_bound, policy, name, fmt,
-                    accepted["qualification_activation"], row.get("joint_operator_identity", {}))
-                if scale is None or row.get("input_global_scale") != scale:
-                    raise TesseraExportLaneError(f"{name}: selected price differs from served policy scale")
-                served_activations[name] = {
-                    "group": row["joint_operator_identity"]["served_activation_policy"]["group"],
-                    "input_global_scale": scale}
+                if candidate_activation(fmt) is None:
+                    if policy is None:
+                        raise TesseraExportLaneError(f"{name}: added A4 selection needs the accepted served activation policy")
+                    scale = require_priced_activation(policy_bound, policy, name, fmt,
+                        accepted["qualification_activation"], row.get("joint_operator_identity", {}))
+                    if scale is None or row.get("input_global_scale") != scale:
+                        raise TesseraExportLaneError(f"{name}: selected price differs from served policy scale")
+                    served_activations[name] = {
+                        "group": row["joint_operator_identity"]["served_activation_policy"]["group"],
+                        "input_global_scale": scale}
                 cell_wire_dir = Path(accepted["wire_root"])
                 # A cell no reseal proof covers was admitted unproven, in dev
                 # mode only (``validated_encoder_adoption``, PQ #1147): it has
@@ -1231,6 +1235,7 @@ def require_fused_rung_coherence(assignment: Mapping[str, str], profile,
     mixed group, else the groups and the licence answer for the shipcard.
     """
     from .allocator_candidates import _fused_sibling_groups
+    from .activation_operators import candidate_activation, weight_format
     from .tessera_formats import format_promotion_class
     from .tessera_runtime_contract import TesseraContractError, _parse_fused_module
 
@@ -1247,8 +1252,13 @@ def require_fused_rung_coherence(assignment: Mapping[str, str], profile,
             f"{key}: " + ", ".join(f"{name}={fmt}" for name, fmt in members.items())
             for key, members in groups.items())
 
+    activation_mixed = {key: members for key, members in mixed.items()
+                        if len({candidate_activation(fmt) for fmt in members.values()}) > 1}
+    if activation_mixed:
+        raise TesseraExportLaneError(
+            f"fused siblings must share one activation_contract: {_detail(activation_mixed)}")
     unlicensed = {key: members for key, members in mixed.items()
-                  if len({format_promotion_class(fmt) for fmt in members.values()}) != 1}
+                  if len({format_promotion_class(weight_format(fmt)) for fmt in members.values()}) != 1}
     if unlicensed:
         raise TesseraExportLaneError(
             f"{len(unlicensed)} fused module(s) mix decoder families, which no "
@@ -1318,6 +1328,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
         expand_stack_decision_assignment,
     )
     from .tessera_serving_scope import ServingTarget, unit_structure_from_profile
+    from .activation_operators import candidate_activation
 
     path = packaged_contract_path()
     table = load_eligibility_table(contract_path=path)
@@ -1438,6 +1449,9 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
                 # aggregation remains the producer's job, not a local guess.
                 role_split=False, in_features=columns, out_features=rows,
                 published_formats=formats)
+            operator = candidate_activation(fmt)
+            if operator is not None:
+                expected = replace(expected, activation_contract=operator)
             if name not in attested:
                 predicated = [cell.id for cell in table.cells
                               if cell.family == facts.payload_family and cell.covers_rung(facts)
@@ -1448,7 +1462,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
                         f"{predicated} carry predicates requiring the producer's "
                         "executed-unit projection; source-member dimensions do not attest "
                         "a fused execution shape")
-            route = resolve_unit_route(facts, table, **target.as_dict())
+            route = resolve_unit_route(facts, table, **target.as_dict(), activation_contract=operator)
             if (route.route_status not in (ROUTE_STATUS_BACKED, ROUTE_STATUS_BACKED_WITH_SERVE_FLAG)
                     or any(row.qualification != QUALIFICATION_DEVICE_QUALIFIED for row in route.regimes)):
                 if not admit_research_routes:
@@ -1885,9 +1899,9 @@ def require_priced_export_inputs(
     from .nvfp4_activation_contract import (
         is_routed_expert_projection_name, routed_expert_scale_group,
     )
-    from .tessera_formats import (
-        parse_tessera_format_name, route_static_activation_contract,
-        tessera_serving_route, tessera_wire_recipe,
+    from .tessera_formats import parse_tessera_format_name
+    from .activation_operators import (
+        candidate_activation, requires_input_global_scale, resolve_activation_contract,
     )
 
     from .tessera_expert_projection import (
@@ -2076,24 +2090,15 @@ def require_priced_export_inputs(
             "the flag, or re-price with --hessian require."
         )
 
-    # Which selected units need a calibrated static A-side scale is the answer
-    # of the registry row the rung's route names, read through the one
-    # derivation that owns it (``route_static_activation_contract``) -- never a
-    # compare of that row's NAME against "NVFP4" (#205's rule, #221's fix).
-    # The ROUTE accessor and not ``format_registry.get_format(fmt)``: resolving
-    # a Tessera rung by name reaches ``synthesize_tessera_spec``, which imports
-    # the ``tessera`` package, and this preflight gates without it (see this
-    # module's docstring).  The accessor reads a plain registry row instead.
     static_contract_units = []
     for name, fmt in sorted(selected.items()):
         parsed = parse_tessera_format_name(fmt)
         if parsed is None:
             raise TesseraExportLaneError(
                 f"{name}: {fmt!r} is not a Tessera format name")
-        family, rung = parsed
-        wire = tessera_wire_recipe(family, rung)
-        route = tessera_serving_route(family, wire, rung)
-        if route_static_activation_contract(route) is not None:
+        family, _ = parsed
+        operator = resolve_activation_contract(family.name, candidate_activation(fmt))
+        if requires_input_global_scale(operator):
             static_contract_units.append(name)
     report["static_activation_contract_units"] = len(static_contract_units)
     if static_contract_units:
@@ -2440,7 +2445,11 @@ def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
         names = sorted(expanded)
 
     def producer_entry(entry):
-        return "BF16" if canonicalize_format(entry) == "BF16" else entry
+        if canonicalize_format(entry) != "BF16":
+            return entry
+        if isinstance(entry, dict) and entry.get("activation_contract", "bf16_unquantized") != "bf16_unquantized":
+            raise TesseraExportLaneError("BF16 requires bf16_unquantized activation_contract")
+        return "BF16"
 
     name_projection = NameProjection(profile)
     source_names: set[str] | None = None

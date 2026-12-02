@@ -131,6 +131,7 @@ def _activation_qdq(
     activation_max_abs: dict,
     param_name: str | None,
     priced_input_global_scales: Mapping[str, float] | None = None,
+    *, fp32: bool = False,
 ) -> torch.Tensor:
     """Shared activation quantize-dequantize for the emulation hooks.
 
@@ -160,6 +161,9 @@ def _activation_qdq(
     two different quantizers (#227).  Absent -- no production cache, or a cache
     with no served rows -- there is nothing to disagree with and the hook is
     unchanged."""
+    if getattr(act_spec, "activation_contract", None) is not None:
+        qdq = act_spec.activation_quantize_dequantize(x)
+        return qdq if fp32 else qdq.to(x.dtype)
     from .joint_served_activation import format_activation_maxima
     activation_max_abs = format_activation_maxima(activation_max_abs, act_spec)
     contract = getattr(act_spec, "static_activation_contract", None)
@@ -196,6 +200,8 @@ def _packed_activation_qdq_is_row_local(spec) -> bool:
     quantizers may reduce over the batch and must use the eager reference.
     """
     contract = getattr(spec, "static_activation_contract", None)
+    if getattr(spec, "activation_contract", None) is not None:
+        return True
     if contract is not None and contract.measured_as_served:
         return True
     quantize = spec.activation_quantize_dequantize

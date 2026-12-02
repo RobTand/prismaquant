@@ -391,3 +391,94 @@ def test_legacy_contracts_accept_v2_without_activation_axes(payload, version):
     assert table.platform_executes(family, "gfx1151") is None
     assert table.platform_executes(family, "gfx1151", activation_contract=STATIC) is None
     assert table.platform_executes(family, "gfx1151", activation_contract=NVFP4) == "unstated"
+
+
+@pytest.mark.parametrize("version", [72, 73, 74])
+def test_fused_operator_licence_depends_on_contract_version(payload, version):
+    payload["contract_version"] = version
+    payload["quant_method"]["accepted"] = ["tessera", "tessera_activation_v1"]
+    assert _contract({**payload, "contract_version": 72}).supported_quant_methods == (
+        "tessera", "tessera_activation_v1")
+    fields = payload["fused_module"]["fields"]
+    fields.pop("activation_contract", None)
+    if version >= 74:
+        with pytest.raises(runtime.TesseraContractError, match="activation_contract must be shared"):
+            _contract(payload)
+    else:
+        assert "activation_contract" not in _contract(payload).fused_module.fields
+    fields["activation_contract"] = "shared"
+    assert _contract(payload).fused_module.fields["activation_contract"] == "shared"
+    fields["activation_contract"] = "per_member"
+    with pytest.raises(runtime.TesseraContractError, match="activation_contract must be shared"):
+        _contract(payload)
+    if version == 74:
+        payload["quant_method"]["accepted"] = ["tessera"]
+        with pytest.raises(runtime.TesseraContractError, match="quant_method disagrees"):
+            _contract(payload)
+
+
+ROCM_FP8_OP = "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed"
+
+
+def _bare_metal_fp8(payload, platform):
+    table = payload["activation_quantizers"]
+    entry = deepcopy(table["platforms"][PLATFORM][1])
+    entry["generated"].pop("compute_capability")
+    entry["generated"].update(image=None, vllm=None, gcn_arch=platform)
+    entry["contracts"].pop(NVFP4)
+    for vector in entry["contracts"][FP8]["vectors"]:
+        vector.update(backend="rocm", op=ROCM_FP8_OP, kernel_build="sha256:" + "b" * 64)
+    table["platforms"][platform] = [entry]
+    return entry
+
+
+@pytest.mark.parametrize("platform", ["gfx1151", "gfx1201"])
+def test_bare_metal_rocm_preserves_explicit_null_provenance(payload, platform):
+    assert payload["lane_eligibility"]["platforms"][platform]["serve_image"] is None
+    _bare_metal_fp8(payload, platform)
+    table = _contract(payload).activation_quantizers
+    entry, = table[platform].values()
+    row = entry[FP8]
+    assert row.generated.image is None
+    assert row.generated.vllm is None
+    assert row.answer()[:5] == [platform, FP8, None, "rocm", ROCM_FP8_OP]
+    stamp = runtime.require_activation_quantizer_attested(
+        FP8, platform=platform, table=table, executing_image=None, kernel_build=row.kernel_build)
+    assert stamp["generated"]["image"] is None
+    assert stamp["generated"]["vllm"] is None
+    assert stamp["generated"]["gcn_arch"] == platform
+    assert stamp["op"] == ROCM_FP8_OP
+    assert stamp["vectors"] == 9
+    with pytest.raises(runtime.TesseraContractError, match="requires the executing_image"):
+        runtime.require_activation_quantizer_attested(
+            FP8, platform=platform, table=table, kernel_build=row.kernel_build)
+    with pytest.raises(runtime.TesseraContractError, match="does not match kernel_build"):
+        runtime.require_activation_quantizer_attested(
+            FP8, platform=platform, table=table, executing_image=None, kernel_build=BUILDS[FP8])
+
+
+@pytest.mark.parametrize("kind", ["container", "cuda", "static", "v2", "wrong_backend", "half_null"])
+def test_null_provenance_refuses_outside_bare_metal_rocm(payload, kind):
+    block = payload["activation_quantizers"]
+    if kind == "cuda":
+        block["platforms"][PLATFORM][1]["generated"].update(image=None, vllm=None)
+        match = "generated.image"
+    else:
+        platform = "gfx1151"
+        entry = _bare_metal_fp8(payload, platform)
+        match = "generated.image"
+        if kind == "container":
+            payload["lane_eligibility"]["platforms"][platform]["serve_image"] = IMAGE
+        elif kind == "static":
+            entry["contracts"][STATIC] = deepcopy(block["platforms"][PLATFORM][0]["contracts"][STATIC])
+        elif kind == "v2":
+            block["schema"] = runtime.ACTIVATION_QUANTIZER_SCHEMA_V2
+            block["platforms"][PLATFORM].pop()
+            entry["generated"]["compute_capability"] = "11.5"
+        elif kind == "wrong_backend":
+            entry["contracts"][FP8]["vectors"][0]["backend"] = "cuda"
+            match = "invalid row_terms_v1 kind or backend"
+        elif kind == "half_null":
+            entry["generated"]["vllm"] = "0.30"
+    with pytest.raises(runtime.TesseraContractError, match=match):
+        runtime._parse_activation_quantizers(payload, str(FIXTURE))

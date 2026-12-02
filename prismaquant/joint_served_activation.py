@@ -79,7 +79,7 @@ def derive_policy(original_prepared, *, formats=None, read_bound=None):
         formats = list(formats)
         _require(formats and formats == sorted(set(formats)), "policy formats must be a sorted unique list")
         for fmt in formats:
-            _require(getattr(get_format(fmt), "act_bits", None) == 4,
+            _require(get_format(fmt).static_activation_contract is not None,
                      f"policy may only price A4 formats; {fmt} is not A4")
         scope = {"schema": SCHEMA_V2, "formats": formats}
     # Only newly added routed A4 candidates change pricing semantics. Existing
@@ -123,6 +123,24 @@ def verify_policy(bound, *, original_prepared=None, read_bound=None):
     if original_prepared is not None:
         _require(policy["original_prepared"] == original_prepared, "original prepared binding differs")
     return policy
+
+
+def pricing_formats(roster, selections=None):
+    """Resolve explicit operator choices over the qualified weight formats."""
+    if selections is None:
+        return roster
+    from .activation_operators import candidate_format
+
+    _require(isinstance(selections, dict) and selections, "activation_candidates must be a nonempty object")
+    available = {fmt for formats in roster.values() for fmt in formats}
+    for fmt, choices in selections.items():
+        _require(fmt in available and fmt.startswith("TESSERA_") and "@" not in fmt,
+                 f"activation_candidates names an unqualified weight format {fmt!r}")
+        _require(isinstance(choices, list) and choices and all(isinstance(choice, str) for choice in choices)
+                 and len(set(choices)) == len(choices), f"{fmt}: expected distinct activation_contract choices")
+    return {name: tuple(candidate_format(fmt, operator) if operator is not None else fmt
+                        for fmt in formats for operator in selections.get(fmt, (None,)))
+            for name, formats in roster.items()}
 
 
 def format_activation_maxima(maxima, spec):

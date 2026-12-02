@@ -929,14 +929,18 @@ def compute_aura_cost_streamed(
         # comparison per layer, at install, before the layer's first render is
         # consumed (``_require_installed_render_sources``).
         if prepared_render_identities is not None:
+            from .lane_spec import weight_format_name
+
             expected_pairs = {(name, fmt) for name in names for fmt in render_formats[name]}
+            expected_weights = {(name, weight_format_name(fmt)) for name, fmt in expected_pairs}
             if (production_cache is None or not isinstance(prepared_render_identities, dict)
                     or set(prepared_render_identities) != expected_pairs
-                    or set(production_cache._expected_file_sha256 or {}) != expected_pairs):
+                    or set(production_cache._expected_file_sha256 or {}) != expected_weights):
                 raise RuntimeError('prepared render identity/file SHA coverage differs from joint roster')
             verified = (production_cache.metadata or {}).get('verified_cells', {})
             for name, fmt in sorted(expected_pairs):
                 value = prepared_render_identities[name, fmt]
+                weight_key = (name, weight_format_name(fmt))
                 source = linears[name].weight
                 if (not isinstance(value, dict) or set(value) != {
                         'shape', 'dtype', 'logical_bytes', 'content_sha256'}
@@ -946,9 +950,9 @@ def compute_aura_cost_streamed(
                         or not isinstance(value['content_sha256'], str)
                         or len(value['content_sha256']) != 64
                         or any(c not in '0123456789abcdef' for c in value['content_sha256'])
-                        or verified.get((name, fmt), {}).get('rendered_weight') != value
-                        or verified.get((name, fmt), {}).get('render_file_sha256') !=
-                           production_cache._expected_file_sha256[name, fmt]):
+                        or verified.get(weight_key, {}).get('rendered_weight') != value
+                        or verified.get(weight_key, {}).get('render_file_sha256') !=
+                           production_cache._expected_file_sha256[weight_key]):
                     raise RuntimeError(f'prepared render tensor proof differs for {name}@{fmt}')
                 joint_cache_renders.setdefault(name, {})[fmt] = dict(value)
         elif production_cache is not None:

@@ -215,7 +215,9 @@ def _render_base_format(fmt: str) -> str:
     ``format_registry.canonical_format_name``, which now resolves a name
     case-insensitively as its last probe (#218).  Do not paper over it here.
     """
-    return str(fmt).strip().upper()
+    from .lane_spec import weight_format_name
+
+    return weight_format_name(str(fmt).strip()).upper()
 
 
 _UNCACHED_PACKED_EXPERT_RE = re.compile(
@@ -1060,7 +1062,9 @@ class ProductionWeightCache:
         return path
 
     def _format_candidates(self, fmt: str) -> list[str]:
-        raw = str(fmt)
+        from .lane_spec import weight_format_name
+
+        raw = weight_format_name(str(fmt))
         candidates = [raw, raw.upper()]
         try:
             from prismaquant import format_registry as fr

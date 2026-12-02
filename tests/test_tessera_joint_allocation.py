@@ -424,3 +424,26 @@ def test_bind_stamps_the_resource_policy_the_rows_ran_under(monkeypatch, capsys,
     assert len(stamps) == 2, stamps
     assert all('Stage B resource policy' in line for line in stamps)
     assert result['provenance']['stage_b_resource_policy'] == ran
+
+
+def test_handoff_binds_two_activation_prices_to_one_render():
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant.format_registry import get_format
+    from prismaquant.joint_aura import activation_identity
+    from prismaquant.tessera_joint_allocation import bind_allocation_payload
+
+    joint, data, prepared, metadata, kwargs = fixture()
+    weight = 'TESSERA_E4M3_K1_R1024'
+    t2 = candidate_format(weight, FP8_T2)
+    joint['formats'].append(t2)
+    for name, rows in joint['costs'].items():
+        activation = activation_identity(get_format(t2), {}, name)
+        rows[t2] = _rebuild(rows[weight], operator_change=lambda op: op.update(
+            format=t2, activation=activation))
+    result = bind_allocation_payload(joint, data, prepared, metadata, **kwargs,
+                                     activation_candidates={weight: ['fp8_per_token_dynamic', FP8_T2]})
+    for rows in result['costs'].values():
+        assert rows[t2]['joint_operator_identity']['rendered_weight'] == rows[weight]['joint_operator_identity']['rendered_weight']
+        assert rows[t2]['wire_bytes'] == rows[weight]['wire_bytes'] == 16
+        assert rows[t2]['activation_contract'] == FP8_T2
+        assert 'input_global_scale' not in rows[t2]

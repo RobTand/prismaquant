@@ -361,6 +361,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
         ":prismaquant/pact_selection",
         ":prismaquant/schemas",
     ],
@@ -2633,6 +2634,9 @@ pq_py_library(
     srcs = [
         "prismaquant/exact_activation_contract.py",
     ],
+    deps = [
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_library(
@@ -4218,6 +4222,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_index",
+        ":prismaquant/activation_operators",
         ":prismaquant/activation_sampling",
         ":prismaquant/aura_provenance",
         ":prismaquant/calibration_data",
@@ -4931,6 +4936,13 @@ pq_py_library(
     ],
     deps = [
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/activation_operators",
+    srcs = [
+        "prismaquant/activation_operators.py",
     ],
 )
 
@@ -6049,6 +6061,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/activation_operators",
         ":prismaquant/aura_cost_cycle",
         ":prismaquant/aura_provenance",
         ":prismaquant/calibration_data",
@@ -6361,6 +6374,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/activation_operators",
         ":prismaquant/cluster_campaign",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
@@ -6668,6 +6682,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/activation_operators",
         ":prismaquant/cluster_campaign",
         ":prismaquant/cost_currency",
         ":prismaquant/cost_stage_checkpoint",
@@ -8966,6 +8981,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/activation_operators",
         ":prismaquant/aura_cost_cycle",
         ":prismaquant/aura_provenance",
         ":prismaquant/glm_mtp_final_hidden",
@@ -13994,6 +14010,10 @@ pq_py_library(
     srcs = [
         "prismaquant/tessera_activation_attestation.py",
     ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+    ],
 )
 
 pq_py_library(
@@ -14520,6 +14540,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/activation_operators",
         ":prismaquant/aura_checkpoint_journal",
         ":prismaquant/aura_cost_cycle",
         ":prismaquant/aura_provenance",

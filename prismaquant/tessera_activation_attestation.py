@@ -1,4 +1,4 @@
-"""Read and verify Tessera v72 two-term activation probes on the CPU."""
+"""Resolve Tessera activation operators and verify published probes."""
 
 from bisect import bisect_left
 from dataclasses import dataclass
@@ -7,8 +7,7 @@ import re
 import struct
 from typing import Mapping
 
-NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
-FP8_T2 = "e4m3_per_row_unfloored_t2"
+from .activation_operators import FP8_T2, NVFP4_T2
 
 ROW_TERM_OPS = {
     NVFP4_T2: "tessera.multi_term_nvfp4.quantize_nvfp4_multi_term_cuda",
