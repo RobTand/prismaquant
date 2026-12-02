@@ -2,7 +2,7 @@
 
 The comparison uses PrismaQuant `611b937ee9794b9016f27ef3eeb5a2f7fc0fb24d`
 on dl380g10. The crate pins Ruff to `ce5f7b6127a5d684e96fd0f8e387f73c41c7a1b0`.
-The comparison uses CPython 3.14.4 and Rust 1.99.1.
+The runs used CPython 3.14.4 and Rust 1.99.1.
 
 ## Run the comparison
 
@@ -45,8 +45,7 @@ measurements preceded the directory lookup change described below.
 | `--graph-json` | Rust | Warm | 1.68 | 5.49 | 0.21 | 119,280 |
 
 The cold check was 47.5 times faster. Its peak RSS decreased from 371 MiB
-to 104 MiB. The warm check was 44.1 times faster. Both Rust checks took
-more than one second.
+to 104 MiB. The warm check was 44.1 times faster.
 
 A two-core run also measured Python with a populated `GRAPH_IMPACT_CACHE`.
 The first Python check took 88.72 s and populated the cache. The Rust
@@ -58,6 +57,16 @@ measurements in this run also used two cores.
 | `--check` | Rust | 3.97 | 5.94 | 0.18 | 81,500 |
 | `--graph-json` | Python with cache | 10.75 | 10.42 | 0.23 | 174,224 |
 | `--graph-json` | Rust | 3.47 | 5.14 | 0.17 | 96,956 |
+
+The final implementation repeated the cold and warm Rust commands on two
+cores. It also repeated the byte comparisons against the Python outputs.
+
+| Command | Pass | Wall (s) | User CPU (s) | System CPU (s) | Peak RSS (KiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `--check` | Cold | 3.61 | 5.25 | 0.21 | 80,836 |
+| `--check` | Warm | 2.95 | 4.71 | 0.17 | 81,080 |
+| `--graph-json` | Cold | 3.39 | 5.04 | 0.17 | 96,032 |
+| `--graph-json` | Warm | 3.32 | 5.32 | 0.17 | 97,284 |
 
 ## Output parity
 
@@ -94,7 +103,8 @@ and output rendering took 0.03 s, 0.16 s, and 0.11 s, respectively.
 Rust now looks up plain `directory/**` patterns in the Git directory index.
 The four-core comparison ran three passes before and after this change.
 The median check moved from 2.79 s to 2.28 s. The optimized graph and
-uncertainty list matched the Python bytes.
+uncertainty list matched the Python bytes. In the second phase profile,
+repository resolution took 0.69 s.
 
 ## Receipts
 
@@ -114,12 +124,28 @@ assignment, event log, stdout, and stderr.
 | `profile-python` | `f61nj8zMH8T` | CPython function profile and Netdata |
 | `profile-rust` | `f61oEHDeUeB` | Rust phase profile and Netdata |
 | `prefix-probe-4` | `f61uz6LPhV9` | Directory lookup benchmark and graph parity passed |
+| `profile-rust-final` | `f61w6qxJMbd` | Rust phase profile after directory lookup change |
+| `final-native-2` | `f61zkCNuyod` | Final Rust tests, Clippy, output parity, and timings passed |
 
 Receipt directory `/mnt/shared/flux-migration/ci-speed/pq-graph-rs.I1r0Ks`.
 The initial Python baseline is in the adjacent `pq-graph-baseline.d0dLgu`
 directory. The acceptance run compared output after removing the cycle
 manifest, which changes the available inputs. The verification script now
 preserves the manifest during the BUILD emission comparison.
+
+The same directory retains the development receipts. Jobs
+`f61hsdu6eWs` and `f61mEDbTVYT` built the dependencies and inspected the
+first generated outputs. Jobs `f61jnHp1bzX`, `f61keE9CXaw`, and
+`f61mYX85Fio` recorded compiler or Clippy errors that the final code fixes.
+Job `f61kvzBReA3` found the cycle importer label difference. Job
+`f61qGNXUTBV` lacked the repository's pinned PyYAML dependency. The
+retest with PyYAML passed. Jobs `f61tr6s3rDM`, `f61vtAfQZ8K`, and
+`f61xsM7YL3h` were replaced with smaller Flux requests before they ran.
+
+BuildBuddy job `f623Q6rohrf` exited 1 during interpreter setup. The default
+runner Python lacked `Path.is_relative_to`. The retry payload verifies and
+starts the repository's pinned Python 3.14.0 directly.
+[BuildBuddy invocation](https://app.buildbuddy.io/invocation/1e601c0c-54c0-4584-b38c-f9127ed25102)
 
 ## Tessera reuse
 
