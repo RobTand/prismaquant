@@ -700,8 +700,7 @@ def _row_resources(row):
     placement = tags[0] if tags else 'portable'
     if placement in {'sparky', 'sparklina', 'dl380g10'}:
         placement = 'host:' + placement
-    return FluxResources(demand['cpu'], demand['mem_gb'], demand.get('gpu', 0),
-                         row['timeout_s'], placement)
+    return FluxResources(demand['cpu'], demand['mem_gb'], demand.get('gpu', 0), row.get('timeout_s'), placement)
 
 
 def validate_row(row):
