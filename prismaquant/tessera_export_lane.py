@@ -87,6 +87,7 @@ from typing import Any, Sequence
 
 from .digests import (
     DIRECT_ASCII_SPACED_LAX,
+    IncrementalSha256,
     bytes_sha256hex,
     indent2_json_file_bytes,
     text_sha256hex,
@@ -1614,8 +1615,6 @@ def hessian_capture_sha256(hessians: "Mapping[str, Any]",
     :func:`_require_capture_context_roster` refuses before a byte is digested
     if ``tessera.export.CAPTURE_CONTEXT`` is not the roster covered below.
     """
-    import hashlib
-
     from .tensor_digests import tensor_host_bytes
 
     _require_capture_context_roster()
@@ -1627,13 +1626,13 @@ def hessian_capture_sha256(hessians: "Mapping[str, Any]",
                 for field in PRICED_HESSIAN_IDENTITY_FIELDS}
     identity.update({field: provenance.get(field)
                      for field in CAPTURE_CONTEXT_FIELDS})
-    digest = hashlib.sha256()
+    digest = IncrementalSha256()
     digest.update(json.dumps({"schema": HESSIAN_CAPTURE_SHA256_SCHEMA,
                               "identity": identity},
                              sort_keys=True, default=str).encode())
     for name in sorted(hessians):
         value = hessians[name].detach().cpu().contiguous()
-        unit = hashlib.sha256()
+        unit = IncrementalSha256()
         unit.update(json.dumps({"dtype": str(value.dtype),
                                 "shape": list(value.shape)},
                                sort_keys=True).encode())

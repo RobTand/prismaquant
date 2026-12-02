@@ -372,6 +372,16 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_inspect_t4_binding_digest",
+    path = "tests/test_inspect_t4_binding_digest.py",
+    library = ":test_inspect_t4_binding_digest_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_capture_layer_chain_glm_lib",
     srcs = [
@@ -6302,7 +6312,9 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/container_runtime_identity",
+        "//:prismaquant/digests",
         "//:prismaquant/schemas",
+        "//:tools/measure_served_gold",
         "//:tools/prismaquant_runtime_snapshot",
         "//:tools/serve_fingerprint",
         "@pq_pip//pytest",
@@ -10349,6 +10361,18 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_serve_fingerprint_digest_routes_lib",
+    srcs = [
+        "test_serve_fingerprint_digest_routes.py",
+    ],
+    deps = [
+        "//:tools/__init__",
+        "//:tools/serve_fingerprint",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_test(
@@ -22127,12 +22151,10 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
-        "//:prismaquant/container_runtime_identity",
         "//:prismaquant/kernels/__init__",
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init___cycle",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
-        "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -27873,6 +27895,7 @@ pq_py_library(
         "//:prismaquant/staged_whole_file",
         "//:tools/__init__",
         "//:tools/band_serial_handoff_live_pair",
+        "//:tools/dispatch_joint_quanta",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -34270,6 +34293,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/digests",
         "//:prismaquant/joint_adjoint_band_cycle",
         "@pq_pip//numpy",
         "@pq_pip//pytest",
@@ -39843,12 +39867,16 @@ pq_py_library(
     ],
     data = [
         "//:prismaquant/__init__.py",
+        "//:prismaquant/container_runtime_identity.py",
         "//:tools/prismaquant_runtime_snapshot.py",
         "test_prismaquant_runtime_snapshot.py",
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/container_runtime_identity",
+        "//:tools/__init__",
         "//:tools/prismaquant_runtime_snapshot",
+        "@pq_pip//pytest",
     ],
 )
 
@@ -42170,6 +42198,17 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_inspect_t4_binding_digest_lib",
+    srcs = [
+        "test_inspect_t4_binding_digest.py",
+    ],
+    deps = [
+        "//:tools/__init__",
+        "//:tools/inspect_t4_binding",
+    ],
+)
+
+pq_py_library(
     name = "test_streamed_prefetch_scheduling_lib",
     srcs = [
         "test_streamed_prefetch_scheduling.py",
@@ -42588,7 +42627,6 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
-        "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -43412,6 +43450,20 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
+)
+
+pq_py_test(
+    name = "test_serve_fingerprint_digest_routes",
+    path = "tests/test_serve_fingerprint_digest_routes.py",
+    library = ":test_serve_fingerprint_digest_routes_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
