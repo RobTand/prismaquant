@@ -20129,7 +20129,8 @@ EXL3 cap was arithmetically empty. Three owners move together:
   (ties by unit then format; a total order, so row insertion order never
   moves a pick), until no eligible single-unit upgrade fits. Same grid only
   -- a stack's units keep their family/body/plane and differ only in rung;
-  downgrades, same-bytes moves, BF16/non-Tessera baselines and units priced only at stack
+  downgrades, same-bytes moves, non-improving moves (zero or negative
+  predicted-loss reduction, `#5498`), BF16/non-Tessera baselines and units priced only at stack
   granularity stay grouped where they were. An explicit `reserve_bytes` comes
   off the cap before any pick. The record states its currency
   (`price_row_wire_delta_bytes`) and sets `whole_artifact_bytes_claimed`
