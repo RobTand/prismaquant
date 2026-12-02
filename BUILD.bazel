@@ -4143,6 +4143,7 @@ pq_py_library(
         ":prismaquant/aura_provenance",
         ":prismaquant/calibration_data",
         ":prismaquant/compressed_route_sweep_gate",
+        ":prismaquant/contract_checks",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
