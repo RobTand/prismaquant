@@ -3,7 +3,11 @@ from types import SimpleNamespace
 
 
 def tessera_surface() -> SimpleNamespace:
-    """Load the exporter and name missing APIs from an older Tessera pin."""
+    """Share Tessera's classification and projection rules between planning and export.
+
+    RobTand/tessera#687 published these exporter APIs. An older pin such as
+    38e96012 lacks them, so the writer names the missing API and refuses the plan.
+    """
     try:
         from tessera.control import (
             control_block, grid_for_name, selection_requirement,

@@ -5,6 +5,8 @@ from pathlib import Path
 from .digests import bytes_sha256hex
 
 CENSUS_EXTENSION_SCHEMA = "prismaquant.glm_mtp.census_extension.v1"
+#: The scoped body attention census (PQ #2579, part of #1842) covers the lifted
+#: KDA, MLA and kv_b_proj Linears. Like MTP, it binds the base draw it extends.
 ATTENTION_CENSUS_EXTENSION_SCHEMA = "prismaquant.glm_attention.census_extension.v1"
 
 

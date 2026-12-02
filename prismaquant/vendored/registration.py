@@ -270,6 +270,7 @@ def register_deepseek_v4() -> None:
     from transformers import AutoConfig
     from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
     if TYPE_CHECKING:
+        # Keep the vendored modeling_deepseek_v4 source in Bazel's registration dependencies.
         from .transformers_deepseek_v4.modeling_deepseek_v4 import DeepseekV4ForCausalLM
     else:
         from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4ForCausalLM
