@@ -991,6 +991,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "rust/crates/pq-alloc-candidates-rs/bench",
+    srcs = [
+        "rust/crates/pq-alloc-candidates-rs/bench.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/alloc_candidates_rs",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/joint_prewarm_phases",
     srcs = [
         "prismaquant/joint_prewarm_phases.py",
@@ -2569,6 +2581,13 @@ pq_py_library(
     ],
     data = [
         "archive/gridbook_lane_2026-09-02/tools/rerender_bf16_fp8_cb_balanced.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/alloc_candidates_rs",
+    srcs = [
+        "prismaquant/alloc_candidates_rs.py",
     ],
 )
 
@@ -4219,6 +4238,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_index",
         ":prismaquant/activation_sampling",
+        ":prismaquant/alloc_candidates_rs",
         ":prismaquant/aura_provenance",
         ":prismaquant/calibration_data",
         ":prismaquant/compressed_route_sweep_gate",

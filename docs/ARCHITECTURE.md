@@ -26710,6 +26710,20 @@ and the 0.003% residual is the outer DP's charged-bin quantisation.
 that is the arm those ratios are measured against, and it stamps `__ablation__`
 into the group report so a run cannot be mistaken for a default one.
 
+As of: 2026-12-02, opt-in Rust fold, PQ #5644.
+Source: `rust/crates/pq-alloc-candidates-rs`, `prismaquant/alloc_candidates_rs.py` and
+`allocator_candidates._legacy_fused_frontier`. Set `PQ_ALLOC_CANDIDATES_RS` to
+a built binary of the crate to run the unbounded fused-group fold in Rust. The
+bridge sends the member menus as JSON on stdin and maps the returned row
+indices back to format names. The Rust fold uses the pair order, sort keys,
+float sums, tie rule and `_GROUP_FOLD_MAX_PAIRS` guard of the Python fold, so
+both return the same rows in the same order. Any invalid input or non-finite
+sum exits non-zero and the bridge raises; it does not fall back. Unset, the
+Python fold runs; it stays the reference, and
+`tests/test_alloc_candidates_rs.py` compares the two engines on random menus.
+The bounded-quality path (`compose_tuples`) does not use this fold. See the
+[parity and benchmark report](measurements/2026-12-02-pq-alloc-candidates-rs-benchmark.md).
+
 **The licence is the contract's, and it narrows the fold as well as opening
 it** (PrismaQuant #132, `allocator_candidates.tessera_group_composites`,
 `tessera_menu.fused_module_licence`, `tessera_formats.fused_shared_signature`).
