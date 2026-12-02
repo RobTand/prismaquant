@@ -827,12 +827,13 @@ def _mtp_rung_attestation(serving_target, profile):
 
 
 def _final_allowability_scopes(assignment, context_by_unit, stats, rung_allowability, *,
-                              m=None, tensor_parallel=1):
+                              m=None, tensor_parallel=1, research_specs=None):
     """Retain each final unit's exact scope, including fixed and auxiliary units."""
     from .allocator_candidates import unit_allowability_scope
     return {name: unit_allowability_scope(fmt, name, stats.get(name, {}),
                 None if context_by_unit is None else context_by_unit.get(name),
-                rung_allowability, m=m, tensor_parallel=tensor_parallel)
+                rung_allowability, m=m, tensor_parallel=tensor_parallel,
+                research_spec=None if research_specs is None else research_specs.get(fmt))
             for name, fmt in assignment.items()}
 
 
@@ -3715,7 +3716,8 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         final_scope_stats = assignment_space.scope_stats()
         final_scopes = _final_allowability_scopes(
             assignment_expanded, tessera_context_by_unit, final_scope_stats, rung_allowability,
-            m=args.pact_regime, tensor_parallel=args.pact_tensor_parallel or 1)
+            m=args.pact_regime, tensor_parallel=args.pact_tensor_parallel or 1,
+            research_specs=format_specs if load_serving_profile(target_profile).emulation_only else None)
         require_assignment_rung_allowability(assignment_expanded, target_profile=target_profile,
             context_by_unit=tessera_context_by_unit, rung_allowability=rung_allowability,
             allowability_scope_by_unit=final_scopes)
