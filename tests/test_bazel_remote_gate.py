@@ -433,7 +433,7 @@ def test_cancel_uses_the_buildbuddy_rpc_service_and_a_failure_never_hides_the_ve
     remote.cancel_runs(client, ['parent-0'])
     assert urls[0] == 'https://app.buildbuddy.io/rpc/BuildBuddyService/CancelExecutions'
     assert urls[1] == bazel_artifacts.API + 'GetInvocation'
-    assert capsys.readouterr().out == 'Remote Bazel shard not cancelled: parent-0\n'
+    assert capsys.readouterr().out == 'Remote Bazel run not cancelled: parent-0\n'
 
 
 def test_a_red_record_shard_keeps_the_record_going():
@@ -677,9 +677,11 @@ def test_complete_gate_uses_only_its_own_verified_plan_before_any_shard(mode, mo
     (True, 0, None), (False, 0, None), (True, 3, None), (False, 1, None),
     (True, 0, 'manifest'), (True, 0, 'partition'), (True, 0, 'missing'),
     (True, 0, 'verdict'), (True, 0, 'statuses'), (True, 0, 'leak'),
+    (True, 0, 'planner-exit'), (True, 0, 'shard-verdict'), (True, 0, 'shard-manifest'),
+    (True, 0, 'diagnostics'), (True, 0, 'diagnostics-leak'),
 ])
 def test_inline_gate_runs_one_bazel_command_and_verifies_its_scanned_receipt(
-        tmp_path, monkeypatch, include_test, exit_code, fault):
+        tmp_path, monkeypatch, capsys, include_test, exit_code, fault):
     from tools.ci import bazel_gate, bazel_selection
 
     test, hosted, build = '//tests:test_inline', '//tests:test_hosted', '//:library'
@@ -696,6 +698,8 @@ def test_inline_gate_runs_one_bazel_command_and_verifies_its_scanned_receipt(
             {'selection': 'impacted', 'selected': [*selected, hosted], 'build': [build]},
             {'amd64': {'targets': tests + [build], 'tests': tests}}, hosted={hosted}, **kwargs))
     commands = []
+    diagnostics = fault in ('diagnostics', 'diagnostics-leak')
+    inventory_uri = 'bytestream://private-inventory-uri'
 
     def bazel(command, **kwargs):
         commands.append(command[:2])
@@ -708,11 +712,23 @@ def test_inline_gate_runs_one_bazel_command_and_verifies_its_scanned_receipt(
         if include_test:
             events.append({'id': {'testSummary': {'label': test}},
                            'testSummary': {'overallStatus': 'FAILED' if exit_code else 'PASSED'}})
+        if diagnostics:
+            events.append({'testResult': {'testActionOutput': [
+                {'name': 'test.outputs/inventory.json', 'uri': inventory_uri}]}})
+            kwargs['stdout'].write('ERROR: UNAVAILABLE ' + inventory_uri + '\n')
         Path(options['--build_event_json_file']).write_text('\n'.join(map(json.dumps, events)))
-        return SimpleNamespace(returncode=exit_code)
+        return SimpleNamespace(returncode=34 if diagnostics else exit_code)
+
+    def fetch(uri):
+        assert diagnostics and uri == inventory_uri
+        error = bazel_gate.ShardEvidenceError('inventory-remote-fetch', 'network-dns')
+        error.dns_detail = ('EAI_AGAIN', 3)
+        if fault == 'diagnostics-leak':
+            raise error from RuntimeError('inline-scan-sentinel')
+        raise error
 
     monkeypatch.setattr(bazel_selection, 'execute_shard', lambda manifest, **kwargs:
-                        bazel_gate.execute_shard(manifest, runner=bazel, **kwargs))
+                        bazel_gate.execute_shard(manifest, runner=bazel, fetch=fetch, **kwargs))
     runs = []
 
     class Client:
@@ -726,6 +742,7 @@ def test_inline_gate_runs_one_bazel_command_and_verifies_its_scanned_receipt(
             if method == 'GetInvocation':
                 return {'invocation': [{'invocationId': 'plan-parent', 'commitSha': HEAD,
                     'invocationStatus': 'COMPLETE_INVOCATION_STATUS', 'success': runs[0] == 0,
+                    'bazelExitCode': 1 if fault == 'planner-exit' else runs[0],
                     'artifacts': [{'name': path.name, 'uri': 'bytestream://' + path.name}
                                   for path in upload.iterdir()]}]}
             assert method == 'GetFile'
@@ -738,6 +755,10 @@ def test_inline_gate_runs_one_bazel_command_and_verifies_its_scanned_receipt(
                 del receipt['inline_shard']
             if fault == 'partition':
                 receipt['inline_shard']['partition_sha256'] = '0' * 64
+            if fault == 'shard-manifest':
+                receipt['inline_shard']['manifest_sha256'] = '0' * 64
+            if fault == 'shard-verdict':
+                receipt['inline_shard']['verdict'] = 'fail'
             if fault == 'verdict':
                 receipt['inline_shard']['run']['returncode'] = 1
             if fault == 'statuses':
@@ -745,7 +766,10 @@ def test_inline_gate_runs_one_bazel_command_and_verifies_its_scanned_receipt(
             return json.dumps(receipt).encode()
 
     if fault:
-        with pytest.raises(remote.RemoteError):
+        message = {'planner-exit': 'plan receipt does not match its source and manifest',
+                   'shard-verdict': 'inline shard verdict does not match its plan receipt',
+                   'shard-manifest': 'shard result has the wrong partition'}.get(fault)
+        with pytest.raises(remote.RemoteError, match=message):
             remote.run_gate(Client(), arguments(), clock=lambda: 1)
     else:
         result = remote.run_gate(Client(), arguments(), clock=lambda: 1)
@@ -756,9 +780,22 @@ def test_inline_gate_runs_one_bazel_command_and_verifies_its_scanned_receipt(
         assert shard['invocation'] == 'own-bazel-invocation'
         assert shard['bazel_exit_code'] == exit_code
         assert shard['failed'] == (selected if exit_code else [])
-    assert runs == [75 if fault == 'leak' else int(bool(exit_code))]
+    assert runs == [75 if diagnostics or fault == 'leak' else int(bool(exit_code))]
     assert commands == [['bazel', 'test' if include_test else 'build']]
-    if fault == 'leak':
+    if diagnostics:
+        captured = capsys.readouterr()
+        assert ('plan refused at inventory-remote-fetch; category=network-dns; eai=EAI_AGAIN; '
+                'attempts=3; bazel_exit=34; error_class=UNAVAILABLE; upload refused\n'
+                'inventory sources: local=0 remote=1; failed at index 1 of 1\n') in captured.err
+        assert inventory_uri not in captured.err + captured.out
+        assert 'inline-scan-sentinel' not in captured.err + captured.out
+        if fault == 'diagnostics-leak':
+            assert 'Artifact secret detected; upload refused' in captured.out
+    if fault == 'diagnostics':
+        path, = upload.iterdir()
+        assert path.name == 'plan-refusal.json'
+        assert json.loads(path.read_text())['phase'] == 'inventory-remote-fetch'
+    if fault in ('leak', 'diagnostics-leak'):
         assert not list(upload.iterdir())
 
 

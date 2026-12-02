@@ -4,23 +4,20 @@ from __future__ import annotations
 from pathlib import Path
 import argparse
 import ast
-import contextlib
 from fractions import Fraction
 import json
 from math import ceil
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
-import traceback
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.ci.bazel_gate import (
-    GateError, estimated_test_durations, execute_shard, partition_digest, partition_population,
+    GateError, estimated_test_durations, execute_shard, partition_digest, partition_population, refuse_runner,
 )
 from tools.ci import bazel_artifacts as artifacts
 from tools.ci.bazel_artifacts import child_environment
@@ -616,19 +613,9 @@ def main(argv=None):
                 'shard-manifest.json': raw,
                 'gate-result.json': DIRECT_ASCII_SPACED_LAX.encoded(result) + b'\n'}, keys)
         return 0 if result['verdict'] == 'pass' else 1
-    except (SelectionError, ValueError, TypeError, KeyError, OSError, RuntimeError) as error:
-        if upload.is_symlink():
-            upload.unlink()
-        elif upload.exists():
-            shutil.rmtree(upload)
-        upload.mkdir(parents=True, exist_ok=True)
-        print('plan refused at ' + phase + '; upload refused', file=sys.stderr)
-        if phase == 'planning':
-            with contextlib.suppress(RuntimeError, OSError):
-                artifacts.publish_json(upload, {artifacts.REFUSAL_DETAIL: json.dumps({'phase': phase,
-                    'error': ''.join(traceback.format_exception(error))}).encode()}, keys)
-                print('Private detail: invocation artifact ' + artifacts.REFUSAL_DETAIL, file=sys.stderr)
-        return 75
+    except (ValueError, TypeError, KeyError, OSError, RuntimeError) as error:
+        return refuse_runner(upload, 'plan', phase, error,
+                             keys=keys if phase in ('planning', 'inline-execution') else ())
 
 
 if __name__ == '__main__':

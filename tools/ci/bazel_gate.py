@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from urllib.parse import unquote, urlsplit
 from urllib.error import HTTPError, URLError
 import zipfile
@@ -564,6 +565,44 @@ class InventoryFetcher:
                 raise GateError('inventory HTTP evidence unavailable') from None
 
 
+def refuse_runner(upload, operation, phase, error, *, keys=()):
+    """Report fixed diagnostics and scan any private refusal detail before upload."""
+    if upload.is_symlink():
+        upload.unlink()
+    elif upload.exists():
+        shutil.rmtree(upload)
+    upload.mkdir(parents=True, exist_ok=True)
+    detail, progress = '', None
+    if isinstance(error, ShardEvidenceError):
+        phase = error.phase
+        detail = '; category=' + error.category
+        progress = error.inventory_progress
+        if error.dns_detail is not None:
+            subtype, attempts = error.dns_detail
+            detail += f'; eai={subtype}; attempts={attempts}'
+        if error.bazel_exit is not None:
+            detail += f'; bazel_exit={error.bazel_exit}'
+            detail += '; error_class=' + ','.join(error.error_classes)
+    elif operation == 'shard' or phase == 'inline-execution':
+        detail = '; category=' + refusal_category(error)
+    print(f'{operation} refused at {phase}{detail}; upload refused',
+          file=sys.stderr)
+    if progress is not None:
+        local, remote, index, total = progress
+        print(f'inventory sources: local={local} remote={remote}; '
+              f'failed at index {index} of {total}', file=sys.stderr)
+    if keys:
+        name = artifacts.REFUSAL_DETAIL
+        try:
+            artifacts.publish_json(upload, {name: json.dumps({'phase': phase,
+                'error': ''.join(traceback.format_exception(error))}).encode()}, keys)
+        except (RuntimeError, OSError):
+            (upload / name).unlink(missing_ok=True)
+        else:
+            print('Private detail: invocation artifact ' + name, file=sys.stderr)
+    return 75
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='mode', required=True)
@@ -606,30 +645,8 @@ def main(argv=None):
         phase = 'publication'
         artifacts.publish_json(upload, {
             'gate-result.json': DIRECT_ASCII_SPACED_LAX.encoded(result) + b'\n'}, keys)
-    except (GateError, ValueError, TypeError, KeyError, OSError, RuntimeError) as error:
-        if upload.is_symlink():
-            upload.unlink()
-        elif upload.exists():
-            shutil.rmtree(upload)
-        upload.mkdir(parents=True, exist_ok=True)
-        detail = ''
-        if isinstance(error, ShardEvidenceError):
-            phase, category = error.phase, error.category
-            if error.dns_detail is not None:
-                subtype, attempts = error.dns_detail
-                detail = f'; eai={subtype}; attempts={attempts}'
-            if error.bazel_exit is not None:
-                detail += f'; bazel_exit={error.bazel_exit}'
-                detail += '; error_class=' + ','.join(error.error_classes)
-        else:
-            category = refusal_category(error)
-        print('shard refused at ' + phase + '; category=' + category + detail + '; upload refused',
-              file=sys.stderr)
-        if isinstance(error, ShardEvidenceError) and error.inventory_progress is not None:
-            local, remote, index, total = error.inventory_progress
-            print(f'inventory sources: local={local} remote={remote}; '
-                  f'failed at index {index} of {total}', file=sys.stderr)
-        return 75
+    except (ValueError, TypeError, KeyError, OSError, RuntimeError) as error:
+        return refuse_runner(upload, 'shard', phase, error)
     if result['mode'] == 'main' and result['verdict'] == 'fail':
         for label in result['failed']:
             print(f"::error::failed test {label} on {result['architecture']}")
