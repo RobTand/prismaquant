@@ -257,8 +257,10 @@ The bound runtime has exactly `schema`, `prismaquant_source_sha256`,
 `versions`, `container_content_sha256`, `arithmetic`, `material_pipeline`,
 and `prismabuild`. Versions retain Python/Torch/Torch-Git/CUDA/Transformers;
 arithmetic retains matmul precision, TF32 and BF16 reduced-precision policy.
-The material pipeline records the CPU stock decoder plus actual loader
-target dtype, model-declared tensor dtype map and scale/cast map.
+The material pipeline records the CPU descriptor-backed safetensors decoder
+(`prismaquant.mapped_weights.DescriptorShardReader`; historical receipts
+recorded `safetensors.safe_open`) plus actual loader target dtype,
+model-declared tensor dtype map and scale/cast map.
 The PB tuple records the pinned SDK version (SDK5), actual helper root/generation
 and complete package and sealed helper/worker/proxy tree digests. Existing
 installed-SDK test

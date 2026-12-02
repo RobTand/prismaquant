@@ -98,8 +98,7 @@ def test_prefetch_reads_selected_artifact_bytes_once(read_only_capture, monkeypa
     def counting(original):
         def opened(path, *args, **kwargs):
             result = original(path, *args, **kwargs)
-            actual = Path(os.readlink(f'/proc/self/fd/{path}')) if isinstance(path, int) else Path(path)
-            if actual == artifact:
+            if os.path.samestat(os.fstat(result.fileno()), artifact.stat()):
                 count['opens'] += 1
                 return Counted(result)
             return result
@@ -152,7 +151,7 @@ def test_large_tensor_uses_readinto_and_releases_buffer_before_return(tmp_path, 
     expected = torch.arange(1024**2, dtype=torch.float32)
     torch.save({'inputs': expected}, path)
     reads, refs, checks = [], [], []
-    original = px._VerifiedBufferReader
+    original = px.MemoryViewReader
     class Watched(original):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -160,7 +159,7 @@ def test_large_tensor_uses_readinto_and_releases_buffer_before_return(tmp_path, 
         def readinto(self, target):
             reads.append(len(target))
             return super().readinto(target)
-    monkeypatch.setattr(px, '_VerifiedBufferReader', Watched)
+    monkeypatch.setattr(px, 'MemoryViewReader', Watched)
     def guard(label, **kwargs):
         checks.append(label)
         if label.startswith('after_verified_capture_buffer_release'):
@@ -240,12 +239,12 @@ def test_capture_rejects_noncanonical_payload(capture, fault):
 
 def test_buffer_released_on_decode_failure(read_only_capture, monkeypatch):
     refs = []
-    original = px._VerifiedBufferReader
+    original = px.MemoryViewReader
     class Watched(original):
         def __init__(self, *a, **k):
             super().__init__(*a, **k)
             refs.append(weakref.ref(self))
-    monkeypatch.setattr(px, '_VerifiedBufferReader', Watched)
+    monkeypatch.setattr(px, 'MemoryViewReader', Watched)
     def fail(reader, **kwargs):
         raise RuntimeError('decode failed')
     monkeypatch.setattr(px.torch, 'load', fail)

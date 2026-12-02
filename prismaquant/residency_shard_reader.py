@@ -12,17 +12,16 @@ from .mount_facts import MountFacts, find_mount
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 import errno
 import json
-import math
 import os
 import re
-import stat
 import threading
 import time
 
 import torch
 
 from .file_identity import file_stat_signature
-from .source_read_plan import safetensors_prefix_length
+from .mapped_weights import DescriptorShardReader, _checked_shard_span, _SAFETENSORS_DTYPES, _ShardSlice
+from .safetensors_header import MAX_HEADER_BYTES, _read_shard_header, safetensors_prefix_length
 from .residency_map import RANGE_HIT, RANGE_UNDECLARED, residency_resolver
 from .staged_tier_policy import policy_is_active, refuse_pool_bulk_read
 from .staged_lease import LeaseRefused, acquire_entry_window
@@ -39,19 +38,6 @@ def await_staged_spans(resolver, wanted, *, cancel=None):
         if entry is None:
             return verdict
     return RANGE_HIT
-
-
-try:
-    # safetensors' own dtype table, so the reader reads the format's spelling
-    # rather than asserting one of its own. Without it no tensor is served
-    # from the stage; a hand-rolled table would drift silently.
-    from safetensors.torch import _TYPES as _SAFETENSORS_DTYPES
-except ImportError:  # pragma: no cover - a safetensors that moved the table
-    _SAFETENSORS_DTYPES = None
-
-# The same bound ``layer_streaming._advise_consumed_safetensors_pages`` puts on
-# the same structure.
-MAX_HEADER_BYTES = 100_000_000
 
 
 #: The environment's override for the number of concurrent reads one staged
@@ -165,35 +151,6 @@ def _cuts(offset: int, count: int, chunk: int) -> list[tuple[int, int]]:
     return cuts
 
 
-def _read_shard_header(path: str) -> tuple[dict, int, int]:
-    """The shard's header, its payload base, and the declared file's length.
-
-    Prefix decode and bounds use the source-read-plan owner. This reader
-    keeps its descriptor acquisition, regular-file fence, exact body-length
-    and JSON-object checks, refusal messages, and finally-close contract;
-    the best-effort consumed-page advice reader has a different policy.
-    """
-    handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
-    try:
-        info = os.fstat(handle)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("source shard is not a regular file")
-        raw = os.pread(handle, 8, 0)
-        header_bytes = safetensors_prefix_length(
-            raw, info.st_size, max_bytes=MAX_HEADER_BYTES,
-            short_error="source shard has no safetensors header length",
-            range_error="source shard header length is out of range")
-        blob = os.pread(handle, header_bytes, 8)
-        if len(blob) != header_bytes:
-            raise ValueError("source shard header is shorter than it declares")
-        header = json.loads(blob)
-        if type(header) is not dict:
-            raise ValueError("source shard header is not an object")
-        return header, 8 + header_bytes, info.st_size
-    finally:
-        os.close(handle)
-
-
 def _pread_into(fd: int, view: memoryview, offset: int) -> None:
     """Fill ``view`` from ``offset``, in as many reads as the kernel needs.
 
@@ -246,32 +203,6 @@ def _read_span(fd: int, count: int, offset: int,
     if failure is not None:
         raise failure
     return buffer
-
-
-class _StrictSliceProxy:
-    """Header-only slice metadata; payload materializes via the staged reader.
-
-    ``get_shape``/``get_dtype`` are served from the bounded header parse
-    (metadata, allowed). Any indexing materializes the full tensor through
-    the reader's staged path — the same fences, the same refusal, no pool
-    fallback — then applies the index. This is what keeps the shape
-    estimators working under policy without a payload exemption by naming.
-    """
-
-    def __init__(self, reader, name, dtype, shape):
-        self._reader = reader
-        self._name = name
-        self._dtype = dtype
-        self._shape = tuple(shape)
-
-    def get_shape(self):
-        return list(self._shape)
-
-    def get_dtype(self):
-        return self._dtype
-
-    def __getitem__(self, index):
-        return self._reader._staged_tensor(self._name)[index]
 
 
 class StagedShardReader:
@@ -360,7 +291,7 @@ class StagedShardReader:
         if span is None:
             raise refuse_pool_bulk_read(self._declared, "span-not-bound")
         _, _, dtype, shape = span
-        return _StrictSliceProxy(self, name, dtype, shape)
+        return _ShardSlice(lambda index: self.get_tensor(name)[index], dtype, shape)
 
     def get_tensor(self, name):
         """The tensor, off the stage when a staged range covers its whole span.
@@ -410,27 +341,7 @@ class StagedShardReader:
         self._parse()
         if self._header is None:
             return None
-        row = self._header.get(name)
-        if type(row) is not dict:
-            return None
-        dtype = _SAFETENSORS_DTYPES.get(row.get("dtype"))
-        offsets, shape = row.get("data_offsets"), row.get("shape")
-        if (dtype is None or type(offsets) is not list or len(offsets) != 2
-                or type(shape) is not list
-                or any(type(dim) is not int or isinstance(dim, bool) or dim < 0
-                       for dim in shape)):
-            return None
-        begin, end = offsets
-        if (type(begin) is not int or type(end) is not int
-                or isinstance(begin, bool) or isinstance(end, bool)
-                or not 0 <= begin <= end <= self._declared_size - self._base):
-            return None
-        count = 1
-        for dim in shape:
-            count *= dim
-        if count * dtype.itemsize != end - begin:
-            return None
-        return self._base + begin, self._base + end, dtype, tuple(shape)
+        return _checked_shard_span(self._header.get(name), self._base, self._declared_size)
 
     def _range_for(self, start, end):
         """Retain a checked descriptor window per covering immutable extent."""
