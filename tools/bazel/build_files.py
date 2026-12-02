@@ -42,7 +42,8 @@ import argparse
 import ast
 import builtins
 from collections import Counter, defaultdict
-from contextlib import suppress
+from contextlib import ExitStack, suppress
+from fcntl import LOCK_EX, flock
 from functools import lru_cache
 import importlib.util
 import io
@@ -1476,15 +1477,20 @@ def write_generated(root, *, check, graph=None, outputs=None):
     if outputs is None:
         outputs = generated_outputs(root, graph)
     stale = set()
-    for name, text in outputs.items():
-        path = root / name
-        payload = text.encode('utf-8')
-        if path.is_file() and path.read_bytes() == payload:
-            continue
-        if check:
-            stale.add(name)
-        else:
-            path.write_bytes(payload)
+    with ExitStack() as stack:
+        if not check:
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, directory)
+            flock(directory, LOCK_EX)
+        for name, text in outputs.items():
+            path = root / name
+            payload = text.encode('utf-8')
+            if path.is_file() and path.read_bytes() == payload:
+                continue
+            if check:
+                stale.add(name)
+            else:
+                path.write_bytes(payload)
     if check and not stale:
         expected_paths = outputs.keys()
         inventory = subprocess.run(

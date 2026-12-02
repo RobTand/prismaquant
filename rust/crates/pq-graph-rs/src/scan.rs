@@ -1260,6 +1260,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v3_template_string_preserves_literal_path() {
+        let facts = scan("tests/test_driver.py", r#"config = t"data/config.json""#).unwrap();
+        assert!(facts.references.contains("data/config.json"));
+    }
+
+    #[test]
     fn v2_wide_boolean_preserves_later_imports() {
         let source = format!(
             "result = ({}conditions.last)\nimport prismaquant.foo\n",

@@ -617,7 +617,17 @@ pub fn outputs(root: &Path, graph: &Graph) -> Result<BTreeMap<&'static str, Stri
 }
 
 pub fn write_generated(root: &Path, outputs: &BTreeMap<&str, String>, check: bool) -> Result<()> {
+    write_generated_with(root, outputs, check, |file| file.publish())
+}
+
+fn write_generated_with(
+    root: &Path,
+    outputs: &BTreeMap<&str, String>,
+    check: bool,
+    publish: impl FnMut(&Staged<'_>) -> Result<()>,
+) -> Result<()> {
     let checkout = Checkout::open(root)?;
+    let _lock = (!check).then(|| checkout.lock_outputs()).transpose()?;
     let mut stale = BTreeSet::new();
     let mut changed = Vec::new();
     for (&name, text) in outputs {
@@ -647,7 +657,7 @@ pub fn write_generated(root: &Path, outputs: &BTreeMap<&str, String>, check: boo
             });
         }
     }
-    publish_changes(&changed, |file| file.publish())?;
+    publish_changes(&changed, publish)?;
     if check && stale.is_empty() {
         let mut args = vec![
             "ls-files",
@@ -719,20 +729,26 @@ fn publish_changes(
     }
     for (i, (file, _)) in staged.iter().enumerate() {
         if let Err(error) = publish(file) {
-            let mut failures = Vec::new();
-            for (index, (replacement, original)) in staged[..i].iter().enumerate().rev() {
-                if let Err(error) =
-                    replacement.rollback(original.as_ref(), changed[index].text.as_bytes())
-                {
-                    failures.push(format!("{}: {error:#}", changed[index].name));
-                }
+            let error = error.context(format!("publish {}", changed[i].name));
+            if i == 0 {
+                return Err(error);
             }
-            let rollback = if failures.is_empty() {
-                format!("rollback completed for {i} earlier outputs")
-            } else {
-                format!("rollback failed for {}", failures.join(", "))
-            };
-            return Err(error).with_context(|| format!("publish {} ({rollback})", changed[i].name));
+            // An editor can write to a destination without taking the checkout lock.
+            let recovery = staged[..i]
+                .iter()
+                .zip(changed)
+                .map(|((_, original), change)| match original {
+                    Some(backup) => {
+                        let path = Path::new(change.name).with_file_name(backup.retain());
+                        format!("{} backup retained at {}", change.name, path.display())
+                    }
+                    None => format!("{} was previously absent", change.name),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(error.context(format!(
+                "Cannot roll back safely. Earlier destinations preserved. {recovery}"
+            )));
         }
     }
     Ok(())
@@ -744,22 +760,35 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn v2_rollback_preserves_an_in_place_edit_and_the_backup() -> Result<()> {
+    fn v2_failed_publish_preserves_an_in_place_edit_and_the_backup() -> Result<()> {
+        use rustix::fs::{FlockOperation, flock};
+        use rustix::io::Errno;
+
         let repo = tempfile::tempdir()?;
         let root = repo.path();
         let first = root.join("BUILD.bazel");
         fs::write(&first, "previous output")?;
-        let checkout = Checkout::open(root)?;
-        let output = checkout.output("BUILD.bazel")?;
-        let original = output.backup(output.mode()?)?;
-        let replacement = output.stage(b"generated text", output.mode()?)?;
-        replacement.publish()?;
-        fs::write(&first, "someone's edit")?;
-
-        let error = replacement
-            .rollback(original.as_ref(), b"generated text")
-            .unwrap_err();
-        drop(original);
+        let contender = fs::File::open(root)?;
+        let outputs = BTreeMap::from([
+            ("BUILD.bazel", "generated text".into()),
+            ("second", "other generated text".into()),
+        ]);
+        let mut published = false;
+        let error = write_generated_with(root, &outputs, false, |staged| {
+            assert_eq!(
+                flock(&contender, FlockOperation::NonBlockingLockExclusive),
+                Err(Errno::WOULDBLOCK)
+            );
+            if published {
+                fs::write(&first, "someone's edit")?;
+                return Err(Errno::ACCESS.into());
+            }
+            staged.publish()?;
+            published = true;
+            Ok(())
+        })
+        .unwrap_err();
+        flock(&contender, FlockOperation::NonBlockingLockExclusive)?;
         assert_eq!(fs::read_to_string(first)?, "someone's edit");
         let backup = fs::read_dir(root)?
             .collect::<std::io::Result<Vec<_>>>()?
@@ -805,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn recheck_publish_failure_rolls_back_files_and_absence() -> Result<()> {
+    fn v3_publish_failure_preserves_outputs_and_backup() -> Result<()> {
         let repo = tempfile::tempdir()?;
         let root = repo.path();
         fs::write(root.join("first"), b"old\0bytes")?;
@@ -833,12 +862,24 @@ mod tests {
             staged.publish()
         })
         .unwrap_err();
-        assert_eq!(fs::read(root.join("first"))?, b"old\0bytes");
-        assert!(!root.join("new").exists());
+        // A writer can still open either destination after a rollback check.
+        assert_eq!(fs::read(root.join("first"))?, b"replacement");
+        assert_eq!(fs::read(root.join("new"))?, b"replacement");
         assert_eq!(fs::read(root.join("last"))?, b"original");
-        assert_eq!(fs::read_dir(root)?.count(), 2);
+        let backup = fs::read_dir(root)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b".pq-graph-")
+            })
+            .expect("the previous output has a backup");
+        assert_eq!(fs::read(backup.path())?, b"old\0bytes");
         assert!(format!("{error:#}").contains("publish last"));
-        assert!(format!("{error:#}").contains("rollback completed for 2 earlier outputs"));
+        assert!(format!("{error:#}").contains(backup.file_name().to_string_lossy().as_ref()));
+        assert!(format!("{error:#}").contains("new was previously absent"));
         assert_eq!(
             error.downcast_ref::<rustix::io::Errno>(),
             Some(&rustix::io::Errno::ACCESS)

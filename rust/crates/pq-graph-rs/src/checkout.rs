@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::{self, AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags};
+use rustix::fs::{self, AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 
 const DIR: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
@@ -60,6 +60,18 @@ impl<'a> Checkout<'a> {
         let dir = fs::openat2(&self.fd, parent, DIR, Mode::empty(), INSIDE)
             .with_context(|| format!("open output directory for {path}"))?;
         Ok(Output { dir, name })
+    }
+
+    pub fn lock_outputs(&self) -> Result<OwnedFd> {
+        let dir = fs::openat(
+            &self.fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        fs::flock(&dir, FlockOperation::LockExclusive)
+            .with_context(|| format!("lock generated outputs in {}", self.path.display()))?;
+        Ok(dir)
     }
 }
 
@@ -165,17 +177,9 @@ impl Output {
                 Err(Errno::EXIST) => continue,
                 Err(error) => return Err(error.into()),
             };
-            let stat = match fs::fstat(&fd) {
-                Ok(stat) => stat,
-                Err(error) => {
-                    let _ = fs::unlinkat(&self.dir, name.as_str(), AtFlags::empty());
-                    return Err(error.into());
-                }
-            };
             let staged = Staged {
                 output: self,
                 name,
-                stat,
                 retain: Cell::new(false),
             };
             if let Some(mode) = mode {
@@ -202,7 +206,6 @@ fn equivalent(file: impl Read, payload: &[u8]) -> Result<bool> {
 pub struct Staged<'a> {
     output: &'a Output,
     name: String,
-    stat: fs::Stat,
     retain: Cell<bool>,
 }
 
@@ -218,53 +221,9 @@ impl Staged<'_> {
         Ok(())
     }
 
-    pub fn rollback(&self, original: Option<&Staged<'_>>, published: &[u8]) -> Result<()> {
-        let output = self.output;
-        let restore = || -> Result<()> {
-            let file = match regular(&output.dir, Path::new(&output.name)) {
-                Err(error)
-                    if original.is_none()
-                        && error.downcast_ref::<Errno>() == Some(&Errno::NOENT) =>
-                {
-                    return Ok(());
-                }
-                result => result?,
-            };
-            let before = fs::fstat(&file)?;
-            ensure!(
-                (before.st_dev, before.st_ino) == (self.stat.st_dev, self.stat.st_ino)
-                    && equivalent(file, published)?,
-                "destination changed after publication"
-            );
-            let current = fs::statat(&output.dir, &output.name, AtFlags::SYMLINK_NOFOLLOW)?;
-            ensure!(
-                (
-                    current.st_dev,
-                    current.st_ino,
-                    current.st_ctime,
-                    current.st_ctime_nsec
-                ) == (
-                    before.st_dev,
-                    before.st_ino,
-                    before.st_ctime,
-                    before.st_ctime_nsec
-                ),
-                "destination changed during rollback verification"
-            );
-            if let Some(backup) = original {
-                backup.publish()?;
-            } else {
-                fs::unlinkat(&output.dir, &output.name, AtFlags::empty())?;
-            }
-            Ok(())
-        };
-        restore().map_err(|error| {
-            if let Some(backup) = original {
-                backup.retain.set(true);
-                return error.context(format!("backup retained as {}", backup.name));
-            }
-            error
-        })
+    pub fn retain(&self) -> &str {
+        self.retain.set(true);
+        &self.name
     }
 }
 

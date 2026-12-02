@@ -60,6 +60,7 @@ spec = load("tool", Path(__file__).with_name("target.py"))
     "input/bom.py": "\uFEFFimport sys\n",
     "numerator/config.json": "{}\n",
     "nested/config.json": "{}\n",
+    "data/config.json": "{}\n",
     "tests/plugin.py": "def plugin(): pass\n",
     "tests/test_root.py": """import tools.runner
 import runpy
@@ -73,6 +74,7 @@ runpy.run_module("prismaquant.plugin")
     "tests/test_launch.py": 'import subprocess\nsubprocess.run(f"python -m " "prismaquant.driver")\n',
     "tests/test_debug.py": 'result = f"{numerator/denominator=}"\n',
     "tests/test_debug_spec.py": 'result = f"{value:{nested/denominator=}}"\n',
+    "tests/test_template.py": 'result = t"data/config.json"\n',
 }
 for name, source in files.items():
     path = root / name
@@ -114,6 +116,7 @@ assert "prismaquant/foo.py" in graph["edges"]["tests/test_import.py"]
 assert "prismaquant/driver.py" in graph["edges"]["tests/test_launch.py"]
 assert "numerator/config.json" in graph["data"]["tests/test_debug.py"]
 assert "nested/config.json" in graph["data"]["tests/test_debug_spec.py"]
+assert "data/config.json" in graph["data"]["tests/test_template.py"]
 assert graph["sys_path_roots"] == []
 assert graph["uncertain"]["tools/paths.py"] == ["sys.path entry not followed"]
 assert "tools/extensionless" in graph["tests"]["tests/test_root.py"]["programs"]

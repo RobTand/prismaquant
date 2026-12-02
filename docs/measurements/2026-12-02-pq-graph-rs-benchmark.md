@@ -33,9 +33,11 @@ The scanner uses Linux `openat2` to keep file access inside the checkout and
 refuse symbolic links. Unexpected file inspection errors stop the inventory.
 The scanner rejects Python sources larger than 16 MiB and bounds syntax
 nesting before and after parsing. It stages changed outputs and backups
-before replacement. Each replacement is atomic. On failure it compares the
-published bytes before restoring an earlier destination. It keeps the backup
-and reports its name if rollback finds a concurrent edit.
+before replacement. Each Rust replacement is atomic. The Rust and Python
+generators take the same exclusive checkout lock while they publish. After
+a partial Rust publish, the generator leaves the live files in place and
+reports the retained backup paths. This preserves edits from writers that
+do not take the lock.
 
 ## Results
 
@@ -188,6 +190,9 @@ For the follow-up that corrects the format specifier, see `exact-head-green`
 and `buildbuddy-green` in the review suite directory. Each records its
 commit in `head.sha`. The BuildBuddy `check.exit` and `test.exit` files record
 the results. The corresponding `.stdout` files give the invocation links.
+
+The template-string and output-lock follow-up uses
+`/mnt/shared/flux-jobs/pq-5610-final-aTFWZLwx` for its Flux and BuildBuddy receipts.
 
 ## Tessera reuse
 
