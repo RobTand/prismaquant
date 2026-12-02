@@ -99,6 +99,7 @@ from .measured_runtime_prices import (
     MOE_MEMBER_ROLE_AXES, OperatorMeasurement, RuntimePriceError, RuntimeResources,
     _integer, _json, _object, _string, bootstrap_sum, rank_local_member_shapes,
 )
+from . import shape_prices_rs
 from .runtime_provenance import ArtifactReader, _strict_json as _parse_bound_json
 from .schemas import strict_json_loads
 
@@ -357,6 +358,32 @@ class ShapeRuntimeTable:
         return PricedTime(key, float(median(samples)), samples, pool.kernel_lane, pool_id,
                           "rate_pool", MappingProxyType(record))
 
+    def lookup_many(self, queries: Sequence[tuple[ShapeKey, Any]]) -> list[PricedTime | None]:
+        """``[self.lookup(key, allowability=owner) for key, owner in queries]``, in one native call when selected."""
+        answers = queries and shape_prices_rs.enabled() and shape_prices_rs.lookup(
+            [row.as_dict() for row in self.rows], [pool.as_dict() for pool in self.rate_pools],
+            [[k.structure, k.rank_local_shape, k.family, k.rate_q256, k.m] for k, _ in queries]
+        ) if shape_prices_rs.enabled() else None
+        if answers is None:
+            return [self.lookup(key, allowability=owner) for key, owner in queries]
+        return [self._native_priced(key, owner, answer) for (key, owner), answer in zip(queries, answers)]
+
+    def _native_priced(self, key: ShapeKey, owner, answer: Mapping) -> PricedTime | None:
+        kind = answer["s"]
+        if kind == "row":
+            row = self.rows[answer["i"]]
+            return PricedTime(key, answer["median"], row.measurement.samples_ms, row.kernel_lane,
+                              key.label(), "row")
+        if kind == "pool":
+            pool, pairs = self.rate_pools[answer["p"]], answer["medians"]
+            record = {"rates_q256": list(pool.rates_q256), "source_rates_q256": [r for r, _ in pairs],
+                      "source_medians_ms": {str(r): v for r, v in pairs},
+                      "cross_rate_spread_ms": answer["spread"],
+                      "cross_rate_spread_measured": len(pairs) > 1}
+            return PricedTime(key, answer["median"], tuple(answer["samples"]), pool.kernel_lane,
+                              answer["pool_id"], "rate_pool", MappingProxyType(record))
+        return None if kind == "pool_empty" or owner is None else _canonical_lookup(self, key, owner)
+
 
 def canonical_rung_times(allowability, rung: int, *, kernel_kind: str,
                          rows: int, columns: int, m: int,
@@ -466,6 +493,30 @@ def _parse_shape_table(payload: Mapping, source_path: str) -> ShapeRuntimeTable:
     context = ShapeRuntimeContext(**raw_context)
     if not isinstance(body["rows"], list) or not body["rows"]:
         raise ShapeRuntimeError("shape table rows must be a nonempty list")
+    native = shape_prices_rs.parse_rows(context.regimes, body["rows"], body["rate_pools"]) \
+        if shape_prices_rs.enabled() else None
+    if native is not None:
+        rows_out = tuple(_native_row(raw) for raw in native[0])
+        pools_out = tuple(RatePool(p["structure"], p["rank_local_shape"], p["family"],
+                                   KernelLane(**p["kernel_lane"]), tuple(p["rates_q256"]))
+                          for p in native[1])
+        return ShapeRuntimeTable(_string(body["table_id"], "table_id"), context, rows_out,
+                                 pools_out, source_path)
+    return _reference_table(body, context, source_path)
+
+
+def _native_row(raw: Mapping) -> ShapeRow:
+    """A row the native core already validated, rebuilt without validating again."""
+    measured = raw["measurement"]
+    return ShapeRow(ShapeKey(raw["structure"], raw["rank_local_shape"], raw["family"],
+                             raw["rate_q256"], raw["m"]), KernelLane(**raw["kernel_lane"]),
+                    OperatorMeasurement(measured["method"], tuple(measured["samples_ms"]),
+                                        measured["warmup_iterations"], measured["receipt_path"],
+                                        measured["receipt_sha256"]))
+
+
+def _reference_table(body: Mapping, context: ShapeRuntimeContext, source_path: str) -> ShapeRuntimeTable:
+    """The Python reference for the rows and pools; the native core is tested against it."""
     rows: dict[ShapeKey, ShapeRow] = {}
     for index, raw in enumerate(body["rows"]):
         where = f"shape row {index}"
@@ -896,11 +947,14 @@ def build_shape_runtime_resources(table: ShapeRuntimeTable, candidates: Mapping[
         raise ShapeRuntimeError(
             f"--pact-regime {regime_m} is not a regime the table measured {list(table.context.regimes)}")
     tp = table.context.tensor_parallel
-    resources, prefill, decode, gaps, operators = {}, {}, {}, [], {}
+    resources, prefill, decode, operators = {}, {}, {}, {}
     operator_refusals: dict[str, str] = {}
+    native_operators = _native_operators(candidates, option_members, member_shapes, member_structure, tp)
+    # Gaps and priced candidates in the order visited; every lookup is batched after the walk.
+    events: list = []
 
     def gap(unit, fmt, kind, reason):
-        gaps.append(MappingProxyType({"unit": unit, "format": fmt, "kind": kind, "reason": reason}))
+        return MappingProxyType({"unit": unit, "format": fmt, "kind": kind, "reason": reason})
 
     for unit, options in sorted(candidates.items()):
         for candidate in sorted(options, key=lambda c: c.fmt):
@@ -911,52 +965,81 @@ def build_shape_runtime_resources(table: ShapeRuntimeTable, candidates: Mapping[
             names = tuple(sorted(members))
             structures = {member_structure.get(name) for name in names}
             if len(structures) != 1 or None in structures:
-                gap(unit, candidate.fmt, "structure",
-                    f"members name structures {sorted(map(str, structures))}, not one")
+                events.append(gap(unit, candidate.fmt, "structure",
+                                  f"members name structures {sorted(map(str, structures))}, not one"))
                 continue
             structure = structures.pop()
             if unit not in operators and unit not in operator_refusals:
                 try:
-                    operators[unit] = served_operator(
+                    operators[unit] = native_operators.get(unit) or served_operator(
                         {name: tuple(member_shapes[name]) for name in names},
                         structure=structure, tensor_parallel=tp, where=unit)
                 except (ShapeRuntimeError, KeyError) as exc:
                     operator_refusals[unit] = str(exc)
             if unit in operator_refusals:
-                gap(unit, candidate.fmt, "operator_shape", operator_refusals[unit])
+                events.append(gap(unit, candidate.fmt, "operator_shape", operator_refusals[unit]))
                 continue
             rungs = {resolve_payload_rung(fmt, published_formats) for fmt in members.values()}
             families = {family for family, _k, _rate in rungs}
             rates = {rate for _family, _k, rate in rungs}
             if len(families) != 1 or len(rates) != 1 or None in rates:
                 kind = "mixed_rate_operator" if len(families) == 1 and None not in rates else "not_rate_addressed"
-                gap(unit, candidate.fmt, kind,
-                    f"the served operator carries families {sorted(families)} at rates "
-                    f"{sorted(map(str, rates))}; a shape row keys one rate-addressed family and rate")
+                events.append(gap(unit, candidate.fmt, kind,
+                                  f"the served operator carries families {sorted(families)} at rates "
+                                  f"{sorted(map(str, rates))}; a shape row keys one rate-addressed family and rate"))
                 continue
             family, rate = families.pop(), rates.pop()
             if type(candidate.memory_bytes) is not int:
                 raise ShapeRuntimeError(f"{key}: candidate bytes must be an exact integer")
-            time_key = ShapeKey(structure, operators[unit], family, rate, regime_m)
             owner = None if rung_allowability is None else rung_allowability.get(family)
-            found = table.lookup(time_key, allowability=owner)
-            if found is None:
-                gap(unit, candidate.fmt, "no_time_row",
-                    f"no admitted row or reconciled canonical class times {structure} "
-                    f"{operators[unit]} {family} R{rate} at M={regime_m}")
-                continue
-            one = (table.lookup(replace(time_key, m=DECODE_M), allowability=owner)
-                   if DECODE_M in table.context.regimes else None)
-            prefill[key] = found
-            if one is not None:
-                decode[key] = one
-            resources[key] = RuntimeResources(
-                prefill_ms=found.median_ms, decode_ms=None if one is None else one.median_ms,
-                serialized_bytes=candidate.memory_bytes, resident_bytes=0, peak_scratch_bytes=0,
-                activation_bytes=0)
+            events.append((key, candidate, ShapeKey(structure, operators[unit], family, rate, regime_m), owner))
+    jobs = [event for event in events if type(event) is tuple]
+    prefill_found = table.lookup_many([(time_key, owner) for _k, _c, time_key, owner in jobs])
+    # A decode time is looked up only for an option whose prefill time was found.
+    decode_found = iter(table.lookup_many(
+        [(replace(job[2], m=DECODE_M), job[3]) for job, found in zip(jobs, prefill_found) if found is not None]
+        if DECODE_M in table.context.regimes else []))
+    priced = iter(prefill_found)
+    gaps = []
+    for event in events:
+        if type(event) is not tuple:
+            gaps.append(event)
+            continue
+        key, candidate, time_key, _owner = event
+        found = next(priced)
+        if found is None:
+            gaps.append(gap(key[0], candidate.fmt, "no_time_row",
+                            f"no admitted row or reconciled canonical class times {time_key.structure} "
+                            f"{time_key.rank_local_shape} {time_key.family} R{time_key.rate_q256} at M={regime_m}"))
+            continue
+        one = next(decode_found) if DECODE_M in table.context.regimes else None
+        prefill[key] = found
+        if one is not None:
+            decode[key] = one
+        resources[key] = RuntimeResources(
+            prefill_ms=found.median_ms, decode_ms=None if one is None else one.median_ms,
+            serialized_bytes=candidate.memory_bytes, resident_bytes=0, peak_scratch_bytes=0,
+            activation_bytes=0)
     return ShapePricing(MappingProxyType(resources), MappingProxyType(prefill),
                         MappingProxyType(decode), tuple(gaps), MappingProxyType(operators),
                         regime_m, MappingProxyType(table.identity()))
+
+
+def _native_operators(candidates, option_members, member_shapes, member_structure, tp) -> dict[str, str]:
+    """The native core's operator shape per unit; a unit it declines is left to ``served_operator``."""
+    if not shape_prices_rs.enabled():
+        return {}
+    wanted: dict[str, dict] = {}
+    for unit, options in sorted(candidates.items()):
+        for candidate in sorted(options, key=lambda c: c.fmt):
+            members = option_members.get((unit, candidate.fmt))
+            structures = {member_structure.get(name) for name in members or ()}
+            if members and len(structures) == 1 and None not in structures and all(
+                    name in member_shapes for name in members):
+                wanted.setdefault(unit, {"structure": structures.pop(), "members": {
+                    name: list(member_shapes[name]) for name in sorted(members)}})
+    shapes = shape_prices_rs.operators(tp, list(wanted.values())) if wanted else None
+    return {} if shapes is None else {unit: shape for unit, shape in zip(wanted, shapes) if shape}
 
 
 # --------------------------------------------------------------------------- #
