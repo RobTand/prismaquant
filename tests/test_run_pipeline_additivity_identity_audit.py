@@ -79,17 +79,15 @@ raise SystemExit(pipeline.main(sys.argv[3:]))
 
 @pytest.mark.parametrize("mode", ["validated-surrogate", "surrogate"])
 def test_additivity_does_not_reuse_old_frontier_in_surrogate_run(tmp_path, mode):
+    values, _settings = measurement_environment(tmp_path)
     artifacts = tmp_path / "artifacts"
-    artifacts.mkdir()
     (artifacts / "validated_frontier_kl.json").write_text(json.dumps({
         "results": [{"label": "old", "kl_mean": 0.125, "kl_stderr": 0.01}],
     }))
     (artifacts / "validated_frontier_selection.json").write_text(json.dumps({
         "selected": {"label": "old"},
     }))
-    (artifacts / "layer_config.json").write_text(json.dumps({"q": "FP8_DYNAMIC"}))
     block = section('  AURA_ADDITIVITY_JSON=', '  if [[ -n "$AURA_MEASURED_KL" ]]; then')
-    values, _settings = measurement_environment(tmp_path)
     values.update(SELECTION_MODE=mode, AURA_ADDITIVITY_GATE="report")
     result = run_shell(tmp_path, block + '\nprintf "%s" "$AURA_MEASURED_KL"', values)
     assert result.returncode == 0, result.stderr
@@ -98,15 +96,11 @@ def test_additivity_does_not_reuse_old_frontier_in_surrogate_run(tmp_path, mode)
 
 @pytest.mark.parametrize("fails", [False, True])
 def test_additivity_remeasures_old_single_assignment(tmp_path, fails):
-    artifacts = tmp_path / "artifacts"
-    artifacts.mkdir()
-    (tmp_path / "logs").mkdir()
-    (artifacts / "layer_config.json").write_text('{"q": "FP8_DYNAMIC"}')
-    (artifacts / "aura_additivity_kl.json").write_text(json.dumps({
+    values, _settings = measurement_environment(tmp_path)
+    (tmp_path / "artifacts/aura_additivity_kl.json").write_text(json.dumps({
         "results": [{"label": "selected", "kl_mean": 0.125}],
     }))
     block = section('  AURA_ADDITIVITY_JSON=', '  if [[ -n "$AURA_MEASURED_KL" ]]; then')
-    values, _settings = measurement_environment(tmp_path)
     values["AUDIT_VALIDATE_FAIL"] = int(fails)
     result = run_shell(tmp_path, block + '\nprintf "AUDIT_RESULT=%s" "$AURA_MEASURED_KL"', values)
     assert result.returncode == 0, result.stderr
@@ -230,9 +224,31 @@ def validator_workspace():
         yield Path(directory)
 
 
+@pytest.fixture(scope="module")
+def validator_shell_args():
+    """Capture the same shell arguments once and give each case its own paths."""
+    template = None
+
+    def prepare(tmp_path, values):
+        nonlocal template
+        if template is None:
+            block = section('  AURA_ADDITIVITY_JSON=', '  if [[ -n "$AURA_MEASURED_KL" ]]; then')
+            result = run_shell(tmp_path, block, values)
+            assert result.returncode == 0, result.stderr
+            calls = (tmp_path / "calls.txt").read_text().splitlines()
+            assert len(calls) == 1
+            argv = shlex.split(calls[0])[2:]
+            Path(argv[argv.index("--output") + 1]).unlink()
+            template = tuple(arg.replace(str(tmp_path), "{workspace}") for arg in argv)
+        return [arg.replace("{workspace}", str(tmp_path)) for arg in template]
+
+    return prepare
+
+
 @pytest.mark.parametrize("purpose", ["additivity", "selection", "held-out-selection",
                                      "changed-additivity", "many-additivity"])
-def test_additivity_request_runs_real_validator_intake(validator_workspace, monkeypatch, capsys, purpose):
+def test_additivity_request_runs_real_validator_intake(
+        validator_workspace, validator_shell_args, monkeypatch, capsys, purpose):
     import pickle
     import torch
     import transformers
@@ -263,12 +279,7 @@ def test_additivity_request_runs_real_validator_intake(validator_workspace, monk
     cache = ProductionWeightCache(weights={}, levers={}, metadata={
         "source_binding": build_source_model_binding(model_path, dtype=torch.bfloat16)})
     Path(values["PRODUCTION_RENDER_COST_CACHE_PATH"]).write_bytes(pickle.dumps(cache))
-    block = section('  AURA_ADDITIVITY_JSON=', '  if [[ -n "$AURA_MEASURED_KL" ]]; then')
-    result = run_shell(tmp_path, block, values)
-    assert result.returncode == 0, result.stderr
-    calls = (tmp_path / "calls.txt").read_text().splitlines()
-    assert len(calls) == 1
-    argv = shlex.split(calls[0])[2:]
+    argv = validator_shell_args(tmp_path, values)
     if purpose in {"selection", "held-out-selection"} and "--measurement-purpose" in argv:
         index = argv.index("--measurement-purpose")
         del argv[index:index + 2]
@@ -281,7 +292,6 @@ def test_additivity_request_runs_real_validator_intake(validator_workspace, monk
     elif purpose == "many-additivity":
         argv.extend(["--assignment", f"duplicate={assignment}"])
     output = Path(argv[argv.index("--output") + 1])
-    output.unlink()
     monkeypatch.setattr(model_runtime, "initialize_model_runtime", lambda: None)
     monkeypatch.setattr(validator, "require_cuda_hot_path", lambda *a: torch.device("cpu"))
     monkeypatch.setattr(validator, "detect_profile_with_warning", lambda *a, **k: None)
