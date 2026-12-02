@@ -201,7 +201,7 @@ def _assignment_from_payload(
 
 
 def _resolved_measured_assignment(row: Mapping) -> dict[str, str]:
-    payload = row["resolved_assignment_payload"]
+    payload = row.get("resolved_assignment_payload")
     if not isinstance(payload, Mapping):
         raise ValueError("resolved measured assignment payload must be an object")
     if row.get("resolved_assignment_payload_sha256") != text_sha256hex(DIRECT_UTF8_STRICT.text(payload)):
@@ -534,7 +534,7 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
     receipt, verified_standing = _checked_frontier_source(source)
     if pin is None:
         _refuse_proposal(row)
-        if "resolved_assignment_payload" in row:
+        if "resolved_assignment_payload" in row or "resolved_assignment_payload_sha256" in row:
             _resolved_measured_assignment(row)
         elif receipt is not None:
             raise ValueError("PACT v2 frontier row requires a receipt and assignment SHA-256")
@@ -545,8 +545,8 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
         if pin.get(key) != verified_standing[key]:
             raise ValueError(f"PACT v2 frontier row {key} mismatch")
     _refuse_proposal(row, verified_standing=verified_standing)
-    if "resolved_assignment_payload" in row and _resolved_measured_assignment(row) != _assignment_from_payload(
-        source, where=str(row.get("path")), flat=True,
+    if ("resolved_assignment_payload" in row or "resolved_assignment_payload_sha256" in row) and (
+        _resolved_measured_assignment(row) != _assignment_from_payload(source, where=str(row.get("path")), flat=True)
     ):
         raise ValueError("resolved measured assignment differs from the served PACT v2 assignment")
     return {"label": row.get("label"), "path": row.get("path"), PACT_V2_RECEIPT_PIN: pin[PACT_V2_RECEIPT_PIN],

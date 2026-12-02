@@ -466,6 +466,11 @@ def test_bare_replay_standing_cannot_be_stripped(tmp_path, replay):
     for select in (selector.measured_rows, selector.select_frontier_point):
         with pytest.raises(ValueError, match="payload does not match the identity"):
             select([row | METRICS])
+    stripped = {k: v for k, v in row.items() if k != "resolved_assignment_payload"} | METRICS
+    path.write_bytes(_canonical(ASSIGNMENT))
+    for select in (selector.measured_rows, selector.select_frontier_point):
+        with pytest.raises(ValueError, match="resolved measured assignment payload must be an object"):
+            select([stripped])
 
 
 def test_legacy_emission_checks_a_source_that_appears_after_ranking(tmp_path, served, monkeypatch):
