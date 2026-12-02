@@ -26,6 +26,7 @@ from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1]
 HARNESS = Path(__file__).resolve().parent
+FILE_IDENTITY = "prismaquant/file_identity.py"
 DEFAULT_OUT_ROOT = Path("/mnt/shared/tessera-measurements/pq1317-gpu-tests")
 DEFAULT_SOURCE_URL = "https://github.com/RobTand/tessera.git"
 
@@ -37,8 +38,7 @@ def sha256_file(path: Path) -> str:
 def stage_harness(destination: Path) -> dict[str, str]:
     shutil.copytree(HARNESS, destination, ignore=shutil.ignore_patterns("__pycache__"))
     (destination / "prismaquant").mkdir()
-    for name in ("prismaquant/__init__.py", "prismaquant/file_identity.py"):
-        shutil.copyfile(HARNESS.parents[3] / name, destination / name)
+    shutil.copyfile(HARNESS.parents[3] / FILE_IDENTITY, destination / FILE_IDENTITY)
     return {str(p.relative_to(destination)): sha256_file(p) for p in sorted(destination.rglob("*.py"))}
 
 
@@ -68,16 +68,17 @@ def fetch_source(url: str, commit: str, destination: Path) -> dict:
             "tracked_files": len(captured([*git, "ls-files"]).splitlines())}
 
 
-def docker_command(args, out: Path, source: Path, candidate: dict, nodes_path: Path) -> list[str]:
+def docker_command(args, out: Path, source: Path, candidate: dict, nodes_path: Path,
+                   harness_sha256: dict[str, str]) -> list[str]:
     cpus = ",".join(str(cpu) for cpu in sorted(os.sched_getaffinity(0)))
+    tools_path = f"{args.test_tools_path}:" if args.test_tools_path else ""
     environment = {
         "TMPDIR": f"{out}/tmp", "HOME": f"{out}/home", "TORCH_EXTENSIONS_DIR": f"{out}/torch-ext",
         "MAX_JOBS": "1", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
         "NUMEXPR_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-        "PYTHONPATH": f"{source}/src:{out}/test-deps:{out}/harness",
+        "PQ1317_FILE_IDENTITY_SHA256": harness_sha256[FILE_IDENTITY],
+        "PYTHONPATH": f"{out}/harness:{tools_path}{source}/src:{out}/test-deps",
     }
-    if args.test_tools_path:
-        environment["PYTHONPATH"] = f"{args.test_tools_path}:" + environment["PYTHONPATH"]
     command = ["docker", "run", "--rm", "--pull=never", "--network=none"]
     if args.mode == "run":
         command += ["--gpus", "all"]
@@ -213,7 +214,7 @@ def main(argv: list[str]) -> int:
     manifest["gpu"] = gpu_identity()
     manifest["image_inspect"] = image_identity(candidate["image_digest"])
 
-    command = docker_command(args, out, source, candidate, nodes_path)
+    command = docker_command(args, out, source, candidate, nodes_path, harness_sha256)
     manifest["docker_command"] = command
     print("+ " + " ".join(command), flush=True)
     returncode = subprocess.run(command).returncode

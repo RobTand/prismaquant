@@ -45010,6 +45010,8 @@ pq_py_test(
     path = "tests/test_pq1317_native_identity.py",
     library = ":test_pq1317_native_identity_lib",
     deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/file_identity",
         ":conftest",
         ":fixtures/pq3017/native-v2/container_entry",
         ":fixtures/pq3017/native-v2/native_probe",

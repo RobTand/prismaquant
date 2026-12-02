@@ -15,7 +15,7 @@
   "results/pb-receipts.json": "491b9252acaf32bcbc3b780448e567f9bfa88d73b47a4bb72a904c7952de5a06",
   "results/log-digests.json": "5a4c29106c9edf8e1d4690f2352ad278e62b84aa5a0bc0b39e3f40d270a7cb3e",
   "results/requalification.json": "197c73fbcc7211e15b7739b195d9534f5c775427f6cf532c771b407b90940293",
-  "results/harness-bindings.json": "1d41a0a7e446b1db4e7fee80bf198fcd75893cdfe026dd1643ab19bf32ef5cda"
+  "results/harness-bindings.json": "6c5f8de0be311efe6256ff51636261fd44d6b19495cc6f898036a8bdc2a7c811"
  },
  "result_files": [
   "results/moe.json",
