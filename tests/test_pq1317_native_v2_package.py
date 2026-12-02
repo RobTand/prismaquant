@@ -13,11 +13,12 @@ import importlib.util
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import xml.etree.ElementTree as ET
 
 import pytest
 
-from pq1317_bindings import harness_binding
+from pq1317_bindings import harness_binding, repository_input
 
 PACKAGE = Path(__file__).resolve().parents[1] / "docs/measurements/pq1317-gpu-tests"
 RESULTS = PACKAGE / "results"
@@ -106,6 +107,24 @@ def junit(run):
 
 def expected(run):
     return {node["id"] for node in ROSTER["nodes"] if node["suite"] == run["suite"]}
+
+
+def test_current_harness_binding_rejects_changed_file_identity(tmp_path):
+    package = tmp_path / "docs/measurements/pq1317-gpu-tests"
+    shutil.copytree(PACKAGE / "harness", package / "harness")
+    (package / "results").mkdir()
+    shutil.copyfile(RESULTS / "harness-bindings.json", package / "results/harness-bindings.json")
+    binding = read(RESULTS / "harness-bindings.json")["current_validation"]
+    relative, = binding["repository_sha256"]
+    helper = tmp_path / relative
+    helper.parent.mkdir()
+    shutil.copyfile(repository_input(PACKAGE, relative), helper)
+
+    harness_binding(package, "current_validation")
+    with helper.open("ab") as file:
+        file.write(b"\n# Change the bound helper.\n")
+    with pytest.raises(AssertionError, match=re.escape(helper.name)):
+        harness_binding(package, "current_validation")
 
 
 def test_index_inputs_and_independent_chronological_rounds():
