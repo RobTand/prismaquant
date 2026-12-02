@@ -91,3 +91,13 @@ fn main() {
         std::process::exit(2);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // serde_json's default float parser is off by one ulp here; the differential suite found it.
+    #[test]
+    fn floats_parse_correctly_rounded() {
+        let parsed: f64 = serde_json::from_str("1.2958287138638323e+149").unwrap();
+        assert_eq!(parsed.to_bits(), 1.2958287138638323e149_f64.to_bits());
+    }
+}
