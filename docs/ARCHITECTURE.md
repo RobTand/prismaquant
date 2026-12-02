@@ -5961,6 +5961,19 @@ its graph-replayed decode. Measurement-tool contract only; no default, stage,
 format, lane or ship gate changes. Gates: `tests/test_glm_tr3_full_vocab.py`,
 `tests/test_gold_engine_options.py`.
 
+Re-stamped 2026-12-02 for PQ #2566. The TR3 scorer records `execution_mode`
+on qualification and batch KL dumps. Its `pair-dumps` command takes a compiled
+dump, an eager dump, their file SHA-256 values, and an output path. It checks the
+sealed calibration, full window population, checkpoint identity, and every TP rank.
+It compares the runtime bindings with the same rules as qualification replay.
+The pairing receipt binds the input files, declared image, and full `config.json`
+digest. Each eager control takes its own pair with the compiled dump.
+
+The scorer measures prefill KL with speculative decoding disabled. In
+`FULL_DECODE_ONLY` mode, graph replay runs in decode, outside the scored prefill.
+Release qualification requires separate live TP2 evidence with MTP enabled and
+graph replay on both ranks. The pairing receipt establishes prefill comparability.
+
 Re-stamped 2026-09-28 (PQ #1626, `claude/pq-route-trace-union`): **the
 `route.trace` gate judges an ARTIFACT against the union of its serve phases**
 (§8.2, §9.4). A phase compared against the whole price can never pass for an MTP

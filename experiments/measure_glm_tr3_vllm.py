@@ -10,13 +10,11 @@ scores the rest of the panel.
 ``--execution-mode compiled`` builds the same engine with ``enforce_eager`` off
 and one declared ``--compilation-config`` (PQ #1634). The declared config is
 recorded in the engine kwargs, checked against the configuration the
-coordinator and every worker resolved, and stamped on the runtime binding as
-``execution_mode``, so a compiled qualification never replays an eager run or
-the reverse. Speculative decoding stays refused in both modes. Scope: the
-scorer reads prompt log-probabilities from one prefill per window. Under
-FULL_DECODE_ONLY that prefill runs outside the captured graphs, so a compiled
-receipt measures the engine the compiled serve builds, not its graph-replayed
-decode steps.
+coordinator and every worker resolved, and stamped on each dump. Use
+``pair-dumps`` to compare the compiled and eager dumps from the same artifact
+and calibration panel. The scorer requires speculative decoding to be off.
+It scores one prefill per window. Under FULL_DECODE_ONLY, prefill runs outside
+the captured graphs.
 """
 from __future__ import annotations
 
@@ -28,6 +26,7 @@ import inspect
 import io
 import json
 from pathlib import Path
+import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +54,9 @@ from tools.spec_decode_guard import refuse_if_spec_decode
 #: engine kwargs and runtime binding are unchanged; ``compiled`` turns
 #: ``enforce_eager`` off and declares one compilation config (PQ #1634).
 EXECUTION_MODES = ("eager", "compiled")
+QUALIFICATION_SCHEMA = "prismaquant.glm_tr3_hook_qualification/1"
+BATCH_KL_SCHEMA = "prismaquant.glm_tr3_full_vocabulary_kl/1"
+_IMMUTABLE_IMAGE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 
 #: The compilation-config keys a compiled run states, and the only ones it may
 #: state: ``LLM()`` filters a dict compilation config through ``is_init_field``
@@ -512,7 +514,7 @@ def qualification_runtime_matches(qualified, observed):
 
 def require_native_qualification(qualification, runtime_binding):
     """Fail closed with bounded differing paths, without dumping bound values."""
-    if qualification.get("schema") != "prismaquant.glm_tr3_hook_qualification/1":
+    if qualification.get("schema") != QUALIFICATION_SCHEMA:
         raise ValueError("native qualification has invalid schema")
     if qualification.get("passed") is not True:
         raise ValueError("native qualification passed must be true")
@@ -521,6 +523,123 @@ def require_native_qualification(qualification, runtime_binding):
     if differences:
         raise ValueError("native qualification differs from this candidate/runtime/teacher/topology; "
                          "first differing paths (up to 8): " + "; ".join(differences))
+
+
+def _paired_runtime(binding, execution_mode):
+    """Check each mode's configuration before comparing the shared fields."""
+    binding = copy.deepcopy(binding)
+    mode = binding.pop("execution_mode", "eager")
+    if mode not in EXECUTION_MODES or execution_mode != mode:
+        raise ValueError("dump execution mode disagrees with its runtime binding")
+    eager = mode == "eager"
+    engine = binding["engine_kwargs"]
+    if engine.pop("enforce_eager") is not eager or ("compilation_config" in engine) == eager:
+        raise ValueError("requested engine configuration disagrees with the execution mode")
+    declared = engine.pop("compilation_config", None)
+    if not eager:
+        declared = parse_compilation_config(json.dumps(declared))
+    engine.pop("model")  # The checkpoint identity covers bytes at either path.
+
+    tp = engine["tensor_parallel_size"]
+    workers = binding["observed_worker_configuration"]
+    runtime = binding["worker_runtime"]
+    if (type(tp) is not int or tp < 1 or len(workers) != tp or len(runtime) != tp
+            or any(row["rank"] != rank for rows in (workers, runtime) for rank, row in enumerate(rows))
+            or any(row["world_size"] != tp for row in runtime)):
+        raise ValueError("dump lacks complete TP rank evidence")
+    observed = [binding["observed_engine_configuration"], *(row["configuration"] for row in workers)]
+    for configuration in observed:
+        if (configuration["model_config"].pop("enforce_eager") is not eager
+                or ("compilation_config" in configuration) == eager
+                or canonical_sha256(configuration.pop("compilation_config", None)) != canonical_sha256(declared)):
+            raise ValueError("observed engine or worker compilation differs from the declared execution mode")
+    return mode, binding
+
+
+def _paired_dump(dump):
+    if not isinstance(dump, dict) or dump.get("passed") is not True:
+        raise ValueError("expected a passing TR3 scorer dump")
+    try:
+        schema = dump["schema"]
+        if schema not in (QUALIFICATION_SCHEMA, BATCH_KL_SCHEMA):
+            raise ValueError("expected a TR3 qualification or batch KL dump")
+        count = 1 if schema == QUALIFICATION_SCHEMA else WINDOW_COUNT
+        binding = dump["runtime_binding"]
+        mode, shared = _paired_runtime(binding, dump.get("execution_mode", binding.get("execution_mode", "eager")))
+        image = binding["serve_image"]
+        if not _IMMUTABLE_IMAGE.fullmatch(image) or dump["serve_manifest"]["image"] != image:
+            raise ValueError("dump must bind one immutable serve image")
+        identity = binding["candidate_identity"]
+        identity_fields = {key: identity[key] for key in ("schema", "shards", "metadata")}
+        configs = [row["sha256"] for row in identity["metadata"] if row["name"] == "config.json"]
+        if (identity["schema"] != "prismaquant.source_checkpoint.identity.v1" or not identity["shards"]
+                or identity["content_sha256"] != canonical_sha256(identity_fields)
+                or len(configs) != 1 or not re.fullmatch(r"[0-9a-f]{64}", configs[0])):
+            raise ValueError("dump lacks a content-bound checkpoint and config digest")
+        cal = dump["calibration_contract"]
+        fidelity = tr3_kl_fidelity(vocab_size=VOCAB_SIZE, n_windows=count, seqlen=CONTEXT_LENGTH)
+        if (cal["schema"] != "prismaquant.glm_tr3_gold_calibration.v1"
+                or cal["panel_sha256"] != PANEL_SHA256 or binding["panel_sha256"] != PANEL_SHA256
+                or cal["tokenizer_sha256"] != TOKENIZER_SHA256
+                or cal["teacher_sha256"] != binding["teacher_sha256"]
+                or not re.fullmatch(r"[0-9a-f]{64}", cal["teacher_sha256"])
+                or cal["measurement_fidelity"] != fidelity or dump["measurement_fidelity"] != fidelity
+                or dump["calibration_contract_sha256"] != canonical_sha256(cal)
+                or not dump["teacher_source_execution"]):
+            raise ValueError("invalid TR3 calibration or measurement fidelity")
+        rows = CONTEXT_LENGTH - 1
+        windows, vectors, calls = cal["windows"], dump["per_position_kl"], dump["rank_calls"]
+        if (len(windows) != count or len(vectors) != count or len(calls) != count
+                or len(dump["prompt_alignment"]) != count):
+            raise ValueError("dump lacks the complete TR3 window population")
+        summarize_panel(cal, vectors)
+        tp, layout = binding["engine_kwargs"]["tensor_parallel_size"], binding["logits_layout"]
+        for index, (window, vector, reports) in enumerate(zip(windows, vectors, calls)):
+            window_id = f"final-{index:04d}"
+            if window["window_id"] != window_id or window["prediction_positions"] != rows:
+                raise ValueError("dump differs from the TR3 window order or population")
+            collect_tp_result([{**report, "values": vector if report["rank"] == 0 else None}
+                               for report in reports], window_id=window_id, world_size=tp,
+                              rows=rows, vocab_size=VOCAB_SIZE, logits_layout=layout)
+        second_sources = {}
+        if "teacher2_sha256" in binding:
+            teacher2 = binding["teacher2_sha256"]
+            second = dump["second_teacher_full_vocabulary_kl"]
+            if list(second) != [teacher2] or not second[teacher2]["teacher_source_execution"]:
+                raise ValueError("invalid second teacher provenance")
+            summarize_panel(cal, second[teacher2]["per_position_kl"])
+            second_sources = second[teacher2]["teacher_source_execution"]
+        elif "second_teacher_full_vocabulary_kl" in dump:
+            raise ValueError("second teacher has no runtime binding")
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError("incomplete or malformed TR3 scorer dump") from exc
+    return mode, shared, configs[0], second_sources
+
+
+def check_paired_execution_dumps(first, second):
+    """Check comparable prefill KL dumps and bind their identities in a receipt."""
+    pairs = {}
+    for dump in (first, second):
+        mode, binding, config_sha, teacher2_source = _paired_dump(dump)
+        pairs[mode] = dump, binding, config_sha, teacher2_source
+    if len(pairs) != 2:
+        raise ValueError("paired dumps must be one compiled and one eager dump")
+    compiled, compiled_binding, config_sha, compiled_source2 = pairs["compiled"]
+    eager, eager_binding, _, eager_source2 = pairs["eager"]
+    for key in ("schema", "calibration_contract_sha256", "teacher_source_execution"):
+        if compiled[key] != eager[key]:
+            raise ValueError(f"paired dumps differ in {key}")
+    if compiled_source2 != eager_source2:
+        raise ValueError("paired dumps differ in second teacher source execution")
+    differences = qualification_runtime_differences(compiled_binding, eager_binding)
+    if differences:
+        raise ValueError("paired runtime bindings differ at " + ", ".join(differences))
+    return {"schema": "prismaquant.glm_tr3_paired_execution/1", "passed": True,
+            "execution_modes": ["compiled", "eager"], "dump_schema": compiled["schema"],
+            "calibration_contract_sha256": compiled["calibration_contract_sha256"],
+            "measurement_fidelity": compiled["measurement_fidelity"], "artifact_config_sha256": config_sha,
+            "serve_image": compiled_binding["serve_image"],
+            "compiled_sha256": canonical_sha256(compiled), "eager_sha256": canonical_sha256(eager)}
 
 
 def scorer_engine_kwargs(args, *, model, topology):
@@ -550,7 +669,7 @@ def _tr3_gold_record(result, *, model_sha, model, spec_decode_detected):
 
     fidelity = tr3_kl_fidelity(vocab_size=VOCAB_SIZE, n_windows=WINDOW_COUNT,
                               seqlen=CONTEXT_LENGTH)
-    if (result.get("schema") != "prismaquant.glm_tr3_full_vocabulary_kl/1"
+    if (result.get("schema") != BATCH_KL_SCHEMA
             or result.get("passed") is not True
             or result.get("measurement_fidelity") != fidelity):
         raise ValueError("gold record requires a new complete full-panel measurement")
@@ -728,7 +847,7 @@ def measure(args):
                                          "attention_mask_sha256", "prediction_positions")}
                                        for window in panel["windows"][:scored]],
                            "measurement_fidelity": fidelity}
-            result = {"schema": schema,
+            result = {"schema": schema, "execution_mode": runtime_binding.get("execution_mode", "eager"),
                     "passed": True, "runtime_binding": runtime_binding, "serve_manifest": manifest,
                     "measurement_fidelity": fidelity, "calibration_contract": calibration,
                     "calibration_contract_sha256": canonical_sha256(calibration),
@@ -780,8 +899,7 @@ def measure(args):
                 # replay check a separate full-panel process would apply.
                 # Window 0 is not re-armed: the capture hook's strict window
                 # order refuses it, and this vector is the one qualified.
-                record = build_result("prismaquant.glm_tr3_hook_qualification/1", 1,
-                                      recheck_identities())
+                record = build_result(QUALIFICATION_SCHEMA, 1, recheck_identities())
                 atomic_json_write(record, args.qualify_then_score)
                 digest = hashlib.sha256(Path(args.qualify_then_score).read_bytes()).hexdigest()
                 require_native_qualification(bound_json(args.qualify_then_score, digest), runtime_binding)
@@ -789,8 +907,8 @@ def measure(args):
                                         "sha256": digest, "window_reused": True}
                 print(f"[tr3-full-kl] qualified in process {digest}", flush=True)
         diagnostics_after = recheck_identities()
-        result = build_result(("prismaquant.glm_tr3_hook_qualification/1" if args.qualify_hook
-                               else "prismaquant.glm_tr3_full_vocabulary_kl/1"), count, diagnostics_after)
+        result = build_result(QUALIFICATION_SCHEMA if args.qualify_hook else BATCH_KL_SCHEMA,
+                              count, diagnostics_after)
         if qualification_record is not None:
             result["qualification"] = qualification_record
         atomic_json_write(result, args.output)
@@ -804,7 +922,31 @@ def measure(args):
             llm.apply_model(remove_capture)
 
 
+def _pair_dumps(argv):
+    parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} pair-dumps")
+    parser.add_argument("compiled", type=Path)
+    parser.add_argument("eager", type=Path)
+    parser.add_argument("--compiled-sha256", required=True)
+    parser.add_argument("--eager-sha256", required=True)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args(argv)
+    try:
+        if args.output.resolve() in (args.compiled.resolve(), args.eager.resolve()):
+            raise ValueError("pairing receipt and input dumps need distinct paths")
+        compiled = bound_json(args.compiled, args.compiled_sha256)
+        eager = bound_json(args.eager, args.eager_sha256)
+        receipt = check_paired_execution_dumps(compiled, eager)
+        if receipt["compiled_sha256"] != canonical_sha256(compiled):
+            raise ValueError("compiled and eager input paths are reversed")
+        atomic_json_write({**receipt, "compiled_file_sha256": args.compiled_sha256,
+                           "eager_file_sha256": args.eager_sha256}, args.output)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+
 def main():
+    if sys.argv[1:2] == ["pair-dumps"]:
+        return _pair_dumps(sys.argv[2:])
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "candidate-digest-cache", "panel", "teacher", "teacher-sha256", "serve-image", "output"):
         p.add_argument("--" + name, required=True)
@@ -858,7 +1000,7 @@ def main():
             p.error(f"kernel config must be JSON: {exc.msg}")
         if not isinstance(kernel_config, dict):
             p.error("kernel config must be a JSON object")
-    if "@sha256:" not in args.serve_image:
+    if not _IMMUTABLE_IMAGE.fullmatch(args.serve_image):
         p.error("serve image must be immutable digest-qualified")
     try:
         declared_compilation(args)
