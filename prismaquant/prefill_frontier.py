@@ -83,7 +83,7 @@ from .digests import (
     file_digest_sha256hex,
     file_sha256hex,
 )
-from .layer_config import LAYER_CONFIG_META_KEY
+from .layer_config import LAYER_CONFIG_META_KEY, PACT_V2_ASSIGNMENT_SCHEMA
 from .measured_runtime_prices import (
     BOOTSTRAP_CONFIDENCE, BOOTSTRAP_DRAWS, BOOTSTRAP_SEED, identity_sha256)
 
@@ -162,23 +162,22 @@ def _attained(record: dict, key: str):
 def nondominated_flags(points: Sequence[dict], *, loss_noise_floor: float) -> list[bool]:
     """The validated frontier's lower-envelope rule on (attained prefill, Δloss).
 
-    ``select_validated_frontier.measured_frontier`` is written for measured
-    (bpp, KL) rows: sort by the x axis, admit a point only when it lowers the
-    running best y by more than the noise floor. The rule is generic in its
-    two axes, so it is applied here under its own column names rather than
-    copied: ``bpp`` carries attained prefill, ``kl`` carries predicted Δloss.
-    Infeasible points are never on the envelope.
+    The envelope needs only the two finite coordinates and their tie order.
+    Proposal files carry no measured KL or whole-artifact byte budget.
     """
-    from .select_validated_frontier import measured_frontier
+    from .select_validated_frontier import _frontier_from_rows
 
-    rows = []
+    coordinates = []
     for index, point in enumerate(points):
-        if not point["feasible"]:
+        if not point["feasible"] or point["assignment_path"] is None:
             continue
-        rows.append({"label": str(index), "path": point["assignment_path"],
-                     "bpp": point["attained_prefill_ms"],
-                     "kl": point["predicted_dloss"]})
-    envelope = measured_frontier(rows, kl_noise_floor=loss_noise_floor, tail_veto=None)
+        time, loss = point["attained_prefill_ms"], point["predicted_dloss"]
+        if time is not None and loss is not None:
+            x, y = float(time), float(loss)
+            if math.isfinite(x) and math.isfinite(y):
+                coordinates.append((x, y, str(index)))
+    rows = [dict(bpp=x, kl=y, label=label) for x, y, label in sorted(coordinates)]
+    envelope = _frontier_from_rows(rows, kl_noise_floor=loss_noise_floor)
     kept = {row["label"] for row in envelope}
     return [str(index) in kept for index in range(len(points))]
 
@@ -977,6 +976,8 @@ def load_pact_baseline(path: Path, expected_sha256: str, *, table_identity: dict
                            ("tensor_parallel", tensor_parallel)):
             if key in replay:
                 _equal(replay[key], _as_json(value), f"PACT baseline declared replay {key}")
+    if meta.get("schema") == PACT_V2_ASSIGNMENT_SCHEMA:
+        raise PrefillFrontierError("a PACT v2 assignment does not bind a v1 baseline shape table")
     if meta.get("schema") == ASSIGNMENT_SCHEMA:
         for key, value in (("table_id", table_identity["table_id"]),
                            ("table_sha256", table_identity["sha256"])):

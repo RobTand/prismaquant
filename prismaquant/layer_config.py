@@ -29,6 +29,7 @@ def strip_weight(name: str) -> str:
 # debt D4: the allocator resolved `vllm_packed_moe` while export re-resolved
 # `gguf` from the spec, silently coercing 226 Hy3 FP8 Linears to BF16).
 LAYER_CONFIG_META_KEY = "__prismaquant__"
+PACT_V2_ASSIGNMENT_SCHEMA = "prismaquant.pact_v2_assignment.v1"
 
 
 def is_layer_config_meta_key(name: str) -> bool:
@@ -39,6 +40,27 @@ def layer_config_metadata(payload: Mapping) -> dict:
     """Return the reserved metadata block of a layer_config payload."""
     meta = payload.get(LAYER_CONFIG_META_KEY) if isinstance(payload, Mapping) else None
     return dict(meta) if isinstance(meta, Mapping) else {}
+
+
+def assignment_standing_fields(payload: Mapping) -> dict:
+    fields = {k: payload[k] for k in ("research_only", "certifies_placement", "selection_status") if k in payload}
+    if payload.get("schema") in ("prismaquant.pact_frontier.v2", PACT_V2_ASSIGNMENT_SCHEMA):
+        fields["schema"] = payload["schema"]
+    return fields
+
+
+def assignment_standing(payload):
+    """Yield each source's standing separately so a later input cannot override a refusal."""
+    if not isinstance(payload, Mapping):
+        return
+    if fields := assignment_standing_fields(payload):
+        yield fields
+    for key in (LAYER_CONFIG_META_KEY, "assignment", "resolved_assignment_payload"):
+        if key in payload:
+            yield from assignment_standing(payload[key])
+    if isinstance(payload.get("source_standing"), list):
+        for source in payload["source_standing"]:
+            yield from assignment_standing(source)
 
 
 def read_layer_config_metadata(path: str | Path) -> dict:
@@ -61,7 +83,7 @@ def prefill_frontier_replay_claim(metadata: Mapping) -> dict:
     own ``measured_runtime_search.research_only``). A PACT stamp with no replay
     block is refused: a hull vertex reaches a layer config only by replay.
     """
-    if metadata.get("schema") == "prismaquant.prefill_frontier.assignment.v1":
+    if metadata.get("schema") in ("prismaquant.prefill_frontier.assignment.v1", PACT_V2_ASSIGNMENT_SCHEMA):
         raise ValueError("prefill frontier assignment stub requires replay before export")
     scope = metadata.get("fixed_resource_scope")
     replay = metadata.get("prefill_frontier_replay")
