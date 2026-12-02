@@ -23,6 +23,7 @@ from .pact_quality_resolver import QualityGap, QualityResolver, QualityScopeKey
 from .tessera_formats import parse_tessera_format_name
 
 SCHEMA = "prismaquant.pact_frontier.v2"
+_PROVENANCE = ("solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified")
 coverage = Contract(CoverageError, "coverage_error: ")
 
 
@@ -547,11 +548,14 @@ def _published_point(point, binding, fixed_launches):
     return dict(point_id=DIRECT_ASCII_STRICT.sha256(body), **body)
 
 
-def solve_and_publish_v2(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
-                         caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits()) -> dict:
+def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
+                    caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
+                    backend="python") -> tuple[dict, _Binding | None, SolveResult]:
     """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
     if objective not in ("decode_ms", "prefill_ms", "workload_ms") or goal not in ("optimum", "frontier"):
         raise ValueError(f"unsupported PACT objective or goal: {objective}/{goal}")
+    if backend not in ("python", "rust"):
+        raise ValueError(f"unknown PACT solver backend {backend!r}")
     prices = load_commingling_penalties(receipt.path, expected_sha256=receipt.sha256, expected_scope=expected_scope)
     if mode is not None and mode != prices.scope.execution_mode:
         raise ValueError(f"unattested execution mode {mode!r}")
@@ -563,12 +567,12 @@ def solve_and_publish_v2(*, receipt: PinnedFile, expected_scope, schedule: Pinne
     binding = None
     try:
         binding = _bind_problem(prices, bound, spec, caps)
-        result = solve_pact_v2(binding.problem, goal=goal, limits=limits)
+        result = solve_pact_v2(binding.problem, goal=goal, limits=limits, backend=backend)
     except CoverageError as exc:
         result = SolveResult("coverage_error", False, (), 0, 0, bound.tuple_extensions, 0, str(exc), 0, 0)
     points = [_published_point(point, binding, bound.fixed_launches) for point in result.points]
     workload_spec = asdict(spec)
-    return canonical_json(dict(
+    document = canonical_json(dict(
         schema=SCHEMA, objective=objective, goal=goal, status=result.status, complete=result.complete,
         selection_status="proposal", time_claim="operator_sum_proposal", research_only=True,
         certifies_placement=False, certifies_p95=False,
@@ -579,9 +583,22 @@ def solve_and_publish_v2(*, receipt: PinnedFile, expected_scope, schedule: Pinne
         phase_labels=binding.phases if binding else (), loss_scale=binding.problem.loss_scale if binding else None,
         ticks_per_ms=binding.problem.ticks_per_ms if binding else None,
         points=points, selected_point_id=points[0]["point_id"] if points and goal == "optimum" else None,
+        solver_backend=backend, solver_binary_sha256=result.solver_binary_sha256,
         limits=asdict(limits), counters={k: v for k, v in vars(result).items()
-                                       if k not in ("points", "status", "complete", "first_refusal")},
+                                       if k not in ("points", "status", "complete", "first_refusal", "solver_binary_sha256")},
         first_refusal=result.first_refusal), where=SCHEMA)
+    return document, binding, result
+
+
+def solve_and_publish_v2(*, backend="python", **inputs) -> dict:
+    """Publish a completed native search only after replay and an independent Python proof."""
+    document = _solve_document(backend=backend, **inputs)[0]
+    native_proof = backend == "rust" and document["complete"]
+    document.update(replay_backend=backend if native_proof else None, independent_python_verified=native_proof)
+    if native_proof:
+        raw = DIRECT_ASCII_STRICT.encoded(document)
+        replay_pareto_v2(document, raw, bytes_sha256hex(raw), point_id=None, backend=backend, **inputs)
+    return document
 
 
 @dataclass(frozen=True)
@@ -591,8 +608,8 @@ class ReplayCheck:
     frontier_sha256: str
 
 
-def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str, **original_inputs) -> ReplayCheck:
-    """Verify the file SHA-256 and the requested proposal against a fresh solve from the original inputs."""
+def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str | None, **original_inputs) -> ReplayCheck | tuple[ReplayCheck, ...]:
+    """Verify the complete document against a fresh solve. A null point ID requests checks for every point."""
     if bytes_sha256hex(raw) != digest:
         raise ValueError("frontier SHA-256 mismatch")
     opened = strict_json_loads(raw, duplicate=lambda key: ValueError(f"duplicate frontier field {key}"),
@@ -600,9 +617,24 @@ def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str, **orig
     encoded = DIRECT_ASCII_STRICT.encoded(document)
     if DIRECT_ASCII_STRICT.encoded(opened) != encoded or document.get("schema") != SCHEMA:
         raise ValueError("frontier document differs from the opened v2 file")
-    rebuilt = solve_and_publish_v2(**original_inputs)
+    original_inputs.setdefault("backend", document.get("solver_backend", "python"))
+    rebuilt, binding, result = _solve_document(**original_inputs)
+    native_proof = rebuilt["solver_backend"] == "rust" and result.complete
+    if native_proof:
+        witness = result.points[0].assignment if result.points and rebuilt["goal"] == "optimum" else None
+        oracle = solve_pact_v2(binding.problem, goal=rebuilt["goal"], limits=Limits(**rebuilt["limits"]),
+                               baseline=witness, backend="python")
+        if not oracle.complete or (oracle.status, oracle.points) != (result.status, result.points):
+            raise ValueError(f"frontier replay differs from independent Python proof: {oracle.first_refusal or oracle.status}")
+    rebuilt.update(replay_backend="rust" if native_proof else None, independent_python_verified=native_proof)
+    # The original v2 receipts predate backend selection. Rebuild their exact bytes with the Python oracle.
+    if not any(k in document for k in _PROVENANCE) and rebuilt["solver_backend"] == "python":
+        for key in _PROVENANCE:
+            del rebuilt[key]
     if DIRECT_ASCII_STRICT.encoded(rebuilt) != encoded:
         raise ValueError("frontier replay differs from the original inputs")
+    if point_id is None:
+        return tuple(ReplayCheck(p["point_id"], p["assignment_sha256"], digest) for p in rebuilt["points"])
     for point in rebuilt["points"]:
         if point["point_id"] == point_id:
             return ReplayCheck(point_id, point["assignment_sha256"], digest)
