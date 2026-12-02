@@ -38,11 +38,11 @@ print('METADATA-OK')
     assert result.stdout.strip() == 'METADATA-OK'
 
 
-def test_wheel_contains_declared_glm_ownership_provider(tmp_path, monkeypatch):
+def test_wheel_and_sdist_ship_glm_ownership_declaration(tmp_path, monkeypatch):
     from shutil import copyfile
     from zipfile import ZipFile
 
-    from setuptools.build_meta import build_wheel
+    from setuptools.build_meta import build_sdist, build_wheel
 
     root = Path(__file__).resolve().parents[1]
     declaration = "prismaquant/lane_specs/glm_fused_ownership/prismaquant.tessera_lane.json"
@@ -53,6 +53,8 @@ def test_wheel_contains_declared_glm_ownership_provider(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     with ZipFile(tmp_path / build_wheel(str(tmp_path))) as wheel:
         assert wheel.read(declaration) == (root / declaration).read_bytes()
+    build_sdist(str(tmp_path))
+    subprocess.run([sys.executable, root / ".github/scripts/check_dist.py", tmp_path, tmp_path], check=True)
 
 
 def test_streaming_skeleton_initializes_checkpoint_policy_before_construction():
