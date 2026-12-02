@@ -689,6 +689,7 @@ class ServingLaneSpec:
         """
         from .lane_eligibility import (
             ROUTE_STATUS_UNATTESTED,
+            cell_matches_activation_scope,
             resolve_payload_rung,
         )
 
@@ -721,6 +722,7 @@ class ServingLaneSpec:
             if cell.structure in self.route_status_structures
             and cell.platform == platform
             and cell.family == family
+            and cell_matches_activation_scope(cell)
         ]
         if not cells:
             return (
