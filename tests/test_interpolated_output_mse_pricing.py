@@ -456,6 +456,136 @@ def test_census_loo_band_is_conjunctive_across_fused_members():
     assert report["census_loo_band"]["kept_by_group_conjunction"] == 1
 
 
+@pytest.mark.parametrize("common_witness", [False, True])
+def test_census_fused_members_require_a_common_measured_witness(common_witness):
+    from prismaquant.allocator_candidates import drop_census_interpolated_within_loo
+
+    units = (_CENSUS_GATE, _CENSUS_UP)
+    _, costs, loo = _census_world(units)
+    interpolated = "TESSERA_E4M3_K1_R1026"
+    shared = "TESSERA_E2M1_K2_R1024"
+    witnesses = {
+        _CENSUS_GATE: {"TESSERA_BF16_K1_R1024"},
+        _CENSUS_UP: {"TESSERA_E4M3_K1_R1024"},
+    }
+    candidates = {}
+    for unit, fmts in witnesses.items():
+        if common_witness:
+            fmts.add(shared)
+            costs[unit][shared] = {"cost_source": "tessera_campaign_measured"}
+        candidates[unit] = [Candidate(interpolated, 4.1, 110, 1.0)] + [
+            Candidate(fmt, 4.0, 100, 1.0) for fmt in sorted(fmts)
+        ]
+
+    alone = drop_census_interpolated_within_loo(candidates, costs, loo)
+    assert {unit: _menu(alone, unit) for unit in units} == witnesses
+    report = {}
+    grouped = drop_census_interpolated_within_loo(
+        candidates, costs, loo, fused_groups=_CENSUS_GROUP, report=report)
+    expected_group_menu = {shared} if common_witness else {interpolated}
+    assert _menu(grouped, _CENSUS_GATE) & _menu(grouped, _CENSUS_UP) == expected_group_menu
+    assert report["census_loo_band_dropped"] == (2 if common_witness else 0)
+    assert report["census_loo_band"]["kept_by_group_conjunction"] == (0 if common_witness else 2)
+
+
+def test_census_loo_preserves_runtime_frontier_and_reports_skip(capsys):
+    from prismaquant.allocator_candidates import drop_census_interpolated_within_loo
+
+    candidates, costs, loo = _census_world()
+    report = {}
+    kept = drop_census_interpolated_within_loo(
+        candidates, costs, loo, preserve_runtime_frontier=True, report=report)
+    assert kept == candidates
+    assert kept is not candidates
+    assert kept[_CENSUS_GATE] is not candidates[_CENSUS_GATE]
+    lines = [line for line in capsys.readouterr().out.splitlines()
+             if line.startswith("[alloc] census LOO band guard:")]
+    assert len(lines) == 1 and "preserved all 3 interpolated" in lines[0]
+    assert report["census_loo_band_dropped"] == 0
+    assert report["census_loo_band"] == {
+        "dropped": 0,
+        "interpolated_candidates": 3,
+        "kept_by_group_conjunction": 0,
+        "band": "leave_one_anchor_out[unit][family].max_abs_log2_error",
+        "per_unit": {},
+        "runtime_frontier_preserved": True,
+        "skipped": "preserve_runtime_frontier",
+    }
+
+
+def test_build_candidates_preserves_interpolated_runtime_route_across_families():
+    from prismaquant.allocator_candidates import build_candidates
+
+    _, costs, loo = _census_world()
+    measured, interpolated = "TESSERA_BF16_K1_R1024", "TESSERA_E4M3_K1_R1026"
+    specs = [fr.get_format(fmt) for fmt in (measured, interpolated)]
+    rows = {spec.name: dict(
+        costs[_CENSUS_GATE][spec.name], output_mse=1e-6,
+        activation_quantized=spec.act_quant_changes_input,
+        activation_contract=spec.act_dtype_name or "a16",
+        currency="output_mse_under_route_activation_contract", hessian_identity={},
+    ) for spec in specs}
+    stats = {_CENSUS_GATE: {"in_features": 12288, "out_features": 4096,
+                            "n_params": 12288 * 4096, "h_trace": 2.0}}
+    options = {"census_loo": loo, "tessera_menu_mode": "research"}
+    default = build_candidates(stats, {_CENSUS_GATE: rows}, specs, **options)
+    assert _menu(default.admitted, _CENSUS_GATE) == {measured, interpolated}
+    assert _menu(default.candidates, _CENSUS_GATE) == {measured}
+    kept = build_candidates(stats, {_CENSUS_GATE: rows}, specs,
+                            preserve_runtime_frontier=True, **options)
+    assert _menu(kept.candidates, _CENSUS_GATE) == {measured, interpolated}
+
+
+def test_census_loo_band_runtime_mode_validates_loo_and_is_noop_on_stock():
+    import copy
+
+    from prismaquant.allocator_candidates import (
+        CensusLooBandError, drop_census_interpolated_within_loo,
+    )
+
+    candidates, costs, loo = _census_world()
+    with pytest.raises(CensusLooBandError,
+                       match="carries no leave_one_anchor_out table"):
+        drop_census_interpolated_within_loo(
+            candidates, costs, None, preserve_runtime_frontier=True)
+
+    # Stock/measured-only table with loo=None is a no-op with no spurious report.
+    measured = {unit: {fmt: row for fmt, row in rows.items()
+                       if row["output_mse_measured"]}
+                for unit, rows in costs.items()}
+    stock_report = {"existing": True}
+    assert drop_census_interpolated_within_loo(
+        candidates, measured, None, report=stock_report,
+        preserve_runtime_frontier=True) is candidates
+    assert stock_report == {"existing": True}
+
+    for invalid in ([], "invalid", 1):
+        report = {"keep": True}
+        before = copy.deepcopy((candidates, costs, invalid, report))
+        with pytest.raises(CensusLooBandError,
+                           match=f"leave_one_anchor_out must be a mapping, got {type(invalid).__name__}"):
+            drop_census_interpolated_within_loo(
+                candidates, costs, invalid, report=report,
+                preserve_runtime_frontier=True)
+        assert (candidates, costs, invalid, report) == before
+
+    for record in (
+        "absent_family",
+        {"error": "fewer than three anchors"},
+        {"interior_anchors": 0, "note": "no interior anchor"},
+        {"interior_anchors": 2, "max_abs_log2_error": float("nan")},
+    ):
+        bad_loo = copy.deepcopy(loo)
+        if record == "absent_family":
+            del bad_loo[_CENSUS_GATE]["TESSERA_E4M3_K1"]
+        else:
+            bad_loo[_CENSUS_GATE]["TESSERA_E4M3_K1"] = record
+        with pytest.raises(CensusLooBandError,
+                           match="no finite leave_one_anchor_out max_abs_log2_error"):
+            drop_census_interpolated_within_loo(
+                candidates, costs, bad_loo, preserve_runtime_frontier=True)
+
+
 @pytest.mark.parametrize("record", [
     "absent_family", {"error": "fewer than three anchors"},
     {"interior_anchors": 0, "note": "no interior anchor"},
