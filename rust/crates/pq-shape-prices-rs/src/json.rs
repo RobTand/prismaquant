@@ -64,7 +64,13 @@ impl<'de> Visitor<'de> for Reader {
                 return Err(A::Error::custom(format!("duplicate key {key:?}")));
             }
             if seen.is_none() && items.len() >= 16 {
-                seen = Some(items.iter().map(|(k, _)| k.clone()).chain([key.clone()]).collect());
+                seen = Some(
+                    items
+                        .iter()
+                        .map(|(k, _)| k.clone())
+                        .chain([key.clone()])
+                        .collect(),
+                );
             }
             items.push((key, value));
         }
