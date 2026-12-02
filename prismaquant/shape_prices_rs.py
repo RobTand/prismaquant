@@ -40,13 +40,21 @@ def _program(path: str, pin: str) -> int:
     return fd
 
 
+def _plain(value) -> bool:
+    """Whether ``value`` is exactly JSON-native: a tuple, a subclass or a non-str key would change in transit."""
+    kind = type(value)
+    if kind is dict:
+        return all(type(key) is str and _plain(item) for key, item in value.items())
+    return all(map(_plain, value)) if kind is list else kind in (str, int, float, bool, type(None))
+
+
 def call(request: dict) -> dict | None:
     """The native response body, or ``None`` when the reference must answer."""
+    if not _plain(request):
+        return None
     try:
         text = json.dumps(request, allow_nan=False, separators=(",", ":"))
-    except (TypeError, ValueError):
-        return None
-    if json.loads(text) != request:  # a tuple, a non-str key or a subclass changed in transit
+    except ValueError:  # NaN or an infinity
         return None
     pin = os.environ.get(PIN_ENV, "")
     fd = _program(os.environ[BINARY_ENV], pin)

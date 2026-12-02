@@ -30,6 +30,7 @@ def test_native_is_opt_in_and_pinned(tmp_path, monkeypatch):
     monkeypatch.delenv(native.BINARY_ENV, raising=False)
     assert not native.enabled()
     assert native.call({"rows": (1,)}) is None  # a tuple would change in transit
+    assert native.call({"rows": [type("F", (float,), {})(1.0)]}) is None  # so would a subclass
     fake = tmp_path / "bin"
     fake.write_bytes(b"not a binary")
     monkeypatch.setenv(native.BINARY_ENV, str(fake))

@@ -52,11 +52,19 @@ impl<'de> Visitor<'de> for Reader {
         Ok(Json::Arr(items))
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
-        let mut seen = HashSet::new();
-        let mut items = Vec::new();
+        // A small object is scanned; a large one (a unit's members) is indexed once it grows.
+        let mut seen: Option<HashSet<String>> = None;
+        let mut items: Vec<(String, Json)> = Vec::new();
         while let Some((key, value)) = map.next_entry::<String, Json>()? {
-            if !seen.insert(key.clone()) {
+            let repeated = match seen.as_mut() {
+                Some(set) => !set.insert(key.clone()),
+                None => items.iter().any(|(k, _)| *k == key),
+            };
+            if repeated {
                 return Err(A::Error::custom(format!("duplicate key {key:?}")));
+            }
+            if seen.is_none() && items.len() >= 16 {
+                seen = Some(items.iter().map(|(k, _)| k.clone()).chain([key.clone()]).collect());
             }
             items.push((key, value));
         }

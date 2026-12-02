@@ -81,7 +81,8 @@ def case(mode, size, variant):
 
 
 def breakdown(binary):
-    """Where one native call's time goes: encode, the bridge's round-trip guard, the binary, decode."""
+    """Where one native call's time goes: encode, the bridge's exact-type check, the binary, decode."""
+    from prismaquant import shape_prices_rs
     from prismaquant import shape_runtime_prices as srp
     body = _table(50000)
     table = srp.parse_shape_table(_table(5000))
@@ -97,7 +98,7 @@ def breakdown(binary):
         t = [time.perf_counter()]
         text = json.dumps(request, allow_nan=False, separators=(",", ":"))
         t.append(time.perf_counter())
-        json.loads(text) == request
+        shape_prices_rs._plain(request)
         t.append(time.perf_counter())
         child = subprocess.run([binary], input=text.encode(), capture_output=True, check=True)
         t.append(time.perf_counter())
