@@ -25250,7 +25250,40 @@ Frontier search filters all terminal buckets together. Equal published vectors u
 The results distinguish a complete solution, infeasibility, missing coverage and a search limit. A limit returns no points.
 The default limits allow 100,000 retained states and 8,000,000 transitions across menu construction, family-set coverage and search.
 A separate limit allows 8,000,000 pair comparisons across all generic skyline scans, including the terminal scan.
-The binder omits phases with zero workload weight. Residency and commingling require separately bound prices.
+
+`prismaquant/pact_v2_binder.py` joins scoped quality prices and expanded fused tuples to a commingling receipt.
+The physical schedule declares its ordered blocks, shared-input sites, per-phase edges, byte scope and placement rule.
+Each operator binding lists its logical members in the receipt's role order.
+Each block uses one input alias per participating rank.
+Consecutive operators on different aliases need separate blocks and a priced edge.
+
+An option with a site key supplies the sum of its isolated split readers' times for that phase.
+The binder adds the signed site residual Ψ once.
+Whole-tuple measurements and fused lane models already include the site effect.
+The binder checks the reachable site keys, directed launch pairs and active family sets before applying caps.
+A missing price or a hold returns `coverage_error` with zero points.
+An edge with only equivalent-zero pairs uses the solver's pooled zero factor.
+
+The workload gives an integer count at each M and a positive denominator per request, step or token.
+Only positive counts require a unique receipt phase and a price.
+The decode and prefill objectives each require one active phase with unit weight.
+The receipt supplies the allowed M values.
+Isolated operator times, signed receipt ticks and the latency cap share one exact integer scale.
+
+A full resident census supplies private and shared backing bytes per rank.
+The schedule's fixed resident bytes must cover each rank's captured modules outside the block menus.
+They can also cover fixed memory outside the census.
+A backing shared with a fixed module counts once through its backing identity.
+
+A decoded-copy census adds its measured backings to the option's declared non-decoded resident bytes.
+A whole-option resident price from the tuple pruner already includes those backings.
+The binder counts them once across all phases and blocks.
+
+`solve_and_publish_v2` reads the pinned schedule, receipt and workload and returns a `prismaquant.pact_frontier.v2` proposal.
+`workload_sha256` hashes the canonical JSON of the published workload.
+`workload_file_sha256` hashes the original file bytes and is null for an inline workload.
+Replay checks the frontier file digest and solves again from those inputs under the original caps and limits.
+The caller can replay any published point by ID. Measured KL and whole-artifact byte admission remain with `select_validated_frontier`.
 
 On 2026-12-01, the GLM-5.3 additive probe supplied 132 units and 544 options.
 Its SHA-256 was `099795071f0994e54924fdce8c43c1230ad59c5c96ff8ed30e25206b261e4e95`.
