@@ -17,6 +17,7 @@ existed.
 import hashlib
 import json
 from fractions import Fraction
+from functools import cache
 
 import pytest
 
@@ -421,7 +422,7 @@ def test_scoped_attested_menu_requires_an_explicit_serving_context():
     assert rungs == []
 
 
-def test_the_dev_pin_attests_exactly_the_rungs_the_contract_publishes(dev_pin):
+def test_the_dev_pin_attests_exactly_the_rungs_the_contract_publishes(dev_pin, attested_tp1):
     """The attested menu is exactly the finite rung set of the scoped cells.
 
     v39 attests several rates per family on the GLM image. That is not the
@@ -448,7 +449,7 @@ def test_the_dev_pin_attests_exactly_the_rungs_the_contract_publishes(dev_pin):
         })
         if contract.native_cells(family, rung, serving_context=context)
     }
-    rungs = tm.expand_tessera_menu(SHAPE, mode=tm.MENU_ATTESTED, serving_context=context)
+    rungs = attested_tp1(context)
     names = [r.format_name for r in rungs]
     assert set(names) == expected, (names, sorted(expected))
     assert len(names) == len(set(names)), names
@@ -983,13 +984,12 @@ def test_tp_above_the_attested_world_size_is_refused_in_the_attested_menu(dev_pi
 @pytest.mark.parametrize("parallel_kind", [tm.PARALLEL_COLUMN, tm.PARALLEL_ROW])
 @pytest.mark.parametrize("context", ["dense", "routed"], ids=["dense", "routed"])
 def test_tp2_keeps_only_families_with_a_current_receipt(
-        dev_pin, parallel_kind, context):
+        dev_pin, parallel_kind, context, attested_tp1, monkeypatch):
     """TP2 retains only families with a current world-size receipt."""
     contract = trc.load_tessera_contract()
     scope = (_dense_context() if context == "dense"
              else _routed_context("TESSERA_E4M3_K1"))
-    at_one = [r.format_name for r in tm.expand_tessera_menu(
-        SHAPE, mode=tm.MENU_ATTESTED, serving_context=scope)]
+    at_one = [r.format_name for r in attested_tp1(scope)]
     at_two = tm.expand_tessera_menu(
         SHAPE, mode=tm.MENU_ATTESTED, tp_degree=2,
         parallel_kind=parallel_kind, serving_context=scope)
@@ -998,6 +998,7 @@ def test_tp2_keeps_only_families_with_a_current_receipt(
         name for name in at_one if contract.max_world_size[name.rsplit("_R", 1)[0]] >= 2]
     families = {r.admission.payload_family for r in at_two}
     assert families == {"TESSERA_E4M3_K1"}, sorted(families)
+    monkeypatch.setattr(tm, "_tensor_parallel_facts", cache(tm._tensor_parallel_facts))
     for rung in at_two:
         assert contract.max_world_size[rung.admission.payload_family] >= 2
         legal, reason = tm.tessera_tp_legal(
@@ -1007,13 +1008,23 @@ def test_tp2_keeps_only_families_with_a_current_receipt(
         assert legal, (rung.format_name, reason)
 
 
-def test_research_menu_is_dense_and_stamps_its_status():
-    rungs = tm.expand_tessera_menu(SHAPE, mode=tm.MENU_RESEARCH)
-    assert len(rungs) > 500, len(rungs)
-    rates = {r.bits_per_param for r in rungs}
+@pytest.fixture(scope="module")
+def attested_tp1():
+    return cache(lambda scope: tuple(tm.expand_tessera_menu(
+        SHAPE, mode=tm.MENU_ATTESTED, serving_context=scope)))
+
+
+@pytest.fixture(scope="module")
+def research_menu():
+    return tuple(tm.expand_tessera_menu(SHAPE, mode=tm.MENU_RESEARCH))
+
+
+def test_research_menu_is_dense_and_stamps_its_status(research_menu):
+    assert len(research_menu) > 500, len(research_menu)
+    rates = {r.bits_per_param for r in research_menu}
     assert len(rates) > 100, len(rates)
     assert all(r.admission.route_status == tm.ROUTE_STATUS_UNATTESTED
-               for r in rungs)
+               for r in research_menu)
 
 
 def test_menu_mode_refuses_an_unknown_spelling():
@@ -1021,13 +1032,8 @@ def test_menu_mode_refuses_an_unknown_spelling():
         tm.menu_mode("sortof")
 
 
-def test_bytes_are_exact_and_monotone_in_rate():
-    from prismaquant import format_registry as fr
-
-    rungs = sorted(
-        tm.expand_tessera_menu(SHAPE, mode=tm.MENU_RESEARCH),
-        key=lambda r: r.body_rate_q256,
-    )
+def test_bytes_are_exact_and_monotone_in_rate(research_menu):
+    rungs = sorted(research_menu, key=lambda r: r.body_rate_q256)
     by_family: dict[str, list] = {}
     for rung in rungs:
         by_family.setdefault(rung.family, []).append(rung)
@@ -1446,26 +1452,14 @@ def _menu_memos():
     }
 
 
-def test_the_menu_rung_count_is_asked_of_the_families_not_listed():
-    """The first factor of the bound is computed, so a new family moves it."""
+def test_the_menu_rung_count_is_asked_of_the_families_not_listed(menu_passes):
     expected = sum(
         spec.mathematical_q256_bounds[1] - spec.mathematical_q256_bounds[0] + 1
         for spec in tm.menu_families()
     )
     assert tm.menu_rungs_per_shape() == expected
-    # and it really is the ceiling on what one pass over one shape fills --
-    # today also the exact count, since every rung is legal at this shape, but
-    # the rule is the ceiling.  A family whose span or Bresenham root refuses
-    # some shapes would lower the fill without touching the bound, and pinning
-    # equality here would fail for a reason that has nothing to do with the
-    # cache.
-    for memo in _menu_memos().values():
-        memo.cache_clear()
-    tm.expand_tessera_menu((256, 256), mode=tm.MENU_RESEARCH, step_q256=1)
-    from prismaquant import tessera_footprint as tf
-
-    fills = tf._exact_bits_for_shape.cache_info().misses
-    assert 0 < fills <= tm.menu_rungs_per_shape()
+    _, cold, _ = menu_passes
+    assert 0 < cold.misses <= tm.menu_rungs_per_shape()
 
 
 def test_every_menu_memo_survives_one_shapes_widest_menu(monkeypatch):
@@ -1497,23 +1491,22 @@ def test_every_menu_memo_survives_one_shapes_widest_menu(monkeypatch):
             tm.menu_cache_shapes()
 
 
-def test_a_second_pass_over_one_shape_recomputes_nothing():
-    """The behaviour the bound buys, measured on the memo rather than a clock.
-
-    A wall-clock assertion would be a coin flip on a loaded box; hits and
-    misses say the same thing and say it exactly.
-    """
+@pytest.fixture(scope="module")
+def menu_passes():
     from prismaquant import tessera_footprint as tf
 
     for memo in _menu_memos().values():
         memo.cache_clear()
-    shape = (256, 256)
-    first = tm.expand_tessera_menu(shape, mode=tm.MENU_RESEARCH, step_q256=1)
+    first = tm.expand_tessera_menu((256, 256), mode=tm.MENU_RESEARCH, step_q256=1)
     cold = tf._exact_bits_for_shape.cache_info()
+    second = tm.expand_tessera_menu((256, 256), mode=tm.MENU_RESEARCH, step_q256=1)
+    return first == second, cold, tf._exact_bits_for_shape.cache_info()
+
+
+def test_a_second_pass_over_one_shape_recomputes_nothing(menu_passes):
+    same_menu, cold, warm = menu_passes
     assert cold.hits == 0 and cold.misses > 0
-    second = tm.expand_tessera_menu(shape, mode=tm.MENU_RESEARCH, step_q256=1)
-    warm = tf._exact_bits_for_shape.cache_info()
-    assert first == second
+    assert same_menu
     assert warm.misses == cold.misses, (
         "a repeat pass over one shape recomputed rungs it had already priced")
     assert warm.hits == cold.misses
