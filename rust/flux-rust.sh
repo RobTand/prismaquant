@@ -18,8 +18,9 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
     }
     trap cleanup EXIT
     trap 'exit 143' TERM
-    mkdir "$scratch/src" "$scratch/tmp"
-    git -C "$repo" archive "$rev" | tar -x -C "$scratch/src"
+    mkdir "$scratch/tmp"
+    git clone --quiet --shared --no-checkout "$repo" "$scratch/src"
+    git -C "$scratch/src" checkout --quiet --detach "$rev"
     cd "$scratch/src"
     export PATH=/home/rob/.cargo/bin:/home/rob/venvs/pq-cpu312/bin:/usr/local/bin:/usr/bin:/bin
     export CARGO_HOME=/home/rob/.cargo RUSTUP_HOME=/home/rob/.rustup
@@ -38,6 +39,7 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
         PACT_SOLVE_RS_SHA256=$(sha256sum "$PACT_SOLVE_RS" | cut -d' ' -f1)
         cp "$PACT_SOLVE_RS" "$OUT/"
         echo "$PACT_SOLVE_RS_SHA256" > "$OUT/binary.sha256"
+        python -m pytest -q tests/test_pact_exact_v2_rust.py
         python rust/differential.py
     else
         "$@"
