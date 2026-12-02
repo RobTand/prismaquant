@@ -327,3 +327,19 @@ def test_densify_retains_moment_prices_stderr_and_provenance():
     assert 0 < middle.memory_bytes < anchor.memory_bytes
     with pytest.raises(TesseraFormatError):
         rates.densify_rate_surface(surface, (64, 256), q256_values=[896.5])
+
+
+def test_leave_one_anchor_out_observed_dloss_paths():
+    scalar = _surface()
+    row, = rates.leave_one_anchor_out(scalar, observed_dloss={512: 4.0})["per_anchor"]
+    assert row["true_dloss"] == 4.0 and row["predicted_dloss"] == pytest.approx(2.0)
+    assert row["log2_error"] == pytest.approx(-1.0) and row["rel_error_pct"] == pytest.approx(-50.0)
+    for bad in ({}, {512: -0.1}, {512: 0.0}):
+        with pytest.raises(TesseraFormatError):
+            rates.leave_one_anchor_out(scalar, observed_dloss=bad)
+    moment = _from_probes((1, 0), {256: (0, 4), 512: (0, -1), 768: (-0.5, 0)})
+    mrow, = rates.leave_one_anchor_out(moment, observed_dloss={512: 0.0})["per_anchor"]
+    assert mrow["true_dloss"] == 0.0 and mrow["log2_error"] == math.inf
+    for bad in ({}, {512: -0.1}):
+        with pytest.raises(TesseraFormatError):
+            rates.leave_one_anchor_out(moment, observed_dloss=bad)
