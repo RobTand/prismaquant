@@ -25311,6 +25311,7 @@ The solver reprices each incumbent against the signed factors before it can prun
 Python reprices every returned assignment with `price_assignment` and checks its phase ticks, rank peaks, identities, and caps.
 Before publication, `replay_pareto_v2` repeats native search from the pinned inputs and compares the complete canonical frontier bytes.
 One fresh solve verifies all points. The existing promotion and serving gates apply to each proposal.
+The [CPU benchmark](measurements/2026-12-02-pact-solve-rs-benchmark.md) records exact replay, budgets, and timings for both backends.
 
 `prismaquant/pact_v2_binder.py` joins scoped quality prices and expanded fused tuples to a commingling receipt.
 The physical schedule declares its ordered blocks, shared-input sites, per-phase edges, byte scope and placement rule.
