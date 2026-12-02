@@ -97,18 +97,26 @@ _ST_DTYPE_BYTES = {
 GB = 1_000_000_000.0  # decimal GB, matching index.json total_size reporting
 
 
+def _unit_payload_bytes(spec, shape, qname, structure=None):
+    price = getattr(spec.bits_for_shape_fn, "unit_bytes", None)
+    if price is not None:
+        return price(shape, qname, structure)
+    return int(spec.memory_bytes_for_shape(shape))
+
+
 def format_tensor_payload_breakdown(
     format_spec_or_name: fr.FormatSpec | str,
     shape: tuple[int, ...],
     *,
     qname: str,
+    structure: str | None = None,
 ) -> dict:
     """Return the exact additive payload for one candidate tensor.
 
     This is the per-unit primitive shared by allocator legality, candidate
     pricing, and whole-assignment footprint accounting. Every registered
-    format uses its shape-exact producer formula. ``qname`` names the unit in
-    callers' diagnostics and is part of the shared call shape.
+    format uses its producer's formula. Tessera prices the manifest ID from
+    ``qname`` and selects the wire recipe for ``structure``.
     """
     spec = (
         format_spec_or_name
@@ -117,7 +125,7 @@ def format_tensor_payload_breakdown(
     )
     canonical = fr.canonical_format_name(spec.name)
     dims = tuple(int(dim) for dim in shape)
-    payload_bytes = int(spec.memory_bytes_for_shape(dims))
+    payload_bytes = _unit_payload_bytes(spec, dims, qname, structure)
     return {
         "format": canonical,
         "shape": list(dims),
@@ -902,6 +910,64 @@ def nvfp4_global_sidecar_bytes(
     return per_linear
 
 
+def unit_wire_structure(entry, fmt, *, serving=None):
+    """Read the recipe scope saved by allocation or supplied with a standalone row."""
+    if serving is False:
+        return None
+    if "_tessera_wire_structure" in entry:
+        structure = entry["_tessera_wire_structure"]
+    else:
+        lane = entry.get("_serving_lane_by_format", {}).get(fmt)
+        context = getattr(lane, "serving_context", None)
+        structure = getattr(context, "structure", None) or entry.get("unit_structure")
+        serving = serving or getattr(lane, "requires_serving_context", False)
+    if serving and structure is None:
+        raise ValueError(f"serving {fmt} requires a unit structure")
+    return structure
+
+
+class AssignmentByteAccount:
+    """Count additive unit bytes and each emitted scale once per assignment."""
+
+    def __init__(self):
+        self._scale_keys: set[str] = set()
+        self._specs: dict[str, fr.FormatSpec] = {}
+
+    def _spec(self, fmt):
+        if fmt not in self._specs:
+            self._specs[fmt] = fr.get_format(fmt)
+        return self._specs[fmt]
+
+    def sidecar_bytes(self, fmt, qname, entry, shape, *, spec=None):
+        if fmt == "NVFP4":
+            return nvfp4_global_sidecar_bytes(
+                qname, shape,
+                weight_only=bool(entry.get(NVFP4_WEIGHT_ONLY_STATS_KEY, False)))
+        if spec is None and fr.format_family_of(fmt):
+            spec = self._spec(fmt)
+        if spec is None or spec.render_owner != "tessera" or not spec.static_activation_contract:
+            return 0
+        before = len(self._scale_keys)
+        self._scale_keys.update(spec.bits_for_shape_fn.input_scale_keys(
+            entry.get("_tessera_tensor_name", qname), shape,
+            unit_wire_structure(entry, fmt) or entry.get("unit_structure"), entry.get("_tessera_scale_module")))
+        return _ST_DTYPE_BYTES["F32"] * (len(self._scale_keys) - before)
+
+    def unit_bytes(self, fmt, qname, entry, shape, *, spec=None, payload=None):
+        if payload is None:
+            memory = entry.get("_memory_bytes_by_format")
+            if isinstance(memory, Mapping):
+                payload = memory.get(fmt)
+                if payload is None:
+                    payload = next((memory[key] for key in fr.aliases_for(fmt) if key in memory), None)
+        if payload is None:
+            spec = spec or self._spec(fmt)
+            payload = _unit_payload_bytes(
+                spec, shape, entry.get("_tessera_tensor_name", qname),
+                unit_wire_structure(entry, fmt) if spec.bits_for_shape_fn else None)
+        return payload + self.sidecar_bytes(fmt, qname, entry, shape, spec=spec)
+
+
 def assignment_artifact_bytes(
     assignment: Mapping[str, str],
     stats: Mapping[str, dict],
@@ -909,6 +975,7 @@ def assignment_artifact_bytes(
     source_total_bytes: int,
     source_manifest: Mapping[str, int] | None,
     regime: str = "bf16",
+    serving: bool | None = None,
     canonicalize: bool = True,
     context: str = "assignment_artifact_bytes",
 ) -> dict:
@@ -963,6 +1030,9 @@ def assignment_artifact_bytes(
     (``resolve_reencoded_source_bytes`` / ``check_floor_non_negative``) so a
     sweeping caller can name the rung it was pricing.
 
+    By default, each Tessera row supplies its recipe scope. Set serving=True
+    to require a structure on every Tessera row, or False to price research.
+
     Returns a dict: compatibility alias ``artifact_bytes``, explicit
     ``artifact_payload_bytes`` / ``artifact_byte_scope``, ``floor_bytes``,
     ``body_quant_bytes``, ``reencoded_source_bytes``, ``n_reencoded``,
@@ -986,45 +1056,21 @@ def assignment_artifact_bytes(
     # closed form against it below rather than trusting either alone.
     passthrough_spans: dict[str, int] = {}
     unit_name_total = 0
-    # Per-call memos (#1623). A whole-artifact assignment has ~10^4-10^5
-    # members but only a few hundred distinct (format, shape) pairs, and
-    # ``fr.get_format`` re-synthesizes a Tessera rung's spec on every call
-    # (a REGISTRY miss), so an un-memoized loop spent ~16 s per call on
-    # re-deriving the same answers. Both memos live only for THIS call, so
-    # they cannot go stale across a registry / menu change, and the values
-    # are the very numbers the loop computed before.
+    account = AssignmentByteAccount()
     canonical_memo: dict[str, str] = {}
+    specs: dict[str, fr.FormatSpec] = {}
+    # Memoize per-(format, shape) and Tessera per-(format, shape, structure)
+    # base pricing across tens of thousands of MoE Linears (#1623); Tessera
+    # adds only the O(1) logical unit_id text-length delta per member.
     bytes_memo: dict[tuple[str, tuple[int, ...]], int] = {}
+    tessera_base_memo: dict[tuple[str, tuple[int, ...], str | None], tuple[int, int]] = {}
 
     def _canonical(fmt: str) -> str:
         if not canonicalize:
             return fmt
-        name = canonical_memo.get(fmt)
-        if name is None:
-            name = canonical_memo[fmt] = fr.canonical_format_name(fmt)
-        return name
-
-    def _format_bytes(name: str, shape: tuple[int, ...]) -> int:
-        key = (name, shape)
-        nbytes = bytes_memo.get(key)
-        if nbytes is None:
-            nbytes = bytes_memo[key] = fr.get_format(
-                name).memory_bytes_for_shape(shape)
-        return nbytes
-
-    # A format whose price leaves the per-unit name bytes to the caller
-    # (Tessera's fused member name, #1609) publishes a `unit_name_bytes` hook
-    # on its shape-rate.  The name rides outside `bytes_memo` (keyed on
-    # (format, shape)); the hook lookup itself is memoized per format so the
-    # registry miss above is not paid per member.
-    name_hook_memo: dict[str, object] = {}
-
-    def _unit_name_bytes(name: str, qname: str, shape: tuple[int, ...]) -> int:
-        if name not in name_hook_memo:
-            name_hook_memo[name] = getattr(
-                fr.get_format(name).bits_for_shape_fn, "unit_name_bytes", None)
-        hook = name_hook_memo[name]
-        return int(hook(qname, shape)) if hook is not None else 0
+        if fmt not in canonical_memo:
+            canonical_memo[fmt] = fr.canonical_format_name(fmt)
+        return canonical_memo[fmt]
 
     if source_manifest is not None:
         passthrough_names = [
@@ -1043,9 +1089,30 @@ def assignment_artifact_bytes(
             continue
         shape = _shape_from_stats(entry)
         name = _canonical(fmt)
+        if name not in specs:
+            specs[name] = fr.get_format(name)
+        spec = specs[name]
+        tensor = entry.get("_tessera_tensor_name", qname)
+        base_pricing = getattr(spec.bits_for_shape_fn, "base_unit_pricing", None)
+        if base_pricing is not None:
+            structure = unit_wire_structure(entry, name, serving=serving)
+            tkey = (name, shape, structure)
+            if tkey not in tessera_base_memo:
+                tessera_base_memo[tkey] = base_pricing(shape, structure)
+            base_bytes, placeholder_len = tessera_base_memo[tkey]
+            payload = spec.bits_for_shape_fn.unit_bytes_from_base(
+                shape, tensor, base_bytes, placeholder_len)
+        elif getattr(spec.bits_for_shape_fn, "unit_bytes", None):
+            structure = unit_wire_structure(entry, name, serving=serving)
+            payload = _unit_payload_bytes(spec, shape, tensor, structure)
+        else:
+            key = name, shape
+            if key not in bytes_memo:
+                bytes_memo[key] = _unit_payload_bytes(spec, shape, tensor)
+            payload = bytes_memo[key]
         if name in SOURCE_PASSTHROUGH_FORMATS and qname in passthrough_spans:
             span = int(passthrough_spans[qname])
-            closed_form = int(_format_bytes(name, shape))
+            closed_form = payload
             if span != closed_form:
                 raise ValueError(
                     f"[footprint] {context}: {qname} is assigned the "
@@ -1059,16 +1126,11 @@ def assignment_artifact_bytes(
                 )
             body_quant += span
         else:
-            body_quant += _format_bytes(name, shape)
-            member_name_bytes = _unit_name_bytes(name, qname, shape)
-            body_quant += member_name_bytes
+            name_bytes = getattr(spec.bits_for_shape_fn, "unit_name_bytes", None)
+            member_name_bytes = name_bytes(tensor, shape) if name_bytes else 0
+            body_quant += payload + member_name_bytes
             unit_name_total += member_name_bytes
-        if name == "NVFP4":
-            body_quant += nvfp4_global_sidecar_bytes(
-                qname,
-                shape,
-                weight_only=bool(entry.get(NVFP4_WEIGHT_ONLY_STATS_KEY, False)),
-            )
+        body_quant += account.sidecar_bytes(name, qname, entry, shape, spec=spec)
         if source_manifest is None:
             reenc_by_name[qname] = reencoded_source_bytes_for_shape(
                 shape, regime)

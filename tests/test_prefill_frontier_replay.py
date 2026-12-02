@@ -218,7 +218,8 @@ def test_tessera_families_and_rates_reach_export_intake(tmp_path, monkeypatch, f
     _, argv = _main_fixture(tmp_path, units=(DENSE,), menu={fmt: (1.0, 2.0)},
                            target_bits="16", shape=(256, 256),
                            stats_extra={"router_path": None, "expert_id": None},
-                           activation_max_abs={DENSE: 448.0 * 6.0 / 37.5})
+                           activation_max_abs={DENSE: 448.0 * 6.0 / 37.5},
+                           structure="dense")
     argv = argv[1:argv.index("--slo-prefill-p95-ttft-ms")]
     model = tmp_path / "model"
     model.mkdir()
