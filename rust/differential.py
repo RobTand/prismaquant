@@ -29,14 +29,9 @@ def compare(problem, *, backend="python", **kwargs):
         return reference(problem, backend=backend, **kwargs)
     expected = reference(problem, **kwargs)
     native = reference(problem, backend="rust", **kwargs)
-    if expected.status == "search_limit" and native.complete and expected.first_refusal.startswith("max_dominance_checks"):
-        # Compare against a completed oracle when the two skyline algorithms spend different budgets.
-        limits = replace(kwargs["limits"], max_dominance_checks=10**9)
-        oracle = reference(problem, **(kwargs | {"limits": limits}))
-        assert oracle.complete and (oracle.status, oracle.points) == (native.status, native.points)
-        counts["reference_dominance_limit"] += 1
-    else:
-        assert (native.status, native.complete, native.points) == (expected.status, expected.complete, expected.points)
+    assert (native.status, native.complete, native.points) == (expected.status, expected.complete, expected.points)
+    if kwargs["goal"] == "frontier":
+        assert native.dominance_checks == expected.dominance_checks
     counts[native.status] += 1
     counts["points"] += len(native.points)
     return expected
@@ -78,6 +73,7 @@ def fuzz(seed):
     for goal in ("frontier", "optimum"):
         result = compare(problem, goal=goal, limits=exact.Limits())
         assert [(p.totals.vector, p.assignment) for p in result.points] == (oracle if goal == "frontier" else oracle[:1])
+    compare(problem, goal="frontier", limits=exact.Limits(max_dominance_checks=rng.randint(1, 18)))
     return problem
 
 

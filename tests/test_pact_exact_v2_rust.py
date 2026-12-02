@@ -1,6 +1,8 @@
 """Check the Rust process boundary on the pure-Python test lane."""
 from dataclasses import replace
+import fcntl
 import json
+import os
 import shlex
 import sys
 
@@ -107,3 +109,57 @@ def test_publication_replays_every_native_point_from_the_pins(tmp_path, monkeypa
     with pytest.raises(ValueError, match="frontier replay differs"):
         solve_and_publish_v2(**args, backend="rust")
     assert len(calls) == 2 and calls[0] == calls[1]
+
+
+def install_reply(tmp_path, monkeypatch, choices):
+    points = [dict(choices=[i], vector=[i, 1-i, 0, 0, 0], peaks=[0, 0], phases=[0], identities=[0])
+              for i in choices]
+    doc = dict(schema=adapter.RESULT, status="complete" if points else "infeasible", first_refusal=None, points=points,
+               counters=dict(transitions=2, coverage_transitions=0, tuple_extensions=0,
+                             peak_states=2, dominance_checks=0, pruned_by_bound=0))
+    calls = tmp_path / "calls"
+    program = tmp_path / "native"
+    program.write_text(f"#!/bin/sh\necho called >> {shlex.quote(str(calls))}\nprintf %s {shlex.quote(json.dumps(doc))}\n")
+    pin = bytes_sha256hex(program.read_bytes())
+    monkeypatch.setenv("PACT_SOLVE_RS", str(program))
+    monkeypatch.setenv("PACT_SOLVE_RS_SHA256", pin)
+    return calls, pin
+
+
+@pytest.mark.parametrize("goal,choices", [("optimum", [1]), ("frontier", [0]), ("frontier", [])])
+def test_independent_python_proof_rejects_consistent_wrong_answers(tmp_path, monkeypatch, goal, choices):
+    inputs = historical_frontier_inputs(tmp_path) | {"goal": goal}
+    install_reply(tmp_path, monkeypatch, choices)
+    with pytest.raises(ValueError, match="independent Python"):
+        solve_and_publish_v2(**inputs, backend="rust")
+
+
+def test_infeasible_publication_replays_and_records_exact_binary(tmp_path, monkeypatch):
+    inputs = historical_frontier_inputs(tmp_path)
+    inputs["caps"] = replace(inputs["caps"], latency_ms=-1)
+    calls, pin = install_reply(tmp_path, monkeypatch, [])
+    doc = solve_and_publish_v2(**inputs, backend="rust")
+    assert calls.read_text().splitlines() == ["called", "called"]
+    assert doc["status"] == "infeasible" and doc["points"] == []
+    assert (doc["solver_backend"], doc["solver_binary_sha256"], doc["independent_python_verified"],
+            doc["replay_backend"]) == ("rust", pin, True, "rust")
+
+
+def test_native_process_executes_the_sealed_descriptor(tmp_path, monkeypatch, problem):
+    body = json.dumps(reply(problem))
+    program = tmp_path / "native"
+    program.write_text(f"#!/bin/sh\nprintf %s {shlex.quote(body)}\n")
+    monkeypatch.setenv("PACT_SOLVE_RS", str(program))
+    monkeypatch.setenv("PACT_SOLVE_RS_SHA256", bytes_sha256hex(program.read_bytes()))
+    run = adapter.subprocess.run
+
+    def inspect_seals(argv, **kwargs):
+        fd, = kwargs["pass_fds"]
+        assert argv == [f"/proc/self/fd/{fd}"]
+        required = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
+        assert fcntl.fcntl(fd, fcntl.F_GET_SEALS) & required == required
+        assert os.pread(fd, len(program.read_bytes()), 0) == program.read_bytes()
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(adapter.subprocess, "run", inspect_seals)
+    assert solve(problem).points[0].assignment == (("x", "A"),)

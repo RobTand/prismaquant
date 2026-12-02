@@ -1,0 +1,85 @@
+#![forbid(unsafe_code)]
+use serde_json::{Value, json};
+use std::io::{self, Read, Write};
+use std::process::{Command, Output, Stdio};
+
+fn run(mut input: impl Read) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pact-solve-rs"))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    io::copy(&mut input, &mut child.stdin.take().unwrap()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn request() -> Value {
+    let option = |name: &str, v: u32| json!({
+        "assignment":[["layer",name]], "amounts":[v,v,v], "phases":[v], "peaks":[0,0],
+        "needs":[], "entry":[0], "exit":[0]
+    });
+    json!({
+        "schema":"prismaquant.pact_solve.request.v1", "goal":"frontier",
+        "limits":{"max_states":10,"max_transitions":10,"max_dominance_checks":1,"use_lagrangian":false},
+        "caps":{"wire":10,"latency":10,"resident":[10],"placement":null},
+        "placement":{"fixed":[0],"charge_activation":true,"non_step_peak":null},
+        "blocks":[[option("A",0),option("B",1)]],
+        "edges":[{"phase":0,"left":{"stock":0},"right":{"block":0},"ticks":[[0,0,0]],"multiplicity":1}],
+        "families":[],"prices":[],"fixed_ids":[],"fixed":[0,0],"weights":[[1,1]],
+        "checkpoints":[[[],[0]]],"tuple_extensions":0,"baseline":null
+    })
+}
+
+fn response(req: &Value) -> Value {
+    let out = run(serde_json::to_vec(req).unwrap().as_slice());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn first_row_has_no_dominance_predecessor() {
+    let doc = response(&request());
+    assert_eq!(doc["status"], "complete");
+    assert_eq!(doc["counters"]["dominance_checks"], 1);
+    assert_eq!(doc["points"][0]["choices"], json!([0]));
+    assert_eq!(doc["points"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn fold_checks_dimensions_before_spending_a_transition() {
+    let mut req = request();
+    req["limits"]["max_transitions"] = json!(1);
+    let doc = response(&req);
+    assert_eq!(doc["status"], "search_limit");
+    assert_eq!(doc["points"], json!([]));
+    assert_eq!(doc["counters"]["transitions"], 0);
+    assert!(doc["first_refusal"].as_str().unwrap().contains("folding table"));
+}
+
+#[test]
+fn oversized_frame_returns_a_structured_error() {
+    let out = run(io::repeat(b' ').take(32 * 1024 * 1024 + 1));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["schema"], "prismaquant.pact_solve.error.v1");
+    assert_eq!(error["code"], "request_too_large");
+}
+
+#[test]
+fn named_objects_reject_positional_arrays() {
+    let shapes = [
+        ("", "schema goal limits caps placement blocks edges families prices fixed_ids fixed weights checkpoints tuple_extensions baseline"),
+        ("/limits", "max_states max_transitions max_dominance_checks use_lagrangian"),
+        ("/caps", "wire latency resident placement"),
+        ("/placement", "fixed charge_activation non_step_peak"),
+        ("/blocks/0/0", "assignment amounts phases peaks needs entry exit"),
+        ("/edges/0", "phase left right ticks multiplicity"),
+        ("/edges/0/left", "stock"),
+    ];
+    for (pointer, keys) in shapes {
+        let mut req = request();
+        let slot = req.pointer_mut(pointer).unwrap();
+        *slot = Value::Array(keys.split_whitespace().map(|key| slot[key].clone()).collect());
+        let out = run(serde_json::to_vec(&req).unwrap().as_slice());
+        assert_eq!(out.status.code(), Some(2), "accepted positional object at {pointer:?}");
+        assert!(out.stdout.is_empty());
+    }
+}
