@@ -35,7 +35,7 @@ def cli_inputs(case, *, spec=None, goal="optimum", objective="decode_ms", caps=W
     argv = ["--pact-goal", goal, "--pact-objective", objective,
             "--pact-wire-cap-bytes", str(caps.wire), "--pact-latency-cap-ms", str(caps.latency_ms),
             "--pact-max-states", str(limits.max_states), "--pact-max-transitions", str(limits.max_transitions),
-            "--pact-execution-mode", "eager"]
+            "--pact-max-dominance-checks", str(limits.max_dominance_checks), "--pact-execution-mode", "eager"]
     for key, name in FILE_FLAGS.items():
         argv.extend([f"--pact-{name}", str(files[key].path), f"--pact-{name}-sha256", files[key].sha256])
     for name in ("resident", "placement"):
@@ -90,7 +90,7 @@ def test_publishes_exact_points_and_residency_crossover(menu, objective, spec, c
 
 
 def test_cli_replays_any_published_point_and_refuses_tampering(menu, capsys):
-    doc, path, _, argv = run_cli(menu, goal="frontier")
+    doc, path, _, argv = run_cli(menu, goal="frontier", limits=Limits(max_dominance_checks=5000))
     first, point, *_ = doc["points"]
     output = menu.root / "recipe.json"
     own = ["--frontier", str(path), "--layer-config", str(output)]
@@ -114,6 +114,8 @@ def test_cli_replays_any_published_point_and_refuses_tampering(menu, capsys):
         assert err.value.code == 2 and not output.exists()
 
     refuses(by_id)
+    refuses([*by_id, "--", *argv, "--pact-max-dominance-checks", "4999"])
+    assert "frontier replay differs" in capsys.readouterr().err
     refuses([*by_id, "--frontier-sha256", "0" * 64, "--", *argv])
     assert "frontier SHA-256 mismatch" in capsys.readouterr().err
     refuses([*by_id, "--frontier-sha256", "A" * 64, "--", *argv])
@@ -189,6 +191,7 @@ def test_cli_refuses_missing_mixed_and_invalid_inputs(menu, capsys):
     for flag, bad in {"latency-cap-ms": ["nan", "inf", "-1/2", "1/0", "true", "1e-1000"], "wire-cap-bytes": ["-1", "1.5"],
                       "resident-cap-bytes": ["1,-3"], "placement-cap-bytes": ["1,"], "objective": ["fast"],
                       "execution-mode": ["graph"], "goal": ["best"], "max-states": ["0"], "max-transitions": ["-1"],
+                      "max-dominance-checks": ["0", "-1"],
                       "shape-table": ["old"], "regime": ["1"], "tensor-parallel": ["1"],
                       "baseline-assignment": ["old"], "baseline-sha256": ["a" * 64]}.items():
         for value in bad:
