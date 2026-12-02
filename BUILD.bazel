@@ -5054,6 +5054,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_v2_cli",
+    srcs = [
+        "prismaquant/pact_v2_cli.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/digests",
+        ":prismaquant/layer_config",
+        ":prismaquant/pact_exact_v2",
+        ":prismaquant/pact_v2_binder",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tests/test_d03_exact_rate",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tests/test_d03_exact_rate.py",

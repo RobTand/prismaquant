@@ -15,6 +15,7 @@ from pathlib import Path
 from prismaquant import format_registry as fr
 from prismaquant.layer_config import (
     LAYER_CONFIG_META_KEY,
+    assignment_standing,
     canonicalize_format,
     is_layer_config_meta_key,
     layer_config_metadata,
@@ -30,6 +31,23 @@ from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_UTF8_STRICT, text_sha256he
 
 def _load_json(path: str | Path):
     return json.loads(Path(path).read_text())
+
+
+def _read_cached_json(path: str | Path, cache: dict[str, object] | None):
+    key = str(path)
+    if cache is not None and key in cache:
+        return cache[key]
+    payload = _load_json(path)
+    if cache is not None:
+        cache[key] = payload
+    return payload
+
+
+def _refuse_proposal(payload) -> None:
+    for standing in assignment_standing(payload):
+        if ("schema" in standing or standing.get("selection_status") == "proposal"
+                or standing.get("research_only") is True or standing.get("certifies_placement") is False):
+            raise ValueError("proposal-only PACT frontiers require served validation before selection")
 
 
 def _saturation_pick(frontier: Sequence[Mapping], z: float) -> tuple[int, dict]:
@@ -83,6 +101,7 @@ def _destination_metadata_for_assignment(
     if not path.exists():
         return {}
     payload = _load_json(path)
+    _refuse_proposal(payload)
     metadata = layer_config_metadata(payload)
     from .lane_spec import layer_config_meta_prefixes
 
@@ -131,6 +150,7 @@ def _assignment_from_payload(
     *,
     where: str,
 ) -> dict[str, str]:
+    _refuse_proposal(payload)
     raw = payload.get("assignment") if isinstance(payload, Mapping) else None
     if raw is None and isinstance(payload, Mapping):
         raw = payload
@@ -425,7 +445,7 @@ def _row_metric(row: Mapping, metric: str) -> float | None:
     return None
 
 
-def _artifact_bytes_for_row(row: Mapping) -> int | None:
+def _artifact_bytes_for_row(row: Mapping, source) -> int | None:
     """Conservative whole-artifact selection bound, or None when unpriced.
 
     A raw safetensors tensor-span estimate is deliberately not accepted as a
@@ -433,28 +453,17 @@ def _artifact_bytes_for_row(row: Mapping) -> int | None:
     ``whole_artifact_upper_bound_bytes`` (tensor spans + operator reserve) and
     keep ``artifact_bytes`` only as a scope-stamped compatibility alias.
     """
-    direct = row.get("whole_artifact_upper_bound_bytes")
-    if direct is None and str(row.get("artifact_byte_scope", "")).startswith(
-        "selection_upper_bound_"
-    ):
-        direct = row.get("artifact_bytes")
-    if direct is not None:
-        return direct if type(direct) is int and direct >= 0 else None
-    path = row.get("path")
-    if not path:
-        return None
-    try:
-        payload = _load_json(path)
-    except Exception:
-        return None
-    value = None
-    if isinstance(payload, Mapping):
+    for payload in (row, source):
+        if not isinstance(payload, Mapping):
+            continue
         value = payload.get("whole_artifact_upper_bound_bytes")
         if value is None and str(payload.get("artifact_byte_scope", "")).startswith(
             "selection_upper_bound_"
         ):
             value = payload.get("artifact_bytes")
-    return value if type(value) is int and value >= 0 else None
+        if value is not None:
+            return value if type(value) is int and value >= 0 else None
+    return None
 
 
 def _row_surrogate(row: Mapping) -> dict:
@@ -477,13 +486,21 @@ def measured_rows(
     results: Sequence[Mapping],
     *,
     metric: str = "kl",
+    _source_cache: dict[str, object] | None = None,
 ) -> list[dict]:
     """Return finite measured KL/bpp rows sorted by bpp."""
+    _refuse_proposal(results)
     rows: list[dict] = []
     for row in results:
+        _refuse_proposal(row)
+        path = row.get("path")
+        try:
+            source = _read_cached_json(path, _source_cache) if path else None
+        except (OSError, ValueError, TypeError):
+            source = None
+        _refuse_proposal(source)
         kl = _row_metric(row, metric)
         bpp = row.get("bpp")
-        path = row.get("path")
         label = row.get("label")
         if kl is None or bpp is None or path is None:
             continue
@@ -504,7 +521,7 @@ def measured_rows(
             **_row_surrogate(row),
             # Conservative whole-artifact selection bound. Final exact
             # recursive bytes are enforced by the exporter.
-            "artifact_bytes": _artifact_bytes_for_row(row),
+            "artifact_bytes": _artifact_bytes_for_row(row, source),
             **({
                 "resolved_assignment_payload": dict(
                     row["resolved_assignment_payload"]
@@ -942,8 +959,9 @@ def select_frontier_point(
     tail_eta: float | str = 0.0,
     vetoed: list | None = None,
     budget_bytes: int | None = None,
+    _source_cache: dict[str, object] | None = None,
 ) -> tuple[dict, list[dict]]:
-    rows = measured_rows(results, metric=metric)
+    rows = measured_rows(results, metric=metric, _source_cache=_source_cache)
     if mode == "budget" and rows:
         rows = _budget_fitting_rows(rows, budget_bytes)
     frontier = _frontier_from_rows(
@@ -1115,6 +1133,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # This stage is pure JSON/frontier post-processing. GPU-or-bust applies to
     # tensor hot paths (probe, render, export, validation), not this selector.
     payload = _load_json(args.validation_json)
+    _refuse_proposal(payload)
     results = payload.get("results") if isinstance(payload, Mapping) else None
     if not isinstance(results, list):
         raise ValueError("--validation-json must contain a results list")
@@ -1130,6 +1149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError:
             parser.error(
                 f"--tail-eta must be a number or 'auto', got {args.tail_eta!r}")
+    source_cache: dict[str, object] = {}
     vetoed_rows: list[dict] = []
     selected, frontier = select_frontier_point(
         results,
@@ -1145,6 +1165,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tail_eta=tail_eta_arg,
         vetoed=vetoed_rows,
         budget_bytes=requested_budget_bytes,
+        _source_cache=source_cache,
     )
     saturation = None
     if args.mode == "saturation":
@@ -1164,7 +1185,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         kl_noise_floor=args.kl_noise_floor,
     )
     knee_cmp = kneedle_comparison(frontier)
-    diagnostic_rows = measured_rows(results, metric=args.metric)
+    diagnostic_rows = measured_rows(
+        results, metric=args.metric, _source_cache=source_cache,
+    )
     loo = (
         leave_one_out_kneedle_diagnostic(
             frontier,
@@ -1230,7 +1253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
     else:
         # Historical validation rows predate the persisted base+candidate merge.
-        selected_payload = _load_json(selected["path"])
+        selected_payload = _read_cached_json(selected["path"], source_cache)
         assignment = _assignment_from_payload(
             selected_payload, where=str(selected["path"]),
         )

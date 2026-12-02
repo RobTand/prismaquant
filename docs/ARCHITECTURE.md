@@ -25254,9 +25254,8 @@ CPU controls: `tests/test_pact_constrained.py`, the existing PACT replay tests
 and `tests/test_allocator_runtime_frontier.py`.
 
 **PACT v2 integer solver (PQ #5514).** `prismaquant/pact_exact_v2.py` accepts
-a priced execution plan in physical block order. The existing v1 CLI and replay
-use `allocator_solver.solve_runtime_frontier`. V2 currently has a Python entry
-point. Its caller binds one whole-block menu, the directed edges of each phase
+a priced execution plan in physical block order. The v2 caller binds one
+whole-block menu, the directed edges of each phase
 and a checkpoint price for each reachable active family set.
 
 `price_assignment` walks the original signed prices. It charges each module's
@@ -25316,7 +25315,31 @@ The binder counts them once across all phases and blocks.
 `workload_sha256` hashes the canonical JSON of the published workload.
 `workload_file_sha256` hashes the original file bytes and is null for an inline workload.
 Replay checks the frontier file digest and solves again from those inputs under the original caps and limits.
-The caller can replay any published point by ID. Measured KL and whole-artifact byte admission remain with `select_validated_frontier`.
+The caller can replay any published point by ID.
+
+`python -m prismaquant.pact_v2_cli --output frontier.json` runs the standalone PACT v2 solver.
+Supply four JSON paths with `--pact-commingling-receipt`, `--pact-physical-schedule`, `--pact-expected-scope`, and `--pact-workload`.
+Each path requires its matching `-sha256` argument.
+`--pact-objective` selects `decode_ms`, `prefill_ms`, or `workload_ms`.
+`--pact-latency-cap-ms` accepts exact decimal or fractional milliseconds. Decimal caps have adjusted exponents from -18 to 18.
+`--pact-wire-cap-bytes` uses the schedule's declared byte scope. Optional resident and placement caps take comma-separated bytes in rank order.
+The default goal, `optimum`, returns the minimum-loss point within the caps. `--pact-goal frontier` returns all nondominated points.
+
+The command writes the binder's canonical v2 JSON atomically.
+A complete search writes one `prismaquant.pact_v2_assignment.v1` research sidecar per point. Each filename contains the digest of its sidecar bytes.
+`--assignments-dir` defaults to `<output>.assignments`.
+For `coverage_error`, `infeasible`, or `search_limit`, the command writes the diagnostic frontier, publishes zero sidecars, and exits with status 2.
+
+`python -m prismaquant.pact_v2_cli replay --frontier frontier.json --layer-config proposal.json -- <original solve inputs>`
+checks the file bytes and repeats the solve. Supply `--frontier-sha256` to check an independent digest.
+By default, replay expects the digest of the frontier's canonical JSON bytes.
+Use `--point-id` or `--assignment-sha256` to select one point. An optimum replay defaults to its selected point.
+Replay writes a new research-only layer config. It refuses an existing file or symlink.
+
+`validate_assignments_kl` records source standing in the resolved assignment when it records KL.
+`select_validated_frontier` refuses both v2 proposals and v1 research-only replays. It checks stored standing and any available source or destination config.
+Stored standing preserves this refusal after the source file is removed.
+The existing commands in `allocator.py` and `prefill_frontier.py` keep their legacy defaults. The shape-table path uses the v1 hull by default.
 
 On 2026-12-01, the GLM-5.3 additive probe supplied 132 units and 544 options.
 Its SHA-256 was `099795071f0994e54924fdce8c43c1230ad59c5c96ff8ed30e25206b261e4e95`.
