@@ -7154,11 +7154,10 @@ four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
   instead grew the mimalloc footprint by about one window per window. The
   sealed memfd returned exactly what it held on every drop (0.938 GiB per
   probe window, no growth over 4 windows).
-  `tests/test_io_engine_sealed_memory.py` holds the row to it: freeing
-  read-ahead renders, by reclaim or by a consumer's release, must drop the
-  guard's committed reading by their files' pages, to within the kernel's
-  per-CPU accounting batch. *A reclaim frees only what the allocator gives
-  back; measure the drop, not the `del`.*
+  `tests/test_io_engine_sealed_memory.py` checks which sealed mappings
+  remain after reclaim, take, consumer release, and close.
+  `tests/test_committed_memory_1157.py` checks the guard's shared-memory
+  accounting separately.
 - **Reclaim.** Renders read ahead belong to the stream, not to the PWC, until
   their window takes them. `ReadStream.reclaim` (`:908`) drops the
   farthest-ahead ones first.
