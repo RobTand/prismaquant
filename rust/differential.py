@@ -93,7 +93,15 @@ def main():
     for seed in range(96):
         problem = fuzz(560900 + seed)
     request, _ = wire._wire(problem, "optimum", exact.Limits(), None)
-    for malformed in (request | {"schema": "unknown"}, request | {"extra": False}, request | {"weights": [[1, 0]]}):
+    spent = 2**200
+    small = cases.plan([cases.option("x", "A")])
+    for room in (0, 1):
+        result = compare(exact.PactV2Problem(replace(small, tuple_extensions=spent), cases.WIDE, 1, 1),
+                         goal="optimum", limits=exact.Limits(spent, spent+room, True, spent))
+        assert result.status == ("complete" if room else "search_limit") and result.tuple_extensions == spent
+    for malformed in (request | {"schema": "unknown"}, request | {"extra": False}, request | {"weights": [[1, 0]]},
+                      request | {"tuple_extensions": {"$serde_json::private::Number": "1"}},
+                      {k:v for k,v in request.items() if k != "baseline"}):
         proc = subprocess.run([binary], input=json.dumps(malformed), text=True, capture_output=True)
         assert proc.returncode == 2 and proc.stdout == "" and proc.stderr
     # The existing oracle tests retain their implementation-specific counter assertions.

@@ -107,9 +107,8 @@ fn search(req: &Request, b: &mut Budget) -> Result<Vec<Point>> {
             } else {
                 (1..f.offset.len()).collect()
             };
-            let rows = skyline(rows, axes, b, i)?;
+            let rows = skyline(rows, axes, b, i,Some(kept))?;
             kept += rows.len();
-            b.retain(kept.min(req.limits.max_states.saturating_add(1)), i)?;
             front.insert(key, rows);
         }
         skyline_time += t.elapsed();
@@ -145,7 +144,7 @@ fn search(req: &Request, b: &mut Budget) -> Result<Vec<Point>> {
                 axes.push(j + ranks);
             }
         }
-        skyline(terminal, axes, b, n)?
+        skyline(terminal, axes, b, n,None)?
     };
     let mut points = Vec::new();
     for r in winners {
@@ -168,15 +167,10 @@ fn search(req: &Request, b: &mut Budget) -> Result<Vec<Point>> {
     Ok(points)
 }
 fn run() -> Result<()> {
+    ensure!(std::env::args_os().len()==1,"expected one JSON request on stdin");
     let req: Request = serde_json::from_reader(io::stdin().lock())?;
     req.validate()?;
-    let mut budget = Budget {
-        limits: &req.limits,
-        stats: Counters {
-            tuple_extensions: req.tuple_extensions,
-            ..Default::default()
-        },
-    };
+    let mut budget = Budget::new(&req.limits,req.tuple_extensions.clone());
     let (status, first_refusal, points) = match search(&req, &mut budget) {
         Ok(p) => (
             if p.is_empty() {

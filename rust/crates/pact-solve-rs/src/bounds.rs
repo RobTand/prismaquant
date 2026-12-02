@@ -476,7 +476,9 @@ impl<'a> Bounds<'a> {
                 let vector = f.price(&chosen).vector;
                 let previous = self.incumbent.clone();
                 self.admit(&vector);
-                if self.incumbent != previous { best_seed = Some(chosen.clone()); }
+                if self.incumbent != previous {
+                    best_seed = Some(chosen.clone());
+                }
                 if step == 2 * f.menus.len() {
                     break;
                 }
@@ -517,7 +519,9 @@ impl<'a> Bounds<'a> {
                 }
             }
         }
-        if lp.active.len() >= 2 && let Some(chosen) = best_seed {
+        if f.menus.len() > 1 && lp.active.len() >= 2
+            && let Some(chosen) = best_seed
+        {
             self.repair_pairs(chosen);
         }
     }
@@ -526,38 +530,64 @@ impl<'a> Bounds<'a> {
     // Only a feasible signed reprice can lower the incumbent used by the proof.
     fn repair_pairs(&mut self, mut chosen: Vec<usize>) {
         let f = self.fold;
+        let mut probes_left=1_000_000usize;
         for _ in 0..f.menus.len() {
             let vector = f.price(&chosen).vector;
-            if self.incumbent.as_ref() != Some(&vector[0]) { break; }
+            if self.incumbent.as_ref() != Some(&vector[0]) {
+                break;
+            }
             let gaps = f.gaps(&vector);
             let mut moves = Vec::new();
-            for (i,(m,&a)) in f.menus.iter().zip(&chosen).enumerate() {
-                for (k,o) in m.iter().enumerate().filter(|(k,_)|*k!=a) {
-                    moves.push((&o.sums[0]-&m[a].sums[0],i,k,
-                        self.axes.iter().map(|&j|&o.sums[j]-&m[a].sums[j]).collect::<Values>()));
+            for (i, (m, &a)) in f.menus.iter().zip(&chosen).enumerate() {
+                for (k, o) in m.iter().enumerate().filter(|(k, _)| *k != a) {
+                    moves.push((
+                        &o.sums[0] - &m[a].sums[0],
+                        i,
+                        k,
+                        self.axes
+                            .iter()
+                            .map(|&j| &o.sums[j] - &m[a].sums[j])
+                            .collect::<Values>(),
+                    ));
                 }
             }
             moves.sort_unstable();
             let mut best = ZERO;
             let mut pair = None;
-            for (j,(loss,i,k,delta)) in moves.iter().enumerate() {
-                if loss >= &ZERO { break; }
-                for (other,block,option,change) in &moves[j+1..] {
-                    let cost = loss+other;
-                    if cost >= best { break; }
-                    if i!=block && gaps.iter().zip(delta).zip(change).all(|((g,d),c)|&(g+d)+c<=ZERO) {
-                        best=cost;
-                        pair=Some((*i,*k,*block,*option));
+            'pairs: for (j, (loss, i, k, delta)) in moves.iter().enumerate() {
+                if loss >= &ZERO {
+                    break;
+                }
+                for (other, block, option, change) in &moves[j + 1..] {
+                    if probes_left==0 {break 'pairs;}
+                    probes_left-=1;
+                    let cost = loss + other;
+                    if cost >= best {
+                        break;
+                    }
+                    if i != block
+                        && gaps
+                            .iter()
+                            .zip(delta)
+                            .zip(change)
+                            .all(|((g, d), c)| &(g + d) + c <= ZERO)
+                    {
+                        best = cost;
+                        pair = Some((*i, *k, *block, *option));
                     }
                 }
             }
-            let Some((i,k,j,a))=pair else { break; };
-            chosen[i]=k;
-            chosen[j]=a;
+            let Some((i, k, j, a)) = pair else {
+                break;
+            };
+            chosen[i] = k;
+            chosen[j] = a;
             let verified = f.price(&chosen).vector;
-            let previous=self.incumbent.clone();
+            let previous = self.incumbent.clone();
             self.admit(&verified);
-            if self.incumbent==previous { break; }
+            if self.incumbent == previous {
+                break;
+            }
         }
     }
     pub fn active(&self, mut upper: Values, ids: &Mask, i: usize) -> Vec<usize> {

@@ -39,7 +39,7 @@ def _wire(problem, goal, limits, baseline):
 
     rule = plan.placement
     request = dict(schema=REQUEST, goal=goal, caps=asdict(problem.caps),
-                   limits={k: min(v, sys.maxsize) if type(v) is int else v for k, v in vars(limits).items()},
+                   limits=asdict(limits),
                    tuple_extensions=plan.tuple_extensions, blocks=[[option(o) for o in menu] for menu in plan.blocks],
                    families=[k[2] for k in ids if k[0] == "family"], prices=[(w, *r) for w, r in map(plan.first_use.__getitem__, ids)],
                    fixed_ids=names(plan.fixed_ids), fixed=(plan.fixed_wire, *plan.fixed_resident),

@@ -59,129 +59,75 @@ impl Prefix {
         }
     }
 }
-// Store compressed integer coordinates and minima in contiguous buffers per Fenwick node.
-fn prefix_sweep(
-    rows: &[Row],
-    axes: &[usize],
-    budget: &mut Budget,
-    depth: usize,
-) -> Result<Vec<bool>> {
-    let ranks: Vec<Vec<_>> = axes
-        .iter()
-        .map(|&j| {
-            let sorted = compress(rows, j);
-            rows.iter()
-                .map(|r| sorted.binary_search(&r.coord(j)).unwrap() + 1)
-                .collect()
-        })
-        .collect();
-    let (y, z) = (&ranks[axes.len() - 2], &ranks[axes.len() - 1]);
-    let x = if axes.len() == 3 {
-        &ranks[0]
-    } else {
-        &vec![1; rows.len()]
-    };
-    let nx = *x.iter().max().unwrap();
-    let mut keys = vec![Vec::new(); nx + 1];
-    for (&mut_x, &v) in x.iter().zip(y) {
-        let mut j = mut_x;
-        while j <= nx {
-            keys[j].push(v);
-            j += lowbit(j);
-        }
-    }
-    let mut tree: Vec<_> = keys.into_iter().map(Prefix::new).collect();
-    let mut keep = Vec::with_capacity(rows.len());
-    for ((&x, &y), &z) in x.iter().zip(y).zip(z) {
-        if axes.len() == 3 {
-            budget.compare(depth)?;
-        }
-        let mut j = x;
-        let mut dominated = false;
-        while j > 0 {
-            if tree[j].admits(y, z) {
-                dominated = true;
-                break;
-            }
-            j -= lowbit(j);
-        }
-        keep.push(!dominated);
-        if !dominated {
-            j = x;
-            while j <= nx {
-                tree[j].insert(y, z);
-                j += lowbit(j);
-            }
-        }
-    }
-    Ok(keep)
+// Compress before the sweep so each Fenwick node stores only reachable coordinates.
+struct Grid {
+    coordinates:Vec<[usize;3]>, tree:Vec<Prefix>,
 }
-pub fn skyline(
-    mut rows: Vec<Row>,
-    mut axes: Vec<usize>,
-    budget: &mut Budget,
-    depth: usize,
-) -> Result<Vec<Row>> {
+impl Grid {
+    fn new(rows:&[Row], axes:&[usize])->Self {
+        let mut coordinates=vec![[1;3];rows.len()];
+        for (column,&j) in (3-axes.len()..3).zip(axes) {
+            let sorted=compress(rows,j);
+            for (r,c) in rows.iter().zip(&mut coordinates){c[column]=sorted.binary_search(&r.coord(j)).unwrap()+1;}
+        }
+        let nx=coordinates.iter().map(|c|c[0]).max().unwrap();
+        let mut keys=vec![Vec::new();nx+1];
+        for &[mut x,y,_] in &coordinates {while x<=nx {keys[x].push(y);x+=lowbit(x);}}
+        Self{coordinates,tree:keys.into_iter().map(Prefix::new).collect()}
+    }
+    fn dominated(&mut self,i:usize)->bool {
+        let [x,y,z]=self.coordinates[i];
+        let mut j=x;
+        while j>0 {if self.tree[j].admits(y,z){return true;}j-=lowbit(j);}
+        j=x;
+        while j<self.tree.len(){self.tree[j].insert(y,z);j+=lowbit(j);}
+        false
+    }
+}
+pub fn skyline(mut rows:Vec<Row>,mut axes:Vec<usize>,budget:&mut Budget,depth:usize,prior:Option<usize>)->Result<Vec<Row>>{
     rows.sort_unstable();
-    if rows.len() < 2 {
-        return Ok(rows);
-    }
-    let first = &rows[0];
-    axes.extend(first.sums.len()..first.sums.len() + first.peaks.len());
-    axes.retain(|&j| rows.iter().any(|r| r.coord(j) != first.coord(j)));
-    match axes.as_slice() {
-        [] => {
-            rows.truncate(1);
-        }
-        [j] => {
-            let mut best = None;
-            rows.retain(|r| {
-                let v = r.coord(*j);
-                if best.as_ref().is_none_or(|b| v < b) {
-                    best = Some(v.clone());
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        [_, _] | [_, _, _] => {
-            let mut keep = prefix_sweep(&rows, &axes, budget, depth)?.into_iter();
-            rows.retain(|_| keep.next().unwrap());
-        }
-        _ => {
-            let mut kept: Vec<Row> = Vec::new();
-            'candidate: for row in rows {
-                for old in &kept {
-                    budget.compare(depth)?;
-                    if axes.iter().all(|&j| old.coord(j) <= row.coord(j)) {
-                        continue 'candidate;
-                    }
-                }
-                kept.push(row);
+    let Some(first)=rows.first() else {return Ok(rows)};
+    axes.extend(first.sums.len()..first.sums.len()+first.peaks.len());
+    axes.retain(|&j|rows.iter().any(|r|r.coord(j)!=first.coord(j)));
+    let mut grid=(2..=3).contains(&axes.len()).then(||Grid::new(&rows,&axes));
+    let mut kept:Vec<Row>=Vec::new();
+    for (i,row) in rows.into_iter().enumerate(){
+        let dominated=match axes.as_slice(){
+            []=>!kept.is_empty(),
+            [j]=>kept.last().is_some_and(|p|p.coord(*j)<=row.coord(*j)),
+            [_,_]|[_,_,_]=>{
+                if axes.len()==3{budget.compare(depth)?;}
+                grid.as_mut().unwrap().dominated(i)
             }
-            return Ok(kept);
+            _=>{
+                let mut found=false;
+                for old in &kept{
+                    budget.compare(depth)?;
+                    if axes.iter().all(|&j|old.coord(j)<=row.coord(j)){found=true;break;}
+                }
+                found
+            }
+        };
+        if !dominated {
+            if let Some(base)=prior {budget.retain(base+kept.len()+1,depth)?;}
+            kept.push(row);
         }
     }
-    Ok(rows)
+    Ok(kept)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Counters, Limits};
+    use crate::model::Limits;
     #[test]
     fn inclusive_prefix_keeps_crossing_points_and_first_witness() {
         let limits = Limits {
             max_states: 10,
-            max_transitions: 100,
+            max_transitions: Z::Small(100),
             max_dominance_checks: 8,
             use_lagrangian: false,
         };
-        let mut budget = Budget {
-            limits: &limits,
-            stats: Counters::default(),
-        };
+        let mut budget = Budget::new(&limits,Z::Small(0));
         let rows = [
             [0, 3, 0, 2],
             [0, 0, 3, 1],
@@ -197,7 +143,7 @@ mod tests {
             peaks: Values::new(),
         })
         .collect();
-        let codes: Vec<_> = skyline(rows, vec![1, 2, 3], &mut budget, 0)
+        let codes: Vec<_> = skyline(rows, vec![1, 2, 3], &mut budget, 0,Some(0))
             .unwrap()
             .into_iter()
             .map(|r| r.code)

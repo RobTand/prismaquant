@@ -37,8 +37,10 @@ pub enum Goal {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
+    #[serde(deserialize_with="crate::integer::positive_size")]
     pub max_states: usize,
-    pub max_transitions: usize,
+    pub max_transitions: Z,
+    #[serde(deserialize_with="crate::integer::positive_size")]
     pub max_dominance_checks: usize,
     pub use_lagrangian: bool,
 }
@@ -49,18 +51,22 @@ pub struct Counters {
     pub peak_states: usize,
     pub dominance_checks: usize,
     pub pruned_by_bound: usize,
-    pub tuple_extensions: usize,
+    pub tuple_extensions: Z,
 }
 pub struct Budget<'a> {
     pub limits: &'a Limits,
     pub stats: Counters,
+    remaining: usize,
 }
-impl Budget<'_> {
+impl<'a> Budget<'a> {
+    pub fn new(limits:&'a Limits, spent:Z) -> Self {
+        let remaining=(&limits.max_transitions-&spent).max(ZERO).big().to_usize().unwrap_or(usize::MAX);
+        Self {limits, remaining, stats:Counters{tuple_extensions:spent,..Default::default()}}
+    }
     pub fn extend(&mut self, i: usize, coverage: bool) -> Result<()> {
         let s = &mut self.stats;
         ensure!(
-            s.transitions + s.coverage_transitions + s.tuple_extensions
-                < self.limits.max_transitions,
+            s.transitions + s.coverage_transitions < self.remaining,
             "max_transitions at block {i}"
         );
         if coverage {
@@ -125,7 +131,9 @@ impl Edge {
 pub struct Caps {
     pub wire: Z,
     pub latency: Z,
+    #[serde(deserialize_with="Option::deserialize")]
     pub resident: Option<Values>,
+    #[serde(deserialize_with="Option::deserialize")]
     pub placement: Option<Values>,
 }
 #[derive(Deserialize)]
@@ -133,6 +141,7 @@ pub struct Caps {
 pub struct Placement {
     pub fixed: Values,
     pub charge_activation: bool,
+    #[serde(deserialize_with="Option::deserialize")]
     pub non_step_peak: Option<Values>,
 }
 impl Placement {
@@ -167,7 +176,8 @@ pub struct Request {
     fixed: Values,
     weights: Vec<(Z, Z)>,
     checkpoints: Vec<(Vec<usize>, Values)>,
-    pub tuple_extensions: usize,
+    pub tuple_extensions: Z,
+    #[serde(deserialize_with="Option::deserialize")]
     pub baseline: Option<Vec<usize>>,
 }
 impl Request {
@@ -183,7 +193,7 @@ impl Request {
             "invalid plan dimensions"
         );
         ensure!(
-            self.limits.max_transitions > 0
+            self.limits.max_transitions > ZERO && self.tuple_extensions >= ZERO
                 && self.limits.max_states > 0
                 && self.limits.max_dominance_checks > 0,
             "invalid limits"
@@ -192,6 +202,7 @@ impl Request {
             self.weights.iter().all(|(n, d)| n > &ZERO && d > &ZERO),
             "invalid phase weights"
         );
+        ensure!(self.families.iter().all(|s|!s.is_empty()) && self.families.windows(2).all(|w|w[0]<w[1]),"invalid family names");
         let valid_ticks = |ts: &[Z]| {
             ts.len() == p
                 && ts
@@ -253,6 +264,7 @@ impl Request {
                         .iter()
                         .map(|(k, _)| k)
                         .eq(names.iter().copied())
+                        && o.assignment.iter().all(|(name,format)|!name.is_empty() && !format.is_empty())
                         && assigned.insert(&o.assignment),
                     "invalid assignment"
                 );
@@ -419,7 +431,7 @@ impl<'a> Fold<'a> {
         offset[2] = req.weighted(&phase_floor);
         let mut formats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let fixed = mask(&req.fixed_ids);
-        
+
         let mut seen = Mask::zero();
         let mut shared = fixed.clone();
         for menu in &req.blocks {

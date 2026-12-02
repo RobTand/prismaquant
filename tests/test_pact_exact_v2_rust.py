@@ -1,6 +1,7 @@
 """Check the Rust process boundary on the pure-Python test lane."""
 from dataclasses import replace
 import json
+import shlex
 import sys
 
 import pytest
@@ -8,6 +9,8 @@ import pytest
 from prismaquant import pact_solve_rs as adapter
 from prismaquant.digests import bytes_sha256hex
 from prismaquant.pact_exact_v2 import Caps, Limits, PactV2Problem, solve_pact_v2
+from tests.pact_v2_fixtures import historical_frontier_inputs
+from prismaquant.pact_v2_binder import solve_and_publish_v2
 from tests.test_pact_exact_v2 import option, plan
 
 
@@ -32,14 +35,13 @@ def solve(problem):
 
 def test_binary_pin_and_wire_round_trip(tmp_path, monkeypatch, problem):
     program = tmp_path / "pact-solve-rs"
-    body = f"""#!{sys.executable}
-import json, sys
+    body = f"""import json, sys
 req = json.load(sys.stdin)
 assert req["schema"] == "prismaquant.pact_solve.request.v1"
 assert req["blocks"][0][0]["amounts"] == [-2**170, 2**170, 0]
 print({json.dumps(reply(problem))!r})
 """
-    program.write_text(body)
+    program.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(body)}\n")
     monkeypatch.setenv("PACT_SOLVE_RS", str(program))
     monkeypatch.delenv("PACT_SOLVE_RS_SHA256", raising=False)
     with pytest.raises(ValueError, match="trusted binary"):
@@ -81,8 +83,27 @@ def test_refuses_exact_price_above_cap(monkeypatch, problem):
 @pytest.mark.parametrize("raw", ['{"schema":0,"schema":1}', '{"a":NaN}', 'false false'])
 def test_rejects_ambiguous_stdout(tmp_path, monkeypatch, problem, raw):
     program = tmp_path / "solver"
-    program.write_text(f"#!{sys.executable}\nprint({raw!r})\n")
+    program.write_text(f"#!/bin/sh\nprintf %s {shlex.quote(raw)}\n")
     monkeypatch.setenv("PACT_SOLVE_RS", str(program))
     monkeypatch.setenv("PACT_SOLVE_RS_SHA256", bytes_sha256hex(program.read_bytes()))
     with pytest.raises(ValueError):
         solve(problem)
+
+def test_publication_replays_every_native_point_from_the_pins(tmp_path, monkeypatch):
+    args = historical_frontier_inputs(tmp_path)
+    calls = []
+
+    def change_frontier(request):
+        # Both assignments have valid signed prices. The second solve omits the non-first witness.
+        calls.append(request)
+        choices = [0, 1] if len(calls) == 1 else [0]
+        points = [dict(choices=[i], vector=[i, 1-i, 0, 0, 0], peaks=[0, 0], phases=[0], identities=[0])
+                  for i in choices]
+        return dict(schema=adapter.RESULT, status="complete", first_refusal=None, points=points,
+                    counters=dict(transitions=2, coverage_transitions=0, tuple_extensions=0,
+                                  peak_states=2, dominance_checks=0, pruned_by_bound=0))
+
+    monkeypatch.setattr(adapter, "_exchange", change_frontier)
+    with pytest.raises(ValueError, match="frontier replay differs"):
+        solve_and_publish_v2(**args, backend="rust")
+    assert len(calls) == 2 and calls[0] == calls[1]
