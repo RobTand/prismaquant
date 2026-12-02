@@ -1490,25 +1490,6 @@ class RowTermAttestation:
         return [self.platform, self.activation_contract, self.generated.image,
                 self.backend, self.op, self.kernel_build, [vector.as_row() for vector in self.vectors]]
 
-    def verify(self, contract_sha256: str) -> dict:
-        try:
-            verify_row_terms(self.activation_contract, self.vectors)
-        except ValueError as exc:
-            raise TesseraContractError(str(exc)) from exc
-        return {
-            "schema": "prismaquant.activation_quantizer_attestation.v1",
-            "activation_contract": self.activation_contract,
-            "platform": self.platform,
-            "op": self.op,
-            "kernel_build": self.kernel_build,
-            "backend": self.backend,
-            "vectors": len(self.vectors),
-            "contract_sha256": contract_sha256,
-            "generated": self.generated.as_stamp(),
-            "oracle": "prismaquant.tessera_activation_attestation",
-            "attests": ["row_terms_v1"],
-        }
-
 
 ActivationAttestations = Mapping[str, Mapping[str, Mapping[
     str, ActivationQuantizerAttestation | RowTermAttestation]]]
@@ -1709,8 +1690,6 @@ def _parse_activation_generated(entry: Any, where: str, *, arch_field: str | Non
     fields = _ACTIVATION_GENERATED_MEMBERS
     if arch_field == "gcn_arch":
         fields = tuple("gcn_arch" if field == "compute_capability" else field for field in fields)
-    if arch_field is not None and entry.keys() != set(fields):
-        raise TesseraContractError(f"{where} must contain the generation fields for its backend")
     _admit(entry, where, required=fields)
     for field in fields:
         value = entry[field]
@@ -2036,7 +2015,23 @@ def require_activation_quantizer_attested(
         if not kernel_build:
             raise TesseraContractError("a row_terms_v1 attestation requires the executing kernel_build")
         if kernel_build == row.kernel_build:
-            return row.verify(sha)
+            try:
+                verify_row_terms(row.activation_contract, row.vectors)
+            except ValueError as exc:
+                raise TesseraContractError(str(exc)) from exc
+            return {
+                "schema": "prismaquant.activation_quantizer_attestation.v1",
+                "activation_contract": row.activation_contract,
+                "platform": row.platform,
+                "op": row.op,
+                "kernel_build": kernel_build,
+                "backend": row.backend,
+                "vectors": len(row.vectors),
+                "contract_sha256": sha,
+                "generated": row.generated.as_stamp(),
+                "oracle": "prismaquant.tessera_activation_attestation",
+                "attests": ["row_terms_v1"],
+            }
     elif kernel_build is None:
         return _verify_static_activation_quantizer(row, sha)
     raise TesseraContractError(

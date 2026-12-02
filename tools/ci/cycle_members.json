@@ -3043,6 +3043,7 @@
     "//tests:test_tessera_lane_v8_lib",
     "//tests:test_tessera_lane_v9_lib",
     "//tests:test_tessera_legacy_scope_lib",
+    "//tests:test_tessera_legal_domain_lib",
     "//tests:test_tessera_menu_context_lib",
     "//tests:test_tessera_menu_lib",
     "//tests:test_tessera_menu_real_table_lib",

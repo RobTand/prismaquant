@@ -147,6 +147,13 @@ def test_row_terms_requires_the_executing_kernel_build(payload, scope):
             table=_contract(payload).activation_quantizers, **scope)
 
 
+def test_row_term_receipt_has_no_unchecked_verification_method(payload):
+    row = _contract(payload).activation_quantizers[PLATFORM][runtime.activation_image_key(IMAGE)][FP8]
+    assert row.kernel_build == BUILDS[FP8]
+    assert not hasattr(row, "verify")
+    assert _verify(payload, FP8)["kernel_build"] == BUILDS[FP8]
+
+
 def test_v2_refuses_static_probes_under_a_two_term_label(payload):
     block = payload["activation_quantizers"]
     block["schema"] = "tessera.activation-quantizer.v2"
@@ -379,3 +386,8 @@ def test_legacy_contracts_accept_v2_without_activation_axes(payload, version):
     assert contract.activation_operators == {}
     assert [cell.id for cell in contract.cells] == original_ids
     assert all(cell.graph_mode == "none" for cell in contract.cells)
+    table = _lanes(payload)
+    family = "TESSERA_E2M1_K2"
+    assert table.platform_executes(family, "gfx1151") is None
+    assert table.platform_executes(family, "gfx1151", activation_contract=STATIC) is None
+    assert table.platform_executes(family, "gfx1151", activation_contract=NVFP4) == "unstated"

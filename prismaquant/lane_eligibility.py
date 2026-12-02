@@ -2601,7 +2601,8 @@ class EligibilityTable:
         if entry is None:
             return PLATFORM_EXECUTES_UNSTATED
         legacy = entry.executes.get(family, PLATFORM_EXECUTES_UNSTATED)
-        if activation_contract is None or activation_contract == legacy:
+        default = legacy if legacy is not None else _FAMILY_ACTIVATIONS.get(family, (None,))[0]
+        if activation_contract is None or activation_contract == default:
             return legacy
         if family not in entry.activation_contracts:
             return PLATFORM_EXECUTES_UNSTATED
