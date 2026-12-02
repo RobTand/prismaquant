@@ -16,12 +16,12 @@ from prismaquant.pact_v2_binder import (
     OperatorUse, PhysicalSchedule, PinnedFile, WorkloadCaps, decode_workload, replay_pareto_v2, solve_and_publish_v2,
 )
 from prismaquant.pact_v2_schedule_builder import (
-    BlockTopology, EdgeTopology, assemble_commingling_receipt, build_physical_schedule,
+    BlockTopology, EdgeTopology, ModelTopology, assemble_commingling_receipt, build_physical_schedule,
     build_sequential_topology, write_physical_schedule,
 )
 from tests.pact_v2_fixtures import BF, D, FP4, FP8, PHASES, op_row, pin, receipt_fixture
 
-A, B = BF + "_R1024", FP4 + "_R896"
+A, B, C = BF + "_R1024", FP4 + "_R896", BF + "_R832"
 CANDIDATES = (("a", A), ("b", B))
 FIXED_FRAME = ("adapter", A)
 
@@ -31,7 +31,7 @@ def observation(mean, **changes):
                 evidence="trials", aa_evidence="trials") | changes
 
 
-def case(root, *, hybrid=False, ranks=1):
+def case(root, *, hybrid=False, ranks=1, block_menus=None, candidate_formats=CANDIDATES):
     def block(layer, suffix, *members):
         return BlockTopology(layer, suffix, f"{layer}.{suffix}", members, "input", suffix)
 
@@ -45,6 +45,13 @@ def case(root, *, hybrid=False, ranks=1):
         a_members = {"q0", "k0"}
     topology = build_sequential_topology(layers, lambda l, r: f"{l.group_name}/{r.group_name}",
                                          fixed_wire=5, fixed_resident=(13,) * ranks, fixed_wire_manifest={"adapter": A})
+    if block_menus is not None:
+        topology = replace(topology, blocks=tuple(replace(b, candidate_formats=menu)
+                                                  for b, menu in zip(topology.blocks, block_menus, strict=True)))
+
+    def candidates(block):
+        return candidate_formats if block.candidate_formats is None else block.candidate_formats
+
     template = receipt_fixture(root, ranks=ranks)
     scope, evidence = template["scope"], template["evidence"]
     scope["operators"]["output"] = op_row("stock", "lm_head", ("logits",), (1024,))
@@ -57,11 +64,11 @@ def case(root, *, hybrid=False, ranks=1):
         shared[rank].append(dict(module="adapter", operator=fixed, tensor="table"))
         for group in topology.blocks:
             for reader in group.readers:
-                for tag, fmt in CANDIDATES:
+                for tag, fmt in candidates(group):
                     key = f"{tag}/{reader.operator}" if rank == 0 else f"{rank}/{tag}/{reader.operator}"
                     roles = tuple(f"role{i}" for i in range(len(reader.members)))
-                    family, rung = ((BF, 1024) if fmt == A else (FP4, 896))
-                    op = op_row(family, reader.module, roles, (rung,)*len(roles), rank=rank)
+                    family, rung = fmt.rsplit("_R", 1)
+                    op = op_row(family, reader.module, roles, (int(rung),)*len(roles), rank=rank)
                     structure = "routed_moe" if reader.module == "1.bank" else "dense"
                     scope["operators"].setdefault(key, op | dict(modules=[], structure=structure))["modules"].append(reader.module)
                     for member in reader.members:
@@ -89,7 +96,7 @@ def case(root, *, hybrid=False, ranks=1):
                 fit["held_out"] = dict(mean_ms=0, ci95_ms=["-0.01", "0.01"], matched_aa_q95_ms="0.01")
             checkpoints.append(dict(phase=p, active_set=families, observation=fit))
         if hybrid:
-            for rank, (tag, _) in product(range(ranks), CANDIDATES):
+            for rank, (tag, _) in product(range(ranks), candidates(topology.blocks[-1])):
                 prefix = f"{rank}/{tag}" if rank else tag
                 sites.append(dict(phase=p, site="branch", readers=[f"{prefix}/shared", f"{prefix}/routed"],
                                   aliases=["q", "q"], observation=observation("-0.04")))
@@ -97,8 +104,15 @@ def case(root, *, hybrid=False, ranks=1):
                         resident_inventory=[r | {"evidence": "resident_tensors"} for r in backings],
                         boundary_rows=boundaries, site_rows=sites, checkpoint_rows=checkpoints)
     schedule_args = dict(topology=topology, b2_losses=losses, wire_bytes=wire, isolated_phase_ms=isolated,
-                         candidate_formats=CANDIDATES, byte_scope="tsrfuse1_served_window_frame_bytes")
+                         candidate_formats=candidate_formats, byte_scope="tsrfuse1_served_window_frame_bytes")
     return receipt_args, schedule_args
+
+
+def hybrid_case(root, *, disjoint=False, inherit=False):
+    dense = (("d", C),) if disjoint else (("d", C), ("a", A))
+    routed = (("b", B),) if disjoint else (("b", B), ("r", A))
+    return case(root, hybrid=True, block_menus=(None if inherit else dense, dense, routed),
+                candidate_formats=dense if inherit else None)
 
 
 def open_receipt(root, args):
@@ -148,6 +162,7 @@ def test_physical_trace_solves_and_replays(tmp_path, hybrid, ranks):
     assert point["assignment"] == assignment
     assert Fraction(point["loss"], doc["loss_scale"]) == Fraction(len(assignment), 5)
     assert point["wire_bytes"] == 61 and point["resident_by_rank"] == [97, 101][:ranks]
+    assert tuple(built.uniform_reference_stats) == (A, B)
     uniform = built.uniform_reference_stats[B]
     assert uniform["wire_bytes"] == 53 and uniform["resident_by_rank"] == [85, 89][:ranks]
     assert uniform["isolated_ms"] == dict.fromkeys(PHASES, "8")
@@ -160,6 +175,87 @@ def test_physical_trace_solves_and_replays(tmp_path, hybrid, ranks):
         partial, _ = open_receipt(tmp_path, observations)
         refused = solve_and_publish_v2(**(args | {"receipt": partial}))
         assert refused["status"] == "coverage_error" and "1/b/routed" in refused["first_refusal"]
+
+
+@pytest.mark.parametrize("disjoint", [False, True])
+def test_heterogeneous_block_menus_solve_and_replay(tmp_path, disjoint):
+    observations, tables = hybrid_case(tmp_path, disjoint=disjoint)
+    source, receipt = open_receipt(tmp_path, observations)
+    del tables["candidate_formats"]
+    built = build_physical_schedule(receipt=receipt, **tables)
+    assert build_physical_schedule(receipt=receipt, candidate_formats=(), **tables).raw_bytes == built.raw_bytes
+    schedule = write_physical_schedule(built, tmp_path / "schedule.json")
+    conv, attn, moe = PhysicalSchedule.read(schedule).blocks
+    assert [o.assignment["c"] for o in conv] == ([C] if disjoint else [C, A])
+    assert [o.assignment["q"] for o in attn] == ([C] if disjoint else [C, A])
+    assert [o.assignment["r"] for o in moe] == ([B] if disjoint else [B, A])
+    if disjoint:
+        assert built.uniform_reference_stats == {}
+    else:
+        assert attn[1].operators[0].operator == "a/attn"
+        assert [u.operator for u in moe[1].operators] == ["r/shared", "r/routed"]
+        assert built.uniform_reference_stats == {A: dict(wire_bytes=85, resident_bytes=133, resident_by_rank=[133],
+                                                         loss_b2="29/5", isolated_ms=dict.fromkeys(PHASES, "4"))}
+
+    args = dict(schedule=schedule, receipt=source, expected_scope=observations["scope"], workload=decode_workload(),
+                caps=WorkloadCaps(61, None, None, 10), objective="decode_ms")
+    doc = solve_and_publish_v2(**args)
+    assert doc["status"] == "complete", doc["first_refusal"]
+    point, = doc["points"]
+    assignment = dict(c=C, q=C if disjoint else A, k=C if disjoint else A, s=B, r=B)
+    assert point["assignment"] == assignment
+    assert Fraction(point["loss"], doc["loss_scale"]) == (Fraction(21, 5) if disjoint else 1)
+    assert point["wire_bytes"] == (53 if disjoint else 61)
+    assert point["resident_by_rank"] == ([85] if disjoint else [97])
+    assert point["phase_ticks"] == ([804] if disjoint else [704])
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    digest = bytes_sha256hex(raw)
+    replay = replay_pareto_v2(doc, raw, digest, point_id=point["point_id"], **args)
+    assert (replay.point_id, replay.assignment_sha256, replay.frontier_sha256) == (
+        point["point_id"], DIRECT_ASCII_STRICT.sha256(assignment), digest)
+
+
+def test_heterogeneous_block_menus_refuse_invalid_candidates_and_prices(tmp_path):
+    observations, tables = hybrid_case(tmp_path)
+    _, receipt = open_receipt(tmp_path, observations)
+    topology, losses, wire = (tables[k] for k in ("topology", "b2_losses", "wire_bytes"))
+    resident = {cell: (37 if cell[1] == A else 25,) for cell in wire if cell != FIXED_FRAME}
+    assert build_physical_schedule(receipt=receipt, resident_bytes=resident, **tables).raw_bytes == (
+        build_physical_schedule(receipt=receipt, **tables).raw_bytes)
+    dense_only, stray_module, stray_member = ("0.conv", C), ("1.bank", C), "r"
+    for menu, message in [
+        ([], "empty or missing"), (None, "empty or missing"),
+        ((("x", A), ("y", A)), "duplicate candidates"),
+        ((("x", A), ("x", C)), "duplicate candidates"),
+        ((("x", "BF16"),), "invalid Tessera format"),
+    ]:
+        blocks = (replace(topology.blocks[0], candidate_formats=menu), *topology.blocks[1:])
+        with pytest.raises(ValueError, match=message):
+            build_physical_schedule(receipt=receipt, **(tables | {"topology": replace(topology, blocks=blocks)}))
+    for changes, message in [
+        (dict(wire_bytes=wire | {stray_module: 10}), "wire bytes outside"),
+        (dict(resident_bytes=resident | {stray_module: (10,)}), "resident bytes outside"),
+        (dict(b2_losses=losses | {stray_member: losses[stray_member] | {C: 1}}), "B2 loss for 'r' outside"),
+        (dict(wire_bytes={k: v for k, v in wire.items() if k != dense_only}), "missing wire bytes"),
+        (dict(resident_bytes={k: v for k, v in resident.items() if k != dense_only}), "missing resident bytes"),
+        (dict(b2_losses=losses | {"c": {A: 1}}), "missing B2 loss for c"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            build_physical_schedule(receipt=receipt, **(tables | changes))
+
+
+def test_topology_parses_optional_candidate_pairs_from_json():
+    block = asdict(BlockTopology(0, "g", "m", ("w",), "input", "op"))
+    for raw, expected in [(None, None), ([["a", A]], (("a", A),))]:
+        topology = ModelTopology.from_json(dict(blocks=[block | {"candidate_formats": raw}], edges=[]))
+        assert topology.blocks[0].candidate_formats == expected
+    for raw, message in [
+        ({"a": A}, "must be a sequence"), (["ab"], "must be .* pairs"),
+        ([["a", A, B]], "must be .* pairs"), ([[42, A]], "candidate prefix must be a non-empty string"),
+        ([["a", 42]], "candidate format must be a non-empty string"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            ModelTopology.from_json(dict(blocks=[block | {"candidate_formats": raw}], edges=[]))
 
 
 @pytest.mark.parametrize("held_out", ["absent", "null", "outside_band"])
@@ -291,10 +387,19 @@ def test_builder_refuses_unpriced_or_ambiguous_inputs(tmp_path):
             build_physical_schedule(receipt=receipt, **(tables | changes))
 
 
-def test_module_cli_publishes_pinned_bytes_and_refuses_malformed_price_tables(tmp_path):
-    observations, tables = case(tmp_path, hybrid=True)
+@pytest.mark.parametrize("menu_mode", ["global", "per_block", "mixed"])
+def test_module_cli_publishes_pinned_bytes_and_refuses_malformed_price_tables(tmp_path, menu_mode):
+    if menu_mode == "global":
+        observations, tables = case(tmp_path, hybrid=True)
+    else:
+        observations, tables = hybrid_case(tmp_path, inherit=menu_mode == "mixed")
     source, receipt = open_receipt(tmp_path, observations)
     spec = tables | dict(expected_scope=observations["scope"], topology=asdict(tables["topology"]))
+    if menu_mode == "per_block":
+        del spec["candidate_formats"]
+    for block in spec["topology"]["blocks"]:
+        if block["candidate_formats"] is None:
+            del block["candidate_formats"]
     for name in ("wire_bytes", "isolated_phase_ms"):
         nested = {}
         for (outer, inner), v in spec[name].items():
@@ -317,12 +422,30 @@ def test_module_cli_publishes_pinned_bytes_and_refuses_malformed_price_tables(tm
     with pytest.raises(ValueError, match="existing schedule differs"):
         write_physical_schedule(built, output)
     assert output.read_bytes() == b"prior schedule"
+    if menu_mode == "per_block":
+        invalid_output = tmp_path / "invalid_global.json"
+        for bad_global in ("ab", [["only_one"]], [["a", "NOT_A_TESSERA_FORMAT"]]):
+            rejected = run(spec | {"candidate_formats": bad_global}, invalid_output)
+            assert rejected.returncode == 2 and not rejected.stdout and not invalid_output.exists()
+        return
+    if menu_mode != "global":
+        return
     invalid_output = tmp_path / "invalid.json"
     for document, field in [([], "inputs"), (spec | {"wire_bytes": []}, "wire_bytes"),
                             (spec | {"wire_bytes": {"0.conv": []}}, "wire_bytes.0.conv")]:
         rejected = run(document, invalid_output)
         assert rejected.returncode == 2 and f"{field} must be an object" in rejected.stderr
         assert not rejected.stdout and not invalid_output.exists()
+
+
+def test_block_topology_normalizes_and_freezes_candidate_formats():
+    with pytest.raises(ValueError, match="block candidate_formats must be a sequence"):
+        BlockTopology(0, "g", "0.m", ("u",), "input", "op", candidate_formats="ab")
+    caller_menu = [["a", A], ["b", B]]
+    block = BlockTopology(0, "g", "0.m", ("u",), "input", "op", candidate_formats=caller_menu)
+    caller_menu[0][0] = "mutated"
+    caller_menu.append(["c", A])
+    assert block.candidate_formats == (("a", A), ("b", B))
 
 
 def test_fixed_manifest_derives_fixed_families_and_binds_selected_rung_census(tmp_path):
@@ -417,3 +540,181 @@ def test_tp_site_expansion_binds_repeated_rank0_reader_labels_by_occurrence(tmp_
         candidate_formats=[("a", A)], byte_scope="frame")
     rank_readers = [labels for _, labels, _ in built.schedule["blocks"][0][0]["sites"][D]]
     assert rank_readers == [["a/shared", "a/shared"], ["1/a/m1", "1/a/m2"]]
+
+
+def test_fixed_manifest_multi_rung_full_census_solves_replays_and_refuses_tampered_owners(tmp_path):
+    observations, tables = hybrid_case(tmp_path)
+    scope = observations["scope"]
+    # Add a second BF16 rung (R832) for fixed module "adapter" into the full resident_tensors census.
+    scope["operators"]["fixed0_r832"] = op_row(BF, "adapter", ("proj",), (832,), rank=0)
+    backings = [{k: v for k, v in row.items() if k != "evidence"} for row in observations["resident_inventory"]]
+    backings.append(dict(rank=0, backing="fixed0_r832/adapter", byte_count=99,
+                         owners=[dict(operator="fixed0_r832", module="adapter", tensor="weight")]))
+    census = pin(tmp_path, "census_multi_fixed", dict(
+        scope_sha256=ComminglingScope.parse(scope).digest(),
+        modules={k: op["modules"] for k, op in scope["operators"].items()},
+        backings=backings,
+    ))
+    observations["evidence"]["resident_tensors"] = dict(
+        path=census.path.name, byte_count=census.path.stat().st_size, sha256=census.sha256
+    )
+    observations["resident_inventory"] = [row | {"evidence": "resident_tensors"} for row in backings]
+    source, receipt = open_receipt(tmp_path, observations)
+
+    built = build_physical_schedule(receipt=receipt, **tables)
+    assert built.schedule["fixed_owners"] == [["fixed0", "adapter"], ["output", "lm_head"]]
+    assert built.uniform_reference_stats[A]["resident_by_rank"] == [133]
+    schedule = write_physical_schedule(built, tmp_path / "schedule_multi_fixed.json")
+    assert PhysicalSchedule.read(schedule).fixed_owners == (("fixed0", "adapter"), ("output", "lm_head"))
+
+    args = dict(schedule=schedule, receipt=source, expected_scope=scope, workload=decode_workload(),
+                caps=WorkloadCaps(61, None, None, 10), objective="decode_ms")
+    doc = solve_and_publish_v2(**args)
+    assert doc["status"] == "complete", doc["first_refusal"]
+    point, = doc["points"]
+    assert point["resident_by_rank"] == [97]
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    replay = replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=point["point_id"], **args)
+    assert replay.point_id == point["point_id"]
+
+    # Tampered fixed_owners (missing, duplicate, overlapping block, unknown owner, or omitted on ambiguous scope) fail closed.
+    for bad_owners, expected_err in [
+        ([["fixed0", "adapter"]], "fixed_owners does not match"),
+        ([["fixed0", "adapter"], ["fixed0_r832", "adapter"], ["output", "lm_head"]], "duplicate fixed owner"),
+        ([["fixed0", "adapter"], ["output", "lm_head"], ["d/conv", "0.conv"]], "overlaps a block module"),
+        ([["missing_op", "adapter"], ["output", "lm_head"]], "unknown fixed owner"),
+        (None, "duplicate fixed owner"),
+    ]:
+        bad_doc = dict(built.schedule)
+        if bad_owners is None:
+            bad_doc.pop("fixed_owners", None)
+        else:
+            bad_doc["fixed_owners"] = bad_owners
+        bad_pin = pin(tmp_path, f"bad_fixed_{abs(hash(expected_err))}", bad_doc)
+        refused = solve_and_publish_v2(**(args | {"schedule": bad_pin}))
+        assert (refused["status"], refused["points"]) == ("coverage_error", [])
+        assert expected_err in refused["first_refusal"]
+    for malformed in ("ab", [["only_one"]], [[123, "adapter"]]):
+        bad_pin = pin(tmp_path, f"malformed_fixed_{abs(hash(repr(malformed)))}", dict(built.schedule, fixed_owners=malformed))
+        with pytest.raises(ValueError, match="fixed_owners must be a list"):
+            PhysicalSchedule.read(bad_pin)
+    # Stripping fixed_families on a schedule with fixed Tessera owners cannot bypass mixed-family checkpoints.
+    no_fam_pin = pin(tmp_path, "no_fixed_families", dict(built.schedule, fixed_families=[]))
+    no_fam_refused = solve_and_publish_v2(**(args | {"schedule": no_fam_pin}))
+    assert (no_fam_refused["status"], no_fam_refused["points"]) == ("coverage_error", [])
+    assert "fixed_families" in no_fam_refused["first_refusal"]
+
+
+def test_binder_checks_decoded_fixed_bytes_and_tp_fixed_owner_rung_agreement(tmp_path):
+    # 1. Decoded-only schedule pinned with understated fixed_resident bytes fails closed in the binder.
+    wire = receipt_fixture(tmp_path, ranks=1)
+    scope = wire["scope"]
+    scope["tessera_e4m3_decode_once"] = "1"
+    scope["operators"]["e/mod"] = op_row(FP8, "w", ("w",), (1024,)) | {"role_rows": [2], "columns": 2}
+    scope["operators"]["fix_1024"] = op_row(FP8, "fixed", ("p",), (1024,)) | {"role_rows": [3], "columns": 4}
+    scope["operators"]["fix_832"] = op_row(FP8, "fixed", ("p",), (832,)) | {"role_rows": [3], "columns": 4}
+    rows = [
+        dict(rank=0, backing=f"{key}/{name}", byte_count=size, evidence="trials",
+             owners=[dict(operator=key, module=mod, tensor=name)])
+        for key, mod, weight, scale in [("e/mod", "w", 4, 8), ("fix_1024", "fixed", 12, 12), ("fix_832", "fixed", 12, 12)]
+        for name, size in (("decoded.weight", weight), ("decoded.scale", scale))
+    ]
+    ckpt_rows = [dict(phase=p, active_set=[FP8], observation=observation("0")) for p in PHASES]
+    source, receipt = open_receipt(tmp_path, dict(scope=scope, ticks_per_ms=100, evidence=wire["evidence"],
+                                                  inventory_basis="decoded_copy_only", resident_inventory=rows,
+                                                  checkpoint_rows=ckpt_rows))
+    fmt = FP8 + "_R1024"
+    block = BlockTopology(0, "g", "w", ("w",), "input", "mod")
+    topo = build_sequential_topology([[block]], lambda *_: "unused", fixed_wire=6, fixed_resident=(24,),
+                                     fixed_wire_manifest={"fixed": fmt})
+    built = build_physical_schedule(
+        topo, receipt, b2_losses={"w": {fmt: 0.1}}, wire_bytes={("w", fmt): 10, ("fixed", fmt): 6},
+        isolated_phase_ms={(p, "e/mod"): Decimal("0.1") for p in PHASES},
+        resident_bytes={("w", fmt): (22,)}, candidate_formats=[("e", fmt)], byte_scope="frame")
+    ok_pin = write_physical_schedule(built, tmp_path / "decoded_ok.json")
+    base_args = dict(receipt=source, expected_scope=scope, workload=decode_workload(),
+                     caps=WorkloadCaps(20, (50,), None, 10), objective="decode_ms")
+    ok_doc = solve_and_publish_v2(schedule=ok_pin, **base_args)
+    assert ok_doc["status"] == "complete" and ok_doc["points"][0]["resident_by_rank"] == [46]
+    short_pin = pin(tmp_path, "decoded_short", dict(built.schedule, fixed_resident=[23]))
+    short_doc = solve_and_publish_v2(schedule=short_pin, **base_args)
+    assert (short_doc["status"], short_doc["points"]) == ("coverage_error", [])
+    assert "fixed resident bytes" in short_doc["first_refusal"]
+
+    # 2. At TP=2, selecting R1024 on rank 0 and R832 on rank 1 for the same fixed module fails closed.
+    tp2_root = tmp_path / "tp2"
+    tp2_root.mkdir()
+    obs2, tables2 = case(tp2_root, hybrid=True, ranks=2)
+    scope2 = obs2["scope"]
+    scope2["operators"]["fixed1_r832"] = op_row(BF, "adapter", ("proj",), (832,), rank=1)
+    backings2 = [{k: v for k, v in r.items() if k != "evidence"} for r in obs2["resident_inventory"]]
+    backings2.append(dict(rank=1, backing="fixed1_r832/adapter", byte_count=5,
+                          owners=[dict(operator="fixed1_r832", module="adapter", tensor="weight")]))
+    census2 = pin(tmp_path / "tp2", "census_tp2_fixed", dict(
+        scope_sha256=ComminglingScope.parse(scope2).digest(),
+        modules={k: op["modules"] for k, op in scope2["operators"].items()},
+        backings=backings2,
+    ))
+    obs2["evidence"]["resident_tensors"] = dict(
+        path=census2.path.name, byte_count=census2.path.stat().st_size, sha256=census2.sha256
+    )
+    obs2["resident_inventory"] = [r | {"evidence": "resident_tensors"} for r in backings2]
+    src2, rcpt2 = open_receipt(tmp_path / "tp2", obs2)
+    built2 = build_physical_schedule(receipt=rcpt2, **tables2)
+    mismatched_owners = [["fixed0", "adapter"], ["fixed1_r832", "adapter"], ["output", "lm_head"]]
+    bad_tp_pin = pin(tmp_path / "tp2", "bad_tp_fixed", dict(built2.schedule, fixed_owners=mismatched_owners))
+    bad_tp_doc = solve_and_publish_v2(schedule=bad_tp_pin, receipt=src2, expected_scope=scope2,
+                                      workload=decode_workload(), caps=WorkloadCaps(85, None, None, 10), objective="decode_ms")
+    assert (bad_tp_doc["status"], bad_tp_doc["points"]) == ("coverage_error", [])
+    assert "fixed owner format mismatch across ranks for adapter" in bad_tp_doc["first_refusal"]
+
+
+@pytest.mark.parametrize("with_manifest", [True, False])
+def test_unlisted_fixed_tessera_owner_requires_mixed_checkpoint_with_and_without_manifest(tmp_path, with_manifest):
+    # Builder and binder must agree on all non-stock fixed owners (manifest + unlisted) and refuse omitted checkpoints.
+    wire = receipt_fixture(tmp_path, ranks=1)
+    scope = wire["scope"]
+    scope["tessera_e4m3_decode_once"] = "0"
+    scope["operators"]["b/w"] = op_row(FP4, "w", ("w",), (896,))
+    scope["operators"]["unlisted_fp8"] = op_row(FP8, "pinned_fp8", ("p",), (1024,))
+    if with_manifest:
+        scope["operators"]["fix_bf"] = op_row(BF, "adapter", ("a",), (1024,))
+    active_sets = [[FP4], [BF, FP4, FP8] if with_manifest else [FP4, FP8]]
+    ckpts = []
+    for p in PHASES:
+        for aset in active_sets:
+            obs = observation("0")
+            if len(aset) > 1:
+                obs["held_out"] = dict(mean_ms=0, ci95_ms=["-0.01", "0.01"], matched_aa_q95_ms="0.01")
+            ckpts.append(dict(phase=p, active_set=aset, observation=obs))
+    obs_args = dict(scope=scope, ticks_per_ms=100, evidence=wire["evidence"],
+                    inventory_basis="decoded_copy_only", resident_inventory=[], checkpoint_rows=ckpts)
+    source, receipt = open_receipt(tmp_path, obs_args)
+    block = BlockTopology(0, "g", "w", ("w",), "input", "w")
+    topo = build_sequential_topology(
+        [[block]], lambda *_: "unused",
+        fixed_wire=6 if with_manifest else 0, fixed_resident=(0,),
+        fixed_wire_manifest={"adapter": A} if with_manifest else {},
+    )
+    wires = {("w", B): 10} | ({("adapter", A): 6} if with_manifest else {})
+    built = build_physical_schedule(
+        topo, receipt, b2_losses={"w": {B: 0.1}}, wire_bytes=wires,
+        isolated_phase_ms={(p, "b/w"): Decimal("0.1") for p in PHASES},
+        resident_bytes={("w", B): (10,)}, candidate_formats=[("b", B)], byte_scope="frame",
+    )
+    expected_fixed_fams = sorted([BF, FP8] if with_manifest else [FP8])
+    assert built.schedule["fixed_families"] == expected_fixed_fams
+    sched_pin = write_physical_schedule(built, tmp_path / f"sched_m{int(with_manifest)}.json")
+    solve_args = dict(receipt=source, expected_scope=scope, workload=decode_workload(),
+                      caps=WorkloadCaps(20, (20,), None, 10), objective="decode_ms")
+    ok = solve_and_publish_v2(schedule=sched_pin, **solve_args)
+    assert ok["status"] == "complete", ok["first_refusal"]
+    # Dropping fixed_families on a separately pinned schedule cannot bypass the mixed checkpoint even when manifest is empty.
+    tampered = pin(tmp_path, f"tampered_m{int(with_manifest)}", dict(built.schedule, fixed_families=[]))
+    refused = solve_and_publish_v2(schedule=tampered, **solve_args)
+    assert (refused["status"], refused["points"]) == ("coverage_error", []) and "fixed_families" in refused["first_refusal"]
+    # Holding the mixed checkpoint causes the builder's schedule to fail closed.
+    obs_args["checkpoint_rows"] = [r for r in ckpts if len(r["active_set"]) == 1]
+    held_src, _ = open_receipt(tmp_path, obs_args)
+    held = solve_and_publish_v2(schedule=sched_pin, **(solve_args | {"receipt": held_src}))
+    assert (held["status"], held["points"]) == ("coverage_error", []) and "active_set" in held["first_refusal"]
