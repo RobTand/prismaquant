@@ -4124,7 +4124,6 @@ pq_py_library(
         "prismaquant/footprint.py",
         "prismaquant/format_registry.py",
         "prismaquant/full_engine_resource_report.py",
-        "prismaquant/glm_mtp.py",
         "prismaquant/joint_aura.py",
         "prismaquant/joint_aura_rows.py",
         "prismaquant/joint_catalog_extension.py",
@@ -4232,8 +4231,10 @@ pq_py_library(
         ":prismaquant/fixed_head",
         ":prismaquant/fp8_dynamic",
         ":prismaquant/gguf_formats",
+        ":prismaquant/glm_mtp_skeleton",
         ":prismaquant/glm_source_derivative",
         ":prismaquant/gpu_guard",
+        ":prismaquant/hf_model_bootstrap",
         ":prismaquant/incremental_shards",
         ":prismaquant/io_buffers",
         ":prismaquant/io_engine",
@@ -4271,6 +4272,7 @@ pq_py_library(
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
         ":prismaquant/schemas",
+        ":prismaquant/source_initialization_metadata",
         ":prismaquant/source_prefetch",
         ":prismaquant/source_read_plan",
         ":prismaquant/stage_inputs",
@@ -4515,6 +4517,7 @@ pq_py_library(
         ":prismaquant/calibration_data",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
+        ":prismaquant/glm_mtp",
         ":prismaquant/glm_mtp_capture_cycle",
         ":prismaquant/joint_cost_quantum",
         ":prismaquant/model_runtime",
@@ -4896,6 +4899,21 @@ pq_py_library(
         "archive/gridbook_lane_2026-09-02/prismaquant/cb_compile_contract.py",
     ],
     deps = [
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/glm_mtp",
+    srcs = [
+        "prismaquant/glm_mtp.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/glm_mtp_skeleton",
+        ":prismaquant/kl_fisher",
+        "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
 )
@@ -5532,12 +5550,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/fla_config_pin",
-        ":prismaquant/streaming_initialization",
-        ":prismaquant/vendored/__init__",
-        ":prismaquant/vendored/registration",
-        "@pq_pip//torch",
-        "@pq_pip//transformers",
+        ":prismaquant/hf_model_bootstrap",
     ],
 )
 
@@ -5566,6 +5579,7 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/fixed_head",
+        ":prismaquant/glm_mtp",
         ":prismaquant/glm_mtp_final_hidden",
         ":prismaquant/io_engine",
         ":prismaquant/joint_adjoint_band_cycle",
@@ -6034,6 +6048,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
+        ":prismaquant/glm_mtp",
         ":prismaquant/mtp_rung_selection",
         ":prismaquant/schemas",
         ":prismaquant/stage_inputs",
@@ -6316,6 +6331,22 @@ pq_py_library(
         ":tools/__init__",
         ":tools/gold_engine_options",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/hf_model_bootstrap",
+    srcs = [
+        "prismaquant/hf_model_bootstrap.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/fla_config_pin",
+        ":prismaquant/source_initialization_metadata",
+        ":prismaquant/vendored/__init__",
+        ":prismaquant/vendored/registration",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -6763,6 +6794,13 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/io_spans",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/source_initialization_metadata",
+    srcs = [
+        "prismaquant/source_initialization_metadata.py",
     ],
 )
 
@@ -8967,6 +9005,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/aura_cost_cycle",
         ":prismaquant/aura_provenance",
+        ":prismaquant/glm_mtp",
         ":prismaquant/glm_mtp_final_hidden",
         ":prismaquant/kl_fisher",
         "@pq_pip//torch",
@@ -12334,6 +12373,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/source_initialization_metadata",
     ],
 )
 
@@ -13422,6 +13462,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/glm_mtp_skeleton",
+    srcs = [
+        "prismaquant/glm_mtp_skeleton.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/hf_model_bootstrap",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
     name = "tools/g3job/g3_residency_smoke",
     srcs = [
         "tools/g3job/g3_residency_smoke.py",
@@ -14441,6 +14494,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/dev_mode",
+        ":prismaquant/glm_mtp",
         ":prismaquant/joint_eval_observation",
     ],
 )

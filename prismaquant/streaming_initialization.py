@@ -8,6 +8,10 @@ from collections.abc import Iterable
 from typing import Any, TypedDict
 
 from .digests import DIRECT_ASCII_STRICT, is_sha256hex
+from .source_initialization_metadata import (
+    MTP_LAYER_INITIALIZATION_SCHEMA as _MTP_LAYER_INITIALIZATION_SCHEMA,
+    PRETRAINED_INITIALIZATION_CONTRACT_ATTRIBUTE as _INITIALIZATION_CONTRACT_ATTRIBUTE,
+)
 
 
 class StreamingInitializationContract(TypedDict):
@@ -243,25 +247,6 @@ def merge_streaming_selected_initialization_witnesses(
     return merged
 
 
-_INITIALIZATION_CONTRACT_ATTRIBUTE = "_prismaquant_pretrained_initialization_contract"
-_MTP_LAYER_INITIALIZATION_SCHEMA = "prismaquant.mtp_layer_initialization.v1"
-
-
-def clear_pretrained_initialization_contract(model):
-    """Retire an earlier completion before checkpoint finalization starts."""
-    model.__dict__.pop(_INITIALIZATION_CONTRACT_ATTRIBUTE, None)
-
-
-def record_pretrained_initialization(model, *, transformers_version):
-    """Record successful missing-state initialization on the loaded model."""
-    setattr(model, _INITIALIZATION_CONTRACT_ATTRIBUTE, {
-        "schema": "prismaquant.pretrained_initialization.v1",
-        "scope": "checkpoint_missing_state",
-        "status": "completed",
-        "transformers_version": transformers_version,
-    })
-
-
 def validate_pretrained_initialization_contract(value):
     """Validate and copy a checkpoint initialization provenance descriptor."""
     if not isinstance(value, dict) or set(value) != {
@@ -294,7 +279,7 @@ def validate_source_initialization_contract(value):
     if isinstance(value, dict) and value.get("schema") == "prismaquant.streaming_initialization.v1":
         from .streaming_initialization import validate_streaming_initialization_contract
         return validate_streaming_initialization_contract(value)
-    if isinstance(value, dict) and value.get("schema") == "prismaquant.mtp_layer_initialization.v1":
+    if isinstance(value, dict) and value.get("schema") == _MTP_LAYER_INITIALIZATION_SCHEMA:
         from .streaming_initialization import validate_mtp_layer_initialization_contract
         return validate_mtp_layer_initialization_contract(value)
     return validate_pretrained_initialization_contract(value)

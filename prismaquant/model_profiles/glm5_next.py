@@ -715,14 +715,8 @@ class Glm5NextProfile(ModelProfile):
     # Out-of-body source: the MTP layer
     # ------------------------------------------------------------
     def source_scope(self, name: str, model_path):
-        """``"mtp"``: the checkpoint's MTP layer, ``layers.<num_hidden_layers>``.
-
-        ``checkpoint_to_live_name`` drops that layer from the body's map. The
-        scope keeps its keys under their checkpoint names, which are also the
-        names of ``glm_mtp.MtpCheckpointModel``, its skeleton. Its captures
-        carry the MTP layer's load contract.
-        """
-        from prismaquant.model_runtime import initialize_model_runtime
+        """Select the MTP layer and keep its checkpoint names."""
+        from ..hf_model_bootstrap import initialize_model_runtime
         initialize_model_runtime()
         if name != "mtp":
             return super().source_scope(name, model_path)
@@ -730,9 +724,10 @@ class Glm5NextProfile(ModelProfile):
 
         from transformers import AutoConfig
 
-        from ..glm_mtp import (MtpCheckpointModel, mtp_checkpoint_prefix, mtp_layer_index,
-                               mtp_layer_skeleton)
-        from ..streaming_initialization import _MTP_LAYER_INITIALIZATION_SCHEMA
+        from ..glm_mtp_skeleton import (
+            MtpCheckpointModel, mtp_checkpoint_prefix, mtp_layer_index, mtp_layer_skeleton,
+        )
+        from ..source_initialization_metadata import MTP_LAYER_INITIALIZATION_SCHEMA
         from .base import SourceScope
 
         text_config = AutoConfig.from_pretrained(str(model_path)).text_config
@@ -750,7 +745,7 @@ class Glm5NextProfile(ModelProfile):
         return SourceScope(
             name="mtp", layers=(index,), num_layers=index + 1,
             layers_prefix=prefix[:-len(f"{index}.")],
-            load_contract_schema=_MTP_LAYER_INITIALIZATION_SCHEMA,
+            load_contract_schema=MTP_LAYER_INITIALIZATION_SCHEMA,
             live_name=live_name, build_skeleton=build_skeleton)
 
     # ------------------------------------------------------------

@@ -125,3 +125,13 @@ def test_the_visual_roster_is_a_leaf_the_profiles_read_directly(graph):
     assert _reach(graph, "prismaquant.visual_linears") == {"prismaquant", "prismaquant.visual_linears"}
     assert "prismaquant.visual_linears" in graph["prismaquant.model_profiles.base"]
     assert "prismaquant.allocator" not in graph["prismaquant.model_profiles.base"]
+
+
+def test_glm_mtp_scope_does_not_import_runtime_or_loaders(graph):
+    forbidden = {
+        "prismaquant.glm_mtp", "prismaquant.model_runtime", "prismaquant.streaming_initialization",
+    }
+    profile_imports = graph["prismaquant.model_profiles.glm5_next"]
+    assert not forbidden & profile_imports
+    for lower in ("glm_mtp_skeleton", "hf_model_bootstrap", "source_initialization_metadata"):
+        assert not forbidden & _reach(graph, f"prismaquant.{lower}")
