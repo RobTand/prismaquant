@@ -758,6 +758,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/served_task_witness",
+    srcs = [
+        "prismaquant/served_task_witness.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/contract_checks",
+        ":prismaquant/stage_inputs",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "experiments/sparse_rate_context",
     srcs = [
         "experiments/sparse_rate_context.py",
