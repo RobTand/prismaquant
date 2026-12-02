@@ -1934,20 +1934,28 @@ def _allowable_rung_tables(entry: Mapping[str, Any], where: str) -> dict[int, tu
     if set(allowed) - set(reached.values()):
         raise LaneEligibilityError(f"{at}: run table unreachable from the rule grid")
     wire_keys = {"body", "span", "plane", "window_bits", "seed", "sigma", "channel_sigma"}
-    wire = rule["wire"]
-    _require_keys(wire, f"{at}.wire", required=wire_keys, optional=set())
     expected_wires = {
         1: (("window", 1, "channel"),),
         2: (("window", 1, "lut16"), ("tcq", 2, "lut16")),
     }
-    window_bits = wire["window_bits"]
-    if ((wire["body"], wire["span"], wire["plane"]) not in expected_wires.get(arity, ())
-            or type(wire["span"]) is not int
-            or type(window_bits) is not int
-            or (arity == 2 and wire["body"] == "window" and window_bits < 1)
-            or not isinstance(wire["seed"], int)
-            or any(v is not None and not isinstance(v, (int, float))
-                   for v in (wire["sigma"], wire["channel_sigma"]))):
+
+    def _valid_wire_stamp(candidate: Mapping[str, Any]) -> bool:
+        window_bits = candidate["window_bits"]
+        return (
+            type(candidate["body"]) is str
+            and type(candidate["span"]) is int
+            and type(candidate["plane"]) is str
+            and (candidate["body"], candidate["span"], candidate["plane"]) in expected_wires.get(arity, ())
+            and type(window_bits) is int
+            and not (arity == 2 and candidate["body"] == "window" and window_bits < 1)
+            and type(candidate["seed"]) is int
+            and all(v is None or type(v) in (int, float)
+                    for v in (candidate["sigma"], candidate["channel_sigma"]))
+        )
+
+    wire = rule["wire"]
+    _require_keys(wire, f"{at}.wire", required=wire_keys, optional=set())
+    if not _valid_wire_stamp(wire):
         raise LaneEligibilityError(f"{at}.wire: invalid window wire stamp")
     if not isinstance(rule["evidence"], list) or not rule["evidence"]:
         raise LaneEligibilityError(f"{at}.evidence must name repository receipts")
@@ -1958,7 +1966,10 @@ def _allowable_rung_tables(entry: Mapping[str, Any], where: str) -> dict[int, tu
     accepted = {q: rates for q, rates in reached.items()
                 if q not in ex_q and rates in allowed and rates not in excluded}
     for stamp in entry["attested_wire"]:
-        if stamp["q256"] in accepted and any(stamp[k] != wire[k] for k in wire_keys):
+        if stamp["q256"] in accepted and (
+            not _valid_wire_stamp(stamp)
+            or any(stamp[k] != wire[k] for k in wire_keys)
+        ):
             raise LaneEligibilityError(f"{at}.wire differs from a covered census stamp")
     return accepted
 

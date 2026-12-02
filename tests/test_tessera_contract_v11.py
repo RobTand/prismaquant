@@ -100,6 +100,9 @@ def test_v11_arity_two_window_keeps_census_and_serving_scope(window_k2_payload):
 @pytest.mark.parametrize("wire_change,match", [
     ({"body": "tcq", "span": 2, "window_bits": 0}, "census stamp"),
     ({"seed": 237}, "census stamp"),
+    ({"seed": False}, "wire stamp"),
+    ({"sigma": True}, "wire stamp"),
+    ({"channel_sigma": False}, "wire stamp"),
     ({"plane": "channel"}, "wire stamp"),
     ({"span": 2}, "wire stamp"),
     ({"span": True}, "wire stamp"),
@@ -110,6 +113,18 @@ def test_v11_arity_two_window_keeps_census_and_serving_scope(window_k2_payload):
 def test_v11_arity_two_window_refuses_invalid_or_mismatched_wire(wire_change, match, window_k2_payload):
     _row(window_k2_payload, "TESSERA_E2M1_K2")["allowable_rungs"]["wire"].update(wire_change)
     with pytest.raises(runtime.TesseraContractError, match=match):
+        _parse(window_k2_payload)
+
+
+@pytest.mark.parametrize("census_change", [
+    {"span": True},
+    {"seed": False},
+    {"sigma": True},
+    {"channel_sigma": False},
+])
+def test_v11_arity_two_window_refuses_boolean_census_stamp(census_change, window_k2_payload):
+    _row(window_k2_payload, "TESSERA_E2M1_K2")["attested_wire"][0].update(census_change)
+    with pytest.raises(runtime.TesseraContractError, match="census stamp"):
         _parse(window_k2_payload)
 
 
