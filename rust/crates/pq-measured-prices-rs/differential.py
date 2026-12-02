@@ -162,7 +162,7 @@ def check_measurements(rng, total):
             why = conservative(case, expected)
             assert why, ("kernel declined a payload outside the declared classes", case)
             count("measurement_decline_" + why)
-    count("measurement_cases")
+    counts["measurement_cases"] = len(cases)
 
 
 def json_safe(case):
