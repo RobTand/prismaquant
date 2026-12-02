@@ -43,6 +43,8 @@ from prismaquant.calibration_data import (
 )
 from prismaquant.gpu_guard import require_cuda_hot_path
 from prismaquant.layer_config import (
+    assignment_standing,
+    assignment_standing_fields,
     canonicalize_format,
     is_layer_config_meta_key,
     layer_config_metadata,
@@ -100,21 +102,20 @@ def _load_costs(path: str | Path, *, calib_hashes_out: set | None = None) -> dic
 
 
 def load_assignment_json(path: str | Path, base: Mapping[str, str] | None = None) -> dict[str, str]:
-    payload = _load_json(path)
-    if isinstance(payload, Mapping) and isinstance(payload.get("assignment"), Mapping):
-        assignment = {str(k): canonicalize_format(v)
-                      for k, v in payload["assignment"].items()
-                      if not is_layer_config_meta_key(k)}
-    elif isinstance(payload, Mapping):
-        assignment = {str(k): canonicalize_format(v) for k, v in payload.items()
-                      if not is_layer_config_meta_key(k)}
-    else:
+    return _assignment_from_json(_load_json(path), path, base)
+
+
+def _assignment_from_json(payload, path, base=None) -> dict[str, str]:
+    if not isinstance(payload, Mapping):
         raise ValueError(f"unsupported assignment JSON shape: {path}")
-    if base is not None:
-        merged = {str(k): canonicalize_format(v) for k, v in base.items()}
-        merged.update(assignment)
-        return merged
-    return assignment
+    raw = payload.get("assignment")
+    if not isinstance(raw, Mapping):
+        raw = payload
+    standing = assignment_standing_fields(payload) if raw is payload else {}
+    merged = {str(k): canonicalize_format(v) for k, v in (base or {}).items()}
+    merged.update((str(k), canonicalize_format(v)) for k, v in raw.items()
+                  if not is_layer_config_meta_key(k) and k not in standing)
+    return merged
 
 
 def _resolved_quantizable_population(payload, assignment, *, where):
@@ -127,12 +128,63 @@ def _resolved_quantizable_population(payload, assignment, *, where):
     return population
 
 
+def _resolved_assignment_row(label, path: str, base_assignment, base_standing):
+    """Bind the measured assignment and its source claims to the same file read."""
+    payload = _load_json(path)
+    assignment = _assignment_from_json(payload, path, base_assignment)
+    where = f"assignment {label!r} ({path})"
+    budget = whole_artifact_budget_from_assignment_payload(payload, where=where, assignment=assignment)
+    population = _resolved_quantizable_population(payload, assignment, where=where)
+    digest = assignment_serialization_sha256(assignment)
+    resolved = {"schema": "prismaquant.validated_resolved_assignment.v1", "source_path": path,
+                "assignment": dict(sorted(assignment.items())), "assignment_sha256": digest}
+    row = {
+        "label": label, "path": path, "assignment_hash": assignment_hash(assignment), "assignment_sha256": digest,
+        "format_counts": dict(Counter(assignment.values())), "assignment_entries": len(assignment),
+        "changed_vs_base": sum(base_assignment.get(name) != fmt for name, fmt in assignment.items()),
+    }
+    if budget is not None:
+        resolved["whole_artifact_budget"] = dict(budget)
+        row["whole_artifact_upper_bound_bytes"] = int(budget["selection_whole_artifact_upper_bound_bytes"])
+        row["artifact_byte_scope"] = "selection_upper_bound_tensor_payload_plus_operator_non_tensor_reserve"
+    if population is not None:
+        row["quantizable_population"] = resolved["quantizable_population"] = population
+    standing = [*base_standing, *assignment_standing(payload)]
+    if standing:
+        resolved["source_standing"] = standing
+    row["resolved_assignment_payload"] = resolved
+    row["resolved_assignment_payload_sha256"] = DIRECT_UTF8_STRICT.sha256(resolved)
+    return assignment, row
+
+
 def _parse_labeled_path(value: str) -> tuple[str, Path]:
     if "=" in value:
         label, path = value.split("=", 1)
         return label, Path(path)
     path = Path(value)
     return path.stem, path
+
+
+def _validation_assignments(base_path, candidates):
+    payload = _load_json(base_path)
+    base = _assignment_from_json(payload, base_path)
+    standing = list(assignment_standing(payload))
+    return base, [_resolved_assignment_row(label, str(path), base, standing)
+                  for label, path in map(_parse_labeled_path, candidates)]
+
+
+def _measured_assignment_row(row, kl_summary, bpp_details, *, read_gb_per_token, kl_scope, mode, replay_runs):
+    """Add the measured rates, KL and replay details to the resolved input row."""
+    return {
+        **row, **kl_summary,
+        "bpp": float(bpp_details["bpp"]),
+        "bpp_quantizable_entries": int(bpp_details["quantizable_entries"]),
+        "bpp_excluded_entries": int(bpp_details["excluded_entries"]),
+        "bpp_quantizable_params": int(bpp_details["quantizable_params"]),
+        "read_gb_per_token": read_gb_per_token, "kl_scope": kl_scope,
+        "assignment_materialization": mode, "replay": {"mode": mode, "repeats": replay_runs},
+    }
+
 
 def _profile_excludes_bpp_name(name: str, fmt: str, profile) -> bool:
     del fmt
@@ -1158,38 +1210,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     specs_by_name = {spec.name: spec for spec in specs}
     specs_by_name.update({fr.canonical_format_name(spec.name): spec for spec in specs})
 
-    base_assignment = load_assignment_json(args.base_assignment)
-    labeled_paths = [_parse_labeled_path(value) for value in args.assignment]
-    candidate_payloads = {
-        (label, str(path)): _load_json(path)
-        for label, path in labeled_paths
-    }
-    assignments = [
-        (label, load_assignment_json(path, base=base_assignment), str(path))
-        for label, path in labeled_paths
-    ]
+    base_assignment, assignments = _validation_assignments(args.base_assignment, args.assignment)
     if args.measurement_purpose == "additivity" and (
-        len(assignments) != 1 or assignments[0][1] != base_assignment
+        len(assignments) != 1 or assignments[0][0] != base_assignment
     ):
         parser.error("additivity requires one current base assignment")
-    assignment_budget_metadata: dict[tuple[str, str], Mapping | None] = {}
-    assignment_populations: dict[tuple[str, str], Mapping | None] = {}
-    for label, assignment, path in assignments:
-        key = (label, path)
-        where = f"assignment {label!r} ({path})"
-        assignment_budget_metadata[key] = whole_artifact_budget_from_assignment_payload(
-            candidate_payloads[key], where=where, assignment=assignment,
-        )
-        assignment_populations[key] = _resolved_quantizable_population(
-            candidate_payloads[key], assignment, where=where,
-        )
+    for assignment, row in assignments:
         # Price every assignment before loading a multi-billion-parameter
         # model, so a format the registry refuses fails here.
         assignment_bit_total(
             stats,
             assignment,
             specs_by_name,
-            where=f"assignment {label!r} ({path})",
+            where=f"assignment {row['label']!r} ({row['path']})",
         )
 
     # Load the render cache before tokenizer/model construction.
@@ -1241,10 +1274,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.model,
         entrypoint="validate-kl",
     )
-    for label, assignment, path in assignments:
+    for assignment, row in assignments:
         _assignment_bpp_details(
             stats, assignment, specs_by_name, profile=profile,
-            where=f"assignment {label!r} ({path})",
+            where=f"assignment {row['label']!r} ({row['path']})",
         )
     staged, cleanup = stage_multimodal(args.model)
     if args.work_dir:
@@ -1445,7 +1478,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     flush=True,
                 )
             _lazy_filled_total = 0
-            for _label, _assignment, _path in assignments:
+            for _assignment, row in assignments:
+                _label = row["label"]
                 _keys, _missing = production_cache.assignment_keys(
                     _assignment, include_packed_experts=True)
                 _expert_miss = {
@@ -1507,7 +1541,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             # mid-KL after minutes-to-hours. After the M4 lazy expert gap-fill
             # above, any REMAINING miss is a non-expert (or lazy-fill-disabled)
             # packed-expert gap — the hint distinguishes them.
-            for _label, _assignment, _path in assignments:
+            for _assignment, row in assignments:
                 _diag = _production_cache_assignment_diagnostics(
                     production_cache, _assignment)
                 if _diag and _diag.get("cache_miss_count"):
@@ -1544,14 +1578,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "only — RTN fallback)."
                     )
                     raise RuntimeError(
-                        f"[validate-kl] assignment '{_label}' requires "
+                        f"[validate-kl] assignment '{row['label']}' requires "
                         f"{_diag['cache_miss_count']} production-cache "
                         f"renders the cache lacks (sample={_sample[:4]})."
                         + _hint
                     )
 
         results = []
-        for label, assignment, path in assignments:
+        for assignment, row in assignments:
+            label, path = row["label"], row["path"]
             torch.cuda.empty_cache() if torch.cuda.is_available() else None
             prefetch_stats = None
             cache_diagnostics = _production_cache_assignment_diagnostics(
@@ -1665,16 +1700,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 nll_per_sample_repeats=nll_per_sample_repeats,
             )
             kl = float(kl_summary["kl_mean"])
-            replay_stats = {
-                "mode": materialization_mode,
-                "repeats": replay_runs,
-            }
-            counts = dict(Counter(assignment.values()))
-            changed = sum(
-                1
-                for name, fmt in assignment.items()
-                if base_assignment.get(name) != fmt
-            )
             bpp_details = _assignment_bpp_details(
                 stats,
                 assignment,
@@ -1682,66 +1707,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 profile=profile,
                 where=f"assignment {label!r} ({path})",
             )
-            result = {
-                "label": label,
-                "path": path,
-                **kl_summary,
-                "bpp": float(bpp_details["bpp"]),
-                "bpp_quantizable_entries": int(bpp_details["quantizable_entries"]),
-                "bpp_excluded_entries": int(bpp_details["excluded_entries"]),
-                "bpp_quantizable_params": int(bpp_details["quantizable_params"]),
-                # Beside the bpp, the other rate this candidate is spending:
-                # expected weight bytes streamed per decode token. bpp ranks
-                # candidates by disk cost; this ranks them by the memory-bus
-                # cost that actually sets decode throughput, and on a sparse
-                # MoE the two orderings differ (see `read_traffic`).
-                "read_gb_per_token": read_traffic.assignment_read_traffic_claim(
-                    assignment,
-                    stats,
-                    model_path=args.model,
-                    profile=profile,
-                    context=f"assignment {label!r} ({path})",
-                ),
-                "format_counts": counts,
-                "changed_vs_base": int(changed),
-                "assignment_entries": len(assignment),
-                "assignment_hash": assignment_hash(assignment),
-                "assignment_sha256": assignment_serialization_sha256(
-                    assignment
-                ),
-                "kl_scope": args.kl_scope,
-                "assignment_materialization": materialization_mode,
-                "replay": replay_stats,
-            }
-            candidate_budget = assignment_budget_metadata[(label, path)]
-            resolved_assignment_payload = {
-                "schema": "prismaquant.validated_resolved_assignment.v1",
-                "source_path": path,
-                "assignment": dict(sorted(assignment.items())),
-                "assignment_sha256": assignment_serialization_sha256(
-                    assignment
-                ),
-                **({
-                    "whole_artifact_budget": dict(candidate_budget),
-                } if candidate_budget is not None else {}),
-            }
-            population = assignment_populations[(label, path)]
-            if population is not None:
-                result["quantizable_population"] = population
-                resolved_assignment_payload["quantizable_population"] = population
-            result["resolved_assignment_payload"] = resolved_assignment_payload
-            result["resolved_assignment_payload_sha256"] = DIRECT_UTF8_STRICT.sha256(
-                    resolved_assignment_payload)
-            if candidate_budget is not None:
-                result["whole_artifact_upper_bound_bytes"] = int(
-                    candidate_budget[
-                        "selection_whole_artifact_upper_bound_bytes"
-                    ]
-                )
-                result["artifact_byte_scope"] = (
-                    "selection_upper_bound_tensor_payload_plus_"
-                    "operator_non_tensor_reserve"
-                )
+            result = _measured_assignment_row(
+                row, kl_summary, bpp_details, kl_scope=args.kl_scope, mode=materialization_mode, replay_runs=replay_runs,
+                read_gb_per_token=read_traffic.assignment_read_traffic_claim(
+                    assignment, stats, model_path=args.model, profile=profile, context=f"assignment {label!r} ({path})"),
+            )
             if costs is not None:
                 result["mse"] = _assignment_cost_summary(costs, assignment, stats=stats)
             if cache_diagnostics is not None:
@@ -1762,7 +1732,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"[validate-kl] {label}: KL={kl:.8g} "
                 f"bpp={result['bpp']:.6f}{mse_msg} "
-                f"changed={changed} counts={counts}",
+                f"changed={result['changed_vs_base']} counts={result['format_counts']}",
                 flush=True,
             )
             gc.collect()

@@ -5742,6 +5742,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_v2_fixtures.py",
         "pq1317_bindings.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -6171,6 +6172,32 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_pact_pareto_v2_cli_lib",
+    srcs = [
+        "test_pact_pareto_v2_cli.py",
+    ],
+    data = [
+        "fixtures/gb10_commingling.zip",
+        "fixtures/lfm_quality_endpoint.json",
+        "fixtures/tessera_stack_lfm_layer18.json",
+        "test_pact_pareto_v2_cli.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/allocator_cycle",
+        "//:prismaquant/digests",
+        "//:prismaquant/layer_config",
+        "//:prismaquant/pact_exact_v2",
+        "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/pact_v2_cli",
+        "//:prismaquant/schemas",
+        ":pact_v2_fixtures",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_joint_allocator_turnover_profile_lib",
     srcs = [
         "test_joint_allocator_turnover_profile.py",
@@ -6593,6 +6620,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_v2_fixtures.py",
         "pq1317_bindings.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -7981,6 +8009,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_v2_fixtures.py",
         "pq1317_bindings.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -8845,6 +8874,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_v2_fixtures.py",
         "pq1317_bindings.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -9196,6 +9226,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_v2_fixtures.py",
         "pq1317_bindings.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -15856,10 +15887,9 @@ pq_py_library(
         "//:prismaquant/commingling_receipt",
         "//:prismaquant/digests",
         "//:prismaquant/fused_tuple_pruner",
-        "//:prismaquant/joint_projection_contract",
         "//:prismaquant/pact_exact_v2",
-        "//:prismaquant/pact_quality_resolver",
         "//:prismaquant/pact_v2_binder",
+        ":pact_v2_fixtures",
         "@pq_pip//pytest",
     ],
 )
@@ -17620,6 +17650,22 @@ pq_py_library(
         "//:tools/build_commingling_receipt",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_pact_pareto_v2_cli",
+    path = "tests/test_pact_pareto_v2_cli.py",
+    library = ":test_pact_pareto_v2_cli_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
@@ -20463,6 +20509,7 @@ pq_py_test(
         "//:prismaquant/pact_hull.py",
         "//:prismaquant/pact_quality_resolver.py",
         "//:prismaquant/pact_v2_binder.py",
+        "//:prismaquant/pact_v2_cli.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
@@ -20540,6 +20587,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_v2_fixtures.py",
         "pq1317_bindings.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -25118,6 +25166,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_v2_fixtures.py",
         "pq1317_bindings.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -26046,6 +26095,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_v2_fixtures.py",
         "pq1317_bindings.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -29463,6 +29513,7 @@ pq_py_test(
         "//:prismaquant/pact_hull.py",
         "//:prismaquant/pact_quality_resolver.py",
         "//:prismaquant/pact_v2_binder.py",
+        "//:prismaquant/pact_v2_cli.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
@@ -31850,6 +31901,24 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "pact_v2_fixtures",
+    srcs = [
+        "pact_v2_fixtures.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/commingling_receipt",
+        "//:prismaquant/digests",
+        "//:prismaquant/fused_tuple_pruner",
+        "//:prismaquant/joint_projection_contract",
+        "//:prismaquant/pact_exact_v2",
+        "//:prismaquant/pact_quality_resolver",
+        "//:prismaquant/pact_v2_binder",
+    ],
+)
+
+pq_py_library(
     name = "test_bench_fence_rehash_lib",
     srcs = [
         "test_bench_fence_rehash.py",
@@ -33905,6 +33974,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_v2_fixtures.py",
         "pq1317_bindings.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -34506,6 +34576,7 @@ pq_py_test(
         "//:prismaquant/pact_hull.py",
         "//:prismaquant/pact_quality_resolver.py",
         "//:prismaquant/pact_v2_binder.py",
+        "//:prismaquant/pact_v2_cli.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
@@ -39870,6 +39941,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_v2_fixtures.py",
         "pq1317_bindings.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -41748,6 +41820,7 @@ pq_py_test(
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
+        "pact_v2_fixtures.py",
         "pq1317_bindings.py",
         "prepared_input_fixtures.py",
         "priced_model_screen.py",
@@ -41862,6 +41935,7 @@ pq_py_test(
         "//:prismaquant/pact_hull.py",
         "//:prismaquant/pact_quality_resolver.py",
         "//:prismaquant/pact_v2_binder.py",
+        "//:prismaquant/pact_v2_cli.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
