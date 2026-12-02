@@ -25288,6 +25288,7 @@ The physical schedule declares its ordered blocks, shared-input sites, per-phase
 Each operator binding lists its logical members in the receipt's role order.
 Each block uses one input alias per participating rank.
 Consecutive operators on different aliases need separate blocks and a priced edge.
+When a multi-layer physical trace repeats a shared boundary class across layers (for example `qkv_proj->o_proj` across 28 decoder layers), the binder looks up each occurrence against the boundary class's `BoundaryRow` and disambiguates its `EdgeFactor.edge_id` as `<edge_id>@<pos>:<left>-><right>`, while `PactExactV2.check_edges` (`prismaquant/pact_exact_v2.py:349`) refuses any collision with an explicit edge ID; single-occurrence edges retain their exact `edge_id`.
 
 An option with a site key supplies the sum of its isolated split readers' times for that phase.
 The binder adds the signed site residual Ψ once.
@@ -25363,6 +25364,8 @@ An independent search indexed by wire alone found the same minimum and the same 
 [Netdata CPU and I/O](/mnt/shared/flux-jobs/pact-5514-dual-30EOVzjG/netdata.json)
 
 CPU controls run in `tests/test_pact_exact_v2.py`.
+
+On 2026-12-02, the full-28-layer `Qwen3-0.6B` (196/196 decoder Linears, 112/112 native SM121 fused modules, 0% BF16 decoder dilution) GB10 end-to-end validation (`docs/measurements/2026-12-02-pact-v2-full-model-gb10-e2e.md`, #5514) completed `prismaquant.pact_v2_cli` solve, byte-identical replay, R1 standing refusal, and stock vLLM served A/B on `sparky` (`img-n`, pinned Tessera `e89757b9`): CUDA-graph `aa-graph-do1-v2` (`f5wbmZuw6f1`, `DECODE_ONCE="1"`) cleared 144/144 edges and 14/14 M1/M512 checkpoints (with 3 holds on M8 `{T4,T8,T16}` and M2048 `{T8,T16}`/`{T4,T8,T16}`) and matched `resident_by_rank` to live vLLM `resident_tensors` to `0 B` across all three served PACT arms; eager `aa-eager-do0` (`f5wPvQ7gXjm`, `DECODE_ONCE="0"`) held 14 edges and 6 M1/M8 mixed-`T4` checkpoints (`+271.7` to `+404.0 µs`, `28–61σ` vs zero / `12–38σ` above A/A `q95`) and positively returned `coverage_error` in `pact_v2_cli` (`f5x7A2nNgCF`); in live stock vLLM (`serve-4a/4b/4c`), `pact_decode_381bpp_tight_ram` (180 W4A16 + 16 W4A8) cut KL `4.46×` vs `uniform_W4A4_R896` at identical bytes (`t = -8.06`, 8/8 windows) while cutting `DECODE_ONCE="1"` RAM `44.8%` vs `pact_decode_381bpp_unconstrained`, and `pact_serving_400bpp` (87 W4A16 + 109 W4A8) achieved the lowest point-estimate KL (`0.11345 ± 0.01071`, within sampling noise of uniform W4A16/W4A8 at fewer wire bytes).
 
 **PACT selection record (2026-09-28, PQ #1585).**
 `prismaquant/pact_selection.py` turns one frontier per regime M into three
