@@ -25343,7 +25343,7 @@ Their exact frame bytes must sum to `fixed_wire`. The builder adds their familie
 For each uniform format, the stats give `wire_bytes`, `resident_bytes`, `resident_by_rank`, `loss_b2`, and `isolated_ms` by phase.
 `write_physical_schedule` publishes the bytes atomically and returns a `PinnedFile`. It accepts an existing regular file only if its bytes match.
 `python -m prismaquant.pact_v2_schedule_builder` requires `--inputs`, `--inputs-sha256`, `--receipt`, `--receipt-sha256`, and `--output`.
-The inputs JSON contains `expected_scope`, `topology`, and the price tables. Encode two-part table keys as nested JSON objects.
+The inputs JSON contains `expected_scope`, `topology`, `candidate_formats`, `byte_scope`, and the price tables (`b2_losses`, `wire_bytes`, `isolated_phase_ms`, and optional `resident_bytes`). Encode two-part table keys as nested JSON objects.
 The command prints the schedule SHA-256.
 
 `assemble_commingling_receipt` assembles `prismaquant.commingling_penalties.v1` boundary, site, and checkpoint rows in memory.
@@ -25420,10 +25420,10 @@ Stored standing preserves this refusal after the source file is removed.
 
 For an admitted row, the selector requires the source config, checks both row pins, and requires any resolved assignment to match the served assignment.
 It takes `bpp`, `kl`, `kl_stderr`, `ppl`, `kl_p95`, `kl_p99`, and `kl_max` from the receipt.
-The measured frontier uses these metrics for the R9 `kl_max` tail veto and for `saturation` and `best-kl` selection.
+`best-kl` ranks by `kl` (tie-breaking on `bpp`), `saturation` also uses `kl_stderr`, and the default R9 tail veto reads `kl_max`; `ppl` and `kl_p95` are retained on the row without driving these picks.
 `budget` selection requires an integer whole-artifact upper bound. The served receipt supplies payload bpp and leaves that bound unpriced.
 
-The selected config carries the verified export metadata and the validated `uniform_control` record when present.
+The selected config carries the verified export metadata; `select_validated_frontier` computes `uniform_control` fresh for the current selection run and writes it onto the selected config, replacing any prior `uniform_control` entry rather than carrying forward an earlier acknowledgement.
 The selector refuses tampered or stripped admission metadata. It refuses a destination with unrelated metadata or a receipt bound to a different assignment.
 
 CPU controls run in `tests/test_pact_v2_promotion.py`.
@@ -25453,7 +25453,7 @@ CPU controls run in `tests/test_pact_exact_v2.py`.
 
 On 2026-12-02, the full-28-layer `Qwen3-0.6B` (196/196 decoder Linears, 112/112 native SM121 fused modules, 0% BF16 decoder dilution) GB10 end-to-end validation (`docs/measurements/2026-12-02-pact-v2-full-model-gb10-e2e.md`, #5514) completed `prismaquant.pact_v2_cli` solve, byte-identical replay, R1 standing refusal, and stock vLLM served A/B on `sparky` (`img-n`, pinned Tessera `e89757b9`): CUDA-graph `aa-graph-do1-v2` (`f5wbmZuw6f1`, `DECODE_ONCE="1"`) cleared 144/144 edges and 14/14 M1/M512 checkpoints (with 3 holds on M8 `{T4,T8,T16}` and M2048 `{T8,T16}`/`{T4,T8,T16}`) and matched `resident_by_rank` to live vLLM `resident_tensors` to `0 B` across all three served PACT arms; eager `aa-eager-do0` (`f5wPvQ7gXjm`, `DECODE_ONCE="0"`) held 14 edges and 6 M1/M8 mixed-`T4` checkpoints (`+271.7` to `+404.0 µs`, `28–61σ` vs zero / `12–38σ` above A/A `q95`) and positively returned `coverage_error` in `pact_v2_cli` (`f5x7A2nNgCF`); in live stock vLLM (`serve-4a/4b/4c`), `pact_decode_381bpp_tight_ram` (180 W4A16 + 16 W4A8) cut KL `4.46×` vs `uniform_W4A4_R896` at identical bytes (`t = -8.06`, 8/8 windows) while cutting `DECODE_ONCE="1"` RAM `44.8%` vs `pact_decode_381bpp_unconstrained`, and `pact_serving_400bpp` (87 W4A16 + 109 W4A8) achieved the lowest point-estimate KL (`0.11345 ± 0.01071`, within sampling noise of uniform W4A16/W4A8 at fewer wire bytes).
 
-On 2026-12-02, the Wave 1 #5574 skyline solved five of six previously limited M512 cases. The stock vLLM crossover `f5xnEZEby27` matched solver resident bytes for all three PACT arms. Its 6.83 ms arm reached 50,779 tok/s in B4 prefill, compared with 48,969 tok/s for the BF16 teacher. For #5575, `f5yRhkv3Nsy` served all 10 arms and admitted six PACT configs before a legacy uniform row failed the selector's assignment identity check. CPU proof `f5yXGg32PVh` used identity-bound uniform rows, preserved PACT receipts through R9 selection, and confirmed raw-proposal and tamper refusal. [Qwen3 Wave 2A measurements, §6](measurements/2026-12-02-pact-v2-full-model-gb10-e2e.md#6-wave-2a-addendum)
+On 2026-12-02, the revised #5574 exact solver recovered and replayed five of six previously limited M512 cases (all five review re-solves recorded `dominance_checks = 0`, while the sixth case still exhausted 8,000,000 checks at block 55). The eager stock vLLM crossover `f5xnEZEby27` matched solver resident bytes (`0 B` delta) for all three PACT arms; `pact_400bpp_6p83ms` (named for its CUDA-graph M512 solver cap) reached `50,779 tok/s` (`mean TTFT = 40.33 ms`) on four eager 512-token prompts, compared with `48,969 tok/s` for the BF16 teacher. For #5575, `f5yRhkv3Nsy` served all 10 arms and admitted six PACT configs before a legacy uniform row failed the fourth CPU selector call's assignment identity check. CPU proof `f5yXGg32PVh` regenerated the six served receipts from the live scores, paired them with identity-bound uniform rows, preserved its input receipts through per-token R9 selection, and confirmed unadmitted-replay and tamper refusal. [Qwen3 Wave 2A measurements, §6](measurements/2026-12-02-pact-v2-full-model-gb10-e2e.md#6-wave-2a-addendum)
 
 **PACT selection record (2026-09-28, PQ #1585).**
 `prismaquant/pact_selection.py` turns one frontier per regime M into three
