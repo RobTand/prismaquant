@@ -160,20 +160,25 @@ class _MeasuredOptions:
         return check.integer(_price_entry(self.wire, (module, fmt), "wire bytes"), where="Tessera frame bytes", minimum=1)
 
     def fixed_frame_bytes(self, manifest, modules):
-        """Join fixed quantizable modules to their attested formats and exact wire entries."""
+        """Join fixed quantizable modules to their attested formats, families, owners, and exact wire entries."""
         manifest = check.mapping(manifest, where="fixed_wire_manifest")
         check.require(manifest.keys().isdisjoint(modules), "fixed_wire_manifest overlaps a block module")
         total = 0
+        families = set()
+        owners = []
         for module, fmt in manifest.items():
             parsed = parse_tessera_format_name(fmt)
             ranks = self.shards.get(module)
             check.require(parsed and ranks, f"unattested fixed Tessera frame {module}/{fmt}")
             family, rung = parsed
+            families.add(family.name)
             for choices in ranks.values():
-                matches = [rungs for name, rungs in choices if name == family.name and rungs == (rung,) * len(rungs)]
+                matches = [key for (name, rungs), key in choices.items()
+                           if name == family.name and rungs == (rung,) * len(rungs)]
                 check.require(len(matches) == 1, f"unattested or ambiguous fixed Tessera frame {module}/{fmt}")
+                owners.append((matches[0], module))
             total += self.frame_bytes(module, fmt)
-        return total
+        return total, families, owners
 
     def rank_operator(self, op, modules, rank):
         choices = {self.shards[m].get(rank, {}).get((op.family, op.reference_rungs)) for m in modules}
@@ -191,7 +196,9 @@ class _MeasuredOptions:
             yield OperatorUse(self.rank_operator(op, (reader.module,), rank), reader.module, reader.members)
 
     def site_keys(self, block, tag, groups):
-        modules = {f"{tag}/{r.operator}": (r.module,) for r in block.readers}
+        by_label = defaultdict(list)
+        for reader in block.readers:
+            by_label[f"{tag}/{reader.operator}"].append(reader.module)
         sites = {}
         for phase, entries in dict(block.sites).items():
             check.require(phase in self.scope.phases, f"unknown site phase {phase}")
@@ -201,7 +208,16 @@ class _MeasuredOptions:
                 readers = [(k, _price_entry(self.scope.operators, k, "site reader")) for k in labels]
                 inputs = {(op.rank, op.alias) for _, op in readers}
                 check.require(len(inputs) == 1 and inputs <= groups.keys(), f"{phase}/{site}: mismatched site input")
-                keys = [(site, tuple(self.rank_operator(op, modules.get(k, op.modules), rank) for k, op in readers), aliases)
+                cursors = defaultdict(int)
+                reader_modules = []
+                for k, op in readers:
+                    mods = by_label.get(k, [])
+                    if cursors[k] < len(mods):
+                        reader_modules.append((mods[cursors[k]],))
+                        cursors[k] += 1
+                    else:
+                        reader_modules.append(op.modules)
+                keys = [(site, tuple(self.rank_operator(op, mods, rank) for (_, op), mods in zip(readers, reader_modules)), aliases)
                         for rank, _ in sorted(groups)]
             sites[phase] = tuple(keys)
         return sites
@@ -295,19 +311,19 @@ def build_physical_schedule(
     edges = topology.trace_edges()
     check.require(not (b2_losses.keys() - set(members)), "B2 unit outside quantizable topology")
     prices = _MeasuredOptions(receipt, b2_losses, wire_bytes, isolated_phase_ms, resident_bytes)
-    fixed_wire = prices.fixed_frame_bytes(topology.fixed_wire_manifest, modules)
+    fixed_wire, manifest_families, manifest_owners = prices.fixed_frame_bytes(topology.fixed_wire_manifest, modules)
     check.require(fixed_wire == topology.fixed_wire,
                   f"fixed_wire {topology.fixed_wire} differs from fixed_wire_manifest total {fixed_wire}")
+    fixed_families = tuple(sorted(set(topology.fixed_families) | manifest_families))
     cells = {(module, fmt) for module in modules for fmt in formats}
     check.require(not (wire_bytes.keys() - cells - topology.fixed_wire_manifest.items()),
                   "wire bytes outside quantizable topology or candidate formats")
     if resident_bytes is not None:
         check.require(not (resident_bytes.keys() - cells), "resident bytes outside topology or candidate formats")
-    fixed_owners = [(k, m) for k, op in scope.operators.items() for m in op.modules if m not in modules]
-    fixed_capture = [0] * len(fixed)
-    for backing in receipt.resident_inventory:
-        if any(owner.module not in modules for owner in backing.owners):
-            fixed_capture[backing.rank] += backing.byte_count
+    unlisted_fixed = [(k, m) for k, op in scope.operators.items() for m in op.modules
+                      if m not in modules and m not in topology.fixed_wire_manifest]
+    fixed_owners = [*manifest_owners, *unlisted_fixed]
+    fixed_capture = prices.census(fixed_owners) if fixed_owners else (0,) * len(fixed)
     check.require(all(n >= c for n, c in zip(fixed, fixed_capture)), "fixed resident bytes below census")
     blocks = [[] for _ in topology.blocks]
     uniform = {}
@@ -327,7 +343,7 @@ def build_physical_schedule(
                             loss_b2=str(sum(Fraction(o.loss) for o in options)),
                             isolated_ms={p: str(sum(Fraction(o.phase_ms[p]) for o in options)) for p in scope.phases})
     schedule = dict(scope_digest=digest, byte_scope=byte_scope, blocks=blocks, edges=dict.fromkeys(scope.phases, edges),
-                    fixed_wire=fixed_wire, fixed_resident=fixed, fixed_families=topology.fixed_families,
+                    fixed_wire=fixed_wire, fixed_resident=fixed, fixed_families=fixed_families,
                     placement={"fixed": (0,) * len(fixed)}, fixed_launches={p: {} for p in scope.phases}, tuple_extensions=0)
     raw = DIRECT_ASCII_STRICT.encoded(schedule)
     return BuiltSchedule(json.loads(raw), raw, bytes_sha256hex(raw), uniform)

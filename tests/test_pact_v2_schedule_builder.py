@@ -323,3 +323,97 @@ def test_module_cli_publishes_pinned_bytes_and_refuses_malformed_price_tables(tm
         rejected = run(document, invalid_output)
         assert rejected.returncode == 2 and f"{field} must be an object" in rejected.stderr
         assert not rejected.stdout and not invalid_output.exists()
+
+
+def test_fixed_manifest_derives_fixed_families_and_binds_selected_rung_census(tmp_path):
+    # 1. Fixed BF16 Tessera frame derives fixed_families=(BF,), so FP4-only blocks require the mixed [BF, FP4] checkpoint.
+    obs, tables = case(tmp_path)
+    mixed_row = next(r for r in obs["checkpoint_rows"] if r["phase"] == D and len(r["active_set"]) == 2)
+    del mixed_row["observation"]["held_out"]
+    source, receipt = open_receipt(tmp_path, obs)
+    fp4_only = tables | dict(
+        candidate_formats=[("b", B)],
+        b2_losses={u: {B: v[B]} for u, v in tables["b2_losses"].items()},
+        wire_bytes={k: v for k, v in tables["wire_bytes"].items() if k[1] == B or k == FIXED_FRAME},
+        isolated_phase_ms={k: v for k, v in tables["isolated_phase_ms"].items() if k[1].startswith("b/")},
+    )
+    built = build_physical_schedule(receipt=receipt, **fp4_only)
+    assert built.schedule["fixed_families"] == [BF]
+    doc = solve_and_publish_v2(
+        schedule=write_physical_schedule(built, tmp_path / "fp4_with_fixed_bf.json"), receipt=source,
+        expected_scope=obs["scope"], workload=decode_workload(), caps=WorkloadCaps(85, None, None, 10), objective="decode_ms")
+    assert (doc["status"], doc["points"]) == ("coverage_error", []) and "active_set" in doc["first_refusal"]
+
+    # 2. Alternative decoded rungs on a fixed module are NOT summed when fixed_wire_manifest selects one rung.
+    wire = receipt_fixture(tmp_path, ranks=1)
+    scope = wire["scope"]
+    scope["tessera_e4m3_decode_once"] = "1"
+    scope["operators"]["e/mod"] = op_row(FP8, "w", ("w",), (1024,)) | {"role_rows": [2], "columns": 2}
+    scope["operators"]["fix_1024"] = op_row(FP8, "fixed", ("p",), (1024,)) | {"role_rows": [3], "columns": 4}
+    scope["operators"]["fix_832"] = op_row(FP8, "fixed", ("p",), (832,)) | {"role_rows": [3], "columns": 4}
+    rows = [
+        dict(rank=0, backing=f"{key}/{name}", byte_count=size, evidence="trials",
+             owners=[dict(operator=key, module=mod, tensor=name)])
+        for key, mod, weight, scale in [("e/mod", "w", 4, 8), ("fix_1024", "fixed", 12, 12), ("fix_832", "fixed", 12, 12)]
+        for name, size in (("decoded.weight", weight), ("decoded.scale", scale))
+    ]
+    _, alt_receipt = open_receipt(tmp_path, dict(scope=scope, ticks_per_ms=100, evidence=wire["evidence"],
+                                                 inventory_basis="decoded_copy_only", resident_inventory=rows))
+    fmt = FP8 + "_R1024"
+    block = BlockTopology(0, "g", "w", ("w",), "input", "mod")
+    topo = build_sequential_topology([[block]], lambda *_: "unused", fixed_wire=6, fixed_resident=(24,),
+                                     fixed_wire_manifest={"fixed": fmt})
+    exact = build_physical_schedule(
+        topo, alt_receipt, b2_losses={"w": {fmt: 0.1}}, wire_bytes={("w", fmt): 10, ("fixed", fmt): 6},
+        isolated_phase_ms={(p, "e/mod"): Decimal("0.1") for p in PHASES},
+        resident_bytes={("w", fmt): (22,)}, candidate_formats=[("e", fmt)], byte_scope="frame")
+    assert exact.schedule["fixed_families"] == [FP8]
+    assert exact.uniform_reference_stats[fmt]["resident_by_rank"] == [46]
+    with pytest.raises(ValueError, match="fixed resident bytes below census"):
+        build_physical_schedule(
+            replace(topo, fixed_resident=(23,)), alt_receipt, b2_losses={"w": {fmt: 0.1}},
+            wire_bytes={("w", fmt): 10, ("fixed", fmt): 6},
+            isolated_phase_ms={(p, "e/mod"): Decimal("0.1") for p in PHASES},
+            resident_bytes={("w", fmt): (22,)}, candidate_formats=[("e", fmt)], byte_scope="frame")
+
+
+def test_tp_site_expansion_binds_repeated_rank0_reader_labels_by_occurrence(tmp_path):
+    wire = receipt_fixture(tmp_path, ranks=2)
+    scope = wire["scope"]
+    # Two modules share one rank-0 operator label ("a/shared") and have distinct rank-1 labels ("1/a/m1", "1/a/m2").
+    scope["operators"]["a/shared"] = op_row(BF, "m1", ("r",), (1024,), rank=0, alias="q") | {"modules": ["m1", "m2"]}
+    scope["operators"]["1/a/m1"] = op_row(BF, "m1", ("r",), (1024,), rank=1, alias="q")
+    scope["operators"]["1/a/m2"] = op_row(BF, "m2", ("r",), (1024,), rank=1, alias="q")
+    backings = [
+        dict(rank=0, backing="0/m1", byte_count=10, owners=[dict(operator="a/shared", module="m1", tensor="weight")]),
+        dict(rank=0, backing="0/m2", byte_count=10, owners=[dict(operator="a/shared", module="m2", tensor="weight")]),
+        dict(rank=1, backing="1/m1", byte_count=10, owners=[dict(operator="1/a/m1", module="m1", tensor="weight")]),
+        dict(rank=1, backing="1/m2", byte_count=10, owners=[dict(operator="1/a/m2", module="m2", tensor="weight")]),
+    ]
+    census = pin(tmp_path, "census_tp_rep", dict(scope_sha256=ComminglingScope.parse(scope).digest(),
+                 modules={k: op["modules"] for k, op in scope["operators"].items()}, backings=backings))
+    evidence = wire["evidence"] | {"resident_tensors": dict(path=census.path.name, byte_count=census.path.stat().st_size,
+                                                            sha256=census.sha256)}
+    site_rows = [
+        dict(phase=p, site="dup", readers=["a/shared", "a/shared"], aliases=["q", "q"], observation=observation("-0.02"))
+        for p in PHASES
+    ] + [
+        dict(phase=p, site="dup", readers=["1/a/m1", "1/a/m2"], aliases=["q", "q"], observation=observation("-0.02"))
+        for p in PHASES
+    ]
+    ckpt_rows = [dict(phase=p, active_set=[BF], observation=observation("0")) for p in PHASES]
+    _, receipt = open_receipt(tmp_path, dict(scope=scope, ticks_per_ms=100, evidence=evidence,
+                                             inventory_basis="resident_tensors",
+                                             resident_inventory=[r | {"evidence": "resident_tensors"} for r in backings],
+                                             site_rows=site_rows, checkpoint_rows=ckpt_rows))
+    block = BlockTopology(0, "g", "m1", ("u1",), "q", "shared",
+                          additional_readers=(OperatorUse("shared", "m2", ("u2",)),),
+                          sites={p: (("dup", ("shared", "shared"), ("q", "q")),) for p in PHASES})
+    topo = build_sequential_topology([[block]], lambda *_: "unused", fixed_resident=(0, 0))
+    built = build_physical_schedule(
+        topo, receipt, b2_losses={"u1": {A: 0.1}, "u2": {A: 0.2}},
+        wire_bytes={("m1", A): 10, ("m2", A): 10},
+        isolated_phase_ms={(p, "a/shared"): Decimal("1") for p in PHASES},
+        candidate_formats=[("a", A)], byte_scope="frame")
+    rank_readers = [labels for _, labels, _ in built.schedule["blocks"][0][0]["sites"][D]]
+    assert rank_readers == [["a/shared", "a/shared"], ["1/a/m1", "1/a/m2"]]
