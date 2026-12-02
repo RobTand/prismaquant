@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import json
+from math import prod
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,33 @@ def _read_calibration_payload(path: Path, expected_sha256: str) -> bytes:
     from .staged_whole_file import read_staged_whole_file
 
     return read_staged_whole_file(path, expected_sha256, label="calibration")
+
+
+def load_vision_calibration(path, *, expected_sha256):
+    """Read the pinned, preprocessed image batch for resident GLM calibration."""
+    from safetensors.torch import load
+
+    from .staged_tier_policy import policy_is_active
+
+    if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
+        raise ValueError("vision calibration requires its independent SHA256")
+    path = Path(path)
+    raw = (_read_calibration_payload(path, expected_sha256)
+           if policy_is_active() else path.read_bytes())
+    if bytes_sha256hex(raw) != expected_sha256:
+        raise ValueError("vision calibration SHA256 mismatch")
+    tensors = load(raw)
+    if set(tensors) != {"pixel_values", "image_grid_thw"}:
+        raise ValueError("vision calibration requires pixel_values and image_grid_thw")
+    pixels, grid = tensors["pixel_values"], tensors["image_grid_thw"]
+    if (pixels.ndim != 2 or not pixels.numel()
+            or pixels.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+            or not bool(pixels.isfinite().all())
+            or grid.ndim != 2 or grid.shape[1] != 3 or not grid.shape[0]
+            or grid.dtype != torch.int64 or not bool((grid > 0).all())
+            or sum(map(prod, grid.tolist())) != pixels.shape[0]):
+        raise ValueError("vision calibration requires finite patch rows and matching positive image grids")
+    return pixels, grid
 
 
 def _decode_calibration_buffer(raw: bytes) -> tuple[torch.Tensor, dict]:

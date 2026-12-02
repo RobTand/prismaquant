@@ -60,7 +60,7 @@ def _isolate_other_gates(monkeypatch):
         version="fixture", commit="f" * 40, serving_source_sha256=None))
 
 
-def _glm_case(tmp_path, *, visual_entry=None):
+def _glm_case(tmp_path, *, visual_entry=None, routed=ROUTED, extra=None):
     model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text(json.dumps({
@@ -73,8 +73,8 @@ def _glm_case(tmp_path, *, visual_entry=None):
                         "num_nextn_predict_layers": 1},
     }))
     header, offset = {}, 0
-    for name, shape in {**ROUTED, BODY_BF16: (256, 256), VISUAL: (1024, 1024),
-                        ROUTER: (288, 4096)}.items():
+    for name, shape in {**routed, BODY_BF16: (256, 256), VISUAL: (1024, 1024),
+                        ROUTER: (288, 4096), **(extra or {})}.items():
         end = offset + 2 * math.prod(shape)
         header[name + ".weight"] = {"dtype": "BF16", "shape": shape,
                                     "data_offsets": [offset, end]}
@@ -179,3 +179,19 @@ def test_named_glm_projection_reaches_the_pinned_producer_plan(tmp_path, unit):
     assert assignment.read_bytes() == original
     with pytest.raises(writer.PlanError, match="require --cover as-allocated"):
         writer.main([build["plan_assignment"], str(model), str(output), "--cover", "broadcast-by-role"])
+
+
+@pytest.mark.parametrize("leaf", ["o_proj", "indexer.wq_b", "kv_b_proj"])
+def test_glm_projection_rung_cannot_broadcast_to_unselected_layer(tmp_path, leaf):
+    selected, other = (f"model.language_model.layers.{layer}.self_attn.{leaf}"
+                       for layer in (43, 44))
+    model, assignment = _glm_case(tmp_path, routed={}, extra={
+        selected: (256, 256), other: (256, 256)})
+    assignment.write_text(json.dumps({selected: {"tessera_format": PICK}}))
+    output = tmp_path / "plan.json"
+    args = [str(assignment), str(model), str(output), "--no-uniform-control"]
+    with pytest.raises(writer.PlanError, match="require --cover as-allocated"):
+        writer.main([*args, "--cover", "broadcast-by-role"])
+    assert not output.exists()
+    assert writer.main(args) == 0
+    assert json.loads(output.read_text())[other + ".weight"] == "BF16"

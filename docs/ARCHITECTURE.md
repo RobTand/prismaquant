@@ -35351,7 +35351,15 @@ Dense interpolation uses the anchors' activation contract, quantized-input obser
 The cost table refuses a unit and family if its anchors disagree on any of these values.
 An explicit Tessera assignment can select a GLM router or vision projection for export.
 The planner writes only named router and vision rungs and uses the source config to resolve fused attention owners.
+Use `--cover as-allocated` for the protected GLM projections. The planner refuses a broadcast that would quantize them.
 Export and serving still require admission for the selected route from the pinned Tessera contract.
+
+Use a resident `--pinned-roster-only` campaign to price named GLM vision owners.
+Pass `--vision-calibration` with a safetensors file containing preprocessed `pixel_values` and `image_grid_thw`.
+Pass the file's independent digest with `--vision-calibration-sha256`.
+The collector requires observed image rows for each selected owner and binds the artifact digest in the calibration identity.
+Allocate the vision prices with `--allow-pinned` and a probe with measured per-owner Fisher traces.
+The allocator ranks these prices in a vision-only table and applies the uniform tower format to unselected owners.
 
 The activation rule and memory helper require the profile argument.
 A declared architecture must equal `Glm5NextForConditionalGeneration` before either helper selects a GLM direct consumer.

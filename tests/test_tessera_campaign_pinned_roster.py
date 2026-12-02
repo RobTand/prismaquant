@@ -199,6 +199,63 @@ def test_explicit_roster_covers_every_commissioned_projection(profile):
     assert set(roster.dense) == set(roster.lifted) == set(selected)
 
 
+@pytest.mark.parametrize("with_images", [False, True])
+def test_named_glm_vision_campaign_observes_image_rows(tmp_path, monkeypatch, profile, with_images):
+    from hashlib import sha256
+
+    import torch
+    from safetensors.torch import save_file
+    from transformers import AutoModelForCausalLM
+    from prismaquant import model_profiles
+
+    name = "model.visual.blocks.0.attn.proj"
+    model = torch.nn.Module()
+    parent = model
+    for part in name.split(".")[:-1]:
+        parent.add_module(part, torch.nn.Module())
+        parent = getattr(parent, part)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(19)
+        parent.proj = torch.nn.Linear(4, 4, bias=False)
+    pixels = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    grid = torch.tensor([[1, 1, 2]])
+
+    def features(*, pixel_values, image_grid_thw):
+        torch.testing.assert_close(image_grid_thw, grid)
+        return parent.proj(pixel_values)
+
+    model.get_image_features = features
+    monkeypatch.setattr(model_profiles, "detect_profile", lambda _: profile)
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: model)
+    monkeypatch.setattr(tc, "_start_encoder_source_seal_ahead", lambda *_: None)
+    monkeypatch.setattr(tc, "_calibration_tokens",
+                        lambda *_: pytest.fail("Vision scope entered the text sampler."))
+    args = ["--model", "fixture", "--out", str(tmp_path / "cost.pkl"),
+            "--cache-dir", str(tmp_path), "--allow-pinned", name, "--pinned-roster-only",
+            "--hessian", "off", "--menu-mode", "research"]
+    if not with_images:
+        with pytest.raises(RuntimeError, match="require --vision-calibration"):
+            tc.main(args)
+        assert not (tmp_path / "cost.pkl").exists()
+        return
+    path = tmp_path / "images.safetensors"
+    save_file({"pixel_values": pixels, "image_grid_thw": grid}, path)
+    digest = sha256(path.read_bytes()).hexdigest()
+
+    def price(_request, *, statistics, hessian_identity, **_):
+        assert statistics.token_counts == {name: 2}
+        torch.testing.assert_close(statistics.rows[name], pixels)
+        assert hessian_identity["calibration_input"]["artifact_sha256"] == digest
+        return 0
+
+    monkeypatch.setattr(tc, "run_loaded_campaign", price)
+    assert tc.main([*args, "--vision-calibration", str(path),
+                    "--vision-calibration-sha256", digest]) == 0
+    with pytest.raises(ValueError, match="vision calibration SHA256 mismatch"):
+        tc.main([*args, "--vision-calibration", str(path),
+                 "--vision-calibration-sha256", "0" * 64])
+
+
 def test_real_router_uses_the_existing_dense_capture_without_a_model_change():
     from types import SimpleNamespace
     import torch

@@ -1150,8 +1150,8 @@ def campaign_cost_payload(
         },
         "non_interpolable": canonical_refusals(refused),
     })
-    # No COST_MODE stamp: its render-score objective was removed (#3448), so
-    # cost_currency refuses these rows in any run.
+    # Image calibration has a scoped currency gate. The old render-score
+    # COST_MODE is retired (#3448).
     if not isinstance(payload.get("provenance"), dict):
         payload["provenance"] = {}
     return payload

@@ -353,3 +353,53 @@ def test_selectable_head_population_follows_the_allocation(
         "layer_config": str(config_path), "layer_config_sha": shipcard.file_sha256(config_path),
     })
     assert card["build"]["quantizable_population"] == population
+
+
+def test_named_glm_vision_price_reaches_allocator_plan(tmp_path, monkeypatch):
+    from prismaquant import tessera_export_lane as export
+    from prismaquant.layer_config import load_assignment
+
+    vision, sibling = (f"model.visual.blocks.{block}.attn.proj" for block in range(2))
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({
+        "model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"],
+        "text_config": {"num_hidden_layers": 1, "num_nextn_predict_layers": 0},
+    }))
+    save_file({name + ".weight": torch.zeros((256, 256), dtype=torch.bfloat16)
+               for name in (vision, sibling, "model.language_model.layers.0.mlp.down_proj")},
+              model / "model.safetensors")
+    assignment = tmp_path / "assignment.json"
+    pick = "TESSERA_E4M3_K1_R1024"
+    probe, costs = tmp_path / "probe.pkl", tmp_path / "cost.pkl"
+    probe.write_bytes(pickle.dumps({"stats": {vision: dict(n_params=256**2,
+        in_features=256, out_features=256, h_trace=2.0, router_path=None, expert_id=None)},
+        "meta": {"model": str(model)}}))
+    calibration = {"schema": "prismaquant.vision_calibration_input.v1", "artifact_sha256": "a" * 64}
+    costs.write_bytes(pickle.dumps({"costs": {vision: {pick: dict(
+        output_mse=0.01, output_mse_measured=True, cost_source="tessera_campaign_measured",
+        currency="output_mse_under_route_activation_contract", activation_contract="fp8_e4m3",
+        activation_quantized=True,
+        hessian_identity={"supplied": False})}}, "formats": [pick],
+        "provenance": {"hessian": {
+            "supplied": False, "calibration_identity": {
+                "model": str(model), "calibration_input": calibration}}}}))
+    monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "attested")
+    allocator.main(["--probe", str(probe), "--costs", str(costs), "--allow-pinned", vision,
+        "--layer-config", str(assignment), "--pareto-csv", str(tmp_path / "pareto.csv"),
+        "--target-profile", "tessera_research_sm121", "--tessera-platform", "sm_121",
+        "--tessera-runtime-image", "localhost/prismaquant/spark-vllm-nccl230@sha256:"
+        "5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+        "--tessera-execution-mode", "eager", "--tessera-residency", "resident",
+        "--target-bits", "16", "--pareto-targets", "16", "--bit-precision", "0.1"])
+    assert load_assignment(assignment)[vision] == pick
+    assert load_assignment(assignment)[sibling] == "BF16"
+    view = export._write_plan_assignment(
+        assignment, expected_sha256=shipcard.file_sha256(assignment),
+        profile=model_profiles.detect_profile(str(model)), model_path=model)
+    output = tmp_path / "plan.json"
+    assert tessera_plan_writer.main([view["plan_assignment"], str(model), str(output),
+                                     "--no-uniform-control"]) == 0
+    plan = json.loads(output.read_text())
+    assert plan[vision + ".weight"] == {"grid": "E4M3", "q256": 1024}
+    assert sibling + ".weight" not in plan

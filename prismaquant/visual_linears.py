@@ -17,6 +17,7 @@ import re
 # producer contract, not a qname heuristic: callers set it from the resolved
 # model profile's checkpoint-to-live mapping.
 NVFP4_WEIGHT_ONLY_STATS_KEY = "_nvfp4_weight_only"
+VISION_CALIBRATION_SCHEMA = "prismaquant.vision_calibration_input.v1"
 
 _VISUAL_PREFIX_RE = re.compile(r"^(?:model\.)?visual\.")
 

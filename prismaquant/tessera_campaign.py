@@ -721,6 +721,7 @@ def campaign_checkpoint_identity(*, weights, acts, hessians, menus, settings: Ma
                  # the historical settings identity unchanged.
                  "calibration_input", "calibration_input_sha256", "calibration_corpus",
                  "calibration_input_receipt",
+                 "vision_calibration", "vision_calibration_sha256",
                  "seed_checkpoint", "seed_wire_dir", "anchor_batch_size",
                  "publication_overlap_bytes", "campaign_identity_bytes",
                  "campaign_identity_threads", "source_snapshot_policy",
@@ -3875,8 +3876,25 @@ def _main(argv, *, source_scope, waits) -> int:
                            args.calibration_corpus)
     if any(value is not None for value in calibration_options) and not all(calibration_options):
         ap.error("--calibration-input, --calibration-input-sha256 and --calibration-corpus go together")
+    if bool(args.vision_calibration) != bool(args.vision_calibration_sha256):
+        ap.error("--vision-calibration and --vision-calibration-sha256 go together")
     args.calibration_input_receipt = None
     saved_calibration = None
+    vision_pixels = None
+    if args.vision_calibration:
+        if args.streaming or not args.pinned_roster_only or any(calibration_options):
+            ap.error("--vision-calibration requires a resident --pinned-roster-only scope and its own draw")
+        from .calibration_data import load_vision_calibration
+        from .visual_linears import VISION_CALIBRATION_SCHEMA
+
+        digest = args.vision_calibration_sha256
+        vision_pixels, grid = load_vision_calibration(args.vision_calibration, expected_sha256=digest)
+        args.nsamples = grid.shape[0]
+        args.calibration_input_receipt = {
+            "schema": VISION_CALIBRATION_SCHEMA, "artifact_sha256": digest,
+            "provenance": {"source": "glm-preprocessed-images", "seed": args.seed},
+        }
+        image_calibration = ([grid], VISION_CALIBRATION_SCHEMA + ":" + digest)
     if args.calibration_input is not None:
         from .calibration_data import load_calibration_corpus, load_calibration_input
         ids, receipt = load_calibration_input(args.calibration_input,
@@ -4197,7 +4215,19 @@ def _main(argv, *, source_scope, waits) -> int:
     targets = [*dense_targets, *expert_targets]
     census_targets = [*scope.census_dense_targets, *scope.census_expert_targets]
 
-    if saved_calibration is None:
+    vision_prefixes = (tuple(root + "." for root in profile.visual_root_prefixes())
+                       if profile.name == "glm5_next" else ())
+    vision_targets = {name for name in census_targets if name.startswith(vision_prefixes)}
+    if vision_targets and vision_pixels is None:
+        if runner is not None:
+            runner.shutdown()
+            runner = None
+        raise RuntimeError("selected vision owners require --vision-calibration")
+    if vision_pixels is not None:
+        if not vision_targets or vision_targets != set(census_targets):
+            raise RuntimeError("--vision-calibration requires an explicitly selected GLM vision-only scope")
+        tokens, corpus_text = image_calibration
+    elif saved_calibration is None:
         tokens, corpus_text = _calibration_tokens(
             args.model, args.nsamples, args.seqlen, args.seed)
     else:
@@ -4433,9 +4463,23 @@ def _main(argv, *, source_scope, waits) -> int:
         if selected_guard is not None and not streaming_head:
             selected_guard.check('after_selected_capture_prefetch')
     else:
+        vision_forward = {}
+        if vision_pixels is not None:
+            pixels = vision_pixels.to(device=device)
+
+            def forward_images(grid):
+                return model.get_image_features(pixel_values=pixels, image_grid_thw=grid)
+
+            vision_forward = {"forward_batch": forward_images}
         acts, hessians, hessian_rows, act_max_abs = calibration_forward.capture_activation_statistics(
             model, targets, tokens, 0 if census_only else args.max_act_rows, device,
-            want_hessian=want_h, profile=profile)
+            want_hessian=want_h, profile=profile, **vision_forward)
+        if vision_forward:
+            del vision_forward, forward_images, pixels
+    missing_vision = sorted(name for name in vision_targets.intersection(targets)
+                            if not hessian_rows.get(name) or (not census_only and acts.get(name) is None))
+    if missing_vision:
+        raise RuntimeError("vision calibration observed no scoring rows for " + ", ".join(missing_vision))
     hessian_token_count, hessian_token_min = census_token_counts(census, hessian_rows)
     hessian_identity = th.calibration_identity(
         corpus_text, tokens, fit_tokens=int(hessian_token_count),

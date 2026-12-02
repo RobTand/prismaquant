@@ -642,12 +642,13 @@ def _prepare_visual_allocations(
     fixed_format_assignment: dict[str, str],
     fixed_stats: dict,
     profile=None,
+    named_vision=frozenset(),
 ) -> tuple[dict, dict, dict[str, list[Candidate]]]:
-    """Fix every probed visual Linear at `visual_format`, outside the DP.
+    """Fix unselected visual Linears at `visual_format`, outside the DP.
 
     No cost equation, format legality or candidate is manufactured here.
     """
-    visual_names = sorted(n for n in stats if _is_visual_linear(n, profile))
+    visual_names = sorted(n for n in stats.keys() - named_vision if _is_visual_linear(n, profile))
     if visual_names:
         fixed_format_assignment.update({name: visual_format for name in visual_names})
         fixed_stats.update({name: stats[name] for name in visual_names})
@@ -1038,6 +1039,7 @@ def _build_bit_attribution(
     format_specs: dict[str, "fr.FormatSpec"],
     *,
     profile=None,
+    named_vision=frozenset(),
 ) -> tuple[list[dict], list[dict], dict]:
     """Build (buckets, per_linear_rows, body_totals) for final DP decisions.
 
@@ -1057,7 +1059,7 @@ def _build_bit_attribution(
 
     account = AssignmentByteAccount()
     for name, fmt in assignment_expanded.items():
-        if _is_mtp_linear(name) or _is_visual_linear(name, profile):
+        if _is_mtp_linear(name) or (_is_visual_linear(name, profile) and name not in named_vision):
             continue
         entry = stats_entry_for(name)
         n_params = None
@@ -1154,6 +1156,7 @@ def _write_bit_attribution_reports(
     stats_entry_for,
     format_specs: dict[str, "fr.FormatSpec"],
     profile=None,
+    named_vision=frozenset(),
 ) -> None:
     """Write the bit-attribution JSON / CSV and print a compact per-role rollup.
 
@@ -1166,6 +1169,7 @@ def _write_bit_attribution_reports(
         stats_entry_for,
         format_specs,
         profile=profile,
+        named_vision=named_vision,
     )
 
     if totals["body_quantizable_params"]:
@@ -2444,6 +2448,20 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     tessera_dev_pin = lane.allocation_runtime_identity()
 
     allow_pinned = list(parse_allow_pinned(args.allow_pinned))
+    named_vision = {
+        name for name in stats.keys() | costs.keys()
+        if _is_visual_linear(name, model_profile) and any(token in name for token in allow_pinned)
+    } if model_profile.name == "glm5_next" and allow_pinned else set()
+    image_prices = "vision_calibration_model" in cost_currency_report
+    if image_prices and not named_vision:
+        raise ValueError("GLM image calibration allocation requires --allow-pinned for the vision owners")
+    if named_vision:
+        if not image_prices or cost_currency_report["vision_calibration_model"] != str(probe_model_path):
+            raise ValueError("named GLM vision allocation requires image calibration prices for the source model")
+        if missing := named_vision - (stats.keys() & costs.keys()):
+            raise ValueError(f"named GLM vision allocation needs probe and price rows for {sorted(missing)}")
+        costs = {name: rows for name, rows in costs.items()
+                 if name in named_vision or not _is_visual_linear(name, model_profile)}
     lm_head_format_canonical = fr.get_format(args.lm_head_format).name
     lm_head_dp_unpinned = allow_pinned_lifts_lm_head(
         model_profile, allow_pinned
@@ -2637,6 +2655,18 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             print(f"[alloc] WARNING: {msg}", flush=True)
     mtp_format_canonical = fr.get_format(args.mtp_format).name
     visual_format_canonical = fr.get_format(args.visual_format).name
+    source_visual_stats = (
+        discover_visual_linear_stats_from_source(
+            probe_model_path, profile=model_profile,
+            strict=bool(named_vision or args.target_disk_gb is not None
+                        or visual_format_canonical != "BF16"))
+        if probe_model_path else {}
+    )
+    for name in sorted(named_vision):
+        source_row = source_visual_stats.get(name)
+        if (source_row is None or source_row["source_dtype"] != "bf16"
+                or _shape_from_stats(source_row) != _shape_from_stats(stats[name])):
+            raise ValueError(f"{name}: named vision price needs the exact BF16 source shape")
     rank_specs = {s.name: s for s in specs_sorted}
     rank_specs.setdefault(
         lm_head_format_canonical,
@@ -2709,6 +2739,8 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             # (glm5_next). Resolve each row through its recipe unit.
             source_manifest = source_kinds_in_row_namespace(
                 source_manifest, stats, model_profile)
+    if named_vision:
+        source_manifest = {**(source_manifest or {}), **dict.fromkeys(named_vision, "bf16")}
 
     # ---- Activation-fair pricing (ultraplan P5a) ----
     # ONE per-family calibration for the whole run, fit before any candidate
@@ -3022,6 +3054,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         fixed_format_assignment=fixed_format_assignment,
         fixed_stats=fixed_stats,
         profile=model_profile,
+        named_vision=named_vision,
     )
 
     # Discover the complete source visual census before Pareto construction.
@@ -3030,22 +3063,9 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     # assignment later emitted by the selector/exporter. The historical late
     # insertion made Pareto files deltas over the final layer_config and could
     # stamp a different (occasionally smaller) artifact than the one shipped.
-    source_visual_stats = (
-        discover_visual_linear_stats_from_source(
-            probe_model_path,
-            profile=model_profile,
-            strict=bool(
-                args.target_disk_gb is not None
-                or visual_format_canonical != "BF16"
-            ),
-        )
-        if probe_model_path
-        else {}
-    )
     source_visual_stats = _mark_weight_only_nvfp4_stats(
-        source_visual_stats,
-        model_profile,
-    )
+        {name: row for name, row in source_visual_stats.items() if name not in named_vision},
+        model_profile)
     source_only_visual_stats = {
         name: entry
         for name, entry in source_visual_stats.items()
@@ -3646,7 +3666,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
 
     def solver_assignment_for_accounting(complete):
         return {name: fmt for name, fmt in complete.items()
-                if (not _is_visual_linear(name, model_profile)
+                if ((name in named_vision or not _is_visual_linear(name, model_profile))
                     and not _is_mtp_linear(name) and name not in fixed_lm_head_names)}
 
     def _quantizable_population_metadata(complete):
@@ -3748,20 +3768,6 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                 )
             except (ValueError, TypeError) as exc:
                 raise SystemExit(f"[alloc] ERROR: routed unit rates final budget: {exc}") from exc
-
-        visual_format = visual_format_canonical
-        visual_names_src = sorted(source_visual_stats)
-
-        if visual_names_src:
-            for vname in visual_names_src:
-                assignment_expanded[vname] = visual_format
-            print(f"[alloc] --visual-format={visual_format}: assigned "
-                  f"{len(visual_names_src)} visual Linears uniformly "
-                  f"(source={probe_model_path})", flush=True)
-        elif visual_format != "BF16":
-            print(f"[alloc] --visual-format={visual_format}: no visual "
-                  f"Linears found in source checkpoint — override is a "
-                  f"no-op", flush=True)
 
         _validate_assignment_candidate_membership(
             assignment_expanded,
@@ -4110,6 +4116,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             stats_entry_for=assignment_space.stats_for,
             format_specs=format_specs,
             profile=model_profile,
+            named_vision=named_vision,
         )
 
 

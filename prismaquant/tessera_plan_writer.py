@@ -651,8 +651,12 @@ def plan_from_assignment(config: dict, shapes: dict, members: dict, layouts: dic
         from tessera.export_serving import VISION_LINEAR
 
         vision_names = {name.removesuffix(".weight") for name in shapes if VISION_LINEAR.fullmatch(name)}
-    if cover != "as-allocated" and (vision_names or all_routers & selected):
-        raise PlanError("selected GLM router and vision units require --cover as-allocated")
+        if cover != "as-allocated":
+            selected_roles = {role_of(name.removesuffix(".weight")) for name in selected}
+            if (vision_names or all_routers & selected or any(
+                    ".self_attn." in name and role_of(name.removesuffix(".weight")) in selected_roles
+                    for name in shapes)):
+                raise PlanError("selected GLM projection owners require --cover as-allocated")
     if cover != "as-allocated" and members:
         raise PlanError("broadcast-by-role cannot extrapolate routed expert stacks; use as-allocated")
     allocation = {name: entry for name, entry in config.items()
