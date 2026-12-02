@@ -54,6 +54,16 @@ def test_reverse_imports_relative_imports_and_helper_closure(tmp_path):
     assert selected(result) == {'tests/test_direct.py', 'tests/test_indirect.py', 'tests/test_helper.py'}
 
 
+def test_literal_import_module_name_keyword_selects_dependents(tmp_path):
+    root = project(tmp_path)
+    (root / 'prismaquant/dynamic.py').write_text(
+        "import importlib\nimportlib.import_module(name='prismaquant.owner')\n")
+    (root / 'tests/test_dynamic.py').write_text('import prismaquant.dynamic\n')
+    assert selected(plan(root, ['prismaquant/owner.py'])) == {
+        'tests/test_direct.py', 'tests/test_indirect.py', 'tests/test_helper.py',
+        'tests/test_dynamic.py'}
+
+
 def test_changed_test_and_literal_path(tmp_path):
     assert selected(plan(project(tmp_path), ['tools/launch.py', 'tests/test_unrelated.py'])) == {
         'tests/test_path.py', 'tests/test_unrelated.py'}
