@@ -14,8 +14,8 @@ import json
 import os
 from pathlib import Path
 
-from g3_arms import ARMS, plan_arms, register_picks, source_indices
-from g3_source_reads import SourceReads, shard_header
+from g3_arms import ARMS, plan_arms, register_picks
+from g3_source_reads import SourceReads
 
 
 def build_manifest(reads, arms, by_layer, roots, teachers, window_ids, *, mount_prefix='/mnt/shared', setup_files=()):

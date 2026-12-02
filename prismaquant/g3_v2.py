@@ -15,8 +15,7 @@ import torch
 from .digests import bytes_sha256hex, file_sha256hex
 from .g3_numerics import token_kl
 from .quality_replay import (
-    _g3_fidelity, _g3_json, _g3_positive, g3_inputs,
-    finite_number, read_binding, verify_g3_result,
+    _g3_fidelity, _g3_json, _g3_positive, finite_number, g3_inputs, read_binding,
 )
 from .quality_stage import SCHEMA, artifact, cli, g3_candidate_binding
 

@@ -10,7 +10,8 @@ import pytest
 from tokenizers import Tokenizer
 from tokenizers.models import Unigram
 
-from prismaquant.g3_v2 import measure_g3, preflight_g3, verify_g3_result
+from prismaquant.g3_v2 import measure_g3, preflight_g3
+from prismaquant.quality_replay import verify_g3_result
 from prismaquant.quality_stage import artifact, verify_result, evaluate_criteria
 
 

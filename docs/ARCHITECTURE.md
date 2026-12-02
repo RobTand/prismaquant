@@ -24158,7 +24158,7 @@ Their stored teacher, task or WikiText identities can need fresh qualification.
 Models with only the former roster keep their old digest
 (`tokenizer_identity.build_tokenizer_identity`,
 `tools/full_kl_teacher_payload.py`, `tokenizer_identity`,
-`task_suite._task_tokenizer_files`).
+`quality_replay._task_tokenizer_files`).
 WikiText tokenizer descriptors accept normalized relative POSIX file paths.
 Absolute paths, parent components, the current-directory name and alternate spellings refuse.
 Byte counts must remain positive. Digest checks still apply
@@ -29848,7 +29848,7 @@ an offline screen, and preflight remains available, but the required G3 stage
 prevents full aggregate runtime qualification until an independently verifiable
 artifact binding is implemented.
 
-`g3_v2.verify_g3_result` verifies owned KL and Boolean agreement arrays through `read_bound`.
+`quality_replay.verify_g3_result` verifies owned KL and Boolean agreement arrays through `read_bound`.
 The producer and replay use `g3_numerics.g3_summary` for all four metrics, counts and per-window summaries.
 Missing arrays, corrupt bytes and a summary that differs from those arrays refuse in both modes.
 An edited metric and a matching edited gate cannot bypass that numerical replay.

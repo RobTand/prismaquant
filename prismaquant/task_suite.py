@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .quality_replay import (
     _task_model_artifact, _task_tokenizer_files, require_hf_reader, task_metrics,
-    task_population, validate_config, verify_task_result,
+    task_population, validate_config,
 )
 from .quality_stage import artifact, cli, write_result
 

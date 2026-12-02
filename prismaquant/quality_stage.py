@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from .quality_replay import finite_number, read_binding, verify_g3_result, verify_task_result
+from .quality_replay import finite_number, verify_g3_result, verify_task_result
 from .schemas import strict_json_loads
 from .digests import DIRECT_UTF8_INDENT2_STRICT, bytes_sha256hex
 
