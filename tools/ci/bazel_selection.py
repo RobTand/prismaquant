@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+from subprocess import Popen
 import sys
 import tempfile
 import time
@@ -398,30 +399,55 @@ def plan_revisions(root, directory, *, base, head, mode, java=None, jar=None,
 
     if git('rev-parse', 'HEAD').strip() != head:
         raise SelectionError('planner checkout has the wrong head')
-    result = runner([sys.executable, 'tools/bazel/build_files.py', '--check'],
-        cwd=root, env=child_environment(), text=True, capture_output=True, check=False)
-    if result.returncode:
-        raise SelectionError(f'BUILD check failed: {result.stderr.strip()}')
-    status, direct = None, False
+    status = None
     if mode == 'pr':
-        try:
+        with contextlib.suppress(SelectionError):
             try:
                 git('cat-file', '-e', base + '^{commit}')
             except SelectionError:
                 git('fetch', '--no-tags', 'origin', base)
             entries = git('diff', '--no-renames', '--name-status', '-z', base, head, '--').split('\0')
             status = dict(zip(entries[1::2], entries[0::2]))
-        except SelectionError:
-            pass
     changed = {path for path, letter in (status or {}).items() if letter != 'D'}
     deleted = set(status or {}) - changed
     direct = (bool(status) and set(status.values()) <= {'M', 'A'} and not fallback_files(changed)
               and not any(Path(path).name.removesuffix('.bazel') in BUILD_LANGUAGE
                           for path in changed - GENERATED_BUILD_FILES)
               and not any(row.startswith('120000 ') for row in git('ls-files', '-s').splitlines()))
-    # Query failure is fatal. A missing population can never become empty success.
-    head_query = query_revision(root, directory / 'head', 'amd64', bazel=bazel, runner=runner,
-                                expression=MAIN_QUERY if direct else DEPS_QUERY)
+
+    # Files let the BUILD check write while the planner waits for Bazel.
+    directory.mkdir(parents=True, exist_ok=True)
+    build = build_error = query_error = None
+    with tempfile.TemporaryFile(dir=directory) as out, tempfile.TemporaryFile(mode='w+t', dir=directory) as err:
+        try:
+            try:
+                build = Popen([sys.executable, '-B', 'tools/bazel/build_files.py', '--check'],
+                              cwd=root, env=child_environment(), stdout=out, stderr=err)
+            except OSError as error:
+                build_error = error
+            try:
+                head_query = query_revision(root, directory / 'head', 'amd64', bazel=bazel, runner=runner,
+                                            expression=MAIN_QUERY if direct else DEPS_QUERY)
+            except Exception as error:
+                query_error = error
+            if build is not None and build.wait():
+                err.seek(0)
+                build_error = SelectionError(f'BUILD check failed: {err.read().strip()}')
+        except Exception as error:
+            build_error = error
+        finally:
+            if build is not None and build.returncode is None:
+                try:
+                    build.kill()
+                finally:
+                    build.wait()
+    if build_error is not None and query_error is not None:
+        raise SelectionError(f'{build_error}\n{query_error}') from ExceptionGroup(
+            'HEAD planning failed', [build_error, query_error])
+    if build_error is not None:
+        raise build_error
+    if query_error is not None:
+        raise query_error
     population = head_query['population']
     if mode == 'main':
         decision = everything(['post-merge full record'], population['tests'])
