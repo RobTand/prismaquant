@@ -291,7 +291,7 @@ mod tests {
     fn refuses_like_the_reference() {
         let (u, k, v, f) = panel();
         assert_eq!(
-            fit(&u[..5], &k[..5], &v[..5], &f, 1, 0),
+            fit(&u[..4], &k[..4], &v[..4], &f, 1, 0),
             Err(Refusal::ShortUnit)
         );
         assert_eq!(fit(&u, &k, &v, &[1.0, 1.0, 1.0], 1, 0), Err(Refusal::Rank));
