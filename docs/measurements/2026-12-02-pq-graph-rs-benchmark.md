@@ -142,10 +142,13 @@ Job `f61kvzBReA3` found the cycle importer label difference. Job
 `f61qGNXUTBV` lacked the repository's pinned PyYAML dependency. The
 retest with PyYAML passed. Jobs `f61tr6s3rDM`, `f61vtAfQZ8K`, and
 `f61xsM7YL3h` were replaced with smaller Flux requests before they ran.
+The supplemental ten-core timing job `f6254WWSvum` was cancelled in the queue.
 
 BuildBuddy job `f623Q6rohrf` exited 1 during interpreter setup. The default
 runner Python lacked `Path.is_relative_to`. The retry payload verifies and
-starts the repository's pinned Python 3.14.0 directly.
+starts the repository's pinned Python 3.14.0 directly. The shared development
+slot remained occupied during the retry window. The BuildBuddy check is
+outstanding. Both checks and all 182 Python tests passed on Flux.
 [BuildBuddy invocation](https://app.buildbuddy.io/invocation/1e601c0c-54c0-4584-b38c-f9127ed25102)
 
 ## Tessera reuse
