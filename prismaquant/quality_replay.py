@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 
 from .digests import bytes_sha256hex
+from .measurement_fidelity import tr3_kl_fidelity
 from .tokenizer_identity import build_tokenizer_identity
 
 
@@ -98,7 +99,6 @@ def g3_inputs(config):
 
 
 def _g3_fidelity(protocol):
-    from tools.gold_measurement_fidelity import tr3_kl_fidelity
     fidelity = tr3_kl_fidelity(vocab_size=protocol["vocab_size"], n_windows=protocol["window_count"],
                              seqlen=protocol["context_length"])
     fidelity.update(instrument="prismaquant.g3_v2", execution="offline_decoded_forward",
