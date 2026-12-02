@@ -121,11 +121,13 @@ def _digest(entry: dict) -> dict:
     """Read an opened backing file, never an unchecked pathname or cached digest.
 
     map_files can require privileges unavailable in a container. The fallback is
-    safe only if fstat on the *opened descriptor* matches maps' device/inode.
+    safe only if the opened descriptor's device and inode match maps.
     Check file stability and the mapping again after reading to reject races.
     Only acquisition failures permit another reader; all errors after a successful
     open are terminal, including failures before the first fstat is recorded.
     """
+    from prismaquant.file_identity import descriptor_mount
+
     record = {**entry, "sha256": None, "identity_verified": False, "reader": None,
               "attempts": []}
     for reader, path in (("map_files", f"/proc/self/map_files/{entry['address']}"),
@@ -141,10 +143,13 @@ def _digest(entry: dict) -> dict:
             with handle:
                 before = os.fstat(handle.fileno())
                 identity = _file_identity(before)
-                attempt["opened_file"] = identity
+                attempt["opened_file"] = backing = identity.copy()
                 if not stat.S_ISREG(before.st_mode) or entry["inode"] == 0:
                     raise ValueError("mapping has no regular backing file")
-                if any(identity[key] != entry[key] for key in FILE_IDENTITY):
+                device, filesystem = descriptor_mount(handle.fileno())
+                if filesystem == b"btrfs":
+                    backing["device_major"], backing["device_minor"] = device
+                if any(backing[key] != entry[key] for key in FILE_IDENTITY):
                     raise ValueError("opened file device/inode differs from mapping")
                 digest = hashlib.file_digest(handle, "sha256").hexdigest()
                 if _file_identity(os.fstat(handle.fileno())) != identity:
@@ -153,7 +158,7 @@ def _digest(entry: dict) -> dict:
                            for current in _maps()):
                     raise ValueError("mapping changed while hashing")
             record.update(sha256=digest, identity_verified=True, reader=reader,
-                          backing_file=identity)
+                          backing_file=backing)
             return record
         except (OSError, ValueError) as error:
             # Once open succeeds, even an fstat/read/maps/close error is terminal.

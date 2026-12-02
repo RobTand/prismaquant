@@ -7,13 +7,19 @@ from __future__ import annotations
 
 import copy
 import errno
+import hashlib
 import importlib.util
 import json
 import mmap
 import os
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+from prismaquant import file_identity
 
 HARNESS = Path(__file__).resolve().parents[1] / "docs/measurements/pq1317-gpu-tests/harness"
 
@@ -74,6 +80,71 @@ def test_fallback_records_reader_and_matches_open_descriptor(probe, mapped, monk
     assert record["attempts"][0]["reader"] == "map_files"
     assert "denied" in record["attempts"][0]["error"]
     assert record["attempts"][1]["opened_file"] == record["backing_file"]
+
+
+@pytest.mark.parametrize("altered", [None, "device_major", "device_minor", "inode"])
+def test_btrfs_backing_file_identity(probe, tmp_path, monkeypatch, altered):
+    path = tmp_path / "tessera_btrfs.so"
+    payload = b"mapped library bytes"
+    path.write_bytes(payload)
+    info = path.stat()
+    entry, = probe.parse_maps([f"1000-2000 r-xp 0 00:1e {info.st_ino} {path}"])
+    actual_fstat = os.fstat
+
+    def fstat(fd):
+        actual = actual_fstat(fd)
+        assert os.path.samestat(actual, info)
+        return SimpleNamespace(st_dev=os.makedev(0, 31), st_ino=actual.st_ino,
+                               st_mode=actual.st_mode, st_size=actual.st_size,
+                               st_mtime_ns=actual.st_mtime_ns, st_ctime_ns=actual.st_ctime_ns)
+
+    def statx(fd, mask):
+        assert os.path.samestat(actual_fstat(fd), info)
+        assert mask == 0x1000
+        raw = bytearray(256)
+        raw[:4] = mask.to_bytes(4, sys.byteorder)
+        raw[144:152] = (42).to_bytes(8, sys.byteorder)
+        return raw
+
+    deny_map_files(monkeypatch)
+    monkeypatch.setattr(probe, "os", SimpleNamespace(**{**vars(os), "fstat": fstat}))
+    monkeypatch.setattr(file_identity, "descriptor_statx", statx)
+    monkeypatch.setattr(Path, "read_bytes", lambda path: (
+        b"42 1 0:30 / /mnt rw - btrfs /dev/test rw\n"
+        b"43 1 0:31 / /other rw - btrfs /dev/other rw\n"
+        if path == Path("/proc/self/mountinfo") else pytest.fail(f"unexpected read: {path}")))
+    if altered:
+        entry[altered] += 1
+    monkeypatch.setattr(probe, "_maps", lambda: [entry])
+
+    libraries = probe.mapped_native_libraries()
+    library = libraries["tessera_btrfs"]
+    if altered:
+        assert library["identity_verified"] is False
+        assert "device/inode differs" in library["mappings"][0]["attempts"][-1]["error"]
+    else:
+        assert library["sha256"] == probe.hashlib.sha256(payload).hexdigest()
+        assert probe.native_identity_errors(libraries) == []
+
+
+def test_staged_probe_can_verify_a_mapping(tmp_path):
+    staged = tmp_path / "harness"
+    digests = load("run_suite").stage_harness(staged)
+    assert digests["prismaquant/file_identity.py"] == hashlib.sha256(
+        Path(file_identity.__file__).read_bytes()).hexdigest()
+    result = subprocess.run([sys.executable, "-c", """
+import mmap
+from pathlib import Path
+import native_probe
+
+path = Path('tessera_staged.so')
+path.write_bytes(b'staged library')
+with path.open('rb') as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ):
+    libraries = native_probe.mapped_native_libraries()
+    assert 'tessera_staged' in libraries
+    assert native_probe.native_identity_errors(libraries) == [], libraries
+"""], cwd=tmp_path, env={"PYTHONPATH": str(staged)}, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def replace_path(path):

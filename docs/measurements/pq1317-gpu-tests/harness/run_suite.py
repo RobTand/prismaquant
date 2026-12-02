@@ -34,6 +34,14 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def stage_harness(destination: Path) -> dict[str, str]:
+    shutil.copytree(HARNESS, destination, ignore=shutil.ignore_patterns("__pycache__"))
+    (destination / "prismaquant").mkdir()
+    for name in ("prismaquant/__init__.py", "prismaquant/file_identity.py"):
+        shutil.copyfile(HARNESS.parents[3] / name, destination / name)
+    return {str(p.relative_to(destination)): sha256_file(p) for p in sorted(destination.rglob("*.py"))}
+
+
 def run(command: list[str], **kwargs) -> subprocess.CompletedProcess:
     print("+ " + " ".join(command), flush=True)
     return subprocess.run(command, check=True, text=True, **kwargs)
@@ -185,7 +193,7 @@ def main(argv: list[str]) -> int:
         (out / name).mkdir()
         (out / name).chmod(0o777)
     out.chmod(0o777)
-    shutil.copytree(HARNESS, out / "harness", ignore=shutil.ignore_patterns("__pycache__"))
+    harness_sha256 = stage_harness(out / "harness")
     nodes_path = out / "expected-nodes.json"
     nodes_path.write_text(json.dumps(nodes, indent=1) + "\n", encoding="utf-8")
     print(f"PQ1317_OUT {out}", flush=True)
@@ -195,7 +203,7 @@ def main(argv: list[str]) -> int:
     manifest: dict = {
         "schema": "pq1317.run.v1", "mode": args.mode, "suite": args.suite, "host": socket.gethostname(),
         "candidate": candidate["tessera_commit"], "image": candidate["image_digest"], "out": str(out),
-        "harness_sha256": {p.name: sha256_file(p) for p in sorted(HARNESS.glob("*.py"))},
+        "harness_sha256": harness_sha256,
         "package_sha256": {name: sha256_file(PACKAGE / name) for name in ("candidate.json", "roster.json")},
         "closure_files": {p.name: p.read_text(encoding="utf-8")
                           for p in sorted(Path.cwd().glob(".pbrun-closure.*.json"))},
