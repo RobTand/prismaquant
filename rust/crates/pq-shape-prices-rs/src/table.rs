@@ -237,56 +237,39 @@ fn parse_pool(raw: &Json, at: &str) -> Res<Pool> {
     })
 }
 
-fn row_json(row: &Row) -> Res<Value> {
-    let samples = row
-        .samples
-        .iter()
-        .map(|s| num(*s))
-        .collect::<Res<Vec<Value>>>()?;
-    Ok(json!({
-        "structure": row.key.structure, "rank_local_shape": row.key.shape,
-        "family": row.key.family, "rate_q256": row.rate, "m": row.m,
-        "kernel_lane": {"symbol": row.symbol, "decoder": row.decoder},
-        "measurement": {"method": row.method, "samples_ms": samples,
-                        "warmup_iterations": row.warmup, "receipt_path": row.path,
-                        "receipt_sha256": row.sha}}))
-}
-
-fn pool_json(pool: &Pool) -> Value {
-    json!({"structure": pool.structure, "rank_local_shape": pool.shape, "family": pool.family,
-           "kernel_lane": {"symbol": pool.symbol, "decoder": pool.decoder},
-           "rates_q256": pool.rates})
-}
-
 /// Validate a table's rows against its declared regimes, then its pools against the rows.
-/// Returns the rows sorted by key, as the reference does, and the pools in declared order.
-pub fn parse_table(regimes: &[u64], rows: &Json, pools: &Json) -> Res<(Vec<Value>, Vec<Value>)> {
+/// Returns the positions of the input rows in sorted key order, as the reference sorts them.
+pub fn parse_table(regimes: &[u64], rows: &Json, pools: &Json) -> Res<Vec<usize>> {
     let rows = array(rows, "shape table rows")?;
     if rows.is_empty() {
         return Err("shape table rows must be a nonempty list".to_owned());
     }
+    let parsed = rows
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| parse_row(raw, &format!("shape row {i}"), Some(regimes)))
+        .collect::<Res<Vec<Row>>>()?;
     let mut keyed = BTreeMap::new();
-    for (i, raw) in rows.iter().enumerate() {
-        let row = parse_row(raw, &format!("shape row {i}"), Some(regimes))?;
-        if let Some(old) = keyed.insert(row.key.clone(), row) {
-            return Err(format!("duplicate shape row {:?}", old.key));
+    for (i, row) in parsed.iter().enumerate() {
+        if keyed.insert(row.key.clone(), i).is_some() {
+            return Err(format!("duplicate shape row {:?}", row.key));
         }
     }
-    let seen: BTreeSet<u64> = keyed.values().map(|r| r.m).collect();
+    let seen: BTreeSet<u64> = parsed.iter().map(|r| r.m).collect();
     if seen != regimes.iter().copied().collect() {
         return Err("context regimes differ from the rows' regimes".to_owned());
     }
-    let mut parsed: Vec<Pool> = Vec::new();
+    let mut taken: Vec<Pool> = Vec::new();
     for (i, raw) in array(pools, "rate_pools")?.iter().enumerate() {
         let at = format!("rate pool {i}");
         let pool = parse_pool(raw, &at)?;
-        if parsed.iter().any(|o| {
+        if taken.iter().any(|o| {
             (&o.structure, &o.shape, &o.family) == (&pool.structure, &pool.shape, &pool.family)
                 && o.rates.iter().any(|r| pool.rates.contains(r))
         }) {
             return Err(format!("{at}: a rate may belong to one pool only"));
         }
-        let mut sources = keyed.values().filter(|r| pool.covers(&r.key)).peekable();
+        let mut sources = parsed.iter().filter(|r| pool.covers(&r.key)).peekable();
         if sources.peek().is_none() {
             return Err(format!("{at}: no row measures any pooled rate"));
         }
@@ -295,10 +278,9 @@ pub fn parse_table(regimes: &[u64], rows: &Json, pools: &Json) -> Res<(Vec<Value
                 "{at}: pooling is allowed only across rows that share the pool's kernel lane"
             ));
         }
-        parsed.push(pool);
+        taken.push(pool);
     }
-    let rows = keyed.values().map(row_json).collect::<Res<Vec<Value>>>()?;
-    Ok((rows, parsed.iter().map(pool_json).collect()))
+    Ok(keyed.into_values().collect())
 }
 
 pub struct Table {
@@ -430,8 +412,8 @@ mod tests {
     fn parses_sorts_and_refuses() {
         let a = row("2x2", 10, 1, "[3,1,2.5]");
         let b = row("1x1", 10, 1, "[1,2,3]");
-        let (out, _) = parse_table(&[1], &rows(&[a.clone(), b]), &rows(&[])).unwrap();
-        assert_eq!(out[0]["rank_local_shape"], "1x1");
+        let order = parse_table(&[1], &rows(&[a.clone(), b]), &rows(&[])).unwrap();
+        assert_eq!(order, [1, 0]);
         assert!(parse_table(&[1], &rows(&[a.clone(), a.clone()]), &rows(&[])).is_err());
         assert!(parse_table(&[1, 2], &rows(std::slice::from_ref(&a)), &rows(&[])).is_err());
         assert!(parse_table(&[1], &rows(&[a.replace("[3,1,2.5]", "[3,1]")]), &rows(&[])).is_err());

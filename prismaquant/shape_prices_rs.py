@@ -59,10 +59,10 @@ def call(request: dict) -> dict | None:
     return response if response["ok"] is True else None
 
 
-def parse_rows(regimes, rows, rate_pools) -> tuple[list, list] | None:
-    """Validated rows (sorted by key) and pools, as ``ShapeRow.as_dict`` and ``RatePool.as_dict`` spell them."""
+def parse_rows(regimes, rows, rate_pools) -> list[int] | None:
+    """The positions of the validated ``rows`` in sorted key order; the pools were validated too."""
     body = call({"op": "rows", "regimes": list(regimes), "rows": rows, "rate_pools": rate_pools})
-    return None if body is None else (body["rows"], body["rate_pools"])
+    return None if body is None else body["order"]
 
 
 def lookup(rows: list, rate_pools: list, keys: list) -> list | None:

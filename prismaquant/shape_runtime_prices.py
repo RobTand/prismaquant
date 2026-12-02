@@ -493,24 +493,23 @@ def _parse_shape_table(payload: Mapping, source_path: str) -> ShapeRuntimeTable:
     context = ShapeRuntimeContext(**raw_context)
     if not isinstance(body["rows"], list) or not body["rows"]:
         raise ShapeRuntimeError("shape table rows must be a nonempty list")
-    native = shape_prices_rs.parse_rows(context.regimes, body["rows"], body["rate_pools"]) \
+    order = shape_prices_rs.parse_rows(context.regimes, body["rows"], body["rate_pools"]) \
         if shape_prices_rs.enabled() else None
-    if native is not None:
-        rows_out = tuple(_native_row(raw) for raw in native[0])
-        pools_out = tuple(RatePool(p["structure"], p["rank_local_shape"], p["family"],
-                                   KernelLane(**p["kernel_lane"]), tuple(p["rates_q256"]))
-                          for p in native[1])
-        return ShapeRuntimeTable(_string(body["table_id"], "table_id"), context, rows_out,
-                                 pools_out, source_path)
+    if order is not None:
+        pools = tuple(RatePool(p["structure"], p["rank_local_shape"], p["family"],
+                               KernelLane(**p["kernel_lane"]), tuple(p["rates_q256"]))
+                      for p in body["rate_pools"])
+        return ShapeRuntimeTable(_string(body["table_id"], "table_id"), context,
+                                 tuple(_native_row(body["rows"][i]) for i in order), pools, source_path)
     return _reference_table(body, context, source_path)
 
 
 def _native_row(raw: Mapping) -> ShapeRow:
-    """A row the native core already validated, rebuilt without validating again."""
+    """A row the native core validated, built as the reference builds it (samples as floats)."""
     measured = raw["measurement"]
     return ShapeRow(ShapeKey(raw["structure"], raw["rank_local_shape"], raw["family"],
                              raw["rate_q256"], raw["m"]), KernelLane(**raw["kernel_lane"]),
-                    OperatorMeasurement(measured["method"], tuple(measured["samples_ms"]),
+                    OperatorMeasurement(measured["method"], tuple(map(float, measured["samples_ms"])),
                                         measured["warmup_iterations"], measured["receipt_path"],
                                         measured["receipt_sha256"]))
 

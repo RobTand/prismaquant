@@ -49,9 +49,8 @@ fn run(input: &[u8]) -> Res<Map<String, Value>> {
                 .iter()
                 .map(|r| integer(r, "regime", 1))
                 .collect::<Res<Vec<u64>>>()?;
-            let (rows, pools) = table::parse_table(&regimes, rows, pools)?;
-            out.insert("rows".into(), Value::Array(rows));
-            out.insert("rate_pools".into(), Value::Array(pools));
+            let order = table::parse_table(&regimes, rows, pools)?;
+            out.insert("order".into(), order.into());
         }
         "lookup" => {
             let [_, rows, pools, keys] =

@@ -80,6 +80,34 @@ def case(mode, size, variant):
             "peak_rss_mib_self": rss(resource.RUSAGE_SELF), "peak_rss_mib_children": rss(resource.RUSAGE_CHILDREN)}
 
 
+def breakdown(binary):
+    """Where one native call's time goes: encode, the bridge's round-trip guard, the binary, decode."""
+    from prismaquant import shape_runtime_prices as srp
+    body = _table(50000)
+    table = srp.parse_shape_table(_table(5000))
+    requests = {
+        "parse 50000 rows": {"op": "rows", "regimes": [2048], "rows": body["rows"], "rate_pools": []},
+        "lookup 20000 keys on 5000 rows": {
+            "op": "lookup", "rows": [row.as_dict() for row in table.rows], "rate_pools": [],
+            "keys": [["dense", f"{i % 5000 + 1}x{i % 5000 % 97 + 1}", "F", 1 + i % 5000 % 8, 2048] for i in range(20000)]},
+        "operators 5000 units": {"op": "operators", "tp": 2, "units": [
+            {"structure": s, "members": {n: list(v) for n, v in m.items()}} for s, m in _units(5000, 128)]}}
+    out = {}
+    for name, request in requests.items():
+        t = [time.perf_counter()]
+        text = json.dumps(request, allow_nan=False, separators=(",", ":"))
+        t.append(time.perf_counter())
+        json.loads(text) == request
+        t.append(time.perf_counter())
+        child = subprocess.run([binary], input=text.encode(), capture_output=True, check=True)
+        t.append(time.perf_counter())
+        json.loads(child.stdout)
+        t.append(time.perf_counter())
+        out[name] = dict(zip(("encode_s", "guard_s", "binary_s", "decode_s"), (b - a for a, b in zip(t, t[1:]))),
+                         request_mib=len(text) / 2 ** 20, response_mib=len(child.stdout) / 2 ** 20)
+    return out
+
+
 if __name__ == "__main__":
     if sys.argv[1] != "DRIVER":
         print(json.dumps(case(sys.argv[1], int(sys.argv[2]), sys.argv[3])))
@@ -97,4 +125,6 @@ if __name__ == "__main__":
                                  capture_output=True, text=True).stdout
             results.append(json.loads(out))
             print(out.strip(), flush=True)
+    results.append({"breakdown": breakdown(sys.argv[3])})
+    print(json.dumps(results[-1]), flush=True)
     json.dump(results, open(sys.argv[2], "w"), indent=1)
