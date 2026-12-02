@@ -18,6 +18,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from .io_buffers import _create_memfd
+
 BINARY_ENV = "PQ_SHAPE_PRICES_RS"
 PIN_ENV = "PQ_SHAPE_PRICES_RS_SHA256"
 
@@ -32,7 +34,7 @@ def _program(path: str, pin: str) -> int:
     data = Path(path).read_bytes()
     if hashlib.sha256(data).hexdigest() != pin:
         raise ValueError(f"{BINARY_ENV} binary does not match {PIN_ENV}")
-    fd = os.memfd_create("pq-shape-prices-rs")
+    fd = _create_memfd("pq-shape-prices-rs", getattr(os, "MFD_CLOEXEC", 1) | getattr(os, "MFD_EXEC", 0))
     with open(fd, "wb", closefd=False) as sealed:
         sealed.write(data)
     return fd
