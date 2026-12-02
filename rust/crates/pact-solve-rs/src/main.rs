@@ -185,10 +185,10 @@ fn run() -> Result<()> {
             p,
         ),
         Err(e) => {
-            let status=match e.downcast_ref::<Refusal>() {
-                Some(Refusal::Limit(_))=>"search_limit",
-                Some(Refusal::Coverage(_))=>"coverage_error",
-                None=>return Err(e),
+            let status = match e.downcast_ref::<Refusal>() {
+                Some(Refusal::Limit(_)) => "search_limit",
+                Some(Refusal::Coverage(_)) => "coverage_error",
+                None => return Err(e),
             };
             (status, Some(e.to_string()), vec![])
         }

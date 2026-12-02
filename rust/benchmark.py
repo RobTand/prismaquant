@@ -1,10 +1,14 @@
 """Run one CPU benchmark against pinned PACT inputs. Use the Flux runner."""
+import gzip
 import json
+import math
 import os
 import signal
 import sys
 import time
 from tempfile import TemporaryDirectory
+from urllib.parse import urlencode
+from urllib.request import urlopen
 from collections import Counter
 from fractions import Fraction
 from pathlib import Path
@@ -107,7 +111,63 @@ def inputs_for(case, root):
     return cli.PactV2Sweep.from_args(cli.build_parser(replay=False).parse_args(argv[3:])).solve_inputs()
 
 
+def collect_host_series(windows, out):
+    hosts = {"dl380g10": "127.0.0.1", "sparky": "192.168.1.180", "sparklina": "192.168.1.110"}
+    series, busy = {}, {}
+    for label, (start, end) in windows.items():
+        series[label], busy[label] = {}, {}
+        for host, address in hosts.items():
+            charts = series[label][host] = {}
+            for chart in ("system.cpu", "system.io", "system.ram"):
+                query = urlencode(dict(chart=chart, after=math.floor(start), before=math.ceil(end),
+                                       points=max(1, math.ceil(end-start)), group="average", options="seconds"))
+                with urlopen(f"http://{address}:19999/api/v1/data?{query}", timeout=15) as response:
+                    charts[chart] = json.load(response)
+                assert charts[chart]["data"], (label, host, chart)
+            cpu = charts["system.cpu"]
+            user, system = (cpu["labels"].index(k) for k in ("user", "system"))
+            samples = [r[user]+r[system] for r in cpu["data"] if r[user] is not None and r[system] is not None]
+            busy[label][host] = {"rows": len(samples), "mean_user_plus_system_pct": sum(samples)/len(samples)}
+    with gzip.open(out / "netdata.json.gz", "wt") as target:
+        json.dump(dict(windows=windows, charts=series), target)
+    return busy
+
+
+def compare_receipts(python_full, python_synthetic, native, independent):
+    out = Path(os.environ["OUT"])
+    rows, windows = [], {}
+    for path in sorted(native.glob("*.frontier.json")):
+        name = path.name.removesuffix(".frontier.json")
+        before = python_full if (python_full / path.name).is_file() else python_synthetic
+        stats = [json.loads((d / (name + ".json")).read_bytes()) for d in (before, native)]
+        docs = [json.loads((d / path.name).read_bytes()) for d in (before, native)]
+        for d, t in zip((before, native), stats):
+            start, end = windows.get(d.name, (t["start"], t["end"]))
+            windows[d.name] = min(start, t["start"]), max(end, t["end"])
+        for key in ("caps", "limits", "mode", "scope_digest", "receipt_sha256", "schedule_sha256",
+                    "workload_sha256", "loss_scale", "ticks_per_ms"):
+            assert docs[0][key] == docs[1][key], (name, key)
+        assert docs[1]["status"] == "complete" and len(stats[1]["solve_calls"]) == 2
+        oracle = docs[0]
+        if oracle["status"] == "search_limit":
+            assert name == "prefill_m512_tight_ram_fast_slo" and not oracle["points"]
+            oracle = json.loads((independent / path.name).read_bytes())
+        assert oracle["status"] == "complete" and codec.encoded(oracle["points"]) == codec.encoded(docs[1]["points"]), name
+        if name == "frontier_292083c93":
+            assert path.read_bytes() == (before / path.name).read_bytes() == Path("tests/fixtures/pact_v2_frontier_292083c93.json").read_bytes()
+        rows.append(dict(name=name, python=stats[0], rust=stats[1], replay_discrepancies=0))
+    assert len(rows) == 9
+    summary = {"cases": rows, "host_cpu": collect_host_series(windows, out)}
+    (out / "comparison.json").write_text(json.dumps(summary, indent=2))
+    for row in rows:
+        print(row["name"], row["python"]["status"], row["python"]["solve_s"], row["rust"]["solve_s"],
+              row["rust"]["counters"], "replay_discrepancies=0")
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "compare":
+        compare_receipts(*map(Path, sys.argv[2:]))
+        sys.exit(0)
     backend, case, *frontiers = sys.argv[1:]
     witness = None
     if frontiers:

@@ -31,6 +31,8 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
     export PYTHONPATH="$PWD:/mnt/shared/tessera-pins/e89757b9e39866dd253ca76215c112226724921f/src"
     echo "revision=$rev host=$(hostname) cores=$CARGO_BUILD_JOBS"
     if [[ $# == 0 ]]; then
+        rustc --version
+        cargo fmt --all --check --manifest-path rust/Cargo.toml
         cargo test --release --locked --manifest-path rust/Cargo.toml
         cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
         cargo build --release --locked --manifest-path rust/Cargo.toml

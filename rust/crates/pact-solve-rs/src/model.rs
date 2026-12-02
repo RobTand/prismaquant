@@ -45,10 +45,15 @@ pub struct Limits {
     pub use_lagrangian: bool,
 }
 #[derive(Debug)]
-pub enum Refusal { Limit(String), Coverage(String) }
+pub enum Refusal {
+    Limit(String),
+    Coverage(String),
+}
 impl std::fmt::Display for Refusal {
-    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
-        match self { Self::Limit(s)|Self::Coverage(s)=>f.write_str(s) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Limit(s) | Self::Coverage(s) => f.write_str(s),
+        }
     }
 }
 impl std::error::Error for Refusal {}
@@ -105,7 +110,10 @@ impl<'a> Budget<'a> {
     }
     pub fn retain(&mut self, n: usize, i: usize) -> Result<()> {
         self.stats.peak_states = self.stats.peak_states.max(n);
-        ensure!(n <= self.limits.max_states, Refusal::Limit(format!("max_states at block {i}")));
+        ensure!(
+            n <= self.limits.max_states,
+            Refusal::Limit(format!("max_states at block {i}"))
+        );
         Ok(())
     }
 }
@@ -322,10 +330,7 @@ impl Request {
                     ensure!(i < self.blocks.len(), "invalid edge block");
                 }
             }
-            ensure!(
-                e.phase < p && e.multiplicity > ZERO,
-                "invalid edge"
-            );
+            ensure!(e.phase < p && e.multiplicity > ZERO, "invalid edge");
             if let (End::Block(l), End::Block(r)) = (e.left, e.right) {
                 ensure!(l + 1 == r, "non-adjacent edge");
             }
@@ -444,7 +449,11 @@ impl<'a> Fold<'a> {
             let names: Vec<_> = bits(m)
                 .map(|i| format!("('family', None, '{}')", req.families[i]))
                 .collect();
-            return Err(Refusal::Coverage(format!("missing checkpoint price for [{}]", names.join(", "))).into());
+            return Err(Refusal::Coverage(format!(
+                "missing checkpoint price for [{}]",
+                names.join(", ")
+            ))
+            .into());
         }
         cp.retain(|k, _| used.contains(k));
         let phase_floor = minima(cp.values());
@@ -567,7 +576,7 @@ impl<'a> Fold<'a> {
                         };
                         let cost = charges
                             .get(&(left, right))
-                            .ok_or_else(||Refusal::Coverage("missing directed price".into()))?;
+                            .ok_or_else(|| Refusal::Coverage("missing directed price".into()))?;
                         v[e.phase] = &v[e.phase] + cost;
                         low = Some(low.map_or(cost, |x: &Z| x.min(cost)));
                     }
