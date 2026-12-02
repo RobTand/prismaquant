@@ -490,7 +490,10 @@ mod tests {
 
     #[test]
     fn strings_escape_like_ensure_ascii() {
-        assert_eq!(dump(r#""\u00e9\ud83d\ude00\u007f\u0001\/""#), r#""\u00e9\ud83d\ude00\u007f\u0001/""#);
+        assert_eq!(
+            dump(r#""\u00e9\ud83d\ude00\u007f\u0001\/""#),
+            r#""\u00e9\ud83d\ude00\u007f\u0001/""#
+        );
         assert!(parse(br#""\ud800""#, false).is_err());
         assert!(parse(b"\"\x01\"", false).is_err());
     }
