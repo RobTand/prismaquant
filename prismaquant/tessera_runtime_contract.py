@@ -78,6 +78,7 @@ shipcard records which table admitted its units.
 from __future__ import annotations
 
 import fnmatch
+import re
 import json
 import os
 from copy import deepcopy
@@ -98,15 +99,17 @@ from .lane_eligibility import (
     LaneClaim,
     LaneEligibilityError,
     ServingContext,
-    _parse_table,
     eligibility_table_from_contract,
     cell_matches_serving_context,
     native_rung_cells,
     parse_lane_claim,
 )
 from . import record_fields
+from .tessera_activation_attestation import (
+    FP8_T2, NVFP4_T2, ROW_TERM_OPS, RowTermVector, parse_row_terms, verify_row_terms,
+)
 from .tessera_serving_runtime_pin import native_extension_contract_row
-from .digests import bytes_sha256hex
+from .digests import bytes_sha256hex, canonical_json_bytes
 
 __all__ = [
     "FUSED_MODULE_FIELD_LICENCES",
@@ -130,6 +133,7 @@ __all__ = [
     "ACTIVATION_QUANTIZER_SCHEMAS",
     "ACTIVATION_QUANTIZER_SCHEMA_V1",
     "ACTIVATION_QUANTIZER_SCHEMA_V2",
+    "ACTIVATION_QUANTIZER_SCHEMA_V3",
     "contract_answer",
     "packaged_activation_quantizers",
     "packaged_routed_unit_capability",
@@ -698,7 +702,10 @@ class TesseraContract:
     #: one.  A v1 contract parses into the same shape with exactly one image
     #: level, so nothing below reads two schemas.
     activation_quantizers: Mapping[str, Mapping[str, Mapping[
-        str, "ActivationQuantizerAttestation"]]] = field(default_factory=dict)
+        str, "ActivationQuantizerAttestation | RowTermAttestation"]]] = field(default_factory=dict)
+    activation_operators: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    supported_quant_methods: tuple[str, ...] = ()
+    stock_activation_overrides: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def requires_serving_context(self) -> bool:
@@ -930,7 +937,8 @@ def contract_answer(contract: "TesseraContract") -> dict:
                        for scope in cell.launch_rungs_q256) else [])
             + ([{"image": cell.runtime_image,
                    "execution_modes": sorted(cell.execution_modes),
-                   **({"kernel_build": cell.runtime_kernel_build} if cell.runtime_kernel_build else {})}]
+                   **({"kernel_build": cell.runtime_kernel_build} if cell.runtime_kernel_build else {}),
+                   **({"graph_mode": cell.graph_mode} if cell.graph_mode != "none" else {})}]
                  if contract.requires_serving_context else [])
             # v6's per-cell runtime versions and evidence. Both are ANSWER,
             # not identity: ``cell_evidence_admits`` decides on the evidence
@@ -1090,13 +1098,14 @@ _CONTRACT_MEMBERS_READ = (
     "schema", "contract_version", "quant_method", "versions", "native_extensions",
     "formats", "lane_eligibility", "tensor_parallel", "expert_parallel",
     "fused_module", "activation_quantizers", "producer_interface",
+    "activation_operators", "supported_quant_methods", "stock_activation_overrides",
 )
 
 #: The ``formats[]`` row members PrismaQuant reads somewhere.  The rows travel
 #: as whole mappings into several consumers (``lane_eligibility`` and the
 #: Tessera export lane among them), so this is their union.
 _FORMAT_ROW_MEMBERS_READ = (
-    "kind", "family", "grid", "name_pattern", "activation_contract",
+    "kind", "family", "grid", "name_pattern", "activation_contract", "activation_contracts",
     "reader_rate_range_q256", "reader_rate_step_q256", "attested_rungs_q256",
     "candidate_rungs_q256", "attested_wire", "residency_modes", "structures",
     "mode", "n_sub", "rungs", "allowable_rungs", "native_terminal_q256",
@@ -1299,10 +1308,12 @@ def require_pin_native_extensions_match_contract(
 #: :func:`require_activation_quantizer_attested`.
 ACTIVATION_QUANTIZER_SCHEMA_V1 = "tessera.activation-quantizer.v1"
 ACTIVATION_QUANTIZER_SCHEMA_V2 = "tessera.activation-quantizer.v2"
+ACTIVATION_QUANTIZER_SCHEMA_V3 = "tessera.activation-quantizer.v3"
 #: Kept as the v1 spelling for callers that import it by its old name.
 ACTIVATION_QUANTIZER_SCHEMA = ACTIVATION_QUANTIZER_SCHEMA_V1
 ACTIVATION_QUANTIZER_SCHEMAS = (ACTIVATION_QUANTIZER_SCHEMA_V1,
-                                ACTIVATION_QUANTIZER_SCHEMA_V2)
+                                ACTIVATION_QUANTIZER_SCHEMA_V2,
+                                ACTIVATION_QUANTIZER_SCHEMA_V3)
 
 #: The vocabulary of one ``contracts[]`` entry this reader transcribes.  Each
 #: is a fact about what the published vectors MEAN, and a different value is a
@@ -1392,14 +1403,16 @@ class ActivationQuantizerGeneration:
     vllm: str
     torch: str
     device: str
-    compute_capability: str
+    compute_capability: str | None
     driver: str
     generator_sha256: str
+    gcn_arch: str | None = None
 
     def as_stamp(self) -> dict:
         """The scope, as a producer freezes it beside the attestation."""
         return {field: getattr(self, field)
-                for field in _ACTIVATION_GENERATED_MEMBERS}
+                for field in (*_ACTIVATION_GENERATED_MEMBERS, "gcn_arch")
+                if getattr(self, field) is not None}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1463,8 +1476,45 @@ class ActivationQuantizerAttestation:
                 self.global_scale, [v.as_row() for v in self.vectors]]
 
 
-def _parse_activation_quantizers(payload: Mapping[str, Any], path: str
-                                 ) -> dict[str, dict[str, dict[str, ActivationQuantizerAttestation]]]:
+@dataclass(frozen=True, slots=True)
+class RowTermAttestation:
+    platform: str
+    activation_contract: str
+    generated: ActivationQuantizerGeneration
+    backend: str
+    op: str
+    kernel_build: str
+    vectors: tuple[RowTermVector, ...]
+
+    def answer(self) -> list:
+        return [self.platform, self.activation_contract, self.generated.image,
+                self.backend, self.op, self.kernel_build, [vector.as_row() for vector in self.vectors]]
+
+    def verify(self, contract_sha256: str) -> dict:
+        try:
+            verify_row_terms(self.activation_contract, self.vectors)
+        except ValueError as exc:
+            raise TesseraContractError(str(exc)) from exc
+        return {
+            "schema": "prismaquant.activation_quantizer_attestation.v1",
+            "activation_contract": self.activation_contract,
+            "platform": self.platform,
+            "op": self.op,
+            "kernel_build": self.kernel_build,
+            "backend": self.backend,
+            "vectors": len(self.vectors),
+            "contract_sha256": contract_sha256,
+            "generated": self.generated.as_stamp(),
+            "oracle": "prismaquant.tessera_activation_attestation",
+            "attests": ["row_terms_v1"],
+        }
+
+
+ActivationAttestations = Mapping[str, Mapping[str, Mapping[
+    str, ActivationQuantizerAttestation | RowTermAttestation]]]
+
+
+def _parse_activation_quantizers(payload: Mapping[str, Any], path: str) -> ActivationAttestations:
     """Read ``activation_quantizers``, or read that there is none.
 
     Absence is permitted HERE and refused in
@@ -1488,19 +1538,26 @@ def _parse_activation_quantizers(payload: Mapping[str, Any], path: str
             f"{list(ACTIVATION_QUANTIZER_SCHEMAS)}. A quantiser table in a "
             "grammar this reader has not been taught is a review, not a thing "
             "to read with the grammar it happens to have.")
-    _admit(block, where, required=("schema",), optional=("platforms",))
+    v3 = schema == ACTIVATION_QUANTIZER_SCHEMA_V3
+    _admit(block, where, required=("schema", "generator") if v3 else ("schema",),
+           optional=("platforms",))
+    if v3 and (not isinstance(block["generator"], str)
+               or not block["generator"].startswith("experiments/")):
+        raise TesseraContractError(f"{where}.generator must be a path under experiments/")
     platforms = _require(block, "platforms", where)
     if not isinstance(platforms, Mapping):
         raise TesseraContractError(f"{where}.platforms must be a JSON object")
-    table: dict[str, dict[str, dict[str, ActivationQuantizerAttestation]]] = {}
+    lane = payload.get("lane_eligibility")
+    table = {}
     for platform, published in platforms.items():
         spot = f"{where}.platforms[{platform}]"
-        if schema == ACTIVATION_QUANTIZER_SCHEMA_V2:
-            if not isinstance(published, Sequence) or isinstance(
-                    published, (str, bytes, Mapping)):
+        if v3 and lane is not None and (
+                not isinstance(lane, Mapping) or platform not in lane.get("platforms", {})):
+            raise TesseraContractError(f"{spot} is not a published platform")
+        if schema != ACTIVATION_QUANTIZER_SCHEMA_V1:
+            if not isinstance(published, list):
                 raise TesseraContractError(
-                    f"{spot} must be a JSON array under "
-                    f"{ACTIVATION_QUANTIZER_SCHEMA_V2!r}: v2 publishes one "
+                    f"{spot} must be a JSON array under {schema!r}: the schema publishes one "
                     "attestation per serving image, and a reader that also "
                     "accepted the v1 object here would be guessing which "
                     "grammar it was handed.")
@@ -1515,10 +1572,11 @@ def _parse_activation_quantizers(payload: Mapping[str, Any], path: str
             if not isinstance(published, Mapping):
                 raise TesseraContractError(f"{spot} must be a JSON object")
             entries = [(spot, published)]
-        by_image: dict[str, dict[str, ActivationQuantizerAttestation]] = {}
+        by_image = {}
+        row_operators = set()
         for at, entry in entries:
             key, rows = _parse_activation_platform_entry(
-                entry, platform=str(platform), where=at)
+                entry, platform=str(platform), where=at, v3=v3)
             if key in by_image:
                 raise TesseraContractError(
                     f"{at} publishes a second attestation for image {key!r}, "
@@ -1526,6 +1584,12 @@ def _parse_activation_quantizers(payload: Mapping[str, Any], path: str
                     "tables for one image are two answers to one question, "
                     "and picking either is a guess; publish one attestation "
                     "per image.")
+            for row in rows.values():
+                if isinstance(row, RowTermAttestation):
+                    scope = (row.activation_contract, row.platform, row.backend)
+                    if scope in row_operators:
+                        raise TesseraContractError(f"{at}: duplicate row-term attestation for {scope}")
+                    row_operators.add(scope)
             by_image[key] = rows
         if len(by_image) > 1 and "" in by_image:
             raise TesseraContractError(
@@ -1538,7 +1602,7 @@ def _parse_activation_quantizers(payload: Mapping[str, Any], path: str
     return table
 
 
-def _parse_activation_platform_entry(entry: Any, *, platform: str, where: str
+def _parse_activation_platform_entry(entry: Any, *, platform: str, where: str, v3: bool = False
                                      ) -> "tuple[str, dict]":
     """One ``platforms[p]`` attestation: its image key and its contract rows.
 
@@ -1564,13 +1628,38 @@ def _parse_activation_platform_entry(entry: Any, *, platform: str, where: str
     contracts = _require(entry, "contracts", where)
     if not isinstance(contracts, Mapping):
         raise TesseraContractError(f"{where}.contracts must be a JSON object")
+    arch_field = None
+    if v3:
+        arch_field = "gcn_arch" if platform.startswith("gfx") else "compute_capability"
     generated = _parse_activation_generated(entry.get("generated"),
-                                            f"{where}.generated")
-    rows: dict[str, ActivationQuantizerAttestation] = {}
+                                            f"{where}.generated", arch_field=arch_field)
+    if v3 and (generated is None or not _DIGEST_IMAGE.fullmatch(generated.image) or not contracts):
+        raise TesseraContractError(f"{where} requires a digest-pinned generated image and contracts")
+    rows = {}
     for name, row in contracts.items():
-        rows[str(name)] = _parse_activation_contract(
-            row, platform=platform, name=str(name),
-            where=f"{where}.contracts[{name}]", generated=generated)
+        at = f"{where}.contracts[{name}]"
+        if name in ROW_TERM_OPS:
+            if not v3:
+                raise TesseraContractError(f"{at} requires {ACTIVATION_QUANTIZER_SCHEMA_V3}")
+            try:
+                backend, op, build, vectors = parse_row_terms(row, name, platform, at)
+            except ValueError as exc:
+                raise TesseraContractError(str(exc)) from exc
+            if not re.fullmatch(r"[0-9a-f]{64}", generated.generator_sha256):
+                raise TesseraContractError(f"{at}.generated.generator_sha256 must name a generator SHA-256")
+            if backend == "cuda" and (
+                    generated.compute_capability is None
+                    or not re.fullmatch(r"[0-9]+\.[0-9]+", generated.compute_capability)
+                    or platform != "sm_" + generated.compute_capability.replace(".", "")):
+                raise TesseraContractError(f"{at}.generated.compute_capability must match the CUDA platform")
+            if backend == "rocm" and generated.gcn_arch != platform:
+                raise TesseraContractError(f"{at}.generated.gcn_arch must match the ROCm platform")
+            rows[name] = RowTermAttestation(platform, name, generated, backend, op, build, vectors)
+        else:
+            if v3 and name != "e2m1_group16_ue4m3_static":
+                raise TesseraContractError(f"{at} has no static group probe grammar")
+            rows[str(name)] = _parse_activation_contract(
+                row, platform=platform, name=str(name), where=at, generated=generated)
     return (activation_image_key(generated.image) if generated else "", rows)
 
 
@@ -1588,7 +1677,7 @@ def activation_image_key(reference: Any) -> str:
     return text.split("@sha256:", 1)[1] if _DIGEST_IMAGE.fullmatch(text) else text
 
 
-def _parse_activation_generated(entry: Any, where: str
+def _parse_activation_generated(entry: Any, where: str, *, arch_field: str | None = None
                                 ) -> "ActivationQuantizerGeneration | None":
     """Read the table's scope, or read that it publishes none.
 
@@ -1609,14 +1698,19 @@ def _parse_activation_generated(entry: Any, where: str
         return None
     if not isinstance(entry, Mapping):
         raise TesseraContractError(f"{where} must be a JSON object")
-    _admit(entry, where, required=_ACTIVATION_GENERATED_MEMBERS)
-    for field in _ACTIVATION_GENERATED_MEMBERS:
+    fields = _ACTIVATION_GENERATED_MEMBERS
+    if arch_field == "gcn_arch":
+        fields = tuple("gcn_arch" if field == "compute_capability" else field for field in fields)
+    if arch_field is not None and entry.keys() != set(fields):
+        raise TesseraContractError(f"{where} must contain the generation fields for its backend")
+    _admit(entry, where, required=fields)
+    for field in fields:
         value = entry[field]
         if not isinstance(value, str) or not value.strip():
             raise TesseraContractError(
                 f"{where}.{field} must be a non-empty string, got {value!r}")
     return ActivationQuantizerGeneration(
-        **{field: str(entry[field]) for field in _ACTIVATION_GENERATED_MEMBERS})
+        **({"compute_capability": None} | {field: entry[field] for field in fields}))
 
 
 def _parse_activation_contract(entry: Any, *, platform: str, name: str,
@@ -1837,7 +1931,7 @@ def packaged_routed_unit_capability() -> tuple[str, dict]:
 
 def _select_activation_attestation_set(
     table: Mapping[str, Any], *, platform: str, executing_image: str,
-) -> "Mapping[str, ActivationQuantizerAttestation]":
+) -> "Mapping[str, ActivationQuantizerAttestation | RowTermAttestation]":
     """The one attestation this run may price against, or a refusal.
 
     Since Tessera contract v33 a platform may publish several tables, one per
@@ -1897,9 +1991,10 @@ def require_activation_quantizer_attested(
     activation_contract: str,
     *,
     platform: str,
-    table: "Mapping[str, Mapping[str, Mapping[str, ActivationQuantizerAttestation]]] | None" = None,
+    table: ActivationAttestations | None = None,
     contract_sha256: str = "",
     executing_image: str = "",
+    kernel_build: str | None = None,
 ) -> dict:
     """Refuse to price an activation residual the runtime never attested.
 
@@ -1942,17 +2037,6 @@ def require_activation_quantizer_attested(
     one.  That is where the remaining suspicion belongs, and no contract row
     can settle it (RobTand/prismaquant#567).
     """
-    import torch
-
-    from .nvfp4_activation_contract import (
-        E2M1_MIDPOINTS,
-        FP4_E2M1_MAX,
-        FP4_GROUP_SIZE,
-        nvfp4_e2m1_code,
-        nvfp4_e2m1_normalize,
-        nvfp4_group_stored_scale,
-    )
-
     sha = contract_sha256
     if table is None:
         sha, table = packaged_activation_quantizers()
@@ -1972,6 +2056,29 @@ def require_activation_quantizer_attested(
             "REFUSED, not as fine. Publish activation_quantizers beside "
             "activation_contract -- generated by running the kernel -- and "
             "this passes or names what disagrees (RobTand/prismaquant#567).")
+    if kernel_build is not None and kernel_build != getattr(row, "kernel_build", None):
+        raise TesseraContractError(
+            f"the quantiser attestation for {activation_contract!r} does not match kernel_build {kernel_build!r}")
+    if isinstance(row, RowTermAttestation):
+        if not executing_image:
+            raise TesseraContractError("a row_terms_v1 attestation requires the executing_image")
+        return row.verify(sha)
+    return _verify_static_activation_quantizer(row, sha)
+
+
+def _verify_static_activation_quantizer(row: ActivationQuantizerAttestation, sha: str) -> dict:
+    import torch
+
+    from .nvfp4_activation_contract import (
+        E2M1_MIDPOINTS,
+        FP4_E2M1_MAX,
+        FP4_GROUP_SIZE,
+        nvfp4_e2m1_code,
+        nvfp4_e2m1_normalize,
+        nvfp4_group_stored_scale,
+    )
+
+    activation_contract, platform = row.activation_contract, row.platform
     for field, value, expected in (
             ("op", row.op, _ATTESTED_OP),
             ("unit", row.unit, _ATTESTED_UNIT),
@@ -2414,6 +2521,127 @@ def _published_tensor_parallel(
     return snapshot.tensor_parallel
 
 
+_TESSERA_QUANT_METHODS = ("tessera", "tessera_activation_v1")
+_OPERATOR_REGISTRY = {}
+for _name, _grouped, _terms, _row_scale, _scope in (
+    ("e2m1_group16_ue4m3_static", True, 1, "fp32_static_per_module", "static_per_module"),
+    ("fp8_per_token_dynamic", False, 1, "fp32_floored_dequant_multiplier", "per_row_rank_local_k"),
+    (NVFP4_T2, True, 2, "fp32_quant_multiplier", "per_term_per_row_full_logical_k"),
+    (FP8_T2, False, 2, "fp32_unfloored_dequant_multiplier", "per_term_per_row_full_logical_k"),
+):
+    _OPERATOR_REGISTRY[_name] = {
+        "grid": "E2M1" if _grouped else "E4M3FN",
+        "group_size": 16 if _grouped else None,
+        "block_scale_dtype": "UE4M3" if _grouped else None,
+        "row_scale": _row_scale,
+        "scale_scope": _scope,
+        "residual_dtype": "float32" if _terms == 2 else None,
+        "num_terms": _terms,
+        "term_policy": "all_active_rows",
+        "requires_input_global_scale": _grouped and _terms == 1,
+        "required_quant_method": _TESSERA_QUANT_METHODS[_terms - 1],
+    }
+
+
+def _parse_activation_metadata(payload: Mapping[str, Any], path: str, version: int) -> dict:
+    fields = ("activation_operators", "supported_quant_methods", "stock_activation_overrides")
+    if version >= 72:
+        for name in fields:
+            _require(payload, name, path)
+    if "activation_operators" in payload:
+        operators = payload["activation_operators"]
+        # Equality alone treats booleans and integral floats as integers.
+        if operators != _OPERATOR_REGISTRY or any(
+                type(operators[name][key]) is not type(value)
+                for name, fields in _OPERATOR_REGISTRY.items() for key, value in fields.items()):
+            raise TesseraContractError(f"{path}.activation_operators disagrees with the frozen operator registry")
+    methods = payload.get("supported_quant_methods", [])
+    if "supported_quant_methods" in payload and methods != list(_TESSERA_QUANT_METHODS):
+        raise TesseraContractError(f"{path}.supported_quant_methods disagrees with the frozen operator registry")
+    overrides = payload.get("stock_activation_overrides", [])
+    _validate_stock_activation_overrides(overrides, payload, path)
+    return {
+        "activation_operators": deepcopy(payload.get("activation_operators", {})),
+        "supported_quant_methods": tuple(methods),
+        "stock_activation_overrides": tuple(deepcopy(overrides)),
+    }
+
+
+def _validate_stock_activation_overrides(overrides: Any, payload: Mapping[str, Any], path: str) -> None:
+    where = f"{path}.stock_activation_overrides"
+    if not isinstance(overrides, list):
+        raise TesseraContractError(f"{where} must be an array")
+    if not overrides:
+        return
+    selectors = set()
+    libraries = [entry for key in ("native_extensions", "stock_kernel_overrides")
+                 for entry in payload.get(key, ())]
+    libraries = [entry.get("library", entry) for entry in libraries
+                 if isinstance(entry, Mapping)]
+    activation_libraries = []
+    for i, override in enumerate(overrides):
+        at = f"{where}[{i}]"
+        required = {"activation_operator", "stock_quant_method", "overrides", "loaded_by",
+                    "evidence", "qualified_runtime"}
+        _admit(override, at, required=required, optional=("library",))
+        unknown = override.keys() - required - {"library"}
+        if unknown:
+            raise TesseraContractError(f"{at} has unknown fields {sorted(unknown)}")
+        operator = override["activation_operator"]
+        if not isinstance(operator, str) or operator not in payload.get("activation_operators", {}):
+            raise TesseraContractError(f"{at}.activation_operator must name a published operator")
+        method = override["stock_quant_method"]
+        if not isinstance(method, str) or not method.strip():
+            raise TesseraContractError(f"{at}.stock_quant_method must name a stock quant method")
+        scope = override["qualified_runtime"]
+        if not isinstance(scope, dict) or not scope:
+            raise TesseraContractError(f"{at}.qualified_runtime must be a non-empty object")
+        try:
+            runtime_key = canonical_json_bytes(scope, where=f"{at}.qualified_runtime")
+        except ValueError as exc:
+            raise TesseraContractError(str(exc)) from exc
+        target = override["overrides"]
+        if (not isinstance(target, Mapping) or not target
+                or any(not isinstance(key, str) or not isinstance(value, str) or not value
+                       for key, value in target.items())):
+            raise TesseraContractError(f"{at}.overrides must name the stock target")
+        loader = override["loaded_by"]
+        if not isinstance(loader, str) or not re.fullmatch(r"tessera\.serving(?:\.[a-zA-Z_]\w*)+", loader):
+            raise TesseraContractError(f"{at}.loaded_by must name a Tessera serving module")
+        evidence = override["evidence"]
+        if not isinstance(evidence, list):
+            raise TesseraContractError(f"{at}.evidence must be an array")
+        for j, receipt in enumerate(evidence):
+            spot = f"{at}.evidence[{j}]"
+            _admit(receipt, spot, required=("gate", "receipt"))
+            if any(not isinstance(receipt[key], str) or not receipt[key] for key in ("gate", "receipt")):
+                raise TesseraContractError(f"{spot} must name the gate and receipt")
+        library = override.get("library")
+        prefix = None
+        if library is not None:
+            spot = f"{at}.library"
+            _admit(library, spot, required=("module_name_prefix", "filename_glob", "match", "source"))
+            prefix, pattern, source = (library[key] for key in ("module_name_prefix", "filename_glob", "source"))
+            if (not isinstance(prefix, str) or not prefix or not isinstance(pattern, str)
+                    or library["match"] != MATCH_BASENAME_FNMATCH
+                    or not fnmatch.fnmatch(prefix + "0123456789abcdef.so", pattern)
+                    or not isinstance(source, str) or not source.startswith("csrc/")
+                    or ".." in source.split("/")):
+                raise TesseraContractError(f"{spot} must name a packaged source and its library basename pattern")
+        selector = (method, operator, runtime_key, prefix)
+        if selector in selectors:
+            raise TesseraContractError(f"{at} repeats a stock activation override")
+        selectors.add(selector)
+        if library is not None and library not in activation_libraries:
+            for other in libraries:
+                if isinstance(other, Mapping) and "filename_glob" in other and (
+                        fnmatch.fnmatch(other["module_name_prefix"] + "0123456789abcdef.so", pattern)
+                        or fnmatch.fnmatch(prefix + "0123456789abcdef.so", other["filename_glob"])):
+                    raise TesseraContractError(f"{at}.library.filename_glob overlaps another registered library")
+            libraries.append(library)
+            activation_libraries.append(library)
+
+
 def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
            snapshot: RuntimeContractSnapshot | None = None,
            ) -> TesseraContract:
@@ -2428,6 +2656,9 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
     # read (#1548); presence of each block it needs is checked where it is
     # read, by name.
     _admit(payload, path, optional=_CONTRACT_MEMBERS_READ)
+    contract_version = payload.get("contract_version", 0)
+    if type(contract_version) is not int:
+        raise TesseraContractError(f"{path}.contract_version must be an integer")
     reader_range: dict[str, tuple[int, int]] = {}
     attested: dict[str, frozenset[int]] = {}
     formats = _require(payload, "formats", path)
@@ -2472,6 +2703,7 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
         _require(payload, "native_extensions", path),
         where=f"{path}.native_extensions",
     )
+    activation_metadata = _parse_activation_metadata(payload, path, contract_version)
 
     lane = _require(payload, "lane_eligibility", path)
     if not isinstance(lane, Mapping):
@@ -2489,8 +2721,8 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
         # decided here -- loading a contract imports no encoder and no
         # serving code; admission (``native_cells``) does.
         if snapshot is None:
-            table = _parse_table(lane, formats, "", commit, sha,
-                                 native_extensions=payload["native_extensions"])
+            table = eligibility_table_from_contract(payload, version="", commit=commit,
+                                                    sha256=sha, path=path)
         else:
             table = snapshot.eligibility
     except LaneEligibilityError as exc:
@@ -2520,7 +2752,7 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
         loader_axes=loader_axes,
         fused_module=fused,
         quant_method=str(method.get("canonical", "")),
-        contract_version=int(payload.get("contract_version", 0)),
+        contract_version=contract_version,
         plugin_version=str(versions.get("tessera", "")),
         default_serve_image=str(versions.get("default_serve_image", "")),
         commit=commit,
@@ -2533,6 +2765,7 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
                          for e in formats if "allowable_rungs" in e}
         if table.schema in ("tessera.lane-eligibility.v11",
                             "tessera.lane-eligibility.v12") else {},
+        **activation_metadata,
     )
 
 
