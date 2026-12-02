@@ -58,6 +58,12 @@ def test_wrong_digest_refuses_the_library(tmp_path, monkeypatch):
         rs.engine()
 
 
+@pytest.fixture
+def lib(monkeypatch):
+    monkeypatch.setenv(rs.ENGINE_ENV, "rust")
+    return rs.engine()
+
+
 def _panel(rng: random.Random):
     width, n_keys = rng.randint(1, 3), rng.randint(2, 6)
     scale = rng.choice((1.0, 1.0, 1e-7, 1e3, 1e150, 1e-150, 1e308))
@@ -80,8 +86,8 @@ def _panel(rng: random.Random):
 
 
 @needs_lib
-def test_fit_kernel_matches_python_bit_for_bit_and_refuses_together():
-    lib, rng, accepted = rs.engine(), random.Random(5647), 0
+def test_fit_kernel_matches_python_bit_for_bit_and_refuses_together(lib):
+    rng, accepted, before = random.Random(5647), 0, rs.calls["fit"]
     for _ in range(CASES):
         observations, features = _panel(rng)
         reference = rng.choice(sorted(features))
@@ -99,7 +105,7 @@ def test_fit_kernel_matches_python_bit_for_bit_and_refuses_together():
         assert list(log_shape) == list(fit.log_shape_by_key)
         assert _bits(*log_shape.values()) == _bits(*fit.log_shape_by_key.values())
         assert (rank, n_units) == (fit.design_rank, fit.n_units)
-    assert rs.calls["fit"] == accepted > CASES // 10
+    assert rs.calls["fit"] - before == accepted > CASES // 10
     print(f"fit parity: {CASES} cases, {accepted} accepted, {CASES - accepted} refused together")
 
 
@@ -108,8 +114,8 @@ def _floats(rng: random.Random, n: int) -> list[float]:
 
 
 @needs_lib
-def test_dex_kernel_matches_the_reference_diagnostic():
-    lib, rng, accepted = rs.engine(), random.Random(5648), 0
+def test_dex_kernel_matches_the_reference_diagnostic(lib):
+    rng, accepted, before = random.Random(5648), 0, rs.calls["dex"]
     for _ in range(CASES):
         n = rng.randint(1, 6)
         aura, weight = _floats(rng, n), _floats(rng, n)
@@ -123,12 +129,12 @@ def test_dex_kernel_matches_the_reference_diagnostic():
             continue
         accepted += 1
         assert fast is not None and _bits(*fast[0], fast[1], fast[2]) == _bits(*diff, rms, worst)
-    assert rs.calls["dex"] == accepted > CASES // 10
+    assert rs.calls["dex"] - before == accepted > CASES // 10
 
 
 @needs_lib
-def test_extrapolate_kernel_matches_the_reference_loop():
-    lib, rng, accepted = rs.engine(), random.Random(5649), 0
+def test_extrapolate_kernel_matches_the_reference_loop(lib):
+    rng, accepted, before = random.Random(5649), 0, rs.calls["extrapolate"]
     segment = SegmentKey("f", "r", "e")
     for _ in range(CASES):
         names = [f"c{i}" for i in range(rng.randint(1, 5))]
@@ -145,7 +151,7 @@ def test_extrapolate_kernel_matches_the_reference_loop():
             continue
         accepted += 1
         assert fast is not None and _bits(*fast[0], *fast[1]) == _bits(*(r for r, _ in cells), *(v for _, v in cells))
-    assert rs.calls["extrapolate"] == accepted > CASES // 10
+    assert rs.calls["extrapolate"] - before == accepted > CASES // 10
 
 
 @pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_lib)])
