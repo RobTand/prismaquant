@@ -31106,6 +31106,34 @@ verifies at `fe89b79a…` with its card in place. Tests:
 `test_documenting_an_artifact_does_not_invalidate_its_own_card`,
 `test_a_card_stamped_while_the_readme_was_hashed_still_verifies`.
 
+**Optional native hashing engine (#5649).** `rust/crates/pq-shipcard-rs` is a
+standalone Cargo crate (its own `[workspace]` and `Cargo.lock`) that computes
+three shipcard results: every requested `compute_model_sha` scope in one walk,
+so `accepted_model_shas()` reads each file once instead of three times; the
+`build_weight_content_manifest` digests; and the read loop of
+`verify_safetensors_content_once` (`_read_safetensors_containers`). Containers
+and files hash in parallel. The engine is off by default. Set `PQ_SHIPCARD_RS`
+to the binary path to use it; `PQ_SHIPCARD_RS_THREADS` bounds its workers
+(default: the CPU affinity). `prismaquant/shipcard_rs.py` is the bridge, a leaf
+module that imports only the standard library. The Python code stays the
+reference and the refusal owner. The engine either returns a result or
+declines, and a decline runs the reference, which returns or raises its own
+error. The engine declines every input it cannot prove it answers byte for
+byte: a symlink or special file anywhere in the tree, a non-UTF-8 name, a JSON
+value that Python reads and Rust cannot hold (lone surrogates, integers past
+4,300 digits, deep nesting), and every input the reference refuses. It opens
+files only beneath the root with `RESOLVE_NO_SYMLINKS`, `O_NOFOLLOW` and
+`O_NONBLOCK`, takes each size and digest from one descriptor, and declines a
+file whose stat moves while it is read. A configured engine that exits non-zero
+or replies out of contract raises; it never falls back in silence.
+`PQ_SHIPCARD_RS_MODE=compare` runs both and raises on a difference.
+The slot replay registry, card writing and locking, `git_provenance` and the
+D34 receipt validators stay in Python: they are plugin dispatch or cheap
+dictionary logic, not hot paths. The binary is trusted as the venv's code is;
+it is neither pinned nor sealed. Tests: `tests/test_shipcard_rs.py`. The
+randomized differential suite and the crate's checks run in the Flux job
+`rust/crates/pq-shipcard-rs/flux.sh check`. [Measurements](measurements/2026-12-02-pq-shipcard-rs-benchmark.md)
+
 **`tools/measure_served_gold.py` — the served lane's gold tool.** Both DSv4
 tools own an in-process `LLM`, so every other lane had been measuring its gold
 numbers with run-local scripts that emitted a bare metric and none of the
