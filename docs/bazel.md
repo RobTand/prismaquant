@@ -132,7 +132,14 @@ to BuildBuddy's hosted arm64 executors, with no fallback. Remote Bazel runners
 keep their existing four-CPU cloud placement. Hosted pytest exception lanes stay
 on GitHub-hosted runners.
 
-PR gates submit up to six amd64 shards at a time. Post-merge records and
+PR fallback submits six amd64 shards. For an impacted PR, each shard budget is
+one sixth of the full eligible test count or estimated test time. The planner
+runs the selection itself if it fits both budgets. A selection with only build
+rules also runs in the planner. The inline run shares the planner's timeout.
+Empty selections submit no execution work.
+For larger selections, the planner divides each selected total by its budget
+and rounds up. It takes the greater count, capped at six and at the number of
+selected tests. Each child runs one partition. Post-merge records and
 development runs submit one shard at a time. Each amd64 shard sets `--jobs` to
 36 divided by its batch size, rounded down, with a maximum of 16: 6 for a
 six-shard PR gate and 16 for a record shard. Each arm64
@@ -143,9 +150,10 @@ conditions stay unchanged.
 `tools/ci/gate_durations.json` records the sum of executor seconds across test
 shards from amd64 post-merge records. The generator splits tests above 60 seconds
 into up to eight shards. Run `python tools/ci/record_durations.py LOG...` to update the file times.
-Fallback assigns the longest tests first to the shard with the lowest total time.
-It uses the median for untimed tests and distributes build-only targets by count.
-Without matching file times, fallback distributes all targets by count.
+The planner assigns the longest tests first to the shard with the lowest total
+time. It uses the median for untimed tests and distributes build-only targets by
+count. Without matching file times, the planner uses test counts and distributes
+targets by count.
 
 Mergify's `max_parallel_checks: 1` and per-PR workflow concurrency
 bound gate overlap. There is no shared GitHub job concurrency group, because
@@ -156,13 +164,15 @@ Bazel runs per repo. Extra runs queue on the self-hosted executors
 rather than fail; this appears as longer shards, not errors. This exception does
 not permit concurrent agent or development runs.
 
-Both modes use deterministic target-pattern partitions, verify their union
-against the queried population exactly once, and fail closed on any missing
-or DISCONNECTED shard. A PR or queue shard stops at its first failed test
-(`--notest_keep_going`); the first shard that does not pass ends the gate red, and the
-controller cancels its admitted siblings. A record keeps going and lists every failure.
+Both modes verify that the target-pattern partitions cover the selected
+population exactly once. The controller checks the manifest digest and verifies
+that the planner's inline receipt or each child receipt matches its partition and
+outcomes. Missing evidence or a disconnected runner fails the gate. A PR or
+queue shard stops at its first failed test (`--notest_keep_going`). The controller
+ends the gate and cancels active siblings when a shard fails. A record keeps
+going and lists every failure.
 When a same-repository PR or Mergify draft closes, `cancel-closed-gate.yml` cancels its matching
-active Merge gate runs. The Merge gate cleanup step cancels their BuildBuddy shards.
+active Merge gate runs. The Merge gate cleanup step cancels their BuildBuddy runs.
 A shard whose Bazel run ends with any exit code other than 0, 1 (build failed) or 3 (tests
 failed) before its selected tests have results, and with no test that ran and failed, has no
 verdict (exit 75). It names no failed test.

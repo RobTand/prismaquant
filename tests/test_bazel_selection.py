@@ -299,8 +299,8 @@ def test_empty_docs_plan_and_partial_selection_keep_their_exact_scope():
         found = selection.selection_manifest(selected, populations, hosted=set(),
             base='b' * 40, head='a' * 40, mode='pr', shard_counts={'amd64': 2})
         assert found['architectures']['amd64']['population'] == expected
-        assert found['architectures']['amd64']['shards'] == ([] if not expected else [
-            ['//tests:test_consumer'], ['//:core']])
+        assert found.get('inline', False) is bool(expected)
+        assert found['architectures']['amd64']['shards'] == ([expected] if expected else [])
 
 
 @pytest.mark.parametrize('fault', ['missing_arch', 'unknown_selected', 'foreign_test', 'overlap'])

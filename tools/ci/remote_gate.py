@@ -15,9 +15,10 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from prismaquant.digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex, text_sha256hex
+from prismaquant.digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
 from tools.ci import bazel_artifacts as artifacts
 from tools.ci.bazel_artifacts import BuildBuddy, REFUSAL_DETAIL, RemoteError
+from tools.ci.bazel_gate import GateError, aggregate_shards, check_partition, partition_digest
 
 IMAGE = ('docker://gcr.io/flame-public/rbe-ubuntu24-04@sha256:'
          '5f0c01e5f6d79e58d7a996330de33aa38ce599bf8431eaf27521e7602daadf50')
@@ -123,6 +124,13 @@ def shard_request(args, architecture, index, manifest_uri, manifest_sha256,
     return request
 
 
+def record_run(invocation):
+    # A cancelled workflow kills this process. Its cleanup step reads the run IDs.
+    if recorded := os.environ.get('REMOTE_SHARDS'):
+        with open(recorded, 'a') as stream:
+            stream.write(invocation + '\n')
+
+
 def submit_shards(client, requests, head, *, concurrency=1, clock=time.monotonic,
                   sleep=time.sleep):
     """Only a PR gate may admit up to six runs; drain each batch without retries."""
@@ -145,10 +153,7 @@ def submit_shards(client, requests, head, *, concurrency=1, clock=time.monotonic
                 if not invocation_id:
                     raise RemoteError('shard submission returned no acknowledgement ID')
                 print('Remote Bazel shard: ' + invocation_id, flush=True)
-                # A cancelled workflow kills this process; its cancelled() step reads the record.
-                if recorded := os.environ.get('REMOTE_SHARDS'):
-                    with open(recorded, 'a') as stream:
-                        stream.write(invocation_id + '\n')
+                record_run(invocation_id)
                 pending.append((invocation_id, expected, clock() + 58 * 60))
             except RemoteError as failure:
                 error = failure
@@ -206,9 +211,8 @@ def cancel_runs(client, invocation_ids):
               + invocation_id, flush=True)
 
 
-def run_manifest(client, args, manifest_uri, raw_manifest, *, clock=time.monotonic):
+def run_manifest(client, args, manifest_uri, raw_manifest, *, inline_evidence=None, clock=time.monotonic):
     """Validate every partition before submitting any run, then join own results."""
-    from tools.ci.bazel_gate import GateError, aggregate_shards, check_partition
 
     with _evidence_phase('manifest-validate'):
         try:
@@ -222,6 +226,11 @@ def run_manifest(client, args, manifest_uri, raw_manifest, *, clock=time.monoton
             architectures = ('amd64', 'arm64') if args.mode == 'main' else ('amd64',)
             if set(document['architectures']) != set(architectures):
                 raise RemoteError('manifest has the wrong architecture population')
+            inline = document.get('inline', False)
+            if (type(inline) is not bool or inline != (inline_evidence is not None)
+                    or (inline and (args.mode != 'pr' or document['selection'] != 'impacted'
+                        or len(document['architectures']['amd64']['shards']) != 1))):
+                raise RemoteError('manifest has invalid inline execution evidence')
             if (not isinstance(document['scopes'], list)
                     or any(not isinstance(scope, str) for scope in document['scopes'])
                     or type(document['all_scopes']) is not bool
@@ -251,18 +260,26 @@ def run_manifest(client, args, manifest_uri, raw_manifest, *, clock=time.monoton
             results[architecture] = {'verdict': 'skipped', 'shards': [],
                 'executed_test_actions': 0, 'budget_warnings': [], 'error': None}
             continue
-        requests = [shard_request(args, architecture, index, manifest_uri,
-            manifest_sha256, text_sha256hex('\n'.join(labels) + '\n'),
-            require_execution=args.mode == 'main', selection=document['selection'])
-            for index, labels in enumerate(row['shards'])]
-        records = submit_shards(client, requests, args.head,
-                                concurrency=concurrency, clock=clock)
+        if inline:
+            shard, record, invocation = inline_evidence
+            expected = {'mode': args.mode, 'base': args.base, 'architecture': architecture, 'index': 0,
+                        'manifest_sha256': manifest_sha256,
+                        'partition_sha256': partition_digest(row['shards'][0])}
+            with _evidence_phase('shard-validate', invocation):
+                records = [verify_shard_result(record, invocation, expected, shard)]
+        else:
+            requests = [shard_request(args, architecture, index, manifest_uri,
+                manifest_sha256, partition_digest(labels), require_execution=args.mode == 'main',
+                selection=document['selection']) for index, labels in enumerate(row['shards'])]
+            records = submit_shards(client, requests, args.head, concurrency=concurrency, clock=clock)
         with _evidence_phase('shard-validate'):
             try:
                 results[architecture] = aggregate_shards(row['population'], row['shards'],
                     records, require_execution=args.mode == 'main', test_population=row['tests'])
             except (GateError, KeyError, TypeError) as error:
                 raise RemoteError('shard evidence does not cover its manifest') from error
+            if inline and results[architecture]['verdict'] != records[0]['verdict']:
+                raise RemoteError('inline shard verdict does not match its outcomes')
     verdicts = {result['verdict'] for result in results.values()}
     return {'schema': SCHEMA, 'mode': args.mode, 'base': args.base, 'head': args.head,
             'selection': document['selection'], 'scopes': document['scopes'],
@@ -281,13 +298,16 @@ def run_gate(client, args, *, clock=time.monotonic):
     if not invocation:
         raise RemoteError('plan submission returned no acknowledgement ID')
     print('Remote Bazel plan: ' + invocation, flush=True)
-    with _evidence_phase('plan-await', invocation, REFUSAL_DETAIL):
-        # The shards wait for this plan, so poll it closely; shard runs keep the 15 s default.
-        record = await_invocation(client, invocation, clock() + args.timeout * 60,
-                                  interval=2, clock=clock)
+    record = None
+    try:
+        with _evidence_phase('plan-await', invocation, REFUSAL_DETAIL):
+            record_run(invocation)
+            record = await_invocation(client, invocation, clock() + args.timeout * 60,
+                                      interval=2, clock=clock)
+    finally:
+        if record is None:
+            cancel_runs(client, [invocation])
     with _evidence_phase('plan-validate', invocation):
-        if not succeeded(record):
-            raise RemoteError(f'remote run {invocation} failed')
         if record.get('commitSha') != args.head:
             raise RemoteError('plan runner has the wrong source head')
         artifacts = {}
@@ -302,19 +322,29 @@ def run_gate(client, args, *, clock=time.monotonic):
         raw = client.call('GetFile', {'uri': artifacts['shard-manifest.json']}, raw=True)
     with _evidence_phase('plan-validate', invocation):
         receipt = parse_result(receipt_raw, args.head)
+        inline_evidence = None
         try:
             manifest = json.loads(raw)
+            inline = 'inline_shard' in receipt
             if (receipt.get('operation') != 'plan' or receipt.get('error')
-                    or receipt.get('verdict') != 'pass'
+                    or manifest.get('inline', False) is not inline
+                    or receipt.get('verdict') not in (('pass', 'fail') if inline else ('pass',))
+                    or (receipt['verdict'] == 'pass') != succeeded(record)
                     or receipt.get('mode') != args.mode or receipt.get('base') != args.base
                     or receipt.get('manifest_sha256') != bytes_sha256hex(raw)
                     or any(receipt.get(key) != manifest[key] for key in (
                         'mode', 'base', 'head', 'selection', 'scopes', 'all_scopes',
                         'reason', 'hosted', 'hosted_arm64'))):
                 raise RemoteError('plan receipt does not match its source and manifest')
-        except (ValueError, TypeError, KeyError):
+            if inline:
+                shard = _validate_result(receipt['inline_shard'], args.head)
+                if shard['verdict'] != receipt['verdict']:
+                    raise RemoteError('inline shard verdict does not match its plan receipt')
+                inline_evidence = (shard, record, invocation)
+        except (ValueError, TypeError, KeyError, AttributeError):
             raise RemoteError('plan manifest is unavailable or malformed') from None
-    result = run_manifest(client, args, artifacts['shard-manifest.json'], raw, clock=clock)
+    result = run_manifest(client, args, artifacts['shard-manifest.json'], raw,
+                          inline_evidence=inline_evidence, clock=clock)
     result.update({'plan_invocation': invocation, 'hosted': manifest['hosted'],
                    'hosted_arm64': manifest['hosted_arm64']})
     return result
@@ -329,23 +359,26 @@ def verify_shard_record(client, record, invocation_id, expected, head):
         raw = client.call('GetFile', {'uri': artifacts[0]['uri']}, raw=True)
     with _evidence_phase('shard-validate', invocation_id):
         result = parse_result(raw, head)
-        if any(result.get(key) != expected[key] for key in (
-                'architecture', 'index', 'manifest_sha256', 'partition_sha256')):
-            raise RemoteError('shard result has the wrong partition')
-        targets = result.get('targets')
-        if (not isinstance(targets, list) or not targets
-                or any(not isinstance(label, str) for label in targets)
-                or text_sha256hex('\n'.join(targets) + '\n')
-                   != expected['partition_sha256']):
-            raise RemoteError('shard result has the wrong partition population')
-        if result.get('base') != expected['base']:
-            raise RemoteError('shard result has the wrong source base')
-        if result['mode'] != expected['mode'] or result.get('error'):
-            raise RemoteError('shard result does not establish its requested mode')
-        if not succeeded(record) and result['verdict'] != 'fail':
-            raise RemoteError(f'remote run {invocation_id} failed')
-        return {**result, 'runner_invocation': invocation_id,
-                'invocation_status': record['invocationStatus']}
+        return verify_shard_result(record, invocation_id, expected, result)
+
+
+def verify_shard_result(record, invocation_id, expected, result):
+    if type(result.get('index')) is not int or any(result.get(key) != expected[key] for key in (
+            'architecture', 'index', 'manifest_sha256', 'partition_sha256')):
+        raise RemoteError('shard result has the wrong partition')
+    targets = result.get('targets')
+    if (not isinstance(targets, list) or not targets
+            or any(not isinstance(label, str) for label in targets)
+            or partition_digest(targets) != expected['partition_sha256']):
+        raise RemoteError('shard result has the wrong partition population')
+    if result.get('base') != expected['base']:
+        raise RemoteError('shard result has the wrong source base')
+    if result['mode'] != expected['mode'] or result.get('error'):
+        raise RemoteError('shard result does not establish its requested mode')
+    if not succeeded(record) and result['verdict'] != 'fail':
+        raise RemoteError(f'remote run {invocation_id} failed')
+    return {**result, 'runner_invocation': invocation_id,
+            'invocation_status': record['invocationStatus']}
 
 
 def succeeded(record):
@@ -388,6 +421,10 @@ def parse_result(raw, head):
         result = json.loads(raw)
     except (ValueError, TypeError):
         raise RemoteError(f'{RESULT} is not valid JSON') from None
+    return _validate_result(result, head)
+
+
+def _validate_result(result, head):
     if not isinstance(result, dict) or result.get('schema') != SCHEMA or result.get('head') != head:
         raise RemoteError(f'{RESULT} has the wrong schema or head')
     if result.get('mode') not in ('pr', 'main'):

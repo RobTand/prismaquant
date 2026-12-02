@@ -125,6 +125,15 @@ def hosted_assignment(plan, architecture, table):
             'deselect': [node for node in plan['deselect'] if node.split('::', 1)[0] in paths]}
 
 
+def estimated_test_durations(tests, durations):
+    measured = {label: seconds for label, seconds in (durations or {}).items()
+                if label in tests and seconds > 0}
+    if not measured:
+        return {}
+    default = median(measured.values())
+    return {label: measured.get(label, default) for label in tests}
+
+
 def partition_population(population, *, shard_count=8, tests=None, durations=None):
     """Balance measured test time when available, otherwise stride by count."""
     labels = sorted(set(population))
@@ -142,15 +151,13 @@ def partition_population(population, *, shard_count=8, tests=None, durations=Non
         # Tests and their libraries often alternate in label order. Striding
         # that order as one list can put all tests into a single shard.
         shards = [[] for _ in range(count)]
-        measured = {label: seconds for label, seconds in (durations or {}).items()
-                    if label in tests and seconds > 0}
-        if measured:
-            default = median(measured.values())
-            loads = [0.0] * count
-            for label in sorted(tests, key=lambda label: (-measured.get(label, default), label)):
+        estimated = estimated_test_durations(tests, durations)
+        if estimated:
+            loads = [0] * count
+            for label in sorted(tests, key=lambda label: (-estimated[label], label)):
                 index = min(range(count), key=lambda index: (loads[index], len(shards[index]), index))
                 shards[index].append(label)
-                loads[index] += measured.get(label, default)
+                loads[index] += estimated[label]
             for label in sorted(set(labels) - tests):
                 index = min(range(count), key=lambda index: (len(shards[index]), index))
                 shards[index].append(label)
@@ -186,7 +193,9 @@ def aggregate_shards(population, shards, records, *, require_execution=False,
         run = record['run']
         selected_tests = set(shards[record['index']]) & tests
         # A stopped shard has no status for tests it did not run; those count as not passed.
-        if not set(run['statuses']) <= selected_tests:
+        if (not isinstance(run['statuses'], dict) or type(run['returncode']) is not int
+                or not isinstance(run['executed_by_label'], dict)
+                or not set(run['statuses']) <= selected_tests):
             raise GateError('shard evidence has a different test population')
         result = architecture_result(selected_tests, run,
                                      budget_warnings=record['budget_warnings'])
@@ -261,6 +270,10 @@ def architecture_result(population, run, *, budget_warnings=(), require_executio
             'error': 'architecture ran no test actions' if missing_execution else None}
 
 
+def partition_digest(targets):
+    return text_sha256hex('\n'.join(targets) + '\n')
+
+
 def load_shard_manifest(reference, fetch):
     """Resolve a compact immutable reference before admitting any Bazel command."""
     try:
@@ -271,6 +284,8 @@ def load_shard_manifest(reference, fetch):
         if (document['schema'] != 'prismaquant.bazel-shards.v1'
                 or any(document[key] != reference[key] for key in ('mode', 'base', 'head'))):
             raise GateError('shard manifest has the wrong source or schema')
+        if document.get('inline', False) is not False:
+            raise GateError('inline manifest cannot start a child shard')
         architecture = document['architectures'][reference['architecture']]
         population, tests, shards = (architecture[key] for key in ('population', 'tests', 'shards'))
         if (len(population) != len(set(population)) or not set(tests) <= set(population)):
@@ -280,8 +295,7 @@ def load_shard_manifest(reference, fetch):
         if type(index) is not int or not 0 <= index < len(shards):
             raise GateError('shard manifest has no requested partition')
         targets = shards[index]
-        digest = text_sha256hex('\n'.join(targets) + '\n')
-        if digest != reference['partition_sha256']:
+        if partition_digest(targets) != reference['partition_sha256']:
             raise GateError('shard manifest partition digest does not match')
         return {**reference, 'targets': targets, 'tests': sorted(set(targets) & set(tests))}
     except (ValueError, KeyError, TypeError, AttributeError, OSError):
