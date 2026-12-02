@@ -35321,14 +35321,16 @@ The GLM profile uses the declared lane plugin for fused ownership.
 The Tessera lane reads fused members from the runtime's dense_ownership module.
 It uses the existing parsed source config to identify KDA layers and standalone MLA queries.
 No second unit schema or member table exists in PrismaQuant.
-The existing pin-lift controls select commissioned projection units without a default change.
+The campaign inventories dense parameter owners before it applies profile pins.
+The default pricing roster omits the pinned attention, indexer, router, MLA key and value, and vision projections.
+`--allow-pinned` selects these owners by name. The population record lists the pins that stay out of pricing.
 The quality population derives its shared-expert parent from census names and the same profile fused-owner seam.
 It keeps no duplicate runtime group table.
 
 
 The source router has a two-dimensional parameter and a stock FP32 Linear operation.
-The profile can expose that actual parameter owner only when an explicit pin lift selects it.
-The campaign uses the existing module pre-hook and selected weight intake.
+The profile identifies the router as a dense owner. An explicit pin lift selects it for pricing.
+The campaign uses the existing module pre-hook and selected weight reader.
 It does not replace the source module or change its forward, dtype, bias, or tensor name.
 
 The campaign calls projection_routes.direct_consumer_resident_bytes for selected direct consumers.
@@ -35345,6 +35347,9 @@ MLA decode uses the declared BF16 matrix in the stock absorbed BMM path.
 
 Fresh publication, resume, and seed derive their expected activation contract from the same direct-consumer rule.
 Both direct consumers refuse quantized input observations in development and certified modes.
+Dense interpolation uses the anchors' activation contract, quantized-input observation, and static input scale.
+The cost table refuses a unit and family if its anchors disagree on any of these values.
+Export and serving still require admission for the selected route from the pinned Tessera contract.
 
 The activation rule and memory helper require the profile argument.
 A declared architecture must equal `Glm5NextForConditionalGeneration` before either helper selects a GLM direct consumer.

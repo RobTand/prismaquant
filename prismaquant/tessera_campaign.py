@@ -1979,7 +1979,7 @@ class CampaignRoster:
 
 def campaign_roster(linear_names, profile, *, allow_pinned=None,
                     pinned_roster_only: bool = False) -> CampaignRoster:
-    """The campaign's non-expert roster from its Linear names (PQ #1843).
+    """The campaign's non-expert roster from its dense owner names (PQ #1843).
 
     Without ``allow_pinned`` this is the roster the campaign always built:
     every Linear except the head, the embeddings, the profile's pins and its
@@ -3527,7 +3527,7 @@ def resolve_campaign_scope(request: CampaignScopeRequest, model, profile, *,
                   _require_campaign_population(model, profile, request.layer_stride))
     # Names only: no module is retained after source teardown.
     roster = campaign_roster(
-        profile.campaign_dense_unit_names(model, allow_pinned=request.allow_pinned),
+        profile.campaign_dense_owner_names(model),
         profile, allow_pinned=request.allow_pinned, pinned_roster_only=request.pinned_roster_only)
     all_dense = list(roster.dense)
     pinned = list(roster.pinned)
