@@ -1,4 +1,5 @@
 """Whole-menu PACT proposals. The largest synthetic menu has 25 fused bindings per lane."""
+import json
 from copy import deepcopy
 from dataclasses import asdict, replace
 from fractions import Fraction
@@ -129,6 +130,26 @@ def test_unreachable_or_inactive_missing_rows_and_reachable_holds(menu):
     doc = menu.run(caps=replace(WIDE, wire=0))
     assert doc["status"] == "coverage_error" and doc["points"] == [] and not doc["complete"]
     assert all(s in doc["first_refusal"] for s in ("edge", "active_set", "hold", "missing"))
+
+
+def test_replay_3d_frontier_bytes_from_292083c93(tmp_path):
+    wire = receipt_fixture(tmp_path)
+    menu = []
+    for loss, size, rung in ((0, 1, 1024), (1, 0, 512)):
+        key = f"op-{rung}"
+        register(wire, key, op_row(BF, "x", ("x",), (rung,)))
+        menu.append(BlockOption({"x": BF+f"_R{rung}"}, loss, size, {D: 0}, (OperatorUse(key, "x", ("x",)),),
+                                (0,), (0,), (0,)))
+    wire["checkpoint_rows"] = [dict(phase=D, active_set=[BF], price=price(0))]
+    args = one_block(tmp_path, wire, menu[0], blocks=(tuple(menu),)).inputs(goal="frontier")
+    raw = (Path(__file__).parent / "fixtures/pact_v2_frontier_292083c93.json").read_bytes()
+    doc = json.loads(raw)
+    assert [(p["loss"], p["wire_bytes"]) for p in doc["points"]] == [(0, 1), (1, 0)]
+    assert doc["counters"]["dominance_checks"] == 0
+    point = doc["points"][1]
+    digest = "55191882152f918e2536661e83f4c93338f773cc53701cc942359706fee3ffc9"
+    check = replay_pareto_v2(doc, raw, digest, point_id=point["point_id"], **args)
+    assert check.assignment_sha256 == DIRECT_ASCII_STRICT.sha256({"x": BF+"_R512"})
 
 
 def test_replay_non_first_frontier_point_and_refuse_each_changed_input(menu):
