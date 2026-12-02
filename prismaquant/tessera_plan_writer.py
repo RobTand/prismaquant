@@ -74,9 +74,9 @@ import json
 import sys
 from fractions import Fraction
 from pathlib import Path
-from types import SimpleNamespace
 
 from .digests import INSERTION_ASCII_INDENT2_LAX, indent2_json_file_bytes
+from .tessera_export_surface import tessera_surface
 from .tessera_expert_projection import (
     CARRIED_PROJECTION_SCHEMA,
     PROJECTION_KEY,
@@ -101,54 +101,6 @@ PLAN_SCHEMA = "tessera.serving_plan.v1"
 
 class PlanError(SystemExit):
     pass
-
-
-def tessera_surface() -> SimpleNamespace:
-    """Bind the classification names from the Tessera **package**.
-
-    Every model-shape question in this file -- what a body Linear is, which
-    leaves fuse into one vLLM module, what one scheme is, how a routed stack
-    projects -- is answered by Tessera's own code, imported here as one
-    surface so the plan-time check and the export-time check share one
-    statement of each rule.  The names live in the package only since
-    RobTand/tessera#687; on an older pin (38e96012) the import fails and the
-    writer refuses by name instead of guessing around the missing exporter.
-    """
-    try:
-        from tessera.control import (
-            control_block, grid_for_name, selection_requirement,
-            uniform_control, units_from_plan)
-        from tessera.errors import TesseraError
-        from tessera.export_serving import (
-            MOE_ROUTER, MOE_SOURCE_UNPACKED, body_layer, expert_stacks,
-            fused_module, packed_expert_stacks,
-            project_expert_plan, quantizable)
-        from tessera.serving_parts import (
-            SOURCE_ROSTER_FIELDS, source_roster_identity)
-        from tessera.serving_plan import (
-            SERVING_PLAN_SCHEMA, family_for, module_scheme_key,
-            validate_serving_plan)
-    except ImportError as exc:
-        raise RuntimeError(
-            "the Tessera pin packages no tessera.export_serving/"
-            "tessera.serving_plan (RobTand/tessera#687): PrismaQuant writes "
-            "the plan against the supported exporter only -- bump the "
-            f"Tessera pin. (import failed: {exc})") from exc
-    return SimpleNamespace(
-        MOE_ROUTER=MOE_ROUTER, MOE_SOURCE_UNPACKED=MOE_SOURCE_UNPACKED,
-        TesseraError=TesseraError,
-        control_block=control_block, grid_for_name=grid_for_name,
-        selection_requirement=selection_requirement,
-        uniform_control=uniform_control, units_from_plan=units_from_plan,
-        SERVING_PLAN_SCHEMA=SERVING_PLAN_SCHEMA,
-        body_layer=body_layer, expert_stacks=expert_stacks,
-        family_for=family_for, fused_module=fused_module,
-        module_scheme_key=module_scheme_key,
-        validate_serving_plan=validate_serving_plan,
-        packed_expert_stacks=packed_expert_stacks,
-        project_expert_plan=project_expert_plan, quantizable=quantizable,
-        SOURCE_ROSTER_FIELDS=SOURCE_ROSTER_FIELDS,
-        source_roster_identity=source_roster_identity)
 
 
 def parse_entry(qname: str, entry) -> tuple:
