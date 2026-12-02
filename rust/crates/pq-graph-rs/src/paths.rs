@@ -44,10 +44,15 @@ pub fn literal(expr: &Expr) -> Option<&str> {
         .map(|node| node.value.to_str())
 }
 
-pub fn fstring_literals<'a>(
+enum FStringPiece<'a> {
+    Literal(Cow<'a, str>),
+    Interpolation,
+}
+
+fn fstring_pieces<'a>(
     value: &'a ruff_python_ast::FStringValue,
     source: &'a str,
-) -> Vec<Cow<'a, str>> {
+) -> Vec<FStringPiece<'a>> {
     fn append<'a>(pending: &mut Cow<'a, str>, text: &'a str) {
         if pending.is_empty() {
             *pending = Cow::Borrowed(text);
@@ -55,7 +60,7 @@ pub fn fstring_literals<'a>(
             pending.to_mut().push_str(text);
         }
     }
-    let mut literals = Vec::new();
+    let mut pieces = Vec::new();
     let mut pending = Cow::Borrowed("");
     for part in value {
         match part {
@@ -71,17 +76,31 @@ pub fn fstring_literals<'a>(
                             append(&mut pending, &debug.trailing);
                         }
                         if !pending.is_empty() {
-                            literals.push(std::mem::take(&mut pending));
+                            pieces.push(FStringPiece::Literal(std::mem::take(&mut pending)));
                         }
+                        pieces.push(FStringPiece::Interpolation);
                     }
                 }
             }
         }
     }
     if !pending.is_empty() {
-        literals.push(pending);
+        pieces.push(FStringPiece::Literal(pending));
     }
-    literals
+    pieces
+}
+
+pub fn fstring_literals<'a>(
+    value: &'a ruff_python_ast::FStringValue,
+    source: &'a str,
+) -> Vec<Cow<'a, str>> {
+    fstring_pieces(value, source)
+        .into_iter()
+        .filter_map(|piece| match piece {
+            FStringPiece::Literal(text) => Some(text),
+            FStringPiece::Interpolation => None,
+        })
+        .collect()
 }
 
 pub fn visit_fstring_expressions<'a>(
@@ -145,26 +164,28 @@ fn join_values(bases: &Set<String>, tails: &Set<String>) -> Set<String> {
     found
 }
 
-pub fn resolve(expr: &Expr, bindings: &Bindings, filename: &str) -> Set<String> {
+pub fn resolve(expr: &Expr, bindings: &Bindings, filename: &str, source: &str) -> Set<String> {
     match ExprRef::from(expr) {
         ExprRef::StringLiteral(node) => one(node.value.to_str()),
         ExprRef::Name(node) if node.id.as_str() == "__file__" => one(filename),
         ExprRef::Name(node) => bindings.get(node.id.as_str()).cloned().unwrap_or_default(),
-        ExprRef::BinOp(node) if node.op == Operator::Mod => resolve(&node.left, bindings, filename)
-            .into_iter()
-            .filter_map(|value| {
-                let prefix = value.split('%').next().unwrap_or("");
-                prefix
-                    .contains('/')
-                    .then(|| format!("{}/**", dirname(prefix).trim_end_matches('/')))
-            })
-            .collect(),
+        ExprRef::BinOp(node) if node.op == Operator::Mod => {
+            resolve(&node.left, bindings, filename, source)
+                .into_iter()
+                .filter_map(|value| {
+                    let prefix = value.split('%').next().unwrap_or("");
+                    prefix
+                        .contains('/')
+                        .then(|| format!("{}/**", dirname(prefix).trim_end_matches('/')))
+                })
+                .collect()
+        }
         ExprRef::BinOp(node) if node.op == Operator::Div => join_values(
-            &resolve(&node.left, bindings, filename),
-            &resolve(&node.right, bindings, filename),
+            &resolve(&node.left, bindings, filename, source),
+            &resolve(&node.right, bindings, filename, source),
         ),
         ExprRef::Attribute(node) if node.attr.as_str() == "parent" => {
-            parents(resolve(&node.value, bindings, filename), true)
+            parents(resolve(&node.value, bindings, filename, source), true)
         }
         ExprRef::Subscript(node) => {
             if let (Expr::Attribute(base), Expr::NumberLiteral(index)) =
@@ -172,7 +193,7 @@ pub fn resolve(expr: &Expr, bindings: &Bindings, filename: &str) -> Set<String> 
                 && base.attr.as_str() == "parents"
                 && let Number::Int(index) = &index.value
             {
-                let mut values = resolve(&base.value, bindings, filename);
+                let mut values = resolve(&base.value, bindings, filename, source);
                 let count = filename.bytes().filter(|c| *c == b'/').count();
                 let depth = index
                     .as_u64()
@@ -186,27 +207,18 @@ pub fn resolve(expr: &Expr, bindings: &Bindings, filename: &str) -> Set<String> 
             Set::default()
         }
         ExprRef::FString(node) => {
-            let mut prefix = String::new();
-            for part in &node.value {
-                match part {
-                    FStringPart::Literal(s) => prefix.push_str(s.as_str()),
-                    FStringPart::FString(f) => {
-                        for piece in &f.elements {
-                            if let Some(s) = piece.as_literal() {
-                                prefix.push_str(s.value.as_ref());
-                            } else {
-                                return prefix
-                                    .rsplit_once('/')
-                                    .filter(|(dir, _)| !dir.is_empty())
-                                    .map_or_else(Set::default, |(dir, _)| {
-                                        one(format!("{dir}/**"))
-                                    });
-                            }
-                        }
-                    }
+            let mut pieces = fstring_pieces(&node.value, source).into_iter();
+            match pieces.next() {
+                None => one(""),
+                Some(FStringPiece::Interpolation) => Set::default(),
+                Some(FStringPiece::Literal(prefix)) if pieces.as_slice().is_empty() => {
+                    one(prefix.into_owned())
                 }
+                Some(FStringPiece::Literal(prefix)) => prefix
+                    .rsplit_once('/')
+                    .filter(|(dir, _)| !dir.is_empty())
+                    .map_or_else(Set::default, |(dir, _)| one(format!("{dir}/**"))),
             }
-            one(prefix)
         }
         ExprRef::Call(node) => {
             let kind = leaf(&node.func);
@@ -221,13 +233,13 @@ pub fn resolve(expr: &Expr, bindings: &Bindings, filename: &str) -> Set<String> 
                     || joined
                     || matches!(kind, "str" | "fspath" | "abspath" | "realpath" | "dirname"))
             {
-                let mut values = resolve(first, bindings, filename);
+                let mut values = resolve(first, bindings, filename, source);
                 if kind == "dirname" {
                     return parents(values, false);
                 }
                 if constructor || joined {
                     for tail in &args[1..] {
-                        values = join_values(&values, &resolve(tail, bindings, filename));
+                        values = join_values(&values, &resolve(tail, bindings, filename, source));
                     }
                 }
                 return values;
@@ -245,7 +257,7 @@ pub fn resolve(expr: &Expr, bindings: &Bindings, filename: &str) -> Set<String> 
                         | "rglob"
                 )
             {
-                let mut bases = resolve(&func.value, bindings, filename);
+                let mut bases = resolve(&func.value, bindings, filename, source);
                 if matches!(kind, "with_name" | "with_suffix") {
                     bases = parents(bases, false);
                 }
@@ -260,7 +272,7 @@ pub fn resolve(expr: &Expr, bindings: &Bindings, filename: &str) -> Set<String> 
                         let tails = if kind == "with_suffix" {
                             Set::default()
                         } else {
-                            resolve(arg, bindings, filename)
+                            resolve(arg, bindings, filename, source)
                         };
                         bases = join_values(&bases, &tails);
                     }
@@ -331,7 +343,7 @@ impl<'a> References<'a> {
         for target in targets.iter().filter_map(name) {
             let paths = resolved.get_or_insert_with(|| {
                 value.map_or_else(Set::default, |expr| {
-                    resolve(expr, &self.bindings, &self.filename)
+                    resolve(expr, &self.bindings, &self.filename, self.source)
                 })
             });
             self.bindings.insert(target.into(), paths.clone());
@@ -411,7 +423,7 @@ impl<'a> SourceOrderVisitor<'a> for References<'_> {
             Expr::StringLiteral(node) => self.record(node.value.to_str()),
             Expr::Lambda(_) => self.scoped(expr.into()),
             _ => {
-                for value in resolve(expr, &self.bindings, &self.filename) {
+                for value in resolve(expr, &self.bindings, &self.filename, self.source) {
                     self.record(&value);
                 }
                 if let Expr::FString(f) = expr {

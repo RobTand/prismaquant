@@ -41,6 +41,7 @@ python -m pytest -q -p no:cacheprovider tests/test_bazel_build_files.py \
     tests/test_graph_impact.py tests/test_graph_impact_policy.py \
     tests/test_graph_impact_pq_history.py | tee "$out/pytest.log"
 export GRAPH_IMPACT_CACHE="$scratch/source-cache"
+bash rust/crates/pq-graph-rs/verify-fixtures.sh "$rust" "$out/fixtures" "$scratch/fixtures"
 
 timing() {
     local label=$1
@@ -114,6 +115,7 @@ done
 
 cd "$scratch/head"
 test -z "$(git status --porcelain=v1 --untracked-files=all)"
+sha256sum -c "$out/binary.sha256"
 rc=0
 GATE_BASE="$base" GATE_HEAD="$(git rev-parse HEAD)" tools/ci/static_checks.sh \
     > "$out/static-checks.log" 2>&1 || rc=$?

@@ -8,7 +8,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::checkout::Checkout;
+use crate::checkout::{Checkout, Output, Staged};
 use crate::graph::{Graph, git, optional, package, read};
 use crate::{Map, basename};
 
@@ -639,26 +639,15 @@ pub fn write_generated(root: &Path, outputs: &BTreeMap<&str, String>, check: boo
         if check {
             stale.insert(name.to_owned());
         } else {
-            changed.push((name, output, text, mode));
+            changed.push(Change {
+                name,
+                output,
+                text,
+                mode,
+            });
         }
     }
-    let staged = changed
-        .iter()
-        .map(|(name, output, text, mode)| {
-            output
-                .stage(text.as_bytes(), *mode)
-                .with_context(|| format!("stage {name}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    for (name, output, _, _) in &changed {
-        output
-            .mode()
-            .with_context(|| format!("validate {name} before publishing"))?;
-    }
-    for (i, file) in staged.iter().enumerate() {
-        file.publish()
-            .with_context(|| format!("publish {} after publishing {i} files", changed[i].0))?;
-    }
+    publish_changes(&changed, |file| file.publish())?;
     if check && stale.is_empty() {
         let mut args = vec![
             "ls-files",
@@ -696,10 +685,103 @@ pub fn write_generated(root: &Path, outputs: &BTreeMap<&str, String>, check: boo
     Ok(())
 }
 
+struct Change<'a> {
+    name: &'a str,
+    output: Output,
+    text: &'a str,
+    mode: Option<rustix::fs::Mode>,
+}
+
+fn publish_changes(
+    changed: &[Change<'_>],
+    mut publish: impl FnMut(&Staged<'_>) -> Result<()>,
+) -> Result<()> {
+    let staged = changed
+        .iter()
+        .map(|change| {
+            let replacement = change
+                .output
+                .stage(change.text.as_bytes(), change.mode)
+                .with_context(|| format!("stage {}", change.name))?;
+            let original = change
+                .output
+                .backup(change.mode)
+                .with_context(|| format!("back up {}", change.name))?;
+            Ok((replacement, original))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for change in changed {
+        let mode = change
+            .output
+            .mode()
+            .with_context(|| format!("validate {} before publishing", change.name))?;
+        anyhow::ensure!(mode == change.mode, "{} changed while staging", change.name);
+    }
+    for (i, (file, _)) in staged.iter().enumerate() {
+        if let Err(error) = publish(file) {
+            let mut failures = Vec::new();
+            for (index, (replacement, original)) in staged[..i].iter().enumerate().rev() {
+                if let Err(error) = replacement.rollback(original.as_ref()) {
+                    failures.push(format!("{}: {error:#}", changed[index].name));
+                }
+            }
+            let rollback = if failures.is_empty() {
+                format!("rollback completed for {i} earlier outputs")
+            } else {
+                format!("rollback failed for {}", failures.join(", "))
+            };
+            return Err(error).with_context(|| format!("publish {} ({rollback})", changed[i].name));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn recheck_publish_failure_rolls_back_files_and_absence() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        fs::write(root.join("first"), b"old\0bytes")?;
+        fs::write(root.join("last"), b"original")?;
+        let checkout = Checkout::open(root)?;
+        let changed = ["first", "new", "last"]
+            .into_iter()
+            .map(|name| {
+                let output = checkout.output(name)?;
+                let mode = output.mode()?;
+                Ok(Change {
+                    name,
+                    output,
+                    mode,
+                    text: "replacement",
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut apply = 0;
+        let error = publish_changes(&changed, |staged| {
+            apply += 1;
+            if apply == 3 {
+                return Err(rustix::io::Errno::ACCESS.into());
+            }
+            staged.publish()
+        })
+        .unwrap_err();
+        assert_eq!(fs::read(root.join("first"))?, b"old\0bytes");
+        assert!(!root.join("new").exists());
+        assert_eq!(fs::read(root.join("last"))?, b"original");
+        assert_eq!(fs::read_dir(root)?.count(), 2);
+        assert!(format!("{error:#}").contains("publish last"));
+        assert!(format!("{error:#}").contains("rollback completed for 2 earlier outputs"));
+        assert_eq!(
+            error.downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::ACCESS)
+        );
+        Ok(())
+    }
 
     #[test]
     fn review_output_validation_precedes_any_write() -> Result<()> {

@@ -24,16 +24,22 @@ impl<'a> Checkout<'a> {
         Ok(Self { path, fd })
     }
 
-    pub fn is_file(&self, path: &str) -> bool {
-        fs::openat2(
+    pub fn is_file(&self, path: &str) -> Result<bool> {
+        let fd = match fs::openat2(
             &self.fd,
             path,
             OFlags::PATH | OFlags::CLOEXEC,
             Mode::empty(),
             INSIDE,
-        )
-        .and_then(fs::fstat)
-        .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(false),
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect tracked path {path}"));
+            }
+        };
+        let stat = fs::fstat(fd).with_context(|| format!("stat tracked path {path}"))?;
+        Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
     }
 
     pub fn file(&self, path: &str) -> Result<File> {
@@ -131,6 +137,15 @@ impl Output {
         equivalent(regular(&self.dir, Path::new(&self.name))?, payload)
     }
 
+    pub fn backup(&self, mode: Option<Mode>) -> Result<Option<Staged<'_>>> {
+        let Some(mode) = mode else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        regular(&self.dir, Path::new(&self.name))?.read_to_end(&mut bytes)?;
+        self.stage(&bytes, Some(mode)).map(Some)
+    }
+
     pub fn stage(&self, payload: &[u8], mode: Option<Mode>) -> Result<Staged<'_>> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let pid = std::process::id();
@@ -149,7 +164,18 @@ impl Output {
                 Err(Errno::EXIST) => continue,
                 Err(error) => return Err(error.into()),
             };
-            let staged = Staged { output: self, name };
+            let stat = match fs::fstat(&fd) {
+                Ok(stat) => stat,
+                Err(error) => {
+                    let _ = fs::unlinkat(&self.dir, name.as_str(), AtFlags::empty());
+                    return Err(error.into());
+                }
+            };
+            let staged = Staged {
+                output: self,
+                name,
+                stat,
+            };
             if let Some(mode) = mode {
                 fs::fchmod(&fd, mode)?;
             }
@@ -174,6 +200,7 @@ fn equivalent(file: impl Read, payload: &[u8]) -> Result<bool> {
 pub struct Staged<'a> {
     output: &'a Output,
     name: String,
+    stat: fs::Stat,
 }
 
 impl Staged<'_> {
@@ -185,6 +212,24 @@ impl Staged<'_> {
             &self.output.dir,
             &self.output.name,
         )?;
+        Ok(())
+    }
+
+    pub fn rollback(&self, original: Option<&Staged<'_>>) -> Result<()> {
+        let output = self.output;
+        let current = match fs::statat(&output.dir, &output.name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) if original.is_none() => return Ok(()),
+            result => result?,
+        };
+        ensure!(
+            (current.st_dev, current.st_ino) == (self.stat.st_dev, self.stat.st_ino),
+            "destination changed after publication"
+        );
+        if let Some(backup) = original {
+            backup.publish()?;
+        } else {
+            fs::unlinkat(&output.dir, &output.name, AtFlags::empty())?;
+        }
         Ok(())
     }
 }

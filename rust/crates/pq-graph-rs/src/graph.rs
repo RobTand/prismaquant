@@ -113,16 +113,17 @@ struct Catalog {
 impl Catalog {
     fn read(root: &Checkout<'_>) -> Result<Self> {
         let listing = git(root.path, &["ls-files", "-z", "--cached"])?;
-        let tracked: BTreeSet<_> = listing
-            .split('\0')
-            .filter(|path| {
-                !path.is_empty()
-                    && !path.starts_with(".git/")
-                    && !path.starts_with("bazel-")
-                    && basename(path) != "BUILD.bazel"
-                    && root.is_file(path)
-            })
-            .collect();
+        let mut tracked = BTreeSet::new();
+        for path in listing.split('\0').filter(|path| {
+            !path.is_empty()
+                && !path.starts_with(".git/")
+                && !path.starts_with("bazel-")
+                && basename(path) != "BUILD.bazel"
+        }) {
+            if root.is_file(path)? {
+                tracked.insert(path);
+            }
+        }
         let paths: Vec<_> = tracked
             .iter()
             .copied()
@@ -1109,6 +1110,32 @@ fn reachability(catalog: &Catalog, edges: &[Bits]) -> (Vec<Vec<usize>>, Vec<Bits
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn recheck_unreadable_tracked_ancestor_fails_the_inventory() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        let directory = root.join("prismaquant");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("hidden.py"), "import sys")?;
+        git(root, &["init", "-q"])?;
+        git(root, &["add", "."])?;
+        let permissions = fs::metadata(&directory)?.permissions();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o000))?;
+        let result = Graph::read(root);
+        fs::set_permissions(directory, permissions)?;
+        let Err(error) = result else {
+            panic!("the inventory silently omitted hidden.py")
+        };
+        assert_eq!(
+            error.downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::ACCESS)
+        );
+        assert!(format!("{error:#}").contains("prismaquant/hidden.py"));
+        Ok(())
+    }
 
     #[test]
     fn review_ancestor_symlink_is_not_scanned() -> Result<()> {

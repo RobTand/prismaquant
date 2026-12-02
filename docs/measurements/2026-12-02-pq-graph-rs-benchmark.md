@@ -12,7 +12,8 @@ rust/crates/pq-graph-rs/Cargo.toml`. Submit
 Pass the repository path, base SHA, empty receipt directory, and pushed head
 SHA. Set `RAYON_NUM_THREADS` to the requested core count. Put `uv` on `PATH`.
 The script checks out both SHAs, builds and tests the crate from the head,
-compares the command outputs at both SHAs, and runs the head static checks.
+compares the command outputs at both SHAs and on fixtures, and runs the head
+static checks. Every parity comparison uses the same hashed release binary.
 It records both Git SHAs, the timings, the output hashes, and the gate exit
 status in the receipt directory.
 
@@ -29,9 +30,11 @@ generated files. Use `--graph-json PATH` to write the graph. Set
 before it calls the selected generator.
 
 The scanner uses Linux `openat2` to keep file access inside the checkout and
-refuse symbolic links. It rejects Python sources larger than 16 MiB and
-bounds syntax nesting before and after parsing. It stages changed outputs
-before it replaces any destination. Each replacement is atomic.
+refuse symbolic links. Unexpected file inspection errors stop the inventory.
+The scanner rejects Python sources larger than 16 MiB and bounds syntax
+nesting before and after parsing. It stages changed outputs and backups
+before replacement. Each replacement is atomic. On failure it attempts to
+restore earlier destinations and reports the rollback result.
 
 ## Results
 
@@ -155,6 +158,11 @@ The deep-cycle run `f62EneWWJns` reproduced a stack overflow. The corrected
 scanner passed both release tests and the saved base parity comparison in
 `f62GmfxnSWs`. The exact-head suite keeps its independent receipts under
 `/mnt/shared/flux-migration/ci-speed/pq-graph-review.VWLSz0/exact-head`.
+
+The next review run `f62RfStLgrb` reproduced all six reported failures.
+The corrected unit tests passed in `f62S3r8dHqq`. The full re-review suite
+keeps its exact-head receipt under
+`/mnt/shared/flux-migration/ci-speed/pq-graph-recheck.zXMGn6/exact-head`.
 
 BuildBuddy job `f623Q6rohrf` exited 1 during interpreter setup. The default
 runner Python lacked `Path.is_relative_to`. The retry payload verifies and
