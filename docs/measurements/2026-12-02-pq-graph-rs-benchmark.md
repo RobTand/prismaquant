@@ -57,10 +57,11 @@ measurements preceded the directory lookup change described below.
 The cold check was 47.5 times faster. Its peak RSS decreased from 371 MiB
 to 104 MiB. The warm check was 44.1 times faster.
 
-A two-core run with an earlier Rust binary also measured Python with a populated
-`GRAPH_IMPACT_CACHE`.
-The first Python check took 88.72 s and populated the cache. The Rust
-measurements in this run also used two cores.
+### Historical two-core timings
+
+An earlier Rust binary ran on two cores. The first Python check took 88.72 s
+and populated `GRAPH_IMPACT_CACHE`. The table gives the next Python check
+and graph run with that cache.
 
 | Command | Engine | Wall (s) | User CPU (s) | System CPU (s) | Peak RSS (KiB) |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -166,8 +167,11 @@ The corrected unit tests passed in `f62S3r8dHqq`. The full re-review suite
 keeps its exact-head receipt under
 `/mnt/shared/flux-migration/ci-speed/pq-graph-recheck.zXMGn6/exact-head`.
 
-The next review suite records its regression, exact-head, and BuildBuddy
-receipts under `/mnt/shared/flux-jobs/pq-5610-rereview-L26PRzWb`.
+The next review suite ran under
+`/mnt/shared/flux-jobs/pq-5610-rereview-L26PRzWb`. The `red` job
+`f62iSXe7wH9` reproduced six failures. Job `f62kmdCU95H` passed five of
+those six tests. Its `exact-head/cargo-test.log` shows the missing path
+reference from a debug f-string format specifier.
 
 BuildBuddy job `f623Q6rohrf` exited 1 during interpreter setup. The default
 runner Python lacked `Path.is_relative_to`.
@@ -179,6 +183,11 @@ used the pinned Python 3.14.0. Bazel ran the generator test without its
 result cache.
 [Generator check](https://app.buildbuddy.io/invocation/82c3df19-fc90-453e-ad5f-c56ef2194d89)
 and [Bazel test](https://app.buildbuddy.io/invocation/9b42a4b6-709e-4820-8de6-968ac9822115).
+
+For the follow-up that corrects the format specifier, see `exact-head-green`
+and `buildbuddy-green` in the review suite directory. Each records its
+commit in `head.sha`. The BuildBuddy `check.exit` and `test.exit` files record
+the results. The corresponding `.stdout` files give the invocation links.
 
 ## Tessera reuse
 

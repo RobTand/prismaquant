@@ -462,7 +462,9 @@ impl<'a> SourceOrderVisitor<'a> for References<'_> {
     }
 
     fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
-        if let AnyNodeRef::InterpolatedStringFormatSpec(spec) = node {
+        if let AnyNodeRef::InterpolatedElement(element) = node
+            && let Some(spec) = &element.format_spec
+        {
             let mut pieces = FStringPieces::default();
             pieces.add_elements(&spec.elements, self.source);
             let pieces = pieces.finish();
