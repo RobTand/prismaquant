@@ -1,7 +1,7 @@
 """Bind measured physical schedules to PACT v2. All published points are proposals."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
@@ -431,11 +431,13 @@ def _bind_problem(receipt, schedule, workload, caps):
     boundaries = {(r.phase, r.key): r.price for r in receipt.boundary_rows}
     factors = []
     for i, p in enumerate(labels):
-        for edge, pairs in traces[p]:
+        counts = Counter(edge.edge_id for edge, _ in traces[p])
+        for pos, (edge, pairs) in enumerate(traces[p]):
             rows = {pair: boundaries[p, k] for pair, k in pairs.items()}
             pooled = all(row.status == "equivalent_zero" for row in rows.values())
             prices = {} if pooled else {pair: row.admitted_ticks * receipt_tick for pair, row in rows.items()}
-            factors.append(EdgeFactor(i, edge.edge_id, edge.left, edge.right, prices, pooled, edge.multiplicity))
+            factor_id = edge.edge_id if counts[edge.edge_id] == 1 else f"{edge.edge_id}@{pos}:{edge.left}->{edge.right}"
+            factors.append(EdgeFactor(i, factor_id, edge.left, edge.right, prices, pooled, edge.multiplicity))
     checkpoint = {(r.phase, r.active_set): r.price.admitted_ticks for r in receipt.checkpoint_rows}
     plan = PricedExecutionPlan(blocks, tuple(factors), fixed | fixed_backings, inventory.prices,
                               {frozenset(("family", None, f) for f in s): tuple(checkpoint[p, s] * receipt_tick for p in labels)
