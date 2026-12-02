@@ -293,6 +293,62 @@ def test_observation_seal_waits_for_backward_stream(monkeypatch):
             assert lease.finish_projections()[('u', 'a')]['total'] == 2.
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='stream ordering needs CUDA')
+def test_diagnostics_wait_for_the_observation_seal(monkeypatch):
+    layer = _linear(torch.ones(1, 2)).cuda()
+    spec = _spec('a', lambda x: x, act_bits=None)
+    delta = torch.ones(1, 2, device='cuda')
+    producer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    producer.wait_stream(torch.cuda.default_stream())
+    waits = []
+    wait_event = torch.cuda.Stream.wait_event
+    square = torch.Tensor.square
+
+    def record_wait(stream, event):
+        waits.append(stream)
+        return wait_event(stream, event)
+
+    def check_wait(operator):
+        assert waits == [reader]
+        return square(operator)
+
+    with _lease({'u': layer}, {'u': {'a': spec}}) as lease:
+        lease.begin_probe()
+        with torch.cuda.stream(producer):
+            layer(delta).sum().backward()
+        lease.finish_observations()
+        monkeypatch.setattr(torch.cuda.Stream, 'wait_event', record_wait)
+        monkeypatch.setattr(torch.Tensor, 'square', check_wait)
+        with torch.cuda.stream(reader):
+            diagnostics = lease.operator_diagnostics(collect_col_energy=False)
+        assert diagnostics['u']['g_trace'] == 2.
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='stream ordering needs CUDA'))])
+def test_failed_observation_seal_releases_operators_with_retained_traceback(device):
+    source = torch.ones(1, 2)
+    layers = {name: _linear(source).to(device) for name in ('observed', 'changed')}
+    spec = _spec('a', lambda x: x + 1)
+    delta = source.to(device)
+    with _lease(layers, {name: {'a': spec} for name in layers}) as lease:
+        lease.begin_probe()
+        if device == 'cuda':
+            producer = torch.cuda.Stream()
+            producer.wait_stream(torch.cuda.default_stream())
+            with torch.cuda.stream(producer):
+                layers['observed'](delta).sum().backward()
+        else:
+            layers['observed'](delta).sum().backward()
+        owners = [weakref.ref(value) for value in lease._operators.values()]
+        with torch.no_grad():
+            layers['changed'].weight.add_(1)
+        with pytest.raises(RuntimeError, match='source weight changed for changed') as error:
+            lease.finish_observations()
+        assert error.value.__traceback__ is not None
+        assert len(owners) == 2 and all(ref() is None for ref in owners)
+
+
 def test_unconsumed_backward_refuses_observation_seal_and_cleans_up():
     layer, _, specs, draws = _fixture(1)
     lease = _lease({'u': layer}, {'u': specs})

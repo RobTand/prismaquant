@@ -897,6 +897,7 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
             raise RuntimeError("joint statistics observations are not active")
         if self._pending_backwards:
             raise RuntimeError("joint statistics has pending backward observations")
+        scalars = {}
         try:
             readers = _wait_for_producers(self._operator_events)
             if readers:
@@ -905,7 +906,6 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
                         operator.record_stream(readers[operator.device])
             self._operator_events.clear()
             self._operator_streams.clear()
-            scalars = {}
             for name, module in self.modules.items():
                 self._require_source(name, module.weight)
                 for index in range(len(self.groups[name])):
@@ -924,9 +924,19 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
         except BaseException:
             self._fail_observation()
             raise
+        finally:
+            operator = None
+            scalars.clear()
         self._remove_observers()
         self.modules.clear()
         self._phase, self.active = 'ready', False
+
+    def _wait_for_observation(self, stream):
+        observer, ready = self._observation_events[stream.device]
+        if stream == observer:
+            return False
+        stream.wait_event(ready)
+        return True
 
     @torch.no_grad()
     def operator_diagnostics(self, *, collect_col_energy: bool):
@@ -941,6 +951,11 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
             raise RuntimeError('joint statistics diagnostics require a ready observation seal')
         if type(collect_col_energy) is not bool:
             raise ValueError('joint statistics column-energy request must be boolean')
+        readers = {}
+        for device in self._observation_events:
+            stream = torch.cuda.current_stream(device)
+            if self._wait_for_observation(stream):
+                readers[device] = stream
         result, traces = {}, {}
         for name, (shape, _) in self._geometry.items():
             operator = self._operators.get((name, None))
@@ -949,6 +964,8 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
                 if collect_col_energy:
                     row['col_energy'] = torch.zeros(shape[1], dtype=torch.float32, device='cpu')
             else:
+                if operator.device in readers:
+                    operator.record_stream(readers[operator.device])
                 squared = operator.square()
                 traces[name] = squared.sum()
                 if collect_col_energy:
@@ -991,10 +1008,9 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
             raise RuntimeError("joint statistics candidate storage exceeds candidate budget")
         streams = {device: torch.cuda.current_stream(device) for device, _ in storages
                    if device.type == 'cuda'}
-        for device, stream in streams.items():
-            observer, ready = self._observation_events[device]
-            if stream != observer and stream not in self._projection_events:
-                stream.wait_event(ready)
+        for stream in streams.values():
+            if stream not in self._projection_events:
+                self._wait_for_observation(stream)
         # Commit scalar results only after the whole quantum succeeds.
         queued = {}
         try:

@@ -17958,8 +17958,8 @@ scalar tensors. `finish_projections` checks coverage and copies the queued
 scalars to the host before it validates finiteness and returns signed terms.
 A failed projection seal releases the queued scalars and operators. Replay
 consumes the probe's terms only after its seal succeeds.
-CUDA events order observation, candidate projection, and the projection seal
-when those phases use different streams.
+CUDA events order observation, diagnostics, candidate projection, and the
+projection seal when those phases use different streams.
 
 Re-stamped (2026-09-08, `feat/joint-statistics-target-windows`) for whole-target
 operator-statistics planning (#385). The planner and both existing joint
