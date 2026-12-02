@@ -539,7 +539,8 @@ mod tests {
     #[test]
     fn greedy_takes_the_best_gain_and_respects_the_budget() {
         let units = [unit(&[10.0, 4.0, 3.0], &[1, 2, 4]), unit(&[5.0, 1.0], &[1, 3])];
-        assert_eq!(greedy(&units, 4), Ok(vec![1, 1]));
+        assert_eq!(greedy(&units, 4), Ok(vec![1, 0]));
+        assert_eq!(greedy(&units, 5), Ok(vec![1, 1]));
         assert_eq!(greedy(&units, 2), Ok(vec![0, 0]));
         assert!(greedy(&units, 1).is_err());
     }
