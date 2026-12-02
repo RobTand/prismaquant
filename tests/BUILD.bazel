@@ -17562,6 +17562,26 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_pact_commingling_receipt_lib",
+    srcs = [
+        "test_pact_commingling_receipt.py",
+    ],
+    data = [
+        "//:tools/build_commingling_receipt.py",
+        "fixtures/gb10_commingling.zip",
+        "test_pact_commingling_receipt.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/commingling_receipt",
+        "//:prismaquant/digests",
+        "//:tools/__init__",
+        "//:tools/build_commingling_receipt",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_native_qdq_exact_gate_lib",
     srcs = [
         "test_native_qdq_exact_gate.py",
@@ -20350,6 +20370,7 @@ pq_py_test(
         "//:prismaquant/boundary_control.py",
         "//:prismaquant/build_production_cache.py",
         "//:prismaquant/capture_layer_chain.py",
+        "//:prismaquant/commingling_receipt.py",
         "//:prismaquant/compressed_route_sweep.py",
         "//:prismaquant/data_manifest_contract.py",
         "//:prismaquant/day0_model_intake.py",
@@ -21991,6 +22012,20 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_pact_commingling_receipt",
+    path = "tests/test_pact_commingling_receipt.py",
+    library = ":test_pact_commingling_receipt_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -29312,6 +29347,7 @@ pq_py_test(
         "//:prismaquant/boundary_control.py",
         "//:prismaquant/build_production_cache.py",
         "//:prismaquant/campaign_container_spec.py",
+        "//:prismaquant/commingling_receipt.py",
         "//:prismaquant/compressed_route_sweep.py",
         "//:prismaquant/data_manifest_contract.py",
         "//:prismaquant/day0_model_intake.py",
@@ -34325,6 +34361,7 @@ pq_py_test(
         "//:prismaquant/campaign_container_spec.py",
         "//:prismaquant/capture_layer_chain.py",
         "//:prismaquant/cluster_campaign.py",
+        "//:prismaquant/commingling_receipt.py",
         "//:prismaquant/compressed_route_sweep.py",
         "//:prismaquant/data_manifest_contract.py",
         "//:prismaquant/day0_model_intake.py",
@@ -38157,6 +38194,7 @@ pq_py_test(
         "//:tools/bench_exposed_wait_overhead",
         "//:tools/bench_fence_rehash",
         "//:tools/benchmarks/joint_validation_pair",
+        "//:tools/build_commingling_receipt",
         "//:tools/build_diverse_calibration",
         "//:tools/build_glm_derivative_image",
         "//:tools/build_sensitivity_ablation_assignments",
@@ -41698,6 +41736,7 @@ pq_py_test(
         "//:prismaquant/boundary_control.py",
         "//:prismaquant/build_production_cache.py",
         "//:prismaquant/capture_layer_chain.py",
+        "//:prismaquant/commingling_receipt.py",
         "//:prismaquant/compressed_route_sweep.py",
         "//:prismaquant/data_manifest_contract.py",
         "//:prismaquant/day0_model_intake.py",

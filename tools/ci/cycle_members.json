@@ -8978,6 +8978,7 @@
   "prismaquant/tessera_legal_domain.py": {
    "importers": [
     "//:experiments/tessera_full_domain_acquisition",
+    "//:prismaquant/commingling_receipt",
     "//:prismaquant/tessera_full_domain_acquisition",
     "//:tools/ci/bazel_selection",
     "//tests:prismabuild_scan",
