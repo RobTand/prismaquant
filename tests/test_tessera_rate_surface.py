@@ -360,7 +360,7 @@ def _stack(rng, name, experts, targets, projections, spread, weighted):
     level = lambda: 2.0 ** (rng.uniform(-spread, spread) - 6)
     reference = {e: {p: level() for p in projections} for e in frame}
     drop = {r: rng.uniform(0.5, 1.5) for r in targets}
-    sampled_mse = {r: {e: {p: min(1e300, max(1e-300, reference[e][p] ** drop[r] * 2.0 ** rng.uniform(-1, 1))) for p in projections}
+    sampled_mse = {r: {e: {p: 2.0 ** max(-1000, min(1000, math.log2(reference[e][p]) * drop[r] + rng.uniform(-1, 1))) for p in projections}
                        for e in sampled} for r in targets}
     weights = {e: rng.uniform(-0.5 if weighted == "negative" else 0.1, 2.0) for e in frame} if weighted else None
     return rates.StackRateSample(name, projections, frame, 960, reference, sampled, sampled_mse, weights, "c")
