@@ -38,6 +38,16 @@ def _candidate_pairs(value, *, where) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
+def _validated_menu(value, *, where, allow_empty: bool = False) -> dict[str, str]:
+    pairs = _candidate_pairs(value, where=where)
+    check.require(allow_empty or pairs, f"{where} is empty or missing")
+    menu = {fmt: tag for tag, fmt in pairs}
+    check.require(len(menu) == len(pairs) == len(set(menu.values())), f"{where} has duplicate candidates")
+    for fmt in menu:
+        check.require(parse_tessera_format_name(fmt) is not None, f"invalid Tessera format {fmt!r}")
+    return menu
+
+
 @dataclass(frozen=True)
 class BlockTopology:
     """Members follow the operator's role order. Each additional reader names its own module and members.
@@ -66,6 +76,10 @@ class BlockTopology:
             check.require(isinstance(reader.members, (list, tuple)) and reader.members, "empty or invalid members")
             for member in reader.members:
                 check.string(member, where="member")
+        if self.candidate_formats is not None:
+            object.__setattr__(
+                self, "candidate_formats", _candidate_pairs(self.candidate_formats, where="block candidate_formats")
+            )
 
     @property
     def readers(self):
@@ -109,8 +123,6 @@ class ModelTopology:
             fields["sites"] = check.mapping(fields.get("sites", {}), where="sites")
             fields["additional_readers"] = tuple(OperatorUse(**check.mapping(r, where="additional reader"))
                                                 for r in fields.get("additional_readers", ()))
-            if fields.get("candidate_formats") is not None:
-                fields["candidate_formats"] = _candidate_pairs(fields["candidate_formats"], where="block candidate_formats")
             return BlockTopology(**fields)
 
         return cls(**(data | {"blocks": tuple(map(block, data["blocks"])),
@@ -317,17 +329,19 @@ def build_physical_schedule(
     check.require(isinstance(topology.fixed_families, (list, tuple)) and
                   set(topology.fixed_families) <= {op.family for op in scope.operators.values()}, "unknown fixed_families")
     check.require(topology.blocks, "empty block topology")
+    default_menu = (
+        None
+        if candidate_formats is None
+        else _validated_menu(candidate_formats, where="candidate_formats", allow_empty=True)
+    )
     menus = []
     for i, block in enumerate(topology.blocks):
-        candidates = candidate_formats if block.candidate_formats is None else block.candidate_formats
         where = f"block {i} candidate_formats"
-        check.require(candidates, f"{where} is empty or missing")
-        pairs = _candidate_pairs(candidates, where=where)
-        menu = {fmt: tag for tag, fmt in pairs}
-        check.require(len(menu) == len(pairs) == len(set(menu.values())), f"{where} has duplicate candidates")
-        for fmt in menu:
-            check.require(parse_tessera_format_name(fmt) is not None, f"invalid Tessera format {fmt!r}")
-        menus.append(menu)
+        if block.candidate_formats is None:
+            check.require(default_menu, f"{where} is empty or missing")
+            menus.append(default_menu)
+        else:
+            menus.append(_validated_menu(block.candidate_formats, where=where))
     readers = [(r, menu.keys()) for block, menu in zip(topology.blocks, menus) for r in block.readers]
     modules = {r.module for r, _ in readers}
     members = [m for r, _ in readers for m in r.members]

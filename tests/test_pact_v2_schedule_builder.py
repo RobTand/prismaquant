@@ -422,6 +422,12 @@ def test_module_cli_publishes_pinned_bytes_and_refuses_malformed_price_tables(tm
     with pytest.raises(ValueError, match="existing schedule differs"):
         write_physical_schedule(built, output)
     assert output.read_bytes() == b"prior schedule"
+    if menu_mode == "per_block":
+        invalid_output = tmp_path / "invalid_global.json"
+        for bad_global in ("ab", [["only_one"]], [["a", "NOT_A_TESSERA_FORMAT"]]):
+            rejected = run(spec | {"candidate_formats": bad_global}, invalid_output)
+            assert rejected.returncode == 2 and not rejected.stdout and not invalid_output.exists()
+        return
     if menu_mode != "global":
         return
     invalid_output = tmp_path / "invalid.json"
@@ -430,6 +436,16 @@ def test_module_cli_publishes_pinned_bytes_and_refuses_malformed_price_tables(tm
         rejected = run(document, invalid_output)
         assert rejected.returncode == 2 and f"{field} must be an object" in rejected.stderr
         assert not rejected.stdout and not invalid_output.exists()
+
+
+def test_block_topology_normalizes_and_freezes_candidate_formats():
+    with pytest.raises(ValueError, match="block candidate_formats must be a sequence"):
+        BlockTopology(0, "g", "0.m", ("u",), "input", "op", candidate_formats="ab")
+    caller_menu = [["a", A], ["b", B]]
+    block = BlockTopology(0, "g", "0.m", ("u",), "input", "op", candidate_formats=caller_menu)
+    caller_menu[0][0] = "mutated"
+    caller_menu.append(["c", A])
+    assert block.candidate_formats == (("a", A), ("b", B))
 
 
 def test_fixed_manifest_derives_fixed_families_and_binds_selected_rung_census(tmp_path):
