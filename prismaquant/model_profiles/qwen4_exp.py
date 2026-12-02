@@ -155,7 +155,7 @@ class Qwen4ExpProfile(ModelProfile):
         embedding shards are ``nn.Embedding`` (base rule 5), and the DeltaNet
         ``A_log``/``dt_bias`` parameters are 1-D (base rule 8).
         """
-        from prismaquant.model_walk import ClaimRule
+        from ..walk_claims import ClaimRule
 
         rules = [
             ClaimRule(

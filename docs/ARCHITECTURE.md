@@ -31844,7 +31844,7 @@ flowchart TD
 
 | Registry | Where | Holds |
 |---|---|---|
-| Model structure | `model_profiles/<arch>.py` (`ModelProfile` subclass) + `model_profiles/specs/<name>.json` (`ModelStructureSpec`, schema `prismaquant.model_structure.v1`, `structure.py:23`) | detection (`match`, `priority`), naming across five name spaces, routed-expert packed/unpacked layout and format groups, `concat_merges` (N→1 source concatenations, below), pinned/passthrough names, staging, shard regexes, probe skips, `default_serving_profile`, `supported_lanes`/`preferred_lane` |
+| Model structure | `model_profiles/<arch>.py` (`ModelProfile` subclass) + `model_profiles/specs/<name>.json` (`structure.ModelStructureSpec`, schema `prismaquant.model_structure.v1`) | detection (`match`, `priority`), naming across five name spaces, routed-expert packed/unpacked layout and format groups, `concat_merges` (N→1 source concatenations, below), pinned/passthrough names, staging, shard regexes, probe skips, `default_serving_profile`, `supported_lanes`/`preferred_lane` |
 | Serving constraints | `serving_profiles.py` + `serving_profile_specs/<id>.json` (schema `prismaquant.serving_profile.v1`) | per-format allow/deny rules with name conditions, shape rules, runtime shape validators, runtime package requirements; `extends` composition (`serving_profiles.py:557-609`) |
 | Pipeline contract | `pipeline.py` | almost nothing — `target_profile` as a kwarg (`:644`), run metadata (`:688`), CLI passthrough (`:1115`, `:1151`), one `model.structure_graph` stage spec (`:877-884`). Zero architecture names, which is correct: the contract layer should not know models (§3.6) |
 
@@ -31874,7 +31874,7 @@ several separate tensors that the modelling code concatenates on load (transform
 `Concatenate(dim=…)` conversion entries). `checkpoint_to_live_name` is a 1:1-or-drop contract
 and cannot express a merge, so it passes the sources through unchanged and the merge is
 declared in the spec — `{"target", "sources", "dim"}`, suffix-matched like `fused_groups`,
-source order load-bearing (`structure.py` `ConcatMergeSpec`, accessor
+source order load-bearing (`structure.ConcatMergeSpec`, accessor
 `ModelProfile.concat_merge_groups()`). The loader bridge `layer_streaming._merge_concat_sources`
 executes it, wired by `_build_concat_merger` into `_read_layer_to_device` on the streaming
 probe/cost path (`streaming_model.py`) and the exporter (`export_native_compressed.py`), so
@@ -32071,7 +32071,7 @@ Qwen3.8-27B CB artifact emitted its one delegated `config_groups` target as
 `re:^language_model[.]lm_head$`, matched no module, left the head unquantized and died at load
 on an orphaned `lm_head.weight_scale` — one wrong string in 12.98 GB.
 
-So the spec may declare **`naming_variants`** (`structure.py`, `NamingVariant`): a list of
+So the spec may declare **`naming_variants`** (`structure.NamingVariant`): a list of
 `{when: <SpecMatch>, naming: {…}}` entries whose first `when`-match overrides only the naming
 maps it names, the rest inheriting the base block. Selection input is what the checkpoint
 declared: `registry._resolve` hands every profile its `model_type`/`architectures` via
@@ -32182,9 +32182,8 @@ compressor and indexer its **own** `rotary_emb`, and a meta-built skeleton leave
 DSV4 override now walks the skeleton from `base_model` and materializes every nested rotary,
 not just the model-level one; the caller passes it at `streaming_model.py:216`.
 
-`structure.py`'s `build_model_graph` (five parallel name spaces per tensor) is a declared
-contract, not an executor — `base.py:1282-1292`, "intentionally not called from hot paths yet";
-production reads the accessors.
+`model_profiles.structure.build_model_graph` records five name spaces per tensor.
+Production reads the profile accessors directly.
 
 ### 8.3 Adding a model, end-to-end, as it stands today
 
@@ -35818,6 +35817,10 @@ Contiguous slices of one document do not support this sampling interpretation.
 GPU qualification remains open in #2281 and #2796.
 
 ## Explicit GLM projection source owners
+
+The `glm_mtp_skeleton` module builds the GLM draft layer and its checkpoint source scope.
+Capture receipts retain the public layer type `prismaquant.glm_mtp.Glm5NextMtpLayer`.
+The model runtime and the streaming validator share checkpoint initialization evidence through `source_load_contract`.
 
 The GLM profile uses the declared lane plugin for fused ownership.
 The Tessera lane reads fused members from the runtime's dense_ownership module.
