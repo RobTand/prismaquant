@@ -559,8 +559,11 @@ def _paired_runtime(binding, execution_mode):
     for worker in runtime:
         for attention in worker["attention_runtime"]:
             cache = attention["allocated_kv_cache"]
-            if cache is not None and any(type(size) is not int for size in cache["shape"]):
-                raise ValueError("allocated KV geometry must use integer dimensions")
+            if cache is None:
+                continue
+            shape = cache["shape"]
+            if not isinstance(shape, list) or any(type(size) is not int for size in shape):
+                raise ValueError("allocated KV geometry must use a list of integer dimensions")
     observed = [binding["observed_engine_configuration"], *(row["configuration"] for row in workers)]
     for configuration in observed:
         if any(type(configuration[group][key]) is not int for group, keys in (

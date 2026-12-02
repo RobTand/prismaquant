@@ -1534,6 +1534,19 @@ def test_tr3_pair_dumps_requires_exact_tp_integers(tr3_execution_dumps):
             served.check_paired_execution_dumps(bad, eager)
 
 
+def test_tr3_pair_dumps_refuses_nonlist_kv_shape(tr3_execution_dumps):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    for dump in (compiled, eager):
+        binding = dump["runtime_binding"]
+        attention = binding["worker_runtime"][0]["attention_runtime"][0]
+        attention["backend"] = "fixture.OtherBackend"
+        attention["allocated_kv_cache"]["shape"] = ""
+        dump["serve_manifest"]["runtime_binding"] = copy.deepcopy(binding)
+    with pytest.raises(ValueError, match="allocated KV geometry"):
+        served.check_paired_execution_dumps(compiled, eager)
+
+
 @pytest.mark.parametrize("value", [True, float("nan"), float("inf"), float("-inf")])
 def test_tr3_pair_dumps_refuses_invalid_kl_samples(tr3_execution_dumps, value):
     compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
@@ -1541,6 +1554,25 @@ def test_tr3_pair_dumps_refuses_invalid_kl_samples(tr3_execution_dumps, value):
     compiled["per_position_kl"][0][0] = value
     with pytest.raises(ValueError, match="vector"):
         served.check_paired_execution_dumps(compiled, eager)
+
+
+def test_tr3_pair_dumps_checks_second_teacher_kl(tr3_execution_dumps):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    teacher = "b" * 64
+    for dump in (compiled, eager):
+        for binding in (dump["runtime_binding"], dump["serve_manifest"]["runtime_binding"]):
+            binding["teacher2_sha256"] = teacher
+        dump["second_teacher_full_vocabulary_kl"] = {teacher: {
+            "teacher_source_execution": {"teacher": 2},
+            "per_position_kl": copy.deepcopy(dump["per_position_kl"]),
+        }}
+    assert served.check_paired_execution_dumps(compiled, eager)["passed"] is True
+    vectors = eager["second_teacher_full_vocabulary_kl"][teacher]["per_position_kl"]
+    for invalid in ("0.25", True, float("nan"), float("inf"), float("-inf")):
+        vectors[0][0] = invalid
+        with pytest.raises(ValueError, match="per-position KL vector"):
+            served.check_paired_execution_dumps(compiled, eager)
 
 
 def test_tr3_pair_dumps_requires_producer_identity(tr3_execution_dumps):
@@ -1553,9 +1585,11 @@ def test_tr3_pair_dumps_requires_producer_identity(tr3_execution_dumps):
         served.check_paired_execution_dumps(compiled, eager)
 
 
-def test_tr3_pair_dumps_requires_matching_manifest_binding(tr3_execution_dumps):
+@pytest.mark.parametrize("side", ["compiled", "eager"])
+def test_tr3_pair_dumps_requires_matching_manifest_binding(tr3_execution_dumps, side):
     compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
                        for mode in ("compiled", "eager"))
-    compiled["serve_manifest"]["runtime_binding"]["engine_kwargs"]["enforce_eager"] = True
+    dump = compiled if side == "compiled" else eager
+    dump["serve_manifest"]["runtime_binding"]["engine_kwargs"]["enforce_eager"] = side == "compiled"
     with pytest.raises(ValueError, match="manifest runtime binding"):
         served.check_paired_execution_dumps(compiled, eager)
