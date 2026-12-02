@@ -266,6 +266,33 @@ def test_projection_seal_waits_for_the_candidate_stream(monkeypatch):
         assert [row['total'] for row in results.values()] == [2., 4., 0.]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='stream ordering needs CUDA')
+def test_observation_seal_waits_for_backward_stream(monkeypatch):
+    layer = _linear(torch.ones(1, 2)).cuda()
+    spec = _spec('a', lambda x: x, act_bits=None)
+    delta = torch.ones(1, 2, device='cuda')
+    reader = torch.cuda.default_stream()
+    producer = torch.cuda.Stream()
+    producer.wait_stream(reader)
+    waits = []
+    wait_event = torch.cuda.Stream.wait_event
+
+    def record_wait(stream, event):
+        waits.append(stream)
+        return wait_event(stream, event)
+
+    with _lease({'u': layer}, {'u': {'a': spec}}) as lease:
+        lease.begin_probe()
+        with torch.cuda.stream(producer):
+            layer(delta).sum().backward()
+        monkeypatch.setattr(torch.cuda.Stream, 'wait_event', record_wait)
+        with torch.cuda.stream(reader):
+            lease.finish_observations()
+            assert waits == [reader]
+            lease.project({('u', 'a'): delta})
+            assert lease.finish_projections()[('u', 'a')]['total'] == 2.
+
+
 def test_unconsumed_backward_refuses_observation_seal_and_cleans_up():
     layer, _, specs, draws = _fixture(1)
     lease = _lease({'u': layer}, {'u': specs})
@@ -321,16 +348,21 @@ def test_bad_candidate_quantum_is_atomic_and_never_retained(monkeypatch):
             lease.project({('u', 'q0'): torch.zeros(4, 3), ('u', 'identity'): torch.zeros(3, 4)})
         product_sum = lease._projection_product_sum
         failed_delta = torch.ones(4, 3)
+        owners = []
 
         def fail_second_candidate(operator, delta):
             if delta is failed_delta:
                 raise RuntimeError('projection backend failed')
-            return product_sum(operator, delta)
+            value = product_sum(operator, delta)
+            owners.append(weakref.ref(value))
+            return value
 
         with monkeypatch.context() as patch:
             patch.setattr(lease, '_projection_product_sum', fail_second_candidate)
-            with pytest.raises(RuntimeError, match='backend failed'):
+            with pytest.raises(RuntimeError, match='backend failed') as error:
                 lease.project({('u', 'q0'): torch.zeros(4, 3), ('u', 'identity'): failed_delta})
+            assert error.value.__traceback__ is not None
+            assert len(owners) == 2 and all(ref() is None for ref in owners)
         lease.project({('u', fmt): torch.zeros(4, 3) for fmt in specs})
         assert lease.finish_projections().keys() == {('u', fmt) for fmt in specs}
 
