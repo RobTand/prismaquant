@@ -3,11 +3,17 @@
 The historical filename remains selectable. These tests grant no CUDA/source
 qualification; the full native boundary has its separate producer/consumer proof.
 """
+import contextlib
 import copy
 from dataclasses import replace
 import gc
 import hashlib
+import json
+import os
 from pathlib import Path
+import shutil
+import sys
+from types import SimpleNamespace
 
 import pytest
 from safetensors import safe_open
@@ -16,11 +22,99 @@ from prismaquant import flux_jobs, source_generation as sg, native_results as nr
 from prismaquant.flux_jobs import ExecutionResult
 from test_capture_original_material import _owner
 from test_original_source_admission import (  # noqa: F401
-    authority_case, original_runner, original_model, material, _forget_state, _bound,
+    authority_case as _build_authority_case,
+    original_runner, original_model, material, _forget_state, _bound,
     runtime_layout, nonqualifying_runtime,
 )
 
 pytestmark = pytest.mark.own_process
+
+_STAGED_ENV_KEYS = (
+    'PRISMAQUANT_STAGED_MANIFEST',
+    'PRISMAQUANT_STAGED_MANIFEST_SHA256',
+    'PRISMAQUANT_READ_CONTRACT_SHA256',
+    'PRISMAQUANT_READ_CONTRACT_PATH',
+)
+
+
+@pytest.fixture(scope='module')
+def _shared_authority_base(tmp_path_factory):
+    """Build the real CPU authority fixture once; each test gets isolated paths."""
+    root = tmp_path_factory.mktemp('held-producer-authority')
+    with contextlib.ExitStack() as stack:
+        mp = pytest.MonkeyPatch()
+        layout_gen = None
+        try:
+            rt_dir = root / 'runtime'
+            rt_dir.mkdir()
+            layout_gen = runtime_layout.__wrapped__(rt_dir, mp)
+            layout = next(layout_gen)
+            nonqual = nonqualifying_runtime.__wrapped__(layout, mp)
+            mat_dir = root / 'material'
+            mat_dir.mkdir()
+            mat = material.__wrapped__(mat_dir, mp, SimpleNamespace())
+            model = original_model.__wrapped__(mat, mp)
+            runner_gen = original_runner.__wrapped__(model)
+            runner_state = next(runner_gen)
+            stack.callback(lambda: next(runner_gen, None))
+            case_dir = root / 'case'
+            case_dir.mkdir()
+            case_gen = _build_authority_case.__wrapped__(runner_state, model, case_dir, mp, nonqual)
+            case = next(case_gen)
+            stack.callback(lambda: next(case_gen, None))
+            staged_env = {key: os.environ[key] for key in _STAGED_ENV_KEYS}
+            residency_mod = sys.modules['prismaquant.residency_map']
+            resolver_cls = type(residency_mod._RESOLVER)
+        finally:
+            if layout_gen is not None:
+                next(layout_gen, None)
+            mp.undo()
+            residency_mod_cleanup = sys.modules.get('prismaquant.residency_map')
+            if residency_mod_cleanup is not None:
+                residency_mod_cleanup.reset_residency_resolver_for_tests()
+        runtime_path = Path(case['authority']['runtime']['path'])
+        runtime_sha = hashlib.sha256(runtime_path.read_bytes()).hexdigest()
+        assert runtime_sha == case['authority']['runtime']['sha256']
+        receipt_sha = hashlib.sha256(
+            json.dumps(case['owner'].receipt(), sort_keys=True).encode()).hexdigest()
+        yield {
+            'case': case,
+            'staged_env': staged_env,
+            'residency_mod': residency_mod,
+            'resolver_cls': resolver_cls,
+            'runtime_path': runtime_path,
+            'runtime_sha': runtime_sha,
+            'receipt_sha': receipt_sha,
+        }
+
+
+@pytest.fixture
+def authority_case(_shared_authority_base, tmp_path, monkeypatch):
+    base = _shared_authority_base
+    assert hashlib.sha256(base['runtime_path'].read_bytes()).hexdigest() == base['runtime_sha']
+    assert hashlib.sha256(
+        json.dumps(base['case']['owner'].receipt(), sort_keys=True).encode()).hexdigest() == base['receipt_sha']
+    for key, value in base['staged_env'].items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(nr, 'execution_context', lambda: copy.deepcopy(base['case']['native_context']))
+    residency_mod = base['residency_mod']
+    residency_mod.reset_residency_resolver_for_tests()
+    residency_mod._RESOLVER = base['resolver_cls'](
+        base['staged_env']['PRISMAQUANT_STAGED_MANIFEST'],
+        manifest_sha256=base['staged_env']['PRISMAQUANT_STAGED_MANIFEST_SHA256'],
+        read_contract_sha256=base['staged_env']['PRISMAQUANT_READ_CONTRACT_SHA256'])
+    private_runtime = tmp_path / 'runtime.json'
+    shutil.copyfile(base['runtime_path'], private_runtime)
+    case = dict(base['case'])
+    authority = copy.deepcopy(case['authority'])
+    authority['runtime'] = {'path': str(private_runtime), 'sha256': base['runtime_sha']}
+    case['authority'] = authority
+    case['packet'] = copy.deepcopy(case['packet'])
+    case['tmp'] = tmp_path
+    yield case
+    assert hashlib.sha256(base['runtime_path'].read_bytes()).hexdigest() == base['runtime_sha']
+    assert hashlib.sha256(
+        json.dumps(base['case']['owner'].receipt(), sort_keys=True).encode()).hexdigest() == base['receipt_sha']
 
 
 def _running_control(directory):
