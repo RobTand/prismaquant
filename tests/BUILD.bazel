@@ -29334,6 +29334,7 @@ pq_py_library(
         "//:prismaquant/stage_a_head",
         "//:prismaquant/staged_tier_policy",
         "//:prismaquant/tessera_joint_aura",
+        "//:prismaquant/tessera_reader",
         ":campaign_sample_fixtures",
         ":produced_native_fixtures",
         ":test_joint_cost_quantum_runtime_lib",

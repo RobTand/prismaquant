@@ -52,8 +52,8 @@ from tests.campaign_sample_fixtures import bind as _bind, fixture, sha as _sha
 
 from test_joint_cost_quantum_runtime import _boundary_policy, _execution
 from test_layer_major_boundary_capture import draw
-from test_stage_a_chain_resume import CAP, ONE, THREE, TWO, _dense_runner, _interrupted, \
-    _without
+from test_stage_a_chain_resume import CAP, ONE, THREE, TWO, _Interrupted, _at, \
+    _dense_runner, _interrupted, _resume, _without
 from test_streamed_cost_checkpoints import _model_identity
 
 PLAN = "b" * 64
@@ -232,6 +232,86 @@ def _capture(campaign, root, monkeypatch, *, implementation=ONE, walk=False,
 
 def _receipt(root):
     return json.loads(adjoint_receipt_path(adjoint_space(root)).read_text())
+
+
+@pytest.mark.parametrize("baseline_watts", [19.0, None])
+def test_source_only_resume_reports_whole_row_waits(tmp_path, monkeypatch, baseline_watts):
+    from prismaquant import (cost_streaming, joint_adjoint_checkpoints,
+                             perturbed_x_cache, tessera_reader)
+    from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
+
+    campaign = _campaign(tmp_path, implementation=ONE)
+    root = tmp_path / "run"
+    with monkeypatch.context() as patch:
+        write = StreamedBoundaryArtifacts.write
+
+        def interrupt(storage, tensor, **coordinates):
+            if _at(3, 1, 2)(coordinates):
+                raise _Interrupted(coordinates)
+            return write(storage, tensor, **coordinates)
+
+        patch.setattr(StreamedBoundaryArtifacts, "write", interrupt)
+        with pytest.raises(_Interrupted):
+            _capture(campaign, root, patch)
+
+    _entry(monkeypatch, implementation=ONE, walk=False, generation=GENERATION)
+    now = 100.0
+    monkeypatch.setattr(stage_a, "time", SimpleNamespace(time=lambda: now))
+
+    def delay(owner, name, seconds):
+        original = getattr(owner, name)
+
+        def delayed(*args, **kwargs):
+            nonlocal now
+            now += seconds
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, delayed)
+
+    install_observer = cost_streaming.StreamedCausalLM.observe_source_waits
+
+    def source_observer(runner, sink):
+        nonlocal now
+        scope = install_observer(runner, sink)
+        sink("source-prefetch", now, now + 1, {"layer": 3})
+        now += 1
+        return scope
+
+    monkeypatch.setattr(cost_streaming.StreamedCausalLM, "observe_source_waits", source_observer)
+    delay(tessera_reader, "load_declared_reader", 1)
+    delay(cost_streaming, "build_streamed_causal_lm", 2)
+    delay(joint_adjoint_checkpoints, "load_checkpoint_shared_states", 3)
+    delay(perturbed_x_cache, "prefetch_exact_activation_cache_entries", 4)
+    delay(perturbed_x_cache, "write_exact_activation_cache_entry", 2)
+    delay(stage_a, "write_checkpoint_with_snapshot", 5)
+    delay(stage_a, "render_free_layer_roll", 10)
+    samples = [] if baseline_watts is None else [baseline_watts]
+    monkeypatch.setattr(_Sampler, "times", [100.5] if samples else [], raising=False)
+    monkeypatch.setattr(_Sampler, "samples", samples, raising=False)
+
+    result = stage_a.run_adjoint_capture(
+        _config(campaign, root), plan_sha256=PLAN, prepared=campaign.prepared,
+        output_root=root, stride=2, chain_resume=_resume(root))
+    assert [row["boundary"] for row in result["checkpoints"]] == [5, 4, 2]
+    counters = json.loads((adjoint_space(root) / "counters.json").read_text())
+    report = counters["exposed_wait"]
+    assert report["instrumented"] is True
+    assert report["schema"] == "prismaquant.exposed_wait.v1"
+    assert report["idle_ceiling_w"] == baseline_watts
+    waits = report["total"]["by_kind"]
+    assert waits["source-construction"] == {"count": 1, "wait_s": 2.0}
+    assert waits["checkpoint-read"] == {"count": 1, "wait_s": 3.0}
+    assert waits["boundary-read"] == {"count": 48, "wait_s": 192.0}
+    assert waits["boundary-write"] == {"count": 80, "wait_s": 160.0}
+    assert waits["checkpoint-write"] == {"count": 1, "wait_s": 5.0}
+    assert waits["source-prefetch"] == {"count": 1, "wait_s": 1.0}
+    assert report["total"]["wait_s"] == 364.0
+    idle_s = 1.0 if samples else 0.0
+    assert report["total"]["idle_band_s"] == idle_s
+    assert report["total"]["unsampled_s"] == 364.0 - idle_s
+    assert report["total"]["outside_phases_s"] == 0.0
+    assert counters["source_exposed_wait"]["total"]["by_kind"] == {
+        "source-prefetch": {"count": 1, "wait_s": 1.0}}
 
 
 def _plane(record):
