@@ -196,6 +196,43 @@ def test_only_the_next_resolved_reader_keeps_a_phase_exit_live():
     assert actual.points[0].totals.phase_ticks == (1, -2)
 
 
+def test_3d_frontier_keeps_all_pre_w1_counters_across_blocks():
+    blocks = [[option(name, fmt, loss=loss, wire=wire, ticks=(time,)) for fmt, loss, wire, time in
+               (("A", 0, 2, 2), ("B", 1, 0, 3), ("C", 1, 1, 0), ("D", 3, 2, 2))] for name in "ab"]
+    bound = replace(plan(*blocks), tuple_extensions=7)
+    result = solve(bound, goal="frontier", limits=Limits(max_dominance_checks=1))
+    assert result.complete and [(p.totals.vector, p.assignment) for p in result.points] == oracle(bound, WIDE)
+    assert (result.tuple_extensions, result.coverage_transitions, result.transitions, result.peak_states,
+            result.pruned_by_bound, result.dominance_checks) == (7, 0, 16, 6, 0, 0)
+
+
+def test_only_optimum_indexes_shared_families_once_at_last_use(monkeypatch):
+    from prismaquant.pact_exact_v2 import _Bounds
+    families = [("family", None, str(i)) for i in range(100)]
+    menus = [[option(f"b{i:02}", "A", needs=families[max(0, i-1):i+1])] for i in range(100)]
+    bound = plan(*menus, prices=dict.fromkeys(families, (1, (2,))), checkpoint={frozenset(families): (0,)})
+    expected = tuple(menu[0].assignment[0] for menu in menus)
+    built = []
+    make_index = _Bounds.first_use_suffix.func
+
+    def record_index(bounds):
+        index = make_index(bounds)
+        built.append(index)
+        return index
+
+    monkeypatch.setattr(_Bounds.first_use_suffix, "func", record_index)
+    for goal in ("frontier", "optimum"):
+        if goal == "frontier":
+            assert solve(bound, goal=goal, limits=Limits(max_transitions=1)).status == "search_limit"
+        winner, = solve(bound, goal=goal).points
+        assert (winner.assignment, winner.totals.vector) == (expected, (0, 100, 0, 200, 200))
+        if goal == "frontier":
+            assert built == []
+    (last_use, suffix), = built
+    assert last_use == {family: min(i+1, 99) for i, family in enumerate(families)}
+    assert suffix == [(n, 2*n) for n in (100, *range(100, 1, -1), 0)]
+
+
 def test_resident_skyline_refuses_at_the_global_comparison_limit():
     rows = [option("x", str(i), resident=(i, 15 - i, i, 15 - i)) for i in range(16)]
     bound = plan(rows, resident=(0, 0, 0, 0))
@@ -621,8 +658,8 @@ def test_full_horizon_repair_prices_56_swaps_before_search():
     result = solve(bound, caps, limits=Limits(max_dominance_checks=8000))
     winner, = result.points
     assert (winner.assignment, winner.totals.loss) == (expected, 56)
-    control = solve(bound, caps, limits=Limits(use_lagrangian=False, max_dominance_checks=8_000))
-    assert control.status == "search_limit" and control.dominance_checks == 8_000
+    control = solve(bound, caps, limits=Limits(use_lagrangian=False, max_transitions=result.transitions))
+    assert control.status == "search_limit" and "max_transitions" in control.first_refusal
 
 
 def test_twenty_glm53_blocks_match_a_separate_wire_indexed_reference():

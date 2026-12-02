@@ -750,7 +750,6 @@ class _Bounds:
         zero = (0,) * len(fold.offset)
         self.suffix = [zero] * (fold.n + 1)
         self.max_suffix = [zero] * (fold.n + 1)
-        self.future_ids = [frozenset()] * (fold.n + 1)
         max_checkpoint = max(_weighted(fold.plan, ticks) for ticks in fold.checkpoint.values())
         for i in reversed(range(fold.n + 1)):
             edge_ticks = sum((fold.plan._index.edge_range[e.phase, e.edge_id][1] - floor)
@@ -765,16 +764,28 @@ class _Bounds:
             high = list(map(max, columns))
             high[2] += edge_ticks
             self.max_suffix[i] = _add_columns(self.max_suffix[i+1], high)
-            self.future_ids[i] = self.future_ids[i+1].union(*(o.needs for o in menu))
         self.peak_ceiling = tuple(map(max, zip(*(o.peaks for menu in fold.menus for o in menu))))
         self.duals = []
         self.seeds = {}
         if lagrangian:
             self._refine(fold.seed().sums)
 
+    @cached_property
+    def first_use_suffix(self):
+        """Index each shared identity once, at the last block that can acquire it."""
+        last_use = {}
+        suffix = [(0,) * (1 + len(self.fold.plan.fixed_resident))] * (self.fold.n + 1)
+        for i in reversed(range(self.fold.n)):
+            added = {k for o in self.fold.menus[i] for k in o.needs if k not in last_use}
+            last_use.update(dict.fromkeys(added, i))
+            suffix[i] = _add_columns(suffix[i+1], _first_use(self.fold.plan, added))
+        return last_use, suffix
+
     def skyline_axes(self, rows, ids, i):
         """Keep every resource that a common continuation can take above its cap."""
-        extra = _first_use(self.fold.plan, self.future_ids[i] - ids)
+        last_use, suffix = self.first_use_suffix
+        paid = _first_use(self.fold.plan, (k for k in ids if last_use.get(k, -1) >= i))
+        extra = _subtract_columns(suffix[i], paid)
         future = _add_columns(self.max_suffix[i], (0, extra[0], 0, *extra[1:]))
         upper = _add_columns(map(max, zip(*(r.sums for r in rows))), future)
         active = {j for j, room in zip(self.axes, self.room) if upper[j] > room}
@@ -965,8 +976,6 @@ def _skyline(rows, budget, depth, axes=None):
             best = None
             for row in rows:
                 value = row.sums[axes[0]]
-                if best is not None:
-                    budget.compare(depth)
                 if best is None or value < best:
                     yield row
                     best = value
@@ -975,7 +984,6 @@ def _skyline(rows, budget, depth, axes=None):
         if len(axes) == 2:
             tree = _PrefixMinimum(r.sums[y] for r in rows)
             for row in rows:
-                budget.compare(depth)
                 if not tree.admits(row.sums[y], row.sums[z]):
                     yield row
                     tree.insert(row.sums[y], row.sums[z])

@@ -15944,6 +15944,7 @@ pq_py_library(
     ],
     data = [
         "fixtures/pact_gb10_f5qTz87xcBy.zip",
+        "fixtures/pact_v2_frontier_292083c93.json",
         "test_pact_v2_binder.py",
     ],
     deps = [
@@ -32310,6 +32311,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
