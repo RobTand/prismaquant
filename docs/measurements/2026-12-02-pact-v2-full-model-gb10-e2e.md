@@ -128,3 +128,72 @@ All 6 quantized checkpoints were exported via unmodified `python -m tessera.expo
 ### Stage 5 (`f5x7A2nNgCF`, `stage5-promote/verify-v7/jobid`): R1 Standing Refusal & KL-Only Frontier Check
 - **R1 refusal (positive test):** `select_validated_frontier.measured_rows` refused the raw `pact_v2_cli` `replayed_proposal.json` (`"proposal-only PACT frontiers require served validation before selection"`).
 - **KL-only point-estimate frontier check:** After locally stripping `__prismaquant__` metadata into standalone layer-config JSONs for the post-serving candidate comparison (note: this local script checks the served KL-vs-bpp frontier rather than running a production standing-clearance workflow, and uses `metric="kl"` only without PPL or NLL-tail vetoes), `measured_frontier(..., metric="kl")` retained the three served PACT v2 checkpoints (`pact_decode_381bpp_unconstrained`, `pact_decode_381bpp_tight_ram`, `pact_serving_400bpp`) on the point-estimate KL-vs-bpp frontier ahead of all three uniform baselines (`uniform_W4A4_R896`, `uniform_W4A8_R1024`, `uniform_W4A16_R1024`), and `select_frontier_point(..., mode="best-kl", metric="kl")` selected **`pact_serving_400bpp`** (`3.9999 bpp`, `KL = 0.11345`) overall and **`pact_decode_381bpp_tight_ram`** (`3.8109 bpp`, `KL = 0.13905`) at `<= 3.815 bpp`.
+
+## 6. Wave 2A addendum
+
+### 6.1 Wave 1 #5574 revised solver M512 re-solve
+
+The revised #5574 exact solver solved five of the six M512 cases that reached `search_limit` in §4. Each complete solve found a global optimum and returned replay exit `0` with the same assignment. In the review re-solve (`f5xoRogQGhD`), all five completed cases recorded **zero** `dominance_checks` (every 4D prefix query increments that counter), so those five recoveries are attributable to the revised #5574 solver as a whole rather than to the 4D CDQ skyline query branch alone. `prefill_m512_tight_ram_fast_slo` still reached the 8,000,000-check limit at block 55, up from block 6, and published zero proposals. The initial run `f5xcZ1gohrf` on `dl380g10` reached its Flux time limit (exit `142`). Continuation `f5xfJUps8AT` and review re-solve `f5xoRogQGhD` both exited `0`. [Initial status](/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage3-w1-5574/status.json) · [Continuation log](/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage3-w1-5574/continuation/stdout) · [Review log](/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage3-w1-5574/review-BdJ1trvP/verification/stdout)
+
+The five optima kept the same points in the review re-solve. The table shows the dominance counter in the first revised solve and in the review re-solve. All six pre-#5574 counters reached 8,000,000. The workload scale is 1,000,000,000 ticks/ms and the integer loss scale is 1,000,000,000,000. [Solve comparison](/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage3-w1-5574/comparison.json) · [Replay comparison](/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage3-w1-5574/review-BdJ1trvP/replay-comparison.json)
+
+| M512 case | Wire bytes | Resident bytes | Workload ticks | Integer loss | Dominance checks, first → review | W4A4 / W4A8 / W4A16 Linears |
+|---|---:|---:|---:|---:|---:|---:|
+| `prefill_m512_unconstrained_ram_fast_slo` | 220,194,070 | 608,508,848 | 6,811,112,653 | 103,984,015,354 | 370,362 → 0 | 0 / 173 / 23 |
+| `prefill_m512_tight_ram_fast_slo` | — | — | — | — | 8,000,000 → 8,000,000 | — |
+| `prefill_m512_tight_ram_14p5ms` | 219,964,104 | 243,712,588 | 14,499,329,333 | 2,866,653,350,590 | 4,295,641 → 0 | 70 / 13 / 113 |
+| `prefill_m512_tight_ram_12p5ms` | 213,577,059 | 243,645,728 | 12,498,956,658 | 7,765,934,196,628 | 95,505 → 0 | 130 / 18 / 48 |
+| `prefill_m512_strict_1x_ram_14p5ms` | 221,254,462 | 232,197,844 | 14,499,734,985 | 2,787,086,146,808 | 3,644,171 → 0 | 76 / 4 / 116 |
+| `prefill_m512_strict_1x_ram_12p5ms` | 214,887,835 | 232,199,328 | 12,499,277,664 | 7,759,075,651,358 | 4,575,854 → 0 | 130 / 10 / 56 |
+
+Among the completed solves, W4A4 entered the mix only where both the tight resident cap and the fast prefill SLO bound the result. Those four optima used all three families, with 70 to 130 W4A4 Linears each. The tight and strict resident caps were 243,715,533 B and 232,210,032 B, respectively.
+
+### 6.2 Live stock vLLM 4D crossover
+
+`serve-4d-w1-crossover` ran on `sparky` as Flux job `f5xnEZEby27` and exited `0`. Stock vLLM with the pinned Tessera plugin used `DECODE_ONCE="1"`. Each PACT arm used native SM121 routes for 112 of 112 fused modules. All eight 512-token windows used bit-identical teacher logits. [Served results](/mnt/shared/flux-jobs/pact-v2-full28-20261202/runs/serve-4d-w1-crossover-jVU9OToW/results.json) · [Job log](/mnt/shared/flux-jobs/pact-v2-full28-20261202/runs/serve-4d-w1-crossover-jVU9OToW/stdout)
+
+| Arm | W4A4 / W4A8 / W4A16 Linears | Payload bpp | Full-vocab KL ± SE | Live resident bytes | Delta vs solver (B) | B1 decode (tok/s) | B4 prefill (tok/s) | B1 tok/J @ W | B4 tok/J @ W |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bf16_teacher` | — | 16 | — | — | — | 118.9 | 48,969 | 5.37 @ 21.94 | 20.67 @ 22.67 |
+| `pact_400bpp_6p83ms` | 0 / 173 / 23 | 3.9999 | 0.11803 ± 0.01192 | 608,508,848 | 0 | 72.0 | 50,779 | 3.69 @ 19.52 | 15.09 @ 19.31 |
+| `pact_strict_1x_ram_14p5ms` | 76 / 4 / 116 | 4.0191 | 0.15707 ± 0.01492 | 232,197,844 | 0 | 76.8 | 31,826 | 3.61 @ 21.10 | 15.15 @ 19.91 |
+| `pact_strict_1x_ram_12p5ms` | 130 / 10 / 56 | 3.9035 | 0.21454 ± 0.02263 | 232,199,328 | 0 | 77.7 | 35,877 | 3.98 @ 19.41 | 16.30 @ 18.86 |
+
+The `pact_400bpp_6p83ms` arm (whose `6.83 ms` label names its CUDA-graph M512 solver cap) reached `50,779 tok/s` (`mean TTFT = 40.33 ms`) in eager stock vLLM on four 512-token prompts—exceeding the BF16 teacher's eager B4 prefill rate (`48,969 tok/s`)—and used 608.5 MB of live resident memory. Both strict-RAM arms used 232.20 MB. The 14.5 ms and 12.5 ms arms had 3.95× and 2.89× lower mean KL than `uniform_W4A4_R896`, respectively. The uniform control came from the separate §6.3 run on the same gate windows.
+
+The power columns use the in-job 30 Hz NVML polls. They count generated tokens and include the energy cost of prefill. The sensor's own update rate is unknown. `validate_netdata_window` rejected a sample outside the requested window and left `netdata_both_sparks.json` empty. [NVML power](/mnt/shared/flux-jobs/pact-v2-full28-20261202/runs/serve-4d-w1-crossover-jVU9OToW/nvml_power.json) · [Netdata error](/mnt/shared/flux-jobs/pact-v2-full28-20261202/runs/serve-4d-w1-crossover-jVU9OToW/netdata.stderr)
+
+### 6.3 Live #5575 promotion and per-token R9 `kl_max` frontier selection
+
+`serve-4e-promote-v1` ran on `sparky` as `f5yRhkv3Nsy`. All 10 served arms, six `pact_v2_promotion` calls, and the first three `select_validated_frontier` calls completed. The fourth call was CPU-only and exited `1` because a legacy uniform row lacked `assignment_sha256`. The Netdata post-hook also rejected a sample outside its window and produced an empty `netdata_both_sparks.json`. The GPU power record comes from in-job 30 Hz NVML polling. [Served log](/mnt/shared/flux-jobs/pact-v2-full28-20261202/runs/serve-4e-promote-v1-LNpi0pUU/stdout) · [Selector error](/mnt/shared/flux-jobs/pact-v2-full28-20261202/runs/serve-4e-promote-v1-LNpi0pUU/stderr) · [NVML power](/mnt/shared/flux-jobs/pact-v2-full28-20261202/runs/serve-4e-promote-v1-LNpi0pUU/nvml_power.json) · [Netdata error](/mnt/shared/flux-jobs/pact-v2-full28-20261202/runs/serve-4e-promote-v1-LNpi0pUU/netdata.stderr)
+
+The six admitted PACT arms and three uniform controls each used 1,344 native SM121 dispatches with zero fallbacks. Live resident bytes matched the solver exactly for all six admitted arms. Next-token PPL uses 4,088 targets. The mean KL and SE use eight independent windows, and the per-token KL tails use all 4,096 positions. Payload bpp covers the 440,401,920 quantizable decoder parameters. [Promotion proof](/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage5-promote-5575/artifacts/promotion_proof_5575.json) · [Teacher scores](/mnt/shared/flux-jobs/pact-v2-full28-20261202/runs/serve-4e-promote-v1-LNpi0pUU/bf16_teacher/full_vocab.json)
+
+The table shows KL and SE to five decimal places, and PPL and KL tails to four.
+
+| Served arm | Payload bpp | Full-vocab KL ± SE | Next-token PPL | `kl_p95` | `kl_p99` | `kl_max` |
+|---|---:|---:|---:|---:|---:|---:|
+| `bf16_teacher` | 16 | reference | 23.3954 | — | — | — |
+| `pact_serving_400bpp` | 3.999879728044782 | 0.11345 ± 0.01071 | 24.7304 | 0.3369 | 0.8293 | 4.5146 |
+| `pact_decode_381bpp_tight_ram` | 3.810897736322312 | 0.13905 ± 0.01263 | 24.9054 | 0.4471 | 1.0578 | 4.0410 |
+| `pact_decode_381bpp_unconstrained` | 3.8108907245454335 | 0.13973 ± 0.01219 | 25.1052 | 0.4428 | 1.0584 | 5.3847 |
+| `pact_400bpp_6p83ms` | 3.9998748415992376 | 0.11803 ± 0.01192 | 25.3099 | 0.3758 | 0.9385 | 6.4314 |
+| `pact_strict_1x_ram_14p5ms` | 4.019139789399647 | 0.15707 ± 0.01492 | 26.6153 | 0.5146 | 1.2262 | 6.9688 |
+| `pact_strict_1x_ram_12p5ms` | 3.9034912654331753 | 0.21454 ± 0.02263 | 27.7326 | 0.7159 | 1.6978 | 7.0821 |
+| `uniform_W4A16_R1024` | 4.131734212239583 | 0.11926 ± 0.01504 | 25.1727 | 0.3887 | 1.0001 | 4.5221 |
+| `uniform_W4A8_R1024` | 4.07338612874349 | 0.12325 ± 0.01848 | 25.2993 | 0.3959 | 1.0078 | 4.8014 |
+| `uniform_W4A4_R896` | 3.810950215657552 | 0.62084 ± 0.06986 | 37.8175 | 2.1301 | 4.8602 | 15.0878 |
+
+CPU proof `f5yXGg32PVh` on `dl380g10` exited `0` after regenerating all six served-validation receipts from the saved `serve-4e` scores and pairing them with identity-bound uniform rows. Five of the six regenerated receipt SHA-256 digests differed from the in-job GPU admissions because the recomputed KL standard error shifted in its least-significant digits (for `pact_decode_381bpp_tight_ram`, `e7068ac0ebb6…` in `f5yRhkv3Nsy` vs `508e783630e5…` in `f5yXGg32PVh`); the CPU selector preserved its own input receipt (`validated_receipt_preserved=True`). Promotion bound `tessera_hessian` for all six arms through `export_metadata_sha256` `606654d2abe46699a2b54f8314a86c3f426508ea10b4e6d8720adb4e936dfd5a`. The R1 negative control opened `replayed_proposal.json` (which carries the `prismaquant.prefill_frontier.replay.v1` schema) and confirmed refusal of an unadmitted replay. The tamper control edited the admitted copy's `tessera_hessian.fit_tokens` from 4,096 to 2,048 and the selector refused it. Both negative controls returned `proposal-only PACT frontiers require served validation before selection`. [CPU proof log](/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage5-promote-5575/stdout) · [Tamper control](/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage5_promote_5575.py)
+
+With the default selector flags (`--tail-veto kl_max --tail-eta auto`) applied to the **per-token** KL tails in the table above (`4,096` token positions), `auto` resolved to `eta=0` (`reason: absent`, because the receipts supplied no repeat-tail series). Under those per-token tails, the lowest measured tail (`kl_max=4.0410` from `pact_decode_381bpp_tight_ram`) set the veto ceiling for higher-bpp frontier candidates, vetoing `pact_400bpp_6p83ms`, `pact_serving_400bpp`, `uniform_W4A8_R1024`, and `uniform_W4A16_R1024` and leaving the two 3.81 bpp PACT arms on the retained frontier. Note that the production validator (`prismaquant/validate_assignments_kl.py:775`) instead computes `kl_max` over **per-sequence** KL window means: across the eight saved windows, the per-sequence maxima were `0.204284` (`pact_decode_381bpp_tight_ram`), `0.191705` (`pact_400bpp_6p83ms`), and `0.175626` (`pact_serving_400bpp`), under which both higher-bpp PACT arms pass the `eta=0` veto and `pact_serving_400bpp` wins `best-kl`. [R9 selector summary](/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage5-promote-5575/artifacts/summary_all_best_kl_r9_on.json)
+
+| Input rows | Selection mode | Tail veto | Selected arm | Vetoed rows | Uniform control status | `validated_receipt_preserved` |
+|---|---|---|---|---:|---|---|
+| All nine | `best-kl` | `kl_max` | `pact_decode_381bpp_tight_ram` | 4 | `acknowledged` | `True` |
+| All nine | `saturation` | `kl_max` | `pact_decode_381bpp_unconstrained` | 4 | `acknowledged` | `True` |
+| All nine | `best-kl` | `none` | `pact_serving_400bpp` | 0 | `acknowledged` | `True` |
+| At most 3.815 bpp | `best-kl` | `kl_max` | `pact_decode_381bpp_tight_ram` | 0 | `acknowledged` | `True` |
+| `strict_1x_ram` PACT arms and three uniforms | `best-kl` | `kl_max` | `uniform_W4A16_R1024` | 0 | `not_applicable` | `False` |
+
+With `--tail-veto none`, `pact_serving_400bpp` won at KL `0.11345` and PPL `24.7304`. The complete nondominated frontier contained the two 3.81 bpp PACT arms, `pact_400bpp_6p83ms`, and `pact_serving_400bpp`. All three uniform controls and both strict-RAM PACT arms were dominated. In the strict-RAM subset, all five arms made the frontier and the selected uniform arm was its own control. The `acknowledged` entries record outstanding uniform controls for the selected PACT candidates. [Selector summary with R9 off](/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage5-promote-5575/artifacts/summary_all_best_kl_r9_off.json) · [Strict-RAM selector summary](/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage5-promote-5575/artifacts/summary_strict_1x_ram_best_kl_r9_on.json)
