@@ -147,6 +147,50 @@ def _envelope(row):
     return row["row"]
 
 
+def test_stage_a_split_rows_reach_native_flux(sealed, tmp_path, monkeypatch):
+    from subprocess import CompletedProcess
+    from unittest.mock import Mock
+
+    from prismaquant import flux_jobs, tessera_campaign_rows
+
+    shared_root = str(flux_jobs._SHARED_ROOT)
+    is_relative_to = Path.is_relative_to
+    monkeypatch.setattr(Path, "is_relative_to", lambda path, root: is_relative_to(
+        path, tmp_path if root == shared_root else root))
+    monkeypatch.setattr(flux_jobs, "_SHARED_ROOT", tmp_path)
+    monkeypatch.setattr(flux_jobs, "_source_identity", lambda path: {
+        "checkout": str(path), "commit": "c" * 40, "tree": "b" * 40})
+    monkeypatch.setattr(flux_jobs, "_profile_identity", lambda resources: {
+        "profile": flux_jobs._PROFILE, "uri": "local:///fixture"})
+    run = Mock(return_value=CompletedProcess([], 0, "123\n", ""))
+    monkeypatch.setattr(flux_jobs, "_flux_run", run)
+    rows = [_envelope(entry) for entry in sealed["document"]["rows"]
+            if entry["kind"] in {"prep", "quantum"}]
+
+    tessera_campaign_rows.submit_rows(rows, tmp_path / "state")
+
+    for row, call in zip(rows, run.call_args_list, strict=True):
+        command, = call.args
+        demand = row["demand"]
+        assert demand["gpu"] > 0
+        assert command[0] == "submit"
+        assert (f'--resources-shape=slot/[core={demand["cpu"]};memory={demand["mem_gb"]}'
+                f';gpu={demand["gpu"]}]') in command
+        assert row["timeout_s"] > 0
+        assert f'--time-limit={row["timeout_s"]}s' in command
+
+
+def test_native_stage_a_row_requires_walltime(sealed):
+    from prismaquant.tessera_campaign_rows import validate_row
+
+    row = _envelope(sealed["document"]["rows"][0]).copy()
+    del row["timeout_s"]
+    with pytest.raises((KeyError, ValueError)) as error:
+        validate_row(row)
+    assert isinstance(error.value, ValueError)
+    assert "walltime_s" in str(error.value)
+
+
 def test_a_sealed_round_names_every_row_and_its_order(sealed):
     document = sealed["document"]
     rows = {row["name"]: row for row in document["rows"]}
