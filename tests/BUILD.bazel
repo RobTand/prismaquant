@@ -15961,6 +15961,7 @@ pq_py_library(
     ],
     data = [
         "fixtures/pact_gb10_f5qTz87xcBy.zip",
+        "fixtures/pact_v2_frontier_292083c93.json",
         "test_pact_v2_binder.py",
     ],
     deps = [
@@ -20638,6 +20639,7 @@ pq_py_test(
         "//:prismaquant/pact_v2_binder.py",
         "//:prismaquant/pact_v2_cli.py",
         "//:prismaquant/pact_v2_promotion.py",
+        "//:prismaquant/pact_v2_schedule_builder.py",
         "//:prismaquant/per_row_pricing.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
@@ -27022,6 +27024,21 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_pact_v2_schedule_builder",
+    path = "tests/test_pact_v2_schedule_builder.py",
+    library = ":test_pact_v2_schedule_builder_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_paper_claims",
     path = "tests/test_paper_claims.py",
     library = ":test_paper_claims_lib",
@@ -28547,6 +28564,22 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_pact_v2_schedule_builder_lib",
+    srcs = [
+        "test_pact_v2_schedule_builder.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/commingling_receipt",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/pact_v2_schedule_builder",
+        ":pact_v2_fixtures",
+        "@pq_pip//pytest",
+    ],
+)
+
 filegroup(
     name = "files/own_process_samples",
     srcs = glob(["own_process_samples/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -29689,6 +29722,7 @@ pq_py_test(
         "//:prismaquant/pact_v2_binder.py",
         "//:prismaquant/pact_v2_cli.py",
         "//:prismaquant/pact_v2_promotion.py",
+        "//:prismaquant/pact_v2_schedule_builder.py",
         "//:prismaquant/per_row_pricing.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
@@ -32344,6 +32378,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
@@ -34785,6 +34820,7 @@ pq_py_test(
         "//:prismaquant/pact_v2_binder.py",
         "//:prismaquant/pact_v2_cli.py",
         "//:prismaquant/pact_v2_promotion.py",
+        "//:prismaquant/pact_v2_schedule_builder.py",
         "//:prismaquant/per_row_pricing.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
@@ -42187,6 +42223,7 @@ pq_py_test(
         "//:prismaquant/pact_v2_binder.py",
         "//:prismaquant/pact_v2_cli.py",
         "//:prismaquant/pact_v2_promotion.py",
+        "//:prismaquant/pact_v2_schedule_builder.py",
         "//:prismaquant/per_row_pricing.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",

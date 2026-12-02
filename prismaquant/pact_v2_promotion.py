@@ -59,7 +59,7 @@ def _receipt_metric(value, where: str, *, positive: bool = False) -> float:
     return value
 
 
-def _rank_bytes(value, where: str) -> tuple[int, ...]:
+def _validation_rank_bytes(value, where: str) -> tuple[int, ...]:
     _check.require(isinstance(value, list) and value, f"{where} must contain bytes for each rank")
     return tuple(_receipt_count(n, f"{where}[{rank}]") for rank, n in enumerate(value))
 
@@ -117,7 +117,7 @@ class PactV2ServedValidation:
         values["kl_tail"] = tail
         for name in ("live_resident_bytes", "solver_resident_by_rank", "resident_cap_bytes"):
             if name != "resident_cap_bytes" or values[name] is not None:
-                values[name] = _rank_bytes(values[name], name)
+                values[name] = _validation_rank_bytes(values[name], name)
                 _check.require(len(values[name]) == len(values["live_resident_bytes"]),
                                f"{name} has a different rank count")
         return cls(**values)
@@ -299,12 +299,12 @@ def _check_frontier(path: str | Path, sha256: str, receipt: PactV2ServedValidati
                    and point.get("assignment_sha256") == receipt.assignment_sha256
                    and DIRECT_ASCII_STRICT.sha256(point.get("assignment")) == receipt.assignment_sha256,
                    "frontier point identity differs")
-    solver = _rank_bytes(point.get("resident_by_rank"), "frontier resident_by_rank")
+    solver = _validation_rank_bytes(point.get("resident_by_rank"), "frontier resident_by_rank")
     caps = _check.mapping(doc.get("caps"), where="frontier caps")
     _check.require("resident" in caps, "frontier caps must declare resident")
     cap = caps["resident"]
     _check.require(solver == receipt.solver_resident_by_rank, "frontier solver_resident_by_rank mismatch")
-    _check.require((None if cap is None else _rank_bytes(cap, "frontier resident cap")) == receipt.resident_cap_bytes,
+    _check.require((None if cap is None else _validation_rank_bytes(cap, "frontier resident cap")) == receipt.resident_cap_bytes,
                    "frontier resident_cap_bytes mismatch")
 
 

@@ -671,7 +671,7 @@ def test_invalid_plan_cannot_start_test_shards_or_retry(fault):
 
 @pytest.mark.parametrize('fault', [None, 'fail', 'disconnected', 'deadline', 'missing',
     'head', 'schema', 'partition', 'runner', 'leak', 'unscannable'])
-def test_controller_cli_publishes_scanned_results_and_scopes_only_after_own_proof(
+def test_controller_cli_publishes_scanned_results_and_readiness_only_after_own_proof(
         tmp_path, monkeypatch, capsys, fault):
     monkeypatch.setattr(remote.artifacts, 'require_scan_python', lambda: None)
     monkeypatch.setattr(remote.artifacts, 'scan_runtime_available', lambda: True)
@@ -724,11 +724,11 @@ def test_controller_cli_publishes_scanned_results_and_scopes_only_after_own_proo
         assert {path.name for path in upload.iterdir()} == {'result.json'}
         result = json.loads((upload / 'result.json').read_text())
         assert result['verdict'] == ('fail' if fault == 'fail' else 'pass')
+        assert result['scopes'] == ['//tests'] and result['all_scopes'] is True
         # The first red shard ends a PR gate; its five siblings are cancelled, not read.
         assert result['budget_warnings'] == [
             {'nodeid': 'test_one', 'seconds': 2, 'budget_seconds': 1}] * (1 if fault == 'fail' else 6)
-        assert output.read_text().splitlines() == [
-            'scopes=["//tests"]', 'all_scopes=true', 'scopes_ready=true']
+        assert output.read_text() == 'scopes_ready=true\n'
         assert 'Bazel verdict: ' + result['verdict'] in summary.read_text()
         assert ('Selection: fallback, 6 tests on amd64\n\n- `prismaquant/core.py`: module-level, cycle member: 6 tests\n'
                 in summary.read_text())
