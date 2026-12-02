@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 from .contract_checks import strict_json_loads
+from .digests import DIRECT_ASCII_SPACED_STRICT
 from .stage_inputs import read_bound
 from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
 
-def _parse(raw: bytes, label: str):
+def _load_evidence_json(raw: bytes, label: str):
     return strict_json_loads(
         raw,
         duplicate=lambda key: ValueError(f"{label} has a duplicate key: {key}"),
@@ -29,7 +29,7 @@ def verify_served_task_witness(
     launch only.
     """
     raw = read_bound(publication, "serving witness")
-    receipt = _parse(raw, "serving witness")
+    receipt = _load_evidence_json(raw, "serving witness")
     require_pinned_tessera_runtime()
     from tessera.endpoint_witness import verify_recorded_witness
 
@@ -56,7 +56,7 @@ def main(argv=None) -> int:
                "current_endpoint_verified": False}
     try:
         args = parser.parse_args(argv)
-        expected = _parse(args.expected.read_bytes(), "expected facts")
+        expected = _load_evidence_json(args.expected.read_bytes(), "expected facts")
         verify_served_task_witness({"path": args.witness, "sha256": args.witness_sha256},
                                    expected=expected, served_dir=args.served_dir,
                                    tokenizer_dir=args.tokenizer_dir)
@@ -66,7 +66,7 @@ def main(argv=None) -> int:
     else:
         verdict.update(verdict="valid", proof_scope="recorded_runtime_byte_binding")
         status = 0
-    print(json.dumps(verdict, sort_keys=True))
+    print(DIRECT_ASCII_SPACED_STRICT.text(verdict))
     return status
 
 
