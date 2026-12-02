@@ -15,7 +15,6 @@ These tests pin the three properties that make that honest:
 * a rung outside the measured envelope is **omitted**, not extrapolated;
 * the render that was priced IS the decoded wire, and the wire is stored.
 """
-import math
 import os
 import pathlib
 from functools import lru_cache
@@ -568,13 +567,16 @@ def test_the_hessian_applies_exactly_where_tessera_says_it_does():
     from prismaquant.tessera_menu import menu_families
     from prismaquant.tessera_render import rung_accepts_hessian
 
+    families = menu_families()
+    menu_planes = set()
     reps: list[tuple[object, int, object]] = []
-    for spec in menu_families():
+    for spec in families:
         cheapest: dict[tuple, tuple] = {}
         for rung in realisable_rungs(spec):
             wire = tessera_wire_recipe(spec, rung)
-            key = (wire.body.name, scale_plane_name(wire.scale_plane),
-                   wire.window_bits, wire.span)
+            plane = scale_plane_name(wire.scale_plane)
+            menu_planes.add(plane)
+            key = (wire.body.name, plane, wire.window_bits, wire.span)
             cheapest.setdefault(key, (spec, rung, wire))
         reps.extend(cheapest.values())
 
@@ -584,11 +586,8 @@ def test_the_hessian_applies_exactly_where_tessera_says_it_does():
     # the menu offers is represented (one whose ``realisable_rungs`` came back
     # empty would vanish silently), and every scale plane the menu resolves to
     # is probed, which is what "the predicate is asked about every plane" means.
-    families = list(menu_families())
     assert reps
     assert {spec.name for spec, _, _ in reps} == {s.name for s in families}, reps
-    menu_planes = {scale_plane_name(tessera_wire_recipe(s, r).scale_plane)
-                   for s in families for r in realisable_rungs(s)}
     assert {scale_plane_name(w.scale_plane) for _, _, w in reps} == menu_planes, reps
 
     rows = torch.randn(64, 256)
@@ -597,7 +596,7 @@ def test_the_hessian_applies_exactly_where_tessera_says_it_does():
         calibration_identity("corpus", [torch.arange(4)], fit_tokens=64))
     # Every derived wire still gets a real encode with at least two complete
     # arity/span groups; activation draws and the full-width Hessian stay fixed.
-    weight_rows = 2 * math.lcm(*(spec.arity * wire.span for spec, _, wire in reps))
+    weight_rows = 2 * max(spec.arity * wire.span for spec, _, wire in reps)
     weight = torch.randn(weight_rows, 256)
 
     verdicts = {}
@@ -611,7 +610,7 @@ def test_the_hessian_applies_exactly_where_tessera_says_it_does():
             # itself.
             from prismaquant.tessera_render import _grid_for, _tessera_export
             _tessera_export.encode_linear(
-                weight, grid=_grid_for(spec), q256=rung, name=name,
+                weight[:2 * spec.arity * wire.span], grid=_grid_for(spec), q256=rung, name=name,
                 verify=False, **kwargs)
             actual = True
         except GrammarError:
@@ -769,7 +768,7 @@ def test_the_seam_forwards_the_activation_source_and_nothing_else():
     try:
         monkey.setattr(tr._tessera_export, "encode_linear", capturing)
         tr.encode_tessera_unit(
-            torch.randn(64, 256, dtype=torch.bfloat16),
+            torch.randn(16, 256, dtype=torch.bfloat16),
             "TESSERA_E4M3_K1_R1024", activation_kwargs=kwargs)
     finally:
         monkey.undo()
@@ -1156,7 +1155,7 @@ def test_the_production_render_is_h_aware_and_the_lever_is_not(tmp_path):
     )
 
     torch.manual_seed(0)
-    weight = torch.randn(32, 256)
+    weight = torch.randn(16, 256)
     rows = torch.randn(64, 256)
     identity = calibration_identity("corpus", [torch.arange(8)], fit_tokens=64)
     fmt = "TESSERA_E4M3_K1_R1024"
@@ -1356,7 +1355,7 @@ def test_the_weights_only_lever_forms_no_hessian_at_all():
         seen.update(kw)
         return real(weight, **kw)
 
-    w = torch.randn(64, 256, dtype=torch.bfloat16)
+    w = torch.randn(16, 256, dtype=torch.bfloat16)
     acts = {"q": torch.randn(64, 256)}
     identity = calibration_identity("corpus", [torch.arange(4)], fit_tokens=64)
     monkey = pytest.MonkeyPatch()
