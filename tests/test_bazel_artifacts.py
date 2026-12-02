@@ -6,7 +6,7 @@ import io
 import json
 import os
 import platform
-import shutil
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture(autouse=True)
 def isolated_runtime_home(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path / 'runner-home'))
+    monkeypatch.setenv('PYTHONDONTWRITEBYTECODE', '')
 
 
 @pytest.fixture
@@ -33,9 +34,11 @@ def test_children_get_only_the_declared_nonsecret_environment():
               'LANG': 'C.UTF-8', 'BUILDBUDDY_API_KEY': 'bb-sentinel',
               'MERGIFY_TOKEN': 'mergify-sentinel', 'OTHER_API_KEY': 'other-sentinel',
               'GITHUB_TOKEN': 'github-sentinel', 'UNRELATED_SECRET': 'unrelated-sentinel',
-              'LD_PRELOAD': '/untrusted/loader', 'PYTHONPATH': '/untrusted/modules'}
+              'LD_PRELOAD': '/untrusted/loader', 'PYTHONPATH': '/untrusted/modules',
+              'PYTHONDONTWRITEBYTECODE': ''}
     assert artifacts.child_environment(source) == {
-        'PATH': '/usr/bin', 'HOME': '/private/home', 'TMPDIR': '/private/tmp', 'LANG': 'C.UTF-8'}
+        'PATH': '/usr/bin', 'HOME': '/private/home', 'TMPDIR': '/private/tmp',
+        'LANG': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'}
     assert source['BUILDBUDDY_API_KEY'] == 'bb-sentinel'
 
 
@@ -142,6 +145,7 @@ def test_scanner_bootstrap_uses_verified_python_without_pip(runtime_archive, mon
         assert Path(executable).read_bytes() == b'fixture!'
         assert argv == [executable, '-B', *artifacts.sys.argv]
         assert os.environ['BUILDBUDDY_API_KEY'] == 'bootstrap-private-sentinel'
+        assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'
         raise SystemExit(0)
     with pytest.raises(SystemExit, match='0'):
         artifacts.require_scan_python(fetch=fetch, execute=replace_interpreter)
@@ -271,6 +275,7 @@ def bootstrap_fixture(fetch):
         assert os.access(executable, os.X_OK)
         assert executable.with_name('python3').readlink() == Path('python3.14')
         library = executable.parents[1] / 'lib/scanner.py'
+        assert library.is_file()
         assert library.read_bytes() == b'# scanner\n'
         assert library.stat().st_mode & 0o777 == 0o644
         raise SystemExit(executable)
@@ -278,6 +283,25 @@ def bootstrap_fixture(fetch):
     with pytest.raises(SystemExit) as done:
         artifacts.require_scan_python(fetch=fetch, execute=execute)
     return done.value.code
+
+
+def test_planner_child_keeps_the_extracted_runtime_warm(runtime_archive, monkeypatch):
+    raw, _ = runtime_archive
+    runtime = bootstrap_fixture(lambda url: raw)
+    library = runtime.parents[1] / 'lib'
+    subprocess.run([artifacts.sys.executable, '-c',
+                    'import sys; sys.path.insert(0, sys.argv[1]); import scanner; '
+                    'assert scanner.__file__ == sys.argv[1] + "/scanner.py"', str(library)],
+                   env=artifacts.child_environment(), check=True)
+    assert not list(runtime.parents[2].rglob('__pycache__'))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Planner child made the runtime cache cold.')
+
+    monkeypatch.setattr(tarfile.TarFile, 'extractall', forbidden)
+    assert bootstrap_fixture(forbidden) == runtime
+    for directory, _, _ in os.walk(runtime.parents[2]):
+        assert Path(directory).stat().st_mode & 0o777 == 0o500
 
 
 @pytest.mark.parametrize('warm', [False, True])
@@ -303,7 +327,10 @@ def test_runtime_cache_refuses_upload_overlap(runtime_archive, monkeypatch, warm
     assert sentinel.read_bytes() == b'{}\n'
 
 
-@pytest.mark.parametrize('damage', ['truncated', 'missing', 'extra', 'link', 'mode', 'no-exec', 'root-link'])
+@pytest.mark.parametrize('damage', [
+    'truncated', 'missing', 'extra', 'link', 'mode', 'no-exec', 'root-link',
+    'fifo', 'hard-link', 'group-write', 'directory-write',
+])
 def test_bootstrap_rebuilds_damaged_runtime(runtime_archive, tmp_path, damage):
     raw, digest = runtime_archive
     executable = bootstrap_fixture(lambda url: raw)
@@ -311,6 +338,8 @@ def test_bootstrap_rebuilds_damaged_runtime(runtime_archive, tmp_path, damage):
     library = install / 'python/lib/scanner.py'
     extra = library.with_name('sitecustomize.py')
     preserved = tmp_path / 'preserved'
+    directory = executable.parent if damage == 'link' else library.parent
+    directory.chmod(0o700)
     if damage == 'truncated':
         library.write_bytes(b'#')
     elif damage == 'missing':
@@ -325,9 +354,21 @@ def test_bootstrap_rebuilds_damaged_runtime(runtime_archive, tmp_path, damage):
         library.chmod(0o600)
     elif damage == 'no-exec':
         executable.chmod(0o644)
-    else:
+    elif damage == 'root-link':
+        directory.chmod(0o500)
+        install.chmod(0o700)
         install.rename(preserved)
+        preserved.chmod(0o500)
         install.symlink_to(preserved, target_is_directory=True)
+    elif damage == 'fifo':
+        library.unlink()
+        os.mkfifo(library)
+    elif damage == 'hard-link':
+        os.link(library, preserved)
+    elif damage == 'group-write':
+        library.chmod(0o664)
+    if damage != 'root-link':
+        directory.chmod(0o520 if damage == 'directory-write' else 0o500)
 
     assert bootstrap_fixture(lambda url: pytest.fail('The verified archive must be reused.')) == executable
     assert not install.is_symlink()
@@ -335,6 +376,54 @@ def test_bootstrap_rebuilds_damaged_runtime(runtime_archive, tmp_path, damage):
     assert {part.name for part in install.parent.iterdir()} == {install.name, digest + '.tar.gz'}
     if damage == 'root-link':
         assert (preserved / 'python/lib/scanner.py').read_bytes() == b'# scanner\n'
+        assert preserved.stat().st_mode & 0o777 == 0o500
+    if damage == 'hard-link':
+        assert preserved.read_bytes() == b'# scanner\n'
+        assert preserved.stat().st_nlink == 1
+
+
+@pytest.mark.parametrize('legacy_mode', [0o775, 0o2770])
+def test_bootstrap_repairs_owned_cache_and_cleans_stale_stage(runtime_archive, legacy_mode):
+    raw, _ = runtime_archive
+    cache = Path.home() / '.cache/prismaquant/scan-runtime'
+    stale = cache / '.runtime-interrupted' / 'tree'
+    stale.mkdir(parents=True)
+    (stale / 'partial').write_text('discarded')
+    stale.chmod(0o500)
+    stale.parent.chmod(0o500)
+    cache.chmod(legacy_mode)
+
+    assert cache in bootstrap_fixture(lambda url: raw).parents
+    assert cache.stat().st_mode & 0o7777 == 0o700
+    assert not stale.parent.exists()
+
+
+@pytest.mark.parametrize('unsafe', ['foreign-uid', 'symlink', 'archive-fifo'])
+def test_bootstrap_refuses_unsafe_cache_paths(runtime_archive, tmp_path, monkeypatch, capsys, unsafe):
+    _, digest = runtime_archive
+    cache = Path.home() / '.cache/prismaquant/scan-runtime'
+    cache.parent.mkdir(parents=True)
+    target = tmp_path / 'target' if unsafe == 'symlink' else cache
+    target.mkdir()
+    target.chmod(0o750)
+    if unsafe == 'foreign-uid':
+        monkeypatch.setattr(artifacts.os, 'getuid', lambda: target.stat().st_uid + 1)
+    elif unsafe == 'symlink':
+        cache.symlink_to(target, target_is_directory=True)
+    else:
+        os.mkfifo(cache / (digest + '.tar.gz'))
+    before = set(target.iterdir())
+
+    def forbidden(*args):
+        pytest.fail('An unsafe cache path must prevent downloads and execution.')
+
+    with pytest.raises(RuntimeError, match='upload refused'):
+        artifacts.require_scan_python(fetch=forbidden, execute=forbidden)
+    phase = 'download' if unsafe == 'archive-fifo' else 'cache'
+    assert f'bootstrap refused at {phase}\n' in capsys.readouterr().err
+    assert set(target.iterdir()) == before
+    if unsafe != 'archive-fifo':
+        assert target.stat().st_mode & 0o777 == 0o750
 
 
 @pytest.mark.parametrize('fault,failures,passes,attempts', [
@@ -453,6 +542,7 @@ def test_runtime_concurrent_workers_publish_only_one_complete_tree(
     flock = artifacts.fcntl.flock
     extractall = tarfile.TarFile.extractall
     staged = []
+    downloads = []
 
     def lock(fd, operation):
         start.wait(timeout=15)
@@ -460,17 +550,23 @@ def test_runtime_concurrent_workers_publish_only_one_complete_tree(
 
     def extract(bundle, path, **kwargs):
         assert archive.read_bytes() == raw
+        assert Path(path).parent == install.parent
         extractall(bundle, path, **kwargs)
         assert (Path(path) / 'python/lib/scanner.py').read_bytes() == b'# scanner\n'
         assert not install.exists()
         staged.append(path)
 
+    def fetch(url):
+        downloads.append(url)
+        return raw
+
     monkeypatch.setattr(artifacts.fcntl, 'flock', lock)
     monkeypatch.setattr(tarfile.TarFile, 'extractall', extract)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        workers = [pool.submit(bootstrap_fixture, lambda url: raw) for _ in range(2)]
+        workers = [pool.submit(bootstrap_fixture, fetch) for _ in range(2)]
         assert [worker.result(timeout=20) for worker in workers] == [install / 'python/bin/python3.14'] * 2
     assert len(staged) == 1
+    assert len(downloads) == 1
     assert set(cache.iterdir()) == {archive, install}
 
 

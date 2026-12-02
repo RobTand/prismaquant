@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 import platform
+import shutil
 import sys
 import socket
 import stat
@@ -67,7 +68,9 @@ class BuildBuddy:
 
 def child_environment(environ=None):
     environ = os.environ if environ is None else environ
-    return {name: value for name, value in environ.items() if name in CHILD_ENVIRONMENT}
+    child = {name: value for name, value in environ.items() if name in CHILD_ENVIRONMENT}
+    child['PYTHONDONTWRITEBYTECODE'] = '1'
+    return child
 
 
 class RuntimeDownloadError(RuntimeError):
@@ -212,6 +215,23 @@ def download_runtime_archive(url, fetch, wall=120):
         return content
 
 
+def set_runtime_directory_modes(tree, mode):
+    directories = [tree]
+    while directories:
+        directory = directories.pop()
+        os.chmod(directory, mode, follow_symlinks=False)
+        with os.scandir(directory) as entries:
+            directories.extend(entry.path for entry in entries if entry.is_dir(follow_symlinks=False))
+
+
+def remove_runtime_scratch(scratch):
+    if scratch.is_symlink() or not scratch.is_dir():
+        scratch.unlink(missing_ok=True)
+        return
+    set_runtime_directory_modes(scratch, 0o700)
+    shutil.rmtree(scratch)
+
+
 @contextlib.contextmanager
 def locked_runtime_cache():
     cache = Path.home() / '.cache/prismaquant/scan-runtime'
@@ -223,17 +243,22 @@ def locked_runtime_cache():
     fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
-        if info.st_uid != os.getuid() or info.st_mode & 0o7022:
-            raise RuntimeError('unsafe runtime cache owner or permissions')
+        if info.st_uid != os.getuid():
+            raise RuntimeError('unsafe runtime cache owner')
         fcntl.flock(fd, fcntl.LOCK_EX)
+        if info.st_mode & 0o7022:
+            os.fchmod(fd, 0o700)
+        for scratch in cache.glob('.runtime-*'):
+            if scratch.name.startswith('.runtime-tree-') or (not scratch.is_symlink() and scratch.is_dir()):
+                remove_runtime_scratch(scratch)
         yield cache
     finally:
         os.close(fd)
 
 
-def runtime_archive(cache, url, digest, fetch):
+def runtime_archive(scratch, url, digest, fetch):
     """Return only digest-verified archive bytes."""
-    archive = cache / (digest + '.tar.gz')
+    archive = scratch.parent / (digest + '.tar.gz')
     try:
         with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
@@ -246,27 +271,23 @@ def runtime_archive(cache, url, digest, fetch):
     content = download_runtime_archive(url, fetch)
     if bytes_sha256hex(content) != digest:
         raise ValueError('runtime checksum mismatch')
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=cache, prefix='.runtime-', delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, archive)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    staged = scratch / 'archive.tar.gz'
+    with staged.open('xb') as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    staged.replace(archive)
     return content
 
 
-def runtime_tree_digest(tree, archive_digest):
+def runtime_tree_digest(tree, archive_digest, *, directory_mode=0o500):
     """Hash every path, file mode, file content and symlink target in the tree."""
     entries = {}
     uid = os.getuid()
     try:
         root = tree.lstat()
-        if not stat.S_ISDIR(root.st_mode) or root.st_uid != uid or root.st_mode & 0o7022:
+        if not stat.S_ISDIR(root.st_mode) or root.st_uid != uid or stat.S_IMODE(root.st_mode) != directory_mode:
             return None
         for path in tree.rglob('*'):
             info = path.lstat()
@@ -275,11 +296,9 @@ def runtime_tree_digest(tree, archive_digest):
                 return None
             if stat.S_ISLNK(mode):
                 entry = ['link', os.readlink(path)]
-            elif mode & 0o7022:
-                return None
-            elif stat.S_ISDIR(mode):
+            elif stat.S_ISDIR(mode) and stat.S_IMODE(mode) == directory_mode:
                 entry = ['dir']
-            elif stat.S_ISREG(mode) and info.st_nlink == 1:
+            elif stat.S_ISREG(mode) and not mode & 0o7022 and info.st_nlink == 1:
                 entry = ['file', stat.S_IMODE(mode), file_sha256hex(path)]
             else:
                 return None
@@ -310,27 +329,31 @@ def require_scan_python(*, fetch=None, execute=None):
             python = str(install / PYTHON_RUNTIME_EXECUTABLE)
             if runtime_tree_digest(install, digest) != tree_digest or not os.access(python, os.X_OK):
                 phase = 'download'
-                content = runtime_archive(cache, url, digest, fetch)
-                phase = 'extract'
-                with tempfile.TemporaryDirectory(dir=cache, prefix='.runtime-') as scratch:
-                    stage = Path(scratch) / 'tree'
-                    stage.mkdir(mode=0o700)
+                stage = Path(tempfile.mkdtemp(dir=cache, prefix='.runtime-tree-'))
+                rejected = stage.with_name(stage.name + '-rejected')
+                try:
+                    content = runtime_archive(stage, url, digest, fetch)
+                    phase = 'extract'
                     with tarfile.open(fileobj=io.BytesIO(content), mode='r:gz') as archive:
                         archive.extractall(stage, filter='data')
-                    for directory, _, _ in os.walk(stage):
-                        os.chmod(directory, 0o700)
+                    set_runtime_directory_modes(stage, 0o700)
                     phase = 'executable'
                     executable = stage / PYTHON_RUNTIME_EXECUTABLE
                     if not executable.is_file() or not os.access(executable, os.X_OK):
                         raise ValueError('runtime executable unavailable')
                     phase = 'integrity'
-                    if runtime_tree_digest(stage, digest) != tree_digest:
+                    if runtime_tree_digest(stage, digest, directory_mode=0o700) != tree_digest:
                         raise ValueError('runtime tree checksum mismatch')
                     phase = 'publish'
+                    set_runtime_directory_modes(stage, 0o500)
                     with contextlib.suppress(FileNotFoundError):
-                        install.rename(Path(scratch) / 'rejected')
+                        install.rename(rejected)
                     stage.replace(install)
+                finally:
+                    remove_runtime_scratch(stage)
+                    remove_runtime_scratch(rejected)
             phase = 'exec'
+            os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
             print('Scanner runtime verified: pinned Python 3.14.0', flush=True)
             execute(python, [python, '-B', *sys.argv])
             raise RuntimeError('runtime replacement returned')
