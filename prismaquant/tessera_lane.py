@@ -18,7 +18,11 @@ Two rules keep the seam honest:
 """
 from __future__ import annotations
 
-from typing import Any, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from .pact_quality_types import QualityGap, QualityPrice, QualityResolver
 
 #: The family this lane declares in ``lane_specs/tessera.json``.
 FAMILY_ID = "tessera"
@@ -93,11 +97,11 @@ def group_option_name(promotion_class: str, index: int) -> str:
     return tessera_group_option_name(promotion_class, index)
 
 
-def fused_signature(fmt: object, shared_fields):
+def fused_signature(fmt: object, shared_fields, *, structure=None):
     """What ``fmt`` commits one fused module to, over the licence's shared set."""
     from .tessera_formats import fused_shared_signature as signature
 
-    return signature(fmt, shared_fields)
+    return signature(fmt, shared_fields, structure=structure)
 
 
 def parse_format_name(fmt: object):
@@ -455,25 +459,124 @@ class AllocationMenu:
         self.refusal_cause = refusal_cause
 
 
-def allocation_menu(fmt_names, priced_formats, *, context_by_unit) -> AllocationMenu:
-    """Expand the ``TESSERA`` menu token to the rungs this run priced.
+@dataclass(frozen=True, slots=True)
+class _AllocationQualityResolver:
+    _prices: dict
+    ucb_z: float
+    compose_tuples: object = None
 
-    ``TESSERA`` is a menu TOKEN, not a format. It cannot expand to a fixed
-    list the way ``NVFP4`` names one rung: a Tessera family addresses a
-    continuous rate axis, the realisable set depends on the unit's column
-    count, and one 0.6B Linear carries thousands of legal rungs across the
-    four families. So the token expands to exactly the rungs THIS RUN PRICED
-    -- the cost table's own Tessera columns -- which is both the widest menu
-    the DP could honestly consider and a set that needs no second copy of the
-    campaign's legality decisions. A rung the campaign did not price would be
-    dropped by ``build_candidates`` anyway (no cost row); naming it here would
-    only have ``require_producer_formats`` refuse the whole run. The expansion
-    is intersected with what the pinned runtime attests, so a research-priced
-    table read back on the default path allocates over the backed axis
-    instead of refusing wholesale. The narrowing is printed, not inferred: an
-    allocation over 2 rungs and one over 3060 must not look the same in a log
-    (P9, P12).
+    def names(self, unit: str, scope=None) -> tuple[str, ...]:
+        return tuple(fmt for fmt, fits in self._prices.get(unit, {}).items()
+                     if scope is None or scope in fits)
+
+    def resolve(self, unit: str, fmt: str, scope=None) -> QualityPrice | QualityGap:
+        from .pact_quality_types import QualityGap
+
+        fits = self._prices.get(unit, {}).get(fmt, {})
+        if scope in fits:
+            return fits[scope]
+        if scope is None and len(fits) == 1:
+            return next(iter(fits.values()))
+        reason = "rung_not_admitted" if not fits else (
+            "ambiguous_quality_scope" if scope is None else "scope_mismatch")
+        return QualityGap(unit, fmt, "quality", reason, scope.digest if scope is not None else "")
+
+
+def prepare_quality_resolver(*, fit_scope, costs, stats, context_by_unit, rung_allowability, estimator, ucb_z,
+                             formats=("TESSERA",), target_profile=None, tessera_menu_mode=None,
+                             allowability_m=None, allowability_tensor_parallel=None,
+                             max_loo_abs_log2_error=None, compose_tuples=None) -> QualityResolver:
+    """Fit each measured scope once. Limit choices to the requested families or exact names.
+
+    A restricted menu can still use other measured anchors in the same scope as evidence.
+    PACT supplies its scoped fitter and the Joint AURA estimator for these anchors.
     """
+    from collections import defaultdict
+
+    from .allocator_candidates import unit_allowability_scope
+    from .allocator_solver import _shape_from_stats
+    from .serving_profiles import load_serving_profile
+    from .tessera_formats import parse_tessera_format_name, tessera_served_wire_recipe, tessera_serving_route
+    from .tessera_menu import (
+        MENU_ATTESTED, MENU_TOKEN, PARALLEL_NONE, _admission_runtime, _route_admission,
+        _tensor_parallel_facts, _tp_legal, menu_mode,
+    )
+
+    requested = frozenset((formats,) if isinstance(formats, str) else formats)
+    explicit = defaultdict(set)
+    for name in requested:
+        parsed = parse_tessera_format_name(name)
+        if parsed is not None:
+            explicit[parsed[0].name].add(parsed[1])
+    profile = load_serving_profile(target_profile)
+    tp = profile.tensor_parallel.world_size if allowability_tensor_parallel is None else allowability_tensor_parallel
+    mode = menu_mode(tessera_menu_mode)
+    runtime = _admission_runtime()
+    tp_facts = _tensor_parallel_facts(runtime) if tp > 1 else None
+    prices = {}
+    for unit, stat in stats.items():
+        context = (context_by_unit or {}).get(unit)
+        if context is None:
+            continue
+        shape = _shape_from_stats(stat)
+        parallel = PARALLEL_NONE if len(shape) >= 3 else profile.tensor_parallel.kind_for(unit)
+        anchors = defaultdict(dict)
+        scope_contexts = {}
+        raw = costs.get(unit, {})
+        for name, row in raw.items():
+            parsed = parse_tessera_format_name(name)
+            if parsed is None or "error" in row:
+                continue
+            family, q = parsed
+            if MENU_TOKEN not in requested and family.name not in requested and family.name not in explicit:
+                continue
+            if rung_allowability is not None and family.name not in rung_allowability:
+                continue
+            wire = tessera_served_wire_recipe(family, q, structure=context.structure, refuse_unattested=False)
+            evidence = dict(family=family.name, served_structure=context.structure,
+                            served_recipe=wire.to_config(), layout=stat.get("layout", "tight"),
+                            activation_contract=tessera_serving_route(family, wire, q).contract)
+            scope = fit_scope.scope_from_row(row, **evidence)
+            op = row["joint_operator_identity"]
+            if scope.unit != unit or op["format"] != name or tuple(op["source_weight"]["shape"]) != shape:
+                raise ValueError(f"{unit}/{name}: measured quality differs from the unit, format or source shape")
+            if scope.estimator == estimator:
+                anchors[scope][q] = row
+                scope_contexts[scope] = evidence
+        unit_prices = {}
+        for scope, rows in anchors.items():
+            family = scope.family
+            evidence = scope_contexts[scope]
+            envelope = range(min(rows), max(rows) + 1)
+            proposed = (envelope if MENU_TOKEN in requested or family in requested
+                        else sorted(q for q in explicit[family] if q in envelope))
+            admitted = []
+            for q in proposed:
+                name = f"{family}_R{q}"
+                if name in raw and q not in rows:
+                    continue
+                wire = tessera_served_wire_recipe(family, q, structure=context.structure, refuse_unattested=False)
+                if wire.to_config() != evidence["served_recipe"]:
+                    continue
+                unit_scope = unit_allowability_scope(name, unit, stat, context, rung_allowability,
+                                                     m=allowability_m, tensor_parallel=tp)
+                admission = _route_admission(name, runtime, serving_context=context, allowability_scope=unit_scope,
+                    allowability=(rung_allowability or {}).get(family), require_allowability=not profile.emulation_only)
+                if admission.admits(mode) and _tp_legal(
+                    family, q, shape, tp_degree=tp, parallel_kind=parallel, require_attested_world=mode == MENU_ATTESTED,
+                    unit=unit, structure=context.structure, tp_facts=tp_facts,
+                )[0]:
+                    admitted.append(q)
+            fit = fit_scope(scope, rows, anchor_contexts=dict.fromkeys(rows, evidence),
+                admitted_rungs=admitted, ucb_z=ucb_z, max_loo_abs_log2_error=max_loo_abs_log2_error)
+            for name in fit.names(unit, scope):
+                unit_prices.setdefault(name, {})[scope] = fit.resolve(unit, name, scope)
+        prices[unit] = unit_prices
+    return _AllocationQualityResolver(prices, ucb_z, compose_tuples)
+
+
+def allocation_menu(fmt_names, priced_formats, *, context_by_unit, quality_resolver=None) -> AllocationMenu:
+    """Expand the menu token from priced columns or the union of the scoped menus."""
     from .tessera_menu import (
         expand_menu_tokens_report,
         menu_mode,
@@ -484,6 +587,25 @@ def allocation_menu(fmt_names, priced_formats, *, context_by_unit) -> Allocation
     )
 
     tessera_context_by_unit = context_by_unit
+    if quality_resolver is not None:
+        from collections import defaultdict
+
+        from .pact_quality_types import QualityPrice
+        from .tessera_formats import get_tessera_family, parse_tessera_format_name
+
+        priced_formats = sorted({fmt for unit in context_by_unit or ()
+                                 for fmt in quality_resolver.names(unit)
+                                 if isinstance(quality_resolver.resolve(unit, fmt), QualityPrice)})
+        by_family = defaultdict(list)
+        for fmt in priced_formats:
+            by_family[get_tessera_family(fmt).name].append(fmt)
+        expanded = []
+        for name in fmt_names:
+            if name.startswith("TESSERA_") and parse_tessera_format_name(name) is None:
+                expanded.extend(by_family[get_tessera_family(name).name])
+            else:
+                expanded.append(name)
+        fmt_names = expanded
     priced_tessera = [
         n for n in priced_formats
         if isinstance(n, str) and n.startswith("TESSERA_")
