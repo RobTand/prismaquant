@@ -1,5 +1,8 @@
 # PACT exact search on dl380g10
 
+The first measurements use the native backend before independent proof became a publication requirement.
+The reviewed measurements include native replay and the independent Python proof. [Reviewed publication timings](#reviewed-publication-timings)
+
 The Rust solver completed the Qwen3-0.6B tight-RAM, fast-prefill search under its original limits.
 The M512 CUDA-graph receipt caps wire at 220,200,960 B, rank-0 resident storage at 243,715,533 B, and prefill at 14.493 ms.
 The optimum uses 219,880,164 wire bytes, 243,606,360 resident bytes, and 14,487,080,670 workload ticks. Its loss is 2,882,408,462,369 ticks.
@@ -120,3 +123,50 @@ The historical frontier SHA-256 is `55191882152f918e2536661e83f4c93338f773cc5370
 Three early submit clients encountered an edit to their local launcher after the jobs finished.
 The saved job IDs recovered the exit statuses, event logs, and allocations for `baseline-a`, `check-a`, and `pairs-a`. All three payloads exited 0.
 The final launcher reads the complete collection step before waiting.
+
+## Reviewed publication timings
+
+The reviewed solver uses the same recursive four-dimensional skyline cuts and comparison accounting as Python.
+Native publication repeats the search from pinned inputs and independently proves the optimum, full frontier or infeasibility with Python.
+An optimum witness supplies the Python incumbent. All three solves use the original limits.
+The adapter hashes and executes a sealed Linux descriptor. The receipt records the digest of those bytes.
+
+These measurements use `367beee0e78e544041fdb5bae0b3a92504165404` on dl380g10.
+The executable SHA-256 is `7fb89864eb05fbedbc42c2392be8e69674d85f73f08bcad2e9ae8508f0345832`.
+Each row is one publication. Elapsed time also includes loading the pinned inputs, binding prices, and encoding and checking the frontier.
+The comparison job matched every point against the original Python receipts with zero discrepancies.
+The historical fixture retained all point bytes. The four new provenance fields change its native document digest.
+
+| Case | Native search s | Native replay s | Independent Python proof s | Publication elapsed s | Native checks | Peak states |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen v1, wire and 6.8286 ms | 1.761 | 1.446 | 16.581 | 25.977 | 0 | 7,032 |
+| Qwen v1, wire, RAM and 14.493 ms | 7.078 | 6.230 | 85.170 | 104.262 | 6,442,563 | 18,711 |
+| Qwen v1, tight RAM and 12.5 ms | 1.012 | 1.175 | 6.447 | 16.170 | 0 | 558 |
+| Qwen v1, tight RAM and 14.5 ms | 15.325 | 18.038 | 55.781 | 94.718 | 0 | 45,116 |
+| Qwen v2, strict RAM and 12.5 ms | 3.595 | 3.915 | 5.808 | 19.202 | 0 | 12,169 |
+| Qwen v2, strict RAM and 14.5 ms | 8.281 | 7.742 | 24.634 | 46.545 | 0 | 23,165 |
+| Synthetic MoE, 45 layers | 0.064 | 0.066 | 0.615 | 2.857 | 461 | 7 |
+| Synthetic MoE, 80 layers | 0.212 | 0.199 | 2.394 | 5.866 | 3,144 | 17 |
+| Historical frontier, one block | 0.01234 | 0.00914 | 0.00050 | 1.959 | 0 | 2 |
+
+Both backends spent one comparison on the two-row four-dimensional regression and returned the first assignment.
+The differential driver compares status and all points at the supplied budgets. It also compares exact frontier dominance counts.
+Each of the 96 seeds includes a frontier solve with a small dominance budget.
+The final source also checks the transition budget remaining after tuple and coverage work before it allocates a dynamic folding table.
+
+| Receipt directory under `/mnt/shared/flux-jobs/` | Flux job | Evidence |
+|---|---|---|
+| `pact-5609-review-red` | `f626Synowxs` | Four Rust regressions and five Python cases failed against the original implementation |
+| `pact-5609-review-native` | `f62736T9RPd` | Rust release tests, structured refusals and Clippy passed after the native fixes |
+| `pact-5609-review-green` | `f628Uzbi6uV` | Native build passed. Portable CPython lacked `os.memfd_create` |
+| `pact-5609-review-bench` | `f629B4A2Vm1` | The same missing Python binding stopped the first benchmark attempt |
+| `pact-5609-review-parity` | `f629gQjPiPH` | The fleet libc memfd wrapper passed the wire and same-budget differential suites |
+| `pact-5609-review-graph` | `f628XXgGrRd` | Graph impact found a test-to-test import and a duplicate validation helper |
+| `pact-5609-proof-graph` | `f62AFABKZVR` | Corrected BUILD files and graph impact passed |
+| `pact-5609-proof-bench` | `f629o4gLkPq` | Reviewed measurements in this table |
+| `pact-5609-proof-comparison` | `f62BKo15hoM` | All nine point comparisons and Netdata series |
+| `pact-5609-budget-proof` | `f62CG6PU3HZ` | Remaining transition budget, zero-edge tables, sealed binary identity and same-budget differential |
+| `pact-5609-reviewed-head` | See `jobid` | Pushed revision, release tests, Clippy, protocol, published CLI replay and differential |
+| `pact-5609-reviewed-graph` | See `jobid` | Generated Bazel files and graph impact on the pushed revision |
+| `pact-5609-reviewed-bench` | See `jobid` | All nine publications on the pushed revision with its release binary |
+| `pact-5609-reviewed-comparison` | See `jobid` | Pushed-revision point comparison and Netdata |

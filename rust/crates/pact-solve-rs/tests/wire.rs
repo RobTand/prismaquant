@@ -62,7 +62,12 @@ fn fold_checks_dimensions_before_spending_a_transition() {
         assert_eq!(doc["status"], "search_limit");
         assert_eq!(doc["points"], json!([]));
         assert_eq!(doc["counters"]["transitions"], 0);
-        assert!(doc["first_refusal"].as_str().unwrap().contains("folding table"));
+        assert!(
+            doc["first_refusal"]
+                .as_str()
+                .unwrap()
+                .contains("folding table")
+        );
     }
 }
 

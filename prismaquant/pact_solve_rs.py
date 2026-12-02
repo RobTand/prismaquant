@@ -105,7 +105,7 @@ def solve(problem, goal, limits, baseline, reprice):
         assignment = tuple(sorted(pair for m, i in zip(menus, choices) for pair in m[i].assignment))
         total = reprice(problem.plan, assignment)
         expected = dict(choices=choices, vector=total.vector, phases=total.phase_ticks,
-                                 peaks=total.scratch_peak + total.activation_peak, identities=sorted(position[k] for k in total.identities))
+                        peaks=total.scratch_peak + total.activation_peak, identities=sorted(position[k] for k in total.identities))
         _response.require(DIRECT_ASCII_STRICT.encoded(p) == DIRECT_ASCII_STRICT.encoded(expected) and problem.caps.admits(total),
                           "signed prices or original caps")
         _response.require(not verified or verified[-1][1].vector < total.vector, "frontier order")

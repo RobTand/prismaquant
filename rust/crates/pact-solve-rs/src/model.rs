@@ -463,8 +463,7 @@ fn reserve_fold_table(
     let cells = exits
         .checked_mul(width)
         .and_then(|pairs| pairs.checked_mul(phases));
-    let Some(n) = cells.filter(|&n| n <= *remaining && n <= transition_room)
-    else {
+    let Some(n) = cells.filter(|&n| n <= *remaining && n <= transition_room) else {
         return Err(Refusal::Limit(format!(
             "folding table exceeds max_transitions or {MAX_FOLD_CELLS} cells at block {depth}"
         ))
@@ -571,7 +570,11 @@ impl<'a> Fold<'a> {
         }
         let mut fold_room = MAX_FOLD_CELLS;
         // Fixed-only plans evaluate stock prices without spending a search transition.
-        let transition_room = if n == 0 { MAX_FOLD_CELLS } else { budget.remaining - budget.stats.coverage_transitions };
+        let transition_room = if n == 0 {
+            MAX_FOLD_CELLS
+        } else {
+            budget.remaining - budget.stats.coverage_transitions
+        };
         let mut edge_work = Vec::new();
         let mut edge_ceiling = Vec::new();
         for i in 0..=n {

@@ -549,10 +549,13 @@ def _published_point(point, binding, fixed_launches):
 
 
 def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
-                    caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(), backend="python"):
+                    caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
+                    backend="python") -> tuple[dict, _Binding | None, SolveResult]:
     """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
     if objective not in ("decode_ms", "prefill_ms", "workload_ms") or goal not in ("optimum", "frontier"):
         raise ValueError(f"unsupported PACT objective or goal: {objective}/{goal}")
+    if backend not in ("python", "rust"):
+        raise ValueError(f"unknown PACT solver backend {backend!r}")
     prices = load_commingling_penalties(receipt.path, expected_sha256=receipt.sha256, expected_scope=expected_scope)
     if mode is not None and mode != prices.scope.execution_mode:
         raise ValueError(f"unattested execution mode {mode!r}")
