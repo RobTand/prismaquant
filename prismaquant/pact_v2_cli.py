@@ -72,9 +72,10 @@ class PactV2Sweep:
         pins = {key: PinnedFile(getattr(args, key), getattr(args, key + "_sha256")) for key in _FILE_FLAGS}
         caps = WorkloadCaps(args.pact_wire_cap_bytes, args.pact_resident_cap_bytes,
                             args.pact_placement_cap_bytes, args.pact_latency_cap_ms)
-        limits = Limits(max_states=args.pact_max_states, max_transitions=args.pact_max_transitions)
-        if min(limits.max_states, limits.max_transitions) < 1:
-            raise ValueError("--pact-max-states and --pact-max-transitions require positive integers")
+        limits = Limits(max_states=args.pact_max_states, max_transitions=args.pact_max_transitions,
+                        max_dominance_checks=args.pact_max_dominance_checks)
+        if min(limits.max_states, limits.max_transitions, limits.max_dominance_checks) < 1:
+            raise ValueError("PACT search limits require positive integers")
         return cls(**pins, caps=caps, objective=args.pact_objective, goal=args.pact_goal,
                    mode=args.pact_execution_mode, limits=limits)
 
@@ -153,6 +154,7 @@ def build_parser(*, replay: bool) -> argparse.ArgumentParser:
     parser.add_argument("--pact-execution-mode", choices=("eager", "cuda_graph"))
     parser.add_argument("--pact-max-states", type=int, default=Limits.max_states)
     parser.add_argument("--pact-max-transitions", type=int, default=Limits.max_transitions)
+    parser.add_argument("--pact-max-dominance-checks", type=int, default=Limits.max_dominance_checks)
     return parser
 
 

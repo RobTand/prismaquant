@@ -196,6 +196,43 @@ def test_only_the_next_resolved_reader_keeps_a_phase_exit_live():
     assert actual.points[0].totals.phase_ticks == (1, -2)
 
 
+def test_3d_frontier_keeps_all_pre_w1_counters_across_blocks():
+    blocks = [[option(name, fmt, loss=loss, wire=wire, ticks=(time,)) for fmt, loss, wire, time in
+               (("A", 0, 2, 2), ("B", 1, 0, 3), ("C", 1, 1, 0), ("D", 3, 2, 2))] for name in "ab"]
+    bound = replace(plan(*blocks), tuple_extensions=7)
+    result = solve(bound, goal="frontier", limits=Limits(max_dominance_checks=1))
+    assert result.complete and [(p.totals.vector, p.assignment) for p in result.points] == oracle(bound, WIDE)
+    assert (result.tuple_extensions, result.coverage_transitions, result.transitions, result.peak_states,
+            result.pruned_by_bound, result.dominance_checks) == (7, 0, 16, 6, 0, 0)
+
+
+def test_only_optimum_indexes_shared_families_once_at_last_use(monkeypatch):
+    from prismaquant.pact_exact_v2 import _Bounds
+    families = [("family", None, str(i)) for i in range(100)]
+    menus = [[option(f"b{i:02}", "A", needs=families[max(0, i-1):i+1])] for i in range(100)]
+    bound = plan(*menus, prices=dict.fromkeys(families, (1, (2,))), checkpoint={frozenset(families): (0,)})
+    expected = tuple(menu[0].assignment[0] for menu in menus)
+    built = []
+    make_index = _Bounds.first_use_suffix.func
+
+    def record_index(bounds):
+        index = make_index(bounds)
+        built.append(index)
+        return index
+
+    monkeypatch.setattr(_Bounds.first_use_suffix, "func", record_index)
+    for goal in ("frontier", "optimum"):
+        if goal == "frontier":
+            assert solve(bound, goal=goal, limits=Limits(max_transitions=1)).status == "search_limit"
+        winner, = solve(bound, goal=goal).points
+        assert (winner.assignment, winner.totals.vector) == (expected, (0, 100, 0, 200, 200))
+        if goal == "frontier":
+            assert built == []
+    (last_use, suffix), = built
+    assert last_use == {family: min(i+1, 99) for i, family in enumerate(families)}
+    assert suffix == [(n, 2*n) for n in (100, *range(100, 1, -1), 0)]
+
+
 def test_resident_skyline_refuses_at_the_global_comparison_limit():
     rows = [option("x", str(i), resident=(i, 15 - i, i, 15 - i)) for i in range(16)]
     bound = plan(rows, resident=(0, 0, 0, 0))
@@ -541,6 +578,88 @@ def test_joint_cap_repair_and_rational_bounds_keep_the_canonical_optimum(storage
     assert winner.totals.loss == 10 and caps.admits(price_assignment(bound, winner.assignment))
     control = solve(bound, caps, limits=Limits(use_lagrangian=False, max_transitions=result.transitions))
     assert control.status == "search_limit" and control.points == ()
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_four_axes_with_signed_suffix_prices_match_cartesian_product(seed):
+    rng = random.Random(5574 + seed)
+    shared = ("backing", 0, "shared")
+    classes = (("kernel", "a"), ("kernel", "b"))
+    menus = [[option(name, str(k), loss=rng.randrange(3), wire=rng.randrange(-3, 9),
+                     ticks=(rng.randrange(-4, 6),), resident=(rng.randrange(-2, 8),),
+                     needs=[A] if k == 0 else [B, shared], entry=(classes[k % 2],))
+              for k in range(3)] for name in "zdmac"]
+    edges = [EdgeFactor(0, str(i), i, i + 1,
+                        {pair: rng.randrange(-5, 6) for pair in itertools.product(classes, repeat=2)})
+             for i in range(len(menus) - 1)]
+    edges.append(EdgeFactor(0, "end", 4, "stock", {(c, ("stock", "stock")): t
+                                                   for c, t in zip(classes, (-5, 7))}, multiplicity=3))
+    bound = plan(*menus, edges=edges, resident=(4,), prices={A: (2, (1,)), B: (7, (3,)), shared: (11, (13,))},
+                 checkpoint={frozenset({A}): (-8,), frozenset({B}): (4,), frozenset({A, B}): (12,)})
+    loose = Caps(200, (200,), (200,), 200)
+    witness = price_assignment(bound, tuple(sorted(m[1].assignment[0] for m in menus)))
+    tight = Caps(max(0, witness.wire), None, witness.placement_by_rank, witness.workload_ticks)
+    for caps in (tight, replace(tight, wire=loose.wire), replace(tight, latency=loose.latency), loose):
+        assert compare(bound, caps)
+
+
+@pytest.mark.parametrize("charge", ["shared_wire", "shared_resident", "checkpoint", "edge", "placement"])
+def test_terminal_charge_keeps_the_only_cheap_feasible_prefix(charge):
+    # The first option saves one loss tick but spends four units of the tested resource.
+    shared = ("backing", 0, "shared")
+    priced = charge.startswith("shared")
+    size = charge in ("shared_resident", "placement")
+    timed = charge in ("checkpoint", "edge")
+    prefix = [option("a", "A", wire=4 if charge == "shared_wire" else 0,
+                     resident=(4 if size else 0,), ticks=(4 if timed else 0,)), option("a", "B", loss=1)]
+    later = [option("b", "A", needs=[shared] if priced else [])]
+    cheap = option("c", "A", needs=[shared] if priced else [A], entry=(("op", "a"),),
+                   scratch=(6 if charge == "placement" else 0,))
+    other = option("c", "B", loss=20, entry=(("op", "b"),))
+    bound = plan(prefix, later, [cheap, other],
+                 prices={A: (0, (0,)), shared: (6 if charge == "shared_wire" else 0, (6 if size and priced else 0,))},
+                 checkpoint={EMPTY: (-2,), frozenset({A}): (4 if charge == "checkpoint" else -2,)})
+    if charge == "edge":
+        close = EdgeFactor(0, "exit", 2, "end", {(("op", "a"), ("stock", "end")): 2,
+                                                 (("op", "b"), ("stock", "end")): -1}, multiplicity=2)
+        bound = replace(bound, edges=(*bound.edges, close))
+    caps = Caps(6 if charge == "shared_wire" else 100, (6,) if charge == "shared_resident" else None,
+                (6,) if charge == "placement" else None, 4 if charge == "checkpoint" else 2 if charge == "edge" else 100)
+    assert compare(bound, caps)[0][1] == (("a", "B"), ("b", "A"), ("c", "A"))
+
+
+def test_four_dimensional_antichain_and_duplicate_ties_fit_a_subquadratic_budget():
+    n = 256
+    rng = random.Random(5574)
+    choices = [option("x", f"B{i:03}", loss=i, wire=n-i, ticks=(rng.randrange(n),),
+                      resident=(rng.randrange(n),)) for i in range(n)]
+    # Each loss buys strictly less wire. The A witness wins every identical price tuple.
+    bound = plan(choices + [replace(o, assignment=(("x", "A" + o.assignment[0][1][1:]),)) for o in choices])
+    expected = oracle(bound, WIDE)
+    assert len(expected) == n
+    result = solve(bound, goal="frontier", limits=Limits(max_dominance_checks=2*n*n.bit_length()))
+    assert result.complete and [(p.totals.vector, p.assignment) for p in result.points] == expected
+    for cap in (1, result.dominance_checks - 1):
+        limited = solve(bound, goal="frontier", limits=Limits(max_dominance_checks=cap))
+        assert (limited.status, limited.points, limited.dominance_checks) == ("search_limit", (), cap)
+
+
+def test_full_horizon_repair_prices_56_swaps_before_search():
+    from prismaquant.pact_exact_v2 import _Bounds, _Fold
+    names = [f"b{i:03}" for i in range(112)]
+    menus = [[option(name, "A", resident=(2,)), option(name, "B", ticks=(2,), loss=1),
+              option(name, "C", loss=1000)] for name in names]
+    bound = plan(*menus)
+    caps = Caps(0, (112,), None, 112)
+    expected = tuple((name, "A" if i < 56 else "B") for i, name in enumerate(names))
+    assert caps.admits(price_assignment(bound, expected))
+    bounds = _Bounds(_Fold(bound, {EMPTY}), caps, True)
+    assert bounds.incumbent(None) == 56
+    result = solve(bound, caps, limits=Limits(max_dominance_checks=8000))
+    winner, = result.points
+    assert (winner.assignment, winner.totals.loss) == (expected, 56)
+    control = solve(bound, caps, limits=Limits(use_lagrangian=False, max_transitions=result.transitions))
+    assert control.status == "search_limit" and "max_transitions" in control.first_refusal
 
 
 def test_twenty_glm53_blocks_match_a_separate_wire_indexed_reference():

@@ -25272,16 +25272,25 @@ Include phase prices and the latency cap in the same column with the workload we
 `solve_pact_v2` shifts each additive factor by its reachable minimum.
 A bucket keeps a phase's exit class only at a boundary where a resolved edge reads it.
 A pooled zero decision covers all reachable pairs on its edge.
-Optimum search adjusts one rational multiplier at a time for wire, workload ticks and capped resident bytes per rank.
-A placement cap also bounds the resident bytes on that rank.
-Each multiplier selects a complete assignment. The solver tries single-block changes to reduce excess or improve feasible loss.
-It checks each incumbent against the original signed prices and all caps.
-Up to ten multiplier vectors supply exact integer suffix bounds. Equal-loss prefixes remain eligible for canonical selection.
+Optimum search prices wire, workload ticks, and capped resident bytes per rank. Placement caps also constrain resident bytes.
+For two or three active resource axes, it refines their rational prices jointly on the continuous menu relaxation.
+Single-axis minima, a normalized resource sum, and the dual prices supply candidate assignments.
+Each candidate can take up to twice the block count in single-block changes to meet the caps or reduce loss.
+The solver accepts an incumbent only after it checks the assignment against the original signed prices and every cap.
+Up to ten price vectors supply exact integer suffix bounds. Equal-loss prefixes remain eligible for canonical selection.
+
+Only optimum search can omit a resource from a prefix dominance test when every continuation fits its cap.
+The upper bound includes block prices, signed edge and checkpoint deltas, and unpaid shared identities through their last possible use.
+Placement bounds also include the peak charges. The full prices still determine canonical order.
 Frontier search filters all terminal buckets together. Equal published vectors use logical member names in lexical order.
 
 The results distinguish a complete solution, infeasibility, missing coverage and a search limit. A limit returns no points.
 The default limits allow 100,000 retained states and 8,000,000 transitions across menu construction, family-set coverage and search.
-A separate limit allows 8,000,000 pair comparisons across all generic skyline scans, including the terminal scan.
+With uniform peaks and two varying resources, a Fenwick sweep checks dominance in three dimensions, including loss.
+With three varying resources, the solver divides canonical order and uses a Fenwick sweep across each cut.
+This exact four-dimensional skyline takes O(N log² N) work for N rows.
+The dominance budget counts each four-dimensional prefix query and each pair in a generic skyline scan, including terminal scans.
+Lower-dimensional sweeps retain the zero comparison count of the original three-dimensional Fenwick path for byte-identical replay.
 
 `prismaquant/pact_v2_binder.py` joins scoped quality prices and expanded fused tuples to a commingling receipt.
 The physical schedule declares its ordered blocks, shared-input sites, per-phase edges, byte scope and placement rule.
@@ -25325,6 +25334,7 @@ Each path requires its matching `-sha256` argument.
 `--pact-latency-cap-ms` accepts exact decimal or fractional milliseconds. Decimal caps have adjusted exponents from -18 to 18.
 `--pact-wire-cap-bytes` uses the schedule's declared byte scope. Optional resident and placement caps take comma-separated bytes in rank order.
 The default goal, `optimum`, returns the minimum-loss point within the caps. `--pact-goal frontier` returns all nondominated points.
+`--pact-max-dominance-checks` accepts a positive integer and defaults to 8,000,000. Replay uses the original solve limits.
 
 The command writes the binder's canonical v2 JSON atomically.
 A complete search writes one `prismaquant.pact_v2_assignment.v1` research sidecar per point. Each filename contains the digest of its sidecar bytes.
