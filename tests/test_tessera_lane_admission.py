@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -596,9 +597,7 @@ def test_an_unknown_cell_vocabulary_is_refused_not_guessed():
 
 
 def test_route_admission_refuses_a_drifted_a_side(tmp_path, monkeypatch, packaged_contract):
-    """The seam, not just the helper: a packaged table whose cells execute a
-    different A side than the producer prices makes ``route_admission`` raise.
-    """
+    """Refuse legacy lookup and check pricing if the caller requests the drifted scope."""
     from prismaquant import tessera_menu as tm
 
     contract = packaged_contract
@@ -606,13 +605,15 @@ def test_route_admission_refuses_a_drifted_a_side(tmp_path, monkeypatch, package
         if cell["family"] == "TESSERA_E2M1_K2":
             cell["activation_contract"] = "fp8_per_token_dynamic"
     path = _write(tmp_path, contract, "a_side_drift.json")
-    table, formats = _load(path)
     install_metadata(monkeypatch, contract, pinned=False)
     # All metadata must come from this fixture's bytes, including the TP
     # ceiling. Otherwise digest consistency refuses before the A-side check.
     monkeypatch.setattr(tr, "tessera_serving_contract_path", lambda: path)
+    scope = _serving_context(contract)
+    name = "TESSERA_E2M1_K2_R896"
+    assert not tm.route_admission(name, serving_context=scope).attested
     with pytest.raises(tm.TesseraMenuError, match="not what the attesting cells execute"):
-        tm.route_admission("TESSERA_E2M1_K2_R896", serving_context=_serving_context(contract))
+        tm.route_admission(name, serving_context=replace(scope, activation_contract="fp8_per_token_dynamic"))
 
 
 def test_the_tessera_lane_is_declared_and_advisory():
