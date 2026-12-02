@@ -1,5 +1,6 @@
 import json
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -126,6 +127,24 @@ def test_v3_accepts_legacy_static_probes(payload):
         table=_contract(payload).activation_quantizers)
     assert stamp["op"] == "torch.ops._C.scaled_fp4_quant"
     assert stamp["elements"] == 176
+
+
+def test_v3_rejects_static_probes_on_a_platform_without_static_cells(payload):
+    entries = payload["activation_quantizers"]["platforms"]
+    record = deepcopy(entries[PLATFORM][0])
+    del record["generated"]["compute_capability"]
+    record["generated"]["gcn_arch"] = "gfx1151"
+    entries["gfx1151"] = [record]
+    with pytest.raises(runtime.TesseraContractError, match="gfx1151.*no cell.*executes"):
+        _contract(payload)
+
+
+@pytest.mark.parametrize("scope", [{}, {"kernel_build": ""}])
+def test_row_terms_requires_the_executing_kernel_build(payload, scope):
+    with pytest.raises(runtime.TesseraContractError, match="requires.*kernel_build"):
+        runtime.require_activation_quantizer_attested(
+            FP8, platform=PLATFORM, executing_image=IMAGE,
+            table=_contract(payload).activation_quantizers, **scope)
 
 
 def test_v2_refuses_static_probes_under_a_two_term_label(payload):
@@ -310,6 +329,20 @@ def test_new_cell_id_and_platform_operator_must_agree_with_scope(payload):
     payload["lane_eligibility"]["platforms"][PLATFORM]["activation_contracts"][FAMILY].pop()
     with pytest.raises(lane.LaneEligibilityError, match="outside the platform"):
         _lanes(payload)
+
+
+def test_scope_id_and_kernel_key_use_publisher_mode_order(payload):
+    legacy, _, _ = _scoped_cells(payload)
+    legacy["id"] += "_runtime_b2d7905353cafd254b89d4a663236ddfcc9c6b8e86a6806196564f3de8767aab"
+    legacy["runtime"]["execution_modes"] = ["eager", "compiled"]
+    canonical = _lanes(payload).cells[0]
+    legacy["runtime"]["execution_modes"].reverse()
+    reversed_modes = _lanes(payload).cells[0]
+    assert reversed_modes.id == canonical.id == legacy["id"]
+    assert lane.cell_kernel_key(reversed_modes) == lane.cell_kernel_key(canonical)
+    assert reversed_modes.execution_modes == ("eager", "compiled")
+    manual = replace(canonical, execution_modes=("compiled", "eager"))
+    assert lane.cell_kernel_key(manual) == lane.cell_kernel_key(canonical)
 
 
 def test_compiled_is_an_execution_mode_and_invalid_as_a_graph_mode(payload):

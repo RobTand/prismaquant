@@ -28333,11 +28333,12 @@ unquantized identity. A stock override records the stock quant method
 and qualified runtime. It can declare a library.
 
 The v3 activation attestation keeps the v2 static group probes and adds
-`row_terms_v1` probes for dynamic NVFP4 and unfloored E4M3FN. The reader
-selects the probe record by platform, activation ID, and executing image
-digest. Each record identifies its CUDA or ROCm backend. If the caller
-supplies a kernel build, the build must match. The CPU verifier checks
-both terms, including the stored scales and signed zeros.
+`row_terms_v1` probes for dynamic NVFP4 and unfloored E4M3FN. Static v3
+probes require a cell that executes the operator on that platform. The
+reader selects row-term probes by platform, activation ID, executing
+image digest, and kernel build. Each record identifies its CUDA or ROCm
+backend. The CPU verifier checks both terms, including the stored scales
+and signed zeros.
 These probes attest activation bytes. Serving qualification and the exact
 Tessera pin remain independent gates.
 

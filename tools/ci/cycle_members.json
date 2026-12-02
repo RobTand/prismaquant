@@ -3027,6 +3027,7 @@
     "//tests:test_tensor_digest_retention_2638_lib",
     "//tests:test_tessera_amd_serving_profiles_lib",
     "//tests:test_tessera_campaign_namespace_1986_lib",
+    "//tests:test_tessera_candidate_context_lib",
     "//tests:test_tessera_cell_kernel_keys_lib",
     "//tests:test_tessera_compiled_allocation_lib",
     "//tests:test_tessera_contract_v11_lib",

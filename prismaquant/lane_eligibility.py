@@ -306,7 +306,7 @@ LANE_ELIGIBILITY_SCHEMAS = frozenset({
 #: The residency vocabulary in Tessera's v4 flag grammar. Each format row
 #: publishes the subset its route supports; no cell can widen that subset.
 TESSERA_RESIDENCY_MODES = frozenset({"resident", "streamed"})
-TESSERA_EXECUTION_MODES = frozenset({"eager", "compiled"})
+TESSERA_EXECUTION_MODES = ("eager", "compiled")
 TESSERA_GRAPH_MODES = ("none", "full_replay")
 _FAMILY_ACTIVATIONS = {
     "TESSERA_E2M1_K2": ("e2m1_group16_ue4m3_static", "e2m1_group16_ue4m3_dynamic_t2"),
@@ -597,11 +597,11 @@ class ServingContext:
             values.pop("graph_mode")
         return values
 
-    def key(self) -> tuple[str, ...]:
+    def key(self) -> tuple[tuple[str, str], ...]:
         values = self.as_dict()
         if self.kernel_build is not None:
             values.pop("runtime_image")
-        return tuple(values.values())
+        return tuple(values.items())
 
 
 #: The default of every serving-code check: read the tracked pin's digest
@@ -677,8 +677,8 @@ def cell_matches_serving_context(
         and ((cell_kernel_build(cell) == context.kernel_build)
              if context.kernel_build is not None else cell.runtime_image == context.runtime_image)
         and context.execution_mode in cell.execution_modes
-        and _cell_matches_activation(cell, context.activation_contract)
-        and context.graph_mode == getattr(cell, "graph_mode", "none")
+        and cell_matches_activation_scope(
+            cell, activation_contract=context.activation_contract, graph_mode=context.graph_mode)
         and cell_serving_code_admits(cell, serving_source_sha256)[0]
     )
 
@@ -2921,7 +2921,7 @@ def resolve_unit_route(
         and cell.family == facts.payload_family
         and cell.structure == facts.structure
         and (not is_v4 or residency in cell.residency_modes)
-        and (is_scoped or _cell_matches_activation(cell, activation_contract))
+        and (is_scoped or cell_matches_activation_scope(cell, activation_contract=activation_contract))
         and (not is_scoped or cell_matches_serving_context(
             cell, serving_context, serving_source_sha256=None))
         and cell.covers_rung(facts)
@@ -3124,7 +3124,8 @@ def native_rung_cells(
         and cell.native
         and (ignore_evidence or cell_evidence_admits(cell)[0])
         and (ignore_evidence or cell_lane_admits(cell, int(rate_q256), population.lanes)[0])
-        and (not scoped or cell_matches_serving_context(cell, serving_context))
+        and (cell_matches_serving_context(cell, serving_context)
+             if scoped else cell_matches_activation_scope(cell))
     )
     if scoped and {cell.regime for cell in matched} != set(population.regimes):
         return ()
@@ -3737,11 +3738,15 @@ def cell_kernel_build(cell: Any) -> str:
     return getattr(cell, "runtime_kernel_build", "") or "legacy:" + cell.id
 
 
-def _cell_matches_activation(cell: Any, requested: str | None) -> bool:
-    activation = getattr(cell, "activation_contract", "")
-    if requested is None:
-        requested = getattr(cell, "legacy_activation_contract", "") or activation
-    return activation == requested
+def cell_matches_activation_scope(
+    cell: Any, *, activation_contract: str | None = None, graph_mode: str = "none",
+) -> bool:
+    """Match the requested activation and graph scope or their legacy defaults."""
+    legacy = (getattr(cell, "legacy_activation_contract", "")
+              or _FAMILY_ACTIVATIONS.get(getattr(cell, "family", ""), ("",))[0])
+    requested = legacy if activation_contract is None else activation_contract
+    return (getattr(cell, "activation_contract", legacy) == requested
+            and getattr(cell, "graph_mode", "none") == graph_mode)
 
 
 def _check_derived_cell_id(cell: EligibilityCell, where: str) -> None:
@@ -3753,7 +3758,8 @@ def _check_derived_cell_id(cell: EligibilityCell, where: str) -> None:
     if cell.graph_mode != "none":
         parts.append(cell.graph_mode)
     expected = "_".join(parts)
-    scope = {"image": cell.runtime_image, "execution_modes": list(cell.execution_modes)}
+    scope = {"image": cell.runtime_image,
+             "execution_modes": list(_canonical_execution_modes(cell.execution_modes))}
     suffix = canonical_json_sha256(scope, where=f"{where}.cells[{cell.id!r}].runtime")
     if cell.id not in (expected, f"{expected}_runtime_{suffix}"):
         raise LaneEligibilityError(f"{where}.cells[{cell.id!r}].id must derive from the cell scope ({expected})")
@@ -3762,13 +3768,18 @@ def _check_derived_cell_id(cell: EligibilityCell, where: str) -> None:
 def cell_kernel_key(cell: Any) -> tuple:
     """Identify a kernel build and its complete execution scope."""
     return (cell_kernel_build(cell), cell.structure, cell.platform, cell.family, cell.regime,
-            cell.residency_modes, cell.execution_modes, getattr(cell, "activation_contract", ""),
+            cell.residency_modes, _canonical_execution_modes(cell.execution_modes),
+            getattr(cell, "activation_contract", ""),
             getattr(cell, "graph_mode", "none"))
 
 
 def cell_key_compatibility(cells) -> dict[str, tuple]:
     """Map historical receipt names to build and module-kind keys."""
     return {cell.id: cell_kernel_key(cell) for cell in cells}
+
+
+def _canonical_execution_modes(modes: Sequence[str]) -> tuple[str, ...]:
+    return tuple(mode for mode in TESSERA_EXECUTION_MODES if mode in modes)
 
 
 def parse_runtime_scope(payload: Any, where: str, *, require_versions: bool = False
@@ -3813,7 +3824,7 @@ def parse_runtime_scope(payload: Any, where: str, *, require_versions: bool = Fa
                 raise LaneEligibilityError(
                     f"{where}.{name} must be the non-empty version string this "
                     f"cell was measured under, got {value!r}")
-    return image, tuple(modes), str(vllm), str(torch_version)
+    return image, _canonical_execution_modes(modes), str(vllm), str(torch_version)
 
 
 #: The code half of a cell's ``runtime`` block (Tessera contract v41), spelled
