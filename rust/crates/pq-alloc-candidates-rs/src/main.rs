@@ -1,4 +1,5 @@
-//! Read one fold request as JSON on stdin and write its result on stdout.
+//! Read one fold request as JSON on stdin and write its result on stdout:
+//! a JSON header line, then native-endian arrays (see `Fold::write`).
 //! Any invalid request exits 2 with the reason on stderr.
 
 use std::io::{BufWriter, Read, Write};
@@ -14,9 +15,9 @@ fn run() -> Result<(), String> {
     drop(text);
     let response = pq_alloc_candidates_rs::fold(&request)?;
     let mut out = BufWriter::new(std::io::stdout().lock());
-    serde_json::to_writer(&mut out, &response)
-        .map_err(|e| format!("cannot write the result: {e}"))?;
-    out.flush()
+    response
+        .write(&mut out)
+        .and_then(|()| out.flush())
         .map_err(|e| format!("cannot write the result: {e}"))
 }
 

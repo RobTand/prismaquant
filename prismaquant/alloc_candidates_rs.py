@@ -20,7 +20,10 @@ def program() -> str | None:
 
 
 def fold(program, menus, pareto, max_pairs, label):
-    """``(frontier, sizes, refused)``; ``refused`` is the guard's two row counts or None."""
+    """``(frontier, sizes, refused)``; ``refused`` is the guard's two row counts or None.
+
+    The reply is a JSON header line and native-endian arrays (``Fold::write``).
+    """
     request = json.dumps({"schema": REQUEST, "pareto": pareto, "max_pairs": max_pairs,
                           "menus": [[[int(b), float(c), str(f)] for b, c, f in menu] for menu in menus]},
                          allow_nan=False, separators=(",", ":"))
@@ -28,9 +31,18 @@ def fold(program, menus, pareto, max_pairs, label):
     if child.returncode:
         raise ValueError(f"{label}: {program} exited {child.returncode}: "
                          f"{child.stderr.decode(errors='replace')[:2000]}")
-    reply = json.loads(child.stdout)
+    header, _, body = child.stdout.partition(b"\n")
+    reply = json.loads(header)
     if reply.get("schema") != RESULT:
         raise ValueError(f"{label}: {program} answered schema {reply.get('schema')!r}")
-    frontier = [(b, c, tuple(menu[i][2] for menu, i in zip(menus, picks, strict=True)))
-                for b, c, picks in reply["frontier"]]
+    rows, width = reply["rows"], len(menus)
+    if reply["members"] != width or len(body) != rows * (16 + 4 * width):
+        raise ValueError(f"{label}: {program} sent {len(body)} body bytes for {rows} x {width}")
+    # Native-endian columns from the same host: bytes, costs, then picks per member.
+    view = memoryview(body)
+    picks = view[16 * rows:].cast("I")
+    names = [[menu[i][2] for i in picks[j * rows:(j + 1) * rows].tolist()]
+             for j, menu in enumerate(menus)]
+    frontier = list(zip(view[:8 * rows].cast("q").tolist(),
+                        view[8 * rows:16 * rows].cast("d").tolist(), zip(*names)))
     return frontier, reply["sizes"], reply["refused"]

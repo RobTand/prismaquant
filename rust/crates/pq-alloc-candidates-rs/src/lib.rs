@@ -11,6 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::io::Write;
 
 pub const REQUEST: &str = "prismaquant.alloc_candidates.fold.request.v1";
 pub const RESULT: &str = "prismaquant.alloc_candidates.fold.result.v1";
@@ -24,18 +25,54 @@ pub struct Request {
     pub menus: Vec<Vec<(i64, f64, String)>>,
 }
 
-/// One frontier row: total bytes, total cost, and the index each member's
-/// chosen row has in that member's input menu.
-pub type Row = (i64, f64, Vec<u32>);
-
-#[derive(Serialize, Debug, PartialEq)]
-pub struct Response {
-    pub schema: &'static str,
-    pub frontier: Vec<Row>,
+/// The fold's result. `picks` is column-major: member `j` chose rows
+/// `picks[j * rows..(j + 1) * rows]`, as indices into that member's menu.
+#[derive(Debug, PartialEq)]
+pub struct Fold {
+    pub members: usize,
     pub sizes: Vec<usize>,
     /// `[frontier rows, reduced member rows]` of the step whose cross product
     /// is larger than `max_pairs`. The caller raises its guard error.
     pub refused: Option<[usize; 2]>,
+    pub bytes: Vec<i64>,
+    pub costs: Vec<f64>,
+    pub picks: Vec<u32>,
+}
+
+#[derive(Serialize)]
+struct Header<'a> {
+    schema: &'static str,
+    sizes: &'a [usize],
+    refused: Option<[usize; 2]>,
+    rows: usize,
+    members: usize,
+}
+
+impl Fold {
+    /// One JSON header line, then the native-endian `bytes`, `costs` and
+    /// `picks` arrays. The reader runs on the same host, so native order is
+    /// its order, and binary floats are exact by construction.
+    pub fn write(&self, out: &mut impl Write) -> std::io::Result<()> {
+        let header = Header {
+            schema: RESULT,
+            sizes: &self.sizes,
+            refused: self.refused,
+            rows: self.bytes.len(),
+            members: self.members,
+        };
+        serde_json::to_writer(&mut *out, &header)?;
+        out.write_all(b"\n")?;
+        for value in &self.bytes {
+            out.write_all(&value.to_ne_bytes())?;
+        }
+        for value in &self.costs {
+            out.write_all(&value.to_ne_bytes())?;
+        }
+        for value in &self.picks {
+            out.write_all(&value.to_ne_bytes())?;
+        }
+        Ok(())
+    }
 }
 
 struct Pair {
@@ -109,7 +146,7 @@ fn check_menu(member: usize, menu: &[(i64, f64, String)]) -> Result<(), String> 
 }
 
 /// Fold the members' menus into the group's frontier.
-pub fn fold(request: &Request) -> Result<Response, String> {
+pub fn fold(request: &Request) -> Result<Fold, String> {
     if request.schema != REQUEST {
         return Err(format!(
             "request schema {:?} is not {REQUEST}",
@@ -136,11 +173,13 @@ pub fn fold(request: &Request) -> Result<Response, String> {
         let rows = reduce_member(menu, &member_ranks, pareto);
         let pairs = bytes.len() as u128 * rows.len() as u128;
         if pairs > u128::from(request.max_pairs) {
-            return Ok(Response {
-                schema: RESULT,
-                frontier: Vec::new(),
+            return Ok(Fold {
+                members: request.menus.len(),
                 sizes,
                 refused: Some([bytes.len(), rows.len()]),
+                bytes: Vec::new(),
+                costs: Vec::new(),
+                picks: Vec::new(),
             });
         }
         let capacity = usize::try_from(pairs).map_err(|_| "pair count overflows usize")?;
@@ -206,20 +245,16 @@ pub fn fold(request: &Request) -> Result<Response, String> {
         sizes.push(bytes.len());
     }
     let width = request.menus.len();
-    let frontier = (0..bytes.len())
-        .map(|i| {
-            (
-                bytes[i],
-                costs[i],
-                picks[i * width..(i + 1) * width].to_vec(),
-            )
-        })
+    let columns = (0..width)
+        .flat_map(|j| picks.iter().skip(j).step_by(width).copied())
         .collect();
-    Ok(Response {
-        schema: RESULT,
-        frontier,
+    Ok(Fold {
+        members: width,
         sizes,
         refused: None,
+        bytes,
+        costs,
+        picks: columns,
     })
 }
 
@@ -230,6 +265,16 @@ mod tests {
     fn menu(rows: &[(i64, f64, &str)]) -> Vec<(i64, f64, String)> {
         rows.iter()
             .map(|&(b, c, f)| (b, c, f.to_string()))
+            .collect()
+    }
+
+    fn rows(fold: &Fold) -> Vec<(i64, f64, Vec<u32>)> {
+        let n = fold.bytes.len();
+        (0..n)
+            .map(|i| {
+                let picks = (0..fold.members).map(|j| fold.picks[j * n + i]).collect();
+                (fold.bytes[i], fold.costs[i], picks)
+            })
             .collect()
     }
 
@@ -247,10 +292,7 @@ mod tests {
         let a = menu(&[(2, 1.0, "b"), (1, 3.0, "a"), (2, 1.0, "c"), (3, 1.0, "d")]);
         let b = menu(&[(1, 0.5, "x"), (1, 0.5, "y")]);
         let out = fold(&request(true, 100, vec![a, b])).unwrap();
-        assert_eq!(
-            out.frontier,
-            vec![(2, 3.5, vec![1, 0]), (3, 1.5, vec![0, 0])]
-        );
+        assert_eq!(rows(&out), vec![(2, 3.5, vec![1, 0]), (3, 1.5, vec![0, 0])]);
         assert_eq!(out.sizes, vec![2, 2]);
         assert_eq!(out.refused, None);
     }
@@ -260,7 +302,7 @@ mod tests {
         let a = menu(&[(1, 1.0, "q"), (1, 1.0, "p")]);
         let b = menu(&[(1, 1.0, "z"), (1, 1.0, "y")]);
         let out = fold(&request(false, 100, vec![a, b])).unwrap();
-        let picks: Vec<Vec<u32>> = out.frontier.into_iter().map(|r| r.2).collect();
+        let picks: Vec<Vec<u32>> = rows(&out).into_iter().map(|r| r.2).collect();
         assert_eq!(picks, vec![vec![1, 1], vec![1, 0], vec![0, 1], vec![0, 0]]);
         assert_eq!(out.sizes, vec![2, 4]);
     }
@@ -271,7 +313,24 @@ mod tests {
         let out = fold(&request(true, 3, vec![a.clone(), a])).unwrap();
         assert_eq!(out.refused, Some([2, 2]));
         assert_eq!(out.sizes, vec![2]);
-        assert!(out.frontier.is_empty());
+        assert!(out.bytes.is_empty());
+    }
+
+    #[test]
+    fn reply_is_a_header_line_then_native_columns() {
+        let a = menu(&[(1, 2.0, "a"), (2, 1.0, "b")]);
+        let out = fold(&request(true, 100, vec![a.clone(), a])).unwrap();
+        let mut wire = Vec::new();
+        out.write(&mut wire).unwrap();
+        let split = wire.iter().position(|&b| b == b'\n').unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&wire[..split]).unwrap();
+        assert_eq!(header["schema"], RESULT);
+        assert_eq!(header["rows"], 3);
+        assert_eq!(header["members"], 2);
+        let body = &wire[split + 1..];
+        assert_eq!(body.len(), 3 * (8 + 8 + 2 * 4));
+        assert_eq!(&body[..8], &2i64.to_ne_bytes());
+        assert_eq!(&body[48..52], &0u32.to_ne_bytes());
     }
 
     #[test]

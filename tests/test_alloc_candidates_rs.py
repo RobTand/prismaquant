@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import struct
 import sys
 
 import pytest
@@ -19,32 +20,36 @@ NATIVE = os.environ.get(ENV)
 
 
 def _fake(tmp_path, reply, code=0):
+    (tmp_path / "reply").write_bytes(reply)
     program = tmp_path / "fake-fold"
     program.write_text(f"#!{sys.executable}\nimport json, sys\n"
-                       "request = json.load(sys.stdin)\n"
-                       f"assert request['schema'] == 'prismaquant.alloc_candidates.fold.request.v1'\n"
-                       f"print({json.dumps(reply)!r}); sys.stderr.write('bad request'); sys.exit({code})\n")
+                       "assert json.load(sys.stdin)['schema'] == 'prismaquant.alloc_candidates.fold.request.v1'\n"
+                       f"sys.stdout.buffer.write(open({str(tmp_path / 'reply')!r}, 'rb').read())\n"
+                       f"sys.stderr.write('bad request'); sys.exit({code})\n")
     program.chmod(0o755)
     return str(program)
 
 
-def _reply(**fields):
-    return {"schema": "prismaquant.alloc_candidates.fold.result.v1", "frontier": [], "sizes": [], "refused": None, **fields}
+def _reply(body=b"", **fields):
+    header = {"schema": "prismaquant.alloc_candidates.fold.result.v1", "sizes": [], "refused": None,
+              "rows": 0, "members": 2, **fields}
+    return json.dumps(header).encode() + b"\n" + body
 
 
 def test_bridge_maps_picks_and_fails_closed(tmp_path, monkeypatch):
     menus = [[(1, 0.5, "a"), (2, 0.25, "b")], [(3, 1.0, "c")]]
     run = lambda reply, code=0: (monkeypatch.setenv(ENV, _fake(tmp_path, reply, code)),
                                  ac._legacy_fused_frontier(menus, True, "g"))[1]
-    assert run(_reply(frontier=[[5, 1.25, [1, 0]]], sizes=[2, 1])) == ([(5, 1.25, ("b", "c"))], [2, 1])
+    row = struct.pack("=qdII", 5, 1.25, 1, 0)
+    assert run(_reply(row, rows=1, sizes=[2, 1])) == ([(5, 1.25, ("b", "c"))], [2, 1])
     with pytest.raises(AssertionError, match=r"would build 6 intermediate options \(2 x 3\)"):
         run(_reply(refused=[2, 3]))
     with pytest.raises(ValueError, match="exited 2: bad request"):
         run(_reply(), code=2)
     with pytest.raises(ValueError, match="answered schema"):
         run(_reply(schema="other"))
-    with pytest.raises(ValueError):
-        run(_reply(frontier=[[5, 1.25, [1]]]))
+    with pytest.raises(ValueError, match="body bytes"):
+        run(_reply(row[:-4], rows=1))
 
 
 def _menu(rng):
