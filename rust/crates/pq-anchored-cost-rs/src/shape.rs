@@ -254,7 +254,7 @@ pub fn dex(aura: &[f64], weight: &[f64]) -> Result<(Vec<f64>, f64, f64), Refusal
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
