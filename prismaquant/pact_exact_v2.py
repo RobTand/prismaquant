@@ -1,7 +1,6 @@
 """Exact PACT selection over a bound physical schedule and integer prices."""
 from __future__ import annotations
 
-from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -326,7 +325,7 @@ class _Index:
             _check_ids(plan, families)
             _require_coverage(families == _families(families), "checkpoint must name only active families")
             self.check_ticks(plan, ticks, "checkpoint")
-        self.edge_min = self.check_edges(plan)
+        self.edge_range = self.check_edges(plan)
         self.check_placement(plan, ranks)
 
     @staticmethod
@@ -339,14 +338,14 @@ class _Index:
     def check_edges(plan):
         n = len(plan.blocks)
         paths = [[] for _ in plan.phase_weights]
-        minima = {}
+        ranges = {}
         _require_coverage(isinstance(plan.edges, tuple), "edges must follow a fixed physical trace")
         for edge in plan.edges:
             p = edge.phase
             _check_integer_price(p, "edge phase", minimum=0)
             _require_coverage(p < len(paths) and _name(edge.edge_id), "invalid edge binding")
             key = p, edge.edge_id
-            _require_coverage(key not in minima, f"duplicate edge {key!r}")
+            _require_coverage(key not in ranges, f"duplicate edge {key!r}")
             _check_integer_price(edge.multiplicity, "edge multiplicity", minimum=1)
             _require_coverage(type(edge.equivalent_zero) is bool, f"invalid edge decision at {key!r}")
             for end in (edge.left, edge.right):
@@ -364,21 +363,22 @@ class _Index:
                          f"tick scale loses a weighted edge at {key!r}")
             if edge.equivalent_zero:
                 _require_coverage(not any(edge.ticks.values()), f"conflicting equivalent_zero at {key!r}")
-                minima[key] = 0
+                ranges[key] = (0, 0)
                 continue
             left = ({o.exit[p] for o in plan.blocks[edge.left]} if type(edge.left) is int
                     else {("stock", edge.left)})
             right = ({o.entry[p] for o in plan.blocks[edge.right]} if type(edge.right) is int
                      else {("stock", edge.right)})
             try:
-                minima[key] = min(edge.ticks[pair] for pair in product(sorted(left), sorted(right))) * edge.multiplicity
+                values = [edge.ticks[pair] * edge.multiplicity for pair in product(sorted(left), sorted(right))]
+                ranges[key] = min(values), max(values)
             except KeyError as exc:
                 raise CoverageError(f"missing directed price at {key!r} for {exc}") from None
         for p, path in enumerate(paths):
             if path or n > 1:
                 _require_coverage([end for end in path if type(end) is int] == list(range(n)),
                          f"missing or unaligned physical schedule in phase {p}")
-        return minima
+        return ranges
 
     @staticmethod
     def check_placement(plan, ranks):
@@ -571,7 +571,7 @@ class _Fold:
         for e in plan.edges:
             if e.equivalent_zero:
                 continue
-            floor = plan._index.edge_min[e.phase, e.edge_id]
+            floor = plan._index.edge_range[e.phase, e.edge_id][0]
             edge_floor[e.phase] += floor
             # Fold ingress at entry. Charge a last-block exit and fixed-only edges at termination.
             depth = e.right if type(e.right) is int else self.n
@@ -848,6 +848,30 @@ class _Bounds:
                    for den, terms, cap, suffix in self.duals)
 
 
+class _PrefixMinimum:
+    """Fenwick tree for inclusive prefix queries on integer coordinates."""
+
+    def __init__(self, coordinates):
+        self.positions = {x: i for i, x in enumerate(sorted(set(coordinates)), 1)}
+        self.tree = [None] * (len(self.positions) + 1)
+
+    def admits(self, x, y):
+        i = self.positions[x]
+        while i:
+            value = self.tree[i]
+            if value is not None and value <= y:
+                return True
+            i -= i & -i
+        return False
+
+    def insert(self, x, y):
+        i = self.positions[x]
+        while i < len(self.tree):
+            if self.tree[i] is None or y < self.tree[i]:
+                self.tree[i] = y
+            i += i & -i
+
+
 def _skyline(rows, budget, depth):
     """Sort strict additive wins first. Equal sums compare canonical digits before erasable peaks."""
     rows.sort(key=lambda row: (row.sums, row.code, row.peaks))
@@ -856,21 +880,12 @@ def _skyline(rows, budget, depth):
     first = rows[0]
     if all(r.sums[3:] == first.sums[3:] and r.peaks == first.peaks for r in rows):
         # For the three additive axes, sweep loss, then query minimum time at wire <= this wire.
-        wires = sorted({r.sums[1] for r in rows})
-        tree = [None] * (len(wires) + 1)
+        tree = _PrefixMinimum(r.sums[1] for r in rows)
         for row in rows:
-            time = row.sums[2]
-            pos = bisect_left(wires, row.sums[1]) + 1
-            i = pos
-            while i and (tree[i] is None or tree[i] > time):
-                i -= i & -i
-            if not i:
+            wire, time = row.sums[1:3]
+            if not tree.admits(wire, time):
                 yield row
-                i = pos
-                while i < len(tree):
-                    if tree[i] is None or tree[i] > time:
-                        tree[i] = time
-                    i += i & -i
+                tree.insert(wire, time)
         return
     kept = []
     for row in rows:
