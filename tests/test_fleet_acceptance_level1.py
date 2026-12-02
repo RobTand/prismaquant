@@ -1,16 +1,14 @@
 """CPU checks for quantum production, staged reads, and cost joins."""
 from __future__ import annotations
 
-import builtins
 import gzip
 import hashlib
-import io
 import json
-import os
 import pickle
 from pathlib import Path
 import shutil
 
+from descriptor_observers import deny_pool_opens
 import pytest
 import torch
 from safetensors.torch import save
@@ -273,19 +271,7 @@ def test_staged_reads_are_bit_identical_with_stage_bytes_counted(
     sources = {Path(e['path']) for e in campaign['parent']['entries']}
     pool_paths = {str(source) for source in sources}
 
-    def guard(original):
-        def opened(path, *args, **kwargs):
-            if isinstance(path, (str, bytes, os.PathLike)):
-                value = os.fsdecode(path)
-                if not os.path.isabs(value) and kwargs.get("dir_fd") is not None:
-                    value = os.path.join(os.readlink(f"/proc/self/fd/{kwargs['dir_fd']}"), value)
-                if os.path.abspath(value) in pool_paths:
-                    raise AssertionError(f"undeclared pool metadata open: {value}")
-            return original(path, *args, **kwargs)
-        return opened
-
-    for module in (builtins, io, os):
-        monkeypatch.setattr(module, "open", guard(module.open))
+    deny_pool_opens(monkeypatch, pool_paths)
     expected = _tensors()
     for source in sorted(sources):
         if source.suffix != '.safetensors':

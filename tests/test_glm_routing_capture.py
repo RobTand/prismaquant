@@ -497,7 +497,7 @@ def original_runtime():
         'container_content_sha256': None,
         'arithmetic': {'matmul_precision': 'highest', 'allow_tf32': False,
                        'allow_bf16_reduced_precision_reduction': True},
-        'material_pipeline': {'decoder': 'safetensors.safe_open', 'framework': 'pt',
+        'material_pipeline': {'decoder': 'prismaquant.mapped_weights.DescriptorShardReader', 'framework': 'pt',
                               'decoder_device': 'cpu', 'cast_owner': 'prismaquant.layer_streaming',
                               'direct_gpu_decode': False, 'target_dtype': 'torch.bfloat16',
                               'tensor_dtypes': {}, 'scale_inv_map': {}},

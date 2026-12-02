@@ -58,6 +58,11 @@ ORIGINAL_RUNTIME_KEYS = frozenset({
 ORIGINAL_RUNTIME_DEPENDENCIES = (
     'mpmath', 'numpy', 'safetensors', 'sympy', 'tessera-quant', 'torch', 'transformers',
 )
+ORIGINAL_MATERIAL_DECODER = 'prismaquant.mapped_weights.DescriptorShardReader'
+_ACCEPTED_ORIGINAL_MATERIAL_DECODERS = frozenset({
+    ORIGINAL_MATERIAL_DECODER,
+    'safetensors.safe_open',  # historical captures recorded before #5489
+})
 ORIGINAL_RESOURCE_KEYS = frozenset({
     'schema', 'cpu_bytes', 'material_bytes', 'source_cache_bytes', 'source_prefetch',
     'copy_bytes', 'gpu_bytes', 'native_bytes', 'serialization_bytes', 'artifact_bytes',
@@ -188,9 +193,11 @@ def _validate_original_source_runtime(value, expected):
     pipeline = _exact(value['material_pipeline'], {'decoder', 'framework', 'decoder_device',
         'cast_owner', 'direct_gpu_decode', 'target_dtype', 'tensor_dtypes', 'scale_inv_map'},
         'original whole-file decoder/cast pipeline')
-    _same({key: pipeline[key] for key in ('decoder', 'framework', 'decoder_device',
+    _require(pipeline['decoder'] in _ACCEPTED_ORIGINAL_MATERIAL_DECODERS,
+             'original whole-file decoder/cast pipeline')
+    _same({key: pipeline[key] for key in ('framework', 'decoder_device',
         'cast_owner', 'direct_gpu_decode')}, {
-        'decoder': 'safetensors.safe_open', 'framework': 'pt', 'decoder_device': 'cpu',
+        'framework': 'pt', 'decoder_device': 'cpu',
         'cast_owner': 'prismaquant.layer_streaming', 'direct_gpu_decode': False,
     }, 'original whole-file decoder/cast pipeline')
     _contract.string(pipeline['target_dtype'], where='actual loader target dtype')
@@ -321,7 +328,7 @@ def original_source_runtime(runner, owner):
             'allow_tf32': bool(torch.backends.cuda.matmul.allow_tf32),
             'allow_bf16_reduced_precision_reduction':
                 bool(torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)},
-        'material_pipeline': {'decoder': 'safetensors.safe_open', 'framework': 'pt',
+        'material_pipeline': {'decoder': ORIGINAL_MATERIAL_DECODER, 'framework': 'pt',
             'decoder_device': 'cpu', 'cast_owner': 'prismaquant.layer_streaming',
             'direct_gpu_decode': False, 'target_dtype': str(runner.context.dtype),
             'tensor_dtypes': {name: str(dtype) for name, dtype in sorted(runner.context.buffer_dtypes.items())},

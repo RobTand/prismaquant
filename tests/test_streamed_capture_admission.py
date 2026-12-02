@@ -238,7 +238,8 @@ def test_projected_source_advice_waits_for_byte_check_and_mapping_release(tmp_pa
         value = original_read(*args, **kwargs)
         storage.append(StorageWeakRef(value.untyped_storage()))
         return value
-    def advise(path, keys, expected):
+    def advise(path, keys, expected, source_authentication):
+        assert source_authentication is None
         assert all(ref.expired() for ref in storage)
         assert str(path) == str(tmp_path/'source.safetensors')
         assert keys == ['expert.weight']

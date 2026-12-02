@@ -20,15 +20,15 @@ def _no_residency_map(monkeypatch):
 def test_freed_read_ahead_leaves_the_committed_reading(tmp_path):
     cache, keys, each = renders(tmp_path, 4, (16, 16))
     identities = {}
-    maps_path = None
+    offsets = {}
 
     def observe(entry):
         def decode(raw, receipt, staged):
-            nonlocal maps_path
-            result = entry.decoder(raw, receipt, staged)
-            descriptor = Path(raw.path)
-            stat = descriptor.stat()
-            maps_path = descriptor.parents[1] / "maps"
+            with os.fdopen(raw.dup_sealed_fd(), "rb") as held:
+                held.seek(7)
+                result = entry.decoder(raw, receipt, staged)
+                offsets[entry.key] = held.tell()
+                stat = os.fstat(held.fileno())
             device = f"{os.major(stat.st_dev):02x}:{os.minor(stat.st_dev):02x}"
             identities[entry.key] = (device, str(stat.st_ino))
             return result
@@ -36,8 +36,7 @@ def test_freed_read_ahead_leaves_the_committed_reading(tmp_path):
         return replace(entry, decoder=decode)
 
     def live_keys():
-        assert maps_path is not None
-        maps = maps_path.read_text().splitlines()
+        maps = Path("/proc/self/maps").read_text().splitlines()
         mapped = {tuple(line.split(maxsplit=5)[3:5]) for line in maps}
         return {key for key, identity in identities.items() if identity in mapped}
 
@@ -49,6 +48,7 @@ def test_freed_read_ahead_leaves_the_committed_reading(tmp_path):
         _quiet(stream)
         # Prevent new mappings and inode reuse in this stream until close.
         with stream.paused():
+            assert offsets == dict.fromkeys(keys, 7)
             assert live_keys() == set(keys)
             assert len(set(identities.values())) == len(keys)
             assert stream.reclaim(each) == each
@@ -78,3 +78,13 @@ def test_sealed_read_ahead_ignores_unrelated_cgroup_allocations(tmp_path, monkey
     monkeypatch.setitem(namespace, "READING_GRAIN", 1)
     monkeypatch.setitem(namespace, "_committed", committed)
     test_freed_read_ahead_leaves_the_committed_reading(tmp_path)
+
+
+def test_private_file_view_rejects_length_past_file_end(tmp_path):
+    from prismaquant.io_buffers import private_file_view
+
+    path = tmp_path / "short.bin"
+    path.write_bytes(b"abcd")
+    with path.open("rb") as handle:
+        with pytest.raises(ValueError, match="exceeds file size"):
+            private_file_view(handle.fileno(), 8)

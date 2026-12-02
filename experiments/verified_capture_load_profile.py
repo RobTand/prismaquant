@@ -144,7 +144,7 @@ def main():
     observer.start()
     results = []
     raw_refs, buffer_io = [], []
-    original_reader = px._VerifiedBufferReader
+    original_reader = px.MemoryViewReader
     class WatchedReader(original_reader):
         def __init__(self, *a, **k):
             super().__init__(*a, **k)
@@ -220,7 +220,7 @@ def main():
                 with ExitStack() as stack:
                     stack.enter_context(patch.object(builtins, 'open', counting(builtins.open)))
                     stack.enter_context(patch.object(io, 'open', counting(io.open)))
-                    stack.enter_context(patch.object(px, '_VerifiedBufferReader', WatchedReader))
+                    stack.enter_context(patch.object(px, 'MemoryViewReader', WatchedReader))
                     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                             torch.profiler.ProfilerActivity.CUDA]) as profiler:
                         cpu_profile.enable()

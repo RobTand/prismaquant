@@ -1,10 +1,8 @@
 """The first text-only config input must use declared metadata delivery."""
-import builtins
-import io
 import json
-import os
 from pathlib import Path
 
+from descriptor_observers import deny_pool_opens
 import pytest
 
 from prismaquant import residency_map, sensitivity_probe, staged_whole_file
@@ -39,19 +37,7 @@ def _activate(tmp_path, monkeypatch, root, *, missing=None):
     files = [root / name for name in _METADATA if name != missing]
     bind(monkeypatch, publish_inputs(tmp_path, files))
 
-    def guard(original):
-        def opened(path, *args, **kwargs):
-            if isinstance(path, (str, bytes, os.PathLike)):
-                name = os.fsdecode(path)
-                if not os.path.isabs(name) and kwargs.get("dir_fd") is not None:
-                    name = os.path.join(os.readlink(f"/proc/self/fd/{kwargs['dir_fd']}"), name)
-                if os.path.abspath(name) in paths:
-                    raise AssertionError(f"undeclared pool metadata open: {name}")
-            return original(path, *args, **kwargs)
-        return opened
-
-    for owner in (builtins, io, os):
-        monkeypatch.setattr(owner, "open", guard(owner.open))
+    deny_pool_opens(monkeypatch, paths)
 
 
 @pytest.mark.parametrize("rewrite", [False, True])

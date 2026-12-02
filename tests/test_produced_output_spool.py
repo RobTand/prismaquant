@@ -4,6 +4,7 @@ import os
 import hashlib
 from pathlib import Path
 import threading
+from descriptor_observers import fixture_path
 import pytest
 import torch
 from prismaquant import io_engine
@@ -214,11 +215,11 @@ def test_unsubmitted_disposal_refuses_foreign_alias_before_any_unlink(tmp_path):
     assert foreign.read_bytes() == b'foreign bytes'
 
 
-def _synced_paths(monkeypatch):
+def _synced_paths(monkeypatch, tmp_path):
     paths = []
     actual = os.fsync
     def fsync(fd):
-        paths.append(os.readlink(f'/proc/self/fd/{fd}'))
+        paths.append(str(fixture_path(fd, tmp_path)))
         return actual(fd)
     monkeypatch.setattr(os, 'fsync', fsync)
     return paths
@@ -227,7 +228,7 @@ def _synced_paths(monkeypatch):
 def test_a_spool_entry_is_written_without_fsync(tmp_path, monkeypatch):
     storage, pub = owner(tmp_path)
     monkeypatch.setattr(pub, 'finalize', lambda *a, **k: None)
-    synced = _synced_paths(monkeypatch)
+    synced = _synced_paths(monkeypatch, tmp_path)
     with storage:
         for batch in range(2):
             storage.write(torch.arange(8, dtype=torch.float32), batch_index=batch, boundary_index=0)
@@ -237,7 +238,7 @@ def test_a_spool_entry_is_written_without_fsync(tmp_path, monkeypatch):
 
 
 def test_an_entry_outside_the_spool_is_still_fsynced(tmp_path, monkeypatch):
-    synced = _synced_paths(monkeypatch)
+    synced = _synced_paths(monkeypatch, tmp_path)
     directory = tmp_path / 'canonical'
     ref = write_exact_activation_cache_entry(directory, 'entry', torch.arange(8),
         identity={'session': 'fixture'}, max_tensor_bytes=64, max_file_bytes=65536)

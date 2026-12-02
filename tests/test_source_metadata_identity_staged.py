@@ -1,11 +1,9 @@
 """Auxiliary source identity hashes use declared staged metadata bytes."""
 from __future__ import annotations
 
-import builtins
 import hashlib
-import io
-import os
 
+from descriptor_observers import deny_pool_opens
 import pytest
 
 from prismaquant import streamed_model_identity as cost_streaming_identity
@@ -31,19 +29,7 @@ def _activate(monkeypatch, root):
     paths = {str(root / name) for name in METADATA}
     bind(monkeypatch, publish_inputs(root.parent, sorted(paths)))
 
-    def guard(original):
-        def opened(path, *args, **kwargs):
-            if isinstance(path, (str, bytes, os.PathLike)):
-                value = os.fsdecode(path)
-                if not os.path.isabs(value) and (fd := kwargs.get("dir_fd")) is not None:
-                    value = os.path.join(os.readlink(f"/proc/self/fd/{fd}"), value)
-                if os.path.abspath(value) in paths:
-                    raise AssertionError(f"undeclared pool metadata open: {value}")
-            return original(path, *args, **kwargs)
-        return opened
-
-    for module in (builtins, io, os):
-        monkeypatch.setattr(module, "open", guard(module.open))
+    deny_pool_opens(monkeypatch, paths)
 
 
 @pytest.mark.parametrize("name", METADATA)

@@ -1,10 +1,9 @@
 """Both real group consumers update the same lease-owner accounting."""
-import builtins
 import hashlib
-import io
 import os
 from pathlib import Path
 
+from descriptor_observers import deny_pool_opens
 import pytest
 import torch
 
@@ -13,18 +12,6 @@ from prismaquant.staged_tier_policy import staged_tier_policy_test_context
 
 
 pytestmark = pytest.mark.usefixtures('native_staged_state')
-
-
-def _guard_open(original, paths):
-    def opened(path, *args, **kwargs):
-        if isinstance(path, (str, bytes, os.PathLike)):
-            value = os.fsdecode(os.fspath(path))
-            if not os.path.isabs(value) and kwargs.get('dir_fd') is not None:
-                value = os.path.join(os.readlink(f"/proc/self/fd/{kwargs['dir_fd']}"), value)
-            if os.path.abspath(value) in paths:
-                raise AssertionError(f"undeclared pool metadata open: {value}")
-        return original(path, *args, **kwargs)
-    return opened
 
 
 def test_engine_and_activation_group_reads_share_exact_process_counters(tmp_path, monkeypatch):
@@ -45,8 +32,7 @@ def test_engine_and_activation_group_reads_share_exact_process_counters(tmp_path
     wire = {ref.path: Path(ref.path).read_bytes() for ref in refs}
     resolver = bind(monkeypatch, publish_inputs(tmp_path, wire))
     # Exact references retain canonical metadata fences but never read its bytes.
-    for module in (builtins, io, os):
-        monkeypatch.setattr(module, "open", _guard_open(module.open, wire))
+    deny_pool_opens(monkeypatch, wire)
     before = staged_lease.exact_lease_counters()
     live = []
     descriptors = []
