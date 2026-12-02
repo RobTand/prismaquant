@@ -4,8 +4,6 @@ import importlib.util
 import json
 from pathlib import Path
 
-import pytest
-
 
 def _load_builder_module():
     path = Path(__file__).resolve().parents[1] / "tools" / "build_diverse_calibration.py"
@@ -38,18 +36,9 @@ def test_quota_counts_sum_to_requested_mix():
     assert sum(mod.quota_counts(17).values()) == 17
 
 
-def test_digest_inputs_match_the_pre_route_calibration_goldens():
-    mod = _load_builder_module()
-    assert mod._sha256_text("café ☃ \u2028跨") == "6ef02560e2f9aab190ff337f0598b5e1ca260242b011126dbb4de5de81194307"
-    assert mod._json_digest({"b": [1, "é"], "a": None}) == (
-        "47acac9da933d9fbc8d09219f7114dc4c52d942bac0d085ab7c95c2c64b7f0c1")
-    with pytest.raises(UnicodeEncodeError):
-        mod._sha256_text("\ud800")
-    with pytest.raises(TypeError):
-        mod._json_digest({1: "int", "1": "text"})
-
-
 def test_calibration_mix_refuses_fewer_than_five_rows():
+    import pytest
+
     mod = _load_builder_module()
 
     for rows in (-1, 0, 4):

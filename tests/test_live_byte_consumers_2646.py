@@ -11,7 +11,7 @@ import pytest
 
 from prismaquant import allocator, digests
 from tools import build_glm_derivative_image, capture_glm_routed_layers, capture_glm_routing_replay
-from tools import glm_mtp_capture, inspect_t4_binding, materialize_wikitext_corpus
+from tools import glm_mtp_capture, materialize_wikitext_corpus
 
 FIXTURE = json.loads(r'''{"archive_member":"config.json","bytes_hex":["","636166c3a90a","00ff0a610062","610a","61"],"json_cases":[{"entries":[["b",1],["a",["caf\u00e9",true,null]]],"name":"ordered-unicode"},{"entries":[[1,"x"],["a",2]],"name":"mixed-keys"},{"entries":[["x","NaN"]],"name":"nonfinite","nan_keys":["x"]},{"entries":[["x","\ud800"]],"name":"surrogate"}],"texts":["","caf\u00e9","\ud800","a\nb\n"]}''')
 SITES = {
@@ -112,28 +112,6 @@ def _outcomes(site, monkeypatch):
 def _record_hash(value):
     return hashlib.sha256((json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(',', ':'))
                            + '\n').encode('utf-8')).hexdigest()
-
-
-def test_t4_binding_opens_the_original_keyed_journal(monkeypatch, capsys):
-    qname = "model.language_model.layers.10.mlp.experts.0.down_proj"
-    native_cell = SimpleNamespace(
-        metadata={"verified_cells": {(qname, "f"): {"qualified": True}}},
-        activation_max_abs={qname: 2}, activation_scales={qname: 1})
-    records = {b"production.pkl": native_cell, b"journal.pkl": {"payload": b"unit"},
-               b"unit": {"wire_records": {"f": {"identity": "old"}}}}
-    monkeypatch.setattr(inspect_t4_binding, "pickle", SimpleNamespace(loads=records.__getitem__))
-    paths = []
-
-    def read(path):
-        paths.append(path.name)
-        return b"production.pkl" if path.name == "production.pkl" else b"journal.pkl"
-
-    monkeypatch.setattr(Path, "read_bytes", read)
-    inspect_t4_binding.main()
-    assert paths == [
-        "production.pkl", "f250e462797b58479633db47ac23caf87b77289e6814b536643681b38646182f.pkl"
-    ]
-    assert capsys.readouterr().out.splitlines()[-1] == 'oldidentity f "old"'
 
 
 def test_live_byte_digest_values_2646(site, monkeypatch):

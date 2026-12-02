@@ -138025,11 +138025,13 @@
   "reconciliation_2646_live": {
     "route": "prismaquant.digests.bytes_sha256hex",
     "completed_calls": [
-      "hashlib:tools/build_diverse_calibration.py::_json_digest@137:11",
-      "hashlib:tools/build_diverse_calibration.py::_sha256_text@132:11",
       "hashlib:tools/inspect_t4_binding.py::main@12:211"
     ],
-    "reference": "1b9cfab01 records the original digest outcomes. Tests replay the calibration text and JSON and the inspection tool's keyed journal lookup."
+    "deferred_calls": [
+      "hashlib:tools/build_diverse_calibration.py::_json_digest@137:11",
+      "hashlib:tools/build_diverse_calibration.py::_sha256_text@132:11"
+    ],
+    "reference": "1b9cfab01 records the original digest outcomes. The T4 test replays the journal lookup. The calibration routes would add digest reach to existing calibration tests."
   },
   "reconciliation_2635": {
     "schema": "prismaquant.digest_reconciliation_2635.v1",

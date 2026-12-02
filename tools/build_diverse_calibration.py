@@ -7,11 +7,10 @@ records so the existing probe loader can consume the file unchanged.
 from __future__ import annotations
 
 import argparse
-from functools import cache
+import hashlib
 import json
 import os
 import random
-import runpy
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
@@ -129,19 +128,13 @@ def quota_counts(total_rows: int) -> dict[str, int]:
     }
 
 
-@cache
-def _calibration_byte_digest():
-    source = Path(__file__).resolve().parents[1] / "prismaquant/digests.py"
-    return runpy.run_path(str(source))["bytes_sha256hex"]
-
-
 def _sha256_text(text: str) -> str:
-    return _calibration_byte_digest()(text.encode("utf-8"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _json_digest(value: Any) -> str:
     payload = json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    return _calibration_byte_digest()(payload)
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _load_dataset_stream(source: dict[str, Any]):

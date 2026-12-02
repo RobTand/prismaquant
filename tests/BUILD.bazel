@@ -372,6 +372,16 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_inspect_t4_binding_digest",
+    path = "tests/test_inspect_t4_binding_digest.py",
+    library = ":test_inspect_t4_binding_digest_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_capture_layer_chain_glm_lib",
     srcs = [
@@ -2723,7 +2733,6 @@ pq_py_library(
         "//:tools/capture_glm_routed_layers",
         "//:tools/capture_glm_routing_replay",
         "//:tools/glm_mtp_capture",
-        "//:tools/inspect_t4_binding",
         "//:tools/materialize_wikitext_corpus",
         "@pq_pip//pytest",
     ],
@@ -10347,6 +10356,18 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_serve_fingerprint_digest_routes_lib",
+    srcs = [
+        "test_serve_fingerprint_digest_routes.py",
+    ],
+    deps = [
+        "//:tools/__init__",
+        "//:tools/serve_fingerprint",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_glm_mtp_census_calibration",
     path = "tests/test_glm_mtp_census_calibration.py",
@@ -16253,11 +16274,9 @@ pq_py_test(
     library = ":test_tessera_serve_fingerprint_lib",
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:experiments/stream_row_head_640/entry",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
-        "//:prismaquant/glm_mtp_capture_cycle",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/serve_fingerprint",
@@ -17421,26 +17440,17 @@ pq_py_library(
         "//:prismaquant/allocator.py",
         "//:prismaquant/io_engine.py",
         "//:prismaquant/joint_forward_resume.py",
-        "//:prismaquant/kl_fisher.py",
         "//:prismaquant/native_receipt_table.py",
         "//:prismaquant/select_validated_frontier.py",
-        "//:prismaquant/stage_a_chain_resume.py",
-        "//:prismaquant/stage_a_chain_seed.py",
         "//:prismaquant/stage_a_retirement.py",
         "//:prismaquant/tensor_digests.py",
         "//:prismaquant/tessera_census_cache.py",
-        "//:prismaquant/tessera_export_lane.py",
         "//:prismaquant/tessera_hessian.py",
-        "//:tools/band_serial_handoff_live_pair.py",
-        "//:tools/build_diverse_calibration.py",
         "//:tools/build_glm_derivative_image.py",
         "//:tools/capture_glm_routed_layers.py",
         "//:tools/capture_glm_routing_replay.py",
         "//:tools/glm_mtp_capture.py",
-        "//:tools/inspect_t4_binding.py",
         "//:tools/materialize_wikitext_corpus.py",
-        "//:tools/prismaquant_runtime_snapshot.py",
-        "//:tools/serve_fingerprint.py",
         "//:tools/stagea_produced_live_cycle.py",
         "fixtures/digest_main_scopes_2638.json",
         "fixtures/duplication_baseline.json",
@@ -17454,23 +17464,16 @@ pq_py_library(
         "//:prismaquant/aura_cost_cycle",
         "//:prismaquant/io_engine",
         "//:prismaquant/joint_adjoint_band_cycle",
-        "//:prismaquant/kl_fisher",
         "//:prismaquant/native_receipt_table",
         "//:prismaquant/select_validated_frontier",
         "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_census_cache",
-        "//:prismaquant/tessera_export_lane_cycle",
         "//:prismaquant/tessera_hessian",
-        "//:tools/band_serial_handoff_live_pair",
-        "//:tools/build_diverse_calibration",
         "//:tools/build_glm_derivative_image",
         "//:tools/capture_glm_routed_layers",
         "//:tools/capture_glm_routing_replay",
         "//:tools/glm_mtp_capture",
-        "//:tools/inspect_t4_binding",
         "//:tools/materialize_wikitext_corpus",
-        "//:tools/prismaquant_runtime_snapshot",
-        "//:tools/serve_fingerprint",
         "//:tools/stagea_produced_live_cycle",
         "@pq_pip//pytest",
         "@pq_pip//torch",
@@ -22311,8 +22314,10 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -42143,6 +42148,17 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_inspect_t4_binding_digest_lib",
+    srcs = [
+        "test_inspect_t4_binding_digest.py",
+    ],
+    deps = [
+        "//:tools/__init__",
+        "//:tools/inspect_t4_binding",
+    ],
+)
+
+pq_py_library(
     name = "test_streamed_prefetch_scheduling_lib",
     srcs = [
         "test_streamed_prefetch_scheduling.py",
@@ -43384,6 +43400,20 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
+)
+
+pq_py_test(
+    name = "test_serve_fingerprint_digest_routes",
+    path = "tests/test_serve_fingerprint_digest_routes.py",
+    library = ":test_serve_fingerprint_digest_routes_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(

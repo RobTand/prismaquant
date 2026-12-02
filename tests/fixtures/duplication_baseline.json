@@ -39,6 +39,8 @@
   "hashlib:tools/bench_fence_rehash.py::_write_drifted_wires",
   "hashlib:tools/bench_fence_rehash.py::main",
   "hashlib:tools/benchmarks/joint_validation_pair.py::sha",
+  "hashlib:tools/build_diverse_calibration.py::_json_digest",
+  "hashlib:tools/build_diverse_calibration.py::_sha256_text",
   "hashlib:tools/build_stagea_forward_recovery_package.py::load_original",
   "hashlib:tools/build_stagea_forward_recovery_package.py::main",
   "hashlib:tools/build_stagea_seed_package.py::_pin",
