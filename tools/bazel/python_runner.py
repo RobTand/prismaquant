@@ -276,7 +276,7 @@ def pytest_configure(config):
 '''
     (private / 'bazel_identity.py').write_text(identity)
     environment['PYTHONPATH'] = str(private) + os.pathsep + environment['PYTHONPATH']
-    plugins = ['-p', 'bazel_identity']
+    plugins = ['-p', 'pytest_timeout', '-p', 'bazel_identity']
     if os.environ.get('TEST_TOTAL_SHARDS'):
         Path(os.environ['TEST_SHARD_STATUS_FILE']).touch()
         (private / 'bazel_shard.py').write_text(SHARD_PLUGIN)

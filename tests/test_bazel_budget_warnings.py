@@ -93,14 +93,13 @@ def run_bazel_test(root, source, *, plugin='', publish=True, args=(), cpu_check=
     outputs = root / 'outputs' if publish else private
     junit = root / 'junit.xml'
     env = {'PATH': os.environ['PATH'], 'HOME': str(root), 'TEST_TMPDIR': str(private),
-           'XML_OUTPUT_FILE': str(junit), 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1',
+           'XML_OUTPUT_FILE': str(junit),
            'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1'}
     if cpu_check:
         env['TL3B_CPU_CHECK'] = '1'
     if publish:
         env['TEST_UNDECLARED_OUTPUTS_DIR'] = str(outputs)
-    run = subprocess.run([sys.executable, str(SPEC.origin), 'test_example.py',
-                          '-p', 'pytest_timeout', *args], cwd=root, env=env,
+    run = subprocess.run([sys.executable, str(SPEC.origin), 'test_example.py', *args], cwd=root, env=env,
                          capture_output=True, text=True, timeout=60, check=False)
     return run, outputs, junit
 

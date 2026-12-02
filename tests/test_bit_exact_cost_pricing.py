@@ -73,9 +73,13 @@ def _random_activations():
     return torch.randn(4, 512, dtype=torch.float32) * 3.1
 
 
-def test_registry_act_bits_declaration_matches_activation_callable():
+def test_registry_act_bits_declaration_matches_activation_callable(monkeypatch):
     """Check that each registered activation callable matches its declaration."""
+    import inspect
+
     x = _random_activations()
+    with_outlier = torch.cat([x, 1000.0 * torch.ones(1, x.shape[1])], dim=0)
+    compiled_checked = set()
     for name, spec in sorted(fr.REGISTRY.items()):
         out = spec.activation_quantize_dequantize(x.clone())
         if not spec.act_quant_changes_input:
@@ -86,6 +90,22 @@ def test_registry_act_bits_declaration_matches_activation_callable():
             assert not torch.equal(out, x), (
                 f"{name}: act_bits={spec.act_bits} declares activation "
                 "quantization, but the callable is the identity")
+        fn = spec.activation_quantize_dequantize
+        if getattr(fn, "__qualname__", "").startswith("_make_rtn."):
+            params = inspect.getclosurevars(
+                inspect.getclosurevars(fn).nonlocals["prepare"].__wrapped__).nonlocals
+            group_size = inspect.getclosurevars(params["_inner_eager"]).nonlocals["group_size"]
+            if group_size != 0:
+                monkeypatch.setenv("PRISMAQUANT_DISABLE_RTN_COMPILE", "1")
+                eager = fr._make_rtn(params["codebook_name"], group_size, mx_scale=params["mx_scale"])
+                monkeypatch.delenv("PRISMAQUANT_DISABLE_RTN_COMPILE", raising=False)
+                compiled = fr._make_rtn(params["codebook_name"], group_size, mx_scale=params["mx_scale"])
+                expected = eager(x.clone())
+                assert torch.equal(out, expected), name
+                assert torch.equal(compiled(x.clone()), expected), name
+                assert torch.equal(compiled(with_outlier.clone())[:x.shape[0]], expected), name
+                compiled_checked.add(name)
+    assert {"NVFP4", "MXFP4", "MXFP8_E5M2"} <= compiled_checked
 
 
 def test_act_bits_16_is_a_passthrough_declaration(monkeypatch):
