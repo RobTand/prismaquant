@@ -25292,6 +25292,26 @@ This exact four-dimensional skyline takes O(N log² N) work for N rows.
 The dominance budget counts each four-dimensional prefix query and each pair in a generic skyline scan, including terminal scans.
 Lower-dimensional sweeps retain the zero comparison count of the original three-dimensional Fenwick path for byte-identical replay.
 
+The default backend is `python`. Set `--pact-backend rust` on the solve and replay commands to use
+`rust/crates/pact-solve-rs` (#5609). The Python API accepts `backend="rust"`.
+Set `PACT_SOLVE_RS_SHA256` to the trusted SHA-256 of the release binary.
+Set `PACT_SOLVE_RS` to its path, or install `pact-solve-rs` on `PATH`.
+The adapter checks the binary bytes and executes a private copy. An unavailable binary or a pin mismatch stops the native solve.
+
+The CLI reads one `prismaquant.pact_solve.request.v1` JSON document on stdin.
+The adapter sends signed block prices, rational phase weights, directed edge factors, identity prices, caps, and search limits.
+The `prismaquant.pact_solve.result.v1` response names whole-block choices, exact totals, refusal status, and search counters.
+The implementation uses checked inline signed integers, arbitrary-precision overflow results, and rational dual prices.
+It keeps first-use identities in bitsets and resolves ties with an arbitrary-precision mixed-radix assignment code.
+Its four-dimensional sweep counts one inclusive prefix query per candidate. Higher dimensions count pairwise comparisons.
+The budget can therefore expire at a different depth for each backend.
+
+Native bounds include the incoming exit class in each dual suffix. When multiple caps bind, paired block changes can improve a feasible incumbent.
+The solver reprices each incumbent against the signed factors before it can prune.
+Python reprices every returned assignment with `price_assignment` and checks its phase ticks, rank peaks, identities, and caps.
+Before publication, `replay_pareto_v2` repeats native search from the pinned inputs and compares the complete canonical frontier bytes.
+One fresh solve verifies all points. The existing promotion and serving gates apply to each proposal.
+
 `prismaquant/pact_v2_binder.py` joins scoped quality prices and expanded fused tuples to a commingling receipt.
 The physical schedule declares its ordered blocks, shared-input sites, per-phase edges, byte scope and placement rule.
 Each operator binding lists its logical members in the receipt's role order.

@@ -519,7 +519,8 @@ impl<'a> Bounds<'a> {
                 }
             }
         }
-        if f.menus.len() > 1 && lp.active.len() >= 2
+        if f.menus.len() > 1
+            && lp.active.len() >= 2
             && let Some(chosen) = best_seed
         {
             self.repair_pairs(chosen);
@@ -530,7 +531,7 @@ impl<'a> Bounds<'a> {
     // Only a feasible signed reprice can lower the incumbent used by the proof.
     fn repair_pairs(&mut self, mut chosen: Vec<usize>) {
         let f = self.fold;
-        let mut probes_left=1_000_000usize;
+        let mut probes_left = 1_000_000usize;
         for _ in 0..f.menus.len() {
             let vector = f.price(&chosen).vector;
             if self.incumbent.as_ref() != Some(&vector[0]) {
@@ -559,8 +560,10 @@ impl<'a> Bounds<'a> {
                     break;
                 }
                 for (other, block, option, change) in &moves[j + 1..] {
-                    if probes_left==0 {break 'pairs;}
-                    probes_left-=1;
+                    if probes_left == 0 {
+                        break 'pairs;
+                    }
+                    probes_left -= 1;
                     let cost = loss + other;
                     if cost >= best {
                         break;

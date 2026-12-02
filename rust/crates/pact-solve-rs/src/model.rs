@@ -1,5 +1,5 @@
 use crate::integer::{Values, Z, ZERO, minus, plus, zeros};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, ensure};
 use num::{BigUint, Integer, One, ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,13 +37,21 @@ pub enum Goal {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
-    #[serde(deserialize_with="crate::integer::positive_size")]
+    #[serde(deserialize_with = "crate::integer::positive_size")]
     pub max_states: usize,
     pub max_transitions: Z,
-    #[serde(deserialize_with="crate::integer::positive_size")]
+    #[serde(deserialize_with = "crate::integer::positive_size")]
     pub max_dominance_checks: usize,
     pub use_lagrangian: bool,
 }
+#[derive(Debug)]
+pub enum Refusal { Limit(String), Coverage(String) }
+impl std::fmt::Display for Refusal {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        match self { Self::Limit(s)|Self::Coverage(s)=>f.write_str(s) }
+    }
+}
+impl std::error::Error for Refusal {}
 #[derive(Default, Serialize)]
 pub struct Counters {
     pub transitions: usize,
@@ -59,15 +67,26 @@ pub struct Budget<'a> {
     remaining: usize,
 }
 impl<'a> Budget<'a> {
-    pub fn new(limits:&'a Limits, spent:Z) -> Self {
-        let remaining=(&limits.max_transitions-&spent).max(ZERO).big().to_usize().unwrap_or(usize::MAX);
-        Self {limits, remaining, stats:Counters{tuple_extensions:spent,..Default::default()}}
+    pub fn new(limits: &'a Limits, spent: Z) -> Self {
+        let remaining = (&limits.max_transitions - &spent)
+            .max(ZERO)
+            .big()
+            .to_usize()
+            .unwrap_or(usize::MAX);
+        Self {
+            limits,
+            remaining,
+            stats: Counters {
+                tuple_extensions: spent,
+                ..Default::default()
+            },
+        }
     }
     pub fn extend(&mut self, i: usize, coverage: bool) -> Result<()> {
         let s = &mut self.stats;
         ensure!(
             s.transitions + s.coverage_transitions < self.remaining,
-            "max_transitions at block {i}"
+            Refusal::Limit(format!("max_transitions at block {i}"))
         );
         if coverage {
             s.coverage_transitions += 1
@@ -79,14 +98,14 @@ impl<'a> Budget<'a> {
     pub fn compare(&mut self, i: usize) -> Result<()> {
         ensure!(
             self.stats.dominance_checks < self.limits.max_dominance_checks,
-            "max_dominance_checks at block {i}"
+            Refusal::Limit(format!("max_dominance_checks at block {i}"))
         );
         self.stats.dominance_checks += 1;
         Ok(())
     }
     pub fn retain(&mut self, n: usize, i: usize) -> Result<()> {
         self.stats.peak_states = self.stats.peak_states.max(n);
-        ensure!(n <= self.limits.max_states, "max_states at block {i}");
+        ensure!(n <= self.limits.max_states, Refusal::Limit(format!("max_states at block {i}")));
         Ok(())
     }
 }
@@ -131,9 +150,9 @@ impl Edge {
 pub struct Caps {
     pub wire: Z,
     pub latency: Z,
-    #[serde(deserialize_with="Option::deserialize")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub resident: Option<Values>,
-    #[serde(deserialize_with="Option::deserialize")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub placement: Option<Values>,
 }
 #[derive(Deserialize)]
@@ -141,7 +160,7 @@ pub struct Caps {
 pub struct Placement {
     pub fixed: Values,
     pub charge_activation: bool,
-    #[serde(deserialize_with="Option::deserialize")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub non_step_peak: Option<Values>,
 }
 impl Placement {
@@ -177,7 +196,7 @@ pub struct Request {
     weights: Vec<(Z, Z)>,
     checkpoints: Vec<(Vec<usize>, Values)>,
     pub tuple_extensions: Z,
-    #[serde(deserialize_with="Option::deserialize")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub baseline: Option<Vec<usize>>,
 }
 impl Request {
@@ -193,7 +212,8 @@ impl Request {
             "invalid plan dimensions"
         );
         ensure!(
-            self.limits.max_transitions > ZERO && self.tuple_extensions >= ZERO
+            self.limits.max_transitions > ZERO
+                && self.tuple_extensions >= ZERO
                 && self.limits.max_states > 0
                 && self.limits.max_dominance_checks > 0,
             "invalid limits"
@@ -202,7 +222,11 @@ impl Request {
             self.weights.iter().all(|(n, d)| n > &ZERO && d > &ZERO),
             "invalid phase weights"
         );
-        ensure!(self.families.iter().all(|s|!s.is_empty()) && self.families.windows(2).all(|w|w[0]<w[1]),"invalid family names");
+        ensure!(
+            self.families.iter().all(|s| !s.is_empty())
+                && self.families.windows(2).all(|w| w[0] < w[1]),
+            "invalid family names"
+        );
         let valid_ticks = |ts: &[Z]| {
             ts.len() == p
                 && ts
@@ -264,7 +288,9 @@ impl Request {
                         .iter()
                         .map(|(k, _)| k)
                         .eq(names.iter().copied())
-                        && o.assignment.iter().all(|(name,format)|!name.is_empty() && !format.is_empty())
+                        && o.assignment
+                            .iter()
+                            .all(|(name, format)| !name.is_empty() && !format.is_empty())
                         && assigned.insert(&o.assignment),
                     "invalid assignment"
                 );
@@ -297,7 +323,7 @@ impl Request {
                 }
             }
             ensure!(
-                e.phase < p && e.multiplicity > ZERO && !e.ticks.is_empty(),
+                e.phase < p && e.multiplicity > ZERO,
                 "invalid edge"
             );
             if let (End::Block(l), End::Block(r)) = (e.left, e.right) {
@@ -418,7 +444,7 @@ impl<'a> Fold<'a> {
             let names: Vec<_> = bits(m)
                 .map(|i| format!("('family', None, '{}')", req.families[i]))
                 .collect();
-            bail!("missing checkpoint price for [{}]", names.join(", "));
+            return Err(Refusal::Coverage(format!("missing checkpoint price for [{}]", names.join(", "))).into());
         }
         cp.retain(|k, _| used.contains(k));
         let phase_floor = minima(cp.values());
@@ -541,7 +567,7 @@ impl<'a> Fold<'a> {
                         };
                         let cost = charges
                             .get(&(left, right))
-                            .context("missing directed price")?;
+                            .ok_or_else(||Refusal::Coverage("missing directed price".into()))?;
                         v[e.phase] = &v[e.phase] + cost;
                         low = Some(low.map_or(cost, |x: &Z| x.min(cost)));
                     }

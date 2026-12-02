@@ -601,7 +601,7 @@ class ReplayCheck:
 
 
 def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str | None, **original_inputs) -> ReplayCheck | tuple[ReplayCheck, ...]:
-    """Verify the file SHA-256 and the requested proposal against a fresh solve from the original inputs."""
+    """Verify the complete document against a fresh solve. A null point ID requests checks for every point."""
     if bytes_sha256hex(raw) != digest:
         raise ValueError("frontier SHA-256 mismatch")
     opened = strict_json_loads(raw, duplicate=lambda key: ValueError(f"duplicate frontier field {key}"),

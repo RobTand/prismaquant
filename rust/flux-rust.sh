@@ -67,10 +67,13 @@ flux submit -n1 --resources-shape="slot/[core=$cores;memory=${MEM:-3}]" --requir
     /bin/bash "$out/payload.sh" "$repo" "$rev" "$cores" "$@" > "$out/jobid"
 id=$(cat "$out/jobid")
 echo "job=$id receipts=$out"
-rc=0
-flux job status --json --exception-exit-code=125 "$id" > "$out/status.json" || rc=$?
-echo "$rc" > "$out/flux-exit-code.txt"
-flux job eventlog "$id" > "$out/eventlog.txt"
-flux job info "$id" R > "$out/R.json"
-cat "$out/stdout" "$out/stderr"
-exit "$rc"
+# Parse the complete collection step before waiting. The checkout can change during a job.
+{
+    rc=0
+    flux job status --json --exception-exit-code=125 "$id" > "$out/status.json" || rc=$?
+    echo "$rc" > "$out/flux-exit-code.txt"
+    flux job eventlog "$id" > "$out/eventlog.txt"
+    flux job info "$id" R > "$out/R.json"
+    cat "$out/stdout" "$out/stderr"
+    exit "$rc"
+}

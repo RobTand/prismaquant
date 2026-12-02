@@ -8,7 +8,7 @@ use anyhow::{Result, ensure};
 use bounds::Bounds;
 use indexmap::IndexMap;
 use integer::{Values, ZERO, plus, zeros};
-use model::{Budget, Counters, Fold, Goal, Mask, Point, Request, maxima};
+use model::{Budget, Counters, Fold, Goal, Mask, Point, Refusal, Request, maxima};
 use num::Zero;
 use serde::Serialize;
 use skyline::{Row, skyline};
@@ -29,7 +29,7 @@ struct Reply {
 fn search(req: &Request, b: &mut Budget) -> Result<Vec<Point>> {
     ensure!(
         b.stats.tuple_extensions <= b.limits.max_transitions,
-        "max_transitions during block menu construction"
+        Refusal::Limit("max_transitions during block menu construction".into())
     );
     b.retain(1, 0)?;
     let start = Instant::now();
@@ -107,7 +107,7 @@ fn search(req: &Request, b: &mut Budget) -> Result<Vec<Point>> {
             } else {
                 (1..f.offset.len()).collect()
             };
-            let rows = skyline(rows, axes, b, i,Some(kept))?;
+            let rows = skyline(rows, axes, b, i, Some(kept))?;
             kept += rows.len();
             front.insert(key, rows);
         }
@@ -144,7 +144,7 @@ fn search(req: &Request, b: &mut Budget) -> Result<Vec<Point>> {
                 axes.push(j + ranks);
             }
         }
-        skyline(terminal, axes, b, n,None)?
+        skyline(terminal, axes, b, n, None)?
     };
     let mut points = Vec::new();
     for r in winners {
@@ -167,10 +167,13 @@ fn search(req: &Request, b: &mut Budget) -> Result<Vec<Point>> {
     Ok(points)
 }
 fn run() -> Result<()> {
-    ensure!(std::env::args_os().len()==1,"expected one JSON request on stdin");
+    ensure!(
+        std::env::args_os().len() == 1,
+        "expected one JSON request on stdin"
+    );
     let req: Request = serde_json::from_reader(io::stdin().lock())?;
     req.validate()?;
-    let mut budget = Budget::new(&req.limits,req.tuple_extensions.clone());
+    let mut budget = Budget::new(&req.limits, req.tuple_extensions.clone());
     let (status, first_refusal, points) = match search(&req, &mut budget) {
         Ok(p) => (
             if p.is_empty() {
@@ -182,15 +185,12 @@ fn run() -> Result<()> {
             p,
         ),
         Err(e) => {
-            let msg = e.to_string();
-            let status = if msg.starts_with("max_") {
-                "search_limit"
-            } else if msg.starts_with("missing checkpoint price") {
-                "coverage_error"
-            } else {
-                return Err(e);
+            let status=match e.downcast_ref::<Refusal>() {
+                Some(Refusal::Limit(_))=>"search_limit",
+                Some(Refusal::Coverage(_))=>"coverage_error",
+                None=>return Err(e),
             };
-            (status, Some(msg), vec![])
+            (status, Some(e.to_string()), vec![])
         }
     };
     serde_json::to_writer(

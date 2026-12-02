@@ -12,10 +12,11 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from prismaquant import pact_exact_v2 as exact, pact_solve_rs as wire, pact_v2_binder as binder
+from prismaquant import pact_exact_v2 as exact, pact_solve_rs as wire, pact_v2_binder as binder, pact_v2_cli as cli
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from tests import test_pact_exact_v2 as cases
-from tests.pact_v2_fixtures import historical_frontier_inputs
+from tests.pact_v2_fixtures import build_menu_case, historical_frontier_inputs
+from tests.test_pact_pareto_v2_cli import cli_inputs
 
 SUITES = ["tests/test_pact_exact_v2.py", "tests/test_pact_pareto_v2_cli.py",
           "tests/test_pact_v2_binder.py", "tests/test_pact_v2_promotion.py"]
@@ -90,6 +91,17 @@ def main():
         for p in doc["points"]:
             assert binder.replay_pareto_v2(doc, raw, codec.sha256(doc), point_id=p["point_id"], backend="rust",
                                            **args).assignment_sha256 == p["assignment_sha256"]
+        case = build_menu_case(Path(tmp))
+        inputs, argv = cli_inputs(case, goal="frontier")
+        frontier, sidecars, replay = (Path(tmp) / name for name in ("frontier.json", "assignments", "replay.json"))
+        native_args = ["--pact-backend", "rust", *argv]
+        assert cli.main(["--output", str(frontier), "--assignments-dir", str(sidecars), *native_args]) == 0
+        points = json.loads(frontier.read_bytes())["points"]
+        assert points == binder.solve_and_publish_v2(**inputs)["points"] and len(list(sidecars.iterdir())) == len(points)
+        assert cli.replay_main(["--frontier", str(frontier), "--point-id", points[-1]["point_id"],
+                                "--layer-config", str(replay), "--", *native_args]) == 0
+        recovered = json.loads(replay.read_bytes())
+        assert {k: recovered[k] for k in points[-1]["assignment"]} == points[-1]["assignment"]
     for seed in range(96):
         problem = fuzz(560900 + seed)
     request, _ = wire._wire(problem, "optimum", exact.Limits(), None)
@@ -104,6 +116,11 @@ def main():
                       {k:v for k,v in request.items() if k != "baseline"}):
         proc = subprocess.run([binary], input=json.dumps(malformed), text=True, capture_output=True)
         assert proc.returncode == 2 and proc.stdout == "" and proc.stderr
+    edge, *others = request["edges"]
+    partial = request | {"edges": [edge | {"ticks": []}, *others]}
+    proc = subprocess.run([binary], input=json.dumps(partial), text=True, capture_output=True, check=True)
+    refusal = json.loads(proc.stdout)
+    assert refusal["status"] == "coverage_error" and refusal["points"] == [] and "directed price" in refusal["first_refusal"]
     # The existing oracle tests retain their implementation-specific counter assertions.
     exact.solve_pact_v2 = binder.solve_pact_v2 = cases.solve_pact_v2 = compare
     rc = pytest.main(["-q", "--disable-warnings", *SUITES])

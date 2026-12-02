@@ -15,11 +15,15 @@ pub enum Z {
 
 pub const ZERO: Z = Z::Small(0);
 impl Default for Z {
-    fn default() -> Self { ZERO }
+    fn default() -> Self {
+        ZERO
+    }
 }
-pub fn positive_size<'de,D: Deserializer<'de>>(d:D)->Result<usize,D::Error>{
-    let n=Z::deserialize(d)?;
-    if n<=ZERO {return Err(de::Error::custom("expected a positive search limit"));}
+pub fn positive_size<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    let n = Z::deserialize(d)?;
+    if n <= ZERO {
+        return Err(de::Error::custom("expected a positive search limit"));
+    }
     Ok(n.big().to_usize().unwrap_or(usize::MAX))
 }
 impl Z {
