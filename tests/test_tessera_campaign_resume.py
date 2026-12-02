@@ -127,13 +127,7 @@ def _priced_file_digests(root):
 
 @pytest.fixture(scope="module")
 def _completed_priced_campaigns(tmp_path_factory):
-    """Two real baselines, invalidated with this pytest module's lifetime.
-
-    Build lazily inside a consumer's normal CPU/provenance fixture context.
-    Retain only completed files and their byte digests; model/input tensors,
-    monkeypatches and open owners never survive setup. Refinement cases still
-    call the real campaign independently.
-    """
+    """Keep immutable snapshots after successful runs with and without a Hessian."""
     completed = {}
 
     def baseline(hessian):
@@ -141,7 +135,9 @@ def _completed_priced_campaigns(tmp_path_factory):
             root = tmp_path_factory.mktemp(f"priced-campaign-{int(hessian)}")
             with pytest.MonkeyPatch.context() as patch:
                 _fresh_priced_campaign(patch, root, hessian=hessian)
-            completed[hessian] = root, _priced_file_digests(root)
+            completed[hessian] = tuple((path.relative_to(root), path.read_bytes())
+                                       for path in root.rglob("*") if path.is_file())
+            shutil.rmtree(root)
         return completed[hessian]
 
     return baseline
@@ -149,36 +145,20 @@ def _completed_priced_campaigns(tmp_path_factory):
 
 @pytest.fixture
 def priced_campaign(monkeypatch, tmp_path, _completed_priced_campaigns):
-    """Each mutation owns fresh inputs and private copies of actual bytes.
-
-    Run identities omit cache/output locations; unit receipts name files by
-    basename. Copy the whole completed tree unchanged, including journal unit
-    envelopes and export inputs, so every original resume/seed/byte gate still
-    verifies the same real producer output under the consumer's own paths.
-    """
-    used = []
-
+    """Give each test its own files and seeded input tensors."""
     def prepare(*, hessian=False):
-        root, digests = _completed_priced_campaigns(hessian)
-        assert _priced_file_digests(root) == digests, "the priced baseline was mutated"
-        shutil.copytree(root, tmp_path, dirs_exist_ok=True)
-        assert _priced_file_digests(tmp_path) == digests
-        for relative in digests:
-            original = (root / relative).stat()
-            private = (tmp_path / relative).stat()
-            assert (original.st_dev, original.st_ino) != (private.st_dev, private.st_ino), (
-                "resume mutations must own private file inodes", relative)
-        used.append((root, digests))
-        # _main_fixture creates every model/input tensor anew with the same
-        # explicit seeds. Mutating W, X, H or tokens cannot reach another case.
+        for relative, data in _completed_priced_campaigns(hessian):
+            path = tmp_path / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as handle:
+                handle.write(data)
+            assert path.read_bytes() == data
         fixture = _main_fixture(monkeypatch, tmp_path, priced=True)
         if hessian:
             fixture[2][fixture[2].index("--hessian") + 1] = "require"
         return fixture, _priced_cost_payload(tmp_path)
 
-    yield prepare
-    for root, digests in used:
-        assert _priced_file_digests(root) == digests, "a resume consumer mutated the baseline"
+    return prepare
 
 
 @pytest.mark.parametrize("initial,rounds,budget,rates,expected", [
