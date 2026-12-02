@@ -19,15 +19,10 @@ pub struct Key {
 
 pub struct Row {
     key: Key,
-    rate: u64,
     m: u64,
     symbol: String,
     decoder: String,
-    method: String,
     samples: Vec<f64>,
-    warmup: u64,
-    path: String,
-    sha: String,
 }
 
 pub struct Pool {
@@ -174,14 +169,13 @@ fn parse_row(raw: &Json, at: &str, regimes: Option<&[u64]>) -> Res<Row> {
         .iter()
         .map(|v| number(v, at))
         .collect::<Res<Vec<f64>>>()?;
-    let sha = match sha {
-        Json::Str(s)
-            if s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
-        {
-            s
-        }
-        _ => return Err(format!("{at}: expected lowercase SHA-256")),
-    };
+    let sha_ok = matches!(sha, Json::Str(s)
+        if s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    if !sha_ok {
+        return Err(format!("{at}: expected lowercase SHA-256"));
+    }
+    integer(warmup, at, 1)?;
+    string(path, at)?;
     let (symbol, decoder) = lane(kernel_lane, at)?;
     Ok(Row {
         key: Key {
@@ -191,15 +185,10 @@ fn parse_row(raw: &Json, at: &str, regimes: Option<&[u64]>) -> Res<Row> {
             rate: i128::from(rate),
             m: i128::from(m),
         },
-        rate,
         m,
         symbol,
         decoder,
-        method: method.to_owned(),
         samples,
-        warmup: integer(warmup, at, 1)?,
-        path: string(path, at)?.to_owned(),
-        sha: sha.clone(),
     })
 }
 
