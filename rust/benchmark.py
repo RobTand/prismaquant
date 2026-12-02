@@ -16,7 +16,7 @@ from tests.pact_v2_fixtures import BF, D, BlockOption, OperatorUse, TraceEdge, W
 CAMPAIGN = Path("/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage3-w1-5574/after")
 
 
-def measure(name, inputs, backend, out):
+def measure(name, inputs, backend, out, witness=None):
     timings = []
     stacks = Counter()
     original = binder.solve_pact_v2
@@ -30,6 +30,8 @@ def measure(name, inputs, backend, out):
     def timed(*args, **kwargs):
         start = time.perf_counter()
         try:
+            if witness is not None:
+                kwargs["baseline"] = tuple(sorted(witness["assignment"].items()))
             return original(*args, **kwargs)
         finally:
             timings.append(time.perf_counter() - start)
@@ -51,8 +53,11 @@ def measure(name, inputs, backend, out):
         signal.setitimer(signal.ITIMER_PROF, 0)
         binder.solve_pact_v2 = original
     end = time.time()
+    if witness is not None:
+        assert doc["status"] == "complete" and codec.encoded(doc["points"]) == codec.encoded([witness])
     assert doc["status"] in {"complete", "search_limit", "infeasible"}, doc["first_refusal"]
-    result = dict(name=name, backend=backend, start=start, end=end, solve_s=timings[0],
+    result = dict(name=name, backend=backend, incumbent=None if witness is None else witness["assignment_sha256"],
+                  start=start, end=end, solve_s=timings[0],
                   solve_calls=timings, wall_s=end-start, counters=doc["counters"], status=doc["status"],
                   refusal=doc["first_refusal"], point_ids=[p["point_id"] for p in doc["points"]],
                   replayed=len(doc["points"]), samples=stacks)
@@ -103,6 +108,10 @@ def inputs_for(case, root):
 
 
 if __name__ == "__main__":
-    backend, case = sys.argv[1:]
+    backend, case, *frontiers = sys.argv[1:]
+    witness = None
+    if frontiers:
+        path, = frontiers
+        witness, = json.loads(Path(path).read_bytes())["points"]
     with TemporaryDirectory() as root:
-        measure(case, inputs_for(case, Path(root)), backend, Path(os.environ["OUT"]))
+        measure(case, inputs_for(case, Path(root)), backend, Path(os.environ["OUT"]), witness)
