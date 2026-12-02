@@ -403,10 +403,16 @@ def test_python_reference_never_spawns_the_rust_core(monkeypatch):
     assert _outcome(lambda: rates.stack_transfer_regret_gate(records, **kwargs))[0] in {"ok", "TesseraFormatError"}
 
 
+@pytest.fixture
+def served(monkeypatch):
+    """Exit status of every spawn of the Rust core, so a test can prove Rust did the work."""
+    codes, run = [], subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: codes.append((done := run(*a, **k)).returncode) or done)
+    return codes
+
+
 @needs_rs
-def test_transfer_gate_runs_in_rust_and_matches_python_bit_for_bit(monkeypatch):
-    calls, run = [], subprocess.run
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(1) or run(*a, **k))
+def test_transfer_gate_runs_in_rust_and_matches_python_bit_for_bit(monkeypatch, served):
     outcomes = []
     for seed in range(120):
         records, kwargs = _gate_case(seed)
@@ -414,11 +420,11 @@ def test_transfer_gate_runs_in_rust_and_matches_python_bit_for_bit(monkeypatch):
         assert got == want, seed
         outcomes.append(want[0])
     assert outcomes.count("ok") > 60 and len(set(outcomes)) > 1  # parity holds on passes and on refusals
-    assert len(calls) >= 120
+    assert served.count(0) > 60 and set(served) == {0, 2}  # Rust served the passes and refused the rest
 
 
 @needs_rs
-def test_greedy_and_chord_match_python_bit_for_bit(monkeypatch):
+def test_greedy_and_chord_match_python_bit_for_bit(monkeypatch, served):
     for seed in range(200):
         rng = random.Random(seed)
         names = [f"u{i}" for i in range(rng.randint(1, 5))]
@@ -434,6 +440,7 @@ def test_greedy_and_chord_match_python_bit_for_bit(monkeypatch):
         assert got == want, seed
         want, got = _both(monkeypatch, lambda: rates._greedy_allocate(truth, sizes, budget))
         assert got == want, seed
+    assert served.count(0) > 300
 
 
 @needs_rs
