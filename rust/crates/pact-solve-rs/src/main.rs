@@ -13,7 +13,7 @@ use num::Zero;
 use serde::Serialize;
 use skyline::{Row, skyline};
 use std::{
-    io,
+    fmt, io::{self, Read},
     time::{Duration, Instant},
 };
 
@@ -166,12 +166,27 @@ fn search(req: &Request, b: &mut Budget) -> Result<Vec<Point>> {
     }
     Ok(points)
 }
+const MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug)]
+struct RequestTooLarge;
+impl std::error::Error for RequestTooLarge {}
+impl fmt::Display for RequestTooLarge {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "request exceeds {MAX_REQUEST_BYTES} bytes")
+    }
+}
+
 fn run() -> Result<()> {
     ensure!(
         std::env::args_os().len() == 1,
         "expected one JSON request on stdin"
     );
-    let req: Request = serde_json::from_reader(io::stdin().lock())?;
+    let mut frame = Vec::new();
+    io::stdin().lock().take(MAX_REQUEST_BYTES + 1).read_to_end(&mut frame)?;
+    ensure!(frame.len() as u64 <= MAX_REQUEST_BYTES, RequestTooLarge);
+    let req: Request = serde_json::from_slice(&frame)?;
+    drop(frame);
     req.validate()?;
     let mut budget = Budget::new(&req.limits, req.tuple_extensions.clone());
     let (status, first_refusal, points) = match search(&req, &mut budget) {
@@ -207,7 +222,10 @@ fn run() -> Result<()> {
 }
 fn main() {
     if let Err(e) = run() {
-        eprintln!("pact-solve-rs: {e:#}");
+        let code = if e.is::<RequestTooLarge>() { "request_too_large" } else { "invalid_request" };
+        eprintln!("{}", serde_json::json!({
+            "schema": "prismaquant.pact_solve.error.v1", "code": code, "message": e.to_string()
+        }));
         std::process::exit(2);
     }
 }

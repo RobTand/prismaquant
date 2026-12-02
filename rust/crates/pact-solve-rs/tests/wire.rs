@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use serde_json::{Value, json};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::process::{Command, Output, Stdio};
 
 fn run(mut input: impl Read) -> Output {

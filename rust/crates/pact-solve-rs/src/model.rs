@@ -1,11 +1,33 @@
 use crate::integer::{Values, Z, ZERO, minus, plus, zeros};
 use anyhow::{Result, ensure};
 use num::{BigUint, Integer, One, ToPrimitive, Zero};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Mask = BigUint;
 pub type Assignment = Vec<(String, String)>;
+
+// Serde's derived struct visitor also accepts sequences. The wire names every field.
+macro_rules! named_objects {
+    ($($name:ty),+) => {$(
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct Object;
+                impl<'de> de::Visitor<'de> for Object {
+                    type Value = $name;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a JSON object with named fields")
+                    }
+                    fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                        <$name>::deserialize(de::value::MapAccessDeserializer::new(map))
+                    }
+                }
+                d.deserialize_map(Object)
+            }
+        }
+    )+};
+}
+named_objects!(Request, Limits, Caps, Placement, Raw, Edge);
 pub fn bits(mask: &Mask) -> impl Iterator<Item = usize> + '_ {
     mask.iter_u64_digits()
         .enumerate()
@@ -35,7 +57,7 @@ pub enum Goal {
     Frontier,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Limits {
     #[serde(deserialize_with = "crate::integer::positive_size")]
     pub max_states: usize,
@@ -119,7 +141,7 @@ impl<'a> Budget<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Raw {
     assignment: Assignment,
     amounts: Values,
@@ -136,7 +158,7 @@ enum End {
     Stock(usize),
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct Edge {
     phase: usize,
     left: End,
@@ -154,7 +176,7 @@ impl Edge {
     }
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Caps {
     pub wire: Z,
     pub latency: Z,
@@ -164,7 +186,7 @@ pub struct Caps {
     pub placement: Option<Values>,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Placement {
     pub fixed: Values,
     pub charge_activation: bool,
@@ -188,7 +210,7 @@ impl Placement {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Request {
     pub schema: String,
     pub goal: Goal,
@@ -428,6 +450,18 @@ fn reachable(req: &Request, budget: &mut Budget) -> Result<BTreeSet<Mask>> {
     Ok(sets)
 }
 
+const MAX_FOLD_CELLS: usize = 1 << 20;
+
+fn reserve_fold_table(exits: usize, width: usize, phases: usize, max_transitions: &Z,
+                      remaining: &mut usize, depth: usize) -> Result<()> {
+    let cells = exits.checked_mul(width).and_then(|pairs| pairs.checked_mul(phases));
+    let Some(n) = cells.filter(|&n| n <= *remaining && Z::Small(n as i128) <= *max_transitions) else {
+        return Err(Refusal::Limit(format!("folding table exceeds max_transitions or {MAX_FOLD_CELLS} cells at block {depth}")).into());
+    };
+    *remaining -= n;
+    Ok(())
+}
+
 impl<'a> Fold<'a> {
     pub fn new(req: &'a Request, budget: &mut Budget) -> Result<Self> {
         let n = req.blocks.len();
@@ -523,6 +557,7 @@ impl<'a> Fold<'a> {
             }
             menus.push(m);
         }
+        let mut fold_room = MAX_FOLD_CELLS;
         let mut edge_work = Vec::new();
         let mut edge_ceiling = Vec::new();
         for i in 0..=n {
@@ -547,6 +582,8 @@ impl<'a> Fold<'a> {
                 }
             }
             let width = req.blocks.get(i).map_or(1, Vec::len);
+            reserve_fold_table(representatives.len(), width, p, &budget.limits.max_transitions,
+                               &mut fold_room, i)?;
             let mut table = vec![vec![zeros(p); width]; representatives.len()];
             for e in due {
                 let mut charges = BTreeMap::new();
@@ -738,4 +775,22 @@ pub struct Point {
     peaks: Values,
     phases: Values,
     identities: Vec<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fold_table_checks_products_and_total_before_reservation() {
+        let limit = Z::Small(i128::MAX);
+        let mut room = MAX_FOLD_CELLS;
+        for (exits, width, phases) in [(usize::MAX, 2, 1), (1, usize::MAX, 2), (1025, 1024, 1)] {
+            assert!(reserve_fold_table(exits, width, phases, &limit, &mut room, 0).is_err());
+            assert_eq!(room, MAX_FOLD_CELLS);
+        }
+        reserve_fold_table(512, 1024, 2, &limit, &mut room, 0).unwrap();
+        assert_eq!(room, 0);
+        assert!(reserve_fold_table(1, 1, 1, &limit, &mut room, 1).is_err());
+    }
 }

@@ -30,77 +30,72 @@ fn compress(rows: &[Row], j: usize) -> Vec<&Z> {
     v.dedup();
     v
 }
-struct Prefix {
-    keys: Vec<usize>,
-    minima: Vec<usize>,
-}
-impl Prefix {
-    fn new(mut keys: Vec<usize>) -> Self {
-        keys.sort_unstable();
-        keys.dedup();
-        let minima = vec![usize::MAX; keys.len() + 1];
-        Self { keys, minima }
-    }
-    fn admits(&self, y: usize, z: usize) -> bool {
-        let mut i = self.keys.partition_point(|v| *v <= y);
-        while i > 0 {
-            if self.minima[i] <= z {
-                return true;
-            }
-            i -= lowbit(i);
-        }
-        false
-    }
-    fn insert(&mut self, y: usize, z: usize) {
-        let mut i = self.keys.binary_search(&y).unwrap() + 1;
-        while i < self.minima.len() {
-            self.minima[i] = self.minima[i].min(z);
-            i += lowbit(i);
-        }
-    }
-}
-// Compress before the sweep so each Fenwick node stores only reachable coordinates.
-struct Grid {
+// One inclusive (y, z) prefix minimum. Only touched cells need to be reset between CDQ cuts.
+struct Sweep {
     coordinates: Vec<[usize; 3]>,
-    tree: Vec<Prefix>,
+    minima: Vec<usize>,
+    touched: Vec<usize>,
+    dropped: Vec<bool>,
 }
-impl Grid {
+impl Sweep {
     fn new(rows: &[Row], axes: &[usize]) -> Self {
-        let mut coordinates = vec![[1; 3]; rows.len()];
+        let mut coordinates = vec![[0; 3]; rows.len()];
         for (column, &j) in (3 - axes.len()..3).zip(axes) {
             let sorted = compress(rows, j);
             for (r, c) in rows.iter().zip(&mut coordinates) {
                 c[column] = sorted.binary_search(&r.coord(j)).unwrap() + 1;
             }
         }
-        let nx = coordinates.iter().map(|c| c[0]).max().unwrap();
-        let mut keys = vec![Vec::new(); nx + 1];
-        for &[mut x, y, _] in &coordinates {
-            while x <= nx {
-                keys[x].push(y);
-                x += lowbit(x);
-            }
-        }
-        Self {
-            coordinates,
-            tree: keys.into_iter().map(Prefix::new).collect(),
-        }
+        let height = coordinates.iter().map(|c| c[1]).max().unwrap();
+        Self { coordinates, minima: vec![usize::MAX; height + 1],
+               touched: Vec::new(), dropped: vec![false; rows.len()] }
     }
-    fn dominated(&mut self, i: usize) -> bool {
-        let [x, y, z] = self.coordinates[i];
-        let mut j = x;
-        while j > 0 {
-            if self.tree[j].admits(y, z) {
+    fn admits(&self, row: usize) -> bool {
+        let [_, mut y, z] = self.coordinates[row];
+        while y > 0 {
+            if self.minima[y] <= z {
                 return true;
             }
-            j -= lowbit(j);
-        }
-        j = x;
-        while j < self.tree.len() {
-            self.tree[j].insert(y, z);
-            j += lowbit(j);
+            y -= lowbit(y);
         }
         false
+    }
+    fn insert(&mut self, row: usize) {
+        let [_, mut y, z] = self.coordinates[row];
+        while y < self.minima.len() {
+            if self.minima[y] == usize::MAX {
+                self.touched.push(y);
+            }
+            self.minima[y] = self.minima[y].min(z);
+            y += lowbit(y);
+        }
+    }
+    // Split the same canonical survivors as the reference. Each right row queries a nonempty left half.
+    fn cdq(&mut self, mut group: Vec<usize>, budget: &mut Budget, depth: usize) -> Result<Vec<usize>> {
+        if group.len() < 2 {
+            return Ok(group);
+        }
+        let mut right = group.split_off(group.len() / 2);
+        let mut left = self.cdq(group, budget, depth)?;
+        let mut by_x = left.clone();
+        by_x.sort_unstable_by_key(|&r| self.coordinates[r][0]);
+        let mut queries = right.clone();
+        queries.sort_unstable_by_key(|&r| self.coordinates[r][0]);
+        let mut pos = 0;
+        for r in queries {
+            while pos < by_x.len() && self.coordinates[by_x[pos]][0] <= self.coordinates[r][0] {
+                self.insert(by_x[pos]);
+                pos += 1;
+            }
+            budget.compare(depth)?;
+            self.dropped[r] = self.admits(r);
+        }
+        for cell in self.touched.drain(..) {
+            self.minima[cell] = usize::MAX;
+        }
+        right.retain(|&r| !self.dropped[r]);
+        left.extend(self.cdq(right, budget, depth)?);
+        Ok(left)
     }
 }
 pub fn skyline(
@@ -114,22 +109,27 @@ pub fn skyline(
     let Some(first) = rows.first() else {
         return Ok(rows);
     };
+    let common_peaks = rows.iter().all(|r| r.peaks == first.peaks);
     axes.extend(first.sums.len()..first.sums.len() + first.peaks.len());
     axes.retain(|&j| rows.iter().any(|r| r.coord(j) != first.coord(j)));
-    let mut grid = (2..=3)
-        .contains(&axes.len())
-        .then(|| Grid::new(&rows, &axes));
+    let mut sweep = (common_peaks && (2..=3).contains(&axes.len())).then(|| Sweep::new(&rows, &axes));
+    if axes.len() == 3 && let Some(tree) = &mut sweep {
+        tree.cdq((0..rows.len()).collect(), budget, depth)?;
+    }
     let mut kept: Vec<Row> = Vec::new();
     for (i, row) in rows.into_iter().enumerate() {
         let dominated = match axes.as_slice() {
             [] => !kept.is_empty(),
-            [j] => kept.last().is_some_and(|p| p.coord(*j) <= row.coord(*j)),
-            [_, _] | [_, _, _] => {
-                if axes.len() == 3 {
-                    budget.compare(depth)?;
+            [j] if common_peaks => kept.last().is_some_and(|p| p.coord(*j) <= row.coord(*j)),
+            [_, _] if common_peaks => {
+                let tree = sweep.as_mut().unwrap();
+                let dominated = tree.admits(i);
+                if !dominated {
+                    tree.insert(i);
                 }
-                grid.as_mut().unwrap().dominated(i)
+                dominated
             }
+            [_, _, _] if common_peaks => sweep.as_ref().unwrap().dropped[i],
             _ => {
                 let mut found = false;
                 for old in &kept {
