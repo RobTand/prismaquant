@@ -163,8 +163,8 @@ def test_native_process_executes_the_sealed_descriptor(tmp_path, monkeypatch, pr
     def inspect_seals(argv, **kwargs):
         fd, = kwargs["pass_fds"]
         assert argv == [f"/proc/self/fd/{fd}"]
-        required = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
-        assert fcntl.fcntl(fd, fcntl.F_GET_SEALS) & required == required
+        # Linux F_GET_SEALS and its four immutable-file bits, including on portable CPython.
+        assert fcntl.fcntl(fd, 1034) & 0xf == 0xf
         assert os.pread(fd, len(program.read_bytes()), 0) == program.read_bytes()
         return run(argv, **kwargs)
 

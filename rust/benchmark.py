@@ -150,7 +150,8 @@ def compare_receipts(python_full, python_synthetic, native, independent):
         for key in ("caps", "limits", "mode", "scope_digest", "receipt_sha256", "schedule_sha256",
                     "workload_sha256", "loss_scale", "ticks_per_ms"):
             assert docs[0][key] == docs[1][key], (name, key)
-        assert docs[1]["status"] == "complete" and len(stats[1]["solve_calls"]) == 2
+        assert docs[1]["status"] == "complete" and docs[1]["independent_python_verified"] is True
+        assert stats[1]["solve_backends"] == ["rust", "rust", "python"] and len(stats[1]["solve_calls"]) == 3
         oracle = docs[0]
         if oracle["status"] == "search_limit":
             assert name == "prefill_m512_tight_ram_fast_slo" and not oracle["points"]

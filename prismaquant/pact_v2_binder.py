@@ -589,8 +589,8 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
 
 def solve_and_publish_v2(*, backend="python", **inputs) -> dict:
     """Publish a completed native search only after replay and an independent Python proof."""
-    document, _, result = _solve_document(backend=backend, **inputs)
-    native_proof = backend == "rust" and result.complete
+    document = _solve_document(backend=backend, **inputs)[0]
+    native_proof = backend == "rust" and document["complete"]
     document.update(replay_backend=backend if native_proof else None, independent_python_verified=native_proof)
     if native_proof:
         raw = DIRECT_ASCII_STRICT.encoded(document)

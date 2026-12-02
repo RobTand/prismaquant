@@ -60,18 +60,9 @@ def _exchange(request):
     executable = os.environ.get("PACT_SOLVE_RS") or shutil.which("pact-solve-rs")
     if not executable:
         raise ValueError("cannot find pact-solve-rs on PATH or in PACT_SOLVE_RS")
-    if not hasattr(os, "memfd_create"):
-        raise ValueError("Rust PACT requires Linux executable memfd support")
-    import fcntl
-    flags = os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING | getattr(os, "MFD_EXEC", 0)
-    with os.fdopen(os.memfd_create("pact-solve-rs", flags), "w+b") as program:
-        with Path(executable).open("rb") as source:
-            shutil.copyfileobj(source, program)
-        program.flush()
+    from .io_buffers import sealed_executable
+    with Path(executable).open("rb") as source, sealed_executable("pact-solve-rs", source) as program:
         fd = program.fileno()
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
-                    fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
-        program.seek(0)
         digest = chunks_sha256hex(iter(lambda: program.read(FILE_BLOCK_BYTES), b""))
         if digest != pin:
             raise ValueError("pact-solve-rs binary SHA-256 mismatch")
