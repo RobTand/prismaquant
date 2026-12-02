@@ -1489,7 +1489,7 @@ def _rs_transfer(samples, unit_bytes, draws, seed, reference, targets, budgets):
     out = _rs_call("transfer_regret", build)
     if out is None:
         return None
-    return out["regrets"], {name: menu[i] for name, i in zip(names, out["predicted_assignment"])}
+    return [sorted(curve) for curve in out["regrets"]], {name: menu[i] for name, i in zip(names, out["predicted_assignment"])}
 
 
 def _validate_transfer_gate(byte_budget, draws, max_regret_pct, budget_sensitivity):
