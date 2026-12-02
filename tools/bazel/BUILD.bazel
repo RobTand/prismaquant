@@ -2,12 +2,24 @@ load("@rules_python//python:py_library.bzl", "py_library")
 
 package(default_visibility = ["//visibility:public"])
 
+# Keep this list in sync with GLOB_EXCLUDE in tools/bazel/build_files.py.
+_GLOB_EXCLUDE = [
+    "**/BUILD.bazel",
+    "bazel-*/**",
+    "*bazel-remote-grpc.log",
+    "*execution_log.binpb.zst",
+    "gate-artifacts/**",
+    "gate-output/**",
+    "**/__pycache__/**",
+    "**/*.pyc",
+]
+
 # Tests read these files by path; tools/bazel/build_files.py names them.
-exports_files(glob(["**"]))
+exports_files(["BUILD.bazel"] + glob(["**"], exclude = _GLOB_EXCLUDE))
 
 filegroup(
     name = "files",
-    srcs = glob(["**"], exclude = ["BUILD.bazel"]),
+    srcs = glob(["**"], exclude = _GLOB_EXCLUDE),
 )
 
 # One pinned rbe-ubuntu24-04 index: these are its amd64 and arm64 manifests,
