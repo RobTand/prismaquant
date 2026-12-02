@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 
 from .digests import bytes_sha256hex
+from .tokenizer_identity import build_tokenizer_identity
 
 
 def finite_number(value, name):
@@ -217,11 +218,10 @@ def _task_model_artifact(backend, *, model_config=None):
 
 
 def _task_tokenizer_files(tokenizer):
-    from tools.full_kl_teacher_payload import tokenizer_identity
     root = Path(tokenizer)
     if not root.is_dir():
         return []
-    files = tokenizer_identity(root)["files"]
+    files = build_tokenizer_identity(root)["files"]
     return [{"path": str((root / name).resolve()), "sha256": row["sha256"]}
             for name, row in sorted(files.items())]
 
