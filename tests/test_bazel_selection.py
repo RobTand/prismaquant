@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from threading import Barrier, BrokenBarrierError, Event, current_thread
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +19,7 @@ SPEC = importlib.util.spec_from_file_location('pq_bazel_selection', ROOT / 'tool
 selection = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(selection)
 TESTS = {'//tests:test_consumer', '//tests:test_unrelated'}
-BUILD_CHECK = [sys.executable, 'tools/bazel/build_files.py', '--check']
+BUILD_CHECK = ['tools/bazel/build_files.py', '--check']
 
 
 def decision(changed, *, impacted=frozenset(), used=frozenset(), deleted=frozenset(), error=None):
@@ -629,14 +630,14 @@ def planning_seed(tmp_path_factory):
 @pytest.fixture
 def planning_history(tmp_path, request, monkeypatch, planning_seed):
     extra = getattr(request, 'param', None)
-    if extra == 'stale_build':
-        extra = None
+    if extra == 'check_build':
+        extra = 'build'
     else:
         plan = selection.plan_revisions
 
         def plan_with_current_builds(*args, runner=subprocess.run, **kwargs):
             def planning_command(command, **options):
-                if command == BUILD_CHECK:
+                if command[-2:] == BUILD_CHECK:
                     return SimpleNamespace(returncode=0)
                 return runner(command, **options)
             return plan(*args, runner=planning_command, **kwargs)
@@ -644,33 +645,6 @@ def planning_history(tmp_path, request, monkeypatch, planning_seed):
         monkeypatch.setattr(selection, 'plan_revisions', plan_with_current_builds)
     seed, revisions = planning_seed(extra)
     return shutil.copytree(seed, tmp_path / 'repo', symlinks=True), revisions
-
-
-@pytest.mark.parametrize('planning_history', ['stale_build'], indirect=True)
-def test_plan_refuses_stale_build_before_query(tmp_path, planning_history, monkeypatch):
-    root, (_, head) = planning_history
-    calls = []
-
-    def planning_command(command, **kwargs):
-        calls.append(command)
-        if command == BUILD_CHECK:
-            assert kwargs['cwd'] == root
-            assert kwargs['env'] == selection.child_environment()
-            return SimpleNamespace(returncode=1, stderr='Generated files are stale: BUILD.bazel\n')
-        return subprocess.run(command, **kwargs)
-
-    population = selection.query_population([
-        {'rule': {'name': '//tests:test_consumer', 'ruleClass': 'py_test'}},
-    ], 'amd64')
-    def query(*args, **kwargs):
-        calls.append(['bazel', 'query'])
-        return {'population': population}
-
-    monkeypatch.setattr(selection, 'query_revision', query)
-    with pytest.raises(selection.SelectionError, match='Generated files are stale: BUILD.bazel'):
-        selection.plan_revisions(root, tmp_path / 'private', base=head, head=head, mode='pr',
-                                 runner=planning_command)
-    assert calls == [['git', 'rev-parse', 'HEAD'], BUILD_CHECK]
 
 
 @pytest.mark.parametrize('timed', [False, True])
@@ -702,29 +676,64 @@ def test_fallback_planner_maps_measured_file_times_into_six_balanced_shards(
         assert [len(shard) for shard in row['shards']] == [2] * 6
 
 
-@pytest.mark.parametrize('planning_history', ['build'], indirect=True)
+@pytest.mark.parametrize('planning_history', ['check_build'], indirect=True)
 @pytest.mark.parametrize('mode,fault', [
     ('pr', None), ('pr', 'missing_base'), ('pr', 'hash_failure'), ('pr', 'base_hash_failure'),
-    ('pr', 'comparison_failure'), ('main', None),
+    ('pr', 'comparison_failure'), ('main', None), ('pr', 'stale_build'), ('pr', 'head_query'), ('pr', 'both'),
 ])
 def test_revision_planner_binds_real_git_sources_and_retains_full_fallback(
-        tmp_path, planning_history, mode, fault):
+        tmp_path, planning_history, monkeypatch, capsys, mode, fault):
     root, (base, head) = planning_history
+    if fault == 'missing_base':
+        base = 'c' * 40
     calls, hashed_sources = [], []
+    caller, readers = current_thread(), {}
+    overlap = Barrier(2, timeout=15)
+    build_done, head_done = Event(), Event()
+    build_fails, query_fails = fault in ('stale_build', 'both'), fault in ('head_query', 'both')
+    build_stderr, query_stderr = 'Generated files are stale: BUILD.bazel', 'private HEAD query diagnostic'
+    source = root / 'prismaquant/core.py'
     rows = [
         {'rule': {'name': label, 'ruleClass': 'py_test'}} for label in sorted(TESTS)
     ] + [{'sourceFile': {'name': '//prismaquant:core.py'}},
          {'rule': {'name': '@@rules_python++pip+pq_pip_numpy//:pkg', 'ruleClass': 'py_library'}}]
 
+    def read_head(reader):
+        readers[reader] = current_thread()
+        try:
+            overlap.wait()
+        except BrokenBarrierError as error:
+            raise AssertionError('BUILD check and HEAD query did not overlap') from error
+        assert source.read_text() == 'head\n'
+
     def planning_command(command, **kwargs):
         calls.append(command)
         assert not {'BUILDBUDDY_API_KEY', 'MERGIFY_TOKEN', 'GITHUB_TOKEN'} & set(kwargs['env'])
+        if command[-2:] == BUILD_CHECK:
+            assert command[0] == sys.executable and kwargs['cwd'] == root
+            try:
+                read_head('build')
+                return SimpleNamespace(returncode=int(build_fails), stderr=build_stderr + '\n')
+            finally:
+                build_done.set()
         if command[0] == 'git':
+            if command[1] == 'fetch':
+                assert not readers
+                return SimpleNamespace(returncode=1)
+            if command[1] == 'read-tree':
+                assert build_done.is_set() and head_done.is_set() and not (build_fails or query_fails)
             return subprocess.run(command, **kwargs)
         if command[1] == 'query':
+            if not head_done.is_set():
+                read_head('query')
+                if query_fails:
+                    return SimpleNamespace(returncode=1, stderr=query_stderr)
+            else:
+                assert build_done.is_set() and source.read_text() == 'base\n'
             return SimpleNamespace(returncode=0, stdout='\n'.join(map(json.dumps, rows)))
         if command[3] == 'generate-hashes':
-            hashed_sources.append((Path(kwargs['cwd']) / 'prismaquant/core.py').read_text())
+            assert build_done.is_set() and head_done.is_set()
+            hashed_sources.append(source.read_text())
             Path(command[-1]).write_text('{"hashes": {"//tests:test_consumer": "Rule#hash"}}')
             Path(command[command.index('--depEdgesFile') + 1]).write_text('{}')
             failed = fault == 'hash_failure' or (fault, hashed_sources[-1]) == ('base_hash_failure', 'base\n')
@@ -735,26 +744,62 @@ def test_revision_planner_binds_real_git_sources_and_retains_full_fallback(
         Path(command[command.index('--output') + 1]).write_text('//tests:test_consumer\n')
         return SimpleNamespace(returncode=1 if fault == 'comparison_failure' else 0)
 
-    found = selection.plan_revisions(root, tmp_path / 'private',
-        base='c' * 40 if fault == 'missing_base' else base, head=head, mode=mode,
-        java='java', jar=tmp_path / 'v42.jar', runner=planning_command)
-    assert found['head'] == head
-    assert found['base'] == ('c' * 40 if fault == 'missing_base' else base)
-    assert set(found['architectures']) == ({'amd64', 'arm64'} if mode == 'main' else {'amd64'})
-    expected = sorted(TESTS) if fault or mode == 'main' else ['//tests:test_consumer']
-    for row in found['architectures'].values():
-        assert row['tests'] == expected
-        assert sorted(label for shard in row['shards'] for label in shard) == row['population']
+    query, plan, publish = selection.query_revision, selection.plan_revisions, selection.artifacts.publish_json
+
+    def observe_query(root, directory, *args, **kwargs):
+        try:
+            return query(root, directory, *args, **kwargs)
+        finally:
+            if directory.name == 'head':
+                head_done.set()
+
+    def plan_fixture(_root, directory, **kwargs):
+        return plan(root, directory, **kwargs, java='java', jar=tmp_path / 'v42.jar', runner=planning_command)
+
+    def publish_after_readers(*args):
+        assert build_done.is_set() and head_done.is_set()
+        assert all(thread is caller or not thread.is_alive() for thread in readers.values())
+        return publish(*args)
+
+    upload = tmp_path / 'upload'
+    monkeypatch.setenv('BUILDBUDDY_ARTIFACTS_DIRECTORY', str(upload))
+    monkeypatch.setenv('BUILDBUDDY_API_KEY', 'plan-test-secret-sentinel')
+    monkeypatch.setattr(selection.artifacts, 'require_scan_python', lambda: None)
+    monkeypatch.setattr(selection.artifacts, 'scan_runtime_available', lambda: True)
+    monkeypatch.setattr(selection.artifacts, 'publish_json', publish_after_readers)
+    monkeypatch.setattr(selection, 'query_revision', observe_query)
+    monkeypatch.setattr(selection, 'plan_revisions', plan_fixture)
+    code = selection.main(['plan', '--mode', mode, '--base', base, '--head', head, '--branch', 'bbrun/cutover'])
+    assert set(readers) == {'build', 'query'} and readers['build'] is not readers['query']
+    assert source.read_text() == 'head\n'
+    assert subprocess.run(['git', 'status', '--porcelain'], cwd=root, check=True,
+                          text=True, capture_output=True).stdout == ''
+    if build_fails or query_fails:
+        assert code == 75 and not hashed_sources
+        assert {path.name for path in upload.iterdir()} == {'plan-refusal.json'}
+        detail = json.loads((upload / 'plan-refusal.json').read_text())['error']
+        diagnostics = [f'BUILD check failed: {build_stderr}', query_stderr]
+        assert [message in detail for message in diagnostics] == [build_fails, query_fails]
+        assert (diagnostics[0] + '\nrevision graph query is incomplete or unavailable' in detail) == (fault == 'both')
+        output = capsys.readouterr()
+        assert all(message not in output.out + output.err for message in (build_stderr, query_stderr))
+        return
+
+    assert code == 0
+    # These are the original serial planner's manifest bytes for this Git and query fixture.
+    full = bool(fault or mode == 'main')
+    tests = sorted(TESTS) if full else ['//tests:test_consumer']
+    reason = {'main': ['post-merge full record'], 'comparison_failure': ['selection error: graph comparison unavailable']}
+    expected = {'schema': 'prismaquant.bazel-shards.v1', 'mode': mode, 'base': base, 'head': head,
+        'selection': 'fallback' if full else 'impacted', 'scopes': [] if full else ['//tests'],
+        'all_scopes': full, 'reason': reason.get(fault or mode, ['source or graph evidence unavailable'] if full else []),
+        'hosted': [], 'hosted_arm64': [], 'architectures': {
+            arch: {'population': tests, 'tests': tests, 'shards': [[label] for label in tests]}
+            for arch in (('amd64', 'arm64') if mode == 'main' else ('amd64',))}}
+    assert (upload / 'shard-manifest.json').read_bytes() == (json.dumps(expected) + '\n').encode()
     if mode == 'pr' and fault in (None, 'comparison_failure', 'base_hash_failure'):
         # The base half runs in the head workspace, which then returns to head.
         assert hashed_sources == ['head\n', 'base\n']
-    if mode == 'pr' and not fault:
-        assert found['selection'] == 'impacted' and found['all_scopes'] is False
-    else:
-        assert found['selection'] == 'fallback' and found['all_scopes'] is True
-    assert (root / 'prismaquant/core.py').read_text() == 'head\n'
-    assert subprocess.run(['git', 'status', '--porcelain'], cwd=root, check=True,
-                          text=True, capture_output=True).stdout == ''
     if mode == 'main':
         assert not hashed_sources
         assert not any(command[0] == 'java' for command in calls)
