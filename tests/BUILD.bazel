@@ -7147,6 +7147,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/file_identity",
         "//:prismaquant/kernels/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -18661,6 +18662,12 @@ pq_py_library(
     name = "pq1317_bindings",
     srcs = [
         "pq1317_bindings.py",
+    ],
+    data = [
+        "//:prismaquant/file_identity.py",
+    ],
+    deps = [
+        "//:prismaquant/file_identity",
     ],
 )
 
@@ -34263,6 +34270,7 @@ pq_py_test(
     path = "tests/test_pq3017_qualification_integration.py",
     library = ":test_pq3017_qualification_integration_lib",
     deps = [
+        "//:prismaquant/file_identity",
         ":conftest",
         ":fixtures/pq3017/native-v2/bf16_oracle",
         ":fixtures/pq3017/native-v2/container_entry",
@@ -38106,9 +38114,11 @@ pq_py_library(
     ],
     data = [
         "//:files/docs/measurements/pq1317-gpu-tests",
+        "//:prismaquant/file_identity.py",
         "test_pq1317_native_v2_package.py",
     ],
     deps = [
+        "//:prismaquant/file_identity",
         ":pq1317_bindings",
         "@pq_pip//pytest",
     ],

@@ -98,7 +98,9 @@ def test_fallback_records_reader_and_matches_open_descriptor(probe, mapped, monk
     assert record["attempts"][1]["opened_file"] == record["backing_file"]
 
 
-@pytest.mark.parametrize("altered", [None, "device_major", "device_minor", "inode", "snapshot"])
+@pytest.mark.parametrize("altered", [
+    None, "device_major", "device_minor", "inode", "snapshot", "mid_hash_swap", "reopen_denied",
+])
 def test_btrfs_backing_file_identity(probe, tmp_path, monkeypatch, altered):
     path = tmp_path / "tessera_btrfs.so"
     payload = b"snapshot copy bytes" if altered == "snapshot" else b"mapped library bytes"
@@ -106,11 +108,22 @@ def test_btrfs_backing_file_identity(probe, tmp_path, monkeypatch, altered):
     info = path.stat()
     entry, = probe.parse_maps([f"1000-2000 r-xp 0 00:1e {info.st_ino} {path}"])
     actual_fstat = os.fstat
+    opened = []
+    digests = []
+    original_digest = probe.hashlib.file_digest
+
+    def file_digest(handle, algorithm):
+        digest = original_digest(handle, algorithm)
+        digests.append(digest.hexdigest())
+        return digest
+
+    monkeypatch.setattr(probe.hashlib, "file_digest", file_digest)
 
     def fstat(fd):
         actual = actual_fstat(fd)
         assert os.path.samestat(actual, info)
-        subvolume = 32 if altered == "snapshot" else 31
+        moved = altered == "mid_hash_swap" and digests and fd != opened[0].fileno()
+        subvolume = 32 if altered == "snapshot" or moved else 31
         return SimpleNamespace(st_dev=os.makedev(0, subvolume), st_ino=actual.st_ino,
                                st_mode=actual.st_mode, st_size=actual.st_size,
                                st_mtime_ns=actual.st_mtime_ns, st_ctime_ns=actual.st_ctime_ns)
@@ -130,7 +143,14 @@ def test_btrfs_backing_file_identity(probe, tmp_path, monkeypatch, altered):
 
         def open_mapping(target, *args, **kwargs):
             assert str(target) == f"/proc/self/map_files/{entry['address']}"
-            return original_open(path, *args, **kwargs)
+            if opened:
+                assert digests == [hashlib.sha256(payload).hexdigest()] * 2
+                assert not opened[0].closed
+                if altered == "reopen_denied":
+                    raise PermissionError(errno.EPERM, "map_files reopen denied")
+            handle = original_open(path, *args, **kwargs)
+            opened.append(handle)
+            return handle
 
         monkeypatch.setattr(Path, "open", open_mapping)
     monkeypatch.setattr(probe, "os", SimpleNamespace(**{**vars(os), "fstat": fstat}))
@@ -139,20 +159,29 @@ def test_btrfs_backing_file_identity(probe, tmp_path, monkeypatch, altered):
         b"42 1 0:30 / /mnt rw - btrfs /dev/test rw\n"
         b"43 1 0:31 / /other rw - btrfs /dev/other rw\n"
         if path == Path("/proc/self/mountinfo") else pytest.fail(f"unexpected read: {path}")))
-    if altered and altered != "snapshot":
+    if altered in ("device_major", "device_minor", "inode"):
         entry[altered] += 1
     monkeypatch.setattr(probe, "_maps", lambda: [entry])
 
     libraries = probe.mapped_native_libraries()
     library = libraries["tessera_btrfs"]
+    assert all(handle.closed for handle in opened)
     if altered == "snapshot":
         assert library["identity_verified"] is False
         assert library["sha256"] is None
         assert "requires map_files" in library["mappings"][0]["attempts"][-1]["error"]
+    elif altered in ("mid_hash_swap", "reopen_denied"):
+        assert library["identity_verified"] is False
+        assert library["sha256"] is None
+        attempt, = library["mappings"][0]["attempts"]
+        assert attempt["error_stage"] == "integrity"
+        error = "mapping changed while hashing" if altered == "mid_hash_swap" else "map_files reopen denied"
+        assert error in attempt["error"]
     elif altered:
         assert library["identity_verified"] is False
         assert "device/inode differs" in library["mappings"][0]["attempts"][-1]["error"]
     else:
+        assert len(opened) == 2
         assert library["sha256"] == probe.hashlib.sha256(payload).hexdigest()
         assert library["mappings"][0]["reader"] == "map_files"
         assert probe.native_identity_errors(libraries) == []

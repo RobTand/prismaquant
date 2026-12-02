@@ -183,6 +183,10 @@ def _digest(entry: dict) -> dict:
                 if not any(all(current[key] == entry[key] for key in MAPPING_IDENTITY)
                            for current in _maps()):
                     raise ValueError("mapping changed while hashing")
+                if filesystem == b"btrfs":
+                    with Path(path).open("rb") as mapped:
+                        if not os.path.samestat(before, os.fstat(mapped.fileno())):
+                            raise ValueError("btrfs mapping changed while hashing")
             record.update(sha256=digest, identity_verified=True, reader=reader,
                           backing_file=backing)
             return record
