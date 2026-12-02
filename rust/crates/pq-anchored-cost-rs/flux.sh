@@ -25,7 +25,7 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
     cd "$scratch/src"
     export PATH=/home/rob/.cargo/bin:/home/rob/venvs/pq-cpu312/bin:/usr/local/bin:/usr/bin:/bin
     export CARGO_HOME=/home/rob/.cargo RUSTUP_HOME=/home/rob/.rustup CARGO_NET_OFFLINE=true
-    export CARGO_TARGET_DIR=${PQ_TARGET:-/mnt/shared/flux-jobs/pq-5647-target} TMPDIR="$scratch/tmp"
+    export CARGO_TARGET_DIR=/mnt/shared/flux-jobs/pq-5647-target TMPDIR="$scratch/tmp"
     export CARGO_BUILD_JOBS=$cores RUST_TEST_THREADS=$cores PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$PWD
     export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
     echo "revision=$rev host=$(hostname) cores=$cores"
@@ -61,7 +61,6 @@ cores=${CORES:-2}
 flux submit -n1 --resources-shape="slot/[core=$cores;memory=${MEM:-4}]" --requires=x86_64 \
     -t "${WALL:-20m}" --job-name="$label" --cwd="$out" --input=/dev/null '--env=-*' \
     --env=HOME=/home/rob --env=PATH=/usr/bin:/bin --env=OUT="$out" --env=FLUX_F58_FORCE_ASCII=1 \
-    --env=PQ_TARGET="${PQ_TARGET:-}" \
     --output="$out/stdout" --error="$out/stderr" \
     /bin/bash "$out/payload.sh" "$repo" "$rev" "$cores" "$@" > "$out/jobid"
 id=$(cat "$out/jobid")

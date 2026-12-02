@@ -43,9 +43,15 @@ pub fn fsum(values: impl IntoIterator<Item = f64>) -> Result<f64, FsumError> {
         }
     }
     if special != 0.0 {
-        return if inf_sum.is_nan() { Err(FsumError::InfMinusInf) } else { Ok(special) };
+        return if inf_sum.is_nan() {
+            Err(FsumError::InfMinusInf)
+        } else {
+            Ok(special)
+        };
     }
-    let Some(mut hi) = partials.pop() else { return Ok(0.0) };
+    let Some(mut hi) = partials.pop() else {
+        return Ok(0.0);
+    };
     while let Some(&y) = partials.last() {
         partials.pop();
         let x = hi;
@@ -78,7 +84,10 @@ mod tests {
         assert_eq!(fsum([1e100, 1.0, -1e100]), Ok(1.0));
         assert_eq!(fsum([] as [f64; 0]), Ok(0.0));
         assert_eq!(fsum([f64::MAX, f64::MAX]), Err(FsumError::Overflow));
-        assert_eq!(fsum([f64::INFINITY, f64::NEG_INFINITY]), Err(FsumError::InfMinusInf));
+        assert_eq!(
+            fsum([f64::INFINITY, f64::NEG_INFINITY]),
+            Err(FsumError::InfMinusInf)
+        );
         assert_eq!(fsum([f64::INFINITY, 1.0]), Ok(f64::INFINITY));
         assert_eq!(fsum([1e308, 1e308, -1e308]), Ok(1e308));
     }

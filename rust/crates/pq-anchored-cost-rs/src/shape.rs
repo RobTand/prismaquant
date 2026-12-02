@@ -33,7 +33,10 @@ pub struct Fit {
 }
 
 fn at(a: &[Vec<f64>], row: usize, column: usize) -> f64 {
-    a.get(row).and_then(|r| r.get(column)).copied().unwrap_or(f64::NAN)
+    a.get(row)
+        .and_then(|r| r.get(column))
+        .copied()
+        .unwrap_or(f64::NAN)
 }
 
 fn column<'a>(rows: &'a [&[f64]], j: usize) -> impl Iterator<Item = f64> + 'a {
@@ -50,19 +53,28 @@ fn rank_and_solve(x: &[&[f64]], y: &[f64], width: usize) -> Result<(usize, Vec<f
     if active != width {
         return Ok((active, Vec::new()));
     }
-    let normalized: Vec<Vec<f64>> =
-        x.iter().map(|r| r.iter().zip(&scales).map(|(v, s)| v / s).collect()).collect();
+    let normalized: Vec<Vec<f64>> = x
+        .iter()
+        .map(|r| r.iter().zip(&scales).map(|(v, s)| v / s).collect())
+        .collect();
     let rows: Vec<&[f64]> = normalized.iter().map(Vec::as_slice).collect();
     let mut aug: Vec<Vec<f64>> = Vec::with_capacity(width);
     for i in 0..width {
         let mut line = Vec::with_capacity(width + 1);
         for j in 0..width {
-            line.push(fsum(rows.iter().filter_map(|r| Some(r.get(i)? * r.get(j)?)))?);
+            line.push(fsum(
+                rows.iter().filter_map(|r| Some(r.get(i)? * r.get(j)?)),
+            )?);
         }
-        line.push(fsum(rows.iter().zip(y).filter_map(|(r, v)| Some(r.get(i)? * v)))?);
+        line.push(fsum(
+            rows.iter().zip(y).filter_map(|(r, v)| Some(r.get(i)? * v)),
+        )?);
         aug.push(line);
     }
-    let mut maxima = aug.iter().flat_map(|r| r.iter().take(width)).map(|v| v.abs());
+    let mut maxima = aug
+        .iter()
+        .flat_map(|r| r.iter().take(width))
+        .map(|v| v.abs());
     let mut scale = maxima.next().unwrap_or(1.0);
     for a in maxima {
         if a > scale {
@@ -113,12 +125,17 @@ fn rank_and_solve(x: &[&[f64]], y: &[f64], width: usize) -> Result<(usize, Vec<f
                     && (0..width).all(|o| o == row || at(&aug, o, c).abs() <= 1e-9)
             })
             .collect();
-        let &[c] = hits.as_slice() else { return Err(Refusal::Pivot) };
+        let &[c] = hits.as_slice() else {
+            return Err(Refusal::Pivot);
+        };
         if let Some(slot) = solution.get_mut(c) {
             *slot = at(&aug, row, width);
         }
     }
-    Ok((rank, solution.iter().zip(&scales).map(|(s, c)| s / c).collect()))
+    Ok((
+        rank,
+        solution.iter().zip(&scales).map(|(s, c)| s / c).collect(),
+    ))
 }
 
 /// `fit_centered_log_shape` over integer-coded units and keys (`features` is row-major).
@@ -132,7 +149,12 @@ pub fn fit(
     reference: usize,
 ) -> Result<Fit, Refusal> {
     let n_obs = units.len();
-    if width == 0 || features.len() % width != 0 || n_obs == 0 || keys.len() != n_obs || values.len() != n_obs {
+    if width == 0
+        || features.len() % width != 0
+        || n_obs == 0
+        || keys.len() != n_obs
+        || values.len() != n_obs
+    {
         return Err(Refusal::Args);
     }
     let table: Vec<&[f64]> = features.chunks_exact(width).collect();
@@ -146,7 +168,10 @@ pub fn fit(
     let (mut seen, mut duplicate) = (HashSet::new(), false);
     for ((&u, &k), &v) in units.iter().zip(keys).zip(values) {
         let row = table.get(k as usize).copied().ok_or(Refusal::Args)?;
-        by_unit.get_mut(u as usize).ok_or(Refusal::Args)?.push((row, log10_c(v)));
+        by_unit
+            .get_mut(u as usize)
+            .ok_or(Refusal::Args)?
+            .push((row, log10_c(v)));
         duplicate |= !seen.insert((u, k));
     }
     let (mut x, mut y, mut n_units) = (Vec::new(), Vec::new(), 0);
@@ -162,7 +187,12 @@ pub fn fit(
         }
         let value_mean = fsum(rows.iter().map(|(_, v)| *v))? / n;
         for (r, v) in rows {
-            x.push(r.iter().zip(&means).map(|(a, m)| a - m).collect::<Vec<f64>>());
+            x.push(
+                r.iter()
+                    .zip(&means)
+                    .map(|(a, m)| a - m)
+                    .collect::<Vec<f64>>(),
+            );
             y.push(v - value_mean);
         }
     }
@@ -177,7 +207,10 @@ pub fn fit(
     let anchor = table.get(reference).copied().ok_or(Refusal::Args)?;
     let mut log_shape = Vec::with_capacity(table.len());
     for row in &table {
-        let terms = coefficients.iter().zip(row.iter().zip(anchor)).map(|(c, (f, a))| c * (f - a));
+        let terms = coefficients
+            .iter()
+            .zip(row.iter().zip(anchor))
+            .map(|(c, (f, a))| c * (f - a));
         log_shape.push(fsum(terms)?);
     }
     if log_shape.iter().any(|v| !v.is_finite()) {
@@ -186,7 +219,12 @@ pub fn fit(
     if coefficients.iter().any(|v| !v.is_finite()) {
         return Err(Refusal::Coefficient);
     }
-    Ok(Fit { coefficients, log_shape, rank, n_units })
+    Ok(Fit {
+        coefficients,
+        log_shape,
+        rank,
+        n_units,
+    })
 }
 
 /// Residual diagnostic: `log10(aura/weight)` per format, its RMS and its max magnitude.
@@ -216,7 +254,11 @@ pub fn dex(aura: &[f64], weight: &[f64]) -> Result<(Vec<f64>, f64, f64), Refusal
 }
 
 /// Anchor-times-ratio pricing for one flat run of candidates; the first invalid cell refuses.
-pub fn extrapolate(num: &[f64], den: &[f64], anchor: &[f64]) -> Result<(Vec<f64>, Vec<f64>), Refusal> {
+pub fn extrapolate(
+    num: &[f64],
+    den: &[f64],
+    anchor: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>), Refusal> {
     if num.len() != den.len() || num.len() != anchor.len() {
         return Err(Refusal::Args);
     }

@@ -68,12 +68,22 @@ pub unsafe extern "C" fn pqac_fit_shape(
         let n_keys = n_features.checked_div(width).ok_or(Refusal::Args)?;
         // SAFETY: forwarded caller contract.
         let (units, keys, values, features) = unsafe {
-            (input(units, n_obs)?, input(keys, n_obs)?, input(values, n_obs)?, input(features, n_features)?)
+            (
+                input(units, n_obs)?,
+                input(keys, n_obs)?,
+                input(values, n_obs)?,
+                input(features, n_features)?,
+            )
         };
         let fit = shape::fit(units, keys, values, features, width, reference)?;
         // SAFETY: forwarded caller contract.
-        let (coefficients, log_shape, info) =
-            unsafe { (output(out_coefficients, width)?, output(out_log_shape, n_keys)?, output(out_info, 2)?) };
+        let (coefficients, log_shape, info) = unsafe {
+            (
+                output(out_coefficients, width)?,
+                output(out_log_shape, n_keys)?,
+                output(out_info, 2)?,
+            )
+        };
         copy(coefficients, &fit.coefficients)?;
         copy(log_shape, &fit.log_shape)?;
         copy(info, &[fit.rank as u64, fit.n_units as u64])
