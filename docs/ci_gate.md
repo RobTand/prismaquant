@@ -34,6 +34,12 @@ with numeric ID 37929162. A same-repository PR with `gate-canary` also runs the
 full gate. Labels take effect on the next push or reopen. Label events do not
 trigger this workflow, so Mergify's queue labels cannot restart `pr-gate`.
 
+When a same-repository PR closes, `cancel-closed-gate.yml` cancels matching
+Merge gate runs that GitHub created on or before the close time. It matches the
+source repository, branch, and commit. It also matches the PR number when GitHub
+returns a PR list. GitHub can return an empty list after Mergify deletes a draft branch.
+The Merge gate cleanup step cancels the associated BuildBuddy shards.
+
 `GATE_SHARDS` in `.github/workflows/gate.yml` is the full-population shard count.
 Both gates use the same duration-balanced matrix. Small selections can use one
 job; a large selection fans out. Measured nodes count toward the useful shard

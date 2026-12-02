@@ -1,0 +1,59 @@
+name: Cancel closed PR gate
+
+'on':
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+
+jobs:
+  cancel:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Cancel active gate runs for this PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CLOSED_AT: ${{ github.event.pull_request.closed_at }}
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          branch = os.environ['HEAD_BRANCH']
+          sha = os.environ['HEAD_SHA']
+          pr = int(os.environ['PR_NUMBER'])
+          closed_at = os.environ['CLOSED_AT']
+          actions = f'repos/{repo}/actions'
+          listing = subprocess.run([
+              'gh', 'api', '--method', 'GET', f'{actions}/workflows/gate.yml/runs', '--paginate', '--slurp',
+              '-f', 'event=pull_request', '-f', f'branch={branch}',
+              '-f', f'head_sha={sha}', '-F', 'per_page=100',
+          ], check=True, stdout=subprocess.PIPE, text=True)
+
+          failed = []
+          for page in json.loads(listing.stdout):
+              for run in page['workflow_runs']:
+                  if (run['event'] != 'pull_request' or run['head_branch'] != branch or run['head_sha'] != sha
+                          or (run['head_repository'] or {}).get('full_name') != repo
+                          or run['status'] not in ('pending', 'queued', 'in_progress')
+                          or run['created_at'] > closed_at):
+                      continue
+                  # GitHub can return an empty PR list after Mergify deletes the draft branch.
+                  if run['pull_requests'] and not any(item['number'] == pr for item in run['pull_requests']):
+                      continue
+                  run_id = run['id']
+                  result = subprocess.run([
+                      'gh', 'api', '--include', '--method', 'POST', f'{actions}/runs/{run_id}/cancel',
+                  ], stdout=subprocess.PIPE, text=True)
+                  if result.returncode and result.stdout.partition('\n')[0].split()[1:2] != ['409']:
+                      failed.append(run_id)
+          if failed:
+              raise SystemExit(f'Could not cancel gate runs {failed}')
