@@ -126,6 +126,7 @@ assignment, event log, stdout, and stderr.
 | `prefix-probe-4` | `f61uz6LPhV9` | Directory lookup benchmark and graph parity passed |
 | `profile-rust-final` | `f61w6qxJMbd` | Rust phase profile after directory lookup change |
 | `final-native-2` | `f61zkCNuyod` | Final Rust tests, Clippy, output parity, and timings passed |
+| `cargo-workspaces` | `f628DCJuyxT` | Both crates resolved in separate Cargo workspaces |
 
 Receipt directory `/mnt/shared/flux-migration/ci-speed/pq-graph-rs.I1r0Ks`.
 The initial Python baseline is in the adjacent `pq-graph-baseline.d0dLgu`
