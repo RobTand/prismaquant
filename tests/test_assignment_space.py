@@ -104,3 +104,82 @@ def test_missing_payload_stats_refuse_or_remain_explicit():
         'bits_total': 0.0, 'quantizable_params': 0,
         'bits_per_param': 0.0, 'missing_stats_names': ['unknown'],
     }
+
+
+def test_a4_scale_spans_follow_dense_and_routed_writer_ownership():
+    fmt = "TESSERA_E2M1_K2_R768"
+    stats = {}
+    for owner, structure in (("mlp", "dense"), ("mlp.experts.0", "routed_moe")):
+        for role in ("gate_proj", "up_proj"):
+            stats[f"model.layers.0.{owner}.{role}"] = {
+                "out_features": 64, "in_features": 32, "unit_structure": structure,
+                "_memory_bytes_by_format": {fmt: 20000}}
+    from prismaquant.allocator import _build_bit_attribution
+
+    assignment = dict.fromkeys(reversed(stats), fmt)
+    result = space(stats=stats).bits_total(assignment)
+    _, _, totals = _build_bit_attribution(assignment, {}, stats.get, {})
+    assert totals["body_bits"] == result
+    # The writer emits one dense .trellis_input_global_scale and two routed
+    # .input_global_scale F32 scalars. Safetensors headers are outside this scope.
+    assert result == (4 * 20000 + 3 * 4) * 8
+
+
+@pytest.mark.parametrize("rung", [768, 896])
+def test_candidate_scope_reaches_source_ceiling_and_exact_reports(rung):
+    from prismaquant import allocator_candidates as ac
+
+    fmt = f"TESSERA_E2M1_K2_R{rung}"
+    spec = ac.fr.get_format(fmt)
+    name = "model.layers.1.mlp.down_proj"
+    row = {"out_features": 256, "in_features": 256, "n_params": 65536,
+           "h_trace": 1, "unit_structure": "routed_moe"}
+    costs = {name: {fmt: {"predicted_dloss": 0.1, "weight_mse": 0.1,
+                          "output_mse": 0.1, "output_mse_measured": True}}}
+
+    class Context:
+        platform = "sm_121"
+        residency = "resident"
+        runtime_image = "example/test@sha256:" + "0" * 64
+        execution_mode = "eager"
+        kernel_build = None
+
+        def __init__(self, structure):
+            self.structure = structure
+
+        def key(self):
+            return (self.structure,)
+
+        def as_dict(self):
+            return {"platform": self.platform, "residency": self.residency,
+                    "runtime_image": self.runtime_image, "execution_mode": self.execution_mode,
+                    "structure": self.structure}
+
+    for structure in (None, "dense", "routed_moe"):
+        stats = {name: dict(row)}
+        contexts = {name: Context(structure)} if structure else None
+        build = ac.build_candidates(stats, costs, [spec], source_manifest={name: "bf16"},
+                                    target_profile="research", context_by_unit=contexts,
+                                    tessera_menu_mode="research")
+        candidate, = build.candidates[name]
+        if structure is None:
+            research = candidate.memory_bytes
+        elif rung == 768:
+            # The table grows by 12,288 bytes. Two manifest varints also grow.
+            assert candidate.memory_bytes == research + 12288 + 2
+        else:
+            assert candidate.memory_bytes > research + 12000
+        exact = space(stats=stats).bits_total({name: fmt})
+        assert exact == 8 * (candidate.memory_bytes + 4)
+        del stats[name]["_memory_bytes_by_format"]
+        assert space(stats=stats).bits_total({name: fmt}) == exact
+
+    small = {**row, "out_features": 64, "in_features": 128, "n_params": 8192}
+    for structure, expected in ((None, True), ("routed_moe", False)):
+        verdict = ac.check_stats_format_applicability(
+            small, spec, qname=name, source_kind="bf16", structure=structure)
+        assert verdict.legal is expected
+
+    with pytest.raises(ValueError, match="requires a unit structure"):
+        ac.build_candidates({name: dict(row)}, costs, [spec],
+                            target_profile="research", context_by_unit={})

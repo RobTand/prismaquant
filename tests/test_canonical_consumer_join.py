@@ -833,8 +833,8 @@ def test_native_tcq_exact_allocator_frontier(native_tcq):
     dense = "model.layers.0.self_attn.o_proj"
     routed = [f"model.layers.0.mlp.experts.0.{role}_proj" for role in ("gate", "up")]
     rows = {dense: 4096, **dict.fromkeys(routed, 1024)}
-    # Pinned writer byte counts include the TCQ forest, scale plane and framing.
-    byte_cost = {dense: 8_389_959, **dict.fromkeys(routed, 2_098_484)}
+    # Pinned TCQ wire sizes include each logical weight ID in the manifest.
+    byte_cost = {dense: 8_389_977, routed[0]: 2_098_509, routed[1]: 2_098_507}
     stats = {unit: dict(in_features=4096, out_features=n, n_params=4096 * n,
                         unit_structure="dense" if unit == dense else "routed_moe",
                         routing="none" if unit == dense else "balanced") for unit, n in rows.items()}
