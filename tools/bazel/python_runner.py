@@ -67,6 +67,7 @@ def install_tl3b_outcomes(config, snapshot):
         def __init__(self):
             self.outcomes = {}
             self.reasons = []
+            self.timed_out = False
             self.collection = defaultdict(float)
             self.cases = defaultdict(case_times)
             self.device_skips = WeakSet()
@@ -147,7 +148,15 @@ def install_tl3b_outcomes(config, snapshot):
 
         def save_reason(self, report, nodeid, phase):
             xfail = getattr(report, 'wasxfail', None)
-            if len(self.reasons) >= 100 or report.passed and xfail is None:
+            if report.passed and xfail is None:
+                return
+            why = report.longrepr
+            message = why[-1] if isinstance(why, tuple) else getattr(getattr(why, 'reprcrash', None), 'message', why)
+            line = str(message or xfail or '').partition('\n')[0]
+            text = ' '.join(line[:512].split())
+            if 'timeout' in text.lower():
+                self.timed_out = True
+            if len(self.reasons) >= 100:
                 return
             if report.failed:
                 outcome = 'failed' if phase == 'call' else 'error'
@@ -155,10 +164,7 @@ def install_tl3b_outcomes(config, snapshot):
                 outcome = 'skipped' if xfail is None else 'xfailed'
             else:
                 outcome = 'xpassed'
-            why = report.longrepr
-            message = why[-1] if isinstance(why, tuple) else getattr(getattr(why, 'reprcrash', None), 'message', why)
-            line = str(message or xfail or '').partition('\n')[0]
-            self.reasons.append([nodeid, phase, outcome, ' '.join(line[:512].split())])
+            self.reasons.append([nodeid, phase, outcome, text])
 
         def durations(self):
             files = defaultdict(lambda: {'collect_s': 0.0, **case_times(), 'cases': 0})
@@ -181,9 +187,12 @@ def install_tl3b_outcomes(config, snapshot):
             complete = (self.collected and finished and not self.collection_error
                         and len(self.selected) == len(self.outcomes)
                         and set(self.selected) == self.terminal == self.outcomes.keys())
-            write_json(Path(snapshot), {'outcomes': self.outcomes, 'reasons': self.reasons,
-                                        'durations': self.durations(), 'torch_import_phase': self.torch_import_phase,
-                                        'session_complete': complete, 'cpu_check': cpu_check})
+            payload = {'outcomes': self.outcomes, 'reasons': self.reasons,
+                       'durations': self.durations(), 'torch_import_phase': self.torch_import_phase,
+                       'session_complete': complete, 'cpu_check': cpu_check}
+            if self.timed_out:
+                payload['timed_out'] = True
+            write_json(Path(snapshot), payload)
 
     config.pluginmanager.register(Recorder(), 'bazel-tl3b-outcomes')
 
