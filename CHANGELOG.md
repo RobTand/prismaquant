@@ -1,6 +1,19 @@
 # Changelog
 
 ## Unreleased
+- Use the shared incremental SHA-256 state for Stage A seed payloads and
+  Hessian capture identities (#2638). The callers keep their chunk and frame rules.
+- Route the remaining raw byte digests in the diverse calibration builder
+  and T4 binding inspection through the shared owner (part of #2646).
+- Route the Fisher probe seed, campaign counter stream, and handoff head
+  through the shared raw SHA-256 recipe (part of #2663).
+- Use the shared byte digest for the runtime snapshot closure (#2628).
+  The standalone tool keeps the same entry order and JSON bytes.
+- Use the shared byte digest for five serve fingerprint identities (#2627).
+  The standalone tool loads the owner from the source tree.
+
+- Use the strict sorted ASCII JSON profile for Stage A resume receipt text
+  (#5353). The receipt still ends with one LF.
 
 - Add a partial full-model eager TP2 and scoped-smoke record for #2982.
   The record lists open evidence gaps and gives a CPU replay command.
