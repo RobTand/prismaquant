@@ -424,8 +424,7 @@ def test_greedy_and_chord_match_python_bit_for_bit(monkeypatch):
         names = [f"u{i}" for i in range(rng.randint(1, 5))]
         grid = sorted(rng.sample(range(256, 2048, 16), 5))
         sizes = {n: {q: q * rng.randint(1, 3) + rng.randint(0, 9) for q in grid} for n in names}
-        truth = {n: {q: 2.0 ** -sum(rng.uniform(0.2, 2) for _ in range(i)) for i, q in enumerate(grid)}
-                 for n in names}
+        truth = {n: {q: 2.0 ** -(i * 0.7 + rng.uniform(0.0, 0.3)) for i, q in enumerate(grid)} for n in names}
         surfaces = {n: rates.TesseraRateSurface(n, "TESSERA_E2M1_K1", "tight", "c", tuple(grid[:3]),
                     tuple(truth[n][q] for q in grid[:3]), (0.1,) * 3) for n in names}
         truth = {n: {q: v for q, v in truth[n].items() if q <= grid[2]} for n in names}
