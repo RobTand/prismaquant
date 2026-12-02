@@ -1,6 +1,6 @@
 # PACT exact search on dl380g10
 
-The Qwen3-0.6B tight-RAM, fast-prefill case has one exact optimum under its original limits.
+The Rust solver completed the Qwen3-0.6B tight-RAM, fast-prefill search under its original limits.
 The M512 CUDA-graph receipt caps wire at 220,200,960 B, rank-0 resident storage at 243,715,533 B, and prefill at 14.493 ms.
 The optimum uses 219,880,164 wire bytes, 243,606,360 resident bytes, and 14,487,080,670 workload ticks. Its loss is 2,882,408,462,369 ticks.
 The time scale is 1,000,000,000 ticks/ms. Its assignment SHA-256 is `7ba6179b153760e5be360e282cf401a7c7beca995f6aaf248e9f6fc5df4a24b2`.
@@ -106,7 +106,9 @@ The fleet keeps each job under `/mnt/shared/flux-jobs/`. Each directory contains
 | `pact-5609-verify-final` | `f61qC6s6RkT` | Release tests, Clippy, CLI, contract and differential suites |
 | `pact-5609-native-final` | `f61rhiZxgkF` | All nine native measurements and in-process profiles |
 | `pact-5609-comparison-final` | `f61sTxt1Uvb` | Independent point comparison and Netdata series |
-| `pact-5609-gates-final` | See `jobid` | Released source, generated graph and pure-Python tests |
+| `pact-5609-gates-final` | `f61tPu3t6Wb` | The graph check found a missing fixture dependency for `rust/benchmark.py` |
+| `pact-5609-gates-corrected` | `f61uaTbRjHR` | Regenerated graph and compiled Python modules. All 42 wire, I/O, architecture and staleness tests passed |
+| `pact-5609-head-check` | See `jobid` | Graph and pure-Python checks on the pushed commit |
 
 The release job used rustc 1.99.1 on x86-64. Its ELF links libc, libm, and libgcc. The binary SHA-256 is `893cf46194098e931048b442eebd89d225ce47db7c5d3987edd7438eb62962a5`.
 

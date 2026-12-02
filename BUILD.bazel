@@ -9380,6 +9380,9 @@ pq_py_library(
     srcs = [
         "rust/benchmark.py",
     ],
+    data = [
+        "//tests:fixtures/pact_v2_frontier_292083c93.json",
+    ],
     deps = [
         "//tests:pact_v2_fixtures",
         ":prismaquant/__init__",
