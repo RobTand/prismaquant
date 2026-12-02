@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -9,6 +8,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::checkout::Checkout;
 use crate::graph::{Graph, git, optional, package, read};
 use crate::{Map, basename};
 
@@ -617,17 +617,47 @@ pub fn outputs(root: &Path, graph: &Graph) -> Result<BTreeMap<&'static str, Stri
 }
 
 pub fn write_generated(root: &Path, outputs: &BTreeMap<&str, String>, check: bool) -> Result<()> {
+    let checkout = Checkout::open(root)?;
     let mut stale = BTreeSet::new();
+    let mut changed = Vec::new();
     for (&name, text) in outputs {
-        let path = root.join(name);
-        if path.is_file() && fs::read(&path)? == text.as_bytes() {
+        let output = match checkout.output(name) {
+            Err(error)
+                if check
+                    && error.downcast_ref::<rustix::io::Errno>()
+                        == Some(&rustix::io::Errno::NOENT) =>
+            {
+                stale.insert(name.to_owned());
+                continue;
+            }
+            output => output?,
+        };
+        let mode = output.mode().with_context(|| format!("validate {name}"))?;
+        if mode.is_some() && output.matches(text.as_bytes())? {
             continue;
         }
         if check {
             stale.insert(name.to_owned());
         } else {
-            fs::write(&path, text).with_context(|| format!("write {name}"))?;
+            changed.push((name, output, text, mode));
         }
+    }
+    let staged = changed
+        .iter()
+        .map(|(name, output, text, mode)| {
+            output
+                .stage(text.as_bytes(), *mode)
+                .with_context(|| format!("stage {name}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (name, output, _, _) in &changed {
+        output
+            .mode()
+            .with_context(|| format!("validate {name} before publishing"))?;
+    }
+    for (i, file) in staged.iter().enumerate() {
+        file.publish()
+            .with_context(|| format!("publish {} after publishing {i} files", changed[i].0))?;
     }
     if check && stale.is_empty() {
         let mut args = vec![
@@ -669,6 +699,41 @@ pub fn write_generated(root: &Path, outputs: &BTreeMap<&str, String>, check: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn review_output_validation_precedes_any_write() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let root = repo.path();
+        let first = root.join("BUILD.bazel");
+        let victim = outside.path().join("victim");
+        fs::write(&first, "old")?;
+        fs::write(&victim, "outside")?;
+        fs::create_dir(root.join("tests"))?;
+        std::os::unix::fs::symlink(&victim, root.join("tests/BUILD.bazel"))?;
+        let outputs = BTreeMap::from([
+            ("BUILD.bazel", "new".into()),
+            ("tests/BUILD.bazel", "new".into()),
+        ]);
+        assert!(write_generated(root, &outputs, false).is_err());
+        assert_eq!(fs::read_to_string(first)?, "old");
+        assert_eq!(fs::read_to_string(victim)?, "outside");
+        assert_eq!(fs::read_dir(root)?.count(), 2);
+        assert_eq!(fs::read_dir(root.join("tests"))?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn review_output_directory_symlink_is_refused() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("tests"))?;
+        let outputs = BTreeMap::from([("tests/BUILD.bazel", "new".into())]);
+        assert!(write_generated(repo.path(), &outputs, false).is_err());
+        assert_eq!(fs::read_dir(outside.path())?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn keeps_one_cycle_importer_entry_per_source_file() -> Result<()> {

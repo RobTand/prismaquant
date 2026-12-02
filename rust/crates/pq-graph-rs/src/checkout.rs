@@ -1,0 +1,196 @@
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{Read, Seek, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result, bail, ensure};
+use rustix::fd::{AsFd, OwnedFd};
+use rustix::fs::{self, AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags};
+use rustix::io::Errno;
+
+const DIR: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+const INSIDE: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS);
+
+pub struct Checkout<'a> {
+    pub path: &'a Path,
+    fd: OwnedFd,
+}
+
+impl<'a> Checkout<'a> {
+    pub fn open(path: &'a Path) -> Result<Self> {
+        let fd = fs::openat2(CWD, path, DIR, Mode::empty(), ResolveFlags::NO_SYMLINKS)
+            .with_context(|| format!("open checkout {}", path.display()))?;
+        Ok(Self { path, fd })
+    }
+
+    pub fn is_file(&self, path: &str) -> bool {
+        fs::openat2(
+            &self.fd,
+            path,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            INSIDE,
+        )
+        .and_then(fs::fstat)
+        .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+    }
+
+    pub fn file(&self, path: &str) -> Result<File> {
+        regular(&self.fd, Path::new(path)).with_context(|| format!("read {path}"))
+    }
+
+    pub fn optional(&self, path: &str) -> Result<Option<String>> {
+        match regular(&self.fd, Path::new(path)) {
+            Ok(file) => Ok(Some(text(file)?)),
+            Err(error) if error.downcast_ref::<Errno>() == Some(&Errno::NOENT) => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("read {path}")),
+        }
+    }
+
+    pub fn output(&self, path: &str) -> Result<Output> {
+        let (parent, name) = destination(Path::new(path))?;
+        let dir = fs::openat2(&self.fd, parent, DIR, Mode::empty(), INSIDE)
+            .with_context(|| format!("open output directory for {path}"))?;
+        Ok(Output { dir, name })
+    }
+}
+
+fn regular(dir: impl AsFd, path: &Path) -> Result<File> {
+    let fd = fs::openat2(
+        dir,
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+        INSIDE,
+    )?;
+    ensure!(
+        FileType::from_raw_mode(fs::fstat(&fd)?.st_mode) == FileType::RegularFile,
+        "expected a regular file at {}",
+        path.display()
+    );
+    Ok(fd.into())
+}
+
+pub fn text(mut file: impl Read) -> Result<String> {
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(decode(&bytes))
+}
+
+pub fn decode(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text.into_owned()
+    }
+}
+
+fn destination(path: &Path) -> Result<(&Path, OsString)> {
+    Ok((
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+        path.file_name()
+            .context("output path must name a file")?
+            .to_owned(),
+    ))
+}
+
+pub fn write_path(path: &Path, bytes: &[u8]) -> Result<()> {
+    let (parent, name) = destination(path)?;
+    let dir = fs::openat2(CWD, parent, DIR, Mode::empty(), ResolveFlags::NO_SYMLINKS)
+        .with_context(|| format!("open output directory for {}", path.display()))?;
+    let output = Output { dir, name };
+    let mode = output.mode()?;
+    output.stage(bytes, mode)?.publish()
+}
+
+pub struct Output {
+    dir: OwnedFd,
+    name: OsString,
+}
+
+impl Output {
+    pub fn mode(&self) -> Result<Option<Mode>> {
+        match fs::statat(&self.dir, &self.name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+                Ok(Some(Mode::from_raw_mode(stat.st_mode)))
+            }
+            Ok(_) => bail!(
+                "refusing non-regular output {}",
+                self.name.to_string_lossy()
+            ),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn matches(&self, payload: &[u8]) -> Result<bool> {
+        equivalent(regular(&self.dir, Path::new(&self.name))?, payload)
+    }
+
+    pub fn stage(&self, payload: &[u8], mode: Option<Mode>) -> Result<Staged<'_>> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let name = format!(
+                ".pq-graph-{pid}-{:x}.tmp",
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let fd = match fs::openat(
+                &self.dir,
+                name.as_str(),
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+            ) {
+                Ok(fd) => fd,
+                Err(Errno::EXIST) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let staged = Staged { output: self, name };
+            if let Some(mode) = mode {
+                fs::fchmod(&fd, mode)?;
+            }
+            let mut file = File::from(fd);
+            file.write_all(payload)?;
+            file.rewind()?;
+            ensure!(equivalent(&mut file, payload)?, "staged bytes differ");
+            file.sync_all()?;
+            return Ok(staged);
+        }
+        bail!("cannot allocate a temporary output name")
+    }
+}
+
+fn equivalent(file: impl Read, payload: &[u8]) -> Result<bool> {
+    let mut actual = Vec::new();
+    file.take(payload.len() as u64 + 1)
+        .read_to_end(&mut actual)?;
+    Ok(actual == payload)
+}
+
+pub struct Staged<'a> {
+    output: &'a Output,
+    name: String,
+}
+
+impl Staged<'_> {
+    pub fn publish(&self) -> Result<()> {
+        self.output.mode()?;
+        fs::renameat(
+            &self.output.dir,
+            OsStr::new(&self.name),
+            &self.output.dir,
+            &self.output.name,
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        let _ = fs::unlinkat(&self.output.dir, self.name.as_str(), AtFlags::empty());
+    }
+}

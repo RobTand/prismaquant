@@ -9,23 +9,29 @@ The runs used CPython 3.14.4 and Rust 1.99.1.
 Fetch the pinned Cargo dependencies with `cargo fetch --locked --manifest-path
 rust/crates/pq-graph-rs/Cargo.toml`. Submit
 [`verify.sh`](../../rust/crates/pq-graph-rs/verify.sh) in an x86_64 Flux job.
-Pass the repository path, comparison Git revision, and an empty receipt
-directory. Set `RAYON_NUM_THREADS` to the requested core count. The script
-builds and tests the crate offline, clones the comparison revision, and
-compares the real command outputs. It keeps the timing and SHA-256 receipts
-in the receipt directory.
+Pass the repository path, base SHA, empty receipt directory, and pushed head
+SHA. Set `RAYON_NUM_THREADS` to the requested core count. Put `uv` on `PATH`.
+The script checks out both SHAs, builds and tests the crate from the head,
+compares the command outputs at both SHAs, and runs the head static checks.
+It records both Git SHAs, the timings, the output hashes, and the gate exit
+status in the receipt directory.
 
-The standard benchmark clears `GRAPH_IMPACT_CACHE`. Cold and warm are the
-first and second executions of each command. The script uses a new process
-for each execution and leaves the kernel page cache intact. Both graph runs
-also write the uncertainty list. GNU `time` records wall time, user and
-system CPU time, and peak resident memory.
+The original ten-core benchmark cleared `GRAPH_IMPACT_CACHE`. Cold and warm
+are the first and second executions of each command. Those runs used a new
+process each time and left the kernel page cache intact. The review suite
+shares a job-local Python source cache across scans. GNU `time` records wall
+time, user and system CPU time, and peak resident memory.
 
 Use the release binary from the repository root with `--check` to check the
 generated files. Use `--graph-json PATH` to write the graph. Set
 `PQ_GRAPH_RS_BIN` to the release binary's absolute path when you run
 `tools/bazel/generate.sh`. This command still regenerates the requirements
 before it calls the selected generator.
+
+The scanner uses Linux `openat2` to keep file access inside the checkout and
+refuse symbolic links. It rejects Python sources larger than 16 MiB and
+bounds syntax nesting before and after parsing. It stages changed outputs
+before it replaces any destination. Each replacement is atomic.
 
 ## Results
 
@@ -143,6 +149,12 @@ Job `f61kvzBReA3` found the cycle importer label difference. Job
 retest with PyYAML passed. Jobs `f61tr6s3rDM`, `f61vtAfQZ8K`, and
 `f61xsM7YL3h` were replaced with smaller Flux requests before they ran.
 The supplemental ten-core timing job `f6254WWSvum` was cancelled in the queue.
+
+The adversarial review regression run `f62Dynvknsq` reproduced nine failures.
+The deep-cycle run `f62EneWWJns` reproduced a stack overflow. The corrected
+scanner passed both release tests and the saved base parity comparison in
+`f62GmfxnSWs`. The exact-head suite keeps its independent receipts under
+`/mnt/shared/flux-migration/ci-speed/pq-graph-review.VWLSz0/exact-head`.
 
 BuildBuddy job `f623Q6rohrf` exited 1 during interpreter setup. The default
 runner Python lacked `Path.is_relative_to`. The retry payload verifies and

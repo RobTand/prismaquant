@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod checkout;
 mod graph;
 mod paths;
 mod render;
@@ -97,7 +98,7 @@ fn run(opts: Options) -> Result<()> {
         }
         if let Some(path) = opts.graph {
             render::Durations::read(&opts.root, &graph)?;
-            std::fs::write(path, render::json(&graph.record())?)?;
+            checkout::write_path(&path, render::json(&graph.record())?.as_bytes())?;
         }
     } else {
         let outputs = render::outputs(&opts.root, &graph)

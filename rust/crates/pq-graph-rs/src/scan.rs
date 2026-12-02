@@ -1,14 +1,20 @@
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::visitor::source_order::{self as visit, SourceOrderVisitor, TraversalSignal};
-use ruff_python_ast::{
-    AnyNodeRef as Node, Expr, ExprCall, ExprContext, FStringPart, Operator, Stmt,
-};
+use ruff_python_ast::{AnyNodeRef as Node, Expr, ExprCall, ExprContext, Operator, Stmt};
+use ruff_python_codegen::{Generator, Mode as CodegenMode};
+use ruff_source_file::{LineEnding, LineIndex};
 use ruff_text_size::{Ranged, TextSize};
 use serde::Serialize;
 
-use crate::paths::{REPOSITORY, References, dotted, leaf, literal, name, resolve};
+use crate::paths::{
+    REPOSITORY, References, dotted, fstring_literals, leaf, literal, name, resolve,
+    visit_fstring_expressions,
+};
 use crate::{Map, Set, basename, dirname, is_test_side};
 
 pub static STDLIB: LazyLock<Set<&str>> =
@@ -47,27 +53,88 @@ pub fn embedded_paths(text: &str) -> impl Iterator<Item = &str> {
 }
 
 #[derive(Default)]
-struct Nodes<'a>(Vec<Node<'a>>);
+struct Nodes<'a> {
+    nodes: Vec<Node<'a>>,
+    depth: usize,
+    too_deep: bool,
+}
+
+const MAX_DEPTH: usize = 128;
+pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
 impl<'a> SourceOrderVisitor<'a> for Nodes<'a> {
     fn visit_expr(&mut self, expr: &'a Expr) {
         if matches!(expr, Expr::StringLiteral(_)) {
-            self.0.push(expr.into());
+            self.nodes.push(expr.into());
         } else {
             visit::walk_expr(self, expr);
         }
     }
 
     fn enter_node(&mut self, node: Node<'a>) -> TraversalSignal {
-        self.0.push(node);
-        TraversalSignal::Traverse
+        self.depth += 1;
+        if self.depth <= MAX_DEPTH {
+            self.nodes.push(node);
+            TraversalSignal::Traverse
+        } else {
+            self.too_deep = true;
+            TraversalSignal::Skip
+        }
+    }
+
+    fn leave_node(&mut self, _: Node<'a>) {
+        self.depth -= 1;
+    }
+
+    fn visit_string_literal(&mut self, _: &'a ruff_python_ast::StringLiteral) {}
+
+    fn visit_f_string(&mut self, f: &'a ruff_python_ast::FString) {
+        visit_fstring_expressions(self, f);
     }
 }
 
 fn nodes(expr: &Expr) -> Vec<Node<'_>> {
     let mut nodes = Nodes::default();
     nodes.visit_expr(expr);
-    nodes.0
+    nodes.nodes
+}
+
+fn read_names(expr: &Expr) -> Vec<&str> {
+    struct Children<'q, 'a>(&'q mut VecDeque<Node<'a>>);
+    impl<'a> SourceOrderVisitor<'a> for Children<'_, 'a> {
+        fn enter_node(&mut self, node: Node<'a>) -> TraversalSignal {
+            self.0.push_back(node);
+            TraversalSignal::Skip
+        }
+        fn visit_arguments(&mut self, args: &'a ruff_python_ast::Arguments) {
+            for arg in &args.args {
+                self.visit_expr(arg);
+            }
+            for kw in &args.keywords {
+                self.visit_keyword(kw);
+            }
+        }
+        fn visit_f_string(&mut self, f: &'a ruff_python_ast::FString) {
+            visit_fstring_expressions(self, f);
+        }
+    }
+    let mut pending = VecDeque::from([Node::from(expr)]);
+    let mut names = Vec::new();
+    while let Some(node) = pending.pop_front() {
+        match node {
+            Node::ExprName(n) => names.push(n.id.as_str()),
+            Node::ExprIf(n) => pending.extend([&*n.test, &*n.body, &*n.orelse].map(Node::from)),
+            Node::ExprDict(n) => pending.extend(
+                n.items
+                    .iter()
+                    .filter_map(|item| item.key.as_ref())
+                    .chain(n.items.iter().map(|item| &item.value))
+                    .map(Node::from),
+            ),
+            _ => node.visit_source_order(&mut Children(&mut pending)),
+        }
+    }
+    names
 }
 
 fn string(node: Node<'_>) -> Option<&str> {
@@ -81,10 +148,19 @@ fn string(node: Node<'_>) -> Option<&str> {
 
 fn strings<'a, 'b>(
     nodes: &'b [Node<'a>],
-) -> impl Iterator<Item = (Node<'a>, &'a str)> + use<'a, 'b> {
-    nodes
-        .iter()
-        .filter_map(|&node| string(node).map(|s| (node, s)))
+    source: &'a str,
+) -> impl Iterator<Item = (Node<'a>, Cow<'a, str>)> + use<'a, 'b> {
+    nodes.iter().flat_map(move |&node| {
+        let folded = match node {
+            Node::ExprFString(f) => fstring_literals(&f.value, source),
+            _ => Vec::new(),
+        };
+        string(node)
+            .map(Cow::Borrowed)
+            .into_iter()
+            .chain(folded)
+            .map(move |s| (node, s))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -134,14 +210,18 @@ fn root_name(name: &str) -> &str {
 }
 
 struct Bindings<'a> {
+    source: &'a str,
+    lines: LineIndex,
     aliases: Map<&'a str, Set<String>>,
     assignments: Vec<Assignment<'a>>,
     assigned: Map<&'a str, Vec<usize>>,
 }
 
 impl<'a> Bindings<'a> {
-    fn new(nodes: &[Node<'a>]) -> Self {
+    fn new(nodes: &[Node<'a>], source: &'a str) -> Self {
         let mut result = Self {
+            source,
+            lines: LineIndex::from_source_text(source),
             aliases: Map::default(),
             assignments: Vec::new(),
             assigned: Map::default(),
@@ -235,9 +315,9 @@ impl<'a> Bindings<'a> {
         let mut pending = Vec::new();
         let mut opaque = false;
         for arg in arguments {
+            pending.extend(read_names(arg));
             for node in nodes(arg) {
                 match node {
-                    Node::ExprName(n) => pending.push(n.id.as_str()),
                     Node::ExprCall(call)
                         if !matches!(
                             leaf(&call.func),
@@ -271,27 +351,24 @@ impl<'a> Bindings<'a> {
         }
         let mut seen = Set::default();
         let mut ids = Set::default();
+        let mut followed = Vec::new();
         while let Some(local) = pending.pop() {
             if !seen.insert(local) {
                 continue;
             }
             if let Some(bindings) = self.assigned.get(local) {
                 for &id in bindings {
+                    let assignment = self.assignments[id];
                     if ids.insert(id) {
-                        pending.extend(nodes(self.assignments[id].value).into_iter().filter_map(
-                            |node| match node {
-                                Node::ExprName(n) => Some(n.id.as_str()),
-                                _ => None,
-                            },
-                        ));
+                        followed.push(assignment);
                     }
+                    pending.extend(read_names(assignment.value));
                 }
             } else if !self.aliases.contains_key(local) && !BUILTINS.contains(local) {
                 opaque = true;
             }
         }
-        let mut followed: Vec<_> = ids.into_iter().map(|id| self.assignments[id]).collect();
-        followed.sort_unstable_by_key(|binding| binding.start);
+        followed.sort_by_key(|binding| self.lines.line_index(binding.start));
         (followed, opaque, seen)
     }
 
@@ -329,7 +406,7 @@ impl<'a> Bindings<'a> {
 
     fn references(&self, args: &[&'a Expr], path: &str) -> (Set<String>, bool, bool) {
         let (followed, opaque, _) = self.follow(args.iter().copied());
-        let mut scanner = References::new(path);
+        let mut scanner = References::new(path, self.source);
         let mut compound = false;
         for assignment in followed {
             scanner.assignment(assignment.targets, Some(assignment.value));
@@ -367,7 +444,7 @@ pub fn relative_module(package: &str, module: &str) -> String {
         .join(".")
 }
 
-fn imports(nodes: &[Node<'_>], path: &str, names: &mut Set<String>) {
+fn imports(nodes: &[Node<'_>], source: &str, path: &str, names: &mut Set<String>) {
     for &node in nodes {
         match node {
             Node::StmtImport(node) => {
@@ -405,7 +482,8 @@ fn imports(nodes: &[Node<'_>], path: &str, names: &mut Set<String>) {
                         .any(|target| name(target) == Some("pytest_plugins"))
                 {
                     names.extend(
-                        strings(&crate::scan::nodes(assignment.value)).map(|(_, s)| s.into()),
+                        strings(&crate::scan::nodes(assignment.value), source)
+                            .map(|(_, s)| s.into_owned()),
                     );
                 }
             }
@@ -568,11 +646,11 @@ fn launchers<'a>(
     (launched, uncertain)
 }
 
-fn built_names(all_nodes: &[Node<'_>]) -> Set<String> {
+fn built_names(all_nodes: &[Node<'_>], source: &str) -> Set<String> {
     fn bare(value: &str) -> bool {
         value.ends_with(".py") && !value.contains('/')
     }
-    let mut tables: Map<&str, Set<&str>> = Map::default();
+    let mut tables: Map<&str, Set<Cow<'_, str>>> = Map::default();
     let mut loops: Map<&str, Set<&str>> = Map::default();
     for &node in all_nodes {
         let Some(binding) = assignments(node) else {
@@ -581,7 +659,7 @@ fn built_names(all_nodes: &[Node<'_>]) -> Set<String> {
         if matches!(node, Node::StmtAssign(_) | Node::StmtAnnAssign(_)) {
             for target in binding.targets.iter().filter_map(name) {
                 tables.entry(target).or_default().extend(
-                    strings(&nodes(binding.value))
+                    strings(&nodes(binding.value), source)
                         .map(|(_, s)| s)
                         .filter(|s| bare(s)),
                 );
@@ -609,10 +687,10 @@ fn built_names(all_nodes: &[Node<'_>]) -> Set<String> {
     let mut collect = |expr| {
         let all = nodes(expr);
         found.extend(
-            strings(&all)
+            strings(&all, source)
                 .map(|(_, s)| s)
                 .filter(|s| bare(s))
-                .map(str::to_owned),
+                .map(Cow::into_owned),
         );
         for node in all {
             if let Node::ExprName(n) = node {
@@ -625,7 +703,7 @@ fn built_names(all_nodes: &[Node<'_>]) -> Set<String> {
                             .get(local)
                             .into_iter()
                             .flatten()
-                            .map(|s| (*s).to_owned()),
+                            .map(|s| s.as_ref().to_owned()),
                     );
                 }
             }
@@ -662,26 +740,13 @@ fn built_names(all_nodes: &[Node<'_>]) -> Set<String> {
 
 fn module_launches(
     all: &[Node<'_>],
-    string_values: &[(Node<'_>, &str)],
+    string_values: &[(Node<'_>, Cow<'_, str>)],
     opaque: bool,
     facts: &mut Facts,
 ) {
     let mut ignored = Set::default();
     let mut ignore = |expr: &Expr| {
-        if let Expr::FString(n) = expr {
-            for part in &n.value {
-                match part {
-                    FStringPart::Literal(s) => {
-                        ignored.insert(Node::from(s).as_ptr());
-                    }
-                    FStringPart::FString(f) => {
-                        ignored.extend(f.elements.iter().map(|e| Node::from(e).as_ptr()))
-                    }
-                }
-            }
-        } else {
-            ignored.insert(Node::from(expr).as_ptr());
-        }
+        ignored.insert(Node::from(expr).as_ptr());
     };
     for &node in all {
         match node {
@@ -730,7 +795,7 @@ fn module_launches(
             }
         }
     }
-    for &(node, value) in string_values {
+    for (node, value) in string_values {
         if value.contains("-m") && !ignored.contains(&node.as_ptr()) {
             facts.launched_modules.extend(
                 DASH_M
@@ -798,9 +863,9 @@ fn lazy_exports(body: &[Stmt]) -> Option<(&str, Vec<(String, String)>)> {
     None
 }
 
-fn whole_target(body: &[Stmt], source: &str) -> Option<String> {
-    struct ImportTime<'a> {
-        source: &'a str,
+fn whole_target(body: &[Stmt]) -> Option<String> {
+    #[derive(Default)]
+    struct ImportTime {
         statement: bool,
         register: bool,
     }
@@ -808,7 +873,13 @@ fn whole_target(body: &[Stmt], source: &str) -> Option<String> {
         let func = expr.as_call_expr().map_or(expr, |call| &call.func);
         leaf(func).contains("register")
     }
-    impl<'a> SourceOrderVisitor<'a> for ImportTime<'_> {
+    fn main_guard(expr: &Expr) -> bool {
+        Generator::new(&Default::default(), LineEnding::Lf)
+            .with_mode(CodegenMode::AstUnparse)
+            .expr(expr)
+            .contains("__main__")
+    }
+    impl<'a> SourceOrderVisitor<'a> for ImportTime {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
             match stmt {
                 Stmt::FunctionDef(f) => {
@@ -826,7 +897,22 @@ fn whole_target(body: &[Stmt], source: &str) -> Option<String> {
                     self.register |= c.decorator_list.iter().any(|d| register(&d.expression));
                     visit::walk_stmt(self, stmt);
                 }
-                Stmt::If(n) if self.source[n.test.range()].contains("__main__") => {}
+                Stmt::If(n) => {
+                    if main_guard(&n.test) {
+                        return;
+                    }
+                    self.visit_expr(&n.test);
+                    self.visit_body(&n.body);
+                    for clause in &n.elif_else_clauses {
+                        if let Some(test) = &clause.test {
+                            if main_guard(test) {
+                                break;
+                            }
+                            self.visit_expr(test);
+                        }
+                        self.visit_body(&clause.body);
+                    }
+                }
                 Stmt::Expr(n) => {
                     self.statement |= matches!(&*n.value, Expr::Call(_));
                     self.visit_expr(&n.value);
@@ -841,11 +927,7 @@ fn whole_target(body: &[Stmt], source: &str) -> Option<String> {
             }
         }
     }
-    let mut scanner = ImportTime {
-        source,
-        statement: false,
-        register: false,
-    };
+    let mut scanner = ImportTime::default();
     scanner.visit_body(body);
     match (scanner.statement, scanner.register) {
         (true, true) => Some("a call statement at import; a register call at import".into()),
@@ -891,12 +973,12 @@ fn absorb<'a>(
     all: &[Node<'a>],
     bindings: &Bindings<'a>,
     calls: &[&'a ExprCall],
-    strings: &[(Node<'a>, &str)],
+    strings: &[(Node<'a>, Cow<'_, str>)],
     facts: &mut Facts,
 ) -> Vec<&'a Expr> {
-    imports(all, path, &mut facts.names);
+    imports(all, bindings.source, path, &mut facts.names);
     let dynamic = loaders(calls, bindings, path, facts);
-    let mut references = References::new(path);
+    let mut references = References::new(path, bindings.source);
     references.visit_body(body);
     facts.references.extend(references.found);
     module_launches(all, strings, facts.uncertain_launch, facts);
@@ -912,39 +994,88 @@ fn calls<'a>(all: &[Node<'a>]) -> Vec<&'a ExprCall> {
         .collect()
 }
 
+fn parse(source: &str) -> Option<ruff_python_parser::Parsed<ruff_python_ast::ModModule>> {
+    if source.len() > MAX_SOURCE_BYTES
+        || source.starts_with('\u{feff}')
+        || source.as_bytes().contains(&0)
+    {
+        return None;
+    }
+    if source.len() > MAX_DEPTH {
+        use TokenKind::*;
+        let mut lexer = ruff_python_parser::lexer::lex(source, ruff_python_parser::Mode::Module);
+        let mut frames = vec![0];
+        let (mut depth, mut indentation, mut work) = (0_usize, 0_usize, 0);
+        loop {
+            match lexer.next_token() {
+                EndOfFile => break,
+                Indent => indentation += 1,
+                Dedent => indentation = indentation.saturating_sub(1),
+                Newline | Semi if frames.len() == 1 => {
+                    depth = 0;
+                    work = 0;
+                }
+                Lpar | Lsqb | Lbrace => {
+                    depth += 1;
+                    frames.push(depth);
+                    work += 1;
+                }
+                Rpar | Rsqb | Rbrace if frames.len() > 1 => depth = frames.pop().unwrap(),
+                Comma => depth = *frames.last().unwrap(),
+                Dot | Plus | Minus | Star | DoubleStar | Slash | DoubleSlash | Percent | Vbar
+                | Amper | LeftShift | RightShift | CircumFlex | At | Not | Tilde | If | Lambda
+                | Await | FStringStart | TStringStart => {
+                    depth += 1;
+                    work += 1;
+                }
+                _ => {}
+            }
+            // Bound recursive grammar work before Ruff allocates or drops an AST.
+            if depth + indentation > MAX_DEPTH || work > 8 * MAX_DEPTH {
+                return Option::None;
+            }
+        }
+    }
+    ruff_python_parser::parse_module(source).ok()
+}
+
+fn module_nodes(body: &[Stmt]) -> Option<Vec<Node<'_>>> {
+    let mut all = Nodes::default();
+    all.visit_body(body);
+    (!all.too_deep).then_some(all.nodes)
+}
+
 fn snippet(path: &str, text: &str, facts: &mut Facts) -> bool {
-    let Ok(parsed) = ruff_python_parser::parse_module(text) else {
+    let Some(parsed) = parse(text) else {
         return false;
     };
     let body = &parsed.syntax().body;
-    let mut all = Nodes::default();
-    all.visit_body(body);
-    let all = all.0;
+    let Some(all) = module_nodes(body) else {
+        return false;
+    };
     absorb(
         path,
         body,
         &all,
-        &Bindings::new(&all),
+        &Bindings::new(&all, text),
         &calls(&all),
-        &strings(&all).collect::<Vec<_>>(),
+        &strings(&all, text).collect::<Vec<_>>(),
         facts,
     );
     true
 }
 
 pub fn scan(path: &str, source: &str) -> Option<Facts> {
-    let parsed = ruff_python_parser::parse_module(source).ok()?;
+    let parsed = parse(source)?;
     let body = &parsed.syntax().body;
-    let mut all = Nodes::default();
-    all.visit_body(body);
-    let all = all.0;
-    let bindings = Bindings::new(&all);
+    let all = module_nodes(body)?;
+    let bindings = Bindings::new(&all, source);
     let calls = calls(&all);
-    let strings: Vec<_> = strings(&all).collect();
+    let strings: Vec<_> = strings(&all, source).collect();
     let mut facts = Facts::default();
     if !is_test_side(path) {
         (facts.launched, facts.uncertain_launch) = launchers(&calls, &bindings, path);
-        facts.built_names = built_names(&all);
+        facts.built_names = built_names(&all, source);
     }
     let dynamic = absorb(path, body, &all, &bindings, &calls, &strings, &mut facts);
     facts.dynamic = !dynamic.is_empty();
@@ -1011,7 +1142,7 @@ pub fn scan(path: &str, source: &str) -> Option<Facts> {
         })
         .collect();
     for (node, value) in strings {
-        if value.contains("import ") && !snippet(path, &dedent(value), &mut facts) {
+        if value.contains("import ") && !snippet(path, &dedent(&value), &mut facts) {
             for line in value.lines().filter(|line| IMPORT_LINE.is_match(line)) {
                 snippet(
                     path,
@@ -1020,22 +1151,100 @@ pub fn scan(path: &str, source: &str) -> Option<Facts> {
                 );
             }
         }
-        if value.contains(".py") && !statements.contains(&node.as_ptr()) {
+        if value.contains(".py")
+            && !(matches!(node, Node::ExprStringLiteral(_)) && statements.contains(&node.as_ptr()))
+        {
             facts
                 .named_paths
-                .extend(embedded_paths(value).map(str::to_owned));
+                .extend(embedded_paths(&value).map(str::to_owned));
         }
-        if imports_names && MODULE.is_match(value) {
-            facts.test_names.insert(value.into());
+        if imports_names && MODULE.is_match(&value) {
+            facts.test_names.insert(value.into_owned());
         }
     }
-    facts.whole = whole_target(body, source);
+    facts.whole = whole_target(body);
     Some(facts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_main_guard_uses_the_condition_ast() {
+        let facts = scan(
+            "tools/plugins.py",
+            "
+if (
+    enabled  # __main__
+):
+    register_plugin()
+if __name__ == '\\x5f_main__':
+    register_private()
+",
+        )
+        .unwrap();
+        assert_eq!(
+            facts.whole.as_deref(),
+            Some("a call statement at import; a register call at import")
+        );
+        let main = scan(
+            "tools/cli.py",
+            "if __name__ == '\\x5f_main__':\n    register_private()",
+        )
+        .unwrap();
+        assert_eq!(main.whole, None);
+    }
+
+    #[test]
+    fn review_adjacent_literals_supply_import_and_launch_evidence() {
+        let facts = scan(
+            "tests/test_launch.py",
+            r#"
+import subprocess
+subprocess.run(["python", "-c", f"import " "prismaquant.foo"])
+subprocess.run(f"python -m " "prismaquant.driver")
+"#,
+        )
+        .unwrap();
+        assert!(facts.names.contains("prismaquant.foo"));
+        assert!(facts.launched_modules.contains("prismaquant.driver"));
+    }
+
+    #[test]
+    fn review_same_line_bindings_keep_discovery_order() {
+        let facts = scan(
+            "tools/driver.py",
+            "import sys\ntarget = 'tools'; base = target; sys.path.append(base)\n",
+        )
+        .unwrap();
+        assert_eq!(facts.sys_paths, [(Set::default(), false)]);
+    }
+
+    #[test]
+    fn review_rejects_nul_in_comment() {
+        assert!(scan("tools/driver.py", "import os\n# hidden \0\n").is_none());
+    }
+
+    #[test]
+    fn review_rejects_leading_bom() {
+        assert!(scan("tools/driver.py", "\u{feff}import os\n").is_none());
+    }
+
+    #[test]
+    fn review_bounds_ast_depth() {
+        let code = format!("value = root{}\n", ".child".repeat(256));
+        assert!(scan("tools/driver.py", &code).is_none());
+        let code = format!("value = {}7{}\n", "(".repeat(256), ")".repeat(256));
+        assert!(scan("tools/driver.py", &code).is_none());
+        assert!(scan("tools/driver.py", "value = root.child").is_some());
+    }
+
+    #[test]
+    fn review_bounds_the_source_before_lexing() {
+        let source = " ".repeat(MAX_SOURCE_BYTES + 1);
+        assert!(scan("tools/driver.py", &source).is_none());
+    }
 
     #[test]
     fn follows_imports_paths_and_launch_arguments() {

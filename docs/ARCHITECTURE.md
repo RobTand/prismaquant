@@ -937,7 +937,8 @@ targets of each BUILD file are ordered by the SHA-256 of their names. A new test
 adds its own two blocks only, at an unrelated place: sibling pull requests no
 longer conflict in tests/BUILD.bazel. Details: docs/bazel.md, "Selection".
 
-As of 2026-12-02, PQ #5610 adds an opt-in Bazel generator.
+As of: 2026-12-02, opt-in Bazel generator, PQ #5610.
+Source: `rust/crates/pq-graph-rs` and `tools/bazel/generate.sh`.
 `rust/crates/pq-graph-rs` reads the Git index and parses Python files with Ruff
 and Rayon. It resolves the source facts against the repository, groups import
 cycles, and emits the BUILD files and cycle-member manifest. The same graph

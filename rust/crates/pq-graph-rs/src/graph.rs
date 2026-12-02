@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
@@ -10,8 +10,9 @@ use rayon::prelude::*;
 use regex::Regex;
 use serde::Serialize;
 
+use crate::checkout::{Checkout, decode, text};
 use crate::paths::{REPOSITORY, normalize};
-use crate::scan::{DASH_M, Facts, STDLIB, embedded_paths, relative_module, scan};
+use crate::scan::{DASH_M, Facts, MAX_SOURCE_BYTES, STDLIB, embedded_paths, relative_module, scan};
 use crate::{Map, Set, basename, dirname, is_test_side, join};
 
 pub const HANDWRITTEN: &str = "tools/bazel/";
@@ -42,21 +43,11 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 pub fn read(root: &Path, path: &str) -> Result<String> {
-    let bytes = fs::read(root.join(path)).with_context(|| format!("read {path}"))?;
-    let text = String::from_utf8_lossy(&bytes);
-    if text.contains('\r') {
-        Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        Ok(text.into_owned())
-    }
+    text(Checkout::open(root)?.file(path)?).with_context(|| format!("read {path}"))
 }
 
 pub fn optional(root: &Path, path: &str) -> Result<String> {
-    if root.join(path).is_file() {
-        read(root, path)
-    } else {
-        Ok(String::new())
-    }
+    Ok(Checkout::open(root)?.optional(path)?.unwrap_or_default())
 }
 
 pub fn is_module(path: &str) -> bool {
@@ -120,8 +111,8 @@ struct Catalog {
 }
 
 impl Catalog {
-    fn read(root: &Path) -> Result<Self> {
-        let listing = git(root, &["ls-files", "-z", "--cached"])?;
+    fn read(root: &Checkout<'_>) -> Result<Self> {
+        let listing = git(root.path, &["ls-files", "-z", "--cached"])?;
         let tracked: BTreeSet<_> = listing
             .split('\0')
             .filter(|path| {
@@ -129,7 +120,7 @@ impl Catalog {
                     && !path.starts_with(".git/")
                     && !path.starts_with("bazel-")
                     && basename(path) != "BUILD.bazel"
-                    && fs::symlink_metadata(root.join(path)).is_ok_and(|stat| stat.is_file())
+                    && root.is_file(path)
             })
             .collect();
         let paths: Vec<_> = tracked
@@ -165,9 +156,8 @@ impl Catalog {
                 && !basename(path).contains('.')
                 && !path.starts_with(HANDWRITTEN)
             {
-                use std::io::{BufRead, BufReader, Read};
                 let mut first = Vec::new();
-                BufReader::new(fs::File::open(root.join(path))?)
+                BufReader::new(root.file(path)?)
                     .take(200)
                     .read_until(b'\n', &mut first)?;
                 if first.starts_with(b"#!") && first.windows(6).any(|part| part == b"python") {
@@ -311,7 +301,7 @@ fn glob_regex(pattern: &str) -> Option<Regex> {
 }
 
 struct Evidence<'a> {
-    root: &'a Path,
+    root: &'a Checkout<'a>,
     catalog: &'a Catalog,
     aliases: Imports,
     lazy: LazyImports,
@@ -322,7 +312,7 @@ struct Evidence<'a> {
 
 impl<'a> Evidence<'a> {
     fn read(
-        root: &'a Path,
+        root: &'a Checkout<'a>,
         catalog: &'a Catalog,
         facts: &[Option<Facts>],
         uncertain: &mut BTreeMap<usize, BTreeSet<&'static str>>,
@@ -408,8 +398,8 @@ impl<'a> Evidence<'a> {
                 .collect();
             lazy.insert(package, mapped);
         }
-        let pip = if root.join(PIP_MODULES).is_file() {
-            serde_json::from_str(&read(root, PIP_MODULES)?)?
+        let pip = if let Some(metadata) = root.optional(PIP_MODULES)? {
+            serde_json::from_str(&metadata)?
         } else {
             Map::default()
         };
@@ -493,11 +483,12 @@ impl<'a> Evidence<'a> {
             if ![".json", ".toml", ".yaml", ".yml"]
                 .iter()
                 .any(|end| file.ends_with(end))
-                || !self.root.join(file).is_file()
             {
                 continue;
             }
-            let text = read(self.root, file)?;
+            let Some(text) = self.root.optional(file)? else {
+                continue;
+            };
             if lane_plugins && dirname(file) == "prismaquant/lane_specs" && file.ends_with(".json")
             {
                 let record: serde_json::Value = serde_json::from_str(&text)?;
@@ -636,7 +627,7 @@ impl<'a> Evidence<'a> {
             .labels(&exact)
             .filter(|path| path.ends_with(".sh"))
         {
-            let text = read(self.root, shell)?;
+            let text = text(self.root.file(shell)?)?;
             let modules = self.imports(
                 DASH_M
                     .captures_iter(&text)
@@ -704,14 +695,22 @@ pub struct Graph {
 
 impl Graph {
     pub fn read(root: &Path) -> Result<Self> {
-        let catalog = Catalog::read(root)?;
+        let root = Checkout::open(root)?;
+        let catalog = Catalog::read(&root)?;
         let mut population = catalog.modules.clone();
         population.extend(&catalog.scripts);
         let scanned: Vec<_> = population
             .par_iter()
             .map(|&id| {
                 let path = &catalog.paths[id];
-                Ok((id, scan(path, &read(root, path)?)))
+                let mut bytes = Vec::new();
+                root.file(path)?
+                    .take((MAX_SOURCE_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                let facts = (bytes.len() <= MAX_SOURCE_BYTES)
+                    .then(|| scan(path, &decode(&bytes)))
+                    .flatten();
+                Ok((id, facts))
             })
             .collect::<Result<_>>()?;
         let mut facts: Vec<_> = catalog.paths.iter().map(|_| None).collect();
@@ -722,7 +721,7 @@ impl Graph {
             }
             facts[id] = record;
         }
-        let mut evidence = Evidence::read(root, &catalog, &facts, &mut uncertain)?;
+        let mut evidence = Evidence::read(&root, &catalog, &facts, &mut uncertain)?;
         let n = catalog.paths.len();
         let mut data = vec![Bits::new(); n];
         let mut edges = vec![Bits::new(); n];
@@ -1024,25 +1023,71 @@ impl Graph {
 }
 
 fn reachability(catalog: &Catalog, edges: &[Bits]) -> (Vec<Vec<usize>>, Vec<Bits>) {
-    use petgraph::graph::DiGraph;
-    let mut dependency = DiGraph::<usize, ()>::new();
-    let mut node = vec![None; catalog.paths.len()];
-    for &id in &catalog.modules {
-        node[id] = Some(dependency.add_node(id));
-    }
-    for &id in &catalog.modules {
-        for target in edges[id].ones() {
-            dependency.add_edge(node[id].unwrap(), node[target].unwrap(), ());
-        }
-    }
-    let mut reach = vec![Bits::new(); catalog.paths.len()];
+    let count = catalog.paths.len();
+    let mut reach = vec![Bits::new(); count];
     for &id in &catalog.scripts {
         add(&mut reach[id], id);
     }
-    let mut components: Vec<_> = petgraph::algo::tarjan_scc(&dependency)
-        .into_iter()
-        .map(|component| {
-            let mut members: Vec<_> = component.iter().map(|&idx| dependency[idx]).collect();
+    let mut components = Vec::new();
+    let (mut index, mut low, mut on_stack) = (vec![0; count], vec![0; count], vec![false; count]);
+    let mut active = Vec::new();
+    let mut work = Vec::new();
+    let mut next = 1;
+    for &start in &catalog.modules {
+        if index[start] != 0 {
+            continue;
+        }
+        let mut discover = |id,
+                            index: &mut [usize],
+                            low: &mut [usize],
+                            on_stack: &mut [bool],
+                            active: &mut Vec<usize>| {
+            index[id] = next;
+            low[id] = next;
+            on_stack[id] = true;
+            active.push(id);
+            next += 1;
+            (id, edges[id].ones())
+        };
+        work.push(discover(
+            start,
+            &mut index,
+            &mut low,
+            &mut on_stack,
+            &mut active,
+        ));
+        while let Some((id, children)) = work.last_mut() {
+            let id = *id;
+            if let Some(child) = children.next() {
+                if index[child] == 0 {
+                    work.push(discover(
+                        child,
+                        &mut index,
+                        &mut low,
+                        &mut on_stack,
+                        &mut active,
+                    ));
+                } else if on_stack[child] {
+                    low[id] = low[id].min(index[child]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some((parent, _)) = work.last() {
+                low[*parent] = low[*parent].min(low[id]);
+            }
+            if low[id] != index[id] {
+                continue;
+            }
+            let mut members = Vec::new();
+            loop {
+                let member = active.pop().expect("the component root is active");
+                on_stack[member] = false;
+                members.push(member);
+                if member == id {
+                    break;
+                }
+            }
             members.sort_unstable();
             let mut closure = bits(members.iter().copied());
             for &id in &members {
@@ -1053,9 +1098,58 @@ fn reachability(catalog: &Catalog, edges: &[Bits]) -> (Vec<Vec<usize>>, Vec<Bits
             for &id in &members {
                 reach[id] = closure.clone();
             }
-            members
-        })
-        .collect();
+            components.push(members);
+        }
+    }
     components.sort_unstable();
     (components, reach)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn review_ancestor_symlink_is_not_scanned() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let root = repo.path();
+        fs::create_dir(root.join("prismaquant"))?;
+        fs::write(root.join("prismaquant/a.py"), "import sys")?;
+        git(root, &["init", "-q"])?;
+        git(root, &["add", "."])?;
+        fs::rename(root.join("prismaquant"), root.join("saved"))?;
+        fs::write(outside.path().join("a.py"), "import os")?;
+        std::os::unix::fs::symlink(outside.path(), root.join("prismaquant"))?;
+        assert!(Graph::read(root)?.modules.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn deep_cycle_uses_a_bounded_native_stack() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let n = 4096;
+                let mut edges: Vec<_> = (0..n).map(|id| bits([(id + 1) % n])).collect();
+                add(&mut edges[n - 1], n);
+                edges.push(Bits::new());
+                let catalog = Catalog {
+                    paths: vec![String::new(); n + 1],
+                    ids: Map::default(),
+                    tracked: Bits::new(),
+                    modules: (0..=n).collect(),
+                    scripts: Vec::new(),
+                    directories: Map::default(),
+                };
+                let (components, reach) = reachability(&catalog, &edges);
+                assert_eq!(components, [(0..n).collect::<Vec<_>>(), vec![n]]);
+                assert_eq!(reach[0].ones().count(), n + 1);
+                assert_eq!(reach[n].ones().collect::<Vec<_>>(), [n]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

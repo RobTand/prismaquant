@@ -4,6 +4,7 @@ use ruff_python_ast::visitor::source_order::{self as visit, SourceOrderVisitor, 
 use ruff_python_ast::{
     AnyNodeRef, Expr, ExprContext, ExprRef, FStringPart, Number, Operator, Stmt,
 };
+use ruff_text_size::Ranged;
 
 use crate::{Map, Set, dirname, join};
 
@@ -41,6 +42,57 @@ pub fn normalize(path: &str) -> String {
 pub fn literal(expr: &Expr) -> Option<&str> {
     expr.as_string_literal_expr()
         .map(|node| node.value.to_str())
+}
+
+pub fn fstring_literals<'a>(
+    value: &'a ruff_python_ast::FStringValue,
+    source: &'a str,
+) -> Vec<Cow<'a, str>> {
+    fn append<'a>(pending: &mut Cow<'a, str>, text: &'a str) {
+        if pending.is_empty() {
+            *pending = Cow::Borrowed(text);
+        } else if !text.is_empty() {
+            pending.to_mut().push_str(text);
+        }
+    }
+    let mut literals = Vec::new();
+    let mut pending = Cow::Borrowed("");
+    for part in value {
+        match part {
+            FStringPart::Literal(s) => append(&mut pending, s.as_str()),
+            FStringPart::FString(f) => {
+                for element in &f.elements {
+                    if let Some(s) = element.as_literal() {
+                        append(&mut pending, s.value.as_ref());
+                    } else if let Some(interpolation) = element.as_interpolation() {
+                        if let Some(debug) = &interpolation.debug_text {
+                            append(&mut pending, &debug.leading);
+                            append(&mut pending, &source[interpolation.expression.range()]);
+                            append(&mut pending, &debug.trailing);
+                        }
+                        if !pending.is_empty() {
+                            literals.push(std::mem::take(&mut pending));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        literals.push(pending);
+    }
+    literals
+}
+
+pub fn visit_fstring_expressions<'a>(
+    visitor: &mut impl SourceOrderVisitor<'a>,
+    f: &'a ruff_python_ast::FString,
+) {
+    for element in &f.elements {
+        if element.as_interpolation().is_some() {
+            visitor.visit_interpolated_string_element(element);
+        }
+    }
 }
 
 pub fn name(expr: &Expr) -> Option<&str> {
@@ -237,15 +289,17 @@ fn parents(values: Set<String>, keep_glob: bool) -> Set<String> {
 pub struct References<'a> {
     pub found: Set<String>,
     path: &'a str,
+    source: &'a str,
     filename: String,
     bindings: Bindings,
 }
 
 impl<'a> References<'a> {
-    pub fn new(path: &'a str) -> Self {
+    pub fn new(path: &'a str, source: &'a str) -> Self {
         Self {
             found: Set::default(),
             path,
+            source,
             filename: format!("{REPOSITORY}/{path}"),
             bindings: Map::default(),
         }
@@ -292,18 +346,23 @@ impl<'a> References<'a> {
     }
 
     fn branch(&mut self, test: &Expr, body: &[Stmt], tail: &[ruff_python_ast::ElifElseClause]) {
-        self.visit_expr(test);
-        let initial = self.bindings.clone();
-        self.visit_body(body);
-        let first = std::mem::replace(&mut self.bindings, initial);
-        if let Some((clause, rest)) = tail.split_first() {
-            if let Some(test) = &clause.test {
-                self.branch(test, &clause.body, rest);
-            } else {
-                self.visit_body(&clause.body);
+        let mut branches = Bindings::default();
+        for (test, body) in std::iter::once((Some(test), body)).chain(
+            tail.iter()
+                .map(|clause| (clause.test.as_ref(), clause.body.as_slice())),
+        ) {
+            let Some(test) = test else {
+                self.visit_body(body);
+                break;
+            };
+            self.visit_expr(test);
+            let initial = self.bindings.clone();
+            self.visit_body(body);
+            for (key, values) in std::mem::replace(&mut self.bindings, initial) {
+                branches.entry(key).or_default().extend(values);
             }
         }
-        for (key, values) in first {
+        for (key, values) in branches {
             self.bindings.entry(key).or_default().extend(values);
         }
     }
@@ -355,13 +414,20 @@ impl<'a> SourceOrderVisitor<'a> for References<'_> {
                 for value in resolve(expr, &self.bindings, &self.filename) {
                     self.record(&value);
                 }
+                if let Expr::FString(f) = expr {
+                    for value in fstring_literals(&f.value, self.source) {
+                        self.record(&value);
+                    }
+                }
                 visit::walk_expr(self, expr);
             }
         }
     }
 
-    fn visit_string_literal(&mut self, literal: &'a ruff_python_ast::StringLiteral) {
-        self.record(literal.as_str());
+    fn visit_string_literal(&mut self, _: &'a ruff_python_ast::StringLiteral) {}
+
+    fn visit_f_string(&mut self, f: &'a ruff_python_ast::FString) {
+        visit_fstring_expressions(self, f);
     }
 
     fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
