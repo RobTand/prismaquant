@@ -1,6 +1,6 @@
 {
   "schema": "prismaquant.gate_durations.v2",
-  "source": "Bazel amd64 post-merge record invocations 2cf52843-de52-490b-9e17-529fba2c21f4, 30f18765-05ce-4ca4-92e1-93b429d391af, 90ed84fb-4c06-436d-9f50-b7483e6d34f8, df3cabbf-f790-44f3-b7e8-fe069e8b9790. Sum executor seconds across test shards. Keep the largest total for each file.",
+  "source": "Bazel amd64 post-merge record invocations 2cf52843-de52-490b-9e17-529fba2c21f4, 30f18765-05ce-4ca4-92e1-93b429d391af, 90ed84fb-4c06-436d-9f50-b7483e6d34f8, df3cabbf-f790-44f3-b7e8-fe069e8b9790. Sum executor seconds across test shards. Keep the largest total for each file. Use BuildBuddy amd64 invocation 85546924-9e01-4058-8b4f-9682a6c40045 for the unsharded quality prefill dry run.",
   "hosted_runs": [
     41285636094,
     41290209398
@@ -785,7 +785,7 @@
     "tests/test_quality_prefill_canonical_bytes.py": 1.6,
     "tests/test_quality_prefill_contract.py": 10.3,
     "tests/test_quality_prefill_coverage.py": 40.6,
-    "tests/test_quality_prefill_dry_run.py": 280.0,
+    "tests/test_quality_prefill_dry_run.py": 19.721,
     "tests/test_quality_prefill_flux.py": 4.4,
     "tests/test_quality_prefill_frozen_publication_audit.py": 6.1,
     "tests/test_quality_prefill_knee.py": 26.9,

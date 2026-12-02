@@ -41546,7 +41546,6 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 5,
     timeout = "moderate",
 )
 
