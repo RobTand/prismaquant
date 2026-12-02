@@ -76,6 +76,7 @@ runpy.run_module("prismaquant.plugin")
     "tests/test_debug.py": 'result = f"{numerator/denominator=}"\n',
     "tests/test_debug_spec.py": 'result = f"{value:{nested/denominator=}}"\n',
     "tests/test_template.py": 'result = t"data/config.json"\n',
+    "tests/test_template_concat.py": 'result = t"data/" t"config.json"\n',
     "tests/test_format_literal.py": 'result = f"{value:data/literal.toml{nested/denominator=}}"\n',
 }
 for name, source in files.items():
@@ -119,6 +120,7 @@ assert "prismaquant/driver.py" in graph["edges"]["tests/test_launch.py"]
 assert "numerator/config.json" in graph["data"]["tests/test_debug.py"]
 assert "nested/config.json" in graph["data"]["tests/test_debug_spec.py"]
 assert "data/config.json" in graph["data"]["tests/test_template.py"]
+assert "data/config.json" in graph["data"]["tests/test_template_concat.py"]
 assert "data/literal.toml" not in graph["data"].get("tests/test_format_literal.py", [])
 assert graph["sys_path_roots"] == []
 assert graph["uncertain"]["tools/paths.py"] == ["sys.path entry not followed"]

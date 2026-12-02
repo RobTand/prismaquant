@@ -1266,6 +1266,17 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_template_strings_join_paths_until_an_interpolation() {
+        let source = r#"
+config = t"data/" t"config.json"
+split = t"other/{value}" t"missing.json"
+"#;
+        let facts = scan("tests/test_driver.py", source).unwrap();
+        assert!(facts.references.contains("data/config.json"));
+        assert!(!facts.references.contains("other/missing.json"));
+    }
+
+    #[test]
     fn v2_wide_boolean_preserves_later_imports() {
         let source = format!(
             "result = ({}conditions.last)\nimport prismaquant.foo\n",

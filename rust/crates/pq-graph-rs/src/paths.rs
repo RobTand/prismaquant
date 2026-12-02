@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use ruff_python_ast::visitor::source_order::{self as visit, SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{
-    AnyNodeRef, Expr, ExprContext, ExprRef, FStringPart, InterpolatedStringElements, Number,
+    AnyNodeRef, Expr, ExprContext, ExprRef, FStringPart, InterpolatedStringElement, Number,
     Operator, Stmt,
 };
 use ruff_text_size::Ranged;
@@ -72,7 +72,11 @@ impl<'a> FStringPieces<'a> {
         }
     }
 
-    fn add_elements(&mut self, elements: &'a InterpolatedStringElements, source: &'a str) {
+    fn add_elements(
+        &mut self,
+        elements: impl IntoIterator<Item = &'a InterpolatedStringElement>,
+        source: &'a str,
+    ) {
         for element in elements {
             if let Some(literal) = element.as_literal() {
                 self.append(literal.value.as_ref());
@@ -462,23 +466,25 @@ impl<'a> SourceOrderVisitor<'a> for References<'_> {
     }
 
     fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
-        if let AnyNodeRef::TString(template) = node {
-            for literal in template.elements.literals() {
-                self.record(literal.value.as_ref());
-            }
+        let mut pieces = FStringPieces::default();
+        let format_spec = if let AnyNodeRef::ExprTString(template) = node {
+            pieces.add_elements(template.value.elements(), self.source);
+            false
         } else if let AnyNodeRef::InterpolatedElement(element) = node
             && let Some(spec) = &element.format_spec
         {
-            let mut pieces = FStringPieces::default();
             pieces.add_elements(&spec.elements, self.source);
-            let pieces = pieces.finish();
-            if let Some(reference) = fstring_reference(&pieces) {
-                self.record(&reference);
-            }
-            for piece in pieces {
-                if let FStringPiece::Literal(text) = piece {
-                    self.record(&text);
-                }
+            true
+        } else {
+            return TraversalSignal::Traverse;
+        };
+        let pieces = pieces.finish();
+        if format_spec && let Some(reference) = fstring_reference(&pieces) {
+            self.record(&reference);
+        }
+        for piece in pieces {
+            if let FStringPiece::Literal(text) = piece {
+                self.record(&text);
             }
         }
         TraversalSignal::Traverse
