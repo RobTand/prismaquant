@@ -13637,6 +13637,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_v2_binder",
+    srcs = [
+        "prismaquant/pact_v2_binder.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/fused_tuple_pruner",
+        ":prismaquant/pact_exact_v2",
+        ":prismaquant/pact_quality_resolver",
+    ],
+)
+
+pq_py_library(
     name = "archive/respinquant_2026-05-13/prismaquant/residual_adapter",
     srcs = [
         "archive/respinquant_2026-05-13/prismaquant/residual_adapter.py",
