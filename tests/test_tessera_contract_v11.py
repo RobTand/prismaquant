@@ -50,8 +50,67 @@ def payload(payload_bytes):
     return json.loads(payload_bytes)
 
 
-def _row(payload):
-    return next(e for e in payload["formats"] if e["family"] == "TESSERA_E4M3_K1")
+def _row(payload, family="TESSERA_E4M3_K1"):
+    return next(e for e in payload["formats"] if e["family"] == family)
+
+
+@pytest.fixture
+def window_k2_payload(payload):
+    row = _row(payload, "TESSERA_E2M1_K2")
+    wire = {"body": "window", "span": 1, "plane": "lut16", "window_bits": 14,
+            "seed": 0, "sigma": None, "channel_sigma": None}
+    row.update(reader_rate_range_q256=[128, 1024], reader_rate_step_q256=1,
+               attested_wire=[{"q256": 896, **wire}])
+    row["allowable_rungs"] = {
+        "rule": "window_rate_set", "code_arity": 2,
+        "range_q256": [128, 1024], "step_q256": 1,
+        "run_tables": sorted([[r] for r in range(1, 9)] + [[r, r+1] for r in range(1, 8)]),
+        "excluded_run_tables": [], "excluded_q256": [], "wire": wire,
+        "evidence": ["docs/measurements/fixture.json"],
+    }
+    for cell in payload["lane_eligibility"]["cells"]:
+        if cell["family"] == row["family"]:
+            cell["run_tables"] = [[7]]
+            symbol, decoder = {
+                "dense": ("dense_forward_quantized", "native_fused_window_dense_e2m1"),
+                "routed_moe": ("FusedRoutedE2M1MoE.__call__", "native_routed_fused_window_e2m1"),
+            }[cell["structure"]]
+            cell["executes"] = [{"symbol": f"tessera.routed_fused_e2m1.{symbol}", "decoder": decoder}]
+    return payload
+
+
+def test_v11_arity_two_window_keeps_census_and_serving_scope(window_k2_payload):
+    parsed = _parse(window_k2_payload)
+    family = "TESSERA_E2M1_K2"
+    cells = [cell for cell in parsed.cells if cell.family == family]
+    assert len(cells) == 4
+    assert parsed.native_cells(family, 896) == ()
+    for cell in cells:
+        assert cell.run_tables == ((7,),)
+        assert cell.covered_rungs_q256 == (896,)
+        assert cell.evidence.grade == "route_only"
+        eager = lane.ServingContext(cell.platform, cell.structure, cell.residency_modes[0],
+                                    cell.runtime_image, "eager")
+        assert cell in parsed.native_cells(family, 896, serving_context=eager)
+        compiled = lane.ServingContext(cell.platform, cell.structure, cell.residency_modes[0],
+                                       cell.runtime_image, "compiled")
+        assert parsed.native_cells(family, 896, serving_context=compiled) == ()
+
+
+@pytest.mark.parametrize("wire_change,match", [
+    ({"body": "tcq", "span": 2, "window_bits": 0}, "census stamp"),
+    ({"seed": 237}, "census stamp"),
+    ({"plane": "channel"}, "wire stamp"),
+    ({"span": 2}, "wire stamp"),
+    ({"span": True}, "wire stamp"),
+    ({"body": "tcq"}, "wire stamp"),
+    ({"window_bits": 0}, "wire stamp"),
+    ({"window_bits": True}, "wire stamp"),
+])
+def test_v11_arity_two_window_refuses_invalid_or_mismatched_wire(wire_change, match, window_k2_payload):
+    _row(window_k2_payload, "TESSERA_E2M1_K2")["allowable_rungs"]["wire"].update(wire_change)
+    with pytest.raises(runtime.TesseraContractError, match=match):
+        _parse(window_k2_payload)
 
 
 def test_v11_preserves_census_and_derives_only_censused_tables(payload):

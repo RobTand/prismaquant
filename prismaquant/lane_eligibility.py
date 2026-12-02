@@ -1936,9 +1936,15 @@ def _allowable_rung_tables(entry: Mapping[str, Any], where: str) -> dict[int, tu
     wire_keys = {"body", "span", "plane", "window_bits", "seed", "sigma", "channel_sigma"}
     wire = rule["wire"]
     _require_keys(wire, f"{at}.wire", required=wire_keys, optional=set())
-    expected_wire = ("tcq", 2, "lut16") if arity == 2 else ("window", 1, "channel")
-    if ((wire["body"], wire["span"], wire["plane"]) != expected_wire
-            or not isinstance(wire["window_bits"], int)
+    expected_wires = {
+        1: (("window", 1, "channel"),),
+        2: (("window", 1, "lut16"), ("tcq", 2, "lut16")),
+    }
+    window_bits = wire["window_bits"]
+    if ((wire["body"], wire["span"], wire["plane"]) not in expected_wires.get(arity, ())
+            or type(wire["span"]) is not int
+            or type(window_bits) is not int
+            or (arity == 2 and wire["body"] == "window" and window_bits < 1)
             or not isinstance(wire["seed"], int)
             or any(v is not None and not isinstance(v, (int, float))
                    for v in (wire["sigma"], wire["channel_sigma"]))):
