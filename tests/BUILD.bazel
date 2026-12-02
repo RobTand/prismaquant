@@ -2404,14 +2404,12 @@ pq_py_library(
     ],
     data = [
         "//:files/docs/measurements/pq1317-gpu-tests/harness",
-        "//:prismaquant/file_identity.py",
         "test_pq1317_native_identity.py",
     ],
     deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/file_identity",
         ":fixtures/pq3017/native-v2/native_probe",
         ":fixtures/pq3017/run2/native_probe",
+        ":pq1317_bindings",
         "@pq_pip//pytest",
     ],
 )
@@ -18662,12 +18660,6 @@ pq_py_library(
     name = "pq1317_bindings",
     srcs = [
         "pq1317_bindings.py",
-    ],
-    data = [
-        "//:prismaquant/file_identity.py",
-    ],
-    deps = [
-        "//:prismaquant/file_identity",
     ],
 )
 
@@ -38114,11 +38106,9 @@ pq_py_library(
     ],
     data = [
         "//:files/docs/measurements/pq1317-gpu-tests",
-        "//:prismaquant/file_identity.py",
         "test_pq1317_native_v2_package.py",
     ],
     deps = [
-        "//:prismaquant/file_identity",
         ":pq1317_bindings",
         "@pq_pip//pytest",
     ],

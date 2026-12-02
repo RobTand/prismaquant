@@ -20,13 +20,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from prismaquant import file_identity
+from pq1317_bindings import repository_input
 
 HARNESS = Path(__file__).resolve().parents[1] / "docs/measurements/pq1317-gpu-tests/harness"
 
 
-def load(name):
-    spec = importlib.util.spec_from_file_location(f"pq1317_{name}", HARNESS / f"{name}.py")
+def load(name, directory=HARNESS):
+    spec = importlib.util.spec_from_file_location(f"pq1317_{name}", directory / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -41,7 +41,7 @@ def probe():
 def pathname_dir(tmp_path):
     fd = os.open(tmp_path, os.O_DIRECTORY)
     try:
-        _, filesystem = file_identity.descriptor_mount(fd)
+        _, filesystem = load("native_probe")._descriptor_mount(fd)
     finally:
         os.close(fd)
     if filesystem == b"btrfs":
@@ -101,7 +101,12 @@ def test_fallback_records_reader_and_matches_open_descriptor(probe, mapped, monk
 @pytest.mark.parametrize("altered", [
     None, "device_major", "device_minor", "inode", "snapshot", "mid_hash_swap", "reopen_denied",
 ])
-def test_btrfs_backing_file_identity(probe, tmp_path, monkeypatch, altered):
+def test_btrfs_backing_file_identity(tmp_path, monkeypatch, altered):
+    runner = load("run_suite")
+    staged = tmp_path / "harness"
+    digest = runner.stage_harness(staged)[runner.FILE_IDENTITY]
+    probe = load("native_probe", staged)
+    monkeypatch.setenv("PQ1317_FILE_IDENTITY_SHA256", digest)
     path = tmp_path / "tessera_btrfs.so"
     payload = b"snapshot copy bytes" if altered == "snapshot" else b"mapped library bytes"
     path.write_bytes(payload)
@@ -136,6 +141,7 @@ def test_btrfs_backing_file_identity(probe, tmp_path, monkeypatch, altered):
         raw[144:152] = (42).to_bytes(8, sys.byteorder)
         return raw
 
+    monkeypatch.setitem(probe._staged_descriptor_mount(digest).__globals__, "descriptor_statx", statx)
     if altered == "snapshot":
         deny_map_files(monkeypatch)
     else:
@@ -154,7 +160,6 @@ def test_btrfs_backing_file_identity(probe, tmp_path, monkeypatch, altered):
 
         monkeypatch.setattr(Path, "open", open_mapping)
     monkeypatch.setattr(probe, "os", SimpleNamespace(**{**vars(os), "fstat": fstat}))
-    monkeypatch.setattr(file_identity, "descriptor_statx", statx)
     monkeypatch.setattr(Path, "read_bytes", lambda path: (
         b"42 1 0:30 / /mnt rw - btrfs /dev/test rw\n"
         b"43 1 0:31 / /other rw - btrfs /dev/other rw\n"
@@ -192,10 +197,10 @@ def test_staged_probe_can_verify_a_mapping(tmp_path, pathname_dir, changed):
     runner = load("run_suite")
     staged = tmp_path / "harness"
     digests = runner.stage_harness(staged)
-    assert digests["prismaquant/file_identity.py"] == hashlib.sha256(
-        Path(file_identity.__file__).read_bytes()).hexdigest()
+    assert digests[runner.FILE_IDENTITY] == hashlib.sha256(
+        repository_input(runner.PACKAGE, runner.FILE_IDENTITY).read_bytes()).hexdigest()
     if changed:
-        with (staged / "prismaquant/file_identity.py").open("ab") as helper:
+        with (staged / runner.FILE_IDENTITY).open("ab") as helper:
             helper.write(b"\n# File changed after staging.\n")
     tools = tmp_path / "test-tools"
     shadow = tools / "prismaquant"
