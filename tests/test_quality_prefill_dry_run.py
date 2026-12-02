@@ -50,18 +50,18 @@ REPORTED_TOTAL_LEGAL = 5634
 _DRAW_SEED = "f2545274c8e03534d040c64fb4fd1a02085de7b5eb106f80e8fb31b05454fac8"
 
 
-_rate_domain_payload = functools.cache(domain.rate_domain_payload)
+_derive_legal_domain = functools.cache(domain.legal_rate_domain)
+
+
+def _rate_domain_payload(family):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(domain, "legal_rate_domain", _derive_legal_domain)
+        return domain.rate_domain_payload(family)
 
 
 @functools.cache
 def _mandatory_set(family: str):
-    """A's domain, through the payload, into C's builder.
-
-    The build is pure -- keyword-only, seeded, side-effect-free -- and every
-    consumer below only reads counts and memberships, so one real build per
-    family serves all three tables instead of six identical builds.  The
-    digest-membership guard still runs on the first build of each family.
-    """
+    """Build the immutable set once per family through the real payload."""
     theirs = population.RateDomain(**_rate_domain_payload(family))
     assert _DRAW_SEED in domain.TESSERA_GRAMMAR_DIGESTS
     return population.build_mandatory_rate_set(
@@ -71,10 +71,8 @@ def _mandatory_set(family: str):
     )
 
 
-@functools.cache
 def _legal_domain(family: str):
-    """The grammar-derived domain, once per family instead of once per read."""
-    return domain.legal_rate_domain(family)
+    return _derive_legal_domain(family, domain.GLM53_LINEAR_SHAPES)
 
 
 @pytest.mark.parametrize("family", sorted(REPORTED))
