@@ -324,3 +324,44 @@ Before finishing:
   based on a run.
 - Leave experimental methods opt-in until the validation gate in
   `docs/design/design_guidelines.md` is satisfied.
+
+## PACT v2 & Tessera Serving Standing Traps (2026-12-02)
+
+1. **Zero-byte resident reconciliation (`#5575`, `pact_v2_promotion.py`).**
+   Verify live vLLM `resident_tensors(mod)` unique CUDA storage matches solver
+   `resident_by_rank` to `0 B` (`--max-resident-delta-bytes 0`) in the same
+   accounting scope; never join raw storage pointers across separate process
+   lifetimes.
+2. **Fail-closed promotion & standing (`#5575`, `select_validated_frontier.py`).**
+   Never strip `__prismaquant__` metadata or bypass `pact_v2_promotion`. Raw
+   `prismaquant.pact_v2_assignment.v1` and unadmitted
+   `prismaquant.prefill_frontier.replay.v1` configs must fail closed at
+   selection. Verify inputs through single-read SHA-256 pins and keep uniform
+   control rows identity-bound (`assignment_sha256`).
+3. **R9 `kl_max` population basis (`validate_assignments_kl.py`).**
+   Production R9 computes `kl_max` over per-sequence KL window means, not
+   per-token maxima. Always state the tail basis explicitly and record
+   `eta=0` (`reason: absent`) when single-seed receipts lack repeat-tail series.
+4. **Explicit `PASSTHROUGH`, per-block menus, and `fixed_owners` (`#5576`, `#5592`).**
+   Emit profile-pinned weights (such as LFM2.5 `short_conv.{in,out}_proj`) as
+   explicit `"PASSTHROUGH"` in raw `--plan-json` (omission applies the default
+   grid, and `--cached-units` refuses sliced `short_conv.in_proj`). For hybrid
+   dense+MoE schedules, declare legal per-block `candidate_formats` and preserve
+   resolved `fixed_owners` when `fixed_wire_manifest` selects one rung among
+   multiple census rungs.
+5. **Pinned `runtime_contract.json` vs live MoE telemetry.**
+   Verify exact `(image, structure, family, rung, phase, symbol, decoder)`
+   agreement via `tessera.serving.census.cell_launch_agreement`; never infer
+   qualification beyond matched cells or assume historical decoder names match
+   current `WINDOW_CLASS_LAUNCHES` symbols. For routed MoE stacks, bind all
+   leaf members in producer order (`export_serving.py`), charge actual
+   container lengths (not bare blob lengths), do not reuse dense-only shape
+   equality against routed TP1 telemetry (`N=3584, K=2048` vs aggregate
+   manifest `rows=5632`), and reduce routed A4 input scales to the runtime's
+   two operative group scales (`w13`, `w2` per `nvfp4_moe_route.py`) in B2
+   scoring.
+6. **Exact 4D solver & replay attribution (`#5574`, `pact_exact_v2.py`).**
+   Require byte-identical `replay_pareto_v2` verification on every promoted
+   proposal. Check `dominance_checks` before attributing recoveries to 4D CDQ
+   skyline pruning, and always state both solver cap mode (e.g., CUDA-graph
+   M512 cap) and live serving execution mode (e.g., eager stock vLLM).
