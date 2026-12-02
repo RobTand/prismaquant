@@ -35,7 +35,7 @@ def __dir__():
 
 def bind_stage_a_publication(*, boundary_storage: Mapping):
     """Bind the native declaration and check the effective Stage A ceiling."""
-    from .joint_adjoint_checkpoints import AdjointIdentityRefused
+    from .joint_checkpoint_records import AdjointIdentityRefused
     from .stage_a_produced_output import BoundaryProducedPublication
     if not os.environ.get('FLUX_JOB_ID'):
         return None
@@ -1836,7 +1836,7 @@ class StreamedBoundaryArtifacts:
             # PQ #1036: the activation rows are this owner's own live
             # entries, verbatim; they are pinned, never counted as files
             # the attempt wrote.
-            from .joint_adjoint_checkpoints import exact_entry_record
+            from .joint_checkpoint_records import exact_entry_record
 
             activation = record["activation_entries"]
             if len(activation) != len(references):
@@ -2060,7 +2060,7 @@ class StreamedBoundaryArtifacts:
         checkpoints are never reclaimed through this path. Release follows
         verified deletion or verified absence only.
         """
-        from .joint_adjoint_checkpoints import checkpoint_directory
+        from .joint_checkpoint_records import checkpoint_directory
 
         directory = checkpoint_directory(space, int(boundary))
         target = str(directory)

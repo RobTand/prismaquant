@@ -44,7 +44,7 @@ def test_capture_ladder_charges_the_full_measured_batch_ratio(
                 "failure": None}
 
     monkeypatch.setattr(profile, "measure_group", measure)
-    monkeypatch.setattr("prismaquant.aura_cost._release_streamed_anchor_allocator_cache",
+    monkeypatch.setattr("prismaquant.memory_management.release_streamed_anchor_allocator_cache",
                         lambda device: None)
     runs = []
 
@@ -74,7 +74,7 @@ def test_capture_ladder_stops_when_first_window_is_refused(monkeypatch):
         pytest.fail("The ladder must stop after the first refusal.")
 
     monkeypatch.setattr(profile, "measure_group", unexpected_call)
-    monkeypatch.setattr("prismaquant.aura_cost._release_streamed_anchor_allocator_cache",
+    monkeypatch.setattr("prismaquant.memory_management.release_streamed_anchor_allocator_cache",
                         lambda device: None)
     label = "stage_b_workspace_profile:window-backward-b1"
     settings, complete = profile.run_ladder(

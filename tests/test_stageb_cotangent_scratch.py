@@ -4,6 +4,7 @@ import weakref
 import torch
 
 from prismaquant import joint_adjoint_checkpoints as checkpoints
+from prismaquant import joint_checkpoint_records
 
 
 def test_checkpoint_load_releases_each_exact_window_before_next(tmp_path, monkeypatch):
@@ -13,7 +14,7 @@ def test_checkpoint_load_releases_each_exact_window_before_next(tmp_path, monkey
     record = checkpoints.write_adjoint_checkpoint(
         space, boundary=5, session={'generation': 'g' * 32, 'kind': 'adjoint_checkpoint'},
         cotangents=tensors, shared_adjoint={}, shared_pass={})
-    original = checkpoints.read_exact_entry_tensors
+    original = joint_checkpoint_records.read_exact_entry_tensors
     seen = []
 
     def bounded(records, **kwargs):
@@ -21,7 +22,7 @@ def test_checkpoint_load_releases_each_exact_window_before_next(tmp_path, monkey
         seen.append(records[0]['name'])
         return original(records, **kwargs)
 
-    monkeypatch.setattr(checkpoints, 'read_exact_entry_tensors', bounded)
+    monkeypatch.setattr(joint_checkpoint_records, 'read_exact_entry_tensors', bounded)
     actual, shared, passed = checkpoints.load_adjoint_checkpoint(space, record)
     assert len(seen) == 6 and shared == passed == {}
     assert all(torch.equal(actual[key], value) for key, value in tensors.items())
@@ -84,14 +85,14 @@ def test_checkpoint_sink_drops_prior_tensors_and_owner_closes(tmp_path, monkeypa
     scratch = tmp_path / 'scratch'; scratch.mkdir()
     monkeypatch.setenv('PRISMAQUANT_STAGE_B_COTANGENT_ROOT', str(scratch))
     monkeypatch.setenv('PRISMAQUANT_STAGE_B_COTANGENT_MAX_BYTES', '1024')
-    original = checkpoints.read_exact_entry_tensors
+    original = joint_checkpoint_records.read_exact_entry_tensors
     prior = []
     def bounded(records, **kwargs):
         assert all(ref() is None for ref in prior), 'previous checkpoint tensor retained'
         tensors = original(records, **kwargs)
         prior.extend(weakref.ref(value) for value in tensors.values())
         return tensors
-    monkeypatch.setattr(checkpoints, 'read_exact_entry_tensors', bounded)
+    monkeypatch.setattr(joint_checkpoint_records, 'read_exact_entry_tensors', bounded)
     owner = StreamedBoundaryArtifacts(rt._boundary_policy(tmp_path / 'boundaries'))
     with owner:
         arena, _, _ = checkpoints.load_adjoint_checkpoint(
@@ -169,7 +170,7 @@ def test_shared_payload_ceiling_precedes_deserialization(tmp_path, monkeypatch):
         shared_pass={0: {'value': torch.ones(2, 4)}})
     def no_read(*args, **kwargs):
         raise AssertionError('payload read before aggregate shared-state admission')
-    monkeypatch.setattr(checkpoints, 'read_exact_entry_tensors', no_read)
+    monkeypatch.setattr(joint_checkpoint_records, 'read_exact_entry_tensors', no_read)
     with pytest.raises(RuntimeError, match='auxiliary byte ceiling'):
         checkpoints.load_adjoint_checkpoint(space, record, shared_state_max_bytes=1)
 
@@ -187,7 +188,7 @@ def test_checkpoint_failure_closes_private_scratch_preserves_originals(tmp_path,
     scratch = tmp_path / 'scratch'; scratch.mkdir()
     monkeypatch.setenv('PRISMAQUANT_STAGE_B_COTANGENT_ROOT', str(scratch))
     monkeypatch.setenv('PRISMAQUANT_STAGE_B_COTANGENT_MAX_BYTES', '1024')
-    original = checkpoints.read_exact_entry_tensors
+    original = joint_checkpoint_records.read_exact_entry_tensors
     calls = 0
     def fails_second(records, **kwargs):
         nonlocal calls
@@ -195,7 +196,7 @@ def test_checkpoint_failure_closes_private_scratch_preserves_originals(tmp_path,
         if calls == 2:
             raise RuntimeError('checkpoint payload failed')
         return original(records, **kwargs)
-    monkeypatch.setattr(checkpoints, 'read_exact_entry_tensors', fails_second)
+    monkeypatch.setattr(joint_checkpoint_records, 'read_exact_entry_tensors', fails_second)
     owner = StreamedBoundaryArtifacts(rt._boundary_policy(tmp_path / 'boundaries'))
     with pytest.raises(RuntimeError, match='checkpoint payload failed'):
         with owner:

@@ -173,6 +173,23 @@ class GPUMemoryBudgetExceeded(RuntimeError):
     """Raised when cache eviction cannot bring CUDA memory under budget."""
 
 
+def release_streamed_anchor_allocator_cache(device: object) -> None:
+    """Return retired streamed CUDA allocations to Spark unified memory.
+
+    Dropping the final tensor reference only moves its CUDA allocation into
+    PyTorch's reusable cache.  On the single-GPU GB10 path that memory still
+    overlaps the much larger FP32 adjoint deltas unless the cache is returned
+    to the unified host/device pool before the next allocation phase. Anchor
+    execution calls this once per streamed layer; bounded operator replay also
+    calls it before reserving each phase. Live tensor owners remain intact.
+    Non-CUDA test/research paths stay a no-op.
+    """
+    resolved = torch.device(device)
+    if resolved.type == "cuda":
+        torch.cuda.synchronize(resolved)
+        torch.cuda.empty_cache()
+
+
 def allocator_device(device):
     """The device the CUDA ALLOCATOR api accepts for ``device``.
 

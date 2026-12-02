@@ -328,6 +328,7 @@ def test_the_handoff_load_phase_stages_every_read_the_consumer_makes(
     ``handoff-load``, in the order it is opened: a read outside the phase
     would open a pool path under a strict tier policy."""
     from prismaquant import joint_adjoint_checkpoints as checkpoints
+    from prismaquant import joint_checkpoint_records
     from prismaquant.joint_quantum_handoff import load_handoff_inputs
 
     bound, _receipt_doc = _campaign(tmp_path, band_inputs=band_inputs)
@@ -338,7 +339,7 @@ def test_the_handoff_load_phase_stages_every_read_the_consumer_makes(
                                    record=consumer, adjoint_slice=_slice(consumer),
                                    kda_capture_kernel=None)
     opened = []
-    read_tensors = checkpoints.read_exact_entry_tensors
+    read_tensors = joint_checkpoint_records.read_exact_entry_tensors
     read_payload = checkpoints._read_shared_state_payload
 
     def spy_tensors(records, **kwargs):
@@ -350,7 +351,7 @@ def test_the_handoff_load_phase_stages_every_read_the_consumer_makes(
         opened.append(str(path))
         return read_payload(path, entry)
 
-    monkeypatch.setattr(checkpoints, "read_exact_entry_tensors", spy_tensors)
+    monkeypatch.setattr(joint_checkpoint_records, "read_exact_entry_tensors", spy_tensors)
     monkeypatch.setattr(checkpoints, "_read_shared_state_payload", spy_payload)
     plane, owners, shared_pass = load_handoff_inputs(
         handoff, checkpoint, n_probes=N_PROBES, n_batches=N_BATCHES)

@@ -217,8 +217,9 @@ class _Budget:
 
 def _spy_reads(monkeypatch):
     from prismaquant import joint_adjoint_checkpoints as checkpoints
+    from prismaquant import joint_checkpoint_records
     opened = []
-    read_tensors = checkpoints.read_exact_entry_tensors
+    read_tensors = joint_checkpoint_records.read_exact_entry_tensors
     read_payload = checkpoints._read_shared_state_payload
 
     def spy_tensors(records, **kwargs):
@@ -230,7 +231,7 @@ def _spy_reads(monkeypatch):
         opened.append(str(path))
         return read_payload(path, entry)
 
-    monkeypatch.setattr(checkpoints, "read_exact_entry_tensors", spy_tensors)
+    monkeypatch.setattr(joint_checkpoint_records, "read_exact_entry_tensors", spy_tensors)
     monkeypatch.setattr(checkpoints, "_read_shared_state_payload", spy_payload)
     return opened
 

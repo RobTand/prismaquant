@@ -999,7 +999,7 @@ def load_handoff_inputs(handoff: Mapping, checkpoint_record: Mapping, *,
 
     The plane streams in windows under ``max_resident_bytes``, charged to
     ``residency_check``, exactly as a checkpoint load streams its own
-    (:func:`~prismaquant.joint_adjoint_checkpoints.stream_exact_entry_tensors`).
+    (:func:`~prismaquant.joint_checkpoint_records.stream_exact_entry_tensors`).
 
     ``stream_incoming`` (PQ #1143) returns the plane empty, as
     ``cotangent_factory`` built it: each probe's final pass reads its

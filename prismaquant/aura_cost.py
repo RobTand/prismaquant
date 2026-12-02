@@ -28,6 +28,9 @@ import torch.nn as nn
 
 import prismaquant.format_registry as fr
 from prismaquant.kl_fisher import fisher_probe_scalar
+from prismaquant.memory_management import (
+    release_streamed_anchor_allocator_cache as _release_streamed_anchor_allocator_cache,
+)
 from prismaquant.io_spans import mem_available_bytes
 from prismaquant.perturbed_x_cache import calibration_data_hash
 from prismaquant.routed_experts import (
@@ -82,24 +85,6 @@ def _free_gib() -> float:
         return torch.cuda.mem_get_info()[0] / (1024 ** 3)
     except Exception:
         return float("inf")
-
-
-def _release_streamed_anchor_allocator_cache(device: object) -> None:
-    """Return retired streamed CUDA allocations to Spark unified memory.
-
-    Dropping the final tensor reference only moves its CUDA allocation into
-    PyTorch's reusable cache.  On the single-GPU GB10 path that memory still
-    overlaps the much larger FP32 adjoint deltas unless the cache is returned
-    to the unified host/device pool before the next allocation phase. Anchor
-    execution calls this once per streamed layer; bounded operator replay also
-    calls it before reserving each phase. Live tensor owners remain intact.
-    Non-CUDA test/research paths stay a no-op.
-    """
-    resolved = torch.device(device)
-    if resolved.type != "cuda":
-        return
-    torch.cuda.synchronize(resolved)
-    torch.cuda.empty_cache()
 
 
 def _stored_production_anchor_delta(

@@ -8051,7 +8051,7 @@ a row failed whenever the roll reached an entry before PrismaBuild's mover
 landed it. Row 37 of band 040 (PB `0b0642250b51`) died that way, 197 s in,
 while the checkpoint loader in the same process had waited on the landing
 record and succeeded. The loader waits before it calls the reader
-(`joint_adjoint_checkpoints._await_checkpoint_entries`); the chain roll
+(`joint_checkpoint_records._await_checkpoint_entries`); the chain roll
 (`streamed_boundary_artifacts.StreamedBoundaryArtifacts.prefetch`) waits only for its
 forward inputs.
 
@@ -8581,7 +8581,7 @@ Checkpoint planes stream in leased windows (2026-09-24,
 `ws-rd/1142-grouped-reads`, PQ #1142). Stage B checkpoint-load and
 handoff-load, the Stage A seed comparison and `checkpoint_plane_distance`
 read an exact-entry plane through
-`joint_adjoint_checkpoints.stream_exact_entry_tensors`. `exact_entry_windows`
+`joint_checkpoint_records.stream_exact_entry_tensors`. `exact_entry_windows`
 splits the plane under the caller's `max_resident_bytes`: at the R13 policy, a
 window is 68 entries of 16 MiB. Each window takes one lease, the next window
 is read on a background thread while the consumer takes the current one, and

@@ -90,7 +90,7 @@ class IncomingPlaneStream:
 def open_incoming_stream(probe, entries, *, session, max_resident_bytes,
                          residency_check, stream_factory) -> Iterator[IncomingPlaneStream]:
     """Join/release exact reads on every exit; require clean-pass exhaustion."""
-    from .joint_adjoint_checkpoints import stream_exact_entry_tensors
+    from .joint_checkpoint_records import stream_exact_entry_tensors
 
     generator = stream_exact_entry_tensors(
         entries, expected_session=session, max_resident_bytes=int(max_resident_bytes),
