@@ -108,6 +108,10 @@ def main():
                   limits=exact.Limits(max_dominance_checks=1))
     assert one.complete and one.dominance_checks == 1 and len(one.points) == 1
     assert one.points[0].assignment == (("x", "0"),)
+    edge = exact.EdgeFactor(0, "stock-in", "linear", 0, {(cases.STOCK, cases.STOCK): 3})
+    priced = cases.plan([cases.option("x", "A", ticks=(1, 2))], edges=[edge], weights=(Fraction(1), Fraction(1)))
+    one = compare(exact.PactV2Problem(priced, cases.WIDE, 1, 1), goal="frontier", limits=exact.Limits(max_transitions=1))
+    assert one.transitions == 1 and one.points[0].totals.phase_ticks == (4, 2)
     request, _ = wire._wire(problem, "optimum", exact.Limits(), None)
     spent = 2**200
     small = cases.plan([cases.option("x", "A")])

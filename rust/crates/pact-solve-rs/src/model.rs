@@ -51,7 +51,7 @@ pub fn mask(ids: &[usize]) -> Mask {
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(variant_identifier, rename_all = "lowercase")]
 pub enum Goal {
     Optimum,
     Frontier,
@@ -456,16 +456,15 @@ fn reserve_fold_table(
     exits: usize,
     width: usize,
     phases: usize,
-    transition_room: usize,
     remaining: &mut usize,
     depth: usize,
 ) -> Result<()> {
     let cells = exits
         .checked_mul(width)
         .and_then(|pairs| pairs.checked_mul(phases));
-    let Some(n) = cells.filter(|&n| n <= *remaining && n <= transition_room) else {
+    let Some(n) = cells.filter(|&n| n <= *remaining) else {
         return Err(Refusal::Limit(format!(
-            "folding table exceeds max_transitions or {MAX_FOLD_CELLS} cells at block {depth}"
+            "folding tables exceed {MAX_FOLD_CELLS} cells at block {depth}"
         ))
         .into());
     };
@@ -569,12 +568,6 @@ impl<'a> Fold<'a> {
             menus.push(m);
         }
         let mut fold_room = MAX_FOLD_CELLS;
-        // Fixed-only plans evaluate stock prices without spending a search transition.
-        let transition_room = if n == 0 {
-            MAX_FOLD_CELLS
-        } else {
-            budget.remaining - budget.stats.coverage_transitions
-        };
         let mut edge_work = Vec::new();
         let mut edge_ceiling = Vec::new();
         for i in 0..=n {
@@ -605,7 +598,6 @@ impl<'a> Fold<'a> {
                 representatives.len(),
                 width,
                 if due.is_empty() { 1 } else { p },
-                transition_room,
                 &mut fold_room,
                 i,
             )?;
@@ -813,14 +805,13 @@ mod tests {
 
     #[test]
     fn fold_table_checks_products_and_total_before_reservation() {
-        let limit = usize::MAX;
         let mut room = MAX_FOLD_CELLS;
         for (exits, width, phases) in [(usize::MAX, 2, 1), (1, usize::MAX, 2), (1025, 1024, 1)] {
-            assert!(reserve_fold_table(exits, width, phases, limit, &mut room, 0).is_err());
+            assert!(reserve_fold_table(exits, width, phases, &mut room, 0).is_err());
             assert_eq!(room, MAX_FOLD_CELLS);
         }
-        reserve_fold_table(512, 1024, 2, limit, &mut room, 0).unwrap();
+        reserve_fold_table(512, 1024, 2, &mut room, 0).unwrap();
         assert_eq!(room, 0);
-        assert!(reserve_fold_table(1, 1, 1, limit, &mut room, 1).is_err());
+        assert!(reserve_fold_table(1, 1, 1, &mut room, 1).is_err());
     }
 }

@@ -14,6 +14,7 @@ from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from prismaquant.pact_exact_v2 import Caps, Limits, PactV2Problem, PlacementRule, PricedBlockOption, PricedExecutionPlan, solve_pact_v2
 from tests.pact_v2_fixtures import historical_frontier_inputs
 from prismaquant.pact_v2_binder import replay_pareto_v2, solve_and_publish_v2
+from rust.benchmark import read_frontier
 
 
 @pytest.fixture
@@ -190,3 +191,18 @@ def test_native_process_executes_the_sealed_descriptor(tmp_path, monkeypatch, pr
 
     monkeypatch.setattr(adapter.subprocess, "run", inspect_seals)
     assert solve(problem).points[0].assignment == (("x", "A"),)
+
+
+def test_benchmark_compares_stored_frontier_bytes(tmp_path, monkeypatch):
+    pin = "a" * 64
+    monkeypatch.setenv("PACT_SOLVE_RS_SHA256", pin)
+    fixture = {"points": [{"loss": 7}]}
+    doc = fixture | dict(solver_backend="rust", solver_binary_sha256=pin, replay_backend="rust", independent_python_verified=True)
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    path = tmp_path / "frontier.json"
+    path.write_bytes(raw)
+    assert read_frontier(path, fixture=fixture, native=True) == doc
+    for drift in (raw + b"\n", b'{"replay_backend":"rust",' + raw[1:], raw.replace(pin.encode(), b"b" * 64)):
+        path.write_bytes(drift)
+        with pytest.raises(ValueError, match="canonical JSON"):
+            read_frontier(path, fixture=fixture, native=True)

@@ -14,7 +14,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from prismaquant import pact_v2_binder as binder, pact_v2_cli as cli
-from prismaquant.digests import DIRECT_ASCII_STRICT as codec
+from prismaquant.digests import DIRECT_ASCII_STRICT as codec, is_sha256hex
 from tests.pact_v2_fixtures import BF, D, BlockOption, OperatorUse, TraceEdge, WorkloadCaps, historical_frontier_inputs, one_block, op_row, price, receipt_fixture, register
 
 CAMPAIGN = Path("/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage3-w1-5574/after")
@@ -136,6 +136,24 @@ def collect_host_series(windows, out):
     return busy
 
 
+def read_frontier(path, *, fixture=None, native=False):
+    raw = path.read_bytes()
+    doc = json.loads(raw)
+    expected = doc if fixture is None else fixture
+    if native:
+        digest = os.environ.get("PACT_SOLVE_RS_SHA256", doc.get("solver_binary_sha256"))
+        if not is_sha256hex(digest):
+            raise ValueError(f"missing native binary digest in {path}")
+        expected = expected | dict(solver_backend="rust", solver_binary_sha256=digest,
+                                   replay_backend="rust", independent_python_verified=True)
+    elif "solver_backend" in doc:
+        expected = expected | dict(solver_backend="python", solver_binary_sha256=None,
+                                   replay_backend=None, independent_python_verified=False)
+    if raw != codec.encoded(expected):
+        raise ValueError(f"frontier bytes differ from the expected canonical JSON in {path}")
+    return doc
+
+
 def compare_receipts(python_full, python_synthetic, native, independent):
     out = Path(os.environ["OUT"])
     rows, windows = [], {}
@@ -143,24 +161,22 @@ def compare_receipts(python_full, python_synthetic, native, independent):
         name = path.name.removesuffix(".frontier.json")
         before = python_full if (python_full / path.name).is_file() else python_synthetic
         stats = [json.loads((d / (name + ".json")).read_bytes()) for d in (before, native)]
-        docs = [json.loads((d / path.name).read_bytes()) for d in (before, native)]
+        fixture = (read_frontier(Path("tests/fixtures/pact_v2_frontier_292083c93.json"))
+                   if name == "frontier_292083c93" else None)
+        docs = [read_frontier(before / path.name, fixture=fixture), read_frontier(path, fixture=fixture, native=True)]
         for d, t in zip((before, native), stats):
             start, end = windows.get(d.name, (t["start"], t["end"]))
             windows[d.name] = min(start, t["start"]), max(end, t["end"])
         for key in ("caps", "limits", "mode", "scope_digest", "receipt_sha256", "schedule_sha256",
                     "workload_sha256", "loss_scale", "ticks_per_ms"):
             assert docs[0][key] == docs[1][key], (name, key)
-        assert docs[1]["status"] == "complete" and docs[1]["independent_python_verified"] is True
+        assert docs[1]["status"] == "complete"
         assert stats[1]["solve_backends"] == ["rust", "rust", "python"] and len(stats[1]["solve_calls"]) == 3
         oracle = docs[0]
         if oracle["status"] == "search_limit":
             assert name == "prefill_m512_tight_ram_fast_slo" and not oracle["points"]
-            oracle = json.loads((independent / path.name).read_bytes())
+            oracle = read_frontier(independent / path.name)
         assert oracle["status"] == "complete" and codec.encoded(oracle["points"]) == codec.encoded(docs[1]["points"]), name
-        if name == "frontier_292083c93":
-            historical = Path("tests/fixtures/pact_v2_frontier_292083c93.json").read_bytes()
-            provenance = {"solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified"}
-            assert all(codec.encoded({k: v for k, v in d.items() if k not in provenance}) == historical for d in docs)
         rows.append(dict(name=name, python=stats[0], rust=stats[1], replay_discrepancies=0))
     assert len(rows) == 9
     summary = {"cases": rows, "host_cpu": collect_host_series(windows, out)}

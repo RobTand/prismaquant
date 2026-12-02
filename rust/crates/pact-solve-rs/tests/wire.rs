@@ -53,7 +53,7 @@ fn first_row_has_no_dominance_predecessor() {
 }
 
 #[test]
-fn fold_checks_dimensions_before_spending_a_transition() {
+fn transition_limit_counts_attempted_options() {
     let mut req = request();
     for spent in [0, 10] {
         req["tuple_extensions"] = json!(spent);
@@ -61,33 +61,71 @@ fn fold_checks_dimensions_before_spending_a_transition() {
         let doc = response(&req);
         assert_eq!(doc["status"], "search_limit");
         assert_eq!(doc["points"], json!([]));
-        assert_eq!(doc["counters"]["transitions"], 0);
-        assert!(
-            doc["first_refusal"]
-                .as_str()
-                .unwrap()
-                .contains("folding table")
-        );
+        assert_eq!(doc["counters"]["transitions"], 1);
+        assert_eq!(doc["first_refusal"], "max_transitions at block 0");
     }
 }
 
 #[test]
-fn a_zero_edge_table_needs_one_slot_for_two_phases() {
+fn one_option_uses_one_transition_with_two_active_phases() {
     let mut req = request();
     req["limits"]["max_transitions"] = json!(1);
     req["weights"] = json!([[1, 1], [1, 1]]);
     req["checkpoints"] = json!([[[], [0, 0]]]);
-    req["edges"] = json!([]);
     let menu = req["blocks"][0].as_array_mut().unwrap();
     menu.truncate(1);
     let option = &mut menu[0];
     option["entry"] = json!([0, 0]);
     option["exit"] = json!([0, 0]);
     option["phases"] = json!([1, 2]);
+    req["edges"][0]["ticks"] = json!([[0, 0, 3]]);
+    for (edges, ticks) in [(req["edges"].clone(), 4), (json!([]), 1)] {
+        req["edges"] = edges;
+        let doc = response(&req);
+        assert_eq!(doc["status"], "complete");
+        assert_eq!(doc["points"][0]["choices"], json!([0]));
+        assert_eq!(doc["points"][0]["phases"], json!([ticks, 2]));
+        assert_eq!(doc["counters"]["transitions"], 1);
+    }
+}
+
+#[test]
+fn folding_caps_the_total_cells_before_allocating_the_next_table() {
+    let mut req = request();
+    let menus = ["left", "right"].map(|name| {
+        (0..1024)
+            .map(|i| {
+                let mut option = req["blocks"][0][0].clone();
+                option["assignment"] = json!([[name, i.to_string()]]);
+                option["exit"] = json!([i]);
+                option
+            })
+            .collect::<Vec<_>>()
+    });
+    req["blocks"] = json!(menus);
+    req["edges"][0]["left"] = json!({"block": 0});
+    req["edges"][0]["right"] = json!({"block": 1});
+    req["edges"][0]["ticks"] = json!((0..1024).map(|i| [i, 0, 0]).collect::<Vec<_>>());
+    req["limits"]["max_transitions"] = json!(1);
     let doc = response(&req);
-    assert_eq!(doc["status"], "complete");
-    assert_eq!(doc["points"][0]["phases"], json!([1, 2]));
-    assert_eq!(doc["counters"]["transitions"], 1);
+    assert_eq!(doc["status"], "search_limit");
+    assert_eq!(doc["points"], json!([]));
+    assert_eq!(doc["counters"]["transitions"], 0);
+    assert_eq!(
+        doc["first_refusal"],
+        "folding tables exceed 1048576 cells at block 1"
+    );
+}
+
+#[test]
+fn goal_must_be_a_string() {
+    let mut req = request();
+    req["goal"] = json!({"frontier": null});
+    let out = run(serde_json::to_vec(&req).unwrap().as_slice());
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["code"], "invalid_request");
 }
 
 #[test]

@@ -152,7 +152,7 @@ The historical fixture retained all point bytes. The four new provenance fields 
 Both backends spent one comparison on the two-row four-dimensional regression and returned the first assignment.
 The differential driver compares status and all points at the supplied budgets. It also compares exact frontier dominance counts.
 Each of the 96 seeds includes a frontier solve with a small dominance budget.
-The final source also checks the transition budget remaining after tuple and coverage work before it allocates a dynamic folding table.
+Revision `dfbb3d71e` also checked the remaining transition budget before allocating a dynamic folding table.
 
 | Receipt directory under `/mnt/shared/flux-jobs/` | Flux job | Evidence |
 |---|---|---|
@@ -170,3 +170,7 @@ The final source also checks the transition budget remaining after tuple and cov
 | `pact-5609-reviewed-graph` | See `jobid` | Generated Bazel files and graph impact on the pushed revision |
 | `pact-5609-reviewed-bench` | See `jobid` | All nine publications on the pushed revision with its release binary |
 | `pact-5609-reviewed-comparison` | See `jobid` | Pushed-revision point comparison and Netdata |
+
+The final review reproduced a two-phase, one-choice case that needs one transition and two phase cells. The corrected solver charges the option once and bounds folding by the separate 1,048,576-cell ceiling.
+The comparison now checks the stored frontier bytes, including native proof provenance, against canonical JSON. Set `PACT_SOLVE_RS_SHA256` to the release digest to check the native receipts against that pin.
+The Flux directories `pact-5609-final-red`, `pact-5609-final-release`, `pact-5609-final-static`, `pact-5609-final-bench`, and `pact-5609-final-comparison` contain the regression, release, gate, publication, and comparison logs.
