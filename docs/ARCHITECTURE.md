@@ -1017,6 +1017,10 @@ Each draft checks up to 8 PRs on the newest main, in `queue` label order; a fail
 Bazel and hosted gate jobs run only on authenticated Mergify drafts or `gate-canary` PRs.
 Graph impact runs on every PR. The post-merge CPU suite remains on Python 3.12.
 
+When a same-repository PR or Mergify draft closes, `cancel-closed-gate.yml`
+cancels its active Merge gate runs (#5559). The Merge gate cleanup step
+cancels their BuildBuddy shards.
+
 As of: 2026-11-14, item 17 removes the known-failure quarantine after cause fixes
 and dead-test deletion. Source: `tools/ci/gate_select.py`, `tools/ci/gate_collect.py`,
 and `tools/bazel/build_files.py`, based on `b766d4e86`.

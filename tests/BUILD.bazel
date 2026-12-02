@@ -18935,6 +18935,7 @@ pq_py_library(
     ],
     data = [
         "//:.github/workflows/bazel-hosted.yml",
+        "//:.github/workflows/cancel-closed-gate.yml",
         "//:.github/workflows/ci.yml",
         "//:.github/workflows/gate.yml",
         "test_bazel_workflow.py",
