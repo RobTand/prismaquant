@@ -254,6 +254,7 @@ pub fn dex(aura: &[f64], weight: &[f64]) -> Result<(Vec<f64>, f64, f64), Refusal
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -269,14 +270,10 @@ mod tests {
     #[test]
     fn recovers_the_log_linear_law() {
         let (u, k, v, f) = panel();
-        let fit = fit(&u, &k, &v, &f, 1, 0).unwrap_or_else(|r| unreachable_refusal(r));
+        let fit = fit(&u, &k, &v, &f, 1, 0).unwrap();
         assert_eq!((fit.rank, fit.n_units), (1, 2));
         assert!(fit.coefficients.iter().all(|c| (c + 0.5).abs() < 1e-12));
         assert!(fit.log_shape.iter().zip([0.0, -0.5, -1.0]).all(|(a, b)| (a - b).abs() < 1e-12));
-    }
-
-    fn unreachable_refusal(r: Refusal) -> Fit {
-        Fit { coefficients: vec![f64::from(r as i32)], log_shape: Vec::new(), rank: 0, n_units: 0 }
     }
 
     #[test]
