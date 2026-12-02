@@ -30,7 +30,7 @@ TOKEN_SCOPE = "hashlib:prismaquant/tessera_hessian.py::token_ids_sha256"
 # buffer digest consolidation. Retained byte-contract goldens stay fixed.
 # #3457 drops three same-name helper entries of its deleted modules.
 # #5467 consolidates _optional_str into contract_checks.py; primitive_digest_sites unchanged.
-TOKEN_ONLY_BASELINE_SHA256 = "324d20d56fcf0efe23b3fbdc8f4715ad3c5f3bd4d9f8cbf817c6afea4376851e"
+TOKEN_ONLY_BASELINE_SHA256 = "df5eebc3da25a3c8945288f798f8688b6bab64c4a026dfdf4c66f22b520310bd"
 # Supplied main 6d8288ad had 277 primitive scopes. The migration removed
 # retired PB tooling in 8c336f2e3, 728a6e8fd, a4cf01ccc, adaf3d9f6,
 # 989eaa5fc and cb07374d5. 3ffa08ae7 consolidated SealedBuffer.seal;
@@ -39,6 +39,7 @@ TOKEN_ONLY_BASELINE_SHA256 = "324d20d56fcf0efe23b3fbdc8f4715ad3c5f3bd4d9f8cbf817
 # #3448 drops the four scopes of its deleted probe-resume modules.
 MAIN_SCOPES_SHA256 = "3fc8e85296ae0bf9e0f3b7861cbc346d855efa082fab64d3c444a24eab9f1c21"
 MIGRATION_REMOVED_SCOPES = {
+    "sorted-json:prismaquant/stage_a_chain_resume.py::apply_chain_resume",
     "hashlib:prismaquant/allocator.py::main", "hashlib:tools/build_glm_derivative_image.py::main",
     "hashlib:tools/capture_glm_routed_layers.py::main.publish",
     "hashlib:tools/capture_glm_routing_replay.py::main",
@@ -172,7 +173,7 @@ def test_token_route_removes_only_enumerated_main_baseline_scopes():
     removals = {TOKEN_SCOPE, package_scope, *MIGRATION_REMOVED_SCOPES}
     assert removals <= set(main_sites)
     assert set(baseline['primitive_digest_sites']) == set(main_sites) - removals
-    assert len(baseline['primitive_digest_sites']) == 212
+    assert len(baseline['primitive_digest_sites']) == 211
     canonical = json.dumps(baseline, sort_keys=True, separators=(",", ":")).encode()
     assert hashlib.sha256(canonical).hexdigest() == TOKEN_ONLY_BASELINE_SHA256, (
         "regenerate the reviewed native baseline after classifying source removals; "

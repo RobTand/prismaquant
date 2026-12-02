@@ -39112,8 +39112,8 @@
      "refusal_behavior": "Preserve stdlib key, cycle, fallback, and nonfinite behavior for the exact options. Keep caller catches and Unicode encoding unchanged."
     },
     "owner": {
-     "route": null,
-     "gap": "No public named owner reproduces these exact JSON options and result interface.",
+     "route": "prismaquant.digests.DIRECT_ASCII_INDENT2_STRICT.text",
+     "gap": null,
      "exact_options": {
       "skipkeys": false,
       "ensure_ascii": true,
@@ -39131,9 +39131,9 @@
     },
     "contract_kind": "json-publication",
     "ratcheted": true,
-    "disposition": "add-exact-owner-recipe",
+    "disposition": "migrate-exact-route",
     "eligible": true,
-    "disposition_reason": "Add only this proven recipe gap. Do not substitute a nearby profile or change consumer policy.",
+    "disposition_reason": "PQ #5353 routes receipt text. The caller appends LF and publishes the UTF-8 bytes.",
     "retention_evidence": null,
     "epic_key": "k2",
     "epic": "prismaquant#2541",
@@ -137969,10 +137969,10 @@
    "mutable_modules": 203,
    "eligible_cohorts": 643,
    "calls_by_disposition": {
-    "migrate-exact-route": 274,
+    "migrate-exact-route": 275,
     "retain": 34,
     "owner-implementation": 16,
-    "add-exact-owner-recipe": 96
+    "add-exact-owner-recipe": 95
    },
    "modules_by_epic": {
     "k2": 124,

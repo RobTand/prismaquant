@@ -20,6 +20,7 @@ unless the profile states otherwise:
   retain their own ``json.loads`` round trip and publication writers their LF.
 - ``DIRECT_UTF8_INDENT2_STRICT``: two-space indentation, UTF-8 characters,
   strict nonfinite refusal and no fallback serializer. No final LF is added.
+- ``DIRECT_ASCII_INDENT2_STRICT``: the same strict format with ASCII escaping.
 - ``DIRECT_ASCII_INDENT1_LAX_DEFAULT_STR``: one-space indentation, ASCII,
   lax nonfinite values and ``default=str`` for reseal reports. Publication
   retains its final LF.
@@ -348,6 +349,9 @@ DIRECT_ASCII_INDENT1_LAX_DEFAULT_STR = JsonProfile(
     separators=(",", ": "), indent=1, default=str)
 DIRECT_ASCII_INDENT2_LAX = JsonProfile(
     "direct-ascii-indent2-lax", ensure_ascii=True, allow_nan=True,
+    separators=(",", ": "), indent=2)
+DIRECT_ASCII_INDENT2_STRICT = JsonProfile(
+    "direct-ascii-indent2-strict", ensure_ascii=True, allow_nan=False,
     separators=(",", ": "), indent=2)
 INSERTION_ASCII_SPACED_LAX = JsonProfile(
     "insertion-ascii-spaced-lax", ensure_ascii=True, allow_nan=True,
@@ -702,8 +706,7 @@ def indent2_json_file_bytes(value: object) -> bytes:
     Sorted keys, two-space indent, strict about non-finite numbers, default
     separators, UTF-8, and exactly one LF after the text.
     """
-    return (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode(
-        "utf-8")
+    return (DIRECT_ASCII_INDENT2_STRICT.text(value) + "\n").encode("utf-8")
 
 
 def hex_chain_sha256hex(left: str, right: str) -> str:

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Use the strict sorted ASCII JSON profile for Stage A resume receipt text
+  (#5353). The receipt still ends with one LF.
+
 - Add a partial full-model eager TP2 and scoped-smoke record for #2982.
   The record lists open evidence gaps and gives a CPU replay command.
 

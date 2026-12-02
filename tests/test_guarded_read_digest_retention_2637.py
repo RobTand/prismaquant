@@ -60,8 +60,8 @@ MANIFEST_SOURCE_BLOBS = {
 # the five retained raw-hashlib scopes and read/write/seed contracts are unchanged.
 CURRENT_SOURCE_BLOBS = {'prismaquant/perturbed_x_cache.py': ('4fe8d27df03584659c314c666559598dc9b1cdd1',
                                       'b80c2f3667f883c463125edd2c10c4803e864becdfc8b0f158a3240b7f364cc0'),
- 'prismaquant/digests.py': ('1605597e60e82ba7534e8d85ee689e68c6e898df',
-                            '0e75e660ecff36efa5c27426dbe65823ad566b1ee12758cf44a49e317bfd92a7'),
+ 'prismaquant/digests.py': ('1c00131055f7f2ff633ea72f8843bf009f9c12ea',
+                            'fc3b815b26837b311da614de7b760a525d2d19a56b16c052522a3a291925feef'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',
                                    '4535fa85e1665d2186996f8e258c6491f319abaedc97d5679a1663abed8ec0c1'),
  'prismaquant/tessera_census_cache.py': ('2f8143e6af37a0c49ec223b14873cdbdc8f9d44d',
