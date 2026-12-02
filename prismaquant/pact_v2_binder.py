@@ -547,8 +547,8 @@ def _published_point(point, binding, fixed_launches):
     return dict(point_id=DIRECT_ASCII_STRICT.sha256(body), **body)
 
 
-def solve_and_publish_v2(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
-                         caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits()) -> dict:
+def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
+                         caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(), backend="python") -> dict:
     """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
     if objective not in ("decode_ms", "prefill_ms", "workload_ms") or goal not in ("optimum", "frontier"):
         raise ValueError(f"unsupported PACT objective or goal: {objective}/{goal}")
@@ -563,7 +563,7 @@ def solve_and_publish_v2(*, receipt: PinnedFile, expected_scope, schedule: Pinne
     binding = None
     try:
         binding = _bind_problem(prices, bound, spec, caps)
-        result = solve_pact_v2(binding.problem, goal=goal, limits=limits)
+        result = solve_pact_v2(binding.problem, goal=goal, limits=limits, backend=backend)
     except CoverageError as exc:
         result = SolveResult("coverage_error", False, (), 0, 0, bound.tuple_extensions, 0, str(exc), 0, 0)
     points = [_published_point(point, binding, bound.fixed_launches) for point in result.points]
@@ -584,6 +584,15 @@ def solve_and_publish_v2(*, receipt: PinnedFile, expected_scope, schedule: Pinne
         first_refusal=result.first_refusal), where=SCHEMA)
 
 
+def solve_and_publish_v2(*, backend="python", **inputs) -> dict:
+    """Publish native points only after byte-exact replay from the pinned inputs."""
+    document = _solve_document(backend=backend, **inputs)
+    if backend == "rust" and document["points"]:
+        raw = DIRECT_ASCII_STRICT.encoded(document)
+        replay_pareto_v2(document, raw, bytes_sha256hex(raw), point_id=None, backend=backend, **inputs)
+    return document
+
+
 @dataclass(frozen=True)
 class ReplayCheck:
     point_id: str
@@ -591,7 +600,7 @@ class ReplayCheck:
     frontier_sha256: str
 
 
-def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str, **original_inputs) -> ReplayCheck:
+def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str | None, **original_inputs) -> ReplayCheck | tuple[ReplayCheck, ...]:
     """Verify the file SHA-256 and the requested proposal against a fresh solve from the original inputs."""
     if bytes_sha256hex(raw) != digest:
         raise ValueError("frontier SHA-256 mismatch")
@@ -600,9 +609,11 @@ def replay_pareto_v2(document, raw: bytes, digest: str, *, point_id: str, **orig
     encoded = DIRECT_ASCII_STRICT.encoded(document)
     if DIRECT_ASCII_STRICT.encoded(opened) != encoded or document.get("schema") != SCHEMA:
         raise ValueError("frontier document differs from the opened v2 file")
-    rebuilt = solve_and_publish_v2(**original_inputs)
+    rebuilt = _solve_document(**original_inputs)
     if DIRECT_ASCII_STRICT.encoded(rebuilt) != encoded:
         raise ValueError("frontier replay differs from the original inputs")
+    if point_id is None:
+        return tuple(ReplayCheck(p["point_id"], p["assignment_sha256"], digest) for p in rebuilt["points"])
     for point in rebuilt["points"]:
         if point["point_id"] == point_id:
             return ReplayCheck(point_id, point["assignment_sha256"], digest)

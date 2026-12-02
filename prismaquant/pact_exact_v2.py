@@ -13,6 +13,7 @@ from operator import add, sub
 from types import MappingProxyType
 from typing import Literal, NamedTuple
 
+from . import pact_solve_rs
 from .rank_placement import device_placement_bytes
 
 Assignment = tuple[tuple[str, str], ...]
@@ -1026,7 +1027,7 @@ def _skyline(rows, budget, depth, axes=None):
 
 
 def solve_pact_v2(problem: PactV2Problem, *, goal: Literal["optimum", "frontier"], limits: Limits,
-                  baseline: Assignment | None = None) -> SolveResult:
+                  baseline: Assignment | None = None, backend: Literal["python", "rust"] = "python") -> SolveResult:
     """Solve within the original caps. A baseline is a complete incumbent candidate.
 
     To bind a baseline latency cap, use price_assignment(plan, baseline).workload_ticks.
@@ -1035,6 +1036,8 @@ def solve_pact_v2(problem: PactV2Problem, *, goal: Literal["optimum", "frontier"
     if (goal not in ("optimum", "frontier") or type(limits.use_lagrangian) is not bool
             or any(type(n) is not int or n < 1 for n in (limits.max_states, limits.max_transitions, limits.max_dominance_checks))):
         raise ValueError("invalid PACT goal or search limits")
+    if backend not in ("python", "rust"):
+        raise ValueError(f"unknown PACT solver backend {backend!r}")
     budget = _Budget(limits, plan.tuple_extensions)
     try:
         _check_integer_price(problem.loss_scale, "loss scale", minimum=1)
@@ -1047,6 +1050,9 @@ def solve_pact_v2(problem: PactV2Problem, *, goal: Literal["optimum", "frontier"
         plan._index  # Validate all prices before search.
         if budget.tuples > limits.max_transitions:
             raise _SearchLimit("max_transitions during block menu construction")
+        if backend == "rust":
+            stats, points = pact_solve_rs.solve(problem, goal, limits, baseline, price_assignment)
+            return SolveResult(points=tuple(FrontierPoint(*p) for p in points), **stats)
         budget.retained(1, 0)
         fold = _Fold(plan, _reachable_checkpoints(plan, budget))
         bounds = _Bounds(fold, caps, goal == "optimum" and limits.use_lagrangian)
