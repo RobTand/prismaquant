@@ -34306,8 +34306,8 @@ shape. Every checkpoint reader goes through it:
 - `verify_adjoint_slice`;
 - `load_adjoint_checkpoint`;
 - the Stage A resume (`joint_cost_stage_a`, `stage_a_chain_resume`);
-- the band reader `joint_adjoint_band.read_sealed_checkpoint` /
-  `checkpoint_batches`;
+- the band readers `stage_a_checkpoint_files.read_sealed_checkpoint` and
+  `joint_adjoint_band.checkpoint_batches`;
 - the Stage B catalog-extension namespace check
   (`joint_cost_quantum.quantum_adjoint_space`);
 - the seed readers (`stage_a_chain_seed._whole_plane`, `_cotangent_plane`),
