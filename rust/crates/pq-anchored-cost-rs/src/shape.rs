@@ -150,7 +150,7 @@ pub fn fit(
 ) -> Result<Fit, Refusal> {
     let n_obs = units.len();
     if width == 0
-        || features.len() % width != 0
+        || !features.len().is_multiple_of(width)
         || n_obs == 0
         || keys.len() != n_obs
         || values.len() != n_obs
