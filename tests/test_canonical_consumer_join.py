@@ -626,7 +626,7 @@ def test_missing_qualified_chord_never_drops_the_actual_unit(monkeypatch):
 def test_explicit_candidate_index_uses_actual_schema_without_active_index_changes(tmp_path):
     import shutil
     from prismaquant.rung_allowability import load_rung_allowability
-    from test_rung_allowability import FIXTURE, _formats
+    from _rung_publication import FIXTURE, _formats
     root = tmp_path / "publication"
     shutil.copytree(FIXTURE, root)
     active = (root / "index.json").read_bytes()
