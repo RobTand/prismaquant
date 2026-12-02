@@ -135,8 +135,8 @@ def _require_axes(values, count, label, *, signed=False):
         raise ValueError(f"{label} requires {count} exact integer coordinates")
 
 
-def _member_index(members, phases):
-    if not members or not phases or len(set(phases)) != len(phases):
+def _member_index(members, phases, *, quality_only=False):
+    if not members or (not phases and not quality_only) or len(set(phases)) != len(phases):
         raise ValueError("supply roles and distinct requested phases")
     index = {}
     for role, menu in members.items():
@@ -157,9 +157,10 @@ def _complete_group(group, choices, phases, attempts, survivors, provenance, ski
         return FusedPruneResult("coverage_error", group, (), attempts, survivors, {
             "reason": "no_legal_tuple", "skipped": dict(skipped), **where,
         })
+    phase_start = len(choices[0].vector) - phases
     tuples = tuple(EnumeratedTupleCandidate(
-        c.assignment, c.vector[0], c.vector[1], c.vector[2:-phases],
-        c.vector[-phases:], c.state, provenance,
+        c.assignment, c.vector[0], c.vector[1], c.vector[2:phase_start],
+        c.vector[phase_start:], c.state, provenance,
     ) for c in choices)
     return FusedPruneResult("complete", group, tuples, attempts, survivors)
 
@@ -210,7 +211,7 @@ def compose_enumerated_domain(
 
 def compose_factorized_domain(
     group_name: str, members: Mapping[str, Iterable[RoleAlternative]], *,
-    phases: tuple[str, ...], lane: str, base_ticks: tuple[int, ...] | None,
+    phases: tuple[str, ...] | None, lane: str, base_ticks: tuple[int, ...] | None,
     initial_state: Any, combine_state: Callable[[Any, Any], Any], admits_state: Callable[[Any], bool],
     remaining_key: Callable[[tuple, tuple, tuple[str, ...]], tuple | None] | None = None,
     max_extensions: int = _DEFAULT_WORK_LIMIT, max_dominance_checks: int = _DEFAULT_WORK_LIMIT,
@@ -226,10 +227,13 @@ def compose_factorized_domain(
     default every chosen role's continuation key remains relevant downstream.
     max_extensions bounds the sum of prefix products. max_dominance_checks
     bounds pairwise scans across all role and prefix frontiers in this group.
+    Set phases to None to compare only quality and bytes without a timing claim.
     """
     attempts, survivors = 0, ()
     try:
-        index = _member_index(members, phases)
+        quality_only = phases is None
+        phases = () if quality_only else phases
+        index = _member_index(members, phases, quality_only=quality_only)
         _require_axes(base_ticks, len(phases), f"{lane} base ticks {phases}")
         _require_axes((max_extensions,), 1, "max_extensions")
         _require_axes((max_dominance_checks,), 1, "max_dominance_checks")
@@ -264,7 +268,7 @@ def compose_factorized_domain(
                     skipped["lane_state_rejected"] += 1
                     continue
                 vector = tuple(map(add, prefix.vector, option.vector))
-                if not remaining and min(vector[-len(phases):]) < 0:
+                if not remaining and phases and min(vector[-len(phases):]) < 0:
                     raise ValueError(f"{lane}: negative complete phase time")
                 yield _Choice(vector, tuple(sorted(prefix.assignment + option.assignment)),
                               key, state if remaining else lane)
@@ -280,8 +284,33 @@ def compose_factorized_domain(
             if not partials:
                 break
         return _complete_group(group_name, partials, len(phases), attempts, survivors,
-                               "lane_additive_fused_v1", skipped, role=role, lane=lane)
+                               "lane_additive_fused_v1" if phases else "quality_and_bytes", skipped, role=role, lane=lane)
     except _SearchLimit as exc:
         return exc.result(group_name, attempts, tuple(map(len, frontiers.values())), role=role)
     except (ValueError, TypeError) as exc:
         return FusedPruneResult("coverage_error", group_name, (), attempts, survivors, {"reason": str(exc)})
+
+
+def compose_quality_and_bytes_frontier(members, menus, label, *, preserve_assignments: bool, max_extensions: int):
+    """Compare the exact binary values of member losses on a common integer scale."""
+    scale = max(loss.as_integer_ratio()[1] for menu in menus for _, loss, _, _ in menu)
+    roles = {}
+    for member, menu in zip(members, menus, strict=True):
+        options = []
+        for size, loss, fmt, rung in menu:
+            numerator, denominator = loss.as_integer_ratio()
+            options.append(RoleAlternative(member, fmt, rung,
+                numerator * (scale // denominator), size, (), (), (fmt,) if preserve_assignments else (), True))
+        roles[member] = options
+    result = compose_factorized_domain(label, roles, phases=None, lane="quality_and_bytes", base_ticks=(),
+        initial_state=True, combine_state=lambda left, right: left and right, admits_state=bool,
+        max_extensions=max_extensions)
+    if result.status != "complete":
+        raise ValueError(f"{label}: {result.status}: {result.refusal_detail}")
+    frontier = []
+    for option in result.tuples:
+        assignment = dict(option.assignment)
+        frontier.append((option.wire_bytes, option.loss / scale, tuple(assignment[m] for m in members)))
+    work = {"fold_frontier": [len(frontier)], "surviving_per_role": list(result.surviving_per_role),
+            "attempted_extensions": result.attempted_extensions}
+    return sorted(frontier), work

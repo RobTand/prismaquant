@@ -13,12 +13,13 @@ import operator
 import os
 from collections import Counter, defaultdict
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .lane_eligibility import ServingContext
+    from .pact_quality_types import QualityPrice, QualityResolver
 
 from . import format_registry as fr
 from .activation_fair_pricing import (
@@ -653,13 +654,13 @@ def drop_census_interpolated_within_loo(
     fused_groups: Mapping[object, Collection[str]] | None = None,
     report: dict | None = None,
     preserve_runtime_frontier: bool = False,
+    quality_resolver: QualityResolver | None = None,
 ) -> dict[str, list[Candidate]]:
-    """Drop interpolated rungs that have a measured replacement within the LOO band.
+    """Drop an interpolated rung when a replacement fits its LOO band and byte budget.
 
-    A measured replacement uses no more bytes and falls within the unit and
-    family's measured ``max_abs_log2_error`` in log2 Δloss. A fused or packed
-    group requires the same measured format to meet both conditions on every
-    member because group aggregation intersects the menus by format name.
+    Without a resolver, any candidate without a band-interpolated row can replace it.
+    A resolver requires a validated measurement in the same scope. A fused or packed
+    group requires the same replacement format on every member.
 
     Require a LOO table for interpolated cost rows and a valid band for each
     interpolated candidate. With ``preserve_runtime_frontier``, keep all
@@ -679,34 +680,48 @@ def drop_census_interpolated_within_loo(
                 "table: the interpolation error that bounds these predictions "
                 "is unknown, so they cannot be told apart from measured rungs. "
                 "Use the campaign merge's cost.pkl, which writes the table.")
-        return candidates
+        if quality_resolver is None:
+            return candidates
+        loo = {}
     if not isinstance(loo, Mapping):
         raise CensusLooBandError(
             f"leave_one_anchor_out must be a mapping, got {type(loo).__name__}")
+
+    from .pact_quality_types import QualityPrice, is_measured_witness
 
     interpolated = 0
     missing: list[str] = []
     dominated_witnesses: dict[str, dict[str, set[str]]] = {}
     for name, cands in candidates.items():
         rows = costs.get(name, {})
-        measured = [
-            c for c in cands
-            if not priced_cell.cost_entry_is_band_interpolated(rows.get(c.fmt, {}))
-        ]
+        prices = {}
+        if quality_resolver is not None:
+            prices = {c.fmt: _resolved_quality(quality_resolver, name, c.fmt) for c in cands}
+            measured = [(c, p.scope, p.row["predicted_dloss"]) for c in cands
+                        if is_measured_witness(p := prices[c.fmt])]
+        else:
+            measured = [(c, None, c.predicted_dloss) for c in cands
+                        if not priced_cell.cost_entry_is_band_interpolated(rows.get(c.fmt, {}))]
         for cand in cands:
             row = rows.get(cand.fmt, {})
-            if row.get("cost_source") != priced_cell.TESSERA_INTERPOLATED_COST_SOURCE:
+            price = prices.get(cand.fmt)
+            if isinstance(price, QualityPrice) and price.source == "second_moment":
+                family, band = price.scope.family, price.max_abs_log2_error
+                scope, loss = price.scope, price.row["predicted_dloss"]
+            elif price is None and row.get("cost_source") == priced_cell.TESSERA_INTERPOLATED_COST_SOURCE:
+                family = _census_cell_family(row, cand.fmt)
+                band = _census_loo_band(loo, name, family)
+                scope, loss = None, cand.predicted_dloss
+            else:
                 continue
             interpolated += 1
-            family = _census_cell_family(row, cand.fmt)
-            band = _census_loo_band(loo, name, family)
             if band is None:
                 missing.append(f"{name}@{cand.fmt} (family {family})")
             elif not preserve_runtime_frontier:
                 witnesses = {
-                    other.fmt for other in measured
+                    other.fmt for other, other_scope, measured_loss in measured
                     if other.memory_bytes <= cand.memory_bytes
-                    and _within_log2_band(other.predicted_dloss, cand.predicted_dloss, band)
+                    and other_scope == scope and _within_log2_band(measured_loss, loss, band)
                 }
                 if witnesses:
                     dominated_witnesses.setdefault(name, {})[cand.fmt] = witnesses
@@ -1422,6 +1437,73 @@ def _price_campaign_cell(stats, row, *, gain=1.0, format_name):
     return priced_cell.PricedCell(predicted_dloss(trace, mse, gain), row['cost_source'], branch, False)
 
 
+def _resolved_quality(resolver, unit, fmt):
+    if resolver is not None and fr.parse_family_rung(fmt) is not None:
+        return resolver.resolve(unit, fmt)
+    return None
+
+
+def _candidate_pricing_policy(policy, resolver):
+    if policy is None:
+        policy = priced_cell.CostPricingPolicy.from_environment()
+    if resolver is not None and resolver.ucb_z != policy.ucb_z:
+        raise ValueError(f"quality resolver ucb_z={resolver.ucb_z} differs from pricing policy ucb_z={policy.ucb_z}")
+    return policy
+
+
+def _quality_cell(price: QualityPrice, gain, ucb_z):
+    from .pact_quality_types import is_measured_witness
+
+    if gain != 1.0:
+        raise ValueError("joint AURA refuses calibrated gain")
+    measured = is_measured_witness(price)
+    if not measured and (ucb_z or price.source != "second_moment"):
+        raise ValueError(f"{price.scope.unit}: quality hedge requires measured paired signed probes")
+    loss = price.row["predicted_dloss"]
+    if ucb_z:
+        loss += ucb_z * price.row["predicted_dloss_stderr"]
+    branch = price.row["cost_source"]
+    return priced_cell.PricedCell(loss, branch, branch, False)
+
+
+def _group_member_prices(members, stats, candidates, resolver, gains, ucb_z):
+    """Use the same scoped prices for uniform and mixed member assignments."""
+    if resolver is None:
+        return candidates, {}
+    from .pact_quality_types import QualityGap
+
+    menus, prices = {}, {}
+    for member in members:
+        menus[member] = []
+        for cand in candidates[member]:
+            price = _resolved_quality(resolver, member, cand.fmt)
+            if isinstance(price, QualityGap):
+                if ucb_z and price.reason == "ucb_requires_paired_signed_probes":
+                    raise ValueError(f"{member}/{cand.fmt}: quality hedge requires measured paired signed probes")
+                continue
+            if price is not None:
+                if stats[member].get("_tessera_wire_structure", price.scope.served_structure) != price.scope.served_structure:
+                    raise ValueError(f"{member}: candidate bytes and quality price use different wire structures")
+                cell = _quality_cell(price, gains.get(cand.fmt, 1.0), ucb_z)
+                prices[member, cand.fmt] = price
+                cand = replace(cand, predicted_dloss=cell.candidate_dloss, activation_pricing=cell.activation_branch)
+            menus[member].append(cand)
+    return menus, prices
+
+
+def _group_quality_sum(prices, assignment, ucb_z=0.0):
+    from .pact_quality_types import is_measured_witness
+
+    group = [prices[member, fmt] for member, fmt in assignment.items()]
+    row = {"predicted_dloss": sum(price.row["predicted_dloss"] for price in group)}
+    if all(is_measured_witness(price) for price in group):
+        if ucb_z and len({(p.scope.probe_identity, p.scope.probe_ids, p.scope.estimator,
+                           p.scope.sequence_attribution) for p in group}) != 1:
+            raise ValueError("group quality hedge requires paired signed probes on the same coordinates")
+        row["predicted_dloss_stderr"] = sum(price.row["predicted_dloss_stderr"] for price in group)
+    return row
+
+
 def require_candidate_coverage(
     required_names: Collection[str],
     candidates: Mapping[str, Sequence[Candidate]],
@@ -1455,6 +1537,7 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                      allowability_m: int | None = None,
                      allowability_tensor_parallel: int = 1,
                      pricing_policy: priced_cell.CostPricingPolicy | None = None,
+                     quality_resolver: QualityResolver | None = None,
                      ) -> CandidateBuild:
     """Build runtime-legal format candidates for every measured Linear.
 
@@ -1482,8 +1565,9 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
     scope cannot admit that query merely because it does not require one.
     The existing research menu may still price an unattested writable rung.
     """
-    pricing_policy = (priced_cell.CostPricingPolicy.from_environment()
-                      if pricing_policy is None else pricing_policy)
+    from .pact_quality_types import QualityGap
+
+    pricing_policy = _candidate_pricing_policy(pricing_policy, quality_resolver)
     refuse_retired_trellis_surface()
     production_allocation = not load_serving_profile(target_profile).emulation_only
     gains = calibrated_gains or {}
@@ -1498,6 +1582,7 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
     lane_cache: dict[tuple, object] = {}
     admission_cache: dict[tuple, object] = {}
     quality_waits: dict[str, list[str]] = {}
+    quality_gaps: dict[str, QualityGap] = {}
     for name, s in stats.items():
         if name not in costs:
             continue
@@ -1535,16 +1620,18 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
             )
         cands = []
         for spec in formats:
-            entry = None
-            entry_fmt = spec.name
-            for candidate_name in fr.aliases_for(spec.name):
-                if candidate_name in costs[name]:
-                    entry = costs[name][candidate_name]
-                    entry_fmt = candidate_name
-                    break
+            quality = _resolved_quality(quality_resolver, name, spec.name)
+            if isinstance(quality, QualityGap):
+                if mask_records is not None:
+                    mask_records.append(dict(qname=name, format=spec.name, reason=quality.reason,
+                                             scope_digest=quality.scope_digest))
+                quality_gaps.setdefault(name, quality)
+                continue
+            entry, entry_fmt = ((quality.row, spec.name) if quality is not None else
+                                priced_cell.resolve_cost_row(costs[name], spec.name))
             from .rung_allowability import owner_for_format
             owner = owner_for_format(rung_allowability, spec.name)
-            if owner is not None:
+            if quality is None and owner is not None:
                 entry = owner.chord_cost(spec.name, unit=name, costs=costs[name], fallback=entry)
                 entry_fmt = spec.name
                 if entry is None:
@@ -1567,7 +1654,11 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
             structure = None
             tensor_name = s.get("_tessera_tensor_name", name)
             if getattr(spec.bits_for_shape_fn, "unit_bytes", None):
-                if serving_context is not None:
+                if quality is not None:
+                    structure = quality.scope.served_structure
+                    if serving_context is not None and structure != serving_context.structure:
+                        raise ValueError(f"{name}: quality price differs from the serving structure")
+                elif serving_context is not None:
                     structure = serving_context.structure
                 elif production_allocation:
                     structure = s.get("_allowability_structure", s.get("unit_structure"))
@@ -1607,7 +1698,7 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                 unit_scope = unit_allowability_scope(
                     spec.name, name, s, serving_context, rung_allowability,
                     m=allowability_m, tensor_parallel=allowability_tensor_parallel,
-                    research_spec=None if production_allocation else spec)
+                    research_spec=None if production_allocation or quality is not None else spec)
                 if unit_scope is not None:
                     s.setdefault("_rung_allowability_scope_by_format", {})[spec.name] = unit_scope
                 cache_key = (spec.name, context_key,
@@ -1648,14 +1739,16 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                 complete_scientific_price(entry, format_name=spec.name)
                 if entry["quality_scope"]["unit"] != name or tuple(entry["quality_scope"]["shape"]) != shape:
                     raise ValueError("canonical scientific price differs from the actual unit or source shape")
-            cost_rows[name][entry_fmt] = dict(entry)
+            if quality is None:
+                cost_rows[name][entry_fmt] = dict(entry)
             gain = float(gains.get(spec.name, gains.get(entry_fmt, 1.0)))
             # Always use measured joint output perturbation when available.
             # Packed experts can carry an unmeasured output_mse placeholder;
             # cost_entry_predicted_dloss falls back to predicted_dloss or
             # weight_mse for those entries.
             try:
-                cell = _price_campaign_cell(s, entry, gain=gain, format_name=spec.name)
+                cell = (_quality_cell(quality, gain, pricing_policy.ucb_z) if quality is not None else
+                        _price_campaign_cell(s, entry, gain=gain, format_name=spec.name))
                 if cell is None:
                     cell = priced_cell.price_cell(
                         s, entry, gain=gain, format_name=spec.name,
@@ -1761,6 +1854,9 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
             for branch, count in sorted(activation_branch_counts.items())
         )
         print(f"[alloc] activation-pricing branch: {summary}", flush=True)
+    for name, gap in quality_gaps.items():
+        if name not in out:
+            raise ValueError(f"{name}: no eligible quality price ({gap.target}: {gap.reason})")
     quality_starved = sorted(name for name in quality_waits if name not in out)
     if quality_starved:
         raise ValueError("canonical quality waits: no qualified neighbour anchors for "
@@ -1815,6 +1911,7 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
         fused_groups=census_loo_groups,
         report=tessera_menu_report,
         preserve_runtime_frontier=preserve_runtime_frontier,
+        quality_resolver=quality_resolver,
     )
     # Continuous Tessera rungs, reduced to what this DP can distinguish. A
     # no-op on a menu with no Tessera rung in it (see reduce_continuous_menu).
@@ -2318,6 +2415,43 @@ def _fused_licence_stamp(licence, rate: str, shared: "frozenset[str]",
     return stamp
 
 
+def _bounded_quality_frontier(members, menus, label, preserve_assignments, compose_tuples):
+    """Delegate exact quality-and-bytes tuple composition to the injected PACT pruner."""
+    if compose_tuples is None:
+        raise ValueError(f"{label}: bounded quality composition requires a tuple composer")
+    parsed = [[(size, loss, fmt, fr.parse_family_rung(fmt)[1]) for size, loss, fmt in menu] for menu in menus]
+    return compose_tuples(members, parsed, label, preserve_assignments=preserve_assignments,
+                          max_extensions=_GROUP_FOLD_MAX_PAIRS)
+
+
+def _legacy_fused_frontier(menus, reduce_rows, label):
+    frontier = [
+        (bytes_, cost, (fmt,))
+        for bytes_, cost, fmt in reduce_rows(menus[0])
+    ]
+    sizes = [len(frontier)]
+    for menu in menus[1:]:
+        member_rows = reduce_rows(menu)
+        pairs = len(frontier) * len(member_rows)
+        if pairs > _GROUP_FOLD_MAX_PAIRS:
+            raise AssertionError(
+                f"group fold for {label} "
+                f"would build {pairs:,} "
+                f"intermediate options ({len(frontier):,} x "
+                f"{len(member_rows):,}), over the "
+                f"{_GROUP_FOLD_MAX_PAIRS:,} guard. Reduce the per-unit "
+                "menu first (reduce_continuous_menu) -- truncating here "
+                "would make an exact construction silently approximate."
+            )
+        frontier = reduce_rows([
+            (a_bytes + b_bytes, a_cost + b_cost, a_fmts + (b_fmt,))
+            for a_bytes, a_cost, a_fmts in frontier
+            for b_bytes, b_cost, b_fmt in member_rows
+        ])
+        sizes.append(len(frontier))
+    return frontier, sizes
+
+
 def tessera_group_composites(
     members: list[str],
     candidates: dict[str, list["Candidate"]],
@@ -2330,68 +2464,17 @@ def tessera_group_composites(
     costs: Mapping | None = None,
     baseline_assignment: Mapping[str, str] | None = None,
     profile=None,
+    structure_by_member=None,
+    bounded_quality: bool = False,
+    compose_tuples=None,
 ) -> list["Candidate"]:
-    """The group's exact knapsack, over the fields the CONTRACT frees (#132).
+    """Compose only the per-member rates that the pinned fused_module licence permits.
 
-    A fused group is ONE module to the runtime, so what its members may
-    disagree about is a fact about that runtime, and it arrives here as
-    ``licence`` -- the pinned Tessera contract's ``fused_module`` block,
-    parsed (``tessera_runtime_contract.FusedModuleLicence``), read through
-    ``tessera_menu.fused_module_licence`` and checked on the Tessera side
-    against the loader's own ``scheme.FUSED_MODULE_FIELDS``.  It is **never** a
-    literal in this file. ``None`` means no applicable licence was supplied,
-    rather than a permissive default. Production can supply the licence from
-    the reviewed commit-and-contract pin; a release tag is not required.
-    This function used to assert the licence in its own docstring ("they can
-    disagree about the rate"), which is the field shape principle 14 forbids:
-    no gate can read a docstring, so nothing refused when the runtime changed
-    its mind, and a contract that re-tightened ``q256`` would have left the
-    fold enumerating rungs the exporter refuses with nothing raising until
-    export.
-
-    Two things follow from reading it rather than asserting it, and they point
-    in opposite directions:
-
-    * ``q256: per_member`` is the licence for the fold at all.  Withdraw it --
-      ``licence`` absent, or ``q256`` marked ``shared`` -- and this returns no
-      options, so the group keeps the per-NAME intersection the caller already
-      built, which asserts nothing per member.  A ``shared`` field the fold
-      cannot evaluate is a refusal, not a skip
-      (:func:`_fused_group_licence`).
-    * the ``shared`` fields **narrow the fold**, and holding the family fixed
-      is not enough to honour them.  The wire is
-      ``tessera.export.wire_recipe(grid, q256)``: a function of the rung, not
-      of the family.  On ``E2M1x2`` it flips at the TCQ cap -- rungs below 896
-      write a WINDOW body, 896 writes TCQ -- so a family-only fold could put
-      two ``body`` values in one module, and ``body`` is ``shared``.  The fold
-      therefore runs per **coherence class**: the members' menus are keyed by
-      :func:`format_registry.fused_shared_signature` (the family's own), which evaluates exactly
-      the shared fields a rung decides, and only rungs in one class are summed.
-      A contract that later frees ``body`` widens the classes on its own.
-
-    Why the fold, once a class is fixed: ``q_proj`` (2048x1024) and ``k_proj``
-    (1024x1024) are different tensors with different sensitivities fused into
-    one ``qkv_proj``, and a continuous rate axis whose group units are pinned
-    to one shared rung throws that away.  The old aggregation intersected the
-    members' menus by format NAME, which forces exactly that: on a
-    measured-only Tessera table the qkv E4M3 intersection was a single rung.
-    For each class, the group's option set is the **Minkowski sum** of its
-    members' (bytes, cost) menus restricted to that class -- the group's own
-    multi-choice knapsack -- kept as a Pareto set.  The outer DP then chooses
-    among those options exactly as it chooses among rungs of a single unit.
-
-    Exact, not approximate:
-
-    * the fold is a full cross product at each step, Pareto-pruned by
-      **dominance** (never a hull -- see ``_pareto_frontier``), so no option
-      the DP could have wanted is discarded;
-    * costs are summed from the members' own ``Candidate.predicted_dloss``,
-      the same numbers the DP would charge if the members were separate units,
-      so a uniform-rung option prices identically to the old per-NAME
-      aggregation (asserted by the caller);
-    * paired UCB keeps complete combinations until their common-probe
-      candidate-minus-explicit-baseline uncertainty is priced. A scalar
-      intermediate frontier cannot safely prune correlated differences.
+    Shared fields partition the served recipes for the supplied member structures.
+    A research caller that omits structure uses the research wire at each rung.
+    A shared rate or absent licence leaves uniform names to the caller.
+    Scalar allocation prunes on bytes and loss. Runtime and paired pricing keep
+    each assignment until the whole operator or its paired probes price it.
     """
     # The family's name grammar, answered by its lane.
     format_promotion_class = fr.promotion_class_for
@@ -2414,7 +2497,7 @@ def tessera_group_composites(
             family = format_promotion_class(cand.fmt)
             if family == cand.fmt:
                 continue          # a stock format; the per-NAME path owns it
-            signature = fused_shared_signature(cand.fmt, shared)
+            signature = fused_shared_signature(cand.fmt, shared, structure=(structure_by_member or {}).get(member))
             if signature is None:
                 # Not a rung name, yet its promotion class differs from it --
                 # a whole-group option fed back in, which is not a member menu
@@ -2486,30 +2569,14 @@ def tessera_group_composites(
     index = 0
     for cell in sorted(shared_classes):
         family, signature = cell
-        frontier = [
-            (bytes_, cost, (fmt,))
-            for bytes_, cost, fmt in reduce_rows(by_member[0][cell])
-        ]
-        sizes = [len(frontier)]
-        for cells in by_member[1:]:
-            member_rows = reduce_rows(cells[cell])
-            pairs = len(frontier) * len(member_rows)
-            if pairs > _GROUP_FOLD_MAX_PAIRS:
-                raise AssertionError(
-                    f"group fold for {_fold_cell_label(family, signature)} "
-                    f"would build {pairs:,} "
-                    f"intermediate options ({len(frontier):,} x "
-                    f"{len(member_rows):,}), over the "
-                    f"{_GROUP_FOLD_MAX_PAIRS:,} guard. Reduce the per-unit "
-                    "menu first (reduce_continuous_menu) -- truncating here "
-                    "would make an exact construction silently approximate."
-                )
-            frontier = reduce_rows([
-                (a_bytes + b_bytes, a_cost + b_cost, a_fmts + (b_fmt,))
-                for a_bytes, a_cost, a_fmts in frontier
-                for b_bytes, b_cost, b_fmt in member_rows
-            ])
-            sizes.append(len(frontier))
+        menus = [cells[cell] for cells in by_member]
+        label = _fold_cell_label(family, signature)
+        if bounded_quality:
+            frontier, work = _bounded_quality_frontier(
+                members, menus, label, preserve_runtime_frontier or paired, compose_tuples)
+        else:
+            frontier, sizes = _legacy_fused_frontier(menus, reduce_rows, label)
+            work = {"fold_frontier": sizes}
         for total_bytes, total_cost, fmts in frontier:
             member_formats = dict(zip(members, fmts))
             trade = None
@@ -2547,7 +2614,7 @@ def tessera_group_composites(
             # the partition the licence forced.
             report[_fold_cell_label(family, signature)] = {
                 "member_menu": [len(c[cell]) for c in by_member],
-                "fold_frontier": sizes,
+                **work,
                 "options": len(frontier),
                 **({"runtime_frontier_preserved": True}
                    if preserve_runtime_frontier else {}),
@@ -2577,28 +2644,13 @@ def aggregate_fused_siblings(
     preserve_runtime_frontier: bool = False,
     baseline_assignment: Mapping[str, str] | None = None,
     pricing_policy: priced_cell.CostPricingPolicy | None = None,
+    quality_resolver: QualityResolver | None = None,
 ) -> tuple[dict, dict, dict]:
     """Aggregate fused siblings into single DP items.
 
-    Each group gets one super item carrying two kinds of option: one per stock
-    format NAME, from the intersection of the members' menus (a stock format
-    is one thing to the runtime, so the members must share it); and, for each
-    Tessera coherence class the members share, the group's own exact
-    multi-choice knapsack over their rungs
-    (:func:`tessera_group_composites`) -- one decoder across the group, a rate
-    per member. The second kind exists because a Tessera rung is a family and
-    a rate glued into one name and only the first is a dispatch property;
-    intersecting by name forced a shared rate that no runtime asks for, and on
-    a continuous axis that collapsed a group's whole menu to whatever single
-    rung its members happened to share.
-
-    **Which fields the members may disagree about is READ, not assumed**
-    (prismaquant #132): the pinned Tessera contract's ``fused_module`` block
-    is loaded once per aggregation, through ``tessera_menu``'s declared one
-    read, and passed down. ``None`` -- no contract pinned, which is production
-    -- means the second kind of option does not exist at all, and a class the
-    members share only rescues an empty NAME intersection while the contract
-    frees the rate per member.
+    A uniform option uses a format that every member admits. The pinned fused-module licence
+    can also permit different rates within one shared signature. The optional
+    quality resolver prices both kinds of option from the same member scopes.
 
     A group whose members share neither a legal format NOR a Tessera coherence
     class the contract frees is a HARD ERROR, not a fallback to individual
@@ -2614,8 +2666,7 @@ def aggregate_fused_siblings(
     whole group from the DP with no error at all. The same argument is written
     out at length in ``aggregate_packed_serving_groups``.
     """
-    pricing_policy = (priced_cell.CostPricingPolicy.from_environment()
-                      if pricing_policy is None else pricing_policy)
+    pricing_policy = _candidate_pricing_policy(pricing_policy, quality_resolver)
     if profile is None:
         return stats, costs, candidates
 
@@ -2666,9 +2717,38 @@ def aggregate_fused_siblings(
             "_memory_bytes_by_format": {},
         }
 
+        menus, prices = _group_member_prices(members, stats, candidates, quality_resolver, gains, ucb_z)
+        member_by_name = {m: {c.fmt: c for c in menus[m]} for m in members}
+        member_format_intersection = set.intersection(*(set(rows) for rows in member_by_name.values()))
+        structures = {m: stats[m].get("_tessera_wire_structure",
+                         stats[m].get("_allowability_structure", stats[m].get("unit_structure"))) for m in members}
+        for (member, _fmt), price in prices.items():
+            if structures[member] not in (None, price.scope.served_structure):
+                raise ValueError(f"{member}: quality price differs from the serving structure")
+            structures[member] = price.scope.served_structure
+        served = any(structures.values())
+        shared_shape_reason = None
+        if fused_licence is not None:
+            for field, values in (("structure", structures.values()),
+                                  ("columns", [int(stats[m].get("in_features") or 0) for m in members]),
+                                  ("rows", [int(stats[m].get("out_features") or 0) for m in members])):
+                values = set(values)
+                if field in fused_licence.shared_fields() and (len(values) > 1 or (served and not all(values))):
+                    shared_shape_reason = f"fused_module.{field} is shared but the members have {sorted(values, key=str)}"
+                    break
+        if served:
+            member_format_intersection = {fmt for fmt in member_format_intersection
+                if fr.promotion_class_for(fmt) == fmt or (shared_shape_reason is None
+                    and len({fr.fused_signature_for(fmt, _shared_fields, structure=st)
+                             for st in set(structures.values())}) == 1)}
+
         super_cost = {}
         super_cost_entry_fmt: dict[str, str] = {}
         for spec in formats:
+            if quality_resolver is not None and fr.parse_family_rung(spec.name) is not None:
+                super_cost[spec.name] = (_group_quality_sum(prices, dict.fromkeys(members, spec.name), ucb_z)
+                                         if spec.name in member_format_intersection else {"error": "partial"})
+                continue
             resolved_entries: list[tuple[str, dict]] = []
             missing = []
             for m in members:
@@ -2741,65 +2821,6 @@ def aggregate_fused_siblings(
                 super_cost[spec.name][APPLIED_MARKER_KEY] = True
         costs_ext[super_name] = super_cost
 
-        member_format_sets = [
-            {c.fmt for c in candidates.get(m, [])}
-            for m in members
-        ]
-        if member_format_sets:
-            member_format_intersection = set.intersection(*member_format_sets)
-        else:
-            member_format_intersection = set()
-        # An empty NAME intersection is no longer fatal on its own: a group
-        # whose members share a Tessera FAMILY but no single rung is a legal,
-        # allocatable state -- one decoder, a rate per member -- and the
-        # composite path below builds exactly those options. It is fatal when
-        # the members share neither.
-        # A shared Tessera FAMILY rescues an empty NAME intersection only when
-        # the pinned contract frees the rate per member: without that licence
-        # the group still needs one rung, and one rung it can all run is
-        # exactly what the NAME intersection is. Counting the family here on
-        # an unpinned run would let the group past this gate on a permission
-        # nothing granted, and it would then reach the fold and get nothing.
-        _promo = fr.promotion_class_for
-        _sig = fr.fused_signature_for
-        if _q256_licence == "per_member":
-            # The same CELL key the fold uses, so this gate and the fold agree
-            # on what "the members share a foldable class" means.
-            member_class_sets = [
-                {(_promo(c.fmt), _sig(c.fmt, _shared_fields))
-                 for c in candidates.get(m, [])
-                 if _promo(c.fmt) != c.fmt
-                 and _sig(c.fmt, _shared_fields) is not None}
-                for m in members
-            ]
-            shared_classes = (
-                set.intersection(*member_class_sets) if member_class_sets
-                else set()
-            )
-        else:
-            shared_classes = set()
-        if not member_format_intersection and not shared_classes:
-            raise AssertionError(
-                _fused_group_menu_error(
-                    super_name,
-                    key,
-                    members,
-                    candidates,
-                    member_format_intersection,
-                    formats,
-                    "share no legal format and no Tessera coherence class the "
-                    f"pinned runtime contract frees (q256 licence: "
-                    f"{_q256_licence!r})",
-                )
-            )
-
-        member_by_name = {
-            member: {
-                candidate.fmt: candidate for candidate in candidates[member]
-            }
-            for member in members
-        }
-        _ = member_by_name
         cands = []
         for spec in formats:
             if spec.name not in member_format_intersection:
@@ -2888,42 +2909,21 @@ def aggregate_fused_siblings(
         # a receipt cannot quote an ablated run as a result.
         fold_enabled = os.environ.get(
             "PRISMAQUANT_TESSERA_GROUP_KNAPSACK", "1").strip() not in ("0", "off")
-        # ``columns`` is a field the contract marks shared, and the one shared
-        # field no RUNG can move: a fused module's roles all read the same
-        # input. So it is checked where it can actually differ -- on the group
-        # the PROFILE built -- and it is a refusal of the FOLD, not of the run:
-        # the shape of a profile's groups is not this function's to veto, and
-        # the per-NAME path that owns such a group asserts nothing per member.
-        # The named reason travels in the receipt, the way
-        # ``FormatApplicability(False, ..., reason)`` carries one.
-        columns_reason: "str | None" = None
-        if _q256_licence == "per_member" and "columns" in (
-                frozenset() if fused_licence is None
-                else fused_licence.shared_fields()):
-            widths = sorted({
-                int(stats[m]["in_features"]) for m in members
-                if stats[m].get("in_features")
-            })
-            if len(widths) > 1:
-                columns_reason = (
-                    "the pinned contract marks fused_module.columns as shared "
-                    f"across a fused module's roles, and this group's members "
-                    f"read {widths} input columns, so it is not one module to "
-                    "the runtime and its members' rungs must not be folded "
-                    "into one option")
         composites = (
             tessera_group_composites(
-                members, candidates, n_params, licence=fused_licence,
+                members, menus, n_params, licence=fused_licence,
+                structure_by_member=structures, bounded_quality=quality_resolver is not None,
+                compose_tuples=None if quality_resolver is None else getattr(quality_resolver, "compose_tuples", None),
                 ucb_z=ucb_z, report=group_report,
                 preserve_runtime_frontier=preserve_runtime_frontier,
                 costs=costs, baseline_assignment=baseline_assignment, profile=profile)
-            if fold_enabled and columns_reason is None else []
+            if fold_enabled and shared_shape_reason is None else []
         )
-        if columns_reason is not None:
+        if shared_shape_reason is not None:
             group_report["__licence__"] = _fused_licence_stamp(
                 fused_licence, _q256_licence, _shared_fields, folded=False,
                 note="the fold declined on a shared field it could evaluate",
-                declined_reason=columns_reason)
+                declined_reason=shared_shape_reason)
         if not fold_enabled:
             group_report["__ablation__"] = {
                 "group_knapsack": False,
@@ -2945,13 +2945,16 @@ def aggregate_fused_siblings(
                     "weight_mse": point_cost,
                     **({"paired_rate_trade": trade} if trade is not None else {}),
                 }
-                from .rung_allowability import make_scientific_price_sum
-                complete_members = []
-                for member, member_format in member_formats.items():
-                    entry, _entry_format = priced_cell.resolve_cost_row(
-                        costs.get(member, {}), member_format)
-                    complete_members.append({"unit": member, "format": member_format, "row": entry})
-                complete_sum = make_scientific_price_sum(complete_members, format_name=composite.fmt)
+                complete_sum = None
+                if quality_resolver is not None:
+                    if trade is None:
+                        super_cost[composite.fmt] = _group_quality_sum(prices, member_formats)
+                else:
+                    from .rung_allowability import make_scientific_price_sum
+                    complete_members = [
+                        {"unit": m, "format": fmt, "row": priced_cell.resolve_cost_row(costs.get(m, {}), fmt)[0]}
+                        for m, fmt in member_formats.items()]
+                    complete_sum = make_scientific_price_sum(complete_members, format_name=composite.fmt)
                 if complete_sum is not None:
                     if trade is not None:
                         raise ValueError("canonical chords have no measured paired samples for a baseline hedge")
@@ -2993,7 +2996,7 @@ def aggregate_fused_siblings(
                 # Provenance is the join of the members', same as the
                 # per-NAME path builds for a shared format.
                 composite.activation_pricing = _member_activation_branch(
-                    {m: {c.fmt: c for c in candidates[m]} for m in members},
+                    member_by_name,
                     members, None, member_formats=member_formats)
             stats_ext[super_name]["_fused_member_formats"] = (
                 member_formats_by_option)
@@ -3022,17 +3025,8 @@ def aggregate_fused_siblings(
             # formats the member candidates were built from. Same verdict —
             # stats_ext/costs_ext are already written, so returning here would
             # drop the group from the DP silently.
-            reason = (
-                "share legal formats that this aggregation menu does not price"
-            )
-            if shared_classes:
-                reason += (
-                    f" (the members do share the Tessera coherence classes "
-                    f"{sorted(_fold_cell_label(f, sig) for f, sig in shared_classes)}"
-                    ", but the group knapsack produced nothing; the group's "
-                    "_tessera_group_menu __licence__ stamp says which state "
-                    "it was in)"
-                )
+            reason = shared_shape_reason or (
+                f"share no priced uniform format or permitted Tessera tuple (q256 licence: {_q256_licence!r})")
             raise AssertionError(
                 _fused_group_menu_error(
                     super_name,
@@ -3251,6 +3245,7 @@ def aggregate_packed_serving_groups(
     activation_pricing: ActivationFairPricing | None = None,
     preserve_runtime_frontier: bool = False,
     pricing_policy: priced_cell.CostPricingPolicy | None = None,
+    quality_resolver: QualityResolver | None = None,
 ) -> tuple[dict, dict, dict]:
     """Aggregate packed-MoE serving groups into single DP decision units.
 
@@ -3290,8 +3285,7 @@ def aggregate_packed_serving_groups(
     ``expand_packed_group_assignment`` to broadcast a group decision back
     to per-tensor entries for emission.
     """
-    pricing_policy = (priced_cell.CostPricingPolicy.from_environment()
-                      if pricing_policy is None else pricing_policy)
+    pricing_policy = _candidate_pricing_policy(pricing_policy, quality_resolver)
     group_fn = getattr(profile, "packed_expert_format_group", None) \
         if profile is not None else None
     if not callable(group_fn):
@@ -3314,8 +3308,9 @@ def aggregate_packed_serving_groups(
         super_name = (
             f"{members[0].rsplit('.', 1)[0]}{_PACKED_GROUP_MARKER}{safe_key}"
         )
+        menus, prices = _group_member_prices(members, stats, candidates, quality_resolver, gains, ucb_z)
         member_cands = {
-            m: {c.fmt: c for c in candidates[m]} for m in members
+            m: {c.fmt: c for c in menus[m]} for m in members
         }
         common_fmts = set.intersection(
             *(set(per_member) for per_member in member_cands.values())
@@ -3342,39 +3337,43 @@ def aggregate_packed_serving_groups(
             # instead of silently reading stderr 0. At z == 0 this is a no-op
             # and the per-format dloss stays the exact sum of member
             # candidates. Shared with aggregate_fused_siblings.
-            member_terms = []
-            # P5a: member candidates were priced WITH the family penalty, so
-            # the hedge conversion must scale each member's stderr by the same
-            # factor or it would over-subtract the linear hedge it is undoing.
-            act_penalty = priced_cell._activation_penalty(spec.name, activation_pricing)
-            for m in members:
-                entry, entry_fmt = priced_cell.resolve_cost_row(
-                    costs.get(m, {}), spec.name)
-                member_terms.append((
-                    stats[m],
-                    entry,
-                    float(member_cands[m][spec.name].predicted_dloss),
-                    float(gains.get(spec.name, gains.get(entry_fmt, 1.0)))
-                    * act_penalty,
-                ))
-            hedge_linear, stderr_agg = _super_item_ucb_hedge(
-                member_terms, ucb_z)
-            base_pred = sum_pred - hedge_linear
-            hedged_pred = base_pred + ucb_z * stderr_agg
+            if (members[0], spec.name) in prices:
+                super_cost[spec.name] = _group_quality_sum(prices, dict.fromkeys(members, spec.name), ucb_z)
+                hedged_pred = sum_pred
+            else:
+                member_terms = []
+                # P5a: member candidates were priced WITH the family penalty, so
+                # the hedge conversion must scale each member's stderr by the same
+                # factor or it would over-subtract the linear hedge it is undoing.
+                act_penalty = priced_cell._activation_penalty(spec.name, activation_pricing)
+                for m in members:
+                    entry, entry_fmt = priced_cell.resolve_cost_row(
+                        costs.get(m, {}), spec.name)
+                    member_terms.append((
+                        stats[m],
+                        entry,
+                        float(member_cands[m][spec.name].predicted_dloss),
+                        float(gains.get(spec.name, gains.get(entry_fmt, 1.0)))
+                        * act_penalty,
+                    ))
+                hedge_linear, stderr_agg = _super_item_ucb_hedge(
+                    member_terms, ucb_z)
+                base_pred = sum_pred - hedge_linear
+                hedged_pred = base_pred + ucb_z * stderr_agg
+                super_cost[spec.name] = {
+                    "predicted_dloss": base_pred,
+                    "predicted_dloss_stderr": stderr_agg,
+                }
+                from .rung_allowability import make_scientific_price_sum
+                complete_sum = make_scientific_price_sum([
+                    {"unit": member, "format": spec.name, "row": term[1]}
+                    for member, term in zip(members, member_terms)], format_name=spec.name)
+                if complete_sum is not None:
+                    super_cost[spec.name] = complete_sum
+                    hedged_pred = complete_sum["predicted_dloss"]
+                elif activation_pricing is not None:
+                    super_cost[spec.name][APPLIED_MARKER_KEY] = True
             memory_by_fmt[spec.name] = total_bytes
-            super_cost[spec.name] = {
-                "predicted_dloss": base_pred,
-                "predicted_dloss_stderr": stderr_agg,
-            }
-            from .rung_allowability import make_scientific_price_sum
-            complete_sum = make_scientific_price_sum([
-                {"unit": member, "format": spec.name, "row": term[1]}
-                for member, term in zip(members, member_terms)], format_name=spec.name)
-            if complete_sum is not None:
-                super_cost[spec.name] = complete_sum
-                hedged_pred = complete_sum["predicted_dloss"]
-            elif activation_pricing is not None:
-                super_cost[spec.name][APPLIED_MARKER_KEY] = True
             cands.append(Candidate(
                 fmt=spec.name,
                 bits_per_param=8.0 * total_bytes / max(n_params, 1),
@@ -3416,6 +3415,8 @@ def aggregate_packed_serving_groups(
                 ),
             ))
         if not cands:
+            if quality_resolver is not None:
+                raise ValueError(f"{key}: packed group has no common eligible quality price")
             # No format is legal for every member; aggregating would drop the
             # whole group from the DP. Keep the members as individual rows
             # (pre-refactor behavior) so the group stays visible and the

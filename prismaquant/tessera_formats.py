@@ -1794,30 +1794,12 @@ class TesseraRateSurface:
 #: * ``family`` and ``grid`` -- a Tessera family IS a (base grid, arity) pair
 #:   here, so the family component pins the grid too and both read off the
 #:   name;
-#: * ``body`` and ``plane`` -- read from ``tessera.export.wire_recipe`` AT THAT
-#:   RUNG, because the recipe is a function of ``(grid, q256)`` and not of the
-#:   grid alone.  On ``E2M1x2`` it flips at the TCQ cap: rungs below 896 write
-#:   a WINDOW body and 896 writes TCQ.  Two members of one family at 850 and
-#:   896 therefore put two bodies in one module, which the contract marks
-#:   ``shared``.
+#: * ``body`` and ``plane`` come from the wire at this rung and structure.
+#:   E2M1x2 R896 uses WINDOW for serving and TCQ on the research path.
 FUSED_MODULE_RUNG_FIELDS = ("family", "grid", "body", "plane")
 
-#: The ``fused_module.fields`` names **no rung can move**, listed to be
-#: RECOGNISED rather than evaluated.
-#:
-#: The rule, not the roster: a field belongs here when the value is fixed
-#: before the allocator chooses anything, so no choice it makes can put two
-#: values of it inside one module.  ``rows`` and ``columns`` come from the
-#: tensor and ``structure`` from the model graph.  They are named because a
-#: ``shared`` field this module can neither evaluate nor recognise is refused
-#: (``allocator_candidates._fused_group_licence``) -- silently folding as
-#: though it were absent is the assertion reading the contract exists to
-#: prevent -- and because *recognised* is not *unchecked*: whether the members
-#: of one fused group really do read the same ``columns`` is decided by the
-#: profile that grouped them, and ``aggregate_fused_siblings`` checks it there.
-#: ``structure`` and ``rows`` get no such check on this side: ``rows`` the
-#: contract marks ``per_member`` anyway, and one ``structure`` per model is the
-#: only thing a per-model graph can produce.
+#: The tensor dimensions and the model graph fix these fields before allocation.
+#: The allocator compares their values across members when the licence shares them.
 FUSED_MODULE_SHAPE_FIELDS = ("structure", "columns", "rows")
 
 #: The rate's field name in that block -- the one field the group knapsack
@@ -1827,13 +1809,13 @@ FUSED_MODULE_RATE_FIELD = "q256"
 
 
 def fused_shared_signature(
-    fmt: object, shared_fields: "Collection[str]"
+    fmt: object, shared_fields: "Collection[str]", *, structure: str | None = None,
 ) -> "tuple[tuple[str, str], ...] | None":
     """What ``fmt`` commits one fused module to, over the contract's shared set.
 
-    Two rungs may sit in the same module exactly when this returns the same
-    value for both.  ``None`` means ``fmt`` is not a Tessera rung name, i.e.
-    the question does not apply.
+    The signature contains the shared fields that the rung selects. The
+    structure selects the served wire recipe. The group compares shared
+    shapes and structures separately. A name outside this family returns ``None``.
 
     ``shared_fields`` comes from the pinned runtime contract
     (``TesseraContract.fused_module.shared_fields()``) and is never a literal
@@ -1877,7 +1859,7 @@ def fused_shared_signature(
             out.append((field, str(rung)))
         else:
             if recipe is None:
-                recipe = tessera_wire_recipe(spec, rung)
+                recipe = tessera_served_wire_recipe(spec, rung, structure=structure, refuse_unattested=False)
             if field == "body":
                 out.append((field, BodyKind(recipe.body).name))
             else:                              # "plane"

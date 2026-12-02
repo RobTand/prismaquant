@@ -1276,7 +1276,7 @@ def whole_group_option_name(promotion_class: str, index: int) -> str:
     return family_hook(family, "group_option_name")(promotion_class, index)
 
 
-def fused_signature_for(fmt: object, shared_fields):
+def fused_signature_for(fmt: object, shared_fields, *, structure=None):
     """What ``fmt`` commits one fused module to over ``shared_fields``.
 
     ``None`` for a name no family claims: the question does not apply.
@@ -1286,7 +1286,7 @@ def fused_signature_for(fmt: object, shared_fields):
         return None
     from .lane_spec import family_hook
 
-    return family_hook(family, "fused_signature")(fmt, shared_fields)
+    return family_hook(family, "fused_signature")(fmt, shared_fields, structure=structure)
 
 
 def parse_family_rung(fmt: object):
