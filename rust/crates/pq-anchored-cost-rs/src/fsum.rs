@@ -89,6 +89,6 @@ mod tests {
             Err(FsumError::InfMinusInf)
         );
         assert_eq!(fsum([f64::INFINITY, 1.0]), Ok(f64::INFINITY));
-        assert_eq!(fsum([1e308, 1e308, -1e308]), Ok(1e308));
+        assert_eq!(fsum([1e308, 1e308, -1e308]), Err(FsumError::Overflow));
     }
 }
