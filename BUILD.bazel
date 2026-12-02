@@ -767,7 +767,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
-        ":prismaquant/stage_inputs",
+        ":prismaquant/staged_manifest",
         "@pq_pip//tessera_quant",
     ],
 )

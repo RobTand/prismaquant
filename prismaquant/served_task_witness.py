@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 from .contract_checks import strict_json_loads
-from .digests import DIRECT_ASCII_SPACED_STRICT
-from .stage_inputs import read_bound
+from .digests import DIRECT_ASCII_SPACED_STRICT, bytes_sha256hex
+from .staged_manifest import open_regular
 from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
+
+
+def _read_evidence_file(filename: Path | str) -> bytes:
+    with os.fdopen(open_regular(Path.cwd() / filename), "rb") as stream:
+        return stream.read()
 
 
 def _load_evidence_json(raw: bytes, label: str):
@@ -16,6 +22,18 @@ def _load_evidence_json(raw: bytes, label: str):
         duplicate=lambda key: ValueError(f"{label} has a duplicate key: {key}"),
         constant=lambda value: ValueError(f"{label} has a nonfinite value: {value}"),
     )
+
+
+def _require_integer_token_ids(evidence: object, label: str) -> None:
+    if not isinstance(evidence, dict) or not isinstance(tokenizer := evidence.get("tokenizer"), dict):
+        return
+    for field in ("vocab", "special_ids"):
+        ids = tokenizer.get(field)
+        if isinstance(ids, dict) and any(
+            type(value) is not int and (field != "special_ids" or value is not None)
+            for value in ids.values()
+        ):
+            raise ValueError(f"{label} tokenizer {field} requires integer token IDs")
 
 
 def verify_served_task_witness(
@@ -28,8 +46,18 @@ def verify_served_task_witness(
     expected launch and byte facts independently. Success covers a recorded
     launch only.
     """
-    raw = read_bound(publication, "serving witness")
+    if not isinstance(publication, dict) or set(publication) != {"path", "sha256"}:
+        raise ValueError("serving witness requires a bound path and SHA-256")
+    raw = _read_evidence_file(publication["path"])
+    if bytes_sha256hex(raw) != publication["sha256"]:
+        raise ValueError("serving witness owned bytes identity mismatch")
     receipt = _load_evidence_json(raw, "serving witness")
+    _require_integer_token_ids(receipt, "serving witness")
+    _require_integer_token_ids(expected, "expected")
+    coverage = receipt.get("byte_coverage") if isinstance(receipt, dict) else None
+    if (isinstance(coverage, dict) and "tensor_payload_bytes" in coverage
+            and type(coverage["tensor_payload_bytes"]) is not int):
+        raise ValueError("serving witness tensor_payload_bytes must be an integer")
     require_pinned_tessera_runtime()
     from tessera.endpoint_witness import verify_recorded_witness
 
@@ -56,7 +84,7 @@ def main(argv=None) -> int:
                "current_endpoint_verified": False}
     try:
         args = parser.parse_args(argv)
-        expected = _load_evidence_json(args.expected.read_bytes(), "expected facts")
+        expected = _load_evidence_json(_read_evidence_file(args.expected), "expected facts")
         verify_served_task_witness({"path": args.witness, "sha256": args.witness_sha256},
                                    expected=expected, served_dir=args.served_dir,
                                    tokenizer_dir=args.tokenizer_dir)

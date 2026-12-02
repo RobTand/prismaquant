@@ -1,5 +1,8 @@
 import hashlib
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -82,6 +85,32 @@ def _publication(path, witness):
     return {"path": str(path), "sha256": _sha(raw)}
 
 
+@pytest.mark.parametrize("input_name", ["witness.json", "expected.json"])
+@pytest.mark.parametrize("kind", ["symlink", "directory", "fifo"])
+def test_public_verifier_refuses_nonregular_json(tmp_path, evidence, input_name, kind):
+    served, tokenizer, expected, witness = evidence
+    publication = _publication(tmp_path / "witness.json", witness)
+    expected_path = tmp_path / "expected.json"
+    expected_path.write_bytes(_encode(expected))
+    path = tmp_path / input_name
+    target = path.rename(path.with_suffix(".original"))
+    if kind == "symlink":
+        path.symlink_to(target)
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        os.mkfifo(path)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "prismaquant.served_task_witness", publication["path"],
+         "--witness-sha256", publication["sha256"], "--expected", str(expected_path),
+         "--served-dir", str(served), "--tokenizer-dir", str(tokenizer)],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 4, result.stderr or result.stdout
+    assert json.loads(result.stdout)["verdict"] == "refused"
+
+
 def test_public_verifier_reports_recorded_scope(tmp_path, evidence, capsys):
     from prismaquant.served_task_witness import main
 
@@ -111,6 +140,9 @@ def test_public_verifier_reports_recorded_scope(tmp_path, evidence, capsys):
     ("missing_rank", "artifact ranks are incomplete"),
     ("rank_mismatch", "receipt ranks differ from expected ranks"),
     ("tokenizer_mismatch", "expected tokenizer vocab differs"),
+    ("boolean_token_id", "tokenizer vocab.*integer token ID"),
+    ("boolean_expected_special_id", "expected tokenizer special_ids.*integer token ID"),
+    ("float_coverage_bytes", "tensor_payload_bytes.*integer"),
     ("attempt_mismatch", "expected attempt differs"),
     ("loader_digest_tamper", "artifact tensor bytes differ from loaded input"),
     ("artifact_tamper", "artifact file bytes differ from loaded source"),
@@ -131,6 +163,12 @@ def test_public_verifier_refuses_bad_evidence(tmp_path, evidence, change, reason
         expected["ranks"] = [0]
     elif change == "tokenizer_mismatch":
         expected["tokenizer"]["vocab"] = {"hi": 1}
+    elif change == "boolean_token_id":
+        witness["tokenizer"]["vocab"] = expected["tokenizer"]["vocab"] = {"hi": False}
+    elif change == "boolean_expected_special_id":
+        expected["tokenizer"]["special_ids"] = {**expected["tokenizer"]["special_ids"], "eos": False}
+    elif change == "float_coverage_bytes":
+        witness["byte_coverage"]["tensor_payload_bytes"] = 3.0
     elif change == "attempt_mismatch":
         expected["attempt_id"] = "listener/boot/99/100"
     elif change == "loader_digest_tamper":
