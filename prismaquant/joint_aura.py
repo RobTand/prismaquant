@@ -605,16 +605,27 @@ class SignedJointProjectionLease:
         return result
 
 
-def _materialize_scalars(scalars):
+def _materialize_scalars(scalars, *, cross_stream_devices=()):
     groups = defaultdict(list)
-    for key, scalar in scalars.items():
-        # FP32 represents both finiteness flag values exactly.
-        dtype = torch.float32 if scalar.dtype == torch.bool else scalar.dtype
-        groups[scalar.device, dtype].append(key)
-    values = {}
-    for keys in groups.values():
-        values.update(zip(keys, torch.stack([scalars[key] for key in keys]).cpu().tolist()))
-    return values
+    batch = []
+    try:
+        for key in scalars:
+            dtype = scalars[key].dtype
+            # FP32 represents both finiteness flag values exactly.
+            groups[scalars[key].device, torch.float32 if dtype == torch.bool else dtype].append(key)
+        values = dict.fromkeys(scalars)
+        for (device, _), keys in groups.items():
+            if device in cross_stream_devices:
+                stream = torch.cuda.current_stream(device)
+                for key in keys:
+                    scalars[key].record_stream(stream)
+            batch.extend(scalars[key] for key in keys)
+            values.update(zip(keys, torch.stack(batch).cpu().tolist()))
+            batch.clear()
+        return values
+    finally:
+        batch.clear()
+        scalars.clear()
 
 
 class JointOperatorStatisticsLease(SignedJointProjectionLease):
@@ -667,6 +678,8 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
         self._resident_statistics_bytes = 0
         self._activation_terms = {}
         self._projection_scalars = {}
+        self._observation_events = {}
+        self._projection_events = {}
         self._pending_backwards = 0
         self._observation_inputs = {}
         self._observed_tokens = {name: 0 for name in self.modules}
@@ -703,6 +716,8 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
         self._clear_operators()
         self._activation_terms.clear()
         self._projection_scalars.clear()
+        self._observation_events.clear()
+        self._projection_events.clear()
 
     def arithmetic_identity(self, measurement_dtype):
         return statistics_arithmetic_identity(measurement_dtype, self.projection_backend)
@@ -865,10 +880,13 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
                     if operator is not None:
                         scalars[key] = self._projection_product_sum(operator, module.weight.float())
             values = _materialize_scalars(scalars)
-            for name, index in scalars:
-                if not math.isfinite(values[name, index]):
+            for (name, _), value in values.items():
+                if not math.isfinite(value):
                     raise RuntimeError(f"joint statistics nonfinite activation projection for {name}")
             self._activation_terms = values
+            for device in {device for _, device in self._geometry.values() if device.type == 'cuda'}:
+                stream = torch.cuda.current_stream(device)
+                self._observation_events[device] = (stream, stream.record_event())
         except BaseException:
             self._fail_observation()
             raise
@@ -906,8 +924,7 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
             row['observed_tokens'] = self._observed_tokens[name]
             row['observed_calls'] = self._observed_calls[name]
         values = _materialize_scalars(traces)
-        for name in traces:
-            trace = values[name]
+        for name, trace in values.items():
             if not math.isfinite(trace):
                 raise RuntimeError(f'joint statistics nonfinite diagnostic for {name}')
             row = result[name]
@@ -938,6 +955,12 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
         candidate_bytes = sum(storages.values())
         if candidate_bytes > self.max_candidate_bytes:
             raise RuntimeError("joint statistics candidate storage exceeds candidate budget")
+        streams = {device: torch.cuda.current_stream(device) for device, _ in storages
+                   if device.type == 'cuda'}
+        for device, stream in streams.items():
+            observer, ready = self._observation_events[device]
+            if stream != observer and stream not in self._projection_events:
+                stream.wait_event(ready)
         # Commit scalar results only after the whole quantum succeeds.
         queued = {}
         for key, delta in delta_weights.items():
@@ -946,10 +969,19 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
             dw = delta.float()
             gw = self._operators.get((name, None))
             ga = self._operators.get((name, group))
+            if delta.device in streams:
+                stream = streams[delta.device]
+                delta.record_stream(stream)
+                if stream != self._observation_events[delta.device][0]:
+                    for operator in (gw, ga):
+                        if operator is not None:
+                            operator.record_stream(stream)
             weight = self._projection_product_sum(gw, dw) if gw is not None else None
             mixed = self._projection_product_sum(ga, dw) if ga is not None else None
             finite = torch.isfinite(dw).all() if gw is None else None
             queued[key] = (weight, mixed, finite)
+        for stream in streams.values():
+            self._projection_events[stream] = stream.record_event(self._projection_events.get(stream))
         self._projection_scalars.update(queued)
         self.telemetry['projected_candidates'] += len(queued)
         self.telemetry['peak_candidate_storage_bytes'] = max(
@@ -963,9 +995,16 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
         try:
             if self._projection_scalars.keys() != self._format_groups.keys():
                 raise RuntimeError("joint statistics candidate coverage is incomplete")
+            cross_stream_devices = set()
+            for producer, event in self._projection_events.items():
+                reader = torch.cuda.current_stream(producer.device)
+                if reader != producer:
+                    reader.wait_event(event)
+                    cross_stream_devices.add(producer.device)
             values = _materialize_scalars({
                 (key, index): scalar for key, scalars in self._projection_scalars.items()
-                for index, scalar in enumerate(scalars) if scalar is not None})
+                for index, scalar in enumerate(scalars) if scalar is not None},
+                cross_stream_devices=cross_stream_devices)
             result = {}
             for key in self._projection_scalars:
                 if not values.get((key, 2), True):

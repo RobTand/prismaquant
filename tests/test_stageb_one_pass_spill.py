@@ -406,7 +406,7 @@ def test_batched_scalar_reads_preserve_published_row_bytes(campaign, monkeypatch
 
     with monkeypatch.context() as patch:
         patch.setattr(joint_aura, '_materialize_scalars',
-                      lambda scalars: {key: scalar.item() for key, scalar in scalars.items()})
+                      lambda scalars, **_: {key: scalar.item() for key, scalar in scalars.items()})
         legacy = publish_row()
     assert publish_row() == legacy
 

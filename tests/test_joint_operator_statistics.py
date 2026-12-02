@@ -211,6 +211,61 @@ def test_incomplete_projection_seal_releases_queued_scalars_and_operators():
             lease.project({('u', 'identity'): torch.zeros(4, 3)})
 
 
+def test_stack_failure_releases_scalars_with_retained_traceback(monkeypatch):
+    layer, weight, specs, draws = _fixture(1)
+
+    def fail_stack(batch):
+        raise RuntimeError('stack failed')
+
+    with _lease({'u': layer}, {'u': specs}) as lease:
+        lease.begin_probe()
+        layer(draws[0][0]).backward(draws[0][1])
+        lease.finish_observations()
+        lease.project({('u', fmt): torch.zeros_like(weight) for fmt in specs})
+        owners = [weakref.ref(value) for row in lease._projection_scalars.values()
+                  for value in row if value is not None]
+        monkeypatch.setattr(torch, 'stack', fail_stack)
+        with pytest.raises(RuntimeError, match='stack failed') as error:
+            lease.finish_projections()
+        assert error.value.__traceback__ is not None
+        assert owners and all(ref() is None for ref in owners)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='stream ordering needs CUDA')
+def test_projection_seal_waits_for_the_candidate_stream(monkeypatch):
+    layer = _linear(torch.ones(1, 2)).cuda()
+    unrouted = _linear(torch.ones(1, 2)).cuda()
+    specs = {fmt: _spec(fmt, lambda x: x, act_bits=None) for fmt in ('a', 'b')}
+    reader = torch.cuda.default_stream()
+    producer = torch.cuda.Stream()
+    delta = torch.ones(1, 2, device='cuda')
+    producer.wait_stream(reader)
+    waits = []
+    wait_event = torch.cuda.Stream.wait_event
+    stack = torch.stack
+
+    def record_wait(stream, event):
+        waits.append(stream)
+        return wait_event(stream, event)
+
+    def check_wait(batch):
+        assert waits == [producer, reader]
+        return stack(batch)
+
+    with _lease({'u': layer, 'unrouted': unrouted}, {'u': specs, 'unrouted': {'a': specs['a']}}) as lease:
+        lease.begin_probe()
+        layer(delta).sum().backward()
+        lease.finish_observations()
+        monkeypatch.setattr(torch.cuda.Stream, 'wait_event', record_wait)
+        with torch.cuda.stream(producer):
+            lease.project({('u', 'a'): delta})
+            lease.project({('u', 'b'): delta * 2, ('unrouted', 'a'): delta})
+        monkeypatch.setattr(torch, 'stack', check_wait)
+        with torch.cuda.stream(reader):
+            results = lease.finish_projections()
+        assert [row['total'] for row in results.values()] == [2., 4., 0.]
+
+
 def test_unconsumed_backward_refuses_observation_seal_and_cleans_up():
     layer, _, specs, draws = _fixture(1)
     lease = _lease({'u': layer}, {'u': specs})
@@ -431,7 +486,6 @@ def test_native_glm_projection_shapes_match_independent_fp64_outputs(shape):
         lease.project({('u', 'synthetic'): delta})
         actual = lease.finish_projections()[('u', 'synthetic')]
         _assert_projection(actual, expected)
-        lease.finish_projections()
 
 
 def test_caught_backward_qdq_failure_poisoned_observation_cannot_be_retried():
