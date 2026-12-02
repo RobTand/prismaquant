@@ -66,7 +66,7 @@ class PactV2Sweep:
     goal: str
     mode: str | None
     limits: Limits
-    backend: str = "python"
+    backend: str | None = None
 
     @classmethod
     def from_args(cls, args):
@@ -83,7 +83,7 @@ class PactV2Sweep:
     def solve_inputs(self):
         return dict(receipt=self.receipt, schedule=self.schedule, expected_scope=self.expected_scope.read_json(),
                     workload=self.workload, caps=self.caps, objective=self.objective, goal=self.goal,
-                    mode=self.mode, limits=self.limits, backend=self.backend)
+                    mode=self.mode, limits=self.limits, **({"backend": self.backend} if self.backend else {}))
 
 
 def _point_stamp(document: dict, point: dict) -> dict:
@@ -147,7 +147,7 @@ def build_parser(*, replay: bool) -> argparse.ArgumentParser:
         parser.add_argument(f"--pact-{name}", dest=dest, type=Path, required=True, metavar="PATH")
         parser.add_argument(f"--pact-{name}-sha256", dest=dest + "_sha256", type=sha256_pin, required=True, metavar="SHA256")
     parser.add_argument("--pact-objective", choices=("decode_ms", "prefill_ms", "workload_ms"), required=True)
-    parser.add_argument("--pact-backend", choices=("python", "rust"), default="python")
+    parser.add_argument("--pact-backend", choices=("python", "rust"), default=None if replay else "python")
     parser.add_argument("--pact-goal", choices=("optimum", "frontier"), default="optimum")
     parser.add_argument("--pact-latency-cap-ms", type=_latency_ms, required=True)
     parser.add_argument("--pact-wire-cap-bytes", type=_byte_cap, required=True)

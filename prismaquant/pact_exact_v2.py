@@ -248,6 +248,7 @@ class SolveResult:
     first_refusal: str | None
     pruned_by_bound: int
     dominance_checks: int
+    solver_binary_sha256: str | None = None
 
 
 def _check_ids(plan, ids):

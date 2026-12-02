@@ -30,6 +30,7 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
     export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
     export PYTHONPATH="$PWD:/mnt/shared/tessera-pins/e89757b9e39866dd253ca76215c112226724921f/src"
     echo "revision=$rev host=$(hostname) cores=$CARGO_BUILD_JOBS"
+    git rev-parse HEAD
     if [[ $# == 0 ]]; then
         rustc --version
         cargo fmt --all --check --manifest-path rust/Cargo.toml
@@ -41,7 +42,8 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
         PACT_SOLVE_RS_SHA256=$(sha256sum "$PACT_SOLVE_RS" | cut -d' ' -f1)
         cp "$PACT_SOLVE_RS" "$OUT/"
         echo "$PACT_SOLVE_RS_SHA256" > "$OUT/binary.sha256"
-        python -m pytest -q tests/test_pact_exact_v2_rust.py
+        python -m pytest -q tests/test_pact_exact_v2_rust.py tests/test_io_site_freeze.py \
+            tests/test_architecture_doc.py tests/test_docs_staleness.py
         python rust/differential.py
     else
         "$@"

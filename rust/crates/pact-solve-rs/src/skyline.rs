@@ -47,8 +47,12 @@ impl Sweep {
             }
         }
         let height = coordinates.iter().map(|c| c[1]).max().unwrap();
-        Self { coordinates, minima: vec![usize::MAX; height + 1],
-               touched: Vec::new(), dropped: vec![false; rows.len()] }
+        Self {
+            coordinates,
+            minima: vec![usize::MAX; height + 1],
+            touched: Vec::new(),
+            dropped: vec![false; rows.len()],
+        }
     }
     fn admits(&self, row: usize) -> bool {
         let [_, mut y, z] = self.coordinates[row];
@@ -71,7 +75,12 @@ impl Sweep {
         }
     }
     // Split the same canonical survivors as the reference. Each right row queries a nonempty left half.
-    fn cdq(&mut self, mut group: Vec<usize>, budget: &mut Budget, depth: usize) -> Result<Vec<usize>> {
+    fn cdq(
+        &mut self,
+        mut group: Vec<usize>,
+        budget: &mut Budget,
+        depth: usize,
+    ) -> Result<Vec<usize>> {
         if group.len() < 2 {
             return Ok(group);
         }
@@ -112,8 +121,11 @@ pub fn skyline(
     let common_peaks = rows.iter().all(|r| r.peaks == first.peaks);
     axes.extend(first.sums.len()..first.sums.len() + first.peaks.len());
     axes.retain(|&j| rows.iter().any(|r| r.coord(j) != first.coord(j)));
-    let mut sweep = (common_peaks && (2..=3).contains(&axes.len())).then(|| Sweep::new(&rows, &axes));
-    if axes.len() == 3 && let Some(tree) = &mut sweep {
+    let mut sweep =
+        (common_peaks && (2..=3).contains(&axes.len())).then(|| Sweep::new(&rows, &axes));
+    if axes.len() == 3
+        && let Some(tree) = &mut sweep
+    {
         tree.cdq((0..rows.len()).collect(), budget, depth)?;
     }
     let mut kept: Vec<Row> = Vec::new();

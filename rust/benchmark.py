@@ -22,6 +22,7 @@ CAMPAIGN = Path("/mnt/shared/flux-jobs/pact-v2-full28-20261202/stage3-w1-5574/af
 
 def measure(name, inputs, backend, out, witness=None):
     timings = []
+    backends = []
     stacks = Counter()
     original = binder.solve_pact_v2
 
@@ -32,6 +33,7 @@ def measure(name, inputs, backend, out, witness=None):
             stacks[frame.f_code.co_name] += 1
 
     def timed(*args, **kwargs):
+        backends.append(kwargs.get("backend", "python"))
         start = time.perf_counter()
         try:
             if witness is not None:
@@ -62,7 +64,8 @@ def measure(name, inputs, backend, out, witness=None):
     assert doc["status"] in {"complete", "search_limit", "infeasible"}, doc["first_refusal"]
     result = dict(name=name, backend=backend, incumbent=None if witness is None else witness["assignment_sha256"],
                   start=start, end=end, solve_s=timings[0],
-                  solve_calls=timings, wall_s=end-start, counters=doc["counters"], status=doc["status"],
+                  solve_calls=timings, solve_backends=backends, wall_s=end-start, counters=doc["counters"], status=doc["status"],
+                  independent_python_verified=doc["independent_python_verified"],
                   refusal=doc["first_refusal"], point_ids=[p["point_id"] for p in doc["points"]],
                   replayed=len(doc["points"]), samples=stacks)
     (out / (name + ".frontier.json")).write_bytes(raw)
@@ -154,7 +157,9 @@ def compare_receipts(python_full, python_synthetic, native, independent):
             oracle = json.loads((independent / path.name).read_bytes())
         assert oracle["status"] == "complete" and codec.encoded(oracle["points"]) == codec.encoded(docs[1]["points"]), name
         if name == "frontier_292083c93":
-            assert path.read_bytes() == (before / path.name).read_bytes() == Path("tests/fixtures/pact_v2_frontier_292083c93.json").read_bytes()
+            historical = Path("tests/fixtures/pact_v2_frontier_292083c93.json").read_bytes()
+            provenance = {"solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified"}
+            assert all(codec.encoded({k: v for k, v in d.items() if k not in provenance}) == historical for d in docs)
         rows.append(dict(name=name, python=stats[0], rust=stats[1], replay_discrepancies=0))
     assert len(rows) == 9
     summary = {"cases": rows, "host_cpu": collect_host_series(windows, out)}

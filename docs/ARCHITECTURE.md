@@ -25292,26 +25292,35 @@ This exact four-dimensional skyline takes O(N log² N) work for N rows.
 The dominance budget counts each four-dimensional prefix query and each pair in a generic skyline scan, including terminal scans.
 Lower-dimensional sweeps retain the zero comparison count of the original three-dimensional Fenwick path for byte-identical replay.
 
-The default backend is `python`. Set `--pact-backend rust` on the solve and replay commands to use
-`rust/crates/pact-solve-rs` (#5609). The Python API accepts `backend="rust"`.
-Set `PACT_SOLVE_RS_SHA256` to the trusted SHA-256 of the release binary.
+The default solver is Python. Select `--pact-backend rust` or pass `backend="rust"` to use
+`rust/crates/pact-solve-rs` (#5609). Set `PACT_SOLVE_RS_SHA256` to the trusted SHA-256 of the release binary.
 Set `PACT_SOLVE_RS` to its path, or install `pact-solve-rs` on `PATH`.
-The adapter checks the binary bytes and executes a private copy. An unavailable binary or a pin mismatch stops the native solve.
+On Linux, the adapter copies the executable into a memfd and seals it against writes and size changes.
+It hashes the sealed bytes and executes that descriptor only when the digest matches.
 
-The CLI reads one `prismaquant.pact_solve.request.v1` JSON document on stdin.
-The adapter sends signed block prices, rational phase weights, directed edge factors, identity prices, caps, and search limits.
-The `prismaquant.pact_solve.result.v1` response names whole-block choices, exact totals, refusal status, and search counters.
-The implementation uses checked inline signed integers, arbitrary-precision overflow results, and rational dual prices.
-It keeps first-use identities in bitsets and resolves ties with an arbitrary-precision mixed-radix assignment code.
-Its four-dimensional sweep counts one inclusive prefix query per candidate. Higher dimensions count pairwise comparisons.
-The budget can therefore expire at a different depth for each backend.
+The CLI reads one `prismaquant.pact_solve.request.v1` JSON object on stdin, up to 32 MiB.
+Every named structure requires a JSON object. Tuples, vectors, and menus use arrays.
+An invalid request exits 2 with a `prismaquant.pact_solve.error.v1` diagnostic on stderr.
+Before allocating a folding table, the solver checks the product of exit signatures, next choices and phases against `max_transitions`.
+All folding tables together have a ceiling of 1,048,576 phase cells. A dimension overflow or a limit returns `search_limit` with no points.
+The `prismaquant.pact_solve.result.v1` response contains whole-block choices, exact totals, refusal status and search counters.
 
-Native bounds include the incoming exit class in each dual suffix. When multiple caps bind, paired block changes can improve a feasible incumbent.
-The solver reprices each incumbent against the signed factors before it can prune.
-Python reprices every returned assignment with `price_assignment` and checks its phase ticks, rank peaks, identities, and caps.
-Before publication, `replay_pareto_v2` repeats native search from the pinned inputs and compares the complete canonical frontier bytes.
-One fresh solve verifies all points. The existing promotion and serving gates apply to each proposal.
-The [CPU benchmark](measurements/2026-12-02-pact-solve-rs-benchmark.md) records exact replay, budgets, and timings for both backends.
+Checked signed integers promote to arbitrary precision on overflow. Dual prices use exact rational arithmetic.
+Bitsets track first-use identities. Mixed-radix assignment codes resolve ties in logical name order.
+With uniform peaks, the four-dimensional skyline queries each nonempty left half in the same order of recursive cuts as Python.
+With varying peaks or more dimensions, both implementations count comparisons against retained predecessors.
+Native bounds include the incoming exit class in each dual suffix. The solver reprices every proposed incumbent before pruning.
+
+Python reprices each native assignment with `price_assignment`. Before publication, `replay_pareto_v2` repeats the native solve from pinned inputs.
+The Python reference also solves the complete problem with the original goal and limits. For an optimum it uses the native assignment as an incumbent.
+Frontier and infeasibility proofs use no incumbent. A disagreement or an exhausted Python budget stops publication.
+Replay compares the complete canonical document, including every point, search counters and executable identity.
+
+New frontier receipts identify `solver_backend`, `solver_binary_sha256`, `replay_backend` and `independent_python_verified`.
+A completed native receipt records the sealed binary digest, Rust replay and a successful independent Python proof, including for `infeasible`.
+Python-only receipts and incomplete searches record no independent proof. The promotion gate checks native proof provenance.
+Replay selects the recorded backend by default. Original v2 receipts without provenance replay against Python with their historical bytes.
+The CPU benchmark records the solver timings and the separate cost of publication. [Measurements](measurements/2026-12-02-pact-solve-rs-benchmark.md)
 
 `prismaquant/pact_v2_binder.py` joins scoped quality prices and expanded fused tuples to a commingling receipt.
 The physical schedule declares its ordered blocks, shared-input sites, per-phase edges, byte scope and placement rule.

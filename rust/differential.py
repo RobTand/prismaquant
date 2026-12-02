@@ -82,10 +82,13 @@ def main():
     with TemporaryDirectory() as tmp:
         args = historical_frontier_inputs(Path(tmp))
         doc = binder.solve_and_publish_v2(**args, backend="rust")
-        raw = Path("tests/fixtures/pact_v2_frontier_292083c93.json").read_bytes()
-        assert codec.encoded(doc) == raw
+        historical = Path("tests/fixtures/pact_v2_frontier_292083c93.json").read_bytes()
+        provenance = ("solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified")
+        assert codec.encoded({k: v for k, v in doc.items() if k not in provenance}) == historical
+        assert tuple(doc[k] for k in provenance) == ("rust", os.environ["PACT_SOLVE_RS_SHA256"], "rust", True)
+        raw = codec.encoded(doc)
         for p in doc["points"]:
-            assert binder.replay_pareto_v2(doc, raw, codec.sha256(doc), point_id=p["point_id"], backend="rust",
+            assert binder.replay_pareto_v2(doc, raw, codec.sha256(doc), point_id=p["point_id"],
                                            **args).assignment_sha256 == p["assignment_sha256"]
         case = build_menu_case(Path(tmp))
         inputs, argv = cli_inputs(case, goal="frontier")
@@ -95,7 +98,7 @@ def main():
         points = json.loads(frontier.read_bytes())["points"]
         assert points == binder.solve_and_publish_v2(**inputs)["points"] and len(list(sidecars.iterdir())) == len(points)
         assert cli.replay_main(["--frontier", str(frontier), "--point-id", points[-1]["point_id"],
-                                "--layer-config", str(replay), "--", *native_args]) == 0
+                                "--layer-config", str(replay), "--", *argv]) == 0
         recovered = json.loads(replay.read_bytes())
         assert {k: recovered[k] for k in points[-1]["assignment"]} == points[-1]["assignment"]
     for seed in range(96):
@@ -120,7 +123,7 @@ def main():
     # The existing oracle tests retain their implementation-specific counter assertions.
     exact.solve_pact_v2 = binder.solve_pact_v2 = cases.solve_pact_v2 = compare
     rc = pytest.main(["-q", "--disable-warnings", *SUITES])
-    print("Native differential:", dict(counts), "randomized seeds=96", "historical frontier bytes=identical", flush=True)
+    print("Native differential:", dict(counts), "same-budget seeds=96", "historical point bytes=identical", flush=True)
     return rc
 
 

@@ -452,11 +452,23 @@ fn reachable(req: &Request, budget: &mut Budget) -> Result<BTreeSet<Mask>> {
 
 const MAX_FOLD_CELLS: usize = 1 << 20;
 
-fn reserve_fold_table(exits: usize, width: usize, phases: usize, max_transitions: &Z,
-                      remaining: &mut usize, depth: usize) -> Result<()> {
-    let cells = exits.checked_mul(width).and_then(|pairs| pairs.checked_mul(phases));
-    let Some(n) = cells.filter(|&n| n <= *remaining && Z::Small(n as i128) <= *max_transitions) else {
-        return Err(Refusal::Limit(format!("folding table exceeds max_transitions or {MAX_FOLD_CELLS} cells at block {depth}")).into());
+fn reserve_fold_table(
+    exits: usize,
+    width: usize,
+    phases: usize,
+    max_transitions: &Z,
+    remaining: &mut usize,
+    depth: usize,
+) -> Result<()> {
+    let cells = exits
+        .checked_mul(width)
+        .and_then(|pairs| pairs.checked_mul(phases));
+    let Some(n) = cells.filter(|&n| n <= *remaining && Z::Small(n as i128) <= *max_transitions)
+    else {
+        return Err(Refusal::Limit(format!(
+            "folding table exceeds max_transitions or {MAX_FOLD_CELLS} cells at block {depth}"
+        ))
+        .into());
     };
     *remaining -= n;
     Ok(())
@@ -582,8 +594,14 @@ impl<'a> Fold<'a> {
                 }
             }
             let width = req.blocks.get(i).map_or(1, Vec::len);
-            reserve_fold_table(representatives.len(), width, p, &budget.limits.max_transitions,
-                               &mut fold_room, i)?;
+            reserve_fold_table(
+                representatives.len(),
+                width,
+                p,
+                &budget.limits.max_transitions,
+                &mut fold_room,
+                i,
+            )?;
             let mut table = vec![vec![zeros(p); width]; representatives.len()];
             for e in due {
                 let mut charges = BTreeMap::new();

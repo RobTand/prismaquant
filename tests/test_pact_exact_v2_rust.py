@@ -70,14 +70,14 @@ print({json.dumps(reply(problem))!r})
 def test_refuses_invalid_native_evidence(monkeypatch, problem, target, key, value):
     doc = reply(problem)
     {"root": doc, "stats": doc["counters"], "point": doc["points"][0]}[target][key] = value
-    monkeypatch.setattr(adapter, "_exchange", lambda request: doc)
+    monkeypatch.setattr(adapter, "_exchange", lambda request: (doc, "a"*64))
     with pytest.raises(ValueError, match="invalid pact-solve-rs response"):
         solve(problem)
 
 
 def test_refuses_exact_price_above_cap(monkeypatch, problem):
     doc = reply(problem)
-    monkeypatch.setattr(adapter, "_exchange", lambda request: doc)
+    monkeypatch.setattr(adapter, "_exchange", lambda request: (doc, "a"*64))
     with pytest.raises(ValueError, match="original caps"):
         solve(replace(problem, caps=replace(problem.caps, wire=problem.caps.wire-1)))
 
@@ -103,7 +103,7 @@ def test_publication_replays_every_native_point_from_the_pins(tmp_path, monkeypa
                   for i in choices]
         return dict(schema=adapter.RESULT, status="complete", first_refusal=None, points=points,
                     counters=dict(transitions=2, coverage_transitions=0, tuple_extensions=0,
-                                  peak_states=2, dominance_checks=0, pruned_by_bound=0))
+                                  peak_states=2, dominance_checks=0, pruned_by_bound=0)), "a"*64
 
     monkeypatch.setattr(adapter, "_exchange", change_frontier)
     with pytest.raises(ValueError, match="frontier replay differs"):
@@ -111,11 +111,11 @@ def test_publication_replays_every_native_point_from_the_pins(tmp_path, monkeypa
     assert len(calls) == 2 and calls[0] == calls[1]
 
 
-def install_reply(tmp_path, monkeypatch, choices):
+def install_reply(tmp_path, monkeypatch, choices, transitions=2):
     points = [dict(choices=[i], vector=[i, 1-i, 0, 0, 0], peaks=[0, 0], phases=[0], identities=[0])
               for i in choices]
     doc = dict(schema=adapter.RESULT, status="complete" if points else "infeasible", first_refusal=None, points=points,
-               counters=dict(transitions=2, coverage_transitions=0, tuple_extensions=0,
+               counters=dict(transitions=transitions, coverage_transitions=0, tuple_extensions=0,
                              peak_states=2, dominance_checks=0, pruned_by_bound=0))
     calls = tmp_path / "calls"
     program = tmp_path / "native"
@@ -143,6 +143,13 @@ def test_infeasible_publication_replays_and_records_exact_binary(tmp_path, monke
     assert doc["status"] == "infeasible" and doc["points"] == []
     assert (doc["solver_backend"], doc["solver_binary_sha256"], doc["independent_python_verified"],
             doc["replay_backend"]) == ("rust", pin, True, "rust")
+
+
+def test_unfinished_python_proof_cannot_publish(tmp_path, monkeypatch):
+    inputs = historical_frontier_inputs(tmp_path) | {"limits": Limits(max_transitions=1)}
+    install_reply(tmp_path, monkeypatch, [0, 1], transitions=1)
+    with pytest.raises(ValueError, match="independent Python proof: max_transitions"):
+        solve_and_publish_v2(**inputs, backend="rust")
 
 
 def test_native_process_executes_the_sealed_descriptor(tmp_path, monkeypatch, problem):

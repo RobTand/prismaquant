@@ -13,7 +13,8 @@ use num::Zero;
 use serde::Serialize;
 use skyline::{Row, skyline};
 use std::{
-    fmt, io::{self, Read},
+    fmt,
+    io::{self, Read},
     time::{Duration, Instant},
 };
 
@@ -183,7 +184,10 @@ fn run() -> Result<()> {
         "expected one JSON request on stdin"
     );
     let mut frame = Vec::new();
-    io::stdin().lock().take(MAX_REQUEST_BYTES + 1).read_to_end(&mut frame)?;
+    io::stdin()
+        .lock()
+        .take(MAX_REQUEST_BYTES + 1)
+        .read_to_end(&mut frame)?;
     ensure!(frame.len() as u64 <= MAX_REQUEST_BYTES, RequestTooLarge);
     let req: Request = serde_json::from_slice(&frame)?;
     drop(frame);
@@ -222,10 +226,17 @@ fn run() -> Result<()> {
 }
 fn main() {
     if let Err(e) = run() {
-        let code = if e.is::<RequestTooLarge>() { "request_too_large" } else { "invalid_request" };
-        eprintln!("{}", serde_json::json!({
-            "schema": "prismaquant.pact_solve.error.v1", "code": code, "message": e.to_string()
-        }));
+        let code = if e.is::<RequestTooLarge>() {
+            "request_too_large"
+        } else {
+            "invalid_request"
+        };
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "schema": "prismaquant.pact_solve.error.v1", "code": code, "message": e.to_string()
+            })
+        );
         std::process::exit(2);
     }
 }
