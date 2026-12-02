@@ -488,7 +488,7 @@ def test_threaded_shared_shard_hashes_once_and_preserves_read_bytes(complete_sou
 
 def test_owned_descriptor_refuses_path_replacement_before_factory_returns(complete_source):
     import os
-    from safetensors import safe_open
+    from prismaquant.residency_shard_reader import DescriptorShardReader
     from prismaquant import tessera_calibration_cache as cc
     f = complete_source
     owner = cc.authenticate_selected_capture_source(**f.kwargs)
@@ -501,12 +501,12 @@ def test_owned_descriptor_refuses_path_replacement_before_factory_returns(comple
             released.append(True)
             return self.context.__exit__(*args)
     def replace(alias, **kwargs):
-        held.append(int(alias.rsplit('/', 1)[1]))
-        assert Path(alias).stat().st_ino == path.stat().st_ino
+        held.append(alias)
+        assert os.path.samestat(os.fstat(alias), path.stat())
         replacement = f.root/'replacement.tmp'
         replacement.write_bytes(path.read_bytes())
         os.replace(replacement, path)
-        return Tracked(safe_open(alias, **kwargs))
+        return Tracked(DescriptorShardReader(alias, **kwargs))
     with pytest.raises(RuntimeError, match='changed during consumption'):
         owner.safe_open(replace, path, framework='pt')
     assert released == [True]
@@ -571,13 +571,13 @@ def test_unknown_source_path_refused_before_open(complete_source):
 def test_layer_reader_drains_other_owned_chunks_before_error(complete_source, monkeypatch):
     import threading
     import time
-    from safetensors import safe_open
+    from prismaquant.residency_shard_reader import DescriptorShardReader
     from prismaquant import layer_streaming as ls, tessera_calibration_cache as cc
     f = complete_source
     started, finished = threading.Event(), threading.Event()
     class Reader:
         def __init__(self, alias, **kwargs):
-            self.context = safe_open(alias, **kwargs)
+            self.context = DescriptorShardReader(alias, **kwargs)
         def __enter__(self):
             self.handle = self.context.__enter__()
             return self
@@ -636,12 +636,12 @@ def test_metadata_read_lease_prevents_concurrent_close(complete_source, monkeypa
     f = complete_source
     with cc.authenticate_selected_capture_source(**f.kwargs) as owner:
         entered, resume = threading.Event(), threading.Event()
-        original = cc.json.load
+        original = cc.json.loads
         def blocked(handle):
             entered.set()
             assert resume.wait(timeout=5)
             return original(handle)
-        monkeypatch.setattr(cc.json, 'load', blocked)
+        monkeypatch.setattr(cc.json, 'loads', blocked)
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(owner.read_json, f.root/'config.json')
             assert entered.wait(timeout=5)
@@ -743,3 +743,34 @@ def test_legitimate_hf_style_source_symlink_preserves_authentication(complete_so
             value = handle.get_tensor('model.layers.0.a.weight')
             assert torch.equal(value, f.tensors['selected.safetensors']['model.layers.0.a.weight'])
         assert owner.receipt()['payload_bytes_hashed'] == blob.stat().st_size
+
+
+def test_page_advice_keeps_the_authenticated_descriptor_leased(tmp_path, monkeypatch):
+    import os
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from prismaquant import layer_streaming as ls, tessera_calibration_cache as cc
+
+    page = os.sysconf('SC_PAGE_SIZE')
+    path = tmp_path / 'weights.safetensors'
+    weights = torch.arange(4 * page, dtype=torch.uint8)
+    save_file({'w': weights}, path)
+    assert 0 < path.stat().st_size - weights.numel() < page
+    with cc.CaptureSourceAuthentication.recording(tmp_path, {}) as owner:
+        expected = owner.file_stat(path)
+        with pytest.raises(RuntimeError, match='not been authenticated'):
+            ls._advise_consumed_safetensors_pages(path, ['w'], expected, owner)
+        with owner.safe_open(safe_open, path, framework='pt') as reader:
+            assert torch.equal(reader.get_tensor('w'), weights)
+        with owner.authenticated_fd(path) as held:
+            assert os.path.samestat(os.fstat(held), expected)
+
+        def advise(fd, start, length, mode):
+            calls.append((fd, start, length, mode))
+            with pytest.raises(RuntimeError, match='active readers'):
+                owner.close()
+
+        calls = []
+        monkeypatch.setattr(os, 'posix_fadvise', advise)
+        ls._advise_consumed_safetensors_pages(path, ['w'], expected, owner)
+        assert calls == [(held, page, 3 * page, os.POSIX_FADV_DONTNEED)]

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+from descriptor_observers import targets
 import pytest
 
 from experiments import tessera_quality_prefill as cli
@@ -111,10 +112,7 @@ def _publish_at_real_publication(monkeypatch, output, winner):
     observed = []
 
     def rendezvous(real, source, target, *args, **kwargs):
-        target_path = Path(target)
-        if kwargs.get("dst_dir_fd") is not None:
-            target_path = Path(os.readlink(f"/proc/self/fd/{kwargs['dst_dir_fd']}")) / target_path
-        if not observed and target_path == output:
+        if not observed and targets(target, kwargs.get("dst_dir_fd"), output):
             observed.append(True)
             assert publish_new_bytes(output, winner, nofollow=True)
             assert output.read_bytes() == winner

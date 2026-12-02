@@ -176,6 +176,10 @@ class SourceEvents:
         self.realpaths = {str(Path(path).resolve()):name for path,name in self.paths.items()}
 
     def name(self, path):
+        if isinstance(path, int):
+            info = os.fstat(path)
+            return next((name for candidate, name in self.paths.items()
+                         if os.path.samestat(info, os.stat(candidate))), None)
         return self.paths.get(str(path)) or self.realpaths.get(str(Path(path).resolve()))
 
     def record(self, value):
@@ -194,6 +198,7 @@ class SourceEvents:
     def observe(self):
         from contextlib import ExitStack
         import safetensors
+        from prismaquant import residency_shard_reader
         from prismaquant import tessera_calibration_cache as cc, layer_streaming as ls, streaming_model as sm
         original = cc.sha256
         # One cProfile can be enabled per process at a time (sys.monitoring),
@@ -222,14 +227,18 @@ class SourceEvents:
                     profile.disable()
                     profiler_slot.release()
                     profile.dump_stats(str(self.output/f'{self.arm}-{threading.get_ident()}-{name}.cprofile'))
+        fd_decoder = residency_shard_reader.DescriptorShardReader
         def factory(original_open):
             def opened(path, *args, **kwargs):
-                raw = original_open(path, *args, **kwargs)
+                decoder = fd_decoder if isinstance(path, int) else original_open
+                raw = decoder(path, *args, **kwargs)
                 name = self.name(path)
                 return raw if name is None else ObservedReader(raw, self, name, path)
             return opened
         with self.output.joinpath('source-events.jsonl').open('x') as self.stream, ExitStack() as stack:
             stack.enter_context(patch.object(cc, 'sha256', hashed))
+            stack.enter_context(patch.object(residency_shard_reader, 'DescriptorShardReader',
+                                             factory(residency_shard_reader.DescriptorShardReader)))
             for module in (safetensors, ls, sm):
                 stack.enter_context(patch.object(module, 'safe_open', factory(module.safe_open)))
             yield self
@@ -237,10 +246,10 @@ class SourceEvents:
 
 class ObservedReader:
     def __init__(self, raw, recorder, name, path):
-        self.raw, self.recorder, self.name, self.path = raw, recorder, name, str(path)
+        self.raw, self.recorder, self.name, self.path = raw, recorder, name, path
     def event(self, operation, **kwargs):
         self.recorder.record(dict(operation=operation,name=self.name,
-            held_fd_alias=self.path.startswith('/proc/self/fd/'), **kwargs))
+            held_fd_alias=isinstance(self.path, int), **kwargs))
     def __enter__(self):
         self.raw.__enter__(); self.event('header_open'); return self
     def __exit__(self, *args):

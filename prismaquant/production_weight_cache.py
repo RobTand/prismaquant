@@ -86,6 +86,7 @@ import torch
 import torch.nn as nn
 
 import prismaquant.native_render_codec as _native_render_codec
+from .mapped_weights import load_mapped_weights
 from . import name_projection
 from .native_render_levers import NativeRenderLevers
 from .render_cache_paths import (
@@ -1464,8 +1465,8 @@ class ProductionWeightCache:
         raises ``StagedReadRefused``, which falls back like a read fence does.
 
         A bounded PWC read arrives as an ``io_engine.SealedBuffer`` (PQ #1291):
-        the archive is parsed through the memfd and the tensor is loaded with
-        ``mmap=True`` from it, so the tensor maps the verified pages instead of
+        the archive is parsed through the memfd. The weights-only ZIP reader
+        uses private mapped storage, so the tensor maps the verified pages instead of
         copying them into a ``torch`` allocation. This changes the live
         allocation class; allocator retention after eviction depends on the
         workload and is not established by the controlled CPU fixture. The
@@ -1479,7 +1480,8 @@ class ProductionWeightCache:
         if window_entry is not None:
             _observed, _buffer, storage_bound, exact = window_entry
             if sealed:
-                with open(raw.path, "rb") as archive:
+                raw.require_sealed()
+                with raw.readonly() as archive:
                     storage_bytes = self._window_archive_storage_bytes(archive)
             else:
                 storage_bytes = self._window_archive_storage_bytes(io.BytesIO(raw))
@@ -1494,7 +1496,7 @@ class ProductionWeightCache:
                         'staged archive storage exceeds the window charge')
                 raise RuntimeError('PWC window archive storage exceeds its charged bound')
         if sealed:
-            tensor = torch.load(raw.path, mmap=True, map_location="cpu", weights_only=True)
+            tensor = load_mapped_weights(raw)
         else:
             tensor = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
         if not isinstance(tensor, torch.Tensor):

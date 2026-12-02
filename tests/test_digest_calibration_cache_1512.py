@@ -276,3 +276,28 @@ def test_a_bad_descriptor_refuses_before_any_read(tmp_path):
     with pytest.raises(ValueError, match="open file descriptor"):
         sha256(target, file_descriptor="3")
 
+
+
+def test_held_hash_uses_short_positional_reads_and_preserves_offset(tmp_path, monkeypatch):
+    path = tmp_path / "payload"
+    page = os.sysconf("SC_PAGE_SIZE")
+    raw = b"0123456789" * page
+    path.write_bytes(raw)
+    reads, advice = [], []
+    pread = os.pread
+    with path.open("rb") as held:
+        fd = held.fileno()
+        held.seek(37)
+
+        def short_read(actual, size, offset):
+            assert actual == fd
+            block = pread(fd, min(size, page - 1), offset)
+            reads.append((offset, len(block)))
+            return block
+
+        monkeypatch.setattr(os, "pread", short_read)
+        monkeypatch.setattr(os, "posix_fadvise", lambda *args: advice.append(args))
+        assert calibration_cache.sha256(path, file_descriptor=fd, release_read_pages=True) == hashlib.sha256(raw).hexdigest()
+        assert held.tell() == 37
+        assert [at for at, _ in reads] == [*range(0, len(raw), page - 1), len(raw)]
+        assert advice == [(fd, at, page, os.POSIX_FADV_DONTNEED) for at in range(0, len(raw), page)]

@@ -3990,7 +3990,7 @@ the existing source JSON, layer/head and cache-header reader seams enter finite
 whole-file material windows for the qualified original owner. Its private
 bootstrap resolves the profile from strict owned config/index metadata, applies
 the existing pure text-only rules and uses the existing stock AutoConfig adapter
-over a privately sealed derived config. Explicit cache headroom, slots and
+over a private, temporary copy of the verified config. Explicit cache headroom, slots and
 prefetch workers are required. Slots and worker counts use the shared exact-int
 contract with minimum one before bootstrap; booleans, integer subclasses,
 strings (including `auto` and empty), nonintegers, zero and negatives refuse.
@@ -7087,19 +7087,15 @@ four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
   The sums are unchanged; a guard with no device envelope still charges the
   sum to its cgroup cap.
 - **Owned bytes, sealed and mapped.** A stream reads each file into a memfd
-  the engine owns (`SealedBuffer`, `:107`): `preadv` into a populated shared
+  the engine owns (`SealedBuffer` in `prismaquant/io_buffers.py`): `preadv` into a populated shared
   mapping, one SHA-256 over those pages, then `F_SEAL_WRITE`, `GROW`,
   `SHRINK` and `SEAL`, so nothing can change the bytes the digest names.
-  The PWC decoder (`_decode_file_tensor`, `production_weight_cache.py:1351`)
-  parses the archive through the memfd and loads the tensor with
-  `torch.load(..., mmap=True)` from `/proc/self/fd/N`, a private mapping of
-  the verified pages with no copy; the engine closes the descriptor after
-  the decoder returns, and the tensor's mapping keeps the pages until the
-  tensor is dropped. A decoded render therefore holds exactly its file's
-  pages, so the stream charges it its file length (it no longer measures
-  storage bytes), and freeing it returns them to the cgroup at once. The
-  mapping is private: a write copies pages into anonymous memory and never
-  reaches the sealed bytes. No Stage B consumer writes a render; the
+  The PWC decoder (`_decode_file_tensor`, `production_weight_cache.py:1456`)
+  gives the Torch weights-only ZIP reader a private mapping of the sealed file.
+  The engine closes its descriptor after decoding. The mapping keeps the pages
+  until the last storage alias dies and holds no file descriptor. The stream
+  charges each decoded render its file length. A write copies the affected
+  pages into anonymous memory and preserves the sealed bytes. No Stage B consumer writes a render; the
   identity read at a window's first probe and at its close
   (`resident_render_identity`, PQ #1348) compares the tensor's version
   counter with the one recorded at load, so a `torch` write in place fails
@@ -13574,17 +13570,20 @@ adopted or forgotten — and `stages(declared)`, the cheap question a reader ask
 before it wraps anything. (Since PQ #874 `staged_range` is a thin spelling over
 `staged_range_outcome`, which carries *why* a lookup found nothing; see the
 2026-09-20 stamp.) `staged_read`'s own contract is untouched; its two
-whole-file consumers depend on it. `prismaquant/residency_shard_reader.py` is
-the reader at `layer_streaming._source_safe_open`, a drop-in for `safe_open`
-including through `source_authentication.safe_open(opener, path)`, which hands
-the opener `/proc/self/fd/<fd>` rather than the declared path: the header
-always comes from the declared file, each tensor's payload comes from the
+whole-file consumers depend on it. At `layer_streaming._source_safe_open`,
+`source_authentication.safe_open(opener, path)` lends the opener an integer
+file descriptor. `DescriptorShardReader` in `prismaquant/mapped_weights.py`
+reads the safetensors header through that descriptor. Its first nonempty tensor
+read maps the file privately. Tensor storage keeps the mapping alive after
+the reader closes, with no open descriptor per mapping.
+
+When a staging policy is active, the header comes from the declared file, each tensor's payload comes from the
 staged range covering its whole span, and a span straddling two ranges or
 covered by none reads the pool — never partial bytes. `keys()`, `metadata()`
 and `get_slice()` delegate to the pool handle. The two bare `safe_open` calls
 outside the seam (`layer_streaming.py`'s per-expert pack and
-`streaming_model._estimate_layer_cache_bytes`) now go through it. With no map,
-or none naming the shard, the opener **is** `safe_open` and nothing wraps.
+`streaming_model._estimate_layer_cache_bytes`) now go through it. When staging is inactive
+and no authentication owner is present, the caller uses `safe_open` directly.
 `residency_report()` gains `range_hits` and `range_misses`, and `range_hits` is
 counted inside `hits`. **The fences here are structural, not a digest**: a
 shard read takes one tensor's span out of a multi-gigabyte range and the map's

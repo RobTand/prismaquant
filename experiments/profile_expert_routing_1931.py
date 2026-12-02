@@ -96,7 +96,7 @@ class _SealedDecoders:
 
     @contextmanager
     def safe_open(self, factory, path, *args, **kwargs):
-        from safetensors import safe_open
+        from prismaquant.residency_shard_reader import DescriptorShardReader
         path = Path(path)
         if path.parent != self.root or path.name not in self.buffers:
             raise RuntimeError('measurement decoder outside exact sealed source roster')
@@ -104,15 +104,18 @@ class _SealedDecoders:
             raise RuntimeError('source decoder must remain on the CPU')
         buffer = self.buffers[path.name]
         buffer.require_sealed()
-        with safe_open(buffer.path, *args, **kwargs) as handle:
+        with self.authenticated_fd(path) as fd, DescriptorShardReader(fd, *args, **kwargs) as handle:
             yield handle
         buffer.require_sealed()
 
     def file_stat(self, path):
-        return os.stat(self.buffers[Path(path).name].path)
+        with self.authenticated_fd(path) as fd:
+            return os.fstat(fd)
 
-    def descriptor_path(self, path):
-        return self.buffers[Path(path).name].path
+    @contextmanager
+    def authenticated_fd(self, path):
+        with os.fdopen(self.buffers[Path(path).name].dup_sealed_fd(), "rb") as held:
+            yield held.fileno()
 
 
 def _prepare(binding, stack, guard):
@@ -165,7 +168,8 @@ def _prepare(binding, stack, guard):
                 del weight
             guard.check('after_source_tensor')
     capture_buffer = sealed(binding['capture'], 'capture')
-    payload = torch.load(capture_buffer.path, mmap=True, map_location='cpu', weights_only=True)
+    from prismaquant.production_weight_cache import load_mapped_weights
+    payload = load_mapped_weights(capture_buffer)
     x = payload['inputs']
     if (payload['name'] != binding['capture']['name'] or payload['source'] != 'tessera_campaign_prefix_f32_v1'
             or x.shape != (512, 4096) or x.dtype != torch.float32

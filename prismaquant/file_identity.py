@@ -8,6 +8,7 @@ tuple; it never builds its own from the ``stat_result``.
 """
 from __future__ import annotations
 
+import errno
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -41,6 +42,21 @@ def file_stat_signature(value: os.stat_result) -> tuple[int, int, int, int, int]
     """``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`` of one stat."""
     return (value.st_dev, value.st_ino, value.st_size,
             value.st_mtime_ns, value.st_ctime_ns)
+
+
+def descriptor_statx(fd, mask):
+    """Read Linux struct statx for an open descriptor with AT_EMPTY_PATH."""
+    import ctypes
+
+    call = getattr(ctypes.CDLL(None, use_errno=True), "statx", None)
+    if call is None:
+        raise OSError(errno.ENOSYS, "libc does not provide statx")
+    call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+    buf = ctypes.create_string_buffer(256)
+    if call(fd, b"", 0x1000, mask, buf) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return buf.raw
 
 
 @contextmanager
