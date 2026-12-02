@@ -87,9 +87,9 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
         run "$scratch/base" before-roundtrip python roundtrip --repeats 20
         run "$scratch/head" after-roundtrip kernel roundtrip --repeats 20
         # In-process profile of one 16-row call: where the time goes before and after.
-        PYTHONPATH=$scratch/base "$python" -m cProfile -s tottime "$bench" bootstrap --rows 16 --repeats 1 | head -22 > "$OUT/profile-before.txt"
+        PYTHONPATH=$scratch/base "$python" -m cProfile -s tottime "$bench" bootstrap --rows 16 --repeats 1 > "$OUT/profile-before.txt"
         PRISMAQUANT_MEASURED_PRICES_RS=$kernel PRISMAQUANT_MEASURED_PRICES_RS_SHA256=$kernel_pin PYTHONPATH=$scratch/head \
-            "$python" -m cProfile -s tottime "$bench" bootstrap --rows 16 --repeats 1 | head -22 > "$OUT/profile-after.txt" ;;
+            "$python" -m cProfile -s tottime "$bench" bootstrap --rows 16 --repeats 1 > "$OUT/profile-after.txt" ;;
     static)
         GATE_BASE=$base GATE_HEAD=$head tools/ci/static_checks.sh 2>&1 | tee "$OUT/static_checks.log"
         "$python" tools/bazel/build_files.py --check 2>&1 | tee "$OUT/build_files_check.log"
