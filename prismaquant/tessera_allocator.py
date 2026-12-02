@@ -16,8 +16,12 @@ from dataclasses import dataclass, field, replace
 import heapq
 import json
 import math
+import os
 import re
+import struct
+import subprocess
 from types import MappingProxyType
+from typing import NamedTuple
 
 from .allocator_solver import Candidate
 from .serving_profiles import (
@@ -99,6 +103,124 @@ def _finite_float(
         suffix = " nonnegative" if nonnegative else ""
         raise TesseraFormatError(f"{field} must be a finite{suffix} number")
     return result
+
+
+TESSERA_ALLOCATOR_RS_ENV = "PQ_TESSERA_ALLOCATOR_RS"
+_RS_REQUEST = "prismaquant.tessera_allocator_rs.request.v1"
+_RS_RESPONSE = "prismaquant.tessera_allocator_rs.response.v1"
+
+
+def _bits(value: float) -> int:
+    """Binary64 bit pattern: decimal text would not survive the process boundary."""
+
+    return struct.unpack("<Q", struct.pack("<d", value))[0]
+
+
+def _rust(op: str, **body: object) -> Mapping[str, object] | None:
+    """Run one op on the opt-in ``pq-tessera-allocator-rs`` binary named by the environment.
+
+    ``None`` means "run the Python reference". The engine only replaces arithmetic the
+    reference repeats, so a missing binary, a refusal, an undecodable reply or a foreign schema
+    all fall back, and the reference then raises its own exception for invalid input.
+    """
+
+    path = os.environ.get(TESSERA_ALLOCATOR_RS_ENV)
+    if not path:
+        return None
+    request = json.dumps({"schema": _RS_REQUEST, "op": op, **body}).encode()
+    try:
+        done = subprocess.run([path], input=request, capture_output=True, timeout=600)
+        reply = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    ok = isinstance(reply, dict) and reply.get("schema") == _RS_RESPONSE
+    return reply if ok else None
+
+
+def _decimal(text: object) -> int:
+    if type(text) is not str or not (text.isascii() and text.isdecimal()):
+        raise ValueError("engine integer must be ASCII decimal text")
+    return int(text)
+
+
+def _rust_chosen(
+    op: str,
+    records: Sequence["TesseraAllocatorCandidate"],
+    *,
+    ascending: bool,
+    **body: object,
+) -> tuple[list[int], list[tuple[TesseraExactMarginal, TesseraExactMarginal]]] | None:
+    """Indices into ``records`` and each consecutive segment's exact marginals, or ``None``.
+
+    The reply is re-checked before use; any malformed or implausible answer falls back.
+    """
+
+    reply = _rust(op, **body)
+    try:
+        indices = reply["indices"]
+        exact = [
+            (
+                TesseraExactMarginal(_decimal(a), _decimal(b)),
+                TesseraExactMarginal(_decimal(c), _decimal(d)),
+            )
+            for a, b, c, d in reply["marginals"]
+        ]
+    except (TypeError, KeyError, ValueError, TesseraFormatError):
+        return None
+    ordered = all(type(i) is int and 0 <= i < len(records) for i in indices) and (
+        all(a < b for a, b in zip(indices, indices[1:])) if ascending else len(set(indices)) == len(indices)
+    )
+    chosen = [records[i] for i in indices] if ordered else []
+    if not chosen or len(exact) != len(chosen) - 1:
+        return None
+    for (cheaper, dearer), (objective, mean) in zip(zip(chosen, chosen[1:]), exact):
+        delta = dearer.memory_bytes - cheaper.memory_bytes
+        if delta <= 0 or not (
+            _is_marginal(objective, cheaper.predicted_dloss_objective, dearer.predicted_dloss_objective, delta)
+            and _is_marginal(mean, cheaper.predicted_dloss_mean, dearer.predicted_dloss_mean, delta)
+        ):
+            return None
+    return indices, exact
+
+
+def _is_marginal(exact: TesseraExactMarginal, higher: float, lower: float, delta: int) -> bool:
+    """Cross-multiplied proof that ``exact == (higher - lower) / delta``, without a gcd."""
+
+    high_numerator, high_denominator = higher.as_integer_ratio()
+    low_numerator, low_denominator = lower.as_integer_ratio()
+    return exact.numerator * high_denominator * low_denominator * delta == exact.denominator * (
+        high_numerator * low_denominator - low_numerator * high_denominator
+    )
+
+
+def _is_frontier(
+    eligible: Sequence["TesseraAllocatorCandidate"],
+    chosen: Sequence["TesseraAllocatorCandidate"],
+) -> bool:
+    """Every unchosen record is weakly dominated by the last chosen record no dearer than it.
+
+    With chosen bytes rising and objectives strictly falling this is exactly "``chosen`` is the
+    strict prefix-minimum chain"; an exact byte-and-loss tie is settled by the reference order key.
+    """
+
+    sizes = [record.memory_bytes for record in chosen]
+    chosen_ids = {id(record) for record in chosen}
+    for record in eligible:
+        if id(record) in chosen_ids:
+            continue
+        at = bisect_right(sizes, record.memory_bytes) - 1
+        if at < 0:
+            return False
+        best = chosen[at]
+        if best.predicted_dloss_objective > record.predicted_dloss_objective:
+            return False
+        tie = (best.memory_bytes, best.predicted_dloss_objective) == (
+            record.memory_bytes, record.predicted_dloss_objective)
+        if tie and (best.predicted_dloss_mean, best.allocator_key, best.pre_render_recipe_identity_sha256) > (
+                record.predicted_dloss_mean, record.allocator_key, record.pre_render_recipe_identity_sha256):
+            return False
+    return all(a.memory_bytes < b.memory_bytes and a.predicted_dloss_objective > b.predicted_dloss_objective
+               for a, b in zip(chosen, chosen[1:]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1001,21 +1123,38 @@ def tessera_pareto_frontier(
     if z_value > 0:
         for record in eligible:
             record.require_measured_stderr(where="Pareto uncertainty interval")
-    ordered = sorted(eligible, key=_candidate_order_key)
-    frontier: list[TesseraAllocatorCandidate] = []
-    best_objective = math.inf
-    for record in ordered:
-        if record.predicted_dloss_objective < best_objective:
-            frontier.append(record)
-            best_objective = record.predicted_dloss_objective
+    wire = [
+        {
+            "bytes": record.memory_bytes,
+            "objective": _bits(record.predicted_dloss_objective),
+            "mean": _bits(record.predicted_dloss_mean),
+            "key": record.allocator_key,
+            "recipe": record.pre_render_recipe_identity_sha256,
+        }
+        for record in eligible
+    ]
+    native = _rust_chosen("frontier", eligible, ascending=False, candidates=wire)
+    if native is not None and _is_frontier(eligible, [eligible[i] for i in native[0]]):
+        frontier = [eligible[index] for index in native[0]]
+        exact = native[1]
+    else:
+        ordered = sorted(eligible, key=_candidate_order_key)
+        frontier = []
+        best_objective = math.inf
+        for record in ordered:
+            if record.predicted_dloss_objective < best_objective:
+                frontier.append(record)
+                best_objective = record.predicted_dloss_objective
+        exact = [None] * (len(frontier) - 1)
 
     segments = [
         _marginal_segment(
             cheaper,
             dearer,
             uncertainty_z=z_value,
+            exact=pair,
         )
-        for cheaper, dearer in zip(frontier, frontier[1:])
+        for (cheaper, dearer), pair in zip(zip(frontier, frontier[1:]), exact)
     ]
     return TesseraParetoFrontier(
         unit_name=next(iter(units)),
@@ -1256,6 +1395,7 @@ def _marginal_segment(
     dearer: TesseraAllocatorCandidate,
     *,
     uncertainty_z: float,
+    exact: tuple[TesseraExactMarginal, TesseraExactMarginal] | None = None,
 ) -> TesseraMarginalSegment:
     delta_bytes = dearer.memory_bytes - cheaper.memory_bytes
     if delta_bytes <= 0:
@@ -1267,17 +1407,19 @@ def _marginal_segment(
     mean_reduction = (
         cheaper.predicted_dloss_mean - dearer.predicted_dloss_mean
     )
-    objective_marginal_exact = _exact_marginal_loss_per_byte(
-        cheaper.predicted_dloss_objective,
-        dearer.predicted_dloss_objective,
-        delta_bytes,
-        field="objective marginal loss per byte",
-    )
-    mean_marginal_exact = _exact_marginal_loss_per_byte(
-        cheaper.predicted_dloss_mean,
-        dearer.predicted_dloss_mean,
-        delta_bytes,
-        field="mean marginal loss per byte",
+    objective_marginal_exact, mean_marginal_exact = exact or (
+        _exact_marginal_loss_per_byte(
+            cheaper.predicted_dloss_objective,
+            dearer.predicted_dloss_objective,
+            delta_bytes,
+            field="objective marginal loss per byte",
+        ),
+        _exact_marginal_loss_per_byte(
+            cheaper.predicted_dloss_mean,
+            dearer.predicted_dloss_mean,
+            delta_bytes,
+            field="mean marginal loss per byte",
+        ),
     )
     uncertainty_low, uncertainty_high = _uncertainty_bounds_loss_per_byte(
         mean_reduction,
@@ -1318,36 +1460,56 @@ def tessera_rate_distortion_hull(
         records,
         uncertainty_z=uncertainty_z,
     )
-    hull: list[TesseraAllocatorCandidate] = []
-    for candidate in frontier.candidates:
-        while len(hull) >= 2:
-            earlier, previous = hull[-2], hull[-1]
-            previous_benefit = _exact_marginal_loss_per_byte(
-                earlier.predicted_dloss_objective,
-                previous.predicted_dloss_objective,
-                previous.memory_bytes - earlier.memory_bytes,
-                field="RD hull previous marginal loss per byte",
-            )
-            candidate_benefit = _exact_marginal_loss_per_byte(
-                previous.predicted_dloss_objective,
-                candidate.predicted_dloss_objective,
-                candidate.memory_bytes - previous.memory_bytes,
-                field="RD hull candidate marginal loss per byte",
-            )
-            # Exact convex-hull orientation.  Both binary64 losses are first
-            # converted to their exact dyadic ratios; slope order is decided
-            # only by integer cross-products, never rounded division.
-            if previous_benefit.compare(candidate_benefit) > 0:
-                break
-            hull.pop()
-        hull.append(candidate)
+    points = [
+        {
+            "bytes": record.memory_bytes,
+            "objective": _bits(record.predicted_dloss_objective),
+            "mean": _bits(record.predicted_dloss_mean),
+        }
+        for record in frontier.candidates
+    ]
+    native = _rust_chosen("hull", frontier.candidates, ascending=True, points=points)
+    if (
+        native is not None
+        and native[0][0] == 0
+        and native[0][-1] == len(points) - 1
+        and all(a[0].compare(b[0]) > 0 for a, b in zip(native[1], native[1][1:]))
+    ):
+        hull = [frontier.candidates[index] for index in native[0]]
+        exact = native[1]
+    else:
+        hull = []
+        for candidate in frontier.candidates:
+            while len(hull) >= 2:
+                earlier, previous = hull[-2], hull[-1]
+                previous_benefit = _exact_marginal_loss_per_byte(
+                    earlier.predicted_dloss_objective,
+                    previous.predicted_dloss_objective,
+                    previous.memory_bytes - earlier.memory_bytes,
+                    field="RD hull previous marginal loss per byte",
+                )
+                candidate_benefit = _exact_marginal_loss_per_byte(
+                    previous.predicted_dloss_objective,
+                    candidate.predicted_dloss_objective,
+                    candidate.memory_bytes - previous.memory_bytes,
+                    field="RD hull candidate marginal loss per byte",
+                )
+                # Exact convex-hull orientation.  Both binary64 losses are first
+                # converted to their exact dyadic ratios; slope order is decided
+                # only by integer cross-products, never rounded division.
+                if previous_benefit.compare(candidate_benefit) > 0:
+                    break
+                hull.pop()
+            hull.append(candidate)
+        exact = [None] * (len(hull) - 1)
     segments = tuple(
         _marginal_segment(
             cheaper,
             dearer,
             uncertainty_z=frontier.uncertainty_z,
+            exact=pair,
         )
-        for cheaper, dearer in zip(hull, hull[1:])
+        for (cheaper, dearer), pair in zip(zip(hull, hull[1:]), exact)
     )
     return TesseraRateDistortionHull(
         unit_name=frontier.unit_name,
@@ -1520,135 +1682,106 @@ class TrellisAdaptiveRateProposal:
         return str(self.as_dict()["identity_sha256"])
 
 
-def adaptive_trellis_rate_surface(
-    family: str | TesseraFamily,
-    records: Sequence[TesseraAllocatorCandidate],
-    *,
-    alpha_loss_per_byte: float | None = None,
-    max_new_points: int = 1,
-    minimum_q256_gap: int = 2,
-    uncertainty_z: float = 1.96,
-) -> TrellisAdaptiveRateProposal:
-    """Bisect deterministic Pareto brackets, prioritizing a marginal alpha.
+class _Bracket(NamedTuple):
+    """One hull segment's ranking inputs, shared by both refinement paths."""
 
-    With ``alpha_loss_per_byte`` set, a segment whose uncertainty interval
-    contains alpha ranks first, followed by interval distance, exact rational
-    point-estimate distance, and the wider q256 gap. Without alpha, wider
-    unresolved q256 intervals rank first, then wider slope uncertainty.
-    Observed interior points subdivide their hull segment before bisection, so
-    an off-hull measured midpoint cannot stall progress. Existing and proposed rates are
-    returned together as a content-addressed adaptive surface.
-    """
+    segment: TesseraMarginalSegment
+    q_lo: int
+    q_hi: int
+    width: float
+    bracketed: bool | None
+    interval_distance: float | None
+    point_distance_exact: _ExactNonnegativeRational | None
+    common: dict[str, object]
+    interior: tuple[int, ...]
 
-    spec = get_tessera_family(family)
-    if type(max_new_points) is not int or max_new_points < 0:
-        raise TesseraFormatError("max_new_points must be a nonnegative integer")
-    if type(minimum_q256_gap) is not int or minimum_q256_gap < 2:
-        raise TesseraFormatError("minimum_q256_gap must be an integer >= 2")
-    alpha = (
-        None
-        if alpha_loss_per_byte is None
-        else _finite_float(
-            alpha_loss_per_byte,
-            field="alpha_loss_per_byte",
-            nonnegative=True,
-        )
-    )
-    materialized = _validate_unit_measurements(records)
-    if any(record.family != spec.family for record in materialized):
-        raise TesseraFormatError(
-            "adaptive surface records must all belong to the requested family"
-        )
-    layouts = {record.layout for record in materialized}
-    if len(layouts) != 1:
-        raise TesseraFormatError(
-            "adaptive surface records must use one Trellis layout; q256 "
-            "brackets cannot mix fixed-quota and tight-offset curves"
-        )
-    eligible = [
-        record for record in materialized if record.servability.legal
-    ]
-    hull = tessera_rate_distortion_hull(
-        eligible,
-        uncertainty_z=uncertainty_z,
-    )
-    by_identity = {
-        record.identity_sha256: record for record in hull.candidates
-    }
-    observed_rates = {record.body_rate_q256 for record in eligible}
-    observed_rates_sorted = tuple(sorted(observed_rates))
-    hull_rates = tuple(
-        record.body_rate_q256 for record in hull.candidates
-    )
-    if any(left >= right for left, right in zip(hull_rates, hull_rates[1:])):
-        raise TesseraFormatError(
-            "adaptive surface exact-byte hull must increase strictly in q256; "
-            "use a homogeneous rate curve or refine recipes separately"
-        )
-    pending: list[tuple[tuple[object, ...], dict[str, object]]] = []
-    for segment in hull.segments:
-        cheaper = by_identity[segment.cheaper_identity_sha256]
-        dearer = by_identity[segment.dearer_identity_sha256]
-        q_lo = min(cheaper.body_rate_q256, dearer.body_rate_q256)
-        q_hi = max(cheaper.body_rate_q256, dearer.body_rate_q256)
-        low = segment.uncertainty_low_loss_per_byte
-        high = segment.uncertainty_high_loss_per_byte
-        width = high - low
-        if not math.isfinite(width):
-            raise TesseraFormatError(
-                "derived adaptive marginal uncertainty width is not finite"
-            )
-        if alpha is None:
-            bracketed = None
-            interval_distance = None
-            point_distance_exact = None
-        else:
-            bracketed = low <= alpha <= high
-            interval_distance = (
-                0.0
-                if bracketed
-                else (low - alpha if alpha < low else alpha - high)
-            )
-            alpha_numerator, alpha_denominator = alpha.as_integer_ratio()
-            point_distance_exact = (
-                segment.objective_marginal_loss_per_byte_exact
-                .distance_from_binary64_ratio(
-                    alpha_numerator,
-                    alpha_denominator,
-                )
-            )
-            if (
-                not math.isfinite(interval_distance)
-                or not math.isfinite(
-                    point_distance_exact.rounded_binary64_diagnostic
-                )
-            ):
-                raise TesseraFormatError(
-                    "derived adaptive alpha distance is not finite"
-                )
-        q_lo_index = bisect_left(observed_rates_sorted, q_lo)
-        q_hi_index = bisect_left(observed_rates_sorted, q_hi)
-        interior = observed_rates_sorted[
-            bisect_right(observed_rates_sorted, q_lo):q_hi_index
-        ]
-        common: dict[str, object] = {
-            **segment.as_dict(),
-            "parent_hull_q256_interval": [q_lo, q_hi],
-            # Inclusive indices into surface.anchor_q256 bind the complete
-            # observed parent interval once, without copying its O(P) interior
-            # rate list into every one of O(P) unresolved subinterval rows.
-            "parent_anchor_index_interval_inclusive": [
-                q_lo_index,
-                q_hi_index,
-            ],
-            "alpha_bracketed_by_uncertainty": bracketed,
-            "alpha_interval_distance": interval_distance,
-            "alpha_point_distance_exact": (
-                point_distance_exact.as_dict()
-                if point_distance_exact is not None
-                else None
+
+def _refine_rust(
+    brackets: Sequence[_Bracket],
+    observed_sorted: tuple[int, ...],
+    alpha: float | None,
+    max_new_points: int,
+    minimum_q256_gap: int,
+) -> tuple[list[dict[str, object]], list[int]] | None:
+    """Heap-ordered bracket refinement on the opt-in engine, or ``None``."""
+
+    segments = [
+        {
+            "q_lo": b.q_lo,
+            "q_hi": b.q_hi,
+            "not_bracketed": None if alpha is None else not b.bracketed,
+            "interval_distance": (
+                None if alpha is None else _bits(b.interval_distance)
             ),
+            "width": _bits(b.width),
+            "marginal_num": (
+                None if alpha is None else str(
+                    b.segment.objective_marginal_loss_per_byte_exact.numerator
+                )
+            ),
+            "marginal_den": (
+                None if alpha is None else str(
+                    b.segment.objective_marginal_loss_per_byte_exact.denominator
+                )
+            ),
+            "cheaper": b.segment.cheaper_identity_sha256,
+            "dearer": b.segment.dearer_identity_sha256,
         }
+        for b in brackets
+    ]
+    reply = _rust(
+        "refine",
+        alpha=None if alpha is None else _bits(alpha),
+        max_new_points=max_new_points,
+        minimum_q256_gap=minimum_q256_gap,
+        observed=list(observed_sorted),
+        segments=segments,
+    )
+    observed = set(observed_sorted)
+    try:
+        selected, pending = reply["selected"], reply["pending"]
+        rows = [*selected, *pending]
+        if len(selected) > max_new_points or any(
+            len(row) != 4
+            or any(type(value) is not int for value in row)
+            or not 0 <= row[0] < len(brackets)
+            or row[2] - row[1] < minimum_q256_gap
+            or row[3] < 0
+            for row in rows
+        ):
+            return None
+    except (TypeError, KeyError):
+        return None
+    proposed = [(lo + hi) // 2 for _, lo, hi, _ in selected]
+    if len({*proposed, *observed}) != len(proposed) + len(observed):
+        return None
+    ranked = [
+        {
+            **brackets[index].common,
+            "q256_interval": [lo, hi],
+            "q256_gap": hi - lo,
+            "proposed_q256": (lo + hi) // 2,
+            "subdivision_depth": depth,
+            "bracket_endpoints_observed": [lo in observed, hi in observed],
+            "selected_for_refinement": position < len(selected),
+        }
+        for position, (index, lo, hi, depth) in enumerate(rows)
+    ]
+    return ranked, proposed
+
+
+def _refine_reference(
+    brackets: Sequence[_Bracket],
+    observed_rates: set[int],
+    alpha: float | None,
+    max_new_points: int,
+    minimum_q256_gap: int,
+) -> tuple[list[dict[str, object]], list[int]]:
+    """Reference heap-ordered bracket refinement; the engine must reproduce it exactly."""
+
+    pending: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    for (segment, q_lo, q_hi, width, bracketed, interval_distance,
+         point_distance_exact, common, interior) in brackets:
         boundaries = (
             q_lo,
             *interior,
@@ -1753,6 +1886,151 @@ def adaptive_trellis_rate_surface(
         {**row, "selected_for_refinement": False}
         for _priority, row in sorted(pending, key=lambda item: item[0])
     )
+    return ranked_rows, proposed
+
+
+def adaptive_trellis_rate_surface(
+    family: str | TesseraFamily,
+    records: Sequence[TesseraAllocatorCandidate],
+    *,
+    alpha_loss_per_byte: float | None = None,
+    max_new_points: int = 1,
+    minimum_q256_gap: int = 2,
+    uncertainty_z: float = 1.96,
+) -> TrellisAdaptiveRateProposal:
+    """Bisect deterministic Pareto brackets, prioritizing a marginal alpha.
+
+    With ``alpha_loss_per_byte`` set, a segment whose uncertainty interval
+    contains alpha ranks first, followed by interval distance, exact rational
+    point-estimate distance, and the wider q256 gap. Without alpha, wider
+    unresolved q256 intervals rank first, then wider slope uncertainty.
+    Observed interior points subdivide their hull segment before bisection, so
+    an off-hull measured midpoint cannot stall progress. Existing and proposed rates are
+    returned together as a content-addressed adaptive surface.
+    """
+
+    spec = get_tessera_family(family)
+    if type(max_new_points) is not int or max_new_points < 0:
+        raise TesseraFormatError("max_new_points must be a nonnegative integer")
+    if type(minimum_q256_gap) is not int or minimum_q256_gap < 2:
+        raise TesseraFormatError("minimum_q256_gap must be an integer >= 2")
+    alpha = (
+        None
+        if alpha_loss_per_byte is None
+        else _finite_float(
+            alpha_loss_per_byte,
+            field="alpha_loss_per_byte",
+            nonnegative=True,
+        )
+    )
+    materialized = _validate_unit_measurements(records)
+    if any(record.family != spec.family for record in materialized):
+        raise TesseraFormatError(
+            "adaptive surface records must all belong to the requested family"
+        )
+    layouts = {record.layout for record in materialized}
+    if len(layouts) != 1:
+        raise TesseraFormatError(
+            "adaptive surface records must use one Trellis layout; q256 "
+            "brackets cannot mix fixed-quota and tight-offset curves"
+        )
+    eligible = [
+        record for record in materialized if record.servability.legal
+    ]
+    hull = tessera_rate_distortion_hull(
+        eligible,
+        uncertainty_z=uncertainty_z,
+    )
+    by_identity = {
+        record.identity_sha256: record for record in hull.candidates
+    }
+    observed_rates = {record.body_rate_q256 for record in eligible}
+    observed_rates_sorted = tuple(sorted(observed_rates))
+    hull_rates = tuple(
+        record.body_rate_q256 for record in hull.candidates
+    )
+    if any(left >= right for left, right in zip(hull_rates, hull_rates[1:])):
+        raise TesseraFormatError(
+            "adaptive surface exact-byte hull must increase strictly in q256; "
+            "use a homogeneous rate curve or refine recipes separately"
+        )
+    brackets: list[_Bracket] = []
+    for segment in hull.segments:
+        cheaper = by_identity[segment.cheaper_identity_sha256]
+        dearer = by_identity[segment.dearer_identity_sha256]
+        q_lo = min(cheaper.body_rate_q256, dearer.body_rate_q256)
+        q_hi = max(cheaper.body_rate_q256, dearer.body_rate_q256)
+        low = segment.uncertainty_low_loss_per_byte
+        high = segment.uncertainty_high_loss_per_byte
+        width = high - low
+        if not math.isfinite(width):
+            raise TesseraFormatError(
+                "derived adaptive marginal uncertainty width is not finite"
+            )
+        if alpha is None:
+            bracketed = None
+            interval_distance = None
+            point_distance_exact = None
+        else:
+            bracketed = low <= alpha <= high
+            interval_distance = (
+                0.0
+                if bracketed
+                else (low - alpha if alpha < low else alpha - high)
+            )
+            alpha_numerator, alpha_denominator = alpha.as_integer_ratio()
+            point_distance_exact = (
+                segment.objective_marginal_loss_per_byte_exact
+                .distance_from_binary64_ratio(
+                    alpha_numerator,
+                    alpha_denominator,
+                )
+            )
+            if (
+                not math.isfinite(interval_distance)
+                or not math.isfinite(
+                    point_distance_exact.rounded_binary64_diagnostic
+                )
+            ):
+                raise TesseraFormatError(
+                    "derived adaptive alpha distance is not finite"
+                )
+        q_lo_index = bisect_left(observed_rates_sorted, q_lo)
+        q_hi_index = bisect_left(observed_rates_sorted, q_hi)
+        interior = observed_rates_sorted[
+            bisect_right(observed_rates_sorted, q_lo):q_hi_index
+        ]
+        common: dict[str, object] = {
+            **segment.as_dict(),
+            "parent_hull_q256_interval": [q_lo, q_hi],
+            # Inclusive indices into surface.anchor_q256 bind the complete
+            # observed parent interval once, without copying its O(P) interior
+            # rate list into every one of O(P) unresolved subinterval rows.
+            "parent_anchor_index_interval_inclusive": [
+                q_lo_index,
+                q_hi_index,
+            ],
+            "alpha_bracketed_by_uncertainty": bracketed,
+            "alpha_interval_distance": interval_distance,
+            "alpha_point_distance_exact": (
+                point_distance_exact.as_dict()
+                if point_distance_exact is not None
+                else None
+            ),
+        }
+        brackets.append(_Bracket(
+            segment, q_lo, q_hi, width, bracketed, interval_distance,
+            point_distance_exact, common, interior,
+        ))
+
+    refined = _refine_rust(
+        brackets, observed_rates_sorted, alpha, max_new_points, minimum_q256_gap
+    )
+    if refined is None:
+        refined = _refine_reference(
+            brackets, observed_rates, alpha, max_new_points, minimum_q256_gap
+        )
+    ranked_rows, proposed = refined
     proposed_tuple = tuple(sorted(proposed))
     surface = TesseraRateSurface(
         family=spec.family,
