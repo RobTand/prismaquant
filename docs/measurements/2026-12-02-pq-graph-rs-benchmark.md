@@ -1,0 +1,144 @@
+# PrismaQuant Rust Bazel generator
+
+The comparison uses PrismaQuant `611b937ee9794b9016f27ef3eeb5a2f7fc0fb24d`
+on dl380g10. The crate pins Ruff to `ce5f7b6127a5d684e96fd0f8e387f73c41c7a1b0`.
+The comparison uses CPython 3.14.4 and Rust 1.99.1.
+
+## Run the comparison
+
+Fetch the pinned Cargo dependencies with `cargo fetch --locked --manifest-path
+rust/crates/pq-graph-rs/Cargo.toml`. Submit
+[`verify.sh`](../../rust/crates/pq-graph-rs/verify.sh) in an x86_64 Flux job.
+Pass the repository path, comparison Git revision, and an empty receipt
+directory. Set `RAYON_NUM_THREADS` to the requested core count. The script
+builds and tests the crate offline, clones the comparison revision, and
+compares the real command outputs. It keeps the timing and SHA-256 receipts
+in the receipt directory.
+
+The standard benchmark clears `GRAPH_IMPACT_CACHE`. Cold and warm are the
+first and second executions of each command. The script uses a new process
+for each execution and leaves the kernel page cache intact. Both graph runs
+also write the uncertainty list. GNU `time` records wall time, user and
+system CPU time, and peak resident memory.
+
+Use the release binary from the repository root with `--check` to check the
+generated files. Use `--graph-json PATH` to write the graph. Set
+`PQ_GRAPH_RS_BIN` to the release binary's absolute path when you run
+`tools/bazel/generate.sh`. This command still regenerates the requirements
+before it calls the selected generator.
+
+## Results
+
+The paired run used ten physical cores on one NUMA node. Python ran on one
+thread. Rust used up to ten Rayon threads in the same CPU allocation. These
+measurements preceded the directory lookup change described below.
+
+| Command | Engine | Pass | Wall (s) | User CPU (s) | System CPU (s) | Peak RSS (KiB) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `--check` | Python | Cold | 84.51 | 83.19 | 0.61 | 379,636 |
+| `--check` | Rust | Cold | 1.78 | 5.53 | 0.18 | 106,500 |
+| `--check` | Python | Warm | 85.03 | 83.84 | 0.59 | 383,016 |
+| `--check` | Rust | Warm | 1.93 | 6.15 | 0.24 | 100,348 |
+| `--graph-json` | Python | Cold | 82.88 | 81.72 | 0.47 | 194,792 |
+| `--graph-json` | Rust | Cold | 2.05 | 6.21 | 0.25 | 118,364 |
+| `--graph-json` | Python | Warm | 78.37 | 77.51 | 0.39 | 194,460 |
+| `--graph-json` | Rust | Warm | 1.68 | 5.49 | 0.21 | 119,280 |
+
+The cold check was 47.5 times faster. Its peak RSS decreased from 371 MiB
+to 104 MiB. The warm check was 44.1 times faster. Both Rust checks took
+more than one second.
+
+A two-core run also measured Python with a populated `GRAPH_IMPACT_CACHE`.
+The first Python check took 88.72 s and populated the cache. The Rust
+measurements in this run also used two cores.
+
+| Command | Engine | Wall (s) | User CPU (s) | System CPU (s) | Peak RSS (KiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `--check` | Python with cache | 15.25 | 14.73 | 0.45 | 372,756 |
+| `--check` | Rust | 3.97 | 5.94 | 0.18 | 81,500 |
+| `--graph-json` | Python with cache | 10.75 | 10.42 | 0.23 | 174,224 |
+| `--graph-json` | Rust | 3.47 | 5.14 | 0.17 | 96,956 |
+
+## Output parity
+
+The graph contains 2,532 modules, 1,333 tests, and 12 import cycles.
+Both engines produced the same bytes for every output below.
+
+| Output | SHA-256 |
+| --- | --- |
+| `BUILD.bazel` | `34affd644d6caeb7268af74afe660c9180da248a51bbc2511be4a3be6249d779` |
+| `tests/BUILD.bazel` | `5ac892602602e3722c55007cf3aa62fbba23eb04f84fc25237901216e64cc9dc` |
+| `tools/ci/cycle_members.json` | `edc8f12f3624543eabb914613cd9f31b106bfd22c0ae1d01bc08e01cf32d7aca` |
+| `--graph-json` | `fe04c18145196982af8e00680fa9ec552e56098d0dfa533df8d83ab82b27d577` |
+| `--uncertain` | `955e95e1ccd3728c7969fec90bca2e715b371c2264e0b0a823da41362216392c` |
+
+The scanner uses CPython 3.14.4's builtin and standard-library name lists.
+In PrismaQuant's graph rules, `runpy.run_module` contributes launch evidence
+and enables test-only name resolution. Rust scans the source files on each run.
+
+Both checks exited 0 on the committed files. Both exited 1 with matching
+stdout and stderr after a BUILD file changed and another went missing. A
+separate inventory case added `extra/BUILD.bazel` and got matching exit
+status and diagnostics.
+
+## Profile
+
+The Python `cProfile` run recorded 241.91 s in `source_facts` out of 271.69 s
+total. Path reference analysis took 90.27 s. AST compilation took 12.67 s.
+These numbers include profiler overhead.
+
+The first four-core Rust phase profile measured 1.13 s for source scanning
+and 0.83 s for repository resolution. Git inventory, test input construction,
+and output rendering took 0.03 s, 0.16 s, and 0.11 s, respectively.
+
+Rust now looks up plain `directory/**` patterns in the Git directory index.
+The four-core comparison ran three passes before and after this change.
+The median check moved from 2.79 s to 2.28 s. The optimized graph and
+uncertainty list matched the Python bytes.
+
+## Receipts
+
+The Flux jobs below ran on dl380g10. Each receipt has its status, resource
+assignment, event log, stdout, and stderr.
+
+| Run | Flux job | Result |
+| --- | --- | --- |
+| Initial Python baseline | `f61h25hnzy5` | Python check and graph passed |
+| `acceptance` | `f61nFTg4wnF` | Rust tests, Clippy, parity, and timings passed |
+| `warm-cache` | `f61oXaBkcCX` | Warm-cache measurements and graph comparison passed |
+| `staged-check` | `f61oh2DX89d` | Both checks passed with the new files in the Git index |
+| `quick` | `f61nj8xsHr7` | Rust tests, Clippy, and Tessera scan passed |
+| `pytest-with-deps` | `f61qzjk26c7` | 182 generator and graph-impact tests passed |
+| `edge-fixture` | `f61rvFGieXh` | Graph, uncertainty, and generated-file parity passed |
+| `canonical-emit` | `f61tr6v1pn3` | Regenerated files matched the committed SHA-256 values |
+| `profile-python` | `f61nj8zMH8T` | CPython function profile and Netdata |
+| `profile-rust` | `f61oEHDeUeB` | Rust phase profile and Netdata |
+| `prefix-probe-4` | `f61uz6LPhV9` | Directory lookup benchmark and graph parity passed |
+
+Receipt directory `/mnt/shared/flux-migration/ci-speed/pq-graph-rs.I1r0Ks`.
+The initial Python baseline is in the adjacent `pq-graph-baseline.d0dLgu`
+directory. The acceptance run compared output after removing the cycle
+manifest, which changes the available inputs. The verification script now
+preserves the manifest during the BUILD emission comparison.
+
+## Tessera reuse
+
+The Rust scanner parsed the Tessera checkout at
+`8dce970d167cd466586346980eac689a55e749bf` without syntax failures.
+This used the PrismaQuant graph rules. To produce Tessera output, add these
+Tessera rules at the repository and output boundaries.
+
+- Include unignored files outside the Git index. Use the four packages
+  `src/tessera`, `tools`, `tests`, and `experiments`. Drop `src/` from
+  import names and use suffix aliases for the other packages.
+- Apply the evidence rules in Tessera's `tools/bazel/evidence.py`. These
+  include deferred imports, literal `run_module` names, caller file lists,
+  `find_spec`, shell script dependencies, and C/CUDA dependencies from the
+  serving runtime contract.
+- Apply Tessera's graph policy and render the `bytes` and `torch` test
+  lanes. Reject cycles in the full repository graph. Use lane-specific
+  durations, quarantine, and node budgets, a 40-second shard threshold, and
+  Tessera's `ts_py_library` and `ts_py_test` macros.
+- Generate `tools/bazel/lanes.bzl` from the two lane requirements files.
+  Generate the flaky-test and runtime-contract filegroups from their JSON
+  inputs.

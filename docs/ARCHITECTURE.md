@@ -937,6 +937,14 @@ targets of each BUILD file are ordered by the SHA-256 of their names. A new test
 adds its own two blocks only, at an unrelated place: sibling pull requests no
 longer conflict in tests/BUILD.bazel. Details: docs/bazel.md, "Selection".
 
+As of 2026-12-02, PQ #5610 adds an opt-in Bazel generator.
+`rust/crates/pq-graph-rs` reads the Git index and parses Python files with Ruff
+and Rayon. It resolves the source facts against the repository, groups import
+cycles, and emits the BUILD files and cycle-member manifest. The same graph
+supplies `--graph-json` and `--uncertain`. Set `PQ_GRAPH_RS_BIN` to the binary
+path to select Rust in `tools/bazel/generate.sh`. The CI gate uses the Python
+generator. See the [parity and benchmark report](measurements/2026-12-02-pq-graph-rs-benchmark.md).
+
 As of: 2026-11-17, gate test-growth check, PQ #3944.
 Source: `tools/ci/test_growth.py` and `tools/ci/static_checks.sh`, based on main
 `f1c698b5`. The gate's Graph impact job and the pre-queue command refuse a PR that
