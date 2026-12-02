@@ -222,21 +222,11 @@ def test_an_entry_running_past_the_declared_file_refuses(tmp_path, monkeypatch, 
 # -- the descriptor-alias seam ----------------------------------------------
 
 class _AliasOwner:
-    """The one thing about the real capture owner this reader has to survive.
-
-    ``tessera_calibration_cache._CaptureSourceSafeOpen`` calls the opener with
-    ``/proc/self/fd/<fd>`` rather than the declared path, so an opener that
-    looked the map up by the path it is handed would never match an entry.
-    """
-
-    def __init__(self):
-        self.handed = None
+    """Pass the held FD while the stage resolver uses the declared path."""
 
     def safe_open(self, factory, path, *args, **kwargs):
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-        self.fd = fd
-        self.handed = f'/proc/self/fd/{fd}'
-        return factory(self.handed, *args, **kwargs)
+        self.fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        return factory(self.fd, *args, **kwargs)
 
     def close(self):
         os.close(self.fd)
@@ -253,7 +243,7 @@ def test_the_reader_serves_through_a_descriptor_alias(tmp_path, monkeypatch, sha
         context = layer_streaming._source_safe_open(
             str(path), framework='pt', source_authentication=owner)
         with context as reader:
-            assert owner.handed is not None and owner.handed.startswith('/proc/self/fd/')
+            assert os.path.samestat(os.fstat(owner.fd), path.stat())
             _identical(reader, path, tensors)
     finally:
         owner.close()
@@ -498,3 +488,30 @@ def test_one_process_wide_pool_carries_every_readers_chunks(tmp_path, monkeypatc
             reader.get_tensor('w')
     workers = {name for name in threads if name.startswith('pq-staged-read')}
     assert 0 < len(workers) <= 4
+
+
+def test_descriptor_tensor_views_share_private_bytes_and_outlive_reader(tmp_path):
+    path = tmp_path / 'shard'
+    tensors = {'weight': torch.arange(12).reshape(3, 4), 'empty': torch.empty(0)}
+    save_file(tensors, path, metadata={'author': 'fixture'})
+    with path.open('rb') as stream, residency_shard_reader.DescriptorShardReader(stream.fileno(), 'pt') as reader:
+        assert reader.keys() == ['empty', 'weight']
+        assert reader.metadata() == {'author': 'fixture'}
+        assert reader.get_tensor('empty').shape == (0,)
+        slab = reader.get_slice('weight')
+        assert (slab.get_dtype(), slab.get_shape()) == ('I64', [3, 4])
+        weight = reader.get_tensor('weight')
+        weight[1, 0] = -7
+        alias = slab[1:, :2]
+    assert alias.tolist() == [[-7, 5], [8, 9]]
+    with safe_open(path, framework='pt') as original:
+        assert torch.equal(original.get_tensor('weight'), tensors['weight'])
+
+
+@pytest.mark.parametrize('offsets', [[0, 2], [1, 2], [0, 1]])
+def test_descriptor_header_rejects_invalid_storage_before_payload(tmp_path, offsets):
+    path = tmp_path / 'bad-shard'
+    header = json.dumps({'w': {'dtype': 'U8', 'shape': [1], 'data_offsets': offsets}}).encode()
+    path.write_bytes(len(header).to_bytes(8, 'little') + header + b'ab')
+    with path.open('rb') as stream, pytest.raises(ValueError, match='safetensors'):
+        residency_shard_reader.DescriptorShardReader(stream.fileno(), 'pt')
