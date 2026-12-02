@@ -185,7 +185,7 @@ def _polyfill_transformers() -> None:
         # FP32 BMM. Under deterministic cuBLAS plus PrismaQuant imports,
         # that BMM can produce NaNs after model.cuda(). Route Qwen3
         # AutoModel loads to the vendored cached-RoPE copy.
-        from .vendored import register_qwen3 as _register_qwen3
+        from .vendored.registration import register_qwen3 as _register_qwen3
         _register_qwen3()
     except Exception:
         pass

@@ -11,51 +11,14 @@ import json
 import math
 import re
 from pathlib import Path
-from typing import Mapping
 
-from . import record_fields
 from prismaquant.joint_aura_rows import joint_identity_sha256, validate_joint_aura_entry
 from .measured_runtime_prices import OperatorMeasurement
-from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, is_sha256hex
-
-INPUT_SCHEMA = "prismaquant.native_dense_inputs.v1"
-PANEL_SCHEMA = "tessera.native_dense_panel.v1"
-EXECUTION = {"owner_kind": "single_dense", "mode": "resident",
-             "execution_mode": "eager", "tensor_parallel": 1, "bias": False}
-PHASES = ("prefill", "decode")
-
-
-def operator_route_identity(route):
-    """The route class a table binding names, not the GEMM symbol alone.
-
-    `TESSERA_FP8` and `TESSERA_NVFP4` both execute `torch._scaled_mm`, on
-    differently packed operands under different activation contracts. A
-    binding that carried only the symbol made the two indistinguishable in the
-    one field a downstream consumer compares, so two route classes read as one.
-
-    The identity is therefore the declared route itself -- every coordinate the
-    producer declared and `consume_native_receipt` admitted the observed route
-    against -- spelled by the same canonical `json.dumps` `identity_sha256`
-    hashes with, so no second canonical form of a route exists in this tree and
-    key order is not part of the answer. A route with no named symbol is
-    refused rather than given an identity: a route nobody can execute is not a
-    class.
-    """
-    if not isinstance(route, Mapping) or not isinstance(route.get("symbol"), str) or not route["symbol"].strip():
-        raise ValueError("a declared route must name the symbol it executes")
-    return DIRECT_ASCII_STRICT.text(route)
-
-
-def _sha(value, name):
-    if not is_sha256hex(value):
-        raise ValueError(f"{name}: lowercase SHA256 required")
-    return value
-
-
-def _equal(actual, expected, name):
-    if joint_identity_sha256(actual) != joint_identity_sha256(expected):
-        raise ValueError(f"native panel {name} differs from independently frozen input")
-
+from .digests import bytes_sha256hex
+from .native_execution_contract import (
+    EXECUTION, INPUT_SCHEMA, PANEL_SCHEMA, PHASES, RUNTIME_FIELDS, RUNTIME_OPTIONAL_FIELDS,
+    admit_panel_record as _admit, require_panel_match as _equal, _executed, require_panel_digest as _sha, operator_route_identity, require_native_execution, require_reference_quantizer,
+)
 
 #: What this reader consumes from Tessera's published dense records. Every
 #: other member is accepted and left unread, and a member the producer lists in
@@ -66,8 +29,6 @@ PREFLIGHT_FIELDS = ("schema", "status", "operator", "runtime", "runtime_sha256",
                     "native_tensors_sha256", "scheme_sha256")
 OPERATOR_FIELDS = ("source_weight", "rendered_weight", "input_global_scale", "clip_enabled",
                    "wire_sha256", "wire_record_sha256", "native_tensors", "scheme")
-RUNTIME_FIELDS = ("execution", "image")
-RUNTIME_OPTIONAL_FIELDS = ("schema", "distributed", "resource_collector")
 RECEIPT_FIELDS = ("schema", "status", "panel", "panel_sha256", "runtime", "runtime_sha256",
                   "operator", "resources", "phases")
 RESOURCE_FIELDS = ("status", "phases", "resident_bytes")
@@ -77,26 +38,6 @@ RECEIPT_PHASE_FIELDS = ("input", "reference_qdq", "reference_output", "route", "
 ROUTE_FIELDS = ("state", "shape")
 ROUTE_OPTIONAL_FIELDS = ("reason", "platform", "kernel_schedule", "kind", "policy", "symbol",
                          "decoder", "contract", "tile_m")
-
-
-def _admit(value, where, required, optional=()):
-    """One Tessera-published object under the #1548 rule, refusing as ``ValueError``."""
-    return record_fields.admit_fields(value, f"native {where}", required=required,
-                                      optional=optional, error=ValueError)
-
-
-def _executed(published, declared, name):
-    """Tessera's executed block, compared on the fields this tree declared.
-
-    The runtime echoes the execution (or rendezvous) it ran under. A field the
-    runtime adds is not one this tree declared, so it cannot contradict the
-    declaration and is left unread; a field it marks must-understand refuses.
-    """
-    if declared is None:
-        _equal(published, None, name)
-        return
-    _admit(published, name, required=tuple(declared))
-    _equal({key: published[key] for key in declared}, declared, name)
 
 
 def _number(value, name):
@@ -363,71 +304,6 @@ def prepare_native_inputs(cache, source_weight, activation_rows, *, unit, format
     return inputs, tensors
 
 
-def require_native_execution(inputs, preflight):
-    """Bind independently declared execution to Tessera's observed preflight.
-
-    This is the bytes-only consumer of Tessera #639's execution/rendezvous
-    grammar, not an import of its serving runtime. Both dense freezers use it.
-    Legacy inputs lacking execution mean TP1, never the preflight's world.
-    TP2 references/identities must already be rank-local; freezing cannot
-    derive them from native output or relabel a whole-weight quality row.
-    """
-    execution = inputs.get("execution", EXECUTION)
-    if not isinstance(execution, dict):
-        raise ValueError("native execution must be an object")
-    world = execution.get("tensor_parallel")
-    if type(world) is not int or world not in (1, 2):
-        raise ValueError("native execution.tensor_parallel must be integer 1 or 2")
-    expected = dict(EXECUTION)
-    if world == 2:
-        axis = execution.get("tensor_parallel_cut_axis")
-        if axis not in ("input", "output"):
-            raise ValueError("native execution.tensor_parallel_cut_axis must be input or output")
-        expected.update(tensor_parallel=world, tensor_parallel_cut_axis=axis)
-    _equal(execution, expected, "execution grammar")
-    runtime = _admit(preflight["runtime"], "preflight runtime", RUNTIME_FIELDS,
-                     RUNTIME_OPTIONAL_FIELDS)
-    _executed(runtime["execution"], execution, "native execution")
-    distributed = inputs.get("distributed")
-    if distributed is None:
-        if world != 1:
-            raise ValueError("native TP2 requires an independent distributed block")
-    else:
-        fields = {"world_size", "rank", "init_method", "timeout_seconds"}
-        if not isinstance(distributed, dict) or set(distributed) != fields:
-            raise ValueError("native distributed block has missing or unknown fields")
-        if type(distributed["world_size"]) is not int or distributed["world_size"] != world:
-            raise ValueError("native distributed.world_size differs from execution")
-        if type(distributed["rank"]) is not int or not 0 <= distributed["rank"] < world:
-            raise ValueError("native distributed.rank is outside the declared world")
-        if not isinstance(distributed["init_method"], str) or not distributed["init_method"].startswith("tcp://"):
-            raise ValueError("native distributed.init_method must be an explicit tcp:// rendezvous")
-        if type(distributed["timeout_seconds"]) is not int or distributed["timeout_seconds"] < 1:
-            raise ValueError("native distributed.timeout_seconds must be a positive integer")
-    _executed(runtime.get("distributed"), distributed, "native distributed rank/rendezvous")
-    if world == 2:
-        shape = inputs["shape"]
-        if (not isinstance(shape, list) or len(shape) != 2
-                or any(type(value) is not int or value < 1 for value in shape)):
-            raise ValueError("native TP2 shape must be rank-local positive integer [N,K]")
-        for key in ("source_weight", "rendered_weight"):
-            _equal(inputs[key]["shape"], shape, f"rank-local {key} shape")
-        whole = list(shape)
-        whole[0 if execution["tensor_parallel_cut_axis"] == "output" else 1] *= world
-        _equal(inputs["wire"]["record"]["identity"]["source"]["shape"], whole, "whole wire shape")
-        scheme = preflight["operator"]["scheme"]
-        _equal([scheme["rows"], scheme["columns"]], whole, "whole native scheme shape")
-        _equal(scheme["roles"], [["weight", whole[0]]], "whole native scheme role")
-        for phase in PHASES:
-            item = inputs["phases"][phase]
-            if type(item["m"]) is not int or item["m"] < 1:
-                raise ValueError(f"native {phase}.m must be a positive integer")
-            for key, width in (("input", shape[1]), ("reference_qdq", shape[1]),
-                               ("reference_output", shape[0])):
-                _equal(item[key]["shape"], [item["m"], width], f"{phase} {key} shape")
-    return dict(execution)
-
-
 def freeze_native_panel(inputs, preflight, cost_row, *, cost_sha256):
     """Join independently frozen PWC references to untimed native facts and cost.
 
@@ -449,7 +325,6 @@ def freeze_native_panel(inputs, preflight, cost_row, *, cost_sha256):
     joint = cost_row["joint_operator_identity"]
     operator = preflight["operator"]
     probe = cost_row["probe_identity"]
-    from .native_execution_binding import require_reference_quantizer
     reference_quantizer = require_reference_quantizer(inputs, joint["activation"], probe)
     request = inputs["probe_request"]
     for key in ("n_probes", "seed_base", "token_scope", "temperature", "distribution", "normalization"):
@@ -507,7 +382,7 @@ def consume_native_receipt(path, *, expected_sha256, expected_panel, memory_trac
     _equal(bytes_sha256hex(raw), _sha(expected_sha256, "receipt"), "receipt file")
     receipt = json.loads(raw)
     if receipt.get("schema") == "prismaquant.native_dense_late_binding.v1":
-        from .native_panel_kind import resolve_execution_binding
+        from .native_panel_binding import resolve_execution_binding
         receipt = resolve_execution_binding(receipt, expected_panel)
     if receipt.get("schema") != "tessera.native_dense_operator_receipt.v1" or receipt.get("status") != "timing_admissible":
         raise ValueError("native receipt has no admitted numerical/timing observation")
@@ -523,7 +398,6 @@ def consume_native_receipt(path, *, expected_sha256, expected_panel, memory_trac
     _equal(receipt["runtime_sha256"], joint_identity_sha256(expected_panel["runtime"]), "receipt runtime digest")
     operator = receipt["operator"]
     joint = expected_panel["joint_operator_identity"]
-    from .native_execution_binding import require_reference_quantizer
     require_reference_quantizer(expected_panel, joint["activation"], joint)
     for key in ("source_weight", "rendered_weight"):
         _equal(operator[key], joint[key], f"receipt {key}")

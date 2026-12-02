@@ -19,8 +19,9 @@ work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-$HOME/tmp}}/static-checks-XXXXXX")"
 status=0 jobs=() cores="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)"
 [ "$cores" -gt 1 ] || export GRAPH_IMPACT_CACHE="${GRAPH_IMPACT_CACHE-$work/cache}"
 check() { if [ "$cores" -gt 1 ]; then "$@" & jobs+=($!); else "$@" || status=1; fi; }
-check python tools/ci/test_growth.py "$base"
-check python tools/ci/gate_select.py --base "$base" --head "$(git rev-parse HEAD)" --mode full --output "$work/plan.json" > /dev/null
+head="$(git rev-parse HEAD)"
+check python tools/ci/test_growth.py "$base" "$head"
+check python tools/ci/gate_select.py --base "$base" --head "$head" --mode full --check
 check python tools/ci/graph_impact_pq.py --write base --snapshots "$work"
 check python -c '
 import sys
