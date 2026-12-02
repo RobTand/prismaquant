@@ -2,7 +2,8 @@
 
 Usage: benchmark.py DRIVER OUTPUT.json BINARY   (run from the repository root with PYTHONPATH=.)
 Each case runs in a fresh process, so peak RSS is that case's own. The native case includes the
-bridge: JSON encoding, the subprocess and decoding. CPU time counts the process and its children.
+bridge: JSON encoding, the subprocess and decoding. CPU time counts the process and its children. Peak RSS is the Python process's; the binary's own is
+measured by GNU time in the breakdown.
 """
 import hashlib
 import json
@@ -77,7 +78,7 @@ def case(mode, size, variant):
     rss = lambda who: resource.getrusage(who).ru_maxrss / 1024
     return {"mode": mode, "size": size, "variant": variant, "wall_s_median": statistics.median(walls),
             "wall_s_min": min(walls), "cpu_s_median": statistics.median(cpus),
-            "peak_rss_mib_self": rss(resource.RUSAGE_SELF), "peak_rss_mib_children": rss(resource.RUSAGE_CHILDREN)}
+            "peak_rss_mib": rss(resource.RUSAGE_SELF)}
 
 
 def breakdown(binary):
@@ -100,12 +101,13 @@ def breakdown(binary):
         t.append(time.perf_counter())
         shape_prices_rs._plain(request)
         t.append(time.perf_counter())
-        child = subprocess.run([binary], input=text.encode(), capture_output=True, check=True)
+        child = subprocess.run(["/usr/bin/time", "-f", "%M", binary], input=text.encode(), capture_output=True, check=True)
         t.append(time.perf_counter())
         json.loads(child.stdout)
         t.append(time.perf_counter())
         out[name] = dict(zip(("encode_s", "guard_s", "binary_s", "decode_s"), (b - a for a, b in zip(t, t[1:]))),
-                         request_mib=len(text) / 2 ** 20, response_mib=len(child.stdout) / 2 ** 20)
+                         request_mib=len(text) / 2 ** 20, response_mib=len(child.stdout) / 2 ** 20,
+                         binary_peak_rss_mib=int(child.stderr.split()[-1]) / 1024)
     return out
 
 
