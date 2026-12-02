@@ -3,6 +3,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -41,6 +42,18 @@ def test_wire_range_refuses_a_short_file_without_changes(tmp_path):
     assert str(error.value) == f'short read of {path} at 3: wanted 2 more bytes'
     assert path.read_bytes() == b'abc'
     assert set(tmp_path.rglob('*')) == paths
+
+
+def test_manifest_pick_reaches_the_source_read_plan(tmp_path):
+    from g3_readset import SourceReads
+    q, _, row = fixture(tmp_path)
+    row.update(pick={"local": "wire"}, formats={"wire": {
+        "rendered_sha256": row["a8_rendered_sha256"], "rendered_shape": [2, 4],
+        "wire": row["a8_wire"], "contract": "bf16_unquantized",
+    }})
+    with patch.dict(G.ARMS):
+        G.register_picks({"picks": ["local"], "rows": [row]})
+        assert SourceReads(tmp_path, ["local_w"], {0: [row]}).omitted == {q + ".weight"}
 
 
 def test_omission_uses_requested_arm_plan_and_preserves_unassigned_source(tmp_path):
@@ -295,12 +308,12 @@ def test_d32_does_not_suspend_two_data_digest_comparability(tmp_path, monkeypatc
 @pytest.mark.parametrize("planned_header", [True, False])
 def test_authenticated_reads_use_the_declared_shard_and_borrow_its_descriptor(
         tmp_path, monkeypatch, planned_header):
-    import g3_readset
+    import g3_source_reads
     from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
 
     q, tensors, row = fixture(tmp_path)
     shard = tmp_path / "model.safetensors"
-    reads = g3_readset.SourceReads(tmp_path, ["a8_w"], {0: [row]})
+    reads = g3_source_reads.SourceReads(tmp_path, ["a8_w"], {0: [row]})
     if not planned_header:
         reads.entries.clear()
     omitted = q + ".weight"
@@ -310,8 +323,8 @@ def test_authenticated_reads_use_the_declared_shard_and_borrow_its_descriptor(
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
     def forbid_reopen(*args, **kwargs):
         pytest.fail("authenticated G3 reader reopened the shard path")
-    monkeypatch.setattr(g3_readset, "shard_header", forbid_reopen)
-    monkeypatch.setattr(g3_readset, "safe_open", forbid_reopen)
+    monkeypatch.setattr(g3_source_reads, "shard_header", forbid_reopen)
+    monkeypatch.setattr(g3_source_reads, "safe_open", forbid_reopen)
     with CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256="b" * 64) as owner:
         with reads.open(shard, framework="pt", source_authentication=owner) as reader:
             assert set(reader.keys()) == set(tensors)

@@ -21,6 +21,7 @@ import re
 import struct
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -1213,9 +1214,9 @@ def _pick_manifest(rows, picks):
     return {"schema": "surrogate-diag.g3.unit_manifest.v3", "picks": sorted(picks), "rows": rows}
 
 
-def test_register_picks_materialises_each_rows_identity_and_contract(monkeypatch):
+@patch.dict("g3_arms.ARMS")
+def test_register_picks_materialises_each_rows_identity_and_contract():
     import g3_offline_decoded_kl as R
-    monkeypatch.setattr(R, "ARMS", dict(R.ARMS))
     rows = _v3_rows()
     m = _pick_manifest(rows, {
         "zx": lambda r: "EXL3" if r["kind"] == "routed" else "SOURCE",
@@ -1236,9 +1237,9 @@ def test_register_picks_materialises_each_rows_identity_and_contract(monkeypatch
         R.register_picks(m)                            # names collide on a second registration
 
 
-def test_hook_skip_takes_the_routed_stack_as_one_unit(monkeypatch):
+@patch.dict("g3_arms.ARMS")
+def test_hook_skip_takes_the_routed_stack_as_one_unit():
     import g3_offline_decoded_kl as R
-    monkeypatch.setattr(R, "ARMS", dict(R.ARMS))
     rows = _v3_rows()
     m = _pick_manifest(rows, {
         "t16": lambda r: "TESSERA_BF16_K1_R1024" if r["kind"] == "routed" else "TESSERA_E4M3_K1_R1024",
@@ -1253,9 +1254,9 @@ def test_hook_skip_takes_the_routed_stack_as_one_unit(monkeypatch):
     assert R.hook_skip("a8_routed_only_wa", []) == frozenset({"shared", "dense"})
 
 
-def test_pick_plan_orders_decodes_and_keeps_source_rows(monkeypatch):
+@patch.dict("g3_arms.ARMS")
+def test_pick_plan_orders_decodes_and_keeps_source_rows():
     import g3_offline_decoded_kl as R
-    monkeypatch.setattr(R, "ARMS", dict(R.ARMS))
     rows = _v3_rows()
     E, T = "TESSERA_E4M3_K1_R1024", "TESSERA_BF16_K1_R1024"
     m = _pick_manifest(rows, {
@@ -1318,9 +1319,9 @@ def test_installer_decodes_exl3_rows_with_exl3_torch_and_others_with_the_tessera
         inst.decode_unit("pick_x", row, blob[:-1], "cpu")        # a wire of the wrong length is refused
 
 
-def test_visit_layer_arms_passes_a_picks_per_layer_skip(monkeypatch):
+@patch.dict("g3_arms.ARMS")
+def test_visit_layer_arms_passes_a_picks_per_layer_skip():
     import g3_offline_decoded_kl as R
-    monkeypatch.setattr(R, "ARMS", dict(R.ARMS))
     rows = _v3_rows()
     m = _pick_manifest(rows, {"p": lambda r: "TESSERA_BF16_K1_R1024" if r["kind"] == "routed" else
                               ("SOURCE" if r["role"] == "down_proj" else "TESSERA_E4M3_K1_R1024")})
