@@ -445,8 +445,6 @@ def main(argv=None):
             'result.json': DIRECT_ASCII_SPACED_LAX.encoded(result) + b'\n'}, keys)
         if output := os.environ.get('GITHUB_OUTPUT'):
             with Path(output).open('a') as stream:
-                stream.write('scopes=' + json.dumps(result['scopes'], separators=(',', ':')) + '\n')
-                stream.write('all_scopes=' + str(result['all_scopes']).lower() + '\n')
                 stream.write('scopes_ready=true\n')
         if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
             with Path(summary).open('a') as stream:
