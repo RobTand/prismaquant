@@ -15824,6 +15824,29 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_pact_v2_binder_lib",
+    srcs = [
+        "test_pact_v2_binder.py",
+    ],
+    data = [
+        "fixtures/pact_gb10_f5qTz87xcBy.zip",
+        "test_pact_v2_binder.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/commingling_receipt",
+        "//:prismaquant/digests",
+        "//:prismaquant/fused_tuple_pruner",
+        "//:prismaquant/joint_projection_contract",
+        "//:prismaquant/pact_exact_v2",
+        "//:prismaquant/pact_quality_resolver",
+        "//:prismaquant/pact_v2_binder",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_mtp_projection_initial_publication_audit",
     path = "tests/test_mtp_projection_initial_publication_audit.py",
@@ -20416,6 +20439,7 @@ pq_py_test(
         "//:prismaquant/pact_frontier_profile.py",
         "//:prismaquant/pact_hull.py",
         "//:prismaquant/pact_quality_resolver.py",
+        "//:prismaquant/pact_v2_binder.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
@@ -29406,6 +29430,7 @@ pq_py_test(
         "//:prismaquant/pact_frontier_profile.py",
         "//:prismaquant/pact_hull.py",
         "//:prismaquant/pact_quality_resolver.py",
+        "//:prismaquant/pact_v2_binder.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
@@ -32031,6 +32056,21 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_pact_v2_binder",
+    path = "tests/test_pact_v2_binder.py",
+    library = ":test_pact_v2_binder_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_strict_json_tools_1605",
     path = "tests/test_strict_json_tools_1605.py",
     library = ":test_strict_json_tools_1605_lib",
@@ -34431,6 +34471,7 @@ pq_py_test(
         "//:prismaquant/pact_frontier_profile.py",
         "//:prismaquant/pact_hull.py",
         "//:prismaquant/pact_quality_resolver.py",
+        "//:prismaquant/pact_v2_binder.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
@@ -41784,6 +41825,7 @@ pq_py_test(
         "//:prismaquant/pact_frontier_profile.py",
         "//:prismaquant/pact_hull.py",
         "//:prismaquant/pact_quality_resolver.py",
+        "//:prismaquant/pact_v2_binder.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
