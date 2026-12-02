@@ -4,18 +4,18 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from math import fsum, isfinite
 from types import MappingProxyType
-from typing import Any, Literal, Protocol
+from typing import Any
 
 from .digests import canonical_json_sha256
 from .joint_aura_rows import JOINT_CURRENCY, PER_SEQUENCE, validate_joint_aura_entry
-from .tessera_formats import parse_tessera_format_name, tessera_serving_route
-from .tessera_rate_surface import SecondMomentRateSurface, leave_one_anchor_out
+from .pact_quality_types import (
+    QualityGap, QualityPrice, QualityResolver, _VALIDATED_MEASUREMENT, is_measured_witness,
+)
 
 _MODEL = "prismaquant.pact.second_moment.v1"
-_VALIDATED_MEASUREMENT = object()
 
 
 def _quality_digest(value):
@@ -47,6 +47,8 @@ class QualityScopeKey:
     def from_validated_row(cls, row, *, family=None, served_structure=None, served_recipe=None,
                            layout=None, activation_contract=None):
         """Bind the measured cell and its probe coordinates to the admitted recipe."""
+        from .tessera_formats import parse_tessera_format_name, tessera_serving_route
+
         for name, value in (("family", family), ("served_structure", served_structure), ("layout", layout)):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"missing_{name}")
@@ -83,46 +85,9 @@ class QualityScopeKey:
                    row["probe_identity_sha256"], ids, attribution)
 
 
-@dataclass(frozen=True, slots=True)
-class QualityGap:
-    unit: str
-    target: str
-    coordinate: str
-    reason: str
-    scope_digest: str
-    proposed_anchor: str | None = None
-    diagnostics: Mapping[str, Any] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class QualityPrice:
-    source: Literal["measured", "second_moment"]
-    row: Mapping[str, Any]
-    scope: QualityScopeKey
-    anchor_refs: tuple[str, ...]
-    loo_ref: str | None
-    moments: Mapping[str, float] | None = None
-    diagnostics: Mapping[str, Any] | None = None
-    _validated_token: object = field(default=None, init=False, repr=False, compare=False)
-
-    @property
-    def max_abs_log2_error(self) -> float | None:
-        """Largest absolute log2 error on held-out anchors in this fit's scope."""
-        loo = (self.diagnostics or {}).get("loo")
-        return None if loo is None else loo["max_abs_log2_error"]
-
-
-class QualityResolver(Protocol):
-    def names(self, unit: str, scope: QualityScopeKey) -> tuple[str, ...]: ...
-    def resolve(self, unit: str, fmt: str, scope: QualityScopeKey) -> QualityPrice | QualityGap: ...
-
-
-def is_measured_witness(price: QualityPrice | QualityGap) -> bool:
-    return (isinstance(price, QualityPrice) and price.source == "measured"
-            and price._validated_token is _VALIDATED_MEASUREMENT)
-
-
 def _fit_scoped_surface(scope, rates, rows):
+    from .tessera_rate_surface import SecondMomentRateSurface
+
     if len(rates) < 2:
         raise ValueError("insufficient_anchors")
     activation = None
@@ -159,6 +124,12 @@ class ScopedSecondMomentResolver:
     It applies only to predictions. Each prediction names its bracket and the full scoped fit.
     """
 
+    scope_from_row = staticmethod(QualityScopeKey.from_validated_row)
+
+    @property
+    def ucb_z(self) -> float:
+        return self._ucb_z
+
     def __init__(self, scope: QualityScopeKey, validated_rows: Mapping[int, Mapping[str, Any]], *,
                  anchor_contexts: Mapping[int, Mapping[str, Any]], admitted_rungs: Iterable[int],
                  ucb_z: float = 0.0, max_loo_abs_log2_error: float | None = None):
@@ -184,7 +155,7 @@ class ScopedSecondMomentResolver:
             try:
                 if q not in anchor_contexts:
                     raise ValueError("missing_anchor_context")
-                actual = QualityScopeKey.from_validated_row(row, **anchor_contexts[q])
+                actual = self.scope_from_row(row, **anchor_contexts[q])
                 if actual.sequence_attribution != scope.sequence_attribution:
                     raise ValueError("sequence_attribution_mismatch")
                 if actual.probe_ids != scope.probe_ids or actual.probe_identity != scope.probe_identity:
@@ -215,6 +186,8 @@ class ScopedSecondMomentResolver:
             self._measured[q] = price
 
     def _prepare_loo(self, refs, observed, ceiling):
+        from .tessera_rate_surface import leave_one_anchor_out
+
         report = leave_one_anchor_out(self._surface, observed_dloss=observed)
         if not report["interior_anchors"]:
             self._loo_error = "loo_requires_interior_anchor"
@@ -234,10 +207,13 @@ class ScopedSecondMomentResolver:
     def _gap(self, fmt, reason, **evidence):
         return QualityGap(self._scope.unit, fmt, "quality", reason, self._scope_digest, **evidence)
 
-    def names(self, unit: str, scope: QualityScopeKey) -> tuple[str, ...]:
-        return tuple(self._menu) if unit == scope.unit and scope == self._scope else ()
+    def names(self, unit: str, scope: QualityScopeKey | None = None) -> tuple[str, ...]:
+        return tuple(self._menu) if unit == self._scope.unit and scope in (None, self._scope) else ()
 
-    def resolve(self, unit: str, fmt: str, scope: QualityScopeKey) -> QualityPrice | QualityGap:
+    def resolve(self, unit: str, fmt: str, scope: QualityScopeKey | None = None) -> QualityPrice | QualityGap:
+        from .tessera_formats import tessera_serving_route
+
+        scope = self._scope if scope is None else scope
         if scope != self._scope or unit != scope.unit:
             return QualityGap(unit, fmt, "quality", "scope_mismatch", scope.digest)
         if fmt not in self._menu:

@@ -25098,6 +25098,22 @@ scope. `max_loo_abs_log2_error` sets an optional inclusive ceiling for
 predictions. Measured anchors retain their published loss and standard error
 when the fit fails or exceeds that ceiling.
 
+The caller passes `ScopedSecondMomentResolver` to `tessera_lane.prepare_quality_resolver`.
+The lane binds each fit to the member's served recipe, layout, estimator and
+probe identity. Its menu intersects the requested formats with each member's
+serving, shard and rung admission. Candidate
+construction, the LOO filter and both group aggregators accept this same
+optional view. With a resolver, the LOO filter requires a validated measurement
+in the same scope. The allocator requires the resolver and pricing policy to
+use the same `ucb_z`. Packed groups need signed probe evidence from every
+member to price uncertainty. The raw Joint AURA table contains only measurements.
+
+The fused group uses the served wire to check shared fields when it has a
+structure. A shared rate or absent licence restricts its options to uniform
+names. Under a per-member licence, the resolver path composes loss and bytes
+with the bounded factorized tuple pruner. A runtime or paired comparison
+retains assignment identity until the whole-tuple price is available.
+
 - **Why a hull loses no pick.** Every PACT selection rule maximises an affine
   function of (time, Δloss): argmin Δloss, argmin time, and
   `select_development_point`'s chord distance in coordinates normalised by the
@@ -26614,15 +26630,14 @@ inside one run. Four consequences, all of them enforced rather than described:
   now runs per **coherence class**, keyed by the shared fields a rung decides
   (`family`, `grid`, `body`, `plane`), so only rungs that agree on all of them
   are summed, and one family may now span more than one class.
-* a `shared` field the fold cannot evaluate is a **refusal**, not a skip: the
-  vocabulary is closed by `tessera_formats.FUSED_MODULE_RUNG_FIELDS` (a rung
-  decides it) and `FUSED_MODULE_SHAPE_FIELDS` (it is fixed before the allocator
-  chooses anything), and a `shared` field in neither raises. `columns` is the
-  one shared shape field that a *profile* could violate, so it is checked where
-  it can differ -- on the group the profile built, in
-  `aggregate_fused_siblings` -- and a group whose members read different input
-  widths declines the fold with the widths named in its receipt rather than
-  failing the run.
+* The allocator refuses a licence that marks an unknown field as shared.
+  `FUSED_MODULE_RUNG_FIELDS`, `FUSED_MODULE_SHAPE_FIELDS` and the rate field
+  define the fields it can check. Whenever a licence exists,
+  `aggregate_fused_siblings` compares `structure`, `columns` and `rows` for
+  each field the licence marks as shared. A mismatch disables mixed-rate tuples.
+  On the served path, a missing shared value also disables these tuples.
+  In either case the served group drops its uniform Tessera names and
+  allocation fails unless a priced stock format remains common to all members.
 * the block is inside `contract_answer`, so a Tessera commit that re-tightens
   it re-stales the pin with a field-level diff instead of silently changing
   what this producer may allocate.
@@ -27455,13 +27470,14 @@ Interpolated rows enter the `cost_entry_is_band_interpolated` branch and use
 their own output-space fit. Their interpolated-rung guard is wired as
 `drop_census_interpolated_within_loo` (the CB-ladder guard remains uncalled);
 `build_candidates` runs it immediately before `reduce_continuous_menu`, on
-every unit, deferred group members included. The guard drops an interpolated
-candidate if a measured candidate on the same unit uses no more bytes and
+every unit, deferred group members included. Without a resolver, any candidate
+whose cost row lacks the band-interpolated stamp can serve as a witness.
+The guard drops an interpolated candidate if its witness uses no more bytes and
 satisfies
 `|log2(dloss_other / dloss_cand)| <= leave_one_anchor_out[unit][family].max_abs_log2_error`.
 The band uses the measured error, which can be narrower than `--loo-gate`.
-Each member of a fused or packed group must have the same measured replacement
-format because group aggregation intersects member menus by name.
+Each member of a fused or packed group must have the same witness format
+because group aggregation intersects member menus by name.
 With `preserve_runtime_frontier=True` (measured-runtime / PACT runs only;
 baseline-only runs defer `reduce_continuous_menu` via `defer_menu_reduction`
 and still run this guard), the guard keeps every candidate for whole-operator
