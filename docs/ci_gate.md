@@ -49,7 +49,7 @@ commit, and `uv pip install -c .github/ci-constraints.txt -e '.[test]'`
 preserve the existing CPU installation. The retired execution system's client is
 no longer a dependency: no dependency group installs it and tests that drove it were
 ported to the native stack or deleted.
-Native libraries get one thread each. Pytest workers are bounded by inherited
+Native libraries get one thread each. CPU shards set `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` with explicit `-p` plugins and `PRISMAQUANT_DISABLE_RTN_COMPILE=1`. Pytest workers are bounded by inherited
 CPU affinity and two GiB per worker after reserving one GiB for the runner. Work
 stealing shares long files across those workers, as in the post-merge suite.
 Ordinary files belong to one hosted shard. A file above the per-shard target, total estimated time divided by shard count, splits by collected

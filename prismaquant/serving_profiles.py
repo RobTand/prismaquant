@@ -11,10 +11,10 @@ import json
 import re
 from dataclasses import dataclass, field
 from importlib import import_module
-from .model_profiles.structure import _optional_str
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Collection, Mapping
 
+from .contract_checks import _optional_str
 from .digests import DIRECT_ASCII_LAX
 
 if TYPE_CHECKING:

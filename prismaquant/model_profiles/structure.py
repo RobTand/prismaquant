@@ -17,6 +17,8 @@ from typing import Any
 
 import torch.nn as nn
 
+from ..contract_checks import _optional_str
+
 
 SCHEMA = "prismaquant.model_structure.v1"
 
@@ -968,12 +970,6 @@ def _rules(payload: object) -> tuple[NameRewriteRule, ...]:
     if not isinstance(payload, list):
         raise ValueError("name rewrite rules must be a list")
     return tuple(NameRewriteRule.from_dict(entry) for entry in payload)
-
-
-def _optional_str(value: object) -> str | None:
-    if value is None:
-        return None
-    return str(value)
 
 
 def _optional_str_tuple(value: object) -> tuple[str, ...] | None:
