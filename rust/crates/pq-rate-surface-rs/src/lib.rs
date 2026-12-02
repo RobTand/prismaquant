@@ -528,7 +528,7 @@ mod tests {
         assert_eq!(fsum(&[1e100, 1.0, -1e100]), Ok(1.0));
         assert_eq!(fsum(&[0.1; 10]), Ok(1.0));
         assert_eq!(fsum(&[]), Ok(0.0));
-        assert_eq!(fsum(&[1e308, 1e308, -1e308]).is_err(), true);
+        assert!(fsum(&[1e308, 1e308, -1e308]).is_err());
         assert!(fsum(&[f64::NAN]).is_err());
     }
 
