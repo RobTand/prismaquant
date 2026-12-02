@@ -25084,6 +25084,20 @@ PACT's time input. It sits beside the unit-keyed v2 table and does not extend it
 
 CPU gates: `tests/test_shape_runtime_prices.py`.
 
+As of: 2026-12-02, opt-in native shape-price core, PQ #5645.
+Source: `rust/crates/pq-shape-prices-rs`, `prismaquant/shape_prices_rs.py` and
+`prismaquant/shape_runtime_prices.py`. The crate is a standalone binary with its own
+`[workspace]` and `Cargo.lock`. It validates a table's rows and pools, answers exact and
+pooled lookups, and derives served-operator shapes. It reads strict JSON and refuses NaN,
+infinity, booleans and floats as integers, repeated keys, strings that Python's `strip()`
+would change, and malformed shapes. Set `PQ_SHAPE_PRICES_RS` to the binary and
+`PQ_SHAPE_PRICES_RS_SHA256` to its digest to select it; unset, the Python reference runs.
+A native decline runs the reference, which raises the exact error. A binary that exits
+nonzero or misses its pin is an error. `lookup_many` and the batched walk in
+`build_shape_runtime_resources` are new; every public name is unchanged. The measured
+native path is slower than the reference (JSON and process cost), so no gate or default
+selects it. See the [parity and benchmark report](measurements/2026-12-02-pq-shape-prices-rs-benchmark.md).
+
 **PACT hull (2026-09-28, PQ #1584).** `prismaquant/pact_hull.py` generates
 PACT's candidates, and `prefill_frontier` drives it when the allocator argv
 names `--pact-shape-table`. The output is a `prismaquant.pact_frontier.v1`
