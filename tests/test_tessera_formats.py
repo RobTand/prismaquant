@@ -6,6 +6,7 @@ rungs, recipes and shapes. They do not measure quality or serving at every
 offered rung.
 """
 from fractions import Fraction
+from functools import cache
 
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 
@@ -45,6 +46,21 @@ from tessera.manifest import BodyKind
 #: Big enough that the per-unit terms are small, and a multiple of the
 #: 256-column superblock so every rung is realisable over it.
 REFERENCE_SHAPE = (4096, 4096)
+
+
+@pytest.fixture(scope="module")
+def scalar_grids():
+    """Lloyd-Max scalar grids contain only immutable data."""
+    from prismaquant import tessera_formats as tfm
+
+    return cache(tfm.lloyd_max_grid)
+
+
+@pytest.fixture(autouse=True)
+def reuse_scalar_grids(monkeypatch, scalar_grids):
+    from prismaquant import tessera_formats as tfm
+
+    monkeypatch.setattr(tfm, "lloyd_max_grid", scalar_grids)
 
 
 def _render_seam_weight(name, recipe=None):
@@ -653,8 +669,6 @@ def test_the_bpp_formula_agrees_with_tesseras_exact_byte_accountant():
     one family where the old formula and the accountant disagreed outright
     (K2 R896 -- 4.0 against 2.25).  Both arities are checked now.
     """
-    from tessera.calculator import terminal_rate
-
     checked = 0
     for spec in enumerate_grid_space():
         rungs = _coset_rungs(spec)
@@ -987,10 +1001,6 @@ def _rungs_under(spec, wire):
     combination that stops being expressible shrinks the sweep visibly instead
     of being swallowed.
     """
-    from prismaquant.tessera_formats import (
-        BodyKind, Q256_UNIT, family_q256_bounds,
-    )
-
     lo, hi = family_q256_bounds(spec, wire)
     if BodyKind(wire.body) is BodyKind.WINDOW:
         hi = min(hi, wire.window_bits * Q256_UNIT // spec.arity)
@@ -1000,9 +1010,6 @@ def _rungs_under(spec, wire):
 
 def _families_and_wires(grammar):
     """Every menu family crossed with the grammar wires and its own wires."""
-    from prismaquant.tessera_formats import (
-        realisable_rungs, scale_plane_name, tessera_wire_recipe,
-    )
     from prismaquant.tessera_menu import menu_families
 
     families = list(menu_families())
@@ -1034,8 +1041,6 @@ CROSS_CHECK_SHAPES = ((2048, 4096), (96, 768))
 
 
 def _recipes_under_test():
-    from prismaquant.tessera_formats import recipe_from_wire_names, tessera_wire_recipe
-
     return [
         ("the exporter's default", tessera_wire_recipe("TESSERA_E2M1_K2")),
         ("span 1 / s6b (minor 0)", recipe_from_wire_names(1, "s6b")),
@@ -1067,16 +1072,8 @@ def test_the_closed_form_prices_every_recipe_the_calculator_prices(shape):
     also why ``with_forest=True`` is passed here: the calculator's default is
     the position domain its published figures were derived in.
     """
-    from fractions import Fraction
-
-    from tessera.calculator import terminal_rate
-
-    from prismaquant.tessera_formats import (
-        family_q256_bounds, family_rate_cap, scale_plane_name,
-    )
-
     rows, columns = shape
-    families, reps = _families_and_wires(_recipes_under_test())
+    _, reps = _families_and_wires(_recipes_under_test())
     checked = 0
     for spec, label, wire in reps:
         plane = scale_plane_name(wire.scale_plane)
@@ -1628,8 +1625,6 @@ def test_every_rung_keyed_memo_survives_one_pass_over_its_key_space():
     0 hits against 6916 misses *per pass* on the serialisable memo at
     ``maxsize=4096``, and 0 cross-rung hits on ``_recipe_for`` at 512.
     """
-    from prismaquant.tessera_formats import enumerate_grid_space
-
     families = list(enumerate_grid_space())
     rungs = len(_grid_space_rung_names())
     floors = {
@@ -1662,28 +1657,26 @@ def test_a_second_pass_over_the_whole_key_space_recomputes_nothing():
 
     tr.clear_serialisable_cache()
     tfm.clear_recipe_cache()
-    for name in names:
-        tr.tessera_rung_is_serialisable(name)
-    cold = tr.tessera_rung_is_serialisable.cache_info()
+    passes = []
+    for _ in range(2):
+        for name in names:
+            tr.tessera_rung_is_serialisable(name)
+        passes.append(tr.tessera_rung_is_serialisable.cache_info())
+    cold, warm = passes
     assert cold.hits == 0 and cold.misses == len(names)
-    for name in names:
-        tr.tessera_rung_is_serialisable(name)
-    warm = tr.tessera_rung_is_serialisable.cache_info()
     assert warm.misses == cold.misses, (
         "a repeat pass re-answered rungs the memo had already answered")
     assert warm.hits == len(names)
 
     tfm.clear_recipe_cache()
-    for spec in enumerate_grid_space():
-        tessera_wire_recipe(spec)                   # the rung=None entry
-        for rung in realisable_rungs(spec):
-            tessera_wire_recipe(spec, rung)
-    cold = tfm._recipe_for.cache_info()
-    for spec in enumerate_grid_space():
-        tessera_wire_recipe(spec)
-        for rung in realisable_rungs(spec):
-            tessera_wire_recipe(spec, rung)
-    warm = tfm._recipe_for.cache_info()
+    passes = []
+    for _ in range(2):
+        for spec in enumerate_grid_space():
+            tessera_wire_recipe(spec)  # The rung=None entry.
+            for rung in realisable_rungs(spec):
+                tessera_wire_recipe(spec, rung)
+        passes.append(tfm._recipe_for.cache_info())
+    cold, warm = passes
     assert warm.misses == cold.misses
     assert warm.currsize == cold.currsize
     # ``>=`` and not ``==``: ``realisable_rungs`` asks the family's own
@@ -1909,30 +1902,18 @@ def test_a_second_pass_over_the_family_space_recomputes_nothing():
 
     families = _buildable_families()
 
-    tfm._build_grid.cache_clear()
-    tfm.tessera_family.cache_clear()
-    tr.family_grid_is_serialisable.cache_clear()
-    for spec in families:
-        tfm.tessera_family(spec.base, spec.arity)
-        tfm._build_grid(spec.base, spec.base_size, spec.arity)
-        tr.family_grid_is_serialisable(spec)
-    cold = {
-        "tessera_family": tfm.tessera_family.cache_info(),
-        "_build_grid": tfm._build_grid.cache_info(),
-        "family_grid_is_serialisable":
-            tr.family_grid_is_serialisable.cache_info(),
-    }
+    memos = (tfm.tessera_family, tfm._build_grid, tr.family_grid_is_serialisable)
+    for memo in memos:
+        memo.cache_clear()
+    passes = []
+    for _ in range(2):
+        for spec in families:
+            tfm.tessera_family(spec.base, spec.arity)
+            tfm._build_grid(spec.base, spec.base_size, spec.arity)
+            tr.family_grid_is_serialisable(spec)
+        passes.append({memo.__name__: memo.cache_info() for memo in memos})
+    cold, warm = passes
     assert all(info.misses == len(families) for info in cold.values())
-    for spec in families:
-        tfm.tessera_family(spec.base, spec.arity)
-        tfm._build_grid(spec.base, spec.base_size, spec.arity)
-        tr.family_grid_is_serialisable(spec)
-    warm = {
-        "tessera_family": tfm.tessera_family.cache_info(),
-        "_build_grid": tfm._build_grid.cache_info(),
-        "family_grid_is_serialisable":
-            tr.family_grid_is_serialisable.cache_info(),
-    }
     for name in cold:
         assert warm[name].misses == cold[name].misses, (
             f"{name}: a repeat pass re-answered families it had answered")
