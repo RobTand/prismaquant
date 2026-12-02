@@ -2,9 +2,8 @@
 from __future__ import annotations
 
 import argparse
-import json
-import math
 from pathlib import Path
+from .quality_replay import finite_number, read_binding, verify_g3_result, verify_task_result
 from .schemas import strict_json_loads
 from .digests import DIRECT_UTF8_INDENT2_STRICT, bytes_sha256hex
 
@@ -12,12 +11,6 @@ from .digests import DIRECT_UTF8_INDENT2_STRICT, bytes_sha256hex
 SCHEMA = "prismaquant.quality_stage/1"
 STAGES = {"g3_v2": ("prismaquant.g3_v2/1", "offline_decoded_kl"),
           "task_suite": ("prismaquant.task_suite/1", "task_metrics")}
-
-
-def finite_number(value, name):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{name} must be a finite number")
-    return float(value)
 
 
 def evaluate_criteria(metrics, criteria):
@@ -85,10 +78,8 @@ def verify_result(result, config, *, config_sha256):
             current = NOT_COMPUTED if dev_mode_enabled() else g3_candidate_binding(config)
             seal_check("G3 candidate provenance", result["identity"].get("candidate_inputs"), current,
                 where="quality replay", refusal=lambda: ValueError("G3 candidate provenance differs"))
-            from .g3_v2 import verify_g3_result
             verify_g3_result(result, config)
-        if stage == "task_suite":
-            from .task_suite import verify_task_result
+        elif stage == "task_suite":
             verify_task_result(result, config)
     if dev_mode_enabled():
         result.update(dev_stamp(timestamped=False))
@@ -107,13 +98,6 @@ def g3_candidate_binding(config):
             "production_cache": candidate.get("production_cache"),
             "assignments_sha256": canonical_json_sha256(candidate["assignments"], where="G3 current assignments"),
             "rendered_wires": [row["render"]["wire"] for row in candidate["assignments"] if row.get("render")]}
-
-def read_binding(binding, label):
-    from .stage_inputs import read_bound
-    if not isinstance(binding, dict) or not {"path", "sha256"} <= binding.keys():
-        raise ValueError(f"{label} requires path and sha256")
-    return read_bound(binding, label)
-
 
 def artifact(path):
     from .digests import file_sha256hex

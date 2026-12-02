@@ -14,17 +14,11 @@ import torch
 
 from .digests import bytes_sha256hex, file_sha256hex
 from .g3_numerics import token_kl
-from .quality_stage import SCHEMA, artifact, cli, finite_number, g3_candidate_binding, read_binding
-
-
-def _g3_json(binding, label):
-    return json.loads(read_binding(binding, label))
-
-
-def _g3_positive(value, label):
-    if type(value) is not int or value <= 0:
-        raise ValueError(f"{label} must be a positive integer")
-    return value
+from .quality_replay import (
+    _g3_fidelity, _g3_json, _g3_positive, g3_inputs,
+    finite_number, read_binding, verify_g3_result,
+)
+from .quality_stage import SCHEMA, artifact, cli, g3_candidate_binding
 
 
 def _array(row, shape, *, verify):
@@ -46,79 +40,10 @@ def _array(row, shape, *, verify):
     return array
 
 
-def _g3_protocol(config):
-    protocol = _g3_json(config["protocol"], "G3 protocol")
-    if protocol.get("schema") != "prismaquant.g3_protocol/2":
-        raise ValueError("unsupported G3 protocol schema")
-    for name in ("context_length", "window_count", "vocab_size", "tensor_parallel_size", "tile_rows"):
-        _g3_positive(protocol[name], name)
-    length, count, vocab = (protocol[name] for name in ("context_length", "window_count", "vocab_size"))
-    if length < 2 or vocab < 2:
-        raise ValueError("G3 needs causal positions and more than one vocabulary column")
-    return protocol
-
-
-def _g3_panel_inputs(config, protocol):
-    length, count, vocab = (protocol[name] for name in ("context_length", "window_count", "vocab_size"))
-    from tokenizers import Tokenizer
-    tokenizer = Tokenizer.from_str(read_binding(config["tokenizer"], "G3 tokenizer").decode("utf-8"))
-    prefixes = protocol["prefix_tokens"]
-    if not isinstance(prefixes, list) or not all(isinstance(x, str) for x in prefixes):
-        raise ValueError("prefix_tokens must be an explicit token list")
-    actual = [tokenizer.token_to_id(name) for name in prefixes]
-    if actual != protocol["prefix_ids"] or any(type(value) is not int for value in actual):
-        raise ValueError("actual tokenizer prefix IDs differ from the protocol")
-    panel = _g3_json(config["panel"], "G3 panel")
-    for name, expected in (("context_length", length), ("window_count", count), ("vocab_size", vocab)):
-        if name in panel and panel[name] != expected:
-            raise ValueError(f"panel {name} differs from protocol")
-    windows = panel["windows"]
-    names = [row["window_id"] for row in windows]
-    if len(names) != count or len(set(names)) != count:
-        raise ValueError("G3 window population is incomplete or duplicate")
-    inputs = []
-    for row in windows:
-        raw = read_binding({"path": row["tokens_path"], "sha256": row["tokens_sha256"]}, "G3 tokens")
-        tokens = np.load(io.BytesIO(raw), allow_pickle=False)
-        if tokens.dtype != np.dtype("int32") or tokens.shape != (length,) or np.any(tokens < 0) or np.any(tokens >= vocab):
-            raise ValueError("panel token geometry, dtype or vocabulary differs")
-        inputs.append(torch.tensor([actual + tokens.tolist()], dtype=torch.int64))
-    if "causal_mask_array" in panel:
-        raw = read_binding({"path": panel["causal_mask_array"], "sha256": panel["causal_mask_sha256"]}, "G3 causal mask")
-        mask = np.load(io.BytesIO(raw), allow_pickle=False)
-        if mask.dtype != np.uint8 or mask.shape != (length,) or not np.all(mask == 1):
-            raise ValueError("G3 requires unpadded causal inputs")
-    return inputs, names, actual
-
-
-def _g3_teacher(config, names, actual):
-    teacher = _g3_json(config["teacher"], "G3 emitted teacher")
-    for name in ("panel", "tokenizer"):
-        if teacher.get(name, {}).get("sha256") != config[name]["sha256"]:
-            raise ValueError(f"teacher {name} pairing differs from the current inputs")
-    if teacher["windows"] != names or teacher["prefix"]["ids"] != actual:
-        raise ValueError("teacher/panel prefix and window pairing differs")
-    if [row["window_id"] for row in teacher["arrays"]] != names:
-        raise ValueError("teacher array order differs from paired windows")
-    return teacher
-
-
-def _g3_fidelity(protocol):
-    from tools.gold_measurement_fidelity import tr3_kl_fidelity
-    fidelity = tr3_kl_fidelity(vocab_size=protocol["vocab_size"], n_windows=protocol["window_count"],
-                             seqlen=protocol["context_length"])
-    fidelity.update(instrument="prismaquant.g3_v2", execution="offline_decoded_forward",
-        prefix_ids=protocol["prefix_ids"], scored_slice=[len(protocol["prefix_ids"]),
-        protocol["context_length"]+len(protocol["prefix_ids"])-1])
-    return fidelity
-
-
 def prepare_g3(config, *, verify=False, check_device=True):
     """Read the declared population, actual prefix IDs and paired teacher."""
-    protocol = _g3_protocol(config)
-    length, count, vocab = (protocol[name] for name in ("context_length", "window_count", "vocab_size"))
-    inputs, names, actual = _g3_panel_inputs(config, protocol)
-    teacher = _g3_teacher(config, names, actual)
+    protocol, teacher, inputs, names = g3_inputs(config)
+    length, vocab = protocol["context_length"], protocol["vocab_size"]
     for row in teacher["arrays"]:
         _array(row, (length-1, vocab), verify=verify)
     device = torch.device(config["device"])
@@ -361,53 +286,6 @@ def measure_g3(config, output):
             "window_ids": names, "windows": len(rows), "positions": int(values.size), "per_window": details,
             "measurement_fidelity": _g3_fidelity(protocol)}, "artifacts": [artifact(array_path), artifact(agreement_path)],
         "limitations": ["Offline decoded KL is not served KL.", "CPU execution does not qualify GLM or native kernels."]}
-
-
-def verify_g3_result(result, config):
-    """Replay owned arrays and mathematical inputs without model inference."""
-    from .g3_numerics import g3_summary
-    from .stage_inputs import read_bound
-    protocol = _g3_protocol(config)
-    inputs, names, actual = _g3_panel_inputs(config, protocol)
-    teacher = _g3_teacher(config, names, actual)
-    artifacts = result["artifacts"]
-    if len(artifacts) != 2:
-        raise ValueError("G3 result requires owned KL and agreement arrays")
-    arrays = [np.load(io.BytesIO(read_bound(binding, "G3 owned result array")), allow_pickle=False)
-              for binding in artifacts]
-    shape = (protocol["window_count"], protocol["context_length"] - 1)
-    if any(not isinstance(array, np.ndarray) or array.shape != shape for array in arrays):
-        raise ValueError("G3 owned array population or geometry differs")
-    values, agreements = arrays
-    if values.dtype != np.float64 or agreements.dtype != np.bool_:
-        raise ValueError("G3 owned array dtype differs")
-    population = result["population"]
-    device = torch.device(population["device"])
-    if device.type not in ("cpu", "cuda") or (device.type == "cuda" and not torch.cuda.is_available()):
-        raise ValueError("G3 recorded numerical device is unavailable")
-    metrics, _, _, means, top1_means = g3_summary(torch.from_numpy(values).to(device),
-                                                 torch.from_numpy(agreements).to(device))
-    if result["measurement"]["metrics"] != metrics:
-        raise ValueError("G3 metrics differ from the owned arrays")
-    expected = {"window_ids": names, "windows": len(values), "positions": int(values.size),
-                "measurement_fidelity": _g3_fidelity(protocol)}
-    if any(type(population.get(name)) is not type(value) or population.get(name) != value
-           for name, value in expected.items()):
-        raise ValueError("G3 recorded population differs from owned data")
-    windows = population.get("per_window")
-    if not isinstance(windows, list) or len(windows) != len(values):
-        raise ValueError("G3 recorded per-window population differs")
-    for index, (row, mean, top1) in enumerate(zip(windows, means, top1_means, strict=True)):
-        if row.get("window_id") != names[index] or row.get("mean_kl") != mean or row.get("top1_agreement") != top1:
-            raise ValueError("G3 window summaries differ from owned data")
-        tokens = bytes_sha256hex(memoryview(inputs[index][0].numpy()).cast("B"))
-        if row.get("input_tokens_sha256") != tokens:
-            raise ValueError("G3 window token population differs from the measurement")
-        current = teacher["arrays"][index]
-        if row.get("teacher_file_sha256") != current["file_sha256"]:
-            raise ValueError("G3 paired teacher array differs from the measurement")
-        if current.get("array_sha256") and row.get("teacher_array_sha256") != current["array_sha256"]:
-            raise ValueError("G3 paired teacher numeric data differs")
 
 
 def _compare_g3(paths):
