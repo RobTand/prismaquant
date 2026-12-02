@@ -4,7 +4,12 @@
 //! `status: "decline"` is not a verdict: the Python reference decides.
 #![cfg_attr(
     not(test),
-    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
 )]
 mod bootstrap;
 mod measure;
@@ -40,7 +45,8 @@ fn check_schema(schema: &str) -> Result<(), String> {
 }
 
 fn bootstrap(input: &[u8]) -> Result<Value, String> {
-    let req: bootstrap::Request = serde_json::from_slice(input).map_err(|e| format!("bad request: {e}"))?;
+    let req: bootstrap::Request =
+        serde_json::from_slice(input).map_err(|e| format!("bad request: {e}"))?;
     check_schema(&req.schema)?;
     Ok(match bootstrap::run(&req) {
         Ok(values) => json!({"schema": RESULT, "status": "ok", "values": values}),
@@ -49,7 +55,8 @@ fn bootstrap(input: &[u8]) -> Result<Value, String> {
 }
 
 fn measurements(input: &[u8]) -> Result<Value, String> {
-    let req: Measurements = serde_json::from_slice(input).map_err(|e| format!("bad request: {e}"))?;
+    let req: Measurements =
+        serde_json::from_slice(input).map_err(|e| format!("bad request: {e}"))?;
     check_schema(&req.schema)?;
     let medians: Vec<Option<f64>> = req
         .items
@@ -64,7 +71,9 @@ fn measurements(input: &[u8]) -> Result<Value, String> {
 
 fn run() -> Result<(), String> {
     let mut input = Vec::new();
-    std::io::stdin().read_to_end(&mut input).map_err(|e| e.to_string())?;
+    std::io::stdin()
+        .read_to_end(&mut input)
+        .map_err(|e| e.to_string())?;
     let Op { op } = serde_json::from_slice(&input).map_err(|e| format!("bad request: {e}"))?;
     let reply = match op.as_str() {
         "bootstrap" => bootstrap(&input)?,

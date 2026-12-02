@@ -46,7 +46,11 @@ impl PySum {
             return;
         };
         let t = f + x;
-        self.comp += if f.abs() >= x.abs() { (f - t) + x } else { (x - t) + f };
+        self.comp += if f.abs() >= x.abs() {
+            (f - t) + x
+        } else {
+            (x - t) + f
+        };
         self.total = Some(t);
     }
 
@@ -62,7 +66,10 @@ impl PySum {
 
 /// The three requested order statistics, or why the input is declined.
 pub fn run(req: &Request) -> Result<[f64; 3], String> {
-    let sizes_ok = req.rows.iter().all(|r| !r.is_empty() && r.iter().all(|v| v.is_finite()));
+    let sizes_ok = req
+        .rows
+        .iter()
+        .all(|r| !r.is_empty() && r.iter().all(|v| v.is_finite()));
     if req.draws < 1 || req.rows.is_empty() || !sizes_ok || !req.offset_ms.is_finite() {
         return Err("bootstrap input outside the exact subset".into());
     }
@@ -80,13 +87,20 @@ pub fn run(req: &Request) -> Result<[f64; 3], String> {
     let mut totals = Vec::with_capacity(req.draws);
     let mut scratch: Vec<f64> = Vec::new();
     for _ in 0..req.draws {
-        let mut sum = PySum { total: None, comp: 0.0 };
+        let mut sum = PySum {
+            total: None,
+            comp: 0.0,
+        };
         for (r, row) in req.rows.iter().enumerate() {
             let n = row.len() as f64;
             scratch.clear();
             for _ in 0..row.len() {
                 let pick = (rng.random() * n).floor() as usize;
-                scratch.push(row.get(pick).copied().ok_or("sample index outside the row")?);
+                scratch.push(
+                    row.get(pick)
+                        .copied()
+                        .ok_or("sample index outside the row")?,
+                );
             }
             scratch.sort_unstable_by(f64::total_cmp);
             let mid = median(&scratch).ok_or("empty row")?;
@@ -102,8 +116,17 @@ pub fn run(req: &Request) -> Result<[f64; 3], String> {
         totals.push(total);
     }
     totals.sort_unstable_by(f64::total_cmp);
-    let pick = |i: usize| totals.get(i).copied().ok_or("percentile index outside the draws");
-    Ok([pick(req.indices[0])?, pick(req.indices[1])?, pick(req.indices[2])?])
+    let pick = |i: usize| {
+        totals
+            .get(i)
+            .copied()
+            .ok_or("percentile index outside the draws")
+    };
+    Ok([
+        pick(req.indices[0])?,
+        pick(req.indices[1])?,
+        pick(req.indices[2])?,
+    ])
 }
 
 #[cfg(test)]
@@ -118,7 +141,11 @@ mod tests {
             seed_key,
             offset_ms,
             indices: [5, 100, 195],
-            rows: vec![vec![1.0, 2.5, 3.0], vec![0.5, 0.7, 0.9, 1.1], vec![0.1, 0.2, 0.30000000000000004, 1e-3, 7.0]],
+            rows: vec![
+                vec![1.0, 2.5, 3.0],
+                vec![0.5, 0.7, 0.9, 1.1],
+                vec![0.1, 0.2, 0.30000000000000004, 1e-3, 7.0],
+            ],
             multiplicities,
         }
     }
@@ -127,18 +154,36 @@ mod tests {
     #[test]
     fn matches_the_python_reference_bit_for_bit() {
         let plain = run(&request(vec![237], 0.25, None)).unwrap();
-        assert_eq!(plain.map(f64::to_bits), [2.05, 3.75, 10.65].map(f64::to_bits));
+        assert_eq!(
+            plain.map(f64::to_bits),
+            [2.05, 3.75, 10.65].map(f64::to_bits)
+        );
         let counted = run(&request(vec![5, 0, 64], 0.0, Some(vec![1, 3, 2]))).unwrap();
-        assert_eq!(counted.map(f64::to_bits), [3.3, 5.300000000000001, 19.2].map(f64::to_bits));
+        assert_eq!(
+            counted.map(f64::to_bits),
+            [3.3, 5.300000000000001, 19.2].map(f64::to_bits)
+        );
     }
 
     #[test]
     fn declines_what_it_cannot_reproduce() {
         for bad in [
-            Request { rows: vec![], ..request(vec![1], 0.0, None) },
-            Request { rows: vec![vec![]], ..request(vec![1], 0.0, None) },
-            Request { rows: vec![vec![f64::NAN]], ..request(vec![1], 0.0, None) },
-            Request { indices: [0, 0, 200], ..request(vec![1], 0.0, None) },
+            Request {
+                rows: vec![],
+                ..request(vec![1], 0.0, None)
+            },
+            Request {
+                rows: vec![vec![]],
+                ..request(vec![1], 0.0, None)
+            },
+            Request {
+                rows: vec![vec![f64::NAN]],
+                ..request(vec![1], 0.0, None)
+            },
+            Request {
+                indices: [0, 0, 200],
+                ..request(vec![1], 0.0, None)
+            },
             request(vec![1], 0.0, Some(vec![1, 1])),
             request(vec![1], 0.0, Some(vec![1, 0, 1])),
         ] {

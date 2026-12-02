@@ -7,7 +7,13 @@
 use serde_json::Value;
 
 const METHODS: [&str; 3] = ["cuda_events", "gpu_profiler", "synchronized_gpu_wall_clock"];
-const FIELDS: [&str; 5] = ["method", "samples_ms", "warmup_iterations", "receipt_path", "receipt_sha256"];
+const FIELDS: [&str; 5] = [
+    "method",
+    "samples_ms",
+    "warmup_iterations",
+    "receipt_path",
+    "receipt_sha256",
+];
 const EXACT: u64 = 1 << 53;
 
 /// `value.strip() == value and value` for ASCII text, with Python's whitespace set.
@@ -46,10 +52,16 @@ pub fn median_of(value: &Value) -> Option<f64> {
     if !METHODS.contains(&object.get("method")?.as_str()?) {
         return None;
     }
-    if object.get("warmup_iterations")?.as_u64().is_none_or(|w| w < 1) {
+    if object
+        .get("warmup_iterations")?
+        .as_u64()
+        .is_none_or(|w| w < 1)
+    {
         return None;
     }
-    if !trimmed(object.get("receipt_path")?.as_str()?) || !sha256hex(object.get("receipt_sha256")?.as_str()?) {
+    if !trimmed(object.get("receipt_path")?.as_str()?)
+        || !sha256hex(object.get("receipt_sha256")?.as_str()?)
+    {
         return None;
     }
     let samples = object.get("samples_ms")?.as_array()?;
