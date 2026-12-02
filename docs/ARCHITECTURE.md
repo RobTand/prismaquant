@@ -28409,6 +28409,28 @@ so the refusal lists every such unit before the first forward. The question
 by comparing its name to `"NVFP4"`, which a Tessera name can never satisfy
 (`tests/test_served_activation_contract.py`).
 
+**Tessera v72 activation contract reader.** The reader checks the four
+quantized operators and their required quant methods. A family lists its
+compatible activation IDs, and each platform lists the IDs it implements
+for that family. A cell qualifies one ID. When a query omits the activation
+ID, the reader selects the family's legacy default. The cell key includes
+the activation ID and graph mode. A graph replay query requires
+`runtime.graph_mode="full_replay"`, independently of the execution mode.
+Legacy FP8 scales over the rank's local input columns. Each two-term
+operator scales over the full logical input width. BF16 cells use the
+unquantized identity. A stock override records the stock quant method
+and qualified runtime. It can declare a library.
+
+The v3 activation attestation keeps the v2 static group probes and adds
+`row_terms_v1` probes for dynamic NVFP4 and unfloored E4M3FN. Static v3
+probes require a cell that executes the operator on that platform. The
+reader selects row-term probes by platform, activation ID, executing
+image digest, and kernel build. Each record identifies its CUDA or ROCm
+backend. The CPU verifier checks both terms, including the stored scales
+and signed zeros.
+These probes attest activation bytes. Serving qualification and the exact
+Tessera pin remain independent gates.
+
 **Admission is a lookup, not a constant — and Tessera's own table is what it
 reads.** Principle 9 makes "a runtime executes this rung natively" a measured
 platform fact and principle 14 says the fact is read from the runtime's own

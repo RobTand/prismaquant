@@ -855,17 +855,14 @@ def attested_cells(payload: "Mapping[str, object] | None" = None
     serves under two residency modes is two distinct serving scopes and
     flattening them would lose the serve flag one of them needs.
     """
+    from .lane_eligibility import eligibility_table_from_contract
+
     data = packaged_contract_payload() if payload is None else payload
-    lanes = data.get("lane_eligibility") or {}
-    covered = {}
-    if lanes.get("schema") in ("tessera.lane-eligibility.v11",
-                               "tessera.lane-eligibility.v12"):
-        from .lane_eligibility import _parse_table
-        table = _parse_table(lanes, data["formats"], "", "", "",
-                             native_extensions=data["native_extensions"])
-        covered = {c.id: c.covered_rates for c in table.cells}
+    table = eligibility_table_from_contract(
+        data, version="", commit="", sha256="", path="runtime_contract")
+    covered = {c.id: c.covered_rates for c in table.cells}
     rows: list[AttestedCell] = []
-    for cell in lanes.get("cells", ()):
+    for cell in (data.get("lane_eligibility") or {}).get("cells", ()):
         runtime = cell.get("runtime") or {}
         image = runtime.get("image")
         if not image:
@@ -874,7 +871,7 @@ def attested_cells(payload: "Mapping[str, object] | None" = None
         evidence = cell.get("evidence") or {}
         artifact = evidence.get("artifact")
         smoke = evidence.get("smoke") or {}
-        for rate in covered.get(cell.get("id"), cell.get("rungs_q256") or ()):
+        for rate in covered[str(cell["id"])]:
             for residency in _residencies_from_flags(flags):
                 for mode in runtime.get("execution_modes") or ():
                     rows.append(AttestedCell(
