@@ -33,6 +33,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 PIN_RELATIVE = Path("prismaquant") / "tessera_runtime" / "tessera_serving_runtime_pin.json"
+DIGEST_RELATIVE = Path("prismaquant") / "digests.py"
 
 _CHILD = (
     "import importlib.util, os, sys\n"
@@ -140,6 +141,7 @@ def _stage(workdir: Path, tool: str, with_pin: bool = False) -> Path:
         pin = root / PIN_RELATIVE
         pin.parent.mkdir(parents=True)
         shutil.copy2(REPO / PIN_RELATIVE, pin)
+        shutil.copy2(REPO / DIGEST_RELATIVE, root / DIGEST_RELATIVE)
     return root
 
 
@@ -176,6 +178,37 @@ def test_models_endpoint_loader_runs_without_the_package(tmp_path: Path) -> None
         root, "tools/serve_fingerprint.py", _MODELS_ACCEPT,
         _write(root, "models.json", json.dumps(CARD)))
     assert "MODELS-OK" in out
+
+
+def test_serve_fingerprint_refuses_a_missing_digest_owner(tmp_path: Path) -> None:
+    tool = "tools/serve_fingerprint.py"
+    root = _stage(tmp_path, tool, with_pin=True)
+    accepted = (
+        "import hashlib\n"
+        "assert mod._canonical_sha256({}) == hashlib.sha256(b'{}').hexdigest()\n"
+        "files = mod._GOLD_PRODUCER_TOOL_FILES['measure_served_gold']\n"
+        "assert 'tools/measure_served_gold.py' in files\n"
+        "assert all((Path(repo) / name).is_file() for name in files)\n"
+        "mod.git_provenance = lambda: {'commit': 'a' * 40, 'dirty': True}\n"
+        "try:\n"
+        "    mod.gold_producer_identity('measure_served_gold')\n"
+        "except ValueError as exc:\n"
+        "    assert 'proven clean' in str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('accepted a dirty tree')\n"
+    )
+    owner = root / DIGEST_RELATIVE
+    _run_isolated(root, tool, accepted, owner)
+    owner.unlink()
+    refused = (
+        "try:\n"
+        "    mod._canonical_sha256({})\n"
+        "except OSError as exc:\n"
+        "    assert Path(exc.filename) == Path(payload)\n"
+        "else:\n"
+        "    raise AssertionError('accepted a missing digest owner')\n"
+    )
+    _run_isolated(root, tool, refused, owner)
 
 
 def test_snapshot_manifest_loader_runs_without_the_package(tmp_path: Path) -> None:

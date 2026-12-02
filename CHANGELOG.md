@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Use the shared byte digest for five serve fingerprint identities (#2627).
+  The standalone tool loads the owner from the source tree.
 
 - Use the strict sorted ASCII JSON profile for Stage A resume receipt text
   (#5353). The receipt still ends with one LF.
