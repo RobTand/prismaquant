@@ -796,7 +796,7 @@ def test_revision_planner_binds_real_git_sources_and_retains_full_fallback(
         'hosted': [], 'hosted_arm64': [], 'architectures': {
             arch: {'population': tests, 'tests': tests, 'shards': [[label] for label in tests]}
             for arch in (('amd64', 'arm64') if mode == 'main' else ('amd64',))}}
-    assert (upload / 'shard-manifest.json').read_bytes() == (json.dumps(expected) + '\n').encode()
+    assert (upload / 'shard-manifest.json').read_bytes() == (json.dumps(expected, sort_keys=True) + '\n').encode()
     if mode == 'pr' and fault in (None, 'comparison_failure', 'base_hash_failure'):
         # The base half runs in the head workspace, which then returns to head.
         assert hashed_sources == ['head\n', 'base\n']
