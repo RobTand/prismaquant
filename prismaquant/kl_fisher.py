@@ -14,10 +14,9 @@ probe for adjoint sketches.
 from __future__ import annotations
 
 import math
+import hashlib
 
 import torch
-
-from .digests import bytes_sha256digest
 
 
 ROW_PROBE_LAYOUT = "prismaquant.kl_fisher.global_row.v1"
@@ -161,7 +160,7 @@ def fisher_probe_scalar(
                 domain = (f"{ROW_PROBE_LAYOUT}:{int(seed)}:{token_scope}:"
                           f"{global_row_offset + local_row}:"
                           f"{selected.shape[1]}:{selected.shape[2]}")
-                row_seed = int.from_bytes(bytes_sha256digest(domain.encode("ascii"))[:8], "little")
+                row_seed = int.from_bytes(hashlib.sha256(domain.encode("ascii")).digest()[:8], "little")
                 fill_noise(noise[local_row], row_seed)
         root_noise = root * noise
         probe = root_noise - probs * root_noise.sum(dim=-1, keepdim=True)

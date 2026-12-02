@@ -5,7 +5,7 @@
   Hessian capture identities (#2638). The callers keep their chunk and frame rules.
 - Route the T4 binding inspection journal digest through the shared owner
   (part of #2646).
-- Route the Fisher probe seed, campaign counter stream, and handoff head
+- Route the campaign counter stream and handoff head
   through the shared raw SHA-256 recipe (part of #2663).
 - Use the shared byte digest for the runtime snapshot closure (#2628).
   The standalone tool keeps the same entry order and JSON bytes.

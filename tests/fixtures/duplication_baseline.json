@@ -14,6 +14,7 @@
   "hashlib:prismaquant/kernels/kda_chunk.py::_code_sha256",
   "hashlib:prismaquant/kernels/kda_chunk.py::probe_digest",
   "hashlib:prismaquant/kernels/kda_chunk.py::source_sha256",
+  "hashlib:prismaquant/kl_fisher.py::fisher_probe_scalar",
   "hashlib:prismaquant/moe_imatrix.py::canonical_imatrix_sha256",
   "hashlib:prismaquant/moe_imatrix.py::synthesize_packed_expert_col_weights",
   "hashlib:prismaquant/nvfp4_activation_contract.py::routed_moe_stages_sha256",

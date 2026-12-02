@@ -138011,10 +138011,12 @@
   },
   "reconciliation_2663_live": {
     "completed_calls": {
-      "hashlib:prismaquant/kl_fisher.py::fisher_probe_scalar@166:42": "prismaquant.digests.bytes_sha256digest",
       "hashlib:prismaquant/tessera_campaign.py::_keystream@4267:17": "prismaquant.digests.bytes_sha256digest in prismaquant/tessera_campaign_table.py",
       "hashlib:tools/band_serial_handoff_live_pair.py::prepare@152:15": "prismaquant.digests.bytes_sha256digest",
       "sorted-json:prismaquant/dev_mode.py::_shown@130:18": "Existing prismaquant.digests.diagnostic_json_bytes route from #1804"
+    },
+    "deferred_calls": {
+      "hashlib:prismaquant/kl_fisher.py::fisher_probe_scalar@166:42": "The package import increases the source reach of existing Bazel tests."
     },
     "archived_calls": {
       "hashlib:prismaquant/proposal_validation.py::_bootstrap_differences@502:21": "archive/proposal_validation_2026-10-14",
