@@ -79,8 +79,9 @@ def production_loads(tree: ast.AST, path: str) -> tuple[set[str], set[str]]:
         name = gate_paths.dotted(node.func)
         first, _, tail = name.partition('.')
         name = aliases.get(first, '') + ('.' + tail if tail else '')
-        if name in {'importlib.import_module', '__import__'} and node.args:
-            target = node.args[0]
+        if name in {'importlib.import_module', '__import__'}:
+            target = next((item.value for item in node.keywords if item.arg == 'name'),
+                          node.args[0] if node.args else None)
             if isinstance(target, ast.Constant) and isinstance(target.value, str):
                 module = target.value
                 if module.startswith('.') and name == 'importlib.import_module':
