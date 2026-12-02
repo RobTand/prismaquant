@@ -31,7 +31,7 @@ from prismaquant.footprint import (
     whole_artifact_budget_from_assignment_payload,
 )
 from .contract_checks import strict_json_loads
-from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, DIRECT_UTF8_STRICT
+from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, DIRECT_UTF8_STRICT, text_sha256hex
 from .pact_v2_promotion import validated_pact_v2_receipt
 
 _PROPOSAL_REFUSAL = "proposal-only PACT frontiers require served validation before selection"
@@ -202,7 +202,9 @@ def _assignment_from_payload(
 
 def _resolved_measured_assignment(row: Mapping) -> dict[str, str]:
     payload = row["resolved_assignment_payload"]
-    if row.get("resolved_assignment_payload_sha256") != DIRECT_UTF8_STRICT.sha256(payload):
+    if not isinstance(payload, Mapping):
+        raise ValueError("resolved measured assignment payload must be an object")
+    if row.get("resolved_assignment_payload_sha256") != text_sha256hex(DIRECT_UTF8_STRICT.text(payload)):
         raise ValueError(
             "resolved measured assignment payload does not match the identity bound to its KL result"
         )
@@ -530,13 +532,12 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
         if standing.get("schema") == PACT_V2_SERVED_VALIDATION_SCHEMA
     ), None)
     receipt, verified_standing = _checked_frontier_source(source)
-    resolved = isinstance(row.get("resolved_assignment_payload"), Mapping)
     if pin is None:
         _refuse_proposal(row)
-        if receipt is not None:
-            if not resolved:
-                raise ValueError("PACT v2 frontier row requires a receipt and assignment SHA-256")
+        if "resolved_assignment_payload" in row:
             _resolved_measured_assignment(row)
+        elif receipt is not None:
+            raise ValueError("PACT v2 frontier row requires a receipt and assignment SHA-256")
         return row
     if verified_standing is None:
         raise ValueError(_PROPOSAL_REFUSAL)
@@ -544,7 +545,7 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
         if pin.get(key) != verified_standing[key]:
             raise ValueError(f"PACT v2 frontier row {key} mismatch")
     _refuse_proposal(row, verified_standing=verified_standing)
-    if resolved and _resolved_measured_assignment(row) != _assignment_from_payload(
+    if "resolved_assignment_payload" in row and _resolved_measured_assignment(row) != _assignment_from_payload(
         source, where=str(row.get("path")), flat=True,
     ):
         raise ValueError("resolved measured assignment differs from the served PACT v2 assignment")
@@ -1032,6 +1033,18 @@ def select_frontier_point(
     _source_cache: dict[str, object] | None = None,
 ) -> tuple[dict, list[dict]]:
     rows = measured_rows(results, metric=metric, _source_cache=_source_cache)
+    return _select_measured_frontier(
+        rows, mode=mode, kl_noise_floor=kl_noise_floor, practical_rel_eps=practical_rel_eps,
+        practical_abs_eps=practical_abs_eps, knee_tolerance_bpp=knee_tolerance_bpp, unstable_policy=unstable_policy,
+        sat_z=sat_z, tail_veto=tail_veto, tail_eta=tail_eta, vetoed=vetoed, budget_bytes=budget_bytes,
+    )
+
+
+def _select_measured_frontier(
+    rows: Sequence[dict], *, mode: str, kl_noise_floor: float, practical_rel_eps: float, practical_abs_eps: float,
+    knee_tolerance_bpp: float, unstable_policy: str, sat_z: float, tail_veto: str | None,
+    tail_eta: float | str, vetoed: list | None, budget_bytes: int | None,
+) -> tuple[dict, list[dict]]:
     if mode == "budget" and rows:
         rows = _budget_fitting_rows(rows, budget_bytes)
     frontier = _frontier_from_rows(
@@ -1221,10 +1234,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"--tail-eta must be a number or 'auto', got {args.tail_eta!r}")
     source_cache: dict[str, object] = {}
     vetoed_rows: list[dict] = []
-    selected, frontier = select_frontier_point(
-        results,
+    diagnostic_rows = measured_rows(results, metric=args.metric, _source_cache=source_cache)
+    selected, frontier = _select_measured_frontier(
+        diagnostic_rows,
         mode=args.mode,
-        metric=args.metric,
         kl_noise_floor=args.kl_noise_floor,
         practical_rel_eps=args.practical_rel_eps,
         practical_abs_eps=args.practical_abs_eps,
@@ -1235,7 +1248,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         tail_eta=tail_eta_arg,
         vetoed=vetoed_rows,
         budget_bytes=requested_budget_bytes,
-        _source_cache=source_cache,
     )
     saturation = None
     if args.mode == "saturation":
@@ -1255,9 +1267,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         kl_noise_floor=args.kl_noise_floor,
     )
     knee_cmp = kneedle_comparison(frontier)
-    diagnostic_rows = measured_rows(
-        results, metric=args.metric, _source_cache=source_cache,
-    )
     loo = (
         leave_one_out_kneedle_diagnostic(
             frontier,
@@ -1300,10 +1309,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         assignment = _assignment_from_payload(selected_payload, where=str(selected["path"]), flat=True)
     elif isinstance(resolved_payload, Mapping):
         selected_payload = dict(resolved_payload)
-        assignment = _resolved_measured_assignment(selected)
+        _refuse_proposal(selected_payload)
+        assignment = _assignment_from_payload(selected_payload, where=f"resolved measured assignment {selected.get('label')!r}")
     else:
         # Historical validation rows predate the persisted base+candidate merge.
         selected_payload = _read_cached_json(selected["path"], source_cache)
+        _refuse_proposal(selected_payload)
         assignment = _assignment_from_payload(
             selected_payload, where=str(selected["path"]),
         )
@@ -1402,8 +1413,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if population_metadata:
         carried.update(population_metadata)
         carried["lm_head_mode"] = population["head"]["mode"]
-    if not served and uniform_control_status is not None:
-        carried["uniform_control"] = uniform_control_status
+    if uniform_control_status is not None:
+        if served:
+            layer_config[LAYER_CONFIG_META_KEY] = layer_config_metadata(layer_config) | {"uniform_control": uniform_control_status}
+        else:
+            carried["uniform_control"] = uniform_control_status
     if not served and (carried or selected_budget is not None):
         carried["selected_by"] = f"validated_frontier:{args.mode}"
         carried["selected_label"] = selected.get("label")

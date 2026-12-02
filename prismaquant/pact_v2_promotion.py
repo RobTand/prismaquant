@@ -16,6 +16,7 @@ from .layer_config import (
     PACT_V2_RECEIPT_PIN,
     PACT_V2_SERVED_VALIDATION_SCHEMA,
     SERVED_VALIDATION_KEY,
+    canonicalize_assignment,
     canonicalize_format,
     layer_config_metadata,
 )
@@ -25,6 +26,9 @@ _ADMITTED_META_KEYS = frozenset({
     "selection_status", "research_only", "certifies_placement", "certifies_p95", "proposal_provenance",
     SERVED_VALIDATION_KEY, _INPUTS_KEY,
 })
+_EXPORT_METADATA_KEYS = frozenset({"tessera_hessian", "tessera_serving_scope"})
+_HESSIAN_DIGESTS = frozenset({"text_sha", "text_sha256", "fit_ids_sha256", "capture_sha256"})
+_HESSIAN_COUNTS = frozenset({"token_count", "fit_tokens", "stamped_rows", "legacy_rows", "unstamped_rows"})
 _DIGEST_FIELDS = (
     "frontier_sha256", "point_id", "assignment_sha256", "scope_digest", "proposal_config_sha256",
     "exported_wire_sha256", "runtime_contract_sha256", "teacher_logits_sha256",
@@ -85,10 +89,13 @@ class PactV2ServedValidation:
     native_dispatches: int
     fallback_dispatches: int
     verdict: str
+    export_metadata_sha256: str | None = None
 
     @classmethod
     def parse(cls, raw: bytes) -> PactV2ServedValidation:
-        values = dict(_check.exact_mapping(_validation_json(raw), keys=_RECEIPT_FIELDS, where="receipt"))
+        document = _check.mapping(_validation_json(raw), where="receipt")
+        keys = _RECEIPT_FIELDS if "export_metadata_sha256" in document else _RECEIPT_FIELDS - {"export_metadata_sha256"}
+        values = dict(_check.exact_mapping(document, keys=keys, where="receipt"))
         for name, allowed in (
             ("schema", (PACT_V2_SERVED_VALIDATION_SCHEMA,)), ("verdict", ("pass",)),
             ("serve_mode", ("resident", "streamed")), ("tessera_e4m3_decode_once", ("unset", "0", "1")),
@@ -96,6 +103,8 @@ class PactV2ServedValidation:
             _check.require(values[name] in allowed, f"invalid {name}")
         for name in _DIGEST_FIELDS:
             _check.sha256(values[name], where=name)
+        if "export_metadata_sha256" in values:
+            _check.sha256(values["export_metadata_sha256"], where="export_metadata_sha256")
         _receipt_count(values["eval_window_count"], "eval_window_count", minimum=2)
         _receipt_count(values["native_dispatches"], "native_dispatches", minimum=1)
         _check.require(type(values["fallback_dispatches"]) is int and values["fallback_dispatches"] == 0,
@@ -123,7 +132,7 @@ class PactV2ServedValidation:
 _RECEIPT_FIELDS = frozenset(field.name for field in fields(PactV2ServedValidation))
 _SUMMARY_FIELDS = _RECEIPT_FIELDS - {
     "proposal_config_sha256", "serve_mode", "tessera_e4m3_decode_once", "eval_window_count",
-    "solver_resident_by_rank", "resident_cap_bytes", "verdict",
+    "solver_resident_by_rank", "resident_cap_bytes", "verdict", "export_metadata_sha256",
 }
 
 
@@ -143,7 +152,99 @@ def _proposal_stamp(meta: Mapping) -> Mapping:
     return replay
 
 
-def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_raw: bytes, tolerance: int) -> dict:
+def _validate_tessera_hessian(value, selected: set[str]) -> None:
+    block = _check.mapping(value, where="tessera_hessian")
+    allowed = _HESSIAN_DIGESTS | _HESSIAN_COUNTS | {
+        "supplied", "identity_schema", "kwarg", "reference_binding", "unit_capture_sha256",
+    }
+    _check.require(block.keys() <= allowed, "tessera_hessian contains unknown fields")
+    supplied = block.get("supplied")
+    _check.require(type(supplied) is bool, "tessera_hessian.supplied must be a boolean")
+    required = {"text_sha256", "fit_ids_sha256", "fit_tokens", "capture_sha256"} if supplied else set()
+    _check.require(all(block.get(key) is not None for key in required), "tessera_hessian requires a bound fit capture")
+    for key in _HESSIAN_DIGESTS:
+        if (value := block.get(key)) is not None:
+            _check.sha256(value, where=f"tessera_hessian.{key}")
+    for key in _HESSIAN_COUNTS:
+        if (value := block.get(key)) is not None:
+            _receipt_count(value, f"tessera_hessian.{key}", minimum=int(key == "fit_tokens" and supplied))
+    _check.require(block.get("identity_schema") in (None, "modern", "legacy"), "invalid tessera_hessian.identity_schema")
+    if (kwarg := block.get("kwarg")) is not None:
+        _check.require(isinstance(kwarg, (list, tuple)) and all(type(name) is str for name in kwarg),
+                       "tessera_hessian.kwarg must be an array of names")
+    binding = block.get("reference_binding")
+    rebound = block.get("unit_capture_sha256")
+    if not supplied:
+        _check.require(all(block.get(k) is None for k in ("capture_sha256", "reference_binding", "unit_capture_sha256")),
+                       "weights-only tessera_hessian must have no capture binding")
+    if binding is not None:
+        from tessera.hessian_capture import normalize_reference_binding
+
+        normalize_reference_binding(binding)
+    if rebound is not None:
+        units = _check.mapping(rebound, where="tessera_hessian.unit_capture_sha256")
+        _check.require(binding is not None and units.keys() <= selected, "invalid tessera_hessian unit capture roster")
+        for unit, digest in units.items():
+            _check.require(_check.sha256(digest, where=f"tessera_hessian capture for {unit}") != block["capture_sha256"],
+                           f"tessera_hessian capture for {unit} must differ from the primary capture")
+
+
+def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, assignment: Mapping) -> None:
+    digest = DIRECT_ASCII_STRICT.sha256(export) if export else None
+    _check.require(digest == receipt.export_metadata_sha256, "export_metadata_sha256 mismatch")
+    if not export:
+        return
+    selected = {name for name, fmt in canonicalize_assignment(assignment).items() if fmt.startswith("TESSERA_")}
+    if "tessera_hessian" in export:
+        _validate_tessera_hessian(export["tessera_hessian"], selected)
+    if "tessera_serving_scope" in export:
+        from .tessera_serving_scope import ServingTarget
+
+        scope = _check.exact_mapping(export["tessera_serving_scope"], keys=frozenset({"target", "by_unit"}),
+                                     where="tessera_serving_scope")
+        try:
+            target = ServingTarget(**_check.mapping(scope["target"], where="tessera_serving_scope.target"))
+        except TypeError as exc:
+            raise _check.exception("invalid tessera_serving_scope.target fields") from exc
+        _check.require(target.residency == receipt.serve_mode, "tessera_serving_scope target differs from serve_mode")
+        units = _check.mapping(scope["by_unit"], where="tessera_serving_scope.by_unit")
+        _check.require(selected <= units.keys(), "tessera_serving_scope omits a selected unit")
+        for name, context in units.items():
+            _check.string(name, where="tessera_serving_scope.by_unit key")
+            context = _check.mapping(context, where=f"tessera_serving_scope.by_unit[{name}]")
+            _check.require(context == target.context(context.get("structure")).as_dict(),
+                           f"tessera_serving_scope context for {name} differs from the target")
+
+
+def _validate_uniform_control(value, receipt: PactV2ServedValidation, assignment: Mapping) -> None:
+    control = _check.mapping(value, where="uniform_control")
+    status = control.get("status")
+    formats = set(canonicalize_assignment(assignment).values())
+    expected = ("not_applicable",) if len(formats) == 1 else ("outstanding", "acknowledged")
+    _check.require(status in expected, "uniform_control status differs from the assignment")
+    keys = {"status", "rate_axis_formats", "selected_label", "selected_measured_kl", "selected_bpp",
+            "selected_artifact_bytes", "compared", "to_pass"}
+    if status == "acknowledged":
+        keys.update(("acknowledged_run", "acknowledged_via"))
+        _check.string(control.get("acknowledged_run"), where="uniform_control.acknowledged_run")
+        _check.require(control.get("acknowledged_via") in ("flag", "env"), "invalid uniform_control.acknowledged_via")
+    if status == "not_applicable":
+        keys.add("reason")
+        _check.require(control.get("reason") == "uniform_assignment", "invalid uniform_control.reason")
+    _check.exact_mapping(control, keys=frozenset(keys), where="uniform_control")
+    rungs = control["rate_axis_formats"]
+    _check.require(isinstance(rungs, list) and rungs and all(isinstance(r, str) and r in formats for r in rungs),
+                   "uniform_control formats differ from the assignment")
+    _check.require(all(isinstance(control[k], str) for k in ("selected_label", "compared", "to_pass")),
+                   "uniform_control needs text fields")
+    for key, metric in (("selected_bpp", receipt.payload_bpp), ("selected_measured_kl", receipt.full_vocab_kl_mean)):
+        _check.require(_receipt_metric(control[key], f"uniform_control.{key}") == metric,
+                       f"uniform_control.{key} differs from the receipt")
+    _check.require(control["selected_artifact_bytes"] is None, "uniform_control has no verified artifact byte count")
+
+
+def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_raw: bytes, tolerance: int,
+                      export: dict) -> dict:
     _check.require(bytes_sha256hex(proposal) == receipt.proposal_config_sha256, "proposal_config_sha256 mismatch")
     payload = _check.mapping(_validation_json(proposal), where="proposal config")
     meta = layer_config_metadata(payload)
@@ -157,6 +258,7 @@ def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_
         if field != "frontier_sha256" or field in stamp:
             _check.require(stamp.get(field) == getattr(receipt, field), f"proposal {field} mismatch")
     _check.require(DIRECT_ASCII_STRICT.sha256(assignment) == receipt.assignment_sha256, "assignment_sha256 mismatch")
+    _validate_export_metadata(export, receipt, assignment)
 
     _receipt_count(tolerance, "max_resident_delta_bytes")
     for rank, (live, solver) in enumerate(zip(receipt.live_resident_bytes, receipt.solver_resident_by_rank)):
@@ -171,6 +273,7 @@ def _validated_config(proposal: bytes, receipt: PactV2ServedValidation, receipt_
         SERVED_VALIDATION_KEY: receipt._summary(bytes_sha256hex(receipt_raw)),
         _INPUTS_KEY: {"proposal_json": proposal.decode("utf-8"), "receipt_json": receipt_raw.decode("utf-8"),
                       "max_resident_delta_bytes": tolerance},
+        **export,
     }}
 
 
@@ -210,8 +313,9 @@ def admit_served_pact_v2_proposal(
     proposal_config_sha256: str, served_validation_receipt_sha256: str, frontier: str | Path,
     frontier_sha256: str, expected_teacher_sha256: str, expected_runtime_contract_sha256: str,
     expected_exported_wire_sha256: str, max_resident_delta_bytes: int = 0,
+    tessera_hessian: Mapping | None = None, tessera_serving_scope: Mapping | None = None,
 ) -> Path:
-    """Verify the pinned inputs and publish a new config with served standing."""
+    """Publish served standing. The receipt pins any supplied Tessera metadata by canonical JSON digest."""
     proposal = _pinned_validation_input(proposal_config, proposal_config_sha256, "proposal config")
     receipt_raw = _pinned_validation_input(served_validation_receipt, served_validation_receipt_sha256, "receipt")
     receipt = PactV2ServedValidation.parse(receipt_raw)
@@ -220,7 +324,10 @@ def admit_served_pact_v2_proposal(
                             (expected_exported_wire_sha256, "exported_wire_sha256")):
         _check.require(_check.sha256(expected, where=f"expected {field}") == getattr(receipt, field),
                        f"{field} mismatch")
-    validated = _validated_config(proposal, receipt, receipt_raw, max_resident_delta_bytes)
+    export = {key: dict(_check.mapping(value, where=key)) for key, value in (
+        ("tessera_hessian", tessera_hessian), ("tessera_serving_scope", tessera_serving_scope),
+    ) if value is not None}
+    validated = _validated_config(proposal, receipt, receipt_raw, max_resident_delta_bytes, export)
     _check_frontier(frontier, frontier_sha256, receipt)
     output = Path(output).absolute()
     _check.require(publish_new_bytes(output, DIRECT_ASCII_STRICT.encoded(validated), nofollow=True),
@@ -234,15 +341,20 @@ def validated_pact_v2_receipt(payload) -> PactV2ServedValidation | None:
     if not (meta.get("schema") == PACT_V2_SERVED_VALIDATION_SCHEMA or meta.get("selection_status") == "validated"
             or SERVED_VALIDATION_KEY in meta or _INPUTS_KEY in meta):
         return None
-    _check.exact_mapping(meta, keys=_ADMITTED_META_KEYS, where="admitted metadata")
+    export = {key: meta[key] for key in _EXPORT_METADATA_KEYS & meta.keys()}
+    has_control = "uniform_control" in meta
+    keys = _ADMITTED_META_KEYS | export.keys() | ({"uniform_control"} if has_control else set())
+    _check.exact_mapping(meta, keys=keys, where="admitted metadata")
     inputs = _check.exact_mapping(meta.get(_INPUTS_KEY), where=_INPUTS_KEY,
                                  keys=frozenset({"proposal_json", "receipt_json", "max_resident_delta_bytes"}))
     proposal, receipt_raw = (inputs[key] for key in ("proposal_json", "receipt_json"))
     _check.require(type(proposal) is str and type(receipt_raw) is str, "admission inputs must contain JSON text")
     receipt_raw = receipt_raw.encode("utf-8")
     receipt = PactV2ServedValidation.parse(receipt_raw)
-    expected = _validated_config(proposal.encode("utf-8"), receipt, receipt_raw, inputs["max_resident_delta_bytes"])
+    expected = _validated_config(proposal.encode("utf-8"), receipt, receipt_raw, inputs["max_resident_delta_bytes"], export)
     expected_meta = expected[LAYER_CONFIG_META_KEY]
+    if has_control:
+        _validate_uniform_control(meta.pop("uniform_control"), receipt, _flat_assignment(expected))
     _check.require(DIRECT_ASCII_STRICT.sha256(_flat_assignment(payload)) == receipt.assignment_sha256,
                    "admitted assignment_sha256 mismatch")
     _check.require(DIRECT_ASCII_STRICT.encoded(meta) == DIRECT_ASCII_STRICT.encoded(expected_meta),
@@ -250,13 +362,15 @@ def validated_pact_v2_receipt(payload) -> PactV2ServedValidation | None:
     return receipt
 
 
-def build_validated_frontier_row(admitted_config_path: str | Path, *, label: str) -> dict:
+def build_validated_frontier_row(admitted_config_path: str | Path, *, label: str, expected_receipt_sha256: str) -> dict:
     payload = _validation_json(Path(admitted_config_path).read_bytes())
     receipt = validated_pact_v2_receipt(payload)
     _check.require(receipt is not None, "layer config requires admitted PACT v2 standing")
+    expected = _check.sha256(expected_receipt_sha256, where="expected receipt SHA-256")
+    _check.require(payload[LAYER_CONFIG_META_KEY][SERVED_VALIDATION_KEY]["receipt_sha256"] == expected,
+                   "admitted receipt SHA-256 mismatch")
     return {"label": label, "path": str(admitted_config_path), "assignment_sha256": receipt.assignment_sha256,
-            PACT_V2_RECEIPT_PIN: payload[LAYER_CONFIG_META_KEY][SERVED_VALIDATION_KEY]["receipt_sha256"],
-            **receipt.frontier_metrics()}
+            PACT_V2_RECEIPT_PIN: expected, **receipt.frontier_metrics()}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -268,8 +382,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.add_argument(f"--{flag}", required=True)
     parser.add_argument("--max-resident-delta-bytes", type=int, default=0,
                         help="Set the permitted byte difference per rank. A nonzero difference requires a resident cap.")
+    for field in sorted(_EXPORT_METADATA_KEYS):
+        parser.add_argument(f"--{field.replace('_', '-')}", type=Path, help="Read a JSON object pinned by the receipt.")
+    options = vars(parser.parse_args(argv))
     try:
-        admit_served_pact_v2_proposal(**vars(parser.parse_args(argv)))
+        for field in _EXPORT_METADATA_KEYS:
+            if (path := options[field]) is not None:
+                options[field] = _check.mapping(_validation_json(path.read_bytes()), where=field)
+        admit_served_pact_v2_proposal(**options)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     return 0

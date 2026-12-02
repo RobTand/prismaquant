@@ -1,6 +1,7 @@
 """Test two layers and two ranks with small CPU fixtures."""
 import hashlib
 import json
+import struct
 import subprocess
 import sys
 
@@ -11,6 +12,7 @@ from prismaquant import select_validated_frontier as selector
 from prismaquant import tessera_export_lane as exporter
 from prismaquant import validate_assignments_kl as validator
 from prismaquant.layer_config import prefill_frontier_replay_claim
+from prismaquant.tessera_serving_scope import ServingTarget
 
 META = "__prismaquant__"
 BLOCK = "pact_v2_served_validation"
@@ -20,6 +22,8 @@ PIN = "served_validation_receipt_sha256"
 REFUSAL = "proposal-only PACT frontiers require served validation before selection"
 ASSIGNMENT = {f"model.layers.{i}.mlp.down_proj": "TESSERA_E4M3_K1_R1024" for i in (0, 1)}
 METRICS = dict(bpp=4.25, kl=.031, kl_stderr=.002, ppl=7.5, kl_p95=.08, kl_p99=.12, kl_max=.16)
+TARGET = dict(platform="sm_121", runtime_image="example/vllm@sha256:" + "8" * 64,
+              execution_mode="eager", residency="resident")
 
 
 def _sha(data):
@@ -31,8 +35,11 @@ def _canonical(doc):
 
 
 @pytest.fixture
-def served(tmp_path):
-    point = dict(assignment=ASSIGNMENT, assignment_sha256=_sha(_canonical(ASSIGNMENT)),
+def served(tmp_path, request):
+    assignment = dict(ASSIGNMENT)
+    if getattr(request, "param", False):
+        assignment[next(iter(assignment))] = "BF16"
+    point = dict(assignment=assignment, assignment_sha256=_sha(_canonical(assignment)),
                  wire_bytes=149, resident_by_rank=[120, 80], placement_by_rank=[138, 94])
     point["point_id"] = _sha(_canonical(point))
     frontier = tmp_path / "frontier.json"
@@ -40,7 +47,7 @@ def served(tmp_path):
                                          caps={"resident": [128, 90], "placement": [144, 100]}, points=[point])))
     stamp = dict(frontier_sha256=_sha(frontier.read_bytes()), point_id=point["point_id"],
                  assignment_sha256=point["assignment_sha256"], scope_digest="1" * 64)
-    proposal = ASSIGNMENT | {META: dict(
+    proposal = assignment | {META: dict(
         selection_status="proposal", research_only=True, certifies_placement=False, certifies_p95=False,
         prefill_frontier_replay=stamp | dict(schema="prismaquant.prefill_frontier.replay.v1", selection_status="proposal",
                                            time_claim="operator_sum_proposal", schedule_sha256="2" * 64),
@@ -71,6 +78,12 @@ def _write_inputs(tmp_path, proposal, receipt, frontier):
                 output=tmp_path / "validated.json")
 
 
+def _frontier_row(args, *, path=None, label="served"):
+    return promotion.build_validated_frontier_row(
+        path or args["output"], label=label, expected_receipt_sha256=args[PIN],
+    )
+
+
 @pytest.mark.parametrize("replayed", [True, False])
 def test_served_metrics_reach_saturation_and_r9(tmp_path, served, replayed):
     proposal, receipt, frontier = served
@@ -95,7 +108,7 @@ def test_served_metrics_reach_saturation_and_r9(tmp_path, served, replayed):
         "runtime_contract_sha256", "teacher_logits_sha256", "payload_bpp", "full_vocab_kl_mean",
         "full_vocab_kl_stderr", "ppl", "kl_tail", "live_resident_bytes", "native_dispatches", "fallback_dispatches",
     )} | {"receipt_sha256": args["served_validation_receipt_sha256"]}
-    row = promotion.build_validated_frontier_row(output, label="served")
+    row = _frontier_row(args)
     assert row == dict(label="served", path=str(output), assignment_sha256=receipt["assignment_sha256"],
                        **{PIN: _sha(args["served_validation_receipt"].read_bytes())}, **METRICS)
     measured, = selector.measured_rows([row | {"last_token_kl": 0, "bpp": 1, "kl_max": .01}])
@@ -117,31 +130,112 @@ def _selection_args(tmp_path, *rows):
             "--output-summary", str(tmp_path / "summary.json")]
 
 
-def test_both_clis_keep_receipt_and_export_standing(tmp_path, served):
-    args = _write_inputs(tmp_path, *served)
+def _preflight_fixture(tmp_path, monkeypatch, names):
+    contract = tmp_path / "runtime_contract.json"
+    family = "TESSERA_E4M3_K1"
+    cells = [dict(id=f"dense_{regime}", platform=TARGET["platform"], family=family, structure="dense", regime=regime,
+                  rungs_q256=[1024], activation_contract="fp8_per_token_dynamic", route_status="backed_with_serve_flag",
+                  qualification="device_qualified", requires_plugin="tessera", predicates=[],
+                  requires_serve_flags=["TESSERA_SERVE_MODE=resident"],
+                  executes=[dict(symbol="torch.bmm", decoder="torch_window")],
+                  runtime=dict(image=TARGET["runtime_image"], execution_modes=["eager"])) for regime in ("decode", "batch")]
+    contract.write_bytes(_canonical({
+        "formats": [dict(family=family, kind="tessera_wire", name_pattern=family + "_R{k}",
+                         reader_rate_range_q256=[256, 2048], residency_modes=["resident"])],
+        "lane_eligibility": dict(schema="tessera.lane-eligibility.v5", platforms={TARGET["platform"]: {}},
+                                 regimes=["decode", "batch"], structures=["dense"], cells=cells),
+    }))
+    monkeypatch.setattr(exporter, "packaged_contract_path", lambda: contract)
+    for gate in ("require_executes_derived_from_contract", "require_producer_tools", "require_producer_repo_is_pinned"):
+        monkeypatch.setattr(exporter, gate, tuple)
+    monkeypatch.setattr(exporter, "require_release_pin", lambda: None)
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}')
+    size = 64 * 64 * 2
+    header = _canonical({name + ".weight": dict(dtype="BF16", shape=[64, 64], data_offsets=[i * size, (i + 1) * size])
+                         for i, name in enumerate(names)})
+    (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header + bytes(len(names) * size))
+    return _sha(contract.read_bytes())
+
+
+@pytest.mark.parametrize("served", [False, True], ids=["uniform", "mixed"], indirect=True)
+def test_both_clis_keep_receipt_and_export_standing(tmp_path, served, monkeypatch):
+    assigned = {name: fmt for name, fmt in served[0].items() if name != META}
+    selected = {name for name, fmt in assigned.items() if fmt != "BF16"}
+    runtime_sha256 = _preflight_fixture(tmp_path, monkeypatch, assigned)
+    supplied = dict(tessera_hessian={"supplied": False}, tessera_serving_scope={
+        "target": TARGET, "by_unit": {name: TARGET | {"structure": "dense"} for name in selected},
+    })
+    served[1].update(runtime_contract_sha256=runtime_sha256, export_metadata_sha256=_sha(_canonical(supplied)))
+    args = _write_inputs(tmp_path, *served) | {"expected_runtime_contract_sha256": runtime_sha256}
+    for key, block in supplied.items():
+        args[key] = tmp_path / f"{key}.json"
+        args[key].write_bytes(_canonical(block))
     argv = [value for k, v in args.items() for value in ("--" + k.replace("_", "-"), str(v))]
     subprocess.run([sys.executable, "-m", "prismaquant.pact_v2_promotion", *argv], check=True)
-    row = promotion.build_validated_frontier_row(args["output"], label="uniform")
+    row = _frontier_row(args)
     config, assignment, summary = (tmp_path / name for name in ("chosen.json", "assignment.json", "summary.json"))
-    selection = _selection_args(tmp_path, row)
-    original = _canonical(ASSIGNMENT | {META: {"serve_constraints": {"owner": "destination"}}})
+    selection = _selection_args(tmp_path, row) + ["--acknowledge-outstanding-uniform-control", "served-validation-run-1"]
+    original = _canonical(assigned | {META: {"serve_constraints": {"owner": "destination"}}})
     config.write_bytes(original)
     with pytest.raises(ValueError, match="preserve destination metadata"):
         selector.main(selection)
     assert config.read_bytes() == original and not assignment.exists()
     config.unlink()
     assert selector.main(selection) == 0
-    assert json.loads(assignment.read_bytes())["assignment"] == ASSIGNMENT
+    assert json.loads(assignment.read_bytes())["assignment"] == assigned
     report = json.loads(summary.read_bytes())
     assert report["tail_veto"]["inert_reason"] is None
-    assert report["uniform_control"]["status"] == "not_applicable"
-    assert promotion.build_validated_frontier_row(config, label="uniform") == row | {"path": str(config)}
+    control = report["uniform_control"]
+    if len(selected) < len(assigned):
+        assert (control["status"], control["acknowledged_run"], control["acknowledged_via"]) == (
+            "acknowledged", "served-validation-run-1", "flag")
+    else:
+        assert control["status"] == "not_applicable"
+    assert _frontier_row(args, path=config) == row | {"path": str(config)}
     meta = json.loads(config.read_bytes())[META]
+    assert meta["uniform_control"] == control
+    assert {key: meta[key] for key in supplied} == supplied
     assert meta["proposal_provenance"]["prefill_frontier_replay"] == served[0][META]["prefill_frontier_replay"]
     assert prefill_frontier_replay_claim(meta) == {}
-    (tmp_path / "config.json").write_text('{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}')
-    with pytest.raises(exporter.TesseraExportLaneError, match="explicit Tessera serving target"):
-        exporter.preflight(tmp_path, assignment_path=config)
+    preflight = exporter.preflight(tmp_path, assignment_path=config, target=ServingTarget(**TARGET))
+    assert preflight["priced_inputs"]["hessian_required"] is False
+    assert preflight["serving_target"] == TARGET
+    assert set(preflight["selected_serving_scope"]["by_unit"]) == selected
+    for route in preflight["selected_serving_scope"]["by_unit"].values():
+        assert {item["cell_id"] for item in route["regime_routes"]} == {"dense_decode", "dense_batch"}
+    assert preflight["build"]["tessera_serving_scope"] == supplied["tessera_serving_scope"]
+    meta["tessera_hessian"]["fit_tokens"] = 2048
+    config.write_bytes(_canonical(assigned | {META: meta}))
+    with pytest.raises(ValueError, match="export_metadata_sha256 mismatch"):
+        _frontier_row(args, path=config)
+
+
+@pytest.mark.parametrize("supplied,error", [
+    ({"tessera_hessian": {"supplied": 0}}, "tessera_hessian.supplied must be a boolean"),
+    ({"tessera_hessian": {"supplied": True}}, "tessera_hessian requires a bound fit capture"),
+    ({"tessera_hessian": {"supplied": False, "unknown": 1}}, "tessera_hessian contains unknown fields"),
+    ({"tessera_serving_scope": {"target": TARGET, "by_unit": {}}}, "tessera_serving_scope omits a selected unit"),
+])
+def test_receipt_pin_does_not_replace_export_schema_checks(tmp_path, served, supplied, error):
+    served[1]["export_metadata_sha256"] = _sha(_canonical(supplied))
+    args = _write_inputs(tmp_path, *served)
+    with pytest.raises(ValueError, match=error):
+        promotion.admit_served_pact_v2_proposal(**args, **supplied)
+    assert not args["output"].exists()
+
+
+def test_export_metadata_must_be_pinned_and_explicit(tmp_path, served):
+    supplied = {"tessera_hessian": {"supplied": False}}
+    args = _write_inputs(tmp_path, *served)
+    with pytest.raises(ValueError, match="export_metadata_sha256 mismatch"):
+        promotion.admit_served_pact_v2_proposal(**args, **supplied)
+    served[1]["export_metadata_sha256"] = _sha(_canonical(supplied))
+    args = _write_inputs(tmp_path, *served)
+    with pytest.raises(ValueError, match="export_metadata_sha256 mismatch"):
+        promotion.admit_served_pact_v2_proposal(**args)
+    assert not args["output"].exists()
+    output = promotion.admit_served_pact_v2_proposal(**args, **supplied)
+    assert json.loads(output.read_bytes())[META]["tessera_hessian"] == {"supplied": False}
 
 
 @pytest.mark.parametrize("change,error", [
@@ -268,10 +362,12 @@ def test_tolerance_never_clears_an_exceeded_or_absent_cap(tmp_path, served):
 
 
 @pytest.mark.parametrize("change", ["assignment", "rehashed_assignment", BLOCK, INPUTS, "proposal_provenance",
-                                    "placement", "tessera_serving_scope", "serve_constraints", "all", "absent"])
+                                    "placement", "tessera_serving_scope", "tessera_hessian", "serve_constraints",
+                                    "uniform_control", "all", "absent"])
 def test_selector_refuses_tampered_or_stripped_standing(tmp_path, served, change):
-    output = promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path, *served))
-    row = promotion.build_validated_frontier_row(output, label="served")
+    args = _write_inputs(tmp_path, *served)
+    output = promotion.admit_served_pact_v2_proposal(**args)
+    row = _frontier_row(args)
     admitted = json.loads(output.read_bytes())
     meta = admitted[META]
     if change in ("assignment", "rehashed_assignment"):
@@ -280,7 +376,7 @@ def test_selector_refuses_tampered_or_stripped_standing(tmp_path, served, change
             meta[BLOCK]["assignment_sha256"] = _sha(_canonical({k: v for k, v in admitted.items() if k != META}))
     elif change == "placement":
         meta["certifies_placement"] = True
-    elif change in ("tessera_serving_scope", "serve_constraints"):
+    elif change in ("tessera_serving_scope", "tessera_hessian", "serve_constraints", "uniform_control"):
         meta[change] = {"unverified": True}
     elif change == "all":
         del admitted[META]
@@ -298,8 +394,11 @@ def test_selector_refuses_tampered_or_stripped_standing(tmp_path, served, change
 
 def test_selector_binds_metrics_to_the_row_pins(tmp_path, served):
     proposal, receipt, frontier = served
-    output = promotion.admit_served_pact_v2_proposal(**_write_inputs(tmp_path, *served))
-    row = promotion.build_validated_frontier_row(output, label="served")
+    original = _write_inputs(tmp_path, *served)
+    output = promotion.admit_served_pact_v2_proposal(**original)
+    with pytest.raises(TypeError, match="expected_receipt_sha256"):
+        promotion.build_validated_frontier_row(output, label="served")
+    row = _frontier_row(original)
     for changed, error in (({k: v for k, v in row.items() if k != PIN}, "requires a receipt and assignment"),
                            (row | {"assignment_sha256": "6" * 64}, "assignment_sha256 mismatch"),
                            (row | {"source_standing": [{"research_only": True}]}, REFUSAL)):
@@ -311,7 +410,9 @@ def test_selector_binds_metrics_to_the_row_pins(tmp_path, served):
     for select in (selector.measured_rows, selector.select_frontier_point):
         with pytest.raises(ValueError, match=f"{PIN} mismatch"):
             select([row])
-    new_row = promotion.build_validated_frontier_row(output, label="served")
+    with pytest.raises(ValueError, match="admitted receipt SHA-256 mismatch"):
+        _frontier_row(original)
+    new_row = _frontier_row(args)
     assert new_row[PIN] != row[PIN] and new_row["kl"] == .017
     assert selector.measured_rows([new_row])[0]["kl"] == .017
 
@@ -361,6 +462,28 @@ def test_bare_replay_standing_cannot_be_stripped(tmp_path, replay):
     path.unlink()
     with pytest.raises(ValueError, match=REFUSAL):
         selector.select_frontier_point([row | METRICS])
+    del row["resolved_assignment_payload"]["source_standing"]
+    for select in (selector.measured_rows, selector.select_frontier_point):
+        with pytest.raises(ValueError, match="payload does not match the identity"):
+            select([row | METRICS])
+
+
+def test_legacy_emission_checks_a_source_that_appears_after_ranking(tmp_path, served, monkeypatch):
+    proposal, receipt, _ = served
+    path = tmp_path / "late.json"
+    row = {"path": str(path), "assignment_sha256": receipt["assignment_sha256"], **METRICS}
+    rank = selector._select_measured_frontier
+
+    def publish_after_ranking(*args, **kwargs):
+        point, frontier = rank(*args, **kwargs)
+        assert point["path"] == str(path) and not path.exists()
+        path.write_bytes(_canonical(proposal))
+        return point, frontier
+
+    monkeypatch.setattr(selector, "_select_measured_frontier", publish_after_ranking)
+    with pytest.raises(ValueError, match=REFUSAL):
+        selector.main(_selection_args(tmp_path, row))
+    assert not (tmp_path / "chosen.json").exists() and not (tmp_path / "assignment.json").exists()
 
 
 def test_raw_proposal_and_overwrite_refuse(tmp_path, served):
