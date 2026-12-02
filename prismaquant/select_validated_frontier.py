@@ -16,6 +16,7 @@ from prismaquant import format_registry as fr
 from prismaquant.layer_config import (
     LAYER_CONFIG_META_KEY,
     assignment_standing,
+    assignment_standing_fields,
     canonicalize_format,
     is_layer_config_meta_key,
     layer_config_metadata,
@@ -26,11 +27,15 @@ from prismaquant.footprint import (
     assignment_serialization_sha256,
     whole_artifact_budget_from_assignment_payload,
 )
+from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_UTF8_STRICT, text_sha256hex
+from .pact_v2_promotion import SERVED_VALIDATION_KEY, PactV2ServedValidation, validated_pact_v2_receipt
+
+_PROPOSAL_REFUSAL = "proposal-only PACT frontiers require served validation before selection"
 
 
 def _load_json(path: str | Path):
-    return json.loads(Path(path).read_text())
+    return strict_json_loads(Path(path).read_text(), duplicate=lambda key: ValueError(f"duplicate JSON key {key!r}"))
 
 
 def _read_cached_json(path: str | Path, cache: dict[str, object] | None):
@@ -43,11 +48,20 @@ def _read_cached_json(path: str | Path, cache: dict[str, object] | None):
     return payload
 
 
-def _refuse_proposal(payload) -> None:
-    for standing in assignment_standing(payload):
-        if ("schema" in standing or standing.get("selection_status") == "proposal"
-                or standing.get("research_only") is True or standing.get("certifies_placement") is False):
-            raise ValueError("proposal-only PACT frontiers require served validation before selection")
+def _refuse_proposal(payload) -> PactV2ServedValidation | None:
+    try:
+        receipt = validated_pact_v2_receipt(payload)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(_PROPOSAL_REFUSAL) from exc
+    if receipt is not None:
+        meta = payload[LAYER_CONFIG_META_KEY]
+        verified_fields = assignment_standing_fields(meta)
+        payload = dict(payload) | {LAYER_CONFIG_META_KEY: {k: v for k, v in meta.items() if k not in verified_fields}}
+    if any("schema" in standing or standing.get("selection_status") in ("proposal", "validated")
+           or standing.get("research_only") is True or standing.get("certifies_placement") is False
+           for standing in assignment_standing(payload)):
+        raise ValueError(_PROPOSAL_REFUSAL)
+    return receipt
 
 
 def _saturation_pick(frontier: Sequence[Mapping], z: float) -> tuple[int, dict]:
@@ -110,7 +124,7 @@ def _destination_metadata_for_assignment(
         key for key in metadata
         if key.startswith(lane_prefixes) or key in {
             "population", "serving_lane_provenance", "serve_constraints",
-            "measured_runtime_search",
+            "measured_runtime_search", SERVED_VALIDATION_KEY,
         }
     )
     changed = (
@@ -150,8 +164,8 @@ def _assignment_from_payload(
     *,
     where: str,
 ) -> dict[str, str]:
-    _refuse_proposal(payload)
-    raw = payload.get("assignment") if isinstance(payload, Mapping) else None
+    receipt = _refuse_proposal(payload)
+    raw = payload.get("assignment") if receipt is None and isinstance(payload, Mapping) else None
     if raw is None and isinstance(payload, Mapping):
         raw = payload
     if not isinstance(raw, Mapping):
@@ -496,9 +510,12 @@ def measured_rows(
         path = row.get("path")
         try:
             source = _read_cached_json(path, _source_cache) if path else None
-        except (OSError, ValueError, TypeError):
+        except (OSError, json.JSONDecodeError, UnicodeError, TypeError):
             source = None
-        _refuse_proposal(source)
+        receipt = _refuse_proposal(source)
+        if receipt is not None:
+            row = {"label": row.get("label"), "path": path, "assignment_sha256": receipt.assignment_sha256,
+                   **receipt.frontier_metrics()}
         kl = _row_metric(row, metric)
         bpp = row.get("bpp")
         label = row.get("label")
@@ -536,6 +553,7 @@ def measured_rows(
             "kl_std": row.get("kl_std"),
             "kl_stderr": row.get("kl_stderr"),
             "kl_ucb": row.get("kl_ucb", row.get("validation_kl_ucb")),
+            **({"ppl": row["ppl"]} if receipt is not None else {}),
             # R9 tail columns, passed through when validate_assignments_kl
             # emitted them. Absent on pre-R9 rows -> the veto reports
             # 'tail_missing' rather than silently admitting.
@@ -1224,6 +1242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "source": eta_source,
             })
     resolved_payload = selected.get("resolved_assignment_payload")
+    receipt = None
     if isinstance(resolved_payload, Mapping):
         selected_payload = dict(resolved_payload)
         resolved_payload_sha256 = text_sha256hex(
@@ -1254,11 +1273,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         # Historical validation rows predate the persisted base+candidate merge.
         selected_payload = _read_cached_json(selected["path"], source_cache)
+        receipt = _refuse_proposal(selected_payload)
         assignment = _assignment_from_payload(
             selected_payload, where=str(selected["path"]),
         )
         row_assignment_sha256 = selected.get("assignment_sha256")
-        if row_assignment_sha256 is not None:
+        if receipt is not None:
+            if row_assignment_sha256 != receipt.assignment_sha256:
+                raise ValueError(_PROPOSAL_REFUSAL)
+        elif row_assignment_sha256 is not None:
             if row_assignment_sha256 != assignment_serialization_sha256(assignment):
                 raise ValueError(
                     "legacy measured assignment does not match the exact "
@@ -1326,7 +1349,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"with its assignment stamp: row={selected_upper!r}, "
                 f"stamp={stamped_upper}B"
             )
-    layer_config = _layer_config_from_assignment(assignment)
+    layer_config = dict(selected_payload) if receipt is not None else _layer_config_from_assignment(assignment)
 
     layer_config_path = Path(args.output_layer_config)
     # This stage OVERWRITES the allocator's layer_config.json, so it must carry
@@ -1344,6 +1367,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     carried.pop("quantizable_population", None)
     carried.pop("assignment_sha256", None)
     carried.pop("selected_achieved_bits_scope", None)
+    if receipt is not None:
+        carried.update(layer_config_metadata(selected_payload))
+    elif SERVED_VALIDATION_KEY in carried:
+        raise ValueError("destination PACT v2 receipt requires a served PACT v2 row")
     population = selected_payload.get("quantizable_population")
     population_metadata = {
         "quantizable_population": population,
