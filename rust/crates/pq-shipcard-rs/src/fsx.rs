@@ -231,10 +231,7 @@ pub fn par_map<T: Sync, U: Send>(
     std::thread::scope(|scope| {
         for _ in 0..threads.clamp(1, items.len().max(1)) {
             scope.spawn(|| {
-                loop {
-                    let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                        break;
-                    };
+                while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let result = f(&items[index]);
                     if let Ok(mut slots) = slots.lock() {
                         slots[index] = Some(result);
