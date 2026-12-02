@@ -2373,27 +2373,28 @@ class StreamedBoundaryArtifacts:
         foreign = tuple(ref for ref in references
                         if ref in self._forward_inputs or ref in self._attached_forward_inputs)
         with ExitStack() as stack:
-            with self.observe_wait("boundary-read"):
-                if foreign:
-                    from .joint_forward_resume import await_forward_inputs
+            if foreign:
+                from .joint_forward_resume import await_forward_inputs
+                with self.observe_wait("boundary-read"):
                     await_forward_inputs(foreign)
-                owned = tuple(ref for ref in references if ref not in foreign)
-                torch = _this.torch
-                local = {}
-                if self._local_output_spool is not None:
-                    self._local_output_spool.prepare_reads(owned)
-                    local = stack.enter_context(self._local_output_spool.local_reads(owned))
-                elif self._produced is not None:
-                    # This owner's durable whole files use its ordinary exact
-                    # reader, with the same inline digest and tensor/session gates.
-                    for ref in owned:
-                        _key, group = self._produced_group_for(ref)
-                        if group is None:
-                            raise RuntimeError("owned reference is outside produced roster")
-                        if len(group["references"]) != len(group["planned"]) // 2:
-                            raise RuntimeError("readback cannot consume an incomplete group")
-                        self._produced_commit_origin(group)
-                        local[ref] = Path(ref.path)
+            owned = tuple(ref for ref in references if ref not in foreign)
+            torch = _this.torch
+            local = {}
+            if self._local_output_spool is not None:
+                self._local_output_spool.prepare_reads(owned)
+                local = stack.enter_context(self._local_output_spool.local_reads(owned))
+            elif self._produced is not None:
+                # This owner's durable whole files use its ordinary exact
+                # reader, with the same inline digest and tensor/session gates.
+                for ref in owned:
+                    _key, group = self._produced_group_for(ref)
+                    if group is None:
+                        raise RuntimeError("owned reference is outside produced roster")
+                    if len(group["references"]) != len(group["planned"]) // 2:
+                        raise RuntimeError("readback cannot consume an incomplete group")
+                    self._produced_commit_origin(group)
+                    local[ref] = Path(ref.path)
+            with self.observe_wait("boundary-read"):
                 with torch.profiler.record_function("aura.exact_activation.prefetch"):
                     if self._scratch is None:
                         from .perturbed_x_cache import EntryReadScratch

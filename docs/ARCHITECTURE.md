@@ -8726,7 +8726,11 @@ said nothing about its own reads between the head and the records.
     resume that uses neither a forward-recovery capsule nor a split.
     The ledger records startup reads, pending source delivery, checkpoint reads
     and writes, boundary reads and writes, spool reservations, and publication.
-    The source loader measures reads outside rotary initialization.
+    The source loader measures reads on the host. Device transfer and rotary
+    initialization occur outside those intervals. The spool records a capacity
+    wait as `boundary-reservation` and records the subsequent restore as
+    `boundary-read`. Read-ahead, retention, and prefetch use the same spool
+    path. The prefetch tensor read has its own `boundary-read` interval.
     The idle baseline ends before the CUDA allocator setup or projection
     prewarm, whichever comes first. Without baseline samples, all wait
     time is unsampled.

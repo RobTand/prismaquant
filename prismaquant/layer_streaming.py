@@ -1114,6 +1114,8 @@ def _materialize(model: nn.Module, prefixes: list[str],
     # Collect loaded tensors first so we can batch the scale-read pass.
     out: dict[str, torch.Tensor] = {}
     open_kwargs = {"framework": "pt"} if original else _safe_open_kwargs(device)
+    # Observed reads use a host reader. Deliver to the requested device after the read.
+    direct_device = open_kwargs.pop("device", None) if observe_source_read is not nullcontext else None
     with _SourceCopyCompletion(device, enabled=original,
                                source_owner=source_authentication if original else None) as copies:
         for shard, pairs in by_shard.items():
@@ -1129,6 +1131,8 @@ def _materialize(model: nn.Module, prefixes: list[str],
                 for model_name, ckpt_name in pairs:
                     with observe_source_read():
                         t = f.get_tensor(ckpt_name)
+                    if direct_device is not None:
+                        t = t.to(direct_device)
                     copies.retain(t)
                     _require_fp8_scale(model_name, t, fp8_scale_inv_map)
                     if (t.is_floating_point()
