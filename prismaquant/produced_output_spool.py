@@ -6,7 +6,7 @@ Reader holds and owned-copy completion precede release and deferred unlinks.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import dataclasses
 import os
 from pathlib import Path
@@ -63,8 +63,9 @@ class ProducedOutputWaitCancelled(RuntimeError):
 
 
 class ProducedOutputSpool:
-    def __init__(self, publication, *, root, max_bytes):
+    def __init__(self, publication, *, root, max_bytes, observe_wait=nullcontext):
         self.publication = publication
+        self.observe_wait = observe_wait
         self.max_bytes = _limit(max_bytes, MAX_PAYLOAD_BYTES)
         base = Path(root)
         # The operator provisions capacity and this host-local root. A job may
@@ -87,9 +88,9 @@ class ProducedOutputSpool:
         self.refusals, self.evictions = [], []
 
     @classmethod
-    def from_publication(cls, publication):
+    def from_publication(cls, publication, *, observe_wait=nullcontext):
         config = publication.declaration['spool']
-        return None if config is None else cls(publication, **config)
+        return None if config is None else cls(publication, observe_wait=observe_wait, **config)
 
     def reserve(self, batch_id, ceiling_bytes, *, wait=True):
         produced_identifier(batch_id); _limit(ceiling_bytes, self.max_bytes)
@@ -128,7 +129,8 @@ class ProducedOutputSpool:
             if not wait or not live:
                 raise ProducedWindowRefused(refusal_message)
             self._raise_if_cancelled()
-            self._cond.wait()
+            with self.observe_wait("boundary-reservation"):
+                self._cond.wait()
 
     def _check_root(self):
         directory = open_directory(str(self.root))

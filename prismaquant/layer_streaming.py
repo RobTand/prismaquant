@@ -24,7 +24,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import CancelledError, ThreadPoolExecutor, wait as wait_futures
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 import torch
@@ -849,7 +849,7 @@ def _apply_fp8_dequant_inplace(
     out: dict[str, torch.Tensor],
     fp8_scale_inv_map: dict[str, tuple[str, str]],
     device: torch.device,
-    *, source_authentication=None,
+    *, source_authentication=None, observe_source_read=nullcontext,
 ) -> int:
     """For each tensor in `out` whose key matches a `fp8_scale_inv_map`
     entry, read the scale_inv, apply the checkpoint-declared block
@@ -876,10 +876,11 @@ def _apply_fp8_dequant_inplace(
                                source_owner=source_authentication if original else None) as copies:
         return _apply_source_scale_values(
             out, fp8_scale_inv_map, device, source_authentication=source_authentication,
-            copies=copies)
+            copies=copies, observe_source_read=observe_source_read)
 
 
-def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authentication, copies):
+def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authentication, copies,
+                               observe_source_read=nullcontext):
     """Existing block/packed scale arithmetic inside the caller's completion scope."""
     if not fp8_scale_inv_map:
         return 0
@@ -898,7 +899,8 @@ def _apply_source_scale_values(out, fp8_scale_inv_map, device, *, source_authent
     # Step 1: Read all scales from source safetensors once per shard.
     loaded_scales: dict[str, torch.Tensor] = {}  # name -> fp32 scale (cpu)
     for shard, reads in scale_reads.items():
-        with _source_safe_open(shard, framework="pt", source_authentication=source_authentication) as f:
+        with (observe_source_read(),
+              _source_safe_open(shard, framework="pt", source_authentication=source_authentication) as f):
             for model_name, scale_key in reads:
                 loaded_scales[model_name] = f.get_tensor(scale_key)
                 copies.retain(loaded_scales[model_name])
@@ -1091,7 +1093,7 @@ def _materialize(model: nn.Module, prefixes: list[str],
                  model_to_ckpt: dict[str, str],
                  device: torch.device, dtype: torch.dtype,
                  fp8_scale_inv_map: dict[str, tuple[str, str]] | None = None,
-                 *, source_authentication=None,
+                 *, source_authentication=None, observe_source_read=nullcontext,
                  ) -> int:
     """Load all tensors whose model-side name starts with any prefix in
     `prefixes` onto `device`, with parameters as `dtype` and buffers in their declared dtype. Uses the checkpoint-side key to
@@ -1115,16 +1117,18 @@ def _materialize(model: nn.Module, prefixes: list[str],
     with _SourceCopyCompletion(device, enabled=original,
                                source_owner=source_authentication if original else None) as copies:
         for shard, pairs in by_shard.items():
-            if original:
-                f_ctx = _source_safe_open(shard, source_authentication=source_authentication, **open_kwargs)
-            else:
-                try:
+            with observe_source_read():
+                if original:
                     f_ctx = _source_safe_open(shard, source_authentication=source_authentication, **open_kwargs)
-                except (TypeError, RuntimeError):
-                    f_ctx = _source_safe_open(shard, framework="pt", source_authentication=source_authentication)
+                else:
+                    try:
+                        f_ctx = _source_safe_open(shard, source_authentication=source_authentication, **open_kwargs)
+                    except (TypeError, RuntimeError):
+                        f_ctx = _source_safe_open(shard, framework="pt", source_authentication=source_authentication)
             with f_ctx as f:
                 for model_name, ckpt_name in pairs:
-                    t = f.get_tensor(ckpt_name)
+                    with observe_source_read():
+                        t = f.get_tensor(ckpt_name)
                     copies.retain(t)
                     _require_fp8_scale(model_name, t, fp8_scale_inv_map)
                     if (t.is_floating_point()
@@ -1135,6 +1139,7 @@ def _materialize(model: nn.Module, prefixes: list[str],
                     out[model_name] = t
         if fp8_scale_inv_map:
             _apply_fp8_dequant_inplace(out, fp8_scale_inv_map, device,
+                observe_source_read=observe_source_read,
                 **({'source_authentication': source_authentication} if source_authentication is not None else {}))
         if original and device.type == 'cuda':
             # Complete every original host transfer before the first head

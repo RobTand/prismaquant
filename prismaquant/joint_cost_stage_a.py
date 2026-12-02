@@ -2842,17 +2842,18 @@ def run_adjoint_capture(
         # own answer to #737's single-worker pin. An explicitly recorded
         # override (#819) replaces the budget for this run only; the plan's
         # block is what the deviation stamp names as sealed.
-        with observe_wait("source-construction"):
+        with observe_wait("source-read"):
             identity_cache_path = (seed_source_identity_cache(config, space / "run")
                                    if source_authentication is None else None)
             source_profile = stage_a_source_profile(config, source_authentication)
-            runner = build_streamed_causal_lm(
-                config["model"], device=torch.device("cuda"), dtype=torch.bfloat16,
-                offload_folder=str(space / "run" / "offload"),
-                profile=source_profile, attn_implementation="eager",
-                source_authentication=source_authentication,
-                source_derivative=execution.get("source_derivative"),
-                **prefetch["run_used"])
+        runner = build_streamed_causal_lm(
+            config["model"], device=torch.device("cuda"), dtype=torch.bfloat16,
+            offload_folder=str(space / "run" / "offload"),
+            profile=source_profile, attn_implementation="eager",
+            source_authentication=source_authentication,
+            source_derivative=execution.get("source_derivative"),
+            **({"observe_source_read": lambda: waits.measure("source-read")} if whole_row else {}),
+            **prefetch["run_used"])
         source_observation.enter_context(runner.observe_source_waits(waits.sink))
         require_capture_compatibility(config.get("source_capture_compatibility"),
                                       capture=config["canonical_capture"],

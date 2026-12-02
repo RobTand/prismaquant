@@ -1060,14 +1060,15 @@ class StreamedBoundaryArtifacts:
             return group["origin_ref"]
         batch_id = group["batch_id"]
         lifetime = self._produced_plan["origin_lifetime"] or "retain"
-        if self._local_output_spool is not None:
-            out = self._local_output_spool.commit_origin(batch_id, lifetime=lifetime)
-            from .stage_a_produced_output import read_bound_document
-            descriptors = read_bound_document(out['ref'])['entries']
-        else:
-            descriptors = [self._produced.descriptor_for(ref, producer_generation=batch_id)
-                           for ref in group["references"]]
-            out = self._produced.commit_origin(batch_id=batch_id, descriptors=descriptors, lifetime=lifetime)
+        with self.observe_wait("boundary-publication"):
+            if self._local_output_spool is not None:
+                out = self._local_output_spool.commit_origin(batch_id, lifetime=lifetime)
+                from .stage_a_produced_output import read_bound_document
+                descriptors = read_bound_document(out['ref'])['entries']
+            else:
+                descriptors = [self._produced.descriptor_for(ref, producer_generation=batch_id)
+                               for ref in group["references"]]
+                out = self._produced.commit_origin(batch_id=batch_id, descriptors=descriptors, lifetime=lifetime)
         group["origin_ref"] = dict(out["ref"])
         group["published"] = out["ref"]
         group["manifest_digest"] = self._produced.manifest_digest_for(descriptors)
@@ -2172,7 +2173,8 @@ class StreamedBoundaryArtifacts:
             "staging_timeout_s": staging_timeout_s, "window_groups": window_groups,
             "read_groups": read_groups, "write_only": publication.write_only,
             "origin_lifetime": origin_lifetime, "dispose_on_failure": dispose_on_failure}
-        self._local_output_spool = ProducedOutputSpool.from_publication(publication)
+        self._local_output_spool = ProducedOutputSpool.from_publication(
+            publication, observe_wait=self.observe_wait)
         if self._local_output_spool is not None and not self._published:
             raise RuntimeError("local output spool requires a published owner")
         if self._local_output_spool is not None and not publication.write_only:

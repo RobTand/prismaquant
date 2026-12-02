@@ -8724,8 +8724,9 @@ said nothing about its own reads between the head and the records.
     `excess_s = max(0, wait_s − bound_s)`, plus the row totals. A nonzero `excess_s` is the finding.
   - **Stage A** (PQ #1663) reports whole-row `exposed_wait` for a chain
     resume that uses neither a forward-recovery capsule nor a split.
-    The ledger records startup, pending source delivery, checkpoint reads
-    and writes, boundary reads and writes, and publication.
+    The ledger records startup reads, pending source delivery, checkpoint reads
+    and writes, boundary reads and writes, spool reservations, and publication.
+    The source loader measures reads outside rotary initialization.
     The idle baseline ends before the CUDA allocator setup or projection
     prewarm, whichever comes first. Without baseline samples, all wait
     time is unsampled.
