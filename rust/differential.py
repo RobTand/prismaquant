@@ -103,6 +103,11 @@ def main():
         assert {k: recovered[k] for k in points[-1]["assignment"]} == points[-1]["assignment"]
     for seed in range(96):
         problem = fuzz(560900 + seed)
+    pair = cases.plan([cases.option("x", str(i), loss=i, wire=i, resident=(i,), ticks=(i,)) for i in (0, 1)])
+    one = compare(exact.PactV2Problem(pair, cases.WIDE, 1, 1), goal="frontier",
+                  limits=exact.Limits(max_dominance_checks=1))
+    assert one.complete and one.dominance_checks == 1 and len(one.points) == 1
+    assert one.points[0].assignment == (("x", "0"),)
     request, _ = wire._wire(problem, "optimum", exact.Limits(), None)
     spent = 2**200
     small = cases.plan([cases.option("x", "A")])

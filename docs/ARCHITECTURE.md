@@ -25301,7 +25301,8 @@ It hashes the sealed bytes and executes that descriptor only when the digest mat
 The CLI reads one `prismaquant.pact_solve.request.v1` JSON object on stdin, up to 32 MiB.
 Every named structure requires a JSON object. Tuples, vectors, and menus use arrays.
 An invalid request exits 2 with a `prismaquant.pact_solve.error.v1` diagnostic on stderr.
-Before allocating a folding table, the solver checks the product of exit signatures, next choices and phases against `max_transitions`.
+Before allocating a dynamic folding table, the solver checks exit signatures times next choices times stored phases against the remaining transition budget.
+Each table with no edges stores one zero per next choice. Fixed-only plans spend no search transitions.
 All folding tables together have a ceiling of 1,048,576 phase cells. A dimension overflow or a limit returns `search_limit` with no points.
 The `prismaquant.pact_solve.result.v1` response contains whole-block choices, exact totals, refusal status and search counters.
 

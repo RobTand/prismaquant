@@ -42,8 +42,11 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
         PACT_SOLVE_RS_SHA256=$(sha256sum "$PACT_SOLVE_RS" | cut -d' ' -f1)
         cp "$PACT_SOLVE_RS" "$OUT/"
         echo "$PACT_SOLVE_RS_SHA256" > "$OUT/binary.sha256"
+        python -m compileall -q prismaquant/pact_exact_v2.py prismaquant/pact_solve_rs.py prismaquant/pact_v2_{binder,cli,promotion}.py \
+            prismaquant/io_buffers.py rust/{benchmark,differential}.py
         python -m pytest -q tests/test_pact_exact_v2_rust.py tests/test_io_site_freeze.py \
-            tests/test_architecture_doc.py tests/test_docs_staleness.py
+            tests/test_architecture_doc.py tests/test_docs_staleness.py \
+            tests/test_io_engine.py::test_seal_constants_resolve_without_cpython_build_time_names
         python rust/differential.py
     else
         "$@"

@@ -10,10 +10,10 @@ import sys
 import pytest
 
 from prismaquant import pact_solve_rs as adapter
-from prismaquant.digests import bytes_sha256hex
+from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from prismaquant.pact_exact_v2 import Caps, Limits, PactV2Problem, PlacementRule, PricedBlockOption, PricedExecutionPlan, solve_pact_v2
 from tests.pact_v2_fixtures import historical_frontier_inputs
-from prismaquant.pact_v2_binder import solve_and_publish_v2
+from prismaquant.pact_v2_binder import replay_pareto_v2, solve_and_publish_v2
 
 
 @pytest.fixture
@@ -153,6 +153,23 @@ def test_unfinished_python_proof_cannot_publish(tmp_path, monkeypatch):
     install_reply(tmp_path, monkeypatch, [0, 1], transitions=1)
     with pytest.raises(ValueError, match="independent Python proof: max_transitions"):
         solve_and_publish_v2(**inputs, backend="rust")
+
+
+def test_replay_binds_the_binary_even_when_points_match(tmp_path, monkeypatch):
+    inputs = historical_frontier_inputs(tmp_path)
+    _, pin = install_reply(tmp_path, monkeypatch, [0, 1])
+    doc = solve_and_publish_v2(**inputs, backend="rust")
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    assert doc["solver_binary_sha256"] == pin
+    reference = solve_and_publish_v2(**inputs)
+    assert doc["points"] == reference["points"]
+    assert (reference["solver_backend"], reference["solver_binary_sha256"],
+            reference["independent_python_verified"], reference["replay_backend"]) == ("python", None, False, None)
+    program = tmp_path / "native"
+    program.write_bytes(program.read_bytes() + b"\n")
+    monkeypatch.setenv("PACT_SOLVE_RS_SHA256", bytes_sha256hex(program.read_bytes()))
+    with pytest.raises(ValueError, match="frontier replay differs"):
+        replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=doc["points"][1]["point_id"], **inputs)
 
 
 def test_native_process_executes_the_sealed_descriptor(tmp_path, monkeypatch, problem):

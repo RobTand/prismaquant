@@ -55,17 +55,34 @@ fn first_row_has_no_dominance_predecessor() {
 #[test]
 fn fold_checks_dimensions_before_spending_a_transition() {
     let mut req = request();
+    for spent in [0, 10] {
+        req["tuple_extensions"] = json!(spent);
+        req["limits"]["max_transitions"] = json!(spent + 1);
+        let doc = response(&req);
+        assert_eq!(doc["status"], "search_limit");
+        assert_eq!(doc["points"], json!([]));
+        assert_eq!(doc["counters"]["transitions"], 0);
+        assert!(doc["first_refusal"].as_str().unwrap().contains("folding table"));
+    }
+}
+
+#[test]
+fn a_zero_edge_table_needs_one_slot_for_two_phases() {
+    let mut req = request();
     req["limits"]["max_transitions"] = json!(1);
+    req["weights"] = json!([[1, 1], [1, 1]]);
+    req["checkpoints"] = json!([[[], [0, 0]]]);
+    req["edges"] = json!([]);
+    let menu = req["blocks"][0].as_array_mut().unwrap();
+    menu.truncate(1);
+    let option = &mut menu[0];
+    option["entry"] = json!([0, 0]);
+    option["exit"] = json!([0, 0]);
+    option["phases"] = json!([1, 2]);
     let doc = response(&req);
-    assert_eq!(doc["status"], "search_limit");
-    assert_eq!(doc["points"], json!([]));
-    assert_eq!(doc["counters"]["transitions"], 0);
-    assert!(
-        doc["first_refusal"]
-            .as_str()
-            .unwrap()
-            .contains("folding table")
-    );
+    assert_eq!(doc["status"], "complete");
+    assert_eq!(doc["points"][0]["phases"], json!([1, 2]));
+    assert_eq!(doc["counters"]["transitions"], 1);
 }
 
 #[test]

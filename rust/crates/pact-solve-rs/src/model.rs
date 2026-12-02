@@ -456,14 +456,14 @@ fn reserve_fold_table(
     exits: usize,
     width: usize,
     phases: usize,
-    max_transitions: &Z,
+    transition_room: usize,
     remaining: &mut usize,
     depth: usize,
 ) -> Result<()> {
     let cells = exits
         .checked_mul(width)
         .and_then(|pairs| pairs.checked_mul(phases));
-    let Some(n) = cells.filter(|&n| n <= *remaining && Z::Small(n as i128) <= *max_transitions)
+    let Some(n) = cells.filter(|&n| n <= *remaining && n <= transition_room)
     else {
         return Err(Refusal::Limit(format!(
             "folding table exceeds max_transitions or {MAX_FOLD_CELLS} cells at block {depth}"
@@ -570,17 +570,21 @@ impl<'a> Fold<'a> {
             menus.push(m);
         }
         let mut fold_room = MAX_FOLD_CELLS;
+        // Fixed-only plans evaluate stock prices without spending a search transition.
+        let transition_room = if n == 0 { MAX_FOLD_CELLS } else { budget.remaining - budget.stats.coverage_transitions };
         let mut edge_work = Vec::new();
         let mut edge_ceiling = Vec::new();
         for i in 0..=n {
             let due: Vec<_> = req.edges.iter().filter(|e| e.depth(n) == i).collect();
-            let phases: Vec<_> = due
+            let mut phases: Vec<_> = due
                 .iter()
                 .filter_map(|e| match e.left {
                     End::Block(l) if l < i => Some(e.phase),
                     _ => None,
                 })
                 .collect();
+            phases.sort_unstable();
+            phases.dedup();
             let mut representatives = vec![0];
             if i > 0 {
                 let mut keys = BTreeMap::new();
@@ -597,11 +601,16 @@ impl<'a> Fold<'a> {
             reserve_fold_table(
                 representatives.len(),
                 width,
-                p,
-                &budget.limits.max_transitions,
+                if due.is_empty() { 1 } else { p },
+                transition_room,
                 &mut fold_room,
                 i,
             )?;
+            if due.is_empty() {
+                edge_work.push(vec![vec![ZERO; width]]);
+                edge_ceiling.push(ZERO);
+                continue;
+            }
             let mut table = vec![vec![zeros(p); width]; representatives.len()];
             for e in due {
                 let mut charges = BTreeMap::new();
@@ -801,14 +810,14 @@ mod tests {
 
     #[test]
     fn fold_table_checks_products_and_total_before_reservation() {
-        let limit = Z::Small(i128::MAX);
+        let limit = usize::MAX;
         let mut room = MAX_FOLD_CELLS;
         for (exits, width, phases) in [(usize::MAX, 2, 1), (1, usize::MAX, 2), (1025, 1024, 1)] {
-            assert!(reserve_fold_table(exits, width, phases, &limit, &mut room, 0).is_err());
+            assert!(reserve_fold_table(exits, width, phases, limit, &mut room, 0).is_err());
             assert_eq!(room, MAX_FOLD_CELLS);
         }
-        reserve_fold_table(512, 1024, 2, &limit, &mut room, 0).unwrap();
+        reserve_fold_table(512, 1024, 2, limit, &mut room, 0).unwrap();
         assert_eq!(room, 0);
-        assert!(reserve_fold_table(1, 1, 1, &limit, &mut room, 1).is_err());
+        assert!(reserve_fold_table(1, 1, 1, limit, &mut room, 1).is_err());
     }
 }
