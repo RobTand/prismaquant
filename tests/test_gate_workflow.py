@@ -45,7 +45,7 @@ def test_job_environment_does_not_reference_runtime_only_contexts():
                         'available only after the job starts; set it in a step instead')
 
 
-def test_remote_planner_uses_queue_aware_refs_and_requires_scope_upload():
+def test_remote_planner_uses_queue_aware_refs():
     jobs = workflows()['gate.yml']['jobs']
     remote = jobs['remote']
     # A stop job cancels the run at the first red job; gate still runs and reports red.
@@ -64,8 +64,6 @@ def test_remote_planner_uses_queue_aware_refs_and_requires_scope_upload():
     assert arguments == '--event "$GITHUB_EVENT_PATH" --base-mode "$GATE_GRAPH_BASE_MODE"'
     assert program + ' pr --base "$BASE" --head "$HEAD"' in steps['controller']['run']
     assert remote['steps'][0]['with']['ref'] == jobs['hosted']['with']['head'] == '${{ github.event.pull_request.head.sha }}'
-    assert steps['scopes']['with']['action'] == 'scopes-upload'
-    assert steps['scopes']['with']['token'] == '${{ secrets.MERGIFY_TOKEN }}'
     assert steps['controller']['env']['BASE'] == '${{ steps.refs.outputs.base }}'
     assert steps['controller']['env']['HEAD'] == '${{ steps.refs.outputs.head }}'
     assert 'remote_gate.py pr' in steps['controller']['run']
@@ -73,10 +71,15 @@ def test_remote_planner_uses_queue_aware_refs_and_requires_scope_upload():
     cancel = next(step for step in remote['steps'] if 'CANCEL_SHARDS' in step.get('run', ''))
     assert cancel['if'] == '${{ cancelled() }}' and 'cancel_runs' in cancel['run']
     assert cancel['env']['REMOTE_SHARDS'] == steps['controller']['env']['REMOTE_SHARDS']
-    assert 'MERGIFY_TOKEN' in steps['token']['env']
-    assert 'scopes_ready' in steps['token']['if']
-    assert 'steps.scopes.outcome' in steps['scope-verdict']['env']['OUTCOME']
+    assert steps['controller']['env']['MERGIFY_TOKEN'] == '${{ secrets.MERGIFY_TOKEN }}'
     assert 'github.event.pull_request.head.repo.full_name == github.repository' in remote['if']
+
+
+def test_gate_does_not_upload_mergify_scopes():
+    for job in workflows()['gate.yml']['jobs'].values():
+        for step in job.get('steps', []):
+            assert step.get('with', {}).get('action') != 'scopes-upload'
+            assert step.get('id') != 'scope-verdict'
 
 
 def test_postmerge_has_one_serial_controller_for_both_architectures():
