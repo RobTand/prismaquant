@@ -574,10 +574,11 @@ def priced_histogram(
     formats: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Count the artifact's Tessera modules per priced activation contract."""
+    from .activation_operators import checkpoint_method, resolve_activation_contract
+
     quant = config.get("quantization_config") if isinstance(config, Mapping) else None
-    if not isinstance(quant, Mapping) or quant.get("quant_method") != "tessera":
-        raise TesseraRouteTraceError(
-            "config.json quantization_config.quant_method is not 'tessera'")
+    if not isinstance(quant, Mapping):
+        raise TesseraRouteTraceError("config.json needs quantization_config")
     groups = quant.get("config_groups")
     if not isinstance(groups, Mapping) or not groups:
         raise TesseraRouteTraceError(
@@ -590,6 +591,7 @@ def priced_histogram(
     executes = executes_by_platform[platform]
     histogram: Counter = Counter()
     owners: dict[str, str] = {}
+    operators = set()
     for name, group in sorted(groups.items()):
         where = f"config_groups.{name}"
         if not isinstance(group, Mapping):
@@ -608,11 +610,24 @@ def priced_histogram(
         if structure not in TRACE_KIND_FOR_STRUCTURE:
             raise TesseraRouteTraceError(f"{where}: unsupported structure {structure!r}")
         payload_family = payload_family_for_grid(grid, formats, where=where)
-        if payload_family not in executes:
+        try:
+            declared = scheme.get("activation_contract")
+            if "activation_contract" in scheme and not isinstance(declared, str):
+                raise ValueError("activation_contract must be a string")
+            operator = resolve_activation_contract(payload_family, declared)
+        except (ValueError, KeyError) as exc:
+            raise TesseraRouteTraceError(f"{where}: {exc}") from exc
+        operators.add(operator)
+        if checkpoint_method((operator,)) == "tessera_activation_v1":
+            contract = operator
+        elif payload_family not in executes:
             raise TesseraRouteTraceError(
                 f"{where}: platform {platform!r} states nothing for "
                 f"{payload_family}; an unstated family is not a backed one")
-        contract = executes[payload_family]
+        else:
+            contract = executes[payload_family]
+            if contract is not None and contract != operator:
+                raise TesseraRouteTraceError(f"{where}: priced activation_contract differs from the platform")
         if contract is None:
             raise TesseraRouteTraceError(
                 f"{where}: priced {payload_family} ({family}, grid {grid}) but "
@@ -623,6 +638,8 @@ def priced_histogram(
                 raise TesseraRouteTraceError(f"{where}: malformed or duplicate target {owner!r}")
             owners[owner] = key
             histogram[key] += 1
+    if quant.get("quant_method") != checkpoint_method(operators):
+        raise TesseraRouteTraceError("config.json quant_method differs from selected activation contracts")
     return {"histogram": dict(sorted(histogram.items())), "owners": dict(sorted(owners.items()))}
 
 

@@ -185,6 +185,7 @@ def compute_mtp_cost(model, embed_tokens, lm_head, calibration_ids, hidden_state
     rungs' serialized bytes from the merged campaign table.
     """
     from . import format_registry as fr
+    from .activation_operators import candidate_activation, weight_format
     from .glm_mtp_final_hidden import sequence_progress
     from .joint_aura import activation_identity, source_execution_identity
     from prismaquant.joint_aura_rows import joint_identity_sha256, make_joint_aura_entry, validated_probe_identity
@@ -207,7 +208,7 @@ def compute_mtp_cost(model, embed_tokens, lm_head, calibration_ids, hidden_state
         raise RuntimeError("an MTP unit has no priced rung")
     verified = production_cache.metadata["verified_cells"]
     missing = sorted((name, fmt) for name, formats in rungs.items() for fmt in formats
-                     if (name, fmt) not in verified)
+                     if (name, weight_format(fmt)) not in verified)
     if missing:
         raise RuntimeError(f"MTP renders were not qualified: {missing[:4]}")
     for name, formats in rungs.items():
@@ -236,11 +237,11 @@ def compute_mtp_cost(model, embed_tokens, lm_head, calibration_ids, hidden_state
     for name, module in modules.items():
         sources[name] = _cb_cache_tensor_identity(module.weight.detach())
         for fmt in rungs[name]:
-            cell = verified[(name, fmt)]
+            cell = verified[(name, weight_format(fmt))]
             if sources[name] != cell["source_weight"]:
                 raise RuntimeError(f"MTP source weight differs from the prepared one for {name}")
             activations[(name, fmt)] = activation_identity(specs[name][fmt], maxima, name)
-            if activations[(name, fmt)] != cell["activation"]:
+            if candidate_activation(fmt) is None and activations[(name, fmt)] != cell["activation"]:
                 raise RuntimeError(f"MTP activation contract differs from the prepared one for "
                                    f"{name}@{fmt}")
 
@@ -250,7 +251,7 @@ def compute_mtp_cost(model, embed_tokens, lm_head, calibration_ids, hidden_state
         if (name, fmt) in operators:
             return
         rendered_identity = _cb_cache_tensor_identity(rendered)
-        if rendered_identity != verified[(name, fmt)]["rendered_weight"]:
+        if rendered_identity != verified[(name, weight_format(fmt))]["rendered_weight"]:
             raise RuntimeError(f"MTP render differs from the prepared one for {name}@{fmt}")
         activation = activations[(name, fmt)]
         operators[(name, fmt)] = {

@@ -419,3 +419,24 @@ def test_paired_fused_trade_prices_all_four_assignments_or_refuses_the_extension
         assert (trade["candidate_point_cost"], trade["paired_standard_error"], option.predicted_dloss) == expected[pair]
         seen.add(pair)
     assert seen == expected.keys()
+
+
+def test_quality_resolver_keeps_measured_two_term_anchor(monkeypatch):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+
+    inputs = tables([Q], rates=(768, 1024, 1280), family=T8)
+    _stats, costs, _contexts = inputs
+    base = _pr1b_fmt(1024, T8)
+    t2 = candidate_format(base, FP8_T2)
+    row = costs[Q][base]
+    operator = deepcopy(row["joint_operator_identity"])
+    operator["format"] = t2
+    operator["activation"].update(activation_contract=FP8_T2, input_global_scale=None)
+    costs[Q][t2] = make_joint_aura_entry(
+        operator_identity=operator, probe_identity=row["probe_identity"],
+        signed_components=row["signed_components_per_probe"])
+    resolver = prepare(inputs, [t2])
+    assert resolver.names(Q) == (t2,)
+    assert resolver.resolve(Q, t2).row["predicted_dloss"] == 9 / 4
+    assert is_measured_witness(resolver.resolve(Q, t2))
+    assert resolver.resolve(Q, base).reason == "rung_not_admitted"

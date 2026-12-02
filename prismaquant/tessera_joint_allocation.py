@@ -42,12 +42,12 @@ def _add(target, key, value, where):
 
 
 def bind_allocation_payload(joint, data, prepared, cache_metadata, *, plan_sha256, prepared_binding,
-                            scope='ordinary_handoff', activation_candidates=None):
+                            scope='ordinary_handoff', activation_candidates=None, row_term_scopes=None):
     """Join already-authenticated artifacts without replacing any joint field."""
     from .cost_currency import require_run_currency, require_sampled_joint_run_currency
     from .schemas import validate_cost_payload, validate_probe_payload
     from . import tessera_expert_projection as tep
-    from .joint_served_activation import pricing_formats
+    from .joint_served_activation import ROW_TERM_BINDINGS_KEY, pricing_formats, row_term_bindings
     from .activation_operators import candidate_activation, weight_format
 
     _require(scope in ('ordinary_handoff', 'sampled_joint_panel'), 'unknown joint binding scope')
@@ -78,6 +78,7 @@ def bind_allocation_payload(joint, data, prepared, cache_metadata, *, plan_sha25
     roster = {name: list(formats) for name, formats in data.formats_by_qname.items()}
     _same(prepared.get('formats_by_qname'), roster, 'prepared candidate roster')
     roster = pricing_formats(roster, activation_candidates)
+    activation_bindings = {ROW_TERM_BINDINGS_KEY: row_term_bindings(roster, row_term_scopes)}
     _same(set(joint['costs']), set(roster), 'joint unit roster')
     _same(set(joint['stats']), set(roster), 'joint statistic roster')
     for item in (prepared, evidence):
@@ -190,7 +191,7 @@ def bind_allocation_payload(joint, data, prepared, cache_metadata, *, plan_sha25
                 from .format_registry import get_format
                 from .joint_aura import activation_identity
 
-                _same(operator['activation'], activation_identity(get_format(fmt), {}, name),
+                _same(operator['activation'], activation_identity(get_format(fmt), activation_bindings, name),
                       f'{name}@{fmt}: exact dynamic activation')
                 _require(operator.get('served_activation_policy') is None and row.get('input_global_scale') is None,
                          'dynamic activation has a donor-scale policy or static scale')
@@ -325,7 +326,7 @@ def handoff(*, joint_binding, plan_binding, output_path):
     prepare_joint_aura_identities(joint)
     result = bind_allocation_payload(joint, data, prepared, cache.metadata,
         plan_sha256=plan_binding['sha256'], prepared_binding=prepared_binding,
-        activation_candidates=plan.get("activation_candidates"))
+        activation_candidates=plan.get("activation_candidates"), row_term_scopes=plan.get("row_term_scopes"))
     result['provenance']['tessera_joint_allocation']['original_joint_cost'] = dict(joint_binding)
     output = Path(output_path)
     _require(not output.exists() and output.resolve() != Path(joint_binding['path']).resolve(), 'handoff output must be new')

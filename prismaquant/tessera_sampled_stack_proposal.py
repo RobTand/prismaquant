@@ -365,7 +365,8 @@ def bind_pilot_from_inputs(*, joint_binding, plan_binding):
              'pilot prepared render paths differ from original anchors')
     bound = bind_allocation_payload(pilot, data, prepared, cache.metadata,
         plan_sha256=plan_binding['sha256'], prepared_binding=prepared_binding,
-        scope='sampled_joint_panel')
+        scope='sampled_joint_panel', activation_candidates=plan.get('activation_candidates'),
+        row_term_scopes=plan.get('row_term_scopes'))
     return bound, plan
 
 

@@ -133,3 +133,27 @@ def test_tessera_hessian_support_refuses_a_non_tessera_format():
     with pytest.raises(ValueError) as exc_info:
         render.rung_accepts_hessian("BF16")
     assert str(exc_info.value) == "'BF16' is not a Tessera format name"
+
+
+def test_diagnostics_use_selected_activation_and_reject_conflicting_context(released_table, monkeypatch):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant.serving_profiles import ServingLaneSpec
+    from prismaquant import serving_profiles
+
+    table, formats = released_table.eligibility, released_table.published_formats
+    context = _context()
+    name = candidate_format(NAME, FP8_T2)
+    spec = ServingLaneSpec("test", route_status_structures=("dense",))
+    monkeypatch.setattr(serving_profiles, "_cached_pinned_lane_tables", lambda: (table, formats, None))
+    assert spec.route_status_for(name, platform="sm_121")[0] == "unattested"
+    assert render.tessera_attesting_cells(name, table=table, formats=formats, serving_context=context) == ()
+    matched = replace(table, cells=tuple(replace(cell, activation_contract=FP8_T2) for cell in table.cells))
+    monkeypatch.setattr(serving_profiles, "_cached_pinned_lane_tables", lambda: (matched, formats, None))
+    assert spec.route_status_for(name, platform="sm_121")[0] == "backed_with_serve_flag"
+    assert {cell.regime for cell in render.tessera_attesting_cells(
+        name, table=matched, formats=formats, serving_context=context)} == {"decode", "batch"}
+    conflicting = replace(context, activation_contract="fp8_per_token_dynamic")
+    with pytest.raises(ValueError, match="conflicts with the serving context"):
+        render.tessera_attesting_cells(name, table=matched, formats=formats, serving_context=conflicting)
+    verdict = native_rung_verdict(name, matched, formats, serving_context=conflicting)
+    assert verdict.kind == "activation_mismatch"

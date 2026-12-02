@@ -30,7 +30,8 @@ FAMILY_ACTIVATIONS = {
     "TESSERA_E4M3_K1": ("fp8_per_token_dynamic", FP8_T2),
     "TESSERA_BF16_K1": ("bf16_unquantized",),
 }
-_GRID_FAMILIES = dict(zip(("E2M1x2", "E4M3", "BF16"), FAMILY_ACTIVATIONS))
+FAMILY_ACTIVATIONS["TESSERA_E2M1_K1"] = FAMILY_ACTIVATIONS["TESSERA_E2M1_K2"][:1]
+_GRID_FAMILIES = dict(zip(("E2M1x2", "E4M3", "BF16", "E2M1"), FAMILY_ACTIVATIONS))
 
 
 def resolve_activation_contract(family: str, operator: str | None = None) -> str:
@@ -75,6 +76,11 @@ def candidate_format(name: str, operator: str | None = None) -> str:
         return base
     selected = resolve_activation_contract(base.rsplit("_R", 1)[0], operator)
     return base if activation_quant_method(selected) == TESSERA_QUANT_METHODS[0] else f"{base}@{selected}"
+
+
+def checkpoint_method(operators) -> str:
+    legacy, activation = TESSERA_QUANT_METHODS
+    return activation if any(activation_quant_method(op) == activation for op in operators) else legacy
 
 
 def nvfp4_static_scale_bytes(operator: str, *, experts: int | None = None) -> int:

@@ -2304,6 +2304,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/activation_operators",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/staged_manifest",
@@ -5456,6 +5457,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
         ":prismaquant/commingling_receipt",
         ":prismaquant/contract_checks",
         ":prismaquant/cost_stage_checkpoint",
@@ -12337,6 +12339,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/activation_operators",
         ":prismaquant/digests",
         ":prismaquant/pact_quality_types",
         ":prismaquant/tessera_rate_surface",
@@ -13986,6 +13989,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/activation_operators",
         ":prismaquant/commingling_receipt",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",

@@ -126,9 +126,11 @@ class RuntimePriceError(DispatchTableError):
     """Missing, malformed, stale, or mismatched measured proposal evidence."""
 
 
-def _object(value: Any, fields: tuple[str, ...], where: str) -> Mapping:
-    if not isinstance(value, Mapping) or set(value) != set(fields):
-        raise RuntimePriceError(f"{where}: expected exactly fields {sorted(fields)}")
+def _object(value: Any, fields: tuple[str, ...], where: str, *, optional=()) -> Mapping:
+    required = set(fields)
+    if not isinstance(value, Mapping) or not required <= value.keys() <= required.union(optional):
+        raise RuntimePriceError(f"{where}: expected exactly fields {sorted(fields)}" +
+                                (f" with optional fields {sorted(optional)}" if optional else ""))
     return value
 
 

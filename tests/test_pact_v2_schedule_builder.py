@@ -718,3 +718,29 @@ def test_unlisted_fixed_tessera_owner_requires_mixed_checkpoint_with_and_without
     held_src, _ = open_receipt(tmp_path, obs_args)
     held = solve_and_publish_v2(schedule=sched_pin, **(solve_args | {"receipt": held_src}))
     assert (held["status"], held["points"]) == ("coverage_error", []) and "active_set" in held["first_refusal"]
+
+
+def test_rank_lookup_uses_the_activation_operator(tmp_path):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant.pact_v2_schedule_builder import _MeasuredOptions
+
+    wire = receipt_fixture(tmp_path, ranks=2)
+    wire["scope"]["tessera_e4m3_decode_once"] = "0"
+    for rank in range(2):
+        for tag, operator in (("t1", None), ("t2", FP8_T2)):
+            row = op_row(FP8, "module", ("proj",), (1024,), rank=rank)
+            if operator is not None:
+                row["activation_contract"] = operator
+            wire["scope"]["operators"][f"{rank}/{tag}"] = row
+    source = pin(tmp_path, "receipt", wire)
+    receipt = load_commingling_penalties(source.path, expected_sha256=source.sha256,
+                                         expected_scope=wire["scope"])
+    measured = _MeasuredOptions(receipt, {}, {}, {}, {})
+    reader = OperatorUse("0/t2", "module", ("x",))
+    t2 = candidate_format(f"{FP8}_R1024", FP8_T2)
+    assert list(measured.bindings(reader, "0/t2", t2, "input")) == [
+        OperatorUse("0/t2", "module", ("x",)),
+        OperatorUse("1/t2", "module", ("x",)),
+    ]
+    with pytest.raises(ValueError, match="format or role order width"):
+        list(measured.bindings(reader, "0/t1", t2, "input"))

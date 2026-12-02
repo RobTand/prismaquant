@@ -20,6 +20,7 @@ from typing import Any, Literal, TypeVar
 from .contract_checks import Contract, unique_json_object
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .staged_manifest import open_regular
+from .activation_operators import candidate_format, resolve_activation_contract
 from .tessera_legal_domain import CONTROL_FAMILIES, PRIMARY_FAMILIES
 
 __all__ = [
@@ -122,6 +123,10 @@ def _positive_coordinate(value, label):
 
 
 def _scope_mapping(value):
+    if isinstance(value, OperatorScope) and (value.activation_contract is None
+            or value.activation_contract == resolve_activation_contract(value.family)):
+        return {key: _scope_mapping(item) for key, item in vars(value).items()
+                if key != "activation_contract"}
     if is_dataclass(value):
         value = vars(value)
     if isinstance(value, Mapping):
@@ -190,12 +195,28 @@ class OperatorScope:
     reference_rungs: tuple[int, ...]
     alias: str
     launches: Mapping[str, LaunchPair]
+    activation_contract: str | None = None
+
+    @property
+    def format_scope(self):
+        return self.family, self.reference_rungs, self.activation_contract
+
+    def candidate(self, rung):
+        return candidate_format(f"{self.family}_R{rung}", self.activation_contract)
 
     @classmethod
     def parse(cls, raw):
-        d = _record_fields(cls, raw)
+        d = _record_fields(cls, {"activation_contract": None, **check.mapping(raw, where=cls.__name__)})
         check.require(d["structure"] in ("dense", "routed_moe"), "invalid operator structure")
-        _bound_label(d["family"], _FAMILIES, "operator family")
+        family = _bound_label(d["family"], _FAMILIES, "operator family")
+        operator = d["activation_contract"]
+        if family == "stock":
+            check.require(operator is None, "stock operator cannot declare Tessera activation_contract")
+        else:
+            try:
+                d["activation_contract"] = resolve_activation_contract(family, operator)
+            except (KeyError, ValueError) as exc:
+                raise check.exception(str(exc)) from exc
         for key in ("quantizer", "alias"):
             check.string(d[key], where=key)
         for key in ("modules", "role_order"):
@@ -277,7 +298,7 @@ class ComminglingScope:
             check.require(d["structure"] == "routed_moe" or op.structure == "dense", "routed operator in a dense scope")
             check.integer(op.rank, where="operator rank", minimum=0, maximum=d["tensor_parallel"] - 1)
             check.require(op.launches.keys() == d["phases"].keys(), "operator launches differ from phases")
-            owners.extend((op.rank, module, op.family, op.reference_rungs) for module in op.modules)
+            owners.extend((op.rank, module, *op.format_scope) for module in op.modules)
         _distinct(owners, "rank/module/format")
         d["fixed_launches"] = _receipt_map(d["fixed_launches"], "fixed_launches", lambda pairs:
             _distinct(map(_launch_pair, _row_array(pairs, "fixed_launches")), "fixed launch", allow_empty=True))

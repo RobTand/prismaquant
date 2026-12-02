@@ -3996,8 +3996,11 @@ def run_layer_quantum(
                 raise QuantumIdentityRefused(str(exc)) from exc
         else:
             prepared_header = json.loads(_bound(prepared, "prepared anchors").read_text())
-        result["served_quantizer"] = bind_joint_served_quantizer(
-            prepared_header["formats_by_qname"])
+        from .tessera_joint_eval_panel import evaluation_formats, select_evaluation
+
+        selected_formats = evaluation_formats(config, pricing_formats(
+            prepared_header["formats_by_qname"], config.get("activation_candidates")))
+        result["served_quantizer"] = bind_joint_served_quantizer(selected_formats)
         reader = load_declared_reader(config.get("reader"))
         reader_identity = None if reader is None else reader.identity
         implementation = _aura_source_sha256()
@@ -4104,9 +4107,11 @@ def run_layer_quantum(
             identity_cache_bytes = None
             digest_cache_bytes = None
 
-        from .tessera_joint_eval_panel import evaluation_formats, select_evaluation
         formats_by_qname = evaluation_formats(config, pricing_formats(
             formats_by_qname, config.get("activation_candidates")))
+        from .joint_served_activation import row_term_bindings
+
+        cache._joint_row_term_bindings = row_term_bindings(formats_by_qname, config.get("row_term_scopes"))
         result["encoding_calibration_input"] = calibration
         ids, calibration, eval_panel = select_evaluation(ids, calibration, config)
         result["calibration_input"] = calibration

@@ -480,3 +480,45 @@ def test_compiled_scope_needs_single_attributable_moe_launch(tmp_path, monkeypat
         record = make(data)
         assert record["passed"] is True
         assert record["scoped_verdict"]["target"]["execution_mode"] == "compiled"
+
+
+@pytest.mark.parametrize("assigned_t2,served_t2", [(True, True), (True, False), (False, True)])
+def test_census_binds_activation_while_wire_is_identical(tmp_path, monkeypatch, assigned_t2, served_t2):
+    from dataclasses import replace
+    from prismaquant.activation_operators import FP8_T2
+
+    data = fixture(tmp_path, monkeypatch, structure="dense")
+    census, binding, build, model, units = data
+    weight = model / "model.safetensors"
+    wire_sha = hashlib.sha256(weight.read_bytes()).hexdigest()
+    if assigned_t2:
+        assignment = json.loads(binding["layer_config_json"])
+        for unit in units:
+            assignment[unit]["activation_contract"] = FP8_T2
+        binding["layer_config_json"] = _text(assignment)
+        build["layer_config_sha"] = _sha(binding["layer_config_json"])
+    if served_t2:
+        config = json.loads(binding["config_json"])
+        quant = config["quantization_config"]
+        quant["quant_method"] = "tessera_activation_v1"
+        quant["config_groups"]["group_0"]["scheme"]["activation_contract"] = FP8_T2
+        manifest = json.loads(binding["manifest_json"])
+        next(iter(manifest["modules"].values()))["activation_contract"] = FP8_T2
+        for key, doc, path in (("config_json", config, "config.json"),
+                               ("manifest_json", manifest, "tessera_serving_manifest.json")):
+            binding[key] = _text(doc)
+            (model / path).write_text(binding[key])
+            census["checkpoint_sidecars"][path] = _sha(binding[key])
+        for rows in census["records"].values():
+            next(iter(rows.values()))["contract"] = FP8_T2
+        table, formats = receipt._current_scoped_contract()
+        scoped = replace(table, cells=tuple(replace(cell, activation_contract=FP8_T2) for cell in table.cells))
+        monkeypatch.setattr(receipt, "_current_scoped_contract", lambda: (scoped, formats))
+    assert hashlib.sha256(weight.read_bytes()).hexdigest() == wire_sha
+    if assigned_t2 == served_t2:
+        record = make(data)
+        assert record["passed"]
+        assert record["scoped_verdict"]["by_unit"][units[0]]["activation_contract"] == FP8_T2
+    else:
+        with pytest.raises(receipt.TesseraRouteReceiptError, match="written activation_contract"):
+            make(data)

@@ -3104,11 +3104,13 @@ def execute(command, config, *, plan_sha256, prepared=None, resume=False,
                     max_render_bytes=config["max_render_bytes"]))
             result["wire_validation"] = HISTORICAL_WIRE_VALIDATION
             from .tessera_joint_eval_panel import evaluation_formats
-            from .joint_served_activation import pricing_formats
+            from .joint_served_activation import pricing_formats, row_term_bindings
             from .activation_operators import weight_format
 
             measurement_formats = evaluation_formats(config, pricing_formats(
                 data.formats_by_qname, config.get("activation_candidates")))
+            cache._joint_row_term_bindings = row_term_bindings(
+                measurement_formats, config.get("row_term_scopes"))
             _live_targets(runner, measurement_formats)
             formats = list(dict.fromkeys(fmt for values in measurement_formats.values() for fmt in values))
             expected_rows = measurement_formats

@@ -2302,8 +2302,13 @@ def _gate_activation_matrix(
     )
 
 
+def _render_score_format(fmt: str) -> str:
+    base, sep, operator = str(fmt).partition("@")
+    return base.upper() + sep + operator
+
+
 def _render_score_record_key(qname: str, fmt: str) -> str:
-    return f"{qname}|{fmt.upper()}"
+    return f"{qname}|{_render_score_format(fmt)}"
 
 
 STORED_CANDIDATE_RENDER_SCORE_CONTRACT = (
@@ -2448,7 +2453,7 @@ def _render_score_record(
     rows, cols = reference_weight.shape
     return {
         "qname": str(qname),
-        "format": str(fmt).upper(),
+        "format": _render_score_format(fmt),
         "render_format": str(render_format).upper(),
         "metric": str(metric),
         "score": float(score),
@@ -4451,7 +4456,7 @@ def build_production_cache_render_identity(
         mechanism_records.append(record)
     hooked = sorted({str(q) for q in eligible_qnames})
     rendered_pairs = sorted({
-        f"{str(qname)}|{str(fmt).strip().upper()}"
+        f"{qname}|{_render_base_format(fmt)}"
         for qname, fmts in render_formats_by_qname.items()
         for fmt in fmts
     })
@@ -4471,7 +4476,7 @@ def build_production_cache_render_identity(
         "schema": RENDER_IDENTITY_SCHEMA,
         "render_scope": str(render_scope),
         "requested_formats": sorted({
-            str(fmt).strip().upper()
+            _render_base_format(fmt)
             for fmt in requested_formats
             if str(fmt).strip()
         }),
@@ -5967,7 +5972,7 @@ def fill_production_weight_cache(
     from prismaquant import format_registry as fr
 
     def _canon(fmt: str) -> str:
-        canonical = fr.canonical_format_name(str(fmt).strip().upper())
+        canonical = fr.canonical_format_name(_render_score_format(str(fmt).strip()))
         # The render loop records a render failure and moves on, and resumes
         # an existing shard without rendering. Neither may absorb a retired
         # codebook rung (archived 2026-09-25, #1304), so it refuses here.
@@ -6140,7 +6145,7 @@ def fill_production_weight_cache(
         tuple[str, str], NVFP4JointGlobalWitness] = {}
     resumed_witness_problems: dict[tuple[str, str], str] = {}
     rendered_keys = {
-        (qname, str(fmt).upper())
+        (qname, _render_base_format(fmt))
         for qname, fmts in render_formats_by_qname.items()
         for fmt in fmts
     }
@@ -6165,14 +6170,12 @@ def fill_production_weight_cache(
         for fmts in render_formats_by_qname.values()
         for fmt in fmts
     }
-    render_base_fmt_set = {_render_base_format(fmt) for fmt in fmt_set}
     # Whether any requested format is served under a calibrated STATIC
     # activation scale, so the fill must measure per-unit max|x| (the scale
     # identity its records retain and the assignment-KL hooks price with).
     # Read from the specs, not from ``"NVFP4" in`` the set: a Tessera W4A4
     # rung is served under the same contract with a different name (#205).
-    needs_static_activation_max = _formats_need_static_activation_max(
-        render_base_fmt_set)
+    needs_static_activation_max = _formats_need_static_activation_max(fmt_set)
     # Store activations for every missing rendered format.  NVFP4 needs them
     # for GPTQ/JSO; FP8_DYNAMIC/FP8_E4M3 and explicit MX formats need them
     # for their activation-aware renders, and the production-render allocator
@@ -6189,7 +6192,7 @@ def fill_production_weight_cache(
         for q in list(qname_set):
             missing = {
                 f for f in render_formats_by_qname.get(q, ())
-                if not (cache_dir_path / cache_weight_filename(q, f)).is_file()
+                if not (cache_dir_path / cache_weight_filename(q, _render_base_format(f))).is_file()
             }
             missing_formats_by_qname[q] = missing
             if not missing:
@@ -6464,155 +6467,91 @@ def fill_production_weight_cache(
             if (max_abs is not None and max_abs > 0)
             else None
         )
+        by_render = {}
         for fmt in render_formats_by_qname.get(qname, ()):
-            fmt_key = str(fmt).upper()
-            render_fmt = _render_base_format(fmt_key)
-            key = (qname, fmt_key)
-            if key in weights:
-                skipped_prewritten += 1
-                done += 1
-                if progress and done % 25 == 0:
-                    print(f"[prod-cache] {done}/{n}", flush=True)
-                continue
-            # RESUME: in disk-streaming mode, if a shard already exists
-            # for (qname, fmt) on disk, treat it as previously rendered
-            # and skip re-rendering.  This lets a job that OOM'd at 95%
-            # resume without re-doing the work — just rebuild the manifest
-            # from the surviving .pt files.
-            if cache_dir_path is not None:
-                fname = cache_weight_filename(qname, fmt_key)
-                disk_path = cache_dir_path / fname
-                if disk_path.is_file():
-                    weights[(qname, fmt_key)] = fname
+            by_render.setdefault(_render_base_format(fmt), []).append(fmt)
+        for render_fmt, candidates in by_render.items():
+            key = (qname, render_fmt)
+            done += len(candidates)
+            disk_path = (cache_dir_path / cache_weight_filename(*key)
+                         if cache_dir_path is not None else None)
+            resumed = key in weights or (disk_path is not None and disk_path.is_file())
+            gate_trace = []
+            w_dq = None
+            if resumed:
+                if key in weights:
+                    skipped_prewritten += 1
+                else:
+                    weights[key] = disk_path.name
                     skipped_resumed += 1
                     if key in resumed_joint_global_witnesses:
-                        joint_global_witnesses[key] = (
-                            resumed_joint_global_witnesses[key]
-                        )
+                        joint_global_witnesses[key] = resumed_joint_global_witnesses[key]
                     elif render_fmt == "NVFP4" and fused_sibling_group_key(
-                        qname, profile=model_profile,
-                    ) is not None:
+                            qname, profile=model_profile) is not None:
                         problem = resumed_witness_problems.get(key, "no published witness")
-                        unwitnessed_resumed_shards.append(
-                            f"{qname}@{fmt_key}: {disk_path}: {problem}")
-                    score_key = _render_score_record_key(qname, fmt_key)
-                    if _stored_candidate_render_score_dtype(
-                        render_score_records.get(score_key, {})
-                    ) is None:
-                        try:
-                            cached = torch.load(
-                                disk_path,
-                                map_location=weight.device,
-                                weights_only=True,
-                            )
-                            record = _render_score_record(
-                                qname=qname,
-                                fmt=fmt_key,
-                                render_format=render_fmt,
-                                reference_weight=weight,
-                                rendered_weight=cached,
-                                activations=activations.get(qname),
-                                activation_max_abs=max_abs,
-                                input_global_scale_policy=render_score_policy,
-                                levers=render_options,
-                            )
-                            render_score_records[score_key] = _qualify_stored_candidate_render_score(
-                                record, scored_dtype=cached.dtype)
-                            del cached
-                        except Exception as exc:
-                            if score_key in render_score_records:
-                                raise RuntimeError(
-                                    f"cannot rescore stored candidate {qname}@{fmt_key}; "
-                                    "refusing to reuse its unqualified retained score"
-                                ) from exc
-                    render_gate_records.append({
-                        "qname": qname,
-                        "format": fmt_key,
-                        "render_format": render_fmt,
-                        "trace": [],
-                        "progressive_gate": "not-run",
-                        "mechanism": "resumed_shard",
-                    })
-                    # Do NOT pop activations[qname] here: this
-                    # loop iterates through every format for this
-                    # Linear, and a later format in the same outer
-                    # iteration may still need the activation tensor
-                    # to render.  The outer pop after the format loop
-                    # drops it once all formats are done.
+                        unwitnessed_resumed_shards.append(f"{qname}@{render_fmt}: {disk_path}: {problem}")
+                render_gate_records.append({
+                    "qname": qname, "format": render_fmt, "render_format": render_fmt,
+                    "trace": [], "progressive_gate": "not-run", "mechanism": "resumed_shard",
+                })
+            else:
+                try:
+                    w_dq = render_production_weight(
+                        weight, render_fmt, qname=qname, activations=activations, levers=levers,
+                        joint_global_real=joint, input_global_scale=export_scale,
+                        col_weights=None if col_weights is None else col_weights.get(qname),
+                        gate_trace=gate_trace)
+                    w_dq = _canonical_rendered_weight_tensor(
+                        w_dq, weight_dtype=weight.dtype, device=weight.device)
+                except Exception as exc:
+                    failed.update({(qname, fmt): str(exc) for fmt in candidates})
+                    if progress:
+                        print(f"[prod-cache] FAILED {qname} @ {render_fmt}: {exc}", flush=True)
                     continue
-            try:
-                gate_trace: list[dict[str, object]] = []
-                w_dq = render_production_weight(
-                    weight, render_fmt,
-                    qname=qname,
-                    activations=activations,
-                    levers=levers,
-                    joint_global_real=joint,
-                    input_global_scale=export_scale,
-                    col_weights=(
-                        None if col_weights is None
-                        else col_weights.get(qname)
-                    ),
-                    gate_trace=gate_trace,
-                )
-                w_dq = _canonical_rendered_weight_tensor(
-                    w_dq, weight_dtype=weight.dtype, device=weight.device)
-                record = _render_score_record(
-                    qname=qname,
-                    fmt=fmt_key,
-                    render_format=render_fmt,
-                    reference_weight=weight,
-                    rendered_weight=w_dq,
-                    activations=activations.get(qname),
-                    activation_max_abs=max_abs,
-                    input_global_scale_policy=render_score_policy,
-                    levers=render_options,
-                )
-                render_score_records[_render_score_record_key(qname, fmt_key)] = (
-                    _qualify_stored_candidate_render_score(record, scored_dtype=w_dq.dtype))
+
+            scored = False
+            for fmt in candidates:
+                score_key = _render_score_record_key(qname, fmt)
+                if resumed and _stored_candidate_render_score_dtype(render_score_records.get(score_key, {})) is not None:
+                    continue
+                try:
+                    if w_dq is None:
+                        w_dq = (weights[key] if disk_path is None else
+                                torch.load(disk_path, map_location=weight.device, weights_only=True))
+                    record = _render_score_record(
+                        qname=qname, fmt=fmt, render_format=render_fmt,
+                        reference_weight=weight, rendered_weight=w_dq,
+                        activations=activations.get(qname), activation_max_abs=max_abs,
+                        input_global_scale_policy=render_score_policy, levers=render_options)
+                    render_score_records[score_key] = _qualify_stored_candidate_render_score(
+                        record, scored_dtype=w_dq.dtype)
+                    scored = True
+                except Exception as exc:
+                    if resumed and score_key in render_score_records:
+                        raise RuntimeError(
+                            f"cannot rescore stored candidate {qname}@{fmt}; "
+                            "refusing to reuse its unqualified retained score") from exc
+                    failed[qname, fmt] = str(exc)
+                    if progress:
+                        print(f"[prod-cache] FAILED {qname} @ {fmt}: {exc}", flush=True)
+            if not resumed and scored:
                 if gate_trace:
                     render_gate_records.append({
-                        "qname": qname,
-                        "format": fmt_key,
-                        "render_format": render_fmt,
-                        "trace": gate_trace,
+                        "qname": qname, "format": render_fmt, "render_format": render_fmt, "trace": gate_trace,
                     })
-            except Exception as e:
-                failed[(qname, fmt_key)] = str(e)
-                if progress:
-                    print(
-                        f"[prod-cache] FAILED {qname} @ {fmt}: {e}",
-                        flush=True,
-                    )
-                continue
-            # Store the canonical representation already used by its score.
-            shard = _store_rendered_weight_entry(
-                weights=weights,
-                cache_dir_path=cache_dir_path,
-                qname=qname,
-                fmt=fmt_key,
-                tensor=w_dq,
-                weight_dtype=weight.dtype,
-            )
-            if joint is not None and render_fmt == "NVFP4":
-                joint_global_witnesses[key] = NVFP4JointGlobalWitness(
-                    _nvfp4_joint_global_value(joint, where=f"{qname}@{fmt_key}"),
-                    shard,
-                )
-                # Published after its shard, so no witness names a shard
-                # this run did not publish.
-                _write_nvfp4_joint_global_witness_sidecar(
-                    joint_global_witness_sidecar_path,
-                    {**resumed_joint_global_witnesses, **joint_global_witnesses},
-                )
-            done += 1
+                shard = _store_rendered_weight_entry(
+                    weights=weights, cache_dir_path=cache_dir_path, qname=qname,
+                    fmt=render_fmt, tensor=w_dq, weight_dtype=weight.dtype)
+                if joint is not None and render_fmt == "NVFP4":
+                    joint_global_witnesses[key] = NVFP4JointGlobalWitness(
+                        _nvfp4_joint_global_value(joint, where=f"{qname}@{render_fmt}"), shard)
+                    _write_nvfp4_joint_global_witness_sidecar(
+                        joint_global_witness_sidecar_path,
+                        {**resumed_joint_global_witnesses, **joint_global_witnesses})
             del w_dq
             if progress and done % 25 == 0:
                 print(f"[prod-cache] {done}/{n}", flush=True)
-                _write_render_score_sidecar(
-                    render_score_sidecar_path,
-                    render_score_records,
-                )
+                _write_render_score_sidecar(render_score_sidecar_path, render_score_records)
         # Free this Linear's activation tensor — won't render this qname
         # again, and the activation can be tens of MB on big models.
         activations.pop(qname, None)

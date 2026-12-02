@@ -1789,3 +1789,36 @@ def test_prefetch_rechecks_after_a_same_size_pop_and_add(tmp_path):
     assert "a_b" in message
     assert "a_b__BF16.pt" in message
     assert cache.weights[("a.b", "BF16")] == "a_b__BF16.pt"
+
+
+def test_two_term_fill_and_resume_share_the_base_shard(tmp_path, monkeypatch):
+    from prismaquant import production_weight_cache as pwc
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+
+    base = "TESSERA_E4M3_K1_R1024"
+    t2 = candidate_format(base, FP8_T2)
+    model = _TinyChain().bfloat16()
+    expected = model.l1.weight.detach().clone()
+    expected[0, 0] = 0.75
+    rendered = []
+
+    def encode(weight, fmt, **kwargs):
+        assert fmt == base and kwargs["qname"] == "l1"
+        torch.testing.assert_close(weight, torch.eye(32, dtype=weight.dtype), rtol=0, atol=0)
+        rendered.append(fmt)
+        return expected.clone()
+
+    monkeypatch.setattr(pwc, "render_production_weight", encode)
+    args = dict(qnames=["l1"], formats=[base, t2], cache_dir=tmp_path,
+                levers={"gptq": False, "scale_sweep": False}, progress=False)
+    ids = torch.tensor([[0, 1]])
+    for formats in ([base, t2], [base, t2], [t2]):
+        cache = pwc.fill_production_weight_cache(model, ids, **(args | {"formats": formats}))
+        assert cache.resolve_key("l1", t2) == ("l1", base)
+        assert list(cache.weights) == [("l1", base)]
+        for fmt in (base, t2):
+            torch.testing.assert_close(cache.get("l1", fmt), expected, rtol=0, atol=0)
+            score = cache.metadata["render_scores"]["records"][f"l1|{fmt}"]
+            assert score["format"] == fmt and score["render_format"] == base
+    assert rendered == [base]
+    assert [path.name for path in tmp_path.glob("*.pt")] == [cache_weight_filename("l1", base)]

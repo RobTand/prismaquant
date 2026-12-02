@@ -35314,20 +35314,31 @@ Its publication byte charge uses four bytes per element; other units keep the ex
 Joint AURA prices each candidate by `(weight_recipe, q256, activation_contract)`.
 The optional `activation_candidates` map in a joint plan names the operator choices for each qualified weight format.
 Omission selects the family's legacy T1 operator. Candidate keys include the T2 operator ID.
+For each selected T2 operator, `row_term_scopes` gives the platform, executing image, and kernel build.
+Use an explicit null executing image for a published bare-metal scope.
+Joint AURA verifies the pinned row-term vectors and records the scope and contract digest in each price and restart identity.
+Allocation verifies the same scope against the plan before it accepts a price.
+PACT also uses the activation operator to match quality anchors, physical receipts, and shape timings.
+Timing rows and pools with an omitted operator apply to legacy T1.
 The same weight recipe and rate share one render, one wire digest, and one weight cache entry.
 
 For T2, Joint AURA computes `dx = QDQ_ID(x) - x` in FP32 before it computes the activation and mixed projections.
+Assignment KL also uses FP32 for T2 multiplication and rounds the output after accumulation.
 Each term uses its own row scale across the full logical input width.
 Dynamic NVFP4 also uses UE4M3 scales for each group of 16 values.
 Unfloored FP8 uses its input directly for E4M3FN encoding when the FP32 row scale rounds to zero.
 
 Each quantized `tessera.serving_plan.v1` entry can carry an `activation_contract`.
-The q/k/v and gate/up members of a fused module must share the same operator.
+Members of a fused module must share the same operator.
+The exporter resolves fused members with the checkpoint architecture and configuration.
+A uniform-rate control preserves each module's operator and refuses an incompatible grid.
 A routed stack has one operator for both GEMMs. Each `unit_q256` entry carries only an integer rate.
 The `PASSTHROUGH` and `BF16` strings carry no activation field.
 A BF16 grid entry can name only `bf16_unquantized`.
 The exporter writes `quant_method: tessera` for a T1-only plan.
 Any T2 module or stack selects `quant_method: tessera_activation_v1` for the checkpoint.
+Both methods require the Tessera shipcard gates.
+The census verifies the assigned operator against the written scheme, its manifest, and the observed route.
 
 Dynamic NVFP4 omits `trellis_input_global_scale` on dense modules and both routed input scales and expert ratios on routed stacks.
 Static T1 requires its calibrated scales. Relative to static NVFP4, the dynamic choice saves 4 resident bytes per dense module per rank.
@@ -35336,5 +35347,6 @@ The dense resident total already includes the static input scale when it is pres
 Contract v74 describes these choices. Export and serving still require evidence for the selected operator and target.
 
 A v3 `row_terms_v1` receipt on gfx1151 or gfx1201 can use null image and vLLM fields.
-The platform must publish a null `serve_image`, and all contracts in that receipt must describe ROCm row terms.
+The platform must publish a null `serve_image`, declare the HIP backend, and name its own GCN architecture.
+All contracts in that receipt must describe ROCm row terms.
 Verification uses the explicit bare-metal scope and the measured kernel build.

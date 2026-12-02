@@ -20,7 +20,7 @@ from test_streamed_cost_checkpoints import _model_identity
 
 
 def _case(tmp_path, monkeypatch, retained, *, checkpoint=None, resume=False, proof_change=None,
-          skeleton=None, budget=None, observed=None):
+          skeleton=None, budget=None, observed=None, select_format=None):
     monkeypatch.setattr(aura_provenance, 'checkpoint_git_commit', lambda: '1' * 40)
     model, context, runner, cache = fixture()
     if observed is not None:
@@ -46,6 +46,8 @@ def _case(tmp_path, monkeypatch, retained, *, checkpoint=None, resume=False, pro
     cache.metadata["verified_cells"] = {key: {"rendered_weight": value,
         "render_file_sha256": file_shas[key]} for key, value in proofs.items()}
     cache.require_file_load_sha256(file_shas, max_file_bytes=1 << 20)
+    selected = (proofs if select_format is None else
+                {key: proof for key, proof in proofs.items() if key[1] == select_format})
     if proof_change is not None:
         proof_change(proofs, files)
     b = budget if budget is not None else RetainedWindowBudget(
@@ -64,9 +66,10 @@ def _case(tmp_path, monkeypatch, retained, *, checkpoint=None, resume=False, pro
     with monkeypatch.context() as patch:
         patch.setattr(io_engine, 'load_file', recorded)
         result = aura.compute_aura_cost_streamed(runner, draw(),
-            ['FP8_DYNAMIC', 'NVFP4A16', 'BF16'], n_probes=4, probe_microbatch=1,
+            (['FP8_DYNAMIC', 'NVFP4A16', 'BF16'] if select_format is None else [select_format, 'BF16']),
+            n_probes=4, probe_microbatch=1,
             min_free_gib=0, production_cache=cache, joint_activation=True,
-            prepared_render_identities=proofs,
+            prepared_render_identities=selected,
             model_identity=_model_identity('joint-source'), operator_windows=operator_policy(),
             boundary_storage=boundary_policy(tmp_path / 'boundaries'), checkpoint_dir=checkpoint, resume=resume,
             **({'retained_operator_windows': execution} if retained else {}))
@@ -261,3 +264,15 @@ def test_a_missing_pwc_candidate_is_refused_before_any_capture_without_a_retaine
     assert boundaries == []
     assert observed['context'].install_calls == 0
     assert not list((tmp_path / 'boundaries').rglob('*.pt'))
+
+
+
+def test_diagnostic_roster_can_use_a_subset_of_the_prepared_render_seal(tmp_path, monkeypatch):
+    full, all_reads, _ = _case(tmp_path / 'full', monkeypatch, True, checkpoint=tmp_path / 'full-checkpoint')
+    subset, reads, _ = _case(tmp_path / 'subset', monkeypatch, True,
+                             checkpoint=tmp_path / 'subset-checkpoint', select_format='FP8_E4M3')
+    assert len(reads) * 2 == len(all_reads)
+    for name, rows in subset['costs'].items():
+        assert set(rows) == {'FP8_E4M3', 'BF16'}
+        assert rows['FP8_E4M3']['signed_components_per_probe'] == (
+            full['costs'][name]['FP8_E4M3']['signed_components_per_probe'])

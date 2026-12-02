@@ -19,6 +19,7 @@ from .digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
 FORMAT = "TESSERA_E2M1_K2_R896"
 SCHEMA = "prismaquant.joint_served_activation_policy.v1"
 SCHEMA_V2 = "prismaquant.joint_served_activation_policy.v2"
+ROW_TERM_BINDINGS_KEY = "__prismaquant_row_term_bindings_v1__"
 FORMAT_MAXIMA_KEY = "__prismaquant_joint_format_maxima_v1__"
 _VERIFIED = {}
 _GROUP_INDEX = {}
@@ -188,11 +189,45 @@ def _attach_policy(cache, bound, policy):
     return policy
 
 
+def row_term_bindings(formats_by_qname, scopes):
+    """Replay the declared serving scopes against the exact pinned probe bytes."""
+    from .activation_operators import candidate_activation
+
+    operators = {operator for formats in formats_by_qname.values() for fmt in formats
+                 if (operator := candidate_activation(fmt)) is not None}
+    if not operators:
+        return {}
+    from .tessera_runtime_contract import (
+        packaged_activation_quantizers, require_activation_quantizer_attested,
+    )
+
+    _require(isinstance(scopes, dict) and operators <= scopes.keys(),
+             "T2 pricing requires row_term_scopes for the selected activation operators")
+    digest, table = packaged_activation_quantizers()
+    result = {}
+    for operator in sorted(operators):
+        scope = scopes[operator]
+        _require(isinstance(scope, dict) and set(scope) == {"platform", "executing_image", "kernel_build"}
+                 and isinstance(scope["platform"], str)
+                 and (scope["executing_image"] is None or isinstance(scope["executing_image"], str))
+                 and isinstance(scope["kernel_build"], str),
+                 f"{operator}: row term scope requires platform, executing_image and kernel_build")
+        stamp = require_activation_quantizer_attested(
+            operator, table=table, contract_sha256=digest, **scope)
+        _require(stamp["attests"] == ["row_terms_v1"], f"{operator}: requires row_terms_v1 proof")
+        result[operator] = {field: stamp[field] for field in
+                            ("activation_contract", "platform", "backend", "op", "kernel_build", "contract_sha256")}
+        result[operator].update(image=stamp["generated"]["image"],
+                                scope="bare_metal" if stamp["generated"]["image"] is None else "container")
+    return result
+
+
 def joint_activation_maxima(cache):
     active = getattr(cache, "_joint_served_activation", None)
-    if active is None:
-        return cache.activation_max_abs
-    return cache._joint_activation_maxima_view
+    maxima = (getattr(cache, "activation_max_abs", None) if active is None
+              else cache._joint_activation_maxima_view)
+    bindings = getattr(cache, "_joint_row_term_bindings", None)
+    return ChainMap({ROW_TERM_BINDINGS_KEY: bindings}, maxima or {}) if bindings else maxima
 
 
 def policy_group(policy, name, fmt):

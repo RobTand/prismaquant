@@ -413,7 +413,9 @@ def test_two_term_joint_pricing_keeps_fp32_residual_without_a_scale(monkeypatch)
     weight = torch.tensor([[0., 0., 2.]], dtype=x.dtype)
     delta = torch.tensor([[0., 0., 1.]])
     module = _linear(weight).bfloat16()
-    maximum = {name: .1}
+    from prismaquant.joint_served_activation import ROW_TERM_BINDINGS_KEY
+
+    maximum = {name: .1, ROW_TERM_BINDINGS_KEY: {FP8_T2: {"activation_contract": FP8_T2}}}
     receipt = activation_identity(spec, maximum, name)
     assert receipt["activation_contract"] == FP8_T2
     assert receipt["input_global_scale"] is None
@@ -433,3 +435,29 @@ def test_two_term_joint_pricing_keeps_fp32_residual_without_a_scale(monkeypatch)
         observed = lease.finish_probe()[name, fmt]
     _assert_projection(observed, _oracle(weight, delta, x, qx, gradient))
     assert observed["activation"] > .5
+
+
+def test_assignment_forward_accumulates_two_term_input_in_fp32(tmp_path):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant.perturbed_x_cache import PerturbedActivationCache
+    from prismaquant.production_weight_cache import ProductionWeightCache
+
+    name = "0"
+    base = "TESSERA_E4M3_K1_R1024"
+    weight = torch.tensor([[0., -1., 1.]], dtype=torch.bfloat16).repeat(384, 1)
+    model = torch.nn.Sequential(_linear(weight).bfloat16())
+    cache = ProductionWeightCache(weights={(name, base): weight}, levers={})
+    hooks = PerturbedActivationCache(model, {name: candidate_format(base, FP8_T2)},
+                                     tmp_path, cal_hash="test", input_rows=0,
+                                     production_weight_cache=cache)
+    assert not hooks.missing
+    x = torch.tensor([[448., 432., 426.]], dtype=torch.bfloat16)
+    # The high term contributes 416 - 448. The low term contributes
+    # (288 + 448) * (16 / 448). Cast only the final output to BF16.
+    expected = torch.tensor([[-32 + 736 * (16 / 448)]], dtype=x.dtype).expand(1, weight.shape[0])
+    hooks.install()
+    try:
+        torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
+    finally:
+        hooks.remove()
+    torch.testing.assert_close(model(x), torch.full_like(expected, -6.), rtol=0, atol=0)

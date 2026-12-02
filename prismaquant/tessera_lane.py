@@ -508,6 +508,8 @@ def prepare_quality_resolver(*, fit_scope, costs, stats, context_by_unit, rung_a
         _tensor_parallel_facts, _tp_legal, menu_mode,
     )
 
+    from .activation_operators import candidate_activation
+
     requested = frozenset((formats,) if isinstance(formats, str) else formats)
     explicit = defaultdict(set)
     for name in requested:
@@ -541,7 +543,8 @@ def prepare_quality_resolver(*, fit_scope, costs, stats, context_by_unit, rung_a
             wire = tessera_served_wire_recipe(family, q, structure=context.structure, refuse_unattested=False)
             evidence = dict(family=family.name, served_structure=context.structure,
                             served_recipe=wire.to_config(), layout=stat.get("layout", "tight"),
-                            activation_contract=tessera_serving_route(family, wire, q).contract)
+                            activation_contract=(candidate_activation(name)
+                                                 or tessera_serving_route(family, wire, q).contract))
             scope = fit_scope.scope_from_row(row, **evidence)
             op = row["joint_operator_identity"]
             if scope.unit != unit or op["format"] != name or tuple(op["source_weight"]["shape"]) != shape:
@@ -558,7 +561,9 @@ def prepare_quality_resolver(*, fit_scope, costs, stats, context_by_unit, rung_a
                         else sorted(q for q in explicit[family] if q in envelope))
             admitted = []
             for q in proposed:
-                name = f"{family}_R{q}"
+                name = scope.candidate(q)
+                if MENU_TOKEN not in requested and family not in requested and name not in requested:
+                    continue
                 if name in raw and q not in rows:
                     continue
                 wire = tessera_served_wire_recipe(family, q, structure=context.structure, refuse_unattested=False)

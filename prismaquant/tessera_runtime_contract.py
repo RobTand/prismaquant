@@ -1565,6 +1565,8 @@ def _parse_activation_quantizers(payload: Mapping[str, Any], path: str) -> Activ
         lane_platform = lane.get("platforms", {}).get(platform) if isinstance(lane, Mapping) else None
         bare_metal = (v3 and platform in ("gfx1151", "gfx1201")
                       and isinstance(lane_platform, Mapping)
+                      and lane_platform.get("backend") == "hip"
+                      and lane_platform.get("gcn_arch") == platform
                       and "serve_image" in lane_platform and lane_platform["serve_image"] is None)
         for at, entry in entries:
             key, rows = _parse_activation_platform_entry(

@@ -201,7 +201,8 @@ def _packed_activation_qdq_is_row_local(spec) -> bool:
     """
     contract = getattr(spec, "static_activation_contract", None)
     if getattr(spec, "activation_contract", None) is not None:
-        return True
+        # Grouped MM uses low-precision inputs. T2 needs FP32 accumulation.
+        return False
     if contract is not None and contract.measured_as_served:
         return True
     quantize = spec.activation_quantize_dequantize
@@ -2498,6 +2499,7 @@ class PerturbedActivationCache:
         for plan in self.plans:
             if self._try_install_nvfp4_fused_forward(plan):
                 continue
+            self._install_two_term_linear(plan)
             self._install_packed_expert_activation_quant(plan)
             self._handles.append(
                 plan.module.register_forward_pre_hook(
@@ -3035,28 +3037,37 @@ class PerturbedActivationCache:
             return param
         return q.to(device=param.device, dtype=param.dtype)
 
+    def _install_two_term_linear(self, plan: _ModulePlan) -> None:
+        spec = self._active_activation_spec(plan)
+        module = plan.module
+        if spec is None or spec.activation_contract is None or not isinstance(module, nn.Linear):
+            return
+        forward = module.forward
+
+        def two_term_forward(input):
+            return self._activation_linear(F.linear, input, module.weight, module.bias,
+                                           spec, _module_input_member_name(plan, input))
+
+        module.forward = two_term_forward
+        self._fused_forward_originals.append((module, forward))
+
+    def _activation_linear(self, linear, x, weight, bias, spec, name):
+        qdq = _activation_qdq(
+            x, spec, self._activation_scales, name, self._priced_input_global_scales, fp32=True)
+        if spec.activation_contract is not None:
+            return linear(qdq, weight.float(), None if bias is None else bias.float()).to(x.dtype)
+        return linear(qdq, weight, bias)
+
     def _reference_linear_forward(
         self,
         plan: _ModulePlan,
         param_plan: _ParamPlan,
         x: torch.Tensor,
     ) -> torch.Tensor:
-        act_spec = self._active_activation_spec(plan)
-        if act_spec is not None:
-            # MED-3: act-clip the input to the calibrated max_abs before
-            # per-group RTN.  The dynamic per-group quantizer in
-            # `act_spec.activation_quantize_dequantize` would otherwise
-            # set its scales from the input's per-group max — outliers
-            # then dominate.  Production export does the same clipping
-            # as `_resolve_act_clip_quantile`, so this matches what the
-            # shipped artifact sees at runtime.  `Q(x/s)*s == Q(x)` for
-            # purely dynamic Q, so the previous "pre-scale + post-multiply"
-            # formulation was a no-op (codex round-3).
-            x = _activation_qdq(
-                x, act_spec, self._activation_scales, param_plan.name,
-                self._priced_input_global_scales,
-            )
+        spec = self._active_activation_spec(plan)
         weight = self._weight_for_reference_forward(plan, param_plan)
+        if spec is not None:
+            return self._activation_linear(F.linear, x, weight, plan.module.bias, spec, param_plan.name)
         return F.linear(x, weight, plan.module.bias)
 
     def _packed_nvfp4_weight_for(
@@ -3281,10 +3292,8 @@ class PerturbedActivationCache:
                 if member is not None and isinstance(input, torch.Tensor):
                     if _packed_expert_slice_index(
                             weight, params[id(base)]) is not None:
-                        input = _activation_qdq(
-                            input, member.spec, owner._activation_scales,
-                            member.name,
-                            owner._priced_input_global_scales)
+                        return owner._activation_linear(
+                            orig_linear, input, weight, bias, member.spec, member.name)
                 return orig_linear(input, weight, bias)
 
             original_grouped = getattr(F, "grouped_mm", None)
@@ -3353,7 +3362,8 @@ class PerturbedActivationCache:
                     # its own calibrated scale. Quantizing here too would put
                     # gate_up's input through the quantizer twice.
                     act_spec = None
-                if act_spec is not None:
+                if (act_spec is not None and
+                        not (isinstance(plan.module, nn.Linear) and act_spec.activation_contract is not None)):
                     # MED-3: act-clip to the calibrated max_abs before the
                     # quantizer, so outliers don't dominate per-group
                     # scales.  See ``_maybe_clip_activations`` for the

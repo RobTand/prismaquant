@@ -98,7 +98,7 @@ def test_v3_selects_the_same_operator_on_each_backend(payload, platform):
     record["generated"]["gcn_arch"] = platform
     for vector in record["contracts"][FP8]["vectors"]:
         vector["backend"] = "rocm"
-        vector["op"] = "example.hip.quantize_e4m3_t2"
+        vector["op"] = ROCM_FP8_OP
         vector["kernel_build"] = "sha256:" + "f" * 64
     block["platforms"][platform] = [record]
     table = _contract(payload).activation_quantizers
@@ -106,7 +106,7 @@ def test_v3_selects_the_same_operator_on_each_backend(payload, platform):
         FP8, platform=platform, executing_image=IMAGE, kernel_build="sha256:" + "f" * 64, table=table)
     assert stamp["backend"] == "rocm"
     assert stamp["platform"] == platform
-    assert stamp["op"] == "example.hip.quantize_e4m3_t2"
+    assert stamp["op"] == ROCM_FP8_OP
     assert stamp["generated"]["gcn_arch"] == platform
     assert _verify(payload, FP8)["backend"] == "cuda"
     duplicate = deepcopy(record)
@@ -115,8 +115,9 @@ def test_v3_selects_the_same_operator_on_each_backend(payload, platform):
     with pytest.raises(runtime.TesseraContractError, match="duplicate row-term attestation"):
         _contract(payload)
     block["platforms"][platform].pop()
-    record["contracts"][FP8]["vectors"][0]["op"] = "another.hip.op"
-    with pytest.raises(runtime.TesseraContractError, match="one op and kernel_build"):
+    for vector in record["contracts"][FP8]["vectors"]:
+        vector["op"] = "example.hip.quantize_e4m3_t2"
+    with pytest.raises(runtime.TesseraContractError, match="invalid row_terms_v1 op"):
         _contract(payload)
 
 
@@ -457,7 +458,7 @@ def test_bare_metal_rocm_preserves_explicit_null_provenance(payload, platform):
             FP8, platform=platform, table=table, executing_image=None, kernel_build=BUILDS[FP8])
 
 
-@pytest.mark.parametrize("kind", ["container", "cuda", "static", "v2", "wrong_backend", "half_null"])
+@pytest.mark.parametrize("kind", ["container", "cuda", "static", "v2", "wrong_backend", "half_null", "lane_backend", "lane_arch", "missing_lane_arch"])
 def test_null_provenance_refuses_outside_bare_metal_rocm(payload, kind):
     block = payload["activation_quantizers"]
     if kind == "cuda":
@@ -469,6 +470,14 @@ def test_null_provenance_refuses_outside_bare_metal_rocm(payload, kind):
         match = "generated.image"
         if kind == "container":
             payload["lane_eligibility"]["platforms"][platform]["serve_image"] = IMAGE
+        elif kind in ("lane_backend", "lane_arch", "missing_lane_arch"):
+            lane = payload["lane_eligibility"]["platforms"][platform]
+            if kind == "lane_backend":
+                lane["backend"] = "cuda"
+            elif kind == "lane_arch":
+                lane["gcn_arch"] = "gfx1201"
+            else:
+                del lane["gcn_arch"]
         elif kind == "static":
             entry["contracts"][STATIC] = deepcopy(block["platforms"][PLATFORM][0]["contracts"][STATIC])
         elif kind == "v2":

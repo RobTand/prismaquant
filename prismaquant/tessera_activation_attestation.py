@@ -14,6 +14,8 @@ ROW_TERM_OPS = {
     FP8_T2: "tessera.two_term_fp8_cuda.quantize_e4m3_two_term_packed",
 }
 
+_ROCM_FP8_OP = "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed"
+
 _WIDTH = 64
 _FP32_MAX = float.fromhex("0x1.fffffep127")
 _E2M1 = (0., .5, 1., 1.5, 2., 3., 4., 6.)
@@ -135,8 +137,9 @@ def parse_row_terms(entry, name: str, platform: str, where: str
         if vector["kind"] != "row_terms_v1" or vector["backend"] != backend:
             raise ValueError(f"{at}: invalid row_terms_v1 kind or backend")
         op = vector["op"]
-        if (not isinstance(op, str) or not op.strip()
-                or (backend == "cuda" and op != ROW_TERM_OPS[name])):
+        expected_op = ROW_TERM_OPS[name] if backend == "cuda" else (
+            _ROCM_FP8_OP if name == FP8_T2 else None)
+        if not isinstance(op, str) or not op.strip() or (expected_op is not None and op != expected_op):
             raise ValueError(f"{at}: invalid row_terms_v1 op {op!r}")
         build = vector["kernel_build"]
         if not isinstance(build, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", build):

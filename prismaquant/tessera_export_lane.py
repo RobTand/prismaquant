@@ -1901,7 +1901,7 @@ def require_priced_export_inputs(
     )
     from .tessera_formats import parse_tessera_format_name
     from .activation_operators import (
-        candidate_activation, requires_input_global_scale, resolve_activation_contract,
+        candidate_activation, checkpoint_method, requires_input_global_scale, resolve_activation_contract,
     )
 
     from .tessera_expert_projection import (
@@ -2090,7 +2090,7 @@ def require_priced_export_inputs(
             "the flag, or re-price with --hessian require."
         )
 
-    static_contract_units = []
+    static_contract_units, operators = [], set()
     for name, fmt in sorted(selected.items()):
         parsed = parse_tessera_format_name(fmt)
         if parsed is None:
@@ -2098,8 +2098,10 @@ def require_priced_export_inputs(
                 f"{name}: {fmt!r} is not a Tessera format name")
         family, _ = parsed
         operator = resolve_activation_contract(family.name, candidate_activation(fmt))
+        operators.add(operator)
         if requires_input_global_scale(operator):
             static_contract_units.append(name)
+    report["quant_method"] = checkpoint_method(operators)
     report["static_activation_contract_units"] = len(static_contract_units)
     if static_contract_units:
         report["input_scales_required"] = True
@@ -2814,7 +2816,7 @@ def preflight(model_path: str | Path, *, target=None,
         ],
         "pinned_version": pin.version,
         "pinned_commit": pin.commit,
-        "quant_method": "tessera",
+        "quant_method": (priced_inputs or {}).get("quant_method", spec.quant_method),
     }
     if target is not None:
         report["serving_target"] = target.as_dict()

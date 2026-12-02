@@ -9,6 +9,7 @@
   "serving_profiles": [],
   "plugin": "prismaquant.tessera_lane",
   "quant_method": "tessera",
+  "quant_method_aliases": ["tessera_activation_v1"],
   "route_histogram_required": true,
   "format_families": [
     {

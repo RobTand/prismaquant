@@ -3142,7 +3142,7 @@ class NativeRungVerdict:
 
     kind: Literal["native", "table_absent", "rung_unpublished", "family_unpublished",
                   "legacy_scope", "context_missing", "evidence", "lane_requirements",
-                  "regime_population", "cell_missing", "pin"]
+                  "regime_population", "cell_missing", "pin", "activation_mismatch"]
     reason: str = ""
     cells: tuple[EligibilityCell, ...] = ()
     rate_q256: int | None = None

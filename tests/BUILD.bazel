@@ -8398,11 +8398,14 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/activation_operators",
+        "//:prismaquant/calibration_data",
         "//:prismaquant/cost_currency",
         "//:prismaquant/joint_adjoint_band_cycle",
         "//:prismaquant/layer_config",
         "//:prismaquant/tessera_export_lane_cycle",
         "//:prismaquant/tessera_joint_allocation",
+        "//:prismaquant/tessera_joint_aura",
         "//:prismaquant/tessera_research_proposal",
         "//:prismaquant/tessera_sampled_stack_proposal",
         ":test_joint_aura_assignment_diagnostics_lib",
@@ -10681,6 +10684,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/activation_operators",
         ":tessera_metadata_fixture",
         "@pq_pip//pytest",
     ],
@@ -15984,6 +15988,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/activation_operators",
         "//:prismaquant/commingling_receipt",
         "//:prismaquant/digests",
         "//:prismaquant/fused_tuple_pruner",
@@ -16444,6 +16449,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/activation_operators",
         "//:prismaquant/native_results",
         "@pq_pip//pytest",
     ],
@@ -16551,6 +16557,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/activation_operators",
         "//:prismaquant/cost_currency",
         "//:prismaquant/digests",
         "//:prismaquant/fused_tuple_pruner",
@@ -23499,6 +23506,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/activation_operators",
         "//:prismaquant/lane_shipcard",
         "//:prismaquant/shipcard_cli",
         "@pq_pip//pytest",
@@ -26702,6 +26710,9 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    data = [
+        "//:files/prismaquant/serving_profile_specs",
+    ],
     timeout = "moderate",
 )
 
@@ -27969,6 +27980,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/activation_operators",
         "//:prismaquant/shipcard_cli",
         "@pq_pip//pytest",
         "@pq_pip//tessera_quant",
@@ -28621,6 +28633,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/activation_operators",
         "//:prismaquant/commingling_receipt",
         "//:prismaquant/digests",
         "//:prismaquant/pact_v2_binder",
@@ -36789,6 +36802,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/activation_operators",
         "//:prismaquant/build_production_cache",
         "//:prismaquant/production_recache",
         "//:prismaquant/render_cache_paths",
@@ -37889,6 +37903,7 @@ pq_py_library(
         "//:prismaquant/tessera_joint_aura",
         ":test_joint_aura_assignment_diagnostics_lib",
         ":test_tessera_expert_projection_lib",
+        ":test_tessera_runtime_contract_v72_lib",
         "@pq_pip//pytest",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -39684,11 +39699,13 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/activation_operators",
         "//:prismaquant/aura_cost_cycle",
         "//:prismaquant/glm_mtp_quantum",
         "//:prismaquant/glm_mtp_selection",
         "//:prismaquant/model_runtime",
         "//:prismaquant/tessera_joint_aura",
+        ":test_tessera_runtime_contract_v72_lib",
         "@pq_pip//pytest",
         "@pq_pip//transformers",
     ],

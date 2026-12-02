@@ -52,10 +52,15 @@ def make_joint_probe_identity(*, calibration_ids: torch.Tensor, source_model: Ma
 
 def activation_identity(spec, activation_max_abs: Mapping, qname: str) -> dict:
     """Bind the resolved QDQ policy, including its calibrated static scale."""
-    from .joint_served_activation import format_activation_maxima
+    from .joint_served_activation import ROW_TERM_BINDINGS_KEY, format_activation_maxima
     activation_max_abs = format_activation_maxima(activation_max_abs, spec)
     changes = spec.act_quant_changes_input
     operator = spec.activation_contract
+    binding = None
+    if operator is not None:
+        binding = (activation_max_abs or {}).get(ROW_TERM_BINDINGS_KEY, {}).get(operator)
+        if binding is None or binding.get("activation_contract") != operator:
+            raise ValueError(f"{qname}: missing verified row_terms_v1 binding for {operator}")
     maximum = _activation_max_abs_lookup(activation_max_abs, qname) if changes and operator is None else None
     if maximum is not None and not math.isfinite(float(maximum)):
         raise ValueError(f"joint AURA activation maximum is nonfinite for {qname}")
@@ -70,7 +75,8 @@ def activation_identity(spec, activation_max_abs: Mapping, qname: str) -> dict:
                  else spec.activation_quantize_dequantize)
     return {
         "schema": "prismaquant.joint_aura.activation.v1",
-        **({"activation_contract": operator} if operator is not None else {}),
+        **({"activation_contract": operator, "row_terms_v1": dict(binding)}
+           if operator is not None else {}),
         "quantizes_input": bool(changes),
         "act_bits": spec.act_bits,
         "act_dtype_name": spec.act_dtype_name,

@@ -426,22 +426,47 @@ def test_bind_stamps_the_resource_policy_the_rows_ran_under(monkeypatch, capsys,
     assert result['provenance']['stage_b_resource_policy'] == ran
 
 
-def test_handoff_binds_two_activation_prices_to_one_render():
+@pytest.mark.parametrize("damage", [None, "kernel_build", "contract_sha256", "activation_contract", "platform", "image"])
+def test_handoff_binds_two_activation_prices_to_one_render(monkeypatch, damage):
     from prismaquant.activation_operators import FP8_T2, candidate_format
     from prismaquant.format_registry import get_format
     from prismaquant.joint_aura import activation_identity
     from prismaquant.tessera_joint_allocation import bind_allocation_payload
 
+    from prismaquant import tessera_runtime_contract as runtime
+    from prismaquant.joint_served_activation import ROW_TERM_BINDINGS_KEY, row_term_bindings
+    from test_tessera_runtime_contract_v72 import BUILDS, FIXTURE, IMAGE, PLATFORM
+
+    import hashlib
+    import json
+
+    raw = FIXTURE.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    table = runtime._parse_activation_quantizers(json.loads(raw), str(FIXTURE))
+    monkeypatch.setattr(runtime, "packaged_activation_quantizers", lambda: (digest, table))
+    scopes = {FP8_T2: dict(platform=PLATFORM, executing_image=IMAGE, kernel_build=BUILDS[FP8_T2])}
     joint, data, prepared, metadata, kwargs = fixture()
     weight = 'TESSERA_E4M3_K1_R1024'
     t2 = candidate_format(weight, FP8_T2)
     joint['formats'].append(t2)
+    bindings = row_term_bindings({"unit": [t2]}, scopes)
+    if damage is not None:
+        bindings[FP8_T2][damage] = "unexpected"
     for name, rows in joint['costs'].items():
-        activation = activation_identity(get_format(t2), {}, name)
+        if damage == "activation_contract":
+            activation = activation_identity(get_format(t2), {ROW_TERM_BINDINGS_KEY: row_term_bindings({"unit": [t2]}, scopes)}, name)
+            activation["row_terms_v1"]["activation_contract"] = "fp8_per_token_dynamic"
+        else:
+            activation = activation_identity(get_format(t2), {ROW_TERM_BINDINGS_KEY: bindings}, name)
         rows[t2] = _rebuild(rows[weight], operator_change=lambda op: op.update(
             format=t2, activation=activation))
-    result = bind_allocation_payload(joint, data, prepared, metadata, **kwargs,
-                                     activation_candidates={weight: ['fp8_per_token_dynamic', FP8_T2]})
+    kwargs.update(activation_candidates={weight: ['fp8_per_token_dynamic', FP8_T2]},
+                  row_term_scopes=scopes)
+    if damage is not None:
+        with pytest.raises(ValueError, match="exact dynamic activation"):
+            bind_allocation_payload(joint, data, prepared, metadata, **kwargs)
+        return
+    result = bind_allocation_payload(joint, data, prepared, metadata, **kwargs)
     for rows in result['costs'].values():
         assert rows[t2]['joint_operator_identity']['rendered_weight'] == rows[weight]['joint_operator_identity']['rendered_weight']
         assert rows[t2]['wire_bytes'] == rows[weight]['wire_bytes'] == 16

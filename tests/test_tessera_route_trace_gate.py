@@ -823,3 +823,19 @@ def test_trace_header_refuses_zero_world_size_without_input_changes():
     with pytest.raises(gate.TesseraRouteTraceError, match=message):
         gate.parse_trace_header(trace, where="rank0")
     assert trace == before
+
+
+def test_trace_prices_activation_v1_from_the_written_operator():
+    from prismaquant.activation_operators import FP8_T2
+
+    config = _exact_config()
+    quant = config["quantization_config"]
+    group = next(group for group in quant["config_groups"].values() if group["scheme"]["grid"] == "E4M3")
+    group["scheme"]["activation_contract"] = FP8_T2
+    executes, formats = _contract()
+    args = dict(platform="sm_121", executes_by_platform=executes, formats=formats)
+    with pytest.raises(gate.TesseraRouteTraceError, match="quant_method differs"):
+        gate.priced_histogram(config, **args)
+    quant["quant_method"] = "tessera_activation_v1"
+    priced = gate.priced_histogram(config, **args)
+    assert all(priced["owners"][owner].endswith("/" + FP8_T2) for owner in group["targets"])
