@@ -695,6 +695,42 @@ def _axis_price(menus, axis, capacity, den, other_terms):
     return price
 
 
+def _joint_prices(axes, capacities, active, max_loss, evaluate):
+    """Price columns of the continuous menu relaxation. Each column is one whole assignment.
+
+    The basis has one convexity row and one slack per active cap. The initial column uses
+    exactly the caps and costs more than any assignment. Only nonnegative prices reach the DP.
+    """
+    n = len(active) + 1
+    inverse = [[Fraction(i == j) for j in range(n)] for i in range(n)]
+    costs = [max_loss + 1] + [0] * (n - 1)
+    # Each pivot proposes a lower bound. Correctness does not require LP convergence.
+    for _ in range(32):
+        shadow = [sum(c * x for c, x in zip(costs, col)) for col in zip(*inverse)]
+        slack = max(range(1, n), key=shadow.__getitem__)
+        if shadow[slack] > 0:
+            column = [int(i == slack) for i in range(n)]
+            cost = 0
+        else:
+            weights = [0] * len(axes)
+            for i, price in zip(active, shadow[1:]):
+                weights[i] = -price
+            chosen = evaluate(tuple(weights))
+            cost = sum(o.sums[0] for o in chosen)
+            column = [1, *(sum(o.sums[axes[i]] for o in chosen) - capacities[i] for i in active)]
+            if cost >= sum(x * y for x, y in zip(column, shadow)):
+                break
+        direction = [sum(a * x for a, x in zip(row, column)) for row in inverse]
+        # Lexical ratio ties keep degenerate pivots deterministic.
+        ratios = [(tuple(x / d for x in row), i) for i, (row, d) in enumerate(zip(inverse, direction)) if d > 0]
+        if not ratios:
+            break
+        pivot, leaving = min(ratios)
+        costs[leaving] = cost
+        inverse = [pivot if i == leaving else [x - direction[i] * y for x, y in zip(row, pivot)]
+                   for i, row in enumerate(inverse)]
+
+
 class _Bounds:
     """Coordinate minima and exact integer numerators of rational Lagrangian suffix bounds."""
     def __init__(self, fold, caps, lagrangian):
@@ -713,26 +749,51 @@ class _Bounds:
         self.room = tuple(resources[j-1] - fold.offset[j] for j in self.axes)
         zero = (0,) * len(fold.offset)
         self.suffix = [zero] * (fold.n + 1)
-        span = zero
-        for i in reversed(range(fold.n)):
-            columns = tuple(zip(*(o.sums for o in fold.menus[i])))
-            lows = tuple(map(min, columns))
-            self.suffix[i] = _add_columns(self.suffix[i+1], lows)
-            span = _add_columns(span, _subtract_columns(tuple(map(max, columns)), lows))
+        self.max_suffix = [zero] * (fold.n + 1)
+        self.future_ids = [frozenset()] * (fold.n + 1)
+        max_checkpoint = max(_weighted(fold.plan, ticks) for ticks in fold.checkpoint.values())
+        for i in reversed(range(fold.n + 1)):
+            edge_ticks = sum((fold.plan._index.edge_range[e.phase, e.edge_id][1] - floor)
+                             // fold.plan.phase_weights[e.phase].denominator * fold.plan.phase_weights[e.phase].numerator
+                             for e, floor, _ in fold.due[i])
+            if i == fold.n:
+                self.max_suffix[i] = (0, 0, max_checkpoint + edge_ticks, *zero[3:])
+                continue
+            menu = fold.menus[i]
+            columns = tuple(zip(*(o.sums for o in menu)))
+            self.suffix[i] = _add_columns(self.suffix[i+1], map(min, columns))
+            high = list(map(max, columns))
+            high[2] += edge_ticks
+            self.max_suffix[i] = _add_columns(self.max_suffix[i+1], high)
+            self.future_ids[i] = self.future_ids[i+1].union(*(o.needs for o in menu))
+        self.peak_ceiling = tuple(map(max, zip(*(o.peaks for menu in fold.menus for o in menu))))
         self.duals = []
         self.seeds = {}
         if lagrangian:
-            self._refine(fold.seed().sums, span)
+            self._refine(fold.seed().sums)
 
-    def _refine(self, initial, span):
+    def skyline_axes(self, rows, ids, i):
+        """Keep every resource that a common continuation can take above its cap."""
+        extra = _first_use(self.fold.plan, self.future_ids[i] - ids)
+        future = _add_columns(self.max_suffix[i], (0, extra[0], 0, *extra[1:]))
+        upper = _add_columns(map(max, zip(*(r.sums for r in rows))), future)
+        active = {j for j, room in zip(self.axes, self.room) if upper[j] > room}
+        if self.caps.placement is not None:
+            resident = _add_columns(upper[3:], self.fold.offset[3:])
+            n = len(resident)
+            placed = self.fold.plan.placement.compose(resident, self.peak_ceiling[:n], self.peak_ceiling[n:])
+            active.update(3 + r for r, (v, c) in enumerate(zip(placed, self.caps.placement)) if v > c)
+        return sorted(active)
+
+    def _refine(self, initial):
         capacities = tuple(room - initial[j] for j, room in zip(self.axes, self.room))
-        active = [i for i, j in enumerate(self.axes) if span[j] and span[j] + self.suffix[0][j] > capacities[i]]
+        active = [i for i, j in enumerate(self.axes) if self.max_suffix[0][j] > capacities[i]]
         zero = (0,) * len(self.axes)
         records = {}
 
         def evaluate(weights):
             if weights in records:
-                return
+                return records[weights][2]
             den, terms = _integer_weights(self.axes, weights)
             cap = sum(int(w * den) * c for w, c in zip(weights, self.room))
             chosen = []
@@ -746,7 +807,8 @@ class _Bounds:
                 suffix[i] += suffix[i + 1]
             self.seeds[sum(o.code for o in chosen)] = chosen
             score = Fraction(suffix[0] + sum(k * initial[j] for j, k in terms) - cap, den)
-            records[weights] = score, (den, terms, cap, suffix)
+            records[weights] = score, (den, terms, cap, suffix), chosen
+            return chosen
 
         def maximize(weights, i):
             rest = list(weights)
@@ -759,6 +821,15 @@ class _Bounds:
             evaluate(result)
             return result
 
+        if active:
+            units = [max(1, abs(capacities[i] - self.suffix[0][self.axes[i]])) for i in active]
+            scale = lcm(*units)
+            terms = [(self.axes[i], scale // u) for i, u in zip(active, units)]
+            for prices in ([[term] for term in terms] + [terms]):
+                chosen = [min(menu, key=lambda o: (sum(k * o.sums[j] for j, k in prices), o.sums[0], o.code))
+                          for menu in self.fold.menus]
+                self.seeds[sum(o.code for o in chosen)] = chosen
+
         evaluate(zero)
         singles = [maximize(zero, i) for i in active]
         joint = list(zero)
@@ -769,13 +840,17 @@ class _Bounds:
         def score(weights):
             return records[weights][0]
 
+        if 2 <= len(active) <= 3:
+            _joint_prices(self.axes, capacities, active, self.max_suffix[0][0], evaluate)
+        elif len(active) > 3:
+            weights = max(records, key=score)
+            for _ in range(6):
+                previous = weights
+                for i in active:
+                    weights = max((maximize(weights, i), weights), key=score)
+                if weights == previous:
+                    break
         weights = max(records, key=score)
-        for _ in range(6):
-            previous = weights
-            for i in active:
-                weights = max((maximize(weights, i), weights), key=score)
-            if weights == previous:
-                break
         for factor in (Fraction(15, 16), Fraction(17, 16)):
             evaluate(tuple(factor * w for w in weights))
         # Keep the strongest joint prices first in the hot loop. Reserve slots for axis bounds.
@@ -816,7 +891,7 @@ class _Bounds:
         seen = set()
         for code, seed in self.seeds.items():
             chosen = seed.copy()
-            for step in range(33):
+            for step in range(2 * self.fold.n + 1):
                 if code in seen:
                     break
                 seen.add(code)
@@ -824,7 +899,7 @@ class _Bounds:
                 gaps = self.caps.gaps(total)
                 if max(gaps) <= 0 and (best is None or total.loss < best):
                     best = total.loss
-                if step == 32 or (move := self._repair_move(chosen, gaps, factors)) is None:
+                if step == 2 * self.fold.n or (move := self._repair_move(chosen, gaps, factors)) is None:
                     break
                 _, _, i, _, option = move
                 code += option.code - chosen[i].code
@@ -872,26 +947,69 @@ class _PrefixMinimum:
             i += i & -i
 
 
-def _skyline(rows, budget, depth):
-    """Sort strict additive wins first. Equal sums compare canonical digits before erasable peaks."""
-    rows.sort(key=lambda row: (row.sums, row.code, row.peaks))
-    if not rows:
+def _skyline(rows, budget, depth, axes=None):
+    """Sweep full canonical order. A common suffix preserves all additive ties."""
+    rows.sort(key=lambda r: (r.sums, r.code, r.peaks))
+    if len(rows) < 2:
+        yield from rows
         return
     first = rows[0]
-    if all(r.sums[3:] == first.sums[3:] and r.peaks == first.peaks for r in rows):
-        # For the three additive axes, sweep loss, then query minimum time at wire <= this wire.
-        tree = _PrefixMinimum(r.sums[1] for r in rows)
-        for row in rows:
-            wire, time = row.sums[1:3]
-            if not tree.admits(wire, time):
-                yield row
-                tree.insert(wire, time)
+    if axes is None:
+        axes = range(1, len(first.sums))
+    axes = [j for j in axes if any(r.sums[j] != first.sums[j] for r in rows)]
+    if all(r.peaks == first.peaks for r in rows) and len(axes) <= 3:
+        if not axes:
+            yield first
+            return
+        if len(axes) == 1:
+            best = None
+            for row in rows:
+                value = row.sums[axes[0]]
+                if best is not None:
+                    budget.compare(depth)
+                if best is None or value < best:
+                    yield row
+                    best = value
+            return
+        y, z = axes[-2:]
+        if len(axes) == 2:
+            tree = _PrefixMinimum(r.sums[y] for r in rows)
+            for row in rows:
+                budget.compare(depth)
+                if not tree.admits(row.sums[y], row.sums[z]):
+                    yield row
+                    tree.insert(row.sums[y], row.sums[z])
+            return
+
+        # Divide canonical order. Sweep x across each cut and query the left half at y <= right.y.
+        x = axes[0]
+        def survivors(group):
+            if len(group) < 2:
+                return group
+            mid = len(group) // 2
+            left = survivors(group[:mid])
+            right = group[mid:]
+            by_x = iter(sorted(left, key=lambda k: rows[k].sums[x]))
+            k = next(by_x, None)
+            tree = _PrefixMinimum(rows[k].sums[y] for k in (*left, *right))
+            dropped = set()
+            for r in sorted(right, key=lambda k: rows[k].sums[x]):
+                sums = rows[r].sums
+                while k is not None and rows[k].sums[x] <= sums[x]:
+                    tree.insert(rows[k].sums[y], rows[k].sums[z])
+                    k = next(by_x, None)
+                budget.compare(depth)
+                if tree.admits(sums[y], sums[z]):
+                    dropped.add(r)
+            return left + survivors([k for k in right if k not in dropped])
+
+        yield from (rows[k] for k in survivors(list(range(len(rows)))))
         return
     kept = []
     for row in rows:
         for other in kept:
             budget.compare(depth)
-            if (all(a <= b for a, b in zip(other.sums, row.sums))
+            if (all(other.sums[j] <= row.sums[j] for j in axes)
                     and all(a <= b for a, b in zip(other.peaks, row.peaks))):
                 break
         else:
@@ -950,7 +1068,8 @@ def solve_pact_v2(problem: PactV2Problem, *, goal: Literal["optimum", "frontier"
             size = 0
             for key, rows in candidates.items():
                 front[key] = kept = []
-                for row in _skyline(rows, budget, i):
+                axes = bounds.skyline_axes(rows, key[0], i + 1) if goal == "optimum" else None
+                for row in _skyline(rows, budget, i, axes):
                     size += 1
                     budget.retained(size, i)
                     kept.append(row)
@@ -964,11 +1083,18 @@ def solve_pact_v2(problem: PactV2Problem, *, goal: Literal["optimum", "frontier"
                 if caps.admits(total):
                     terminal.append(_Label(total.vector, row.code, (), ()))
         points = []
-        for row in _skyline(terminal, budget, fold.n):
+        if terminal and goal == "optimum":
+            winners = [min(terminal)]
+        else:
+            ranks = len(plan.fixed_resident)
+            axes = list(range(1, 3 + ranks))
+            # A constant placement surcharge has exactly the same ordering as resident bytes.
+            axes.extend(j + ranks for j in range(3, 3 + ranks)
+                        if len({r.sums[j + ranks] - r.sums[j] for r in terminal}) > 1)
+            winners = _skyline(terminal, budget, fold.n, axes)
+        for row in winners:
             assignment = fold.projection.decode(row.code)
             points.append(FrontierPoint(assignment, price_assignment(plan, assignment)))
-            if goal == "optimum":
-                break
         return budget.result("complete" if points else "infeasible", tuple(points))
     except CoverageError as exc:
         return budget.result("coverage_error", refusal=str(exc))
