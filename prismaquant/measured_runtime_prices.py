@@ -19,6 +19,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
+from . import measured_prices_rs
 from .rank_placement import device_placement_bytes as device_placement_bytes
 from .lane_eligibility import ServingContext
 from .serve_dispatch_table import DispatchTableError
@@ -689,19 +690,24 @@ def bootstrap_sum(samples_per_row, *, draws: int, seed: int, offset_ms: float = 
         if len(multiplicities) != len(samples_per_row) or any(
                 type(count) is not int or count < 1 for count in multiplicities):
             raise RuntimePriceError("bootstrap multiplicities need one positive integer per row")
-    rng = random.Random(seed)
-    totals = []
-    for _ in range(draws):
-        if multiplicities is None:
-            totals.append(offset_ms + sum(statistics.median(rng.choices(samples, k=len(samples)))
-                                          for samples in samples_per_row))
-        else:
-            totals.append(offset_ms + sum(count * statistics.median(rng.choices(samples, k=len(samples)))
-                                          for samples, count in zip(samples_per_row, multiplicities)))
-    totals.sort()
+    # The Rust kernel reproduces the Python draw loop bit for bit on the inputs it
+    # accepts and declines the rest (measured_prices_rs); Python stays the oracle.
+    picks = measured_prices_rs.bootstrap(samples_per_row, draws=draws, seed=seed,
+                                         offset_ms=offset_ms, multiplicities=multiplicities)
+    if picks is None:
+        rng = random.Random(seed)
+        totals = []
+        for _ in range(draws):
+            if multiplicities is None:
+                totals.append(offset_ms + sum(statistics.median(rng.choices(samples, k=len(samples)))
+                                              for samples in samples_per_row))
+            else:
+                totals.append(offset_ms + sum(count * statistics.median(rng.choices(samples, k=len(samples)))
+                                              for samples, count in zip(samples_per_row, multiplicities)))
+        totals.sort()
+        picks = (totals[int(0.025 * draws)], totals[draws // 2], totals[min(draws - 1, int(0.975 * draws))])
     return {"draws": draws, "seed": seed, "confidence": BOOTSTRAP_CONFIDENCE,
-            "p2.5": totals[int(0.025 * draws)], "p50": totals[draws // 2],
-            "p97.5": totals[min(draws - 1, int(0.975 * draws))],
+            "p2.5": picks[0], "p50": picks[1], "p97.5": picks[2],
             "offset_ms": float(offset_ms),
             "samples_per_row": [len(samples) for samples in samples_per_row],
             **({"multiplicities": multiplicities} if multiplicities is not None else {})}
@@ -779,6 +785,16 @@ class MeasuredRuntimeTable:
                 "valid_until": self.valid_until, "n_rows": len(self.rows)}
 
 
+def _row_measurement(payload: Mapping, median: float | None) -> tuple[OperatorMeasurement, float]:
+    """A row's measurement and median; ``median`` is set only when the kernel accepted ``payload``."""
+    if median is None:
+        measurement = OperatorMeasurement.from_dict(payload)
+        return measurement, measurement.median_ms
+    return OperatorMeasurement(payload["method"], tuple(map(float, payload["samples_ms"])),
+                               payload["warmup_iterations"], payload["receipt_path"],
+                               payload["receipt_sha256"]), median
+
+
 def parse_measured_runtime_table(payload: Mapping, *, expected_context: RuntimeContext,
                                  expected_cost_sha256: str, now: datetime | None = None,
                                  source_path: str = "") -> MeasuredRuntimeTable:
@@ -824,7 +840,12 @@ def parse_measured_runtime_table(payload: Mapping, *, expected_context: RuntimeC
         raise RuntimePriceError("rows must be a nonempty list")
     rows = []
     seen = set()
-    for raw in payload["rows"]:
+    # Medians of the measurements the Rust kernel accepts, two slots per row;
+    # None (declined, absent or no kernel) takes the Python reference below.
+    medians = measured_prices_rs.measurement_medians(
+        [raw.get(name) if isinstance(raw, Mapping) else None
+         for raw in payload["rows"] for name in ("prefill", "decode")]) or [None] * (2 * len(payload["rows"]))
+    for index, raw in enumerate(payload["rows"]):
         _object(raw, ("unit", "format", "binding", "resources", "prefill", "decode"), "runtime row")
         unit, fmt = _string(raw["unit"], "unit"), _string(raw["format"], "format")
         key = unit, fmt
@@ -836,9 +857,10 @@ def parse_measured_runtime_table(payload: Mapping, *, expected_context: RuntimeC
             raise RuntimePriceError(f"operator route mismatch for {key}")
         resources = parse_row_resources(raw["resources"], tensor_parallel=context.tensor_parallel,
                                         where=f"runtime row {key} resources")
-        prefill = OperatorMeasurement.from_dict(raw["prefill"])
-        decode = OperatorMeasurement.from_dict(raw["decode"]) if raw["decode"] is not None else None
-        if resources.prefill_ms != prefill.median_ms or resources.decode_ms != (decode.median_ms if decode else None):
+        prefill, prefill_ms = _row_measurement(raw["prefill"], medians[2 * index])
+        decode, decode_ms = (_row_measurement(raw["decode"], medians[2 * index + 1])
+                             if raw["decode"] is not None else (None, None))
+        if resources.prefill_ms != prefill_ms or resources.decode_ms != decode_ms:
             raise RuntimePriceError(f"{key}: resource times must equal medians of measured operator samples")
         rows.append(MeasuredRuntimeRow(unit, fmt, binding, resources, prefill, decode))
     provenance, receipt_bindings = None, ()
