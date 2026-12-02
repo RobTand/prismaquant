@@ -25423,7 +25423,7 @@ It takes `bpp`, `kl`, `kl_stderr`, `ppl`, `kl_p95`, `kl_p99`, and `kl_max` from 
 `best-kl` ranks by `kl` (tie-breaking on `bpp`), `saturation` also uses `kl_stderr`, and the default R9 tail veto reads `kl_max`; `ppl` and `kl_p95` are retained on the row without driving these picks.
 `budget` selection requires an integer whole-artifact upper bound. The served receipt supplies payload bpp and leaves that bound unpriced.
 
-The selected config carries the verified export metadata; `select_validated_frontier` computes `uniform_control` fresh for the current selection run and writes it onto the selected config, replacing any prior `uniform_control` entry rather than carrying forward an earlier acknowledgement.
+The selected config carries the verified export metadata; when the selected assignment contains a rate-axis format, `select_validated_frontier` computes `uniform_control` fresh for the current selection run and writes it onto the selected config, replacing any prior `uniform_control` entry rather than carrying forward an earlier acknowledgement.
 The selector refuses tampered or stripped admission metadata. It refuses a destination with unrelated metadata or a receipt bound to a different assignment.
 
 CPU controls run in `tests/test_pact_v2_promotion.py`.

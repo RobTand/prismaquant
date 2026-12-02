@@ -340,25 +340,33 @@ Before finishing:
    control rows identity-bound (`assignment_sha256`).
 3. **R9 `kl_max` population basis (`validate_assignments_kl.py`).**
    Production R9 computes `kl_max` over per-sequence KL window means, not
-   per-token maxima. Always state the tail basis explicitly and record
-   `eta=0` (`reason: absent`) when single-seed receipts lack repeat-tail series.
-4. **Explicit `PASSTHROUGH`, per-block menus, and `fixed_owners` (`#5576`, `#5592`).**
-   Emit profile-pinned weights (such as LFM2.5 `short_conv.{in,out}_proj`) as
-   explicit `"PASSTHROUGH"` in raw `--plan-json` (omission applies the default
-   grid, and `--cached-units` refuses sliced `short_conv.in_proj`). For hybrid
-   dense+MoE schedules, declare legal per-block `candidate_formats` and preserve
-   resolved `fixed_owners` when `fixed_wire_manifest` selects one rung among
-   multiple census rungs.
+   per-token maxima. Always state the tail basis explicitly and, under
+   `--tail-eta auto`, record `eta=0` (`reason: absent`) when single-seed
+   receipts lack repeat-tail series (explicit numeric `--tail-eta` keeps its
+   supplied value).
+4. **Explicit `PASSTHROUGH` for eligible plan entries and hybrid schedules (`#5576`, `#5592`).**
+   For eligible exporter plan entries that the model profile pins to BF16
+   (such as LFM2.5 checkpoint tensors `model.layers.<N>.conv.in_proj.weight`
+   and `model.layers.<N>.conv.out_proj.weight` — not vLLM's `short_conv`
+   names, and excluding non-plan tensors like norms), emit explicit
+   `"PASSTHROUGH"` in raw `--plan-json` (omission applies the default grid,
+   and `--cached-units` refuses vLLM's sliced `short_conv.in_proj`). Per-block
+   `candidate_formats` menus for hybrid dense+MoE schedules and `fixed_owners`
+   propagation from `fixed_wire_manifest` into `PhysicalSchedule` / `bind_fixed`
+   are required for `#5592` and tracked on that branch.
 5. **Pinned `runtime_contract.json` vs live MoE telemetry.**
-   Verify exact `(image, structure, family, rung, phase, symbol, decoder)`
-   agreement via `tessera.serving.census.cell_launch_agreement`; never infer
-   qualification beyond matched cells or assume historical decoder names match
-   current `WINDOW_CLASS_LAUNCHES` symbols. For routed MoE stacks, bind all
-   leaf members in producer order (`export_serving.py`), charge actual
-   container lengths (not bare blob lengths), do not reuse dense-only shape
-   equality against routed TP1 telemetry (`N=3584, K=2048` vs aggregate
-   manifest `rows=5632`), and reduce routed A4 input scales to the runtime's
-   two operative group scales (`w13`, `w2` per `nvfp4_moe_route.py`) in B2
+   Verify cell agreement via `tessera.serving.census.cell_launch_agreement` and
+   state the active matching mode: when `kernel_build` is supplied, the runtime
+   matcher compares that build key, and the routed census supplies a symbol
+   alias, so check literal image digest and raw `(symbol, decoder)` separately
+   whenever literal equality is required. Never infer qualification beyond
+   matched cells or assume historical decoder names match current
+   `WINDOW_CLASS_LAUNCHES` symbols. For routed MoE stacks, bind all leaf
+   members in producer order (`export_serving.py`), charge actual container
+   lengths (not bare blob lengths), do not reuse dense-only shape equality
+   against routed TP1 telemetry (`N=3584, K=2048` vs aggregate manifest
+   `rows=5632`), and reduce routed A4 input scales to the runtime's two
+   operative group scales (`w13`, `w2` per `nvfp4_moe_route.py`) in B2
    scoring.
 6. **Exact 4D solver & replay attribution (`#5574`, `pact_exact_v2.py`).**
    Require byte-identical `replay_pareto_v2` verification on every promoted

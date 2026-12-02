@@ -708,7 +708,7 @@ lever ones (grouped-KL, Fisher, HDQ, multi-shot) **fail-fast with `exit 2`** fro
   fast-path kernels *between* runs, torch-safe.
 - **vLLM serve binding:** always `--host 0.0.0.0 --port 8000` + `docker -p 8000:8000`
   (Robert tests from opencode on another LAN host; a loopback bind is unreachable).
-- **PACT v2 & Tessera serving traps:** follow `AGENTS.md` (*PACT v2 & Tessera Serving Standing Traps*) as the single authoritative checklist for `0 B` resident-byte reconciliation, fail-closed `#5575` promotion/standing, per-sequence vs per-token R9 `kl_max`, explicit `PASSTHROUGH` / per-block menus / `fixed_owners`, exact `cell_launch_agreement` & MoE telemetry/group-scale rules, and `#5574` replay attribution.
+- **PACT v2 & Tessera serving traps:** follow `AGENTS.md` (*PACT v2 & Tessera Serving Standing Traps*) as the single authoritative checklist for `0 B` resident-byte reconciliation, fail-closed `#5575` promotion/standing, per-sequence vs per-token R9 `kl_max`, explicit checkpoint-name `PASSTHROUGH` / `#5592` hybrid schedule requirements, `cell_launch_agreement` & MoE telemetry/group-scale rules, and `#5574` replay attribution.
 
 ---
 
