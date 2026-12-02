@@ -14,8 +14,8 @@ const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub schema: String,
-    #[allow(dead_code)]
-    op: String,
+    #[serde(rename = "op")]
+    _op: String,
     pub draws: usize,
     pub seed_key: Vec<u32>,
     pub offset_ms: f64,
@@ -113,7 +113,7 @@ mod tests {
     fn request(seed_key: Vec<u32>, offset_ms: f64, multiplicities: Option<Vec<u64>>) -> Request {
         Request {
             schema: String::new(),
-            op: String::new(),
+            _op: String::new(),
             draws: 200,
             seed_key,
             offset_ms,

@@ -26,7 +26,8 @@ struct Op {
 #[serde(deny_unknown_fields)]
 struct Measurements {
     schema: String,
-    op: String,
+    #[serde(rename = "op")]
+    _op: String,
     items: Vec<Option<Box<RawValue>>>,
 }
 
