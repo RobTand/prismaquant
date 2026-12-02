@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import random
+import stat
 
 import torch
 
@@ -36,8 +37,13 @@ def load_vision_calibration(path, *, expected_sha256):
     if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
         raise ValueError("vision calibration requires its independent SHA256")
     path = Path(path)
-    raw = (_read_calibration_payload(path, expected_sha256)
-           if policy_is_active() else path.read_bytes())
+    if policy_is_active():
+        raw = _read_calibration_payload(path, expected_sha256)
+    else:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as artifact:
+            if not stat.S_ISREG(os.fstat(artifact.fileno()).st_mode):
+                raise ValueError("vision calibration requires a regular file")
+            raw = artifact.read()
     if bytes_sha256hex(raw) != expected_sha256:
         raise ValueError("vision calibration SHA256 mismatch")
     tensors = load(raw)

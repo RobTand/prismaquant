@@ -35355,11 +35355,12 @@ Use `--cover as-allocated` for the protected GLM projections. The planner refuse
 Export and serving still require admission for the selected route from the pinned Tessera contract.
 
 Use a resident `--pinned-roster-only` campaign to price named GLM vision owners.
-Pass `--vision-calibration` with a safetensors file containing preprocessed `pixel_values` and `image_grid_thw`.
+Pass `--vision-calibration` with a regular safetensors file containing preprocessed `pixel_values` and `image_grid_thw`.
 Pass the file's independent digest with `--vision-calibration-sha256`.
 The collector requires observed image rows for each selected owner and binds the artifact digest in the calibration identity.
 Allocate the vision prices with `--allow-pinned` and a probe with measured per-owner Fisher traces.
-The allocator ranks these prices in a vision-only table and applies the uniform tower format to unselected owners.
+The allocator ranks these prices in a vision-only table and keeps unselected vision owners in BF16, even when you pass `--visual-format`.
+Issue #2652 tracks full-model GPU pricing and serving qualification.
 
 The activation rule and memory helper require the profile argument.
 A declared architecture must equal `Glm5NextForConditionalGeneration` before either helper selects a GLM direct consumer.

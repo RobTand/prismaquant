@@ -391,6 +391,7 @@ def test_named_glm_vision_price_reaches_allocator_plan(tmp_path, monkeypatch):
         "--tessera-runtime-image", "localhost/prismaquant/spark-vllm-nccl230@sha256:"
         "5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
         "--tessera-execution-mode", "eager", "--tessera-residency", "resident",
+        "--visual-format", "NVFP4",
         "--target-bits", "16", "--pareto-targets", "16", "--bit-precision", "0.1"])
     assert load_assignment(assignment)[vision] == pick
     assert load_assignment(assignment)[sibling] == "BF16"

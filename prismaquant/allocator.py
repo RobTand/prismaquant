@@ -2654,7 +2654,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         else:
             print(f"[alloc] WARNING: {msg}", flush=True)
     mtp_format_canonical = fr.get_format(args.mtp_format).name
-    visual_format_canonical = fr.get_format(args.visual_format).name
+    visual_format_canonical = "BF16" if named_vision else fr.get_format(args.visual_format).name
     source_visual_stats = (
         discover_visual_linear_stats_from_source(
             probe_model_path, profile=model_profile,
