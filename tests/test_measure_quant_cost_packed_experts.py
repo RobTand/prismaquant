@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import re
 
 import torch
@@ -102,7 +103,7 @@ def _write_activation_cache(cache_dir, name: str, inputs: torch.Tensor) -> None:
     torch.save({"inputs": inputs, "name": name}, cache_dir / fname)
 
 
-def test_packed_experts_measure_output_mse_from_expert_activation_cache(tmp_path):
+def test_packed_experts_measure_output_mse_from_expert_activation_cache(tmp_path, monkeypatch):
     torch.manual_seed(1234)
     model = TinyModel().eval()
     experts_qname = "mlp.experts"
@@ -119,9 +120,17 @@ def test_packed_experts_measure_output_mse_from_expert_activation_cache(tmp_path
         },
     )
 
+    import inspect
+
+    monkeypatch.delenv("PRISMAQUANT_DISABLE_RTN_COMPILE", raising=False)
+    nvfp4 = fr.get_format("NVFP4")
+    params = inspect.getclosurevars(
+        inspect.getclosurevars(nvfp4.activation_quantize_dequantize).nonlocals["prepare"].__wrapped__).nonlocals
+    group_size = inspect.getclosurevars(params["_inner_eager"]).nonlocals["group_size"]
+    compiled = fr._make_rtn(params["codebook_name"], group_size, mx_scale=params["mx_scale"])
+    nvfp4 = replace(nvfp4, activation_quantize_dequantize=compiled)
     accum: dict = {}
-    _measure_packed_experts(model, target_names,
-                            [fr.get_format("NVFP4"), fr.get_format("BF16")],
+    _measure_packed_experts(model, target_names, [nvfp4, fr.get_format("BF16")],
                             "cpu", torch.float32, accum, act_cache=act_cache)
     results = _finalize_results(accum)
 

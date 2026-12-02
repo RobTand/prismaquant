@@ -106,7 +106,8 @@ def test_the_runner_keeps_the_gate_environment():
     gate = (ROOT / '.github/workflows/gate.yml').read_text()
     gate_run = (ROOT / 'tools/ci/gate_run.py').read_text()
     for name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS',
-                 'TORCHINDUCTOR_COMPILE_THREADS', 'MAX_JOBS'):
+                 'TORCHINDUCTOR_COMPILE_THREADS', 'MAX_JOBS', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD',
+                 'PRISMAQUANT_DISABLE_RTN_COMPILE'):
         assert f"{name}='1'" in gate_run and runtime.GATE_ENVIRONMENT[name] == '1'
     assert "CUDA_VISIBLE_DEVICES=''" in gate_run and runtime.GATE_ENVIRONMENT['CUDA_VISIBLE_DEVICES'] == ''
     for name in ('GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL'):
