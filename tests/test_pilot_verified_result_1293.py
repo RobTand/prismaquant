@@ -28,13 +28,17 @@ def _refuse_fleet_spec_reads(monkeypatch, _pilot_spec):
     A fleet mount on the verification worker must not conceal a missing
     fixture. Guard reads as well as replacing the dispatcher's spec root.
     """
+    spec_paths = {os.path.abspath(dispatch.DEFAULT_SPEC_PATH),
+                  os.path.realpath(dispatch.DEFAULT_SPEC_PATH)}
+
     def guard(reader, *, opens=False):
         def portable_read(path, *args, **kwargs):
             mode = args[0] if args else kwargs.get('mode', 'r')
             reads = not opens or 'r' in mode or '+' in mode
             if reads and not isinstance(path, int):
-                absolute = os.path.abspath(os.fsdecode(path))
-                assert absolute != os.path.abspath(dispatch.DEFAULT_SPEC_PATH), (
+                paths = {os.path.abspath(os.fsdecode(path)),
+                         os.path.realpath(os.fsdecode(path))}
+                assert not paths & spec_paths, (
                     'pilot read escaped its hermetic fixture')
             return reader(path, *args, **kwargs)
         return portable_read
@@ -66,10 +70,31 @@ def test_shared_read_guard_refuses_pilot_target_reads(path, reader):
             getattr(Path(path), reader)()
 
 
-def test_shared_read_guard_allows_installed_distribution_metadata(_refuse_fleet_spec_reads):
-    path = '/mnt/shared/overlay/tessera_quant-0.1.0.dist-info/entry_points.txt'
-    read = _refuse_fleet_spec_reads(lambda *_args, **_kwargs: b'[torch.backends]')
-    assert read(path) == b'[torch.backends]'
+@pytest.mark.parametrize('reader', ['read_text', 'read_bytes', 'path_open', 'builtin_open', 'io_open'])
+def test_shared_read_guard_refuses_symlink_to_pilot_target(tmp_path, reader):
+    path = tmp_path / 'pilot-spec-link.json'
+    path.symlink_to(dispatch.DEFAULT_SPEC_PATH)
+    with pytest.raises(AssertionError, match='pilot read escaped its hermetic fixture'):
+        if reader == 'path_open':
+            path.open('rb')
+        elif reader == 'builtin_open':
+            builtins.open(path, 'rb')
+        elif reader == 'io_open':
+            io.open(path, 'rb')
+        else:
+            getattr(path, reader)()
+
+
+def test_shared_read_guard_allows_installed_distribution_metadata(tmp_path, monkeypatch):
+    path = tmp_path / 'tessera_quant-0.1.0.dist-info' / 'entry_points.txt'
+    path.parent.mkdir()
+    path.write_bytes(b'[torch.backends]')
+    abspath = os.path.abspath
+    shared_path = '/mnt/shared/overlay/tessera_quant-0.1.0.dist-info/entry_points.txt'
+    monkeypatch.setattr(os.path, 'abspath',
+                        lambda value: shared_path if os.fsdecode(value) == str(path)
+                        else abspath(value))
+    assert path.read_bytes() == b'[torch.backends]'
 
 
 class _ProductionPilotGateway(dispatch.FakeGateway):
