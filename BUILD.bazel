@@ -10963,11 +10963,13 @@ pq_py_library(
     deps = [
         "//tests:pact_v2_fixtures",
         "//tests:test_pact_exact_v2_lib",
+        "//tests:test_pact_pareto_v2_cli_lib",
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_solve_rs",
         ":prismaquant/pact_v2_binder",
+        ":prismaquant/pact_v2_cli",
         "@pq_pip//pytest",
     ],
 )

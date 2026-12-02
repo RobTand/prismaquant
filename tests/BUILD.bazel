@@ -8159,6 +8159,8 @@ pq_py_library(
         "//:prismaquant/digests",
         "//:prismaquant/pact_exact_v2",
         "//:prismaquant/pact_solve_rs",
+        "//:prismaquant/pact_v2_binder",
+        ":pact_v2_fixtures",
         ":test_pact_exact_v2_lib",
         "@pq_pip//pytest",
     ],
