@@ -141,9 +141,9 @@ def read_frontier(path, *, fixture=None, native=False):
     doc = json.loads(raw)
     expected = doc if fixture is None else fixture
     if native:
-        digest = os.environ.get("PACT_SOLVE_RS_SHA256", doc.get("solver_binary_sha256"))
+        digest = os.environ.get("PACT_SOLVE_RS_SHA256")
         if not is_sha256hex(digest):
-            raise ValueError(f"missing native binary digest in {path}")
+            raise ValueError("native comparison requires a trusted binary SHA-256 in PACT_SOLVE_RS_SHA256")
         expected = expected | dict(solver_backend="rust", solver_binary_sha256=digest,
                                    replay_backend="rust", independent_python_verified=True)
     elif "solver_backend" in doc:

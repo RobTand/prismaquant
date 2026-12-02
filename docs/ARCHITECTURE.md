@@ -25321,7 +25321,7 @@ New frontier receipts identify `solver_backend`, `solver_binary_sha256`, `replay
 A completed native receipt records the sealed binary digest, Rust replay and a successful independent Python proof, including for `infeasible`.
 Python-only receipts and incomplete searches record no independent proof. The promotion gate checks native proof provenance.
 Replay selects the recorded backend by default. Original v2 receipts without provenance replay against Python with their historical bytes.
-The CPU benchmark records the solver timings and the separate cost of publication. [Measurements](measurements/2026-12-02-pact-solve-rs-benchmark.md)
+The CPU benchmark records the solver timings and the separate cost of publication. Its native receipt comparison requires the trusted release digest in `PACT_SOLVE_RS_SHA256`. [Measurements](measurements/2026-12-02-pact-solve-rs-benchmark.md)
 
 `prismaquant/pact_v2_binder.py` joins scoped quality prices and expanded fused tuples to a commingling receipt.
 The physical schedule declares its ordered blocks, shared-input sites, per-phase edges, byte scope and placement rule.

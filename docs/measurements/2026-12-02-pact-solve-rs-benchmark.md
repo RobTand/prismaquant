@@ -90,7 +90,8 @@ rust/flux-rust.sh "$build_label-moe80" bash -ec '
 ```
 
 
-Use `python rust/benchmark.py compare PYTHON_QWEN PYTHON_SYNTHETIC RUST PYTHON_WITH_INCUMBENT` inside Flux to repeat the comparisons and collect Netdata.
+Set `PACT_SOLVE_RS_SHA256` from the trusted release job's `binary.sha256` in the Flux comparison job.
+Run `python rust/benchmark.py compare PYTHON_QWEN PYTHON_SYNTHETIC RUST PYTHON_WITH_INCUMBENT` to repeat the comparisons and collect Netdata.
 
 The fleet keeps each job under `/mnt/shared/flux-jobs/`. Each directory contains the source commit, job allocation, event log, stdout, stderr, verdict, and exit status.
 
@@ -172,5 +173,5 @@ Revision `dfbb3d71e` also checked the remaining transition budget before allocat
 | `pact-5609-reviewed-comparison` | See `jobid` | Pushed-revision point comparison and Netdata |
 
 The final review reproduced a two-phase, one-choice case that needs one transition and two phase cells. The corrected solver charges the option once and bounds folding by the separate 1,048,576-cell ceiling.
-The comparison now checks the stored frontier bytes, including native proof provenance, against canonical JSON. Set `PACT_SOLVE_RS_SHA256` to the release digest to check the native receipts against that pin.
+The comparison checks the stored frontier bytes, including native proof provenance, against canonical JSON.
 The Flux directories `pact-5609-final-red`, `pact-5609-final-release`, `pact-5609-final-static`, `pact-5609-final-bench`, and `pact-5609-final-comparison` contain the regression, release, gate, publication, and comparison logs.

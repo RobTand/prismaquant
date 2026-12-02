@@ -206,3 +206,15 @@ def test_benchmark_compares_stored_frontier_bytes(tmp_path, monkeypatch):
         path.write_bytes(drift)
         with pytest.raises(ValueError, match="canonical JSON"):
             read_frontier(path, fixture=fixture, native=True)
+
+
+def test_benchmark_requires_external_pin_for_native_receipt(tmp_path, monkeypatch):
+    inputs = historical_frontier_inputs(tmp_path)
+    install_reply(tmp_path, monkeypatch, [0, 1])
+    receipt = solve_and_publish_v2(**inputs, backend="rust")
+    receipt["solver_binary_sha256"] = bytes_sha256hex(b"another executable")
+    path = tmp_path / "frontier.json"
+    path.write_bytes(DIRECT_ASCII_STRICT.encoded(receipt))
+    monkeypatch.delenv("PACT_SOLVE_RS_SHA256")
+    with pytest.raises(ValueError, match="PACT_SOLVE_RS_SHA256"):
+        read_frontier(path, native=True)
