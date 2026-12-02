@@ -60,6 +60,7 @@ def measure_cell(
     activation_kwargs_for=None, hessian_required: bool = True,
     static_input_scale: "float | None" = None, publisher=None,
     structure: "str | None" = None, profile=None, before_encode=None,
+    unit_id: str | None = None,
 ) -> CampaignAnchor:
     """Render one rung, price it as served, and store the wire beside it.
 
@@ -105,7 +106,7 @@ def measure_cell(
     render, blob = tessera_render.encode_tessera_unit(
         weight, format_name, recipe=prepared.wire,
         activation_kwargs=prepared.activation_kwargs,
-        hessian_required=prepared.hessian_required, verify=False)
+        hessian_required=prepared.hessian_required, verify=False, unit_id=unit_id)
     return _score_and_publish(qname=qname, weight=weight, activations=activations,
         format_name=format_name, cache=cache, wire_dir=wire_dir,
         prepared=prepared, render=render, blob=blob, elapsed=time.time() - started,
@@ -453,24 +454,29 @@ def _score_and_publish(*, qname, weight, activations, format_name, cache, wire_d
 def measure_cells(*, qnames, weights, activations, format_name,
                   cache, wire_dir, activation_kwargs_for=None,
                   hessian_required=True, static_input_scales=None,
-                  publisher=None, structures=None, profile=None,
+                  publisher=None, structures=None, projected_units=None, profile=None,
                   before_encode=None) -> list[CampaignAnchor]:
     """One producer batch, with the scalar path's per-unit gates and storage.
 
     ``structures`` maps a unit to its serving structure, as ``structure`` does
     for :func:`measure_cell`; a unit it does not name declares none.
+    ``projected_units`` supplies each projected wire's logical tensor ID.
     """
     if not qnames or len(set(qnames)) != len(qnames):
         raise ValueError("anchor batch needs distinct nonempty unit names")
     if len(weights) != len(qnames) or len(activations) != len(qnames):
         raise ValueError("anchor batch needs one weight and activation input per unit")
+    projections = projected_units or {}
+    unit_ids = [projections[name]["tensor"] if name in projections else format_name
+                for name in qnames]
     if len(qnames) == 1:
         name = qnames[0]
         return [measure_cell(qname=name, weight=weights[0], activations=activations[0],
             format_name=format_name, cache=cache, wire_dir=wire_dir,
             activation_kwargs_for=activation_kwargs_for, hessian_required=hessian_required,
             static_input_scale=(static_input_scales or {}).get(name),
-            structure=(structures or {}).get(name), publisher=publisher, profile=profile,
+            structure=(structures or {}).get(name), publisher=publisher,
+            profile=profile, unit_id=unit_ids[0],
             **({'before_encode': before_encode} if before_encode is not None else {}))]
     from .tessera_render import encode_tessera_units
 
@@ -500,7 +506,7 @@ def measure_cells(*, qnames, weights, activations, format_name,
     encoded = encode_tessera_units(
         weights, format_name, recipe=prepared[0].wire,
         activation_kwargs=[entry.activation_kwargs for entry in prepared],
-        hessian_required=prepared[0].hessian_required)
+        hessian_required=prepared[0].hessian_required, unit_ids=unit_ids)
     # Batch wall time is apportioned, not attributed as a measured per-unit
     # duration. Summing anchor.seconds still reports the actual encoding time.
     elapsed = (time.time() - started) / len(qnames)
