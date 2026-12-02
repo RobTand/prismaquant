@@ -44,6 +44,7 @@ ROUTED = {f"{EXPERT}.gate_proj": (2048, 4096), f"{EXPERT}.up_proj": (2048, 4096)
 BODY_BF16 = f"{LAYER}.self_attn.o_proj"
 #: A vision-tower Linear: outside the text graph the profile declares.
 VISUAL = "model.visual.blocks.0.attn.proj"
+ROUTER = f"{LAYER}.mlp.gate"
 PICK = "TESSERA_E4M3_K1_R896"
 ALLOCATOR_BF16 = {"bits": 16, "data_type": "float", "group_size": None}
 
@@ -72,7 +73,8 @@ def _glm_case(tmp_path, *, visual_entry=None):
                         "num_nextn_predict_layers": 1},
     }))
     header, offset = {}, 0
-    for name, shape in {**ROUTED, BODY_BF16: (256, 256), VISUAL: (64, 64)}.items():
+    for name, shape in {**ROUTED, BODY_BF16: (256, 256), VISUAL: (1024, 1024),
+                        ROUTER: (288, 4096)}.items():
         end = offset + 2 * math.prod(shape)
         header[name + ".weight"] = {"dtype": "BF16", "shape": shape,
                                     "data_offsets": [offset, end]}
@@ -138,6 +140,7 @@ def test_glm_source_units_pass_preflight_and_the_pinned_translator(tmp_path):
         "grid": "E4M3", "q256": 896, "source_layout": "unpacked_per_expert"}, plan
     assert plan[BODY_BF16 + ".weight"] == "BF16"
     assert VISUAL + ".weight" not in plan
+    assert ROUTER + ".weight" not in plan
 
 
 def test_a_quantised_choice_outside_the_text_graph_is_refused(tmp_path):
@@ -147,3 +150,32 @@ def test_a_quantised_choice_outside_the_text_graph_is_refused(tmp_path):
                                                           "group_size": 0})
     with pytest.raises(export.TesseraExportLaneError, match="outside the text graph"):
         export.preflight(model, target=TARGET, assignment_path=assignment)
+
+
+@pytest.mark.parametrize("unit", [ROUTER, VISUAL])
+def test_named_glm_projection_reaches_the_pinned_producer_plan(tmp_path, unit):
+    model, assignment = _glm_case(tmp_path)
+    metadata = json.loads(assignment.read_text())["__prismaquant__"]
+    target = ServingTarget("sm_121", "localhost/prismaquant/spark-vllm-nccl230@sha256:"
+                           "5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+                           "eager", "resident")
+    metadata["tessera_serving_scope"] = {
+        "target": target.as_dict(), "by_unit": {unit: target.context("dense").as_dict()}}
+    selection = {unit: {"data_type": "tessera", "bits": 4,
+                        "tessera_format": "TESSERA_E4M3_K1_R1536"}, "__prismaquant__": metadata}
+    assignment.write_text(json.dumps(selection))
+    with pytest.raises(export.TesseraExportLaneError, match=f"{unit}.*unattested"):
+        export.require_assignment_scope(model, assignment, target=target)
+    selection[unit]["tessera_format"] = "TESSERA_E4M3_K1_R1024"
+    assignment.write_text(json.dumps(selection))
+    original = assignment.read_bytes()
+    build = export.preflight(model, target=target, assignment_path=assignment)["build"]
+    output = tmp_path / "plan.json"
+    assert writer.main([build["plan_assignment"], str(model), str(output),
+                        "--no-uniform-control", "--export-setup-json", str(tmp_path / "setup.json")]) == 0
+    plan = json.loads(output.read_text())
+    assert plan[unit + ".weight"] == {"grid": "E4M3", "q256": 1024}
+    assert not {name + ".weight" for name in {ROUTER, VISUAL} - {unit}} & plan.keys()
+    assert assignment.read_bytes() == original
+    with pytest.raises(writer.PlanError, match="require --cover as-allocated"):
+        writer.main([build["plan_assignment"], str(model), str(output), "--cover", "broadcast-by-role"])

@@ -6814,8 +6814,8 @@ and the recipe namespace folds it to `model.layers.N…`. Three joins in
   The view now leaves out units the profile declares outside the text graph
   (`DECLARED_OUT_OF_GRAPH`), and records them under
   `source_precision_outside_graph`. The exporter already writes those tensors
-  at source precision and names them in `ignore`. A non-BF16 choice on such a
-  unit is refused, because the exporter would not write it as priced.
+  at source precision and names them in `ignore`. An explicit GLM vision Tessera
+  choice goes to the producer if it passes the export scope gate.
 
 The allocator's own `layer_config.json` is unchanged. Gate:
 `tests/test_tessera_glm_source_namespace.py` drives a layer-43 glm5_next
@@ -35349,6 +35349,8 @@ Fresh publication, resume, and seed derive their expected activation contract fr
 Both direct consumers refuse quantized input observations in development and certified modes.
 Dense interpolation uses the anchors' activation contract, quantized-input observation, and static input scale.
 The cost table refuses a unit and family if its anchors disagree on any of these values.
+An explicit Tessera assignment can select a GLM router or vision projection for export.
+The planner writes only named router and vision rungs and uses the source config to resolve fused attention owners.
 Export and serving still require admission for the selected route from the pinned Tessera contract.
 
 The activation rule and memory helper require the profile argument.
