@@ -163,3 +163,15 @@ def test_a_group_ceiling_refuses_before_first_tensor_or_temporary(tmp_path, monk
     with pytest.raises(BoundaryProducedPrewriteRefused):
         write_group(storage, count=1)
     assert not pub._prewrites and not list(storage.directory.rglob('*.pt*'))
+
+
+def test_direct_unread_group_commits_before_retirement(tmp_path, monkeypatch):
+    storage, pub = _owner(tmp_path, monkeypatch, n_batches=GROUP_SIZE, spool_bytes=None)
+    with storage:
+        refs = [storage.write(torch.arange(8, dtype=torch.float32),
+                              batch_index=batch, boundary_index=0, read_back=False)
+                for batch in range(GROUP_SIZE)]
+        assert len(pub._groups) == 1
+        for ref in refs:
+            storage.retire(ref)
+        assert all(not Path(ref.path).exists() for ref in refs)
