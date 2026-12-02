@@ -87,6 +87,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from .source_read_plan import safetensors_prefix_length
 from .digests import file_sha256hex
+from . import shipcard_rs
 from .shipcard_slots import (
     GOLD_SLOTS,
     OPTIONAL_SLOTS,
@@ -330,6 +331,17 @@ def compute_model_sha(
     refusal. Interrupted residue requires explicit repair after the writer stops;
     it is never omitted from identity or automatically deleted.
     """
+    scope = (legacy_native_scope, legacy_readme_hashed, legacy_figures_hashed)
+    return _model_shas(model_dir, (scope,))[0]
+
+
+def _model_shas(model_dir, scopes) -> list[str]:
+    """Every scope's identity: one native pass, else the Python reference per scope."""
+    return shipcard_rs.run("identity", lambda: [_reference_model_sha(model_dir, *s) for s in scopes],
+                           root=model_dir, scopes=scopes)
+
+
+def _reference_model_sha(model_dir, legacy_native_scope, legacy_readme_hashed, legacy_figures_hashed) -> str:
     from .digests import bytes_sha256hex, text_sha256hex
 
     root = Path(model_dir)
@@ -454,13 +466,8 @@ def accepted_model_shas(model_dir: str | os.PathLike) -> tuple[str, ...]:
     The old native size-only scope cannot demonstrate weight or auxiliary
     integrity. README and figure scopes retain their stronger content claims.
     """
-    return (
-        compute_model_sha(model_dir),
-        # Cards stamped while `README.md` was still hashed.
-        compute_model_sha(model_dir, legacy_readme_hashed=True),
-        # Cards stamped while the card figures were still hashed.
-        compute_model_sha(model_dir, legacy_figures_hashed=True),
-    )
+    # Current; cards stamped while `README.md` was hashed; while the figures were hashed.
+    return tuple(_model_shas(model_dir, ((False, False, False), (False, True, False), (False, False, True))))
 
 
 def artifact_bytes(model_dir: str | os.PathLike) -> int:
@@ -479,6 +486,10 @@ def build_weight_content_manifest(model_dir: str | os.PathLike) -> dict[str, Any
     files = sorted(root.glob("*.safetensors"))
     if not files:
         raise FileNotFoundError(f"no safetensors weights to attest under {root}")
+    return shipcard_rs.run("weight_manifest", lambda: _reference_weight_content_manifest(root, files), root=root)
+
+
+def _reference_weight_content_manifest(root: Path, files: list[Path]) -> dict[str, Any]:
     before = weight_stat_attestation(root)
     manifest = {
         "schema": WEIGHT_CONTENT_MANIFEST_SCHEMA,
@@ -828,47 +839,8 @@ def _open_regular_nofollow(
     return fd, opened
 
 
-def verify_safetensors_content_once(
-    model_dir: str | os.PathLike,
-    *,
-    expected_weight_manifest: Mapping[str, Any] | None,
-    expected_tensor_sha256: Mapping[str, str],
-    expected_tensor_to_file: Mapping[str, str] | None = None,
-    expected_files: Iterable[str] | None = None,
-) -> dict[str, Any]:
-    """Verify container and tensor hashes in one sequential pass per shard.
-
-    The returned receipt is process-local no-clobber evidence.  It is never an
-    artifact wire field: inode and timestamp bindings deliberately become
-    invalid after a copy, at which point an independent validator performs one
-    fresh pass over the copied containers.
-    """
-
-    root = Path(model_dir)
-    manifest_files = (
-        _closed_weight_content_manifest(expected_weight_manifest, where=root)
-        if expected_weight_manifest is not None
-        else None
-    )
-    expected_names = (
-        sorted(str(name) for name in expected_files)
-        if expected_files is not None
-        else (sorted(manifest_files) if manifest_files is not None else None)
-    )
-    if expected_names is None or not expected_names or (
-        len(set(expected_names)) != len(expected_names)
-        or any(Path(name).name != name for name in expected_names)
-    ):
-        raise ValueError(
-            f"one-pass verification requires exact container names in {root}"
-        )
-    if manifest_files is not None and expected_names != sorted(manifest_files):
-        raise ValueError(
-            f"expected container names differ from weight manifest in {root}"
-        )
-    expected_tensors = _closed_tensor_digest_ledger(
-        expected_tensor_sha256, where=root
-    )
+def _read_safetensors_containers(root: Path, expected_names: list[str]) -> list[Any]:
+    """Hash each named container once; ``[root identity, files, bytes, calls]``."""
     directory_fd, root_identity = _open_artifact_directory(root)
     files: dict[str, dict[str, object]] = {}
     content_bytes_read = 0
@@ -910,6 +882,53 @@ def verify_safetensors_content_once(
             raise ValueError(f"artifact root changed during verification: {root}")
     finally:
         os.close(directory_fd)
+    return [root_identity, files, content_bytes_read, read_calls]
+
+
+def verify_safetensors_content_once(
+    model_dir: str | os.PathLike,
+    *,
+    expected_weight_manifest: Mapping[str, Any] | None,
+    expected_tensor_sha256: Mapping[str, str],
+    expected_tensor_to_file: Mapping[str, str] | None = None,
+    expected_files: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Verify container and tensor hashes in one sequential pass per shard.
+
+    The returned receipt is process-local no-clobber evidence.  It is never an
+    artifact wire field: inode and timestamp bindings deliberately become
+    invalid after a copy, at which point an independent validator performs one
+    fresh pass over the copied containers.
+    """
+
+    root = Path(model_dir)
+    manifest_files = (
+        _closed_weight_content_manifest(expected_weight_manifest, where=root)
+        if expected_weight_manifest is not None
+        else None
+    )
+    expected_names = (
+        sorted(str(name) for name in expected_files)
+        if expected_files is not None
+        else (sorted(manifest_files) if manifest_files is not None else None)
+    )
+    if expected_names is None or not expected_names or (
+        len(set(expected_names)) != len(expected_names)
+        or any(Path(name).name != name for name in expected_names)
+    ):
+        raise ValueError(
+            f"one-pass verification requires exact container names in {root}"
+        )
+    if manifest_files is not None and expected_names != sorted(manifest_files):
+        raise ValueError(
+            f"expected container names differ from weight manifest in {root}"
+        )
+    expected_tensors = _closed_tensor_digest_ledger(
+        expected_tensor_sha256, where=root
+    )
+    root_identity, files, content_bytes_read, read_calls = shipcard_rs.run(
+        "verify_safetensors", lambda: _read_safetensors_containers(root, expected_names),
+        root=root, names=expected_names)
 
     observed_manifest = {
         "schema": WEIGHT_CONTENT_MANIFEST_SCHEMA,

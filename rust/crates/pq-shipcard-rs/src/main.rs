@@ -1,0 +1,94 @@
+//! `pq-shipcard-rs`: one JSON request on stdin, one JSON reply on stdout.
+//!
+//! The reply is `{"status":"ok","result":...}` or
+//! `{"status":"declined","reason":...}`. A decline means the Python reference
+//! in `prismaquant/shipcard.py` must answer, including with its own refusal;
+//! this engine never writes a refusal. A malformed request exits 2.
+
+mod fsx;
+mod identity;
+mod json;
+mod verify;
+
+use json::J;
+use std::io::{Read, Write};
+
+fn field<'a>(request: &'a J, key: &str) -> Result<&'a J, String> {
+    request
+        .get(key)
+        .ok_or_else(|| format!("request lacks {key}"))
+}
+
+fn text<'a>(request: &'a J, key: &str) -> Result<&'a str, String> {
+    field(request, key)?
+        .as_str()
+        .ok_or_else(|| format!("{key} must be a string"))
+}
+
+fn bools(value: &J) -> Option<identity::Scope> {
+    match value {
+        J::Arr(v) => match v.as_slice() {
+            [J::Bool(native), J::Bool(readme), J::Bool(figures)] => Some(identity::Scope {
+                native: *native,
+                readme: *readme,
+                figures: *figures,
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn run(request: &J) -> Result<Result<J, fsx::Decline>, String> {
+    let threads = field(request, "threads")?
+        .as_u128()
+        .filter(|n| (1..=256).contains(n))
+        .ok_or("threads must be 1..256")? as usize;
+    let root = text(request, "root")?;
+    Ok(match text(request, "op")? {
+        "identity" => {
+            let J::Arr(raw) = field(request, "scopes")? else {
+                return Err("scopes must be a list".into());
+            };
+            let scopes: Option<Vec<_>> = raw.iter().map(bools).collect();
+            let scopes = scopes.ok_or("each scope is [native, readme, figures]")?;
+            identity::model_shas(root, &scopes, threads)
+                .map(|shas| J::Arr(shas.into_iter().map(J::Str).collect()))
+        }
+        "weight_manifest" => identity::weight_manifest(root, threads),
+        "verify_safetensors" => {
+            let J::Arr(raw) = field(request, "names")? else {
+                return Err("names must be a list".into());
+            };
+            let names: Option<Vec<String>> =
+                raw.iter().map(|n| n.as_str().map(str::to_owned)).collect();
+            verify::read_containers(root, &names.ok_or("names must be strings")?, threads)
+        }
+        other => return Err(format!("unknown op {other:?}")),
+    })
+}
+
+fn main() {
+    let mut input = Vec::new();
+    let reply = std::io::stdin()
+        .read_to_end(&mut input)
+        .map_err(|e| e.to_string())
+        .and_then(|_| json::parse(&input, true))
+        .and_then(|request| run(&request));
+    let reply = match reply {
+        Ok(Ok(result)) => json::obj(vec![("status", J::Str("ok".into())), ("result", result)]),
+        Ok(Err(fsx::Decline(reason))) => json::obj(vec![
+            ("status", J::Str("declined".into())),
+            ("reason", J::Str(reason)),
+        ]),
+        Err(message) => {
+            eprintln!("pq-shipcard-rs: {message}");
+            std::process::exit(2);
+        }
+    };
+    let mut out = String::new();
+    json::write(&reply, false, &mut out);
+    if std::io::stdout().write_all(out.as_bytes()).is_err() {
+        std::process::exit(1);
+    }
+}

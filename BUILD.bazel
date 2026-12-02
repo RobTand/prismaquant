@@ -3421,6 +3421,13 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/shipcard_rs",
+    srcs = [
+        "prismaquant/shipcard_rs.py",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/model_profiles/vllm_registry",
     srcs = [
         "prismaquant/model_profiles/vllm_registry.py",
@@ -4271,6 +4278,7 @@ pq_py_library(
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
         ":prismaquant/schemas",
+        ":prismaquant/shipcard_rs",
         ":prismaquant/source_prefetch",
         ":prismaquant/source_read_plan",
         ":prismaquant/stage_inputs",
@@ -4904,6 +4912,18 @@ pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/prismaquant/gridbook_execution_contract",
     srcs = [
         "archive/gridbook_lane_2026-09-02/prismaquant/gridbook_execution_contract.py",
+    ],
+)
+
+pq_py_library(
+    name = "rust/crates/pq-shipcard-rs/bench",
+    srcs = [
+        "rust/crates/pq-shipcard-rs/bench.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/digests",
     ],
 )
 
