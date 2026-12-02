@@ -675,6 +675,7 @@ def build_tessera_allocator_candidate(
         schedule=schedule,
         alphabets=alphabets,
         sidecar_header_bytes=sidecar_header_bytes,
+        unit_id=(qname or unit_name).removesuffix(".weight") + ".weight",
         recipe=recipe,
     )
     mean = _finite_float(
