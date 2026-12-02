@@ -53,6 +53,10 @@ TEST_INPUTS = {
         data = ["//:files/prismaquant", "//:files/tools", "//tests:files"],
         reason = "it scans the live source tree for retired execution-system mechanisms.",
     ),
+    "//tests:test_profile_export_lanes": struct(
+        modules = ["prismaquant/validate_assignments_kl.py", "prismaquant/gguf_kl_evaluator.py"],
+        reason = "it imports each lane's kl_evaluator.entrypoint named in lane_specs/*.json.",
+    ),
     "//tests:test_serving_runtime_patch_set": struct(
         data = ["//:files/prismaquant/serving_runtime_patches"],
         reason = "it reads each patch set's MANIFEST.json through SERVING_RUNTIME_PATCH_SETS_DIR, a path imported from the module.",

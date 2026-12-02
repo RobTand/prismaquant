@@ -77,7 +77,7 @@ def test_force_override_raises_loudly_when_resolution_disagrees(monkeypatch, cap
     not install. The shim step is stubbed out so no global transformers mapping
     is mutated by this test.
     """
-    import prismaquant.vendored as vendored
+    import prismaquant.vendored.registration as vendored
     from prismaquant.vendored.transformers_qwen3 import Qwen3ForCausalLM
     from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
@@ -113,7 +113,7 @@ def test_force_override_raises_loudly_when_resolution_disagrees(monkeypatch, cap
 
 def test_register_qwen3_does_not_cache_a_failed_registration(monkeypatch):
     """A failed verification must leave the module retryable, not marked done."""
-    import prismaquant.vendored as vendored
+    import prismaquant.vendored.registration as vendored
 
     class _NotTheVendoredClass:
         pass
@@ -171,7 +171,7 @@ def test_register_deepseek_v4_refuses_a_foreign_module(monkeypatch, capsys):
     nothing and the probe silently ran upstream DSv4 modelling code with the
     packed expert layout the Fisher hooks cannot see.
     """
-    import prismaquant.vendored as vendored
+    import prismaquant.vendored.registration as vendored
 
     foreign = types.ModuleType("transformers.models.deepseek_v4")
     foreign.__file__ = "/usr/lib/transformers/models/deepseek_v4/__init__.py"

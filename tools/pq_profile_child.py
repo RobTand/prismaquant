@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from tools.pq_profile_artifact import finish_profile_status, profile_digests, workload_status_path
+from tools.pq_profile_records import finish_profile_status, profile_digests, workload_status_path
 
 
 def same_uid_profile_command(executable, command, destination, status):

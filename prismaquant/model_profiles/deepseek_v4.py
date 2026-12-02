@@ -436,7 +436,7 @@ class DeepseekV4Profile(ModelProfile):
         """Install the vendored DSv4 modeling code with transformers
         + apply the three monkey-patches (ALLOWED_LAYER_TYPES,
         sqrtsoftplus ACT2FN, per-expert experts swap)."""
-        from ..vendored import register_deepseek_v4
+        from ..vendored.registration import register_deepseek_v4
         register_deepseek_v4()
 
     def walk_claim_rules(self, *, include_visual: bool = False):
