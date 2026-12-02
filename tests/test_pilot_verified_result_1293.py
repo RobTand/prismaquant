@@ -34,7 +34,7 @@ def _refuse_fleet_spec_reads(monkeypatch, _pilot_spec):
             reads = not opens or 'r' in mode or '+' in mode
             if reads and not isinstance(path, int):
                 absolute = os.path.abspath(os.fsdecode(path))
-                assert absolute != '/mnt/shared' and not absolute.startswith('/mnt/shared/'), (
+                assert absolute != os.path.abspath(dispatch.DEFAULT_SPEC_PATH), (
                     'pilot read escaped its hermetic fixture')
             return reader(path, *args, **kwargs)
         return portable_read
@@ -43,14 +43,18 @@ def _refuse_fleet_spec_reads(monkeypatch, _pilot_spec):
         monkeypatch.setattr(Path, name, guard(getattr(Path, name), opens=name == 'open'))
     monkeypatch.setattr(builtins, 'open', guard(builtins.open, opens=True))
     monkeypatch.setattr(io, 'open', guard(io.open, opens=True))
+    return guard
 
 
+_PILOT_SPEC = str(dispatch.DEFAULT_SPEC_PATH)
 @pytest.mark.parametrize('path', [
-    '/mnt/shared', '/mnt/shared/fixture.json', '/mnt//shared/fixture.json',
-    '/mnt/shared/../shared/fixture.json',
+    _PILOT_SPEC,
+    _PILOT_SPEC.replace('/mnt/shared/', '/mnt//shared/'),
+    _PILOT_SPEC.replace('/allocation/', '/allocation/../allocation/'),
+    _PILOT_SPEC.replace('/allocation/', '/allocation/./'),
 ])
 @pytest.mark.parametrize('reader', ['read_text', 'read_bytes', 'path_open', 'builtin_open', 'io_open'])
-def test_shared_read_guard_refuses_every_reader(path, reader):
+def test_shared_read_guard_refuses_pilot_target_reads(path, reader):
     with pytest.raises(AssertionError, match='pilot read escaped its hermetic fixture'):
         if reader == 'path_open':
             Path(path).open('rb')
@@ -60,6 +64,12 @@ def test_shared_read_guard_refuses_every_reader(path, reader):
             io.open(path, 'rb')
         else:
             getattr(Path(path), reader)()
+
+
+def test_shared_read_guard_allows_installed_distribution_metadata(_refuse_fleet_spec_reads):
+    path = '/mnt/shared/overlay/tessera_quant-0.1.0.dist-info/entry_points.txt'
+    read = _refuse_fleet_spec_reads(lambda *_args, **_kwargs: b'[torch.backends]')
+    assert read(path) == b'[torch.backends]'
 
 
 class _ProductionPilotGateway(dispatch.FakeGateway):
