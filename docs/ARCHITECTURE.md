@@ -25321,6 +25321,41 @@ A decoded-copy census adds its measured backings to the option's declared non-de
 A whole-option resident price from the tuple pruner already includes those backings.
 The binder counts them once across all phases and blocks.
 
+**PACT v2 physical schedule builder (PQ #5576).** `prismaquant/pact_v2_schedule_builder.py` prices multi-layer dense and hybrid MoE traces from measured inputs.
+`BlockTopology` records the layer, group, module, members in role order, input alias, operator suffix, and optional shared-input readers and sites.
+`EdgeTopology` records the edge class, adjacent block indices, and multiplicity. `ModelTopology` holds the ordered trace and its fixed charges.
+`build_sequential_topology` joins adjacent blocks in the given layer order, including pairs across layer boundaries.
+
+`build_physical_schedule` requires measured `b2_losses`, exact whole-module `wire_bytes`, and `isolated_phase_ms` for each applicable option.
+It refuses missing prices. It charges each module's frame once across TP ranks.
+It binds shards by rank, module, family, and reference rungs and checks role order.
+For a shared-input site, it expands a single rank-0 reader list across participating ranks.
+It binds repeated labels by occurrence in block reader order.
+It sums isolated site-reader times for the reference rank. The binder adds the signed site residual.
+
+A full `resident_tensors` census supplies resident totals and checks any explicit `resident_bytes` against the census.
+A `decoded_copy_only` census requires explicit totals that include the decoded backings.
+`fixed_wire_manifest` maps fixed quantizable modules outside the block menus to attested Tessera formats.
+Their exact frame bytes must sum to `fixed_wire`. The builder adds their families to `fixed_families` and checks their census bytes at the selected rungs.
+`fixed_resident` must cover the fixed census on each rank.
+
+`BuiltSchedule` contains the schedule, canonical `raw_bytes`, `sha256`, and `uniform_reference_stats`.
+For each uniform format, the stats give `wire_bytes`, `resident_bytes`, `resident_by_rank`, `loss_b2`, and `isolated_ms` by phase.
+`write_physical_schedule` publishes the bytes atomically and returns a `PinnedFile`. It accepts an existing regular file only if its bytes match.
+`python -m prismaquant.pact_v2_schedule_builder` requires `--inputs`, `--inputs-sha256`, `--receipt`, `--receipt-sha256`, and `--output`.
+The inputs JSON contains `expected_scope`, `topology`, and the price tables. Encode two-part table keys as nested JSON objects.
+The command prints the schedule SHA-256.
+
+`assemble_commingling_receipt` assembles `prismaquant.commingling_penalties.v1` boundary, site, and checkpoint rows in memory.
+`BuiltReceipt` contains the receipt, canonical `raw_bytes`, and `sha256`.
+It rounds CI95 endpoints outward and the matched A/A `q95` band inward to integer ticks before it classifies each price.
+A mixed-family checkpoint requires a held-out interval within the held-out A/A equivalence band.
+If the held-out comparison is absent or fails equivalence, the builder clears the fitted bounds and records `hold`.
+The scope records `tessera_e4m3_decode_once` as the string `"unset"`, `"0"`, or `"1"`.
+For a full census, the builder requires every backing row to name the `resident_tensors` evidence reference. The receipt loader verifies the files.
+
+CPU controls run in `tests/test_pact_v2_schedule_builder.py`.
+
 `solve_and_publish_v2` reads the pinned schedule, receipt and workload and returns a `prismaquant.pact_frontier.v2` proposal.
 `workload_sha256` hashes the canonical JSON of the published workload.
 `workload_file_sha256` hashes the original file bytes and is null for an inline workload.
@@ -25347,10 +25382,51 @@ By default, replay expects the digest of the frontier's canonical JSON bytes.
 Use `--point-id` or `--assignment-sha256` to select one point. An optimum replay defaults to its selected point.
 Replay writes a new research-only layer config. It refuses an existing file or symlink.
 
-`validate_assignments_kl` records source standing in the resolved assignment when it records KL.
-`select_validated_frontier` refuses both v2 proposals and v1 research-only replays. It checks stored standing and any available source or destination config.
-Stored standing preserves this refusal after the source file is removed.
 The existing commands in `allocator.py` and `prefill_frontier.py` keep their legacy defaults. The shape-table path uses the v1 hull by default.
+
+**PACT v2 served validation (PQ #5575).** `prismaquant/pact_v2_promotion.py` admits a replayed or raw PACT v2 proposal for frontier selection after served validation.
+`PactV2ServedValidation.parse` checks the exact fields of `prismaquant.pact_v2_served_validation.v1`.
+It rejects duplicate JSON keys and non-finite numbers, including metric overflow.
+
+- The required SHA-256 fields are `frontier_sha256`, `point_id`, `assignment_sha256`, `scope_digest`, `proposal_config_sha256`, `exported_wire_sha256`, `runtime_contract_sha256`, and `teacher_logits_sha256`.
+- `serve_mode` is `"resident"` or `"streamed"`. `tessera_e4m3_decode_once` is `"unset"`, `"0"`, or `"1"`.
+- `eval_window_count >= 2`. `payload_bpp` and `ppl` are positive. `full_vocab_kl_mean` and `full_vocab_kl_stderr` are nonnegative.
+- `kl_tail` contains nonnegative values for `kl_p95 <= kl_p99 <= kl_max`.
+- `live_resident_bytes`, `solver_resident_by_rank`, and `resident_cap_bytes` contain nonnegative integers in rank order. The arrays have the same count. The cap field can be null.
+- `native_dispatches >= 1`, `fallback_dispatches == 0`, and `verdict == "pass"`.
+- `export_metadata_sha256` is optional and binds the supplied export metadata.
+
+`admit_served_pact_v2_proposal` checks independent SHA-256 pins for the proposal config, receipt, frontier, teacher logits, runtime contract, and exported wire.
+The pinned `prismaquant.pact_frontier.v2` must have `status="complete"` and the receipt's scope.
+Exactly one point must match `point_id` and bind the assignment and solver resident bytes. The frontier must bind the resident caps.
+Each rank must satisfy `live <= resident_cap_bytes` when a cap exists and `abs(live - solver) <= max_resident_delta_bytes`.
+If `resident_cap_bytes is None`, each rank must satisfy `live == solver`.
+The function checks the schema and canonical JSON digest of any supplied `tessera_hessian` or `tessera_serving_scope` under `export_metadata_sha256`.
+
+`python -m prismaquant.pact_v2_promotion` requires `--proposal-config`, `--served-validation-receipt`, `--frontier`, and `--output`.
+It also requires `--proposal-config-sha256`, `--served-validation-receipt-sha256`, `--frontier-sha256`, `--expected-teacher-sha256`, `--expected-runtime-contract-sha256`, and `--expected-exported-wire-sha256`.
+`--max-resident-delta-bytes` defaults to zero. Optional `--tessera-hessian` and `--tessera-serving-scope` take JSON paths.
+Admission publishes the layer config atomically with `nofollow=True` and refuses to overwrite an existing output.
+It records `selection_status="validated"`, `research_only=False`, `certifies_placement=False`, and `certifies_p95=False` in `__prismaquant__`.
+It keeps the original proposal metadata as `proposal_provenance` and stores the receipt summary as `pact_v2_served_validation`.
+`pact_v2_served_validation_inputs` stores the original `proposal_json`, `receipt_json`, and `max_resident_delta_bytes`.
+
+`validated_pact_v2_receipt` reconstructs the admitted metadata from the embedded inputs and checks the assignment digest.
+`build_validated_frontier_row` requires `expected_receipt_sha256` and binds the row by `served_validation_receipt_sha256` and `assignment_sha256`.
+`validate_assignments_kl` uses `layer_config.assignment_standing_fields` through `assignment_standing` to record source standing in `resolved_assignment_payload`.
+If a row has `resolved_assignment_payload_sha256`, selection requires the corresponding payload and checks its digest and assignment identity.
+`select_validated_frontier` refuses raw `prismaquant.pact_v2_assignment.v1` proposals and research-only `prismaquant.prefill_frontier.replay.v1` configs.
+Stored standing preserves this refusal after the source file is removed.
+
+For an admitted row, the selector requires the source config, checks both row pins, and requires any resolved assignment to match the served assignment.
+It takes `bpp`, `kl`, `kl_stderr`, `ppl`, `kl_p95`, `kl_p99`, and `kl_max` from the receipt.
+The measured frontier uses these metrics for the R9 `kl_max` tail veto and for `saturation` and `best-kl` selection.
+`budget` selection requires an integer whole-artifact upper bound. The served receipt supplies payload bpp and leaves that bound unpriced.
+
+The selected config carries the verified export metadata and the validated `uniform_control` record when present.
+The selector refuses tampered or stripped admission metadata. It refuses a destination with unrelated metadata or a receipt bound to a different assignment.
+
+CPU controls run in `tests/test_pact_v2_promotion.py`.
 
 On 2026-12-01, the GLM-5.3 additive probe supplied 132 units and 544 options.
 Its SHA-256 was `099795071f0994e54924fdce8c43c1230ad59c5c96ff8ed30e25206b261e4e95`.
@@ -25486,10 +25562,10 @@ bound; `--kl-scope full_sequence` since M26) → `select_validated_frontier` →
 `MSE_PROMOTION` rewrite → `production_recache` re-fits activation scales for the selected
 assignment.
 
-A rate-axis pick is not a selection until a byte-matched uniform arm corroborates it
-(#117): `select_validated_frontier` re-ranks only the allocator's own Pareto rows and
-carries no uniform arm, so on a non-uniform Tessera assignment it cannot see uniform
-beating the pick at matched bytes. It therefore writes the recipe files the control loop
+A rate-axis pick requires a byte-matched uniform arm before publication (#117).
+`select_validated_frontier` ranks measured allocator rows and admitted PACT v2 rows.
+The selector has no byte-matched uniform comparison for a non-uniform Tessera pick.
+It writes the recipe files the control loop
 needs, stamps `uniform_control.status: outstanding` (selected label, measured KL, bytes,
 and what would pass) into the layer config and the selection summary, and exits nonzero
 (`RATE_AXIS_UNCERTIFIED_EXIT`) rather than certifying. The refusal is a gate, not a wall:
