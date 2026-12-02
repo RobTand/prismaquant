@@ -10,9 +10,10 @@ from __future__ import annotations
 
 from array import array
 import ctypes
-import hashlib
 import os
 import re
+
+from .digests import file_sha256hex
 
 ENGINE_ENV, LIB_ENV, SHA_ENV = "PQ_ANCHORED_COST_ENGINE", "PQ_ANCHORED_COST_RS_LIB", "PQ_ANCHORED_COST_RS_SHA256"
 ABI_VERSION = 1
@@ -21,11 +22,10 @@ _loaded: dict[tuple[str, str], ctypes.CDLL] = {}
 _P, _S = ctypes.c_void_p, ctypes.c_size_t
 
 
-def _load(path: str, sha: str) -> ctypes.CDLL:
+def _open_library(path: str, sha: str) -> ctypes.CDLL:
     if not re.fullmatch(r"[0-9a-f]{64}", sha):
         raise RuntimeError(f"{LIB_ENV} requires its SHA-256 in {SHA_ENV}")
-    with open(path, "rb") as handle:
-        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    digest = file_sha256hex(path)
     if digest != sha:
         raise RuntimeError(f"pq-anchored-cost-rs SHA-256 mismatch: {digest}")
     lib = ctypes.CDLL(path)
@@ -51,7 +51,7 @@ def engine() -> ctypes.CDLL | None:
         raise RuntimeError(f"{ENGINE_ENV}=rust requires {LIB_ENV}")
     key = (path, os.environ.get(SHA_ENV, ""))
     if key not in _loaded:
-        _loaded[key] = _load(*key)
+        _loaded[key] = _open_library(*key)
     return _loaded[key]
 
 

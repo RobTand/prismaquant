@@ -9,6 +9,8 @@ from dataclasses import replace
 
 import pytest
 
+from prismaquant import anchored_cost_rs as rs
+from prismaquant.anchored_shape import AnchoredShapeError
 from prismaquant.anchored_cost import (
     AURA_CURRENCY,
     AnchorScalar,
@@ -858,3 +860,36 @@ def test_rank_detection_is_invariant_to_plugin_feature_units():
     )
     assert fit.design_rank == fit.design_rank_required == 1
     assert fit.ratio("A2", "A0") == pytest.approx(0.25)
+
+
+needs_rust_lib = pytest.mark.skipif(not os.environ.get(rs.LIB_ENV), reason="no pq-anchored-cost-rs library")
+
+
+@pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_rust_lib)])
+def test_public_api_agrees_across_engines(monkeypatch, engine):
+    units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
+    requests = plan_anchor_requests(units, plugin)
+    anchors = anchors_from_results(requests, _render_receipts(requests, plugin))
+    monkeypatch.setenv(rs.ENGINE_ENV, "python")
+    expected = (_fits(units, plugin), price_anchored_candidates(units, plugin, anchors, _fits(units, plugin)))
+    before = dict(rs.calls)
+    monkeypatch.setenv(rs.ENGINE_ENV, engine)
+    fits = _fits(units, plugin)
+    assert (fits, price_anchored_candidates(units, plugin, anchors, fits)) == expected
+    assert (rs.calls != before) == (engine == "rust")
+
+
+
+@pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_rust_lib)])
+def test_blank_unit_label_refuses_before_a_later_bad_cell(monkeypatch, engine):
+    monkeypatch.setenv(rs.ENGINE_ENV, engine)
+    units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
+    rows = list(_observations(units, "direction_alpha", plugin))
+    segment = rows[0].segment
+    for index, (qname, value) in ((0, (" ", 1.0)), (3, (rows[3].qname, 0.0))):
+        scalar = ScalarRenderResult(value, 11.0)
+        request = RenderRequest(qname, segment, rows[index].format_name, "panel")
+        rows[index] = ShapeObservation(qname, segment, rows[index].format_name, value, 11.0,
+                                       _receipt(request, scalar, plugin))
+    with pytest.raises(AnchoredShapeError, match="observation unit"):
+        fit_segment_shape(rows, segment=segment, candidates=_segment_candidates(units[0], "direction_alpha"))

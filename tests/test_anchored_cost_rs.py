@@ -12,14 +12,7 @@ import struct
 import pytest
 
 from prismaquant import anchored_cost_rs as rs
-from prismaquant.anchored_cost import (
-    RenderRequest, ScalarRenderResult, ShapeObservation, anchors_from_results, fit_segment_shape,
-    plan_anchor_requests, price_anchored_candidates,
-)
-from prismaquant.anchored_shape import AnchoredShapeError, LogShapeObservation, fit_centered_log_shape
-from test_anchored_cost import (
-    _SyntheticPlugin, _fits, _observations, _receipt, _render_receipts, _segment_candidates, _unit,
-)
+from prismaquant.anchored_shape import LogShapeObservation, fit_centered_log_shape
 
 needs_lib = pytest.mark.skipif(not os.environ.get(rs.LIB_ENV), reason="no pq-anchored-cost-rs library")
 CASES = int(os.environ.get("PQ_ANCHORED_COST_PARITY_CASES", "4000"))
@@ -131,33 +124,3 @@ def test_dex_kernel_matches_the_reference_diagnostic(lib):
         assert fast is not None and _bits(*fast[0], fast[1], fast[2]) == _bits(*diff, rms, worst)
     assert rs.calls["dex"] - before == accepted > CASES // 10
     print(f"dex parity: {CASES} cases, {accepted} bit-identical, {CASES - accepted} refused together")
-
-
-@pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_lib)])
-def test_public_api_agrees_across_engines(monkeypatch, engine):
-    units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
-    requests = plan_anchor_requests(units, plugin)
-    anchors = anchors_from_results(requests, _render_receipts(requests, plugin))
-    monkeypatch.setenv(rs.ENGINE_ENV, "python")
-    expected = (_fits(units, plugin), price_anchored_candidates(units, plugin, anchors, _fits(units, plugin)))
-    before = dict(rs.calls)
-    monkeypatch.setenv(rs.ENGINE_ENV, engine)
-    fits = _fits(units, plugin)
-    assert (fits, price_anchored_candidates(units, plugin, anchors, fits)) == expected
-    assert (rs.calls != before) == (engine == "rust")
-
-
-
-@pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_lib)])
-def test_blank_unit_label_refuses_before_a_later_bad_cell(monkeypatch, engine):
-    monkeypatch.setenv(rs.ENGINE_ENV, engine)
-    units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
-    rows = list(_observations(units, "direction_alpha", plugin))
-    segment = rows[0].segment
-    for index, (qname, value) in ((0, (" ", 1.0)), (3, (rows[3].qname, 0.0))):
-        scalar = ScalarRenderResult(value, 11.0)
-        request = RenderRequest(qname, segment, rows[index].format_name, "panel")
-        rows[index] = ShapeObservation(qname, segment, rows[index].format_name, value, 11.0,
-                                       _receipt(request, scalar, plugin))
-    with pytest.raises(AnchoredShapeError, match="observation unit"):
-        fit_segment_shape(rows, segment=segment, candidates=_segment_candidates(units[0], "direction_alpha"))
