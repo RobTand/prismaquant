@@ -32,6 +32,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from experiments import exl3_replay_diagnostic as diagnostic
 from experiments import measure_glm_tr3_vllm as served
 from experiments.glm_tr3_full_vocab import PromptLogitsCapture
 from test_exl3_grouped_down_replay import (
@@ -230,7 +231,7 @@ def test_coordinator_collects_once_and_cleans_up_on_all_exit_paths(monkeypatch, 
             install(*args, **kwargs)
             raise RuntimeError("injected partial install failure")
 
-        monkeypatch.setattr(driver, "install_replay", interrupted)
+        monkeypatch.setattr(diagnostic, "install_replay", interrupted)
     kwargs = dict(window_id="w0", arm_kwargs={"index": 0, "window_id": "w0"},
                   generate=generate, **OPTIONS)
     if failure:
@@ -534,7 +535,8 @@ def test_producer_identity_covers_native_owner_and_diagnostic_sources(monkeypatc
     assert observed["diagnostic_source_files"] == {
         path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (ROOT / "experiments/diagnose_exl3_grouped_down_replay.py",
-                     ROOT / "experiments/exl3_replay_cli.py", ROOT / "tools/exl3_grouped_down_replay.py")}
+                     ROOT / "experiments/exl3_replay_cli.py", ROOT / "experiments/exl3_replay_diagnostic.py",
+                     ROOT / "tools/exl3_grouped_down_replay.py")}
 
 
 @pytest.mark.parametrize("defect", [
