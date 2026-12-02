@@ -25071,6 +25071,15 @@ PACT's candidates, and `prefill_frontier` drives it when the allocator argv
 names `--pact-shape-table`. The output is a `prismaquant.pact_frontier.v1`
 document.
 
+The scoped PACT quality resolver in `pact_quality_resolver.py` prices interior
+rungs from measured Joint AURA anchors, and `fused_tuple_pruner.py` composes
+heterogeneous `TSRFUSE1` per-member fused tuples with bounded per-role
+dominance pruning. `QualityPrice.max_abs_log2_error` gives
+the largest absolute log2 prediction error on a held-out anchor in the same
+scope. `max_loo_abs_log2_error` sets an optional inclusive ceiling for
+predictions. Measured anchors retain their published loss and standard error
+when the fit fails or exceeds that ceiling.
+
 - **Why a hull loses no pick.** Every PACT selection rule maximises an affine
   function of (time, Δloss): argmin Δloss, argmin time, and
   `select_development_point`'s chord distance in coordinates normalised by the

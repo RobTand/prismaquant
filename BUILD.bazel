@@ -12000,6 +12000,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_quality_resolver",
+    srcs = [
+        "prismaquant/pact_quality_resolver.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/digests",
+        ":prismaquant/tessera_rate_surface",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/streaming_initialization",
     srcs = [
         "prismaquant/streaming_initialization.py",
@@ -13801,6 +13814,13 @@ pq_py_library(
         ":experiments/selected_snapshot_scope_ab",
         ":prismaquant/__init__",
         ":prismaquant/cost_stage_checkpoint",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/fused_tuple_pruner",
+    srcs = [
+        "prismaquant/fused_tuple_pruner.py",
     ],
 )
 

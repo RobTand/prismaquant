@@ -9054,6 +9054,22 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_pact_quality_resolver_lib",
+    srcs = [
+        "test_pact_quality_resolver.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/cost_currency",
+        "//:prismaquant/digests",
+        "//:prismaquant/joint_projection_contract",
+        "//:prismaquant/pact_quality_resolver",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_glm_dense_quantizer_table_intake_audit",
     path = "tests/test_glm_dense_quantizer_table_intake_audit.py",
@@ -11118,6 +11134,21 @@ pq_py_library(
         ":tessera_withdrawn_v38",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_fused_tuple_pruner",
+    path = "tests/test_fused_tuple_pruner.py",
+    library = ":test_fused_tuple_pruner_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
@@ -18224,6 +18255,21 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_pact_quality_resolver",
+    path = "tests/test_pact_quality_resolver.py",
+    library = ":test_pact_quality_resolver_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_pwc_sealed_nonstream_1295_lib",
     srcs = [
@@ -20312,6 +20358,7 @@ pq_py_test(
         "//:prismaquant/export_gguf.py",
         "//:prismaquant/export_partition.py",
         "//:prismaquant/export_structure.py",
+        "//:prismaquant/fused_tuple_pruner.py",
         "//:prismaquant/g3_activation.py",
         "//:prismaquant/g3_exl3.py",
         "//:prismaquant/g3_numerics.py",
@@ -20347,6 +20394,7 @@ pq_py_test(
         "//:prismaquant/pact_exact_v2.py",
         "//:prismaquant/pact_frontier_profile.py",
         "//:prismaquant/pact_hull.py",
+        "//:prismaquant/pact_quality_resolver.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
@@ -29270,6 +29318,7 @@ pq_py_test(
         "//:prismaquant/exact_mckp.py",
         "//:prismaquant/export_gguf.py",
         "//:prismaquant/export_structure.py",
+        "//:prismaquant/fused_tuple_pruner.py",
         "//:prismaquant/g3_activation.py",
         "//:prismaquant/g3_exl3.py",
         "//:prismaquant/g3_numerics.py",
@@ -29320,6 +29369,7 @@ pq_py_test(
         "//:prismaquant/pact_exact_v2.py",
         "//:prismaquant/pact_frontier_profile.py",
         "//:prismaquant/pact_hull.py",
+        "//:prismaquant/pact_quality_resolver.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
@@ -34282,6 +34332,7 @@ pq_py_test(
         "//:prismaquant/export_gguf.py",
         "//:prismaquant/export_partition.py",
         "//:prismaquant/export_structure.py",
+        "//:prismaquant/fused_tuple_pruner.py",
         "//:prismaquant/g3_activation.py",
         "//:prismaquant/g3_exl3.py",
         "//:prismaquant/g3_numerics.py",
@@ -34340,6 +34391,7 @@ pq_py_test(
         "//:prismaquant/pact_exact_v2.py",
         "//:prismaquant/pact_frontier_profile.py",
         "//:prismaquant/pact_hull.py",
+        "//:prismaquant/pact_quality_resolver.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
@@ -40391,6 +40443,19 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_fused_tuple_pruner_lib",
+    srcs = [
+        "test_fused_tuple_pruner.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/fused_tuple_pruner",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_route_status_reads_the_pinned_contract",
     path = "tests/test_route_status_reads_the_pinned_contract.py",
@@ -41641,6 +41706,7 @@ pq_py_test(
         "//:prismaquant/export_gguf.py",
         "//:prismaquant/export_partition.py",
         "//:prismaquant/export_structure.py",
+        "//:prismaquant/fused_tuple_pruner.py",
         "//:prismaquant/g3_activation.py",
         "//:prismaquant/g3_exl3.py",
         "//:prismaquant/g3_numerics.py",
@@ -41676,6 +41742,7 @@ pq_py_test(
         "//:prismaquant/pact_exact_v2.py",
         "//:prismaquant/pact_frontier_profile.py",
         "//:prismaquant/pact_hull.py",
+        "//:prismaquant/pact_quality_resolver.py",
         "//:prismaquant/pipeline.py",
         "//:prismaquant/prefill_frontier.py",
         "//:prismaquant/prepriced_cost.py",
