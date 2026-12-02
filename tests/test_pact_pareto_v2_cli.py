@@ -388,3 +388,16 @@ def test_qwen_gate_crossover_uses_recorded_times_and_decoded_bytes(tmp_path):
         point, = doc["points"]
         assert point["assignment"] == {member: fixture["formats"][winner]}
         assert point["resident_by_rank"] == [charged]
+
+
+@pytest.mark.parametrize("root_val", ([], None))
+def test_cli_exits_2_on_non_object_physical_schedule_root(menu, capsys, root_val):
+    _, argv = cli_inputs(menu)
+    bad = pin(menu.root, f"bad_schedule_{type(root_val).__name__}", root_val)
+    idx = argv.index("--pact-physical-schedule")
+    argv[idx + 1] = str(bad.path)
+    argv[idx + 3] = bad.sha256
+    out = menu.root / f"out_{type(root_val).__name__}.json"
+    with pytest.raises(SystemExit) as exc:
+        pact_v2_cli.main(["--output", str(out), *argv])
+    assert exc.value.code == 2 and "physical schedule must be a JSON object" in capsys.readouterr().err and not out.exists()

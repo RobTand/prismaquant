@@ -357,7 +357,6 @@ def build_physical_schedule(
     fixed_wire, manifest_families, manifest_owners = prices.fixed_frame_bytes(topology.fixed_wire_manifest, modules)
     check.require(fixed_wire == topology.fixed_wire,
                   f"fixed_wire {topology.fixed_wire} differs from fixed_wire_manifest total {fixed_wire}")
-    fixed_families = tuple(sorted(set(topology.fixed_families) | manifest_families))
     cells = {(reader.module, fmt) for reader, formats in readers for fmt in formats}
     check.require(not (wire_bytes.keys() - cells - topology.fixed_wire_manifest.items()),
                   "wire bytes outside quantizable topology or candidate formats")
@@ -366,6 +365,8 @@ def build_physical_schedule(
     unlisted_fixed = [(k, m) for k, op in scope.operators.items() for m in op.modules
                       if m not in modules and m not in topology.fixed_wire_manifest]
     fixed_owners = [*manifest_owners, *unlisted_fixed]
+    fixed_owner_families = {scope.operators[k].family for k, _ in fixed_owners if scope.operators[k].family != "stock"}
+    fixed_families = tuple(sorted(set(topology.fixed_families) | manifest_families | fixed_owner_families))
     fixed_capture = prices.census(fixed_owners) if fixed_owners else (0,) * len(fixed)
     check.require(all(n >= c for n, c in zip(fixed, fixed_capture)), "fixed resident bytes below census")
     priced = [{fmt: prices.option(block, tag, fmt) for fmt, tag in menu.items()}
@@ -389,6 +390,8 @@ def build_physical_schedule(
     schedule = dict(scope_digest=digest, byte_scope=byte_scope, blocks=blocks, edges=dict.fromkeys(scope.phases, edges),
                     fixed_wire=fixed_wire, fixed_resident=fixed, fixed_families=fixed_families,
                     placement={"fixed": (0,) * len(fixed)}, fixed_launches={p: {} for p in scope.phases}, tuple_extensions=0)
+    if manifest_owners:
+        schedule["fixed_owners"] = [[k, m] for k, m in sorted(fixed_owners)]
     raw = DIRECT_ASCII_STRICT.encoded(schedule)
     return BuiltSchedule(json.loads(raw), raw, bytes_sha256hex(raw), uniform)
 

@@ -163,10 +163,13 @@ class PhysicalSchedule:
     fixed_families: tuple[str, ...] = ()
     fixed_launches: Mapping[str, Mapping[str, LaunchPair]] = field(default_factory=dict)
     tuple_extensions: int = 0
+    fixed_owners: tuple[tuple[str, str], ...] | None = None
 
     @classmethod
     def read(cls, source: PinnedFile):
         data = source.read_json()
+        if not isinstance(data, Mapping):
+            raise ValueError("physical schedule must be a JSON object")
 
         def option(row):
             return BlockOption(**(row | {
@@ -174,7 +177,16 @@ class PhysicalSchedule:
                 "sites": {p: tuple((site, tuple(readers), tuple(aliases)) for site, readers, aliases in keys)
                           for p, keys in row.get("sites", {}).items()},
             }))
-        return cls(**(data | {
+        extra = {}
+        if data.get("fixed_owners") is not None:
+            raw_owners = data["fixed_owners"]
+            coverage.require(
+                isinstance(raw_owners, list)
+                and all(isinstance(item, list) and len(item) == 2 and all(type(x) is str and x for x in item) for item in raw_owners),
+                "fixed_owners must be a list of [operator, module] pairs",
+            )
+            extra["fixed_owners"] = tuple((k, m) for k, m in raw_owners)
+        return cls(**(data | extra | {
             "blocks": tuple(tuple(map(option, menu)) for menu in data["blocks"]),
             "edges": {p: tuple(TraceEdge(**edge) for edge in edges) for p, edges in data["edges"].items()},
             "placement": PlacementRule(**{k: tuple(v) if isinstance(v, list) else v for k, v in data["placement"].items()}),
@@ -237,13 +249,60 @@ class _Inventory:
             coverage.require(min(extra) >= 0 and (not full or not any(extra)), "option resident bytes differ from census")
         return tuple(n + x for n, x in zip(resident, extra or self.zero)), frozenset(needs)
 
-    def bind_fixed(self, receipt, phase, block_owners, declared):
+    def bind_fixed(self, receipt, phase, block_owners, declared, explicit_owners=None, *, fixed_families=None):
         coverage.require(len(declared) == len(self.zero) and all(type(n) is int and n >= 0 for n in declared),
                          "invalid fixed resident bytes per rank")
+        if explicit_owners is not None:
+            coverage.require(isinstance(explicit_owners, (tuple, list)),
+                             "fixed_owners must be a sequence of [operator, module] pairs")
+            expected_slots = {(op.rank, m) for op in receipt.scope.operators.values() for m in op.modules
+                              if (op.rank, m) not in block_owners}
+            owners = []
+            seen_slots = set()
+            for item in explicit_owners:
+                coverage.require(
+                    isinstance(item, (tuple, list)) and len(item) == 2 and all(type(x) is str and x for x in item),
+                    "fixed_owners entries must be [operator, module] pairs",
+                )
+                key, m = item
+                op = receipt.scope.operators.get(key)
+                coverage.require(op is not None and m in op.modules, f"unknown fixed owner {key}/{m}")
+                slot = (op.rank, m)
+                coverage.require(slot not in block_owners, f"fixed owner {key}/{m} overlaps a block module")
+                coverage.require(slot not in seen_slots, f"duplicate fixed owner for {m} on rank {op.rank}")
+                seen_slots.add(slot)
+                owners.append((key, m))
+            coverage.require(seen_slots == expected_slots, "fixed_owners does not match fixed census modules")
+        else:
+            owners = [(key, m) for key, op in receipt.scope.operators.items() for m in op.modules
+                      if (op.rank, m) not in block_owners]
+            seen_slots = set()
+            for key, m in owners:
+                op = receipt.scope.operators[key]
+                slot = (op.rank, m)
+                coverage.require(slot not in seen_slots, f"duplicate fixed owner for {m} on rank {op.rank}")
+                seen_slots.add(slot)
+        by_module = defaultdict(set)
+        owner_families = set()
+        for key, m in owners:
+            op = receipt.scope.operators[key]
+            by_module[m].add((op.family, op.reference_rungs))
+            if op.family != "stock":
+                owner_families.add(op.family)
+        for m, specs in by_module.items():
+            coverage.require(len(specs) == 1, f"fixed owner format mismatch across ranks for {m}")
+        if fixed_families is not None:
+            coverage.require(owner_families <= set(fixed_families),
+                             f"fixed_families {sorted(fixed_families)} must cover fixed Tessera owners {sorted(owner_families)}")
         if receipt.inventory_basis != "resident_tensors":
-            return tuple(declared), frozenset()
-        owners = [(key, m) for key, op in receipt.scope.operators.items() for m in op.modules
-                  if (op.rank, m) not in block_owners]
+            if owners:
+                try:
+                    captured = receipt.resident_bytes_by_rank(phase=phase, selected=owners, decoded_only=True)
+                except ValueError as exc:
+                    raise CoverageError(f"fixed resident census: {exc}") from exc
+                coverage.require(all(n >= c for n, c in zip(declared, captured)),
+                                 f"fixed resident bytes {declared} do not cover the census {captured}")
+            return tuple(declared), frozenset(), frozenset(owner_families)
         try:
             captured = receipt.resident_bytes_by_rank(phase=phase, selected=owners)
         except ValueError as exc:
@@ -252,7 +311,7 @@ class _Inventory:
                          f"fixed resident bytes {declared} do not cover the census {captured}")
         shared = frozenset(k for owner in owners for k in self.shared[owner])
         remaining = tuple(n - sum(self.prices[k][1][r] for k in shared) for r, n in enumerate(declared))
-        return remaining, shared
+        return remaining, shared, frozenset(owner_families)
 
 
 def _bind_option(receipt, labels, option, models, model_ticks, rank_owners, inventory, loss, isolated):
@@ -401,11 +460,20 @@ def _bind_problem(receipt, schedule, workload, caps):
 
     fixed = frozenset(("family", None, f) for f in schedule.fixed_families)
     inventory.prices.update(dict.fromkeys(fixed, (0, inventory.zero)))
-    fixed_resident, fixed_backings = inventory.bind_fixed(receipt, labels[0], physical_owner, schedule.fixed_resident)
+    fixed_resident, fixed_backings, fixed_owner_families = inventory.bind_fixed(
+        receipt, labels[0], physical_owner, schedule.fixed_resident, schedule.fixed_owners,
+        fixed_families=schedule.fixed_families if (schedule.fixed_owners is not None or schedule.fixed_wire > 0) else None,
+    )
     active_sets = {frozenset(schedule.fixed_families)}
     for menu in blocks:
         families = {frozenset(name for kind, _, name in o.needs if kind == "family") for o in menu}
         active_sets = {s | f for s in active_sets for f in families}
+    missing_fixed_families = sorted(fixed_owner_families - set(schedule.fixed_families))
+    if missing_fixed_families:
+        coverage.require(
+            all(fixed_owner_families <= s for s in active_sets),
+            f"fixed_families {sorted(schedule.fixed_families)} must cover fixed Tessera owners {sorted(fixed_owner_families)}",
+        )
 
     traces = _physical_edges(receipt, schedule, blocks, labels)
     reachable = {p: sorted({k for _, pairs in edges for k in pairs.values()}) for p, edges in traces.items()}
