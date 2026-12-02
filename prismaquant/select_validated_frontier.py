@@ -15,6 +15,7 @@ from pathlib import Path
 from prismaquant import format_registry as fr
 from prismaquant.layer_config import (
     LAYER_CONFIG_META_KEY,
+    assignment_standing,
     canonicalize_format,
     is_layer_config_meta_key,
     layer_config_metadata,
@@ -30,6 +31,13 @@ from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_UTF8_STRICT, text_sha256he
 
 def _load_json(path: str | Path):
     return json.loads(Path(path).read_text())
+
+
+def _refuse_proposal(payload) -> None:
+    for standing in assignment_standing(payload):
+        if ("schema" in standing or standing.get("selection_status") == "proposal"
+                or standing.get("research_only") is True or standing.get("certifies_placement") is False):
+            raise ValueError("proposal-only PACT frontiers require served validation before selection")
 
 
 def _saturation_pick(frontier: Sequence[Mapping], z: float) -> tuple[int, dict]:
@@ -83,6 +91,7 @@ def _destination_metadata_for_assignment(
     if not path.exists():
         return {}
     payload = _load_json(path)
+    _refuse_proposal(payload)
     metadata = layer_config_metadata(payload)
     from .lane_spec import layer_config_meta_prefixes
 
@@ -131,6 +140,7 @@ def _assignment_from_payload(
     *,
     where: str,
 ) -> dict[str, str]:
+    _refuse_proposal(payload)
     raw = payload.get("assignment") if isinstance(payload, Mapping) else None
     if raw is None and isinstance(payload, Mapping):
         raw = payload
@@ -425,7 +435,7 @@ def _row_metric(row: Mapping, metric: str) -> float | None:
     return None
 
 
-def _artifact_bytes_for_row(row: Mapping) -> int | None:
+def _artifact_bytes_for_row(row: Mapping, source) -> int | None:
     """Conservative whole-artifact selection bound, or None when unpriced.
 
     A raw safetensors tensor-span estimate is deliberately not accepted as a
@@ -433,28 +443,17 @@ def _artifact_bytes_for_row(row: Mapping) -> int | None:
     ``whole_artifact_upper_bound_bytes`` (tensor spans + operator reserve) and
     keep ``artifact_bytes`` only as a scope-stamped compatibility alias.
     """
-    direct = row.get("whole_artifact_upper_bound_bytes")
-    if direct is None and str(row.get("artifact_byte_scope", "")).startswith(
-        "selection_upper_bound_"
-    ):
-        direct = row.get("artifact_bytes")
-    if direct is not None:
-        return direct if type(direct) is int and direct >= 0 else None
-    path = row.get("path")
-    if not path:
-        return None
-    try:
-        payload = _load_json(path)
-    except Exception:
-        return None
-    value = None
-    if isinstance(payload, Mapping):
+    for payload in (row, source):
+        if not isinstance(payload, Mapping):
+            continue
         value = payload.get("whole_artifact_upper_bound_bytes")
         if value is None and str(payload.get("artifact_byte_scope", "")).startswith(
             "selection_upper_bound_"
         ):
             value = payload.get("artifact_bytes")
-    return value if type(value) is int and value >= 0 else None
+        if value is not None:
+            return value if type(value) is int and value >= 0 else None
+    return None
 
 
 def _row_surrogate(row: Mapping) -> dict:
@@ -479,11 +478,18 @@ def measured_rows(
     metric: str = "kl",
 ) -> list[dict]:
     """Return finite measured KL/bpp rows sorted by bpp."""
+    _refuse_proposal(results)
     rows: list[dict] = []
     for row in results:
+        _refuse_proposal(row)
+        path = row.get("path")
+        try:
+            source = _load_json(path) if path else None
+        except (OSError, ValueError, TypeError):
+            source = None
+        _refuse_proposal(source)
         kl = _row_metric(row, metric)
         bpp = row.get("bpp")
-        path = row.get("path")
         label = row.get("label")
         if kl is None or bpp is None or path is None:
             continue
@@ -504,7 +510,7 @@ def measured_rows(
             **_row_surrogate(row),
             # Conservative whole-artifact selection bound. Final exact
             # recursive bytes are enforced by the exporter.
-            "artifact_bytes": _artifact_bytes_for_row(row),
+            "artifact_bytes": _artifact_bytes_for_row(row, source),
             **({
                 "resolved_assignment_payload": dict(
                     row["resolved_assignment_payload"]
@@ -1115,6 +1121,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # This stage is pure JSON/frontier post-processing. GPU-or-bust applies to
     # tensor hot paths (probe, render, export, validation), not this selector.
     payload = _load_json(args.validation_json)
+    _refuse_proposal(payload)
     results = payload.get("results") if isinstance(payload, Mapping) else None
     if not isinstance(results, list):
         raise ValueError("--validation-json must contain a results list")
