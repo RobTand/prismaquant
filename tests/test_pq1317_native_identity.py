@@ -7,13 +7,20 @@ from __future__ import annotations
 
 import copy
 import errno
+import hashlib
 import importlib.util
 import json
 import mmap
 import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+from prismaquant import file_identity
 
 HARNESS = Path(__file__).resolve().parents[1] / "docs/measurements/pq1317-gpu-tests/harness"
 
@@ -31,8 +38,23 @@ def probe():
 
 
 @pytest.fixture
-def mapped(tmp_path, probe):
-    path = tmp_path / "tessera_identity.so"
+def pathname_dir(tmp_path):
+    fd = os.open(tmp_path, os.O_DIRECTORY)
+    try:
+        _, filesystem = file_identity.descriptor_mount(fd)
+    finally:
+        os.close(fd)
+    if filesystem == b"btrfs":
+        # Ordinary pathname checks need a filesystem with unique device and inode pairs.
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as directory:
+            yield Path(directory)
+    else:
+        yield tmp_path
+
+
+@pytest.fixture
+def mapped(pathname_dir, probe):
+    path = pathname_dir / "tessera_identity.so"
     path.write_bytes(b"original".ljust(mmap.PAGESIZE, b"x"))
     with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapping:
         entry, = [e for e in probe._maps() if e["path"] == str(path)]
@@ -74,6 +96,138 @@ def test_fallback_records_reader_and_matches_open_descriptor(probe, mapped, monk
     assert record["attempts"][0]["reader"] == "map_files"
     assert "denied" in record["attempts"][0]["error"]
     assert record["attempts"][1]["opened_file"] == record["backing_file"]
+
+
+@pytest.mark.parametrize("altered", [
+    None, "device_major", "device_minor", "inode", "snapshot", "mid_hash_swap", "reopen_denied",
+])
+def test_btrfs_backing_file_identity(probe, tmp_path, monkeypatch, altered):
+    path = tmp_path / "tessera_btrfs.so"
+    payload = b"snapshot copy bytes" if altered == "snapshot" else b"mapped library bytes"
+    path.write_bytes(payload)
+    info = path.stat()
+    entry, = probe.parse_maps([f"1000-2000 r-xp 0 00:1e {info.st_ino} {path}"])
+    actual_fstat = os.fstat
+    opened = []
+    digests = []
+    original_digest = probe.hashlib.file_digest
+
+    def file_digest(handle, algorithm):
+        digest = original_digest(handle, algorithm)
+        digests.append(digest.hexdigest())
+        return digest
+
+    monkeypatch.setattr(probe.hashlib, "file_digest", file_digest)
+
+    def fstat(fd):
+        actual = actual_fstat(fd)
+        assert os.path.samestat(actual, info)
+        moved = altered == "mid_hash_swap" and digests and fd != opened[0].fileno()
+        subvolume = 32 if altered == "snapshot" or moved else 31
+        return SimpleNamespace(st_dev=os.makedev(0, subvolume), st_ino=actual.st_ino,
+                               st_mode=actual.st_mode, st_size=actual.st_size,
+                               st_mtime_ns=actual.st_mtime_ns, st_ctime_ns=actual.st_ctime_ns)
+
+    def statx(fd, mask):
+        assert os.path.samestat(actual_fstat(fd), info)
+        assert mask == 0x1000
+        raw = bytearray(256)
+        raw[:4] = mask.to_bytes(4, sys.byteorder)
+        raw[144:152] = (42).to_bytes(8, sys.byteorder)
+        return raw
+
+    if altered == "snapshot":
+        deny_map_files(monkeypatch)
+    else:
+        original_open = Path.open
+
+        def open_mapping(target, *args, **kwargs):
+            assert str(target) == f"/proc/self/map_files/{entry['address']}"
+            if opened:
+                assert digests == [hashlib.sha256(payload).hexdigest()] * 2
+                assert not opened[0].closed
+                if altered == "reopen_denied":
+                    raise PermissionError(errno.EPERM, "map_files reopen denied")
+            handle = original_open(path, *args, **kwargs)
+            opened.append(handle)
+            return handle
+
+        monkeypatch.setattr(Path, "open", open_mapping)
+    monkeypatch.setattr(probe, "os", SimpleNamespace(**{**vars(os), "fstat": fstat}))
+    monkeypatch.setattr(file_identity, "descriptor_statx", statx)
+    monkeypatch.setattr(Path, "read_bytes", lambda path: (
+        b"42 1 0:30 / /mnt rw - btrfs /dev/test rw\n"
+        b"43 1 0:31 / /other rw - btrfs /dev/other rw\n"
+        if path == Path("/proc/self/mountinfo") else pytest.fail(f"unexpected read: {path}")))
+    if altered in ("device_major", "device_minor", "inode"):
+        entry[altered] += 1
+    monkeypatch.setattr(probe, "_maps", lambda: [entry])
+
+    libraries = probe.mapped_native_libraries()
+    library = libraries["tessera_btrfs"]
+    assert all(handle.closed for handle in opened)
+    if altered == "snapshot":
+        assert library["identity_verified"] is False
+        assert library["sha256"] is None
+        assert "requires map_files" in library["mappings"][0]["attempts"][-1]["error"]
+    elif altered in ("mid_hash_swap", "reopen_denied"):
+        assert library["identity_verified"] is False
+        assert library["sha256"] is None
+        attempt, = library["mappings"][0]["attempts"]
+        assert attempt["error_stage"] == "integrity"
+        error = "mapping changed while hashing" if altered == "mid_hash_swap" else "map_files reopen denied"
+        assert error in attempt["error"]
+    elif altered:
+        assert library["identity_verified"] is False
+        assert "device/inode differs" in library["mappings"][0]["attempts"][-1]["error"]
+    else:
+        assert len(opened) == 2
+        assert library["sha256"] == probe.hashlib.sha256(payload).hexdigest()
+        assert library["mappings"][0]["reader"] == "map_files"
+        assert probe.native_identity_errors(libraries) == []
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_staged_probe_can_verify_a_mapping(tmp_path, pathname_dir, changed):
+    runner = load("run_suite")
+    staged = tmp_path / "harness"
+    digests = runner.stage_harness(staged)
+    assert digests["prismaquant/file_identity.py"] == hashlib.sha256(
+        Path(file_identity.__file__).read_bytes()).hexdigest()
+    if changed:
+        with (staged / "prismaquant/file_identity.py").open("ab") as helper:
+            helper.write(b"\n# File changed after staging.\n")
+    tools = tmp_path / "test-tools"
+    shadow = tools / "prismaquant"
+    shadow.mkdir(parents=True)
+    (shadow / "__init__.py").touch()
+    (shadow / "file_identity.py").write_text(
+        "raise AssertionError('test tools supplied the helper')\n")
+    command = runner.docker_command(SimpleNamespace(suite="dense", mode="collect", test_tools_path=tools),
+                                    tmp_path, tmp_path / "source", {
+                                        "image_digest": "image", "tessera_commit": "commit",
+                                        "contract_sha256": "contract",
+                                    }, tmp_path / "nodes.json", digests)
+    environment = dict(command[i + 1].split("=", 1) for i, flag in enumerate(command) if flag == "-e")
+    result = subprocess.run([sys.executable, "-c", """
+import mmap
+from pathlib import Path
+import sys
+import native_probe
+
+path = Path(sys.argv[1]) / 'tessera_staged.so'
+path.write_bytes(b'staged library')
+with path.open('rb') as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ):
+    libraries = native_probe.mapped_native_libraries()
+    info = libraries['tessera_staged']
+    if sys.argv[2] == 'True':
+        assert info['identity_verified'] is False and info['sha256'] is None
+        attempt = info['mappings'][0]['attempts'][-1]
+        assert 'digest differs from launch digest' in attempt['error']
+    else:
+        assert native_probe.native_identity_errors(libraries) == [], libraries
+""", str(pathname_dir), str(changed)], cwd=tmp_path, env=environment, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def replace_path(path):
@@ -155,6 +309,25 @@ def test_change_while_hashing_is_rejected(probe, mapped, monkeypatch):
     record = probe._digest(entry)
     assert record["sha256"] is None
     assert "changed while hashing" in record["attempts"][1]["error"]
+
+
+def test_changed_digest_with_unchanged_stat_is_rejected(probe, mapped, monkeypatch):
+    path, _, entry = mapped
+    deny_map_files(monkeypatch)
+    identity = probe._file_identity(path.stat())
+    monkeypatch.setattr(probe, "_file_identity", lambda _: identity)
+    original = probe.hashlib.file_digest
+
+    def changed(handle, algorithm):
+        digest = original(handle, algorithm)
+        with path.open("r+b") as writer:
+            writer.write(b"modified")
+        return digest
+
+    monkeypatch.setattr(probe.hashlib, "file_digest", changed)
+    record = probe._digest(entry)
+    assert record["identity_verified"] is False and record["sha256"] is None
+    assert "changed while hashing" in record["attempts"][-1]["error"]
 
 
 def test_disappeared_mapping_is_rejected(probe, mapped, monkeypatch):
@@ -296,9 +469,10 @@ def test_successful_pytest_cannot_override_failed_attestation(entrypoint, valid_
 
 
 @pytest.mark.parametrize("defect", [None, "legacy", "built_digest", "unqualified", "missing"])
-def test_final_build_inventory_join_fails_closed(entrypoint, valid_info, tmp_path, defect):
+def test_final_build_inventory_join_fails_closed(entrypoint, valid_info, defect):
     runner = load("run_suite")
-    summary = merge(entrypoint, tmp_path, records_for(valid_info))
+    out = Path(valid_info["path"]).parent
+    summary = merge(entrypoint, out, records_for(valid_info))
     built = [{"path": "tessera_identity.so", "sha256": valid_info["sha256"]}]
     if defect == "legacy":
         summary["native_libraries_by_worker"]["gw0"]["tessera_identity"].pop("mappings")
@@ -306,10 +480,10 @@ def test_final_build_inventory_join_fails_closed(entrypoint, valid_info, tmp_pat
         built[0]["sha256"] = "a" * 64
     elif defect == "unqualified":
         summary["qualification_ok"] = False
-    (tmp_path / "probe-summary.json").write_text(json.dumps(summary))
+    (out / "probe-summary.json").write_text(json.dumps(summary))
     if defect == "missing":
-        (tmp_path / "probe-summary.json").unlink()
-    errors = runner.native_inventory_errors(tmp_path, built)
+        (out / "probe-summary.json").unlink()
+    errors = runner.native_inventory_errors(out, built)
     assert bool(errors) == (defect is not None)
 
 

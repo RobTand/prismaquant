@@ -17,6 +17,9 @@ def harness_binding(package, selector):
     assert actual and actual == binding["sha256"], selector
     if selector == "current_validation":
         assert root == package / "harness"
+        helper = "prismaquant/file_identity.py"
+        digest = hashlib.sha256((package.parents[2] / helper).read_bytes()).hexdigest()
+        assert binding.get("repository_sha256") == {helper: digest}, helper
     else:
         assert root != package / "harness"
     return root, actual

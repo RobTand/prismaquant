@@ -13,6 +13,7 @@ import importlib.util
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -106,6 +107,22 @@ def junit(run):
 
 def expected(run):
     return {node["id"] for node in ROSTER["nodes"] if node["suite"] == run["suite"]}
+
+
+def test_current_harness_binding_rejects_changed_file_identity(tmp_path):
+    package = tmp_path / "docs/measurements/pq1317-gpu-tests"
+    shutil.copytree(PACKAGE / "harness", package / "harness")
+    (package / "results").mkdir()
+    shutil.copyfile(RESULTS / "harness-bindings.json", package / "results/harness-bindings.json")
+    helper = tmp_path / "prismaquant/file_identity.py"
+    helper.parent.mkdir()
+    shutil.copyfile(PACKAGE.parents[2] / "prismaquant/file_identity.py", helper)
+
+    harness_binding(package, "current_validation")
+    with helper.open("ab") as file:
+        file.write(b"\n# Change the bound helper.\n")
+    with pytest.raises(AssertionError, match="file_identity.py"):
+        harness_binding(package, "current_validation")
 
 
 def test_index_inputs_and_independent_chronological_rounds():
