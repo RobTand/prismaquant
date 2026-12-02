@@ -29,6 +29,21 @@ STRIDED = [2, 4]
 SESSION = {"generation": "fixture-gen-862", "run_identity_sha256": "cd" * 32}
 
 
+def test_prepare_keeps_the_recorded_head_bytes(tmp_path, monkeypatch):
+    import dispatch_joint_quanta as dispatch
+
+    template = tmp_path / "template.json"
+    template.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(dispatch, "handoff_template_path", lambda *args, **kwargs: template)
+    root = tmp_path / "pair"
+    pair = pair_driver.prepare(root, "nvme")
+    first_frame = bytes.fromhex("d21b1f601332d4914f3969e0e289f02104d17c3de2f7d37e39df4a6e663d9fa0")
+    assert Path(pair["head"]["path"]).read_bytes() == first_frame * 128
+    assert pair["head"]["sha256"] == "5e92db1fc5bbfe5d722d6a0f2b576c7ce75e330414a9b44dbf0efd7217aec539"
+    with pytest.raises(SystemExit, match="is not empty"):
+        pair_driver.prepare(root, "nvme")
+
+
 def _tiny_parent():
     entries = [{"path": "/fixture/model/shard-h.pt", "offset": 0,
                 "bytes": 100, "sha256": None}]
