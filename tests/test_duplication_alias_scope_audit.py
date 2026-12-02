@@ -217,3 +217,28 @@ def test_class_comprehension_first_iterator_keeps_class_import(tmp_path):
         "    value = [h.sqrt(4) for item in values(h.sha256(b'iterator'))]\n"
     )
     assert _sites(tmp_path, source) == ["hashlib:tools/case.py::Owner"]
+
+
+@pytest.mark.parametrize("source,expected", [
+    (
+        "try:\n"
+        "    import json as h\n"
+        "except ImportError:\n"
+        "    import hashlib as h\n"
+        "if FAST:\n"
+        "    import zlib as h\n"
+        "h.new(b'')\n",
+        ["hashlib:tools/case.py::<module>"],
+    ),
+    (
+        "match m:\n"
+        "    case 1:\n"
+        "        import json as h\n"
+        "if FAST:\n"
+        "    import hashlib as h\n"
+        "h.new(b'')\n",
+        [],
+    ),
+], ids=["try-except-handler-depth", "match-case-depth"])
+def test_try_except_and_match_case_keep_breadth_first_import_precedence(tmp_path, source, expected):
+    assert _sites(tmp_path, source) == expected

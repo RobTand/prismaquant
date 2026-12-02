@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from pathlib import Path
 from copy import deepcopy
 
@@ -39,11 +40,22 @@ DIGEST_FREE = [
 
 @pytest.fixture(scope="module")
 def top_level_functions():
-    return tuple(
-        (path.relative_to(ROOT).as_posix(), frozenset(
-            node.name for node in ast.parse(path.read_text(encoding="utf-8")).body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))))
-        for path in inventory._files(ROOT))
+    targets = tuple(name for name, _owner in CONSOLIDATED_HELPERS)
+    pattern = re.compile(
+        r"\bdef(?:[ \t\f]|\\\n)+(?:" + "|".join(re.escape(name) for name in targets) + r")\b"
+    )
+    rows = []
+    for path in inventory._files(ROOT):
+        text = path.read_text(encoding="utf-8")
+        if text.isascii() and not pattern.search(text):
+            continue
+        rows.append((
+            path.relative_to(ROOT).as_posix(),
+            frozenset(
+                node.name for node in ast.parse(text).body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))),
+        ))
+    return tuple(rows)
 
 
 @pytest.mark.parametrize("name,owner", CONSOLIDATED_HELPERS)
@@ -170,3 +182,25 @@ def test_shared_stdlib_core_has_an_independent_helper_namespace(tmp_path):
     assert live['same_name_helpers']['summary'] == [adapter, ordinary]
     assert [f'{core_path}::summary', f'{ordinary}::summary'] in live['near_duplicates']
     assert f'hashlib:{core_path}::summary' in live['primitive_digest_sites']
+
+
+def test_duplication_inventory_retains_its_own_shingles_digest_site():
+    source = (ROOT / "tools" / "duplication_inventory.py").read_text(encoding="utf-8")
+    sites = inventory._digest_sites("tools/duplication_inventory.py", ast.parse(source))
+    assert "hashlib:tools/duplication_inventory.py::_shingles" in sites
+
+
+def test_minhash_numpy_and_pure_python_fallback_match(monkeypatch):
+    import random
+    rng = random.Random(7)
+    salts = [rng.getrandbits(61) for _ in range(inventory._K)]
+    for count in (32, 4100):
+        shingles = frozenset(rng.getrandbits(64) for _ in range(count))
+        expected = [min(((x ^ s) * inventory._HASH_MUL) & inventory._HASH_MASK for x in shingles) for s in salts]
+        np_sig = inventory._minhash_signature(shingles, salts)
+        monkeypatch.setattr(inventory, "_NP_STATE", False)
+        py_sig = inventory._minhash_signature(shingles, salts)
+        monkeypatch.undo()
+        assert np_sig == expected
+        assert py_sig == expected
+    assert inventory._minhash_signature(frozenset({1, 2, 3}), []) == []
