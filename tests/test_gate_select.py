@@ -54,6 +54,32 @@ def test_reverse_imports_relative_imports_and_helper_closure(tmp_path):
     assert selected(result) == {'tests/test_direct.py', 'tests/test_indirect.py', 'tests/test_helper.py'}
 
 
+def test_literal_import_module_name_keyword_selects_dependents(tmp_path):
+    root = project(tmp_path)
+    sources = {
+        'prismaquant/dynamic_alias.py':
+            "import importlib as loader\nloader.import_module(name='prismaquant.owner')\n",
+        'prismaquant/dynamic_from.py':
+            "from importlib import import_module as load\nload(name='prismaquant.owner')\n",
+        'prismaquant/dynamic_relative.py':
+            "from importlib import import_module as load\nload(name='.owner', package='prismaquant')\n",
+        'prismaquant/dynamic_positional.py':
+            "import importlib\nimportlib.import_module('prismaquant.owner')\n",
+        'tests/test_dynamic_alias.py': 'import prismaquant.dynamic_alias\n',
+        'tests/test_dynamic_from.py': 'import prismaquant.dynamic_from\n',
+        'tests/test_dynamic_relative.py': 'import prismaquant.dynamic_relative\n',
+        'tests/test_dynamic_positional.py': 'import prismaquant.dynamic_positional\n',
+    }
+    for path, source in sources.items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(source)
+    assert selected(plan(root, ['prismaquant/owner.py'])) == {
+        'tests/test_direct.py', 'tests/test_indirect.py', 'tests/test_helper.py',
+        'tests/test_dynamic_alias.py', 'tests/test_dynamic_from.py',
+        'tests/test_dynamic_positional.py', 'tests/test_dynamic_relative.py'}
+
+
 def test_changed_test_and_literal_path(tmp_path):
     assert selected(plan(project(tmp_path), ['tools/launch.py', 'tests/test_unrelated.py'])) == {
         'tests/test_path.py', 'tests/test_unrelated.py'}
