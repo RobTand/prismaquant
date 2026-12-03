@@ -6,6 +6,7 @@ with the size floors disabled, so the table shows where the engine starts to win
 pin hash, the sealed copy and the process start. CPU is this process plus waited-for children.
 """
 import cProfile
+import hashlib
 import io
 import json
 import os
@@ -21,18 +22,28 @@ from prismaquant import prefill_frontier as pf
 from prismaquant import tessera_route_trace_gate as gate
 
 CONFIG = {k: os.environ[k] for k in (bridge.BINARY_ENV, bridge.PIN_ENV)}
-NETDATA = "http://localhost:19999/api/v1/data?chart=system.cpu&after=-{}&format=json"
-rng = random.Random(5662)
+NETDATA = "http://localhost:19999/api/v1/data?chart=system.cpu&after={}&before={}&format=json"
+SAVE = sys.argv[1] if len(sys.argv) > 1 else None  # a directory that keeps every full Netdata reply
 
 
-def netdata(seconds):
-    """Mean non-idle share of ``system.cpu`` over the last ``seconds``, and the query that read it."""
-    url = NETDATA.format(seconds)
+def netdata(label, after, before):
+    """Mean non-idle share of ``system.cpu`` over the absolute epoch window [after, before], and the query that read it.
+
+    The full reply is saved beside its SHA-256 when a directory is given, so the window can be re-read.
+    """
+    url = NETDATA.format(after, before)
     try:
-        doc = json.load(urllib.request.urlopen(url, timeout=10))
+        raw = urllib.request.urlopen(url, timeout=10).read()
+        doc = json.loads(raw)
         cols = doc["labels"]
         busy = [sum(v for c, v in zip(cols, row) if c not in ("time", "iowait", "idle")) for row in doc["data"]]
-        return {"query": url, "samples": len(busy), "mean_busy_pct": round(sum(busy) / len(busy), 2)}
+        out = {"query": url, "after": after, "before": before, "samples": len(busy),
+               "mean_busy_pct": round(sum(busy) / len(busy), 2), "reply_sha256": hashlib.sha256(raw).hexdigest()}
+        if SAVE:
+            os.makedirs(SAVE, exist_ok=True)
+            with open(os.path.join(SAVE, f"netdata-{label}.json"), "wb") as handle:
+                handle.write(raw)
+        return out
     except Exception as exc:  # noqa: BLE001 - recorded, not hidden
         return {"query": url, "unavailable": repr(exc)}
 
@@ -95,8 +106,7 @@ def profile(fn, on, label):
 
 
 def main():
-    idle = netdata(60)
-    start = time.time()
+    start = int(time.time())
     rows = []
     for label, fn in [(f"trace bytes={(c := trace_case(*a)).size}", c)
                       for a in ((4, 2, 50), (8, 4, 150), (8, 4, 500), (8, 4, 1000), (8, 4, 2000), (16, 8, 1000), (16, 8, 5000), (16, 8, 25000))]:
@@ -109,7 +119,9 @@ def main():
     big = trace_case(16, 8, 5000)
     profile(big, False, f"trace {big.size} bytes")
     profile(big, True, f"trace {big.size} bytes")
-    print(json.dumps({"netdata_idle_60s_before": idle, "netdata_run": netdata(int(time.time() - start) + 5)}), flush=True)
+    end = int(time.time())
+    time.sleep(2)  # Netdata publishes a second after it ends
+    print(json.dumps({"netdata_before": netdata("before", start - 60, start), "netdata_run": netdata("run", start, end)}), flush=True)
 
 
 if __name__ == "__main__":

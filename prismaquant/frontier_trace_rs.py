@@ -17,8 +17,8 @@ Configuration is checked before any input is looked at. With neither variable se
 * ``PQ_FRONTIER_TRACE_RS_SHA256``: the binary's SHA-256, 64 lowercase hex digits.
 
 The binary is read into a sealed ``memfd`` while it is hashed, the hash must equal the pin, and the sealed copy is
-what runs, so the hash binds the bytes that execute. A sealed copy is kept for the life of the process, keyed by the
-file's identity (device, inode, size, times), and is never closed, so a descriptor is never closed under a thread
+what runs, so the hash binds the bytes that execute. The file is read and hashed on every call. A sealed copy is kept for the
+life of the process, keyed by its verified digest, and is never closed, so a descriptor is never closed under a thread
 that uses it.
 
 ``None`` means "Python answers": the config is unset, the input is outside the domain the engine reproduces
@@ -30,11 +30,14 @@ from __future__ import annotations
 import ctypes
 import fcntl
 import json
+import math
 import os
 import stat
 import subprocess
+import sys
 import threading
 from collections import Counter
+from contextlib import ExitStack
 
 from .digests import chunks_sha256hex, is_sha256hex
 
@@ -57,7 +60,7 @@ _HEADER_FIELDS = ("rank", "world_size", "rank_source", "rank_conflict", "platfor
 
 _lock = threading.Lock()  # guards _sealed
 _libc_lock = threading.Lock()  # guards _libc_memfd_create
-_sealed: dict[tuple, int] = {}  # append-only: file identity -> sealed memfd, never closed
+_sealed: dict[str, int] = {}  # append-only: verified SHA-256 -> sealed memfd, never closed
 _libc_memfd_create = None
 
 
@@ -101,19 +104,27 @@ def _pinned_engine_config() -> tuple[str, str] | None:
 
 
 def _open_leaf(path: str) -> int:
-    """The binary's descriptor, opened without following a symlink in any component."""
+    """The binary's descriptor, opened without following a symlink in any component.
+
+    Every descriptor has an owner from the moment it exists: the directories close together when their scope
+    ends, and the leaf closes unless this function returns it, even when a close raises ``BaseException``.
+    """
     parts = path[1:].split("/")
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    flags = os.O_RDONLY | os.O_CLOEXEC
     try:
-        for part in parts[:-1]:
-            fd, parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd), fd
-            os.close(parent)
-        leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+        with ExitStack() as keep:
+            with ExitStack() as directories:
+                fd = os.open("/", flags | os.O_DIRECTORY)
+                directories.callback(os.close, fd)
+                for part in parts[:-1]:
+                    fd = os.open(part, flags | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    directories.callback(os.close, fd)
+                leaf = os.open(parts[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                keep.callback(os.close, leaf)
+            keep.pop_all()
+            return leaf
     except OSError as exc:
         raise FrontierTraceRsError(f"cannot open {path} without following a symlink: {exc}") from exc
-    finally:
-        os.close(fd)
-    return leaf
 
 
 def _may_execute(info: os.stat_result) -> bool:
@@ -128,24 +139,23 @@ def _may_execute(info: os.stat_result) -> bool:
     return bool(info.st_mode & 0o001)
 
 
-def _sealed_copy(source: int, path: str, pin: str) -> int:
-    """A sealed ``memfd`` holding exactly the bytes whose SHA-256 is ``pin``."""
+def _read_binary(source: int, path: str) -> list[bytes]:
+    chunks, size = [], 0
+    while chunk := os.read(source, 1 << 20):
+        size += len(chunk)
+        if size > _MAX_BINARY_BYTES:
+            raise FrontierTraceRsError(f"{path} is over {_MAX_BINARY_BYTES} bytes")
+        chunks.append(chunk)
+    return chunks
+
+
+def _sealed_copy(chunks: list[bytes]) -> int:
+    """A sealed ``memfd`` holding exactly these bytes."""
     memfd = -1
     try:
         memfd = _memfd_create("pq-frontier-trace-rs")
-        size = 0
-
-        def blocks():
-            nonlocal size
-            while chunk := os.read(source, 1 << 20):
-                size += len(chunk)
-                if size > _MAX_BINARY_BYTES:
-                    raise FrontierTraceRsError(f"{path} is over {_MAX_BINARY_BYTES} bytes")
-                _write_all(memfd, chunk)
-                yield chunk
-
-        if chunks_sha256hex(blocks()) != pin:
-            raise FrontierTraceRsError(f"{path} does not hash to {PIN_ENV}")
+        for chunk in chunks:
+            _write_all(memfd, chunk)
         fcntl.fcntl(memfd, _F_ADD_SEALS, _SEALS)
         return memfd
     except BaseException:
@@ -155,23 +165,33 @@ def _sealed_copy(source: int, path: str, pin: str) -> int:
 
 
 def _engine(config: tuple[str, str]) -> int:
-    """The sealed engine's descriptor, or an error. Every check runs on every call, before any input is judged."""
+    """The sealed engine's descriptor, or an error.
+
+    Every check runs on every call, before any input is judged, and the file's bytes are read and hashed every time:
+    a stat that looks unchanged proves nothing about the bytes. The copy is keyed by the verified digest.
+    """
     path, pin = config
-    source = _open_leaf(path)
     try:
-        info = os.fstat(source)
-        if not stat.S_ISREG(info.st_mode):
-            raise FrontierTraceRsError(f"{path} is not a regular file")
-        if not _may_execute(info):
-            raise FrontierTraceRsError(f"{path} is not executable by this process")
-        key = (path, pin, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        source = _open_leaf(path)
+        try:
+            info = os.fstat(source)
+            if not stat.S_ISREG(info.st_mode):
+                raise FrontierTraceRsError(f"{path} is not a regular file")
+            if not _may_execute(info):
+                raise FrontierTraceRsError(f"{path} is not executable by this process")
+            chunks = _read_binary(source, path)
+        finally:
+            os.close(source)
+        digest = chunks_sha256hex(chunks)
+        if digest != pin:
+            raise FrontierTraceRsError(f"{path} does not hash to {PIN_ENV}")
         with _lock:
-            memfd = _sealed.get(key)
+            memfd = _sealed.get(digest)
             if memfd is None:
-                memfd = _sealed[key] = _sealed_copy(source, path, pin)
+                memfd = _sealed[digest] = _sealed_copy(chunks)
         return memfd
-    finally:
-        os.close(source)
+    except OSError as exc:
+        raise FrontierTraceRsError(f"cannot check or read {path}: {exc}") from exc
 
 
 def _exchange(memfd: int, request: bytes) -> bytes | None:
@@ -180,7 +200,7 @@ def _exchange(memfd: int, request: bytes) -> bytes | None:
         stdin = _memfd_create("pq-frontier-trace-rs-request")  # one file, not a 4 KiB-at-a-time pipe
         _write_all(stdin, request)
         os.lseek(stdin, 0, os.SEEK_SET)
-        done = subprocess.run([f"/proc/self/fd/{memfd}", "trace"], stdin=stdin, capture_output=True,
+        done = subprocess.run([f"/proc/self/fd/{memfd}", "trace", str(sys.get_int_max_str_digits())], stdin=stdin, capture_output=True,
                               pass_fds=(memfd,), env={}, timeout=_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as exc:
         raise FrontierTraceRsError(f"pq-frontier-trace-rs did not run: {exc}") from exc
@@ -228,17 +248,42 @@ def _reject_constant(name):
     raise ValueError(f"non-finite constant {name}")
 
 
-def _require_utf8(value) -> None:
-    """A string that cannot encode holds a lone surrogate, which the engine never writes."""
+def _require_plain(value) -> None:
+    """Refuse what the engine never writes: a lone surrogate (it cannot encode) or a non-finite number."""
     if type(value) is str:
         value.encode("utf-8")
+    elif type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError("non-finite number")
     elif type(value) is list:
         for item in value:
-            _require_utf8(item)
+            _require_plain(item)
     elif type(value) is dict:
         for key, item in value.items():
-            _require_utf8(key)
-            _require_utf8(item)
+            _require_plain(key)
+            _require_plain(item)
+
+
+def _count(value) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _header_ok(header, exact: bool) -> bool:
+    """The header ``parse_trace_header`` and ``trace_identity`` would have returned for this grade."""
+    if type(header) is not dict or list(header) != [*_HEADER_FIELDS, "present"]:
+        return False
+    present = header["present"]
+    rank, world, source, conflict, platform, version = (header[f] for f in _HEADER_FIELDS)
+    ok = (_is_text_list(present) and set(present) <= set(_HEADER_FIELDS)
+          and all(header[f] is None for f in _HEADER_FIELDS if f not in present)
+          and all(v is None or _count(v) for v in (rank, world))
+          and (rank is None or world is None or 0 <= rank < world)
+          and (platform is None or type(platform) is str)
+          and (version is None or type(version) is int))
+    if not exact:
+        return ok and version is None
+    return (ok and rank is not None and world is not None and source == "torch.distributed"
+            and "rank_conflict" in present and conflict is None and platform not in (None, "") and version == 1)
 
 
 def _is_text_list(value) -> bool:
@@ -249,7 +294,7 @@ def _is_text_list(value) -> bool:
 def _checked_trace(reply: bytes) -> tuple[dict, str, dict, dict | None]:
     try:
         doc = json.loads(reply.decode("utf-8"), object_pairs_hook=_json_object, parse_constant=_reject_constant)
-        _require_utf8(doc)
+        _require_plain(doc)
         histogram, modules, header = doc["histogram"], doc["modules"], doc["header"]
         grade, tokens = doc["grade"], doc["token_counts"]
         exact = grade == "exact"
@@ -259,9 +304,7 @@ def _checked_trace(reply: bytes) -> tuple[dict, str, dict, dict | None]:
                       and list(modules) == sorted(modules)
                       and all(type(k) is str and k and type(v) is str for k, v in modules.items())
                       and Counter(modules.values()) == histogram)
-        header_ok = (type(header) is dict and list(header) == [*_HEADER_FIELDS, "present"]
-                     and _is_text_list(header["present"]) and set(header["present"]) <= set(_HEADER_FIELDS)
-                     and all(header[f] is None for f in _HEADER_FIELDS if f not in header["present"]))
+        header_ok = _header_ok(header, exact)
         if not (type(doc) is dict
                 and doc.keys() == {"schema", "grade", "header", "histogram", "token_counts", "symbols",
                                    "decoders", "residencies", "modules"}

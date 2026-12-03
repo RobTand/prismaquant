@@ -236,10 +236,15 @@ impl<'a> Parser<'a> {
             }
             self.digits()?;
         }
-        if float {
-            return Some(Value::Float);
-        }
         let text = std::str::from_utf8(self.text.get(start..self.at)?).ok()?;
+        if float {
+            // Python reads 1e400 as infinity, which no reply may carry: decline instead.
+            return text
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .map(|_| Value::Float);
+        }
         text.parse().ok().map(Value::Int)
     }
 }

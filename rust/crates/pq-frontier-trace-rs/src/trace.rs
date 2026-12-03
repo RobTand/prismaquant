@@ -78,11 +78,17 @@ fn text<'a>(entry: &'a Value<'_>, field: &str) -> Option<&'a str> {
 }
 
 /// `M<tokens>:N<rows>:K<cols>` without the trailing-newline leniency of Python's `$`: the token count.
-fn shape_tokens(shape: &str) -> Option<u64> {
+/// Each of the three numbers must be one Python converts under the caller's digit limit.
+fn shape_tokens(shape: &str, max_digits: usize) -> Option<u64> {
     let rest = shape.strip_prefix('M')?;
     let (m, rest) = rest.split_once(":N")?;
     let (n, k) = rest.split_once(":K")?;
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // Python's `int(text)` refuses more than `sys.get_int_max_str_digits()` digits (0 disables the limit).
+    let digits = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (max_digits == 0 || s.len() <= max_digits)
+    };
     (digits(m) && digits(n) && digits(k)).then_some(())?;
     m.parse().ok()
 }
@@ -122,7 +128,7 @@ fn identity_fields<'a>(entry: &'a Value<'_>) -> Option<(Option<Vec<&'a str>>, i6
     ))
 }
 
-fn parse_entries<'a>(document: &'a Value<'_>) -> Option<Vec<Entry<'a>>> {
+fn parse_entries<'a>(document: &'a Value<'_>, max_digits: usize) -> Option<Vec<Entry<'a>>> {
     let Value::Arr(items) = document.get("entries")? else {
         return None;
     };
@@ -143,7 +149,7 @@ fn parse_entries<'a>(document: &'a Value<'_>) -> Option<Vec<Entry<'a>>> {
         if family.is_empty() || residency.is_empty() || !matches!(kind, "dense" | "moe") {
             return None;
         }
-        let m = shape_tokens(shape)?;
+        let m = shape_tokens(shape, max_digits)?;
         if !seen.insert(fields) {
             return None;
         }
@@ -350,17 +356,19 @@ fn render<'a>(
     Some(out)
 }
 
-fn analyse(input: &[u8]) -> Option<String> {
+fn analyse(input: &[u8], max_digits: usize) -> Option<String> {
     let source = std::str::from_utf8(input).ok()?;
     let document = parse(source)?;
     if !matches!(document.get("schema"), Some(Value::Str(s)) if s == SCHEMA) {
         return None;
     }
-    let entries = parse_entries(&document)?;
+    let entries = parse_entries(&document, max_digits)?;
     let exact = grade(&document, &entries)?;
     render(source, &document, exact, &entries)
 }
 
-pub fn run(input: &[u8]) -> Result<Vec<u8>, Refusal> {
-    analyse(input).map(String::into_bytes).ok_or(DECLINE)
+pub fn run(input: &[u8], max_digits: usize) -> Result<Vec<u8>, Refusal> {
+    analyse(input, max_digits)
+        .map(String::into_bytes)
+        .ok_or(DECLINE)
 }

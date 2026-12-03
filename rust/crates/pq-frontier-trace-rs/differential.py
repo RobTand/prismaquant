@@ -118,7 +118,7 @@ def trace_doc(rng):
 def mutate(rng, doc):
     """Break or bend one thing; returns (text, in_domain)."""
     text = json.dumps(doc)
-    k = rng.randrange(21)
+    k = rng.randrange(25)
     d = json.loads(text)
     e = d["entries"][0]
     if k == 0: d["schema"] = "x"
@@ -140,10 +140,14 @@ def mutate(rng, doc):
     elif k == 16: d.pop("rank_conflict", None)
     elif k == 17: d["entries"][-1]["modules"] = e["modules"] + 1
     elif k == 20: e["shape"] = "M007:N0:K00"
+    elif k == 21: e["shape"] = "M3:N" + "7" * 4304 + ":K1"
+    elif k == 22: e["shape"] = "M3:N1:K" + "7" * 4304
+    elif k == 23: d["x"] = 1e400
+    elif k == 24: d["x"] = 1e300
     text = json.dumps(d, ensure_ascii=bool(rng.getrandbits(1)))
     if k == 18: text = text.replace('"schema"', '"schema": "tessera.route_trace/1", "schema"', 1)
     elif k == 19: text = text[: rng.randrange(1, len(text))]
-    return text, k in (15, 20)
+    return text, k in (15, 20, 24)
 
 
 def trace_case(rng):

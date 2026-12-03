@@ -34,7 +34,13 @@ fn run(input: &[u8]) -> (i32, Vec<u8>) {
 
 #[test]
 fn malformed_requests_are_not_declines() {
-    for args in [vec!["nope", "4300"], vec!["trace"], vec!["trace", "x"], vec!["trace", "-1"], vec![]] {
+    for args in [
+        vec!["nope", "4300"],
+        vec!["trace"],
+        vec!["trace", "x"],
+        vec!["trace", "-1"],
+        vec![],
+    ] {
         let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
         assert_eq!(run_args(&args, b"").0, 3, "{args:?}");
     }
@@ -89,11 +95,24 @@ fn every_shape_dimension_obeys_the_digit_limit() {
         format!("M{digits}:N2:K3"),
     ] {
         let doc = TRACE.replace("M1:N2:K3", &shape);
-        assert_eq!(run_limit("4300", doc.as_bytes()).0, 2, "limit 4300: {}", &shape[..12]);
-        assert_eq!(run_limit("5000", doc.as_bytes()).0, if shape.starts_with("M1") { 0 } else { 2 }, "limit 5000");
+        assert_eq!(
+            run_limit("4300", doc.as_bytes()).0,
+            2,
+            "limit 4300: {}",
+            &shape[..12]
+        );
+        assert_eq!(
+            run_limit("5000", doc.as_bytes()).0,
+            if shape.starts_with("M1") { 0 } else { 2 },
+            "limit 5000"
+        );
     }
     let n_only = TRACE.replace("M1:N2:K3", &format!("M1:N{digits}:K3"));
-    assert_eq!(run_limit("0", n_only.as_bytes()).0, 0, "0 disables the limit");
+    assert_eq!(
+        run_limit("0", n_only.as_bytes()).0,
+        0,
+        "0 disables the limit"
+    );
 }
 
 #[test]
