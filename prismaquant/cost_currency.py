@@ -159,9 +159,12 @@ def require_run_currency(cost_data: Mapping[str, Any]) -> dict[str, Any]:
     identity = ((provenance or {}).get("hessian") or {}).get("calibration_identity") or {}
     calibration = identity.get("calibration_input") or {}
     if calibration.get("schema") == VISION_CALIBRATION_SCHEMA:
+        from .lane_spec import format_family_by_id
+
+        family = format_family_by_id("tessera")
         if (not re.fullmatch(r"[0-9a-f]{64}", str(calibration.get("artifact_sha256")))
                 or any(not name.startswith("model.visual.") for name in costs)
-                or any(not fmt.startswith("TESSERA_") for _, fmt, _ in tessera)
+                or any(not family.claims(fmt) for _, fmt, _ in tessera)
                 or len(tessera) != sum(map(len, costs.values()))):
             raise CostCurrencyError("GLM image calibration prices must cover only Tessera vision rows")
         return {"cost_mode": "glm-image-calibration", "expected_currency": "render-score",

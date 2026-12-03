@@ -70,7 +70,8 @@ def test_glm_image_currency_refuses_text_or_stock_costs():
                        "artifact_sha256": "a" * 64}}}}}
     assert require_run_currency(payload)["expected_currency"] == "render-score"
     for unit, row in (("model.layers.0.mlp.down_proj", {fmt: _tessera_row()}),
-                      ("model.visual.blocks.1.attn.proj", {"NVFP4": _aura_row()})):
+                      ("model.visual.blocks.1.attn.proj", {"NVFP4": _aura_row()}),
+                      ("model.visual.blocks.1.attn.proj", {"NVFP4": _tessera_row()})):
         mixed = {**payload, "costs": {**payload["costs"], unit: row}}
         with pytest.raises(CostCurrencyError, match="only Tessera vision rows"):
             require_run_currency(mixed)
