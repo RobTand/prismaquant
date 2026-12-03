@@ -7,14 +7,19 @@ fn outcome(raw: &str) -> String {
 
 #[test]
 fn a_non_object_root_is_python_s_refusal() {
-    assert_eq!(outcome("[]"), r#"{"outcome":"refusal","message":"full-engine resource report: expected an object"}"#);
+    assert_eq!(
+        outcome("[]"),
+        r#"{"outcome":"refusal","message":"full-engine resource report: expected an object"}"#
+    );
 }
 
 #[test]
 fn an_unknown_schema_is_refused_with_its_repr() {
-    assert!(outcome(r#"{"schema": "x'y"}"#).contains(r#"unsupported schema \"x'y\"; this consumer reads only"#));
+    assert!(outcome(r#"{"schema": "x'y"}"#)
+        .contains(r#"unsupported schema \"x'y\"; this consumer reads only"#));
     assert!(outcome("{}").contains("unsupported schema None;"));
-    assert!(outcome(r#"{"schema": [1, true, null, {"a": "b"}]}"#).contains("unsupported schema [1, True, None, {'a': 'b'}];"));
+    assert!(outcome(r#"{"schema": [1, true, null, {"a": "b"}]}"#)
+        .contains("unsupported schema [1, True, None, {'a': 'b'}];"));
 }
 
 #[test]
@@ -31,7 +36,10 @@ fn what_python_words_differently_or_reads_differently_is_deferred() {
         "\u{e9}",
     ] {
         let got = outcome(raw);
-        assert!(got.contains(r#""outcome":"defer""#) || raw == "\u{e9}", "{raw}: {got}");
+        assert!(
+            got.contains(r#""outcome":"defer""#) || raw == "\u{e9}",
+            "{raw}: {got}"
+        );
     }
     assert!(run("read", b"null", &[0xff, 0xfe]).contains("defer"));
     assert!(outcome(&format!("{}1{}", "[".repeat(80), "]".repeat(80))).contains("defer"));

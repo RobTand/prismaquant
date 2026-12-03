@@ -1,46 +1,180 @@
 """Optional Rust engine for the resource-report consumer.
 
 ``PQ_RESOURCE_REPORT_RS`` names the ``pq-resource-report-rs`` binary
-(``rust/crates/pq-resource-report-rs``). Unset, Python decides everything and
-this module does nothing. Set, the binary reads bytes whose digest Python
-already checked and answers with a verdict, a refusal in Python's own words, or
-``defer`` for anything it cannot decide exactly as Python would. ``defer`` and
-an unset variable fall back to Python; a crash or a malformed reply raises.
+(``rust/crates/pq-resource-report-rs``) by absolute path, and
+``PQ_RESOURCE_REPORT_RS_SHA256`` pins its bytes. Unset, Python decides everything and
+this module does nothing. Set, the configuration is checked first and every fault
+raises: a blank value, a relative path, a symlink, a non-regular file, a missing or
+malformed pin, or bytes that do not hash to the pin. The bytes that hash correctly are
+copied into a sealed memfd and that copy is the program that runs, so the file cannot
+change between the check and the run.
+
+The engine reads bytes whose digest Python already checked and answers with a verdict,
+a refusal in Python's own words, or ``defer`` for anything it cannot decide exactly as
+Python would. Only an unset variable, ``defer`` or an ``expected`` value the engine
+cannot read exactly fall back to Python. A crash, a malformed reply, a reply of the
+wrong kind for the mode or a reply with other fields raises.
 """
 from __future__ import annotations
 
+import fcntl
+import hashlib
+import hmac
 import json
+import math
 import os
+import re
+import stat
 import subprocess
 from typing import Any, Mapping
 
 ENV = "PQ_RESOURCE_REPORT_RS"
+PIN_ENV = "PQ_RESOURCE_REPORT_RS_SHA256"
+
+_F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+_SEALS = 0x1 | 0x2 | 0x4 | 0x8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+_sealed: dict[tuple, int] = {}
+
+_VERDICT_FIELDS = {"outcome", "schema", "fixture_provenance", "terms", "budget", "non_step", "obligation",
+                   "open_domains", "unclassified", "disagreements", "blocking"}
+_SHAPES = {"ok": ("read", {"outcome"}), "verdict": ("consume", _VERDICT_FIELDS),
+           "refusal": ("read consume", {"outcome", "message"}), "defer": ("read consume", {"outcome", "why"})}
 
 
-def _json_native(value: Any) -> bool:
-    kinds = (str, int, float, bool, type(None))
-    if type(value) in kinds:
+def _fail(what: str) -> RuntimeError:
+    return RuntimeError(f"{ENV}: {what}")
+
+
+def _engine() -> int | None:
+    """The sealed memfd that holds the verified engine, ``None`` when no engine is configured."""
+    if ENV not in os.environ:
+        return None
+    path, pin = os.environ[ENV], os.environ.get(PIN_ENV, "")
+    if not path.strip() or path != path.strip() or not os.path.isabs(path):
+        raise _fail(f"expected an absolute path, got {path!r}")
+    if not re.fullmatch(r"[0-9a-f]{64}", pin):
+        raise _fail(f"{PIN_ENV} must pin the binary with 64 lowercase hex digits")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        raise _fail(f"cannot open {path}: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise _fail(f"{path} is not a regular file")
+        key = (path, pin, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        if key in _sealed:
+            return _sealed[key]
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            data = handle.read()
+    finally:
+        os.close(fd)
+    if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), pin):
+        raise _fail(f"{path} does not hash to {PIN_ENV}")
+    memfd = os.memfd_create("pq-resource-report-rs", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    view = memoryview(data)
+    while view:
+        view = view[os.write(memfd, view):]
+    fcntl.fcntl(memfd, _F_ADD_SEALS, _SEALS)
+    for old in [k for k in _sealed if k[0] == path]:
+        os.close(_sealed.pop(old))
+    _sealed[key] = memfd
+    return memfd
+
+
+def _native(value: Any, ancestors: tuple = ()) -> bool:
+    """Whether ``value`` reads back as the same Python value after a JSON round trip.
+
+    Surrogate code units would be joined into one character by a JSON reader, a
+    container that holds itself has no JSON form, and ``tuple`` or ``Path`` would
+    compare differently once turned into a list or a string.
+    """
+    kind = type(value)
+    if kind is str:
+        return not any("\ud800" <= char <= "\udfff" for char in value)
+    if kind in (int, bool, type(None)):
         return True
-    if type(value) is list:
-        return all(_json_native(item) for item in value)
-    return type(value) is dict and all(type(k) is str and _json_native(v) for k, v in value.items())
+    if kind is float:
+        return math.isfinite(value)
+    if id(value) in ancestors:
+        return False
+    inner = ancestors + (id(value),)
+    if kind is list:
+        return all(_native(item, inner) for item in value)
+    return kind is dict and all(type(key) is str and _native(key, inner) and _native(item, inner) for key, item in value.items())
+
+
+def _expected_line(expected: Mapping | None) -> bytes | None:
+    if not expected:
+        return b"null"
+    try:
+        if type(expected) is dict and _native(expected):
+            return json.dumps(expected, allow_nan=False).encode()
+    except (RecursionError, ValueError):
+        pass
+    return None
+
+
+def _nonnegative(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _strict_object(pairs: list) -> dict:
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _reply(mode: str, text: bytes) -> dict:
+    def refuse(why: str) -> RuntimeError:
+        return _fail(f"{mode} reply {why}")
+
+    def no_constant(name: str):
+        raise ValueError(name)
+
+    try:
+        out = json.loads(text, object_pairs_hook=_strict_object, parse_constant=no_constant)
+    except (ValueError, UnicodeError) as exc:
+        raise refuse(f"is not strict JSON: {exc}") from exc
+    kind = out.get("outcome") if type(out) is dict else None
+    if type(kind) is not str or kind not in _SHAPES:
+        raise refuse(f"names no known outcome: {kind!r}")
+    modes, fields = _SHAPES[kind]
+    if mode not in modes.split():
+        raise refuse(f"answers {kind!r}, which is not an outcome of {mode}")
+    if set(out) != fields:
+        raise refuse(f"carries fields {sorted(out)} where {sorted(fields)} are required")
+    for key in ("message", "why", "schema"):
+        if key in out and type(out[key]) is not str:
+            raise refuse(f"has a {key} that is not a string")
+    if kind == "verdict":
+        terms = out["terms"]
+        if (type(terms) is not dict
+                or not all(item is None or _nonnegative(item) or (type(item) is dict and all(
+                    type(unit) is str and _nonnegative(charge) for unit, charge in item.items()))
+                    for item in terms.values())
+                or not (out["fixture_provenance"] is None or type(out["fixture_provenance"]) is str)
+                or not all(out[key] is None or _nonnegative(out[key]) for key in ("budget", "non_step", "obligation"))
+                or not all(type(out[key]) is list and all(type(item) is str for item in out[key])
+                           for key in ("open_domains", "unclassified", "disagreements", "blocking"))):
+            raise refuse("has a field of the wrong type")
+    return out
 
 
 def decide(mode: str, raw: bytes, expected: Mapping | None = None) -> dict | None:
-    """The engine's outcome for ``mode`` (``read`` or ``consume``), or ``None``
-    when Python must decide."""
-    binary = os.environ.get(ENV)
-    if not binary or (expected and not (type(expected) is dict and _json_native(expected))):
+    """The engine's outcome for ``mode`` (``read`` or ``consume``), or ``None`` when Python decides.
+
+    The engine configuration is checked before the input is, so a bad
+    configuration raises whatever ``expected`` holds.
+    """
+    memfd = _engine()
+    line = None if memfd is None else _expected_line(expected)
+    if line is None:
         return None
-    try:
-        line = json.dumps(expected or None, allow_nan=False)
-    except ValueError:
-        return None
-    done = subprocess.run([binary, mode], input=line.encode() + b"\n" + raw,
-                          capture_output=True, check=False)
+    done = subprocess.run([f"/proc/self/fd/{memfd}", mode], input=line + b"\n" + raw, capture_output=True,
+                          check=False, pass_fds=(memfd,))
     if done.returncode != 0:
-        raise RuntimeError(f"{binary} {mode} exited {done.returncode}: {done.stderr.decode(errors='replace')}")
-    outcome = json.loads(done.stdout)
-    if outcome["outcome"] not in ("ok", "verdict", "refusal", "defer"):
-        raise RuntimeError(f"{binary} {mode} answered {outcome['outcome']!r}")
-    return None if outcome["outcome"] == "defer" else outcome
+        raise _fail(f"{mode} exited {done.returncode}: {done.stderr.decode(errors='replace')}")
+    out = _reply(mode, done.stdout)
+    return None if out["outcome"] == "defer" else out

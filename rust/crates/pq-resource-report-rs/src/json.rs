@@ -111,7 +111,11 @@ const MAX_DEPTH: usize = 64;
 /// Parse a document as `strict_json_loads` does, or stop.
 pub fn parse(raw: &[u8]) -> R<J> {
     let head = raw.get(..4).unwrap_or(raw);
-    if head.contains(&0) || raw.starts_with(&[0xEF, 0xBB, 0xBF]) || raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) {
+    if head.contains(&0)
+        || raw.starts_with(&[0xEF, 0xBB, 0xBF])
+        || raw.starts_with(&[0xFF, 0xFE])
+        || raw.starts_with(&[0xFE, 0xFF])
+    {
         return defer("encoding detection");
     }
     let Ok(text) = std::str::from_utf8(raw) else {
@@ -219,7 +223,9 @@ impl P<'_> {
         }
         // Small objects (every report row) compare pairwise: hashing each one costs more than it saves.
         let repeated = if out.len() <= 24 {
-            out.iter().enumerate().any(|(i, (k, _))| out.iter().take(i).any(|(p, _)| p == k))
+            out.iter()
+                .enumerate()
+                .any(|(i, (k, _))| out.iter().take(i).any(|(p, _)| p == k))
         } else {
             let mut seen = HashSet::new();
             out.iter().any(|(k, _)| !seen.insert(k.as_str()))
@@ -231,8 +237,13 @@ impl P<'_> {
     }
     fn hex4(&mut self) -> R<u32> {
         let end = self.i.saturating_add(4);
-        let digits = self.s.get(self.i..end).and_then(|b| std::str::from_utf8(b).ok());
-        let n = digits.filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|d| u32::from_str_radix(d, 16).ok());
+        let digits = self
+            .s
+            .get(self.i..end)
+            .and_then(|b| std::str::from_utf8(b).ok());
+        let n = digits
+            .filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|d| u32::from_str_radix(d, 16).ok());
         self.i = end;
         n.map_or_else(|| defer("syntax"), Ok)
     }
@@ -277,7 +288,11 @@ impl P<'_> {
                                 if !(0xDC00..0xE000).contains(&lo) {
                                     return defer("lone surrogate");
                                 }
-                                0x10000_u32.saturating_add((hi.saturating_sub(0xD800)).saturating_mul(0x400)).saturating_add(lo.saturating_sub(0xDC00))
+                                0x10000_u32
+                                    .saturating_add(
+                                        (hi.saturating_sub(0xD800)).saturating_mul(0x400),
+                                    )
+                                    .saturating_add(lo.saturating_sub(0xDC00))
                             } else {
                                 hi
                             };
@@ -304,7 +319,9 @@ impl P<'_> {
             _ => return defer("syntax"),
         }
         let mut float = false;
-        if self.peek() == Some(b'.') && matches!(self.s.get(self.i.saturating_add(1)), Some(b'0'..=b'9')) {
+        if self.peek() == Some(b'.')
+            && matches!(self.s.get(self.i.saturating_add(1)), Some(b'0'..=b'9'))
+        {
             float = true;
             self.bump();
             self.digits();
@@ -324,7 +341,9 @@ impl P<'_> {
         if float {
             t.parse::<f64>().map(J::Float).or_else(|_| defer("number"))
         } else {
-            t.parse::<i64>().map(J::Int).or_else(|_| defer("integer outside i64"))
+            t.parse::<i64>()
+                .map(J::Int)
+                .or_else(|_| defer("integer outside i64"))
         }
     }
     fn digits(&mut self) {
@@ -345,7 +364,11 @@ pub fn repr_str(s: &str) -> R<String> {
     if !s.is_ascii() {
         return defer("non-ascii repr");
     }
-    let q = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+    let q = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
     let mut out = String::from(q);
     for c in s.chars() {
         match c {
@@ -357,7 +380,9 @@ pub fn repr_str(s: &str) -> R<String> {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x20 || c == '\u{7f}' => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -374,13 +399,29 @@ pub fn repr(v: &J) -> R<String> {
         J::Int(i) => i.to_string(),
         J::Float(_) => return defer("float repr"),
         J::Str(s) => repr_str(s)?,
-        J::Arr(a) => format!("[{}]", a.iter().map(repr).collect::<R<Vec<_>>>()?.join(", ")),
-        J::Obj(o) => format!("{{{}}}", o.iter().map(|(k, v)| Ok(format!("{}: {}", repr_str(k)?, repr(v)?))).collect::<R<Vec<_>>>()?.join(", ")),
+        J::Arr(a) => format!(
+            "[{}]",
+            a.iter().map(repr).collect::<R<Vec<_>>>()?.join(", ")
+        ),
+        J::Obj(o) => format!(
+            "{{{}}}",
+            o.iter()
+                .map(|(k, v)| Ok(format!("{}: {}", repr_str(k)?, repr(v)?)))
+                .collect::<R<Vec<_>>>()?
+                .join(", ")
+        ),
     })
 }
 
 pub fn repr_strs<S: AsRef<str>>(items: &[S]) -> R<String> {
-    Ok(format!("[{}]", items.iter().map(|s| repr_str(s.as_ref())).collect::<R<Vec<_>>>()?.join(", ")))
+    Ok(format!(
+        "[{}]",
+        items
+            .iter()
+            .map(|s| repr_str(s.as_ref()))
+            .collect::<R<Vec<_>>>()?
+            .join(", ")
+    ))
 }
 
 fn num(v: &J) -> Option<(Option<i64>, f64)> {
@@ -398,11 +439,15 @@ pub fn py_eq(a: &J, b: &J) -> bool {
         (J::Null, J::Null) => true,
         (J::Str(x), J::Str(y)) => x == y,
         (J::Arr(x), J::Arr(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| py_eq(p, q)),
-        (J::Obj(x), J::Obj(y)) => x.len() == y.len() && x.iter().all(|(k, v)| b.get(k).is_some_and(|w| py_eq(v, w))),
+        (J::Obj(x), J::Obj(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| b.get(k).is_some_and(|w| py_eq(v, w)))
+        }
         _ => match (num(a), num(b)) {
             (Some((Some(i), _)), Some((Some(j), _))) => i == j,
             (Some((Some(i), _)), Some((None, f))) | (Some((None, f)), Some((Some(i), _))) => {
-                (i64::MIN as f64..-(i64::MIN as f64)).contains(&f) && f.fract() == 0.0 && f as i64 == i
+                (i64::MIN as f64..-(i64::MIN as f64)).contains(&f)
+                    && f.fract() == 0.0
+                    && f as i64 == i
             }
             (Some((None, f)), Some((None, g))) => f == g,
             _ => false,
@@ -422,7 +467,11 @@ pub fn py_equal_strict(actual: &J, expected: &J, w: &str) -> Option<String> {
             if a.len() != e.len() || e.iter().any(|(k, _)| !actual.has(k)) {
                 return Some(w.into());
             }
-            e.iter().find_map(|(k, v)| actual.get(k).and_then(|x| py_equal_strict(x, v, &format!("{w} {k}"))))
+            e.iter().find_map(|(k, v)| {
+                actual
+                    .get(k)
+                    .and_then(|x| py_equal_strict(x, v, &format!("{w} {k}")))
+            })
         }
         (J::Arr(a), J::Arr(e)) => {
             if a.len() != e.len() {
@@ -430,7 +479,9 @@ pub fn py_equal_strict(actual: &J, expected: &J, w: &str) -> Option<String> {
             }
             a.iter().zip(e).find_map(|(x, y)| py_equal_strict(x, y, w))
         }
-        _ => ((!same_type(actual, expected) && matches!(expected, J::Bool(_) | J::Int(_))) || !py_eq(actual, expected)).then(|| w.into()),
+        _ => ((!same_type(actual, expected) && matches!(expected, J::Bool(_) | J::Int(_)))
+            || !py_eq(actual, expected))
+        .then(|| w.into()),
     }
 }
 

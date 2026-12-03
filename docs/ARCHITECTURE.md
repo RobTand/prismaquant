@@ -17014,10 +17014,15 @@ parse error, duplicate keys, nonfinite numbers, integers outside `i64`, non-ASCI
 text it would have to `repr`, floats it would have to `repr`, BOM or UTF-16 input,
 lone surrogates, deep nesting, arithmetic overflow, a Python `TypeError` path).
 `prismaquant/resource_report_rs.py` is the only bridge: it runs the binary named
-by `PQ_RESOURCE_REPORT_RS` (unset: Python decides everything, the shipped default)
-and falls back to Python only for an unset variable, `defer`, or an
-`expected_run_identity` that is not JSON-native; a crashing binary or a malformed
-reply raises. The Python reader and recomputation stay in the module unchanged as
+by `PQ_RESOURCE_REPORT_RS` and pinned by `PQ_RESOURCE_REPORT_RS_SHA256` (both unset:
+Python decides everything, the shipped default). A set path is checked first and
+fails closed: a blank or relative path, a symlink, a non-regular file, a missing or
+malformed pin, or bytes that do not hash to the pin raise before the input is
+considered, and the verified bytes run from a sealed memfd. The bridge falls back to
+Python only for an unset variable, `defer`, or an `expected_run_identity` that JSON
+cannot carry exactly (surrogates, cycles, tuples, non-finite numbers); a crashing
+binary, a malformed reply, a reply of the wrong kind for the mode, or a reply with
+other or mistyped fields raises. The Python reader and recomputation stay in the module unchanged as
 the fallback and as the differential oracle, so the public API
 (`read_full_engine_resource_report`, `consume_full_engine_resource_report`,
 `ReportVerdict`) is unchanged. The bridge module imports no package module, so the

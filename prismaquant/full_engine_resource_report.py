@@ -1787,9 +1787,19 @@ def consume_full_engine_resource_report(reference: Mapping, *, root: Path,
         return _consume_report(report, expected_run_identity)
     if outcome["outcome"] == "refusal":
         raise RuntimePriceError(outcome["message"])
+    return _engine_verdict(outcome)
+
+
+def _engine_verdict(outcome: Mapping) -> ReportVerdict:
+    """The engine's verdict, held to the shapes ``ReportVerdict`` has for the same report."""
+    terms = outcome["terms"]
+    if (outcome["schema"] not in REPORT_SCHEMAS or set(terms) != set(TERMS)
+            or any((type(terms[name]) is dict) != (name in PER_UNIT_TERMS) and terms[name] is not None
+                   for name in TERMS)):
+        raise RuntimeError(f"{resource_report_rs.ENV}: consume reply is not a verdict this consumer can produce")
     return ReportVerdict(
         schema=outcome["schema"], fixture_provenance=outcome["fixture_provenance"],
-        recomputed_terms=outcome["terms"], recomputed_scalar_budget_bytes=outcome["budget"],
+        recomputed_terms=terms, recomputed_scalar_budget_bytes=outcome["budget"],
         recomputed_non_step_transient_peak_bytes=outcome["non_step"],
         recomputed_placement_obligation_bytes=outcome["obligation"],
         open_domains=tuple(outcome["open_domains"]),

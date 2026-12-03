@@ -20,11 +20,20 @@ fn emit(outcome: &str, key: &str, text: &str) -> String {
 
 fn verdict_json(v: &recompute::Verdict) -> String {
     let strings = |items: &[String]| J::Arr(items.iter().cloned().map(J::Str).collect());
-    let terms = J::Obj(check::TERMS.iter().map(|t| t.to_string()).zip(v.terms.iter().cloned()).collect());
+    let terms = J::Obj(
+        check::TERMS
+            .iter()
+            .map(|t| t.to_string())
+            .zip(v.terms.iter().cloned())
+            .collect(),
+    );
     let body = J::Obj(vec![
         ("outcome".into(), J::Str("verdict".into())),
         ("schema".into(), J::Str(v.schema.clone())),
-        ("fixture_provenance".into(), v.fixture.clone().map_or(J::Null, J::Str)),
+        (
+            "fixture_provenance".into(),
+            v.fixture.clone().map_or(J::Null, J::Str),
+        ),
         ("terms".into(), terms),
         ("budget".into(), json::opt_int(v.budget)),
         ("non_step".into(), json::opt_int(v.non_step)),
@@ -52,7 +61,11 @@ fn run_inner(mode: &str, expected: &[u8], raw: &[u8]) -> Result<String, Stop> {
     let read = check::read(&report)?;
     match mode {
         "read" => Ok("{\"outcome\":\"ok\"}".into()),
-        _ => Ok(verdict_json(&recompute::consume(&report, &read, expected.as_ref())?)),
+        _ => Ok(verdict_json(&recompute::consume(
+            &report,
+            &read,
+            expected.as_ref(),
+        )?)),
     }
 }
 

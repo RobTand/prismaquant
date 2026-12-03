@@ -375,7 +375,7 @@ the corresponding CLI flag is absent.
 | `OMP_NUM_THREADS` / `MKL_NUM_THREADS` | set by the allocator | `allocator.py:1215-1216` |
 | `CUBLAS_WORKSPACE_CONFIG` | set under `PRISMAQUANT_DETERMINISTIC` | `build_production_cache.py:519` |
 | `PQ_SERVE_IMAGE` | none — **fails closed** | `tools/measure_vllm_full_kl.py`, `tools/measure_vllm_wikitext_ppl.py` |
-| `PQ_RESOURCE_REPORT_RS` | unset — Python decides | `resource_report_rs.py`; path of the `pq-resource-report-rs` binary (`rust/crates/pq-resource-report-rs`). Set: the Rust engine reads and recomputes full-engine resource reports and answers `defer` where Python must decide; a crash raises. Not built or run by the Bazel gate. |
+| `PQ_RESOURCE_REPORT_RS` / `PQ_RESOURCE_REPORT_RS_SHA256` | unset — Python decides | `resource_report_rs.py`; absolute path of the `pq-resource-report-rs` binary (`rust/crates/pq-resource-report-rs`) and its SHA-256. **Fails closed**: when the path is set, a blank or relative path, a symlink, a non-regular file, a missing or malformed pin, or bytes that do not hash to the pin raise before the input is looked at. The verified bytes run from a sealed memfd. The engine answers `defer` where Python must decide; a crash or a malformed reply raises. Not built or run by the Bazel gate. |
 
 `PQ_SERVE_IMAGE` (equivalently `--serve-image`) is new on 2026-09-02 and is the
 one operator knob the Gridbook retirement *added* rather than removed. Both
