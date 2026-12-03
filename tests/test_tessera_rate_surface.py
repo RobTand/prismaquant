@@ -485,7 +485,7 @@ def test_a_subclass_that_overrides_the_reference_total_is_left_to_python(monkeyp
     records = {n: Doubled(**{f.name: getattr(r, f.name) for f in dataclasses.fields(r)}) for n, r in records.items()}
     want, got = _both(monkeypatch, lambda: rates.stack_transfer_regret_gate(records, **kwargs))
     assert got == want and want[0] == "ok"
-    assert not served
+    assert {op for op, _ in served} == {"greedy"}  # the reference ran; only its inner allocations used Rust
 
 
 def _surfaces_case(seed):
@@ -524,6 +524,7 @@ def _moment(**kw):
 @pytest.mark.parametrize(("surface", "rungs", "ran"), [
     (_surface(lo=256, mid=512, hi=768), (256, 300, 512, 600, 768), "chord"),
     (rates.TesseraRateSurface("w", "TESSERA_E2M1_K1", "tight", "c", (0, 2 ** 54 + 2), (4.0, 1.0), (0.1, 0.1)), (2 ** 53 + 1,), "refused"),
+    (rates.TesseraRateSurface("v", "TESSERA_E2M1_K1", "tight", "c", (1 - 2 ** 53, 2 ** 53 - 1), (4.0, 1.0), (0.1, 0.1)), (2 ** 53 - 2,), "refused"),
     (rates.TesseraRateSurface("m", "TESSERA_E2M1_K1", "tight", "c", (0, 2 ** 53), (4.0, 1.0), (0.1, 0.1)), (2 ** 52 + 1,), "chord"),
     (rates.TesseraRateSurface("e", "TESSERA_E2M1_K1", "tight", "c", (-2 ** 63, -2 ** 63 + 4), (4.0, 1.0), (0.1, 0.1)), (-2 ** 63 + 2,), "chord"),
     (_moment(), (768, 800, 1024, 1100, 1280), "moment"),
