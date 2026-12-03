@@ -2621,7 +2621,8 @@ checkpoint names and provides the GLM leaf mapping. Scoped route receipts replay
 carried launcher declarations through `tessera.image_metadata` with explicit
 receipt inputs. Shape guards, refusal payloads and exact replay equality remain
 active. Package-root resource traversal reads the exact packaged JSON.
-The producer and serving pin is `ea05d50e11a26230fc9134a9938462d3a9005857` under schema v2.
+The producer and serving pin is `130ae7679d7f699a3898a2ec98ee16fb04a6db7f` under schema v2.
+Tessera #2339 copies the returned ShortConv states into the profile output on native IMG-N `tessera_activation_v1` T=2 routes.
 Contract v75, lane schema v12, has 18 cells and raw SHA-256
 `649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67`.
 E2M1 R896 cells name dense and routed units on IMG-G `f8dbe1a0` at TP1 only, covering R896 on `run_tables: [[7]]` beside `TESSERA_E2M1_K2` `allowable_rungs` `[128, 1024]` (v71).
@@ -2640,7 +2641,7 @@ Graph-equality records remain route-only evidence. Export and serving gates stay
 The plan writer uses the v68 projection API, `tessera.serving_plan.v1`, and the producer's native class geometry check.
 The default pipeline uses compressed-tensors and cannot reach a Tessera cell.
 The optional Qwen3 Tessera lane uses the vanilla image, which has no routed R768 cell.
-Provenance: 2026-12-03, PQ #5602; Tessera `ea05d50e` and the packaged v75 contract.
+Provenance: 2026-12-03, PQ #5602; Tessera `130ae767` and the packaged v75 contract.
 
 
 
