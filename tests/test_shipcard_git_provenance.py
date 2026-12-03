@@ -31,7 +31,8 @@ def test_export_shipcard_uses_explicit_clean_git_identity_without_worktree(
     (model / "config.json").write_text("{}")
     (model / "model.safetensors").write_bytes(b"fixture-weight")
     monkeypatch.setattr(shipcard.subprocess, "run", _git_unavailable)
-    monkeypatch.delenv("PQ_SHIPCARD_RS", raising=False)  # the Python reference identity
+    for name in ("PQ_SHIPCARD_RS", "PQ_SHIPCARD_RS_SHA256"):  # the Python reference identity
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PRISMAQUANT_IDENTITY_GIT_COMMIT", "a" * 40)
     monkeypatch.setenv("PRISMAQUANT_IDENTITY_GIT_DIRTY", "0")
 

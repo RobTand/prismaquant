@@ -32,6 +32,23 @@ pub fn decline<T>(why: impl Into<String>) -> R<T> {
 
 pub const CHUNK: usize = 1024 * 1024;
 
+/// In-process timings, kept only when `PQ_SHIPCARD_RS_PROFILE` is set and
+/// written to stderr as one JSON line by `main`.
+pub static PROFILE: Mutex<Vec<(&'static str, f64)>> = Mutex::new(Vec::new());
+
+pub fn profiling() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PQ_SHIPCARD_RS_PROFILE").is_some())
+}
+
+pub fn note(label: &'static str, seconds: f64) {
+    if profiling()
+        && let Ok(mut rows) = PROFILE.lock()
+    {
+        rows.push((label, seconds));
+    }
+}
+
 /// `shipcard._content_stat`: exact integers, nanoseconds as CPython builds them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContentStat {
@@ -61,22 +78,25 @@ pub fn lstat_at(dir: impl AsFd, name: &str) -> R<Stat> {
     Ok(rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?)
 }
 
-/// Open the artifact root itself: a real directory, never a symlink.
+/// Open the artifact root by walking each path component with
+/// `O_NOFOLLOW`, so neither the root nor any parent can be a symlink (a
+/// trailing slash cannot make the kernel follow one either). `..` declines.
 pub fn open_root(path: &str) -> R<(OwnedFd, Stat)> {
-    let before = rustix::fs::lstat(path)?;
-    if kind(&before) != FileType::Directory {
-        return decline("artifact root is not a real directory");
+    let (start, rest) = match path.strip_prefix('/') {
+        Some(rest) => ("/", rest),
+        None => (".", path),
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut dir = rustix::fs::open(start, flags, Mode::empty())?;
+    for part in rest.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => return decline("parent component in the artifact path"),
+            _ => dir = rustix::fs::openat(&dir, part, flags | OFlags::NOFOLLOW, Mode::empty())?,
+        }
     }
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let opened = rustix::fs::fstat(&fd)?;
-    if content_stat(&opened) != content_stat(&before) {
-        return decline("artifact root changed while opening");
-    }
-    Ok((fd, opened))
+    let opened = rustix::fs::fstat(&dir)?;
+    Ok((dir, opened))
 }
 
 fn open_beneath(root: impl AsFd, rel: &str, extra: OFlags) -> R<OwnedFd> {
@@ -216,6 +236,13 @@ pub fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Worker threads for `items` jobs: the request's budget, capped at the CPUs
+/// this process may run on (`sched_getaffinity`, so a Flux allocation holds).
+pub fn workers(threads: usize, items: usize) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    threads.min(cpus).min(items).max(1)
+}
+
 /// Map `f` over `items` on at most `threads` scoped workers, largest first,
 /// returning results in input order. The first declined item wins.
 pub fn par_map<T: Sync, U: Send>(
@@ -228,18 +255,24 @@ pub fn par_map<T: Sync, U: Send>(
     order.sort_by_key(|&i| std::cmp::Reverse(weight(&items[i])));
     let next = AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<R<U>>>> = Mutex::new((0..items.len()).map(|_| None).collect());
+    let started = std::time::Instant::now();
     std::thread::scope(|scope| {
-        for _ in 0..threads.clamp(1, items.len().max(1)) {
+        for _ in 0..workers(threads, items.len()) {
             scope.spawn(|| {
+                let mut busy = 0.0;
                 while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let item = std::time::Instant::now();
                     let result = f(&items[index]);
+                    busy += item.elapsed().as_secs_f64();
                     if let Ok(mut slots) = slots.lock() {
                         slots[index] = Some(result);
                     }
                 }
+                note("worker_busy_s", busy);
             });
         }
     });
+    note("parallel_wall_s", started.elapsed().as_secs_f64());
     let slots = slots
         .into_inner()
         .map_err(|_| Decline("worker poisoned".into()))?;
@@ -247,4 +280,32 @@ pub fn par_map<T: Sync, U: Send>(
         .into_iter()
         .map(|slot| slot.unwrap_or_else(|| decline("worker lost an item")))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workers_never_exceed_the_affinity() {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(workers(256, 10_000), cpus);
+        assert_eq!(workers(256, 1), 1);
+        assert_eq!(workers(1, 0), 1);
+    }
+
+    #[test]
+    fn root_walk_declines_symlinked_roots_and_parents() {
+        let base = std::env::temp_dir().join(format!("pq-shipcard-rs-{}", std::process::id()));
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("inner")).expect("mkdir");
+        std::os::unix::fs::symlink(&real, base.join("link")).expect("symlink");
+        let path = |p: std::path::PathBuf| p.to_str().expect("utf-8").to_owned();
+        assert!(open_root(&path(real.join("inner"))).is_ok());
+        for bad in [base.join("link"), base.join("link/"), base.join("link/inner"), real.join("inner/..")] {
+            assert!(open_root(&path(bad.clone())).is_err(), "{bad:?}");
+        }
+        assert!(open_root(&(path(base.join("link")) + "/")).is_err());
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
 }

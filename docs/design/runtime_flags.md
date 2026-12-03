@@ -375,6 +375,11 @@ the corresponding CLI flag is absent.
 | `OMP_NUM_THREADS` / `MKL_NUM_THREADS` | set by the allocator | `allocator.py:1215-1216` |
 | `CUBLAS_WORKSPACE_CONFIG` | set under `PRISMAQUANT_DETERMINISTIC` | `build_production_cache.py:519` |
 | `PQ_SERVE_IMAGE` | none — **fails closed** | `tools/measure_vllm_full_kl.py`, `tools/measure_vllm_wikitext_ppl.py` |
+| `PQ_SHIPCARD_RS` | unset: the Python shipcard reference | `prismaquant/shipcard_rs.py`: absolute path of the optional `pq-shipcard-rs` engine (#5649) |
+| `PQ_SHIPCARD_RS_SHA256` | none — required with `PQ_SHIPCARD_RS`, **fails closed** | `prismaquant/shipcard_rs.py`: the engine's lowercase SHA-256 |
+| `PQ_SHIPCARD_RS_MODE` | empty | `prismaquant/shipcard_rs.py`: `compare` runs the engine and the reference and raises on a difference; any other value fails closed |
+| `PQ_SHIPCARD_RS_THREADS` | the CPU affinity | `prismaquant/shipcard_rs.py`: the engine's worker budget, capped at 256 and at the engine's own affinity |
+| `PQ_SHIPCARD_RS_PROFILE` | unset | `prismaquant/shipcard_rs.py`: forward the engine's phase timings to stderr |
 
 `PQ_SERVE_IMAGE` (equivalently `--serve-image`) is new on 2026-09-02 and is the
 one operator knob the Gridbook retirement *added* rather than removed. Both
@@ -502,8 +507,9 @@ rg -o 'PRISMAQUANT_[A-Z0-9_]+' prismaquant scripts tools \
 That inventory is diagnostic rather than a stability promise: a token may be a
 compatibility check, refusal, or research switch rather than a supported knob.
 Serving-runtime flags are defined and documented only by the exact pinned
-commit (§7). `PQ_EXPORT_VECTOR_CHUNK` remains the
-one live producer flag outside the `PRISMAQUANT_` namespace.
+commit (§7). `PQ_EXPORT_VECTOR_CHUNK` and the `PQ_SHIPCARD_RS*`
+engine flags (§6) are the live producer flags outside the `PRISMAQUANT_`
+namespace.
 
 ## 11. Disabling for debugging
 

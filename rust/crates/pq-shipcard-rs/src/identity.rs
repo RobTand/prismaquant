@@ -76,8 +76,8 @@ fn manifest_valid(manifest: &J, weights: &BTreeMap<String, u64>) -> bool {
         })
 }
 
-fn strict_object(root: &OwnedFd, name: &str) -> R<J> {
-    match json::parse(&fsx::read_file(root, name)?, true) {
+fn strict_object(bytes: &[u8], name: &str, int_digits: usize) -> R<J> {
+    match json::parse(bytes, true, int_digits) {
         Ok(value @ J::Obj(_)) => Ok(value),
         _ => decline(format!("{name}: not a strict JSON object")),
     }
@@ -114,7 +114,12 @@ fn files_obj<'a>(
     Ok(J::Obj(rows))
 }
 
-pub fn model_shas(root_path: &str, scopes: &[Scope], threads: usize) -> R<Vec<String>> {
+pub fn model_shas(
+    root_path: &str,
+    scopes: &[Scope],
+    threads: usize,
+    int_digits: usize,
+) -> R<Vec<String>> {
     let (root, _) = fsx::open_root(root_path)?;
     let tree = fsx::walk(&root)?;
     let top: Vec<&Entry> = tree.iter().filter(|e| e.top).collect();
@@ -127,7 +132,7 @@ pub fn model_shas(root_path: &str, scopes: &[Scope], threads: usize) -> R<Vec<St
     let regular = |name: &str| top.iter().any(|e| e.name == name && !e.dir);
 
     let quant = if regular(QUANT) {
-        Some(strict_object(&root, QUANT)?)
+        Some(strict_object(&fsx::read_file(&root, QUANT)?, QUANT, int_digits)?)
     } else {
         None
     };
@@ -145,8 +150,13 @@ pub fn model_shas(root_path: &str, scopes: &[Scope], threads: usize) -> R<Vec<St
         .and_then(|q| q.get("provenance"))
         .filter(|p| matches!(p, J::Obj(_)));
     let embedded = provenance.and_then(|p| p.get_some("weight_content_manifest"));
+    // The sidecar is also an auxiliary file: one read both parses and hashes it.
+    let mut hashed: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let sidecar = if regular(SIDECAR) {
-        Some(strict_object(&root, SIDECAR)?)
+        let bytes = fsx::read_file(&root, SIDECAR)?;
+        let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+        hashed.insert(SIDECAR.into(), (bytes.len() as u64, fsx::hex(digest.as_ref())));
+        Some(strict_object(&bytes, SIDECAR, int_digits)?)
     } else {
         None
     };
@@ -188,14 +198,14 @@ pub fn model_shas(root_path: &str, scopes: &[Scope], threads: usize) -> R<Vec<St
     );
     wanted.sort_by(|a, b| a.rel.cmp(&b.rel));
     wanted.dedup_by(|a, b| a.rel == b.rel);
+    wanted.retain(|e| !hashed.contains_key(&e.rel));
     let digests = fsx::par_map(
         &wanted,
         |e| e.size,
         threads,
         |e| fsx::hash_file(&root, &e.rel),
     )?;
-    let hashed: BTreeMap<String, (u64, String)> =
-        wanted.iter().map(|e| e.rel.clone()).zip(digests).collect();
+    hashed.extend(wanted.iter().map(|e| e.rel.clone()).zip(digests));
 
     let mut out = Vec::new();
     for scope in scopes {

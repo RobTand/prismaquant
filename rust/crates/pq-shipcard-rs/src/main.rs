@@ -45,6 +45,10 @@ fn run(request: &J) -> Result<Result<J, fsx::Decline>, String> {
         .filter(|n| (1..=256).contains(n))
         .ok_or("threads must be 1..256")? as usize;
     let root = text(request, "root")?;
+    // The caller's sys.get_int_max_str_digits(); 0 means unlimited.
+    let int_digits = field(request, "int_max_str_digits")?
+        .as_u128()
+        .ok_or("int_max_str_digits must be a non-negative integer")? as usize;
     Ok(match text(request, "op")? {
         "identity" => {
             let J::Arr(raw) = field(request, "scopes")? else {
@@ -52,7 +56,7 @@ fn run(request: &J) -> Result<Result<J, fsx::Decline>, String> {
             };
             let scopes: Option<Vec<_>> = raw.iter().map(bools).collect();
             let scopes = scopes.ok_or("each scope is [native, readme, figures]")?;
-            identity::model_shas(root, &scopes, threads)
+            identity::model_shas(root, &scopes, threads, int_digits)
                 .map(|shas| J::Arr(shas.into_iter().map(J::Str).collect()))
         }
         "weight_manifest" => identity::weight_manifest(root, threads),
@@ -62,18 +66,20 @@ fn run(request: &J) -> Result<Result<J, fsx::Decline>, String> {
             };
             let names: Option<Vec<String>> =
                 raw.iter().map(|n| n.as_str().map(str::to_owned)).collect();
-            verify::read_containers(root, &names.ok_or("names must be strings")?, threads)
+            let names = names.ok_or("names must be strings")?;
+            verify::read_containers(root, &names, threads, int_digits)
         }
         other => return Err(format!("unknown op {other:?}")),
     })
 }
 
 fn main() {
+    let started = std::time::Instant::now();
     let mut input = Vec::new();
     let reply = std::io::stdin()
         .read_to_end(&mut input)
         .map_err(|e| e.to_string())
-        .and_then(|_| json::parse(&input, true))
+        .and_then(|_| json::parse(&input, true, 0))
         .and_then(|request| run(&request));
     let reply = match reply {
         Ok(Ok(result)) => json::obj(vec![("status", J::Str("ok".into())), ("result", result)]),
@@ -86,6 +92,15 @@ fn main() {
             std::process::exit(2);
         }
     };
+    fsx::note("engine_wall_s", started.elapsed().as_secs_f64());
+    if fsx::profiling()
+        && let Ok(rows) = fsx::PROFILE.lock()
+    {
+        let rows = rows.iter().map(|(label, s)| J::Arr(vec![J::Str((*label).into()), J::Float(*s)]));
+        let mut line = String::new();
+        json::write(&J::Arr(rows.collect()), false, &mut line);
+        eprintln!("pq-shipcard-rs profile {line}");
+    }
     let mut out = String::new();
     json::write(&reply, false, &mut out);
     if std::io::stdout().write_all(out.as_bytes()).is_err() {

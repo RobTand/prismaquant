@@ -23,7 +23,6 @@ pub enum J {
 }
 
 const MAX_DEPTH: usize = 200;
-const MAX_INT_DIGITS: usize = 4300;
 
 impl J {
     pub fn get(&self, key: &str) -> Option<&J> {
@@ -62,13 +61,16 @@ pub fn int(n: impl Into<i128>) -> J {
 }
 
 /// Parse UTF-8 bytes. `strict` adds the shipcard strict reader's refusals:
-/// duplicate keys and the `NaN`/`Infinity` constants.
-pub fn parse(bytes: &[u8], strict: bool) -> Result<J, String> {
+/// duplicate keys and the `NaN`/`Infinity` constants. `int_digits` is the
+/// caller's `sys.get_int_max_str_digits()` (0: unlimited); a longer integer
+/// literal is an error, as CPython refuses to build it.
+pub fn parse(bytes: &[u8], strict: bool, int_digits: usize) -> Result<J, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
     let mut p = Parser {
         s: text.as_bytes(),
         i: 0,
         strict,
+        int_digits,
     };
     p.ws();
     let value = p.value(0)?;
@@ -83,6 +85,7 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     strict: bool,
+    int_digits: usize,
 }
 
 impl Parser<'_> {
@@ -282,7 +285,7 @@ impl Parser<'_> {
             return text.parse::<f64>().map(J::Float).map_err(|e| e.to_string());
         }
         let magnitude = text.trim_start_matches('-');
-        if magnitude.len() > MAX_INT_DIGITS {
+        if self.int_digits > 0 && magnitude.len() > self.int_digits {
             return Err("integer exceeds CPython's digit limit".into());
         }
         Ok(J::Int(if magnitude == "0" {
@@ -509,7 +512,7 @@ mod tests {
     use super::*;
 
     fn dump(text: &str) -> String {
-        canonical(&parse(text.as_bytes(), false).expect("parse"))
+        canonical(&parse(text.as_bytes(), false, 4300).expect("parse"))
     }
 
     #[test]
@@ -545,10 +548,14 @@ mod tests {
             dump(r#"{"b":1,"a":[true,null],"b":2}"#),
             r#"{"a":[true,null],"b":2}"#
         );
-        assert!(parse(br#"{"a":1,"a":2}"#, true).is_err());
-        assert!(parse(b"NaN", true).is_err());
+        assert!(parse(br#"{"a":1,"a":2}"#, true, 4300).is_err());
+        assert!(parse(b"NaN", true, 4300).is_err());
         assert_eq!(dump("NaN"), "NaN");
         assert_eq!(dump("-0"), "0");
+        let digits = "7".repeat(700);
+        assert!(parse(digits.as_bytes(), false, 640).is_err());
+        assert!(parse(digits.as_bytes(), false, 0).is_ok());
+        assert!(parse(format!("-{digits}").as_bytes(), false, 700).is_ok());
     }
 
     #[test]
@@ -557,8 +564,8 @@ mod tests {
             dump(r#""\u00e9\ud83d\ude00\u007f\u0001\/""#),
             r#""\u00e9\ud83d\ude00\u007f\u0001/""#
         );
-        assert!(parse(br#""\ud800""#, false).is_err());
-        assert!(parse(b"\"\x01\"", false).is_err());
+        assert!(parse(br#""\ud800""#, false, 4300).is_err());
+        assert!(parse(b"\"\x01\"", false, 4300).is_err());
     }
 
     #[test]
@@ -574,13 +581,13 @@ mod tests {
             ".5",
             "+1",
         ] {
-            assert!(parse(bad.as_bytes(), false).is_err(), "{bad}");
+            assert!(parse(bad.as_bytes(), false, 4300).is_err(), "{bad}");
         }
     }
 
     #[test]
     fn python_equality_crosses_numeric_types() {
-        let p = |t: &str| parse(t.as_bytes(), false).expect("parse");
+        let p = |t: &str| parse(t.as_bytes(), false, 4300).expect("parse");
         assert!(py_eq(&p("1"), &p("1.0")));
         assert!(py_eq(&p("true"), &p("1")));
         assert!(py_eq(&p("0"), &p("-0.0")));

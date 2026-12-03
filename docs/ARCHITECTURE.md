@@ -31109,31 +31109,44 @@ verifies at `fe89b79a…` with its card in place. Tests:
 **Optional native hashing engine (#5649).** `rust/crates/pq-shipcard-rs` is a
 standalone Cargo crate (its own `[workspace]` and `Cargo.lock`) that computes
 three shipcard results: every requested `compute_model_sha` scope in one walk,
-so `accepted_model_shas()` reads each file once instead of three times; the
+so `accepted_model_shas()` reads each file once instead of three times (the
+weight-manifest sidecar is parsed and hashed from that one read); the
 `build_weight_content_manifest` digests; and the read loop of
 `verify_safetensors_content_once` (`_read_safetensors_containers`). Containers
-and files hash in parallel. The engine is off by default. Set `PQ_SHIPCARD_RS`
-to the binary path to use it; `PQ_SHIPCARD_RS_THREADS` bounds its workers
-(default: the CPU affinity). `prismaquant/shipcard_rs.py` is the bridge, a leaf
-module that imports only the standard library. The Python code stays the
-reference and the refusal owner. The engine either returns a result or
-declines, and a decline runs the reference, which returns or raises its own
-error. The engine declines every input it cannot prove it answers byte for
-byte: a symlink or special file anywhere in the tree, a non-UTF-8 name, a JSON
-value that Python reads and Rust cannot hold (lone surrogates, integers past
-4,300 digits, deep nesting), and every input the reference refuses. It opens
-files only beneath the root with `RESOLVE_NO_SYMLINKS`, `O_NOFOLLOW` and
-`O_NONBLOCK`, takes each size and digest from one descriptor, and declines a
-file whose stat moves while it is read. A configured engine that cannot start, exits
-non-zero or replies out of contract raises `RuntimeError`, never the `OSError`
-or `ValueError` a caller reads as a refusal, and never falls back in silence.
-`PQ_SHIPCARD_RS_MODE=compare` runs both and raises when their JSON differs.
-The slot replay registry, card writing and locking, `git_provenance` and the
-D34 receipt validators stay in Python: they are plugin dispatch or cheap
-dictionary logic, not hot paths. The binary is trusted as the venv's code is;
-it is neither pinned nor sealed. Tests: `tests/test_shipcard_rs.py`. The
-randomized differential suite and the crate's checks run in the Flux job
-`rust/crates/pq-shipcard-rs/flux.sh check`. [Measurements](measurements/2026-12-02-pq-shipcard-rs-benchmark.md)
+and files hash in parallel, on at most as many workers as the process's CPU
+affinity allows. The engine is off by default. To use it, set
+`PQ_SHIPCARD_RS` to the binary's absolute path and `PQ_SHIPCARD_RS_SHA256` to
+its SHA-256 (`docs/design/runtime_flags.md` §6). `prismaquant/shipcard_rs.py`
+is the bridge; it imports only the standard library, `digests` and
+`io_buffers`. It checks the configuration before it looks at any input: both
+variables, a lowercase 64-digit pin, an absolute normalized path reached with
+no symlink, a regular file the caller may execute, and a known
+`PQ_SHIPCARD_RS_MODE`. It copies the verified bytes into a sealed memfd
+(`io_buffers.SealedBuffer`) and executes that descriptor, so the program that
+runs is the program that was hashed. The Python code stays the reference and
+the refusal owner. The engine either returns a result or declines, and a
+decline runs the reference, which returns or raises its own error. The engine
+declines every input it cannot prove it answers byte for byte: a symlink in
+the root path or anywhere in the tree, a special file, a non-UTF-8 name, a
+JSON value that Python reads and Rust cannot hold (lone surrogates, an integer
+longer than the caller's `sys.get_int_max_str_digits()`, deep nesting), and
+every input the reference refuses. It opens files only beneath the root with
+`RESOLVE_NO_SYMLINKS`, `O_NOFOLLOW` and `O_NONBLOCK`, takes each size and
+digest from one descriptor, and declines a file whose stat moves while it is
+read. A configuration fault, an engine that cannot start or exits non-zero,
+and any reply outside the contract (strict UTF-8 JSON, no duplicate keys or
+nonfinite constants, the exact keys and types of each operation's result, a
+non-empty string reason on a decline) raise `RuntimeError`, never the
+`OSError` or `ValueError` a caller reads as a refusal, and never fall back in
+silence. `PQ_SHIPCARD_RS_MODE=compare` runs both and raises when their JSON
+differs; `PQ_SHIPCARD_RS_PROFILE=1` forwards the engine's phase timings to
+stderr. The reference opens each weight container with `O_NONBLOCK`, so a
+FIFO is refused instead of blocking. The slot replay registry, card writing
+and locking, `git_provenance` and the D34 receipt validators stay in Python:
+they are plugin dispatch or cheap dictionary logic, not hot paths. Tests:
+`tests/test_shipcard_rs.py`; its randomized differential suite and the
+crate's own checks need a built engine and run in Flux.
+[Measurements](measurements/2026-12-02-pq-shipcard-rs-benchmark.md)
 
 **`tools/measure_served_gold.py` — the served lane's gold tool.** Both DSv4
 tools own an in-process `LLM`, so every other lane had been measuring its gold

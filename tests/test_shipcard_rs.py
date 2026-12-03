@@ -7,12 +7,14 @@ refusal to be identical with the engine on and off.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import random
 import struct
 import subprocess
+import sys
 from collections import Counter
 
 import pytest
@@ -20,50 +22,90 @@ import pytest
 from prismaquant import shipcard, shipcard_rs
 
 
-def _engine(tmp_path, reply, code=0):
-    script = tmp_path / "engine"
-    text = reply if isinstance(reply, str) else json.dumps(reply)
-    script.write_text(f"#!/bin/sh\ncat >/dev/null\nprintf '%s' '{text}'\nexit {code}\n")
+D = "a" * 64
+
+
+def _engine(tmp_path, monkeypatch, reply, code=0, name="engine"):
+    """A stub engine that prints ``reply`` (bytes, text or JSON) and exits ``code``, pinned."""
+    raw = reply if isinstance(reply, bytes) else (reply if isinstance(reply, str) else json.dumps(reply)).encode()
+    script = tmp_path / name
+    script.write_text("#!/bin/sh\ncat >/dev/null\nprintf '" + "".join(f"\\{b:03o}" for b in raw) + f"'\nexit {code}\n")
     script.chmod(0o755)
-    return str(script)
+    monkeypatch.setenv(shipcard_rs.ENGINE, str(script))
+    monkeypatch.setenv(shipcard_rs.PIN, hashlib.sha256(script.read_bytes()).hexdigest())
+    monkeypatch.delenv("PQ_SHIPCARD_RS_MODE", raising=False)
+    return script
 
 
 def test_unset_engine_runs_reference(monkeypatch):
     monkeypatch.delenv(shipcard_rs.ENGINE, raising=False)
+    monkeypatch.delenv(shipcard_rs.PIN, raising=False)
     assert shipcard_rs.native_or_reference("identity", lambda: "ref", root="/x") == "ref"
 
 
-@pytest.mark.parametrize("reply,code,mode,expected", [
-    ({"status": "declined", "reason": "symlink"}, 0, "", "ref"),
-    ({"status": "ok", "result": "ref"}, 0, "compare", "ref"),
-    ({"status": "ok", "result": "fast"}, 0, "", "fast"),
-    ({"status": "ok", "result": "fast"}, 0, "compare", "differs from the Python reference"),
-    ({"status": "ok"}, 0, "", "malformed reply"),
-    ({}, 2, "", "exited 2"),
-    ("not json", 0, "", "failed"),
-    ([], 0, "", "malformed reply"),
+@pytest.mark.parametrize("op,reply,code,mode,expected", [
+    ("identity", {"status": "declined", "reason": "symlink"}, 0, "", "ref"),
+    ("identity", {"status": "ok", "result": [D]}, 0, "compare", "ref"),
+    ("identity", {"status": "ok", "result": [D]}, 0, "", "fast"),
+    ("identity", {"status": "ok", "result": ["b" * 64]}, 0, "compare", "differs from the Python reference"),
+    ("identity", {"status": "ok"}, 0, "", "outside the contract"),
+    ("identity", {}, 2, "", "exited 2"),
+    ("identity", "not json", 0, "", "failed"),
+    ("identity", b"\xff", 0, "", "failed: UnicodeDecodeError"),
+    ("identity", '{"status":"ok","status":"ok","result":[]}', 0, "", "duplicate key"),
+    ("identity", '{"status":"ok","result":NaN}', 0, "", "nonfinite constant"),
+    ("identity", [], 0, "", "outside the contract"),
+    ("identity", {"status": "declined", "reason": None}, 0, "", "outside the contract"),
+    ("identity", {"status": "declined", "reason": ""}, 0, "", "outside the contract"),
+    ("identity", '{"status":"declined","reason":"\\ud800"}', 0, "", "outside the contract"),
+    ("identity", {"status": "declined", "reason": "x", "more": 1}, 0, "", "outside the contract"),
+    ("identity", {"status": "ok", "result": D}, 0, "", "outside the contract"),
+    ("identity", {"status": "ok", "result": [D, D]}, 0, "", "outside the contract"),
+    ("weight_manifest", {"status": "ok", "result": {"schema": "s", "algorithm": "sha256",
+                         "files": {"a": {"bytes": True, "sha256": D}}}}, 0, "", "outside the contract"),
+    ("verify_safetensors", {"status": "ok", "result": [{"device": 1, "inode": 2}, {}, False, 0]}, 0, "",
+     "outside the contract"),
 ])
-def test_bridge_contract(tmp_path, monkeypatch, reply, code, mode, expected):
-    monkeypatch.setenv(shipcard_rs.ENGINE, _engine(tmp_path, reply, code))
+def test_bridge_contract(tmp_path, monkeypatch, op, reply, code, mode, expected):
+    _engine(tmp_path, monkeypatch, reply, code)
     monkeypatch.setenv("PQ_SHIPCARD_RS_MODE", mode)
+    reference = lambda: ["b" * 64] if "differs" in expected else [D] if mode else ["c" * 64]
+    run = lambda: shipcard_rs.native_or_reference(op, reference, root=tmp_path, scopes=[[False] * 3])
     if expected in ("ref", "fast"):
-        assert shipcard_rs.native_or_reference("identity", lambda: "ref", root=tmp_path) == expected
+        assert run() == (reference() if expected == "ref" else [D])
     else:
         with pytest.raises(RuntimeError, match=expected):
-            shipcard_rs.native_or_reference("identity", lambda: "ref", root=tmp_path)
+            run()
 
 
-def test_missing_engine_is_a_fault_not_a_refusal(tmp_path, monkeypatch):
-    monkeypatch.setenv(shipcard_rs.ENGINE, str(tmp_path / "absent"))
-    with pytest.raises(RuntimeError, match="failed: FileNotFoundError"):
-        shipcard_rs.native_or_reference("identity", lambda: "ref", root=tmp_path)
+@pytest.mark.parametrize("fault", ["pin only", "path only", "upper pin", "spaced pin", "relative", "//",
+                                   "symlink", "not executable", "fifo", "absent", "wrong pin", "mode"])
+def test_configuration_fails_closed_before_any_input(tmp_path, monkeypatch, fault):
+    script = _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
+    pin = os.environ[shipcard_rs.PIN]
+    change = {"pin only": (None, pin), "path only": (str(script), None), "upper pin": (str(script), pin.upper()),
+              "spaced pin": (str(script), pin + " "), "relative": ("engine", pin), "//": ("/" + str(script), pin),
+              "absent": (str(tmp_path / "absent"), pin), "wrong pin": (str(script), "0" * 64)}
+    if fault == "symlink":
+        (tmp_path / "alias").symlink_to(script)
+        change[fault] = (str(tmp_path / "alias"), pin)
+    elif fault == "not executable":
+        script.chmod(0o644)
+    elif fault == "fifo":
+        os.mkfifo(tmp_path / "pipe")
+        change[fault] = (str(tmp_path / "pipe"), pin)
+    elif fault == "mode":
+        monkeypatch.setenv("PQ_SHIPCARD_RS_MODE", "fast")
+    for name, value in zip((shipcard_rs.ENGINE, shipcard_rs.PIN), change.get(fault, (str(script), pin))):
+        monkeypatch.delenv(name) if value is None else monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError, match=shipcard_rs.ENGINE):
+        shipcard_rs.native_or_reference("identity", lambda: pytest.fail("reference ran"), root="\udcff")
 
 
-def test_compare_mode_refuses_engine_accepting_a_reference_refusal(tmp_path, monkeypatch):
-    monkeypatch.setenv(shipcard_rs.ENGINE, _engine(tmp_path, {"status": "ok", "result": "x"}))
-    monkeypatch.setenv("PQ_SHIPCARD_RS_MODE", "compare")
-    with pytest.raises(RuntimeError, match="accepted input the Python reference refuses"):
-        shipcard_rs.native_or_reference("identity", lambda: 1 / 0, root=tmp_path)
+def test_reference_refuses_a_fifo_container_without_blocking(tmp_path):
+    os.mkfifo(tmp_path / "a.safetensors")
+    with pytest.raises(ValueError, match="not a regular file"):
+        shipcard._read_safetensors_containers(tmp_path, ["a.safetensors"])
 
 
 def _value(rng, depth=0):
@@ -173,9 +215,33 @@ def _calls(root):
     return calls
 
 
-@pytest.mark.skipif(not os.environ.get(shipcard_rs.ENGINE), reason="needs a built pq-shipcard-rs")
+needs_engine = pytest.mark.skipif(not os.environ.get(shipcard_rs.ENGINE), reason="needs a built pq-shipcard-rs")
+
+
+@needs_engine
+def test_engine_matches_interpreter_digit_limit_and_symlinked_roots(tmp_path, monkeypatch):
+    pinned = {n: os.environ[n] for n in (shipcard_rs.ENGINE, shipcard_rs.PIN)}
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "quant_config.json").write_text('{"n": ' + "7" * 700 + "}")
+    (tmp_path / "link").symlink_to(real)
+    limit = sys.get_int_max_str_digits()
+    try:
+        for digits, root in ((640, real), (0, real), (0, f"{tmp_path}/link/"), (0, tmp_path / "link/inner/..")):
+            sys.set_int_max_str_digits(digits)
+            outcomes = []
+            for engine in (False, True):
+                for name, value in pinned.items():
+                    monkeypatch.setenv(name, value) if engine else monkeypatch.delenv(name, raising=False)
+                outcomes.append(_outcome(lambda: shipcard.accepted_model_shas(root)))
+            assert outcomes[0] == outcomes[1], (digits, root)
+    finally:
+        sys.set_int_max_str_digits(limit)
+
+
+@needs_engine
 def test_randomized_differential_parity(tmp_path, monkeypatch):
-    engine, run, replies = os.environ[shipcard_rs.ENGINE], subprocess.run, []
+    pinned, run, replies = {n: os.environ[n] for n in (shipcard_rs.ENGINE, shipcard_rs.PIN)}, subprocess.run, []
 
     def recording_run(*args, **kwargs):
         child = run(*args, **kwargs)
@@ -188,10 +254,12 @@ def test_randomized_differential_parity(tmp_path, monkeypatch):
     rng, tally = random.Random(5649), Counter()
     for case in range(cases):
         root = tmp_path / f"case{case}"
-        monkeypatch.delenv(shipcard_rs.ENGINE)
+        for name in pinned:
+            monkeypatch.delenv(name)
         _tree(rng, root)
         reference = {name: _outcome(call) for name, call in _calls(root).items()}
-        monkeypatch.setenv(shipcard_rs.ENGINE, engine)
+        for name, value in pinned.items():
+            monkeypatch.setenv(name, value)
         for name, call in _calls(root).items():
             replies.clear()
             assert _outcome(call) == reference[name], (case, name)

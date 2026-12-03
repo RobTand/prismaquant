@@ -128,7 +128,7 @@ pub struct Container {
 }
 
 /// `shipcard._verify_open_safetensors_fd` on one container.
-fn verify_container(root: &std::os::fd::OwnedFd, name: &str) -> R<Container> {
+fn verify_container(root: &std::os::fd::OwnedFd, name: &str, int_digits: usize) -> R<Container> {
     let (mut file, opened) = fsx::open_regular(root, name)?;
     let initial = fsx::content_stat(&opened);
     let mut full = Context::new(&SHA256);
@@ -143,7 +143,7 @@ fn verify_container(root: &std::os::fd::OwnedFd, name: &str) -> R<Container> {
     }
     let (header, n) = read_exact(&mut file, header_length as u128, &mut full, None, true)?;
     calls += n;
-    let header = json::parse(&header, true).map_err(fsx::Decline)?;
+    let header = json::parse(&header, true, int_digits).map_err(fsx::Decline)?;
     let spans = header_spans(&header, initial.bytes - 8 - header_length)?;
     let mut tensors = Vec::with_capacity(spans.len());
     for (start, end, tensor) in spans {
@@ -170,7 +170,12 @@ fn verify_container(root: &std::os::fd::OwnedFd, name: &str) -> R<Container> {
 }
 
 /// `[root_identity, files, content_bytes_read, read_calls]`, as the reference returns them.
-pub fn read_containers(root_path: &str, expected: &[String], threads: usize) -> R<J> {
+pub fn read_containers(
+    root_path: &str,
+    expected: &[String],
+    threads: usize,
+    int_digits: usize,
+) -> R<J> {
     let (root, opened) = fsx::open_root(root_path)?;
     let root_stat = fsx::content_stat(&opened);
     let names: Vec<String> = fsx::names(&root)?
@@ -180,16 +185,16 @@ pub fn read_containers(root_path: &str, expected: &[String], threads: usize) -> 
     if names != expected {
         return decline("safetensors set differs from the expected names");
     }
-    let containers = fsx::par_map(&names, |_| 0, threads, |name| verify_container(&root, name))?;
+    let containers = fsx::par_map(&names, |_| 0, threads, |name| {
+        verify_container(&root, name, int_digits)
+    })?;
     let again: Vec<String> = fsx::names(&root)?
         .into_iter()
         .filter(|n| n.ends_with(".safetensors"))
         .collect();
-    let current = rustix::fs::lstat(root_path)?;
-    let now = fsx::content_stat(&current);
-    if again != names
-        || fsx::kind(&current) != FileType::Directory
-        || (now.device, now.inode) != (root_stat.device, root_stat.inode)
+    // Walk the path again without following a link: the same directory must still be there.
+    let now = fsx::content_stat(&fsx::open_root(root_path)?.1);
+    if again != names || (now.device, now.inode) != (root_stat.device, root_stat.inode)
     {
         return decline("artifact namespace changed during verification");
     }
