@@ -4,7 +4,9 @@
 
 This records what the Rust engine in `rust/crates/pq-resource-report-rs` changes for
 `full_engine_resource_report.consume_full_engine_resource_report`, and how its output
-was checked against the Python reader. Docs-only commits come after the code SHA.
+was checked against the Python reader. The benchmark, Netdata and perf runs are at the code SHA
+above. Later commits only add checks of the engine's replies in the bridge (escaped lone
+surrogates), tests and this text; they do not change the engine or the request path.
 
 ## What was measured
 
@@ -52,10 +54,13 @@ files. Values are percent of all cores, one row per second, 120 rows each.
 | `netdata-before.json` | 8,492 | 1796260862 to 1796260981 | 0.854 to 12.29 | 0.452 to 2.159 | 0.050 to 1.256 | 1.23 1.34 1.27 |
 | `netdata-after.json` | 8,418 | 1796260995 to 1796261114 | 3.663 to 19.09 | 0.301 to 3.869 | 0.050 to 4.479 | 1.88 1.50 1.33 |
 
-The box was not idle before the run (`user` up to 12.3%), so other work shared it. The
-"after" window starts 14 s after the "before" window ends and covers the whole
-benchmark. No other host was measured. The benchmark ran only on `sparklina`, so there
-is no second-box series.
+The box was not idle before the run (`user` up to 12.3%), so other work shared it. Each
+window is the 120 s before its query. The "before" window ends at 1796260981 and the
+"after" window runs from 1796260995 to 1796261114, so the 13 s between them are not
+sampled. The "after" window covers only the last 120 s of the run, not the whole
+benchmark: the run started before 1796260995, so its first part is in no sample. No
+other host was measured. The benchmark ran only on `sparklina`, so there is no
+second-box series.
 
 ## Where the time went
 

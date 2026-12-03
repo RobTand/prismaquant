@@ -167,6 +167,8 @@ def _reply(mode: str, text: bytes) -> dict:
         out = json.loads(text.decode("utf-8"), object_pairs_hook=_strict_object, parse_constant=no_constant)
     except (ValueError, UnicodeError) as exc:
         raise refuse(f"is not strict UTF-8 JSON: {exc}") from exc
+    if not _native(out):
+        raise refuse("holds a surrogate code point, which no UTF-8 reply can carry")
     kind = out.get("outcome") if type(out) is dict else None
     if type(kind) is not str or kind not in _SHAPES:
         raise refuse(f"names no known outcome: {kind!r}")
