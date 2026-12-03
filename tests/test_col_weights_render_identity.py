@@ -114,9 +114,9 @@ def test_weighted_vq_is_a_declared_render_mechanism():
 
 
 def test_packed_expert_col_weight_slicing_matches_the_cost_convention():
-    """`_expert_col_weights` and `measure_quant_cost._item_col_weights` are the
+    """`_expert_col_weights` and `routed_experts._item_col_weights` are the
     same convention; a divergence would weight cost and cache differently."""
-    from prismaquant.measure_quant_cost import _item_col_weights
+    from prismaquant.routed_experts import _item_col_weights
     from prismaquant.production_weight_cache import _expert_col_weights
 
     stack = torch.arange(4 * 8, dtype=torch.float32).reshape(4, 8)

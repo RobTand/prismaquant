@@ -26,14 +26,14 @@ rank-independent; see "Tensor Parallelism" below):
 * ``vllm``      — vLLM-internal module qnames that scheme dispatch
   compares against at load time. Module spelling.
 
-Every mapping routes through :class:`prismaquant.model_profiles.base.ModelProfile`
-accessors — the profile owns the knowledge, this module owns the
-discipline:
+Every :class:`NameProjection` mapping routes through
+:class:`prismaquant.model_profiles.base.ModelProfile` accessors — the profile
+owns the knowledge, :class:`NameProjection` owns the discipline (the one
+co-located exception is :func:`fused_group_key`, kept here for acyclicity):
 
-* **Fail closed and loud.** A name with no mapping raises
-  :class:`NameProjectionError` carrying structured fields (name,
-  source and target namespace, a machine-readable ``code``, and what
-  was tried). No silent ``None``, no best-effort guess.
+* **Fail closed and loud.** On :class:`NameProjection`, an unmapped name raises
+  :class:`NameProjectionError` (name, namespaces, ``code``, attempts) — no
+  silent ``None``, no best-effort guess.
 * **Declared drops are data, not failures.**
   ``checkpoint_to_live_name`` returns ``None`` BY CONTRACT for keys
   outside the live graph (visual towers, MTP sidecars, FP8 scale
@@ -100,6 +100,7 @@ __all__ = [
     "connected_serving_components",
     "UNIT_PACKED_MOE_EXPERTS",
     "fused_dense_group",
+    "fused_group_key",
     "fused_sibling_group_key",
     "VLLM",
     "block_id_from_qname",
@@ -381,6 +382,18 @@ _FUSED_DENSE_PATTERNS = (
 )
 
 
+def fused_group_key(profile, qname: str) -> str:
+    """Profile-aware fused-sibling group key, or the bare qname if none."""
+    try:
+        if profile is not None:
+            group = profile.fused_sibling_group(qname)
+            if group:
+                return group
+    except Exception:
+        pass
+    return qname
+
+
 def fused_dense_group(name: str) -> tuple[str, tuple[str, ...]] | None:
     """Return the legacy fallback group prefix and sibling leaf names."""
 
@@ -577,10 +590,10 @@ class NameProjection:
         return self._live_names
 
     # ---------------------------------------------------- forward paths --
-    # Each wrapper validates the accessor's RESULT type and wraps accessors
+    # Each wrapper validates the accessor's RESULT type and wraps accessor
     # failures; none swallows exceptions into a fallback (that best-effort
-    # shape is decision_units.fused_group_key's, and it is precisely what
-    # this layer must not repeat).
+    # shape belongs only to the co-located fused_group_key helper, and it is
+    # precisely what NameProjection's projection methods must not repeat).
 
     def live_to_recipe(self, live_name: str) -> str:
         """Live parameter/module name -> recipe spelling (leaf preserved).
@@ -831,7 +844,7 @@ class NameProjection:
     def fused_sibling_group(self, qname: str) -> str | None:
         """Profile-declared fused-sibling group key, or None.
 
-        Unlike ``decision_units.fused_group_key`` this does NOT swallow
+        Unlike ``fused_group_key`` this does NOT swallow
         profile exceptions into an identity fallback: an accessor that
         fails is a declaration bug and refuses here.
         """

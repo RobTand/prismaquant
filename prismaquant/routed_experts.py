@@ -26,6 +26,21 @@ PACKED_EXPERTS_FORWARD_OPERATION_ID = (
 )
 
 
+def _item_col_weights(
+    col_weights: torch.Tensor | None, i: int, n: int
+) -> torch.Tensor | None:
+    """Per-input-column imatrix vector for stacked item ``i`` as 1-D
+    ``(in_features,)`` (the registry qdq broadcasts it to ``(out, in)``). A
+    per-item stack ``(N, ..., in)`` is indexed; a single pooled/broadcast
+    vector ``(1, 1, in)`` or ``(in,)`` is shared across all items."""
+    if col_weights is None:
+        return None
+    cw = col_weights
+    if cw.ndim >= 1 and cw.shape[0] == n:
+        cw = cw[i]
+    return cw.reshape(-1)
+
+
 def enumerate_packed_experts(model: nn.Module, target_names: set[str],
                               profile=None,
                               ) -> list[tuple[str, nn.Parameter, str, nn.Module]]:

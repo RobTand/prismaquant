@@ -42,7 +42,6 @@ them.
 """
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Mapping, Sequence
@@ -56,6 +55,7 @@ from .tessera_formats import (
     scale_plane_name,
     tessera_wire_recipe,
 )
+from .tessera_runtime_contract import packaged_contract_payload
 from .digests import file_sha256hex
 
 
@@ -852,21 +852,6 @@ def _residencies_from_flags(flags: Sequence[str]) -> tuple[str, ...]:
             value = flag[len(_RESIDENCY_FLAG):]
             return tuple(part for part in value.split("|") if part)
     return ()
-
-
-def packaged_contract_payload() -> dict:
-    """The installed Tessera's ``runtime_contract.json``, parsed.
-
-    Read through ``tessera_runtime_contract.contract_path`` -- the one resolver
-    both producer readers share -- so these bytes are the bytes every other
-    gate on this side reads.
-    """
-    from importlib.resources import as_file
-
-    from .tessera_runtime_contract import contract_path
-
-    with as_file(contract_path()) as path:
-        return json.loads(path.read_text(encoding="utf-8"))
 
 
 def attested_cells(payload: "Mapping[str, object] | None" = None

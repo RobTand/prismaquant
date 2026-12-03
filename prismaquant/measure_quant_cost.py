@@ -823,21 +823,6 @@ def _cost_render_uses_imatrix(spec: fr.FormatSpec) -> bool:
     return spec.family == "gguf" and _gguf_imatrix_enabled()
 
 
-def _item_col_weights(
-    col_weights: torch.Tensor | None, i: int, n: int
-) -> torch.Tensor | None:
-    """Per-input-column imatrix vector for stacked item ``i`` as 1-D
-    ``(in_features,)`` (the registry qdq broadcasts it to ``(out, in)``). A
-    per-item stack ``(N, ..., in)`` is indexed; a single pooled/broadcast
-    vector ``(1, 1, in)`` or ``(in,)`` is shared across all items."""
-    if col_weights is None:
-        return None
-    cw = col_weights
-    if cw.ndim >= 1 and cw.shape[0] == n:
-        cw = cw[i]
-    return cw.reshape(-1)
-
-
 def _batched_quantize(
     spec: fr.FormatSpec,
     stacked_w: torch.Tensor,

@@ -19,6 +19,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from .digests import DIRECT_ASCII_SPACED_STRICT
+from .joint_aura_rows import JointCellCoordinateError, validate_joint_aura_entry
 from .lane_eligibility import _allowable_rung_tables
 from .schemas import exact_json_equals as _exact_json_equals, strict_json_loads
 from .dev_mode import seal_check
@@ -171,7 +172,6 @@ def qualified_cost_scope(row: Mapping, *, family: str, unit: str | None = None,
     if format_name is not None and scope["format"] != format_name:
         raise RungAllowabilityError("quality anchor differs from its actual format key")
     if is_joint:
-        from prismaquant.joint_aura_rows import joint_row_binds_cell
         joint_row_binds_cell(row, actual_unit, scope["format"], where="canonical quality anchor")
         operator, probe = row["joint_operator_identity"], row["probe_identity"]
         expected = {"shape": operator["source_weight"]["shape"],
@@ -203,7 +203,6 @@ def _require_joint_anchor(scope: Mapping, value) -> None:
     original = scope.get("joint_anchor")
     if not isinstance(original, Mapping) or not validate_joint_aura_entry(original):
         raise RungAllowabilityError("joint quality_scope requires its actual validated joint_anchor")
-    from prismaquant.joint_aura_rows import joint_row_binds_cell
     joint_row_binds_cell(original, scope["unit"], scope["format"], where="joint quality_scope evidence")
     operator, probe = original["joint_operator_identity"], original["probe_identity"]
     expected = {"shape": operator["source_weight"]["shape"],
@@ -347,6 +346,50 @@ def complete_scientific_price(row: Mapping, *, format_name: str | None = None) -
         raise RungAllowabilityError("complete scientific price must be finite and nonnegative")
     return float(value)
 
+
+
+def cost_entry_is_joint_aura(cost_entry: dict) -> bool:
+    """Validate any joint claim before interpreting generic cost fields."""
+    if (cost_entry.get("cost_source") in (CANONICAL_CHORD_SOURCE, CANONICAL_SUM_SOURCE)
+            or "canonical_quality" in cost_entry or "canonical_members" in cost_entry):
+        complete_scientific_price(cost_entry)
+        return False
+    return validate_joint_aura_entry(cost_entry)
+
+
+def joint_row_binds_cell(cost_entry: dict, name: str, fmt: str, *, where: str) -> bool:
+    """Whether a joint A-side found at ``name@fmt`` was produced *for* that cell.
+
+    ``cost_entry_is_joint_aura`` validates a row *internally*: its currency, its
+    Fisher application count, and that its operator and probe digests match the
+    objects they name. Every one of those is true of a row correctly produced
+    for one Linear when it is read under another: the row is self-consistent,
+    and nothing in it was ever compared with the key it was found under. The
+    operator identity carries the coordinate the row was produced for, so a
+    coverage decision -- which reads keys -- has to compare the two. Without
+    that comparison a row copied, mis-merged or re-keyed onto another cell
+    reports an A-side nobody measured, and the cell it landed on keeps a
+    weight-only cost that reads as covered.
+
+    Returns False when the entry is not a joint row at all, so a caller can ask
+    about every row it holds. Raises ``JointCellCoordinateError`` on a joint row
+    whose operator identity does not name this cell: a known coordinate
+    mismatch is a refusal, never a row to skip quietly.
+    """
+    if not cost_entry_is_joint_aura(cost_entry):
+        return False
+    operator = cost_entry.get("joint_operator_identity")
+    produced = (f"{operator.get('qname')!r}@{operator.get('format')!r}"
+                if isinstance(operator, Mapping) else "no operator identity")
+    if (not isinstance(operator, Mapping) or operator.get("qname") != name
+            or operator.get("format") != fmt):
+        raise JointCellCoordinateError(
+            f"{where}: the joint A-side at {name}@{fmt} was produced for "
+            f"{produced}. A joint row carries the activation term of the "
+            "operator it measured, so it is only its own cell; a row copied, "
+            "mis-merged or re-keyed onto another (unit, format) is a refusal "
+            "rather than coverage.")
+    return True
 
 
 def _producer_api():

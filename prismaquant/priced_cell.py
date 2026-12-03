@@ -1,6 +1,5 @@
 """Cost-row evidence, objective and activation-price interpretation."""
 from __future__ import annotations
-from prismaquant import joint_aura_rows
 
 from dataclasses import dataclass
 import math
@@ -65,7 +64,7 @@ _PriceBasis = _FixedPrice | _JointPrice | _WeightPrice
 
 def _price_basis(stats_entry: dict, cost_entry: dict, format_name: str | None,
                  activation_pricing: ActivationFairPricing | None) -> _PriceBasis:
-    from .rung_allowability import complete_scientific_price
+    from .rung_allowability import complete_scientific_price, cost_entry_is_joint_aura
     # A row the retired RD ladder stamped refuses on every branch.
     refuse_retired_ladder_cost_source(cost_entry)
     complete = complete_scientific_price(cost_entry, format_name=format_name)
@@ -73,7 +72,7 @@ def _price_basis(stats_entry: dict, cost_entry: dict, format_name: str | None,
         branch = ("canonical_qualified_chord" if cost_entry.get("canonical_quality") is not None
                   else "qualified_served_kl")
         return _FixedPrice(complete, branch)
-    if joint_aura_rows.cost_entry_is_joint_aura(cost_entry):
+    if cost_entry_is_joint_aura(cost_entry):
         return _JointPrice()
     if cost_entry_is_source_passthrough(cost_entry, format_name):
         return _FixedPrice(0.0, BRANCH_SOURCE_PASSTHROUGH)

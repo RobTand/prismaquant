@@ -375,6 +375,7 @@ pq_py_library(
         ":prismaquant/allocator",
         ":prismaquant/kl_measurement",
         ":prismaquant/layer_config",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         "@pq_pip//pytest",
@@ -638,6 +639,25 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/joint_replay_spill",
+    srcs = [
+        "prismaquant/joint_replay_spill.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_cache_io",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/dev_mode",
+        ":prismaquant/io_engine",
+        ":prismaquant/joint_replay_metadata",
+        ":prismaquant/joint_replay_regime",
+        ":prismaquant/routed_experts",
+        "@pq_pip//torch",
+        "@pq_pip//xxhash",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/scripts/rotation_ldlq_pilot",
     srcs = [
         "archive/gridbook_lane_2026-09-02/scripts/rotation_ldlq_pilot.py",
@@ -648,6 +668,7 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/prismaquant/rotation_ldlq_pilot",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/row_dispersion",
         "@pq_pip//torch",
     ],
@@ -857,7 +878,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/joint_aura_rows",
     ],
 )
 
@@ -1138,6 +1159,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
         ":prismaquant/model_runtime",
@@ -1285,10 +1307,10 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/aura_checkpoint_journal",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/io_spans",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_price_step",
         ":prismaquant/memory_management",
     ],
@@ -1331,6 +1353,7 @@ pq_py_library(
         ":prismaquant/joint_adjoint_slices",
         ":prismaquant/joint_cost_quantum",
         ":prismaquant/joint_cost_stage_a",
+        ":prismaquant/joint_replay_spill",
         ":prismaquant/joint_retained_window_plan",
         ":prismaquant/joint_statistics_replay",
         "@pq_pip//numpy",
@@ -1559,7 +1582,6 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
@@ -1569,6 +1591,7 @@ pq_py_library(
         ":prismaquant/joint_catalog_extension",
         ":prismaquant/joint_head_walk_quanta",
         ":prismaquant/joint_quantum_row",
+        ":prismaquant/joint_replay_spill",
         ":prismaquant/qname_layers",
         ":prismaquant/qnames",
         ":prismaquant/source_read_plan",
@@ -1582,12 +1605,12 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_currency",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
         ":prismaquant/joint_adjoint_slices",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_campaign_ledger",
         ":prismaquant/joint_layer_quanta",
         ":prismaquant/schemas",
@@ -1834,7 +1857,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/measure_quant_cost",
         "@pq_pip//torch",
     ],
 )
@@ -1876,6 +1899,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/measure_quant_cost",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
@@ -1955,6 +1979,7 @@ pq_py_library(
         ":prismaquant/calibration_data",
         ":prismaquant/gpu_guard",
         ":prismaquant/layer_config",
+        ":prismaquant/measure_quant_cost",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -1983,6 +2008,7 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/tools/cb_encode_replica",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/measure_quant_cost",
         "@pq_pip//torch",
     ],
 )
@@ -2436,8 +2462,8 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/routed_experts",
         "@pq_pip//torch",
     ],
@@ -2694,11 +2720,11 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/activation_operators",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/staged_manifest",
+        ":prismaquant/tessera_legal_domain",
     ],
 )
 
@@ -2804,6 +2830,7 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/prismaquant/nvfp4_cb_formats",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/measure_quant_cost",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -2945,6 +2972,7 @@ pq_py_library(
         ":prismaquant/cost_currency",
         ":prismaquant/digests",
         ":prismaquant/incremental_probe",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_catalog_extension",
         ":prismaquant/research_cost_acceptance",
         ":prismaquant/schemas",
@@ -2960,7 +2988,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/native_execution_contract",
         ":prismaquant/native_panel_binding",
     ],
@@ -3298,6 +3326,7 @@ pq_py_library(
         ":prismaquant/cost_streaming",
         ":prismaquant/gpu_guard",
         ":prismaquant/layer_config",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/routed_experts",
@@ -3687,6 +3716,7 @@ pq_py_library(
         ":prismaquant/allocator",
         ":prismaquant/incremental_measure_quant_cost",
         ":prismaquant/kl_measurement",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/validate_assignments_kl",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
@@ -3768,6 +3798,27 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/measure_quant_cost",
+    srcs = [
+        "prismaquant/measure_quant_cost.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/activation_index",
+        ":prismaquant/gguf_formats",
+        ":prismaquant/io_engine",
+        ":prismaquant/io_spans",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/registry",
+        ":prismaquant/probe_inventory",
+        ":prismaquant/routed_experts",
+        ":prismaquant/sensitivity_probe",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tests/test_cb_ldlq_atoms",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tests/test_cb_ldlq_atoms.py",
@@ -3808,6 +3859,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/layer_config",
     ],
 )
@@ -4154,6 +4206,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/calibration_data",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/decision_units",
         ":prismaquant/digests",
         ":prismaquant/gpu_guard",
         ":prismaquant/layer_config",
@@ -4201,6 +4254,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/build_rtn_cache",
         ":prismaquant/calibration_data",
+        ":prismaquant/decision_units",
         ":prismaquant/kl_measurement",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/default",
@@ -4651,7 +4705,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/native_operator_panel",
     ],
 )
@@ -4743,17 +4797,13 @@ pq_py_library(
         "prismaquant/activation_fair_pricing.py",
         "prismaquant/allocator_candidates.py",
         "prismaquant/allocator_solver.py",
-        "prismaquant/decision_units.py",
         "prismaquant/export_native_compressed.py",
         "prismaquant/footprint.py",
         "prismaquant/format_registry.py",
         "prismaquant/joint_aura.py",
-        "prismaquant/joint_aura_rows.py",
-        "prismaquant/joint_replay_spill.py",
         "prismaquant/joint_served_activation.py",
         "prismaquant/lane_eligibility.py",
         "prismaquant/lane_spec.py",
-        "prismaquant/measure_quant_cost.py",
         "prismaquant/measured_runtime_prices.py",
         "prismaquant/perturbed_x_cache.py",
         "prismaquant/priced_cell.py",
@@ -4767,7 +4817,6 @@ pq_py_library(
         "prismaquant/tessera_footprint.py",
         "prismaquant/tessera_formats.py",
         "prismaquant/tessera_lane.py",
-        "prismaquant/tessera_legal_domain.py",
         "prismaquant/tessera_menu.py",
         "prismaquant/tessera_render.py",
         "prismaquant/tessera_route_receipt.py",
@@ -4821,10 +4870,10 @@ pq_py_library(
         ":prismaquant/io_buffers",
         ":prismaquant/io_engine",
         ":prismaquant/io_spans",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_catalog_schema",
         ":prismaquant/joint_projection_backend",
         ":prismaquant/joint_projection_contract",
-        ":prismaquant/joint_replay_metadata",
         ":prismaquant/joint_replay_regime",
         ":prismaquant/kernels/__init__",
         ":prismaquant/kernels/nvfp4_fused",
@@ -4851,7 +4900,6 @@ pq_py_library(
         ":prismaquant/pact_quality_types",
         ":prismaquant/probe_inventory",
         ":prismaquant/qnames",
-        ":prismaquant/quality_prefill_population",
         ":prismaquant/rank_placement",
         ":prismaquant/record_fields",
         ":prismaquant/render_cache_paths",
@@ -4890,7 +4938,6 @@ pq_py_library(
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
         "@pq_pip//transformers",
-        "@pq_pip//xxhash",
     ],
 )
 
@@ -5094,6 +5141,7 @@ pq_py_library(
         ":prismaquant/aura_cost",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/cost_streaming",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_statistics_replay",
         ":prismaquant/memory_management",
         ":prismaquant/model_profiles/__init__",
@@ -5168,6 +5216,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/decision_units",
+    srcs = [
+        "prismaquant/decision_units.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/build_rtn_cache",
+        ":prismaquant/name_projection",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/__init__",
     srcs = [
         "prismaquant/__init__.py",
@@ -5234,6 +5295,7 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/cost_streaming",
         ":prismaquant/gpu_guard",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/production_cache_stripes",
@@ -5352,6 +5414,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/native_execution_contract",
         ":prismaquant/native_panel_binding",
         ":prismaquant/nvfp4_activation_contract",
@@ -5468,11 +5531,11 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
         ":prismaquant/joint_adjoint_slices",
         ":prismaquant/joint_catalog_extension",
         ":prismaquant/joint_replay_regime",
+        ":prismaquant/joint_replay_spill",
         ":prismaquant/stage_a_produced_output",
         ":prismaquant/stage_b_prep_io",
         ":prismaquant/stage_inputs",
@@ -6042,6 +6105,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/build_rtn_cache",
+        ":prismaquant/decision_units",
         ":prismaquant/export_batched_gptq",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
@@ -6291,6 +6355,7 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/prismaquant/nvfp4_cb_formats",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/measure_quant_cost",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -6606,6 +6671,7 @@ pq_py_library(
         ":prismaquant/joint_quantum_handoff",
         ":prismaquant/joint_quantum_row",
         ":prismaquant/joint_replay_regime",
+        ":prismaquant/joint_replay_spill",
         ":prismaquant/joint_stageb_resources",
         ":prismaquant/matmul_arithmetic",
         ":prismaquant/native_results",
@@ -6734,6 +6800,7 @@ pq_py_library(
         ":prismaquant/joint_adjoint_slices",
         ":prismaquant/joint_checkpoint_records",
         ":prismaquant/joint_incoming_plane",
+        ":prismaquant/joint_replay_spill",
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
         ":prismaquant/staged_lease",
@@ -6765,6 +6832,7 @@ pq_py_library(
         ":prismaquant/fla_config_pin",
         ":prismaquant/gpu_guard",
         ":prismaquant/io_spans",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_aura_transition_base",
         ":prismaquant/joint_eval_observation",
         ":prismaquant/joint_price_step",
@@ -6998,6 +7066,7 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/glm_mtp",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/mtp_rung_selection",
         ":prismaquant/schemas",
         ":prismaquant/stage_inputs",
@@ -7030,6 +7099,7 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/io_spans",
         ":prismaquant/joint_aura_retained_budget_transition_cycle",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_catalog_extension",
         ":prismaquant/joint_cost_read_schedule",
         ":prismaquant/joint_head_walk_quanta",
@@ -7225,11 +7295,11 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_currency",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/tessera_allocator",
         ":prismaquant/tessera_full_domain_acquisition",
+        ":prismaquant/tessera_legal_domain",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -7494,8 +7564,8 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/dev_mode",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_eval_observation",
         "@pq_pip//torch",
     ],
@@ -7546,6 +7616,7 @@ pq_py_library(
         ":prismaquant/gpu_guard",
         ":prismaquant/incremental_probe",
         ":prismaquant/incremental_shards",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
         ":prismaquant/model_profiles/registry",
@@ -7582,6 +7653,7 @@ pq_py_library(
         ":prismaquant/aura_provenance",
         ":prismaquant/cost_currency",
         ":prismaquant/cost_streaming",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/kl_fisher",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
@@ -7785,6 +7857,7 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_campaign_ledger",
         ":prismaquant/joint_catalog_extension",
         ":prismaquant/schemas",
@@ -7801,8 +7874,8 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/nvfp4_activation_contract",
         ":prismaquant/record_fields",
     ],
@@ -8252,6 +8325,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/native_execution_binding",
         ":prismaquant/native_panel_kind",
         ":prismaquant/native_row_admission",
@@ -8450,6 +8524,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/emu_forward_kl",
         ":prismaquant/index_entropy",
+        ":prismaquant/measure_quant_cost",
         "@pq_pip//pytest",
         "@pq_pip//torch",
         "@pq_pip//transformers",
@@ -9084,6 +9159,7 @@ pq_py_library(
         ":prismaquant/aura_provenance",
         ":prismaquant/glm_source_derivative",
         ":prismaquant/joint_cost_stage_a",
+        ":prismaquant/joint_replay_spill",
         ":prismaquant/joint_run_progress",
         ":prismaquant/kl_fisher",
         ":prismaquant/model_profiles/__init__",
@@ -9325,6 +9401,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/decision_units",
         ":prismaquant/digests",
         ":prismaquant/layer_config",
         ":prismaquant/model_profiles/__init__",
@@ -9432,6 +9509,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/native_execution_contract",
     ],
 )
@@ -9553,6 +9631,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/gpu_guard",
         ":prismaquant/layer_config",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/render_score",
         ":tools/__init__",
         "@pq_pip//safetensors",
@@ -9667,8 +9746,8 @@ pq_py_library(
     deps = [
         ":experiments/workspace_netdata",
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/io_spans",
+        ":prismaquant/joint_replay_spill",
     ],
 )
 
@@ -9793,6 +9872,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/aura_cost",
         ":prismaquant/calibration_data",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
@@ -10090,6 +10170,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/build_rtn_cache",
         ":prismaquant/kl_measurement",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/memory_management",
         ":prismaquant/model_runtime",
         "@pq_pip//numpy",
@@ -10425,6 +10506,7 @@ pq_py_library(
         ":prismaquant/aura_provenance",
         ":prismaquant/glm_mtp",
         ":prismaquant/glm_mtp_final_hidden",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_statistics_replay",
         ":prismaquant/kl_fisher",
         ":prismaquant/routed_experts",
@@ -10450,6 +10532,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/activation_operators",
         ":prismaquant/digests",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/tessera_allocator",
         "@pq_pip//tessera_quant",
     ],
@@ -10612,6 +10695,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/build_rtn_cache",
         ":prismaquant/calibration_data",
+        ":prismaquant/decision_units",
         ":prismaquant/kl_measurement",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/default",
@@ -10835,6 +10919,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/decision_units",
         ":prismaquant/layer_config",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/default",
@@ -11046,6 +11131,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/build_rtn_cache",
         ":prismaquant/calibration_data",
+        ":prismaquant/decision_units",
         ":prismaquant/kl_measurement",
         ":prismaquant/layer_config",
         ":prismaquant/model_profiles/__init__",
@@ -11282,6 +11368,7 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/prismaquant/nvfp4_cb_formats",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/measure_quant_cost",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -11409,7 +11496,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/decision_units",
         ":prismaquant/digests",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
@@ -11536,9 +11623,11 @@ pq_py_library(
         ":prismaquant/assignment_space",
         ":prismaquant/cost_currency",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/decision_units",
         ":prismaquant/digests",
         ":prismaquant/fixed_head",
         ":prismaquant/glm_mtp_selection",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/layer_config",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/default",
@@ -11687,6 +11776,20 @@ pq_py_library(
         "@pq_pip//numpy",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/tessera_legal_domain",
+    srcs = [
+        "prismaquant/tessera_legal_domain.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/digests",
+        ":prismaquant/quality_prefill_population",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -11937,10 +12040,12 @@ pq_py_library(
         ":prismaquant/cost_currency",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/quality_prefill_population",
         ":prismaquant/stage_inputs",
         ":prismaquant/tessera_acquisition_inputs",
         ":prismaquant/tessera_allocator",
+        ":prismaquant/tessera_legal_domain",
     ],
 )
 
@@ -12075,6 +12180,7 @@ pq_py_library(
         ":prismaquant/aura_cost",
         ":prismaquant/calibration_data",
         ":prismaquant/cost_streaming",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/memory_management",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
@@ -12096,6 +12202,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/decision_units",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -12312,6 +12419,22 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/joint_aura_rows",
+    srcs = [
+        "prismaquant/joint_aura_rows.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/dev_mode",
+        ":prismaquant/digests",
+        ":prismaquant/joint_projection_contract",
+        ":prismaquant/joint_replay_regime",
+        ":prismaquant/matmul_arithmetic",
+        ":prismaquant/streamed_model_identity",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tests/test_streamed_cache_slots",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tests/test_streamed_cache_slots.py",
@@ -12392,6 +12515,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/layer_config",
         ":prismaquant/native_results",
         ":prismaquant/streamed_model_identity",
@@ -12492,6 +12616,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/incremental_probe",
         ":prismaquant/io_engine",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/sensitivity_probe",
         "@pq_pip//numpy",
         "@pq_pip//pytest",
@@ -12686,6 +12811,7 @@ pq_py_library(
         ":prismaquant/cost_streaming",
         ":prismaquant/gpu_guard",
         ":prismaquant/layer_config",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/routed_experts",
@@ -13155,7 +13281,9 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/build_rtn_cache",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/decision_units",
         ":prismaquant/digests",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/native_render_codec",
@@ -13273,6 +13401,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
+        ":prismaquant/joint_aura_rows",
     ],
 )
 
@@ -14016,6 +14145,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/memory_management",
         ":prismaquant/native_execution_contract",
         ":prismaquant/native_operator_panel",
@@ -14268,6 +14398,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/activation_operators",
         ":prismaquant/digests",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/pact_quality_types",
         ":prismaquant/tessera_rate_surface",
     ],
@@ -14578,6 +14709,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/native_execution_contract",
         ":prismaquant/native_moe_panel",
         ":prismaquant/native_panel_binding",
@@ -14619,6 +14751,7 @@ pq_py_library(
         ":prismaquant/tessera_calibration_cache",
         ":prismaquant/tessera_campaign_reseal",
         ":prismaquant/tessera_campaign_scope",
+        ":prismaquant/tessera_legal_domain",
     ],
 )
 
@@ -15507,6 +15640,7 @@ pq_py_library(
         ":prismaquant/joint_campaign_ledger",
         ":prismaquant/joint_cost_quantum",
         ":prismaquant/joint_layer_quanta",
+        ":prismaquant/joint_replay_spill",
         ":prismaquant/joint_stage_b_head",
         ":prismaquant/joint_stageb_resources",
         ":prismaquant/layer_streaming",
@@ -15994,6 +16128,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/glm53_stock_reprice",
         ":prismaquant/gpu_guard",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/stock_anchored_cost",
@@ -16136,7 +16271,7 @@ pq_py_library(
     deps = [
         ":archive/gridbook_lane_2026-09-02/prismaquant/nvfp4_cb_footprint",
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/measure_quant_cost",
     ],
 )
 
@@ -16256,6 +16391,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/emu_forward_kl",
         ":prismaquant/index_entropy",
+        ":prismaquant/measure_quant_cost",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -16496,6 +16632,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/build_rtn_cache",
+        ":prismaquant/decision_units",
         ":prismaquant/memory_management",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
@@ -16538,7 +16675,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/decision_units",
     ],
 )
 
@@ -16765,6 +16902,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/dev_mode",
         ":prismaquant/glm_mtp",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_eval_observation",
         ":prismaquant/visual_linears",
     ],
@@ -16853,6 +16991,7 @@ pq_py_library(
         ":prismaquant/io_spans",
         ":prismaquant/joint_adjoint_checkpoints",
         ":prismaquant/joint_adjoint_slices",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_campaign_ledger",
         ":prismaquant/joint_checkpoint_publication",
         ":prismaquant/joint_dispatch_pilot",
@@ -16864,6 +17003,7 @@ pq_py_library(
         ":prismaquant/joint_quantum_handoff",
         ":prismaquant/joint_quantum_row",
         ":prismaquant/joint_replay_regime",
+        ":prismaquant/joint_replay_spill",
         ":prismaquant/joint_retained_window_plan",
         ":prismaquant/joint_run_progress",
         ":prismaquant/joint_stage_b_head",
@@ -17222,8 +17362,8 @@ pq_py_library(
     deps = [
         ":experiments/workspace_netdata",
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/io_spans",
+        ":prismaquant/joint_replay_spill",
     ],
 )
 
@@ -17332,6 +17472,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/aura_cost",
         ":prismaquant/cost_streaming",
+        ":prismaquant/joint_aura_rows",
         ":prismaquant/kl_fisher",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
@@ -17357,6 +17498,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/kl_fisher",
         ":prismaquant/layer_config",
+        ":prismaquant/measure_quant_cost",
         ":prismaquant/model_runtime",
         ":prismaquant/source_format_contracts",
         "@pq_pip//torch",
@@ -17426,6 +17568,7 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/tools/extract_raw_cost_table",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/measure_quant_cost",
         ":tools/__init__",
         "@pq_pip//pytest",
         "@pq_pip//torch",

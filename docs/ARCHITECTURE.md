@@ -2331,8 +2331,9 @@ existing census-derived memory, GPU demand, class placement and container gates.
 Campaign bounded-environment admission and malformed-option refusals remain active.
 
 Re-stamped 2026-10-15: `joint_aura_rows` owns scalar row publication and
-validation, immutable probe-identity custody, coordinate binding and sequence
-attribution reconstruction. `joint_projection_contract` owns the packaged
+validation, immutable probe-identity custody and sequence attribution
+reconstruction. `rung_allowability.joint_row_binds_cell` binds a row to its cell.
+`joint_projection_contract` owns the packaged
 qualification and serialized backend identity. Numerical execution remains in
 `joint_aura` and `joint_projection_backend`; campaign table coverage validates
 ordinary, measured, malformed and rekeyed rows without importing tensor or
@@ -7189,7 +7190,7 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
     (`guard_reclaim_*`).
 - **Pinned buffers charged what they hold.** torch's pinned allocator rounds
   a request up to a power of two. A buffer asks one grid block over its size,
-  to align its start (`_aligned_buffer`, `joint_replay_spill.py:719`), so the
+  to align its start (`activation_cache_io._aligned_buffer`), so the
   old 64 MiB read buffer held 128 MiB and each 256 MiB arena 512 MiB, while
   the guard was charged the request: half of what was held. The read buffers
   and arenas are now one grid block under `READ_BYTES` and `ARENA_BYTES`, so
@@ -10494,7 +10495,7 @@ its roster position for it.
 
 An added candidate's recipe is not written by hand. `added_format_recipe`
 derives it from the pinned Tessera contract (`runtime_contract.json`, read
-through `tessera_legal_domain.packaged_contract_payload`): the one `formats[]`
+through `tessera_runtime_contract.packaged_contract_payload`): the one `formats[]`
 row for the family, its `attested_wire` template with the rung's `q256`
 substituted and the row's `grid`. It refuses a family whose attested entries
 disagree on any field other than `q256`, a rung outside
@@ -32553,9 +32554,10 @@ EXPORT/VLLM` constants). The contract, pinned by
   (`unmapped_in_universe`, `ambiguous`, `no_universe_supplied`,
   `malformed_profile_result`, `profile_accessor_failed`,
   `unknown_namespace`, `unsupported_pair`, `uncovered_unit`),
-  source/target namespace, and what was tried. Unlike
-  `decision_units.fused_group_key`, nothing swallows a profile failure
-  into an identity fallback. The profile's DECLARED drops (visual/MTP/
+  source/target namespace, and what was tried. Unlike the co-located
+  best-effort helper `fused_group_key`, `NameProjection` never swallows a
+  profile failure into an identity fallback. The profile's DECLARED drops
+  (visual/MTP/
   scale keys) are data instead: `project()` returns a `ProjectedName`
   whose `outcome == declared_out_of_graph`, so read-traffic can classify
   `excluded_non_text_graph` by branching on a field.

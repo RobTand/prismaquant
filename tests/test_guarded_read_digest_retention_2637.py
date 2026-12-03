@@ -62,10 +62,11 @@ MANIFEST_SOURCE_BLOBS = {
 # hooks in _activation_qdq / PerturbedActivationCache; the five retained
 # raw-hashlib scopes and read/write/seed contracts are unchanged.
 # In #5757 the serializer and verified reader feed the same bytes to IncrementalSha256.
-CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('0c018c21f123564b1ef2afd0d8f94486a7d291a4',
-                                            'a8f3fd2dff523dd88de4b2faeba8176f4dfb840f451ff177dde8ef4f3b16ef9a'),
- 'prismaquant/perturbed_x_cache.py': ('ea51db53e203702dbab6442da9be256e316efbeb',
-                                      '00c19390de54638632b17f280ab09ec54092aefa61b23ec930bb746a3c58c625'),
+# In #5761 only the aligned buffer changes owner. The guarded digest functions match the base.
+CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('6a3372f27ad5113d0aa03891bea609ccdf964a72',
+                                            '3eedab034bd837bc1c8ef66393f3a741c0ffc1cb7be73f6b83027adfdc4ed536'),
+ 'prismaquant/perturbed_x_cache.py': ('4c44eb2eea84580a03688475c2bcd35892ccca66',
+                                      '9052b063e5feafe65ecb9db2c5b0054ae9d901b19e4047b5a979f2341a8a4020'),
  'prismaquant/digests.py': ('5741954a507145c068e888879fa6a9972e0a1f0b',
                             'f3fb08e46eb1f003438ec35bcc920f970723a4bcbf0f89314146575448096e3e'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',

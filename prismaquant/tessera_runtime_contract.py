@@ -135,6 +135,7 @@ __all__ = [
     "ACTIVATION_QUANTIZER_SCHEMA_V3",
     "contract_answer",
     "packaged_activation_quantizers",
+    "packaged_contract_payload",
     "packaged_routed_unit_capability",
     "require_activation_quantizer_attested",
     "describe_dev_pin",
@@ -1078,6 +1079,19 @@ def contract_path():
     from importlib import resources
 
     return resources.files("tessera").joinpath("serving", "runtime_contract.json")
+
+
+def packaged_contract_payload() -> dict:
+    """The installed Tessera's ``runtime_contract.json``, parsed.
+
+    Read through ``tessera_runtime_contract.contract_path`` -- the one resolver
+    both producer readers share -- so these bytes are the bytes every other
+    gate on this side reads.
+    """
+    from importlib.resources import as_file
+
+    with as_file(contract_path()) as path:
+        return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _require(block: Mapping[str, Any], key: str, where: str) -> Any:

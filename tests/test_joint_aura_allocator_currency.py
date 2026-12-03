@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from prismaquant import joint_aura_rows
+from prismaquant import joint_aura_rows, rung_allowability
 from prismaquant import priced_cell
 from prismaquant import allocator_candidates as ac
 from prismaquant.activation_fair_pricing import (
@@ -111,7 +111,7 @@ def test_a_joint_row_is_only_its_own_cell(measured_payload):
     with a row that is otherwise valid.
     """
     name, row = _first(measured_payload)
-    assert joint_aura_rows.joint_row_binds_cell(row, name, "FP8_E4M3", where="test") is True
+    assert rung_allowability.joint_row_binds_cell(row, name, "FP8_E4M3", where="test") is True
 
     other = next(unit for unit in sorted(measured_payload["costs"])
                  if unit != name)
@@ -119,9 +119,9 @@ def test_a_joint_row_is_only_its_own_cell(measured_payload):
     # a caller that turns it into a refusal must not also swallow the
     # malformed-evidence failures `validate_joint_aura_entry` reports.
     with pytest.raises(joint_aura_rows.JointCellCoordinateError, match="produced for"):
-        joint_aura_rows.joint_row_binds_cell(row, other, "FP8_E4M3", where="test")
+        rung_allowability.joint_row_binds_cell(row, other, "FP8_E4M3", where="test")
     with pytest.raises(joint_aura_rows.JointCellCoordinateError, match="produced for"):
-        joint_aura_rows.joint_row_binds_cell(row, name, "NVFP4A16", where="test")
+        rung_allowability.joint_row_binds_cell(row, name, "NVFP4A16", where="test")
     # Callers that catch ValueError around this predicate still see the mismatch.
     assert issubclass(joint_aura_rows.JointCellCoordinateError, ValueError)
 
@@ -129,7 +129,7 @@ def test_a_joint_row_is_only_its_own_cell(measured_payload):
 def test_a_row_that_is_not_joint_is_not_this_predicate(measured_payload):
     """Callers ask about every row they hold, so a plain row answers False."""
     name, _ = _first(measured_payload)
-    assert joint_aura_rows.joint_row_binds_cell(
+    assert rung_allowability.joint_row_binds_cell(
         {"predicted_dloss": 0.1}, name, "FP8_E4M3", where="test") is False
 
 

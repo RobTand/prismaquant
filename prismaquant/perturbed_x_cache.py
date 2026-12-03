@@ -43,7 +43,7 @@ from prismaquant.nvfp4_activation_contract import (
 from .io_buffers import MemoryViewReader
 from .activation_cache_io import (
     SerializedEntryDigest, _acquire_bulk_window, _acquire_open_bulk_window,
-    _advise_activation_descriptor, _enter_and_open_window, _preflight_pickle_opcodes,
+    _advise_activation_descriptor, _aligned_buffer, _enter_and_open_window, _preflight_pickle_opcodes,
     _preflight_torch_pickle_storage, _preflight_torch_zip_directory, _record_served_bytes,
     _verified_payload_storage, bounded_cpu_float32_isfinite, load_verified_activation_cache_entry,
     release_activation_cache_file_pages, torch_archive_storage_bytes, write_activation_cache_entry,
@@ -494,8 +494,6 @@ class ExactCotangentScratch:
         it. The bytes of a read are the same whichever buffer takes them.
         """
         import mmap
-
-        from .joint_replay_spill import _aligned_buffer
 
         _offset, size, shape, dtype = self._slots[key]
         block = mmap.PAGESIZE if self._direct is None else max(

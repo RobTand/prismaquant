@@ -3203,7 +3203,7 @@ def _expert_col_weights(
 ) -> torch.Tensor | None:
     """Slice a packed-expert imatrix entry for expert ``index``.
 
-    **Delegates** to ``measure_quant_cost._item_col_weights`` rather than
+    **Delegates** to ``routed_experts._item_col_weights`` rather than
     re-deriving the rule: a ``(E, in)`` stack is indexed per expert, anything
     else is a single pooled vector shared by every expert. One definition, two
     readers — if the cost stage and the cache ever sliced the same pickle
@@ -3212,7 +3212,7 @@ def _expert_col_weights(
     """
     if stack_cw is None:
         return None
-    from prismaquant.measure_quant_cost import _item_col_weights
+    from prismaquant.routed_experts import _item_col_weights
 
     return _item_col_weights(stack_cw, index, n_experts)
 
@@ -6404,8 +6404,6 @@ def fill_production_weight_cache(
 
     if needs_static_activation_max:
         # Group by fused sibling key for max-across-siblings unification.
-        from prismaquant.decision_units import fused_group_key
-
         per_qname_max_abs: dict[str, float] = {}
         for qname, _ in qname_to_module.items():
             # 1. Sidecar (resume) wins — these are the pre-computed values
@@ -6437,7 +6435,7 @@ def fill_production_weight_cache(
         groups: dict[str, list[str]] = {}
         for qname in per_qname_max_abs:
             gk = (
-                fused_group_key(model_profile, qname)
+                name_projection.fused_group_key(model_profile, qname)
                 if model_profile is not None else qname
             )
             groups.setdefault(gk, []).append(qname)
