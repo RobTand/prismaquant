@@ -25242,16 +25242,12 @@ default-on allocator legality invariant, not a cost-model preference and not an 
 toggle: for every unit with an exact shape and a source census, the integer comparison is
 `candidate_payload_bytes <= source_payload_bytes` (equality is legal). The source kind resolves
 through `SOURCE_PASSTHROUGH_CONTRACTS` to the registered format that owns a scaled physical
-layout; ordinary FP16/FP32/etc. tensors retain their safetensors dtype and resolve through
-`footprint.py`'s existing dtype-width authority. An explicit unknown, unreadable, or heterogeneous
-owner is rejected rather than assigned a guessed scalar bpp (`source_footprint_owner_for_kind`,
-`allocator_candidates.py`). Candidate and source bytes share `footprint.py`'s exact tensor
-payload helpers, so registered formats use `memory_bytes_for_shape`, plain dtypes use their
-serialized element width, and CB formats use their versioned serialization context, including
-row scales/layout rather than the nominal `FormatSpec` approximation. The
-per-unit comparison deliberately excludes shared/deduplicated sidecars, which remain charged
-once by whole-assignment accounting. `_source_bpp_applicability`
-(`allocator_candidates.py:393-470`) performs the exact-byte test before the candidate reaches
+layout. Plain tensors keep their safetensors dtype. The allocator and footprint accounting
+share the serialized element widths in `source_dtype_payload.py:7`.
+The allocator rejects a source when `source_footprint_owner_for_kind` returns no owner (`source_format_contracts.py:254`).
+Registered formats supply their own payload calculation (`footprint.py:92-96`).
+Whole-assignment accounting charges shared sidecars once. `_source_bpp_applicability`
+(`allocator_candidates.py:148-239`) performs the exact-byte test before the candidate reaches
 the DP; a legacy/offline call with no source census is explicitly `not_evaluated`, while a
 present but unknown source kind aborts candidate construction before a unit can disappear.
 
@@ -26004,13 +26000,14 @@ The identity is `artifact_bytes = floor + Σ_reencoded memory_bytes_for_shape`, 
 per-param rate breaks on a mixed source — a DSv4-Flash checkpoint (I8-nibble MXFP4 experts +
 E8M0 scales, F8 attention, BF16 floor) charged at the FP8_SOURCE 1 B/param layout removed more
 bytes than the checkpoint holds and drove the floor to −113 GB, letting an artifact more than
-twice the budget "fit". `source_tensor_bytes_manifest` (`footprint.py:229-329`) now sums each
+twice the budget "fit". `source_tensor_bytes_manifest` (`footprint.py:318`) now sums each
 re-encoded Linear's **actual safetensors header byte span** (weight + scale siblings), resolving
 per-expert-on-disk names to the packed live names the allocator uses via the profile's
 `packed_expert_parent_for_projection` — the same bridge layer-streaming uses — and keeping
 tensors the live-name map declines rather than dropping them (`0a9dc00`). Three failure modes
 are **hard errors raised before any selection number is consumed**
-(`resolve_reencoded_source_bytes :331-423`, `check_floor_non_negative :462-495`): a re-encoded
+in `resolve_reencoded_source_bytes` (`footprint.py:653`) and `check_floor_non_negative`
+(`footprint.py:784`): a re-encoded
 name the manifest cannot resolve (its source bytes stay in the floor while its quantized bytes
 are still added — on a packed-MoE model that is the whole expert mass, after which every rung
 reads "below the floor"), two names resolving to the same source span (bytes removed twice, so
@@ -26149,7 +26146,7 @@ building super-item menus by iterating `FormatSpec` objects
 (`:2701`); `promote_serving_units`' `format_rank` lookup, which does not crash
 today only because aggregation guarantees a TCQ unit is a lone ungrouped
 Linear (`allocator_solver.py:340-342`); the byte-budget path's own registry
-lookup (`footprint.py:1183`); `build_candidates` being called with neither
+lookup (`footprint.py:1047`); `build_candidates` being called with neither
 `cost_mode=` nor `trellis_provenance=`, so the currency gate compares against
 `os.environ.get("COST_MODE","aura")` — a variable `run-pipeline.sh` sets with
 `:=` and never exports — and the manifest identity and anchor contract are
@@ -29638,7 +29635,7 @@ silently corrupts.
 | A fixed quantized output head is independent, measured, and served by the selected native scheme | `allocator --lm-head-format` refuses tied heads, missing probe/cost rows, and unavailable candidates; `fixed_head.remaining_profile_pins` lifts only head aliases; allocator metadata controls export pinning; production rung `FP8_E4M3` | treating the fixed head as a body-DP item corrupts bpp/Δloss accounting; retaining its profile pin silently ships BF16 bytes; treating it as an embedding routes the wrong operation; a CB head has no `ParallelLMHead` method and fails load |
 | Final serving promotion is a no-op | `validate_final_serving_promotion_noop` `allocator.py:1025-1042`, called `:2669` | a late promotion means the DP priced an assignment that is not the one shipped |
 | Passthrough integrity (BF16/FP8_SOURCE only if the source already is) | `allocator_candidates.py:24-27`, `:112-120`; export judges it against the *same* `_scan_source_dtype_manifest` vocabulary (§6.3) | synthesising BF16 from a dequantised FP8 source burns 8 bpp for nothing |
-| A candidate's exact per-unit payload never exceeds its known source-format payload | scaled owners derive from `SOURCE_PASSTHROUGH_CONTRACTS`, plain owners from their safetensors dtype; exact integer-byte gate `_source_bpp_applicability`; common byte authority in `footprint.py`; complete eliminations persisted under `format_applicability.json:source_bpp_legality` | without the gate, a quality-favoured rung can spend more bytes than the representation it replaces while still appearing in a compression frontier; an unknown source owner could hide the same error behind a guessed bpp |
+| A candidate's exact per-unit payload never exceeds its known source-format payload | `_source_bpp_applicability` compares integer byte counts. Scaled owners come from `SOURCE_PASSTHROUGH_CONTRACTS` and use producer payload calculations (`footprint.py:92-96`). Plain tensors use their safetensors dtype width (`source_dtype_payload.py:7`). The allocator records every elimination under `format_applicability.json:source_bpp_legality`. | without the gate, a quality-favoured rung can spend more bytes than the representation it replaces while still appearing in a compression frontier; an unknown source owner could hide the same error behind a guessed bpp |
 | Every format in the assignment must have an emit path | `_coerce_runtime_legal_assignment` checks `EXPORTABLE_FORMATS`; the serving profile's `export_lane.codec_formats_from` bounds the allocator's menu by that same constant (`serving_profiles.py:252-330`) | a format with no `config_groups` scheme used to be silently rewritten to BF16 at 16 bpp, blowing the selected byte budget (#27) |
 | Registry ↔ served metadata agree on bits/group | **not enforced** — `format_registry.FormatSpec` and `export_native_compressed.FORMAT_SCHEME` are independent sources of truth with no reconciling test | a divergence mis-prices bpp or mis-declares the served scheme; §12 D17 |
 
