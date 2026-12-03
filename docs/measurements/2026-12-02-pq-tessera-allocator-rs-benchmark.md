@@ -16,7 +16,7 @@ The engine helps on a large menu and is neutral or worse on a small one. The spe
 | 1500 candidates | 1.2× to 1.8×. |
 
 The range comes from two observations of each job pair. Every call (four calls, two observations) is inside it.
-The host was loaded, so read each range as noise around a modest effect. Same-code Python differed by up to 1.3× between jobs.
+The host was loaded, so read each range as noise around a modest effect. Same-code Python differed by up to 1.8× between jobs (24-candidate frontier).
 
 ## Host telemetry
 
