@@ -42,7 +42,6 @@ import torch.nn.functional as F
 
 from . import io_spans
 from . import routed_experts
-from .routed_experts import _item_col_weights as _item_col_weights
 from . import format_registry as fr
 from prismaquant.probe_inventory import (
     packed_expert_parent_for_projection as _packed_expert_parent_for_projection,

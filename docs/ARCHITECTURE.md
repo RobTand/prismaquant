@@ -32554,9 +32554,10 @@ EXPORT/VLLM` constants). The contract, pinned by
   (`unmapped_in_universe`, `ambiguous`, `no_universe_supplied`,
   `malformed_profile_result`, `profile_accessor_failed`,
   `unknown_namespace`, `unsupported_pair`, `uncovered_unit`),
-  source/target namespace, and what was tried. Unlike
-  `name_projection.fused_group_key`, nothing swallows a profile failure
-  into an identity fallback. The profile's DECLARED drops (visual/MTP/
+  source/target namespace, and what was tried. Unlike the co-located
+  best-effort helper `fused_group_key`, `NameProjection` never swallows a
+  profile failure into an identity fallback. The profile's DECLARED drops
+  (visual/MTP/
   scale keys) are data instead: `project()` returns a `ProjectedName`
   whose `outcome == declared_out_of_graph`, so read-traffic can classify
   `excluded_non_text_graph` by branching on a field.
