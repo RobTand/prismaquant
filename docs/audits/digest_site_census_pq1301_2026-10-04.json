@@ -39112,8 +39112,8 @@
      "refusal_behavior": "Preserve stdlib key, cycle, fallback, and nonfinite behavior for the exact options. Keep caller catches and Unicode encoding unchanged."
     },
     "owner": {
-     "route": null,
-     "gap": "No public named owner reproduces these exact JSON options and result interface.",
+     "route": "prismaquant.digests.DIRECT_ASCII_INDENT2_STRICT.text",
+     "gap": null,
      "exact_options": {
       "skipkeys": false,
       "ensure_ascii": true,
@@ -39131,9 +39131,9 @@
     },
     "contract_kind": "json-publication",
     "ratcheted": true,
-    "disposition": "add-exact-owner-recipe",
+    "disposition": "migrate-exact-route",
     "eligible": true,
-    "disposition_reason": "Add only this proven recipe gap. Do not substitute a nearby profile or change consumer policy.",
+    "disposition_reason": "PQ #5353 routes receipt text. The caller appends LF and publishes the UTF-8 bytes.",
     "retention_evidence": null,
     "epic_key": "k2",
     "epic": "prismaquant#2541",
@@ -137823,7 +137823,7 @@
     "source_evidence": {
      "stage-a": {
       "definitions": {"prismaquant/stage_a_chain_seed.py": ["tensor_payload_sha256"]},
-      "ast_sha256": "c66e01577e29c08e32776230774d7af61081d0b62756dbac08a8a3bcdd6144f8"
+      "ast_sha256": "d98d6780cd956f3f82ca4c4fcd3cb4c4c94de7f86d205b06918254b236b50312"
      },
      "codebook": {
       "definitions": {"prismaquant/production_weight_cache.py": ["_cb_cache_tensor_identity", "_TENSOR_DIGEST_CHUNK_BYTES"]},
@@ -137835,7 +137835,7 @@
      },
      "export": {
       "definitions": {"prismaquant/tessera_export_lane.py": ["hessian_capture_sha256", "HESSIAN_CAPTURE_SHA256_SCHEMA", "PRICED_HESSIAN_IDENTITY_FIELDS", "CAPTURE_CONTEXT_FIELDS", "_capture_context_fields", "_tessera_capture_context", "_require_capture_context_roster", "_is_hessian_reference", "_tessera_capture_seal", "_crosscheck_capture_seal"]},
-      "ast_sha256": "66e725e3e2380eb42c27b4e6a7f26b5b43aa0478abef44904e5c3125e102e31c"
+      "ast_sha256": "f486f5945e56ec2c37c01839eb17685ab9fc728f70f773659eb2018013cf76ff"
      },
      "token": {
       "definitions": {"prismaquant/tessera_hessian.py": ["token_ids_sha256"]},
@@ -137860,6 +137860,7 @@
     "calls": [
      {
       "historical_id": "hashlib:prismaquant/stage_a_chain_seed.py::tensor_payload_sha256@421:13",
+      "byte_state_route": "prismaquant.digests.IncrementalSha256",
       "caller": "stage-a",
       "owner": "tensor-comparison",
       "disposition": "retain",
@@ -137899,6 +137900,7 @@
      },
      {
       "historical_id": "hashlib:prismaquant/tessera_export_lane.py::hessian_capture_sha256@1605:13",
+      "byte_state_route": "prismaquant.digests.IncrementalSha256",
       "caller": "export",
       "owner": "host-bytes",
       "disposition": "retain",
@@ -137916,6 +137918,7 @@
      },
      {
       "historical_id": "hashlib:prismaquant/tessera_export_lane.py::hessian_capture_sha256@1611:15",
+      "byte_state_route": "prismaquant.digests.IncrementalSha256",
       "caller": "export",
       "owner": "host-bytes",
       "disposition": "retain",
@@ -137969,10 +137972,10 @@
    "mutable_modules": 203,
    "eligible_cohorts": 643,
    "calls_by_disposition": {
-    "migrate-exact-route": 274,
+    "migrate-exact-route": 275,
     "retain": 34,
     "owner-implementation": 16,
-    "add-exact-owner-recipe": 96
+    "add-exact-owner-recipe": 95
    },
    "modules_by_epic": {
     "k2": 124,
@@ -137981,6 +137984,56 @@
    }
   }
  },
+  "reconciliation_2627": {
+    "retained_calls": {
+      "hashlib:tools/serve_fingerprint.py::_file_identity@1473:13": "Read in 1 MiB blocks and return the byte count and digest from one pass.",
+      "hashlib:tools/serve_fingerprint.py::_decode_record_sha256@1500:19": "Check the decoded digest width against SHA-256 metadata."
+    },
+    "deferred_calls": [
+      "hashlib:tools/serve_fingerprint.py::_canonical_sha256@767:11",
+      "hashlib:tools/serve_fingerprint.py::artifact_binding@1720:37",
+      "hashlib:tools/serve_fingerprint.py::fingerprint@2317:11",
+      "hashlib:tools/serve_fingerprint.py::host_identity@876:12",
+      "hashlib:tools/serve_fingerprint.py::models_endpoint_binding_from_bytes@2003:27"
+    ],
+    "reason": "Gold producer identities bind the exact tool bytes. Defer the routes so the existing PPL and full-KL source bindings keep their original digest."
+  },
+  "reconciliation_2628": {
+    "layout": "The tracked digest owner travels in git archive runtime snapshots. The tool loads it by source path with no package import.",
+    "verification": "tests/test_stdlib_tools_no_package_1605.py::test_snapshot_closure_refuses_missing_digest_owner",
+    "completed_calls": {
+      "hashlib:tools/prismaquant_runtime_snapshot.py::_closure_sha256@167:11": "prismaquant.digests.bytes_sha256hex"
+    },
+    "retained_calls": {
+      "hashlib:tools/prismaquant_runtime_snapshot.py::_file_sha256@98:13": "Read in 8 MiB blocks and wrap read errors in SnapshotError with their cause."
+    }
+  },
+  "reconciliation_2663_live": {
+    "completed_calls": {
+      "hashlib:prismaquant/tessera_campaign.py::_keystream@4267:17": "prismaquant.digests.bytes_sha256digest in prismaquant/tessera_campaign_table.py",
+      "hashlib:tools/band_serial_handoff_live_pair.py::prepare@152:15": "prismaquant.digests.bytes_sha256digest",
+      "sorted-json:prismaquant/dev_mode.py::_shown@130:18": "Existing prismaquant.digests.diagnostic_json_bytes route from #1804"
+    },
+    "deferred_calls": {
+      "hashlib:prismaquant/kl_fisher.py::fisher_probe_scalar@166:42": "The package import increases the source reach of existing Bazel tests."
+    },
+    "archived_calls": {
+      "hashlib:prismaquant/proposal_validation.py::_bootstrap_differences@502:21": "archive/proposal_validation_2026-10-14",
+      "hashlib:prismaquant/proposal_validation.py::_bootstrap_differences@508:25": "archive/proposal_validation_2026-10-14",
+      "hashlib:prismaquant/sample_parallel_probe_contract.py::activation_priority_key@90:13": "archive/sample_parallel_probe_2026-10-15"
+    }
+  },
+  "reconciliation_2646_live": {
+    "route": "prismaquant.digests.bytes_sha256hex",
+    "completed_calls": [
+      "hashlib:tools/inspect_t4_binding.py::main@12:211"
+    ],
+    "deferred_calls": [
+      "hashlib:tools/build_diverse_calibration.py::_json_digest@137:11",
+      "hashlib:tools/build_diverse_calibration.py::_sha256_text@132:11"
+    ],
+    "reference": "1b9cfab01 records the original digest outcomes. The T4 test replays the journal lookup. The calibration routes would add digest reach to existing calibration tests."
+  },
   "reconciliation_2635": {
     "schema": "prismaquant.digest_reconciliation_2635.v1",
     "inspected_commit": "05b62b4742793a2188abd4ed041fc4d46fd6c2c0",
@@ -138210,7 +138263,7 @@
     "scope": "This record covers the allocator calls from refresh_2540. The independent #2544 audit remains open.",
     "source_blobs": {
       "prismaquant/allocator.py": {"git_blob":"6522b839f001e2f8cea715d22e056189355b7c18","sha256":"72ac97d43f4f70dd61bef7ca2bd3a58279454903111782cdf902a245731d2ae9"},
-      "prismaquant/digests.py": {"git_blob":"1605597e60e82ba7534e8d85ee689e68c6e898df","sha256":"0e75e660ecff36efa5c27426dbe65823ad566b1ee12758cf44a49e317bfd92a7"}
+      "prismaquant/digests.py": {"git_blob":"5741954a507145c068e888879fa6a9972e0a1f0b","sha256":"f3fb08e46eb1f003438ec35bcc920f970723a4bcbf0f89314146575448096e3e"}
     },
     "location_format": "Each location gives the line and zero-based byte column in prismaquant/allocator.py.",
     "fixture": "tests/test_package_json_publication_3879_allocator.py::_DIGESTS",

@@ -82,6 +82,18 @@ def test_sha256_binary():
     assert digests.bytes_sha256digest(payload) == hashlib.sha256(payload).digest()
 
 
+def test_provisioning_tree_sha256_keeps_path_order_and_content_hash_framing():
+    records = [("雪/z", b"abc"), ("a", b"")]
+    transcript = (
+        b"\xe9\x9b\xaa/z\0ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
+        b"a\0e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+    )
+    assert digests.provisioning_tree_sha256(iter(records)) == hashlib.sha256(transcript).hexdigest()
+    assert digests.provisioning_tree_sha256([]) == hashlib.sha256(b"").hexdigest()
+    with pytest.raises(UnicodeEncodeError):
+        digests.provisioning_tree_sha256([("\ud800", b"abc")])
+
+
 def test_sha256_write_interleaved():
     sink = io.BytesIO()
     block = bytearray(b"\xff" * 32)
