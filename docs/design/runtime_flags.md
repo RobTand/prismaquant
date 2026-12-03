@@ -370,6 +370,7 @@ the corresponding CLI flag is absent.
 | `PREFETCH_MIN_AVAILABLE_GB` | `auto` | `incremental_probe.py:2963`, `streaming_model.py:301` |
 | `PREFETCH_LOOKAHEAD` | `auto` | `incremental_probe.py:2954` |
 | `ACTIVATION_ROWS_LIMIT` | `256` | `incremental_probe.py:2979` |
+| `PQ_ALLOCATOR_CORE_ENGINE`, `PQ_ALLOCATOR_CORE_RS_LIB`, `PQ_ALLOCATOR_CORE_RS_SHA256` | `auto`, unset (Python DP) | `allocator_core_rs.py`: engine mode, cdylib path and the pin of its bytes for the `solve_allocation` DP kernel |
 | `PRISMAQUANT_MEASURED_PRICES_RS`, `PRISMAQUANT_MEASURED_PRICES_RS_SHA256` | unset (Python loop) | `measured_prices_rs.py`: binary path and the pin of its bytes for the `bootstrap_sum` kernel |
 | `TMPDIR` | — | `sensitivity_probe.py:89`, `validate_assignments_kl.py:963` |
 | `VLLM_URL` | `http://localhost:8000` | `validate_quantized_model.py:507` |
