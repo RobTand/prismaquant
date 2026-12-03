@@ -477,15 +477,24 @@ def test_only_a_refusal_runs_the_reference_and_a_good_reply_is_used(monkeypatch,
     assert rates._greedy_allocate(*_GREEDY) == {"a": 1, "b": 2}
 
 
-@pytest.mark.parametrize("kind", ["empty", "blank", "relative", "missing", "symlink", "directory", "fifo", "plain",
-                                  "empty-pin", "short-pin", "upper-pin", "wrong-pin"])
+@pytest.mark.parametrize("kind", ["empty", "blank", "relative", "missing", "symlink", "directory", "fifo", "plain", "parent-symlink",
+                                  "dotdot", "other-exec", "empty-pin", "short-pin", "upper-pin", "wrong-pin"])
 def test_a_broken_engine_setting_fails_before_any_input_is_judged(monkeypatch, tmp_path, engine, kind):
     (tmp_path / "link").symlink_to(engine)
     os.mkfifo(tmp_path / "fifo")
     (tmp_path / "plain").write_text("x")
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "engine").write_bytes(engine.read_bytes())
+    (tmp_path / "real" / "engine").chmod(0o755)
+    (tmp_path / "alias").symlink_to(tmp_path / "real")
     paths = {"empty": "", "blank": "  ", "relative": "engine", "missing": str(tmp_path / "none"), "symlink": str(tmp_path / "link"),
-             "directory": str(tmp_path), "fifo": str(tmp_path / "fifo"), "plain": str(tmp_path / "plain")}
+             "directory": str(tmp_path), "fifo": str(tmp_path / "fifo"), "plain": str(tmp_path / "plain"),
+             "parent-symlink": str(tmp_path / "alias" / "engine"), "dotdot": f"{tmp_path}/real/../real/engine"}
     pins = {"empty-pin": "", "short-pin": "abc", "upper-pin": "A" * 64, "wrong-pin": "0" * 64}
+    if kind == "other-exec":  # an execute bit that belongs to someone else is no permission for this process
+        if os.geteuid() == 0:
+            pytest.skip("root may execute any file with an execute bit")
+        engine.chmod(0o601)
     monkeypatch.setenv("PQ_RATE_SURFACE_RS", paths.get(kind, str(engine)))
     if kind in pins:
         monkeypatch.setenv("PQ_RATE_SURFACE_RS_SHA256", pins[kind])
@@ -494,6 +503,34 @@ def test_a_broken_engine_setting_fails_before_any_input_is_judged(monkeypatch, t
         rates._greedy_allocate({"a": {1: 2, 2: 1}}, {"a": {1: 1, 2: 2}}, 2)  # integer scores: the engine would never take them
     with pytest.raises(RuntimeError, match="PQ_RATE_SURFACE_RS"):
         rates.stack_transfer_regret_gate({}, unit_bytes={}, byte_budget=1)  # would otherwise raise TesseraFormatError
+
+
+@pytest.mark.parametrize("pin", ["", "abc", "0" * 64, hashlib.sha256(b"x").hexdigest()])
+def test_a_pin_without_an_engine_path_fails_instead_of_being_ignored(monkeypatch, pin):
+    monkeypatch.delenv("PQ_RATE_SURFACE_RS", raising=False)
+    monkeypatch.setenv("PQ_RATE_SURFACE_RS_SHA256", pin)
+    with pytest.raises(RuntimeError, match="PQ_RATE_SURFACE_RS_SHA256"):
+        rates._greedy_allocate(*_GREEDY)
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_the_executed_bytes_are_the_verified_bytes_even_if_the_file_changes_afterwards(monkeypatch, engine, pinned):
+    original = engine.read_bytes()
+    if pinned:
+        monkeypatch.setenv("PQ_RATE_SURFACE_RS_SHA256", hashlib.sha256(original).hexdigest())
+    seen = []
+
+    def run(argv, **kwargs):
+        engine.write_bytes(b"#!/bin/sh\necho changed after verification\n")
+        with open(argv[0], "rb") as executed:
+            seen.append(executed.read())
+        with pytest.raises(OSError):  # the sealed copy cannot be written either
+            os.write(os.open(argv[0], os.O_RDWR), b"x")
+        return subprocess.CompletedProcess(argv, 0, b'{"chosen": [0, 1]}', b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert rates._greedy_allocate(*_GREEDY) == {"a": 1, "b": 2}
+    assert seen == [original]
 
 
 @pytest.mark.parametrize("engine", ["", pytest.param(RS, marks=needs_rs)])

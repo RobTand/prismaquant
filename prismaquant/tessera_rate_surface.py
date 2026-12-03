@@ -65,6 +65,7 @@ reported as a measurement.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import math
 import os
@@ -126,55 +127,107 @@ PROVENANCE_INTERPOLATED = "interpolated"
 # the Python reference runs, so it owns every exception. Every other outcome is loud: another
 # exit status, an unreadable reply or a reply that does not fit the request raises RuntimeError.
 
-_RS_VERIFIED: set = set()
+def _rs_open(path: str) -> int:
+    """Open ``path`` without following a link in any component, relative to directory descriptors."""
+    if os.path.normpath(path) != path:
+        raise RuntimeError("PQ_RATE_SURFACE_RS must be a normalized absolute path")
+    *directories, name = path.strip("/").split("/")
+    walk = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in directories:
+            walk, parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=walk), walk
+            os.close(parent)
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=walk)
+    except OSError as exc:
+        raise RuntimeError(f"PQ_RATE_SURFACE_RS cannot be opened without following links: {exc}") from exc
+    finally:
+        os.close(walk)
+
+
+def _rs_may_execute(info: os.stat_result) -> bool:
+    """Whether this process can execute a file with these mode bits (ACLs are not consulted)."""
+    mode = info.st_mode
+    if os.geteuid() == 0:
+        return bool(mode & 0o111)
+    if info.st_uid == os.geteuid():
+        return bool(mode & 0o100)
+    if info.st_gid == os.getegid() or info.st_gid in os.getgroups():
+        return bool(mode & 0o010)
+    return bool(mode & 0o001)
+
+
+def _rs_read() -> bytes | None:
+    """The verified bytes of the engine, or None when ``PQ_RATE_SURFACE_RS`` is absent.
+
+    The variable must name a normalized absolute path whose components are no links, ending in a regular file this
+    process may execute. ``PQ_RATE_SURFACE_RS_SHA256``, when present, must be 64 lowercase hex digits and match
+    the bytes, and it is an error without the path. Any defect raises RuntimeError before the caller judges its input.
+    """
+    path, pin = os.environ.get("PQ_RATE_SURFACE_RS"), os.environ.get("PQ_RATE_SURFACE_RS_SHA256")
+    if pin is not None:
+        from .digests import is_sha256hex
+
+        if not is_sha256hex(pin):
+            raise RuntimeError("PQ_RATE_SURFACE_RS_SHA256 must be 64 lowercase hex digits")
+    if path is None:
+        if pin is not None:
+            raise RuntimeError("PQ_RATE_SURFACE_RS_SHA256 is set without PQ_RATE_SURFACE_RS")
+        return None
+    if not os.path.isabs(path):
+        raise RuntimeError("PQ_RATE_SURFACE_RS must be an absolute path")
+    fd = _rs_open(path)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not _rs_may_execute(info):
+            raise RuntimeError("PQ_RATE_SURFACE_RS is not a regular file that this process can execute")
+        blocks, offset = [], 0
+        while block := os.pread(fd, 1 << 20, offset):
+            blocks.append(block)
+            offset += len(block)
+    finally:
+        os.close(fd)
+    data = b"".join(blocks)
+    if pin is not None:
+        from .digests import bytes_sha256hex
+
+        if bytes_sha256hex(data) != pin:
+            raise RuntimeError("PQ_RATE_SURFACE_RS does not match PQ_RATE_SURFACE_RS_SHA256")
+    return data
+
+
+def _rs_seal(data: bytes) -> int:
+    """A read-only descriptor of a sealed in-memory copy of ``data``, so the executed bytes cannot change."""
+    flags = os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+    try:
+        writable = os.memfd_create("pq-rate-surface-rs", flags | 0x10)  # MFD_EXEC, known to kernels since 6.3
+    except OSError:
+        writable = os.memfd_create("pq-rate-surface-rs", flags)
+    try:
+        with os.fdopen(writable, "wb", closefd=False) as out:
+            out.write(data)
+        fcntl.fcntl(writable, 1033, 1 | 2 | 4 | 8)  # F_ADD_SEALS: SEAL | SHRINK | GROW | WRITE
+        # exec refuses a file that any descriptor holds open for writing, so run from a read-only reopen.
+        return os.open(f"/proc/self/fd/{writable}", os.O_RDONLY | os.O_CLOEXEC)
+    finally:
+        os.close(writable)
 
 
 @contextlib.contextmanager
 def _rs_engine():
-    """Yield ``(argv, fd)`` for the verified engine, or None when ``PQ_RATE_SURFACE_RS`` is absent.
-
-    A variable that is present must name an absolute path to an executable regular file, opened once without
-    following links; the optional ``PQ_RATE_SURFACE_RS_SHA256`` pin must be a SHA-256 of that file. The engine runs
-    from the descriptor that was checked, so the checked bytes are the executed bytes. Any defect raises
-    RuntimeError before the caller looks at its input.
-    """
-    path = os.environ.get("PQ_RATE_SURFACE_RS")
-    if path is None:
+    """Yield ``(argv, fd)`` for a sealed copy of the verified engine, or None when it is not configured."""
+    data = _rs_read()
+    if data is None:
         yield None
         return
-    if not os.path.isabs(path):
-        raise RuntimeError("PQ_RATE_SURFACE_RS must be an absolute path")
+    fd = _rs_seal(data)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as exc:
-        raise RuntimeError(f"PQ_RATE_SURFACE_RS cannot be opened: {exc}") from exc
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111:
-            raise RuntimeError("PQ_RATE_SURFACE_RS is not an executable regular file")
-        pin = os.environ.get("PQ_RATE_SURFACE_RS_SHA256")
-        if pin is not None:
-            from .digests import chunks_sha256hex, is_sha256hex
-
-            if not is_sha256hex(pin):
-                raise RuntimeError("PQ_RATE_SURFACE_RS_SHA256 must be 64 lowercase hex digits")
-            key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, pin)
-            if key not in _RS_VERIFIED:
-                offset, blocks = 0, []
-                while block := os.pread(fd, 1 << 20, offset):
-                    blocks.append(block)
-                    offset += len(block)
-                if chunks_sha256hex(blocks) != pin:
-                    raise RuntimeError("PQ_RATE_SURFACE_RS does not match PQ_RATE_SURFACE_RS_SHA256")
-                _RS_VERIFIED.add(key)
         yield [f"/proc/self/fd/{fd}"], fd
     finally:
         os.close(fd)
 
 
 def _rs_enabled() -> bool:
-    with _rs_engine() as engine:
-        return engine is not None
+    return _rs_read() is not None
 
 
 def _no_duplicates(pairs):
