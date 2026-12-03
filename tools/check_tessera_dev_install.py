@@ -35,7 +35,7 @@ def check_install(python: str, *, clone: Path,
             report["expected"] = expected
             if expected["contract_sha256"] != contract_sha:
                 raise ValueError("pinned Git source contract differs from reviewed digest")
-            installed, absent = pin["installed_identity"](python, unshipped)
+            installed, absent = pin["installed_identity"](python)
             report["installed"] = installed
             if absent is not None:
                 raise ValueError(absent)

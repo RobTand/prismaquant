@@ -427,13 +427,51 @@ def test_a_subpackage_the_build_excludes_is_not_expected_in_the_install(tmp_path
         "an interpreter carrying exactly what a wheel of the pin installs is "
         "on the pin; a digest that counts unshipped source files says it never is"
     )
-    # Conversely, an unexpected stray file inside site-packages must still flag drift.
-    stray = next(python.parent.parent.glob("lib/python*/site-packages/tessera")) / "unshipped.bazel"
-    stray.write_text("# stray file in site-packages\n", encoding="utf-8")
-    rc_stray = mod.main(["--python", str(python), "--pin-source", str(pin),
+    # Conversely, unexpected stray files (including under tessera._dev) must flag drift.
+    site_pkg = next(python.parent.parent.glob("lib/python*/site-packages/tessera"))
+    for rel in ("unshipped.bazel", "_dev/evil.py"):
+        stray = site_pkg / rel
+        stray.parent.mkdir(parents=True, exist_ok=True)
+        stray.write_text("# stray file in site-packages\n", encoding="utf-8")
+        assert mod.main(["--python", str(python), "--pin-source", str(pin),
                          "--clone", str(clone), "--pins-root", str(tmp_path / "pins"),
-                         "--check-only"])
-    assert rc_stray == 1, "a stray non-package-data file in site-packages must trigger drift"
+                         "--check-only"]) == 1, f"stray {rel} in site-packages must trigger drift"
+        stray.unlink()
+
+
+def test_expected_identity_follows_real_wheel_rules(tmp_path):
+    """Wheel build captures MANIFEST.in, recursive ** globs, and exclude-package-data."""
+    mod = _load()
+    src = tmp_path / "src-tree"
+    _tessera_tree(src, "VERSION = 2\n")
+    (src / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "tessera-quant"\nversion = "0.1.0"\n'
+        '[tool.setuptools]\ninclude-package-data = true\n'
+        '[tool.setuptools.packages.find]\nwhere = ["src"]\nexclude = ["tessera._dev*"]\n'
+        '[tool.setuptools.package-data]\n'
+        '"tessera.serving" = ["runtime_contract.json", "kernels/**/*.cu"]\n'
+        '[tool.setuptools.exclude-package-data]\n'
+        '"tessera.serving" = ["debug.txt"]\n', encoding="utf-8")
+    (src / "MANIFEST.in").write_text("include src/tessera/serving/extra.dat\n", encoding="utf-8")
+    serving = src / "src" / "tessera" / "serving"
+    (serving / "extra.dat").write_bytes(b"manifest-shipped")
+    (serving / "debug.txt").write_text("excluded", encoding="utf-8")
+    (serving / "kernels").mkdir()
+    (serving / "kernels" / "k.cu").write_text("// zero-dir ** match\n", encoding="utf-8")
+    # Matches an install carrying exactly the wheel's shipped files (not BUILD/debug/_dev).
+    expected = mod.expected_identity(src)
+    assert expected["package_files"] == 6
+    python = _venv_with_tessera(tmp_path, "VERSION = 2\n")
+    site_serving = next(python.parent.parent.glob("lib/python*/site-packages/tessera/serving"))
+    (site_serving / "extra.dat").write_bytes(b"manifest-shipped")
+    (site_serving / "kernels").mkdir()
+    (site_serving / "kernels" / "k.cu").write_text("// zero-dir ** match\n", encoding="utf-8")
+    installed, absent = mod.installed_identity(str(python))
+    assert absent is None and mod.drift(installed, expected) == []
+    (site_serving / "extra.dat").unlink()
+    installed_missing, _ = mod.installed_identity(str(python))
+    assert mod.drift(installed_missing, expected) == ["package_sha256"]
 
 
 def test_check_only_does_not_write_into_the_pins_root(tmp_path, tessera_clone):

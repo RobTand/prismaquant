@@ -59,6 +59,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import zipfile
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -167,75 +168,83 @@ def unshipped_packages(source: Path) -> list[str]:
     return list(find.get("exclude", []))
 
 
-def shipped_package_data(source: Path) -> dict[str, list[str]] | None:
-    """Per-package data globs the build backend ships alongside ``.py`` files.
-
-    Non-Python files inside ``src/tessera`` (such as ``BUILD.bazel``) are not
-    installed into ``site-packages`` unless ``[tool.setuptools.package-data]``
-    declares them (or ``include-package-data`` is enabled).  Reading that
-    table from ``pyproject.toml`` keeps ``expected_identity`` aligned with the
-    wheel setuptools actually builds, without hardcoding filenames here.
-    """
-    pyproject = source / PYPROJECT_IN_TREE
-    if not pyproject.is_file():
-        raise SystemExit(f"{source} carries no {PYPROJECT_IN_TREE}")
-    config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-    setuptools_cfg = config.get("tool", {}).get("setuptools", {})
-    if setuptools_cfg.get("include-package-data") or "package-data" not in setuptools_cfg:
-        return None
-    raw = setuptools_cfg["package-data"]
-    return {str(pkg): [str(pat) for pat in pats] for pkg, pats in raw.items()}
+_BUILD_WHEEL_SCRIPT = (
+    "import sys\n"
+    "extra = sys.argv[2]\n"
+    "if extra and extra not in sys.path:\n"
+    "    sys.path.insert(0, extra)\n"
+    "from setuptools import build_meta\n"
+    "print(build_meta.build_wheel(sys.argv[1]))\n"
+)
 
 
-def _match_package_data(sub: str, pattern: str) -> bool:
-    if "**" in pattern:
-        return fnmatch(sub, pattern)
-    sub_parts = sub.split("/")
-    pat_parts = pattern.split("/")
-    return (len(sub_parts) == len(pat_parts)
-            and all(fnmatch(part, pat) for part, pat in zip(sub_parts, pat_parts)))
-
-
-def _package_skip(patterns: list[str], package: str = "tessera",
-                  package_data: dict[str, list[str]] | None = None):
+def _package_skip(patterns: list[str], package: str = "tessera"):
     """A ``tree_digest`` predicate for those patterns, over package paths."""
 
-    if not patterns and package_data is None:
+    if not patterns:
         return None
 
     def skip(rel: Path) -> bool:
-        parts = rel.parts
-        dotted = ".".join((package, *parts[:-1]))
-        if any(fnmatch(dotted, pattern) for pattern in patterns):
-            return True
-        if package_data is None or rel.suffix == ".py":
-            return False
-        for depth in range(len(parts) - 1, -1, -1):
-            owner = ".".join((package, *parts[:depth]))
-            sub = "/".join(parts[depth:])
-            for pattern in (*package_data.get(owner, ()),
-                            *package_data.get("*", ()),
-                            *package_data.get("", ())):
-                if _match_package_data(sub, pattern):
-                    return False
-        return True
+        dotted = ".".join((package, *rel.parts[:-1]))
+        return any(fnmatch(dotted, pattern) for pattern in patterns)
 
     return skip
 
 
-def package_digest(root: Path, unshipped: list[str] | None = None,
-                   package_data: dict[str, list[str]] | None = None):
-    """The digest of the ``tessera`` package alone, as an install would see it.
+def package_digest(root: Path, unshipped: list[str] | None = None):
+    """The digest of the ``tessera`` package alone, as an install would see it."""
+    return tree_digest(root, _package_skip(unshipped or []))
 
-    A source tree carries ``pyproject.toml``, tests and CI that an install
-    does not, so the two are only comparable over the package directory.  Paths
-    are taken relative to it, so the same package under ``src/`` and under
-    ``site-packages/`` digests identically -- and subpackages or non-data files
-    the build config excludes are dropped on the source side, because an
-    install never has them and a source tree does.
+
+def _build_wheel_package(source: Path, dest: Path) -> Path:
+    """Build a wheel from a private copy of ``source`` and extract ``tessera/``.
+
+    Using the real setuptools backend rather than re-implementing package-data,
+    ``MANIFEST.in``, ``include-package-data``, ``exclude-package-data``, or
+    recursive ``**`` globs keeps ``expected_identity`` identical to what
+    ``pip install --no-deps --no-build-isolation`` actually installs.
     """
-    return tree_digest(root, _package_skip(unshipped or [],
-                                           package_data=package_data))
+    if not (source / PYPROJECT_IN_TREE).is_file():
+        raise SystemExit(f"{source} carries no {PYPROJECT_IN_TREE}")
+    import setuptools
+    from setuptools import build_meta as _build_meta  # noqa: F401 - declares Bazel dep
+
+    setuptools_root = str(Path(setuptools.__file__).resolve().parents[1])
+    with tempfile.TemporaryDirectory(prefix="tessera-wheel-") as work:
+        work_path = Path(work)
+        copy = work_path / "tree"
+        wheels = work_path / "wheels"
+        wheels.mkdir()
+        shutil.copytree(source, copy)
+        done = subprocess.run(
+            [sys.executable, "-B", "-c", _BUILD_WHEEL_SCRIPT,
+             str(wheels), setuptools_root],
+            cwd=copy, capture_output=True, text=True,
+        )
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout).strip().splitlines()[-3:]
+            raise SystemExit(f"{source}: wheel build failed: {' | '.join(detail)}")
+        built = sorted(wheels.glob("*.whl"))
+        if len(built) != 1:
+            raise SystemExit(f"{source}: expected 1 wheel, got {len(built)}")
+        with zipfile.ZipFile(built[0]) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    raise SystemExit(f"{built[0]}: symlink member {info.filename!r} refused")
+                parts = Path(info.filename).parts
+                if not parts or parts[0] != "tessera":
+                    continue
+                if Path(info.filename).is_absolute() or ".." in parts:
+                    raise SystemExit(f"{built[0]}: unsafe wheel member {info.filename!r}")
+                out = dest.joinpath(*parts)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(archive.read(info))
+    pkg = dest / "tessera"
+    if not pkg.is_dir():
+        raise SystemExit(f"{source}: built wheel carries no tessera/ package")
+    return pkg
 
 
 def _archive_into(commit: str, clone: Path, dest: Path) -> None:
@@ -431,25 +440,20 @@ def installed_identity(python: str,
     fleet does not import.
     """
 
-    # The exclusion travels INTO the probe rather than being applied to its
-    # answer: an editable install points at a checkout that does carry the
-    # unshipped subpackage, and only the digest that skipped it on both sides
-    # compares the two halves of one pin.
+    # Compare the entire installed package against the built wheel inventory,
+    # excluding only interpreter-generated bytecode directories/files so stray
+    # modules under unshipped subpackages (such as ``tessera._dev``) trigger drift.
     probe = (
         "import hashlib,json,sys\n"
-        "from fnmatch import fnmatch\n"
         "from importlib import metadata,util\n"
         "from pathlib import Path\n"
         "SKIP_DIRS={'__pycache__','.git'}\n"
         "SKIP_SUF={'.pyc','.pyo'}\n"
-        f"UNSHIPPED={list(unshipped or [])!r}\n"
         "def digest(root):\n"
         "    h=hashlib.sha256(); n=0\n"
         "    for p in sorted(q for q in root.rglob('*') if q.is_file()):\n"
         "        rel=p.relative_to(root)\n"
         "        if set(rel.parts)&SKIP_DIRS or p.suffix in SKIP_SUF: continue\n"
-        "        dotted='.'.join(('tessera',)+rel.parts[:-1])\n"
-        "        if any(fnmatch(dotted,x) for x in UNSHIPPED): continue\n"
         "        h.update(str(rel).encode()); h.update(b'\\0')\n"
         "        h.update(hashlib.sha256(p.read_bytes()).hexdigest().encode())\n"
         "        h.update(b'\\n'); n+=1\n"
@@ -503,19 +507,21 @@ def installed_identity(python: str,
 
 
 def expected_identity(source: Path,
-                      unshipped: list[str] | None = None,
-                      package_data: dict[str, list[str]] | None = None) -> dict:
+                      unshipped: list[str] | None = None) -> dict:
     """What a correct install of the pinned tree would report."""
 
     pkg = source / PACKAGE_IN_TREE
     if not pkg.is_dir():
         raise SystemExit(f"{source} carries no {PACKAGE_IN_TREE}")
-    if package_data is None and (source / PYPROJECT_IN_TREE).is_file():
-        package_data = shipped_package_data(source)
-    digest, count = package_digest(pkg, unshipped, package_data=package_data)
+    with tempfile.TemporaryDirectory(prefix="tessera-wheel-pkg-") as extracted:
+        wheel_pkg = _build_wheel_package(source, Path(extracted))
+        contract = wheel_pkg / "serving" / "runtime_contract.json"
+        if not contract.is_file():
+            raise SystemExit(f"{source}: built wheel carries no {CONTRACT_IN_TREE}")
+        digest, count = tree_digest(wheel_pkg)
+        contract_sha = hashlib.sha256(contract.read_bytes()).hexdigest()
     return {
-        "contract_sha256": hashlib.sha256(
-            (source / CONTRACT_IN_TREE).read_bytes()).hexdigest(),
+        "contract_sha256": contract_sha,
         "package_sha256": digest,
         "package_files": count,
     }
