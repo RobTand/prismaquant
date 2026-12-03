@@ -100,8 +100,10 @@ def _file_owning(fd: int, gate: list[int], mode: str) -> io.FileIO:
     The gate flips, then ``io.FileIO`` takes the descriptor, with no line
     between. The file closes it in one C call that clears its number before
     ``close(2)``, so a close retried after an interrupt never closes twice. If
-    the file is not made (``OSError``, ``MemoryError`` or any other error), the
-    gate flips back and the stack closes the descriptor.
+    the file is not made because of any ``Exception`` (``OSError``,
+    ``MemoryError``, ...), the gate flips back and the stack closes the
+    descriptor; a ``BaseException`` such as ``KeyboardInterrupt`` propagates
+    without flipping it back.
     """
     try:
         return None if gate.reverse() else io.FileIO(fd, mode)
