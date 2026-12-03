@@ -21,19 +21,18 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import stat
 import subprocess
 import sys
 import threading
 from typing import Any, Callable
 
-from .digests import bytes_sha256hex
+from .contract_checks import strict_json_loads
+from .digests import bytes_sha256hex, is_sha256hex
 from .io_buffers import SealedBuffer
 
 ENGINE = "PQ_SHIPCARD_RS"
 PIN = "PQ_SHIPCARD_RS_SHA256"
-_HEX64 = re.compile(r"[0-9a-f]{64}")
 _LOCK = threading.Lock()
 _SEALED: dict[tuple[str, str], SealedBuffer] = {}  # never closed: a call may hold a duplicate
 
@@ -83,7 +82,7 @@ def _sealed_engine() -> SealedBuffer | None:
         raise _fault(f"unknown PQ_SHIPCARD_RS_MODE {mode!r}")
     if path is None and pin is None:
         return None
-    if not path or pin is None or _HEX64.fullmatch(pin) is None:
+    if not path or pin is None or type(pin) is not str or not is_sha256hex(pin):
         raise _fault(f"needs both {ENGINE} and {PIN}, a 64-digit lowercase SHA-256")
     with _LOCK:
         if (path, pin) not in _SEALED:
@@ -103,60 +102,47 @@ def _sealed_engine() -> SealedBuffer | None:
         return _SEALED[path, pin]
 
 
-def _pairs(pairs):
-    out = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError(f"duplicate key {key!r}")
-        out[key] = value
-    return out
-
-
-def _constant(name):
-    raise ValueError(f"nonfinite constant {name}")
-
-
-def _plain(value) -> bool:
+def _engine_value_ok(value) -> bool:
     """Only what an engine reply holds: str (no lone surrogate), int, list, dict."""
     if type(value) is str:
         return not any(0xD800 <= ord(c) <= 0xDFFF for c in value)
     if type(value) is list:
-        return all(map(_plain, value))
+        return all(map(_engine_value_ok, value))
     if type(value) is dict:
-        return all(map(_plain, value)) and all(map(_plain, value.values()))
+        return all(map(_engine_value_ok, value)) and all(map(_engine_value_ok, value.values()))
     return type(value) is int
+
+
+def _engine_sha_ok(value) -> bool:
+    return type(value) is str and is_sha256hex(value)
 
 
 def _ints(row, keys) -> bool:
     return type(row) is dict and list(row) == list(keys) and all(type(row[k]) is int for k in keys)
 
 
-def _digest(value) -> bool:
-    return type(value) is str and _HEX64.fullmatch(value) is not None
-
-
-def _manifest(value) -> bool:
+def _engine_manifest_ok(value) -> bool:
     return (type(value) is dict and list(value) == ["schema", "algorithm", "files"]
             and type(value["files"]) is dict and all(
                 type(row) is dict and list(row) == ["bytes", "sha256"] and type(row["bytes"]) is int
-                and _digest(row["sha256"]) for row in value["files"].values()))
+                and _engine_sha_ok(row["sha256"]) for row in value["files"].values()))
 
 
-def _receipt(value) -> bool:
+def _engine_receipt_ok(value) -> bool:
     if type(value) is not list or len(value) != 4 or not _ints(value[0], ("device", "inode")):
         return False
     files = value[1]
     return type(files) is dict and type(value[2]) is int and type(value[3]) is int and all(
         type(row) is dict and list(row) == ["stat", "sha256", "tensor_sha256"]
         and _ints(row["stat"], ("device", "inode", "bytes", "mtime_ns", "ctime_ns"))
-        and _digest(row["sha256"]) and type(row["tensor_sha256"]) is dict
-        and all(map(_digest, row["tensor_sha256"].values())) for row in files.values())
+        and _engine_sha_ok(row["sha256"]) and type(row["tensor_sha256"]) is dict
+        and all(map(_engine_sha_ok, row["tensor_sha256"].values())) for row in files.values())
 
 
 def _result_ok(op: str, request: dict, result) -> bool:
     if op == "identity":
-        return type(result) is list and len(result) == len(request["scopes"]) and all(map(_digest, result))
-    return _plain(result) and (_manifest(result) if op == "weight_manifest" else _receipt(result))
+        return type(result) is list and len(result) == len(request["scopes"]) and all(map(_engine_sha_ok, result))
+    return _engine_value_ok(result) and (_engine_manifest_ok(result) if op == "weight_manifest" else _engine_receipt_ok(result))
 
 
 def native_or_reference(op: str, reference: Callable[[], Any], *, root: os.PathLike | str, **request: Any) -> Any:
@@ -179,8 +165,9 @@ def native_or_reference(op: str, reference: Callable[[], Any], *, root: os.PathL
     try:
         child = subprocess.run([f"/proc/self/fd/{fd}"], pass_fds=(fd,), input=body,
                                capture_output=True, check=False)
-        reply = json.loads(child.stdout.decode("utf-8"), object_pairs_hook=_pairs,
-                           parse_constant=_constant) if child.returncode == 0 else None
+        reply = strict_json_loads(
+            child.stdout.decode("utf-8"), duplicate=lambda key: ValueError(f"duplicate key {key!r}"),
+            constant=lambda name: ValueError(f"nonfinite constant {name}")) if child.returncode == 0 else None
     except (OSError, ValueError) as exc:
         raise _fault(f"{op} failed: {exc!r}") from None
     finally:
@@ -190,7 +177,7 @@ def native_or_reference(op: str, reference: Callable[[], Any], *, root: os.PathL
     if os.environ.get("PQ_SHIPCARD_RS_PROFILE"):
         sys.stderr.write(child.stderr.decode(errors="replace"))
     if (type(reply) is dict and list(reply) == ["status", "reason"] and reply["status"] == "declined"
-            and type(reply["reason"]) is str and reply["reason"] and _plain(reply["reason"])):
+            and type(reply["reason"]) is str and reply["reason"] and _engine_value_ok(reply["reason"])):
         return reference()
     if not (type(reply) is dict and list(reply) == ["status", "result"] and reply["status"] == "ok"
             and _result_ok(op, request, reply["result"])):
