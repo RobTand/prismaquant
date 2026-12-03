@@ -323,7 +323,8 @@ def run(plan_path, group_index, *, anchor_batch_size=1):
             weights=[weights[name].to(device) for name in batch_names],
             activations=[acts[name].to(device) for name in batch_names],
             static_input_scales=scales,
-            structures={name: structures[name] for name in batch_names}, **common)
+            structures={name: structures[name] for name in batch_names},
+            projected_units=units, **common)
         for anchor in anchors:
             name = anchor.qname
             record = campaign_wire.checkpoint_wire_record(anchor, wire_dir, expected_by_name[name])
