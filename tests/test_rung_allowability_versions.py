@@ -632,3 +632,57 @@ def test_window_family_cannot_fall_back_to_reader_range(tmp_path, formats):
     assert (res_int["status"], res_int["kernel_time_us"], res_int["anchors"]) == ("inherited", 12.0, [896, 897])
     res_bool = t_owner.canonical_time(900, class_identity=cls_bool)
     assert res_bool["status"] == "wait" and res_bool["reason"] == "different_geometry_class"
+
+
+def test_canonical_time_cache_order_and_admission_rung_types(tmp_path, formats):
+    # canonical_time must return the same result regardless of list vs tuple order on fresh tables.
+    base_timing = json.loads((T4_FIXTURE.parent / "v3-timing.json").read_text())
+    t_dir = tmp_path / "cache_order"
+    t_dir.mkdir()
+    t_idx = {
+        "schema": "fleet.rung_allowability.index.v2",
+        "formats": {FAMILY: {"kernel_builds": {base_timing["kernel_build"]["id"]: {
+            "current_version": 1, "versions": {"1": {
+                "path": "table.json", "table_schema": base_timing["schema"],
+                "table_status": base_timing["table_status"],
+            }}}}}},
+    }
+    (t_dir / "index.json").write_text(json.dumps(t_idx))
+    base_owner = _load_t4(t_dir, base_timing, formats[FAMILY])
+    meas_896 = next(
+        m for m in base_timing["rungs"][0]["measurements"] if m["cell_id"] == "dense:c0:M8"
+    )
+    plain = base_owner.class_identity(896, meas_896)
+    tup = copy.deepcopy(plain)
+    tup["shape"] = tuple(tup["shape"])
+    for rung, expected_status, expected_us in ((896, "measured", 10.0), (898, "inherited", 12.0)):
+        for cell_id in (None, "dense:c0:M8"):
+            for order in ((plain, tup), (tup, plain)):
+                fresh = _load_t4(t_dir, copy.deepcopy(base_timing), formats[FAMILY])
+                r1 = fresh.canonical_time(rung, cell_id=cell_id, class_identity=order[0])
+                r2 = fresh.canonical_time(rung, cell_id=cell_id, class_identity=order[1])
+                assert r1["status"] == r2["status"] == expected_status
+                us1 = r1["measurement"]["kernel_time_us"] if expected_status == "measured" else r1["kernel_time_us"]
+                us2 = r2["measurement"]["kernel_time_us"] if expected_status == "measured" else r2["kernel_time_us"]
+                assert us1 == us2 == expected_us
+    # Non-JSON, non-finite, or non-string-key class_identity and non-string cell_id refuse.
+    for bad_cls in ({1: "x"}, {"x": float("nan")}, {"x": float("inf")}, {"x": object()}):
+        with pytest.raises(reader.RungAllowabilityError):
+            base_owner.canonical_time(896, cell_id="dense:c0:M8", class_identity=bad_cls)
+    with pytest.raises(reader.RungAllowabilityError):
+        base_owner.canonical_time(896, cell_id=123)
+    # refusal/allows reject float, bool, zero, and negative rungs regardless of call order.
+    for order in ((896, 896.0), (896.0, 896)):
+        fresh = _load_t4(t_dir, copy.deepcopy(base_timing), formats[FAMILY])
+        for candidate in order:
+            if type(candidate) is int:
+                assert fresh.allows(candidate) is True
+                assert fresh.refusal(candidate) == ""
+            else:
+                with pytest.raises(reader.RungAllowabilityError, match="positive integer rung"):
+                    fresh.allows(candidate)
+                with pytest.raises(reader.RungAllowabilityError, match="positive integer rung"):
+                    fresh.refusal(candidate)
+    for bad_rung in (True, False, 0, -1, "896"):
+        with pytest.raises(reader.RungAllowabilityError, match="positive integer rung"):
+            base_owner.allows(bad_rung)

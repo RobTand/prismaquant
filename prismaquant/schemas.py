@@ -17,7 +17,9 @@ import math
 from numbers import Integral, Real
 import re
 
-from .contract_checks import Contract, strict_json_loads, unique_json_object  # noqa: F401
+from .contract_checks import (  # noqa: F401
+    Contract, exact_json_equals, strict_json_loads, unique_json_object,
+)
 
 
 class SchemaValidationError(ValueError):

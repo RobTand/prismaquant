@@ -148,3 +148,19 @@ class Contract:
         ):
             self.fail(f"{where} must be normalized and traversal-free")
         return raw
+
+
+def exact_json_equals(a: object, b: object) -> bool:
+    """Recursive JSON equality preserving exact scalar types (rejects bool/float vs int)."""
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        if len(a) != len(b):
+            return False
+        for key, value in a.items():
+            if type(key) is not str or key not in b:
+                return False
+            if not exact_json_equals(value, b[key]):
+                return False
+        return all(type(key) is str for key in b)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(exact_json_equals(x, y) for x, y in zip(a, b))
+    return type(a) is type(b) and a == b

@@ -12,14 +12,15 @@ never re-derived here; unresolvable scope waits.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-from .digests import DIRECT_ASCII_SPACED_LAX, DIRECT_ASCII_SPACED_STRICT
+from .digests import DIRECT_ASCII_SPACED_STRICT
 from .lane_eligibility import _allowable_rung_tables
-from .schemas import strict_json_loads
+from .schemas import exact_json_equals as _exact_json_equals, strict_json_loads
 from .dev_mode import seal_check
 
 
@@ -111,7 +112,6 @@ def _quality_anchor_scope(scope: Mapping, tag: str, family: str) -> str:
     for dim in dimensions:
         contract.integer(dim, where="window dimension", minimum=1)
     contract.string(window["token_scope"], where="token_scope")
-    import math
     contract.require(type(window["temperature"]) in (int, float)
                      and math.isfinite(window["temperature"]) and window["temperature"] > 0,
                      "temperature must be finite and positive")
@@ -423,6 +423,28 @@ def _scope_key(scope: Mapping | None) -> tuple | None:
     return key
 
 
+def _normalize_json_value(value: object, *, where: str) -> object:
+    """Validate and convert a JSON-compatible value into plain JSON containers."""
+    if value is None or type(value) in (bool, int, str):
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise RungAllowabilityError(f"{where} must not contain non-finite floats")
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_normalize_json_value(item, where=where) for item in value]
+    if isinstance(value, Mapping):
+        out: dict[str, object] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise RungAllowabilityError(f"{where} object keys must be strings, got {key!r}")
+            out[key] = _normalize_json_value(item, where=where)
+        return out
+    raise RungAllowabilityError(
+        f"{where} is not JSON-serialisable: unsupported type {type(value).__name__}"
+    )
+
+
 # The early FP8 tables and the native TCQ4 table published kernel labels.
 _LEGACY_ACTIVATION_LABELS = {
     ("TESSERA_E4M3_K1", "W8A8"),
@@ -502,6 +524,10 @@ class RungAllowability:
         and regime M; an unresolvable scope waits, it never widens. Cached
         per (rung, scope) within one loaded table.
         """
+        if type(rung) is not int or rung < 1:
+            raise RungAllowabilityError(
+                f"refusal requires a positive integer rung, got {rung!r}"
+            )
         key = (rung, _scope_key(scope))
         if key not in self._refusals:
             self._refusals[key] = self._decide(rung, key[1])
@@ -642,37 +668,53 @@ class RungAllowability:
         evidence never carries numerical or serving qualification: both
         inherit flags read ``False`` from the producer. Pre-v3 tables wait.
         """
-        if self._table.get("schema") != V3_SCHEMA:
-            return {"status": "wait", "reason": "canonical_timing_requires_v3_table"}
         if type(rung) is not int or rung < 1:
             raise RungAllowabilityError(
                 f"canonical_time requires a positive integer rung, got {rung!r}"
             )
-        if class_identity is not None and not isinstance(class_identity, Mapping):
-            raise RungAllowabilityError("canonical class identity must be a mapping")
-        key = (rung, cell_id, None if class_identity is None else
-               DIRECT_ASCII_SPACED_LAX.text(dict(class_identity)))
+        if cell_id is not None and type(cell_id) is not str:
+            raise RungAllowabilityError(
+                f"canonical_time cell_id must be a string, got {cell_id!r}"
+            )
+        if self._table.get("schema") != V3_SCHEMA:
+            return {"status": "wait", "reason": "canonical_timing_requires_v3_table"}
+        normalized_class: dict[str, object] | None = None
+        class_key: str | None = None
+        if class_identity is not None:
+            if not isinstance(class_identity, Mapping):
+                raise RungAllowabilityError("canonical class identity must be a mapping")
+            normalized_class = _normalize_json_value(
+                class_identity, where="canonical class identity"
+            )
+            class_key = DIRECT_ASCII_SPACED_STRICT.text(normalized_class)
+        key = (rung, cell_id, class_key)
         if key in self._times:
             return self._times[key]
         result = dict(self._producer.rung_speed(
             self._table, rung=rung, cell_id=cell_id,
-            class_identity=None if class_identity is None else dict(class_identity)))
+            class_identity=normalized_class))
         if result.get("status") not in {"measured", "inherited", "wait", "hold",
                                         "unsupported", "failed"}:
             raise RungAllowabilityError("unrecognized canonical producer timing decision")
-        if class_identity is not None and result["status"] in {"measured", "inherited"}:
-            requested_class = dict(class_identity)
+        if normalized_class is not None and result["status"] in {"measured", "inherited"}:
             if result["status"] == "measured":
                 actual_class = self.class_identity(rung, result["measurement"])
-                matched = _exact_json_equals(actual_class, requested_class)
+                matched = _exact_json_equals(actual_class, normalized_class)
             else:
                 anchors = result.get("anchors")
-                selected_id = cell_id if cell_id is not None else requested_class.get("cell_id")
-                by_rung = {row.get("rung"): row for row in self._table.get("rungs", ())}
+                selected_id = cell_id if cell_id is not None else normalized_class.get("cell_id")
+                by_rung = {
+                    row["rung"]: row
+                    for row in self._table.get("rungs", ())
+                    if type(row.get("rung")) is int
+                }
                 matched = (isinstance(anchors, list) and len(anchors) >= 2
                            and isinstance(selected_id, str))
                 if matched:
                     for anchor in anchors:
+                        if type(anchor) is not int:
+                            matched = False
+                            break
                         donor_row = by_rung.get(anchor)
                         meas = (
                             next(
@@ -684,7 +726,7 @@ class RungAllowability:
                             if isinstance(donor_row, Mapping) else None
                         )
                         if meas is None or not _exact_json_equals(
-                            self.class_identity(anchor, meas), requested_class
+                            self.class_identity(anchor, meas), normalized_class
                         ):
                             matched = False
                             break
@@ -795,15 +837,6 @@ def _expected_grid_value_bits(grid_name: object) -> int:
             f"({grid.payload_bits}/{grid.arity})"
         )
     return grid.payload_bits // grid.arity
-
-
-def _exact_json_equals(a: object, b: object) -> bool:
-    """Recursive JSON equality preserving exact scalar types (rejects bool/float vs int)."""
-    if isinstance(a, Mapping) and isinstance(b, Mapping):
-        return set(a) == set(b) and all(_exact_json_equals(a[k], b[k]) for k in a)
-    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        return len(a) == len(b) and all(_exact_json_equals(x, y) for x, y in zip(a, b))
-    return type(a) is type(b) and a == b
 
 
 def _exact_recipe_equals(measured: Mapping, expected: Mapping) -> bool:
