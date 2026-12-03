@@ -40,34 +40,29 @@ _MFD_ALLOW_SEALING = getattr(os, "MFD_ALLOW_SEALING", 0x0002)
 _LIBC_MEMFD_CREATE = None
 
 
-def _create_memfd(name: str, flags: int) -> int:
-    """One anon_inode memfd, sealing-capable, this process owns.
+def _memfd_call():
+    """The call that creates one anon_inode memfd: ``(name: bytes, flags) -> fd``.
 
     ``os.memfd_create`` exists only in interpreters whose build headers had
     the syscall; a portable build (pq-cpu312, PB ded8698fa4d6) lacks it and
     every stream read died on the missing attribute. The runtime libc on the
     same box still wraps the syscall (glibc 2.27+, musl 1.1.20+), so fall
-    through to it. The MFD flag numbers are Linux UAPI, ABI-fixed.
+    through to it; that call returns -1 and sets ``errno`` on failure. The MFD
+    flag numbers are Linux UAPI, ABI-fixed.
     """
     global _LIBC_MEMFD_CREATE
     if hasattr(os, "memfd_create"):
-        return os.memfd_create(name, flags)
-
+        return os.memfd_create
     if _LIBC_MEMFD_CREATE is None:
         libc = ctypes.CDLL(None, use_errno=True)
         try:
             call = libc.memfd_create
         except AttributeError:
-            raise OSError(
-                f"this runtime libc exposes no memfd_create; sealed io "
-                f"buffers cannot hold {name!r} here") from None
+            raise OSError("this runtime libc exposes no memfd_create; sealed io buffers cannot be made here") from None
         call.argtypes = (ctypes.c_char_p, ctypes.c_int)
         call.restype = ctypes.c_int
         _LIBC_MEMFD_CREATE = call
-    fd = _LIBC_MEMFD_CREATE(name.encode(), flags)
-    if fd == -1:
-        raise OSError(ctypes.get_errno(), f"memfd_create({name!r}) failed")
-    return fd
+    return _LIBC_MEMFD_CREATE
 
 
 def open_owned(stack: ExitStack, opener, *args, close=os.close, **kwargs):
@@ -78,7 +73,7 @@ def open_owned(stack: ExitStack, opener, *args, close=os.close, **kwargs):
     line leaves the resource unopened or owned, and it is closed once.
     """
     held: list = []
-    stack.callback(deque, map(close, held), 0)
+    stack.callback(deque, map(close, filter(lambda r: not isinstance(r, int) or r >= 0, held)), 0)
     held.append(opener(*args, **kwargs))
     return held[0]
 
@@ -211,7 +206,9 @@ class SealedBuffer:
         self._map = None
         self._fd = None
         with ExitStack() as stack:
-            fd = open_owned(stack, _create_memfd, "pq-io", _MFD_CLOEXEC | _MFD_ALLOW_SEALING)
+            fd = open_owned(stack, _memfd_call(), b"pq-io", _MFD_CLOEXEC | _MFD_ALLOW_SEALING)
+            if fd < 0:  # the libc call's failure; os.memfd_create raises instead
+                raise OSError(ctypes.get_errno(), "memfd_create('pq-io') failed")
             os.ftruncate(fd, self.size)
             if self.size:
                 self._map = mmap.mmap(
