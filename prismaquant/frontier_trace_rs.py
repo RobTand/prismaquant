@@ -68,7 +68,7 @@ class FrontierTraceRsError(RuntimeError):
     """The configured engine is unusable or answered wrongly. This is never a Python fallback."""
 
 
-def _memfd_create(name: str) -> int:
+def _ft_memfd_create(name: str) -> int:
     global _libc_memfd_create
     if hasattr(os, "memfd_create"):
         return os.memfd_create(name, _MFD_FLAGS)
@@ -127,7 +127,7 @@ def _open_leaf(path: str) -> int:
         raise FrontierTraceRsError(f"cannot open {path} without following a symlink: {exc}") from exc
 
 
-def _may_execute(info: os.stat_result) -> bool:
+def _ft_may_execute(info: os.stat_result) -> bool:
     """Whether the caller's effective identity may execute a file with this owner and mode."""
     euid = os.geteuid()
     if euid == 0:
@@ -153,7 +153,7 @@ def _sealed_copy(chunks: list[bytes]) -> int:
     """A sealed ``memfd`` holding exactly these bytes."""
     memfd = -1
     try:
-        memfd = _memfd_create("pq-frontier-trace-rs")
+        memfd = _ft_memfd_create("pq-frontier-trace-rs")
         for chunk in chunks:
             _write_all(memfd, chunk)
         fcntl.fcntl(memfd, _F_ADD_SEALS, _SEALS)
@@ -164,7 +164,7 @@ def _sealed_copy(chunks: list[bytes]) -> int:
         raise
 
 
-def _engine(config: tuple[str, str]) -> int:
+def _ft_engine(config: tuple[str, str]) -> int:
     """The sealed engine's descriptor, or an error.
 
     Every check runs on every call, before any input is judged, and the file's bytes are read and hashed every time:
@@ -177,7 +177,7 @@ def _engine(config: tuple[str, str]) -> int:
             info = os.fstat(source)
             if not stat.S_ISREG(info.st_mode):
                 raise FrontierTraceRsError(f"{path} is not a regular file")
-            if not _may_execute(info):
+            if not _ft_may_execute(info):
                 raise FrontierTraceRsError(f"{path} is not executable by this process")
             chunks = _read_binary(source, path)
         finally:
@@ -194,10 +194,10 @@ def _engine(config: tuple[str, str]) -> int:
         raise FrontierTraceRsError(f"cannot check or read {path}: {exc}") from exc
 
 
-def _exchange(memfd: int, request: bytes) -> bytes | None:
+def _ft_exchange(memfd: int, request: bytes) -> bytes | None:
     stdin = -1
     try:
-        stdin = _memfd_create("pq-frontier-trace-rs-request")  # one file, not a 4 KiB-at-a-time pipe
+        stdin = _ft_memfd_create("pq-frontier-trace-rs-request")  # one file, not a 4 KiB-at-a-time pipe
         _write_all(stdin, request)
         os.lseek(stdin, 0, os.SEEK_SET)
         done = subprocess.run([f"/proc/self/fd/{memfd}", "trace", str(sys.get_int_max_str_digits())], stdin=stdin, capture_output=True,
@@ -224,7 +224,7 @@ def route_trace(payload) -> tuple[dict, str, dict, dict | None] | None:
     config = _pinned_engine_config()
     if config is None:
         return None
-    memfd = _engine(config)
+    memfd = _ft_engine(config)
     if type(payload) not in (bytes, str):
         return None
     try:
@@ -233,7 +233,7 @@ def route_trace(payload) -> tuple[dict, str, dict, dict | None] | None:
         return None
     if len(request) < (0 if os.environ.get(ALWAYS_ENV) == "1" else MIN_TRACE_BYTES):
         return None
-    reply = _exchange(memfd, request)
+    reply = _ft_exchange(memfd, request)
     return None if reply is None else _checked_trace(reply)
 
 
@@ -244,7 +244,7 @@ def _json_object(pairs):
     return dict(pairs)
 
 
-def _reject_constant(name):
+def _ft_reject_constant(name):
     raise ValueError(f"non-finite constant {name}")
 
 
@@ -293,7 +293,7 @@ def _is_text_list(value) -> bool:
 
 def _checked_trace(reply: bytes) -> tuple[dict, str, dict, dict | None]:
     try:
-        doc = json.loads(reply.decode("utf-8"), object_pairs_hook=_json_object, parse_constant=_reject_constant)
+        doc = json.loads(reply.decode("utf-8"), object_pairs_hook=_json_object, parse_constant=_ft_reject_constant)
         _require_plain(doc)
         histogram, modules, header = doc["histogram"], doc["modules"], doc["header"]
         grade, tokens = doc["grade"], doc["token_counts"]

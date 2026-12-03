@@ -100,7 +100,7 @@ def test_a_binary_that_is_not_the_pinned_executable_regular_file_raises_before_t
 
 def test_the_hash_binds_the_bytes_that_run(engine):
     path = engine(reply=b"original")
-    memfd = rs._engine(rs._pinned_engine_config())
+    memfd = rs._ft_engine(rs._pinned_engine_config())
     path.write_text("#!/bin/sh\necho swapped\n")
     ran = subprocess.run([f"/proc/self/fd/{memfd}"], input=b"", capture_output=True, pass_fds=(memfd,))
     assert ran.stdout == b"original"
@@ -112,11 +112,11 @@ def test_the_hash_binds_the_bytes_that_run(engine):
 
 def test_one_sealed_copy_serves_every_thread(engine):
     engine(reply=trace(TRACE))
-    first, seen, errors = rs._engine(rs._pinned_engine_config()), set(), []
+    first, seen, errors = rs._ft_engine(rs._pinned_engine_config()), set(), []
 
     def call():
         try:
-            seen.add(rs._engine(rs._pinned_engine_config()))
+            seen.add(rs._ft_engine(rs._pinned_engine_config()))
             assert rs.route_trace(b"{}")[1] == "exact"
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
@@ -129,8 +129,8 @@ def test_one_sealed_copy_serves_every_thread(engine):
 def test_a_failed_seal_closes_its_descriptor(engine, monkeypatch):
     engine()
     made = []
-    real = rs._memfd_create
-    monkeypatch.setattr(rs, "_memfd_create", lambda name: made.append(real(name)) or made[-1])
+    real = rs._ft_memfd_create
+    monkeypatch.setattr(rs, "_ft_memfd_create", lambda name: made.append(real(name)) or made[-1])
     monkeypatch.setattr(rs, "_write_all", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):
         rs.route_trace(b"{}")
@@ -142,7 +142,7 @@ def test_a_failed_seal_closes_its_descriptor(engine, monkeypatch):
 def test_the_libc_fallback_makes_a_memfd(monkeypatch):
     monkeypatch.delattr(os, "memfd_create", raising=False)
     monkeypatch.setattr(rs, "_libc_memfd_create", None)
-    fd = rs._memfd_create("probe")
+    fd = rs._ft_memfd_create("probe")
     os.write(fd, b"x")
     os.close(fd)
     assert rs._libc_memfd_create.restype is not None and rs._libc_memfd_create.argtypes
