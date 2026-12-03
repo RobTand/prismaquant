@@ -3540,6 +3540,21 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_full_engine_resource_report_rs_lib",
+    srcs = [
+        "test_full_engine_resource_report_rs.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/resource_report_rs",
+        ":test_full_engine_resource_report_lib",
+        ":test_full_engine_resource_report_v3_lib",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_joint_aura_projection_lib",
     srcs = [
         "test_joint_aura_projection.py",
@@ -42323,6 +42338,21 @@ pq_py_test(
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init___cycle",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_full_engine_resource_report_rs",
+    path = "tests/test_full_engine_resource_report_rs.py",
+    library = ":test_full_engine_resource_report_rs_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
