@@ -12692,6 +12692,7 @@ pq_py_library(
         "//:prismaquant/activation_fair_pricing_cycle",
         ":tessera_metadata_fixture",
         "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -18585,6 +18586,7 @@ pq_py_library(
         "//:prismaquant/activation_fair_pricing_cycle",
         ":tessera_metadata_fixture",
         "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
     ],
 )
 
