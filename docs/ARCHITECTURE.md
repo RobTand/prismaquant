@@ -7303,7 +7303,7 @@ four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
   the engine owns (`SealedBuffer` in `prismaquant/io_buffers.py`): `preadv` into a populated shared
   mapping, one SHA-256 over those pages, then `F_SEAL_WRITE`, `GROW`,
   `SHRINK` and `SEAL`, so nothing can change the bytes the digest names.
-  The PWC decoder (`_decode_file_tensor`, `production_weight_cache.py:1456`)
+  `ProductionWeightCache._decode_file_tensor`
   gives the Torch weights-only ZIP reader a private mapping of the sealed file.
   The engine closes its descriptor after decoding. The mapping keeps the pages
   until the last storage alias dies and holds no file descriptor. The stream
@@ -28325,11 +28325,10 @@ defaulting; it now delegates to `production_weight_cache._resolve_production_ren
 
 ### 5.4 The single rendered-weight store
 
-`ProductionWeightCache` (`production_weight_cache.py:139`) is the only store for rendered
-weights and `render_production_weight` (`:1785`) the only producer. Not tidiness: the
+`ProductionWeightCache` (`prismaquant.production_weight_cache`) is the only store for rendered
+weights and `render_production_weight` the only producer. Not tidiness: the
 surrogate, the KL validation, and the exported bytes must be the *same* rendering, or every A/B
-carries a rendering confound. Levers are recorded on the cache (`:165`, `:835-858`), which is
-what makes M19 (§6.1) possible.
+carries a rendering confound. `ProductionWeightCache.levers` records the settings for the render comparison in M19 (§6.1).
 
 Resident dense fill owns its collected activation map. Once scalar maxima have
 been extracted, it releases the collector's reservoirs and removes each map
@@ -28490,7 +28489,7 @@ binds coverage, source, calibration, producer code, settings, levers, render sco
 formats and mechanism order (`union_production_cache.py:478-545`). It does **not** bind the
 qname enumeration the activation collector hooked, and that enumeration is what the rendered
 bytes are a function of. One `torch.Generator` feeds every hooked Linear's priority reservoir
-(`production_weight_cache.py:888-889`), so the slice of the stream a Linear receives depends
+[at commit `56c765d`](https://github.com/RobTand/prismaquant/blob/56c765dfd9037f8f14507c1aeeafbbcaf2922faa/prismaquant/production_weight_cache.py#L921-L922), so the slice of the stream a Linear receives depends
 on how many rows every earlier hook consumed; rows feed the GPTQ Hessian and the Hessian feeds
 the bytes. `56c765d` draws for every *hooked* Linear, which makes `--resume` reproduce a fresh
 build because resume narrows only the *store* set. Two narrowings reached the **hook** set and
