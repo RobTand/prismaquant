@@ -11890,6 +11890,7 @@ pq_py_library(
         "docs/measurements/pq1317-gpu-tests/candidate.json",
         "docs/measurements/pq1317-gpu-tests/harness/run_suite.py",
         "docs/measurements/pq1317-gpu-tests/roster.json",
+        "prismaquant/file_identity.py",
     ],
     deps = [
         "//tests:fixtures/pq3017/native-v2/native_probe",
@@ -14355,8 +14356,13 @@ pq_py_library(
     srcs = [
         "docs/measurements/pq1317-gpu-tests/harness/native_probe.py",
     ],
+    data = [
+        "docs/measurements/pq1317-gpu-tests/harness/native_probe.py",
+    ],
     deps = [
         "//tests:fixtures/pq3017/native-v2/bf16_oracle",
+        ":prismaquant/__init__",
+        ":prismaquant/file_identity",
     ],
 )
 
