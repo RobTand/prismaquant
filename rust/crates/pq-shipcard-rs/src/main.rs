@@ -111,7 +111,10 @@ fn main() {
     let mut out = String::new();
     json::write(&reply, false, &mut out);
     let mut stdout = std::io::stdout().lock();
-    if let Err(error) = stdout.write_all(out.as_bytes()).and_then(|()| stdout.flush()) {
+    if let Err(error) = stdout
+        .write_all(out.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
         eprintln!("pq-shipcard-rs: cannot write the reply: {error}");
         std::process::exit(1);
     }
