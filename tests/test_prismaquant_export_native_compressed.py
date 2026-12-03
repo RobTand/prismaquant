@@ -4275,12 +4275,15 @@ class TestNvfp4InputGlobalScale(unittest.TestCase):
                     maximum, levers=options), expected)
 
     def test_legacy_default_resolution_delegates_with_explicit_opt_in(self):
-        shared = enc._nvfp4_activation_contract
+        from prismaquant import native_render_policies
+
+        self.assertIs(_native_render_codec.resolve_input_global_scale_value,
+                      native_render_policies.resolve_input_global_scale_value)
         saved = _test_exporter._INPUT_GLOBAL_SCALES
         _test_exporter._INPUT_GLOBAL_SCALES = {"layer.q_proj": 3.0}
         try:
             with patch.object(
-                shared,
+                _native_render_codec,
                 "resolve_input_global_scale_value",
                 return_value=2.5,
             ) as resolve:
