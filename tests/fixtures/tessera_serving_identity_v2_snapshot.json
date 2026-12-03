@@ -19101,7 +19101,7 @@
   ]
  },
  "pin": {
-  "commit": "ea05d50e11a26230fc9134a9938462d3a9005857",
+  "commit": "130ae7679d7f699a3898a2ec98ee16fb04a6db7f",
   "contract_sha256": "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67",
   "live_gate": "admits",
   "native_extension_rows": [

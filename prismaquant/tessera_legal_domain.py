@@ -655,12 +655,13 @@ def live_pins() -> DomainPins:
 #: export.py extracts wire_recipes/activation_source/linear_encoding while
 #: preserving all primary E4M3/BF16 legal counts (1793 / 3841) and BF16 table
 #: transitions ((256, 14), (3585, 15), (3841, 16)).
+#: At 130ae767 the exporter, wire recipes, and grammar match reader-pin-ea05d50e.
 FROZEN_PINS = DomainPins(
-    reader_dev_pin_commit="ea05d50e11a26230fc9134a9938462d3a9005857",
+    reader_dev_pin_commit="130ae7679d7f699a3898a2ec98ee16fb04a6db7f",
     reader_dev_pin_contract_sha256=(
         "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
     ),
-    serving_runtime_pinned_commit="ea05d50e11a26230fc9134a9938462d3a9005857",
+    serving_runtime_pinned_commit="130ae7679d7f699a3898a2ec98ee16fb04a6db7f",
     serving_runtime_pinned_version="0.1.0",
     serving_runtime_pinned_contract_sha256=(
         "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
