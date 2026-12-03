@@ -517,6 +517,7 @@ def test_run_encodes_only_missing_selection_and_resume_verifies_existing_bytes(s
     def measure(**kwargs):
         name = kwargs['qname']
         assert kwargs.get('structure') == 'routed_moe'
+        assert kwargs['unit_id'] == name + '.weight'
         measured.append((name, kwargs['format_name']))
         record = s.case.receipts[name]
         (kwargs['wire_dir']/record['file']).write_bytes((s.case.wire_dir/record['file']).read_bytes())
@@ -533,7 +534,7 @@ def test_run_encodes_only_missing_selection_and_resume_verifies_existing_bytes(s
         assert kwargs.get('structures') == {name: 'routed_moe' for name in kwargs['qnames']}
         batches.append(kwargs['qnames'])
         return [measure(qname=n, format_name=kwargs['format_name'], wire_dir=kwargs['wire_dir'],
-                        structure=kwargs['structures'][n])
+                        structure=kwargs['structures'][n], unit_id=kwargs['projected_units'][n]['tensor'])
                 for n in kwargs['qnames']]
     monkeypatch.setattr(cell_measurement, "measure_cells", batch)
     from prismaquant import tessera_render
