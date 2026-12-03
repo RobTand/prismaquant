@@ -4,4 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 python3 tools/bazel/requirements.py
-python3 tools/bazel/build_files.py
+if [[ -n ${PQ_GRAPH_RS_BIN:-} ]]; then
+    exec "$PQ_GRAPH_RS_BIN"
+fi
+exec python3 tools/bazel/build_files.py
