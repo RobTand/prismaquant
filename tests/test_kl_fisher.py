@@ -73,6 +73,14 @@ def test_fisher_probe_gradient_is_centered_and_respects_last_scope():
     )
 
 
+def test_row_indexed_fisher_keeps_the_recorded_probe_gradient():
+    logits = torch.zeros((1, 1, 4), requires_grad=True)
+    scalar = fisher_probe_scalar(logits, seed=19, distribution="rademacher",
+                                 global_row_offset=7, token_count_override=1)
+    scalar.backward()
+    assert logits.grad.tolist() == [[[-0.75, 0.25, 0.25, 0.25]]]
+
+
 def test_fisher_probe_token_count_override_rescales():
     """The token_count_override rescales the probe by sqrt(real/override).
 

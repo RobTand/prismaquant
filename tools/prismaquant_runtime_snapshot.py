@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+from functools import cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -156,6 +158,11 @@ def _snapshot_entries(root: Path) -> list[dict[str, Any]]:
     return sorted(entries, key=lambda entry: str(entry["path"]))
 
 
+@cache
+def _closure_digest_owner():
+    return runpy.run_path(str(Path(__file__).resolve().parents[1] / "prismaquant/digests.py"))
+
+
 def _closure_sha256(entries: Sequence[Mapping[str, Any]]) -> str:
     encoded = json.dumps(
         list(entries),
@@ -164,7 +171,7 @@ def _closure_sha256(entries: Sequence[Mapping[str, Any]]) -> str:
         ensure_ascii=True,
         allow_nan=False,
     ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return _closure_digest_owner()["bytes_sha256hex"](encoded)
 
 
 def _validate_manifest_shape(payload: Mapping[str, Any]) -> dict[str, Any]:

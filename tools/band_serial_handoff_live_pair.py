@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -76,6 +75,7 @@ def _row(entry: dict) -> dict:
 def prepare(root: Path, tier: str) -> dict:
     """Write the tiny campaign, the producer's template and both readsets."""
     import dispatch_joint_quanta as dispatch
+    from prismaquant.digests import bytes_sha256digest
     from prismaquant.streamed_boundary_artifacts import BOUNDARY_STORAGE_SCHEMA
     from prismaquant.joint_layer_quanta import seal_manifest_bytes
     from prismaquant.joint_quantum_row import (
@@ -121,7 +121,7 @@ def prepare(root: Path, tier: str) -> dict:
     # The consumer's sealed chain-mode readset: head, checkpoint load, and
     # layer 3's source and bound. Only head survives the derivation.
     head = root / "head.bin"
-    head_raw = hashlib.sha256(b"band-serial live pair head").digest() * (HEAD_BYTES // 32)
+    head_raw = bytes_sha256digest(b"band-serial live pair head") * (HEAD_BYTES // 32)
     _write_new(head, head_raw)
     checkpoint = slice_of(consumer)["checkpoint"]["activation_entries"]
     boundary3 = receipt["boundary_entries"]["3"]
