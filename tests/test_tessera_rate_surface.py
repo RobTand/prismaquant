@@ -8,6 +8,7 @@ signed weight-activation cross-moment across W4A4, W4A8, and W4A16 regimes.
 """
 
 import dataclasses
+import hashlib
 import itertools
 import json
 import math
@@ -425,33 +426,74 @@ def test_python_reference_never_spawns_the_rust_core(monkeypatch):
 _GREEDY = ({"a": {1: 2.0, 2: 1.0}, "b": {1: 2.0, 2: 1.0}}, {"a": {1: 1, 2: 2}, "b": {1: 1, 2: 2}}, 4)
 
 
+@pytest.fixture
+def engine(monkeypatch, tmp_path):
+    """A real executable file for PQ_RATE_SURFACE_RS; these tests stub subprocess.run, so it never runs."""
+    path = tmp_path / "engine"
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
+    monkeypatch.delenv("PQ_RATE_SURFACE_RS_SHA256", raising=False)
+    monkeypatch.setenv("PQ_RATE_SURFACE_RS", str(path))
+    return path
+
+
+def _stub(monkeypatch, code, out=b""):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, code, out, b"boom"))
+
+
 @pytest.mark.parametrize(("code", "reply"), [
-    (0, "null"), (0, "[]"), (0, "not json"), (0, "{}"), (0, '{"chosen": null}'), (0, '{"chosen": [2]}'),
-    (0, '{"chosen": [1]}'), (0, '{"chosen": [1, 2]}'), (0, '{"chosen": [1, true]}'), (0, '{"chosen": [1, "1"]}'),
-    (1, ""), (3, ""), (101, ""), (-9, "")])
-def test_bridge_fails_closed_on_a_bad_reply_with_the_engine_off_by_default(monkeypatch, code, reply):
-    monkeypatch.setenv("PQ_RATE_SURFACE_RS", "/fake/engine")
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, code, reply, "boom"))
+    (0, b"null"), (0, b"[]"), (0, b"not json"), (0, b"{}"), (0, b'{"chosen": null}'), (0, b'{"chosen": [2]}'),
+    (0, b'{"chosen": [1]}'), (0, b'{"chosen": [1, 2]}'), (0, b'{"chosen": [1, true]}'), (0, b'{"chosen": [1, "1"]}'),
+    (0, b'{"chosen": [0, 1], "chosen": [1, 1]}'), (0, b'{"chosen": [0, 1], "extra": 1}'), (0, b'{"chosen": [0, 1], "x": NaN}'),
+    (0, b'{"chosen": [0, 1], "x": Infinity}'), (0, b'\xff\xfe'), (0, b'{"chosen": [0, 1]}\xff'),
+    (1, b""), (3, b""), (101, b""), (-9, b"")])
+def test_bridge_fails_closed_on_a_bad_reply_with_the_engine_off_by_default(monkeypatch, engine, code, reply):
+    _stub(monkeypatch, code, reply)
     with pytest.raises(RuntimeError, match="pq-rate-surface-rs"):
         rates._greedy_allocate(*_GREEDY)
 
 
-@pytest.mark.parametrize("reply", ["null", '{"predicted": []}', '{"predicted": [[1.0]]}', '{"predicted": [[null, 1.0]]}',
-                                   '{"predicted": [[1, 2.0]]}', '{"predicted": [[1.0, 2.0], [3.0]]}'])
-def test_bridge_checks_every_predicted_row(monkeypatch, reply):
-    monkeypatch.setenv("PQ_RATE_SURFACE_RS", "/fake/engine")
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, reply, ""))
+@pytest.mark.parametrize("reply", [b"null", b'{"predicted": []}', b'{"predicted": [[1.0]]}', b'{"predicted": [[null, 1.0]]}',
+                                   b'{"predicted": [[1, 2.0]]}', b'{"predicted": [[1.0, 2.0], [3.0]]}',
+                                   b'{"predicted": [[NaN, 1.0]]}', b'{"predicted": [[1e999, 1.0]]}',
+                                   b'{"predicted": [[1.0, 2.0]], "predicted": [[1.0, 2.0]]}'])
+def test_bridge_checks_every_predicted_row(monkeypatch, engine, reply):
+    _stub(monkeypatch, 0, reply)
     with pytest.raises(RuntimeError, match="pq-rate-surface-rs"):
         rates._rs_predict([(_surface(), [300, 600])])
 
 
-def test_only_a_refusal_runs_the_reference_and_a_good_reply_is_used(monkeypatch):
-    monkeypatch.setenv("PQ_RATE_SURFACE_RS", "/fake/engine")
-    reply = lambda code, out: lambda *a, **k: subprocess.CompletedProcess(a, code, out, "")
-    monkeypatch.setattr(subprocess, "run", reply(2, ""))
+def test_a_reply_over_the_byte_budget_is_refused(monkeypatch, engine):
+    _stub(monkeypatch, 0, b'{"chosen": [1, 1]}')
+    with pytest.raises(RuntimeError, match="byte budget"):
+        rates._greedy_allocate(*_GREEDY[:2], 3)
+
+
+def test_only_a_refusal_runs_the_reference_and_a_good_reply_is_used(monkeypatch, engine):
+    monkeypatch.setenv("PQ_RATE_SURFACE_RS_SHA256", hashlib.sha256(engine.read_bytes()).hexdigest())
+    _stub(monkeypatch, 2)
     assert rates._greedy_allocate(*_GREEDY) == {"a": 2, "b": 2}
-    monkeypatch.setattr(subprocess, "run", reply(0, '{"chosen": [0, 1]}'))
+    _stub(monkeypatch, 0, b'{"chosen": [0, 1]}')
     assert rates._greedy_allocate(*_GREEDY) == {"a": 1, "b": 2}
+
+
+@pytest.mark.parametrize("kind", ["empty", "blank", "relative", "missing", "symlink", "directory", "fifo", "plain",
+                                  "empty-pin", "short-pin", "upper-pin", "wrong-pin"])
+def test_a_broken_engine_setting_fails_before_any_input_is_judged(monkeypatch, tmp_path, engine, kind):
+    (tmp_path / "link").symlink_to(engine)
+    os.mkfifo(tmp_path / "fifo")
+    (tmp_path / "plain").write_text("x")
+    paths = {"empty": "", "blank": "  ", "relative": "engine", "missing": str(tmp_path / "none"), "symlink": str(tmp_path / "link"),
+             "directory": str(tmp_path), "fifo": str(tmp_path / "fifo"), "plain": str(tmp_path / "plain")}
+    pins = {"empty-pin": "", "short-pin": "abc", "upper-pin": "A" * 64, "wrong-pin": "0" * 64}
+    monkeypatch.setenv("PQ_RATE_SURFACE_RS", paths.get(kind, str(engine)))
+    if kind in pins:
+        monkeypatch.setenv("PQ_RATE_SURFACE_RS_SHA256", pins[kind])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("spawned"))
+    with pytest.raises(RuntimeError, match="PQ_RATE_SURFACE_RS"):
+        rates._greedy_allocate({"a": {1: 2, 2: 1}}, {"a": {1: 1, 2: 2}}, 2)  # integer scores: the engine would never take them
+    with pytest.raises(RuntimeError, match="PQ_RATE_SURFACE_RS"):
+        rates.stack_transfer_regret_gate({}, unit_bytes={}, byte_budget=1)  # would otherwise raise TesseraFormatError
 
 
 @pytest.mark.parametrize("engine", ["", pytest.param(RS, marks=needs_rs)])
@@ -589,6 +631,33 @@ def test_production_gate_scores_in_rust_and_matches_python_bit_for_bit(monkeypat
 
 
 @needs_rs
+def test_a_string_reference_mse_is_never_coerced_for_the_engine(monkeypatch, served):
+    records, population = _population(random.Random(0))
+    records["s0"].reference_mse[0]["down"] = "1.5"  # passes construction; the production gate multiplies it unconverted
+    call = lambda: rates.production_stack_transfer_regret_gate(
+        records, problem=_Problem(), population=population, format_rates={"A": 960, "B": 640}, byte_budget=240, draws=50, seed=1)
+    want, got = _both(monkeypatch, call)
+    assert got == want and want[0] == "TypeError"
+    assert "transfer_scores" not in {op for op, _ in served}
+
+
+@needs_rs
+def test_a_schedule_callback_that_edits_list_backed_anchors_is_priced_by_python(monkeypatch, served):
+    def densify():
+        surface = rates.TesseraRateSurface("u", "TESSERA_E2M1_K1", "tight", "c", [256, 512, 768], [4.0, 2.0, 1.0], [0.1] * 3)
+
+        def schedule_for(columns, rate):
+            surface.anchor_dloss[:] = [16.0, 8.0, 4.0]
+            return rates.uniform_column_schedule(columns, rate, family="TESSERA_E2M1_K1")
+
+        return [c.predicted_dloss_mean for c in rates.densify_rate_surface(
+            surface, (96, 256), q256_values=[384, 640], alphabets={1: [0] * 4, 2: [0] * 8, 3: [0] * 16}, schedule_for=schedule_for)]
+
+    want, got = _both(monkeypatch, densify)
+    assert got == want and want[0] == "ok" and want[1][0] > 4.0 and not served
+
+
+@needs_rs
 def test_the_engine_never_panics_on_extremes_and_exit_codes_are_distinct():
     run = lambda text: subprocess.run([RS], input=text, capture_output=True, text=True)
     query = lambda q, rung: json.dumps(dict(op="predict", queries=[dict(surface=dict(kind="chord", q=q, d=[2.0, 1.0]), rungs=[rung])]))
@@ -598,3 +667,5 @@ def test_the_engine_never_panics_on_extremes_and_exit_codes_are_distinct():
     done = run(query([low, 2 ** 63 - 1], 0))
     assert done.returncode == 2 and "panic" not in done.stderr
     assert run("{").returncode == 1 and run('{"op": "greedy", "units": [], "budget": 1.5}').returncode == 2
+    with open("/dev/full", "wb") as full:  # a reply that cannot be written is an error, not a success
+        assert subprocess.run([RS], input=b'{"op": "greedy", "units": [], "budget": 1}', stdout=full).returncode == 3

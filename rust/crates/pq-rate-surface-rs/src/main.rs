@@ -12,8 +12,14 @@ fn main() -> ExitCode {
         pq_rate_surface_rs::run(&text)
     });
     match outcome {
-        Ok(Ok(out)) if std::io::stdout().write_all(out.as_bytes()).is_ok() => ExitCode::SUCCESS,
-        Ok(Ok(_)) => ExitCode::from(3),
+        Ok(Ok(out)) => {
+            let mut stdout = std::io::stdout().lock();
+            // Flush here: the exit-time flush ignores its error, and a reply that never arrived is not a success.
+            match stdout.write_all(out.as_bytes()).and_then(|()| stdout.flush()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::from(3),
+            }
+        }
         Ok(Err(Fail::Refused(reason))) => {
             eprintln!("refused: {reason}");
             ExitCode::from(2)
