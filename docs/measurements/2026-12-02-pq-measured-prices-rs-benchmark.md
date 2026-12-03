@@ -83,8 +83,8 @@ The spread inside one arm reaches 1.4x (Python 128 rows: 5.1-7.1 s), which is wh
 
 ## Parity
 
-`rust/crates/pq-measured-prices-rs/differential.py`, job `pq-5646-check-10` (head `10dbcc0`; the final-head job is named in the hand-off):
-3,000 random cases, each answered by the kernel with a `status: ok` reply (a decline fails the case; the suite refuses to run under `python -O` or with 0 cases without verifying) and bit-equal to the Python loop (the comparison is
+`rust/crates/pq-measured-prices-rs/differential.py`, job `pq-5646-check-10` (head `10dbcc0`, regular mode) and `pq-5646-check-11` (head `92c33db`, regular mode and `python -O`):
+3,000 random cases per run, each answered by the kernel with a `status: ok` reply (a decline fails the case; `pq-5646-decline-3` shows the suite refusing a declining kernel under normal and `python -O` runs and refusing 0 cases) and bit-equal to the Python loop (the comparison is
 `json.dumps` of the whole result dict, so `-0.0` vs `0.0` and 1-ulp differences fail), plus 7
 out-of-subset inputs whose answers must stay the reference's. Cases cover rows of 1-6 series of 1-9 floats
 from 1e-300 to 1e150, draws from 1 to 10,000, float/int/negative offsets, multiplicities, and seeds
@@ -94,12 +94,12 @@ It found one real bug: `serde_json`'s default float parser is 1 ulp off at `1.29
 The `float_roundtrip` feature fixes it, and a unit test pins the value (job `pq-5646-check-3` shows the failure).
 
 Other gates on the same head: `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, 4 Rust unit tests
-(MT19937 against CPython streams, bootstrap against CPython values, declines, float parse), and 451 Python tests
+(MT19937 against CPython streams, bootstrap against CPython values, declines, float parse), and 538 Python tests per pin mode (`pq-5646-check-11`)
 (`tests/test_measured_prices_rs.py`, `test_measured_runtime_prices.py`, `test_runtime_rank_resources.py`,
 `test_shape_runtime_prices.py`, `test_prefill_frontier*.py`, the native receipt and provenance tests, the two docs tests)
 passing both with the kernel unset and with it set, so every `bootstrap_sum` in those tests went through Rust the second time.
-RED/GREEN (`pq-5646-red-1`, `f63FuG1iMe7`): `tests/test_measured_prices_rs.py` fails to import on `origin/main`
-(exit 2) and passes 8 of 8 on the head.
+RED/GREEN: the first test file fails to import on `origin/main` (`pq-5646-red-1`, exit 2). The final file has 30 tests;
+on `10dbcc0` 4 fail and on the head all 30 pass (`pq-5646-red-5`).
 
 ## Limits
 
@@ -110,7 +110,7 @@ RED/GREEN (`pq-5646-red-1`, `f63FuG1iMe7`): `tests/test_measured_prices_rs.py` f
 - Per-call cost is one child creation (Python startup) followed by a descriptor `execve` into the kernel. Python takes about 3.7 us per 20-sample row-draw (4.7 s / 1.28 M at 128 rows),
   so a call below roughly 4,000 row-draws loses to the Python loop (fixed cost 15 ms).
 
-Receipts: `/mnt/shared/flux-jobs/pq-5646-{lock-1,check-6,check-10,red-1,bench-1,bench-4,bench-5,regen-1}`.
+Receipts: `/mnt/shared/flux-jobs/pq-5646-{lock-1,check-6,check-10,check-11,decline-3,red-1,red-5,bench-1,bench-4,bench-5,regen-1}`.
 
 ## Review fixes (head after `edc3249f`)
 
