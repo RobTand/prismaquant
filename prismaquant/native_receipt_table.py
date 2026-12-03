@@ -236,12 +236,14 @@ def _bind_routed_cost_rows(panel: Mapping, cost_payload: Mapping, cost_sha256: s
     binding it returns is what the table row and the loader's intake gate both
     compare, so no member can be dropped or re-spelled between them.
     """
-    from prismaquant.joint_aura_rows import validate_joint_aura_entry
+    from prismaquant.joint_aura_rows import _ProbeSnapshotScope, validate_joint_aura_entry
+    from .native_execution_binding import require_reference_quantizer
 
     where = f"{panel['unit']}@{panel['format']}"
     if panel["cost_sha256"] != cost_sha256:
         raise RuntimePriceError(f"panel cost_sha256 is not the digest of the supplied cost payload: {where}")
     binding = RuntimeBinding.from_dict(panel_kind(panel).row_binding(panel))
+    probe_scope = _ProbeSnapshotScope()
     for member in panel["members"]:
         name, member_fmt = member["unit"], member["format"]
         member_where = f"{name}@{member_fmt}"
@@ -251,8 +253,9 @@ def _bind_routed_cost_rows(panel: Mapping, cost_payload: Mapping, cost_sha256: s
         row = entry.get(member_fmt) if isinstance(entry, Mapping) else None
         if row is None:
             raise RuntimePriceError(f"cost payload has no row for {member_where}")
+        checked = probe_scope.wrap(row)
         try:
-            joint = validate_joint_aura_entry(row)
+            joint = validate_joint_aura_entry(checked)
         except (ValueError, TypeError, KeyError):
             joint = False
         if not joint:
@@ -260,11 +263,14 @@ def _bind_routed_cost_rows(panel: Mapping, cost_payload: Mapping, cost_sha256: s
         if row["joint_operator_identity_sha256"] != binding.member_operator_identity_sha256[name]:
             raise RuntimePriceError(
                 f"member joint operator identity differs from the cost payload row: {member_where}")
-        from .native_execution_binding import require_reference_quantizer
-        require_reference_quantizer(panel,row["joint_operator_identity"]["activation"],row["probe_identity"])
+        require_reference_quantizer(panel, row["joint_operator_identity"]["activation"], checked["probe_identity"])
         if row["probe_identity_sha256"] != panel["probe_identity_sha256"]:
             raise RuntimePriceError(
                 f"member probe identity differs from the frozen panel: {member_where}")
+    try:
+        probe_scope.verify_unchanged()
+    except ValueError as exc:
+        raise RuntimePriceError(f"cost payload probe identity changed during routed binding: {where}") from exc
     return binding
 
 

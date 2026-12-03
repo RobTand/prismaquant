@@ -12694,6 +12694,7 @@ pq_py_library(
         "//:prismaquant/activation_fair_pricing_cycle",
         ":tessera_metadata_fixture",
         "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -18587,6 +18588,7 @@ pq_py_library(
         "//:prismaquant/activation_fair_pricing_cycle",
         ":tessera_metadata_fixture",
         "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -23294,6 +23296,7 @@ pq_py_library(
         "@pq_pip//huggingface_hub",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
 )
@@ -23505,6 +23508,23 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/staged_lease",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_shipcard_rs_lib",
+    srcs = [
+        "test_shipcard_rs.py",
+    ],
+    data = [
+        "//:README.md",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/io_buffers",
+        "//:prismaquant/shipcard_rs",
         "@pq_pip//pytest",
     ],
 )
@@ -26443,6 +26463,21 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_joint_quanta_rs",
+    path = "tests/test_joint_quanta_rs.py",
+    library = ":test_joint_quanta_rs_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_tp_decode_netbench_driver_wiring_audit_lib",
     srcs = [
@@ -26955,6 +26990,19 @@ pq_py_test(
         "//:files/prismaquant/serving_profile_specs",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_joint_quanta_rs_lib",
+    srcs = [
+        "test_joint_quanta_rs.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/joint_quanta_rs",
+        "//:prismaquant/tessera_campaign_table",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_library(
@@ -27825,6 +27873,7 @@ pq_py_library(
         "//:prismaquant/tessera_census_cache.py",
         "//:prismaquant/visual_linears.py",
         "//:tools/benchmarks/joint_validation_pair.py",
+        "//:tools/duplication_inventory.py",
         "//:tools/full_kl_teacher_payload.py",
         "//:tools/measure_served_gold.py",
         "//:tools/tessera_campaign_container.py",
@@ -28050,6 +28099,21 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
+)
+
+pq_py_test(
+    name = "test_shipcard_rs",
+    path = "tests/test_shipcard_rs.py",
+    library = ":test_shipcard_rs_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
@@ -35171,6 +35235,7 @@ pq_py_test(
         "//:prismaquant/joint_layer_quanta.py",
         "//:prismaquant/joint_prewarm_phases.py",
         "//:prismaquant/joint_quanta_join.py",
+        "//:prismaquant/joint_quanta_rs.py",
         "//:prismaquant/joint_quantum_handoff.py",
         "//:prismaquant/joint_quantum_row.py",
         "//:prismaquant/joint_replay_frontier.py",
@@ -42008,7 +42073,6 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 5,
     timeout = "moderate",
 )
 

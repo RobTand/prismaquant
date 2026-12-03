@@ -54,22 +54,29 @@ class _ValidatedProbeIdentity(Mapping):
 
     _fields: tuple
     _sha256: str
+    _lookup: dict
 
     def __init__(self, probe):
         encoded = DIRECT_ASCII_STRICT.encoded(probe)
         snapshot = json.loads(encoded)
         from prismaquant.streamed_model_identity import validate_streamed_model_identity
         validate_streamed_model_identity(probe["source_model"], where="joint AURA row")
-        object.__setattr__(self, "_fields", tuple(
+        fields = tuple(
             (key, json.dumps(value, separators=(",", ":"), allow_nan=False))
-            for key, value in snapshot.items()))
+            for key, value in snapshot.items())
+        # Immutable JSON scalars need no copy on read; containers stay JSON-encoded
+        # so every read returns a fresh detached object.
+        lookup = {
+            key: (True, raw) if isinstance(value, (dict, list)) else (False, value)
+            for (key, raw), value in zip(fields, snapshot.values())
+        }
+        object.__setattr__(self, "_fields", fields)
         object.__setattr__(self, "_sha256", bytes_sha256hex(encoded))
+        object.__setattr__(self, "_lookup", lookup)
 
     def __getitem__(self, key):
-        for name, encoded in self._fields:
-            if name == key:
-                return json.loads(encoded)
-        raise KeyError(key)
+        is_container, payload = self._lookup[key]
+        return json.loads(payload) if is_container else payload
 
     def __iter__(self):
         return (name for name, _ in self._fields)
@@ -135,29 +142,44 @@ def _assignment_probe_snapshot(probe, snapshots):
         return None
 
 
+class _ProbeSnapshotScope:
+    """Validate borrowed probe dicts once per scope and verify they did not mutate."""
+
+    __slots__ = ("_observed", "_snapshots")
+
+    def __init__(self):
+        self._observed = {}
+        self._snapshots = {}
+
+    def wrap(self, row):
+        probe = row.get("probe_identity") if isinstance(row, Mapping) else None
+        if type(probe) is dict:
+            key = id(probe)
+            if key not in self._observed:
+                self._observed[key] = (probe, _assignment_probe_snapshot(probe, self._snapshots))
+            snapshot = self._observed[key][1]
+            if snapshot is not None:
+                return {**row, "probe_identity": snapshot}
+        return row
+
+    def verify_unchanged(self):
+        for probe, snapshot in self._observed.values():
+            if snapshot is not None and _assignment_probe_snapshot(probe, self._snapshots) is not snapshot:
+                raise ValueError("joint AURA probe identity changed during assignment validation")
+
+
 def validated_assignment_rows(rows):
     """Yield validated rows, then verify borrowed probe dicts did not mutate.
 
     Callers must exhaust this generator completely so the trailing mutation
     check executes.
     """
-    observed, snapshots = {}, {}
+    scope = _ProbeSnapshotScope()
     for name, row in rows.items():
-        probe = row.get("probe_identity") if isinstance(row, Mapping) else None
-        checked = row
-        if type(probe) is dict:
-            key = id(probe)
-            if key not in observed:
-                observed[key] = (probe, _assignment_probe_snapshot(probe, snapshots))
-            snapshot = observed[key][1]
-            if snapshot is not None:
-                checked = {**row, "probe_identity": snapshot}
-        if not isinstance(row, Mapping) or not validate_joint_aura_entry(checked):
+        if not isinstance(row, Mapping) or not validate_joint_aura_entry(scope.wrap(row)):
             raise ValueError("joint AURA assignment requires complete joint rows")
         yield name, row
-    for probe, snapshot in observed.values():
-        if snapshot is not None and _assignment_probe_snapshot(probe, snapshots) is not snapshot:
-            raise ValueError("joint AURA probe identity changed during assignment validation")
+    scope.verify_unchanged()
 
 
 def joint_identity_sha256(value) -> str:

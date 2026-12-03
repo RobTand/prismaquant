@@ -1,11 +1,17 @@
 """Research replay exercises the real allocator writer; no GPU evidence."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 from pathlib import Path
+import shutil
 
 import pytest
-from test_prefill_frontier_shape_only_scope import _sweep, _v2_sweep_fixture
+from test_prefill_frontier_shape_only_scope import (
+    _stand_in_for_the_gates,
+    _sweep,
+    _v2_sweep_fixture,
+)
 
 from prismaquant import prefill_frontier, shipcard, tessera_export_lane
 from prismaquant.layer_config import LAYER_CONFIG_META_KEY, load_assignment
@@ -30,9 +36,82 @@ def _replay(tmp_path, point, output):
     return json.loads(output.read_text())
 
 
-def test_exact_assignment_and_full_metadata_through_the_only_writer(tmp_path, monkeypatch):
-    doc, point, output = _case(tmp_path, monkeypatch)
-    result = _replay(tmp_path, point, output)
+@pytest.fixture(scope="module")
+def _replay_storage(tmp_path_factory):
+    return tmp_path_factory.mktemp("prefill-frontier-replay")
+
+
+def _build_snapshot(storage, name, monkeypatch):
+    """Build and cache a frontier sweep or replay tree at ``storage / 'run'``.
+
+    ``frontier.json`` records absolute input and assignment paths, so snapshots
+    are built at ``storage / 'run'``, moved aside into ``storage / name``, and
+    copied back to ``storage / 'run'`` for each test.
+    """
+    snapshot = storage / name
+    if snapshot.exists():
+        return snapshot
+    root = storage / "run"
+    assert not root.exists(), f"stale {root} before building snapshot {name}"
+    if name == "case":
+        root.mkdir()
+        try:
+            with monkeypatch.context() as mp:
+                mp.setenv("PRISMAQUANT_DEV_MODE", "0")
+                _case(root, mp)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+    else:
+        assert name == "replayed", name
+        parent = _build_snapshot(storage, "case", monkeypatch)
+        shutil.copytree(parent, root, symlinks=True)
+        try:
+            with monkeypatch.context() as mp:
+                mp.setenv("PRISMAQUANT_DEV_MODE", "0")
+                _stand_in_for_the_gates(mp)
+                doc = json.loads((root / "frontier.json").read_text())
+                point = next(p for p in doc["points"] if p["feasible"])
+                _replay(root, point, root / "replayed.json")
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+    root.rename(snapshot)
+    return snapshot
+
+
+@contextmanager
+def _checkout_snapshot(storage, name, monkeypatch, tmp_path):
+    snapshot = _build_snapshot(storage, name, monkeypatch)
+    root = storage / "run"
+    assert not root.exists(), f"stale {root} before checkout of {name}"
+    shutil.copytree(snapshot, root, symlinks=True)
+    _stand_in_for_the_gates(monkeypatch)
+    try:
+        yield root
+    finally:
+        if root.exists():
+            root.rename(tmp_path / "run")
+
+
+@pytest.fixture
+def case_state(_replay_storage, monkeypatch, tmp_path):
+    with _checkout_snapshot(_replay_storage, "case", monkeypatch, tmp_path) as root:
+        doc = json.loads((root / "frontier.json").read_text())
+        point = next(p for p in doc["points"] if p["feasible"])
+        yield root, doc, point, root / "replayed.json"
+
+
+@pytest.fixture
+def replayed_state(_replay_storage, monkeypatch, tmp_path):
+    with _checkout_snapshot(_replay_storage, "replayed", monkeypatch, tmp_path) as root:
+        output = root / "replayed.json"
+        yield root, json.loads(output.read_text()), output
+
+
+def test_exact_assignment_and_full_metadata_through_the_only_writer(case_state):
+    root, doc, point, output = case_state
+    result = _replay(root, point, output)
     expected = load_assignment(point["assignment_path"])
     actual = load_assignment(output)
     # Canonical assignment bytes, not JSON whitespace or AutoRound entry spelling.
@@ -46,9 +125,9 @@ def test_exact_assignment_and_full_metadata_through_the_only_writer(tmp_path, mo
     assert meta["prefill_frontier_replay"]["probe_bound_by_sweep"] is True
     assert meta["target_profile"] == "research"
     assert "assignment_payload_bits_total" in meta
-    assert not (tmp_path / "layer.json").exists()
-    assert not (tmp_path / "pareto.csv").exists()
-    card = shipcard.build_shipcard(tmp_path, build={"layer_config": str(output)}, lane="tessera")
+    assert not (root / "layer.json").exists()
+    assert not (root / "pareto.csv").exists()
+    card = shipcard.build_shipcard(root, build={"layer_config": str(output)}, lane="tessera")
     assert card["build"]["research_only"] is True
     assert card["build"]["certifies_placement"] is False
     assert "route.trace" in card["slots"]
@@ -80,10 +159,9 @@ def test_replay_metadata_matches_normal_writer_for_an_admitted_fixed_charge(tmp_
 
 @pytest.mark.parametrize("key,bad", [("research_only", None), ("research_only", False),
                                      ("certifies_placement", None), ("certifies_placement", True)])
-def test_missing_or_false_research_stamps_refused_at_intake_and_shipcard(tmp_path, monkeypatch, key, bad):
-    _, point, output = _case(tmp_path, monkeypatch)
-    result = _replay(tmp_path, point, output)
-    card = shipcard.build_shipcard(tmp_path, build={"layer_config": str(output)}, lane="tessera")
+def test_missing_or_false_research_stamps_refused_at_intake_and_shipcard(replayed_state, key, bad):
+    root, result, output = replayed_state
+    card = shipcard.build_shipcard(root, build={"layer_config": str(output)}, lane="tessera")
     if bad is None:
         del result[LAYER_CONFIG_META_KEY][key]
         del card["build"][key]
@@ -92,9 +170,9 @@ def test_missing_or_false_research_stamps_refused_at_intake_and_shipcard(tmp_pat
         card["build"][key] = bad
     output.write_text(json.dumps(result))
     with pytest.raises(tessera_export_lane.TesseraExportLaneError, match=key):
-        tessera_export_lane.preflight(tmp_path, assignment_path=output)
+        tessera_export_lane.preflight(root, assignment_path=output)
     with pytest.raises(ValueError, match=key):
-        shipcard.build_shipcard(tmp_path, build={"layer_config": str(output)}, lane="tessera")
+        shipcard.build_shipcard(root, build={"layer_config": str(output)}, lane="tessera")
     assert any(key in p for p in shipcard._verify_build_block(card))
 
 
@@ -104,8 +182,8 @@ def test_missing_or_false_research_stamps_refused_at_intake_and_shipcard(tmp_pat
     ("scope", "fixed_resource_scope differs"), ("context", "runtime_context differs"),
     ("resolve", "re-solved assignment differs"), ("exists", "refuses to overwrite"),
 ])
-def test_replay_refuses_drift_before_emission(tmp_path, monkeypatch, mutation, match):
-    doc, point, output = _case(tmp_path, monkeypatch)
+def test_replay_refuses_drift_before_emission(case_state, mutation, match):
+    root, doc, point, output = case_state
     if mutation in ("probe", "cost"):
         with Path(doc["provenance"][f"{mutation}_path"]).open("ab") as stream:
             stream.write(b"changed")
@@ -137,36 +215,36 @@ def test_replay_refuses_drift_before_emission(tmp_path, monkeypatch, mutation, m
                 p["assignment_sha256"] = digest
     elif mutation == "exists":
         output.write_text("do not replace")
-    (tmp_path / "frontier.json").write_text(json.dumps(doc))
+    (root / "frontier.json").write_text(json.dumps(doc))
     with pytest.raises(SystemExit):
-        _replay(tmp_path, point, output)
+        _replay(root, point, output)
     # Direct API gives the concrete diagnostic rather than argparse's exit(2).
     with pytest.raises((ValueError, OSError), match=match):
-        prefill_frontier.replay(tmp_path / "frontier.json", point["assignment_sha256"], output)
+        prefill_frontier.replay(root / "frontier.json", point["assignment_sha256"], output)
     assert not output.exists() or output.read_text() == "do not replace"
 
 
-def test_stub_cannot_bypass_replay_at_export_intake(tmp_path, monkeypatch):
-    _, point, _ = _case(tmp_path, monkeypatch)
+def test_stub_cannot_bypass_replay_at_export_intake(case_state):
+    root, _, point, _ = case_state
     with pytest.raises(tessera_export_lane.TesseraExportLaneError, match="requires replay"):
-        tessera_export_lane.preflight(tmp_path, assignment_path=point["assignment_path"])
+        tessera_export_lane.preflight(root, assignment_path=point["assignment_path"])
 
 
-def test_replay_allows_a_new_pb_checkout_cwd_for_bound_absolute_inputs(tmp_path, monkeypatch):
-    _, point, output = _case(tmp_path, monkeypatch)
+def test_replay_allows_a_new_pb_checkout_cwd_for_bound_absolute_inputs(case_state, tmp_path, monkeypatch):
+    root, _, point, output = case_state
     other = tmp_path / "next-pb-checkout"
     other.mkdir()
     monkeypatch.chdir(other)
-    assert _replay(tmp_path, point, output)[LAYER_CONFIG_META_KEY]["research_only"] is True
+    assert _replay(root, point, output)[LAYER_CONFIG_META_KEY]["research_only"] is True
     assert identity_sha256(load_assignment(output)) == point["assignment_sha256"]
 
 
-def test_legacy_sweep_replay_records_probe_was_not_bound(tmp_path, monkeypatch):
-    doc, point, output = _case(tmp_path, monkeypatch)
+def test_legacy_sweep_replay_records_probe_was_not_bound(case_state):
+    root, doc, point, output = case_state
     del doc["provenance"]["probe_sha256"]
     del doc["provenance"]["allocator_cwd"]
-    (tmp_path / "frontier.json").write_text(json.dumps(doc))
-    assert _replay(tmp_path, point, output)[LAYER_CONFIG_META_KEY]["prefill_frontier_replay"]["probe_bound_by_sweep"] is False
+    (root / "frontier.json").write_text(json.dumps(doc))
+    assert _replay(root, point, output)[LAYER_CONFIG_META_KEY]["prefill_frontier_replay"]["probe_bound_by_sweep"] is False
 
 
 @pytest.mark.parametrize("fmt", [

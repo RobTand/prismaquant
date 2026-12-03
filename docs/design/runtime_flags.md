@@ -377,7 +377,13 @@ the corresponding CLI flag is absent.
 | `OMP_NUM_THREADS` / `MKL_NUM_THREADS` | set by the allocator | `allocator.py:1215-1216` |
 | `CUBLAS_WORKSPACE_CONFIG` | set under `PRISMAQUANT_DETERMINISTIC` | `build_production_cache.py:519` |
 | `PQ_SERVE_IMAGE` | none — **fails closed** | `tools/measure_vllm_full_kl.py`, `tools/measure_vllm_wikitext_ppl.py` |
+| `PQ_JOINT_QUANTA_RS` / `PQ_JOINT_QUANTA_RS_SHA256` / `PQ_JOINT_QUANTA_RS_MODE` | unset — Python decides | `joint_quanta_rs.py`; absolute normalized path of `libpq_joint_quanta_rs.so` (`rust/crates/pq-joint-quanta-rs`), its SHA-256 (set together), and `python`, `auto` (default once configured) or `rust`. **Fails closed**: in every mode a bad setting (unknown mode, one variable alone, a padded, relative, NUL-holding or unnormalized path, a malformed pin) raises before the input is looked at. `python` then loads nothing and never opens the file. `auto` and `rust` verify the file on the first call that names the pair (symlink on the path, non-regular file, pin mismatch, load or ABI failure raise), load it from a sealed memfd (kept open with the handle) and cache the handle for the process. In `auto` the engine declines where Python must decide; in `rust` a decline raises. A fault or a malformed reply raises in both. Not built or run by the Bazel gate. |
 | `PQ_RESOURCE_REPORT_RS` / `PQ_RESOURCE_REPORT_RS_SHA256` | unset — Python decides | `resource_report_rs.py`; absolute path of the `pq-resource-report-rs` binary (`rust/crates/pq-resource-report-rs`) and its SHA-256. **Fails closed**: when the path is set, a blank or relative path, a symlink, a non-regular file, a missing or malformed pin, or bytes that do not hash to the pin raise before the input is looked at. The verified bytes run from a sealed memfd. The engine answers `defer` where Python must decide; a crash or a malformed reply raises. The pin alone (no path) also raises. Not built or run by the Bazel gate. |
+| `PQ_SHIPCARD_RS` | unset: the Python shipcard reference | `prismaquant/shipcard_rs.py`: absolute path of the optional `pq-shipcard-rs` engine (#5649) |
+| `PQ_SHIPCARD_RS_SHA256` | none — required with `PQ_SHIPCARD_RS`, **fails closed** | `prismaquant/shipcard_rs.py`: the engine's lowercase SHA-256 |
+| `PQ_SHIPCARD_RS_MODE` | empty | `prismaquant/shipcard_rs.py`: `compare` runs the engine and the reference and raises on a difference; any other value fails closed |
+| `PQ_SHIPCARD_RS_THREADS` | the CPU affinity | `prismaquant/shipcard_rs.py`: the engine's worker budget, capped at 256 and at the engine's own affinity |
+| `PQ_SHIPCARD_RS_PROFILE` | unset | `prismaquant/shipcard_rs.py`: forward the engine's phase timings to stderr |
 
 `PQ_SERVE_IMAGE` (equivalently `--serve-image`) is new on 2026-09-02 and is the
 one operator knob the Gridbook retirement *added* rather than removed. Both
@@ -507,8 +513,9 @@ rg -o 'PRISMAQUANT_[A-Z0-9_]+' prismaquant scripts tools \
 That inventory is diagnostic rather than a stability promise: a token may be a
 compatibility check, refusal, or research switch rather than a supported knob.
 Serving-runtime flags are defined and documented only by the exact pinned
-commit (§7). `PQ_EXPORT_VECTOR_CHUNK` remains the
-one live producer flag outside the `PRISMAQUANT_` namespace.
+commit (§7). `PQ_EXPORT_VECTOR_CHUNK` and the optional native-engine flags of
+§6 (`PQ_*_RS*`) are the live producer flags outside the `PRISMAQUANT_`
+namespace.
 
 ## 11. Disabling for debugging
 

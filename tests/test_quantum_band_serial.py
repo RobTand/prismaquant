@@ -17,8 +17,10 @@ This fixture shares no KV state, so its owner states are all empty. A
 separate round trip gives each ``(probe, sample)`` its own accumulator and
 checks that the consumer reads each one back at its own coordinate.
 """
+from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
+import copy
 import hashlib
 import json
 import pickle
@@ -76,12 +78,16 @@ def _state_digest(state):
              for row in state["accumulators"]])
 
 
-def _campaign(tmp_path, monkeypatch, *, fusion=False):
-    monkeypatch.setattr(aura_provenance, "producer_package_sha256", _implementation_sha256)
-    single_root = tmp_path / "single"
-    single = _single_run(single_root, monkeypatch,
-                         checkpoint=single_root / "checkpoints", layers=LAYERS)
-    output_root = tmp_path / "campaign"
+def _tree_digest(root: Path) -> dict[str, str]:
+    return {
+        str(p.relative_to(root)): (
+            hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "<dir>"
+        )
+        for p in sorted(root.rglob("*"))
+    }
+
+
+def _stage_a_receipt(tmp_path, monkeypatch, *, output_root, fusion=False):
     runner_a, _ = _stage_a(tmp_path, monkeypatch, layers=LAYERS)
     execution = _execution(tmp_path)
     if fusion:
@@ -102,7 +108,40 @@ def _campaign(tmp_path, monkeypatch, *, fusion=False):
         chain_probe_fusion=fusion)
     receipt = json.loads(json.dumps(receipt))
     assert sorted(c["boundary"] for c in receipt["checkpoints"]) == [3, 5]
+    return receipt
+
+
+def _campaign(tmp_path, monkeypatch, *, fusion=False):
+    monkeypatch.setattr(aura_provenance, "producer_package_sha256", _implementation_sha256)
+    single_root = tmp_path / "single"
+    single = _single_run(single_root, monkeypatch,
+                         checkpoint=single_root / "checkpoints", layers=LAYERS)
+    output_root = tmp_path / "campaign"
+    receipt = _stage_a_receipt(tmp_path, monkeypatch, output_root=output_root, fusion=fusion)
     return single, receipt, output_root
+
+
+@pytest.fixture(scope="module")
+def _shared_campaign_base(tmp_path_factory):
+    """Build the read-only single run and unfused Stage A capture once per module."""
+    root = tmp_path_factory.mktemp("quantum-band-serial")
+    with contextmanager(_offline_tier_policy.__wrapped__)():
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("PRISMAQUANT_DEV_MODE", "0")
+            single, receipt, output_root = _campaign(root, mp)
+        yield root, single, receipt, output_root, _tree_digest(root)
+
+
+@pytest.fixture
+def campaign_base(_shared_campaign_base, monkeypatch):
+    root, single, receipt, shared_campaign, expected = _shared_campaign_base
+    assert _tree_digest(root) == expected
+    monkeypatch.setattr(aura_provenance, "producer_package_sha256", _implementation_sha256)
+    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
+    yield single, copy.deepcopy(receipt), shared_campaign
+    for space in (shared_campaign / "layer-quanta").glob("layer-*"):
+        shutil.rmtree(space)
+    assert _tree_digest(root) == expected
 
 
 def _emitter(record, adjoint_slice, execution):
@@ -141,8 +180,11 @@ def _handoff_plane(handoff):
 
 @pytest.mark.parametrize("fusion", [False, True], ids=["unfused", "fused"])
 def test_band_serial_payloads_and_planes_equal_the_chain_rebuild(
-        tmp_path, monkeypatch, fusion):
-    single, receipt, output_root = _campaign(tmp_path, monkeypatch, fusion=fusion)
+        tmp_path, monkeypatch, campaign_base, fusion):
+    single, receipt, output_root = campaign_base
+    if fusion:
+        output_root = tmp_path / "campaign"
+        receipt = _stage_a_receipt(tmp_path, monkeypatch, output_root=output_root, fusion=True)
     assert ("chain_regime" in receipt["run_identity"]) is fusion
 
     # ---- chain mode: every quantum rebuilds its incoming plane -----------
@@ -237,9 +279,9 @@ def test_band_serial_payloads_and_planes_equal_the_chain_rebuild(
             for batch in range(len(chain_states[probe]))}
 
 
-def _producer(tmp_path, monkeypatch, *, layer):
+def _producer(tmp_path, monkeypatch, campaign_base, *, layer):
     """A campaign plus one emitted handoff from ``layer`` (band-serial)."""
-    single, receipt, output_root = _campaign(tmp_path, monkeypatch)
+    single, receipt, output_root = campaign_base
     _payload, record, _counters = _quantum(
         tmp_path, monkeypatch, single=single, receipt=receipt,
         output_root=output_root, layer=layer, handoff_emitter=_emitter)
@@ -270,9 +312,10 @@ def _consumer_record(producer_record, *, layer, receipt):
     return record, adjoint_slice
 
 
-def test_a_handoff_binds_its_consumer_and_refuses_everything_else(tmp_path, monkeypatch):
+def test_a_handoff_binds_its_consumer_and_refuses_everything_else(
+        tmp_path, monkeypatch, campaign_base):
     _single, receipt, _root, producer_record, path = _producer(
-        tmp_path, monkeypatch, layer=2)
+        tmp_path, monkeypatch, campaign_base, layer=2)
     raw = path.read_bytes()
     sha = hashlib.sha256(raw).hexdigest()
     record, adjoint_slice = _consumer_record(producer_record, layer=1, receipt=receipt)
@@ -335,21 +378,26 @@ def test_a_handoff_binds_its_consumer_and_refuses_everything_else(tmp_path, monk
     path.write_bytes(raw)
 
 
-def test_handoff_refuses_noncanonical_bytes_with_a_matching_digest(tmp_path, monkeypatch):
-    _single, receipt, _root, producer_record, path = _producer(tmp_path, monkeypatch, layer=2)
+def test_handoff_refuses_noncanonical_bytes_with_a_matching_digest(
+        tmp_path, monkeypatch, campaign_base):
+    _single, receipt, output_root, producer_record, path = _producer(
+        tmp_path, monkeypatch, campaign_base, layer=2)
     record, adjoint_slice = _consumer_record(producer_record, layer=1, receipt=receipt)
     path.write_bytes(path.read_bytes() + b" ")
-    files = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    snapshot = lambda: {p: p.read_bytes() for base in (tmp_path, output_root.parent)
+                        for p in base.rglob("*") if p.is_file()}
+    files = snapshot()
     mappings = json.loads(json.dumps([record, adjoint_slice]))
     with pytest.raises(QuantumHandoffRefused) as refused:
         load_quantum_handoff(path, hashlib.sha256(files[path]).hexdigest(), record=record,
                              adjoint_slice=adjoint_slice, kda_capture_kernel=None)
     assert str(refused.value) == "the handoff record is not in canonical form"
-    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == files
+    assert snapshot() == files
     assert [record, adjoint_slice] == mappings
 
 
-def test_owner_states_travel_per_probe_and_sample(tmp_path, monkeypatch, capsys):
+def test_owner_states_travel_per_probe_and_sample(
+        tmp_path, monkeypatch, capsys, campaign_base):
     """Distinct shared-state owners survive the handoff, coordinate by coordinate.
 
     The end-to-end fixtures share no KV state, so each of their owner states
@@ -359,7 +407,7 @@ def test_owner_states_travel_per_probe_and_sample(tmp_path, monkeypatch, capsys)
     coordinate. Only the Gemma4 profile carries shared KV state today.
     """
     _single, receipt, _root, producer_record, path = _producer(
-        tmp_path, monkeypatch, layer=2)
+        tmp_path, monkeypatch, campaign_base, layer=2)
     document, plane, _states = _handoff_plane({"path": str(path)})
     n_probes, n_batches = document["n_probes"], document["n_batches"]
     slot = ("shared_kv_states", 0, 0)
@@ -408,10 +456,10 @@ def test_owner_states_travel_per_probe_and_sample(tmp_path, monkeypatch, capsys)
         assert torch.equal(restored._acc[slot], owners[probe][batch]._acc[slot])
 
 
-def test_the_band_top_takes_no_handoff(tmp_path, monkeypatch):
+def test_the_band_top_takes_no_handoff(tmp_path, monkeypatch, campaign_base):
     """Layer 3 is band 5's bottom; its handoff cannot serve band 3's top."""
     _single, receipt, _root, producer_record, path = _producer(
-        tmp_path, monkeypatch, layer=3)
+        tmp_path, monkeypatch, campaign_base, layer=3)
     record, adjoint_slice = _consumer_record(producer_record, layer=2, receipt=receipt)
     with pytest.raises(QuantumHandoffRefused, match="tops band 3"):
         load_quantum_handoff(path, hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -461,13 +509,13 @@ def test_the_emitter_refuses_layer_zero_and_a_capture_batch_off_the_chains(
         assert emitter.capture_batch == 8
 
 
-def test_a_failed_emission_publishes_no_record(tmp_path, monkeypatch):
+def test_a_failed_emission_publishes_no_record(tmp_path, monkeypatch, campaign_base):
     """The record is written last: a write that fails leaves no handoff.json.
 
     The quantum streams its handoff (PQ #1251): the writer thread's read
     fails, and the quantum raises that error at its next store or finish.
     """
-    single, receipt, output_root = _campaign(tmp_path, monkeypatch)
+    single, receipt, output_root = campaign_base
 
     class Broken(HandoffEmitter):
         def stream(self, *, grad_plane, **kwargs):

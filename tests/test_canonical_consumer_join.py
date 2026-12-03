@@ -27,7 +27,7 @@ DENSE_SHAPE = {"kernel_kind": "dense", "rows": 4, "columns": 8}
 
 def _needs_producer(monkeypatch):
     from prismaquant import rung_allowability
-    producer = ExternalProducer()
+    producer = ExternalProducer(reuse_worker=True)
     monkeypatch.setattr(rung_allowability, "_producer_api", lambda: producer)
     monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "research")
     return producer
@@ -392,7 +392,7 @@ def test_legacy_producer_needs_only_original_api(tmp_path, monkeypatch):
     from prismaquant import rung_allowability as consumer
     from prismaquant.lane_eligibility import load_published_formats
     from _rung_allowability_producer import ExternalProducer
-    original = ExternalProducer()
+    original = ExternalProducer(reuse_worker=True)
     legacy = types.SimpleNamespace(**{name: getattr(original, name) for name in
         ("validate_index", "validate_table", "admit_rung")})
     import tessera
@@ -419,7 +419,7 @@ def _cost_table_json(shape):
         evidence = [m["evidence"] for row in table["rungs"] for m in row["measurements"]]
         for entry in table["scope"]["shapes"] + evidence:
             entry["rows"], entry["columns"] = shape
-    table["geometry_classes"] = ExternalProducer().measured_geometry_classes(table)
+    table["geometry_classes"] = ExternalProducer(reuse_worker=True).measured_geometry_classes(table)
     return json.dumps(table)
 
 

@@ -50,7 +50,7 @@ def _encode(family, rung, shape):
     weight = torch.randn(shape, generator=generator, dtype=torch.float32)
     exported, unit, _forests = encode_linear_planes(
         weight, grid=spec.payload_grid(), q256=rung,
-        name=spec.format_name(rung, recipe=wire), verify=False,
+        name=spec.format_name(rung, recipe=wire), verify=False, scale_refit=1,
     )
     if family == "TESSERA_E4M3_K1" and rung == 1023:
         from tessera.container import parse

@@ -1,0 +1,256 @@
+"""Whole-call cProfile of the three target modules on realistic-size inputs (PQ #5661).
+
+Usage: PYTHONPATH=<repo> python profile_baseline.py WORKLOAD [REPEAT] [TMPDIR]
+
+WORKLOAD is one of: draw, stack, seal, join, layerq, merge. Plain timings are unprofiled; cProfile only attributes. Prints one JSON line of
+wall/cpu time and the top cumulative cProfile rows, so the choice of what
+moves to Rust rests on a measurement taken before any Rust exists.
+"""
+from __future__ import annotations
+
+import cProfile
+import hashlib
+import io
+import json
+import math
+import pstats
+import os
+import random
+import statistics
+import resource
+import sys
+import time
+
+from prismaquant import joint_layer_quanta as jlq
+from prismaquant import tessera_campaign_table as tct
+
+
+def draw(repeat):
+    rng = random.Random(1)
+    weights = {f"e{i:04d}": rng.lognormvariate(0, 1.5) for i in range(256)}
+    def run():
+        return [tct.draw_stack_sample(weights, 32, seed=7, stack=f"layer{stack}") for stack in range(156 * repeat)]
+    return run
+
+
+def stack(repeat):
+    rng = random.Random(2)
+    n = 256
+    h = tuple(rng.lognormvariate(0, 1.5) for _ in range(n))
+    sampled = tuple(sorted(rng.sample(range(n), 40)))
+    pi = {e: (1.0 if i < 8 else 40 / n) for i, e in enumerate(sampled)}
+    sample = tct.StackExpertSample(
+        packed_qname="m.layers.1.experts.gate_up_proj", packed_experts_module="m.layers.1.experts",
+        packed_param="gate_up_proj", num_experts=n, stack_h_trace=math.fsum(h), h_trace_per_expert=h,
+        sampled_experts=sampled, inclusion_prob=pi, members={e: () for e in sampled}, seed=1)
+    dloss = {e: rng.random() for e in sampled}
+    def run():
+        return [(tct.validate_stack_sample(sample), tct._horvitz_thompson_stack(sample, dloss))
+                for _ in range(2000 * repeat)]
+    return run
+
+
+def _stack_inputs():
+    rng = random.Random(2)
+    n = 256
+    h = tuple(rng.lognormvariate(0, 1.5) for _ in range(n))
+    sampled = tuple(sorted(rng.sample(range(n), 40)))
+    pi = {e: (1.0 if i < 8 else 40 / n) for i, e in enumerate(sampled)}
+    sample = tct.StackExpertSample(
+        packed_qname="m.layers.1.experts.gate_up_proj", packed_experts_module="m.layers.1.experts",
+        packed_param="gate_up_proj", num_experts=n, stack_h_trace=math.fsum(h), h_trace_per_expert=h,
+        sampled_experts=sampled, inclusion_prob=pi, members={e: () for e in sampled}, seed=1)
+    return sample, {e: rng.random() for e in sampled}
+
+
+def validate(repeat):
+    sample, _ = _stack_inputs()
+    return lambda: [tct.validate_stack_sample(sample) for _ in range(2000 * repeat)]
+
+
+def ht(repeat):
+    sample, dloss = _stack_inputs()
+    return lambda: [tct._horvitz_thompson_stack(sample, dloss) for _ in range(2000 * repeat)]
+
+
+def ab(repeat):
+    """Interleaved A/B in one process: alternating blocks of reference and engine calls, so slow host
+    drift hits both arms alike. Needs PQ_JOINT_QUANTA_RS and its pin in the environment."""
+    rng = random.Random(1)
+    weights = {f"e{i:04d}": rng.lognormvariate(0, 1.5) for i in range(256)}
+    keys = ("PQ_JOINT_QUANTA_RS", "PQ_JOINT_QUANTA_RS_SHA256")
+    on = {k: os.environ[k] for k in keys}
+    calls = {"draw": (50, lambda: tct.draw_stack_sample(weights, 32, seed=7, stack="s"))}
+    def block(count, call, enabled):
+        for k in keys:
+            if enabled:
+                os.environ[k] = on[k]
+            else:
+                os.environ.pop(k, None)
+        call()
+        start = time.perf_counter()
+        for _ in range(count):
+            call()
+        return (time.perf_counter() - start) / count
+    def run():
+        out = {}
+        for name, (count, call) in calls.items():
+            times = {False: [], True: []}
+            for _ in range(40 * repeat):
+                for enabled in (False, True):
+                    times[enabled].append(block(count, call, enabled))
+            out[name] = {"reference_us_min": min(times[False]) * 1e6, "engine_us_min": min(times[True]) * 1e6,
+                         "reference_us_median": statistics.median(times[False]) * 1e6,
+                         "engine_us_median": statistics.median(times[True]) * 1e6}
+        return out
+    return run
+
+
+def _manifest(layers=80, per_layer=400):
+    entries = [{"path": f"/mnt/shared/models/m/shard-{l}-{i}.safetensors", "offset": 0, "bytes": 4096,
+                "sha256": f"{l:032x}{i:032x}"} for l in range(layers) for i in range(per_layer)]
+    return {"schema": "m", "entries": entries, "entry_count": len(entries)}
+
+
+def seal(repeat):
+    manifest = _manifest()
+    def run():
+        for _ in range(repeat):
+            jlq.seal_manifest_bytes(manifest)
+            jlq.canonical_sha256(manifest)
+    return run
+
+
+def join(repeat):
+    import tempfile
+    from pathlib import Path
+    import tests.test_joint_quanta_join as t
+    t.N_LAYERS, t.UNITS_PER_LAYER = 78, 32
+    t._bind_stage_a = lambda c: (c.pop("adjoint_bands", None),
+                                 c.__setitem__("adjoint_receipt", t._stage_a_receipt(c, num_layers=78)))
+    unwrap = lambda f: f._get_wrapped_function()
+    probe = unwrap(t.probe)()
+    campaign = unwrap(t.campaign)()
+    root = Path(tempfile.mkdtemp(prefix="pq5661-join-", dir=(sys.argv[3] if len(sys.argv) > 3 and not sys.argv[3].startswith("--") else None)))
+    t._seal_inputs(root / "in", campaign)
+    t._write_all(root / "in", campaign, probe)
+    from prismaquant.joint_quanta_join import join_joint_quanta
+    def run():
+        for i in range(repeat):
+            join_joint_quanta(receipts=None, campaign=campaign, output_dir=root / f"out{i}",
+                              input_root=root / "in", now=1.0)
+    return run
+
+
+def phase(repeat):
+    """phase_ranges over the real 234k-entry GLM parent manifest."""
+    import tests.test_joint_layer_quanta as t
+    manifest = t._load_manifest()
+    return lambda: [jlq.phase_ranges(manifest) for _ in range(repeat)]
+
+
+def floors(repeat):
+    """What marshalling would cost: the C-speed floor a Rust call cannot go below."""
+    import tests.test_joint_layer_quanta as t
+    from array import array
+    manifest = t._load_manifest()
+    entries = manifest["entries"]
+    rng = random.Random(3)
+    h = tuple(rng.lognormvariate(0, 1.5) for _ in range(256))
+    def timed(call, count):
+        start = time.perf_counter()
+        for _ in range(count):
+            call()
+        return (time.perf_counter() - start) / count
+    sample, dloss = _stack_inputs()
+    def ht_marshal():
+        picked = array("d", [float(sample.inclusion_prob[e]) for e in sample.sampled_experts])
+        return picked, array("d", [dloss[e] for e in sample.sampled_experts])
+    def run():
+        return {"ht_reference_call_s": timed(lambda: tct._horvitz_thompson_stack(sample, dloss), 20000 * repeat),
+                "ht_marshal_floor_s": timed(ht_marshal, 20000 * repeat),
+                "json_dumps_manifest_s": timed(lambda: json.dumps(manifest, sort_keys=True), repeat),
+                "extract_entry_bytes_column_s": timed(lambda: array("Q", [e["bytes"] for e in entries]), repeat * 3),
+                "array_d_256_floats_s": timed(lambda: array("d", h), 20000 * repeat),
+                "math_fsum_256_floats_s": timed(lambda: math.fsum(h), 20000 * repeat)}
+    return run
+
+
+def layerq(repeat):
+    """Real sealed GLM campaign (234k-entry manifest), read only; skipped off the fleet mount."""
+    import gzip
+    import hashlib
+    import tests.test_joint_layer_quanta as t
+    plan, prepared, manifest = t._load_plan(), t._load_prepared(), t._load_manifest()
+    sha, partition = t._live_manifest_sha256(), t._sealed_window_partition()
+    def run():
+        for _ in range(repeat):
+            built = jlq.layer_quanta(plan, prepared, manifest, parent_manifest_sha256=sha,
+                                     window_partition=partition)
+            jlq.verify_quanta_coverage(built["records"], manifest, plan=plan, window_partition=partition)
+            jlq.seal_manifest_bytes(manifest)
+    return run
+
+
+def merge(repeat):
+    from copy import deepcopy
+    import tests.test_tessera_campaign_merge_integrity as t
+    base = t._payloads()
+    template = base["row-0000"]
+    payloads = {}
+    for index in range(400):
+        unit = f"u{index}"
+        payload = deepcopy(template)
+        prov = payload["provenance"]
+        payload["costs"] = {unit: next(iter(template["costs"].values()))}
+        payload["leave_one_anchor_out"] = {unit: next(iter(template["leave_one_anchor_out"].values()))}
+        payload["menu_sizes"], payload["anchor_counts"] = {unit: 4}, {unit: {"e4m3": 3}}
+        prov["surfaces"] = {unit: {"e4m3": {"anchors": 3}}}
+        prov["anchor_groups"] = {f"u:{unit}": [unit]}
+        prov["unit_selection"] = dict(schema="prismaquant.tessera_campaign_units.v1", selected=True,
+                                      groups=[dict(key=f"u:{unit}", members=[unit])])
+        payloads[f"row-{index:04d}"] = payload
+    names = [f"u{i}" for i in range(400)]
+    scope = payloads["row-0000"]["provenance"]["campaign_scope"]
+    scope.update(dense_targets=names, dense_all=names, anchor_groups={f"u:{n}": [n] for n in names},
+                 calibration_census=dict(counts={n: 16384 for n in names}, token_count=16384, token_count_min=16384))
+    for payload in payloads.values():
+        payload["provenance"]["campaign_scope"] = deepcopy(scope)
+    census = {"counts": {}, "anchor_groups": scope["anchor_groups"]}
+    def run():
+        for _ in range(repeat):
+            tct.merge_payloads(payloads, census=census, capture_sha256="merged")
+    return run
+
+
+WORKLOADS = {"draw": draw, "stack": stack, "seal": seal, "join": join, "layerq": layerq, "phase": phase, "validate": validate, "ab": ab, "ht": ht, "floors": floors, "merge": merge}
+
+
+def main():
+    name = sys.argv[1]
+    repeat = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+    run = WORKLOADS[name](repeat)
+    run()  # warm caches and imports
+    start, cpu0 = time.perf_counter(), time.process_time()
+    result = run()
+    plain = {"plain_wall_s": time.perf_counter() - start, "plain_cpu_s": time.process_time() - cpu0,
+             "result_sha256": hashlib.sha256(json.dumps(result, sort_keys=True, default=repr).encode()).hexdigest()}
+    if "--no-profile" in sys.argv:
+        print(json.dumps({"workload": name, "repeat": repeat, **plain, **({"floors": result} if name in ("floors", "ab") else {}),
+                          "maxrss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}))
+        return
+    profiler = cProfile.Profile()
+    start, cpu = time.perf_counter(), time.process_time()
+    profiler.enable()
+    run()
+    profiler.disable()
+    wall, cpu = time.perf_counter() - start, time.process_time() - cpu
+    out = io.StringIO()
+    pstats.Stats(profiler, stream=out).sort_stats("cumulative").print_stats(14)
+    print(json.dumps({"workload": name, "repeat": repeat, **plain, "profiled_wall_s": wall, "profiled_cpu_s": cpu,
+                      "maxrss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}))
+    print(out.getvalue())
+
+
+if __name__ == "__main__":
+    main()

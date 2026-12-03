@@ -807,6 +807,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/joint_quanta_rs",
+    srcs = [
+        "prismaquant/joint_quanta_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "tools/check_tessera_dev_install",
     srcs = [
         "tools/check_tessera_dev_install.py",
@@ -1543,6 +1554,9 @@ pq_py_library(
         "prismaquant/digests.py",
         "prismaquant/tensor_digests.py",
         "tools/duplication_inventory.py",
+    ],
+    deps = [
+        "@pq_pip//numpy",
     ],
 )
 
@@ -3534,6 +3548,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/shipcard_rs",
+    srcs = [
+        "prismaquant/shipcard_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/io_buffers",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/model_profiles/vllm_registry",
     srcs = [
         "prismaquant/model_profiles/vllm_registry.py",
@@ -4390,6 +4417,7 @@ pq_py_library(
         ":prismaquant/residency_shard_reader",
         ":prismaquant/resource_report_rs",
         ":prismaquant/schemas",
+        ":prismaquant/shipcard_rs",
         ":prismaquant/source_prefetch",
         ":prismaquant/source_read_plan",
         ":prismaquant/stage_inputs",
@@ -5024,6 +5052,18 @@ pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/prismaquant/gridbook_execution_contract",
     srcs = [
         "archive/gridbook_lane_2026-09-02/prismaquant/gridbook_execution_contract.py",
+    ],
+)
+
+pq_py_library(
+    name = "rust/crates/pq-shipcard-rs/bench",
+    srcs = [
+        "rust/crates/pq-shipcard-rs/bench.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/digests",
     ],
 )
 
@@ -10271,6 +10311,7 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
+        ":prismaquant/joint_quanta_rs",
         ":prismaquant/schemas",
         ":prismaquant/tessera_acquisition_inputs",
         ":prismaquant/tessera_campaign_selection",

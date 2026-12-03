@@ -21,6 +21,7 @@ frontier is 3, so a seed from checkpoint 4 through 2 reads capsule rows only.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -124,6 +125,27 @@ def _source(tmp_path, monkeypatch):
                            receipt=receipt)
 
 
+@pytest.fixture(scope="module")
+def _shared_source_base(tmp_path_factory):
+    """Build the read-only source run A and its R9 capsule once per module."""
+    from prismaquant.staged_tier_policy import deactivate_staged_tier_policy_for_tests
+    root = tmp_path_factory.mktemp("stage-a-chain-seed-source")
+    deactivate_staged_tier_policy_for_tests()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("PRISMAQUANT_DEV_MODE", "0")
+        built = _source(root, mp)
+        yield built, _names(root), _tree(root)
+
+
+@pytest.fixture
+def source(_shared_source_base):
+    built, expected_names, expected_tree = _shared_source_base
+    parent = built.root.parent
+    assert _names(parent) == expected_names and _tree(parent) == expected_tree
+    yield copy.deepcopy(built)
+    assert _names(parent) == expected_names and _tree(parent) == expected_tree
+
+
 def _spec(source, *, boundary=4, through=2, declaration=None, compare=2, **fields):
     spec = {
         "schema": SEED_SPEC_SCHEMA,
@@ -159,8 +181,7 @@ def _plane(record):
 
 @pytest.mark.parametrize("fusion", [False, True], ids=["unfused", "fused"])
 def test_a_seed_under_another_implementation_continues_bitwise(
-        tmp_path, monkeypatch, fusion):
-    source = _source(tmp_path, monkeypatch)
+        tmp_path, monkeypatch, source, fusion):
     before_names, before = _names(source.root), _tree(source.root)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     scratch, writes, forward = tmp_path / "seed", [], {}
@@ -221,12 +242,11 @@ def _stride_plane(source, boundary):
 
 
 @pytest.mark.parametrize("fusion", [False, True], ids=["unfused", "fused"])
-def test_a_seed_seals_its_through_plane_off_the_stride(tmp_path, monkeypatch, fusion):
+def test_a_seed_seals_its_through_plane_off_the_stride(tmp_path, monkeypatch, source, fusion):
     """A one-step seed from checkpoint 4 through 3, where 3 is no stride
     boundary: the walk's end retires the rolling entries, so the plane at
     ``through`` survives only as the seed's own sealed checkpoint. The stride
     in its receipt stays the plan's."""
-    source = _source(tmp_path, monkeypatch)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     receipt = _seed(tmp_path / "seed", monkeypatch, _spec(source, through=3, compare=None),
                     chain_batch_size=1, chain_probe_fusion=fusion)
@@ -245,7 +265,7 @@ def _sealed_pin(root, boundary):
     return _pin(_manifest(root, boundary))
 
 
-def test_the_plane_distance_of_two_seeds(tmp_path, monkeypatch):
+def test_the_plane_distance_of_two_seeds(tmp_path, monkeypatch, source):
     """``checkpoint_plane_distance`` against known answers: a plane against
     itself is zero and bitwise equal everywhere, a plane rolled as twice the
     reference is exactly one relative L2 away, and a batched seed's distance
@@ -255,7 +275,6 @@ def test_the_plane_distance_of_two_seeds(tmp_path, monkeypatch):
         checkpoint_plane_distance,
     )
 
-    source = _source(tmp_path, monkeypatch)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     spec = _spec(source, through=3, compare=None)
     _seed(tmp_path / "one", monkeypatch, spec)
@@ -305,10 +324,9 @@ def test_the_plane_distance_of_two_seeds(tmp_path, monkeypatch):
     assert distance["relative_l2"]["max"] < 1e-3
 
 
-def test_the_plane_distance_refuses_what_it_cannot_compare(tmp_path, monkeypatch):
+def test_the_plane_distance_refuses_what_it_cannot_compare(tmp_path, monkeypatch, source):
     from prismaquant.stage_a_chain_seed import ChainSeedRefused, checkpoint_plane_distance
 
-    source = _source(tmp_path, monkeypatch)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     _seed(tmp_path / "seed", monkeypatch, _spec(source, through=3, compare=None))
     ours = _sealed_pin(tmp_path / "seed", 3)
@@ -327,11 +345,10 @@ def test_the_plane_distance_refuses_what_it_cannot_compare(tmp_path, monkeypatch
         checkpoint_plane_distance(ours, ours, read_ahead=0)
 
 
-def test_the_plane_distance_tool_writes_its_record_once(tmp_path, monkeypatch, capsys):
+def test_the_plane_distance_tool_writes_its_record_once(tmp_path, monkeypatch, capsys, source):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
     from compare_stage_a_checkpoints import main
 
-    source = _source(tmp_path, monkeypatch)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     _seed(tmp_path / "seed", monkeypatch, _spec(source, through=3, compare=None))
     ours = _sealed_pin(tmp_path / "seed", 3)
@@ -349,10 +366,9 @@ def test_the_plane_distance_tool_writes_its_record_once(tmp_path, monkeypatch, c
     assert json.loads(output.read_text()) == record
 
 
-def test_the_seed_receipt_is_written_once_beside_its_marker(tmp_path, monkeypatch):
+def test_the_seed_receipt_is_written_once_beside_its_marker(tmp_path, monkeypatch, source):
     from prismaquant.stage_a_chain_seed import ChainSeedRefused, write_seed_receipt
 
-    source = _source(tmp_path, monkeypatch)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     scratch = tmp_path / "seed"
     receipt = _seed(scratch, monkeypatch, _spec(source))
@@ -370,8 +386,7 @@ def test_the_seed_receipt_is_written_once_beside_its_marker(tmp_path, monkeypatc
 
 # -- the band tool refuses a seed ----------------------------------------------
 
-def test_the_band_tool_refuses_a_seed_space_and_a_seed_request(tmp_path, monkeypatch):
-    source = _source(tmp_path, monkeypatch)
+def test_the_band_tool_refuses_a_seed_space_and_a_seed_request(tmp_path, monkeypatch, source):
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     scratch = tmp_path / "seed"
     # The receipt records the flag's value, whichever it is (#1038).
@@ -442,8 +457,7 @@ def _refused(tmp_path, source, monkeypatch, scratch, spec, match, **kw):
 
 
 @pytest.mark.parametrize("name", sorted(REFUSALS))
-def test_a_seed_that_does_not_match_what_it_borrows_refuses(tmp_path, monkeypatch, name):
-    source = _source(tmp_path, monkeypatch)
+def test_a_seed_that_does_not_match_what_it_borrows_refuses(tmp_path, monkeypatch, source, name):
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     build, match = REFUSALS[name]
     scratch = tmp_path / "seed"
@@ -454,28 +468,25 @@ def test_a_seed_that_does_not_match_what_it_borrows_refuses(tmp_path, monkeypatc
 
 
 def test_a_seed_declared_to_another_implementation_stamps_and_continues(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, source):
     """The declaration's TO is a run seal (PQ #1147); its FROM still binds the session."""
-    source = _source(tmp_path, monkeypatch)
     monkeypatch.delenv("PRISMAQUANT_DEV_MODE", raising=False)
     capsys.readouterr()
     _seed(tmp_path / "seed", monkeypatch, _spec(source, declaration={"from": TWO, "to": ONE}))
     assert "[DEV-MODE] seal seed implementation differs" in capsys.readouterr().out
 
-def test_a_seed_never_writes_under_the_source_root(tmp_path, monkeypatch):
-    source = _source(tmp_path, monkeypatch)
+def test_a_seed_never_writes_under_the_source_root(tmp_path, monkeypatch, source):
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     # Inside the source root first: a refusal after the core's first mkdir
     # would still leave a directory there.
     for scratch in (source.root / "scratch", adjoint_space(source.root) / "seed",
-                    source.root, tmp_path):
+                    source.root, source.root.parent):
         _refused(tmp_path, source, monkeypatch, scratch, _spec(source),
                  "is the source run's root .*, inside it, or around it")
     assert not (source.root / "scratch").exists()
 
 
-def test_certified_mode_refuses_a_seed(tmp_path, monkeypatch):
-    source = _source(tmp_path, monkeypatch)
+def test_certified_mode_refuses_a_seed(tmp_path, monkeypatch, source):
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
     scratch = tmp_path / "seed"
     _refused(tmp_path, source, monkeypatch, scratch, _spec(source),
@@ -483,8 +494,7 @@ def test_certified_mode_refuses_a_seed(tmp_path, monkeypatch):
     assert not scratch.exists()
 
 
-def test_a_seed_is_neither_a_resume_nor_a_forward_recovery(tmp_path, monkeypatch):
-    source = _source(tmp_path, monkeypatch)
+def test_a_seed_is_neither_a_resume_nor_a_forward_recovery(tmp_path, monkeypatch, source):
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     scratch = tmp_path / "seed"
     for extra in ({"forward_recovery": source.capsule},
@@ -495,8 +505,7 @@ def test_a_seed_is_neither_a_resume_nor_a_forward_recovery(tmp_path, monkeypatch
     assert not scratch.exists()
 
 
-def test_a_seed_binds_a_fresh_root_and_another_runs_checkpoint(tmp_path, monkeypatch):
-    source = _source(tmp_path, monkeypatch)
+def test_a_seed_binds_a_fresh_root_and_another_runs_checkpoint(tmp_path, monkeypatch, source):
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     scratch = tmp_path / "seed"
     _seed(scratch, monkeypatch, _spec(source))
@@ -540,9 +549,8 @@ def test_the_seed_flags(tmp_path, capsys):
     assert stage_a._chain_seed_argument(SimpleNamespace(chain_seed=None)) is None
 
 
-def test_the_cli_takes_the_plan_of_the_source_run(tmp_path, monkeypatch):
+def test_the_cli_takes_the_plan_of_the_source_run(tmp_path, monkeypatch, source):
     """The plan names the source run's root; --output-root is the scratch root."""
-    source = _source(tmp_path, monkeypatch)
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     monkeypatch.setattr("prismaquant.gpu_guard.require_cuda_hot_path", lambda *a: None)
     monkeypatch.setattr(torch, "set_num_threads", lambda n: None)

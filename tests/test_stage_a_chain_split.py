@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import shutil
 
 import pytest
 
@@ -262,13 +263,89 @@ def test_two_split_rounds_chain_through_a_joined_checkpoint(tmp_path, monkeypatc
     assert _band(root, 2, sources, stride=1) == want_band
 
 
+# -- shared default-regime split snapshots ----------------------------------------
+
+@pytest.fixture(scope="module")
+def _split_storage(tmp_path_factory):
+    return tmp_path_factory.mktemp("chain-split")
+
+
+def _build_snapshot(storage, name, monkeypatch):
+    """Build and cache one Stage A split fixture state at ``storage / 'run'``.
+
+    Checkpoints store absolute paths, so every snapshot is built at the same
+    ``storage / 'run'`` path, moved aside into ``storage / name``, and copied
+    back to ``storage / 'run'`` for each test that starts from that state.
+    """
+    snapshot = storage / name
+    if snapshot.exists():
+        return snapshot
+    root = storage / "run"
+    assert not root.exists(), f"stale {root} before building snapshot {name}"
+    if name == "interrupted":
+        try:
+            with monkeypatch.context() as mp:
+                mp.setenv("PRISMAQUANT_DEV_MODE", "0")
+                _interrupted(root, mp, interrupt=_at(3, 1, 2))
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+    else:
+        parent_name, step = {
+            "prepped": ("interrupted", lambda r, mp: _prep(r, mp)),
+            "first-quantum": ("prepped", lambda r, mp: _quantum(r, mp, RANGES[0])),
+            "both-quanta": ("first-quantum", lambda r, mp: _quantum(r, mp, RANGES[1])),
+        }[name]
+        parent = _build_snapshot(storage, parent_name, monkeypatch)
+        shutil.copytree(parent, root, symlinks=True)
+        try:
+            with monkeypatch.context() as mp:
+                mp.setenv("PRISMAQUANT_DEV_MODE", "0")
+                step(root, mp)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+    root.rename(snapshot)
+    return snapshot
+
+
+def _checkout_snapshot(storage, name, monkeypatch, tmp_path):
+    snapshot = _build_snapshot(storage, name, monkeypatch)
+    root = storage / "run"
+    assert not root.exists(), f"stale {root} before checkout of {name}"
+    shutil.copytree(snapshot, root, symlinks=True)
+    try:
+        yield root
+    finally:
+        if root.exists():
+            root.rename(tmp_path / "run")
+
+
+@pytest.fixture
+def interrupted_root(_split_storage, _offline_tier_policy, monkeypatch, tmp_path):
+    yield from _checkout_snapshot(_split_storage, "interrupted", monkeypatch, tmp_path)
+
+
+@pytest.fixture
+def prepped_root(_split_storage, _offline_tier_policy, monkeypatch, tmp_path):
+    yield from _checkout_snapshot(_split_storage, "prepped", monkeypatch, tmp_path)
+
+
+@pytest.fixture
+def first_quantum_root(_split_storage, _offline_tier_policy, monkeypatch, tmp_path):
+    yield from _checkout_snapshot(_split_storage, "first-quantum", monkeypatch, tmp_path)
+
+
+@pytest.fixture
+def both_quanta_root(_split_storage, _offline_tier_policy, monkeypatch, tmp_path):
+    yield from _checkout_snapshot(_split_storage, "both-quanta", monkeypatch, tmp_path)
+
+
 # -- decision 4: global indices end to end ---------------------------------------
 
 def test_a_quantum_names_its_entries_rows_and_states_by_global_batch(
-        tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    _prep(root, monkeypatch)
+        prepped_root, monkeypatch):
+    root = prepped_root
     writes = []
     _quantum(root, monkeypatch, RANGES[1], writes=writes)
     assert {batch for (_boundary, _probe, batch), _digest in writes} == {2, 3, 4}
@@ -291,11 +368,9 @@ def test_a_quantum_names_its_entries_rows_and_states_by_global_batch(
 # -- decision 5: several owners of one generation --------------------------------
 
 def test_a_quantums_clean_exit_leaves_the_generation_to_its_other_owners(
-        tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
+        prepped_root, monkeypatch):
+    root = prepped_root
     generation = _generation(root)
-    _prep(root, monkeypatch)
     before = json.loads(generation.read_text())
     assert before["status"] == "failed"
     first = _quantum(root, monkeypatch, RANGES[0])
@@ -314,10 +389,8 @@ def test_a_quantums_clean_exit_leaves_the_generation_to_its_other_owners(
 # -- decision 6: a quantum borrows its own range of the plane --------------------
 
 def test_a_quantum_borrows_only_its_ranges_boundaries_and_cotangents(
-        tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    _prep(root, monkeypatch)
+        prepped_root, monkeypatch):
+    root = prepped_root
     borrowed = []
     authorize = StreamedBoundaryArtifacts.authorize_resume_inputs
 
@@ -336,9 +409,8 @@ def test_a_quantum_borrows_only_its_ranges_boundaries_and_cotangents(
 # -- decision 7: a prep, once per round, scoped to its ranges --------------------
 
 def test_the_prep_seals_the_rounds_resume_and_the_quanta_seal_none(
-        tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
+        interrupted_root, monkeypatch):
+    root = interrupted_root
     space = adjoint_space(root)
     entries = _generation(root).parent / "entries"
     rolling = sorted(path.name for path in entries.glob("cotangent-*-at-3.pt"))
@@ -356,13 +428,10 @@ def test_the_prep_seals_the_rounds_resume_and_the_quanta_seal_none(
         "resume-001.json"]
 
 
-def test_a_retry_prep_leaves_the_finished_range_alone(tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
+def test_a_retry_prep_leaves_the_finished_range_alone(first_quantum_root, monkeypatch):
+    root = first_quantum_root
     space = adjoint_space(root)
     entries = _generation(root).parent / "entries"
-    _prep(root, monkeypatch)
-    _quantum(root, monkeypatch, RANGES[0])
     finished = {path.name: _sha(path) for path in entries.glob("cotangent-*-at-2.pt")}
     assert len(finished) == N_PROBES * 2
     # The second range dies after rolling part of layer 3.
@@ -387,10 +456,8 @@ def test_a_retry_prep_leaves_the_finished_range_alone(tmp_path, monkeypatch):
 # -- decision 8: a quantum stops at its through boundary -------------------------
 
 def test_a_quantum_rolls_nothing_below_through_and_keeps_its_last_plane(
-        tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    _prep(root, monkeypatch)
+        prepped_root, monkeypatch):
+    root = prepped_root
     writes = []
     receipt = _quantum(root, monkeypatch, RANGES[0], writes=writes, digest_layer=3)
     assert {boundary for (boundary, _probe, _batch), _digest in writes} == {3, 2}
@@ -406,11 +473,10 @@ def test_a_quantum_rolls_nothing_below_through_and_keeps_its_last_plane(
     assert receipt["digests"]["payload_sha256"] == rolled
 
 
-def test_a_quantums_digests_land_when_the_digest_layer_is_rolled(tmp_path, monkeypatch):
+def test_a_quantums_digests_land_when_the_digest_layer_is_rolled(
+        prepped_root, monkeypatch):
     """The round's tripwire: the digests are on disk before the quantum ends."""
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    _prep(root, monkeypatch)
+    root = prepped_root
     writes = []
     label = quantum_label(4, 2, *RANGES[0])
     quanta = adjoint_space(root) / "split" / "quanta"
@@ -432,23 +498,16 @@ def test_a_quantums_digests_land_when_the_digest_layer_is_rolled(tmp_path, monke
 
 # -- decision 9: the join is whole and verified ----------------------------------
 
-def test_the_join_refuses_a_missing_range(tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    _prep(root, monkeypatch)
-    _quantum(root, monkeypatch, RANGES[0])
+def test_the_join_refuses_a_missing_range(first_quantum_root):
+    root = first_quantum_root
     with pytest.raises(_refused(), match="cover samples 0:2, not 0:5"):
         join_split_checkpoint(adjoint_space(root), 2, n_probes=N_PROBES,
                               n_batches=N_BATCHES)
     assert not checkpoint_directory(adjoint_space(root), 2).exists()
 
 
-def test_the_join_refuses_a_partial_whose_pack_changed(tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    _prep(root, monkeypatch)
-    for samples in RANGES:
-        _quantum(root, monkeypatch, samples)
+def test_the_join_refuses_a_partial_whose_pack_changed(both_quanta_root):
+    root = both_quanta_root
     pack = partial_directory(adjoint_space(root), 2, *RANGES[1]) / "entries" \
         / "shared-states.pack"
     data = bytearray(pack.read_bytes())
@@ -460,7 +519,7 @@ def test_the_join_refuses_a_partial_whose_pack_changed(tmp_path, monkeypatch):
 
 
 def test_the_join_refuses_partials_of_two_sessions_in_dev_mode_too(
-        tmp_path, monkeypatch, capsys):
+        both_quanta_root, monkeypatch, capsys):
     """Not a run seal (PQ #1147): a checkpoint record holds one session, and
     every reader holds each row to it (``checkpoint_cotangent_plane``), so a
     mixed join would publish a checkpoint no reader accepts. Dev mode refuses
@@ -468,11 +527,7 @@ def test_the_join_refuses_partials_of_two_sessions_in_dev_mode_too(
     from prismaquant.joint_adjoint_slices import (
         checkpoint_manifest_bytes, checkpoint_seal_sha256)
 
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    _prep(root, monkeypatch)
-    for samples in RANGES:
-        _quantum(root, monkeypatch, samples)
+    root = both_quanta_root
     manifest = partial_directory(adjoint_space(root), 2, *RANGES[1]) / "checkpoint.json"
     record = json.loads(manifest.read_bytes())
     record["session"] = {**record["session"], "run_identity_sha256": "9" * 64}
@@ -487,17 +542,15 @@ def test_the_join_refuses_partials_of_two_sessions_in_dev_mode_too(
     assert not checkpoint_directory(adjoint_space(root), 2).exists()
 
 
-def test_a_quantum_refuses_a_range_that_splits_a_read_window(tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    _prep(root, monkeypatch)
+def test_a_quantum_refuses_a_range_that_splits_a_read_window(prepped_root, monkeypatch):
+    root = prepped_root
     with pytest.raises(AdjointIdentityRefused, match="not whole read windows of 2"):
         _quantum(root, monkeypatch, [1, 3])
 
 
-def test_a_split_names_a_stride_checkpoint_below_the_resume_point(tmp_path, monkeypatch):
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
+def test_a_split_names_a_stride_checkpoint_below_the_resume_point(
+        interrupted_root, monkeypatch):
+    root = interrupted_root
     with pytest.raises(AdjointIdentityRefused, match="not a stride checkpoint"):
         _prep(root, monkeypatch, through=3)
 
@@ -505,13 +558,10 @@ def test_a_split_names_a_stride_checkpoint_below_the_resume_point(tmp_path, monk
 # -- the command lines -----------------------------------------------------------
 
 def test_the_join_command_refuses_with_exit_2_and_joins_a_whole_plane(
-        tmp_path, monkeypatch, capsys):
+        first_quantum_root, tmp_path, monkeypatch, capsys):
     from prismaquant import stage_a_chain_split
 
-    root = tmp_path / "run"
-    _interrupted(root, monkeypatch, interrupt=_at(3, 1, 2))
-    _prep(root, monkeypatch)
-    _quantum(root, monkeypatch, RANGES[0])
+    root = first_quantum_root
     argv = ["--output-root", str(root), "--boundary", "2"]
     assert stage_a_chain_split.main(argv) == 2
     assert "join refused" in capsys.readouterr().err
