@@ -217,11 +217,15 @@ impl P<'_> {
                 _ => return defer("syntax"),
             }
         }
-        let mut seen = HashSet::new();
-        for (k, _) in &out {
-            if !seen.insert(k.as_str()) {
-                return defer("duplicate JSON key; Python words it with the artifact path");
-            }
+        // Small objects (every report row) compare pairwise: hashing each one costs more than it saves.
+        let repeated = if out.len() <= 24 {
+            out.iter().enumerate().any(|(i, (k, _))| out.iter().take(i).any(|(p, _)| p == k))
+        } else {
+            let mut seen = HashSet::new();
+            out.iter().any(|(k, _)| !seen.insert(k.as_str()))
+        };
+        if repeated {
+            return defer("duplicate JSON key; Python words it with the artifact path");
         }
         Ok(J::Obj(out))
     }
