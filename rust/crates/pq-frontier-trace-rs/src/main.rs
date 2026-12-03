@@ -1,11 +1,8 @@
-//! Standalone exact engine for two pure-CPU PrismaQuant analyses: the prefill-frontier bootstrap
-//! (`bootstrap`) and the Tessera route-trace parse and served-module analysis (`trace`).
+//! Standalone exact engine for the Tessera route-trace parse and served-module analysis (`trace`).
 //!
 //! One request on stdin, one reply on stdout. Exit codes: 0 answered; 2 declined, meaning the input is
 //! valid but outside the exact domain this engine reproduces, so the Python reference answers; 3 the
 //! request itself is malformed. Any other status (a panic exits 101) is a failure the caller must raise.
-//! Binary64 values cross the boundary as bit patterns, never as decimal text.
-mod bootstrap;
 mod json;
 mod trace;
 
@@ -22,7 +19,6 @@ pub enum Refusal {
 
 fn run(op: &str, input: &[u8]) -> Result<Vec<u8>, Refusal> {
     match op {
-        "bootstrap" => bootstrap::run(input),
         "trace" => trace::run(input),
         _ => Err(Refusal::Malformed("unknown op")),
     }

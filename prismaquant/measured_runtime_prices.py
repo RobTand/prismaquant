@@ -19,7 +19,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
-from . import frontier_trace_rs
 from .rank_placement import device_placement_bytes as device_placement_bytes
 from .lane_eligibility import ServingContext
 from .serve_dispatch_table import DispatchTableError
@@ -690,22 +689,19 @@ def bootstrap_sum(samples_per_row, *, draws: int, seed: int, offset_ms: float = 
         if len(multiplicities) != len(samples_per_row) or any(
                 type(count) is not int or count < 1 for count in multiplicities):
             raise RuntimePriceError("bootstrap multiplicities need one positive integer per row")
-    tails = None if multiplicities is not None else frontier_trace_rs.bootstrap(
-        samples_per_row, draws=draws, seed=seed, offset_ms=offset_ms)
-    if tails is None:
-        rng = random.Random(seed)
-        totals = []
-        for _ in range(draws):
-            if multiplicities is None:
-                totals.append(offset_ms + sum(statistics.median(rng.choices(samples, k=len(samples)))
-                                              for samples in samples_per_row))
-            else:
-                totals.append(offset_ms + sum(count * statistics.median(rng.choices(samples, k=len(samples)))
-                                              for samples, count in zip(samples_per_row, multiplicities)))
-        totals.sort()
-        tails = (totals[int(0.025 * draws)], totals[draws // 2], totals[min(draws - 1, int(0.975 * draws))])
+    rng = random.Random(seed)
+    totals = []
+    for _ in range(draws):
+        if multiplicities is None:
+            totals.append(offset_ms + sum(statistics.median(rng.choices(samples, k=len(samples)))
+                                          for samples in samples_per_row))
+        else:
+            totals.append(offset_ms + sum(count * statistics.median(rng.choices(samples, k=len(samples)))
+                                          for samples, count in zip(samples_per_row, multiplicities)))
+    totals.sort()
     return {"draws": draws, "seed": seed, "confidence": BOOTSTRAP_CONFIDENCE,
-            "p2.5": tails[0], "p50": tails[1], "p97.5": tails[2],
+            "p2.5": totals[int(0.025 * draws)], "p50": totals[draws // 2],
+            "p97.5": totals[min(draws - 1, int(0.975 * draws))],
             "offset_ms": float(offset_ms),
             "samples_per_row": [len(samples) for samples in samples_per_row],
             **({"multiplicities": multiplicities} if multiplicities is not None else {})}

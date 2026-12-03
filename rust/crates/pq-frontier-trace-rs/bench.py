@@ -1,7 +1,7 @@
-"""Paired Python-vs-engine benchmark of the two analyses, with whole-call cProfile and Netdata.
+"""Paired Python-vs-engine benchmark of the route-trace analysis, with whole-call cProfile and Netdata.
 
 Usage: bench.py   (PQ_FRONTIER_TRACE_RS and PQ_FRONTIER_TRACE_RS_SHA256 name the release binary)
-Every row times the public path (``bootstrap_sum`` or the trace chain) with the engine off, then on
+Every row times the public path (the trace chain) with the engine off, then on
 with the size floors disabled, so the table shows where the engine starts to win. "On" includes the
 pin hash, the sealed copy and the process start. CPU is this process plus waited-for children.
 """
@@ -19,7 +19,6 @@ import urllib.request
 from prismaquant import frontier_trace_rs as bridge
 from prismaquant import prefill_frontier as pf
 from prismaquant import tessera_route_trace_gate as gate
-from prismaquant.measured_runtime_prices import bootstrap_sum
 
 CONFIG = {k: os.environ[k] for k in (bridge.BINARY_ENV, bridge.PIN_ENV)}
 NETDATA = "http://localhost:19999/api/v1/data?chart=system.cpu&after=-{}&format=json"
@@ -64,11 +63,6 @@ def timed(fn, on):
     return {"wall_ms": round(wall / reps * 1e3, 3), "cpu_ms": round(used / reps * 1e3, 3), "reps": reps, "child_maxrss_kib": kids}
 
 
-def bootstrap_case(rows, samples, draws):
-    data = [[round(rng.uniform(1, 5), 4) for _ in range(samples)] for _ in range(rows)]
-    return lambda: bootstrap_sum(data, draws=draws, seed=237, offset_ms=3.0)
-
-
 def trace_case(m_count, contracts, modules):
     entries = [{"policy": "fam:res", "shape": f"M{m}:N16:K32", "symbol": "s", "decoder": "d", "contract": f"c{c}", "kind": "dense",
                 "launches": 1, "modules": modules, "unnamed_modules": 0, "dispatches_without_prefix": 0,
@@ -104,17 +98,14 @@ def main():
     idle = netdata(60)
     start = time.time()
     rows = []
-    for label, fn in [(f"bootstrap rows={r} samples={s} draws={d} work={r * s * d}", bootstrap_case(r, s, d))
-                      for r, s, d in ((5, 5, 200), (10, 10, 200), (20, 10, 250), (20, 10, 1000), (50, 10, 2000), (50, 10, 10000), (200, 10, 10000), (400, 20, 10000))] + [
-            (f"trace bytes={(c := trace_case(*a)).size}", c) for a in ((4, 2, 50), (8, 4, 150), (8, 4, 500), (8, 4, 1000), (8, 4, 2000), (16, 8, 1000), (16, 8, 5000), (16, 8, 25000))]:
+    for label, fn in [(f"trace bytes={(c := trace_case(*a)).size}", c)
+                      for a in ((4, 2, 50), (8, 4, 150), (8, 4, 500), (8, 4, 1000), (8, 4, 2000), (16, 8, 1000), (16, 8, 5000), (16, 8, 25000))]:
         off, on = timed(fn, False), timed(fn, True)
         rows.append({"case": label, "python": off, "engine": on, "wall_speedup": round(off["wall_ms"] / on["wall_ms"], 2)})
         print(json.dumps(rows[-1]), flush=True)
     for n in (64, 1024, 16384):
         pts = [{"feasible": True, "assignment_path": "p", "attained_prefill_ms": rng.uniform(1, 100), "predicted_dloss": rng.uniform(0, 1)} for _ in range(n)]
         print(json.dumps({"case": f"nondominated_flags n={n} (Python only)", "python": timed(lambda: pf.nondominated_flags(pts, loss_noise_floor=0.0), False)}), flush=True)
-    profile(bootstrap_case(200, 10, 10000), False, "bootstrap 200x10x10000")
-    profile(bootstrap_case(200, 10, 10000), True, "bootstrap 200x10x10000")
     big = trace_case(16, 8, 5000)
     profile(big, False, f"trace {big.size} bytes")
     profile(big, True, f"trace {big.size} bytes")

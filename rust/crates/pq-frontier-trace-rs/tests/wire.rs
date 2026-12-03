@@ -21,44 +21,10 @@ fn run(op: &str, input: &[u8]) -> (i32, Vec<u8>) {
     (done.status.code().unwrap(), done.stdout)
 }
 
-fn request(draws: u64, seed: u64, offset: f64, rows: &[&[f64]]) -> Vec<u8> {
-    let mut words = vec![draws, seed, offset.to_bits(), rows.len() as u64];
-    for row in rows {
-        words.push(row.len() as u64);
-        words.extend(row.iter().map(|x| x.to_bits()));
-    }
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
-}
-
-#[test]
-fn bootstrap_answers_three_bit_patterns() {
-    let (code, out) = run(
-        "bootstrap",
-        &request(400, 237, 3.0, &[&[1.0, 2.0, 4.0], &[2.5, 2.5]]),
-    );
-    assert_eq!((code, out.len()), (0, 24));
-}
-
-#[test]
-fn bootstrap_declines_outside_the_domain() {
-    assert_eq!(run("bootstrap", &request(0, 1, 0.0, &[&[1.0]])).0, 2);
-    assert_eq!(run("bootstrap", &request(5, 1, 0.0, &[&[]])).0, 2);
-    assert_eq!(run("bootstrap", &request(5, 1, 0.0, &[&[f64::NAN]])).0, 2);
-    assert_eq!(
-        run("bootstrap", &request(5, 1, f64::INFINITY, &[&[1.0]])).0,
-        2
-    );
-}
-
 #[test]
 fn malformed_requests_are_not_declines() {
-    let mut truncated = request(5, 1, 0.0, &[&[1.0, 2.0]]);
-    truncated.pop();
-    assert_eq!(run("bootstrap", &truncated).0, 3);
-    let mut trailing = request(5, 1, 0.0, &[&[1.0]]);
-    trailing.push(0);
-    assert_eq!(run("bootstrap", &trailing).0, 3);
     assert_eq!(run("nope", b"").0, 3);
+    assert_eq!(run("bootstrap", b"").0, 3);
 }
 
 const TRACE: &str = r#"{"schema":"tessera.route_trace/1","entries":[{"policy":"fam:res","shape":"M1:N2:K3","symbol":"s","decoder":"d","contract":"c","kind":"dense","launches":1,"modules":2}]}"#;

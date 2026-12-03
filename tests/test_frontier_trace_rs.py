@@ -1,4 +1,4 @@
-"""The opt-in Rust bootstrap and route-trace engine may change speed, never an outcome.
+"""The opt-in Rust route-trace engine may change speed, never an outcome.
 
 Unset config runs the Python reference. A configured engine that is unusable, crashes, or answers
 wrongly raises; only exit status 2 with no output, or input outside the exact domain, runs Python.
@@ -6,19 +6,17 @@ wrongly raises; only exit status 2 with no output, or input outside the exact do
 import hashlib
 import json
 import os
-import struct
 import subprocess
+import threading
 
 import pytest
 
 from prismaquant import frontier_trace_rs as rs
-from prismaquant.measured_runtime_prices import bootstrap_sum
 
 REAL = {k: os.environ[k] for k in (rs.BINARY_ENV, rs.PIN_ENV) if k in os.environ}
-ROWS = [[1.5, 2.5, 4.0], [2.0, 2.0, 9.0, 3.5]]
+FIELDS = ["rank", "world_size", "rank_source", "rank_conflict", "platform", "identity_version"]
 HEADER = {"rank": 0, "world_size": 1, "rank_source": "torch.distributed", "rank_conflict": None,
-          "platform": "sm121", "identity_version": 1, "present": sorted(
-              ["rank", "world_size", "rank_source", "rank_conflict", "platform", "identity_version"])}
+          "platform": "sm121", "identity_version": 1, "present": sorted(FIELDS)}
 TRACE = {"schema": rs.TRACE_SCHEMA, "grade": "exact", "header": HEADER, "histogram": {"f/dense/c": 2},
          "token_counts": [1, 4], "symbols": ["s"], "decoders": ["d"], "residencies": ["r"],
          "modules": {"a": "f/dense/c", "b": "f/dense/c"}}
@@ -34,129 +32,158 @@ def engine_off(monkeypatch):
 @pytest.fixture
 def engine(tmp_path, monkeypatch):
     """Install a shell script as the pinned engine; ``reply`` is what it prints, ``code`` its exit."""
-    def install(code=0, reply=b"", name="engine"):
+    def install(code=0, reply=b"", name="engine", mode=0o755):
         (tmp_path / "reply").write_bytes(reply)
         path = tmp_path / name
-        path.write_text(f"#!/bin/sh\ncat > {tmp_path}/stdin.$1\ncat {tmp_path}/reply\nexit {code}\n")
-        path.chmod(0o755)
+        path.write_text(f"#!/bin/sh\ncat > {tmp_path}/stdin\ncat {tmp_path}/reply\nexit {code}\n")
+        path.chmod(mode)
         monkeypatch.setenv(rs.BINARY_ENV, str(path))
         monkeypatch.setenv(rs.PIN_ENV, hashlib.sha256(path.read_bytes()).hexdigest())
         return path
     return install
 
 
-def trace(reply, **kw):
-    return json.dumps(reply, **kw).encode()
+def trace(reply):
+    return json.dumps(reply).encode()
 
 
 def test_unset_config_answers_nothing():
-    assert rs.bootstrap(ROWS, draws=9, seed=1, offset_ms=0.0) is None and rs.route_trace(b"{}") is None
+    assert rs.route_trace(b"{}") is None
 
 
 @pytest.mark.parametrize("env", [
     {rs.BINARY_ENV: "/bin/sh"}, {rs.PIN_ENV: "0" * 64}, {rs.BINARY_ENV: "", rs.PIN_ENV: "0" * 64},
-    {rs.BINARY_ENV: "/bin/sh", rs.PIN_ENV: ""}, {rs.BINARY_ENV: "sh", rs.PIN_ENV: "0" * 64},
-    {rs.BINARY_ENV: "/bin/sh", rs.PIN_ENV: "A" * 64}, {rs.BINARY_ENV: "/bin/sh", rs.PIN_ENV: "0" * 63},
+    {rs.BINARY_ENV: " ", rs.PIN_ENV: "0" * 64}, {rs.BINARY_ENV: " /bin/sh", rs.PIN_ENV: "0" * 64},
+    {rs.BINARY_ENV: "/bin/sh", rs.PIN_ENV: ""}, {rs.BINARY_ENV: "/bin/sh", rs.PIN_ENV: " " * 64},
+    {rs.BINARY_ENV: "sh", rs.PIN_ENV: "0" * 64}, {rs.BINARY_ENV: "./sh", rs.PIN_ENV: "0" * 64},
+    {rs.BINARY_ENV: "//bin/sh", rs.PIN_ENV: "0" * 64}, {rs.BINARY_ENV: "/bin//sh", rs.PIN_ENV: "0" * 64},
+    {rs.BINARY_ENV: "/bin/./sh", rs.PIN_ENV: "0" * 64}, {rs.BINARY_ENV: "/bin/../bin/sh", rs.PIN_ENV: "0" * 64},
+    {rs.BINARY_ENV: "/bin/sh/", rs.PIN_ENV: "0" * 64}, {rs.BINARY_ENV: "/bin/sh", rs.PIN_ENV: "A" * 64},
+    {rs.BINARY_ENV: "/bin/sh", rs.PIN_ENV: "0" * 63},
 ])
-def test_bad_config_raises_before_the_input_is_judged(monkeypatch, env):
+@pytest.mark.parametrize("payload", [object(), b"{}"])
+def test_bad_config_raises_before_the_input_is_judged(monkeypatch, env, payload):
+    monkeypatch.delenv(rs.ALWAYS_ENV)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     with pytest.raises(rs.FrontierTraceRsError):
-        rs.bootstrap([[1]], draws=0, seed=-1, offset_ms=1)
-    with pytest.raises(rs.FrontierTraceRsError):
-        rs.route_trace(object())
+        rs.route_trace(payload)
 
 
-def test_binary_that_is_not_the_pinned_regular_file_raises(engine, tmp_path, monkeypatch):
+def test_a_binary_that_is_not_the_pinned_executable_regular_file_raises_before_the_floor(engine, tmp_path, monkeypatch):
     path = engine()
-    link, fifo = tmp_path / "link", tmp_path / "fifo"
-    link.symlink_to(path)
-    os.mkfifo(fifo)
-    for bad in (link, fifo, tmp_path, tmp_path / "missing"):
+    pin = os.environ[rs.PIN_ENV]
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "engine").write_bytes(path.read_bytes())
+    (real / "engine").chmod(0o755)
+    (tmp_path / "parent").symlink_to(real)
+    (tmp_path / "leaf").symlink_to(path)
+    os.mkfifo(tmp_path / "fifo")
+    (tmp_path / "plain").write_bytes(path.read_bytes())
+    (tmp_path / "plain").chmod(0o644)
+    monkeypatch.delenv(rs.ALWAYS_ENV)
+    for bad in (tmp_path / "parent" / "engine", tmp_path / "leaf", tmp_path / "fifo", tmp_path, tmp_path / "missing",
+                tmp_path / "plain"):
         monkeypatch.setenv(rs.BINARY_ENV, str(bad))
+        monkeypatch.setenv(rs.PIN_ENV, pin)
         with pytest.raises(rs.FrontierTraceRsError):
-            rs.bootstrap(ROWS, draws=9, seed=1, offset_ms=0.0)
+            rs.route_trace(b"{}")
     monkeypatch.setenv(rs.BINARY_ENV, str(path))
     monkeypatch.setenv(rs.PIN_ENV, "0" * 64)
     with pytest.raises(rs.FrontierTraceRsError, match="does not hash"):
-        rs.bootstrap(ROWS, draws=9, seed=1, offset_ms=0.0)
+        rs.route_trace(b"{}")
 
 
 def test_the_hash_binds_the_bytes_that_run(engine):
     path = engine(reply=b"original")
-    fd = rs._sealed_binary(str(path), os.environ[rs.PIN_ENV])
+    memfd = rs._engine(rs._config())
     path.write_text("#!/bin/sh\necho swapped\n")
-    try:
-        ran = subprocess.run([f"/proc/self/fd/{fd}", "x"], input=b"", capture_output=True, pass_fds=(fd,))
-        assert ran.stdout == b"original"
+    ran = subprocess.run([f"/proc/self/fd/{memfd}"], input=b"", capture_output=True, pass_fds=(memfd,))
+    assert ran.stdout == b"original"
+    with pytest.raises(OSError):
+        os.write(memfd, b"x")
+    with pytest.raises(rs.FrontierTraceRsError, match="does not hash"):  # the file changed: re-read and refused
+        rs.route_trace(b"{}")
+
+
+def test_one_sealed_copy_serves_every_thread(engine):
+    engine(reply=trace(TRACE))
+    first, seen, errors = rs._engine(rs._config()), set(), []
+
+    def call():
+        try:
+            seen.add(rs._engine(rs._config()))
+            assert rs.route_trace(b"{}")[1] == "exact"
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+    threads = [threading.Thread(target=call) for _ in range(8)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert not errors and seen == {first}
+
+
+def test_a_failed_seal_closes_its_descriptor(engine, monkeypatch):
+    engine()
+    made = []
+    real = rs._memfd_create
+    monkeypatch.setattr(rs, "_memfd_create", lambda name: made.append(real(name)) or made[-1])
+    monkeypatch.setattr(rs, "_write_all", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        rs.route_trace(b"{}")
+    for fd in made:
         with pytest.raises(OSError):
-            os.write(fd, b"x")
-    finally:
-        os.close(fd)
+            os.fstat(fd)
+
+
+def test_the_libc_fallback_makes_a_memfd(monkeypatch):
+    monkeypatch.delattr(os, "memfd_create", raising=False)
+    monkeypatch.setattr(rs, "_libc_memfd_create", None)
+    fd = rs._memfd_create("probe")
+    os.write(fd, b"x")
+    os.close(fd)
+    assert rs._libc_memfd_create.restype is not None and rs._libc_memfd_create.argtypes
 
 
 @pytest.mark.parametrize("code,reply", [(2, b"x"), (3, b""), (1, b""), (101, b""), (137, b""), (0, b"")])
 def test_engine_status_other_than_a_clean_decline_raises(engine, code, reply):
     engine(code=code, reply=reply)
     with pytest.raises(rs.FrontierTraceRsError):
-        rs.bootstrap(ROWS, draws=9, seed=1, offset_ms=0.0)
+        rs.route_trace(b"{}")
 
 
 def test_clean_decline_runs_python(engine):
     engine(code=2)
-    assert rs.bootstrap(ROWS, draws=9, seed=1, offset_ms=0.0) is None
     assert rs.route_trace(b"{}") is None
-    assert bootstrap_sum(ROWS, draws=9, seed=1, offset_ms=0.0)["draws"] == 9
 
 
-@pytest.mark.parametrize("tails", [(1.0, 2.0), (3.0, 2.0, 1.0), (float("nan"), 1.0, 2.0)])
-def test_malformed_or_unordered_bootstrap_replies_raise(engine, tails):
-    engine(reply=struct.pack(f"<{len(tails)}d", *tails))
-    with pytest.raises(rs.FrontierTraceRsError):
-        rs.bootstrap(ROWS, draws=9, seed=1, offset_ms=0.0)
-
-
-def test_bootstrap_request_and_reply_wire(engine, tmp_path):
-    engine(reply=struct.pack("<3d", 1.0, 2.0, 3.0))
-    assert rs.bootstrap(ROWS, draws=9, seed=2**64 - 1, offset_ms=-0.0) == (1.0, 2.0, 3.0)
-    raw = (tmp_path / "stdin.bootstrap").read_bytes()
-    assert struct.unpack_from("<4Q", raw) == (9, 2**64 - 1, struct.unpack("<Q", struct.pack("<d", -0.0))[0], 2)
-    assert struct.unpack_from("<Q3d", raw, 32) == (3, 1.5, 2.5, 4.0) and len(raw) == 32 + 8 * 4 + 8 * 5
-
-
-@pytest.mark.parametrize("args", [
-    dict(rows=[[1]], draws=9, seed=1, offset=0.0), dict(rows=[[True]], draws=9, seed=1, offset=0.0),
-    dict(rows=[[float("nan")]], draws=9, seed=1, offset=0.0), dict(rows=[[float("inf")]], draws=9, seed=1, offset=0.0),
-    dict(rows=[[]], draws=9, seed=1, offset=0.0), dict(rows=ROWS, draws=0, seed=1, offset=0.0),
-    dict(rows=ROWS, draws=True, seed=1, offset=0.0), dict(rows=ROWS, draws=9, seed=-1, offset=0.0),
-    dict(rows=ROWS, draws=9, seed=2**64, offset=0.0), dict(rows=ROWS, draws=9, seed=1, offset=0),
-    dict(rows=ROWS, draws=9, seed=1, offset=float("inf")), dict(rows=ROWS, draws=10**9, seed=1, offset=0.0),
-])
-def test_input_outside_the_exact_domain_never_reaches_the_engine(engine, args):
+@pytest.mark.parametrize("payload", [{"schema": 1}, bytearray(b"{}"), "\ud800", None, 7])
+def test_input_outside_the_exact_domain_never_reaches_the_engine(engine, payload):
     engine(code=17)
-    assert rs.bootstrap(args["rows"], draws=args["draws"], seed=args["seed"], offset_ms=args["offset"]) is None
+    assert rs.route_trace(payload) is None
 
 
-def test_size_floors_keep_small_inputs_in_python(engine, monkeypatch):
+def test_the_size_floor_keeps_small_traces_in_python(engine, monkeypatch):
     engine(code=17)
     monkeypatch.delenv(rs.ALWAYS_ENV)
-    assert rs.bootstrap(ROWS, draws=9, seed=1, offset_ms=0.0) is None and rs.route_trace(b"{}") is None
+    assert rs.route_trace(b"{}") is None
 
 
-def test_trace_reply_is_accepted_only_when_it_satisfies_the_contract(engine):
+def test_a_valid_reply_is_unpacked_in_gate_order(engine):
     engine(reply=trace(TRACE))
     header, grade, served, modules = rs.route_trace(b"{}")
     assert (grade, list(header), modules) == ("exact", [*HEADER], TRACE["modules"])
     assert list(served) == ["histogram", "token_counts", "symbols", "decoders", "residencies"]
-    assert rs.route_trace('{"x": "\ud800"}') is None
 
 
 @pytest.mark.parametrize("change", [
     {"schema": "x"}, {"grade": "other"}, {"extra": 1}, {"histogram": {}}, {"histogram": {"f/dense/c": 3}},
-    {"histogram": {"f/dense/c": True}}, {"token_counts": [4, 1]}, {"token_counts": [-1]}, {"symbols": ["b", "a"]},
+    {"histogram": {"f/dense/c": True}}, {"token_counts": [4, 1]}, {"token_counts": [-1]}, {"token_counts": [True]},
+    {"token_counts": "ab"}, {"symbols": ["b", "a"]}, {"symbols": "s"}, {"symbols": ["\ud800"]},
     {"modules": None}, {"modules": {"b": "f/dense/c", "a": "f/dense/c"}}, {"modules": {"a": 1, "b": "x"}},
+    {"modules": {"\ud800": "f/dense/c", "b": "f/dense/c"}},
     {"header": {**HEADER, "present": ["rank"]}}, {"header": {k: v for k, v in HEADER.items() if k != "rank"}},
-    {"grade": "histogram"},
+    {"header": {**HEADER, "rank_source": "\udfff"}}, {"grade": "histogram"},
 ])
 def test_wrong_typed_or_inconsistent_trace_replies_raise(engine, change):
     engine(reply=trace({**TRACE, **change}))
@@ -164,7 +191,8 @@ def test_wrong_typed_or_inconsistent_trace_replies_raise(engine, change):
         rs.route_trace(b"{}")
 
 
-@pytest.mark.parametrize("body", [b"", b"{", b'{"schema": 1} x', b'{"a":1,"a":2}', b'{"x": NaN}', b"[]", b"\xff"])
+@pytest.mark.parametrize("body", [b"", b"{", b'{"schema": 1} x', b'{"a":1,"a":2}', b'{"x": NaN}', b'{"x": Infinity}',
+                                  b"[]", b"\xff", b"\xed\xa0\x80", b"null"])
 def test_unreadable_trace_replies_raise(engine, body):
     engine(reply=body)
     with pytest.raises(rs.FrontierTraceRsError):
@@ -172,11 +200,10 @@ def test_unreadable_trace_replies_raise(engine, body):
 
 
 @pytest.mark.skipif(len(REAL) != 2, reason="no real engine configured (PQ_FRONTIER_TRACE_RS, PQ_FRONTIER_TRACE_RS_SHA256)")
-def test_real_engine_matches_python_bit_for_bit(monkeypatch):
+def test_real_engine_answers_a_legacy_trace(monkeypatch):
     for key, value in REAL.items():
         monkeypatch.setenv(key, value)
-    on = bootstrap_sum(ROWS, draws=400, seed=237, offset_ms=3.0)
-    for key in REAL:
-        monkeypatch.delenv(key)
-    off = bootstrap_sum(ROWS, draws=400, seed=237, offset_ms=3.0)
-    assert on == off and [x.hex() for x in (on["p2.5"], on["p50"], on["p97.5"])] == [x.hex() for x in (off["p2.5"], off["p50"], off["p97.5"])]
+    entry = {"policy": "fam:res", "shape": "M1:N2:K3", "symbol": "s", "decoder": "d", "contract": "c", "kind": "dense",
+             "launches": 1, "modules": 2}
+    header, grade, served, modules = rs.route_trace(json.dumps({"schema": "tessera.route_trace/1", "entries": [entry]}))
+    assert (grade, modules, served["histogram"], header["present"]) == ("histogram", None, {"fam/dense/c": 2}, [])

@@ -18140,7 +18140,6 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/frontier_trace_rs",
         "@pq_pip//pytest",
     ],
@@ -29982,11 +29981,6 @@ pq_py_test(
     path = "tests/test_frontier_trace_rs.py",
     library = ":test_frontier_trace_rs_lib",
     deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",

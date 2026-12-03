@@ -16,12 +16,9 @@ from collections import Counter
 
 from prismaquant import frontier_trace_rs as bridge
 from prismaquant import tessera_route_trace_gate as gate
-from prismaquant.measured_runtime_prices import bootstrap_sum
 
 os.environ[bridge.ALWAYS_ENV] = "1"
 CONFIG = {k: os.environ[k] for k in (bridge.BINARY_ENV, bridge.PIN_ENV)}
-POOL = [0.0, -0.0, 5e-324, 1e-310, 0.1, 0.3, 1.0, 2.5, 3.0, 7.7, 1e10, 1e300, 1.7976931348623157e308, 8.98846567431158e307]
-SEEDS = [0, 1, 237, 2**31, 2**32 - 1, 2**32, 2**32 + 1, 2**63, 2**64 - 1]
 counts = Counter()
 
 
@@ -61,15 +58,15 @@ def compare(kind, reference_fn, engine_fn, in_domain):
     if answered:
         counts[f"{kind}.answered"] += 1
         if want[0] != "ok":
-            sys.exit(f"DANGER {kind}: reference raised {want} but the engine answered {got}")
+            raise RuntimeError(f"DANGER {kind}: reference raised {want} but the engine answered {got}")
         if canon(want[1]) != canon(got[1]):
-            sys.exit(f"MISMATCH {kind}:\n want {canon(want[1])[:400]}\n got  {canon(got[1])[:400]}")
+            raise RuntimeError(f"MISMATCH {kind}:\n want {canon(want[1])[:400]}\n got  {canon(got[1])[:400]}")
         counts[f"{kind}.bit_identical"] += 1
     else:
-        if in_domain and not (want[0] == "ok" and any(x != x for x in want[1].values() if isinstance(x, float))):
-            sys.exit(f"UNANSWERED in-domain {kind}: reference={want} engine={got}")
+        if in_domain:
+            raise RuntimeError(f"UNANSWERED in-domain {kind}: reference={want} engine={got}")
         if (got[0], canon(got[1])) != (want[0], canon(want[1])):
-            sys.exit(f"DECLINE CHANGED OUTCOME {kind}: want {want} got {got}")
+            raise RuntimeError(f"DECLINE CHANGED OUTCOME {kind}: want {want} got {got}")
         counts[f"{kind}.declined"] += 1
         if want[0] == "ok":
             counts[f"{kind}.declined_reference_ok"] += 1
@@ -79,7 +76,7 @@ def compare(kind, reference_fn, engine_fn, in_domain):
 
 engine_answer = {}
 sample = [None]
-real_bootstrap, real_trace = bridge.bootstrap, bridge.route_trace
+real_trace = bridge.route_trace
 
 
 def tracking(real):
@@ -90,23 +87,7 @@ def tracking(real):
     return call
 
 
-bridge.bootstrap, bridge.route_trace = tracking(real_bootstrap), tracking(real_trace)
-
-
-def bootstrap_case(rng):
-    rows = [[rng.choice(POOL) if rng.random() < 0.5 else rng.uniform(0.001, 50) for _ in range(rng.randint(1, 12))]
-            for _ in range(rng.choice([0, 1, 1, 2, 3, 5, 8]))]
-    in_domain = True
-    flavour = rng.random()
-    if flavour < 0.08 and rows:
-        rows[0][0] = rng.choice([1, True, float("nan"), float("inf"), -float("inf")]); in_domain = False
-    elif flavour < 0.12 and rows:
-        rows[0] = []; in_domain = False
-    offset = rng.choice([0.0, -0.0, 3.0, -7.5, 1e300, rng.uniform(-10, 100)])
-    seed, draws = rng.choice(SEEDS + [rng.getrandbits(64)]), rng.choice([1, 2, 3, 7, 40, 200, 401])
-    sample[0] = (rows, offset)
-    run = lambda: bootstrap_sum(rows, draws=draws, seed=seed, offset_ms=offset)
-    compare("bootstrap", run, run, in_domain)
+bridge.route_trace = tracking(real_trace)
 
 
 def trace_doc(rng):
@@ -189,5 +170,7 @@ if __name__ == "__main__":
     cases, seed = int(sys.argv[1]), int(sys.argv[2])
     rng = random.Random(seed)
     for _ in range(cases):
-        (bootstrap_case if rng.random() < 0.5 else trace_case)(rng)
+        trace_case(rng)
+    if cases >= 100 and not counts["trace.answered"]:
+        raise RuntimeError("the engine answered nothing; the differential proved nothing")
     print(json.dumps({"cases": cases, "seed": seed, **dict(sorted(counts.items()))}))
