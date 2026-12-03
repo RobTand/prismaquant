@@ -6073,6 +6073,21 @@ and refuses a point without a bootstrap, and the sweep replay stamps
 constants in `prefill_frontier.py` are removed. No default, stage, format,
 lane or ship gate changes. Gate: `tests/test_pact_frontier_intervals.py`.
 
+Re-stamped 2026-12-03 (PQ #5646): the `bootstrap_sum` draw loop can run in the
+standalone crate `rust/crates/pq-measured-prices-rs` through
+`prismaquant/measured_prices_rs.py`. It is opt-in: with
+`PRISMAQUANT_MEASURED_PRICES_RS` (binary) and `PRISMAQUANT_MEASURED_PRICES_RS_SHA256`
+(pin of its bytes) unset, the Python loop runs alone, and a set but broken binary
+raises. The kernel reproduces CPython 3.12's `random.Random(int)` stream, median and
+compensated `sum()` bit for bit, and declines what it cannot (int or empty rows,
+non-finite values, offsets or multiplicities above 2^53, older Python), which Python
+then answers. The pin binds the executed bytes (the binary is hashed from one descriptor
+and run from a sealed memfd), configuration is checked before the input, and
+every reply is validated. Measured 4.2-4.9x faster per call at 16 and 128 rows
+with a 15 ms fixed cost per call. Moving table parsing to Rust measured slower and was removed. Method,
+numbers and receipts: `docs/measurements/2026-12-02-pq-measured-prices-rs-benchmark.md`.
+No default, stage, format, lane or ship gate changes.
+
 Re-stamped 2026-10-09 (issue 2483, part of 2427): the PACT scope lives in the existing model profile contract.
 `ModelStructureSpec.pact` states dense end, band width, role TP splits and hidden streams; `ModelProfile` exposes
 layer, cohort, hidden and TP readers. `Glm5NextProfile` states the exact running cohort and layer count;
@@ -7156,11 +7171,10 @@ four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
   instead grew the mimalloc footprint by about one window per window. The
   sealed memfd returned exactly what it held on every drop (0.938 GiB per
   probe window, no growth over 4 windows).
-  `tests/test_io_engine_sealed_memory.py` holds the row to it: freeing
-  read-ahead renders, by reclaim or by a consumer's release, must drop the
-  guard's committed reading by their files' pages, to within the kernel's
-  per-CPU accounting batch. *A reclaim frees only what the allocator gives
-  back; measure the drop, not the `del`.*
+  `tests/test_io_engine_sealed_memory.py` checks which sealed mappings
+  remain after reclaim, take, consumer release, and close.
+  `tests/test_committed_memory_1157.py` checks the guard's shared-memory
+  accounting separately.
 - **Reclaim.** Renders read ahead belong to the stream, not to the PWC, until
   their window takes them. `ReadStream.reclaim` (`:908`) drops the
   farthest-ahead ones first.
@@ -8731,18 +8745,20 @@ said nothing about its own reads between the head and the records.
     measured load rate is `unmeasured`, with no bound. `bound` in the block
     records every take's rates, regime, `bound_s` and
     `excess_s = max(0, wait_s − bound_s)`, plus the row totals. A nonzero `excess_s` is the finding.
-  - **Stage A** (PQ #1875, part of #1663) scopes an observer on the existing
-    `StreamingContext` through `StreamedCausalLM`, from runner construction's
-    completion through capture, closing it before teardown. Only a pending
-    delivery's consumer `Future.result()` interval enters the shared ledger;
-    ready ownership adds none. Retry ownership and errors stay authoritative.
-    `source_exposed_wait` has `coverage: source-prefetch-only` and uses the
-    same report with a cutoff immediately before projection prewarm; absent
-    baseline samples stay unsampled and absent load rates stay unmeasured.
-    It excludes construction/head loads, boundary/checkpoint and other waits.
-    Whole-row `exposed_wait: {instrumented: false, reason, ...}` therefore
-    remains false, never promoted from a component or CPU fixture. Full
-    Stage A/GPU/profile coverage and PACT after #1654 remain in #1663.
+  - **Stage A** (PQ #1663) reports whole-row `exposed_wait` for a chain
+    resume that uses neither a forward-recovery capsule nor a split.
+    The ledger records startup reads, pending source delivery, checkpoint reads
+    and writes, boundary reads and writes, spool reservations, and publication.
+    The source loader measures reads on the host. Device transfer and rotary
+    initialization occur outside those intervals. The spool records a capacity
+    wait as `boundary-reservation` and records the subsequent restore as
+    `boundary-read`. Read-ahead, retention, and prefetch use the same spool
+    path. The prefetch tensor read has its own `boundary-read` interval.
+    The idle baseline ends before the CUDA allocator setup or projection
+    prewarm, whichever comes first. Without baseline samples, all wait
+    time is unsampled.
+    `source_exposed_wait` reports the pending source deliveries separately.
+    Other Stage A rows still report `exposed_wait.instrumented: false`.
   Gate: `tests/test_exposed_wait_1292.py`. The sink costs about 0.7 us per
   call, and a 96 x 8 file `ReadStream` fixture measured the same take time
   before and after (median 0.239 s vs 0.231 s; `cProfile` `take` 0.348 s vs
@@ -17960,6 +17976,15 @@ no parameter-gradient plane, and cancellation occurs before squaring. This
 arithmetic differs from norms of BF16 leaf gradients; a caller must identify
 that difference and admit one matrix scratch separately. This accessor alone
 does not enable streamed replay. Gate: `tests/test_joint_operator_diagnostics.py`.
+
+The observation seal and diagnostics each copy a batch of reduced scalars per
+device and dtype. `project` validates each candidate quantum and retains only
+scalar tensors. `finish_projections` checks coverage and copies the queued
+scalars to the host before it validates finiteness and returns signed terms.
+A failed projection seal releases the queued scalars and operators. Replay
+consumes the probe's terms only after its seal succeeds.
+CUDA events order observation, diagnostics, candidate projection, and the
+projection seal when those phases use different streams.
 
 Re-stamped (2026-09-08, `feat/joint-statistics-target-windows`) for whole-target
 operator-statistics planning (#385). The planner and both existing joint
@@ -28407,6 +28432,28 @@ so the refusal lists every such unit before the first forward. The question
 by comparing its name to `"NVFP4"`, which a Tessera name can never satisfy
 (`tests/test_served_activation_contract.py`).
 
+**Tessera v72 activation contract reader.** The reader checks the four
+quantized operators and their required quant methods. A family lists its
+compatible activation IDs, and each platform lists the IDs it implements
+for that family. A cell qualifies one ID. When a query omits the activation
+ID, the reader selects the family's legacy default. The cell key includes
+the activation ID and graph mode. A graph replay query requires
+`runtime.graph_mode="full_replay"`, independently of the execution mode.
+Legacy FP8 scales over the rank's local input columns. Each two-term
+operator scales over the full logical input width. BF16 cells use the
+unquantized identity. A stock override records the stock quant method
+and qualified runtime. It can declare a library.
+
+The v3 activation attestation keeps the v2 static group probes and adds
+`row_terms_v1` probes for dynamic NVFP4 and unfloored E4M3FN. Static v3
+probes require a cell that executes the operator on that platform. The
+reader selects row-term probes by platform, activation ID, executing
+image digest, and kernel build. Each record identifies its CUDA or ROCm
+backend. The CPU verifier checks both terms, including the stored scales
+and signed zeros.
+These probes attest activation bytes. Serving qualification and the exact
+Tessera pin remain independent gates.
+
 **Admission is a lookup, not a constant — and Tessera's own table is what it
 reads.** Principle 9 makes "a runtime executes this rung natively" a measured
 platform fact and principle 14 says the fact is read from the runtime's own
@@ -29497,6 +29544,47 @@ It requires a current checkpoint that its Hugging Face model classes can load.
 The shared HF capability guard refuses unsupported declared formats before preflight or measurement.
 The HF backend does not load Tessera serving bytes and cannot prove native task quality.
 Serving-backed Tessera task support with its vLLM plugin remains a production prerequisite.
+
+#### Serving runtime witness (#2458)
+
+PrismaQuant provides the standalone verifier for #2458.
+The D50 launch witness handoff is tracked in #2458. Task backend integration is tracked in #2911.
+
+The pinned Tessera producer owns the `tessera.endpoint_runtime_witness.v1` receipt.
+Set `TESSERA_ENDPOINT_WITNESS_ROOT` to a directory the serving process can write.
+Include `tessera` and `tessera_endpoint_witness` in `VLLM_PLUGINS`.
+Use the pinned checkout's `tools/probe_endpoint_witness.py` to request publication from the direct listener.
+The probe prints the published path after a second listener observation and byte verification.
+Give the consumer access to the published JSON and send its raw SHA-256 through the trusted producer handoff.
+
+The witness joins the listener address, served alias, and launch attempt to one observation of the actual engine ranks.
+The ranks report the loaded file digests, coverage of successful loader inputs, and resident tensor observations.
+The server reports the tokenizer source files, effective backend, vocabulary, and special token IDs.
+The witness covers the recorded loader inputs and resident observations. It does not establish numerical equivalence.
+
+Use the following command in a Python environment with Tessera installed from PrismaQuant's serving pin.
+
+```bash
+python -m prismaquant.served_task_witness WITNESS --witness-sha256 SHA256 \
+  --expected EXPECTED_JSON --served-dir ARTIFACT_DIR --tokenizer-dir TOKENIZER_DIR
+```
+
+`EXPECTED_JSON` supplies `endpoint`, `served_alias`, `attempt_id`, and the complete ordered `ranks` list.
+Its `artifacts` map gives `sha256` and `bytes` for each expected loaded file.
+Its `tokenizer` gives `files` in the same form, plus `backend`, `vocab`, and `special_ids`.
+Supply these facts independently of the witness. Omit `--tokenizer-dir` if the tokenizer files are in `ARTIFACT_DIR`.
+Supply both JSON inputs as regular files with no symbolic links in their paths.
+Use integer token IDs. An unset special token ID is `null`.
+The CLI returns a JSON verdict and exits with status 4 when it refuses evidence.
+
+Task consumers can call `verify_served_task_witness` with the published `path` and `sha256`, the same expectations, and the file roots.
+It checks the raw receipt bytes and delegates the join and file checks to `tessera.endpoint_witness`.
+A digest calculated from an untrusted copy cannot establish producer provenance.
+A valid offline verdict covers the recorded launch only. The pinned Tessera CLI provides a separate current-listener check.
+
+Tessera's single-rank Qwen3 smoke records a receipt and its fingerprint.
+Use the intended launch's own witness for task acceptance.
+[Tessera smoke record](https://github.com/RobTand/tessera/blob/e89757b9e39866dd253ca76215c112226724921f/docs/measurements/tessera-endpoint-witness-live-2026-10-09.md).
 
 The four task-suite test modules run in the ordinary gate. They do not import `lm_eval`.
 

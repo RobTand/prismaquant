@@ -47,6 +47,7 @@ from fcntl import LOCK_EX, flock
 from functools import lru_cache
 import importlib.util
 import io
+from itertools import chain
 import json
 import marshal
 import math
@@ -102,6 +103,7 @@ NOT_PARSED = 'not parseable as Python'
 DATA_SUFFIXES = ('.json', '.toml', '.yaml', '.yml')
 EMBEDDED_PY_PATH = re.compile(r'(?<![\w.-])/?((?:[A-Za-z_][\w.-]*/)+[\w.-]+\.py)\b')
 DATA_MODULE_NAME = re.compile(r'''["']([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)(?::[\w.]+)?["']''')
+GLOB_META = re.compile(r'[*?\[]')
 
 
 # The merge gate's selector from this checkout: module names, path references
@@ -212,10 +214,30 @@ def parse(text):
         return None
 
 
-@lru_cache(maxsize=32)
+class SyntaxNodes:
+    """Index one AST in breadth-first order and share its children with the path walk."""
+
+    def __init__(self, tree):
+        self.by_type, self.children, self.bindings = defaultdict(list), {}, []
+        binding_types = {ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign, ast.For, ast.AsyncFor,
+                         ast.comprehension, ast.With, ast.AsyncWith}
+        pending = [tree]
+        for node in pending:
+            kind = type(node)
+            self.by_type[kind].append(node)
+            if kind in binding_types:
+                self.bindings.append(node)
+            if node not in self.children:
+                self.children[node] = tuple(ast.iter_child_nodes(node))
+            pending.extend(self.children[node])
+
+    def of(self, *kinds):
+        return chain.from_iterable(map(self.by_type.__getitem__, kinds))
+
+
+@lru_cache(maxsize=16)
 def walk(tree):
-    """Share the node list across rules without retaining every file's AST."""
-    return list(ast.walk(tree))
+    return SyntaxNodes(tree)
 
 
 def leaf(func):
@@ -235,7 +257,7 @@ class Bindings:
     def __init__(self, tree):
         self.aliases, self.assignments = defaultdict(set), defaultdict(list)
         self.aliases['__import__'].add('__import__')
-        for node in walk(tree):
+        for node in walk(tree).bindings:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     self.aliases[alias.asname or alias.name.split('.')[0]].add(
@@ -254,7 +276,7 @@ class Bindings:
                             for item in node.items if item.optional_vars is not None]
             for assignment in evidence:
                 for target in assignment.targets if isinstance(assignment, ast.Assign) else [assignment.target]:
-                    for name in ast.walk(target):
+                    for name in (target,) if isinstance(target, ast.Name) else ast.walk(target):
                         if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
                             self.assignments[name.id].append(assignment)
 
@@ -335,9 +357,7 @@ def loader_evidence(tree, path, gate_paths, bindings=None, *, tool_walk=False):
     """
     bindings = bindings or Bindings(tree)
     modules, paths, dynamic = set(), set(), []
-    for node in walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in walk(tree).of(ast.Call):
         for name in sorted(bindings.meanings(node.func)):
             if name in {'importlib.import_module', '__import__'} or (
                     tool_walk and name in {'builtins.__import__', 'runpy.run_module'}):
@@ -400,8 +420,8 @@ def launched_references(tree, path, gate_paths, bindings=None):
     """
     bindings = bindings or Bindings(tree)
     found, uncertain = set(), False
-    for node in walk(tree):
-        if not isinstance(node, ast.Call) or not bindings.meanings(node.func) & LAUNCHERS:
+    for node in walk(tree).of(ast.Call):
+        if not bindings.meanings(node.func) & LAUNCHERS:
             continue
         command = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == 'args'), None)
         if (isinstance(command, (ast.List, ast.Tuple)) and command.elts
@@ -430,17 +450,19 @@ def path_built_names(tree):
 
     tables = defaultdict(set)
     loops = defaultdict(set)
-    for node in walk(tree):
-        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-            values = {item.value for item in ast.walk(node.value) if isinstance(item, ast.Constant) and bare(item.value)}
-            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
-                if isinstance(target, ast.Name) and values:
-                    tables[target.id] |= values
-        if isinstance(node, (ast.For, ast.comprehension)):
-            iterated = {name.id for name in ast.walk(node.iter) if isinstance(name, ast.Name)}
-            for target in ast.walk(node.target):
-                if isinstance(target, ast.Name):
-                    loops[target.id] |= iterated
+    nodes = walk(tree)
+    for node in nodes.of(ast.Assign, ast.AnnAssign):
+        if node.value is None:
+            continue
+        values = {item.value for item in ast.walk(node.value) if isinstance(item, ast.Constant) and bare(item.value)}
+        for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+            if isinstance(target, ast.Name) and values:
+                tables[target.id] |= values
+    for node in nodes.of(ast.For, ast.comprehension):
+        iterated = {name.id for name in ast.walk(node.iter) if isinstance(name, ast.Name)}
+        for target in ast.walk(node.target):
+            if isinstance(target, ast.Name):
+                loops[target.id] |= iterated
     found = set()
 
     def collect(expression):
@@ -452,7 +474,7 @@ def path_built_names(tree):
                 for table in loops.get(item.id, ()):
                     found.update(tables.get(table, ()))
 
-    for node in walk(tree):
+    for node in nodes.of(ast.BinOp, ast.Call):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             collect(node.right)
         elif isinstance(node, ast.Call) and leaf(node.func) in PATH_BUILDERS:
@@ -468,20 +490,19 @@ def module_launches(tree, *, opaque_launch):
     inside a string is a command line or an f-string piece of one.
     A comparison can identify the program when a launch's argv is opaque.
     """
-    text = []
-    for node in walk(tree):
-        if isinstance(node, ast.Compare) and not opaque_launch:
+    nodes = walk(tree)
+    text = [node.value for node in nodes.of(ast.Expr)]
+    if not opaque_launch:
+        for node in nodes.of(ast.Compare):
             text.extend((node.left, *node.comparators))
-        elif isinstance(node, ast.Expr):
-            text.append(node.value)
-        elif isinstance(node, ast.Call):
-            text.extend(kw.value for kw in node.keywords if kw.arg in ('help', 'description', 'epilog'))
-            if isinstance(node.func, ast.Name) and node.func.id == 'print':
-                text.extend(node.args)
+    for node in nodes.of(ast.Call):
+        text.extend(kw.value for kw in node.keywords if kw.arg in ('help', 'description', 'epilog'))
+        if isinstance(node.func, ast.Name) and node.func.id == 'print':
+            text.extend(node.args)
     ignored = {id(piece) for value in text for piece in
                (value.values if isinstance(value, ast.JoinedStr) else [value])}
     found = set()
-    for node in walk(tree):
+    for node in nodes.of(ast.List, ast.Tuple, ast.Constant):
         if id(node) in ignored:
             continue
         if isinstance(node, (ast.List, ast.Tuple)):
@@ -492,8 +513,8 @@ def module_launches(tree, *, opaque_launch):
                     found.add(second.value)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and '-m' in node.value:
             found.update(DASH_M.findall(node.value))
-    child_pytest = 'pytest' in found or any(
-        isinstance(node, ast.Call) and gate_paths.dotted(node.func) == 'pytest.main' for node in walk(tree))
+    child_pytest = 'pytest' in found or any(gate_paths.dotted(node.func) == 'pytest.main'
+                                          for node in nodes.of(ast.Call))
     return found, child_pytest
 
 
@@ -534,7 +555,7 @@ def parse_snippets(text):
 def statement_imports(tree, path):
     """Every module an import statement or pytest_plugins entry names, as gate_select resolves them."""
     names = set()
-    for node in walk(tree):
+    for node in walk(tree).of(ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign):
         if isinstance(node, ast.Import):
             names.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -571,7 +592,7 @@ def tool_sources(root):
         names = statement_imports(tree, path)
         # Loader aliases come only from these imports and the __import__ builtin.
         if ({name.partition('.')[0] for name in names} & {'importlib', 'runpy', 'builtins'}
-                or any(isinstance(node, ast.Name) and node.id == '__import__' for node in walk(tree))):
+                or any(node.id == '__import__' for node in walk(tree).of(ast.Name))):
             bindings = Bindings(tree)
             imports, loaders, dynamic = loader_evidence(tree, path, gate_paths, bindings, tool_walk=True)
             if dynamic:
@@ -579,7 +600,7 @@ def tool_sources(root):
                 table = lazy_exports(tree) if path == 'prismaquant/__init__.py' else None
                 if not (table and len(dynamic) == 1 and table[0] in bindings.follow(dynamic)[2]
                         and any(isinstance(node, ast.FunctionDef) and node.name == '__getattr__'
-                                and dynamic[0] in walk(node) for node in tree.body)):
+                                and dynamic[0] in ast.walk(node) for node in tree.body)):
                     raise ValueError(f'Computed import in {path}')
             names |= imports
             pending.extend(name for name in loaders if name.endswith('.py'))
@@ -695,37 +716,37 @@ def source_facts(path, source, paths):
     if tree is None:
         return None
     bindings = Bindings(tree)
-    trees = [tree] + [snippet for node in walk(tree)
-                      if isinstance(node, ast.Constant) and isinstance(node.value, str) and 'import ' in node.value
-                      for snippet in parse_snippets(node.value)]
+    nodes = walk(tree)
     test_side = is_test_side(path)
     launched, uncertain = (set(), False) if test_side else launched_references(tree, path, paths, bindings)
-    names, loaders, references, launched_modules = set(), set(), set(), set()
-    dynamic, child_pytest, lane_plugins = False, False, False
-    for index, each in enumerate(trees):
-        names |= statement_imports(each, path)
-        found, loaded, unnamed = loader_evidence(each, path, paths, bindings if index == 0 else None)
-        names |= found
-        loaders |= loaded
-        if index == 0:
-            dynamic = bool(unnamed)
-            lane_plugins = (path == 'prismaquant/lane_spec.py' and dynamic
-                            and all(paths.dotted(node) == 'spec.plugin' for node in unnamed))
-        references |= paths.references(each, path)
-        found, child = module_launches(each, opaque_launch=uncertain)
-        launched_modules |= found
-        child_pytest = child_pytest or child
     built_names = set() if test_side else path_built_names(tree)
-    calls = [node for node in walk(tree) if isinstance(node, ast.Call)]
+    calls = nodes.by_type[ast.Call]
     sys_paths = [bindings.values(node.args[-1], path, paths) for node in calls
                  if node.args and gate_paths.dotted(node.func) in SYS_PATH_CALLS]
     call_names = {leaf(node.func) for node in calls}
-    strings = [node for node in walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)]
-    # A string statement can be a docstring. It does not identify an input file.
-    text = {id(node.value) for node in walk(tree) if isinstance(node, ast.Expr)}
+    siblings = {call.args[0].value for call in calls if isinstance(call.func, ast.Attribute)
+                and call.func.attr == 'with_name' and call.args
+                and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)}
+    strings = [node for node in nodes.of(ast.Constant) if isinstance(node.value, str)]
+    text = {id(node.value) for node in nodes.of(ast.Expr)}  # Exclude docstrings from named paths.
+    snippets = (snippet for node in strings if 'import ' in node.value for snippet in parse_snippets(node.value))
+    names, loaders, references, launched_modules = set(), set(), set(), set()
+    dynamic, child_pytest, lane_plugins = False, False, False
+    for each in chain((tree,), snippets):
+        names |= statement_imports(each, path)
+        found, loaded, unnamed = loader_evidence(each, path, paths, bindings if each is tree else None)
+        names |= found
+        loaders |= loaded
+        if each is tree:
+            dynamic = bool(unnamed)
+            lane_plugins = (path == 'prismaquant/lane_spec.py' and dynamic
+                            and all(paths.dotted(node) == 'spec.plugin' for node in unnamed))
+        references |= paths.references(each, path, child_nodes=walk(each).children.__getitem__)
+        found, child = module_launches(each, opaque_launch=uncertain)
+        launched_modules |= found
+        child_pytest = child_pytest or child
     return {
-        'facts': [*map(sorted, (names, loaders, references, sibling_names(tree), launched, launched_modules)),
-                  child_pytest],
+        'facts': [*map(sorted, (names, loaders, references, siblings, launched, launched_modules)), child_pytest],
         'dynamic': dynamic, 'lane_plugins': lane_plugins, 'uncertain_launch': uncertain, 'built_names': sorted(built_names),
         'sys_paths': [[sorted(values), opaque] for values, opaque in sys_paths],
         'named_paths': sorted({name for node in strings if '.py' in node.value and id(node) not in text
@@ -751,7 +772,16 @@ class Evidence:
         self.gate_paths = self.gate_select.gate_paths
         self.modules = sorted(path for path in self.files if is_module(path))
         self.scripts = sorted(path for path in self.files if is_script(self.root, path))
-        self.directories = {str(parent) for path in self.files for parent in PurePosixPath(path).parents}
+        self.files_by_directory, self.modules_by_basename = defaultdict(set), defaultdict(set)
+        for path in self.files:
+            for parent in PurePosixPath(path).parents:
+                if parent.parts:
+                    self.files_by_directory[str(parent)].add(path)
+        self.directories = self.files_by_directory.keys() | ({'.'} if self.files else set())
+        for path in self.modules:
+            directory, _, basename = path.rpartition('/')
+            if directory:
+                self.modules_by_basename[basename].add(path)
         # BUILD files are not inputs of the graph, but a test may read one by name.
         self.build_files = {f'{package}/BUILD.bazel'.lstrip('/')
                             for package in ('', *PACKAGES, HANDWRITTEN[0].rstrip('/'))}
@@ -779,8 +809,8 @@ class Evidence:
         for path in self.modules:
             if path in self.trees:
                 for directory in self.path_redirects(path):
-                    for module in self.modules:
-                        if module.startswith(directory + '/'):
+                    for module in self.files_by_directory.get(directory, ()):
+                        if is_module(module):
                             tail = '.'.join(dotted_parts(module[len(directory) + 1:]))
                             for alias in self.module_aliases(path):
                                 self.aliases[f'{alias}.{tail}' if tail else alias].add(module)
@@ -884,9 +914,9 @@ class Evidence:
                     self.uncertain[path].add(LAUNCH_NOT_FOLLOWED)
                 facts.launched |= {reference for reference in facts.references if not wildcard(reference)}
             for name in syntax['built_names']:
-                resolved = {ref for ref in facts.loaders if ref.endswith('/' + name) and not wildcard(ref)}
-                inputs = resolved if name == '__init__.py' and resolved and not uncertain else self.modules
-                facts.launched |= {module for module in inputs if module.endswith('/' + name)}
+                resolved = {ref for ref in facts.loaders if ref.endswith('/' + name) and not wildcard(ref)} \
+                    if name == '__init__.py' and not uncertain else set()
+                facts.launched.update(resolved or self.modules_by_basename.get(name, ()))
         return facts
 
     def lazy_followed(self, path):
@@ -936,8 +966,11 @@ class Evidence:
         matched = set()
         for pattern in patterns:
             if pattern not in self.pattern_matches:
-                self.pattern_matches[pattern] = {file for file in self.files
-                                                 if self.gate_paths.gate_path_matches(file, {pattern})}
+                directory = posixpath.dirname(GLOB_META.split(pattern, maxsplit=1)[0])
+                candidates = self.files_by_directory.get(directory, ()) if directory else self.files
+                pattern_set = {pattern}
+                self.pattern_matches[pattern] = {file for file in candidates
+                                                 if self.gate_paths.gate_path_matches(file, pattern_set)}
             matched.update(self.pattern_matches[pattern])
         return exact, matched - exact
 
@@ -981,12 +1014,8 @@ class Evidence:
 
     def directory_files(self, references):
         """Every file below each named repository directory."""
-        directories = {reference.rstrip('/') for reference in references
-                       if reference.rstrip('/') in self.directories and reference not in self.file_set}
-        if not directories:
-            return set()
-        return {file for file in self.files
-                if any(file.startswith(directory + '/') for directory in directories)}
+        return set().union(*(self.files_by_directory.get(reference.rstrip('/'), ())
+                             for reference in references if reference not in self.file_set))
 
     def data_named_modules(self, data, test_side=False, *, lane_plugins=False):
         """Repository modules named in structured data files: by a dotted string,
@@ -1118,14 +1147,6 @@ class Evidence:
         what it scans."""
         return set().union(*(self.tree_reads(module) for module in modules if not is_test_side(module))) \
             if modules else set()
-
-
-def sibling_names(tree):
-    """Literal file names passed to .with_name(...); gate_paths keeps only their directory."""
-    return {node.args[0].value for node in walk(tree)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and node.func.attr == 'with_name' and node.args
-            and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)}
 
 
 class Graph:
