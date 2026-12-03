@@ -312,10 +312,10 @@ def test_capture_metadata_owner_refuses_manifest_or_identity_mutation(capture, m
 
 
 def test_selected_prefetch_guards_and_advises_verified_files(capture, monkeypatch):
-    from prismaquant import perturbed_x_cache
+    from prismaquant import activation_cache_io
     root, path, census, identity, acts, hessians, record = capture
     observed, advised = [], []
-    monkeypatch.setattr(perturbed_x_cache, 'release_activation_cache_file_pages',
+    monkeypatch.setattr(activation_cache_io, 'release_activation_cache_file_pages',
         lambda path, *, expected_stat, durable: advised.append((path.name, expected_stat.st_size, durable)))
     values, _ = cc.prefetch_capture(record['path'], expected_identity=identity,
         census=census, names=['a'], device='cpu', expected_sha256=record['sha256'],
@@ -679,7 +679,7 @@ def test_layer_writer_releases_previous_resume_storage_before_next_load(capture,
 
 
 def test_bounded_writer_advises_only_verified_durable_entries_and_guards_sealing(capture, monkeypatch):
-    from prismaquant import perturbed_x_cache as cache
+    from prismaquant import activation_cache_io as cache
     root, path, census, identity, acts, hessians, _record = capture
     events = []
     from prismaquant.file_identity import file_stat_signature
