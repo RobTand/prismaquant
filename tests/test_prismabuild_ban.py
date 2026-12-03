@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import ast
 import re
-from functools import lru_cache
+import unicodedata
 
 from tests import prismabuild_scan as scan
 
@@ -58,14 +58,31 @@ MECHANISM = re.compile(
     r"|(?:find_spec|import_module|__import__)\(\s*['\"](?:prismaquant\.)?prismabuild")
 
 
-@lru_cache(maxsize=4096)
-def _line_mechanisms(line: str) -> tuple[str, ...]:
-    return tuple(m.group(0).strip() for m in MECHANISM.finditer(_WIRE.sub("", line)))
+# Every branch of MECHANISM requires at least one of these exact substrings.
+_MECHANISM_HINTS = (
+    "PRISMABUILD_", "PB_ACTION_KEY", "prismabuild", "fleet_sdk",
+    "sdk_submodule", "client_sdk(", "pbrun", "pbtest", "pbcampaign",
+    "pbwait", "pbgang", "pbsdk", "pb_action", "pbmcp", "pbcas",
+)
+# Every hit in dynamic_loads requires at least one of these tokens after NFKC.
+_LOAD_HINTS = (
+    "prismabuild", "fleet_sdk", "sdk_submodule",
+    "import_module", "find_spec", "__import__",
+)
 
 
 def mechanisms(text: str) -> list[str]:
     """The mechanism tokens in ``text``; frozen wire ids are removed first."""
-    return [hit for line in text.splitlines() for hit in _line_mechanisms(line)]
+    if "prismaquant.prismabuild." in text:
+        text = _WIRE.sub("", text)
+    if not any(token in text for token in _MECHANISM_HINTS):
+        return []
+    return [
+        m.group(0).strip()
+        for line in text.splitlines()
+        if any(token in line for token in _MECHANISM_HINTS)
+        for m in MECHANISM.finditer(line)
+    ]
 
 
 def current_text(path: str, text: str) -> str:
@@ -120,6 +137,7 @@ def test_the_ban_sees_every_mechanism_form_and_spares_wire_ids():
         assert mechanisms(text)
     spared = "schema = 'prismaquant.prismabuild.cas_receipt.v3'  # prose: PrismaBuild was retired"
     assert mechanisms(spared) == []
+    assert mechanisms("p'prismaquant.prismabuild.x'brun") == ["pbrun"]
 
 
 def test_a_planted_violation_in_a_live_file_is_a_finding(tmp_path, monkeypatch):
@@ -191,13 +209,20 @@ def dynamic_loads(source: str) -> list[str]:
     return found
 
 
+def _may_have_dynamic_load(source: str) -> bool:
+    check = source if source.isascii() else unicodedata.normalize("NFKC", source)
+    return any(token in check for token in _LOAD_HINTS)
+
+
 def import_findings() -> dict[str, list[str]]:
     found = {}
     for path in scan.tracked():
         if not path.endswith(".py") or scan.excluded(path):
             continue
         source = scan.read_text(path)
-        hits = dynamic_loads(source) if source is not None else []
+        if source is None or not _may_have_dynamic_load(source):
+            continue
+        hits = dynamic_loads(source)
         if hits:
             found[path] = sorted(set(hits))
     return found
@@ -222,7 +247,11 @@ def test_reexported_and_dynamic_package_loads_are_banned():
         "importlib.util.find_spec('prismabuild')": "find_spec",
         "__import__('prismabuild')": "__import__",
         "from importlib.util import find_spec as discover; discover('prismabuild')": "discover",
+        "__import__('\\x70rismabuild')": "__import__",
+        "importlib.import_module('prisma\\\nbuild')": "import_module",
+        "import \u1d56rismabuild": "prismabuild",
     }
     for source, expected in cases.items():
+        assert _may_have_dynamic_load(source), source
         assert expected in dynamic_loads(source)
     assert dynamic_loads("importlib.util.find_spec('json'); __import__('pathlib')") == []
