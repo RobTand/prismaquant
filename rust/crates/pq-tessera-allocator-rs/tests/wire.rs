@@ -54,7 +54,7 @@ fn frontier_reply_is_exact() {
 }
 
 #[test]
-fn every_malformed_request_exits_two_with_no_stdout() {
+fn every_malformed_request_exits_one_with_a_protocol_fault_and_no_stdout() {
     let good = candidate(10, bits(8.0), "a");
     let nan = candidate(10, bits(f64::NAN), "a");
     let infinity = candidate(10, bits(f64::INFINITY), "a");
@@ -80,16 +80,48 @@ fn every_malformed_request_exits_two_with_no_stdout() {
         frontier(&good).replace("\"frontier\"", "\"unknown\""),
         frontier(&good).replace("\"schema\"", "\"schema\":\"x\",\"schema\""),
         frontier(&good).replacen(r#""bytes":10"#, r#""bytes":NaN"#, 1),
-        frontier(&format!("{good},{}", candidate(10, bits(8.0), "a"))),
     ];
     for request in bad {
         let (code, out, err) = run(&request);
-        assert_eq!((code, out.as_str()), (2, ""), "{request}: {err}");
-        assert!(
-            err.contains("tessera_allocator_rs.error.v1"),
-            "{request}: {err}"
-        );
+        assert_eq!((code, out.as_str()), (1, ""), "{request}: {err}");
+        assert!(err.contains(r#""kind":"protocol""#), "{request}: {err}");
     }
+}
+
+#[test]
+fn a_declined_well_formed_request_exits_two_with_a_domain_fault() {
+    let tie = frontier(&format!(
+        "{},{}",
+        candidate(10, bits(8.0), "a"),
+        candidate(10, bits(8.0), "a")
+    ));
+    let overflow = format!(
+        r#"{{"schema":"prismaquant.tessera_allocator_rs.request.v1","op":"refine","alpha":null,"max_new_points":1,"minimum_q256_gap":2,"observed":[{lo},{hi}],"segments":[{{"q_lo":{lo},"q_hi":{hi},"width":{w},"cheaper":"a","dearer":"b"}}]}}"#,
+        lo = i64::MAX - 8,
+        hi = i64::MAX,
+        w = bits(1.0)
+    );
+    for request in [tie, overflow] {
+        let (code, out, err) = run(&request);
+        assert_eq!((code, out.as_str()), (2, ""), "{request}: {err}");
+        assert!(err.contains(r#""kind":"domain""#), "{request}: {err}");
+    }
+}
+
+#[test]
+fn the_widest_possible_rate_span_neither_panics_nor_overflows() {
+    let wide = format!(
+        r#"{{"schema":"prismaquant.tessera_allocator_rs.request.v1","op":"refine","alpha":null,"max_new_points":1,"minimum_q256_gap":2,"observed":[{lo},{hi}],"segments":[{{"q_lo":{lo},"q_hi":{hi},"width":{w},"cheaper":"a","dearer":"b"}}]}}"#,
+        lo = i64::MIN,
+        hi = i64::MAX,
+        w = bits(1.0)
+    );
+    let (code, out, err) = run(&wide);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(r#""selected":[[0,-9223372036854775808,9223372036854775807,0]"#),
+        "{out}"
+    );
 }
 
 #[test]

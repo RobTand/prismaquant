@@ -1,5 +1,5 @@
 //! Exact-byte Pareto frontier and lower convex hull of one tensor's measured menu.
-use crate::exact::{Ratio, Res, marginal, nonnegative_finite};
+use crate::exact::{Fault, Ratio, Res, domain, marginal, nonnegative_finite};
 use serde::Deserialize;
 use std::cmp::Ordering;
 
@@ -51,7 +51,7 @@ fn segment(cheaper: &Losses, dearer: &Losses) -> Res<Segment> {
     let delta = dearer
         .bytes
         .checked_sub(cheaper.bytes)
-        .ok_or("bytes decrease")?;
+        .ok_or_else(|| Fault::Domain("bytes decrease".into()))?;
     Ok(Segment {
         objective: marginal(cheaper.objective, dearer.objective, delta)?,
         mean: marginal(cheaper.mean, dearer.mean, delta)?,
@@ -83,7 +83,7 @@ pub fn frontier(candidates: &[Candidate]) -> Res<Chosen> {
         .windows(2)
         .any(|pair| order(&pair[0], &pair[1]) == Ordering::Equal)
     {
-        return Err("order key tie needs the Python identity digest".into());
+        return domain("order key tie needs the Python identity digest");
     }
     let mut best = f64::INFINITY;
     let mut indices = Vec::new();
@@ -110,7 +110,7 @@ pub fn hull(points: &[Point]) -> Res<Chosen> {
         let delta = all[dearer]
             .bytes
             .checked_sub(all[cheaper].bytes)
-            .ok_or("bytes decrease")?;
+            .ok_or_else(|| Fault::Domain("bytes decrease".into()))?;
         marginal(all[cheaper].objective, all[dearer].objective, delta)
     };
     let mut indices: Vec<usize> = Vec::new();

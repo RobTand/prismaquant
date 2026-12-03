@@ -108,6 +108,16 @@ def _finite_float(
 TESSERA_ALLOCATOR_RS_ENV = "PQ_TESSERA_ALLOCATOR_RS"
 _RS_REQUEST = "prismaquant.tessera_allocator_rs.request.v1"
 _RS_RESPONSE = "prismaquant.tessera_allocator_rs.response.v1"
+_RS_ERROR = "prismaquant.tessera_allocator_rs.error.v1"
+
+
+class TesseraEngineError(RuntimeError):
+    """A configured ``pq-tessera-allocator-rs`` failed, or answered what Python cannot prove."""
+
+
+def _require(condition: bool, reason: str) -> None:
+    if not condition:
+        raise TesseraEngineError(f"engine answer rejected: {reason}")
 
 
 def _bits(value: float) -> int:
@@ -116,25 +126,47 @@ def _bits(value: float) -> int:
     return struct.unpack("<Q", struct.pack("<d", value))[0]
 
 
-def _rust(op: str, **body: object) -> Mapping[str, object] | None:
-    """Run one op on the opt-in ``pq-tessera-allocator-rs`` binary named by the environment.
+def _declined(stderr: bytes) -> bool:
+    try:
+        last = json.loads(stderr.splitlines()[-1])
+    except (IndexError, ValueError):
+        return False
+    return isinstance(last, dict) and last.get("schema") == _RS_ERROR and last.get("kind") == "domain"
 
-    ``None`` means "run the Python reference". The engine only replaces arithmetic the
-    reference repeats, so a missing binary, a refusal, an undecodable reply or a foreign schema
-    all fall back, and the reference then raises its own exception for invalid input.
+
+def _rust(op: str, **body: object) -> Mapping[str, object] | None:
+    """Run one op on the opt-in binary named by ``PQ_TESSERA_ALLOCATOR_RS``.
+
+    ``None`` means "run the Python reference". That happens only when the variable is unset,
+    when the request holds an integer beyond Python's decimal-text limit (outside the wire
+    subset), or when the engine declines a well-formed request: exit 2, a ``domain`` diagnostic
+    on stderr and nothing on stdout. Every other outcome with the variable set is an engine
+    failure and raises: a missing or unrunnable binary, any other exit status, undecodable
+    output and a foreign schema.
     """
 
     path = os.environ.get(TESSERA_ALLOCATOR_RS_ENV)
     if not path:
         return None
-    request = json.dumps({"schema": _RS_REQUEST, "op": op, **body}).encode()
+    try:
+        request = json.dumps({"schema": _RS_REQUEST, "op": op, **body}).encode()
+    except ValueError:
+        return None
     try:
         done = subprocess.run([path], input=request, capture_output=True, timeout=600)
-        reply = json.loads(done.stdout) if done.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError) as error:
+        raise TesseraEngineError(f"cannot run {path!r}: {error}") from error
+    if done.returncode == 2 and not done.stdout and _declined(done.stderr):
         return None
-    ok = isinstance(reply, dict) and reply.get("schema") == _RS_RESPONSE
-    return reply if ok else None
+    if done.returncode != 0:
+        raise TesseraEngineError(f"{path!r} exited {done.returncode}: {done.stderr[-300:]!r}")
+    try:
+        reply = json.loads(done.stdout)
+    except ValueError as error:
+        raise TesseraEngineError(f"{path!r} wrote undecodable output") from error
+    if not isinstance(reply, dict) or reply.get("schema") != _RS_RESPONSE:
+        raise TesseraEngineError(f"{path!r} answered a foreign schema")
+    return reply
 
 
 def _decimal(text: object) -> int:
@@ -148,14 +180,21 @@ def _rust_chosen(
     records: Sequence["TesseraAllocatorCandidate"],
     *,
     ascending: bool,
+    verify,
     **body: object,
 ) -> tuple[list[int], list[tuple[TesseraExactMarginal, TesseraExactMarginal]]] | None:
-    """Indices into ``records`` and each consecutive segment's exact marginals, or ``None``.
+    """Indices into ``records`` and each consecutive segment's exact marginals.
 
-    The reply is re-checked before use; any malformed or implausible answer falls back.
+    ``None`` means "run the reference" (see ``_rust``). A returned answer has been proved:
+    well-formed, every marginal cross-multiplied against its losses and byte step, and
+    ``verify(chosen, exact)`` true. Anything else raises ``TesseraEngineError``.
     """
 
+    if any(not 0 <= record.memory_bytes < 1 << 64 for record in records):
+        return None
     reply = _rust(op, **body)
+    if reply is None:
+        return None
     try:
         indices = reply["indices"]
         exact = [
@@ -165,21 +204,20 @@ def _rust_chosen(
             )
             for a, b, c, d in reply["marginals"]
         ]
-    except (TypeError, KeyError, ValueError, TesseraFormatError):
-        return None
-    ordered = all(type(i) is int and 0 <= i < len(records) for i in indices) and (
-        all(a < b for a, b in zip(indices, indices[1:])) if ascending else len(set(indices)) == len(indices)
-    )
+        ordered = all(type(i) is int and 0 <= i < len(records) for i in indices) and (
+            all(a < b for a, b in zip(indices, indices[1:])) if ascending else len(set(indices)) == len(indices)
+        )
+    except (TypeError, KeyError, ValueError, TesseraFormatError) as error:
+        raise TesseraEngineError(f"{op} reply is malformed: {error!r}") from error
     chosen = [records[i] for i in indices] if ordered else []
-    if not chosen or len(exact) != len(chosen) - 1:
-        return None
+    _require(bool(chosen) and len(exact) == len(chosen) - 1, f"{op} indices or marginal count")
     for (cheaper, dearer), (objective, mean) in zip(zip(chosen, chosen[1:]), exact):
         delta = dearer.memory_bytes - cheaper.memory_bytes
-        if delta <= 0 or not (
-            _is_marginal(objective, cheaper.predicted_dloss_objective, dearer.predicted_dloss_objective, delta)
-            and _is_marginal(mean, cheaper.predicted_dloss_mean, dearer.predicted_dloss_mean, delta)
-        ):
-            return None
+        _require(delta > 0 and _is_marginal(
+            objective, cheaper.predicted_dloss_objective, dearer.predicted_dloss_objective, delta
+        ) and _is_marginal(mean, cheaper.predicted_dloss_mean, dearer.predicted_dloss_mean, delta),
+            f"{op} marginal differs from its losses")
+    _require(verify(chosen, exact), f"{op} indices are not the {op}")
     return indices, exact
 
 
@@ -221,6 +259,39 @@ def _is_frontier(
             return False
     return all(a.memory_bytes < b.memory_bytes and a.predicted_dloss_objective > b.predicted_dloss_objective
                for a, b in zip(chosen, chosen[1:]))
+
+
+def _is_lower_hull(
+    points: Sequence["TesseraAllocatorCandidate"],
+    hull: Sequence["TesseraAllocatorCandidate"],
+    exact: Sequence[tuple[TesseraExactMarginal, TesseraExactMarginal]],
+) -> bool:
+    """``hull`` is the lower convex hull of the byte-ordered frontier ``points``, in exact arithmetic.
+
+    It holds both endpoints, its slopes fall strictly, and every omitted point lies on or above
+    the chord of its two hull neighbours. A convex chain with every point on or above it is the
+    set of lower-hull vertices; an omitted collinear point is the reference's own pop rule.
+    """
+
+    where = {id(point): position for position, point in enumerate(points)}
+    at = [where[id(vertex)] for vertex in hull]
+    if at[0] != 0 or at[-1] != len(points) - 1:
+        return False
+    if any(left[0].compare(right[0]) <= 0 for left, right in zip(exact, exact[1:])):
+        return False
+    for start, end in zip(at, at[1:]):
+        first, last = points[start], points[end]
+        for between in points[start + 1:end]:
+            losses = [first.predicted_dloss_objective, between.predicted_dloss_objective,
+                      last.predicted_dloss_objective]
+            ratios = [loss.as_integer_ratio() for loss in losses]
+            shift = max(denominator.bit_length() for _, denominator in ratios)
+            high, mid, low = (n << (shift - denominator.bit_length()) for n, denominator in ratios)
+            # (first - between) * (last - first bytes) <= (first - last) * (between - first bytes)
+            if (high - mid) * (last.memory_bytes - first.memory_bytes) > (high - low) * (
+                    between.memory_bytes - first.memory_bytes):
+                return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -903,7 +974,7 @@ def _validate_unit_measurements(
                 f"unit {unit_name!r} mixes target profiles; servability "
                 "decisions are not one comparable allocator domain"
             )
-        seen_addresses: set[tuple[object, ...]] = set()
+        seen_addresses: dict[tuple[object, ...], str] = {}
         for record in unit_records:
             address = (
                 record.family,
@@ -911,13 +982,14 @@ def _validate_unit_measurements(
                 record.layout,
                 record.pre_render_recipe_identity_sha256,
             )
-            if address in seen_addresses:
+            previous = seen_addresses.get(address)
+            if previous is not None:
                 raise TesseraFormatError(
                     f"unit {unit_name!r} has duplicate Trellis pre-render "
                     f"recipe/address {record.pre_render_recipe_identity_sha256}; "
                     "aggregate repeated measurements upstream"
                 )
-            seen_addresses.add(address)
+            seen_addresses[address] = record.identity_sha256
     return materialized
 
 
@@ -1133,8 +1205,11 @@ def tessera_pareto_frontier(
         }
         for record in eligible
     ]
-    native = _rust_chosen("frontier", eligible, ascending=False, candidates=wire)
-    if native is not None and _is_frontier(eligible, [eligible[i] for i in native[0]]):
+    native = _rust_chosen(
+        "frontier", eligible, ascending=False, candidates=wire,
+        verify=lambda chosen, exact: _is_frontier(eligible, chosen),
+    )
+    if native is not None:
         frontier = [eligible[index] for index in native[0]]
         exact = native[1]
     else:
@@ -1468,13 +1543,11 @@ def tessera_rate_distortion_hull(
         }
         for record in frontier.candidates
     ]
-    native = _rust_chosen("hull", frontier.candidates, ascending=True, points=points)
-    if (
-        native is not None
-        and native[0][0] == 0
-        and native[0][-1] == len(points) - 1
-        and all(a[0].compare(b[0]) > 0 for a, b in zip(native[1], native[1][1:]))
-    ):
+    native = _rust_chosen(
+        "hull", frontier.candidates, ascending=True, points=points,
+        verify=lambda chosen, exact: _is_lower_hull(frontier.candidates, chosen, exact),
+    )
+    if native is not None:
         hull = [frontier.candidates[index] for index in native[0]]
         exact = native[1]
     else:
@@ -1696,6 +1769,61 @@ class _Bracket(NamedTuple):
     interior: tuple[int, ...]
 
 
+def _priority(
+    bracket: _Bracket, alpha: float | None, lo: int, hi: int
+) -> tuple[object, ...]:
+    """The reference heap priority of one bracket (``_refine_reference`` builds the same tuple)."""
+
+    ids = (bracket.segment.cheaper_identity_sha256, bracket.segment.dearer_identity_sha256)
+    if alpha is None:
+        return (lo - hi, -bracket.width, bracket.q_lo, bracket.q_hi, lo, hi, *ids)
+    return (
+        not bracket.bracketed, bracket.interval_distance, bracket.point_distance_exact,
+        lo - hi, bracket.q_lo, bracket.q_hi, lo, hi, *ids,
+    )
+
+
+def _check_refinement(
+    brackets: Sequence[_Bracket],
+    alpha: float | None,
+    max_new_points: int,
+    minimum_q256_gap: int,
+    selected: Sequence[Sequence[int]],
+    pending: Sequence[Sequence[int]],
+) -> None:
+    """Prove an engine refinement equals the reference, or raise.
+
+    The rows must be exactly the observed-boundary roots plus the two children of every
+    selected bracket that was followed by another selection; the selected count must be the
+    cap or leave nothing pending; and priorities must rise strictly through the selections,
+    then through the pending rows, with every pending row above the last selection. A child
+    always ranks above its parent, so this is the order a heap pops.
+    """
+
+    rows = [*selected, *pending]
+    _require(len({tuple(row[:3]) for row in rows}) == len(rows), "duplicate bracket")
+    expected = set()
+    for index, bracket in enumerate(brackets):
+        bounds = (bracket.q_lo, *bracket.interior, bracket.q_hi)
+        expected |= {(index, lo, hi, 0) for lo, hi in zip(bounds, bounds[1:]) if hi - lo >= minimum_q256_gap}
+    for position, (index, lo, hi, depth) in enumerate(selected):
+        if position + 1 < max_new_points:
+            middle = (lo + hi) // 2
+            expected |= {(index, a, b, depth + 1) for a, b in ((lo, middle), (middle, hi))
+                         if b - a >= minimum_q256_gap}
+    _require({tuple(row) for row in rows} == expected, "brackets are incomplete or invented")
+    _require(len(selected) <= max_new_points and (len(selected) == max_new_points or not pending),
+             "selection count")
+    chosen, rest = (
+        [_priority(brackets[i], alpha, lo, hi) for i, lo, hi, _ in group] for group in (selected, pending)
+    )
+    _require(
+        all(a < b for a, b in zip(chosen, chosen[1:])) and all(a < b for a, b in zip(rest, rest[1:]))
+        and (not chosen or not rest or chosen[-1] < rest[0]),
+        "bracket priority order",
+    )
+
+
 def _refine_rust(
     brackets: Sequence[_Bracket],
     observed_sorted: tuple[int, ...],
@@ -1703,8 +1831,16 @@ def _refine_rust(
     max_new_points: int,
     minimum_q256_gap: int,
 ) -> tuple[list[dict[str, object]], list[int]] | None:
-    """Heap-ordered bracket refinement on the opt-in engine, or ``None``."""
+    """Heap-ordered bracket refinement on the opt-in engine.
 
+    ``None`` means "run the reference" (see ``_rust``). A returned answer has passed
+    ``_check_refinement``; anything else raises ``TesseraEngineError``.
+    """
+
+    rates = (*observed_sorted, *(q for b in brackets for q in (b.q_lo, b.q_hi)))
+    if (max_new_points >= 1 << 64 or minimum_q256_gap >= 1 << 63
+            or any(not -(1 << 63) <= q < 1 << 63 for q in rates)):
+        return None
     segments = [
         {
             "q_lo": b.q_lo,
@@ -1737,24 +1873,22 @@ def _refine_rust(
         observed=list(observed_sorted),
         segments=segments,
     )
-    observed = set(observed_sorted)
+    if reply is None:
+        return None
     try:
-        selected, pending = reply["selected"], reply["pending"]
-        rows = [*selected, *pending]
-        if len(selected) > max_new_points or any(
-            len(row) != 4
-            or any(type(value) is not int for value in row)
-            or not 0 <= row[0] < len(brackets)
-            or row[2] - row[1] < minimum_q256_gap
-            or row[3] < 0
-            for row in rows
-        ):
-            return None
-    except (TypeError, KeyError):
-        return None
+        selected, pending = list(reply["selected"]), list(reply["pending"])
+        well_formed = all(
+            type(row) is list and len(row) == 4 and all(type(value) is int for value in row)
+            and 0 <= row[0] < len(brackets) and row[3] >= 0
+            for row in (*selected, *pending)
+        )
+    except (TypeError, KeyError) as error:
+        raise TesseraEngineError(f"refine reply is malformed: {error!r}") from error
+    _require(well_formed, "refine rows")
+    _check_refinement(brackets, alpha, max_new_points, minimum_q256_gap, selected, pending)
+    observed = set(observed_sorted)
     proposed = [(lo + hi) // 2 for _, lo, hi, _ in selected]
-    if len({*proposed, *observed}) != len(proposed) + len(observed):
-        return None
+    _require(len({*proposed, *observed}) == len(proposed) + len(observed), "proposed rate reused")
     ranked = [
         {
             **brackets[index].common,
@@ -1765,7 +1899,7 @@ def _refine_rust(
             "bracket_endpoints_observed": [lo in observed, hi in observed],
             "selected_for_refinement": position < len(selected),
         }
-        for position, (index, lo, hi, depth) in enumerate(rows)
+        for position, (index, lo, hi, depth) in enumerate([*selected, *pending])
     ]
     return ranked, proposed
 
@@ -2058,6 +2192,7 @@ __all__ = [
     "TesseraMarginalSegment",
     "TesseraParetoFrontier",
     "TesseraRateDistortionHull",
+    "TesseraEngineError",
     "TesseraServabilityGate",
     "adaptive_trellis_rate_surface",
     "build_tessera_allocator_candidate",

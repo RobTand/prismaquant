@@ -3,9 +3,11 @@
 Usage: differential.py CASES SEED     (needs PQ_TESSERA_ALLOCATOR_RS to name the release binary)
 Each case runs the frontier, the hull and the adaptive proposal twice, once with the engine off
 and once with it on. An outcome is the canonical ``as_dict()`` bytes or the exception type and
-text. Any difference exits 1. The line printed last is the evidence: how many outcomes matched,
-how often the engine really answered (not a silent fallback), and the dangerous direction,
-cases where the reference refuses but the engine replied.
+text. Any difference exits 1, and so does an engine failure (it raises) or an op the engine
+never served. "Accepted" counts answers that came back from the bridge, which returns one only
+after Python has proved it; a declined or rejected answer is not counted. The line printed last
+is the evidence: matched outcomes, accepted answers per op, and the dangerous direction, cases
+where the reference refuses but the engine's answer was accepted.
 """
 import json
 import math
@@ -28,14 +30,20 @@ TEMPLATE = ta.build_tessera_allocator_candidate(
 DENIED = replace(TEMPLATE.servability, capability_legal=False)
 LOSSES = [0.0, -0.0, 5e-324, 1e-320, 2.2250738585072014e-308, 1e-300, 1e-10, 0.1, 0.3, 1.0, 1.5, 2.0,
           3.14159, 1e10, 1e300, 1.7976931348623157e308, 8.98846567431158e307]
-engine_replies = Counter()
-real_rust = ta._rust
+accepted = Counter()
+real_chosen, real_refine = ta._rust_chosen, ta._refine_rust
 
 
-def counting_rust(op, **body):
-    reply = real_rust(op, **body)
-    engine_replies[op] += reply is not None
-    return reply
+def counting_chosen(op, *args, **kwargs):
+    result = real_chosen(op, *args, **kwargs)
+    accepted[op] += result is not None
+    return result
+
+
+def counting_refine(*args, **kwargs):
+    result = real_refine(*args, **kwargs)
+    accepted["refine"] += result is not None
+    return result
 
 
 def record(rng, unit, q, nbytes, loss, stderr, legal, recipe):
@@ -95,21 +103,25 @@ def main():
             os.environ.pop("PQ_TESSERA_ALLOCATOR_RS", None)
             expected = outcome(call)
             os.environ["PQ_TESSERA_ALLOCATOR_RS"] = ENGINE
-            ta._rust = counting_rust
-            before = sum(engine_replies.values())
+            ta._rust_chosen, ta._refine_rust = counting_chosen, counting_refine
+            before = sum(accepted.values())
             actual = outcome(call)
-            ta._rust = real_rust
-            answered = sum(engine_replies.values()) > before
+            ta._rust_chosen, ta._refine_rust = real_chosen, real_refine
+            answered = sum(accepted.values()) > before
             if expected != actual:
                 print("MISMATCH", name, "case", number, "seed", seed, expected[:2], actual[:2], flush=True)
                 sys.exit(1)
             totals[f"{name}.{expected[0]}"] += 1
-            totals[f"{name}.engine_answered"] += answered
+            totals[f"{name}.engine_accepted"] += answered
             totals["outcomes"] += 1
-            totals["both_refused_engine_replied"] += expected[0] == "err" and answered
+            totals["both_refused_engine_accepted"] += expected[0] == "err" and answered
             if expected[0] == "err" and answered:
                 totals["refusal:" + expected[1] + ":" + expected[2][:60]] += 1
-    print(json.dumps({"seed": seed, "cases": cases, **dict(sorted(totals.items()))}))
+    print(json.dumps({"seed": seed, "cases": cases, **dict(sorted(totals.items())),
+                      **{f"accepted_{op}": accepted[op] for op in ("frontier", "hull", "refine")}}))
+    if not all(accepted[op] for op in ("frontier", "hull", "refine")):
+        print("an op was never served by the engine", flush=True)
+        sys.exit(1)
 
 
 main()

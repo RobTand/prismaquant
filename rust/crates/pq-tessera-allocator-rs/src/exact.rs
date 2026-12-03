@@ -2,13 +2,31 @@
 //!
 //! Python reduces `higher - lower` to a rational with `float.as_integer_ratio`, divides it by an
 //! integer byte count and compares by cross-products. These functions do the same with big integers.
-//! Every refusal is an `Err`; the caller then runs the Python reference, which raises its own error.
+//! A `Fault::Domain` refusal means a well-formed request is outside this arithmetic; the Python caller then
+//! runs its reference, which raises its own error. A `Fault::Protocol` fault is a malformed request and
+//! the caller must treat it as an engine failure.
 use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
 use num_traits::Zero;
 use std::cmp::Ordering;
 
-pub type Res<T> = Result<T, String>;
+#[derive(Debug)]
+pub enum Fault {
+    /// Malformed or unsupported request: protocol, schema, type, range or ordering violations.
+    Protocol(String),
+    /// A well-formed request whose exact arithmetic the engine declines to answer.
+    Domain(String),
+}
+
+pub type Res<T> = Result<T, Fault>;
+
+pub fn protocol<T>(message: impl Into<String>) -> Res<T> {
+    Err(Fault::Protocol(message.into()))
+}
+
+pub fn domain<T>(message: impl Into<String>) -> Res<T> {
+    Err(Fault::Domain(message.into()))
+}
 
 /// Largest bit-length gap that keeps a ratio inside binary64. Python refuses a ratio that rounds to
 /// infinity; refusing earlier is safe because the Python reference then decides.
@@ -18,7 +36,7 @@ const MAX_BIT_GAP: i64 = 1000;
 pub fn nonnegative_finite(bits: u64) -> Res<f64> {
     let value = f64::from_bits(bits);
     if !value.is_finite() || value < 0.0 {
-        return Err(format!("{bits:#x} is not a finite nonnegative binary64"));
+        return protocol(format!("{bits:#x} is not a finite nonnegative binary64"));
     }
     Ok(value)
 }
@@ -45,7 +63,7 @@ pub struct Ratio {
 impl Ratio {
     pub fn reduced(num: BigUint, den: BigUint) -> Res<Self> {
         if den.is_zero() {
-            return Err("zero denominator".into());
+            return protocol("zero denominator");
         }
         let divisor = num.gcd(&den);
         let ratio = if divisor.is_zero() {
@@ -57,7 +75,7 @@ impl Ratio {
             }
         };
         if ratio.num.bits() as i64 - ratio.den.bits() as i64 >= MAX_BIT_GAP {
-            return Err("ratio exceeds the finite binary64 diagnostic domain".into());
+            return domain("ratio exceeds the finite binary64 diagnostic domain");
         }
         Ok(ratio)
     }
@@ -74,17 +92,19 @@ impl Ratio {
 /// `(higher - lower) / delta_bytes` as a reduced rational; both losses must be finite and ordered.
 pub fn marginal(higher: f64, lower: f64, delta_bytes: u64) -> Res<Ratio> {
     if !(higher.is_finite() && lower.is_finite() && higher > lower) {
-        return Err("marginal requires a strictly positive finite loss reduction".into());
+        return domain("marginal requires a strictly positive finite loss reduction");
     }
     if delta_bytes == 0 {
-        return Err("marginal requires a positive byte increase".into());
+        return domain("marginal requires a positive byte increase");
     }
     let (high_mantissa, high_exponent) = decompose(higher);
     let (low_mantissa, low_exponent) = decompose(lower);
     let exponent = high_exponent.min(low_exponent);
     let difference = (BigInt::from(high_mantissa) << (high_exponent - exponent) as usize)
         - (BigInt::from(low_mantissa) << (low_exponent - exponent) as usize);
-    let numerator = difference.to_biguint().ok_or("negative loss reduction")?;
+    let numerator = difference
+        .to_biguint()
+        .ok_or_else(|| Fault::Domain("negative loss reduction".into()))?;
     let delta = BigUint::from(delta_bytes);
     if exponent >= 0 {
         Ratio::reduced(numerator << exponent as usize, delta)

@@ -4,7 +4,9 @@
 //! Python orders work by a priority tuple that mixes booleans, binary64 distances, exact rationals,
 //! integers and digest strings. Each static component is replaced here by its dense rank over all
 //! segments, so a heap entry is six integers that compare exactly as the Python tuple does.
-use crate::exact::{Ratio, Res, distance_from_binary64, nonnegative_finite};
+use crate::exact::{
+    Fault, Ratio, Res, distance_from_binary64, domain, nonnegative_finite, protocol,
+};
 use num_bigint::BigUint;
 use serde::Deserialize;
 use std::cmp::{Ordering, Reverse};
@@ -48,7 +50,15 @@ pub struct Refined {
     pub pending: Vec<Row>,
 }
 
-type Key = (i64, i64, i64, i64, i64, i64);
+/// Six integer slots; `i128` so that a gap between any two `i64` rates cannot overflow.
+type Key = [i128; 6];
+
+/// Heap entry: key, segment index, depth, interval.
+type Entry = (Key, usize, u32, i64, i64);
+
+fn span(lo: i64, hi: i64) -> i128 {
+    i128::from(hi) - i128::from(lo)
+}
 
 fn dense_ranks<T>(items: &[T], compare: impl Fn(&T, &T) -> Ordering) -> Vec<i64> {
     let mut order: Vec<usize> = (0..items.len()).collect();
@@ -70,32 +80,35 @@ fn float_order(left: f64, right: f64) -> Ordering {
 
 fn parse_ratio(num: &Option<String>, den: &Option<String>) -> Res<Ratio> {
     let parse = |text: &Option<String>| {
-        let text = text
-            .as_deref()
-            .ok_or("alpha mode needs an exact marginal")?;
+        let Some(text) = text.as_deref() else {
+            return protocol("alpha mode needs an exact marginal");
+        };
         if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("exact marginal must be decimal digits".to_string());
+            return protocol("exact marginal must be decimal digits");
         }
-        BigUint::from_str(text).map_err(|e| e.to_string())
+        BigUint::from_str(text).map_err(|e| Fault::Protocol(e.to_string()))
     };
     Ratio::reduced(parse(num)?, parse(den)?)
 }
 
 fn midpoint(lo: i64, hi: i64) -> Res<i64> {
-    Ok(lo.checked_add(hi).ok_or("q256 overflow")?.div_euclid(2))
+    match lo.checked_add(hi) {
+        Some(sum) => Ok(sum.div_euclid(2)),
+        None => domain("q256 overflow"),
+    }
 }
 
 pub fn refine(request: &Request) -> Res<Refined> {
     let segments = &request.segments;
     let alpha = request.alpha.map(nonnegative_finite).transpose()?;
     if request.minimum_q256_gap < 2 {
-        return Err("minimum_q256_gap must be at least 2".into());
+        return protocol("minimum_q256_gap must be at least 2");
     }
     if request.observed.windows(2).any(|p| p[0] >= p[1]) {
-        return Err("observed rates must increase strictly".into());
+        return protocol("observed rates must increase strictly");
     }
     if segments.iter().any(|s| s.q_lo >= s.q_hi) {
-        return Err("segment rates must increase".into());
+        return protocol("segment rates must increase");
     }
     let width: Vec<f64> = segments
         .iter()
@@ -114,24 +127,26 @@ pub fn refine(request: &Request) -> Res<Refined> {
                     || s.marginal_num.is_some()
                     || s.marginal_den.is_some()
             }) {
-                return Err("alpha fields without alpha".into());
+                return protocol("alpha fields without alpha");
             }
             dense_ranks(&width, |a, b| float_order(*b, *a))
         }
         Some(alpha) => {
             let mut prefixes = Vec::with_capacity(segments.len());
             for segment in segments {
-                let distance = nonnegative_finite(
-                    segment
-                        .interval_distance
-                        .ok_or("missing interval distance")?,
-                )?;
+                let Some(bits) = segment.interval_distance else {
+                    return protocol("missing interval distance");
+                };
+                let distance = nonnegative_finite(bits)?;
                 let exact = parse_ratio(&segment.marginal_num, &segment.marginal_den)?;
                 if exact.is_zero() {
-                    return Err("zero objective marginal".into());
+                    return domain("zero objective marginal");
                 }
+                let Some(not_bracketed) = segment.not_bracketed else {
+                    return protocol("missing bracket flag");
+                };
                 prefixes.push((
-                    segment.not_bracketed.ok_or("missing bracket flag")?,
+                    not_bracketed,
                     distance,
                     distance_from_binary64(&exact, alpha)?,
                 ));
@@ -143,16 +158,23 @@ pub fn refine(request: &Request) -> Res<Refined> {
             })
         }
     };
+    let minimum_gap = i128::from(request.minimum_q256_gap);
     let key = |segment: usize, lo: i64, hi: i64| -> Key {
-        let gap = lo - hi; // -(hi - lo)
+        let gap = -span(lo, hi);
+        let (lead, rates, ids) = (
+            i128::from(lead[segment]),
+            i128::from(rates[segment]),
+            i128::from(ids[segment]),
+        );
+        let (lo, hi) = (i128::from(lo), i128::from(hi));
         if alpha.is_some() {
-            (lead[segment], gap, rates[segment], lo, hi, ids[segment])
+            [lead, gap, rates, lo, hi, ids]
         } else {
-            (gap, lead[segment], rates[segment], lo, hi, ids[segment])
+            [gap, lead, rates, lo, hi, ids]
         }
     };
 
-    let mut heap: BinaryHeap<Reverse<(Key, usize, u32)>> = BinaryHeap::new();
+    let mut heap: BinaryHeap<Reverse<Entry>> = BinaryHeap::new();
     for (index, segment) in segments.iter().enumerate() {
         let start = request.observed.partition_point(|&q| q <= segment.q_lo);
         let end = request.observed.partition_point(|&q| q < segment.q_hi);
@@ -166,27 +188,38 @@ pub fn refine(request: &Request) -> Res<Refined> {
             .chain(std::iter::once(segment.q_hi))
             .collect();
         for pair in bounds.windows(2) {
-            if pair[1] - pair[0] >= request.minimum_q256_gap {
-                heap.push(Reverse((key(index, pair[0], pair[1]), index, 0)));
+            if span(pair[0], pair[1]) >= minimum_gap {
+                heap.push(Reverse((
+                    key(index, pair[0], pair[1]),
+                    index,
+                    0,
+                    pair[0],
+                    pair[1],
+                )));
             }
         }
     }
     let mut used: BTreeSet<i64> = request.observed.iter().copied().collect();
     let mut selected = Vec::new();
     while (selected.len() as u64) < request.max_new_points {
-        let Some(Reverse((entry, index, depth))) = heap.pop() else {
+        let Some(Reverse((_, index, depth, lo, hi))) = heap.pop() else {
             break;
         };
-        let (lo, hi) = (entry.3, entry.4);
         let middle = midpoint(lo, hi)?;
         if !used.insert(middle) {
-            return Err("adaptive subdivision proposed a used q256".into());
+            return domain("adaptive subdivision proposed a used q256");
         }
         selected.push((index, lo, hi, depth));
         if (selected.len() as u64) < request.max_new_points {
             for (child_lo, child_hi) in [(lo, middle), (middle, hi)] {
-                if child_hi - child_lo >= request.minimum_q256_gap {
-                    heap.push(Reverse((key(index, child_lo, child_hi), index, depth + 1)));
+                if span(child_lo, child_hi) >= minimum_gap {
+                    heap.push(Reverse((
+                        key(index, child_lo, child_hi),
+                        index,
+                        depth + 1,
+                        child_lo,
+                        child_hi,
+                    )));
                 }
             }
         }
@@ -195,7 +228,7 @@ pub fn refine(request: &Request) -> Res<Refined> {
     rest.sort();
     let pending = rest
         .into_iter()
-        .map(|(entry, index, depth)| (index, entry.3, entry.4, depth))
+        .map(|(_, index, depth, lo, hi)| (index, lo, hi, depth))
         .collect();
     Ok(Refined { selected, pending })
 }
