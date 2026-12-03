@@ -1,4 +1,4 @@
-"""ctypes bridge to the ``pq-allocator-core-rs`` cdylib (stdlib only; #5660).
+"""ctypes bridge to the ``pq-allocator-core-rs`` cdylib (stdlib and ``digests`` only; #5660).
 
 ``PQ_ALLOCATOR_CORE_ENGINE``: ``python`` never loads the library, ``rust`` requires
 it, ``auto`` (default) uses it when ``PQ_ALLOCATOR_CORE_RS_LIB`` is set. The library
@@ -17,10 +17,10 @@ from __future__ import annotations
 from array import array
 import ctypes
 import fcntl
-import hashlib
 import os
-import re
 import stat
+
+from .digests import bytes_sha256hex, is_sha256hex
 
 ENGINE_ENV, LIB_ENV, SHA_ENV = "PQ_ALLOCATOR_CORE_ENGINE", "PQ_ALLOCATOR_CORE_RS_LIB", "PQ_ALLOCATOR_CORE_RS_SHA256"
 ABI_VERSION = 1
@@ -55,7 +55,7 @@ def _verified_bytes(path: str, pin: str) -> bytes:
             data = source.read()
     finally:
         os.close(fd)
-    if hashlib.sha256(data).hexdigest() != pin:
+    if bytes_sha256hex(data) != pin:
         raise AllocatorCoreError(f"pq-allocator-core-rs SHA-256 mismatch for {path}")
     return data
 
@@ -100,7 +100,7 @@ def engine() -> ctypes.CDLL | None:
         if mode == "rust":
             raise AllocatorCoreError(f"{ENGINE_ENV}=rust requires {LIB_ENV}")
         return None
-    if pin is None or not re.fullmatch(r"[0-9a-f]{64}", pin):
+    if not is_sha256hex(pin):
         raise AllocatorCoreError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
     if (path, pin) not in _loaded:
         _loaded[path, pin] = _open_library(path, pin)
