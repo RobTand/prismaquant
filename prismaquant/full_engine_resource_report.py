@@ -31,9 +31,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from . import record_fields
+from . import record_fields, resource_report_rs
 from .measured_runtime_prices import RuntimePriceError, _integer, _object, _sha, _string
-from .runtime_provenance import ArtifactReader, _equal
+from .runtime_provenance import ArtifactReader, _equal, _strict_json
 
 REPORT_SCHEMA = "tessera.full_engine_resource_report.v1"
 #: The producer's second envelope (the runtime's PR 556): the same seven members, plus
@@ -1160,6 +1160,9 @@ def _whole_off_step_peak(observations: Mapping) -> int | None:
     return peak
 
 
+_WHERE = "full-engine resource report"
+
+
 def read_full_engine_resource_report(reference: Mapping, *, root: Path) -> Mapping:
     """Rehash and structurally validate one report, before any arithmetic.
 
@@ -1167,7 +1170,16 @@ def read_full_engine_resource_report(reference: Mapping, *, root: Path) -> Mappi
     tampered file is caught by its digest and a tampering test must restate
     the outer hash to reach the semantic checks below.
     """
-    _, report = ArtifactReader(Path(root)).json(reference, "full-engine resource report")
+    path, raw = ArtifactReader(Path(root)).bytes(reference, _WHERE)
+    outcome = resource_report_rs.decide("read", raw)
+    if outcome is not None and outcome["outcome"] == "refusal":
+        raise RuntimePriceError(outcome["message"])
+    report = _strict_json(raw, path, _WHERE)
+    return report if outcome is not None else _validate_report(report)
+
+
+def _validate_report(report: Mapping) -> Mapping:
+    """The Python reader: the oracle the Rust engine is differenced against."""
     schema = report.get("schema")
     if schema not in REPORT_SCHEMAS:
         raise RuntimePriceError(
@@ -1768,7 +1780,34 @@ def consume_full_engine_resource_report(reference: Mapping, *, root: Path,
     Structural faults raise :class:`RuntimePriceError` from the reader.
     Semantic faults are collected so a caller sees every one of them at once.
     """
-    report = read_full_engine_resource_report(reference, root=root)
+    path, raw = ArtifactReader(Path(root)).bytes(reference, _WHERE)
+    outcome = resource_report_rs.decide("consume", raw, expected_run_identity)
+    if outcome is None:
+        report = _validate_report(_strict_json(raw, path, _WHERE))
+        return _consume_report(report, expected_run_identity)
+    if outcome["outcome"] == "refusal":
+        raise RuntimePriceError(outcome["message"])
+    return _engine_verdict(outcome)
+
+
+def _engine_verdict(outcome: Mapping) -> ReportVerdict:
+    """The engine's verdict, held to the shapes ``ReportVerdict`` has for the same report."""
+    terms = outcome["terms"]
+    if (outcome["schema"] not in REPORT_SCHEMAS or set(terms) != set(TERMS)
+            or any((type(terms[name]) is dict) != (name in PER_UNIT_TERMS) and terms[name] is not None
+                   for name in TERMS)):
+        raise RuntimeError(f"{resource_report_rs.ENV}: consume reply is not a verdict this consumer can produce")
+    return ReportVerdict(
+        schema=outcome["schema"], fixture_provenance=outcome["fixture_provenance"],
+        recomputed_terms=terms, recomputed_scalar_budget_bytes=outcome["budget"],
+        recomputed_non_step_transient_peak_bytes=outcome["non_step"],
+        recomputed_placement_obligation_bytes=outcome["obligation"],
+        open_domains=tuple(outcome["open_domains"]),
+        unclassified_allocations=tuple(outcome["unclassified"]),
+        disagreements=tuple(outcome["disagreements"]), blocking=tuple(outcome["blocking"]))
+
+
+def _consume_report(report: Mapping, expected_run_identity: Mapping | None) -> ReportVerdict:
     identity, observations = report["identity"], report["observations"]
     partition, derived = report["partition"], report["derived"]
     disagreements: list[str] = []
