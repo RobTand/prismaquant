@@ -9,8 +9,8 @@ Status: measurement record, 2026-12-03. Scope: the opt-in Rust DP kernel behind
 |---|---|---|
 | `solve_allocation` DP sweep, argmax, backtrack | Rust (opt-in) | 4.3x to 5.4x faster whole call (table below) |
 | `_charged_bins`, `round`, `sum`, int division, dict order | Python | Kept on the Python side, so no CPython rounding rule is ported |
-| `_kneedle_convex_decreasing` | Python | Rust through ctypes measured slower or equal (table below) |
-| `prune_dominated` | Python | Rust through ctypes measured slower or equal (table below) |
+| `_kneedle_convex_decreasing` | Python | Rust through ctypes is slower at 8 points, equal at 24, and faster only at 64 (table below) |
+| `prune_dominated` | Python | Rust through ctypes is slower at 4 and 32 rows and equal at 256 (table below) |
 | `collapse_to_dp_bins` | Python | Uses `_charged_bins` (`round`); never ported |
 | `solve_scalar`, `refine_knee_golden` | Python | They orchestrate callbacks (`space.expand`, `solve_fn`). They have no numeric kernel; their cost is the DP, which they reach through `solve_allocation` |
 | `math.fsum` | not applicable | Used only on the PACT path (`allocator.py`, `pact_options` sums), not in these kernels |
@@ -34,12 +34,11 @@ cases the reference runs and gives the same answer or exception. The full suite
 (`tests/test_allocator*.py`, `test_architecture_doc.py`, `test_docs_staleness.py`,
 `test_bazel_build_files.py`) passed with both engines: 403 passed each.
 
-The `idx_chosen < 0` backtrack branch (fall back to candidate 0) cannot be reached through
-`solve_allocation`. Each unit offers its baseline at 0 bins with a gain of 0, so bin 0 is always
-reached. A path that starts in an unreached bin carries `-1e30`, and the same options from bin 0
-reach a lower bin with a larger or equal value. Because argmax keeps the first maximum, the reached
-path always wins. The Rust unit test `unreached_bin_falls_back_to_candidate_zero` drives that
-branch directly through kernel input.
+The `idx_chosen < 0` backtrack branch (fall back to candidate 0) is reached when a unit's own
+baseline gain is NaN, for example a baseline loss of `inf` (`inf - inf`). A NaN gain is never
+written, so bin 0 stays unreached, and a later finite gain above about `1e14` lifts a path out of
+that bin. `test_an_inf_baseline_takes_the_fallback_backtrack` fixes such a case, and the
+differential includes it next to two cases of 300 and 700 units at `bit_precision=1e-4`.
 
 ## Benchmark (whole calls)
 
@@ -69,8 +68,9 @@ Process totals (`/usr/bin/time`, the whole script with imports, warm-up, timed c
 | sweep, before | 8.94 s | 8.15 s | 225.2 MiB |
 | sweep, after | 5.74 s | 5.37 s | 226.0 MiB |
 
-The +10 MiB peak RSS for the dp script is the Rust choice table (units x bins `i32`), which is
-allocated in one block. numpy allocates the same table row by row.
+The dp script peaks 9.7 MiB higher after the change. The cause was not measured. A likely cause is
+that the Rust choice table (units x bins `i32`, 21 MB at 2100 units) is one allocation, while numpy
+allocates and frees one row per unit.
 
 ### Where the time went (cProfile of one warm whole call)
 
@@ -95,9 +95,11 @@ Each value is the median time for 1000 calls.
 | `prune_dominated`, 32 rows | 18.9 ms | 21.1 ms |
 | `prune_dominated`, 256 rows | 186.9 ms | 194.1 ms |
 
-A Pareto curve has one point per `--pareto-targets` entry, which is typically fewer than 24.
-Kneedle runs three times per allocator run. At these sizes the ctypes call costs about as much as
-the Python work, so both kernels were removed (commit `1fb0f910`).
+Kneedle sees one point per feasible `--pareto-targets` entry. The default list in `allocator.py`
+and `run-pipeline.sh` has 11 entries, and `_pareto_knee_summary` calls kneedle three times per run.
+At that size the ctypes call costs more than the Python work. Rust wins only above about 24 points,
+where it saves about 0.01 ms per call. `prune_dominated` loses or ties at every measured size.
+Both kernels were removed (commit `1fb0f910`).
 
 ### Host telemetry (Netdata)
 

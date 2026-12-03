@@ -59,7 +59,8 @@ def test_symlink_fifo_directory_and_wrong_bytes_are_refused(clean_env, tmp_path)
     os.mkfifo(tmp_path / "fifo.so")
     pin = hashlib.sha256(real.read_bytes()).hexdigest()
     clean_env.setenv(rs.SHA_ENV, pin)
-    for name, match in [("link.so", "cannot open"), ("fifo.so", "not a regular file"), ("", "not a regular file")]:
+    for name, match in [("link.so", "cannot open"), ("fifo.so", "not a regular file"), ("", "not a regular file"),
+                        ("lib.so", "cannot load")]:  # the pin matches, but the bytes are not a library
         clean_env.setenv(rs.LIB_ENV, str(tmp_path / name))
         _refusal(match)
     clean_env.setenv(rs.LIB_ENV, str(real))
@@ -67,9 +68,11 @@ def test_symlink_fifo_directory_and_wrong_bytes_are_refused(clean_env, tmp_path)
     _refusal("SHA-256 mismatch")
 
 
-def test_python_engine_never_loads_the_library(clean_env):
+def test_python_engine_checks_the_config_but_never_loads_the_library(clean_env):
     clean_env.setenv(rs.ENGINE_ENV, "python")
     clean_env.setenv(rs.LIB_ENV, "/nonexistent/libpq.so")
+    _refusal("SHA-256")
+    clean_env.setenv(rs.SHA_ENV, GOOD_PIN)
     assert rs.engine() is None
 
 
@@ -161,11 +164,32 @@ def _dp_in_domain(stats, candidates, target, precision):
     return target >= floor - 1e-6 and all(isinstance(g, float) for g in gains)
 
 
+def _inf_baseline_case():
+    """Gain inf - inf = NaN is never written, so bin 0 stays unreached and the backtrack falls back."""
+    stats = {"u0": {"n_params": 1000}, "u1": {"n_params": 1000}}
+    return stats, {"u0": [Candidate("F0", 4.5, 562, math.inf)],
+                   "u1": [Candidate("F0", 4.5, 562, 1e300), Candidate("F1", 8.25, 1031, 0.0)]}, 7.0, 0.01
+
+
+def test_an_inf_baseline_takes_the_fallback_backtrack():
+    assignment, _ = solve_allocation(*_inf_baseline_case())
+    assert list(assignment.items()) == [("u1", "F1"), ("u0", "F0")]
+
+
+def _large_case(seed, units):
+    rng = random.Random(seed)
+    stats = {f"u{i}": {"n_params": rng.choice([2**20, 5120 * 1024, 5120 * 5120])} for i in range(units)}
+    menu = [(4.5, 1.0), (8.25, 0.05), (16.0, 0.0)]
+    return stats, {n: [Candidate(f"F{j}", b, int(b * s["n_params"] / 8), w * rng.lognormvariate(-3, 2))
+                       for j, (b, w) in enumerate(menu)] for n, s in stats.items()}, 4.9, 1e-4
+
+
 def test_engine_parity_differential(monkeypatch):
     rng = random.Random(5660)
     answered = in_domain = cases = 0
-    for _ in range(6000):
-        stats, candidates, target, precision = _case(rng)
+    fixed = [_inf_baseline_case(), _large_case(1, 300), _large_case(2, 700)]
+    for k in range(6000 + len(fixed)):
+        stats, candidates, target, precision = fixed[k - 6000] if k >= 6000 else _case(rng)
         before = rs.calls["dp"]
         got = _outcome(solve_allocation, stats, candidates, target, precision)
         answered += rs.calls["dp"] - before

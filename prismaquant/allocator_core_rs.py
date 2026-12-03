@@ -33,7 +33,7 @@ _P, _S = ctypes.c_void_p, ctypes.c_size_t
 _SIGNATURES = {"dp": [_S, _S, _P, _S, _P, _P, _P, _P, _P]}
 # One library per (path, pin). Its memfd stays open, so no later library can reuse
 # the descriptor number and with it the name the dynamic loader caches.
-_loaded: dict[tuple[str, str], ctypes.CDLL] = {}
+_loaded: dict[tuple[str, str], ctypes.CDLL | AllocatorCoreError] = {}
 
 
 class AllocatorCoreError(RuntimeError):
@@ -70,19 +70,28 @@ def _memfd() -> int:
     return fd
 
 
-def _open_library(path: str, pin: str) -> ctypes.CDLL:
+def _open_library(path: str, pin: str) -> ctypes.CDLL | AllocatorCoreError:
+    """The loaded library, or the error that a library loaded under this name gave."""
     data = _verified_bytes(path, pin)
     fd = _memfd()
-    with os.fdopen(os.dup(fd), "wb") as sink:
-        sink.write(data)
-    fcntl.fcntl(fd, _F_ADD_SEALS, _SEALS)
-    lib = ctypes.CDLL(f"/proc/self/fd/{fd}")
-    lib.pqalloc_abi_version.restype = ctypes.c_uint32
-    if lib.pqalloc_abi_version() != ABI_VERSION:
-        raise AllocatorCoreError("pq-allocator-core-rs ABI version differs")
-    for name, argtypes in _SIGNATURES.items():
-        fn = getattr(lib, f"pqalloc_{name}")
-        fn.restype, fn.argtypes = ctypes.c_int32, argtypes
+    try:
+        with os.fdopen(os.dup(fd), "wb") as sink:
+            sink.write(data)
+        fcntl.fcntl(fd, _F_ADD_SEALS, _SEALS)
+        lib = ctypes.CDLL(f"/proc/self/fd/{fd}")
+    except OSError as exc:  # nothing is loaded under this descriptor's name
+        os.close(fd)
+        raise AllocatorCoreError(f"cannot load pq-allocator-core-rs {path!r}: {exc}") from exc
+    # The loader now holds /proc/self/fd/{fd}, so fd stays open and the error is cached.
+    try:
+        lib.pqalloc_abi_version.restype = ctypes.c_uint32
+        if lib.pqalloc_abi_version() != ABI_VERSION:
+            return AllocatorCoreError("pq-allocator-core-rs ABI version differs")
+        for name, argtypes in _SIGNATURES.items():
+            fn = getattr(lib, f"pqalloc_{name}")
+            fn.restype, fn.argtypes = ctypes.c_int32, argtypes
+    except AttributeError as exc:
+        return AllocatorCoreError(f"pq-allocator-core-rs lacks a symbol: {exc}")
     return lib
 
 
@@ -92,19 +101,20 @@ def engine() -> ctypes.CDLL | None:
     if mode not in {"auto", "python", "rust"}:
         raise AllocatorCoreError(f"{ENGINE_ENV} must be auto, python or rust, not {mode!r}")
     path, pin = os.environ.get(LIB_ENV), os.environ.get(SHA_ENV)
-    if mode == "python":
+    if path is None and pin is not None:
+        raise AllocatorCoreError(f"{SHA_ENV} is set without {LIB_ENV}")
+    if path is not None and not is_sha256hex(pin):
+        raise AllocatorCoreError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
+    if mode == "python" or (mode == "auto" and path is None):
         return None
     if path is None:
-        if pin is not None:
-            raise AllocatorCoreError(f"{SHA_ENV} is set without {LIB_ENV}")
-        if mode == "rust":
-            raise AllocatorCoreError(f"{ENGINE_ENV}=rust requires {LIB_ENV}")
-        return None
-    if not is_sha256hex(pin):
-        raise AllocatorCoreError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
+        raise AllocatorCoreError(f"{ENGINE_ENV}=rust requires {LIB_ENV}")
     if (path, pin) not in _loaded:
         _loaded[path, pin] = _open_library(path, pin)
-    return _loaded[path, pin]
+    lib = _loaded[path, pin]
+    if isinstance(lib, AllocatorCoreError):
+        raise lib
+    return lib
 
 
 def _addr(values: array) -> int:
