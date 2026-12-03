@@ -113,15 +113,18 @@ Both kernels were removed (commit `1fb0f910`).
 Query, from inside the job, before and after the timed runs:
 `curl -s "http://localhost:19999/api/v1/data?chart=system.cpu&after=-120&format=json"`.
 
-| Window | Samples | CPU busy mean | Min | Max |
+| Window (UTC) | Samples | CPU busy mean | Min | Max |
 |---|---|---|---|---|
-| before | 120 x 1 s | 74.8% | 56.4% | 88.0% |
-| after | 120 x 1 s | 72.8% | 56.4% | 92.6% |
+| "before" query, 00:59:34 to 01:01:33 | 120 x 1 s | 74.8% | 56.4% | 88.0% |
+| "after" query, 01:00:08 to 01:02:07 | 120 x 1 s | 72.8% | 56.4% | 92.6% |
+| after-only samples, 01:01:34 to 01:02:07 | 34 x 1 s | 72.4% | 59.3% | 92.6% |
 
-The 1-minute load average was 72.1 at the start and 76.4 at the end, on 80 threads. The host was
-busy with other work during both windows. Both engines ran in the same job under the same load, so
-the ratios hold. The absolute times are noisy: for example, the after-sweep min is 330.8 ms and its
-median is 437.7 ms.
+The two queries are not independent: they share 86 of their 120 samples (01:00:08 to 01:01:33).
+The job ran from 01:01:33 to 01:02:08, so only the 34 after-only samples cover the timed runs. The
+"before" query mostly shows the host before the job started. The 1-minute load average was 76.4 at
+the start of the job and 72.1 at its end, on 80 threads. The host was busy with other work. Both
+engines ran in the same job, so the ratios hold. The absolute times are noisy: for example, the
+after-sweep min is 330.8 ms and its median is 437.7 ms.
 
 ## Receipts
 
