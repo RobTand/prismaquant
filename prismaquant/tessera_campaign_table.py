@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import joint_quanta_rs
 from .digests import (
     DIRECT_ASCII_STRICT, DIRECT_ASCII_SPACED_LAX_DEFAULT_STR, DIRECT_UTF8_INDENT2_STRICT,
     bytes_sha256digest, text_sha256hex,
@@ -1222,6 +1223,9 @@ def draw_stack_sample(weights: "Mapping[str, float]", n: int, *,
     ``permutation``, ``start``, ``size``, ``size_sha256``, ``frame_size``,
     ``random_draws`` and ``method``.
     """
+    native = joint_quanta_rs.joint_quanta_engine()
+    if native is not None and not native.exact_draw_inputs(weights, n, seed, stack):
+        native = None
     names = sorted(weights)
     if not names:
         raise RuntimeError(f"stack {stack}: no unit to sample")
@@ -1247,6 +1251,14 @@ def draw_stack_sample(weights: "Mapping[str, float]", n: int, *,
                 "certainty": list(frame), "permutation": list(frame),
                 "start": None, "random_draws": 0}
 
+    drawn = None if native is None else native.draw([sizes[name] for name in names], want, seed, stack)
+    if drawn is not None:
+        pi, certain, order, start, random_draws, units = drawn
+        return {**common, "units": [names[i] for i in units],
+                "method": "randomized_systematic_pps_with_take_all_v1",
+                "inclusion_probability": dict(zip(names, pi)),
+                "certainty": [names[i] for i in certain], "permutation": [names[i] for i in order],
+                "start": start, "random_draws": random_draws}
     certainty: list[str] = []
     rest = list(frame)
     remaining = want
