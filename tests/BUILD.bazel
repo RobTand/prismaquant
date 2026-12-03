@@ -3863,6 +3863,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/digests",
         ":lane_table_fixtures",
         "@pq_pip//pytest",
     ],
@@ -7400,6 +7401,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/digests",
         ":test_lane_eligibility_v4_lib",
         "@pq_pip//pytest",
     ],
@@ -15109,6 +15111,7 @@ pq_py_library(
         "test_tessera_pin_provisioner.py",
     ],
     data = [
+        "//:MANIFEST.in",
         "//:pyproject.toml",
         "//:tools/provision_tessera_pin.py",
         "//:tools/resolve_tessera_dev_pin.py",
@@ -44368,6 +44371,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/tessera_activation_attestation",
         "@pq_pip//pytest",
     ],
 )

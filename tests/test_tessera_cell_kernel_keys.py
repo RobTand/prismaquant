@@ -68,12 +68,16 @@ def test_image_only_scope_cannot_overlap_across_build_names():
     import copy
     import json
     import pytest
+    from prismaquant.digests import canonical_json_sha256
     from prismaquant import tessera_runtime_contract as runtime
     payload = json.loads(runtime.contract_path().read_text())
     cell = payload["lane_eligibility"]["cells"][0]
     cell["runtime"]["kernel_build"] = "build-a"
     variant = copy.deepcopy(cell)
-    variant["id"] += "_other_build"
+    scope = {"image": variant["runtime"]["image"],
+             "execution_modes": sorted(variant["runtime"]["execution_modes"])}
+    suffix = canonical_json_sha256(scope, where="fixture")
+    variant["id"] = f"{cell['id']}_runtime_{suffix}"
     variant["runtime"]["kernel_build"] = "build-b"
     payload["lane_eligibility"]["cells"].append(variant)
     with pytest.raises(runtime.TesseraContractError, match="overlapping serving scopes"):

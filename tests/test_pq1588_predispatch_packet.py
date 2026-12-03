@@ -61,6 +61,8 @@ def test_packet_input_digests_match_live_sources():
     state = domain.tessera_source_state()
     assert packet["input_digests"]["tessera_export_sha256"] == state["export_sha256"]
     assert packet["input_digests"]["tessera_grammar_sha256"] == state["grammar_sha256"]
+    if state["wire_recipes_sha256"] is not None:
+        assert packet["input_digests"]["tessera_wire_recipes_sha256"] == state["wire_recipes_sha256"]
     assert (
         packet["input_digests"]["installed_contract_sha256"]
         == domain.live_pins().as_dict()["producer_installed_contract_sha256"]

@@ -28,7 +28,12 @@ def install_template(tmp_path_factory):
 
     clone.mkdir()
     git('init', '-q')
-    (clone / 'pyproject.toml').write_text('[tool.setuptools.packages.find]\nexclude = ["tessera._dev*"]\n')
+    (clone / 'pyproject.toml').write_text(
+        '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n'
+        '[project]\nname = "tessera-quant"\nversion = "0.1.0"\n'
+        '[tool.setuptools.packages.find]\nwhere = ["src"]\nexclude = ["tessera._dev*"]\n'
+        '[tool.setuptools.package-data]\n"tessera.serving" = ["runtime_contract.json"]\n'
+    )
     package = clone / 'src/tessera'
     for subpackage in ('serving', '_dev'):
         (package / subpackage).mkdir(parents=True)
@@ -80,7 +85,8 @@ def test_correct_private_package_is_checked_against_real_git_source(install):
 @pytest.mark.parametrize('mutation,reason', [
     ('wrong-commit', 'Git provenance'), ('editable', 'editable'),
     ('changed', 'installed bytes differ'), ('missing', 'installed bytes differ'),
-    ('unlisted', 'installed bytes differ'), ('no-owner', 'import ownership'),
+    ('unlisted', 'installed bytes differ'), ('dev-stray', 'installed bytes differ'),
+    ('no-owner', 'import ownership'),
     ('ambiguous-owner', 'import ownership'), ('shadow', 'symlinked'),
 ])
 def test_positive_then_real_install_mutations_refuse(install, mutation, reason):
@@ -100,6 +106,9 @@ def test_positive_then_real_install_mutations_refuse(install, mutation, reason):
         (site / 'tessera/encode.py').unlink()
     elif mutation == 'unlisted':
         (site / 'tessera/foreign.py').write_text('EXTRA = 1\n')
+    elif mutation == 'dev-stray':
+        (site / 'tessera/_dev').mkdir(exist_ok=True)
+        (site / 'tessera/_dev/evil.py').write_text('EXTRA = 1\n')
     elif mutation == 'no-owner':
         (info / 'top_level.txt').unlink()
     elif mutation == 'ambiguous-owner':

@@ -15,7 +15,6 @@ def _cache_pure_tessera_layout_scalars():
     from tessera import layout
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(layout, "_body_bits", cache(layout._body_bits))
         patch.setattr(layout, "completion_capacity", cache(layout.completion_capacity))
         yield
 

@@ -41,6 +41,8 @@ tables -- and never by vendoring a copy.
 """
 from __future__ import annotations
 
+import copy
+import dataclasses
 import fnmatch
 import importlib.util
 import json
@@ -575,3 +577,176 @@ def test_the_other_lanes_are_still_matched_by_substring():
     for mapped in ("/repo/prismaquant/kernels/nvfp4_fused.so",
                    "/usr/lib/python3/site-packages/flashinfer/_kernels.so"):
         assert module.matches_tracked_extension(mapped) is True
+
+
+def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, monkeypatch):
+    """All published stock kernel/activation override libraries must move the fingerprint."""
+    module = _serve_fingerprint()
+    pin = load_tessera_serving_runtime_pin()
+    raw_contract = _packaged_contract()
+    published = [
+        {k: ov["library"][k] for k in ("module_name_prefix", "filename_glob", "match")}
+        for block in ("stock_kernel_overrides", "stock_activation_overrides")
+        for ov in raw_contract.get(block, ())
+        if isinstance(ov.get("library"), dict)
+    ]
+    assert pin.stock_override_library_rows() == published
+    assert list(module.TESSERA_STOCK_OVERRIDE_LIBRARIES) == published
+    assert len(published) == 3
+    for name in ("tessera_mla_prefill_abc.so", "tessera_mhc_fused_abc.so",
+                 "tessera_multi_term_nvfp4.so", "tessera_multi_term_nvfp4_sm120.so"):
+        assert module.matches_tracked_extension(f"/tmp/cache/{name}") is True
+    # Unlinked (still-mapped) libraries carry " (deleted)" in /proc/<pid>/maps.
+    maps = tmp_path / "999" / "maps"
+    maps.parent.mkdir()
+    maps.write_text(
+        "7f00-7f01 r-xp 00000000 00:00 1 /tmp/my cache/tessera_multi_term_nvfp4.so (deleted)\n"
+        "7f02-7f03 r-xp 00000000 00:00 2 /tmp/tessera_mla_prefill_0123.so (deleted)\n",
+        encoding="utf-8")
+    monkeypatch.setattr(module, "Path", lambda p: Path(str(p).replace("/proc", str(tmp_path))))
+    found, _, _ = module.residency_scan(["999"])
+    assert found == ["tessera_mla_prefill_0123.so", "tessera_multi_term_nvfp4.so"]
+    # Standalone loader refuses absent, empty, duplicate, or overlapping override tables.
+    base = json.loads(tessera_serving_runtime_pin_path().read_text(encoding="utf-8"))
+    overlap_row = {
+        "module_name_prefix": "tessera_window_gemv_prefill_",
+        "filename_glob": "tessera_window_gemv_prefill_*.so",
+        "match": "basename_fnmatch",
+    }
+    # Disjoint prefixes whose globs still intersect on a shared basename (including Python 3.12 [z-a!]).
+    two_match_pin = copy.deepcopy(base)
+    for row in two_match_pin["serving_native_extensions"]:
+        if row["module_name_prefix"] == "tessera_routed_fused_e2m1":
+            row["filename_glob"] = "tessera_*e2m1*.so"
+    bracket_overlap_pin = copy.deepcopy(base)
+    for row in bracket_overlap_pin["serving_native_extensions"]:
+        if row["module_name_prefix"] == "tessera_routed_fused_e2m1":
+            row["filename_glob"] = "tessera_[z-a!]*.so"
+    assert fnmatch.fnmatchcase("tessera_window_gemv_a.so", "tessera_[z-a!]*.so")
+    assert module.fnmatch_globs_overlap("tessera_[z-a!]*.so", "tessera_window_gemv*.so") is True
+    for mutated in (
+        {k: v for k, v in base.items() if k != "serving_stock_override_libraries"},
+        {**base, "serving_stock_override_libraries": []},
+        {**base, "serving_stock_override_libraries": base["serving_stock_override_libraries"] * 2},
+        {**base, "serving_stock_override_libraries": [*base["serving_stock_override_libraries"], overlap_row]},
+        two_match_pin,
+        bracket_overlap_pin,
+    ):
+        p = tmp_path / "pin.json"
+        p.write_text(json.dumps(mutated), encoding="utf-8")
+        with pytest.raises(ValueError):
+            module._load_tessera_override_libraries_from_pin(p)
+    p = tmp_path / "pin_bracket_native.json"
+    p.write_text(json.dumps(bracket_overlap_pin), encoding="utf-8")
+    with pytest.raises(ValueError):
+        module._load_tessera_native_extensions_from_pin(p)
+    # Slash in module_name_prefix must be refused by all three pin readers.
+    for reg, standalone_loader in (
+        ("serving_native_extensions", module._load_tessera_native_extensions_from_pin),
+        ("serving_stock_override_libraries", module._load_tessera_override_libraries_from_pin),
+    ):
+        slash_pin = copy.deepcopy(base)
+        good_prefix = slash_pin[reg][0]["module_name_prefix"]
+        slash_pin[reg][0].update(
+            module_name_prefix="pkg/" + good_prefix,
+            filename_glob="pkg/" + good_prefix + "*.so",
+        )
+        sp = tmp_path / f"slash_{reg}.json"
+        sp.write_text(json.dumps(slash_pin), encoding="utf-8")
+        with pytest.raises(TesseraServingRuntimePinError):
+            parse_tessera_serving_runtime_pin(slash_pin, where="slash")
+        with pytest.raises(ValueError, match="lowercase module-name prefix"):
+            standalone_loader(sp)
+    # Published runtime-contract reader also rejects slash prefixes in native_extensions.
+    slash_contract = copy.deepcopy(raw_contract)
+    good_nat = slash_contract["native_extensions"][0]["module_name_prefix"]
+    slash_contract["native_extensions"][0].update(
+        module_name_prefix="pkg/" + good_nat,
+        filename_glob="pkg/" + good_nat + "*.so",
+    )
+    with pytest.raises(trc.TesseraContractError, match="lowercase module-name prefix"):
+        trc._parse(slash_contract, commit="test", sha="test", path=str(trc.contract_path()))
+    for bad_pin in (
+        {**base, "serving_stock_override_libraries": [*base["serving_stock_override_libraries"], overlap_row]},
+        two_match_pin,
+        bracket_overlap_pin,
+    ):
+        with pytest.raises(TesseraServingRuntimePinError, match="overlap"):
+            parse_tessera_serving_runtime_pin(bad_pin, where="overlap")
+    # Omitting an override library from the pin refuses against the contract.
+    contract = trc._parse(raw_contract, commit="test", sha="test", path=str(trc.contract_path()))
+    stripped = {**base, "serving_stock_override_libraries": []}
+    with pytest.raises(TesseraServingRuntimePinError, match="tessera_multi_term_nvfp4"):
+        trc.require_pin_native_extensions_match_contract(
+            contract, pin=parse_tessera_serving_runtime_pin(stripped, where="stripped"))
+    # A second runtime scope reusing the identical activation library is deduplicated and accepted.
+    shared_raw = copy.deepcopy(raw_contract)
+    shared_act = copy.deepcopy(shared_raw["stock_activation_overrides"][0])
+    shared_act["qualified_runtime"] = {**shared_act["qualified_runtime"], "mode": "compiled"}
+    shared_raw["stock_activation_overrides"].append(shared_act)
+    shared_contract = trc._parse(shared_raw, commit="test", sha="test", path=str(trc.contract_path()))
+    trc.require_pin_native_extensions_match_contract(shared_contract, pin=pin)
+    # Direct comparator rejects duplicate prefixes (even when broader glob precedes valid row) and digest conflicts.
+    dup_native_ext = dataclasses.replace(contract.native_extensions[0], filename_glob="tessera_*.so")
+    dup_pin_ext = dataclasses.replace(pin.serving_native_extensions[0], filename_glob="tessera_*.so")
+    dup_pin_ov = dataclasses.replace(pin.serving_stock_override_libraries[0], filename_glob="tessera_*.so")
+    conflicting_act = copy.deepcopy(shared_act)
+    conflicting_act["library"]["source_sha256"] = "0" * 64
+    for bad_c, bad_p in (
+        (dataclasses.replace(contract, native_extensions=(dup_native_ext, *contract.native_extensions)), pin),
+        (contract, dataclasses.replace(pin, serving_native_extensions=(dup_pin_ext, *pin.serving_native_extensions))),
+        (contract, dataclasses.replace(pin, serving_stock_override_libraries=(dup_pin_ov, *pin.serving_stock_override_libraries))),
+        (dataclasses.replace(contract, stock_activation_overrides=(*contract.stock_activation_overrides, conflicting_act)), pin),
+    ):
+        with pytest.raises(TesseraServingRuntimePinError):
+            trc.require_pin_native_extensions_match_contract(bad_c, pin=bad_p)
+    # Malformed override library objects (missing/bad source path, disallowed/invalid source_sha256, overlapping globs).
+    for mutator in (
+        lambda r: r["stock_kernel_overrides"][0]["library"].pop("source"),
+        lambda r: r["stock_kernel_overrides"][0]["library"].update(source="csrc/."),
+        lambda r: r["stock_kernel_overrides"][0]["library"].update(source="csrc//mla_prefill_mg.cu"),
+        lambda r: r["stock_kernel_overrides"][0]["library"].update(source="csrc/mla_prefill_mg.cu\x00.cu"),
+        lambda r: r["stock_kernel_overrides"][0]["library"].update(source_sha256="0" * 64),
+        lambda r: r["stock_activation_overrides"][0]["library"].update(source="csrc/multi_term_nvfp4.cu\x00.cu"),
+        lambda r: r["stock_activation_overrides"][0]["library"].update(source_sha256="not-a-sha256"),
+        lambda r: r["stock_kernel_overrides"][0]["library"].update(filename_glob="tessera_*mla_prefill_*.so"),
+    ):
+        bad_raw = copy.deepcopy(raw_contract)
+        mutator(bad_raw)
+        with pytest.raises(trc.TesseraContractError):
+            trc._parse(bad_raw, commit="test", sha="test", path=str(trc.contract_path()))
+    for bad_contract in (
+        dataclasses.replace(
+            contract,
+            stock_kernel_overrides=(
+                {**contract.stock_kernel_overrides[0],
+                 "library": {k: v for k, v in contract.stock_kernel_overrides[0]["library"].items() if k != "source"}},
+                *contract.stock_kernel_overrides[1:],
+            ),
+        ),
+        dataclasses.replace(
+            contract,
+            stock_kernel_overrides=(
+                {**contract.stock_kernel_overrides[0],
+                 "library": {**contract.stock_kernel_overrides[0]["library"], "source": "csrc/."}},
+                *contract.stock_kernel_overrides[1:],
+            ),
+        ),
+        dataclasses.replace(
+            contract,
+            stock_kernel_overrides=(
+                {**contract.stock_kernel_overrides[0],
+                 "library": {**contract.stock_kernel_overrides[0]["library"], "source_sha256": "0" * 64}},
+                *contract.stock_kernel_overrides[1:],
+            ),
+        ),
+        dataclasses.replace(
+            contract,
+            stock_activation_overrides=(
+                {**contract.stock_activation_overrides[0],
+                 "library": {**contract.stock_activation_overrides[0]["library"], "source_sha256": "bad"}},
+            ),
+        ),
+    ):
+        with pytest.raises(TesseraServingRuntimePinError):
+            trc.require_pin_native_extensions_match_contract(bad_contract, pin=pin)

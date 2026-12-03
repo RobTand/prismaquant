@@ -101,7 +101,7 @@ from .measured_runtime_prices import (
     _integer, _json, _object, _string, bootstrap_sum, rank_local_member_shapes,
 )
 from .runtime_provenance import ArtifactReader, _strict_json as _parse_bound_json
-from .schemas import strict_json_loads
+from .schemas import exact_json_equals, strict_json_loads
 
 SCHEMA = "prismaquant.shape_runtime_prices.v1"
 ADMISSION_SCHEMA = "prismaquant.shape_runtime_admission.v1"
@@ -429,7 +429,7 @@ def _canonical_operator_times(allowability, key: ShapeKey, *, require_admission=
             measurement = timing["measurement"]
             identity = allowability.class_identity(key.rate_q256, measurement)
             if (identity["activation_contract"] != allowability.kernel_build["activation_contract"]
-                    or identity["recipe"] != scope["recipe"]):
+                    or not exact_json_equals(identity["recipe"], scope["recipe"])):
                 return ()
             results.append({"cell_id": cell_id, "kernel_time_us": measurement["kernel_time_us"],
                 "class_identity": identity, "timing": timing})
@@ -449,7 +449,7 @@ def _canonical_lookup(table: ShapeRuntimeTable, key: ShapeKey, allowability) -> 
         if replace(row.key, rate_q256=key.rate_q256) != key:
             continue
         source = _canonical_operator_times(allowability, row.key, require_admission=False)
-        if tuple(item["class_identity"] for item in source) != target_classes:
+        if not exact_json_equals(tuple(item["class_identity"] for item in source), target_classes):
             continue
         ratios = [actual["kernel_time_us"] / anchor["kernel_time_us"]
                   for actual, anchor in zip(target, source)]

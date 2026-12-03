@@ -52,8 +52,8 @@ _BASE_OUTCOMES = {'text_file': (([11, 12, 13, 14],
                   'text': "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte",
                   'cause': None}}
 
-_BASE_FILES = {'prismaquant/tessera_runtime': {'tessera_serving_runtime_pin.json': {'bytes': 2603,
-                                                                      'sha256': '0e6c4703e20da961d0225f8632a4aee858d4ccff311638123f6a2ca2f25d67ac'}},
+_BASE_FILES = {'prismaquant/tessera_runtime': {'tessera_serving_runtime_pin.json': {'bytes': 3101,
+                                                                      'sha256': '03189836245168988fa2ebde2f0d7ef15b28a704fa36e69e00f0812a06561d68'}},
  'tools': {'dsv4_wikitext_inputs.py': {'bytes': 23806,
                                        'sha256': 'c11176b862278e5e8248f4c6e417c7b27317808e7e475632d9d1c3c300d0f774'},
            'full_kl_teacher_payload.py': {'bytes': 61785,
@@ -68,8 +68,8 @@ _BASE_FILES = {'prismaquant/tessera_runtime': {'tessera_serving_runtime_pin.json
                                                'sha256': 'cc3ff5c8772ed5855238efa6bb676b3807a0e61784e757c0019b22526a533013'},
            'prismaquant_source_bootstrap.py': {'bytes': 8458,
                                                'sha256': 'b571e52aa7586213781b8798c9f1f330ceed0e4b226fdb98ec9d128cc54230cb'},
-           'serve_fingerprint.py': {'bytes': 103037,
-                                    'sha256': '1eaf4281cd64caf8476edc12a4e2d8f4a94a2a3816b738ecc8ecd7e8e8741d13'},
+           'serve_fingerprint.py': {'bytes': 109228,
+                                    'sha256': '660bbc7a6b7a4f6504e102d71d8a67288216822614c25add7152dd3f4f0b8294'},
            'spec_decode_guard.py': {'bytes': 3733,
                                     'sha256': '1170ffdb48660956dee102b7278bd7491adc4e59989d753f9a0229774a593977'}}}
 

@@ -48,12 +48,15 @@ WINDOW_LAUNCH = {"symbol": "tessera_window_gemv::gemv", "decoder": "window_gemv"
 #: The current three routed extension lanes, including the E4M3 MMA variant.
 FUSED_LANES = ("tessera_routed_fused_e4m3", "tessera_routed_fused_value",
                "tessera_routed_fused_mma_e4m3", "tessera_routed_fused_e2m1")
-#: Exact routed roster from the independently reviewed answer, including
-#: the separately image-scoped v56 cells.
-FUSED_ROUTED_CELLS = {
-    row[0] for row in contract.TESSERA_DEV_PIN_ANSWER["cells"]
-    if row[3] == "routed_moe" and row[2] in {E4M3, CLAIMING_FAMILY}
-}
+#: Exact routed cells whose declared launches invoke a ``FUSED_LANES``
+#: extension decoder (IMG-G routed E4M3 and routed E2M1; contract v70 scoped
+#: IMG-N routed E4M3 exclusively to ``native_routed_window_classes_e4m3mma``).
+FUSED_ROUTED_CELLS = frozenset({
+    "tessera_e4m3_k1_routed_moe_sm121_decode_resident",
+    "tessera_e4m3_k1_routed_moe_sm121_batch_resident",
+    "tessera_e2m1_k2_routed_moe_sm121_decode_resident",
+    "tessera_e2m1_k2_routed_moe_sm121_batch_resident",
+})
 COMPACT_E4M3 = ("tessera.native_window_moe.NativeWindowMoE.__call__",
                 "native_window_moe_compact")
 FUSED_E4M3 = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__",

@@ -42,15 +42,16 @@ def fixture(*, projected=False):
 
 @pytest.mark.parametrize("projected", [False, True])
 def test_bound_unit_reuses_actual_source_h_hashes_with_identical_producer_identity(monkeypatch, projected):
-    from tessera import cached_unit
+    from tessera import cached_unit, tensor_digest
     tc, name, weight, hessian, source, anchors, projection, kwargs = fixture(projected=projected)
     expected = [tc._checkpoint_anchor_identity(anchor, **kwargs) for anchor in anchors]
-    actual_hash = cached_unit.tensor_identity
+    actual_hash = tensor_digest.tensor_identity
     calls = []
     def observed(value):
         calls.append(id(value))
         return actual_hash(value)
     monkeypatch.setattr(cached_unit, "tensor_identity", observed)
+    monkeypatch.setattr(tensor_digest, "tensor_identity", observed)
     with tc.bind_checkpoint_unit_identity(anchors, source_weight=weight,
             calibration_source=source, projected_unit=projection, static_scales=kwargs["static_scales"]) as bound:
         actual = [tc._checkpoint_anchor_identity(anchor, **kwargs, bound_unit=bound) for anchor in anchors]
@@ -121,7 +122,7 @@ def test_bound_unit_still_refuses_invalid_measured_activation_metadata(changes):
 
 def test_campaign_hold_reuses_exact_run_receipts_and_survives_equivalent_owner_handoff(monkeypatch):
     """Campaign startup owns one producer source/H receipt per unit."""
-    from tessera import cached_unit
+    from tessera import cached_unit, tensor_digest
     tc, name, weight, hessian, source, anchors, projection, kwargs = fixture(projected=True)
     args = SimpleNamespace(family_restriction=None)
     common = dict(weights=kwargs["weights"], acts={name: torch.ones(2, 2)},
@@ -130,12 +131,13 @@ def test_campaign_hold_reuses_exact_run_receipts_and_survives_equivalent_owner_h
         static_scales=kwargs["static_scales"], static_scale_policy="fixture",
         expert_projection=None)
     expected = tc.campaign_checkpoint_identity(**common)
-    actual_hash = cached_unit.tensor_identity
+    actual_hash = tensor_digest.tensor_identity
     calls = []
     def observed(value):
         calls.append(id(value))
         return actual_hash(value)
     monkeypatch.setattr(cached_unit, "tensor_identity", observed)
+    monkeypatch.setattr(tensor_digest, "tensor_identity", observed)
     metadata_bounds, scratch = tc._campaign_identity_metadata_plan(
         weights=kwargs["weights"], menus=kwargs["menus"], calibration_source=source,
         projected_units={name: projection}, static_scales=kwargs["static_scales"])
@@ -223,11 +225,11 @@ def test_a_bound_identity_is_derived_on_the_writer_without_a_tensor_read(monkeyp
     inline path computes.
     """
     import threading
-    from tessera import cached_unit
+    from tessera import cached_unit, tensor_digest
     from prismaquant.tessera_publication import BoundedPublisher
     tc, name, weight, hessian, source, anchors, projection, kwargs = fixture()
     expected = [tc._checkpoint_anchor_identity(anchor, **kwargs) for anchor in anchors]
-    actual_hash = cached_unit.tensor_identity
+    actual_hash = tensor_digest.tensor_identity
     hashed_on = []
 
     def observed(value):
@@ -235,6 +237,7 @@ def test_a_bound_identity_is_derived_on_the_writer_without_a_tensor_read(monkeyp
         return actual_hash(value)
 
     monkeypatch.setattr(cached_unit, "tensor_identity", observed)
+    monkeypatch.setattr(tensor_digest, "tensor_identity", observed)
     with tc.bind_checkpoint_unit_identity(anchors, source_weight=weight,
             calibration_source=source, projected_unit=projection,
             static_scales=kwargs["static_scales"]) as bound:

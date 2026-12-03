@@ -37,7 +37,6 @@ def _cache_pure_tessera_layout_scalars():
     from tessera import layout
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(layout, "_body_bits", cache(layout._body_bits))
         patch.setattr(layout, "completion_capacity", cache(layout.completion_capacity))
         yield
 
@@ -667,6 +666,12 @@ def test_a_new_top_level_block_is_not_a_re_review(dev_pin, monkeypatch, tmp_path
     for entry in also_moved["formats"]:
         if entry["family"] == "TESSERA_E2M1_K2":
             entry["reader_rate_range_q256"] = [256, 896]
+            if "allowable_rungs" in entry:
+                entry["allowable_rungs"]["range_q256"] = [256, 896]
+                entry["allowable_rungs"]["run_tables"] = [
+                    t for t in entry["allowable_rungs"]["run_tables"]
+                    if min(t) >= 2 and max(t) <= 7
+                ]
     _written(also_moved)
     with pytest.raises(trc.TesseraContractError) as exc:
         trc.load_tessera_contract()
@@ -718,21 +723,16 @@ def test_a_new_cell_is_a_moved_answer_even_though_nothing_was_removed(
     payload = _json.loads(trc.contract_path().read_text(encoding="utf-8"))
     cells = payload["lane_eligibility"]["cells"]
     extra = copy.deepcopy(cells[0])
-    extra["id"] = extra["id"] + "_invented"
     # A new valid scope reaches the answer pin; a duplicate scope is already
     # malformed under v4 and must refuse in the shared parser first.
     extra["platform"] = "test_new_platform"
+    extra["id"] = extra["id"].replace("sm121", "testnewplatform")
     # v10 platforms are objects, so the invented scope is stated in the current
     # grammar: same backend and executed contracts as sm_121, because the point
     # of the test is the NEW CELL reaching the answer pin, not a malformed
     # platform entry refusing earlier for an unrelated reason.
     sm121 = payload["lane_eligibility"]["platforms"]["sm_121"]
-    payload["lane_eligibility"]["platforms"][extra["platform"]] = {
-        "backend": sm121["backend"],
-        "compute_capability": list(sm121["compute_capability"]),
-        "serve_image": sm121["serve_image"],
-        "executes": dict(sm121["executes"]),
-    }
+    payload["lane_eligibility"]["platforms"][extra["platform"]] = copy.deepcopy(sm121)
     cells.append(extra)
     moved = tmp_path / "runtime_contract.json"
     moved.write_text(_json.dumps(payload), encoding="utf-8")
@@ -802,13 +802,11 @@ def test_the_answer_excludes_every_field_a_gate_does_not_read(dev_pin):
         trc.contract_path().read_text(encoding="utf-8"))["formats"]}
     for family in ("TESSERA_E2M1_K2", "TESSERA_E4M3_K1", "TESSERA_BF16_K1"):
         keys = {"reader_rate_range_q256", "attested_rungs_q256",
-                "max_world_size", "loader_axes"}
-        if family != "TESSERA_E2M1_K2":
-            keys.add("allowable_rungs")
-            assert answer["families"][family]["allowable_rungs"] == {
-                key: value for key, value in published[family]["allowable_rungs"].items()
-                if key != "evidence"
-            }
+                "max_world_size", "loader_axes", "allowable_rungs"}
+        assert answer["families"][family]["allowable_rungs"] == {
+            key: value for key, value in published[family]["allowable_rungs"].items()
+            if key != "evidence"
+        }
         assert set(answer["families"][family]) == keys
 
 

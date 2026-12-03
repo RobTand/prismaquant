@@ -172,7 +172,8 @@ def test_illegal_proposals_fail_closed(joint_payload, request_document, tmp_path
 
 @pytest.mark.parametrize("change", [
     "duplicate_report", "shape", "boolean_shape", "source", "rawrecords", "probe_digest", "run_digest",
-    "legal_roster", "measured_roster", "producer_schema", "cost_currency",
+    "legal_roster", "measured_roster", "producer_schema", "wire_recipes_missing", "wire_recipes_changed",
+    "cost_currency",
     "total", "boolean_total", "empty", "scalar_bindings", "cap_boolean", "cap_negative",
 ])
 def test_authenticated_report_cannot_replace_actual_evidence(
@@ -202,6 +203,10 @@ def test_authenticated_report_cannot_replace_actual_evidence(
         report["measured_q256"] = []
     elif change == "producer_schema":
         document["producer_source_state"]["schema"] = "unsupported-source-protocol"
+    elif change == "wire_recipes_missing":
+        document["producer_source_state"].pop("wire_recipes_sha256", None)
+    elif change == "wire_recipes_changed":
+        document["producer_source_state"]["wire_recipes_sha256"] = "0" * 64
     elif change == "cost_currency":
         document["cost_currency"] = {"cost_currency": "joint_aura_predicted_dloss"}
     elif change == "total":

@@ -15408,6 +15408,9 @@ pq_py_library(
         "pyproject.toml",
         "tools/provision_tessera_pin.py",
     ],
+    deps = [
+        "@pq_pip//setuptools",
+    ],
 )
 
 pq_py_library(

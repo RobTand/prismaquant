@@ -920,3 +920,29 @@ def test_unit_allowability_owns_candidate_activation_scope(monkeypatch):
         key = ShapeKey("dense", "4x8", FAMILY, 1024, 8, FP8_T2 if fmt == t2 else "")
         times = _canonical_operator_times(owner, key, require_admission=False)
         assert [row["kernel_time_us"] for row in times] == ([10.0] if admitted else [])
+
+
+def test_canonical_pricing_join_rejects_type_mismatched_donor_class(monkeypatch):
+    from prismaquant.shape_runtime_prices import ShapeKey
+
+    base = _cost_owner(monkeypatch)
+    table, _ = _shape_price_fixture()
+    key = ShapeKey("dense", "4x8", FAMILY, 896, 8)
+    for target_spills, donor_spills, expected_ms in (
+        (0, False, None),
+        (0, 1, None),
+        (0, 0, 0.02),
+    ):
+        def _set_spills(tbl, *, t=target_spills, d=donor_spills):
+            for rung, val in ((896, t), (897, d)):
+                for m in _first_row(tbl, rung)["measurements"]:
+                    m["geometry"]["register_pressure"]["SPILLS"] = val
+
+        owner = _mutated(base, _set_spills)
+        priced = table.lookup(key, allowability=owner)
+        if expected_ms is None:
+            assert priced is None
+        else:
+            assert priced is not None
+            assert priced.source == "canonical_class"
+            assert priced.median_ms == pytest.approx(expected_ms)

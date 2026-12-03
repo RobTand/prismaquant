@@ -117,7 +117,6 @@ def test_readable_menu_spans_a4_a8_a16_on_a_routed_unit_and_stamps_the_gap(monke
 
     from tessera import layout
 
-    monkeypatch.setattr(layout, "_body_bits", cache(layout._body_bits))
     monkeypatch.setattr(layout, "completion_capacity", cache(layout.completion_capacity))
     readable = menu.expand_tessera_menu(shape, mode=menu.MENU_READABLE, families=families,
                                         serving_context=routed_context)

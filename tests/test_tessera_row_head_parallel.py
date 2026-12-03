@@ -59,7 +59,7 @@ def anchor_templates(tc, names, weights, source, kwargs, bound):
 
 
 def test_the_hold_on_threads_is_byte_identical_to_the_serial_hold(monkeypatch):
-    from tessera import cached_unit
+    from tessera import cached_unit, tensor_digest
     from prismaquant.cost_stage_checkpoint import canonical_json_sha256
     tc, names, weights, hessians, source, kwargs = multi_unit_fixture()
     # The owner is sealed before any builder starts, as the campaign does.
@@ -71,7 +71,7 @@ def test_the_hold_on_threads_is_byte_identical_to_the_serial_hold(monkeypatch):
     for unit in serial.values():
         unit.close()
 
-    actual_hash = cached_unit.tensor_identity
+    actual_hash = tensor_digest.tensor_identity
     hashed, lock = [], threading.Lock()
 
     def observed(value):
@@ -80,6 +80,7 @@ def test_the_hold_on_threads_is_byte_identical_to_the_serial_hold(monkeypatch):
         return actual_hash(value)
 
     monkeypatch.setattr(cached_unit, "tensor_identity", observed)
+    monkeypatch.setattr(tensor_digest, "tensor_identity", observed)
     threaded = tc._campaign_bound_identities(**kwargs, threads=3)
     # One weight receipt and one H receipt per unit, every one on a builder
     # thread; the sealed owner is not digested again by anyone.  (The
@@ -136,7 +137,7 @@ def test_the_identity_plan_charges_one_more_roster_per_builder():
 
 
 def test_the_seal_taken_ahead_is_the_producer_seal_and_the_hold_does_not_retake_it(monkeypatch):
-    from tessera import cached_unit
+    from tessera import cached_unit, tensor_digest
     tc, names, weights, hessians, source, kwargs = multi_unit_fixture()
     # The reference: the historical head, where the hold's first receipt
     # takes the seal.
@@ -148,7 +149,7 @@ def test_the_seal_taken_ahead_is_the_producer_seal_and_the_hold_does_not_retake_
     for unit in control_bound.values():
         unit.close()
 
-    actual_hash = cached_unit.tensor_identity
+    actual_hash = tensor_digest.tensor_identity
     hashed, lock = [], threading.Lock()
 
     def observed(value):
@@ -158,6 +159,7 @@ def test_the_seal_taken_ahead_is_the_producer_seal_and_the_hold_does_not_retake_
         return result
 
     monkeypatch.setattr(cached_unit, "tensor_identity", observed)
+    monkeypatch.setattr(tensor_digest, "tensor_identity", observed)
     ahead = tc._SealAhead(source)
     assert ahead.wait() >= 0.0 and ahead.seconds is not None
     # Exactly the producer's seal: every resident H digested once, on the

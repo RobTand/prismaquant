@@ -12,14 +12,15 @@ never re-derived here; unresolvable scope waits.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-from .digests import DIRECT_ASCII_SPACED_LAX, DIRECT_ASCII_SPACED_STRICT
+from .digests import DIRECT_ASCII_SPACED_STRICT
 from .lane_eligibility import _allowable_rung_tables
-from .schemas import strict_json_loads
+from .schemas import exact_json_equals as _exact_json_equals, strict_json_loads
 from .dev_mode import seal_check
 
 
@@ -111,7 +112,6 @@ def _quality_anchor_scope(scope: Mapping, tag: str, family: str) -> str:
     for dim in dimensions:
         contract.integer(dim, where="window dimension", minimum=1)
     contract.string(window["token_scope"], where="token_scope")
-    import math
     contract.require(type(window["temperature"]) in (int, float)
                      and math.isfinite(window["temperature"]) and window["temperature"] > 0,
                      "temperature must be finite and positive")
@@ -410,17 +410,82 @@ def _scope_key(scope: Mapping | None) -> tuple | None:
     if recipe is not None:
         if not isinstance(recipe, Mapping):
             raise RungAllowabilityError("allowability scope recipe must be a mapping")
-        try:
-            recipe_json = DIRECT_ASCII_SPACED_STRICT.text(recipe)
-        except (ValueError, TypeError) as exc:
-            raise RungAllowabilityError(
-                f"allowability scope recipe is not JSON-serialisable: {exc}") from exc
+        _, recipe_json = _strict_json_cache_pair(recipe, where="allowability scope recipe")
     key = (kind,
            scope.get("rows"), scope.get("columns"), scope.get("m"), routing,
            activation, recipe_json)
     if all(value is None for value in key):
         return None
     return key
+
+
+def _reject_surrogates(value: str, *, where: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise RungAllowabilityError(
+            f"{where} is not JSON-serialisable: surrogate code points are not allowed"
+        ) from exc
+    return value
+
+
+def _normalize_json_value(value: object, *, where: str, _seen: set[int]) -> object:
+    """Validate and convert a JSON-compatible value into plain JSON containers."""
+    if value is None or type(value) in (bool, int):
+        return value
+    if type(value) is str:
+        return _reject_surrogates(value, where=where)
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise RungAllowabilityError(
+                f"{where} is not JSON-serialisable: must not contain non-finite floats"
+            )
+        return value
+    if isinstance(value, (list, tuple)):
+        marker = id(value)
+        if marker in _seen:
+            raise RungAllowabilityError(
+                f"{where} is not JSON-serialisable: circular reference detected"
+            )
+        _seen.add(marker)
+        try:
+            return [_normalize_json_value(item, where=where, _seen=_seen) for item in value]
+        finally:
+            _seen.remove(marker)
+    if isinstance(value, Mapping):
+        marker = id(value)
+        if marker in _seen:
+            raise RungAllowabilityError(
+                f"{where} is not JSON-serialisable: circular reference detected"
+            )
+        _seen.add(marker)
+        try:
+            out: dict[str, object] = {}
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise RungAllowabilityError(
+                        f"{where} is not JSON-serialisable: object keys must be strings, got {key!r}"
+                    )
+                _reject_surrogates(key, where=where)
+                out[key] = _normalize_json_value(item, where=where, _seen=_seen)
+            return out
+        finally:
+            _seen.remove(marker)
+    raise RungAllowabilityError(
+        f"{where} is not JSON-serialisable: unsupported type {type(value).__name__}"
+    )
+
+
+def _strict_json_cache_pair(mapping: Mapping, *, where: str) -> tuple[dict[str, object], str]:
+    """Normalize a JSON object mapping and serialize its exact ASCII cache key."""
+    try:
+        normalized = _normalize_json_value(mapping, where=where, _seen=set())
+        key_text = DIRECT_ASCII_SPACED_STRICT.text(normalized)
+    except RungAllowabilityError:
+        raise
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise RungAllowabilityError(f"{where} is not JSON-serialisable: {exc}") from exc
+    return normalized, key_text
 
 
 # The early FP8 tables and the native TCQ4 table published kernel labels.
@@ -502,6 +567,10 @@ class RungAllowability:
         and regime M; an unresolvable scope waits, it never widens. Cached
         per (rung, scope) within one loaded table.
         """
+        if type(rung) is not int or rung < 1:
+            raise RungAllowabilityError(
+                f"refusal requires a positive integer rung, got {rung!r}"
+            )
         key = (rung, _scope_key(scope))
         if key not in self._refusals:
             self._refusals[key] = self._decide(rung, key[1])
@@ -533,7 +602,26 @@ class RungAllowability:
             if scope_key[5] is not None:
                 call["activation_contract"] = measured
             if scope_key[6] is not None:
-                call["recipe"] = json.loads(scope_key[6])
+                requested_recipe = json.loads(scope_key[6])
+                row = next(
+                    (r for r in self._table.get("rungs", ()) if r.get("rung") == rung),
+                    None,
+                )
+                if row is not None and call.get("cell_ids"):
+                    by_cell = {
+                        m.get("cell_id"): m
+                        for m in row.get("measurements", ())
+                        if isinstance(m, Mapping) and m.get("measurement_status") == "measured"
+                    }
+                    for cid in call["cell_ids"]:
+                        meas = by_cell.get(cid)
+                        if meas is None:
+                            continue
+                        geom = meas.get("geometry")
+                        if (not isinstance(geom, Mapping)
+                                or not _exact_recipe_equals(geom.get("recipe"), requested_recipe)):
+                            return "unmeasured_recipe_scope"
+                call["recipe"] = requested_recipe
         decision = self._producer.admit_rung(self._table, format=self.format,
             kernel_build_id=self.kernel_build["id"], rung=rung, **call)
         return self._read_verdict(rung, decision)
@@ -623,20 +711,71 @@ class RungAllowability:
         evidence never carries numerical or serving qualification: both
         inherit flags read ``False`` from the producer. Pre-v3 tables wait.
         """
+        if type(rung) is not int or rung < 1:
+            raise RungAllowabilityError(
+                f"canonical_time requires a positive integer rung, got {rung!r}"
+            )
+        if cell_id is not None:
+            if type(cell_id) is not str:
+                raise RungAllowabilityError(
+                    f"canonical_time cell_id must be a string, got {cell_id!r}"
+                )
+            _reject_surrogates(cell_id, where="canonical_time cell_id")
         if self._table.get("schema") != V3_SCHEMA:
             return {"status": "wait", "reason": "canonical_timing_requires_v3_table"}
-        if class_identity is not None and not isinstance(class_identity, Mapping):
-            raise RungAllowabilityError("canonical class identity must be a mapping")
-        key = (rung, cell_id, None if class_identity is None else
-               DIRECT_ASCII_SPACED_LAX.text(dict(class_identity)))
+        normalized_class: dict[str, object] | None = None
+        class_key: str | None = None
+        if class_identity is not None:
+            if not isinstance(class_identity, Mapping):
+                raise RungAllowabilityError("canonical class identity must be a mapping")
+            normalized_class, class_key = _strict_json_cache_pair(
+                class_identity, where="canonical class identity"
+            )
+        key = (rung, cell_id, class_key)
         if key in self._times:
             return self._times[key]
         result = dict(self._producer.rung_speed(
             self._table, rung=rung, cell_id=cell_id,
-            class_identity=None if class_identity is None else dict(class_identity)))
+            class_identity=normalized_class))
         if result.get("status") not in {"measured", "inherited", "wait", "hold",
                                         "unsupported", "failed"}:
             raise RungAllowabilityError("unrecognized canonical producer timing decision")
+        if normalized_class is not None and result["status"] in {"measured", "inherited"}:
+            if result["status"] == "measured":
+                actual_class = self.class_identity(rung, result["measurement"])
+                matched = _exact_json_equals(actual_class, normalized_class)
+            else:
+                anchors = result.get("anchors")
+                selected_id = cell_id if cell_id is not None else normalized_class.get("cell_id")
+                by_rung = {
+                    row["rung"]: row
+                    for row in self._table.get("rungs", ())
+                    if type(row.get("rung")) is int
+                }
+                matched = (isinstance(anchors, list) and len(anchors) >= 2
+                           and isinstance(selected_id, str))
+                if matched:
+                    for anchor in anchors:
+                        if type(anchor) is not int:
+                            matched = False
+                            break
+                        donor_row = by_rung.get(anchor)
+                        meas = (
+                            next(
+                                (m for m in donor_row.get("measurements", ())
+                                 if isinstance(m, Mapping) and m.get("cell_id") == selected_id
+                                 and m.get("measurement_status") == "measured"),
+                                None,
+                            )
+                            if isinstance(donor_row, Mapping) else None
+                        )
+                        if meas is None or not _exact_json_equals(
+                            self.class_identity(anchor, meas), normalized_class
+                        ):
+                            matched = False
+                            break
+            if not matched:
+                result = {"status": "wait", "reason": "different_geometry_class"}
         result["provenance"] = self.provenance()
         self._times[key] = result
         return result
@@ -725,23 +864,355 @@ def _selected_table(root, index, family, expected_kernel_build, producer):
     return version, path, table
 
 
+def _expected_grid_value_bits(grid_name: object) -> int:
+    """Derive the per-weight value width from the canonical Tessera grid."""
+    if not isinstance(grid_name, str) or not grid_name:
+        raise RungAllowabilityError(
+            f"governed format requires a valid Tessera grid name, got {grid_name!r}"
+        )
+    from tessera.alphabet import grid_for_name
+    try:
+        grid = grid_for_name(grid_name)
+    except Exception as exc:
+        raise RungAllowabilityError(f"unknown Tessera grid {grid_name!r}") from exc
+    if grid.arity <= 0 or grid.payload_bits % grid.arity != 0:
+        raise RungAllowabilityError(
+            f"grid {grid_name!r} has non-integer per-weight width "
+            f"({grid.payload_bits}/{grid.arity})"
+        )
+    return grid.payload_bits // grid.arity
+
+
+def _exact_recipe_equals(measured: Mapping, expected: Mapping) -> bool:
+    """Exact key, value, and type equality (rejects bool/float masquerading as int)."""
+    return (isinstance(measured, Mapping) and isinstance(expected, Mapping)
+            and _exact_json_equals(measured, expected))
+
+
+def _table_geometry_cells(table: Mapping) -> list[tuple[tuple[int, ...], Mapping]] | None:
+    """Measured ``(rungs, geometry)`` pairs for v2/v3 tables, or None for legacy v1."""
+    schema = table.get("schema")
+    if schema == V3_SCHEMA:
+        cells = [
+            (tuple(row.get("observed_rungs", ())), row["identity"])
+            for row in table.get("geometry_classes", ())
+        ]
+        for row in table.get("rungs", ()):
+            for m in row.get("measurements", ()):
+                if (isinstance(m, Mapping)
+                        and m.get("measurement_status") == "measured"
+                        and isinstance(m.get("geometry"), Mapping)):
+                    cells.append(((row["rung"],), m["geometry"]))
+        return cells
+    if schema == "fleet.rung_allowability.v2":
+        return [
+            ((row["rung"],), m["geometry"])
+            for row in table.get("rungs", ())
+            for m in row.get("measurements", ())
+            if isinstance(m, Mapping)
+            and m.get("measurement_status") == "measured"
+            and isinstance(m.get("geometry"), Mapping)
+        ]
+    return None
+
+
+def _classify_table_geometry(
+    table: Mapping,
+) -> tuple[str, list[tuple[tuple[int, ...], Mapping]]]:
+    """Classify measured geometry: legacy, empty, window, native_tcq, mixed, or invalid."""
+    cells = _table_geometry_cells(table)
+    if cells is None:
+        return "legacy", []
+    if not cells:
+        return "empty", []
+    kinds: set[str] = set()
+    for _rungs, cell in cells:
+        decoder_kind = cell.get("decoder_kind")
+        recipe = cell.get("recipe")
+        body = recipe.get("body") if isinstance(recipe, Mapping) else None
+        if decoder_kind == "native_tcq" and body == "tcq":
+            kinds.add("native_tcq")
+        elif (isinstance(decoder_kind, str) and decoder_kind
+              and decoder_kind != "native_tcq" and body == "window"):
+            kinds.add("window")
+        else:
+            return "invalid", []
+    if len(kinds) > 1:
+        return "mixed", []
+    return next(iter(kinds)), cells
+
+
+_RECIPE_KEYS = frozenset({"body", "span", "plane", "window_bits", "seed", "sigma", "channel_sigma"})
+
+
+def _validate_native_tcq_recipe_value(
+    family: str, rec: object, approved_recipe: Mapping | None, *, label: str,
+) -> None:
+    if (not isinstance(rec, Mapping) or set(rec) != _RECIPE_KEYS
+            or type(rec["body"]) is not str or rec["body"] != "tcq"
+            or type(rec["span"]) is not int or rec["span"] < 1
+            or type(rec["plane"]) is not str or not rec["plane"]
+            or type(rec["window_bits"]) is not int or rec["window_bits"] != 0
+            or type(rec["seed"]) is not int
+            or not all(rec[k] is None or type(rec[k]) in (int, float)
+                       for k in ("sigma", "channel_sigma"))):
+        raise RungAllowabilityError(f"{family}: {label} carries invalid field types")
+    if approved_recipe is not None and not _exact_recipe_equals(rec, approved_recipe):
+        raise RungAllowabilityError(
+            f"{family}: {label} disagrees with producer-approved recipe"
+        )
+
+
+def _validate_native_tcq_recipes(
+    family: str,
+    table: Mapping,
+    measured_cells: list[tuple[tuple[int, ...], Mapping]],
+) -> None:
+    """Verify fallback native-TCQ cell and measured-quality recipes carry exact types and fields."""
+    from tessera import rung_allowability as producer_mod
+
+    menu = getattr(producer_mod, "E2M1_K2_PERFORMANT_MENU", None)
+    approved_recipe = (
+        menu.get("recipe")
+        if (isinstance(menu, Mapping)
+            and table.get("kernel_build", {}).get("id") == menu.get("kernel_build_id")
+            and isinstance(menu.get("recipe"), Mapping))
+        else None
+    )
+    for _rungs, cell in measured_cells:
+        _validate_native_tcq_recipe_value(
+            family, cell.get("recipe"), approved_recipe, label="measured native_tcq recipe",
+        )
+    for row in table.get("rungs", ()):
+        quality = row.get("quality")
+        scope = quality.get("scope") if isinstance(quality, Mapping) else None
+        quality_measured = (
+            isinstance(quality, Mapping) and quality.get("measurement_status") == "measured"
+        )
+        if not (isinstance(scope, Mapping) and "recipe" in scope):
+            if quality_measured:
+                raise RungAllowabilityError(
+                    f"{family}: measured quality.scope.recipe is required"
+                )
+            continue
+        has_measured = (
+            row.get("measurement_status") == "measured"
+            or quality_measured
+            or any(
+                isinstance(m, Mapping) and m.get("measurement_status") == "measured"
+                for m in row.get("measurements", ())
+            )
+        )
+        if has_measured:
+            _validate_native_tcq_recipe_value(
+                family, scope["recipe"], approved_recipe,
+                label="measured quality.scope.recipe",
+            )
+
+
+def _validate_quality_recipes(family: str, table: Mapping, rule_wire: Mapping) -> None:
+    """Verify quality.scope.recipe exact-matches the governed wire on any row with measured cells."""
+    for row in table.get("rungs", ()):
+        quality = row.get("quality")
+        scope = quality.get("scope") if isinstance(quality, Mapping) else None
+        quality_measured = (
+            isinstance(quality, Mapping) and quality.get("measurement_status") == "measured"
+        )
+        if not (isinstance(scope, Mapping) and "recipe" in scope):
+            if quality_measured:
+                raise RungAllowabilityError(
+                    f"{family}: measured quality.scope.recipe is required"
+                )
+            continue
+        has_measured = (
+            row.get("measurement_status") == "measured"
+            or quality_measured
+            or any(
+                isinstance(m, Mapping) and m.get("measurement_status") == "measured"
+                for m in row.get("measurements", ())
+            )
+        )
+        if has_measured and not _exact_recipe_equals(scope["recipe"], rule_wire):
+            raise RungAllowabilityError(
+                f"{family}: measured quality.scope.recipe does not match allowable_rungs.wire"
+            )
+
+
+def _validate_v3_row_recipe_types(family: str, table: Mapping) -> None:
+    """Verify v3 measured rows have exact-typed recipe agreement with geometry_classes and quality."""
+    if table.get("schema") != V3_SCHEMA:
+        return
+    class_recipes: dict[tuple[str, int], list[Mapping]] = {}
+    for entry in table.get("geometry_classes", ()):
+        ident = entry.get("identity")
+        if not isinstance(ident, Mapping):
+            continue
+        cid = ident.get("cell_id")
+        rec = ident.get("recipe")
+        if isinstance(cid, str) and isinstance(rec, Mapping):
+            for q in entry.get("observed_rungs", ()):
+                class_recipes.setdefault((cid, q), []).append(rec)
+    for row in table.get("rungs", ()):
+        q = row.get("rung")
+        measured_recipes: list[Mapping] = []
+        for m in row.get("measurements", ()):
+            if not isinstance(m, Mapping) or m.get("measurement_status") != "measured":
+                continue
+            geom = m.get("geometry")
+            rec = geom.get("recipe") if isinstance(geom, Mapping) else None
+            if not isinstance(rec, Mapping):
+                continue
+            measured_recipes.append(rec)
+            cid = m.get("cell_id")
+            expected = class_recipes.get((cid, q))
+            if expected is not None and not any(_exact_recipe_equals(rec, exp) for exp in expected):
+                raise RungAllowabilityError(
+                    f"{family}: measured row recipe type/value disagrees with geometry_classes at R{q}"
+                )
+        quality = row.get("quality")
+        qscope = quality.get("scope") if isinstance(quality, Mapping) else None
+        if (isinstance(qscope, Mapping) and "recipe" in qscope and measured_recipes
+                and not all(_exact_recipe_equals(qscope["recipe"], mr) for mr in measured_recipes)):
+            raise RungAllowabilityError(
+                f"{family}: measured quality.scope.recipe disagrees with measured row recipe at R{q}"
+            )
+
+
+def _validate_governed_cells(
+    family: str,
+    entry: Mapping,
+    table: Mapping,
+    rule: Mapping[int, tuple[int, ...]],
+    rule_wire: Mapping,
+    measured_cells: list[tuple[tuple[int, ...], Mapping]],
+) -> None:
+    """Verify every measured cell's complete recipe and decoder geometry against the rule."""
+    expected_vb = _expected_grid_value_bits(entry.get("grid"))
+    expected_arity = entry["allowable_rungs"]["code_arity"]
+    for cell_rungs, cell in measured_cells:
+        if not _exact_recipe_equals(cell.get("recipe"), rule_wire):
+            raise RungAllowabilityError(
+                f"{family}: measured wire recipe does not match allowable_rungs.wire"
+            )
+        dw = cell.get("decode_width")
+        if not isinstance(dw, Mapping):
+            raise RungAllowabilityError(f"{family}: measured decode_width missing")
+        dw_wb = dw.get("window_bits")
+        if type(dw_wb) is not int or dw_wb != rule_wire["window_bits"]:
+            raise RungAllowabilityError(
+                f"{family}: measured decode_width.window_bits does not match allowable_rungs.wire"
+            )
+        dw_vb = dw.get("value_bits")
+        if type(dw_vb) is not int or dw_vb != expected_vb:
+            raise RungAllowabilityError(
+                f"{family}: measured decode_width.value_bits does not match grid {entry.get('grid')!r}"
+            )
+        dw_arity = dw.get("arity", 1)
+        if type(dw_arity) is not int or dw_arity != expected_arity:
+            raise RungAllowabilityError(
+                f"{family}: measured decode_width.arity does not match allowable_rungs.code_arity"
+            )
+        dw_rw = dw.get("run_widths")
+        if (not isinstance(dw_rw, (list, tuple)) or not dw_rw
+                or any(type(w) is not int for w in dw_rw)):
+            raise RungAllowabilityError(f"{family}: measured decode_width.run_widths must be integers")
+        rw_tuple = tuple(dw_rw)
+        for q in cell_rungs:
+            if q in rule and rw_tuple != tuple(rule[q]):
+                raise RungAllowabilityError(
+                    f"{family}: measured run_widths {list(rw_tuple)} do not match allowable_rungs at R{q}"
+                )
+    _validate_quality_recipes(family, table, rule_wire)
+
+
 def _reader_rule(entry: Mapping, table: dict) -> Mapping | range:
     family = entry["family"]
     scope = table["scope"]
+    table_kind, measured_cells = _classify_table_geometry(table)
+    if table_kind == "invalid":
+        raise RungAllowabilityError(
+            f"{family}: measured native TCQ geometry requires matching decoder_kind and "
+            "recipe.body ('native_tcq'/'tcq' or window/'window')"
+        )
+    if table_kind == "mixed":
+        raise RungAllowabilityError(
+            f"{family}: measured native TCQ geometry cannot be mixed with non-TCQ classes"
+        )
+    _validate_v3_row_recipe_types(family, table)
+    use_native_tcq_grid = False
     if "allowable_rungs" in entry:
+        # Validate every supplied allowable_rungs rule unconditionally before
+        # deciding whether it governs a native-TCQ table.
         rule = _allowable_rung_tables(entry, f"formats[{family}]")
         if not rule:
             raise RungAllowabilityError(f"{family}: existing v11 allowable_rungs rule required")
-        step = entry["allowable_rungs"]["step_q256"]
-        rungs = MappingProxyType(rule)
+        rule_wire = entry["allowable_rungs"]["wire"]
+        rule_body = rule_wire["body"]
+        # Contract v71+ publishes window_rate_set allowable_rungs on TESSERA_E2M1_K2
+        # for the served window wire; a v3 native_tcq table measures body="tcq" and
+        # uses the published reader rate grid unless an explicit tcq rule governs it.
+        if table_kind == "native_tcq":
+            if rule_body == "tcq":
+                _validate_governed_cells(family, entry, table, rule, rule_wire, measured_cells)
+                step = entry["allowable_rungs"]["step_q256"]
+                rungs = MappingProxyType(rule)
+            elif table["schema"] == V3_SCHEMA:
+                use_native_tcq_grid = True
+            else:
+                raise RungAllowabilityError(
+                    f"{family}: v2 native_tcq measurements do not match "
+                    f"allowable_rungs wire body {rule_body!r}"
+                )
+        elif table_kind == "legacy":
+            if family == "TESSERA_E2M1_K2" or entry.get("grid") != "E4M3":
+                raise RungAllowabilityError(
+                    f"{family}: legacy v1 table cannot establish the governed allowable_rungs wire"
+                )
+            expected_vb = _expected_grid_value_bits(entry.get("grid"))
+            expected_arity = entry["allowable_rungs"]["code_arity"]
+            for row in table.get("rungs", ()):
+                q = row.get("rung")
+                for m in row.get("measurements", ()):
+                    if not isinstance(m, Mapping) or m.get("measurement_status") != "measured":
+                        continue
+                    dw = (m.get("geometry") or {}).get("decode_width")
+                    dw_rw = dw.get("run_widths") if isinstance(dw, Mapping) else None
+                    dw_arity = dw.get("arity", 1) if isinstance(dw, Mapping) else None
+                    if (not isinstance(dw, Mapping)
+                            or type(dw.get("value_bits")) is not int or dw["value_bits"] != expected_vb
+                            or type(dw.get("window_bits")) is not int
+                            or dw["window_bits"] != rule_wire.get("window_bits")
+                            or type(dw_arity) is not int or dw_arity != expected_arity
+                            or not isinstance(dw_rw, (list, tuple)) or not dw_rw
+                            or any(type(w) is not int for w in dw_rw)
+                            or (q in rule and tuple(dw_rw) != tuple(rule[q]))):
+                        raise RungAllowabilityError(
+                            f"{family}: legacy v1 decode_width does not match allowable_rungs.wire"
+                        )
+            step = entry["allowable_rungs"]["step_q256"]
+            rungs = MappingProxyType(rule)
+        elif table_kind == "window":
+            if rule_body != "window":
+                raise RungAllowabilityError(
+                    f"{family}: measured window wire recipe does not match allowable_rungs.wire"
+                )
+            _validate_governed_cells(family, entry, table, rule, rule_wire, measured_cells)
+            step = entry["allowable_rungs"]["step_q256"]
+            rungs = MappingProxyType(rule)
+        else:
+            _validate_quality_recipes(family, table, rule_wire)
+            step = entry["allowable_rungs"]["step_q256"]
+            rungs = MappingProxyType(rule)
     else:
+        use_native_tcq_grid = True
+
+    if use_native_tcq_grid:
         if (family != "TESSERA_E2M1_K2" or entry.get("kind") != "tessera_wire"
                 or entry.get("grid") != "E2M1x2" or table["schema"] != V3_SCHEMA):
             raise RungAllowabilityError(f"{family}: v11 allowable_rungs or a v3 native TCQ table required")
-        classes = [row["identity"] for row in table["geometry_classes"]]
-        if not classes or any(cell["decoder_kind"] != "native_tcq" or cell["recipe"].get("body") != "tcq"
-                              for cell in classes):
+        if table_kind != "native_tcq":
             raise RungAllowabilityError(f"{family}: measured native TCQ geometry required for every class")
+        _validate_native_tcq_recipes(family, table, measured_cells)
         bounds, step = entry.get("reader_rate_range_q256"), entry.get("reader_rate_step_q256")
         if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
                 or any(type(q) is not int for q in bounds) or bounds[0] < 1 or bounds[0] > bounds[1]
