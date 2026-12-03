@@ -5435,6 +5435,13 @@ accounting charges one 4-byte F32 `trellis_input_global_scale` per dense fused
 module (and unfused dense unit) and one `input_global_scale` per routed expert
 projection, matching `tessera.export_serving` spans in CPU tests.
 
+Re-stamped 2026-12-02 (PQ #5628). The campaign and selected-wire
+materialization pass the producer's projection `tensor` to both encoders.
+The wire unit ID includes `.weight` and matches the receipt and footprint.
+Tessera's strict cached-wire verifier (Tessera #1466) rejects format-only
+projected wires. These wires and their receipts require re-encoding before
+adoption.
+
 Re-stamped 2026-09-29 (PQ #1761, routed backfill admission regression):
 checkpoint presence does not require a load-all row head. The failed
 `ff0b43a5` checkout predates #1613's streaming-resume fix and selected the
