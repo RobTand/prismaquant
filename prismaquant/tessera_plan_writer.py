@@ -228,36 +228,38 @@ def read_carried_projection(config: dict):
     return carried
 
 
-def refuse_before_source(config: dict, surface, research_input=None) -> None:
+def refuse_before_source(config: dict, surface, research_input=None, *, glm_config=None) -> set[str]:
     """Every refusal the layer_config and explicit inputs decide on their own.
 
     Runs before the planner opens the source checkpoint, so a plan that cannot
     be written fails in seconds, not after a pass over the source.
+    Return the explicitly selected Tessera tensors for the GLM producer.
     """
     read_carried_projection(config)
     choices = {qname: parse_entry(qname, entry) for qname, entry in config.items()
                if not qname.startswith("__")}
     refuse_non_tessera_choices({qname: payload for qname, (kind, payload) in choices.items()
                                 if kind == "other"})
-    # Router BF16 is a disposition, not an exporter override: GateLinear never
-    # asks a quantization method to load it and the exporter refuses that key.
-    for qname, (kind, _payload) in sorted(choices.items()):
-        if surface.MOE_ROUTER.fullmatch(qname + ".weight") and kind != "bf16":
-            raise PlanError(f"{qname}: an immutable MoE router must remain BF16")
-    if research_input is None:
-        return
-    schemes = [{"family": surface.family_for(surface.grid_for_name(payload[0])),
-                "grid": payload[0]}
-               for kind, payload in choices.values() if kind == "tessera"]
-    if schemes and not any(research_input.config.applies_to(scheme) for scheme in schemes):
-        raise PlanError("research_selected_moe names no routed target it serves "
-                        "(TESSERA_FP8/E4M3 or TESSERA_BF16/BF16): no allocation entry takes "
-                        "either, so no planned expert stack can")
+    selected = {qname + ".weight" for qname, (kind, _) in choices.items() if kind == "tessera"}
+    if glm_config is None:
+        for tensor in sorted(selected):
+            if surface.MOE_ROUTER.fullmatch(tensor):
+                raise PlanError(f"{tensor.removesuffix('.weight')}: an immutable MoE router must remain BF16")
+    if research_input is not None:
+        schemes = [{"family": surface.family_for(surface.grid_for_name(payload[0])),
+                    "grid": payload[0]}
+                   for kind, payload in choices.values() if kind == "tessera"]
+        if schemes and not any(research_input.config.applies_to(scheme) for scheme in schemes):
+            raise PlanError("research_selected_moe names no routed target it serves "
+                            "(TESSERA_FP8/E4M3 or TESSERA_BF16/BF16): no allocation entry takes "
+                            "either, so no planned expert stack can")
+    return selected if glm_config is not None else set()
 
 
-def model_plan_context(model: Path, config: dict, surface):
+def model_plan_context(model: Path, config: dict, surface, *, selected=()):
     """Use the exporter's classification and its carried projection, never guess slices."""
-    _shards, dense, packed, routed = surface.quantizable(model)
+    _shards, dense, packed, routed = surface.quantizable(
+        model, **({"selected": selected} if selected else {}))
     stacks = surface.expert_stacks(routed)
     packed_stacks = surface.packed_expert_stacks(packed)
     if set(stacks) & set(packed_stacks):
@@ -362,7 +364,7 @@ def layer_of(qname: str, surface=None) -> int:
     return body_layer(tensor) if body_layer is not None else int(tensor.split(".")[2])
 
 
-def fused_key(qname: str, surface):
+def fused_key(qname: str, surface, *, glm_config=None, tensor_names=None):
     """``(fused module qname, ordered member qnames)`` or ``None``.
 
     Delegated to the exporter's ``fused_module`` -- the exporter owns the
@@ -372,7 +374,12 @@ def fused_key(qname: str, surface):
     converter once checked the fused invariant on two of those groups and
     skipped the rest (tessera#211).  One rule, one home.
     """
-    fused = surface.fused_module(qname + ".weight")
+    tensor = qname + ".weight"
+    if glm_config is None:
+        fused = surface.fused_module(tensor)
+    else:
+        fused = surface.fused_module(tensor, "Glm5NextForConditionalGeneration",
+                                     config=glm_config, tensor_names=tensor_names)
     if fused is None:
         return None
     module, members = fused
@@ -421,7 +428,8 @@ def uniform_control_block(plan: dict, shapes: dict, surface, *, rule: str = "nea
 
 
 def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagreement: bool,
-          surface, control_rule: str = "nearest", with_control: bool = True):
+          surface, control_rule: str = "nearest", with_control: bool = True,
+          glm_config=None, vision_names=frozenset()):
     meta = config.get("__prismaquant__")
     assignment = {k: v for k, v in config.items() if not k.startswith("__")}
     if not assignment:
@@ -438,9 +446,9 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
             other[qname] = payload
     refuse_non_tessera_choices(other)
 
-    priced_layers = sorted({layer_of(q, surface) for q in tessera}
-                           | {layer_of(q, surface) for q in bf16})
-    all_layers = sorted({layer_of(t[: -len(".weight")], surface) for t in shapes})
+    priced_layers = sorted({layer_of(q, surface) for q in set(tessera) | set(bf16) if q not in vision_names})
+    shape_names = {tensor.removesuffix(".weight") for tensor in shapes}
+    all_layers = sorted({layer_of(q, surface) for q in shape_names - vision_names})
 
     plan, units, broadcast_from = {}, [], None
     if cover == "as-allocated":
@@ -499,7 +507,7 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
     # The fused invariant, checked before the encode rather than after it.
     groups, disagreements = {}, []
     for qname in chosen:
-        key = fused_key(qname, surface)
+        key = fused_key(qname, surface, glm_config=glm_config, tensor_names=shapes)
         if key is None:
             continue
         module, members = key
@@ -574,7 +582,7 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
         total_charged += bits
         units.append({
             "tensor": tensor, "qname": qname, "role": role_of(qname),
-            "layer": layer_of(qname, surface),
+            "layer": None if qname in vision_names else layer_of(qname, surface),
             "family": family, "grid": grid, "q256": rung, "rows": rows, "columns": cols,
             "params": rows * cols,
             "prismaquant_charged_bits": float(bits),
@@ -634,13 +642,23 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
 def plan_from_assignment(config: dict, shapes: dict, members: dict, layouts: dict, *,
                          model, cover: str, allow_disagreement: bool, surface,
                          control_rule: str = "nearest", with_control: bool = True,
-                         research_input=None):
+                         research_input=None, glm_config=None, selected=frozenset()):
     """The whole translation: router filter, absence check, plan, stack plan."""
+    all_routers = {name for name in shapes if surface.MOE_ROUTER.fullmatch(name)}
+    routers = all_routers - selected
+    vision_names = set()
+    if glm_config is not None:
+        from tessera.export_serving import VISION_LINEAR
+
+        vision_names = {name.removesuffix(".weight") for name in shapes if VISION_LINEAR.fullmatch(name)}
+        if cover != "as-allocated":
+            selected_roles = {role_of(name.removesuffix(".weight")) for name in selected}
+            if (vision_names or all_routers & selected or any(
+                    ".self_attn." in name and role_of(name.removesuffix(".weight")) in selected_roles
+                    for name in shapes)):
+                raise PlanError("selected GLM projection owners require --cover as-allocated")
     if cover != "as-allocated" and members:
         raise PlanError("broadcast-by-role cannot extrapolate routed expert stacks; use as-allocated")
-    # The refusal for a router the allocation quantised is in
-    # ``refuse_before_source``; this set is the filter it leaves behind.
-    routers = {name for name in shapes if surface.MOE_ROUTER.fullmatch(name)}
     allocation = {name: entry for name, entry in config.items()
                   if name + ".weight" not in routers}
     shapes = {name: shape for name, shape in shapes.items() if name not in routers}
@@ -650,7 +668,8 @@ def plan_from_assignment(config: dict, shapes: dict, members: dict, layouts: dic
     plan, provenance = build_serving_plan(allocation, shapes, cover=cover,
                              allow_disagreement=allow_disagreement,
                              surface=surface, control_rule=control_rule,
-                             with_control=with_control)
+                             with_control=with_control, glm_config=glm_config,
+                             vision_names=vision_names)
     # The logical plan is what every shape-keyed reader takes: expert
     # stacks have no shape, so units_from_plan (real Tessera raises
     # "planned but has no shape") must see the leaves, never the stack.
@@ -733,14 +752,17 @@ def main(argv=None):
     if args.research_selected_moe_json is not None:
         from tessera.moe_execution import ResearchSelectedMoeInput
         research_input = ResearchSelectedMoeInput.read(args.research_selected_moe_json)
-    refuse_before_source(config, surface, research_input)
+    source_config_path = args.model / "config.json"
+    source_config = json.loads(source_config_path.read_text()) if source_config_path.is_file() else {}
+    glm_config = source_config if source_config.get("architectures") == ["Glm5NextForConditionalGeneration"] else None
+    selected = refuse_before_source(config, surface, research_input, glm_config=glm_config)
     shapes, stack_members, layouts = model_plan_context(
-        args.model, config, surface)
+        args.model, config, surface, selected=selected)
     plan, provenance, logical_plan = plan_from_assignment(
         config, shapes, stack_members, layouts, model=args.model, cover=args.cover,
         allow_disagreement=args.allow_fused_disagreement, surface=surface,
         control_rule=args.control_rule, with_control=not args.no_uniform_control,
-        research_input=research_input)
+        research_input=research_input, glm_config=glm_config, selected=selected)
     setup = None
     if args.export_setup_json is not None:
         from .tessera_export_lane import export_setup

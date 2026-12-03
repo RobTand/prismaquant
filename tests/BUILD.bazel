@@ -13983,6 +13983,7 @@ pq_py_library(
         "//:prismaquant/tessera_campaign_wire",
         "//:prismaquant/tessera_cell_measurement",
         "@pq_pip//pytest",
+        "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
         "@pq_pip//transformers",
