@@ -1509,7 +1509,7 @@ def _solve_dp_rs(lib, stats, candidates, baselines, total_params, n_bins, bit_pr
     raised once, by the reference.
     """
     if not all(type(stats[name]["n_params"]) is int
-               and all(type(c.predicted_dloss) is float and type(c.bits_per_param) in (float, int) for c in cs)
+               and all(type(c.predicted_dloss) is float and (type(c.bits_per_param) is float or type(c.bits_per_param) is int) for c in cs)
                for name, cs in candidates.items()):
         allocator_core_rs.declines["dp"] += 1
         return allocator_core_rs.DECLINED

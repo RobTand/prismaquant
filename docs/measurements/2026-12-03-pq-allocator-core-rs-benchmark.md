@@ -7,7 +7,7 @@ Status: measurement record, 2026-12-03. Scope: the opt-in Rust DP kernel behind
 
 | Function | Engine | Why |
 |---|---|---|
-| `solve_allocation` DP sweep, argmax, backtrack | Rust (opt-in) | 4.3x to 5.4x faster whole call (table below) |
+| `solve_allocation` DP sweep, argmax, backtrack | Rust (opt-in) | 4.2x to 5.6x faster whole call (bench-7, table below) |
 | `_charged_bins`, `round`, `sum`, int division, dict order | Python | Kept on the Python side, so no CPython rounding rule is ported |
 | `_kneedle_convex_decreasing` | Python | Rust through ctypes is slower at 8 points, equal at 24, and faster only at 64 (table below) |
 | `prune_dominated` | Python | Rust through ctypes is slower at 4 and 32 rows and equal at 256 (table below) |
