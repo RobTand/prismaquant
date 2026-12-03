@@ -31124,9 +31124,10 @@ value that Python reads and Rust cannot hold (lone surrogates, integers past
 4,300 digits, deep nesting), and every input the reference refuses. It opens
 files only beneath the root with `RESOLVE_NO_SYMLINKS`, `O_NOFOLLOW` and
 `O_NONBLOCK`, takes each size and digest from one descriptor, and declines a
-file whose stat moves while it is read. A configured engine that exits non-zero
-or replies out of contract raises; it never falls back in silence.
-`PQ_SHIPCARD_RS_MODE=compare` runs both and raises on a difference.
+file whose stat moves while it is read. A configured engine that cannot start, exits
+non-zero or replies out of contract raises `RuntimeError`, never the `OSError`
+or `ValueError` a caller reads as a refusal, and never falls back in silence.
+`PQ_SHIPCARD_RS_MODE=compare` runs both and raises when their JSON differs.
 The slot replay registry, card writing and locking, `git_provenance` and the
 D34 receipt validators stay in Python: they are plugin dispatch or cheap
 dictionary logic, not hot paths. The binary is trusted as the venv's code is;

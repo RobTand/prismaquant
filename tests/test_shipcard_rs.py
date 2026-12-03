@@ -8,10 +8,12 @@ refusal to be identical with the engine on and off.
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import struct
 import subprocess
+from collections import Counter
 
 import pytest
 
@@ -20,7 +22,8 @@ from prismaquant import shipcard, shipcard_rs
 
 def _engine(tmp_path, reply, code=0):
     script = tmp_path / "engine"
-    script.write_text(f"#!/bin/sh\ncat >/dev/null\nprintf '%s' '{json.dumps(reply)}'\nexit {code}\n")
+    text = reply if isinstance(reply, str) else json.dumps(reply)
+    script.write_text(f"#!/bin/sh\ncat >/dev/null\nprintf '%s' '{text}'\nexit {code}\n")
     script.chmod(0o755)
     return str(script)
 
@@ -37,6 +40,8 @@ def test_unset_engine_runs_reference(monkeypatch):
     ({"status": "ok", "result": "fast"}, 0, "compare", "differs from the Python reference"),
     ({"status": "ok"}, 0, "", "malformed reply"),
     ({}, 2, "", "exited 2"),
+    ("not json", 0, "", "failed"),
+    ([], 0, "", "malformed reply"),
 ])
 def test_bridge_contract(tmp_path, monkeypatch, reply, code, mode, expected):
     monkeypatch.setenv(shipcard_rs.ENGINE, _engine(tmp_path, reply, code))
@@ -46,6 +51,12 @@ def test_bridge_contract(tmp_path, monkeypatch, reply, code, mode, expected):
     else:
         with pytest.raises(RuntimeError, match=expected):
             shipcard_rs.native_or_reference("identity", lambda: "ref", root=tmp_path)
+
+
+def test_missing_engine_is_a_fault_not_a_refusal(tmp_path, monkeypatch):
+    monkeypatch.setenv(shipcard_rs.ENGINE, str(tmp_path / "absent"))
+    with pytest.raises(RuntimeError, match="failed: FileNotFoundError"):
+        shipcard_rs.native_or_reference("identity", lambda: "ref", root=tmp_path)
 
 
 def test_compare_mode_refuses_engine_accepting_a_reference_refusal(tmp_path, monkeypatch):
@@ -72,7 +83,7 @@ def _value(rng, depth=0):
     return rng.choice([True, False, None])
 
 
-def _safetensors(rng, path):
+def _safetensors(rng, path, clean):
     tensors, offset = {}, 0
     for i in range(rng.randint(1, 4)):
         dtype, width = rng.choice([("F32", 4), ("BF16", 2), ("U8", 1)])
@@ -83,7 +94,7 @@ def _safetensors(rng, path):
     if rng.random() < 0.3:
         tensors["__metadata__"] = {"format": "pt"}
     header = json.dumps(tensors).encode()
-    fault = rng.random()
+    fault = 1 if clean else rng.random()
     if fault < 0.05:
         header = header.replace(b'"dtype"', b'"dtype": "F32", "dtype"', 1)
     elif fault < 0.1:
@@ -94,28 +105,37 @@ def _safetensors(rng, path):
 
 
 def _tree(rng, root):
+    """A random artifact; a clean one has nothing the engine declines and many doubles to print."""
     root.mkdir()
-    for i in range(rng.randint(0, 3)):
-        _safetensors(rng, root / f"model-{i}.safetensors")
+    clean = rng.random() < 0.4
+    for i in range(rng.randint(clean, 3)):
+        _safetensors(rng, root / f"model-{i}.safetensors", clean)
     names = ["config.json", "tokenizer.json", "README.md", "allocation-map.png", "a.pqcb", ".gitattributes",
              "w.gguf", "serve_manifest.json", "shipcard.json", "shipcard.json.tmp7", "shipcard.json.tmpab", "x.",
              ".cache/hf/a.metadata", "sub/README.md", "sub/x.safetensors", "sub/deep/é.json", ".safetensors"]
+    names = [n for n in names if not clean or n.endswith((".json", ".md", ".png", ".pqcb", ".gguf", "attributes"))
+             and not n.startswith("shipcard")]
     for name in rng.sample(names, rng.randint(0, len(names))):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_bytes(json.dumps(_value(rng)).encode())
     if rng.random() < 0.7:
         quant = {"q": _value(rng), "provenance": {"artifact_inventory": _value(rng)}}
+        if clean:
+            doubles = (struct.unpack("<d", rng.randbytes(8))[0] for _ in range(1000))
+            quant["doubles"] = [x for x in doubles if math.isfinite(x)][:300]
+            quant["strings"] = [_value(rng, 3) if rng.random() < 0.5 else chr(rng.randrange(0xd800)) for _ in range(50)]
         if rng.random() < 0.5:
             quant["provenance"]["weight_content_manifest"] = shipcard.build_weight_content_manifest(root) \
                 if any(root.glob("*.safetensors")) else None
         text = json.dumps(quant, ensure_ascii=rng.random() < 0.5, indent=rng.choice([None, 2]))
-        (root / "quant_config.json").write_text(text + rng.choice(["", " ", "\n"]) + rng.choice([""] * 9 + ["x"]))
+        tail = "" if clean else rng.choice([""] * 9 + ["x"])
+        (root / "quant_config.json").write_text(text + rng.choice(["", " ", "\n"]) + tail)
     if rng.random() < 0.3 and any(root.glob("*.safetensors")):
         manifest = shipcard.build_weight_content_manifest(root)
         row = next(iter(manifest["files"].values()))
         row["bytes"] = rng.choice([row["bytes"], float(row["bytes"]), row["bytes"] + 1])
         (root / shipcard.WEIGHT_CONTENT_MANIFEST_FILENAME).write_text(json.dumps(manifest))
-    special = rng.random()
+    special = 1 if clean else rng.random()
     if special < 0.05:
         (root / "alias.json").symlink_to(root / "config.json")
     elif special < 0.1:
@@ -126,7 +146,7 @@ def _tree(rng, root):
 
 def _outcome(call):
     try:
-        return "ok", call()
+        return "ok", json.dumps(call())  # exact: key order, and 1 is not 1.0 or True
     except Exception as exc:  # noqa: BLE001 - the refusal itself is under comparison
         return "raise", type(exc).__name__, str(exc)
 
@@ -155,10 +175,17 @@ def _calls(root):
 
 @pytest.mark.skipif(not os.environ.get(shipcard_rs.ENGINE), reason="needs a built pq-shipcard-rs")
 def test_randomized_differential_parity(tmp_path, monkeypatch):
-    engine = os.environ[shipcard_rs.ENGINE]
+    engine, run, replies = os.environ[shipcard_rs.ENGINE], subprocess.run, []
+
+    def recording_run(*args, **kwargs):
+        child = run(*args, **kwargs)
+        replies.append(json.loads(child.stdout)["status"] if child.returncode == 0 else "fault")
+        return child
+
     monkeypatch.delenv("PQ_SHIPCARD_RS_MODE", raising=False)
+    monkeypatch.setattr(shipcard_rs.subprocess, "run", recording_run)
     cases = int(os.environ.get("PQ_SHIPCARD_RS_CASES", "300"))
-    rng, compared, served = random.Random(5649), 0, 0
+    rng, tally = random.Random(5649), Counter()
     for case in range(cases):
         root = tmp_path / f"case{case}"
         monkeypatch.delenv(shipcard_rs.ENGINE)
@@ -166,10 +193,12 @@ def test_randomized_differential_parity(tmp_path, monkeypatch):
         reference = {name: _outcome(call) for name, call in _calls(root).items()}
         monkeypatch.setenv(shipcard_rs.ENGINE, engine)
         for name, call in _calls(root).items():
+            replies.clear()
             assert _outcome(call) == reference[name], (case, name)
-            compared += 1
-        reply = subprocess.run([engine], input=json.dumps({"op": "identity", "root": str(root), "threads": 2,
-                               "scopes": [[False, False, False]]}).encode(), capture_output=True, check=True)
-        served += json.loads(reply.stdout)["status"] == "ok"
-    print(f"pq-shipcard-rs parity: {compared} comparisons over {cases} trees; engine served {served} identities")
-    assert served > cases // 4
+            served = replies[-1] if replies else "not reached"
+            answer = "" if served == "ok" else ", reference " + ("refused" if reference[name][0] == "raise" else "answered")
+            tally[name.split("(")[0], served + answer] += 1
+    print(f"pq-shipcard-rs parity over {cases} trees, {sum(tally.values())} equal comparisons:")
+    for (op, outcome), count in sorted(tally.items()):
+        print(f"  {op}: {outcome}: {count}")
+    assert all(tally[op, "ok"] > cases // 10 for op in ("model_sha", "accepted", "manifest", "verify"))

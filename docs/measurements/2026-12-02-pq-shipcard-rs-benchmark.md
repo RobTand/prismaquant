@@ -2,7 +2,11 @@
 
 Refs #5649. These numbers compare the Python shipcard hashing on `origin/main`
 with the optional `rust/crates/pq-shipcard-rs` engine. All arms ran in one Flux
-job on dl380g10 (Xeon Gold 6230, no SHA-NI), with 8 cores and 10 GiB.
+job on dl380g10 (Xeon Gold 6230, no SHA-NI), with 8 cores (16 logical CPUs,
+`0-7,40-47`) and 10 GiB. `nproc` gave a budget of 16 engine threads; the
+engine starts at most one worker per file, so 8 workers ran on the 8
+containers. The "8 threads" rows are that run; the "1 thread" rows set
+`PQ_SHIPCARD_RS_THREADS=1`.
 
 | Item | Value |
 |---|---|
@@ -50,11 +54,12 @@ container and for its tensor):
   threads, wall time falls 4.9x to 5.1x, and CPU time rises 30% to 38%. The
   speedup is bounded by the container count: an artifact with one container
   hashes on one thread.
-- **`accepted_model_shas` gains from deduplication, not from Rust.** The base
-  hashes every auxiliary file and parses `quant_config.json` once per scope,
-  three times in all. The engine walks the tree and hashes each file once.
-  One thread and 8 threads give the same time because this artifact has few
-  auxiliary files.
+- **`accepted_model_shas`: the cause is not separated.** The base hashes
+  every auxiliary file and parses `quant_config.json` once per scope, three
+  times in all; the engine reads each file once and parses JSON in Rust. No arm
+  isolates the two. The rejected `sha2` build (below) shows that JSON cost
+  dominates this arm on this artifact. One thread and 8 threads give the same
+  time.
 - **Peak RSS falls** by 16 to 20 MiB for `accepted` and `manifest` and by
   2 MiB for `verify`. No profiler was run, so this file does not attribute it.
 - **The head with the engine off is the reference.** Its times stay within the
