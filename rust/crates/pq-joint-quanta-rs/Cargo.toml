@@ -1,0 +1,25 @@
+[package]
+name = "pq-joint-quanta-rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Optional native PPS draw for prismaquant/tessera_campaign_table.py (PQ #5661)"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sha2 = "0.10"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
+[profile.release]
+panic = "unwind"
+lto = true
+codegen-units = 1

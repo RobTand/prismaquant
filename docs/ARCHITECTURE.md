@@ -2494,6 +2494,60 @@ partition/rate-band and sample audit metadata use the table owner. Rate-surface
 allocator bridges load only when building solver candidates, so constructing
 measured/interpolated payloads needs no numerical model or Torch runtime.
 
+**Optional native kernel for the campaign table (#5661).**
+`rust/crates/pq-joint-quanta-rs` is a standalone Cargo crate (its own `[workspace]`
+and `Cargo.lock`) that builds a `cdylib` with a binary C ABI, version 2, over
+caller-owned arrays (no JSON). Before it forms any slice it checks every buffer for
+null, alignment, size, end-address wrap and, for the writable ones, overlap; output
+buffers are treated as uninitialized and only written. It answers one pure-CPU kernel
+of `tessera_campaign_table`: the SHA-256 counter-mode draw of `draw_stack_sample`
+(take-all fixed point, Fisher-Yates order, systematic pass).
+`prismaquant/joint_quanta_rs.py` is the bridge, a leaf module that imports only the
+standard library and `digests` (itself stdlib-only), so the import graph gains no
+cycle. The engine is off by default. `PQ_JOINT_QUANTA_RS` names the library by an
+absolute, normalized path and `PQ_JOINT_QUANTA_RS_SHA256` pins its bytes; they are set
+together. `PQ_JOINT_QUANTA_RS_MODE` is `python`, `auto` (the default once the library
+is configured) or `rust`.
+
+The configuration contract has two halves. Syntax is checked in every mode, before any
+input is looked at (including before a census or an empty draw returns): an unknown
+mode, one variable without the other, a relative, empty, padded, NUL-holding or
+unnormalized path (`//`, `.`, `..`, a trailing `/`) and a malformed pin raise. In
+`python` mode nothing more happens: the file is never opened, so `python` works with
+no library built. In `auto` and `rust` the first call that names a `(path, pin)` pair
+loads the library under a lock: the path is walked through directory descriptors opened
+with `O_DIRECTORY|O_NOFOLLOW`, the leaf must be a regular file, its bytes are hashed
+once against the pin, written into a sealed `memfd` and loaded from
+`/proc/self/fd/<memfd>`. A symlink on the path, a non-regular file, a digest mismatch, a
+library that will not load or another ABI raises there, and a load that fails after
+`dlopen` is closed again, its `memfd` released only once `dlclose` has returned 0 (an
+interrupted rollback leaves the object mapped and the `memfd` reserved). The loaded handle is cached under `(path, pin)` for the life of
+the process (append-only, never closed), so every later call with the same pair reads no
+disk and keeps the call near 0.6 ms; a different path or pin misses the cache and is
+verified in full. The `memfd` of a loaded library also stays open for the life of the
+process, because glibc names the object by `/proc/self/fd/<n>` and a reused number would
+hand a later load the earlier library. Every other descriptor is owned by an `ExitStack`
+callback registered before the syscall runs, so an interrupt at any line neither leaks
+nor double-closes one.
+
+The engine answers or declines. In `auto` a decline runs the Python reference, which
+stays the oracle and raises every refusal itself; in `rust` a decline raises. A fault
+code or a reply that breaks the kernel's invariants (including a single random draw,
+which the reference refuses) raises in both. Only exact built-in values reach the
+engine: `dict` weights, `str` expert ids, `float` weights and `int` count and seed,
+checked on the caller's own values before any conversion and compared by type identity,
+because a subclass can answer differently each time Python reads it. The engine answers
+only inputs it proves it answers bit for bit, including the compensated builtin `sum`
+of CPython 3.12. Everything else in the three modules stays Python by measurement:
+`validate_stack_sample` ran no faster through the engine than in Python once its inputs
+were checked for exact types (paired A/B in the measurements), the canonical-JSON and
+gzip seal and the merge digests already run in C (`json`, `zlib`), the manifest tiling
+loop in `phase_ranges` costs less than moving the entries across the boundary, and
+`join_joint_quanta` spends its time in `joint_aura_rows` row validation over pickled
+objects. Tests: `tests/test_joint_quanta_rs.py`. The differential suite and the crate
+checks run in a Flux job.
+[Measurements](measurements/2026-12-03-pq-joint-quanta-rs-benchmark.md)
+
 Re-stamped 2026-12-01: `tessera_campaign_identity` owns the checkpoint unit
 identity holder, the resumed-row anchor identity and the static input scales.
 `glm_mtp_final_hidden` owns the reads of published GLM MTP final hidden states.

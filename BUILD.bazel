@@ -799,6 +799,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/joint_quanta_rs",
+    srcs = [
+        "prismaquant/joint_quanta_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "tools/check_tessera_dev_install",
     srcs = [
         "tools/check_tessera_dev_install.py",
@@ -10084,6 +10095,7 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
+        ":prismaquant/joint_quanta_rs",
         ":prismaquant/schemas",
         ":prismaquant/tessera_acquisition_inputs",
         ":prismaquant/tessera_campaign_selection",
