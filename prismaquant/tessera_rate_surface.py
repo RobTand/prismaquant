@@ -64,7 +64,13 @@ reported as a measurement.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import json
 import math
+import os
+import stat
+import subprocess
 import sys
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Mapping, Sequence, TYPE_CHECKING
@@ -108,6 +114,213 @@ __all__ = [
 
 PROVENANCE_MEASURED = "measured"
 PROVENANCE_INTERPOLATED = "interpolated"
+
+
+# ---------------------------------------------------------------------------
+# Rust core (rust/crates/pq-rate-surface-rs)
+# ---------------------------------------------------------------------------
+#
+# ``PQ_RATE_SURFACE_RS`` names the ``pq-rate-surface-rs`` binary. Unset, every function
+# below runs its Python reference. Set, the binary computes the same numbers bit for bit
+# (differential-tested against this module) and REFUSES, with exit 2 only, whatever the
+# reference would raise on or compute from non-finite values; a refusal returns None here and
+# the Python reference runs, so it owns every exception. Every other outcome is loud: another
+# exit status, an unreadable reply or a reply that does not fit the request raises RuntimeError.
+
+def _rs_open(path: str) -> int:
+    """Open ``path`` without following a link in any component, relative to directory descriptors."""
+    if path.startswith("//") or os.path.normpath(path) != path:
+        raise RuntimeError("PQ_RATE_SURFACE_RS must be a normalized absolute path")
+    *directories, name = path.strip("/").split("/")
+    walk = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in directories:
+            walk, parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=walk), walk
+            os.close(parent)
+        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=walk)
+    except OSError as exc:
+        raise RuntimeError(f"PQ_RATE_SURFACE_RS cannot be opened without following links: {exc}") from exc
+    finally:
+        os.close(walk)
+
+
+def _rs_may_execute(info: os.stat_result) -> bool:
+    """Whether this process can execute a file with these mode bits (ACLs are not consulted)."""
+    mode = info.st_mode
+    if os.geteuid() == 0:
+        return bool(mode & 0o111)
+    if info.st_uid == os.geteuid():
+        return bool(mode & 0o100)
+    if info.st_gid == os.getegid() or info.st_gid in os.getgroups():
+        return bool(mode & 0o010)
+    return bool(mode & 0o001)
+
+
+def _rs_read() -> bytes | None:
+    """The verified bytes of the engine, or None when ``PQ_RATE_SURFACE_RS`` is absent.
+
+    The variable must name a normalized absolute path whose components are no links, ending in a regular file this
+    process may execute. ``PQ_RATE_SURFACE_RS_SHA256``, when present, must be 64 lowercase hex digits and match
+    the bytes, and it is an error without the path. Any defect raises RuntimeError before the caller judges its input.
+    """
+    path, pin = os.environ.get("PQ_RATE_SURFACE_RS"), os.environ.get("PQ_RATE_SURFACE_RS_SHA256")
+    if pin is not None:
+        from .digests import is_sha256hex
+
+        if not is_sha256hex(pin):
+            raise RuntimeError("PQ_RATE_SURFACE_RS_SHA256 must be 64 lowercase hex digits")
+    if path is None:
+        if pin is not None:
+            raise RuntimeError("PQ_RATE_SURFACE_RS_SHA256 is set without PQ_RATE_SURFACE_RS")
+        return None
+    if not os.path.isabs(path):
+        raise RuntimeError("PQ_RATE_SURFACE_RS must be an absolute path")
+    fd = _rs_open(path)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not _rs_may_execute(info):
+            raise RuntimeError("PQ_RATE_SURFACE_RS is not a regular file that this process can execute")
+        blocks, offset = [], 0
+        while block := os.pread(fd, 1 << 20, offset):
+            blocks.append(block)
+            offset += len(block)
+    finally:
+        os.close(fd)
+    data = b"".join(blocks)
+    if pin is not None:
+        from .digests import bytes_sha256hex
+
+        if bytes_sha256hex(data) != pin:
+            raise RuntimeError("PQ_RATE_SURFACE_RS does not match PQ_RATE_SURFACE_RS_SHA256")
+    return data
+
+
+def _rs_memfd_create(flags: int) -> int:
+    name = "pq-rate-surface-rs"
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name, flags)
+    import ctypes  # a Python built without the wrapper: call libc, whose signature we state
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.memfd_create.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+    libc.memfd_create.restype = ctypes.c_int
+    fd = libc.memfd_create(name.encode(), flags)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    return fd
+
+
+def _rs_seal(data: bytes) -> int:
+    """A read-only descriptor of a sealed in-memory copy of ``data``, so the executed bytes cannot change."""
+    flags = 1 | 2  # MFD_CLOEXEC | MFD_ALLOW_SEALING (some builds of os lack the names)
+    try:
+        writable = _rs_memfd_create(flags | 0x10)  # MFD_EXEC, known to kernels since 6.3
+    except OSError:
+        writable = _rs_memfd_create(flags)
+    try:
+        with os.fdopen(writable, "wb", closefd=False) as out:
+            out.write(data)
+        fcntl.fcntl(writable, 1033, 1 | 2 | 4 | 8)  # F_ADD_SEALS: SEAL | SHRINK | GROW | WRITE
+        # exec refuses a file that any descriptor holds open for writing, so run from a read-only reopen.
+        return os.open(f"/proc/self/fd/{writable}", os.O_RDONLY | os.O_CLOEXEC)
+    finally:
+        os.close(writable)
+
+
+@contextlib.contextmanager
+def _rs_engine(data: bytes | None):
+    """Yield ``(argv, fd)`` for a sealed copy of the verified bytes ``data``, or None when there is no engine."""
+    if data is None:
+        yield None
+        return
+    fd = _rs_seal(data)
+    try:
+        yield [f"/proc/self/fd/{fd}"], fd
+    finally:
+        os.close(fd)
+
+
+def _rs_no_duplicates(pairs):
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _rs_no_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def _rs_call(op: str, build, keys: set, data: bytes | None) -> dict | None:
+    """Run one request on the engine whose verified bytes are ``data`` (None: no engine configured)."""
+    with _rs_engine(data) as engine:
+        if engine is None:
+            return None
+        try:
+            request = json.dumps({"op": op, **build()}, allow_nan=False).encode()
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+            return None  # data the Rust core does not take: the reference decides
+        argv, fd = engine
+        done = subprocess.run(argv, input=request, capture_output=True, pass_fds=(fd,))
+    if done.returncode == 2:
+        return None
+    if done.returncode:
+        raise RuntimeError(f"pq-rate-surface-rs exit {done.returncode}: {done.stderr.decode(errors='replace').strip()}")
+    try:
+        out = json.loads(done.stdout.decode("utf-8"), object_pairs_hook=_rs_no_duplicates, parse_constant=_rs_no_constant)
+    except ValueError as exc:  # includes UnicodeDecodeError
+        raise RuntimeError("pq-rate-surface-rs reply is not strict JSON") from exc
+    if not isinstance(out, dict) or out.keys() != keys:
+        raise RuntimeError(f"pq-rate-surface-rs reply is not an object with exactly the keys {sorted(keys)}")
+    return out
+
+
+def _rs_reply(out: dict, key: str, count: int, ok) -> list:
+    """``out[key]`` must hold ``count`` values that ``ok(position, value)`` accepts, else the engine misreported."""
+    values = out.get(key)
+    if not isinstance(values, list) or len(values) != count or not all(ok(i, v) for i, v in enumerate(values)):
+        raise RuntimeError(f"pq-rate-surface-rs reply has a malformed {key!r}")
+    return values
+
+
+def _rs_floats(values) -> list[float]:
+    values = list(values)
+    if any(type(v) is not float for v in values):
+        raise TypeError("the Rust core takes float64 values")
+    return values
+
+
+def _rs_is_floats(count: int):
+    return lambda _, row: (isinstance(row, list) and len(row) == count
+                           and all(type(x) is float and math.isfinite(x) for x in row))
+
+
+def _rs_is_index(bounds):
+    return lambda i, v: type(v) is int and 0 <= v < bounds[i]
+
+
+def _rs_predict(pairs, data) -> list[dict[int, float]] | None:
+    """``surface.predict(rung)`` for every ``(surface, rungs)`` pair in one call, or None to run Python."""
+    def query(surface, rungs):
+        anchors = (surface.anchor_q256, *((surface.anchor_weight_energy, surface.anchor_cross_moment)
+                                          if type(surface) is SecondMomentRateSurface else (surface.anchor_dloss,)))
+        if any(type(row) is not tuple for row in anchors):
+            raise TypeError("list-backed anchors can change while the surface is priced")  # e.g. in a schedule callback
+        if type(surface) is SecondMomentRateSurface:
+            kind = dict(kind="moment", q=list(surface.anchor_q256), energy=_rs_floats(surface.anchor_weight_energy),
+                        cross=_rs_floats(surface.anchor_cross_moment), activation=_rs_floats((surface.activation_energy,))[0],
+                        probes=surface.probe_count)
+        elif type(surface) is TesseraRateSurface and surface.allowability is None:
+            kind = dict(kind="chord", q=list(surface.anchor_q256), d=_rs_floats(surface.anchor_dloss))
+        else:
+            raise TypeError("a canonical or subclassed surface prices itself")
+        return dict(surface=kind, rungs=list(rungs))
+
+    pairs = [(surface, list(rungs)) for surface, rungs in pairs]
+    out = _rs_call("predict", lambda: dict(queries=[query(*pair) for pair in pairs]), {"predicted"}, data)
+    if out is None:
+        return None
+    rows = _rs_reply(out, "predicted", len(pairs), lambda i, row: _rs_is_floats(len(pairs[i][1]))(i, row))
+    return [dict(zip(rungs, row)) for (_, rungs), row in zip(pairs, rows)]
 
 
 def uniform_column_schedule(
@@ -542,6 +755,7 @@ def densify_rate_surface(
     importance; it receives ``(columns, body_rate_q256)`` and must return a
     schedule the wire accepts.
     """
+    engine = _rs_read()  # once per call; a broken PQ_RATE_SURFACE_RS fails here, before any input is judged
 
     dims = tuple(shape)
     if len(dims) != 2:
@@ -559,7 +773,9 @@ def densify_rate_surface(
     from .tessera_allocator import build_tessera_allocator_candidate
 
     built: list[TesseraAllocatorCandidate] = []
-    for rate in sorted(set(requested)):
+    rungs = sorted(set(requested))
+    priced = engine is not None and _rs_predict([(surface, rungs)], engine)
+    for rate in rungs:
         structure = (allowability_scope or {}).get("kernel_kind")
         wire = tessera_served_wire_recipe(surface.family, rate, structure=structure,
                                          refuse_unattested=False)
@@ -602,7 +818,8 @@ def densify_rate_surface(
                 schedule=schedule,
                 alphabets=alphabet_payload,
                 recipe=wire,
-                predicted_dloss=(surface.predict(rate) if canonical is None else canonical["predicted_dloss"]),
+                predicted_dloss=((priced[0][rate] if priced else surface.predict(rate)) if canonical is None
+                                 else canonical["predicted_dloss"]),
                 predicted_dloss_stderr=surface.predict_stderr(rate),
                 quality_provenance=canonical,
                 target_profile=target_profile,
@@ -713,9 +930,12 @@ def leave_one_anchor_out(
     }
 
 
+_UNSET = object()
+
+
 def _greedy_allocate(score: Mapping[str, Mapping[int, float]],
                      unit_bytes: Mapping[str, Mapping[int, int]],
-                     byte_budget: int) -> dict[str, int]:
+                     byte_budget: int, *, _engine=_UNSET) -> dict[str, int]:
     """Greedy marginal allocation: the rule the lambda path uses.
 
     Factored out of :func:`allocation_regret` so the stack regret gate runs
@@ -723,6 +943,27 @@ def _greedy_allocate(score: Mapping[str, Mapping[int, float]],
     only for separable convex per-unit curves; the regret comparison stays
     valid because both arms run this same rule.
     """
+    # A caller that already read and verified the engine passes its bytes (or None) so the file is read once per call.
+    engine = _rs_read() if _engine is _UNSET else _engine
+    if engine is not None:
+        names = sorted(score)
+
+        def unit(name):
+            rungs = sorted(score[name])
+            return dict(rates=rungs, score=_rs_floats(score[name][r] for r in rungs),
+                        bytes=[unit_bytes[name][r] for r in rungs])
+
+        out = _rs_call("greedy", lambda: dict(budget=byte_budget, units=[unit(name) for name in names]), {"chosen"}, engine)
+        if out is not None:
+            chosen = _rs_reply(out, "chosen", len(names), _rs_is_index([len(score[name]) for name in names]))
+            assignment = {name: sorted(score[name])[i] for name, i in zip(names, chosen)}
+            if sum(unit_bytes[name][rung] for name, rung in assignment.items()) > byte_budget:
+                raise RuntimeError("pq-rate-surface-rs chose an assignment over the byte budget")
+            return assignment
+    return _greedy_allocate_reference(score, unit_bytes, byte_budget)
+
+
+def _greedy_allocate_reference(score, unit_bytes, byte_budget):
     chosen: dict[str, int] = {}
     for unit_name in sorted(score):
         rates = sorted(score[unit_name])
@@ -787,19 +1028,22 @@ def allocation_regret(
     valid because BOTH arms run the identical allocator, so the comparison
     isolates the interpolation; it is not a claim of optimal allocation.
     """
+    engine = _rs_read()  # once per call; a broken PQ_RATE_SURFACE_RS fails here, before any input is judged
 
     if type(byte_budget) is not int or byte_budget <= 0:
         raise TesseraFormatError("byte_budget must be a positive integer")
 
+    names = list(surfaces)
+    priced = engine is not None and _rs_predict([(surfaces[n], truth[n]) for n in names], engine)
     predicted_score = {
-        unit_name: {
+        unit_name: priced[i] if priced else {
             rate: surfaces[unit_name].predict(rate)
             for rate in truth[unit_name]
         }
-        for unit_name in surfaces
+        for i, unit_name in enumerate(names)
     }
-    on_interpolated = _greedy_allocate(predicted_score, unit_bytes, byte_budget)
-    on_truth = _greedy_allocate(truth, unit_bytes, byte_budget)
+    on_interpolated = _greedy_allocate(predicted_score, unit_bytes, byte_budget, _engine=engine)
+    on_truth = _greedy_allocate(truth, unit_bytes, byte_budget, _engine=engine)
     loss_interpolated = sum(
         truth[unit_name][rate] for unit_name, rate in on_interpolated.items()
     )
@@ -1325,6 +1569,7 @@ def stack_transfer_regret_gate(
     nothing here encodes, allocates, or serves.  No KL or served-quality claim
     rides on it.
     """
+    engine = _rs_read()  # once per call; a broken PQ_RATE_SURFACE_RS fails here, before any input is judged
     samples = _stack_rate_samples(records)
     if len(samples) < 2:
         raise TesseraFormatError(
@@ -1342,41 +1587,35 @@ def stack_transfer_regret_gate(
                 f"{name}: no byte cost for rung(s) {missing}; regret at a byte "
                 "budget is meaningless without the bytes")
 
-    base_predicted, truths = _transfer_score_draws(samples, draws, seed)
-    draw_scores = list(truths)
+    fitted = _rs_transfer_gate(samples, unit_bytes, draws, seed, reference, targets, byte_budget, factors, menus, engine)
+    if fitted is None:
+        base_predicted, truths = _transfer_score_draws(samples, draws, seed)
+        draw_scores = list(truths)
 
-    def regrets_at(budget: int) -> list[float]:
-        values = []
-        for truth in draw_scores:
-            on_predicted = _greedy_allocate(base_predicted, unit_bytes, budget)
-            on_truth = _greedy_allocate(truth, unit_bytes, budget)
-            loss_predicted = math.fsum(
-                truth[unit][rate] for unit, rate in on_predicted.items())
-            loss_truth = math.fsum(
-                truth[unit][rate] for unit, rate in on_truth.items())
-            values.append((loss_predicted / loss_truth - 1.0) * 100.0)
-        return sorted(values)
+        def regrets_at(budget: int) -> list[float]:
+            values = []
+            for truth in draw_scores:
+                on_predicted = _greedy_allocate(base_predicted, unit_bytes, budget, _engine=engine)
+                on_truth = _greedy_allocate(truth, unit_bytes, budget, _engine=engine)
+                loss_predicted = math.fsum(
+                    truth[unit][rate] for unit, rate in on_predicted.items())
+                loss_truth = math.fsum(
+                    truth[unit][rate] for unit, rate in on_truth.items())
+                values.append((loss_predicted / loss_truth - 1.0) * 100.0)
+            return sorted(values)
 
-    ordered = regrets_at(byte_budget)
-    cheapest = sum(min(unit_bytes[name][rate] for rate in menus[name])
-                   for name in samples)
-    sensitivity = {}
-    for factor in factors:
-        budgeted = max(1, int(byte_budget * factor))
-        if budgeted < cheapest:
-            sensitivity[str(factor)] = {
-                "byte_budget": budgeted,
-                "feasible": False,
-            }
-            continue
-        curve = regrets_at(budgeted)
-        sensitivity[str(factor)] = {
-            "byte_budget": budgeted,
-            "feasible": True,
-            "p50_regret_pct": _percentile(curve, 50.0),
-            "p90_regret_pct": _percentile(curve, 90.0),
-            "max_regret_pct": curve[-1],
-        }
+        ordered = regrets_at(byte_budget)
+        cheapest = sum(min(unit_bytes[name][rate] for rate in menus[name])
+                       for name in samples)
+        sensitivity = {}
+        for factor in factors:
+            budgeted = max(1, int(byte_budget * factor))
+            sensitivity[str(factor)] = (_regret_point(budgeted, regrets_at(budgeted)) if budgeted >= cheapest
+                                        else {"byte_budget": budgeted, "feasible": False})
+        assign = lambda: _greedy_allocate(base_predicted, unit_bytes, byte_budget, _engine=engine)
+    else:
+        ordered, sensitivity, assignment = fitted
+        assign = lambda: assignment
     p90 = _percentile(ordered, 90.0)
     return {
         "schema": "prismaquant.stack_transfer_regret_gate.v1",
@@ -1393,9 +1632,124 @@ def stack_transfer_regret_gate(
         "p90_regret_pct": p90,
         "max_regret_pct_observed": ordered[-1],
         "passes": bool(p90 <= max_regret_pct),
-        "predicted_assignment": _greedy_allocate(base_predicted, unit_bytes, byte_budget),
+        "predicted_assignment": assign(),
         "sensitivity": sensitivity,
     }
+
+
+def _regret_point(budget: int, curve: list[float]) -> dict:
+    return {
+        "byte_budget": budget,
+        "feasible": True,
+        "p50_regret_pct": _percentile(curve, 50.0),
+        "p90_regret_pct": _percentile(curve, 90.0),
+        "max_regret_pct": curve[-1],
+    }
+
+
+def _rs_payload(samples, targets, draws, seed, exact=False):
+    """Stacks and resamples that every Rust transfer call takes, in sorted-name order.
+
+    Raises TypeError (the reference decides) for a sample the Rust core would not treat as the reference
+    does: a subclass may override ``reference_total``/``weight``, and stacks that disagree on projections,
+    currency or target rungs make the reference predict rungs outside the shared menu. ``exact`` also demands
+    plain ``int``/``float`` reference values: the production gate multiplies them without ``float()``, so a numeric
+    string passes construction and fails there with a TypeError that only the reference may raise.
+    """
+    import random
+
+    names = sorted(samples)
+    first = samples[names[0]]
+    if any(type(s) is not StackRateSample or s.projections != first.projections or s.currency != first.currency
+           or s.target_q256 != tuple(targets) or type(s.reference_q256) is not int for s in samples.values()):
+        raise TypeError("not a uniform population of plain StackRateSample records")
+    rng = random.Random(seed)
+    # choices() over positions consumes the same stream as choices() over the experts themselves.
+    resamples = [[rng.choices(range(n), k=n) for n in (len(samples[name].sampled_experts) for name in names)]
+                 for _ in range(draws)]
+    if exact and any(type(v) not in (int, float) for s in samples.values() for row in s.reference_mse.values()
+                     for v in row.values()):
+        raise TypeError("reference values must be plain numbers")
+    stacks = []
+    for name in names:
+        s = samples[name]
+        place = {expert: index for index, expert in enumerate(s.experts)}
+        stacks.append(dict(
+            reference=[_rs_floats(float(s.reference_mse[e][p]) for p in s.projections) for e in s.experts],
+            weights=_rs_floats(s.weight(e) for e in s.experts),
+            sampled=[place[e] for e in s.sampled_experts],
+            rows=[[_rs_floats(float(s.sampled_mse[r][e][p]) for p in s.projections) for e in s.sampled_experts]
+                  for r in targets]))
+    return names, stacks, resamples
+
+
+def _rs_transfer(samples, unit_bytes, draws, seed, reference, targets, budgets, data):
+    """Fit, resample and score the transfer gate in Rust: (sorted regret curve per budget, assignment)."""
+    menu = sorted((reference, *targets))
+
+    def build():
+        names, stacks, resamples = _rs_payload(samples, targets, draws, seed)
+        for name, stack in zip(names, stacks):
+            stack["bytes"] = [unit_bytes[name][r] for r in menu]
+        return dict(reference_q256=reference, targets=list(targets), menu=menu, budgets=budgets,
+                    stacks=stacks, draws=resamples)
+
+    out = _rs_call("transfer_regret", build, {"regrets", "predicted_assignment"}, data)
+    if out is None:
+        return None
+    names = sorted(samples)
+    curves = _rs_reply(out, "regrets", len(budgets), _rs_is_floats(draws))
+    chosen = _rs_reply(out, "predicted_assignment", len(names), _rs_is_index([len(menu)] * len(names)))
+    assignment = {name: menu[i] for name, i in zip(names, chosen)}
+    if sum(unit_bytes[name][rung] for name, rung in assignment.items()) > budgets[0]:
+        raise RuntimeError("pq-rate-surface-rs chose an assignment over the byte budget")
+    return [sorted(curve) for curve in curves], assignment
+
+
+def _rs_transfer_gate(samples, unit_bytes, draws, seed, reference, targets, byte_budget, factors, menus, data):
+    """``stack_transfer_regret_gate`` curves and assignment from Rust, or None to run the reference."""
+    if data is None:
+        return None
+    try:
+        cheapest = sum(min(unit_bytes[name][rate] for rate in menus[name]) for name in samples)
+        scaled = [(str(factor), max(1, int(byte_budget * factor))) for factor in factors]
+    except (TypeError, ValueError, OverflowError):
+        return None  # the reference raises, and in its own order: the primary budget is checked first
+    out = _rs_transfer(samples, unit_bytes, draws, seed, reference, targets,
+                       [byte_budget, *(b for _, b in scaled if b >= cheapest)], data)
+    if out is None:
+        return None
+    (ordered, *curves), assignment = out
+    curves = iter(curves)
+    return ordered, {label: (_regret_point(budgeted, next(curves)) if budgeted >= cheapest
+                             else {"byte_budget": budgeted, "feasible": False})
+                     for label, budgeted in scaled}, assignment
+
+
+def _rs_scores(samples, draws, seed, population, changed, reference, targets, data):
+    """Per-unit, per-format score tables for the base evidence and each draw, as ``score_table`` builds them."""
+    def build():
+        names, stacks, resamples = _rs_payload(samples, targets, draws, seed, exact=True)
+        stack_at = {name: i for i, name in enumerate(names)}
+        expert_at = {name: {e: i for i, e in enumerate(s.experts)} for name, s in samples.items()}
+        column_at = {name: {p: i for i, p in enumerate(s.projections)} for name, s in samples.items()}
+        wanted = list(targets)
+        units = [dict(rungs=[None if rate == reference else wanted.index(rate) for rate in menu.values()],
+                      cells=[(stack_at[stack], expert_at[stack][expert], column_at[stack][projection])
+                             for stack, expert, projection in population[unit]])
+                 for unit, menu in changed.items()]
+        return dict(target_count=len(targets), stacks=stacks, draws=resamples, units=units)
+
+    out = _rs_call("transfer_scores", build, {"base", "draws"}, data)
+    if out is None:
+        return None
+    widths = [len(menu) for menu in changed.values()]
+    table_ok = lambda _, table: (isinstance(table, list) and len(table) == len(widths)
+                                 and all(_rs_is_floats(w)(0, row) for w, row in zip(widths, table)))
+    base, = _rs_reply(dict(base=[out.get("base")]), "base", 1, table_ok)
+    tables = _rs_reply(out, "draws", draws, table_ok)
+    named = lambda table: {unit: dict(zip(menu, row)) for (unit, menu), row in zip(changed.items(), table)}
+    return named(base), [named(t) for t in tables]
 
 
 def _validate_transfer_gate(byte_budget, draws, max_regret_pct, budget_sensitivity):
@@ -1464,6 +1818,7 @@ def production_stack_transfer_regret_gate(
     declared costs. Supply a ProductionScalarProblem for the common byte
     scope and legal menus. Global fallback can save less than selective fallback.
     """
+    engine = _rs_read()  # once per call; a broken PQ_RATE_SURFACE_RS fails here, before any input is judged
     from .digests import canonical_json_sha256
 
     factors = _validate_transfer_gate(byte_budget, draws, max_regret_pct, budget_sensitivity)
@@ -1503,13 +1858,16 @@ def production_stack_transfer_regret_gate(
         reference, targets = _shared_transfer_rates(samples)
         if any(rate not in (reference, *targets) for menu in changed.values() for rate in menu.values()):
             return result
-        base, truths = _transfer_score_draws(samples, draws, seed, per_projection=True)
+        tables = _rs_scores(samples, draws, seed, population, changed, reference, targets, engine) if engine is not None else None
+        base, truths = tables or _transfer_score_draws(samples, draws, seed, per_projection=True)
     except TesseraFormatError as exc:
         return dict(result, evidence_reason=str(exc))
 
     result.update(reference_q256=reference, target_q256=targets)
 
     def score_table(evidence):
+        if tables:
+            return evidence  # Rust summed the cells already
         return {n: {fmt: math.fsum(
                     samples[stack].weight(expert) * evidence[stack][rate][expert][projection]
                     for stack, expert, projection in population[n])

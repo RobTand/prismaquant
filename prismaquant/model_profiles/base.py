@@ -256,9 +256,10 @@ class ModelProfile(ABC):
         self._vllm_cls = vllm_class_for_architecture(arch)
         self._vllm_cls_loaded = True
 
-    def campaign_dense_unit_names(self, model, *, allow_pinned=None) -> list[str]:
-        """Return actual parameter owners for the existing dense input hooks."""
-        return [name for name, module in model.named_modules() if isinstance(module, nn.Linear)]
+    def campaign_dense_owner_names(self, model) -> list[str]:
+        """Return dense parameter owners, including profile pins."""
+        return [name for name, module in model.named_modules()
+                if self.is_dense_parameter_owner(name, module)]
 
     def is_dense_parameter_owner(self, name, module) -> bool:
         """Identify a source owner that exposes the existing dense weight contract."""

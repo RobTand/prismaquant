@@ -869,10 +869,20 @@ class ExposedWaitLedger:
     nothing from PrismaQuant and costs one lock and one dict per blocked event.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, clock=time.time) -> None:
         self._lock = threading.Lock()
         self._intervals: list[dict] = []
         self._takes: list[dict] = []
+        self._clock = clock
+
+    @contextmanager
+    def measure(self, kind: str):
+        """Record a synchronous delivery or publication on the caller's path."""
+        started = self._clock()
+        try:
+            yield
+        finally:
+            self.add(kind, started, self._clock())
 
     def add(self, kind: str, start_unix: float, end_unix: float) -> None:
         row = {"kind": str(kind), "start_unix": float(start_unix),

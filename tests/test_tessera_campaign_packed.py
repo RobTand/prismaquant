@@ -427,12 +427,13 @@ def _bridge_main_fixture(monkeypatch, tmp_path, *, perturb=None):
                         lambda _weights, targets, **_kwargs: {name: list(menu) for name in targets})
     encoded = []
 
-    def measure_without_route_admission(*, qname, weight, format_name, wire_dir, **_kwargs):
+    def measure_without_route_admission(*, qname, weight, format_name, wire_dir,
+                                        unit_id=None, **_kwargs):
         # The producer's real encode and real bytes (so the cached-unit receipt
         # is a receipt for a Tessera artifact); only the served-route scoring
         # of ``measure_cell`` is left out, for the reason in the docstring.
         render, blob = tessera_render.encode_tessera_unit(
-            weight, format_name, hessian_required=False)
+            weight, format_name, hessian_required=False, unit_id=unit_id)
         path = campaign_wire.wire_path(wire_dir, qname, format_name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(blob)
@@ -519,6 +520,52 @@ def test_main_prices_the_producer_projected_expert_population(monkeypatch, tmp_p
         wire = tmp_path / "cache" / "wire" / record["file"]
         assert wire.is_file() and wire.stat().st_size == record["blob_bytes"]
     assert dense not in wires
+
+
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_projected_campaign_wires_name_the_logical_tensor(monkeypatch, tmp_path, batch_size):
+    from tessera.cached_unit import verify_cached_unit
+    from tessera.container import parse
+    from tessera.fused import pack_fused
+    from prismaquant.tessera_expert_projection import EXPERT_WIRES_KEY
+    from prismaquant.tessera_footprint import tessera_tensor_payload_breakdown
+
+    measure_cell = cell_measurement.measure_cell
+    campaign, argv, _, _ = _bridge_main_fixture(monkeypatch, tmp_path)
+    monkeypatch.setattr(cell_measurement, "measure_cell", measure_cell)
+    encode_batch = tessera_render.encode_tessera_units
+    batch_widths = []
+
+    def observe_batch(weights, *args, **kwargs):
+        batch_widths.append(len(weights))
+        return encode_batch(weights, *args, **kwargs)
+
+    monkeypatch.setattr(tessera_render, "encode_tessera_units", observe_batch)
+    assert campaign.main([*argv, "--anchor-batch-size", str(batch_size)]) == 0
+    assert bool(batch_widths) == (batch_size > 1)
+    payload = pickle.loads((tmp_path / "cost.pkl").read_bytes())
+    records = payload[EXPERT_WIRES_KEY]
+    names = (f"{STACK}.0.w1", f"{STACK}.0.w3")
+    blobs = []
+    for name in names:
+        record = records[name][RUNG]
+        blob = (tmp_path / "cache" / "wire" / record["file"]).read_bytes()
+        identity = record["identity"]
+        projection = identity["projection"]
+        unit_id = parse(blob).manifest.branch.unit_id
+        assert unit_id == projection["tensor"] == name + ".weight"
+        role = name.rsplit(".", 1)[-1]
+        assert (projection["rows"], projection["cols"]) == (INTER, HIDDEN)
+        price = tessera_tensor_payload_breakdown(
+            (INTER, HIDDEN), family="TESSERA_E4M3_K1", body_rate_q256=1024,
+            structure="routed_moe", unit_id=unit_id, member_name=role)
+        packed = pack_fused([(role, INTER, blob)])
+        assert 0 <= price["total_bytes"] - len(packed) <= price["ratio_slack_bytes"]
+        assert verify_cached_unit(blob, record, identity).manifest.branch.unit_id == unit_id
+        blobs.append(blob)
+    first = records[names[0]][RUNG]
+    with pytest.raises(ValueError, match="blob size/sha256 mismatch"):
+        verify_cached_unit(blobs[1], first, first["identity"])
 
 
 def test_main_refuses_a_live_view_that_disagrees_with_the_producer_source(monkeypatch, tmp_path):

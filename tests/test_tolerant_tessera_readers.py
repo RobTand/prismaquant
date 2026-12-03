@@ -116,6 +116,24 @@ def test_an_activation_table_with_added_members_reads_to_the_same_values():
     assert _aq(_add_members(_v34())) == _aq(_v34())
 
 
+def test_v3_generation_applies_must_understand_to_additive_metadata():
+    fixture = V34.with_name("tessera_runtime_contract_v72.json")
+    payload = json.loads(fixture.read_bytes())
+    expected = _aq(payload)
+    generated = _entries(payload)[1]["generated"]
+    generated.update(cuda="13.0", must_understand=["compute_capability"])
+    assert _aq(payload) == expected
+
+    generated[MU] = ["cuda"]
+    with pytest.raises(trc.TesseraContractError, match=r"generated.*cuda.*must-understand"):
+        _aq(payload)
+
+    del generated[MU]
+    del generated["compute_capability"]
+    with pytest.raises(trc.TesseraContractError, match="compute_capability"):
+        _aq(payload)
+
+
 def test_an_activation_table_missing_a_consumed_member_is_refused():
     payload = _v34()
     _entries(payload)[0]["generated"].pop("driver")
@@ -406,6 +424,8 @@ def test_all_six_readers_admit_fields_through_the_one_helper(monkeypatch, tmp_pa
 
     monkeypatch.setattr(record_fields, "admit_fields", spy)
     _parse(_installed_contract())
+    for name in ("PQ_RESOURCE_REPORT_RS", "PQ_RESOURCE_REPORT_RS_SHA256"):  # the spy watches the Python reader
+        monkeypatch.delenv(name, raising=False)
     consume(tmp_path, _v2())
     _context(emitted)
     # The two native panel readers (#1565): the dense preflight through a

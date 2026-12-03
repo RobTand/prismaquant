@@ -175,8 +175,10 @@ Do not create a bookkeeping issue just to deliver a slice.
     unfixed. Only the mixed commit is forbidden.
 
     **File instead when the fix is not yours to make:**
-    - it needs a decision only Rob prices -- a default moves, an artifact's bytes
-      move, a format menu or serving lane changes, a ship gate is involved;
+    - it needs a decision only Rob prices -- a default moves (outside a lead's
+      Principle 15 standing discretion for receipt-verified, strictly-better
+      knobs), an artifact's bytes move, a format menu or serving lane changes,
+      a ship gate is involved;
     - it needs a measurement you are not set up to take -- a served A/B, a
       second model, the other box;
     - it lives in another agent's live branch (read theirs, never edit theirs);
@@ -247,6 +249,15 @@ Do not create a bookkeeping issue just to deliver a slice.
     (The former second exception, that a delegated worker neither fixes nor
     files, is withdrawn: it described a constraint workers do not have.)
 
+15. **Standing discretion on strictly-better knobs; strip old cruft immediately (Rob, 2026-12-02 16:55 UTC).**
+    Leads have Rob's standing discretion to approve and promote knobs that are
+    **strictly better** (receipt-verified with zero regression) directly to
+    default-ON; escalate only genuine multi-objective trade-offs. Alongside
+    this authority, **strip old cruft as soon as new uplifts are enabled, and
+    do not pollute the codebase with feature flags**: delete superseded opt-in
+    flags, dead compatibility shims, and replaced scoring paths once the
+    strictly-better uplift lands rather than retaining toggleable legacy code.
+
 ## Code design principles — Rob, 2026-09-30
 
 When two principles collide, pick the one that cuts future cost in THIS codebase.
@@ -305,10 +316,7 @@ When writing tests:
 - Fix the cause of a failing test. Never retry, quarantine, skip (including
   isolation skips), enlarge tolerances, or weaken a failing assertion to obtain
   a pass. Retries and isolation skips fix neither an ambient-total oracle nor
-  an ownership-publication race. The one exception is the merge gate's
-  quarantine list (`docs/ci_gate.md`): a test that already fails or flakes on
-  `main` may be listed there only with an open issue that owns its fix, so the
-  queue keeps moving while the cause is fixed.
+  an ownership-publication race.
 - Require substantive independent review of the guidance and existing positive
   regression coverage. Mechanical checks and passing commands alone cannot
   establish their quality.
@@ -344,7 +352,7 @@ Before finishing:
    `--tail-eta auto`, record `eta=0` (`reason: absent`) when single-seed
    receipts lack repeat-tail series (explicit numeric `--tail-eta` keeps its
    supplied value).
-4. **Explicit `PASSTHROUGH` for eligible plan entries and hybrid schedules (`#5576`, `#5592`).**
+4. **Explicit `PASSTHROUGH` for eligible plan entries and hybrid schedules (`#5576`, `#5592`, `#5594`).**
    For eligible exporter plan entries that the model profile pins to BF16
    (such as LFM2.5 checkpoint tensors `model.layers.<N>.conv.in_proj.weight`
    and `model.layers.<N>.conv.out_proj.weight` — not vLLM's `short_conv`
@@ -353,7 +361,9 @@ Before finishing:
    and `--cached-units` refuses vLLM's sliced `short_conv.in_proj`). Per-block
    `candidate_formats` menus for hybrid dense+MoE schedules and `fixed_owners`
    propagation from `fixed_wire_manifest` into `PhysicalSchedule` / `bind_fixed`
-   are required for `#5592` and tracked on that branch.
+   landed in `#5594`; `#5592` validated per-block menus and `ModelTopology`
+   `fixed_resident` accounting end-to-end on `LFM2.5-8B-A1B` (`fixed_wire = 0`,
+   without exercising `fixed_wire_manifest` -> `fixed_owners` propagation).
 5. **Pinned `runtime_contract.json` vs live MoE telemetry.**
    Verify cell agreement via `tessera.serving.census.cell_launch_agreement` and
    state the active matching mode: when `kernel_build` is supplied, the runtime
@@ -373,3 +383,13 @@ Before finishing:
    proposal. Check `dominance_checks` before attributing recoveries to 4D CDQ
    skyline pruning, and always state both solver cap mode (e.g., CUDA-graph
    M512 cap) and live serving execution mode (e.g., eager stock vLLM).
+7. **Stream-primed isolated CUDA timing in eager commingling probes (`#5592`).**
+   In eager-mode commingling probes, starting an isolated CUDA event pair on a
+   drained (synchronized) stream folds host-launch latency into `pos == 0`
+   draws and explodes A/A equivalence bands (`3,061/3,200 = 95.66%` spike rate
+   across the 16 unprimed fit arms before priming). Prime the CUDA stream with
+   a calibrated spin before recording `start`, stamp `isolated_stream_prime_cycles`
+   into every census and trial (recorded as `census_isolated_stream_prime_cycles`
+   and `trial_isolated_stream_prime_cycles` in `protocol.json`), and enforce
+   uniformity across all assembled arms (`f63Lo5uugWK` vs `f62YbVKvV1h`:
+   `238 -> 0` `> +100 µs` spikes; `M512` band `338.75 -> 37.38 µs`, `9.06×`).

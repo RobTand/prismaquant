@@ -9,6 +9,7 @@ import io
 import mmap
 import os
 from pathlib import Path
+import shutil
 import weakref
 
 from .digests import bytes_sha256hex
@@ -63,6 +64,16 @@ def _memfd_call():
         call.restype = ctypes.c_int
         _LIBC_MEMFD_CREATE = call
     return _LIBC_MEMFD_CREATE
+
+
+def _create_memfd(name: str, flags: int) -> int:
+    """One sealing-capable memfd this process owns, as the value of the call that makes it.
+
+    No line runs between creating the descriptor and returning it, so a caller
+    can own it first (:func:`open_owned`). The libc fallback returns -1 with
+    ``errno`` set instead of raising; callers check ``< 0`` once they own it.
+    """
+    return _memfd_call()(os.fsencode(name), flags)
 
 
 def open_owned(stack: ExitStack, opener, *args, **kwargs) -> int:
@@ -177,6 +188,22 @@ def _require_kernel_seals(fd):
         raise RuntimeError("original material lacks required kernel seals")
 
 
+@contextmanager
+def sealed_executable(name, source):
+    """Yield a sealed Linux executable descriptor, positioned for identity verification."""
+    flags = _MFD_CLOEXEC | _MFD_ALLOW_SEALING | getattr(os, "MFD_EXEC", 0)
+    fd = _create_memfd(name, flags)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), f"memfd_create({name!r}) failed")
+    with os.fdopen(fd, "w+b") as program:
+        shutil.copyfileobj(source, program)
+        program.flush()
+        fcntl.fcntl(program.fileno(), _F_ADD_SEALS, _SEALS)
+        _require_kernel_seals(program.fileno())
+        program.seek(0)
+        yield program
+
+
 class SealedBuffer:
     """One file's bytes in a memfd this process owns, sealed once hashed.
 
@@ -213,7 +240,7 @@ class SealedBuffer:
         # its handler, so an interrupt there would skip the close.
         stack = ExitStack()
         try:
-            fd = open_owned(owner or stack, _memfd_call(), b"pq-io", _MFD_CLOEXEC | _MFD_ALLOW_SEALING)
+            fd = open_owned(owner or stack, _create_memfd, "pq-io", _MFD_CLOEXEC | _MFD_ALLOW_SEALING)
             if fd < 0:  # the libc call's failure; os.memfd_create raises instead
                 raise OSError(ctypes.get_errno(), "memfd_create('pq-io') failed")
             os.ftruncate(fd, self.size)
@@ -364,8 +391,10 @@ def open_nofollow_directory(filename, *, create=False, identity=None):
                 except FileExistsError:
                     pass
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            os.close(directory)
-            directory = child
+            # Own the child before closing its parent: a failed close then
+            # releases the child once and never closes the parent twice.
+            parent, directory = directory, child
+            os.close(parent)
         if identity is not None:
             current = os.fstat(directory)
             if (current.st_dev, current.st_ino) != tuple(identity):

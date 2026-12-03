@@ -102,12 +102,12 @@ def _batched(monkeypatch, seen):
     monkeypatch.setattr(cell_measurement, "compatible_batches",
                         lambda pending, **_kwargs: [list(pending)])
 
-    def encode(weights, format_name, *, recipe, activation_kwargs, hessian_required):
+    def encode(weights, format_name, *, recipe, activation_kwargs, hessian_required, unit_ids):
         seen.append(len(weights))
         return [tessera_render.encode_tessera_unit(
             weight, format_name, recipe=recipe, activation_kwargs=kwargs,
-            hessian_required=hessian_required)
-            for weight, kwargs in zip(weights, activation_kwargs)]
+            hessian_required=hessian_required, unit_id=unit_id)
+            for weight, kwargs, unit_id in zip(weights, activation_kwargs, unit_ids)]
 
     monkeypatch.setattr(tessera_render, "encode_tessera_units", encode)
 
