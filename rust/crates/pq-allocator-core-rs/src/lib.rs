@@ -89,19 +89,21 @@ pub fn dp(units: &[Unit], n_bins: usize, traps: u32) -> Result<Option<Vec<i64>>,
             let db = bin(db, n_bins)?;
             let targets = next.get_mut(db..).ok_or(Refusal::Args)?;
             let picks = row.get_mut(db..).ok_or(Refusal::Args)?;
-            let mut events = 0;
+            // The hot loop only notes a non-finite sum; the events are classified after it.
+            let mut nonfinite = false;
             for ((slot, pick), &prior) in targets.iter_mut().zip(picks.iter_mut()).zip(dp.iter()) {
                 let value = prior + dg;
-                if !value.is_finite() {
-                    events |= event(prior, dg, value);
-                }
+                nonfinite |= !value.is_finite();
                 if value > *slot {
                     *slot = value;
                     *pick = k;
                 }
             }
-            if events & traps != 0 {
-                return Err(Refusal::Decline);
+            if nonfinite && traps != 0 {
+                let span = dp.get(..n_bins - db).ok_or(Refusal::Args)?;
+                if span.iter().fold(0, |acc, &prior| acc | event(prior, dg, prior + dg)) & traps != 0 {
+                    return Err(Refusal::Decline);
+                }
             }
         }
         std::mem::swap(&mut dp, &mut next);
