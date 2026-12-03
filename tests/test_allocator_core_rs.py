@@ -17,7 +17,7 @@ import pytest
 
 from prismaquant import allocator_core_rs as rs
 from prismaquant.allocator import _kneedle_convex_decreasing
-from prismaquant.allocator_solver import Candidate, prune_dominated, solve_allocation
+from prismaquant.allocator_solver import Candidate, _dp_options, prune_dominated, solve_allocation
 
 CONFIGURED = bool(os.environ.get(rs.LIB_ENV))
 GOOD_PIN = "0" * 64
@@ -164,6 +164,20 @@ def _same(a, b):
     return a == b or repr(a) == repr(b)
 
 
+def _dp_in_domain(stats, candidates, target, precision):
+    """True when the reference reaches the DP and every in-range gain is a float."""
+    try:
+        total = sum(s["n_params"] for s in stats.values())
+        baselines = {n: min(cs, key=lambda c: c.bits_per_param) for n, cs in candidates.items()}
+        floor = sum(baselines[n].bits_per_param * stats[n]["n_params"] for n in candidates) / total
+        n_bins = int(round((target - floor) / precision)) + 2
+        gains = [g for n, cs in candidates.items() for _, g, _ in
+                 _dp_options(baselines[n], cs, stats[n]["n_params"] / total, n_bins, precision)]
+    except Exception:  # noqa: BLE001 - the reference raises before the DP
+        return False
+    return target >= floor - 1e-6 and all(isinstance(g, float) for g in gains)
+
+
 def test_engine_parity_differential(monkeypatch):
     rng = random.Random(5660)
     answered = {k: 0 for k in rs.calls}
@@ -184,11 +198,8 @@ def test_engine_parity_differential(monkeypatch):
                 _outcome(_kneedle_convex_decreasing, x, y), _outcome(prune_dominated, rows)]
         monkeypatch.delenv(rs.ENGINE_ENV)
         assert all(map(_same, got, want)), (stats, candidates, target, precision, x, y)
-        floats = all(isinstance(v, float) for v in losses)
-        total = sum(s["n_params"] for s in stats.values())
-        floor = sum(min(c.bits_per_param for c in cs) * stats[n]["n_params"] for n, cs in candidates.items()) / total
-        in_domain["dp"] += floats and target >= floor - 1e-6
+        in_domain["dp"] += _dp_in_domain(stats, candidates, target, precision)
         in_domain["kneedle"] += 1
-        in_domain["prune"] += floats and not any(math.isnan(v) for v in losses)
+        in_domain["prune"] += all(isinstance(v, float) and not math.isnan(v) for v in losses)
     print("allocator-core-rs differential", {"answered": answered, "in_domain": in_domain})
     assert answered == (in_domain if CONFIGURED else {k: 0 for k in rs.calls})

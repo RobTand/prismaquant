@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn picks_the_best_gain_inside_the_budget() {
         let a = unit(&[0, 2, 4], &[0.0, 5.0, 6.0], &[0, 1, 2]);
-        let b = unit(&[0, 2, 4], &[0.0, 4.0, 9.0], &[0, 1, 2]);
+        let b = unit(&[0, 2, 4], &[0.0, 4.0, 10.0], &[0, 1, 2]);
         assert_eq!(dp(&[a, b], 5).unwrap(), Some(vec![0, 2]));
     }
 
