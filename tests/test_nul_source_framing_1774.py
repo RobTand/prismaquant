@@ -7,7 +7,7 @@ import tarfile
 
 import pytest
 
-from prismaquant import digests
+from prismaquant import digests, runtime_price_primitives
 from prismaquant import runtime_provenance as provenance
 from prismaquant import tessera_reader as reader
 
@@ -164,7 +164,7 @@ def test_source_tree_routes(payload, tmp_path, monkeypatch):
 def test_artifact_reader_routes(payload, matches, tmp_path, monkeypatch):
     path = tmp_path / "artifact.bin"
     path.write_bytes(payload)
-    calls = _bytes_spy(monkeypatch, provenance)
+    calls = _bytes_spy(monkeypatch, runtime_price_primitives)
     expected = hashlib.sha256(payload).hexdigest() if matches else "0" * 64
     binding = {"path": path.name, "sha256": expected}
     if matches:
