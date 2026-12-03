@@ -20,10 +20,10 @@ from .digests import DIRECT_ASCII_INDENT1_STRICT, bytes_sha256hex
 from .schemas import strict_json_loads
 from .staged_manifest import read_document, open_regular, open_directory, unlink_owned
 from .file_identity import file_stat_signature
+from .stage_a_checkpoint_files import BandRefused, read_sealed_checkpoint, retirement_record_path
 from .stage_a_produced_output import read_produced_selection, MAX_ENTRIES, MAX_GROUPS
 
 RETIREMENT_SCHEMA = 'prismaquant.stage_a.retirement.v2'
-RETIREMENT_NAME = 'stage-a-retired.json'
 BINDING_MAX_BYTES = 64 << 20
 MAX_BINDING_DOCUMENTS = 65536
 MAX_BINDING_ROOTS = 64
@@ -33,16 +33,6 @@ _SHA256_LEN = 64
 
 class RetirementRefused(RuntimeError):
     pass
-
-
-def retirement_record_path(space):
-    return Path(space) / RETIREMENT_NAME
-
-
-def refuse_retired_space(space, error=RuntimeError, *, what):
-    path = retirement_record_path(space)
-    if os.path.lexists(path):
-        raise error(f'{path} retires this Stage A run: {what}')
 
 
 def decode_retirement_document(raw):
@@ -125,7 +115,6 @@ def _successor(path, sha256, *, space: Path, session: dict) -> dict:
 
 def _checkpoint_planes(space: Path, session: dict) -> tuple[list[str], dict]:
     """``(referenced entry paths, {boundary: checkpoint.json sha256})``."""
-    from .joint_adjoint_band import BandRefused, read_sealed_checkpoint
     from .joint_adjoint_checkpoints import occupied_checkpoint_directories
     from .joint_adjoint_slices import checkpoint_cotangent_plane, checkpoint_is_referenced
 

@@ -8,6 +8,7 @@ import pytest
 import torch
 
 import prismaquant.joint_adjoint_checkpoints as checkpoints
+from prismaquant import joint_checkpoint_records
 from prismaquant.streamed_boundary_artifacts import BOUNDARY_STORAGE_SCHEMA, StreamedBoundaryArtifacts
 
 
@@ -54,7 +55,7 @@ def _raw(tensor):
 def test_stream_head_has_no_activation_reads_or_sink_writes(tmp_path, monkeypatch):
     space, owner, references, record, incoming = _incoming(tmp_path)
     reads, writes, slots = [], [], []
-    original = checkpoints.read_exact_entry_tensors
+    original = joint_checkpoint_records.read_exact_entry_tensors
 
     def read(rows, **kwargs):
         rows = list(rows)
@@ -70,7 +71,7 @@ def test_stream_head_has_no_activation_reads_or_sink_writes(tmp_path, monkeypatc
         slots.extend(rows)
         return Sink()
 
-    monkeypatch.setattr(checkpoints, "read_exact_entry_tensors", read)
+    monkeypatch.setattr(joint_checkpoint_records, "read_exact_entry_tensors", read)
     plane, shared, passes = checkpoints.load_adjoint_checkpoint(
         space, record, cotangent_factory=factory, stream_incoming=True)
     assert reads == writes == [] and dict(plane) == {}
@@ -158,7 +159,7 @@ def test_incoming_cleanup_error_keeps_the_primary_pass_error(tmp_path, monkeypat
     _space, owner, _refs, _record, incoming = _incoming(tmp_path)
     try:
         budget = _Budget(128)
-        original = checkpoints.stream_exact_entry_tensors
+        original = joint_checkpoint_records.stream_exact_entry_tensors
 
         def stream_with_close_error(*args, **kwargs):
             try:
@@ -166,7 +167,7 @@ def test_incoming_cleanup_error_keeps_the_primary_pass_error(tmp_path, monkeypat
             except GeneratorExit:
                 raise OSError("close failed") from None
 
-        monkeypatch.setattr(checkpoints, "stream_exact_entry_tensors", stream_with_close_error)
+        monkeypatch.setattr(joint_checkpoint_records, "stream_exact_entry_tensors", stream_with_close_error)
         primary = KeyError("pass failed")
         with pytest.raises(KeyError) as caught:
             with incoming.open(0, max_resident_bytes=budget.cap, residency_check=budget) as stream:

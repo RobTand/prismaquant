@@ -9,6 +9,7 @@ import os
 import torch
 
 from . import io_engine
+from .memory_management import release_streamed_anchor_allocator_cache
 from .joint_aura import JointOperatorStatisticsLease, statistics_arithmetic_identity  # noqa: F401 -- callers read it here
 from .joint_retained_window_plan import (
     RetainedWindowBudget, plan_retained_targets, targets_from_statistics_plan,
@@ -71,8 +72,7 @@ def check_operator_allocation(guard, label, *, reserve_bytes, reserve_device_byt
     without one has no device budget, so the two sides are charged as one sum
     exactly as before (PQ #1157).
     """
-    from .aura_cost import _release_streamed_anchor_allocator_cache
-    _release_streamed_anchor_allocator_cache(guard.device)
+    release_streamed_anchor_allocator_cache(guard.device)
     if not reserve_device_bytes:
         return guard.check(label, reserve_bytes=reserve_bytes)
     if getattr(guard, 'device_bytes', None) is None:
