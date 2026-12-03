@@ -20,11 +20,14 @@ subclass, stacks that disagree on projections, currency or target rungs, list-ba
 may edit them while rungs are priced) and, for the production gate, reference values that are not plain `int`/`float`
 (it multiplies them without `float()`) stay in Python.
 `PQ_RATE_SURFACE_RS` names the binary. Unset, nothing changes, including the order in which the reference raises. When
-the variable is present at all, every public entry validates it first, before it judges its input: an absolute path
-(empty or relative values fail), opened once with `O_NOFOLLOW|O_NONBLOCK`, a regular file with an executable bit, and
-the engine runs from that descriptor (`/proc/self/fd/N`), so the checked bytes are the executed bytes. The optional
-`PQ_RATE_SURFACE_RS_SHA256` pin must be 64 lowercase hex digits and match the file, or the call raises. The binary
-flushes stdout before it exits 0; a failed write exits 3.
+the variable is present at all, every public entry validates it first, before it judges its input: a normalized
+absolute path (empty, relative or `..` values fail) walked one directory descriptor at a time with `O_NOFOLLOW`, so no
+component may be a link, ending in a regular file that this process may execute by its own uid, gids and mode bits
+(ACLs are not consulted). The engine runs from a sealed `memfd` copy of the bytes that were read and verified
+(`F_SEAL_SEAL|SHRINK|GROW|WRITE`, executed through a read-only reopen), so changing the file afterwards changes
+nothing. The optional `PQ_RATE_SURFACE_RS_SHA256` pin must be 64 lowercase hex digits and match those bytes; a pin
+without `PQ_RATE_SURFACE_RS` raises. Each public call reads and verifies the file again. The binary flushes stdout
+before it exits 0; a failed write exits 3.
 `random.Random` still draws the resamples in Python, so the seed contract is unchanged. The `fit_stack_transfer_law`
 and `predict_stack_rates` public functions stay in Python: a lone call is dominated by a process spawn, and the gate
 fits its own laws inside the binary. The Python reference is the differential oracle

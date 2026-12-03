@@ -2,7 +2,10 @@
 
 Date: 2026-12-02. Code under test: `rust/crates/pq-rate-surface-rs` and the bridge in `prismaquant/tessera_rate_surface.py`.
 Engine switch: `PQ_RATE_SURFACE_RS=<binary>`. Unset, the Python reference runs.
-The numbers below were taken on commit 91055f7f7 (the code of this branch at the review fixes; later commits change tests and docs only).
+Revisions: the timing, memory and Netdata tables and the transfer-gate, production-gate and `densify_rate_surface` profiles ran on 91055f7f7
+(job `bench3`); the binary's own memory ran on the same commit (job `rss`). The `allocation_regret` profile ran on 9deed84e2 with the binary
+built after the review fixes (job `prof`). Between the two commits the Python bridge gained input checks and reply validation and the binary
+gained an explicit stdout flush; neither changes the arithmetic, and every run printed the same result hash.
 
 ## What moved to Rust
 
