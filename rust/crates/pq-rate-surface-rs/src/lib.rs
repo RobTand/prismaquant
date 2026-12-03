@@ -5,7 +5,12 @@
 //! are bit-identical: `fsum` is CPython's exact algorithm, `log2` and `pow` are the same libm
 //! calls, and no fused multiply-add is used. Anything the reference would raise on or would
 //! compute from non-finite values is a refusal (`Err`); the Python caller then runs itself.
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use serde::Deserialize;
 use serde_json::json;
@@ -18,7 +23,9 @@ fn refuse<T>(why: &str) -> R<T> {
 }
 
 fn at<T>(values: &[T], index: usize) -> R<&T> {
-    values.get(index).ok_or_else(|| "index out of range".to_string())
+    values
+        .get(index)
+        .ok_or_else(|| "index out of range".to_string())
 }
 
 /// `x ** y` as CPython evaluates it: the libm `pow`, never folded into `x * x` or `exp2`.
@@ -60,7 +67,9 @@ pub fn fsum(values: &[f64]) -> R<f64> {
             partials.push(x);
         }
     }
-    let Some(mut n) = partials.len().checked_sub(1) else { return Ok(0.0) };
+    let Some(mut n) = partials.len().checked_sub(1) else {
+        return Ok(0.0);
+    };
     let mut high = *at(&partials, n)?;
     let mut low = 0.0;
     while n > 0 {
@@ -144,7 +153,9 @@ pub fn greedy(units: &[Unit], budget: i64) -> R<Vec<usize>> {
                 }
             }
         }
-        let Some((u, candidate)) = best else { return Ok(chosen) };
+        let Some((u, candidate)) = best else {
+            return Ok(chosen);
+        };
         let unit = at(units, u)?;
         spent += i128::from(*at(&unit.bytes, candidate)?)
             - i128::from(*at(&unit.bytes, *at(&chosen, u)?)?);
@@ -160,8 +171,17 @@ pub fn greedy(units: &[Unit], budget: i64) -> R<Vec<usize>> {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Surface {
-    Chord { q: Vec<i64>, d: Vec<f64> },
-    Moment { q: Vec<i64>, energy: Vec<f64>, cross: Vec<f64>, activation: f64, probes: i64 },
+    Chord {
+        q: Vec<i64>,
+        d: Vec<f64>,
+    },
+    Moment {
+        q: Vec<i64>,
+        energy: Vec<f64>,
+        cross: Vec<f64>,
+        activation: f64,
+        probes: i64,
+    },
 }
 
 #[derive(Deserialize)]
@@ -203,7 +223,11 @@ fn log2_chord(low: f64, high: f64, weight: f64) -> R<f64> {
     }
     let log_low = low.log2();
     let value = pow(2.0, log_low + weight * (high.log2() - log_low));
-    if value.is_finite() { Ok(value) } else { refuse("chord overflow") }
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        refuse("chord overflow")
+    }
 }
 
 fn chord(q: &[i64], d: &[f64], rung: i64) -> R<f64> {
@@ -256,8 +280,12 @@ impl Moment<'_> {
 
     fn predict(&self, rung: i64) -> R<f64> {
         let (n, q) = (self.q.len(), self.q);
-        if self.energy.len() != n || self.cross.len() != n || !self.energy.iter().all(|&e| finite_positive(e))
-            || !self.cross.iter().all(|c| c.is_finite()) || !self.activation.is_finite() || self.activation < 0.0
+        if self.energy.len() != n
+            || self.cross.len() != n
+            || !self.energy.iter().all(|&e| finite_positive(e))
+            || !self.cross.iter().all(|c| c.is_finite())
+            || !self.activation.is_finite()
+            || self.activation < 0.0
         {
             return refuse("malformed second-moment anchors");
         }
@@ -277,11 +305,23 @@ impl Moment<'_> {
 fn predict(query: &Query) -> R<Vec<f64>> {
     match &query.surface {
         Surface::Chord { q, d } => query.rungs.iter().map(|&r| chord(q, d, r)).collect(),
-        Surface::Moment { q, energy, cross, activation, probes } => {
+        Surface::Moment {
+            q,
+            energy,
+            cross,
+            activation,
+            probes,
+        } => {
             if *probes < 1 || i128::from(*probes) > EXACT / 2 {
                 return refuse("probe_count must be positive and below 2**52");
             }
-            let moment = Moment { q, energy, cross, activation: *activation, probes: *probes as f64 };
+            let moment = Moment {
+                q,
+                energy,
+                cross,
+                activation: *activation,
+                probes: *probes as f64,
+            };
             query.rungs.iter().map(|&r| moment.predict(r)).collect()
         }
     }
@@ -322,7 +362,11 @@ struct Prepared {
 }
 
 fn log2_positive(x: f64) -> R<f64> {
-    if finite_positive(x) { Ok(x.log2()) } else { refuse("mse must be finite and positive") }
+    if finite_positive(x) {
+        Ok(x.log2())
+    } else {
+        refuse("mse must be finite and positive")
+    }
 }
 
 fn prepare(stack: &Stack, targets: usize) -> R<Prepared> {
@@ -341,12 +385,21 @@ fn prepare(stack: &Stack, targets: usize) -> R<Prepared> {
     let mut log_reference = vec![Vec::with_capacity(experts); projections];
     for row in &stack.reference {
         for (p, &value) in row.iter().enumerate() {
-            log_reference.get_mut(p).ok_or("index out of range")?.push(log2_positive(value)?);
+            log_reference
+                .get_mut(p)
+                .ok_or("index out of range")?
+                .push(log2_positive(value)?);
         }
     }
     let log_x = log_reference
         .iter()
-        .map(|column| stack.sampled.iter().map(|&e| at(column, e).copied()).collect())
+        .map(|column| {
+            stack
+                .sampled
+                .iter()
+                .map(|&e| at(column, e).copied())
+                .collect()
+        })
         .collect::<R<Vec<Vec<f64>>>>()?;
     let mut log_y = Vec::with_capacity(targets);
     for rows in &stack.rows {
@@ -356,7 +409,10 @@ fn prepare(stack: &Stack, targets: usize) -> R<Prepared> {
         let mut by_projection = vec![Vec::with_capacity(rows.len()); projections];
         for row in rows {
             for (p, &value) in row.iter().enumerate() {
-                by_projection.get_mut(p).ok_or("index out of range")?.push(log2_positive(value)?);
+                by_projection
+                    .get_mut(p)
+                    .ok_or("index out of range")?
+                    .push(log2_positive(value)?);
             }
         }
         log_y.push(by_projection);
@@ -384,7 +440,10 @@ struct Law {
 
 fn fit_law(pooled: &[&Prepared], targets: usize) -> R<Law> {
     let projections = at(pooled, 0)?.log_x.len();
-    let mut law = Law { slope: Vec::with_capacity(targets), residual: Vec::with_capacity(targets) };
+    let mut law = Law {
+        slope: Vec::with_capacity(targets),
+        residual: Vec::with_capacity(targets),
+    };
     for t in 0..targets {
         let mut row = Vec::with_capacity(projections);
         let mut sds = Vec::with_capacity(projections);
@@ -405,8 +464,11 @@ fn fit_law(pooled: &[&Prepared], targets: usize) -> R<Law> {
             if sxx <= 0.0 {
                 return refuse("the reference values have no spread");
             }
-            let products: Vec<f64> =
-                xs.iter().zip(&ys).map(|(&x, &y)| (x - x_mean) * (y - y_mean)).collect();
+            let products: Vec<f64> = xs
+                .iter()
+                .zip(&ys)
+                .map(|(&x, &y)| (x - x_mean) * (y - y_mean))
+                .collect();
             let b = fsum(&products)? / sxx;
             let misfit: Vec<f64> = xs
                 .iter()
@@ -437,7 +499,10 @@ struct Predicted {
 /// Also evaluates, and refuses on, every term of the reference's model-error block that can raise.
 fn predict_stack(stack: &Prepared, law: &Law, drawn: &[usize]) -> R<Predicted> {
     let n = drawn.len() as f64;
-    let mut out = Predicted { totals: Vec::with_capacity(law.slope.len()), weighted: Vec::new() };
+    let mut out = Predicted {
+        totals: Vec::with_capacity(law.slope.len()),
+        weighted: Vec::new(),
+    };
     for (t, slope) in law.slope.iter().enumerate() {
         let projections = slope.len();
         let sums_safely = f64::MAX / projections as f64;
@@ -469,10 +534,16 @@ fn predict_stack(stack: &Prepared, law: &Law, drawn: &[usize]) -> R<Predicted> {
         }
         let mut squares = Vec::with_capacity(projections);
         for (p, share) in shares.iter().enumerate() {
-            squares.push(pow((share / total) * (*at(at(&law.residual, t)?, p)? / n.sqrt()), 2.0));
+            squares.push(pow(
+                (share / total) * (*at(at(&law.residual, t)?, p)? / n.sqrt()),
+                2.0,
+            ));
         }
         let common = fsum(&squares)?.sqrt();
-        let worst = at(&law.residual, t)?.iter().copied().fold(f64::MIN, f64::max);
+        let worst = at(&law.residual, t)?
+            .iter()
+            .copied()
+            .fold(f64::MIN, f64::max);
         let smearing = black_box(pow(worst * black_box(2.0_f64).ln(), 2.0) / 2.0).exp();
         if !common.is_finite() || !smearing.is_finite() {
             return refuse("model error is not finite");
@@ -497,10 +568,7 @@ pub struct Transfer {
     budgets: Vec<i64>,
 }
 
-fn menu_units(
-    transfer: &Transfer,
-    scores: &[Vec<f64>],
-) -> R<Vec<Unit>> {
+fn menu_units(transfer: &Transfer, scores: &[Vec<f64>]) -> R<Vec<Unit>> {
     let mut units = Vec::with_capacity(scores.len());
     for (stack, totals) in transfer.stacks.iter().zip(scores) {
         let mut score = Vec::with_capacity(transfer.menu.len());
@@ -508,11 +576,19 @@ fn menu_units(
             score.push(if rung == transfer.reference_q256 {
                 *at(totals, 0)?
             } else {
-                let t = transfer.targets.iter().position(|&r| r == rung).ok_or("menu rung is not a target")?;
+                let t = transfer
+                    .targets
+                    .iter()
+                    .position(|&r| r == rung)
+                    .ok_or("menu rung is not a target")?;
                 *at(totals, t + 1)?
             });
         }
-        units.push(Unit { rates: transfer.menu.clone(), score, bytes: stack.bytes.clone() });
+        units.push(Unit {
+            rates: transfer.menu.clone(),
+            score,
+            bytes: stack.bytes.clone(),
+        });
     }
     Ok(units)
 }
@@ -527,7 +603,11 @@ fn transfer_regret(transfer: &Transfer) -> R<serde_json::Value> {
     {
         return refuse("malformed menu");
     }
-    if transfer.stacks.iter().any(|s| s.bytes.len() != transfer.menu.len()) {
+    if transfer
+        .stacks
+        .iter()
+        .any(|s| s.bytes.len() != transfer.menu.len())
+    {
         return refuse("one byte cost per menu rung");
     }
     let prepared = transfer
@@ -545,7 +625,10 @@ fn transfer_regret(transfer: &Transfer) -> R<serde_json::Value> {
     };
     let mut base = Vec::with_capacity(count);
     for (index, stack) in transfer.stacks.iter().enumerate() {
-        base.push(score_row(index, &(0..stack.sampled.len()).collect::<Vec<_>>())?);
+        base.push(score_row(
+            index,
+            &(0..stack.sampled.len()).collect::<Vec<_>>(),
+        )?);
     }
     let mut truths = Vec::with_capacity(transfer.draws.len());
     for draw in &transfer.draws {
@@ -616,7 +699,11 @@ pub struct Scores {
 }
 
 /// `[unit][format]` for one evidence set: `fsum(weight x cell)` over the unit's cells.
-fn score_table(request: &Scores, prepared: &[Prepared], predicted: &[Predicted]) -> R<Vec<Vec<f64>>> {
+fn score_table(
+    request: &Scores,
+    prepared: &[Prepared],
+    predicted: &[Predicted],
+) -> R<Vec<Vec<f64>>> {
     let mut table = Vec::with_capacity(request.units.len());
     for unit in &request.units {
         let mut row = Vec::with_capacity(unit.rungs.len());
@@ -641,7 +728,11 @@ fn transfer_scores(request: &Scores) -> R<serde_json::Value> {
     if count < 2 || request.target_count == 0 {
         return refuse("the gate needs two stacks and a target");
     }
-    let prepared = request.stacks.iter().map(|s| prepare(s, request.target_count)).collect::<R<Vec<_>>>()?;
+    let prepared = request
+        .stacks
+        .iter()
+        .map(|s| prepare(s, request.target_count))
+        .collect::<R<Vec<_>>>()?;
     let laws = fit_held_out_laws(&prepared, request.target_count)?;
     let predict_all = |draw: Option<&Vec<Vec<usize>>>| -> R<Vec<Predicted>> {
         let mut all = Vec::with_capacity(count);
@@ -652,7 +743,11 @@ fn transfer_scores(request: &Scores) -> R<serde_json::Value> {
                 Some(rows) => at(rows, index)?,
             };
             check_resample(stack, drawn)?;
-            all.push(predict_stack(at(&prepared, index)?, at(&laws, index)?, drawn)?);
+            all.push(predict_stack(
+                at(&prepared, index)?,
+                at(&laws, index)?,
+                drawn,
+            )?);
         }
         Ok(all)
     };
@@ -678,8 +773,12 @@ fn check_resample(stack: &Stack, drawn: &[usize]) -> R<()> {
 fn fit_held_out_laws(prepared: &[Prepared], targets: usize) -> R<Vec<Law>> {
     (0..prepared.len())
         .map(|held| {
-            let pooled: Vec<&Prepared> =
-                prepared.iter().enumerate().filter(|(i, _)| *i != held).map(|(_, p)| p).collect();
+            let pooled: Vec<&Prepared> = prepared
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != held)
+                .map(|(_, p)| p)
+                .collect();
             fit_law(&pooled, targets)
         })
         .collect()
@@ -718,7 +817,11 @@ impl From<&str> for Fail {
 
 pub fn run(text: &str) -> Result<String, Fail> {
     let request: Request = serde_json::from_str(text).map_err(|e| {
-        if e.is_data() { Fail::Refused(e.to_string()) } else { Fail::Internal(e.to_string()) }
+        if e.is_data() {
+            Fail::Refused(e.to_string())
+        } else {
+            Fail::Internal(e.to_string())
+        }
     })?;
     let out = match request {
         Request::Greedy { units, budget } => json!({ "chosen": greedy(&units, budget)? }),
@@ -745,12 +848,19 @@ mod tests {
     }
 
     fn unit(score: &[f64], bytes: &[i64]) -> Unit {
-        Unit { rates: (0..score.len() as i64).collect(), score: score.to_vec(), bytes: bytes.to_vec() }
+        Unit {
+            rates: (0..score.len() as i64).collect(),
+            score: score.to_vec(),
+            bytes: bytes.to_vec(),
+        }
     }
 
     #[test]
     fn greedy_takes_the_best_gain_and_respects_the_budget() {
-        let units = [unit(&[10.0, 4.0, 3.0], &[1, 2, 4]), unit(&[5.0, 1.0], &[1, 3])];
+        let units = [
+            unit(&[10.0, 4.0, 3.0], &[1, 2, 4]),
+            unit(&[5.0, 1.0], &[1, 3]),
+        ];
         assert_eq!(greedy(&units, 4), Ok(vec![1, 0]));
         assert_eq!(greedy(&units, 5), Ok(vec![1, 1]));
         assert_eq!(greedy(&units, 2), Ok(vec![0, 0]));
@@ -775,16 +885,31 @@ mod tests {
     #[test]
     fn a_span_above_two_pow_53_is_refused_and_extremes_do_not_panic() {
         let big = (1_i64 << 54) + 2;
-        assert_eq!(bracket(&[0, big], (1 << 53) + 1), Err("anchor span above 2**53".to_string()));
-        assert_eq!(bracket(&[0, 1 << 53], (1 << 52) + 1).map(|b| b.2), Ok(0.5 + 0.5_f64.powi(53)));
+        assert_eq!(
+            bracket(&[0, big], (1 << 53) + 1),
+            Err("anchor span above 2**53".to_string())
+        );
+        assert_eq!(
+            bracket(&[0, 1 << 53], (1 << 52) + 1).map(|b| b.2),
+            Ok(0.5 + 0.5_f64.powi(53))
+        );
         assert!(bracket(&[i64::MIN, i64::MAX], 0).is_err());
-        assert_eq!(bracket(&[i64::MIN, i64::MIN + 2], i64::MIN + 1), Ok((0, 1, 0.5)));
+        assert_eq!(
+            bracket(&[i64::MIN, i64::MIN + 2], i64::MIN + 1),
+            Ok((0, 1, 0.5))
+        );
         assert!(chord(&[i64::MIN, i64::MIN + 4], &[2.0, 1.0], i64::MIN + 1).is_ok());
     }
 
     #[test]
     fn moment_surface_keeps_anchors_and_floors_at_zero() {
-        let m = Moment { q: &[0, 4], energy: &[4.0, 1.0], cross: &[0.0, -1.0], activation: 1.0, probes: 1.0 };
+        let m = Moment {
+            q: &[0, 4],
+            energy: &[4.0, 1.0],
+            cross: &[0.0, -1.0],
+            activation: 1.0,
+            probes: 1.0,
+        };
         assert_eq!(m.predict(0), Ok(2.5));
         assert_eq!(m.predict(4), Ok(0.0));
         assert!(m.predict(5).is_err());
@@ -793,9 +918,18 @@ mod tests {
     #[test]
     fn refusals_and_internal_failures_are_distinct() {
         assert!(matches!(run("{"), Err(Fail::Internal(_))));
-        assert!(matches!(run(r#"{"op":"greedy","units":[],"budget":1.5}"#), Err(Fail::Refused(_))));
-        assert!(matches!(run(r#"{"op":"greedy","units":[],"budget":1,"extra":1}"#), Err(Fail::Refused(_))));
-        assert_eq!(run(r#"{"op":"greedy","units":[],"budget":1}"#), Ok(r#"{"chosen":[]}"#.to_string()));
+        assert!(matches!(
+            run(r#"{"op":"greedy","units":[],"budget":1.5}"#),
+            Err(Fail::Refused(_))
+        ));
+        assert!(matches!(
+            run(r#"{"op":"greedy","units":[],"budget":1,"extra":1}"#),
+            Err(Fail::Refused(_))
+        ));
+        assert_eq!(
+            run(r#"{"op":"greedy","units":[],"budget":1}"#),
+            Ok(r#"{"chosen":[]}"#.to_string())
+        );
         let min = format!(
             r#"{{"op":"predict","queries":[{{"surface":{{"kind":"chord","q":[{},{}],"d":[2.0,1.0]}},"rungs":[{}]}}]}}"#,
             i64::MIN,
