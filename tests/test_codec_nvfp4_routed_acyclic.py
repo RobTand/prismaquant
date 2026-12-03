@@ -35,7 +35,8 @@ def test_freed_modules_have_singleton_components():
         "prismaquant/mxfp4_widen.py", "prismaquant/native_render_codec.py",
         "prismaquant/native_render_levers.py", "prismaquant/native_render_policies.py",
         "prismaquant/packed_expert_split.py", "prismaquant/read_traffic.py",
-        "prismaquant/registry_nvfp4.py", "prismaquant/torch_types.py",
+        "prismaquant/registry_nvfp4.py", "prismaquant/routed_experts.py",
+        "prismaquant/torch_types.py",
     ):
         assert (ROOT / path).is_file()
         assert path not in members, f"{path} belongs to {members[path]['target']}"
