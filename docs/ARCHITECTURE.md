@@ -26,7 +26,7 @@ component may be a link, ending in a regular file that this process may execute 
 (ACLs are not consulted). The engine runs from a sealed `memfd` copy of the bytes that were read and verified
 (`F_SEAL_SEAL|SHRINK|GROW|WRITE`, executed through a read-only reopen), so changing the file afterwards changes
 nothing. The optional `PQ_RATE_SURFACE_RS_SHA256` pin must be 64 lowercase hex digits and match those bytes; a pin
-without `PQ_RATE_SURFACE_RS` raises. Each public call reads and verifies the file again. The binary flushes stdout
+without `PQ_RATE_SURFACE_RS` raises. Each public call reads and verifies the file exactly once and passes those bytes to every engine run it makes. The binary flushes stdout
 before it exits 0; a failed write exits 3.
 `random.Random` still draws the resamples in Python, so the seed contract is unchanged. The `fit_stack_transfer_law`
 and `predict_stack_rates` public functions stay in Python: a lone call is dominated by a process spawn, and the gate

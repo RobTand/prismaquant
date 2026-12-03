@@ -5,7 +5,7 @@ Engine switch: `PQ_RATE_SURFACE_RS=<binary>`. Unset, the Python reference runs.
 Revisions: the timing, memory and Netdata tables and the transfer-gate, production-gate and `densify_rate_surface` profiles ran on 91055f7f7
 (job `bench3`); the binary's own memory ran on the same commit (job `rss`). The `allocation_regret` profile ran on 9deed84e2 with the binary
 built after the review fixes (job `prof`). Between the two commits the Python bridge gained input checks and reply validation and the binary
-gained an explicit stdout flush; neither changes the arithmetic, and every run printed the same result hash.
+gained an explicit stdout flush; neither changes the arithmetic, and every timed run printed the same result hash (the profile runs print none).
 
 ## What moved to Rust
 
@@ -28,7 +28,7 @@ Scope: Rust takes every rate-surface evaluation that is a pure numeric loop; not
 One process per run, three repetitions per cell, on a Flux job (host dl380g10, Xeon Gold 6230, 4 CPUs pinned, 12 GiB declared).
 `before` is `origin/main` at b63c2554f. `after (python)` is this branch with the variable unset. `after (rust)` is this branch with the
 variable set. Wall time and CPU time are for the call only (data generation is outside the timer). CPU time is self + children.
-Every run printed `result_sha256` of the full result. It was identical across `before`, `after (python)` and `after (rust)` for each workload.
+Every timed run printed `result_sha256` of the full result. It was identical across `before`, `after (python)` and `after (rust)` for each workload.
 
 Workloads (script below): the transfer gate on 12 stacks x 128 experts and on 28 stacks x 256 experts (3 projections, 3 target rungs,
 64 draws, 4 budgets); the production gate on 12 stacks x 128 experts with 6 units and a stub solver; `densify_rate_surface` of one surface

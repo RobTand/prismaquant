@@ -469,7 +469,7 @@ def test_bridge_fails_closed_on_a_bad_reply_with_the_engine_off_by_default(monke
 def test_bridge_checks_every_predicted_row(monkeypatch, engine, reply):
     _stub(monkeypatch, 0, reply)
     with pytest.raises(RuntimeError, match="pq-rate-surface-rs"):
-        rates._rs_predict([(_surface(), [300, 600])])
+        rates._rs_predict([(_surface(), [300, 600])], rates._rs_read())
 
 
 def test_a_reply_over_the_byte_budget_is_refused(monkeypatch, engine):
@@ -487,7 +487,7 @@ def test_only_a_refusal_runs_the_reference_and_a_good_reply_is_used(monkeypatch,
 
 
 @pytest.mark.parametrize("kind", ["empty", "blank", "relative", "missing", "symlink", "directory", "fifo", "plain", "parent-symlink",
-                                  "dotdot", "other-exec", "empty-pin", "short-pin", "upper-pin", "wrong-pin"])
+                                  "dotdot", "double-slash", "other-exec", "empty-pin", "short-pin", "upper-pin", "wrong-pin"])
 def test_a_broken_engine_setting_fails_before_any_input_is_judged(monkeypatch, tmp_path, engine, kind):
     (tmp_path / "link").symlink_to(engine)
     os.mkfifo(tmp_path / "fifo")
@@ -498,7 +498,7 @@ def test_a_broken_engine_setting_fails_before_any_input_is_judged(monkeypatch, t
     (tmp_path / "alias").symlink_to(tmp_path / "real")
     paths = {"empty": "", "blank": "  ", "relative": "engine", "missing": str(tmp_path / "none"), "symlink": str(tmp_path / "link"),
              "directory": str(tmp_path), "fifo": str(tmp_path / "fifo"), "plain": str(tmp_path / "plain"),
-             "parent-symlink": str(tmp_path / "alias" / "engine"), "dotdot": f"{tmp_path}/real/../real/engine"}
+             "parent-symlink": str(tmp_path / "alias" / "engine"), "dotdot": f"{tmp_path}/real/../real/engine", "double-slash": f"/{engine}"}
     pins = {"empty-pin": "", "short-pin": "abc", "upper-pin": "A" * 64, "wrong-pin": "0" * 64}
     if kind == "other-exec":  # an execute bit that belongs to someone else is no permission for this process
         if os.geteuid() == 0:
@@ -533,8 +533,12 @@ def test_the_executed_bytes_are_the_verified_bytes_even_if_the_file_changes_afte
         engine.write_bytes(b"#!/bin/sh\necho changed after verification\n")
         with open(argv[0], "rb") as executed:
             seen.append(executed.read())
-        with pytest.raises(OSError):  # the sealed copy cannot be written either
-            os.write(os.open(argv[0], os.O_RDWR), b"x")
+        writer = os.open(argv[0], os.O_RDWR)
+        try:
+            with pytest.raises(OSError):  # the sealed copy cannot be written either
+                os.write(writer, b"x")
+        finally:
+            os.close(writer)
         return subprocess.CompletedProcess(argv, 0, b'{"chosen": [0, 1]}', b"")
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -619,7 +623,7 @@ def _moment(**kw):
     (_moment(activation_energy=0.0, anchor_cross_moment=(0.0, 0.0, 0.0)), (900, 1280), "moment")])
 @needs_rs
 def test_dense_rung_prices_match_python_exactly_and_wide_spans_are_refused(monkeypatch, served, surface, rungs, ran):
-    want, got = _both(monkeypatch, lambda: rates._rs_predict([(surface, rungs)]) or [{r: surface.predict(r) for r in rungs}])
+    want, got = _both(monkeypatch, lambda: rates._rs_predict([(surface, rungs)], rates._rs_read()) or [{r: surface.predict(r) for r in rungs}])
     assert got == want and want[0] == "ok"
     assert served == [("predict", 2 if ran == "refused" else 0)]
 
