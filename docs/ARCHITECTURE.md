@@ -6083,16 +6083,19 @@ With either set, both must be valid, and every check runs on every call before t
 a `//` prefix, an empty, `.` or `..` component, a symlink in any component (a descriptor walk with `O_DIRECTORY|O_NOFOLLOW`,
 then `O_NOFOLLOW|O_NONBLOCK` on the leaf), a non-regular file, a file the caller's effective user, group and supplementary groups may not execute,
 an empty or malformed hash, and a hash mismatch all raise `FrontierTraceRsError`. The bridge reads the binary into a sealed `memfd` while it
-hashes the bytes, and runs that copy, so the hash binds the bytes that execute. The sealed copy is cached for the process, keyed by the file's
-device, inode, size and times under a lock, and is never closed, so no thread loses a descriptor it uses. A changed file is read and hashed again.
+hashes the bytes, and runs that copy, so the hash binds the bytes that execute. The file is read and hashed on every call (about 1.7 ms for the 0.5 MB binary), because a stat that looks unchanged proves nothing about the bytes.
+The sealed copy is cached for the process, keyed by the verified digest under a lock, and is never closed, so no thread loses a descriptor it uses.
+Every descriptor has an owner from the moment it exists, so an interrupt in the middle of a close leaks none, and an `OSError` from `fstat` or a read is a `FrontierTraceRsError`.
 Exit status 2 with empty stdout is the only engine decline; the reference then runs. A crash (a panic exits 101), any other status, a timeout and a reply that is
-not strict UTF-8, repeats a key, holds NaN, Infinity or a lone surrogate, has an unexpected key or a wrong type, or contradicts itself raise.
+not strict UTF-8, repeats a key, holds NaN, Infinity, any other non-finite number or a lone surrogate, has an unexpected key, a wrong type or a header whose fields
+are not exactly what `parse_trace_header` and `trace_identity` return for its grade (a `bool` rank, a string world size, an empty platform on an exact trace), or contradicts itself raise.
 Input outside the exact domain never reaches the engine: a payload that is not `bytes` or `str`, a `str` that cannot encode, and a size below `MIN_TRACE_BYTES`
 return `None`.
 
-The engine answers only the success path. Every condition on which the reference raises is a decline, so Python rewords the refusal
+The command line is `trace <max_str_digits>`, the caller's `sys.get_int_max_str_digits()` (0 means no limit), and the engine declines a shape whose M, N or K Python's `int()` would refuse on that limit.
+A non-UTF-8 argument exits 3, not with a panic. The engine answers only the success path. Every condition on which the reference raises is a decline, so Python rewords the refusal
 with its own text and exception type. The engine's JSON reader accepts only documents that `json.loads` reads to the same value.
-It declines duplicate keys, lone surrogates, integers beyond 64 bits, NaN and Infinity tokens, a BOM, deep nesting, and a shape
+It declines duplicate keys, lone surrogates, integers beyond 64 bits, NaN and Infinity tokens, a number that overflows to infinity, a BOM, deep nesting, and a shape
 with a trailing newline. Python re-derives the one invariant it can from the reply: for an exact trace, the count of
 each contract in `modules` equals the served histogram.
 
