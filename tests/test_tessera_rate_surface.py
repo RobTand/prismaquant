@@ -498,7 +498,7 @@ def test_a_broken_engine_setting_fails_before_any_input_is_judged(monkeypatch, t
 
 @pytest.mark.parametrize("engine", ["", pytest.param(RS, marks=needs_rs)])
 def test_an_infeasible_primary_budget_is_refused_before_a_huge_sensitivity_factor_overflows(monkeypatch, engine):
-    monkeypatch.setenv("PQ_RATE_SURFACE_RS", engine)
+    monkeypatch.setenv("PQ_RATE_SURFACE_RS", engine) if engine else monkeypatch.delenv("PQ_RATE_SURFACE_RS", raising=False)
     records, kwargs = _gate_case(1)
     with pytest.raises(TesseraFormatError, match="cheapest assignment"):
         rates.stack_transfer_regret_gate(records, **{**kwargs, "byte_budget": 2, "budget_sensitivity": (1e308,)})
