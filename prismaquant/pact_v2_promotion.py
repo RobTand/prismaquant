@@ -290,6 +290,16 @@ def _check_frontier(path: str | Path, sha256: str, receipt: PactV2ServedValidati
     doc = _check.mapping(_validation_json(raw), where="frontier")
     _check.require(doc.get("schema") == "prismaquant.pact_frontier.v2" and doc.get("status") == "complete"
                    and doc.get("scope_digest") == receipt.scope_digest, "frontier schema, status, or scope differs")
+    provenance = ("solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified")
+    if any(k in doc for k in provenance):
+        _check.require(all(k in doc for k in provenance), "incomplete frontier solver provenance")
+        if doc["solver_backend"] == "rust":
+            _check.sha256(doc["solver_binary_sha256"], where="solver_binary_sha256")
+            _check.require(doc["replay_backend"] == "rust" and doc["independent_python_verified"] is True,
+                           "native frontier requires replay and an independent Python proof")
+        else:
+            _check.require(tuple(doc[k] for k in provenance[:3]) == ("python", None, None)
+                           and doc["independent_python_verified"] is False, "invalid Python solver provenance")
     points = doc.get("points")
     _check.require(isinstance(points, list), "frontier points must be an array")
     matches = [p for p in points if _check.mapping(p, where="frontier point").get("point_id") == receipt.point_id]
