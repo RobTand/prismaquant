@@ -21,6 +21,8 @@ import sys
 
 import pytest
 
+from test_pq1317_native_identity import pathname_dir  # noqa: F401
+
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "docs/measurements/pq1317-gpu-tests"
 FIXTURE = ROOT / "tests/fixtures/pq3017"
@@ -59,8 +61,8 @@ def modules(monkeypatch):
 
 
 @pytest.fixture
-def real_mapping(tmp_path, modules):
-    path = tmp_path / "tessera_terminal.so"
+def real_mapping(pathname_dir, modules):
+    path = pathname_dir / "tessera_terminal.so"
     path.write_bytes(b"original".ljust(mmap.PAGESIZE, b"x"))
     with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as memory:
         entry, = [e for e in modules["native_probe"]._maps() if e["path"] == str(path)]
