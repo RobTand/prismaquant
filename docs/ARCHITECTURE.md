@@ -26781,6 +26781,27 @@ and the 0.003% residual is the outer DP's charged-bin quantisation.
 that is the arm those ratios are measured against, and it stamps `__ablation__`
 into the group report so a run cannot be mistaken for a default one.
 
+As of: 2026-12-02, opt-in Rust fold, PQ #5644.
+Source: `rust/crates/pq-alloc-candidates-rs`, `prismaquant/alloc_candidates_rs.py` and
+`allocator_candidates._legacy_fused_frontier`. Set `PQ_ALLOC_CANDIDATES_RS` to
+the absolute path of a built binary of the crate, and
+`PQ_ALLOC_CANDIDATES_RS_SHA256` to its digest, to run the unbounded
+fused-group fold in Rust. The bridge reads the binary once without following a
+symlink in any path component, checks the digest, and executes those bytes from a sealed memfd. It
+sends the member menus as JSON on stdin. The reply is a JSON header line, then
+native-endian byte, cost and pick columns; the bridge checks every count,
+refusal and cost in it and maps the picks back to format names. The Rust fold
+uses the pair order, sort keys, float sums, tie rule and
+`_GROUP_FOLD_MAX_PAIRS` guard of the Python fold, so both return the same rows
+in the same order. Inputs outside its domain (bytes outside `i64`, costs that
+are not finite `float`s, non-ASCII formats, totals that overflow) run the
+Python fold, which gives its own result or exception. A configuration error,
+an invalid request or a malformed reply raises; there is no fallback. Unset,
+the Python fold runs; it stays the reference, and
+`tests/test_alloc_candidates_rs.py` compares the two engines on random and overflow menus.
+The bounded-quality path (`compose_tuples`) does not use this fold. See the
+[parity and benchmark report](measurements/2026-12-02-pq-alloc-candidates-rs-benchmark.md).
+
 **The licence is the contract's, and it narrows the fold as well as opening
 it** (PrismaQuant #132, `allocator_candidates.tessera_group_composites`,
 `tessera_menu.fused_module_licence`, `tessera_formats.fused_shared_signature`).
