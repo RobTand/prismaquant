@@ -385,7 +385,7 @@ TESSERA_SERVING_RUNTIME_CONTRACT_SHA256_PENDING = "PENDING_TESSERA_CONTRACT_SHA2
 #: bare-metal ROCm gfx1151/gfx1201 (v72-v75), and marks fused_module
 #: activation_contract shared (v74). Native extension rows are unchanged.
 TESSERA_SERVING_RUNTIME_PINNED_COMMIT = (
-    "ea05d50e11a26230fc9134a9938462d3a9005857"
+    "130ae7679d7f699a3898a2ec98ee16fb04a6db7f"
 )
 TESSERA_SERVING_RUNTIME_PINNED_VERSION = "0.1.0"
 TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
@@ -399,7 +399,7 @@ TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
 #: which names the venv; ``tests/test_tessera_serving_code_identity.py``
 #: enforces that, because this module imports nothing from the package.
 TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT = (
-    "ea05d50e11a26230fc9134a9938462d3a9005857"
+    "130ae7679d7f699a3898a2ec98ee16fb04a6db7f"
 )
 TESSERA_SERVING_RUNTIME_PINNED_SERVING_SOURCE_SHA256: str | None = None
 
