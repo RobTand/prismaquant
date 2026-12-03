@@ -79,8 +79,8 @@ for workload in representative large preserve; do
 done
 netdata after
 for engine in python rust; do
-    PYTHONPATH=. "$PY/bin/python" -m cProfile -o "$OUT/profile-preserve-$engine.prof" \
-        "$crate/bench.py" "$engine" preserve "$binary" > "$OUT/profile-preserve-$engine.json"
+    PYTHONPATH=. "$PY/bin/python" "$crate/bench.py" "$engine" preserve "$binary" \
+        "$OUT/profile-preserve-$engine.prof" > "$OUT/profile-preserve-$engine.json"
     test -s "$OUT/profile-preserve-$engine.json"
     "$PY/bin/python" -c 'import pstats, sys; pstats.Stats(sys.argv[1]).sort_stats("tottime").print_stats(12)' \
         "$OUT/profile-preserve-$engine.prof" > "$OUT/profile-preserve-$engine.txt"

@@ -98,10 +98,10 @@ def fold(native, menus, pareto, max_pairs, label):
     if child.returncode:
         raise ValueError(f"{label}: {native[0]} exited {child.returncode}: "
                          f"{child.stderr.decode(errors='replace')[:2000]}")
-    return _decode(child.stdout, menus, max_pairs, f"{label}: {native[0]}")
+    return _decode_reply(child.stdout, menus, max_pairs, f"{label}: {native[0]}")
 
 
-def _decode(stdout: bytes, menus, max_pairs, where):
+def _decode_reply(stdout: bytes, menus, max_pairs, where):
     def bad(why):
         return ValueError(f"{where} sent an invalid reply: {why}")
 
@@ -143,8 +143,10 @@ def _decode(stdout: bytes, menus, max_pairs, where):
     if not all(map(math.isfinite, costs)):
         raise bad("a non-finite cost")
     picks = view[16 * rows:].cast("I")
-    columns = [picks[j * rows:(j + 1) * rows].tolist() for j in range(width)]
-    if rows and any(max(column) >= len(menu) for column, menu in zip(columns, menus)):
-        raise bad("a pick outside its menu")
-    names = [[menu[i][2] for i in column] for column, menu in zip(columns, menus)]
+    names = []
+    for j, menu in enumerate(menus):
+        column = picks[j * rows:(j + 1) * rows].tolist()
+        if column and max(column) >= len(menu):
+            raise bad("a pick outside its menu")
+        names.append([menu[i][2] for i in column])
     return list(zip(view[:8 * rows].cast("q").tolist(), costs, zip(*names))), sizes, None
