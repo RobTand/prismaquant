@@ -163,7 +163,7 @@ def tree_digest(root: Path, skip=None) -> tuple[str, int]:
     over concatenated contents would miss a rename.
     """
     _reject_symlinks(root)
-    entries: list[tuple[str, Path]] = []
+    entries: list[tuple[Path, Path]] = []
     for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in filenames:
@@ -173,12 +173,12 @@ def tree_digest(root: Path, skip=None) -> tuple[str, int]:
                 continue
             if skip is not None and skip(rel):
                 continue
-            entries.append((rel.as_posix(), path))
+            entries.append((rel, path))
     entries.sort(key=lambda item: item[0])
     h = hashlib.sha256()
     n = 0
-    for rel_str, path in entries:
-        h.update(rel_str.encode("utf-8"))
+    for rel, path in entries:
+        h.update(str(rel).encode("utf-8"))
         h.update(b"\0")
         h.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii"))
         h.update(b"\n")
@@ -505,11 +505,11 @@ def installed_identity(python: str,
         "            full = os.path.join(dp, f)\n"
         "            if os.path.islink(full): raise ValueError('symlinked Tessera package refused')\n"
         "            p = Path(full)\n"
-        "            entries.append((p.relative_to(root).as_posix(), p))\n"
+        "            entries.append((p.relative_to(root), p))\n"
         "    entries.sort(key=lambda item: item[0])\n"
         "    h=hashlib.sha256(); n=0\n"
         "    for rel, p in entries:\n"
-        "        h.update(rel.encode()); h.update(b'\\0')\n"
+        "        h.update(str(rel).encode()); h.update(b'\\0')\n"
         "        h.update(hashlib.sha256(p.read_bytes()).hexdigest().encode())\n"
         "        h.update(b'\\n'); n+=1\n"
         "    return h.hexdigest(), n\n"
