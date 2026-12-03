@@ -11,6 +11,7 @@ from prismaquant.lane_eligibility import (
     ROUTE_STATUS_UNATTESTED,
     UnitStructuralFacts,
     _parse_table,
+    native_rung_cells,
     resolve_unit_route,
 )
 
@@ -94,6 +95,24 @@ def test_v4_cannot_invent_moe_attestation_from_dense_cells():
     result = resolve_unit_route(_facts("routed_moe"), _parse(), platform="sm_121", residency="streamed")
     assert result.route_status == ROUTE_STATUS_UNATTESTED
     assert all(route.cell_id is None for route in result.regimes)
+
+
+def test_v4_omitted_activation_resolves_the_family_default_without_a_format_field():
+    block, formats = _contract()
+    facts = _facts()
+    target = dict(platform="sm_121", residency="resident")
+    legacy = _parse(block, formats)
+    assert resolve_unit_route(facts, legacy, **target).route_status == ROUTE_STATUS_BACKED_WITH_SERVE_FLAG
+    assert native_rung_cells(legacy, facts.payload_family, 1024) == legacy.cells
+
+    t2 = "e4m3_per_row_unfloored_t2"
+    for cell in block["cells"]:
+        cell["activation_contract"] = t2
+    t2_only = _parse(block, formats)
+    assert resolve_unit_route(facts, t2_only, **target).route_status == ROUTE_STATUS_UNATTESTED
+    assert native_rung_cells(t2_only, facts.payload_family, 1024) == ()
+    explicit = resolve_unit_route(facts, t2_only, activation_contract=t2, **target)
+    assert explicit.route_status == ROUTE_STATUS_BACKED_WITH_SERVE_FLAG
 
 
 @pytest.mark.parametrize("launches", [
