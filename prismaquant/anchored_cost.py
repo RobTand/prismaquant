@@ -959,15 +959,36 @@ def _engine_disagreement(what: str) -> AnchoredCostError:
     )
 
 
+def _exact_fit_inputs(
+    rows: Sequence[tuple[str, str, float]], features: Mapping[str, Sequence[float]],
+) -> bool:
+    """Only plain built-in labels and floats may cross into Rust; the rest takes the reference.
+
+    The kernel reads raw buffers, so a subclass or ``bool`` that the reference reads through its own
+    ``__float__``, ``strip`` or domain checks must be judged by that reference instead.
+    """
+    return all(
+        type(unit) is str and type(key) is str and key.strip() and type(value) is float
+        for unit, key, value in rows
+    ) and all(
+        type(key) is str and key.strip() and all(type(x) is float for x in row)
+        for key, row in features.items()
+    )
+
+
 def _fit_shape(
     rows: Sequence[tuple[str, str, float]],
     features: Mapping[str, Sequence[float]],
     reference_key: str,
+    *,
+    exact: bool,
 ) -> SharedLogShape:
-    """Rust fit when selected. A Rust refusal re-runs the reference, which raises."""
+    """Rust fit for exact built-in inputs. A refusal re-runs the reference, which raises."""
     lib = anchored_cost_rs.engine()
+    if lib is not None and not (rows and exact and _exact_fit_inputs(rows, features)):
+        lib = None
     if lib is not None:
-        units, keys, values = zip(*rows) if rows else ((), (), ())
+        units, keys, values = zip(*rows)
         fast = anchored_cost_rs.fit_shape(lib, units, keys, values, features, reference_key)
         if fast is not None:
             coefficients, log_shape, rank, n_units = fast
@@ -1046,6 +1067,7 @@ def _fit_currency(
             panel,
             {candidate.format_name: candidate.shape_features for candidate in candidates},
             reference.format_name,
+            exact=all(type(candidate) is CandidateSpec for candidate in candidates),
         )
     except AnchoredShapeError as exc:
         raise AnchoredCostError(f"{currency_name} {exc}") from exc
