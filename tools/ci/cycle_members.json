@@ -8096,6 +8096,7 @@
     "//tests:test_run_pipeline_gates_execute",
     "//tests:test_run_pipeline_held_out_draw_audit",
     "//tests:test_run_pipeline_prepriced_override",
+    "//tests:test_selectable_head_artifact_cap_lib",
     "//tests:test_selected_fence_pool_1522_lib",
     "//tests:test_served_activation_export_lib",
     "//tests:test_stage_settings_guard",

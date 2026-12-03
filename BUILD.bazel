@@ -5685,6 +5685,7 @@ pq_py_library(
         ":prismaquant/tessera_publication",
         ":prismaquant/tessera_rate_surface",
         ":prismaquant/tessera_row_stream",
+        ":prismaquant/visual_linears",
         "@pq_pip//datasets",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
@@ -14618,6 +14619,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/dev_mode",
         ":prismaquant/joint_eval_observation",
+        ":prismaquant/visual_linears",
     ],
 )
 
