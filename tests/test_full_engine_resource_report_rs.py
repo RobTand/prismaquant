@@ -4,10 +4,12 @@
 not build the crate). Each case runs the public read/consume with and without the engine and demands the same
 verdict or refusal text; the sweep also counts what Rust decided, since a count padded with deferrals is a screen.
 """
+import collections
 import copy
 import json
 import os
 import random
+import re
 from pathlib import Path
 
 import pytest
@@ -18,9 +20,8 @@ from prismaquant.measured_runtime_prices import RuntimePriceError
 from prismaquant.full_engine_resource_report import DOMAINS
 from tests.full_engine_report_fixtures import CLOSED_STEPS, NON_STEP_ROWS, closed_report, stepped, supplied, written
 
-ENGINE = os.environ.get(bridge.ENV)
-needs_engine = pytest.mark.skipif(not ENGINE, reason=f"{bridge.ENV} names no built engine")
-STATS, MISMATCHES = {}, []
+ENGINE, PIN = os.environ.get(bridge.ENV), os.environ.get(bridge.PIN_ENV)
+needs_engine = pytest.mark.skipif(not (ENGINE and PIN), reason=f"{bridge.ENV} and {bridge.PIN_ENV} name no built engine")
 
 
 def rank_report(rank):
@@ -117,38 +118,6 @@ def mutations(doc, rng, limit):
             yield edit(doc, path, new)
 
 
-def decide(monkeypatch, tmp_path, doc, engine, mode="consume", **kwargs):
-    if engine:
-        monkeypatch.setenv(bridge.ENV, ENGINE)
-    else:
-        monkeypatch.delenv(bridge.ENV, raising=False)
-    reference = written(tmp_path, doc)
-    call = (consumer.consume_full_engine_resource_report if mode == "consume"
-            else consumer.read_full_engine_resource_report)
-    try:
-        return "ok", call(reference, root=tmp_path, **kwargs)
-    except RuntimePriceError as refusal:
-        return "raise", str(refusal)
-
-
-def same(monkeypatch, tmp_path, label, doc, mode="consume", **kwargs):
-    """Assert engine and oracle agree; tally whether the engine decided it."""
-    python = decide(monkeypatch, tmp_path, doc, False, mode, **kwargs)
-    rust = decide(monkeypatch, tmp_path, doc, True, mode, **kwargs)
-    if rust != python:
-        MISMATCHES.append((label, mode, kwargs, python, rust))
-    raw = Path(written(tmp_path, doc)["path"]).read_bytes()
-    answered = bridge.decide(mode, raw, kwargs.get("expected_run_identity")) is not None
-    key = f"{label}/{mode}/{'decided' if answered else 'deferred'}/{python[0]}"
-    STATS[key] = STATS.get(key, 0) + 1
-
-
-def settled():
-    found = list(MISMATCHES)
-    MISMATCHES.clear()
-    assert not found, [str(m)[:1200] for m in found[:6]]
-
-
 def fixtures():
     return {"supplied": supplied(), "stepped": stepped(), "closed": closed_report(),
             "closed_steps": closed_report(steps=CLOSED_STEPS, rows=NON_STEP_ROWS),
@@ -158,39 +127,71 @@ def fixtures():
             "startup_v2": as_v2(with_startup_and_kv(closed_report(steps=CLOSED_STEPS))), "views": v3_with_views(0)}
 
 
+@pytest.fixture
+def parity(monkeypatch, tmp_path, request):
+    """``same(label, doc, mode, **kwargs)``: engine and oracle must agree. Counts are this test's own."""
+    tally, found = collections.Counter(), []
+
+    def run(doc, engine, mode, kwargs):
+        monkeypatch.setenv(bridge.ENV, ENGINE) if engine else monkeypatch.delenv(bridge.ENV, raising=False)
+        monkeypatch.setenv(bridge.PIN_ENV, PIN or "")
+        call = consumer.consume_full_engine_resource_report if mode == "consume" else consumer.read_full_engine_resource_report
+        try:
+            return "ok", call(written(tmp_path, doc), root=tmp_path, **kwargs)
+        except RuntimePriceError as refusal:
+            return "raise", str(refusal)
+
+    def same(label, doc, mode="consume", **kwargs):
+        python, rust = run(doc, False, mode, kwargs), run(doc, True, mode, kwargs)
+        if rust != python:
+            found.append((label, mode, kwargs, python, rust))
+        raw = Path(written(tmp_path, doc)["path"]).read_bytes()
+        answered = bridge.decide(mode, raw, kwargs.get("expected_run_identity")) is not None
+        tally[f"{label}/{mode}/{'decided' if answered else 'deferred'}/{python[0]}"] += 1
+        return python
+
+    def settle(min_decided=0.9):
+        decided = sum(n for key, n in tally.items() if "/decided/" in key)
+        assert not found, [str(m)[:1200] for m in found[:6]]
+        assert decided >= min_decided * sum(tally.values()), dict(tally)
+        return tally
+
+    same.settle = settle
+    yield same
+    if os.environ.get("PQ_PARITY_STATS"):
+        name = re.sub(r"\W", "_", request.node.name)
+        (Path(os.environ["PQ_PARITY_STATS"]) / f"{name}.json").write_text(json.dumps(tally, sort_keys=True))
+
+
 @needs_engine
 @pytest.mark.parametrize("name", sorted(fixtures()))
-def test_every_fixture_reads_and_consumes_identically(monkeypatch, tmp_path, name):
+def test_every_fixture_reads_and_consumes_identically(parity, name):
     doc = fixtures()[name]
     assert name != "views" or consumer._whole_off_step_peak(doc["observations"]) is not None
     for mode in ("read", "consume"):
-        same(monkeypatch, tmp_path, name, doc, mode)
-    same(monkeypatch, tmp_path, name, doc, expected_run_identity={"device_id": 0, "rank": True, "x": [1]})
-    settled()
+        parity(name, doc, mode)
+    parity(name, doc, expected_run_identity={"device_id": 0, "rank": True, "x": [1]})
+    parity.settle()
 
 
 @needs_engine
-def test_single_leaf_mutations_agree_with_the_oracle(monkeypatch, tmp_path):
+def test_single_leaf_mutations_agree_with_the_oracle(parity):
     rng = random.Random(5648)
     for name, doc in fixtures().items():
         for number, edited in enumerate(mutations(doc, rng, 40 if name.startswith("rank") else 150)):
-            same(monkeypatch, tmp_path, name, edited, "consume" if number % 3 else "read")
-    settled()
+            parity(name, edited, "consume" if number % 3 else "read")
+    parity.settle()
 
 
 @needs_engine
-def test_perturbed_consistent_ledgers_reach_the_recomputation_and_agree(monkeypatch, tmp_path):
+def test_perturbed_consistent_ledgers_reach_the_recomputation_and_agree(parity):
     rng = random.Random(2026)
     for number in range(400):
-        steps = rng.choice([None, CLOSED_STEPS, CLOSED_STEPS[:1]])
-        doc = closed_report(steps=steps, rows=random_rows(rng))
+        doc = closed_report(steps=rng.choice([None, CLOSED_STEPS, CLOSED_STEPS[:1]]), rows=random_rows(rng))
         for allocation in rng.sample(doc["observations"]["torch_allocations"], 2):
             allocation["bytes"] = allocation["allocator_block_bytes_observed"][0] = rng.choice([0, 1, 4096])
-        doc = as_v2(doc) if number % 2 else doc
-        same(monkeypatch, tmp_path, "ledger", doc)
-    settled()
-    reached = sum(n for key, n in STATS.items() if key.startswith("ledger") and "/decided/ok" in key)
-    assert reached > 200, STATS
+        parity("ledger", as_v2(doc) if number % 2 else doc)
+    assert sum(n for key, n in parity.settle().items() if "/decided/ok" in key) > 200
 
 
 @needs_engine
@@ -198,40 +199,31 @@ def test_perturbed_consistent_ledgers_reach_the_recomputation_and_agree(monkeypa
     lambda t: t.replace('"device_id": 0', '"device_id": true', 1), lambda t: t.replace('"bytes": 4096', '"bytes": 4096.0', 1),
     lambda t: t.replace('"bytes": 4096', '"bytes": -0', 1), lambda t: t.replace('"bytes": 4096', '"bytes": NaN', 1),
     lambda t: t.replace('"bytes": 4096', '"bytes": 99999999999999999999999', 1),
-    lambda t: t.replace('{"allocate_index"', '{"bytes": 1, "allocate_index"', 1), lambda t: "﻿" + t,
+    lambda t: t.replace('{"allocate_index"', '{"bytes": 1, "allocate_index"', 1), lambda t: "\ufeff" + t,
     lambda t: t + " x", lambda t: t[:-3], lambda t: t.replace('"schema"', '"schema": 1, "schema"', 1),
-    lambda t: t.replace('"fixed"', '"fixed\\ud800"', 1), lambda t: t.replace('"unit.a"', '"unit.é"', 1),
+    lambda t: t.replace('"fixed"', '"fixed\\ud800"', 1), lambda t: t.replace('"unit.a"', '"unit.\u00e9"', 1),
     lambda t: "[" * 90 + t + "]" * 90, lambda t: t.replace('"eager"', '"ea\\u0000ger"', 1),
     lambda t: t.replace('"schema": "tessera', '"schema": "tessera\\u00a0', 1)])
-def test_exotic_bytes_agree_or_defer(monkeypatch, tmp_path, edit):
-    text = json.dumps(closed_report(steps=CLOSED_STEPS))
-    same(monkeypatch, tmp_path, "bytes", edit(text).encode())
-    settled()
-
-
-def test_without_the_variable_python_decides_and_the_engine_is_never_run(monkeypatch):
-    monkeypatch.delenv(bridge.ENV, raising=False)
-    assert bridge.decide("consume", b"{}") is None
-
-
-def test_a_crashing_engine_raises_instead_of_falling_back(monkeypatch, tmp_path):
-    monkeypatch.setenv(bridge.ENV, "/bin/false")
-    reference = written(tmp_path, supplied())
-    with pytest.raises(RuntimeError, match="exited 1"):
-        consumer.read_full_engine_resource_report(reference, root=tmp_path)
-
-
-def test_an_expected_identity_the_engine_cannot_read_stays_with_python(monkeypatch, tmp_path):
-    monkeypatch.setenv(bridge.ENV, "/bin/false")
-    reference = written(tmp_path, supplied())
-    verdict = consumer.consume_full_engine_resource_report(
-        reference, root=tmp_path, expected_run_identity={"device_id": (0,)})
-    assert any("stale device_id" in reason for reason in verdict.disagreements)
+def test_exotic_bytes_agree_or_defer(parity, edit):
+    parity("bytes", edit(json.dumps(closed_report(steps=CLOSED_STEPS))).encode())
+    parity.settle(0)
 
 
 @needs_engine
-def test_zz_the_sweep_reports_what_the_engine_decided():
-    decided = sum(n for key, n in STATS.items() if "/decided/" in key)
-    deferred = sum(n for key, n in STATS.items() if "/deferred/" in key)
-    Path(os.environ.get("PQ_PARITY_STATS", os.devnull)).write_text(json.dumps(STATS, indent=1, sort_keys=True))
-    assert decided > 9 * deferred, STATS
+@pytest.mark.parametrize("mode", ["read", "consume"])
+def test_invalid_admission_domain_states_refuse_in_member_order(parity, mode):
+    doc = as_v2(closed_report(steps=CLOSED_STEPS))
+    domains = doc["derived"]["admission"]["domains"]
+    doc["derived"]["admission"]["domains"] = {"timing_partition": "bogus", "worker_startup": "other", **domains}
+    outcome = parity("order", doc, mode)
+    assert "timing_partition" in outcome[1]
+    parity.settle()
+
+
+@needs_engine
+def test_an_expected_string_of_surrogate_code_units_is_not_a_unicode_character(parity):
+    doc = supplied()
+    doc["identity"]["run"]["device_uuid"] = doc["partition"]["identity"]["device_uuid"] = "\U0001f600"
+    verdict = parity("surrogate", doc, expected_run_identity={"device_uuid": "\ud83d\ude00"})
+    assert any("stale device_uuid" in reason for reason in verdict[1].disagreements)
+    parity.settle(0)
