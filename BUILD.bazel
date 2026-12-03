@@ -1377,6 +1377,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/anchored_cost_rs",
         ":prismaquant/anchored_shape",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
@@ -5151,6 +5152,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/anchored_cost_rs",
+    srcs = [
+        "prismaquant/anchored_cost_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/tokenizer_identity",
     srcs = [
         "prismaquant/tokenizer_identity.py",
@@ -7432,6 +7444,18 @@ pq_py_library(
         "@pq_pip//pyarrow",
         "@pq_pip//torch",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "rust/crates/pq-anchored-cost-rs/bench",
+    srcs = [
+        "rust/crates/pq-anchored-cost-rs/bench.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/anchored_cost",
+        ":prismaquant/anchored_cost_rs",
     ],
 )
 
