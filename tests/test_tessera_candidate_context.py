@@ -12,6 +12,7 @@ import prismaquant.allocator_candidates as ac
 from prismaquant import format_registry as fr
 from prismaquant import tessera_menu as tm
 from prismaquant.allocator_solver import Candidate
+from prismaquant.lane_eligibility import ServingContext
 from prismaquant.serving_profiles import ResolvedServingLane
 
 
@@ -142,6 +143,24 @@ def test_expanded_selection_resolves_and_caches_routes_by_explicit_unit_context(
     assert report["by_format"][_FORMAT]["units"] == len(assignment)
     assert report["by_format"][_FORMAT]["route"] is None
     assert report["route_status_counts"] == {"backed": len(assignment)}
+
+
+def test_allocator_keeps_activation_and_graph_contexts_in_distinct_cache_entries(monkeypatch):
+    target = asdict(_Context())
+    contexts = {
+        "unit.a": ServingContext(**target, activation_contract="full_replay"),
+        "unit.b": ServingContext(**target, graph_mode="full_replay"),
+    }
+
+    def resolve(profile, fmt, *, serving_context, **kwargs):
+        return replace(_lane("dense"), serving_context=serving_context)
+
+    monkeypatch.setattr(ac, "serving_lane_route", resolve)
+    report = ac.selection_serving_lane_provenance(
+        dict.fromkeys(contexts, _FORMAT), candidates=None, target_profile=_PROFILE,
+        context_by_unit=contexts)
+    assert {name: row["route"]["serving_context"] for name, row in report["by_unit"].items()} == {
+        name: context.as_dict() for name, context in contexts.items()}
 
 
 def test_selected_candidate_routes_survive_conflicting_same_format_provenance(monkeypatch):
