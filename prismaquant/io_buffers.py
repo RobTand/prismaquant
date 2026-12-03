@@ -344,8 +344,10 @@ def open_nofollow_directory(filename, *, create=False, identity=None):
                 except FileExistsError:
                     pass
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            os.close(directory)
-            directory = child
+            # Own the child before closing its parent: a failed close then
+            # releases the child once and never closes the parent twice.
+            parent, directory = directory, child
+            os.close(parent)
         if identity is not None:
             current = os.fstat(directory)
             if (current.st_dev, current.st_ino) != tuple(identity):
