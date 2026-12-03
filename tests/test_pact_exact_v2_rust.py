@@ -74,14 +74,14 @@ print({json.dumps(reply(problem))!r})
 def test_refuses_invalid_native_evidence(monkeypatch, problem, target, key, value):
     doc = reply(problem)
     {"root": doc, "stats": doc["counters"], "point": doc["points"][0]}[target][key] = value
-    monkeypatch.setattr(adapter, "_exchange", lambda request: (doc, "a"*64))
+    monkeypatch.setattr(adapter, "_pact_solve_exchange", lambda request: (doc, "a"*64))
     with pytest.raises(ValueError, match="invalid pact-solve-rs response"):
         solve(problem)
 
 
 def test_refuses_exact_price_above_cap(monkeypatch, problem):
     doc = reply(problem)
-    monkeypatch.setattr(adapter, "_exchange", lambda request: (doc, "a"*64))
+    monkeypatch.setattr(adapter, "_pact_solve_exchange", lambda request: (doc, "a"*64))
     with pytest.raises(ValueError, match="original caps"):
         solve(replace(problem, caps=replace(problem.caps, wire=problem.caps.wire-1)))
 
@@ -109,7 +109,7 @@ def test_publication_replays_every_native_point_from_the_pins(tmp_path, monkeypa
                     counters=dict(transitions=2, coverage_transitions=0, tuple_extensions=0,
                                   peak_states=2, dominance_checks=0, pruned_by_bound=0)), "a"*64
 
-    monkeypatch.setattr(adapter, "_exchange", change_frontier)
+    monkeypatch.setattr(adapter, "_pact_solve_exchange", change_frontier)
     with pytest.raises(ValueError, match="frontier replay differs"):
         solve_and_publish_v2(**args, backend="rust")
     assert len(calls) == 2 and calls[0] == calls[1]

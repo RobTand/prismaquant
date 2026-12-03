@@ -54,7 +54,7 @@ def _wire(problem, goal, limits, baseline):
     return request, position
 
 
-def _exchange(request):
+def _pact_solve_exchange(request):
     pin = os.environ.get("PACT_SOLVE_RS_SHA256", "")
     if not is_sha256hex(pin):
         raise ValueError("Rust PACT requires a trusted binary SHA-256 in PACT_SOLVE_RS_SHA256")
@@ -79,7 +79,7 @@ def _exchange(request):
 
 def solve(problem, goal, limits, baseline, reprice):
     request, position = _wire(problem, goal, limits, baseline)
-    doc, digest = _exchange(request)
+    doc, digest = _pact_solve_exchange(request)
     _response.require(type(doc) is dict and doc.keys() == {"schema", "status", "first_refusal", "points", "counters"}
                       and doc["schema"] == RESULT, "schema")
     status, refusal, points, counters = (doc[k] for k in ("status", "first_refusal", "points", "counters"))
