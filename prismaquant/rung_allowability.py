@@ -410,11 +410,8 @@ def _scope_key(scope: Mapping | None) -> tuple | None:
     if recipe is not None:
         if not isinstance(recipe, Mapping):
             raise RungAllowabilityError("allowability scope recipe must be a mapping")
-        try:
-            recipe_json = DIRECT_ASCII_SPACED_STRICT.text(recipe)
-        except (ValueError, TypeError) as exc:
-            raise RungAllowabilityError(
-                f"allowability scope recipe is not JSON-serialisable: {exc}") from exc
+        normalized_recipe = _normalize_json_value(recipe, where="allowability scope recipe")
+        recipe_json = DIRECT_ASCII_SPACED_STRICT.text(normalized_recipe)
     key = (kind,
            scope.get("rows"), scope.get("columns"), scope.get("m"), routing,
            activation, recipe_json)
@@ -423,13 +420,27 @@ def _scope_key(scope: Mapping | None) -> tuple | None:
     return key
 
 
+def _reject_surrogates(value: str, *, where: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise RungAllowabilityError(
+            f"{where} is not JSON-serialisable: surrogate code points are not allowed"
+        ) from exc
+    return value
+
+
 def _normalize_json_value(value: object, *, where: str) -> object:
     """Validate and convert a JSON-compatible value into plain JSON containers."""
-    if value is None or type(value) in (bool, int, str):
+    if value is None or type(value) in (bool, int):
         return value
+    if type(value) is str:
+        return _reject_surrogates(value, where=where)
     if type(value) is float:
         if not math.isfinite(value):
-            raise RungAllowabilityError(f"{where} must not contain non-finite floats")
+            raise RungAllowabilityError(
+                f"{where} is not JSON-serialisable: must not contain non-finite floats"
+            )
         return value
     if isinstance(value, (list, tuple)):
         return [_normalize_json_value(item, where=where) for item in value]
@@ -437,7 +448,10 @@ def _normalize_json_value(value: object, *, where: str) -> object:
         out: dict[str, object] = {}
         for key, item in value.items():
             if type(key) is not str:
-                raise RungAllowabilityError(f"{where} object keys must be strings, got {key!r}")
+                raise RungAllowabilityError(
+                    f"{where} is not JSON-serialisable: object keys must be strings, got {key!r}"
+                )
+            _reject_surrogates(key, where=where)
             out[key] = _normalize_json_value(item, where=where)
         return out
     raise RungAllowabilityError(
@@ -672,10 +686,12 @@ class RungAllowability:
             raise RungAllowabilityError(
                 f"canonical_time requires a positive integer rung, got {rung!r}"
             )
-        if cell_id is not None and type(cell_id) is not str:
-            raise RungAllowabilityError(
-                f"canonical_time cell_id must be a string, got {cell_id!r}"
-            )
+        if cell_id is not None:
+            if type(cell_id) is not str:
+                raise RungAllowabilityError(
+                    f"canonical_time cell_id must be a string, got {cell_id!r}"
+                )
+            _reject_surrogates(cell_id, where="canonical_time cell_id")
         if self._table.get("schema") != V3_SCHEMA:
             return {"status": "wait", "reason": "canonical_timing_requires_v3_table"}
         normalized_class: dict[str, object] | None = None

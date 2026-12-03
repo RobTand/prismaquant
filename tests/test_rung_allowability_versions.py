@@ -692,12 +692,48 @@ def test_canonical_time_cache_order_and_admission_rung_types(tmp_path, formats):
                 us1 = r1["measurement"]["kernel_time_us"] if expected_status == "measured" else r1["kernel_time_us"]
                 us2 = r2["measurement"]["kernel_time_us"] if expected_status == "measured" else r2["kernel_time_us"]
                 assert us1 == us2 == expected_us
-    # Non-JSON, non-finite, or non-string-key class_identity and non-string cell_id refuse.
-    for bad_cls in ({1: "x"}, {"x": float("nan")}, {"x": float("inf")}, {"x": object()}):
+    # Non-JSON, non-finite, non-string-key, or surrogate class_identity and bad cell_id refuse.
+    for bad_cls in (
+        {1: "x"}, {"x": float("nan")}, {"x": float("inf")}, {"x": object()},
+        {"\ud800": "x"}, {"x": "\ud800"}, {"x": "\ud835\udec2"},
+    ):
         with pytest.raises(reader.RungAllowabilityError):
             base_owner.canonical_time(896, cell_id="dense:c0:M8", class_identity=bad_cls)
-    with pytest.raises(reader.RungAllowabilityError):
-        base_owner.canonical_time(896, cell_id=123)
+    for bad_cid in (123, "\ud800"):
+        with pytest.raises(reader.RungAllowabilityError):
+            base_owner.canonical_time(896, cell_id=bad_cid)
+    for bad_recipe in ({"plane": "\ud835\udec2"}, {"\ud800": 1}):
+        with pytest.raises(reader.RungAllowabilityError, match="surrogate"):
+            base_owner.refusal(896, scope={"recipe": bad_recipe})
+    # Surrogate pair vs non-BMP Unicode scalar must never alias in canonical_time cache (either order).
+    from tessera import rung_allowability as producer
+    u_timing = copy.deepcopy(base_timing)
+    for row in u_timing["rungs"]:
+        for m in row["measurements"]:
+            m["evidence"]["epilogue"] = "variant-\U0001d6c2"
+    u_timing["geometry_classes"] = producer.measured_geometry_classes(u_timing)
+    u_owner0 = _load_t4(t_dir, u_timing, formats[FAMILY])
+    u_meas = next(m for m in u_timing["rungs"][0]["measurements"] if m["cell_id"] == "dense:c0:M8")
+    scalar = u_owner0.class_identity(896, u_meas)
+    pair = dict(scalar, epilogue="variant-\ud835\udec2")
+    assert scalar != pair and json.dumps(scalar, sort_keys=True) == json.dumps(pair, sort_keys=True)
+    for rung, expected_status, expected_us in ((896, "measured", 10.0), (898, "inherited", 12.0)):
+        for first_is_scalar in (True, False):
+            fresh = _load_t4(t_dir, copy.deepcopy(u_timing), formats[FAMILY])
+            if first_is_scalar:
+                res = fresh.canonical_time(rung, class_identity=scalar)
+                assert res["status"] == expected_status
+                got_us = res["measurement"]["kernel_time_us"] if expected_status == "measured" else res["kernel_time_us"]
+                assert got_us == expected_us
+                with pytest.raises(reader.RungAllowabilityError, match="surrogate"):
+                    fresh.canonical_time(rung, class_identity=pair)
+            else:
+                with pytest.raises(reader.RungAllowabilityError, match="surrogate"):
+                    fresh.canonical_time(rung, class_identity=pair)
+                res = fresh.canonical_time(rung, class_identity=scalar)
+                assert res["status"] == expected_status
+                got_us = res["measurement"]["kernel_time_us"] if expected_status == "measured" else res["kernel_time_us"]
+                assert got_us == expected_us
     # refusal/allows reject float, bool, zero, and negative rungs regardless of call order.
     for order in ((896, 896.0), (896.0, 896)):
         fresh = _load_t4(t_dir, copy.deepcopy(base_timing), formats[FAMILY])
