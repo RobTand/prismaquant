@@ -132,7 +132,11 @@ pub fn model_shas(
     let regular = |name: &str| top.iter().any(|e| e.name == name && !e.dir);
 
     let quant = if regular(QUANT) {
-        Some(strict_object(&fsx::read_file(&root, QUANT)?, QUANT, int_digits)?)
+        Some(strict_object(
+            &fsx::read_file(&root, QUANT)?,
+            QUANT,
+            int_digits,
+        )?)
     } else {
         None
     };
@@ -155,7 +159,10 @@ pub fn model_shas(
     let sidecar = if regular(SIDECAR) {
         let bytes = fsx::read_file(&root, SIDECAR)?;
         let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
-        hashed.insert(SIDECAR.into(), (bytes.len() as u64, fsx::hex(digest.as_ref())));
+        hashed.insert(
+            SIDECAR.into(),
+            (bytes.len() as u64, fsx::hex(digest.as_ref())),
+        );
         Some(strict_object(&bytes, SIDECAR, int_digits)?)
     } else {
         None

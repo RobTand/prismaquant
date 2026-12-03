@@ -96,7 +96,9 @@ fn main() {
     if fsx::profiling()
         && let Ok(rows) = fsx::PROFILE.lock()
     {
-        let rows = rows.iter().map(|(label, s)| J::Arr(vec![J::Str((*label).into()), J::Float(*s)]));
+        let rows = rows
+            .iter()
+            .map(|(label, s)| J::Arr(vec![J::Str((*label).into()), J::Float(*s)]));
         let mut line = String::new();
         json::write(&J::Arr(rows.collect()), false, &mut line);
         eprintln!("pq-shipcard-rs profile {line}");

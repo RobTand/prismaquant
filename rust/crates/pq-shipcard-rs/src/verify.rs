@@ -185,17 +185,19 @@ pub fn read_containers(
     if names != expected {
         return decline("safetensors set differs from the expected names");
     }
-    let containers = fsx::par_map(&names, |_| 0, threads, |name| {
-        verify_container(&root, name, int_digits)
-    })?;
+    let containers = fsx::par_map(
+        &names,
+        |_| 0,
+        threads,
+        |name| verify_container(&root, name, int_digits),
+    )?;
     let again: Vec<String> = fsx::names(&root)?
         .into_iter()
         .filter(|n| n.ends_with(".safetensors"))
         .collect();
     // Walk the path again without following a link: the same directory must still be there.
     let now = fsx::content_stat(&fsx::open_root(root_path)?.1);
-    if again != names || (now.device, now.inode) != (root_stat.device, root_stat.inode)
-    {
+    if again != names || (now.device, now.inode) != (root_stat.device, root_stat.inode) {
         return decline("artifact namespace changed during verification");
     }
     let (bytes, calls) = containers

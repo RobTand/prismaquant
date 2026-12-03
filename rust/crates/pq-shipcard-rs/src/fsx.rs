@@ -302,7 +302,12 @@ mod tests {
         std::os::unix::fs::symlink(&real, base.join("link")).expect("symlink");
         let path = |p: std::path::PathBuf| p.to_str().expect("utf-8").to_owned();
         assert!(open_root(&path(real.join("inner"))).is_ok());
-        for bad in [base.join("link"), base.join("link/"), base.join("link/inner"), real.join("inner/..")] {
+        for bad in [
+            base.join("link"),
+            base.join("link/"),
+            base.join("link/inner"),
+            real.join("inner/.."),
+        ] {
             assert!(open_root(&path(bad.clone())).is_err(), "{bad:?}");
         }
         assert!(open_root(&(path(base.join("link")) + "/")).is_err());
