@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run a pq-measured-prices-rs step in a Flux job on the exact PUSHED head.
-#   flux.sh LABEL MODE        MODE: lock | check | red | bench | static
+#   flux.sh LABEL MODE        MODE: lock | check | red | bench | regen | static
 # Receipts go to /mnt/shared/flux-jobs/LABEL. BASE_REV (default origin/main) is the "before" tree.
 set -euo pipefail
 crate=rust/crates/pq-measured-prices-rs
@@ -96,6 +96,9 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
         PYTHONPATH=$scratch/base "$python" -m cProfile -s tottime "$bench" bootstrap --rows 16 --repeats 1 > "$OUT/profile-before.txt"
         PRISMAQUANT_MEASURED_PRICES_RS=$kernel PRISMAQUANT_MEASURED_PRICES_RS_SHA256=$kernel_pin PYTHONPATH=$scratch/head \
             "$python" -m cProfile -s tottime "$bench" bootstrap --rows 16 --repeats 1 > "$OUT/profile-after.txt" ;;
+    regen)
+        "$python" tools/bazel/build_files.py
+        git status --short | tee "$OUT/regen-status.txt"; git diff > "$OUT/regen.patch" ;;
     static)
         GATE_BASE=$base GATE_HEAD=$head tools/ci/static_checks.sh 2>&1 | tee "$OUT/static_checks.log"
         "$python" tools/bazel/build_files.py --check 2>&1 | tee "$OUT/build_files_check.log"
