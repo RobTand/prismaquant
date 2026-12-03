@@ -242,8 +242,18 @@ mod tests {
         let misaligned = (bytes.as_ptr() as *mut u8).wrapping_add(1) as *mut i64;
         // SAFETY: no output element exists, so the misaligned pointer is never read or written.
         let status = unsafe {
-            pqalloc_dp(0, 4, offsets.as_ptr(), 0, std::ptr::null(), std::ptr::null(), std::ptr::null(),
-                       std::ptr::null(), 0, misaligned)
+            pqalloc_dp(
+                0,
+                4,
+                offsets.as_ptr(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                misaligned,
+            )
         };
         assert_eq!(status, 0);
     }

@@ -101,7 +101,9 @@ pub fn dp(units: &[Unit], n_bins: usize, traps: u32) -> Result<Option<Vec<i64>>,
             // in O(1) for ordinary gains, so the exact scan runs only when one is possible.
             let overflow_possible = dg.is_finite() && bound + dg.abs() >= f64::MAX / 2.0;
             // dp never holds a NaN, so only the gain can be a signaling NaN.
-            if traps != 0 && ((dg == f64::NEG_INFINITY && inf_seen) || overflow_possible || is_snan(dg)) {
+            if traps != 0
+                && ((dg == f64::NEG_INFINITY && inf_seen) || overflow_possible || is_snan(dg))
+            {
                 let span = dp.get(..n_bins - db).ok_or(Refusal::Args)?;
                 if span
                     .iter()
@@ -209,7 +211,10 @@ mod tests {
     fn a_signaling_nan_gain_is_an_invalid_event() {
         let snan = [f64::from_bits(0x7ff0_0000_0000_0001)];
         let a = unit(&[0], &snan, &[0]);
-        assert_eq!(dp(std::slice::from_ref(&a), 2, INVALID), Err(Refusal::Decline));
+        assert_eq!(
+            dp(std::slice::from_ref(&a), 2, INVALID),
+            Err(Refusal::Decline)
+        );
         assert_eq!(dp(std::slice::from_ref(&a), 2, OVERFLOW).unwrap(), None);
         let quiet = unit(&[0], &[f64::NAN], &[0]);
         assert_eq!(dp(&[quiet], 2, INVALID).unwrap(), None);
