@@ -17,7 +17,9 @@ import math
 from numbers import Integral, Real
 import re
 
-from .contract_checks import Contract, strict_json_loads, unique_json_object  # noqa: F401
+from .contract_checks import (  # noqa: F401
+    Contract, exact_json_equals, strict_json_loads, unique_json_object,
+)
 
 
 class SchemaValidationError(ValueError):
@@ -384,6 +386,9 @@ _PQ1588_DIGEST_KEYS = (
     "tessera_grammar_sha256",
     "installed_contract_sha256",
 )
+_PQ1588_OPTIONAL_DIGEST_KEYS = (
+    "tessera_wire_recipes_sha256",
+)
 _GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -415,9 +420,11 @@ def validate_pq1588_predispatch_packet(payload, path: str | None = None):
     if not _is_mapping(pins) or set(pins) != set(_PQ1588_PIN_KEYS):
         _fail(path, ".pins", f"must hold exactly {sorted(_PQ1588_PIN_KEYS)}")
     digests = payload.get("input_digests")
-    if not _is_mapping(digests) or set(digests) != set(_PQ1588_DIGEST_KEYS):
-        _fail(path, ".input_digests", f"must hold exactly {sorted(_PQ1588_DIGEST_KEYS)}")
-    for key in _PQ1588_DIGEST_KEYS:
+    required_digests = set(_PQ1588_DIGEST_KEYS)
+    allowed_digests = required_digests | set(_PQ1588_OPTIONAL_DIGEST_KEYS)
+    if not _is_mapping(digests) or not (required_digests <= set(digests) <= allowed_digests):
+        _fail(path, ".input_digests", f"must hold {sorted(required_digests)} (optional: {sorted(_PQ1588_OPTIONAL_DIGEST_KEYS)})")
+    for key in sorted(digests):
         if not isinstance(digests[key], str) or _SHA256_RE.fullmatch(digests[key]) is None:
             _fail(path, f".input_digests.{key}", "must be a 64-char hex digest")
     rows = payload.get("requested_rows")

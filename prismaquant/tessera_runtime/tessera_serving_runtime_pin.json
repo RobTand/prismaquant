@@ -1,10 +1,10 @@
 {
   "schema": "prismaquant.tessera_serving_runtime_pin.v2",
   "repository": "https://github.com/RobTand/tessera.git",
-  "commit": "e89757b9e39866dd253ca76215c112226724921f",
+  "commit": "ea05d50e11a26230fc9134a9938462d3a9005857",
   "version": "0.1.0",
   "version_is_release": false,
-  "contract_sha256": "e819d2e90c0b5fe27f11283890d1fec53054d88fbe29d7f9cc473a08682e7b5a",
+  "contract_sha256": "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67",
   "runtime_contract_schema": "tessera.runtime-contract.v1",
   "plugin_entry_point": "tessera = tessera.serving:register",
   "serving_residency_env": "TESSERA_SERVE_MODE",
@@ -83,6 +83,23 @@
           "decoder": null
         }
       }
+    }
+  ],
+  "serving_stock_override_libraries": [
+    {
+      "module_name_prefix": "tessera_mla_prefill_",
+      "filename_glob": "tessera_mla_prefill_*.so",
+      "match": "basename_fnmatch"
+    },
+    {
+      "module_name_prefix": "tessera_mhc_fused_",
+      "filename_glob": "tessera_mhc_fused_*.so",
+      "match": "basename_fnmatch"
+    },
+    {
+      "module_name_prefix": "tessera_multi_term_nvfp4",
+      "filename_glob": "tessera_multi_term_nvfp4*.so",
+      "match": "basename_fnmatch"
     }
   ]
 }

@@ -2,7 +2,11 @@
 import torch
 
 from prismaquant.nvfp4_activation_contract import E2M1_MIDPOINTS
-from prismaquant.tessera_runtime_contract import packaged_activation_quantizers, require_activation_quantizer_attested
+from prismaquant.tessera_runtime_contract import (
+    ActivationQuantizerAttestation,
+    packaged_activation_quantizers,
+    require_activation_quantizer_attested,
+)
 
 
 def test_authentic_vector_subsets_cannot_hide_missing_negative_ties():
@@ -12,6 +16,8 @@ def test_authentic_vector_subsets_cannot_hide_missing_negative_ties():
     for platform, images in table.items():
         for image, contracts in images.items():
             for name, row in contracts.items():
+                if not isinstance(row, ActivationQuantizerAttestation):
+                    continue
                 require_activation_quantizer_attested(name, platform=platform,
                     executing_image=row.generated.image, table=table, contract_sha256=digest)
                 coverage = {(frozenset(), frozenset())}

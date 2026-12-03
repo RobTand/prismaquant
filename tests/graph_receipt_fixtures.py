@@ -26,17 +26,50 @@ def graph_fixture(model, *, owner=None, tensor_parallel_size=2, model_sha=None):
     resolved = {"compilation_config": {**scope["compilation_config"], "custom_ops": ["all"]},
                 "ir_op_priority": {}}
     choices = owner.CHOICES_PER_PASS if owner is not None else 48
+    dispatch_attempt = "a" * 32
+    descriptors = [
+        {
+            "mode": "FULL",
+            "tokens": tokens,
+            "num_reqs": 1,
+            "max_seq_len": scope["max_model_len"],
+            "uniform_token_count": tokens,
+            "max_query_len": tokens,
+            "num_active_loras": 0,
+            "num_ubatches": 1,
+        }
+        for tokens in (1, 2)
+    ]
     graph = {
         "name": "fixture-graph", "pb_action": "fixture-equality-action",
+        "execution": "graph", "enforce_eager": False,
+        "dispatch_attempt": dispatch_attempt,
         **{key: scope[key] for key in (
             "compilation_config", "speculative_tokens", "max_model_len",
             "max_num_seqs", "tensor_parallel_size")},
         "resolved": {"custom_ops": resolved["compilation_config"]["custom_ops"],
                      "ir_op_priority": resolved["ir_op_priority"]},
-        "graph": {"managers": {"full": {
-            "captured_sizes": [1, 2], "replayed_sizes": {"1": 1, "2": 1}}},
-            "classes": {"captured": {"full": {"2048": {}}},
-                        "replays": {"full|2048": 1}}},
+        "graph": {
+            "processes": [
+                {
+                    "rank": rank,
+                    "emitter_rank": rank,
+                    "pid": 1000 + rank,
+                    "final": True,
+                    "attempt": dispatch_attempt,
+                    "owner_evidence": {
+                        "runner@deadbeef": {
+                            "capture_complete": True,
+                            "capture_error": None,
+                            "captured": [dict(d) for d in descriptors],
+                            "replays": [{**d, "count": 1} for d in descriptors],
+                            "replay_failures": [],
+                        },
+                    },
+                }
+                for rank in range(tensor_parallel_size)
+            ],
+        },
         "passes": [{"name": name, "members": choices, "choices": choices}
                    for name in ("fixture-graph", "fixture-graph-r2")],
     }
@@ -46,7 +79,8 @@ def graph_fixture(model, *, owner=None, tensor_parallel_size=2, model_sha=None):
         "model": {"config_sha256": scope["model_config_sha256"]},
         "tessera": {"src_sha256": scope["tessera_src_sha256"]},
         "equality_set": {"choices_per_pass": choices},
-        "eager_pool": [{"name": "fixture-eager", "passes": [
+        "eager_pool": [{"name": "fixture-eager", "execution": "eager",
+                        "enforce_eager": True, "passes": [
             {"name": name, "members": choices, "choices": choices}
             for name in ("fixture-eager", "fixture-eager-r2")]}],
         "arms": [graph], "verdict": "equal",

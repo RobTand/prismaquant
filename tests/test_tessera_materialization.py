@@ -573,7 +573,8 @@ def test_selected_subcap_identity_verifies_real_served_wire_and_refuses_research
     expected = campaign_wire.expert_input_identity(api, weight, unit, fmt, None)
     assert expected['recipe'] == {'grid': family.payload_grid().name, 'q256': rung,
                                   **served.to_config()}
-    _, blob = encode_tessera_unit(weight, fmt, hessian_required=False, recipe=served)
+    _, blob = encode_tessera_unit(weight, fmt, hessian_required=False, recipe=served,
+                                  unit_id=unit['tensor'])
     record = api.make_unit_record(blob, expected, filename='selected.tessera')
     api.verify_cached_unit(blob, record, expected)
     assert api.unit_input_identity(weight, unit, family.payload_grid(), rung) == expected

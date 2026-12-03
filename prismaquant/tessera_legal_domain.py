@@ -291,6 +291,11 @@ TESSERA_SOURCE_STATES = {
         "commit": "8bf496abdb7d598a3132f6b4b7cb7d7e96199d13",
         "export.py": "fe4ad3b27f6a9423e45e3b6fc9a5d60f9ac10633f175590051da16977265ec51",
     },
+    "reader-pin-ea05d50e": {
+        "commit": "ea05d50e11a26230fc9134a9938462d3a9005857",
+        "export.py": "17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318",
+        "wire_recipes.py": "7bfca65daec216c1a283151c87474eaf0edf9258ebe6b59f4a065c6a902dc6ba",
+    },
     "unpinned-working-checkout-a9eb572e": {
         "commit": "a9eb572e1b90b17f716562192910681e65430fba",
         "export.py":
@@ -319,6 +324,7 @@ TESSERA_SOURCE_STATES = {
 TESSERA_GRAMMAR_DIGESTS = frozenset({
     "f2545274c8e03534d040c64fb4fd1a02085de7b5eb106f80e8fb31b05454fac8",
     "9ae1f824afd316950e2ea224df994a9048e90a616d78300a2baf054783786da4",
+    "9f7b3d5be84802ce3f5ae3288b02a0e03ea230d40fa47946b136bf1b31e95606",
 })
 
 #: The states whose ``export.py`` bytes produce the same wire for the two
@@ -337,6 +343,7 @@ TESSERA_EQUIVALENT_SOURCE_STATES = (
     "reader-pin-09d6559d", "reader-pin-f94929de", "reader-pin-38e96012",
     "reader-pin-a5f3b232", "reader-pin-b40c93cb",
     "reader-pin-2dbac191", "reader-pin-fca4c6ce0", "reader-pin-8bf496ab",
+    "reader-pin-ea05d50e",
 )
 
 
@@ -352,14 +359,22 @@ def tessera_source_state() -> dict[str, object]:
     rather than guessed at -- the caller then knows its numbers came from a
     state this module has never compared against the pins.
     """
+    import inspect
     import tessera.export as _export
     import tessera.grammar as _grammar
 
     export_digest = _file_digest(_export.__file__)
     grammar_digest = _file_digest(_grammar.__file__)
+    recipe_mod = inspect.getmodule(getattr(_export, "wire_recipe", None))
+    wire_recipes_digest = (
+        _file_digest(recipe_mod.__file__)
+        if recipe_mod is not None and recipe_mod is not _export and getattr(recipe_mod, "__file__", None)
+        else None
+    )
     named = [
         name for name, state in TESSERA_SOURCE_STATES.items()
         if state["export.py"] == export_digest
+        and state.get("wire_recipes.py") == wire_recipes_digest
     ]
     state = named[0] if len(named) == 1 else None
     return {
@@ -371,6 +386,7 @@ def tessera_source_state() -> dict[str, object]:
         ),
         "export_path": _export.__file__,
         "export_sha256": export_digest,
+        "wire_recipes_sha256": wire_recipes_digest,
         "grammar_sha256": grammar_digest,
         "grammar_matches_every_state": grammar_digest in TESSERA_GRAMMAR_DIGESTS,
         "verdict": (
@@ -634,18 +650,23 @@ def live_pins() -> DomainPins:
 #: BF16 table widths still change at R3585 and R3841. Grammar bytes are unchanged.
 #: The exporter changes E2M1 serving bytes; primary E4M3/BF16 recipes stay unchanged.
 #: Contract v69 keeps the v68 exporter and grammar byte state, PQ #3720.
+#: Re-taken 2026-12-03 for ea05d50e / v75 in Flux (#5602): grammar.py removes
+#: TYPE_CHECKING and renames one docstring symbol with zero logic change;
+#: export.py extracts wire_recipes/activation_source/linear_encoding while
+#: preserving all primary E4M3/BF16 legal counts (1793 / 3841) and BF16 table
+#: transitions ((256, 14), (3585, 15), (3841, 16)).
 FROZEN_PINS = DomainPins(
-    reader_dev_pin_commit="e89757b9e39866dd253ca76215c112226724921f",
+    reader_dev_pin_commit="ea05d50e11a26230fc9134a9938462d3a9005857",
     reader_dev_pin_contract_sha256=(
-        "e819d2e90c0b5fe27f11283890d1fec53054d88fbe29d7f9cc473a08682e7b5a"
+        "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
     ),
-    serving_runtime_pinned_commit="e89757b9e39866dd253ca76215c112226724921f",
+    serving_runtime_pinned_commit="ea05d50e11a26230fc9134a9938462d3a9005857",
     serving_runtime_pinned_version="0.1.0",
     serving_runtime_pinned_contract_sha256=(
-        "e819d2e90c0b5fe27f11283890d1fec53054d88fbe29d7f9cc473a08682e7b5a"
+        "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
     ),
     producer_installed_contract_sha256=(
-        "e819d2e90c0b5fe27f11283890d1fec53054d88fbe29d7f9cc473a08682e7b5a"
+        "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
     ),
 )
 

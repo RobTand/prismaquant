@@ -377,12 +377,19 @@ TESSERA_SERVING_RUNTIME_CONTRACT_SHA256_PENDING = "PENDING_TESSERA_CONTRACT_SHA2
 #: API-only exact-v60 backport reviewed 2026-10-16: public producer metadata
 #: owns smoke grammar, lane decisions, fused ownership and image replay.
 #: Contract bytes, native qualification and both admission policies are unchanged.
+#: Re-pinned 2026-12-03 to ea05d50e11 (contract v75, lane schema v12, 18 cells;
+#: #5602): scopes IMG-N routed E4M3 to the class-launch pair (v70), adds
+#: TESSERA_E2M1_K2 allowable_rungs + cell run_tables [[7]] (v71), adds
+#: activation_operators / supported_quant_methods / stock_activation_overrides
+#: and tessera.activation-quantizer.v3 row_terms_v1 vectors for sm_121 and
+#: bare-metal ROCm gfx1151/gfx1201 (v72-v75), and marks fused_module
+#: activation_contract shared (v74). Native extension rows are unchanged.
 TESSERA_SERVING_RUNTIME_PINNED_COMMIT = (
-    "e89757b9e39866dd253ca76215c112226724921f"
+    "ea05d50e11a26230fc9134a9938462d3a9005857"
 )
 TESSERA_SERVING_RUNTIME_PINNED_VERSION = "0.1.0"
 TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
-    "e819d2e90c0b5fe27f11283890d1fec53054d88fbe29d7f9cc473a08682e7b5a"
+    "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
 )
 #: The v3 split (#1561).  ``TESSERA_SERVING_RUNTIME_PINNED_COMMIT`` above is
 #: the SERVING commit; the producer commit and the serving code digest are
@@ -392,7 +399,7 @@ TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
 #: which names the venv; ``tests/test_tessera_serving_code_identity.py``
 #: enforces that, because this module imports nothing from the package.
 TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT = (
-    "e89757b9e39866dd253ca76215c112226724921f"
+    "ea05d50e11a26230fc9134a9938462d3a9005857"
 )
 TESSERA_SERVING_RUNTIME_PINNED_SERVING_SOURCE_SHA256: str | None = None
 
@@ -447,6 +454,99 @@ _MEMBERS_BY_SCHEMA = {
     TESSERA_SERVING_RUNTIME_PIN_SCHEMA: _REQUIRED_MEMBERS,
     TESSERA_SERVING_RUNTIME_PIN_SCHEMA_V3: _REQUIRED_MEMBERS_V3,
 }
+_OPTIONAL_MEMBERS = frozenset({"serving_stock_override_libraries"})
+_OVERRIDE_LIBRARY_MEMBERS = frozenset({
+    "module_name_prefix",
+    "filename_glob",
+    "match",
+})
+
+
+def _split_fnmatch_atoms(pattern: str) -> tuple[str, ...]:
+    """Split an fnmatch pattern into '*' or single-character fnmatch atoms."""
+    atoms: list[str] = []
+    idx, limit = 0, len(pattern)
+    while idx < limit:
+        char = pattern[idx]
+        if char == "*":
+            if not atoms or atoms[-1] != "*":
+                atoms.append("*")
+            idx += 1
+        elif char == "[":
+            end = idx + 1
+            if end < limit and pattern[end] == "!":
+                end += 1
+            if end < limit and pattern[end] == "]":
+                end += 1
+            while end < limit and pattern[end] != "]":
+                end += 1
+            if end >= limit:
+                atoms.append("[")
+                idx += 1
+            else:
+                atoms.append(pattern[idx:end + 1])
+                idx = end + 1
+        else:
+            atoms.append(char)
+            idx += 1
+    return tuple(atoms)
+
+
+def library_matchers_overlap(
+    prefix_a: str, glob_a: str, prefix_b: str, glob_b: str,
+) -> bool:
+    """Exact decidable check: True iff any basename matches both fnmatch globs."""
+    del prefix_a, prefix_b
+    atoms_a = _split_fnmatch_atoms(glob_a)
+    atoms_b = _split_fnmatch_atoms(glob_b)
+    # Endpoint-closure alphabet over Linux basename codepoints U = [1..0x10FFFF] \ {'/'}:
+    # every non-empty equivalence class of any Boolean combination of intervals whose
+    # endpoints appear in glob_a or glob_b contains at least one point in `codes`.
+    codes = {1, 46, 48, 0x10FFFF}
+    for char in glob_a + glob_b:
+        cp = ord(char)
+        for pt in (cp - 1, cp, cp + 1):
+            if 1 <= pt <= 0x10FFFF and pt != 47:
+                codes.add(pt)
+    alphabet = tuple(chr(pt) for pt in sorted(codes))
+
+    def _mask(atom: str) -> int | None:
+        if atom == "*":
+            return None
+        bits = 0
+        for bit_idx, ch in enumerate(alphabet):
+            if fnmatch.fnmatchcase(ch, atom):
+                bits |= 1 << bit_idx
+        return bits
+
+    masks_a = tuple(_mask(atom) for atom in atoms_a)
+    masks_b = tuple(_mask(atom) for atom in atoms_b)
+    len_a, len_b = len(masks_a), len(masks_b)
+    visited = {(0, 0)}
+    frontier = [(0, 0)]
+    while frontier:
+        pos_a, pos_b = frontier.pop()
+        if pos_a == len_a and pos_b == len_b:
+            return True
+        star_a = pos_a < len_a and masks_a[pos_a] is None
+        star_b = pos_b < len_b and masks_b[pos_b] is None
+        candidates: list[tuple[int, int]] = []
+        if star_a:
+            candidates.append((pos_a + 1, pos_b))
+            if pos_b < len_b and (star_b or masks_b[pos_b]):
+                candidates.append((pos_a, pos_b + 1))
+        if star_b:
+            candidates.append((pos_a, pos_b + 1))
+            if pos_a < len_a and (star_a or masks_a[pos_a]):
+                candidates.append((pos_a + 1, pos_b))
+        if (pos_a < len_a and pos_b < len_b and not star_a and not star_b
+                and (masks_a[pos_a] & masks_b[pos_b])):
+            candidates.append((pos_a + 1, pos_b + 1))
+        for nxt in candidates:
+            if nxt not in visited:
+                visited.add(nxt)
+                frontier.append(nxt)
+    return False
 _FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _VERSION_RE = re.compile(r"[0-9]+(?:[.][0-9]+)*(?:[A-Za-z0-9.+-]*)?")
@@ -550,6 +650,22 @@ class TesseraServingNativeExtension:
 
 
 @dataclass(frozen=True)
+class TesseraServingOverrideLibrary:
+    """One stock activation override library matcher transcribed from the contract."""
+
+    module_name_prefix: str
+    filename_glob: str
+    match: str
+
+    def as_contract_row(self) -> dict[str, str]:
+        return {
+            "module_name_prefix": self.module_name_prefix,
+            "filename_glob": self.filename_glob,
+            "match": self.match,
+        }
+
+
+@dataclass(frozen=True)
 class TesseraServingRuntimePin:
     schema: str
     repository: str
@@ -594,6 +710,12 @@ class TesseraServingRuntimePin:
     #: The serving code digest a v3 pin names; ``None`` under v2, which is
     #: what makes every code check a skip.
     serving_source_sha256: str | None = None
+    #: Loadable libraries published under ``stock_kernel_overrides[].library`` and
+    #: ``stock_activation_overrides[].library`` (tracked by ``serve_fingerprint``
+    #: so a serve mapping any stock override never fingerprints as stock).
+    serving_stock_override_libraries: tuple[
+        TesseraServingOverrideLibrary, ...
+    ] = ()
 
     @property
     def serving_commit(self) -> str:
@@ -603,6 +725,11 @@ class TesseraServingRuntimePin:
     def native_extension_rows(self) -> list[dict]:
         """Every row as the contract spells it, in the pin's order."""
         return [ext.as_contract_row() for ext in self.serving_native_extensions]
+
+    def stock_override_library_rows(self) -> list[dict[str, str]]:
+        """Every stock kernel/activation override library matcher, in pin order."""
+        return [lib.as_contract_row()
+                for lib in self.serving_stock_override_libraries]
 
     @property
     def commit_is_resolved(self) -> bool:
@@ -633,7 +760,8 @@ def parse_tessera_serving_runtime_pin(
     schema = payload.get("schema") if isinstance(payload, Mapping) else None
     members = (_MEMBERS_BY_SCHEMA.get(schema, _REQUIRED_MEMBERS)
                if isinstance(schema, str) else _REQUIRED_MEMBERS)
-    if not isinstance(payload, Mapping) or set(payload) != members:
+    if (not isinstance(payload, Mapping)
+            or not (members <= set(payload) <= (members | _OPTIONAL_MEMBERS))):
         observed = sorted(payload) if isinstance(payload, Mapping) else []
         raise TesseraServingRuntimePinError(
             f"{where}: expected exactly {sorted(members)}, "
@@ -848,6 +976,60 @@ def parse_tessera_serving_runtime_pin(
             match=rule,
             when_unavailable=behaviours,
         ))
+    override_libraries: list[TesseraServingOverrideLibrary] = []
+    if "serving_stock_override_libraries" in payload:
+        ov_rows = payload["serving_stock_override_libraries"]
+        if not isinstance(ov_rows, (list, tuple)):
+            raise TesseraServingRuntimePinError(
+                f"{where}: serving_stock_override_libraries must be a list"
+            )
+        seen_ov: set[str] = set()
+        for i, row in enumerate(ov_rows):
+            at = f"{where}.serving_stock_override_libraries[{i}]"
+            if not isinstance(row, Mapping) or set(row) != _OVERRIDE_LIBRARY_MEMBERS:
+                observed = sorted(row) if isinstance(row, Mapping) else []
+                raise TesseraServingRuntimePinError(
+                    f"{at}: expected exactly {sorted(_OVERRIDE_LIBRARY_MEMBERS)}, got {observed}"
+                )
+            prefix = row["module_name_prefix"]
+            if not isinstance(prefix, str) or _EXTENSION_PREFIX_RE.fullmatch(prefix) is None:
+                raise TesseraServingRuntimePinError(
+                    f"{at}.module_name_prefix must be a lowercase module-name prefix, got {prefix!r}"
+                )
+            if prefix in seen_ov or prefix in seen:
+                raise TesseraServingRuntimePinError(
+                    f"{at}.module_name_prefix {prefix!r} is declared twice"
+                )
+            seen_ov.add(prefix)
+            glob = row["filename_glob"]
+            if not isinstance(glob, str) or not glob:
+                raise TesseraServingRuntimePinError(f"{at}.filename_glob must be a non-empty string")
+            if (not fnmatch.fnmatch(f"{prefix}.so", glob)
+                    or not fnmatch.fnmatch(f"{prefix}0123456789abcdef.so", glob)):
+                raise TesseraServingRuntimePinError(
+                    f"{at}.filename_glob {glob!r} must match both {prefix}.so and {prefix}<suffix>.so"
+                )
+            rule = row["match"]
+            if rule != MATCH_BASENAME_FNMATCH:
+                raise TesseraServingRuntimePinError(
+                    f"{at}.match is {rule!r}; expected {MATCH_BASENAME_FNMATCH!r}"
+                )
+            override_libraries.append(TesseraServingOverrideLibrary(
+                module_name_prefix=prefix,
+                filename_glob=glob,
+                match=rule,
+            ))
+    combined = [
+        (item.module_name_prefix, item.filename_glob)
+        for item in (*extensions, *override_libraries)
+    ]
+    for i, (pa, ga) in enumerate(combined):
+        for pb, gb in combined[i + 1:]:
+            if library_matchers_overlap(pa, ga, pb, gb):
+                raise TesseraServingRuntimePinError(
+                    f"{where}: library matchers {pa!r} ({ga!r}) and {pb!r} ({gb!r}) "
+                    "overlap on loadable basenames"
+                )
     return TesseraServingRuntimePin(
         schema=str(payload["schema"]),
         repository=str(payload["repository"]),
@@ -861,6 +1043,7 @@ def parse_tessera_serving_runtime_pin(
         serving_native_extensions=tuple(extensions),
         producer_commit=producer_commit,
         serving_source_sha256=serving_source_sha256,
+        serving_stock_override_libraries=tuple(override_libraries),
     )
 
 

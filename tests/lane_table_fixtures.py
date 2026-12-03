@@ -86,14 +86,51 @@ def down_convert_lane_table(payload: dict, schema: str) -> dict:
         # executes.  Under v9 the value was never read, and a platform with no
         # cell said nothing at all -- so a v9 fixture keeps only the platforms
         # that carry cells, with only the identity key v22 published.
+        if isinstance(payload.get("contract_version"), int) and payload["contract_version"] >= 72:
+            payload["contract_version"] = 22
+        for key in ("activation_operators", "supported_quant_methods", "stock_activation_overrides"):
+            payload.pop(key, None)
+        fused = payload.get("fused_module")
+        if isinstance(fused, dict) and isinstance(fused.get("fields"), dict):
+            fused["fields"].pop("activation_contract", None)
+        for fmt in payload.get("formats", ()):
+            if isinstance(fmt, dict):
+                fmt.pop("activation_contracts", None)
+                fmt.pop("allowable_rungs", None)
+        from prismaquant.tessera_activation_attestation import ROW_TERM_OPS
         attested = {cell["platform"] for cell in lane["cells"]}
+        aq = payload.get("activation_quantizers")
+        if isinstance(aq, dict) and aq.get("schema") == "tessera.activation-quantizer.v3":
+            aq["schema"] = "tessera.activation-quantizer.v2"
+            aq.pop("generator", None)
+            downgraded_platforms = {}
+            for plat, entries in aq.get("platforms", {}).items():
+                if plat not in attested:
+                    continue
+                kept_entries = []
+                for item in entries:
+                    kept_contracts = {
+                        k: v for k, v in item.get("contracts", {}).items()
+                        if k not in ROW_TERM_OPS
+                    }
+                    if kept_contracts:
+                        kept_entries.append({**item, "contracts": kept_contracts})
+                if kept_entries:
+                    downgraded_platforms[plat] = kept_entries
+            aq["platforms"] = downgraded_platforms
         lane["platforms"] = {
             key: {k: v for k, v in entry.items()
                   if k in ("compute_capability", "gcn_arch")}
             for key, entry in lane["platforms"].items()
             if key in attested
         }
+    elif version < 11:
+        for fmt in payload.get("formats", ()):
+            if isinstance(fmt, dict):
+                fmt.pop("allowable_rungs", None)
     for cell in lane["cells"]:
+        if version < 11:
+            cell.pop("run_tables", None)
         if version < 12:
             for launch in cell.get("executes", []):
                 launch.pop("rungs_q256", None)

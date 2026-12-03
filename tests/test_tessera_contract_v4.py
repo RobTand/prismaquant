@@ -111,9 +111,14 @@ def test_development_reader_skips_an_unmarked_additive_launch_member():
 
 
 def test_development_reader_refuses_overlapping_residency_cells():
+    from prismaquant.digests import canonical_json_sha256
+
     payload = _packaged()
     duplicate = copy.deepcopy(payload["lane_eligibility"]["cells"][0])
-    duplicate["id"] += "_duplicate"
+    scope = {"image": duplicate["runtime"]["image"],
+             "execution_modes": sorted(duplicate["runtime"]["execution_modes"])}
+    suffix = canonical_json_sha256(scope, where="fixture")
+    duplicate["id"] = f"{duplicate['id']}_runtime_{suffix}"
     payload["lane_eligibility"]["cells"].append(duplicate)
     with pytest.raises(contract.TesseraContractError, match="residenc|overlap"):
         _parse(payload)

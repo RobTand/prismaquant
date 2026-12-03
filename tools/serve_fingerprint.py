@@ -296,6 +296,51 @@ def _read_tessera_serving_pin_payload(
     return payload
 
 
+_FNMATCH_ATOM_RE = re.compile(r"\*+|\[(?:!|(?=[^!])).[^\]]*\]|.", re.DOTALL)
+_EXTENSION_PREFIX_RE = re.compile(r"[a-z][a-z0-9_]*")
+
+
+def fnmatch_globs_overlap(glob_a: str, glob_b: str) -> bool:
+    """Exact decidable check: True iff any basename matches both fnmatch globs."""
+    a_toks = ["*" if t.startswith("*") else t for t in _FNMATCH_ATOM_RE.findall(glob_a)]
+    b_toks = ["*" if t.startswith("*") else t for t in _FNMATCH_ATOM_RE.findall(glob_b)]
+    # Endpoint-closure basename alphabet U = [1..0x10FFFF] \ {'/'}; evaluated directly
+    # with Python's own fnmatch.fnmatchcase so bracket semantics never diverge.
+    pts = {1, 46, 48, 0x10FFFF}
+    for ch in glob_a + glob_b:
+        cp = ord(ch)
+        pts.update(v for v in (cp - 1, cp, cp + 1) if 1 <= v <= 0x10FFFF and v != 47)
+    chars = [chr(v) for v in sorted(pts)]
+    a_sets = [None if t == "*" else frozenset(c for c in chars if fnmatch.fnmatchcase(c, t)) for t in a_toks]
+    b_sets = [None if t == "*" else frozenset(c for c in chars if fnmatch.fnmatchcase(c, t)) for t in b_toks]
+    # 2D dynamic program: prev[j] holds whether a_toks[:i] and b_toks[:j] share a basename.
+    cols = len(b_sets)
+    prev = [False] * (cols + 1)
+    prev[0] = True
+    for j in range(1, cols + 1):
+        prev[j] = prev[j - 1] and b_sets[j - 1] is None
+    for a_set in a_sets:
+        curr = [False] * (cols + 1)
+        curr[0] = prev[0] and a_set is None
+        for j in range(1, cols + 1):
+            b_set = b_sets[j - 1]
+            if a_set is None and b_set is None:
+                curr[j] = prev[j] or curr[j - 1]
+            elif a_set is None:
+                curr[j] = prev[j] or (curr[j - 1] and bool(b_set))
+            elif b_set is None:
+                curr[j] = curr[j - 1] or (prev[j] and bool(a_set))
+            else:
+                curr[j] = prev[j - 1] and bool(a_set & b_set)
+        prev = curr
+    return prev[cols]
+
+
+def _library_matchers_overlap(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """True iff any basename matches both library matcher globs."""
+    return fnmatch_globs_overlap(a["filename_glob"], b["filename_glob"])
+
+
 def _load_tessera_native_extensions_from_pin(
     path: str | os.PathLike,
 ) -> tuple[dict[str, Any], ...]:
@@ -325,6 +370,7 @@ def _load_tessera_native_extensions_from_pin(
             "fingerprint that reports every serve identical"
         )
     parsed: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for index, row in enumerate(rows):
         at = f"{where}.serving_native_extensions[{index}]"
         if not isinstance(row, dict) or set(row) != {
@@ -340,9 +386,12 @@ def _load_tessera_native_extensions_from_pin(
             )
         prefix, glob, rule = (
             row["module_name_prefix"], row["filename_glob"], row["match"])
-        if not isinstance(prefix, str) or not prefix:
+        if not isinstance(prefix, str) or _EXTENSION_PREFIX_RE.fullmatch(prefix) is None:
             raise ValueError(
-                f"{at}.module_name_prefix must be a non-empty string")
+                f"{at}.module_name_prefix must be a lowercase module-name prefix, got {prefix!r}")
+        if prefix in seen:
+            raise ValueError(f"{at}.module_name_prefix {prefix!r} is declared twice")
+        seen.add(prefix)
         if not isinstance(glob, str) or not glob:
             raise ValueError(
                 f"{at}.filename_glob must be a non-empty string")
@@ -354,8 +403,9 @@ def _load_tessera_native_extensions_from_pin(
                 f"{at}.filename_glob {glob!r} matches no library name the "
                 f"load path can produce ({prefix}<build identity>.so)"
             )
-        if not isinstance(rule, str) or not rule:
-            raise ValueError(f"{at}.match must be a non-empty rule name")
+        if rule != MATCH_BASENAME_FNMATCH:
+            raise ValueError(
+                f"{at}.match is {rule!r}; expected {MATCH_BASENAME_FNMATCH!r}")
         when = row["when_unavailable"]
         if not isinstance(when, dict) or not when:
             raise ValueError(
@@ -398,11 +448,85 @@ def _load_tessera_native_extensions_from_pin(
                 for mode, behaviour in sorted(behaviours.items())
             },
         })
+    for i, row_a in enumerate(parsed):
+        for row_b in parsed[i + 1:]:
+            if _library_matchers_overlap(row_a, row_b):
+                raise ValueError(
+                    f"{where}: library matchers {row_a['module_name_prefix']!r} "
+                    f"({row_a['filename_glob']!r}) and {row_b['module_name_prefix']!r} "
+                    f"({row_b['filename_glob']!r}) overlap on loadable basenames"
+                )
     return tuple(parsed)
 
 
 TESSERA_NATIVE_EXTENSIONS = (
     _load_tessera_native_extensions_from_pin(
+        Path(__file__).resolve().parents[1]
+        / TESSERA_SERVING_RUNTIME_PIN_RELATIVE
+    )
+)
+
+
+def _load_tessera_override_libraries_from_pin(
+    path: str | os.PathLike,
+) -> tuple[dict[str, str], ...]:
+    """The pin's ``serving_stock_override_libraries`` rows, or a refusal."""
+    where = str(path)
+    payload = _read_tessera_serving_pin_payload(path)
+    rows = payload.get("serving_stock_override_libraries")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(
+            f"Tessera serving pin {where} publishes no non-empty "
+            "'serving_stock_override_libraries' table: omitting published stock "
+            "kernel/activation override libraries would fingerprint an override "
+            "serve identically to stock"
+        )
+    native_rows = _load_tessera_native_extensions_from_pin(path)
+    native_prefixes = {row["module_name_prefix"] for row in native_rows}
+    parsed: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for index, row in enumerate(rows):
+        at = f"{where}.serving_stock_override_libraries[{index}]"
+        if not isinstance(row, dict) or set(row) != {"module_name_prefix", "filename_glob", "match"}:
+            observed = sorted(row) if isinstance(row, dict) else []
+            raise ValueError(
+                f"{at}: expected exactly ['filename_glob', 'match', 'module_name_prefix'], got {observed}"
+            )
+        prefix, glob, rule = row["module_name_prefix"], row["filename_glob"], row["match"]
+        if not isinstance(prefix, str) or _EXTENSION_PREFIX_RE.fullmatch(prefix) is None:
+            raise ValueError(
+                f"{at}.module_name_prefix must be a lowercase module-name prefix, got {prefix!r}")
+        if prefix in seen or prefix in native_prefixes:
+            raise ValueError(f"{at}.module_name_prefix {prefix!r} is declared twice")
+        seen.add(prefix)
+        if not isinstance(glob, str) or not glob:
+            raise ValueError(f"{at}.filename_glob must be a non-empty string")
+        if (not fnmatch.fnmatch(f"{prefix}.so", glob)
+                or not fnmatch.fnmatch(f"{prefix}0123456789abcdef.so", glob)):
+            raise ValueError(
+                f"{at}.filename_glob {glob!r} must match both {prefix}.so and {prefix}<suffix>.so"
+            )
+        if rule != MATCH_BASENAME_FNMATCH:
+            raise ValueError(f"{at}.match is {rule!r}; expected {MATCH_BASENAME_FNMATCH!r}")
+        parsed.append({
+            "module_name_prefix": prefix,
+            "filename_glob": glob,
+            "match": rule,
+        })
+    combined = [*native_rows, *parsed]
+    for i, row_a in enumerate(combined):
+        for row_b in combined[i + 1:]:
+            if _library_matchers_overlap(row_a, row_b):
+                raise ValueError(
+                    f"{where}: library matchers {row_a['module_name_prefix']!r} "
+                    f"({row_a['filename_glob']!r}) and {row_b['module_name_prefix']!r} "
+                    f"({row_b['filename_glob']!r}) overlap on loadable basenames"
+                )
+    return tuple(parsed)
+
+
+TESSERA_STOCK_OVERRIDE_LIBRARIES = (
+    _load_tessera_override_libraries_from_pin(
         Path(__file__).resolve().parents[1]
         / TESSERA_SERVING_RUNTIME_PIN_RELATIVE
     )
@@ -525,7 +649,7 @@ if not TESSERA_NATIVE_EXTENSIONS:
     raise ValueError(
         "TESSERA_NATIVE_EXTENSIONS is empty: a serve that maps the pinned "
         "runtime's decoder would fingerprint identically to a stock serve")
-for _entry in TESSERA_NATIVE_EXTENSIONS:
+for _entry in (*TESSERA_NATIVE_EXTENSIONS, *TESSERA_STOCK_OVERRIDE_LIBRARIES):
     extension_predicate(_entry)
 del _entry
 
@@ -541,7 +665,8 @@ def matches_tracked_extension(path: str) -> bool:
     if SUBSTRING_EXTENSION_PATTERN.search(path):
         return True
     return any(extension_predicate(entry)(path, entry)
-               for entry in TESSERA_NATIVE_EXTENSIONS)
+               for entry in (*TESSERA_NATIVE_EXTENSIONS,
+                             *TESSERA_STOCK_OVERRIDE_LIBRARIES))
 
 
 def native_extension_status(
@@ -1145,10 +1270,12 @@ def residency_scan(
             continue
         readable.append(int(pid))
         for line in text.splitlines():
-            parts = line.split()
+            parts = line.split(None, 5)
             if len(parts) < 6:
                 continue
-            path = parts[-1]
+            path = parts[5].strip()
+            if path.endswith(" (deleted)"):
+                path = path[:-len(" (deleted)")]
             if not path.startswith("/"):
                 continue
             if ".so" not in path:

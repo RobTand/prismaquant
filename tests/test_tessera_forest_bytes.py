@@ -251,8 +251,7 @@ def test_every_realisable_rung_of_every_family_prices_what_tessera_prices(monkey
     from prismaquant.tessera_menu import menu_families
     from tessera import layout
 
-    # The control calculator repeats these scalar operations for each column.
-    monkeypatch.setattr(layout, "_body_bits", cache(layout._body_bits))
+    # The control calculator repeats this scalar operation for each column.
     monkeypatch.setattr(layout, "completion_capacity", cache(layout.completion_capacity))
     checked = 0
     refused = 0

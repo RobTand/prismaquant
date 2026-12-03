@@ -159,9 +159,12 @@ def test_selected_cli_reuses_published_hessian_commitments(monkeypatch, tmp_path
         # The public fixture reaches the empty-menu gate after export inputs
         # are committed. Exercise the same source the anchor loop would use.
         if published:
+            from tessera import tensor_digest
             with monkeypatch.context() as patch:
-                patch.setattr(cached_unit, 'tensor_identity', lambda *_a, **_k:
-                    pytest.fail('resident capture was rehashed after its commitments were published'))
+                fail_rehash = lambda *_a, **_k: pytest.fail(
+                    'resident capture was rehashed after its commitments were published')
+                patch.setattr(cached_unit, 'tensor_identity', fail_rehash)
+                patch.setattr(tensor_digest, 'tensor_identity', fail_rehash)
                 checked.append(sources[-1].capture_sha256())
             if abort:
                 raise RuntimeError('injected post-binding failure')

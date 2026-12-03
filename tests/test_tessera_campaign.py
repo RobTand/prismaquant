@@ -515,8 +515,11 @@ def test_the_pinned_encoder_accepts_every_keyword_the_source_emits():
         _encoder_accepts_hessian, tessera_encoder_hessian_status,
     )
 
-    accepted, required, _params = _encoder_accepts_hessian()
-    params = inspect.signature(texport.encode_linear_planes).parameters
+    accepted, required, params = _encoder_accepts_hessian()
+    sig = inspect.signature(texport.encode_linear_planes)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        sig = inspect.signature(texport.linear_encoding.encode_linear_planes)
+    assert tuple(sig.parameters) == params
     # The UNION over planes: the emitted set is plane-dependent (s6b's grouped
     # words have no metric-aware refit, so that plane emits no
     # ``refit_metric``), and this tuple is the seam's forwarded-key whitelist.

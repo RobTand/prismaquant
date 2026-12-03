@@ -525,9 +525,11 @@ def test_prepare_runs_bounded_host_identity_work_on_the_io_engine(
             expected, where='receipt')
         return actual
 
+    from tessera import tensor_digest
     monkeypatch.setattr(th, 'activation_source', calibration)
     monkeypatch.setattr(tc, 'bind_checkpoint_unit_identity', bind)
     monkeypatch.setattr(cached_unit, 'tensor_identity', producer_hash)
+    monkeypatch.setattr(tensor_digest, 'tensor_identity', producer_hash)
     monkeypatch.setattr(pwc, '_cb_cache_tensor_identity', receipt_hash)
     monkeypatch.setattr(bridge, '_read_verified_wire_blob', read)
     monkeypatch.setattr(bridge, '_decode_wire', lambda blob, **_: torch.load(data.cells[renders[blob]]['render']))

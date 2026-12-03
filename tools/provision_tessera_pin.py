@@ -54,11 +54,13 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+import zipfile
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -116,9 +118,65 @@ MANIFEST = ".pinned-source.json"
 #: on whether anything had imported it, which is how an encoder identity hash
 #: once came to cover ``.pyc`` files.
 SKIP_DIRS = {"__pycache__", ".git"}
-SKIP_SUFFIXES = {".pyc", ".pyo"}
 #: Excluded by name: it is written into the tree it describes.
 SKIP_NAMES = {MANIFEST}
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _reject_symlinks(root: Path, *, skip_dirs: frozenset[str] = frozenset({".git"})) -> None:
+    """Refuse symlinks and non-regular files inside ``root`` with traversal errors fatal."""
+    st = os.lstat(root)
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"symlink root refused: {root}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"non-directory root refused: {root}")
+    root_str = str(root)
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error, followlinks=False):
+        for name in dirnames:
+            full = os.path.join(dirpath, name)
+            dst = os.lstat(full)
+            if stat.S_ISLNK(dst.st_mode):
+                raise ValueError(f"symlink directory refused: {full}")
+            if not stat.S_ISDIR(dst.st_mode):
+                raise ValueError(f"non-directory entry refused: {full}")
+        if dirpath == root_str:
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+        else:
+            dirnames.sort()
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            fst = os.lstat(full)
+            if stat.S_ISLNK(fst.st_mode):
+                raise ValueError(f"symlink file refused: {full}")
+            if not stat.S_ISREG(fst.st_mode):
+                raise ValueError(f"non-regular file refused: {full}")
+
+
+def _verify_readable_regular(full: str) -> None:
+    """Confirm ``full`` is a readable regular file (never following symlinks or blocking)."""
+    fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"non-regular file refused: {full}")
+    finally:
+        os.close(fd)
+
+
+def _ensure_user_writable(root: Path) -> None:
+    """Grant owner write/exec bits on a private staging copy of a read-only source."""
+    os.chmod(root, os.stat(root).st_mode | 0o700)
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error, followlinks=False):
+        for name in dirnames:
+            full = os.path.join(dirpath, name)
+            if not os.path.islink(full):
+                os.chmod(full, os.stat(full).st_mode | 0o700)
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            if not os.path.islink(full):
+                os.chmod(full, os.stat(full).st_mode | 0o200)
 
 
 def tree_digest(root: Path, skip=None) -> tuple[str, int]:
@@ -128,15 +186,35 @@ def tree_digest(root: Path, skip=None) -> tuple[str, int]:
     a tree whose bytes moved, are both things this has to see, and a digest
     over concatenated contents would miss a rename.
     """
+    _reject_symlinks(root)
+    entries: list[tuple[Path, Path]] = []
+    root_str = str(root)
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error, followlinks=False):
+        if dirpath == root_str:
+            dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        else:
+            dirnames.sort()
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            fst = os.lstat(full)
+            if stat.S_ISLNK(fst.st_mode):
+                raise ValueError(f"symlink file refused: {full}")
+            if not stat.S_ISREG(fst.st_mode):
+                raise ValueError(f"non-regular file refused: {full}")
+            path = Path(full)
+            rel = path.relative_to(root)
+            if rel.parent.name == "__pycache__" and path.suffix in {".pyc", ".pyo"}:
+                _verify_readable_regular(full)
+                continue
+            if rel.name in SKIP_NAMES:
+                continue
+            if skip is not None and skip(rel):
+                continue
+            entries.append((rel, path))
+    entries.sort(key=lambda item: item[0])
     h = hashlib.sha256()
     n = 0
-    for path in sorted(p for p in root.rglob("*") if p.is_file()):
-        rel = path.relative_to(root)
-        if (set(rel.parts) & SKIP_DIRS or path.suffix in SKIP_SUFFIXES
-                or path.name in SKIP_NAMES):
-            continue
-        if skip is not None and skip(rel):
-            continue
+    for rel, path in entries:
         h.update(str(rel).encode("utf-8"))
         h.update(b"\0")
         h.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii"))
@@ -167,6 +245,16 @@ def unshipped_packages(source: Path) -> list[str]:
     return list(find.get("exclude", []))
 
 
+_BUILD_WHEEL_SCRIPT = (
+    "import sys\n"
+    "extra = sys.argv[2]\n"
+    "if extra and extra not in sys.path:\n"
+    "    sys.path.insert(0, extra)\n"
+    "from setuptools import build_meta\n"
+    "print(build_meta.build_wheel(sys.argv[1]))\n"
+)
+
+
 def _package_skip(patterns: list[str], package: str = "tessera"):
     """A ``tree_digest`` predicate for those patterns, over package paths."""
 
@@ -181,16 +269,64 @@ def _package_skip(patterns: list[str], package: str = "tessera"):
 
 
 def package_digest(root: Path, unshipped: list[str] | None = None):
-    """The digest of the ``tessera`` package alone, as an install would see it.
-
-    A source tree carries ``pyproject.toml``, tests and CI that an install
-    does not, so the two are only comparable over the package directory.  Paths
-    are taken relative to it, so the same package under ``src/`` and under
-    ``site-packages/`` digests identically -- and subpackages the build config
-    excludes are dropped on both sides, because an install never has them and
-    a source tree always does.
-    """
+    """The digest of the ``tessera`` package alone, as an install would see it."""
     return tree_digest(root, _package_skip(unshipped or []))
+
+
+def _build_wheel_package(source: Path, dest: Path) -> Path:
+    """Build a wheel from a private copy of ``source`` and extract ``tessera/``.
+
+    Using the real setuptools backend rather than re-implementing package-data,
+    ``MANIFEST.in``, ``include-package-data``, ``exclude-package-data``, or
+    recursive ``**`` globs keeps ``expected_identity`` identical to what
+    ``pip install --no-deps --no-build-isolation`` actually installs.
+    """
+    if not (source / PYPROJECT_IN_TREE).is_file():
+        raise SystemExit(f"{source} carries no {PYPROJECT_IN_TREE}")
+    try:
+        _reject_symlinks(source)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"{source}: {exc}") from exc
+    import setuptools
+    from setuptools import build_meta as _build_meta  # noqa: F401 - declares Bazel dep
+
+    setuptools_root = str(Path(setuptools.__file__).resolve().parents[1])
+    with tempfile.TemporaryDirectory(prefix="tessera-wheel-") as work:
+        work_path = Path(work)
+        copy = work_path / "tree"
+        wheels = work_path / "wheels"
+        wheels.mkdir()
+        shutil.copytree(source, copy, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        _ensure_user_writable(copy)
+        done = subprocess.run(
+            [sys.executable, "-B", "-c", _BUILD_WHEEL_SCRIPT,
+             str(wheels), setuptools_root],
+            cwd=copy, capture_output=True, text=True,
+        )
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout).strip().splitlines()[-3:]
+            raise SystemExit(f"{source}: wheel build failed: {' | '.join(detail)}")
+        built = sorted(wheels.glob("*.whl"))
+        if len(built) != 1:
+            raise SystemExit(f"{source}: expected 1 wheel, got {len(built)}")
+        with zipfile.ZipFile(built[0]) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    raise SystemExit(f"{built[0]}: symlink member {info.filename!r} refused")
+                parts = Path(info.filename).parts
+                if not parts or parts[0] != "tessera":
+                    continue
+                if Path(info.filename).is_absolute() or ".." in parts:
+                    raise SystemExit(f"{built[0]}: unsafe wheel member {info.filename!r}")
+                out = dest.joinpath(*parts)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(archive.read(info))
+    pkg = dest / "tessera"
+    if not pkg.is_dir():
+        raise SystemExit(f"{source}: built wheel carries no tessera/ package")
+    return pkg
 
 
 def _archive_into(commit: str, clone: Path, dest: Path) -> None:
@@ -386,25 +522,45 @@ def installed_identity(python: str,
     fleet does not import.
     """
 
-    # The exclusion travels INTO the probe rather than being applied to its
-    # answer: an editable install points at a checkout that does carry the
-    # unshipped subpackage, and only the digest that skipped it on both sides
-    # compares the two halves of one pin.
+    # Compare the entire installed package against the built wheel inventory.
+    # Traverse every directory (including __pycache__ and any stray .git) for
+    # symlinks and readability, and exclude only interpreter-generated bytecode
+    # directly inside __pycache__ so stray files under .git or __pycache__,
+    # standalone .pyc modules, unreadable subtrees, and symlinks are caught.
     probe = (
-        "import hashlib,json,sys\n"
-        "from fnmatch import fnmatch\n"
+        "import hashlib,json,os,stat,sys\n"
         "from importlib import metadata,util\n"
         "from pathlib import Path\n"
-        "SKIP_DIRS={'__pycache__','.git'}\n"
-        "SKIP_SUF={'.pyc','.pyo'}\n"
-        f"UNSHIPPED={list(unshipped or [])!r}\n"
+        "def _fail(err): raise err\n"
+        "def _check_readable_reg(full):\n"
+        "    fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)\n"
+        "    try:\n"
+        "        if not stat.S_ISREG(os.fstat(fd).st_mode):\n"
+        "            raise ValueError('non-regular file in Tessera package refused')\n"
+        "    finally:\n"
+        "        os.close(fd)\n"
         "def digest(root):\n"
+        "    entries=[]\n"
+        "    for dp, dns, fns in os.walk(root, onerror=_fail, followlinks=False):\n"
+        "        dns.sort()\n"
+        "        for d in dns:\n"
+        "            dst = os.lstat(os.path.join(dp, d))\n"
+        "            if stat.S_ISLNK(dst.st_mode): raise ValueError('symlinked Tessera package refused')\n"
+        "            if not stat.S_ISDIR(dst.st_mode): raise ValueError('non-directory entry in Tessera package refused')\n"
+        "        for f in fns:\n"
+        "            full = os.path.join(dp, f)\n"
+        "            fst = os.lstat(full)\n"
+        "            if stat.S_ISLNK(fst.st_mode): raise ValueError('symlinked Tessera package refused')\n"
+        "            if not stat.S_ISREG(fst.st_mode): raise ValueError('non-regular file in Tessera package refused')\n"
+        "            p = Path(full)\n"
+        "            rel = p.relative_to(root)\n"
+        "            if rel.parent.name == '__pycache__' and p.suffix in ('.pyc', '.pyo'):\n"
+        "                _check_readable_reg(full)\n"
+        "                continue\n"
+        "            entries.append((rel, p))\n"
+        "    entries.sort(key=lambda item: item[0])\n"
         "    h=hashlib.sha256(); n=0\n"
-        "    for p in sorted(q for q in root.rglob('*') if q.is_file()):\n"
-        "        rel=p.relative_to(root)\n"
-        "        if set(rel.parts)&SKIP_DIRS or p.suffix in SKIP_SUF: continue\n"
-        "        dotted='.'.join(('tessera',)+rel.parts[:-1])\n"
-        "        if any(fnmatch(dotted,x) for x in UNSHIPPED): continue\n"
+        "    for rel, p in entries:\n"
         "        h.update(str(rel).encode()); h.update(b'\\0')\n"
         "        h.update(hashlib.sha256(p.read_bytes()).hexdigest().encode())\n"
         "        h.update(b'\\n'); n+=1\n"
@@ -416,10 +572,10 @@ def installed_identity(python: str,
         "    roots = list(spec.submodule_search_locations)\n"
         "    if len(roots) != 1: raise ValueError('ambiguous tessera package roots')\n"
         "    pkg = Path(roots[0])\n"
-        "    if pkg.is_symlink() or any(p.is_symlink() for p in pkg.rglob('*')):\n"
+        "    if pkg.is_symlink():\n"
         "        raise ValueError('symlinked Tessera package refused')\n"
-        "    c = pkg / 'serving' / 'runtime_contract.json'\n"
         "    d, n = digest(pkg)\n"
+        "    c = pkg / 'serving' / 'runtime_contract.json'\n"
         "    out = {'contract_sha256': hashlib.sha256(c.read_bytes()).hexdigest(),\n"
         "           'package_sha256': d, 'package_files': n,\n"
         "           'package_path': str(pkg)}\n"
@@ -464,10 +620,15 @@ def expected_identity(source: Path,
     pkg = source / PACKAGE_IN_TREE
     if not pkg.is_dir():
         raise SystemExit(f"{source} carries no {PACKAGE_IN_TREE}")
-    digest, count = package_digest(pkg, unshipped)
+    with tempfile.TemporaryDirectory(prefix="tessera-wheel-pkg-") as extracted:
+        wheel_pkg = _build_wheel_package(source, Path(extracted))
+        contract = wheel_pkg / "serving" / "runtime_contract.json"
+        if not contract.is_file():
+            raise SystemExit(f"{source}: built wheel carries no {CONTRACT_IN_TREE}")
+        digest, count = tree_digest(wheel_pkg)
+        contract_sha = hashlib.sha256(contract.read_bytes()).hexdigest()
     return {
-        "contract_sha256": hashlib.sha256(
-            (source / CONTRACT_IN_TREE).read_bytes()).hexdigest(),
+        "contract_sha256": contract_sha,
         "package_sha256": digest,
         "package_files": count,
     }
@@ -567,7 +728,9 @@ def main(argv: list[str] | None = None) -> int:
                                   prefix=f"tessera-build-{commit[:12]}-"))
     try:
         copy = build / "tree"
-        shutil.copytree(source, copy)
+        _reject_symlinks(source)
+        shutil.copytree(source, copy, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        _ensure_user_writable(copy)
         report["built_from"] = str(copy)
         # pip writes to stdout, and stdout here is the JSON report a caller
         # parses.  Its output is worth keeping and belongs on stderr with the

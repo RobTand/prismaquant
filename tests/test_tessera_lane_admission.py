@@ -422,6 +422,9 @@ def test_the_rungs_a_cell_names_are_the_whole_admitted_set(tmp_path, released_pi
         if row["family"] == "TESSERA_E2M1_K2":
             row["attested_rungs_q256"] = [896]
             row["reader_rate_range_q256"] = [768, 896]
+            if "allowable_rungs" in row:
+                row["allowable_rungs"]["range_q256"] = [768, 896]
+                row["allowable_rungs"]["run_tables"] = [[6], [6, 7], [7]]
     table, formats = _load(_write(tmp_path, contract, "narrow.json"))
     assert tr.tessera_attesting_cells(
         "TESSERA_E2M1_K2_R896", table=table, formats=formats,
@@ -601,6 +604,12 @@ def test_route_admission_refuses_a_drifted_a_side(tmp_path, monkeypatch, package
     from prismaquant import tessera_menu as tm
 
     contract = packaged_contract
+    contract["contract_version"] = 69
+    for row in contract["formats"]:
+        row.pop("activation_contracts", None)
+    for platform in contract["lane_eligibility"]["platforms"].values():
+        if isinstance(platform, dict):
+            platform.pop("activation_contracts", None)
     for cell in contract["lane_eligibility"]["cells"]:
         if cell["family"] == "TESSERA_E2M1_K2":
             cell["activation_contract"] = "fp8_per_token_dynamic"
