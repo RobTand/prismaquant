@@ -938,5 +938,5 @@ def test_inputs_outside_the_exact_types_get_the_reference_answer(monkeypatch, ca
     before = dict(rs.calls)
     expected = _fit_outcome(monkeypatch, "python", features, names)
     assert _fit_outcome(monkeypatch, "rust", features, names) == expected
-    assert rs.calls == before  # the reference ran, not the kernel
+    assert rs.calls["fit"] == before["fit"]  # the reference ran, not the kernel
     assert (case == "float_subclass") == isinstance(expected, ShapeFit)

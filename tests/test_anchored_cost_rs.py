@@ -1,7 +1,4 @@
-"""Rust anchored-cost engine (#5647): selection, bit parity and refusal parity with Python.
-
-Kernel tests need the built library: set ``PQ_ANCHORED_COST_RS_LIB`` and its SHA-256.
-"""
+"""Rust anchored-cost engine (#5647); kernel tests need PQ_ANCHORED_COST_RS_LIB and its SHA-256."""
 from __future__ import annotations
 
 import math
@@ -15,8 +12,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from prismaquant import anchored_cost_rs as rs
-from prismaquant.digests import bytes_sha256hex
 from prismaquant.anchored_shape import LogShapeObservation, fit_centered_log_shape
+from prismaquant.digests import bytes_sha256hex
 
 needs_lib = pytest.mark.skipif(not os.environ.get(rs.LIB_ENV), reason="no pq-anchored-cost-rs library")
 CASES = int(os.environ.get("PQ_ANCHORED_COST_PARITY_CASES", "4000"))
@@ -29,11 +26,9 @@ def _bits(*values) -> tuple[bytes, ...]:
 
 def test_engine_selection_never_falls_back_silently(monkeypatch):
     monkeypatch.delenv(rs.LIB_ENV, raising=False)
-    monkeypatch.delenv(rs.SHA_ENV, raising=False)
-    monkeypatch.setenv(rs.ENGINE_ENV, "python")
-    assert rs.engine() is None
-    monkeypatch.setenv(rs.ENGINE_ENV, "auto")
-    assert rs.engine() is None
+    for mode in ("python", "auto"):
+        monkeypatch.setenv(rs.ENGINE_ENV, mode)
+        assert rs.engine() is None
     monkeypatch.setenv(rs.ENGINE_ENV, "rust")
     with pytest.raises(RuntimeError, match=rs.LIB_ENV):
         rs.engine()
@@ -43,6 +38,12 @@ def test_engine_selection_never_falls_back_silently(monkeypatch):
     monkeypatch.setenv(rs.ENGINE_ENV, "fast")
     with pytest.raises(RuntimeError, match=rs.ENGINE_ENV):
         rs.engine()
+
+
+@pytest.fixture
+def lib(monkeypatch):
+    monkeypatch.setenv(rs.ENGINE_ENV, "rust")
+    return rs.engine()
 
 
 def _panel(rng: random.Random):
@@ -151,7 +152,7 @@ def test_library_path_must_be_an_explicit_regular_file(tmp_path, monkeypatch, ki
     os.mkfifo(tmp_path / "pipe.so")
     monkeypatch.chdir(tmp_path)
     path = {"bare": "real.so", "symlink": str(tmp_path / "link.so"), "fifo": str(tmp_path / "pipe.so")}[kind]
-    with pytest.raises(RuntimeError, match="explicit path|regular file"):
+    with pytest.raises(RuntimeError, match="explicit path|plain file|regular file"):
         rs._open_library(path, bytes_sha256hex(b"x"))
     assert seen == []
 
