@@ -1,5 +1,38 @@
 # PrismaQuant Architecture
 
+Re-stamped 2026-12-02 for PQ #5643. Source: `rust/crates/pq-rate-surface-rs`, `prismaquant/tessera_rate_surface.py`
+(`_rs_call`, `_rs_predict`, `_rs_transfer_gate`, `_rs_scores`, `_greedy_allocate`, `allocation_regret`,
+`densify_rate_surface`, `stack_transfer_regret_gate`, `production_stack_transfer_regret_gate`).
+The CPU core of the rate surface has a Rust twin: a standalone crate (own empty `[workspace]`, own `Cargo.lock`,
+no root `rust/Cargo.toml`) that builds one binary. It reads one JSON request on stdin and writes one JSON result.
+It computes: `predict` (the log2 chord of `TesseraRateSurface` and the second-moment interpolation of
+`SecondMomentRateSurface`, for every dense rung of every surface in one call), the greedy byte allocation, the
+`stack_transfer_regret_gate` hot path (pooled slope fit, resampled intercepts, per-draw totals, regret) and the
+per-unit score tables of `production_stack_transfer_regret_gate`. `fsum`, `log2` and `pow` repeat CPython's
+operations, so results equal the Python reference bit for bit. Python's int / int division is correctly rounded;
+f64 division is the same only while both integers are at most 2**53, so the binary refuses a larger anchor span.
+Exit codes: 0 result, 2 a refusal of input the engine does not take (anything the reference raises on or computes
+from a non-finite value), 1 internal error, 3 stdout write failure, 101 panic. Only 2 sends the caller to its Python
+reference, which owns every exception. Any other exit status, an unreadable reply, or a reply that does not fit its
+request raises `RuntimeError`: `null`, wrong lengths, out-of-range indices, wrong types, duplicate keys, `NaN`/`Infinity`,
+keys other than the op's own, invalid UTF-8, or an assignment over the requested byte budget. A `StackRateSample`
+subclass, stacks that disagree on projections, currency or target rungs, list-backed surface anchors (a schedule callback
+may edit them while rungs are priced) and, for the production gate, reference values that are not plain `int`/`float`
+(it multiplies them without `float()`) stay in Python.
+`PQ_RATE_SURFACE_RS` names the binary. Unset, nothing changes, including the order in which the reference raises. When
+the variable is present at all, every public entry validates it first, before it judges its input: a normalized
+absolute path (empty, relative or `..` values fail) walked one directory descriptor at a time with `O_NOFOLLOW`, so no
+component may be a link, ending in a regular file that this process may execute by its own uid, gids and mode bits
+(ACLs are not consulted). The engine runs from a sealed `memfd` copy of the bytes that were read and verified
+(`F_SEAL_SEAL|SHRINK|GROW|WRITE`, executed through a read-only reopen), so changing the file afterwards changes
+nothing. The optional `PQ_RATE_SURFACE_RS_SHA256` pin must be 64 lowercase hex digits and match those bytes; a pin
+without `PQ_RATE_SURFACE_RS` raises. Each public call reads and verifies the file exactly once and passes those bytes to every engine run it makes. The binary flushes stdout
+before it exits 0; a failed write exits 3.
+`random.Random` still draws the resamples in Python, so the seed contract is unchanged. The `fit_stack_transfer_law`
+and `predict_stack_rates` public functions stay in Python: a lone call is dominated by a process spawn, and the gate
+fits its own laws inside the binary. The Python reference is the differential oracle
+(`tests/test_tessera_rate_surface.py`). Measurements: `docs/measurements/2026-12-02-pq-rate-surface-rs-benchmark.md`.
+
 Re-stamped 2026-11-20 for PQ #2900. Source: `tessera_campaign_table.py` (`StackExpertSample.reference_q256`, `_stack_rate_evidence`).
 
 Re-stamped 2026-11-16 for PQ #3720. Source: the v69 pin, reviewed answer, and routed E2M1 admission tests.
@@ -5487,6 +5520,13 @@ accounting charges one 4-byte F32 `trellis_input_global_scale` per dense fused
 module (and unfused dense unit) and one `input_global_scale` per routed expert
 projection, matching `tessera.export_serving` spans in CPU tests.
 
+Re-stamped 2026-12-02 (PQ #5628). The campaign and selected-wire
+materialization pass the producer's projection `tensor` to both encoders.
+The wire unit ID includes `.weight` and matches the receipt and footprint.
+Tessera's strict cached-wire verifier (Tessera #1466) rejects format-only
+projected wires. These wires and their receipts require re-encoding before
+adoption.
+
 Re-stamped 2026-09-29 (PQ #1761, routed backfill admission regression):
 checkpoint presence does not require a load-all row head. The failed
 `ff0b43a5` checkout predates #1613's streaming-resume fix and selected the
@@ -6018,6 +6058,21 @@ graphs: a compiled receipt measures the engine a compiled serve builds, not
 its graph-replayed decode. Measurement-tool contract only; no default, stage,
 format, lane or ship gate changes. Gates: `tests/test_glm_tr3_full_vocab.py`,
 `tests/test_gold_engine_options.py`.
+
+Re-stamped 2026-12-02 for PQ #2566. The TR3 scorer records `execution_mode`
+on qualification and batch KL dumps. Its `pair-dumps` command takes a compiled
+dump, an eager dump, their file SHA-256 values, and an output path. It opens each
+input as a distinct regular file without following symbolic links. It checks the
+sealed calibration, finite KL vectors, checkpoint and producer identities, and
+every TP rank. Each serve manifest must agree with its dump's runtime binding.
+The command compares both runtime bindings with the rules for qualification replay.
+The pairing receipt binds the input files, declared image, and full `config.json`
+digest. Each eager control takes its own pair with the compiled dump.
+
+The scorer measures prefill KL with speculative decoding disabled. In
+`FULL_DECODE_ONLY` mode, graph replay runs in decode, outside the scored prefill.
+Release qualification requires separate live TP2 evidence with MTP enabled and
+graph replay on both ranks. The pairing receipt establishes prefill comparability.
 
 Re-stamped 2026-09-28 (PQ #1626, `claude/pq-route-trace-union`): **the
 `route.trace` gate judges an ARTIFACT against the union of its serve phases**
@@ -24360,6 +24415,27 @@ classes declared by the plugin. CB maps the class to its bundle-authoritative co
 ordinary single-basis families can declare one trivial class, while a future platform can
 declare a different partition without changing the mechanism. This turns the learned/lattice
 seam defect from a campaign convention into a checked plugin contract.
+
+As of: 2026-12-02, opt-in Rust engine, PQ #5647.
+Source: `rust/crates/pq-anchored-cost-rs`, `prismaquant/anchored_cost_rs.py` and
+`prismaquant/anchored_cost.py` (`_fit_shape`, `_dex_differences`). The crate holds the
+centered log-shape fit (with `rank_and_solve`) and the weight-MSE residual diagnostic. It ports
+`math.fsum` and calls the C library's `log10`, so every result matches the Python reference bit for bit.
+Receipts, hashing, plugin calls, validation and pricing stay in Python. Set `PQ_ANCHORED_COST_RS_LIB` (an explicit
+path to a regular file, never a link) and its `PQ_ANCHORED_COST_RS_SHA256` to select Rust
+(`PQ_ANCHORED_COST_ENGINE` is `auto`, `python` or `rust`; `rust` refuses when the library is missing). The default is
+Python. The loader hashes the bytes it read and `dlopen`s a private `0o700` copy of exactly those bytes under `TMPDIR`.
+The kernel reads raw buffers, so only exact built-in inputs reach it: `CandidateSpec` itself (not a subclass), `str`
+labels that are not blank, and plain `float` values. A validated spec already holds `float` features (an `int` is
+normalized to `float` first), and observation values go through `float()` before the check, so plain `int` inputs
+dispatch to Rust as floats. Anything else (a `CandidateSpec` subclass, a `str` or `float` subclass, a blank label)
+takes the Python reference, which judges it and keeps `origin/main`'s errors and row order. For a `CandidateSpec`
+subclass the fit runs in Python, and the residual diagnostic still runs in Rust on the resulting floats.
+The Rust kernels never word an error: when one refuses, Python re-runs
+its reference, which raises the native error; a refusal the reference accepts raises `AnchoredCostError`. The FFI
+checks pointer alignment, size bounds, null pointers and output overlap before it reads any buffer. The Rust price path
+was measured no faster than Python and is not wired. See the
+[parity and benchmark report](measurements/2026-12-02-pq-anchored-cost-rs-benchmark.md).
 
 `prismaquant.dsv4_aura_cb_reprice`, launched by the frozen
 `tools/run_aura_cb_reprice.sh`, is the acceptance driver wiring the DSv4 profile, the CB mapping plugin,
