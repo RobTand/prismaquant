@@ -36,6 +36,7 @@ from collections import deque
 from contextlib import ExitStack
 import ctypes
 import fcntl
+from itertools import compress, islice
 import math
 import os
 import stat
@@ -56,7 +57,7 @@ _F_ADD_SEALS = 1033  # F_LINUX_SPECIFIC_BASE + 9: fcntl.h's F_ADD_SEALS, absent 
 _SEALS = 1 | 2 | 4 | 8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _libraries: dict = {}
-_JQ_SEALED: list = []  # append-only: one open memfd per loaded library, for the life of the process
+_JQ_SEALED: list = []  # append-only: the open memfd of each loaded library, for the life of the process
 _parsed: dict = {}
 _lock = threading.Lock()
 
@@ -171,38 +172,44 @@ def _jq_load_library(path: str, pin: str) -> ctypes.CDLL:
     """Verify, seal and load the library. Its memfd stays open for as long as the mapping lives.
 
     glibc names a loaded object by its path, ``/proc/self/fd/<n>``; closing the memfd while the object
-    is mapped would let a later load reuse ``n`` and be handed this object instead of its own. So the
-    memfd leaves the unconditional close stack in the statement that maps the library, joins
-    ``_JQ_SEALED`` in the statement that records success, and on a failed load is closed only in the
-    statement in which ``dlclose`` has returned 0. A rollback that is interrupted earlier leaves the
-    object mapped and its memfd reserved in ``_JQ_SEALED``.
+    is mapped would let a later load reuse ``n`` and be handed this object instead of its own. The
+    memfd's fate is one list, ``state = [close on exit, record on exit]``, read lazily by two C-level
+    callbacks registered before the memfd exists. ``state.reverse()`` is a single C call: it runs just
+    before ``dlopen``, so an interrupt at any later point, inside ``CDLL`` after the object is mapped
+    included, leaves ``[0, 1]`` and the memfd open and recorded in ``_JQ_SEALED``. It runs again, in
+    the same statement, only once ``dlclose`` has returned 0, or when ``dlopen`` itself failed, and
+    then the memfd is closed and not recorded. The worst an interrupt can do is leave an unmapped
+    memfd open; it can never leave a mapped object without its memfd.
     """
     try:
         blob = _jq_read_library(path, pin)
-        lib, loaded, memfd_stack = None, False, ExitStack()
+        creator, arguments = _jq_memfd_creator()
+        memfd, state, outer = [], [1, 0], ExitStack()
         try:
             try:
-                creator, arguments = _jq_memfd_creator()
-                descriptor = _jq_open_owned(memfd_stack, creator, *arguments)
-                if descriptor < 0:
+                outer.callback(deque, map(_JQ_SEALED.append, compress(memfd, islice(state, 1, 2))), 0)
+                outer.callback(deque, map(os.close, filter((0).__le__, compress(memfd, state))), 0)
+                memfd.append(creator(*arguments))
+                if memfd[0] < 0:
                     raise OSError(ctypes.get_errno(), "memfd_create failed")
-                with os.fdopen(descriptor, "wb", closefd=False) as handle:
+                with os.fdopen(memfd[0], "wb", closefd=False) as handle:
                     handle.write(blob)
-                fcntl.fcntl(descriptor, _F_ADD_SEALS, _SEALS)
-                lib, pinned = ctypes.CDLL(f"/proc/self/fd/{descriptor}"), memfd_stack.pop_all()
-                _jq_check_library(lib)
-                loaded = _JQ_SEALED.append(pinned) is None
+                fcntl.fcntl(memfd[0], _F_ADD_SEALS, _SEALS)
+                state.reverse()
+                try:
+                    lib = ctypes.CDLL(f"/proc/self/fd/{memfd[0]}")
+                except OSError:
+                    state.reverse()  # dlopen itself failed: nothing is mapped
+                    raise
+                try:
+                    _jq_check_library(lib)
+                except BaseException:
+                    _jq_dlclose(lib) == 0 and state.reverse()
+                    raise
             finally:
-                if lib is not None and not loaded:
-                    unmapped = False
-                    try:
-                        unmapped = _jq_dlclose(lib) == 0 and pinned.close() is None
-                    finally:
-                        if not unmapped:
-                            _JQ_SEALED.append(pinned)
-                memfd_stack.close()
+                outer.close()
         finally:
-            memfd_stack.close()
+            outer.close()
     except (OSError, AttributeError) as exc:
         raise RuntimeError(f"{ENGINE} cannot be loaded: {exc}") from exc
     return lib

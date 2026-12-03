@@ -2520,8 +2520,12 @@ with `O_DIRECTORY|O_NOFOLLOW`, the leaf must be a regular file, its bytes are ha
 once against the pin, written into a sealed `memfd` and loaded from
 `/proc/self/fd/<memfd>`. A symlink on the path, a non-regular file, a digest mismatch, a
 library that will not load or another ABI raises there, and a load that fails after
-`dlopen` is closed again, its `memfd` released only once `dlclose` has returned 0 (an
-interrupted rollback leaves the object mapped and the `memfd` reserved). The loaded handle is cached under `(path, pin)` for the life of
+`dlopen` is closed again. The `memfd`'s fate is one two-element list read by two C-level
+callbacks registered before the `memfd` exists and flipped by a single `list.reverse()`
+just before `dlopen`: from then on, an interrupt at any point leaves the `memfd` open and
+recorded, and it is closed again only in the statement in which `dlclose` returned 0 (or
+`dlopen` itself failed). An interrupt can at worst leave an unmapped `memfd` open; it can
+never leave a mapped object without its `memfd`. The loaded handle is cached under `(path, pin)` for the life of
 the process (append-only, never closed), so every later call with the same pair reads no
 disk and keeps the call near 0.6 ms; a different path or pin misses the cache and is
 verified in full. The `memfd` of a loaded library also stays open for the life of the
