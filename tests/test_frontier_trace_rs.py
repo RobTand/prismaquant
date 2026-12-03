@@ -7,11 +7,13 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import threading
 
 import pytest
 
 from prismaquant import frontier_trace_rs as rs
+from prismaquant import tessera_route_trace_gate as gate
 
 REAL = {k: os.environ[k] for k in (rs.BINARY_ENV, rs.PIN_ENV) if k in os.environ}
 FIELDS = ["rank", "world_size", "rank_source", "rank_conflict", "platform", "identity_version"]
@@ -35,7 +37,7 @@ def engine(tmp_path, monkeypatch):
     def install(code=0, reply=b"", name="engine", mode=0o755):
         (tmp_path / "reply").write_bytes(reply)
         path = tmp_path / name
-        path.write_text(f"#!/bin/sh\ncat > {tmp_path}/stdin\ncat {tmp_path}/reply\nexit {code}\n")
+        path.write_text(f"#!/bin/sh\necho \"$@\" > {tmp_path}/args\ncat > {tmp_path}/stdin\ncat {tmp_path}/reply\nexit {code}\n")
         path.chmod(mode)
         monkeypatch.setenv(rs.BINARY_ENV, str(path))
         monkeypatch.setenv(rs.PIN_ENV, hashlib.sha256(path.read_bytes()).hexdigest())
@@ -184,9 +186,25 @@ def test_a_valid_reply_is_unpacked_in_gate_order(engine):
     {"modules": {"\ud800": "f/dense/c", "b": "f/dense/c"}},
     {"header": {**HEADER, "present": ["rank"]}}, {"header": {k: v for k, v in HEADER.items() if k != "rank"}},
     {"header": {**HEADER, "rank_source": "\udfff"}}, {"grade": "histogram"},
+    {"header": {**HEADER, "rank": True}}, {"header": {**HEADER, "world_size": "1"}},
+    {"header": {**HEADER, "platform": ""}}, {"header": {**HEADER, "platform": None}},
+    {"header": {**HEADER, "rank": 1}}, {"header": {**HEADER, "world_size": 0, "rank": None}},
+    {"header": {**HEADER, "rank_source": "unavailable"}}, {"header": {**HEADER, "rank_conflict": {"a": 1}}},
+    {"header": {**HEADER, "identity_version": 2}}, {"header": {**HEADER, "identity_version": True}},
+    {"grade": "histogram", "modules": None, "header": {**HEADER, "rank": -1}},
+    {"grade": "histogram", "modules": None, "header": {**HEADER, "platform": 3}},
 ])
 def test_wrong_typed_or_inconsistent_trace_replies_raise(engine, change):
     engine(reply=trace({**TRACE, **change}))
+    with pytest.raises(rs.FrontierTraceRsError):
+        rs.route_trace(b"{}")
+
+
+@pytest.mark.parametrize("where", ["rank_conflict", "rank_source"])
+@pytest.mark.parametrize("number", [b"1e400", b"-1e400", b"[1, {\"a\": 1e999}]"])
+def test_a_reply_holding_a_non_finite_number_raises(engine, where, number):
+    body = trace({**TRACE, "grade": "histogram", "modules": None, "header": {**HEADER, where: "MARK"}})
+    engine(reply=body.replace(b'"MARK"', number))
     with pytest.raises(rs.FrontierTraceRsError):
         rs.route_trace(b"{}")
 
@@ -197,6 +215,89 @@ def test_unreadable_trace_replies_raise(engine, body):
     engine(reply=body)
     with pytest.raises(rs.FrontierTraceRsError):
         rs.route_trace(b"{}")
+
+
+def test_the_active_integer_digit_limit_travels_with_the_request(engine, tmp_path):
+    engine(code=2)
+    old = sys.get_int_max_str_digits()
+    try:
+        for limit in (0, 640, 5000):
+            sys.set_int_max_str_digits(limit)
+            assert rs.route_trace(b"{}") is None
+            assert (tmp_path / "args").read_text().split() == ["trace", str(limit)]
+    finally:
+        sys.set_int_max_str_digits(old)
+
+
+def test_the_bytes_that_were_hashed_are_checked_on_every_call_whatever_the_stat_says(engine, monkeypatch):
+    path = engine(reply=trace(TRACE))
+    assert rs.route_trace(b"{}")[1] == "exact"
+    snapshot, real_fstat = os.stat(path), os.fstat
+    path.write_bytes(path.read_bytes().replace(b"cat", b"cap"))  # same size, other bytes
+    os.utime(path, ns=(snapshot.st_atime_ns, snapshot.st_mtime_ns))
+    # a stat that reports the old device, inode, size and times, as a forged or coarse clock would
+    monkeypatch.setattr(os, "fstat", lambda fd: snapshot if real_fstat(fd).st_ino == snapshot.st_ino else real_fstat(fd))
+    with pytest.raises(rs.FrontierTraceRsError, match="does not hash"):
+        rs.route_trace(b"{}")
+
+
+def test_an_interrupt_while_closing_the_parent_directory_leaks_no_descriptor(engine, monkeypatch):
+    engine()
+    opened, state, close, real_open = [], {}, os.close, os.open
+
+    def tracked(path, flags, *a, **k):
+        fd = real_open(path, flags, *a, **k)
+        opened.append(fd)
+        if flags & os.O_NONBLOCK:
+            state["leaf"] = fd
+        return fd
+
+    def interrupted(fd):
+        close(fd)
+        if "leaf" in state:  # the leaf is open: this is the parent directory's close
+            monkeypatch.setattr(os, "close", close)
+            raise KeyboardInterrupt
+    monkeypatch.setattr(os, "open", tracked)
+    monkeypatch.setattr(os, "close", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        rs.route_trace(b"{}")
+    assert state["leaf"] in opened
+    for fd in opened:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+@pytest.mark.parametrize("fault", ["fstat", "read"])
+def test_an_os_error_while_checking_or_reading_the_binary_is_an_engine_error(engine, monkeypatch, fault):
+    engine()
+    monkeypatch.setattr(os, fault, lambda *a, **k: (_ for _ in ()).throw(OSError(5, "injected")))
+    with pytest.raises(rs.FrontierTraceRsError, match="injected"):
+        rs.route_trace(b"{}")
+
+
+def digit_doc(shape):
+    entry = {"policy": "fam:res", "shape": shape, "symbol": "s", "decoder": "d", "contract": "c", "kind": "dense",
+             "launches": 1, "modules": 2}
+    return json.dumps({"schema": "tessera.route_trace/1", "entries": [entry]})
+
+
+@pytest.mark.skipif(len(REAL) != 2, reason="no real engine configured (PQ_FRONTIER_TRACE_RS, PQ_FRONTIER_TRACE_RS_SHA256)")
+@pytest.mark.parametrize("shape", ["M1:N{d}:K3", "M1:N2:K{d}", "M{d}:N2:K3"])
+def test_the_real_engine_declines_every_shape_dimension_python_refuses_on_digits(monkeypatch, shape):
+    for key, value in REAL.items():
+        monkeypatch.setenv(key, value)
+    doc = digit_doc(shape.format(d="7" * 4304))
+    old = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(4300)
+        with pytest.raises(ValueError, match="limit"):
+            gate.parse_route_trace_document(doc, where="t")
+        assert rs.route_trace(doc) is None
+        sys.set_int_max_str_digits(0)
+        gate.parse_route_trace_document(doc, where="t")
+        assert (rs.route_trace(doc) is not None) == (not shape.startswith("M{d}"))
+    finally:
+        sys.set_int_max_str_digits(old)
 
 
 @pytest.mark.skipif(len(REAL) != 2, reason="no real engine configured (PQ_FRONTIER_TRACE_RS, PQ_FRONTIER_TRACE_RS_SHA256)")
