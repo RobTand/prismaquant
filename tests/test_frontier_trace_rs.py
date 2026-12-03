@@ -3,6 +3,7 @@
 Unset config runs the Python reference. A configured engine that is unusable, crashes, or answers
 wrongly raises; only exit status 2 with no output, or input outside the exact domain, runs Python.
 """
+import errno
 import hashlib
 import json
 import os
@@ -202,10 +203,14 @@ def test_wrong_typed_or_inconsistent_trace_replies_raise(engine, change):
 
 @pytest.mark.parametrize("where", ["rank_conflict", "rank_source"])
 @pytest.mark.parametrize("number", [b"1e400", b"-1e400", b"[1, {\"a\": 1e999}]"])
-def test_a_reply_holding_a_non_finite_number_raises(engine, where, number):
-    body = trace({**TRACE, "grade": "histogram", "modules": None, "header": {**HEADER, where: "MARK"}})
+def test_a_reply_holding_a_non_finite_number_raises_and_only_for_that(engine, where, number):
+    # a valid histogram-grade header: no identity stamp, and only `where` present, so nothing else can fail it
+    header = {**{f: None for f in FIELDS}, "present": [where]}
+    body = trace({**TRACE, "grade": "histogram", "modules": None, "header": {**header, where: "MARK"}})
+    engine(reply=body.replace(b'"MARK"', b"[1, {\"a\": 1e300}]"))  # positive control: the same reply, finite
+    assert rs.route_trace(b"{}")[1] == "histogram"
     engine(reply=body.replace(b'"MARK"', number))
-    with pytest.raises(rs.FrontierTraceRsError):
+    with pytest.raises(rs.FrontierTraceRsError, match="non-finite"):
         rs.route_trace(b"{}")
 
 
@@ -243,7 +248,7 @@ def test_the_bytes_that_were_hashed_are_checked_on_every_call_whatever_the_stat_
 
 def test_an_interrupt_while_closing_the_parent_directory_leaks_no_descriptor(engine, monkeypatch):
     engine()
-    opened, state, close, real_open = [], {}, os.close, os.open
+    opened, closed, state, close, real_open = [], [], {}, os.close, os.open
 
     def tracked(path, flags, *a, **k):
         fd = real_open(path, flags, *a, **k)
@@ -252,19 +257,22 @@ def test_an_interrupt_while_closing_the_parent_directory_leaks_no_descriptor(eng
             state["leaf"] = fd
         return fd
 
-    def interrupted(fd):
+    def closing(fd):
+        closed.append(fd)
         close(fd)
-        if "leaf" in state:  # the leaf is open: this is the parent directory's close
-            monkeypatch.setattr(os, "close", close)
+        if "leaf" in state and not state.get("raised"):  # the leaf is open: this is the parent directory's close
+            state["raised"] = True
             raise KeyboardInterrupt
     monkeypatch.setattr(os, "open", tracked)
-    monkeypatch.setattr(os, "close", interrupted)
+    monkeypatch.setattr(os, "close", closing)
     with pytest.raises(KeyboardInterrupt):
         rs.route_trace(b"{}")
-    assert state["leaf"] in opened
+    assert state["leaf"] in opened and state["raised"]
+    assert sorted(closed) == sorted(opened)  # every descriptor closed, each exactly once
     for fd in opened:
-        with pytest.raises(OSError):
+        with pytest.raises(OSError) as gone:
             os.fstat(fd)
+        assert gone.value.errno == errno.EBADF
 
 
 @pytest.mark.parametrize("fault", ["fstat", "read"])

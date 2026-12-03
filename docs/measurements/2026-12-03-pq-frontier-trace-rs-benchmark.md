@@ -49,7 +49,7 @@ CPU includes the engine child. Job `f64kihAbRuy`. The job asked for 2 cores and 
 | trace 104.2 MB | 7623.84 / 7583.73 | 3308.32 / 3303.04 | 2.30× |
 | `nondominated_flags` n = 64 / 1024 / 16,384 (Python only) | 0.10 / 1.95 / 45.57 | not built | n/a |
 
-The host was loaded (see Netdata), so read each ratio as noise around its value. Two earlier runs of the same code (jobs `f64js7u2JXh` and `f64itLqFa1D`, the latter stopped by a bug in the benchmark script after its trace rows)
+The ratios varied between runs of the same code (see the runs below, and Netdata for the host's activity); this document does not attribute the variation to a cause. Two earlier runs of the same code (jobs `f64js7u2JXh` and `f64itLqFa1D`, the latter stopped by a bug in the benchmark script after its trace rows)
 gave 1.07× and 1.16× at 2 MB and 1 MB, 1.98× to 2.33× at 4 MB, 1.84× to 2.05× at 20 MB and 2.28× to 2.87× at 104 MB.
 The gain is bounded by work the engine cannot skip: the reply carries the whole served-module map (25 MB at 104 MB of input), and Python still reads and checks it.
 
@@ -77,7 +77,7 @@ The number is the mean of every column except `time` and `iowait`, over the retu
 | the benchmark | 1796267074 | 1796267146 | 73 | 81.18 | `8f93397ff032d320479777bac1ade6c463d72bc916bc419e2f209f2f2ca8b18b` |
 
 Replies: `/mnt/shared/flux-jobs/pq-5662-bencht-3uHjEE/netdata/netdata-before.json` and `netdata-run.json`.
-The machine was about 81% busy before the job started, with other agents' jobs, and the ratios above moved by up to 25% between runs for that reason. Netdata has no per-job series, so this job's own share is not separable.
+Netdata read 81.41% busy before the job and 81.18% during it. Across the three runs of this code, the ratio for one trace size varied by up to 25% between runs, and no cause was measured. Netdata has no per-job series, so this job's own share of the host's activity is not separable.
 The ratios in the table are paired in one process, so a steady background load applies to both sides.
 
 ## Parity and failure behaviour
