@@ -265,6 +265,14 @@ def test_bare_file_names_count_only_when_a_path_is_built_from_them():
     assert build_files.path_built_names(tree) == {'resource_broker.py'}
 
 
+def test_a_built_basename_keeps_all_nested_modules_with_that_name(tmp_path):
+    name = 'indexed_child.py'
+    matches = {f'prismaquant/left/{name}', f'tools/right/nested/{name}'}
+    found = evidence(tmp_path, {**dict.fromkeys(matches | {name, 'tools/indexed_child_data.py'}, ''),
+                                'prismaquant/parent.py': f'from pathlib import Path\nPath(parent) / {name!r}\n'})
+    assert found.runs('prismaquant/parent.py') == matches
+
+
 def test_a_module_launched_with_dash_m_is_a_program_in_production_and_an_edge_in_tests(tmp_path):
     found = evidence(tmp_path, {
         'prismaquant/__init__.py': '',
@@ -293,6 +301,22 @@ def test_snippets_dynamic_imports_and_pytest_plugins_are_edges(tmp_path):
         'prismaquant/bound.py': ''})
     assert found.of('tests/test_a.py')[0] == {'prismaquant/pool.py', 'prismaquant/core.py', 'tests/queue_host.py'}
     assert found.of('tests/conftest.py')[0] == {'prismaquant/bound.py'}
+
+
+def test_a_snippet_keeps_outer_import_and_path_evidence(tmp_path):
+    code = ("import importlib as loader\n"
+            "loader.import_module('indexed_lib.worker')\n"
+            "root = 'fixture-index/other'\n"
+            "def run(root, leaf):\n"
+            "    return root / 'fixture-index' / 'nested' / leaf\n")
+    outer, snippet = 'tests/test_direct_index.py', 'tests/test_snippet_index.py'
+    files = {'fixture-index/nested/input.json', 'fixture-index/nested/deep/input.json'}
+    found = evidence(tmp_path, {outer: code, snippet: f'CODE = {code!r}\n',
+                                'indexed_lib/worker.py': '', **dict.fromkeys(files, ''),
+                                'fixture-index/nested-neighbor/input.json': ''})
+    for path in (outer, snippet):
+        assert found.of(path) == ({'indexed_lib/worker.py'}, files)
+        assert '**/fixture-index/nested/**' in found.facts[path].references
 
 
 @pytest.mark.parametrize('plugins', ['("prismaquant.bound",)', '["prismaquant.bound"]'])
@@ -723,10 +747,34 @@ def test_a_directory_a_test_names_brings_its_files_and_a_top_level_one_does_not(
         'tests/test_copy.py': ('import shutil\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\n'
                                'SOURCE = ROOT / "tests" / "fixture-data" / "figure"\n'
                                'TOP = ROOT / "docs"\n'),
-        'tests/fixture-data/figure/a.json': '{}', 'tests/fixture-data/figure/b.json': '{}', 'docs/x.md': ''})
+        'tests/fixture-data/figure/a.json': '{}', 'tests/fixture-data/figure/b.json': '{}',
+        'tests/fixture-data/figure2/a.json': '{}', 'docs/x.md': ''})
     data = found.of('tests/test_copy.py')[1]
     assert {'tests/fixture-data/figure/a.json', 'tests/fixture-data/figure/b.json'} <= data
     assert 'docs/x.md' not in data
+    assert 'tests/fixture-data/figure2/a.json' in data
+
+
+def test_a_single_directory_literal_brings_only_its_descendants(tmp_path):
+    (tmp_path / 'tests/fixture-data/empty').mkdir(parents=True)
+    found = evidence(tmp_path, {
+        'tests/test_copy.py': ('import shutil\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\n'
+                               'SOURCE = ROOT / "tests/fixture-data/figure"\n'
+                               'TOP = ROOT / "docs"\n'),
+        'tests/fixture-data/figure/a.json': '{}', 'tests/fixture-data/figure/nested/b.json': '{}',
+        'tests/fixture-data/figure2/a.json': '{}', 'docs/x.md': ''})
+    data = found.of('tests/test_copy.py')[1]
+    assert data == {'tests/test_copy.py', 'tests/fixture-data/figure/a.json', 'tests/fixture-data/figure/nested/b.json'}
+    assert found.directory_files({'tests/fixture-data/empty', 'tests/fixture-data/figure/a.json'}) == set()
+
+
+def test_globs_match_bracket_and_question_mark_directory_segments(tmp_path):
+    b = 'glob-fixture/b/input.json'
+    c = 'glob-fixture/c/nested/input.json'
+    z = 'glob-fixture/z/input.json'
+    found = evidence(tmp_path, dict.fromkeys([b, c, z, 'glob-fixture/long/input.json'], '{}'))
+    assert found.referenced({'glob-fixture/[bc]/**'}) == (set(), {b, c})
+    assert found.referenced({'glob-fixture/?/**'}) == (set(), {b, c, z})
 
 
 def test_a_py_path_inside_a_longer_string_is_a_reference(tmp_path):
