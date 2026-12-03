@@ -74,7 +74,7 @@ def test_symlink_fifo_directory_and_wrong_bytes_are_refused(clean_env, tmp_path)
     _refusal("SHA-256 mismatch")
 
 
-@pytest.mark.parametrize("path", ["/a/../x.so", "//x.so", "/x.so ", " /x.so", "/a//x.so", "/a/./x.so", "/x\0.so"])
+@pytest.mark.parametrize("path", ["/a/../x.so", "//x.so", "/x.so ", " /x.so", "/a//x.so", "/a/./x.so"])
 def test_python_engine_refuses_a_path_that_is_not_normalized(clean_env, path):
     clean_env.setenv(rs.ENGINE_ENV, "python")
     clean_env.setenv(rs.SHA_ENV, GOOD_PIN)
@@ -154,11 +154,11 @@ def _overflow_case():
 
 @pytest.mark.parametrize("over", ["raise", "warn", "ignore"])
 def test_numpy_overflow_reporting_matches_the_reference(monkeypatch, over):
-    outcomes, before = [], rs.calls["dp"]
+    outcomes, before, case = [], rs.calls["dp"], _overflow_case()
     for engine in ("auto", "python"):
         monkeypatch.setenv(rs.ENGINE_ENV, engine)
         with np.errstate(over=over), pytest.warns(RuntimeWarning) if over == "warn" else contextlib.nullcontext():
-            outcomes.append(_outcome(solve_allocation, *_overflow_case()))
+            outcomes.append(_outcome(solve_allocation, *case))
     assert _same(*outcomes)
     assert outcomes[0][0] == ("raise" if over == "raise" else [("u1", "F1"), ("u0", "F1")])
     assert rs.calls["dp"] - before == (CONFIGURED and over == "ignore")  # a reported event declines

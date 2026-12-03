@@ -24,7 +24,10 @@ fn span<T>(ptr: *const T, len: usize) -> Result<(usize, usize), Refusal> {
         return Ok((start, start));
     }
     let size = std::mem::size_of::<T>().max(1);
-    if ptr.is_null() || ptr.align_offset(std::mem::align_of::<T>()) != 0 || len > isize::MAX as usize / size {
+    if ptr.is_null()
+        || ptr.align_offset(std::mem::align_of::<T>()) != 0
+        || len > isize::MAX as usize / size
+    {
         return Err(Refusal::Args);
     }
     let end = len
@@ -151,7 +154,20 @@ mod tests {
         let offsets = [0_u64, 2];
         let fallback = [0_i64];
         // SAFETY: forwarded caller contract.
-        unsafe { pqalloc_dp(1, 4, offsets.as_ptr(), n_options, dbins, gain, dbins, fallback.as_ptr(), 0, out) }
+        unsafe {
+            pqalloc_dp(
+                1,
+                4,
+                offsets.as_ptr(),
+                n_options,
+                dbins,
+                gain,
+                dbins,
+                fallback.as_ptr(),
+                0,
+                out,
+            )
+        }
     }
 
     fn call(offsets: &[u64], dbins: &[i64], gain: &[f64], out: *mut i64) -> i32 {
@@ -198,8 +214,19 @@ mod tests {
         // SAFETY: each call is refused by `span` before any pointer is read.
         unsafe {
             assert_eq!(raw(2, misaligned, gain.as_ptr(), out.as_mut_ptr()), 3);
-            assert_eq!(raw(usize::MAX / 4, aligned, gain.as_ptr(), out.as_mut_ptr()), 3);
-            assert_eq!(raw(isize::MAX as usize / 8 + 1, aligned, gain.as_ptr(), out.as_mut_ptr()), 3);
+            assert_eq!(
+                raw(usize::MAX / 4, aligned, gain.as_ptr(), out.as_mut_ptr()),
+                3
+            );
+            assert_eq!(
+                raw(
+                    isize::MAX as usize / 8 + 1,
+                    aligned,
+                    gain.as_ptr(),
+                    out.as_mut_ptr()
+                ),
+                3
+            );
             assert_eq!(raw(2, wrapping, gain.as_ptr(), out.as_mut_ptr()), 3);
         }
     }
@@ -211,8 +238,18 @@ mod tests {
         let run = |traps: u32, out: &mut [i64; 2]| {
             // SAFETY: every pointer addresses the stated number of elements.
             unsafe {
-                pqalloc_dp(2, 4, offsets.as_ptr(), 4, dbins.as_ptr(), gain.as_ptr(), dbins.as_ptr(),
-                           dbins.as_ptr(), traps, out.as_mut_ptr())
+                pqalloc_dp(
+                    2,
+                    4,
+                    offsets.as_ptr(),
+                    4,
+                    dbins.as_ptr(),
+                    gain.as_ptr(),
+                    dbins.as_ptr(),
+                    dbins.as_ptr(),
+                    traps,
+                    out.as_mut_ptr(),
+                )
             }
         };
         assert_eq!(run(crate::OVERFLOW, &mut out), 2);

@@ -24872,9 +24872,11 @@ keeps `round`, `sum`, the int division, `_charged_bins` and the dict order, and 
 integers and doubles. Set `PQ_ALLOCATOR_CORE_RS_LIB` (an absolute path to a regular file) and its
 `PQ_ALLOCATOR_CORE_RS_SHA256` to select Rust (`PQ_ALLOCATOR_CORE_ENGINE` is `auto`, `python` or
 `rust`). The default is Python. The configuration is checked on every call, in every mode, before
-any input is read. The bridge reads the file once through `O_NOFOLLOW | O_NONBLOCK`, hashes those
-bytes, and loads them from a sealed memfd. The bridge declines a non-float gain, and the kernel
-declines a table it cannot allocate; the reference then runs. A bad configuration, a file that does
+any input is read; the path must be normalized and absolute. The bridge opens the file one path
+component at a time with `O_NOFOLLOW` (`O_NONBLOCK` on the file), hashes the bytes once, and loads
+them from a sealed memfd under a lock. The bridge declines a gain whose type is not exactly `float`.
+The kernel declines a table it cannot allocate, and an add that raises a numpy event (`over`,
+`invalid`) that `numpy.geterr()` does not ignore; the reference then runs and reports the event. A bad configuration, a file that does
 not load, an internal kernel error or an index outside a menu raises `AllocatorCoreError`. `solve_scalar` and `refine_knee_golden` orchestrate callbacks and stay in
 Python; they reach the kernel through `solve_allocation`. Kneedle (11 points by default) and
 `prune_dominated` were measured slower or equal through ctypes at their production sizes and stay

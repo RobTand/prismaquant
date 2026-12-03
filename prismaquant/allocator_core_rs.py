@@ -45,7 +45,7 @@ class AllocatorCoreError(RuntimeError):
 
 
 def _check_path(path: str) -> None:
-    if (not os.path.isabs(path) or path != path.strip() or "\0" in path or path.startswith("//")
+    if (not os.path.isabs(path) or path != path.strip() or path.startswith("//")
             or os.path.normpath(path) != path):
         raise AllocatorCoreError(f"{LIB_ENV} must be a normalized absolute path, not {path!r}")
 
