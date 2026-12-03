@@ -65,10 +65,8 @@ RANK_DEVICE_BOUNDS_FIELDS = ("schema", "world_size", "provenance", "budgets_per_
 #: partition this consumer recomputed, and the axis admits.
 RANK_DEVICE_PROVENANCE = ("pending_measurement", "recomputed_full_engine_partition")
 _RANK_DEVICE_EVIDENCE_FIELDS = ("full_engine_report", "per_rank_partition")
-#: Terms a ranked consumer may not publish a device total without. The fixed
-#: whole-engine terms come from the full-engine gate, which today refuses every
-#: v2 table; the workspace is no longer one of them, because it has a versioned
-#: composition rule (``RANK_WORKSPACE_RULE``).
+#: A ranked device total requires the fixed whole-engine terms and the off-step peak.
+#: RANK_WORKSPACE_RULE accounts for rank workspace separately.
 RANK_WITHHELD_TERMS = ("fixed_resident_bytes", "fixed_activation_bytes",
                        "fixed_scratch_bytes", "fixed_kv_bytes", OFF_STEP_FIELD)
 #: How one process-global workspace becomes a per-rank charge, versioned because
@@ -715,38 +713,11 @@ FIXED_RESOURCE_SCOPES = ("admitted", SHAPE_ONLY_SCOPE)
 
 
 def shape_only_fixed_resources(table: MeasuredRuntimeTable) -> tuple[RuntimeResources, dict]:
-    """The fixed charge for a consumer that reads none of the refused terms.
+    """Return resources for a shape-only sweep after fixed-resource admission refused the table.
 
-    ``admit_fixed_resources`` refuses every v2 table at the producer's current
-    schema version, and the refusal names its own subject: *"the native-row and
-    full-engine transient charge boundary is not versioned, so no candidate
-    activation or scratch term may be compared to a priced row"* (PQ debt D37).
-    That is about the four device terms in
-    ``runtime_provenance.FIXED_TERM_FIELDS`` and about the off-step transient
-    peak. It is not about ``runtime_provenance.UNOBSERVED_FIXED_FIELDS`` -- the
-    three fields the report schema carries no observation for at all, which the
-    same gate refuses only when a table declares one nonzero.
-
-    So this splits the table's declared charge along the gate's own line:
-
-    * the four device terms and the off-step peak are **withheld**. They are
-      zeroed in the returned object and named in the stamp, and the caller has
-      already refused every path that could compare one to a budget. Nothing
-      may publish a device number built from them:
-      ``serve_constraints.evaluate_measured_assignment`` withholds
-      ``device_memory_bytes`` under this scope rather than publish a sum with a
-      term missing from it.
-    * ``UNOBSERVED_FIXED_FIELDS`` are **checked, not trusted**. This re-runs the
-      gate's own ``if value:`` rule here, because a prefill sweep does read
-      ``prefill_ms`` as the offset of its SLO axis.
-
-    Nothing here relaxes a gate. ``admit_fixed_resources`` still refuses, this
-    table is still not admitted, ``fixed_resources_admitted`` stays ``False``
-    everywhere it is read, and three refusals are *added* on paths that would
-    otherwise read what the gate refused.
-
-    Returns ``(resources, stamp)``. The stamp carries the gate's refusal
-    verbatim and is written onto whatever document the caller emits.
+    The sweep can read fixed timing and serialized fields only when all three are zero.
+    Withhold the four fixed device terms and the off-step peak. The stamp lists them
+    and carries the original refusal. Callers withhold device totals under this scope.
     """
     if table.runtime_provenance is None:
         raise RuntimePriceError(
@@ -765,10 +736,7 @@ def shape_only_fixed_resources(table: MeasuredRuntimeTable) -> tuple[RuntimeReso
                 f"carries no timing or serialized partition, so this table's fixed {field} "
                 f"({value}) has no evidence")
     withheld = sorted([*FIXED_TERM_FIELDS.values(), OFF_STEP_FIELD])
-    # Rows that price themselves per rank withhold a second set of terms, on
-    # their own axis: the rank vector is published per rank, and no scalar
-    # device number may be built from it while the fixed charge and the
-    # runtime-global workspace have no versioned value.
+    # Ranked rows also withhold each rank's fixed device charge.
     ranked_rows = [row for row in getattr(table, "rows", ())
                    if isinstance(getattr(row, "resources", None), RuntimeRankResources)]
     stamp = {
