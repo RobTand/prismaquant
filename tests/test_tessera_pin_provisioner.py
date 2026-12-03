@@ -427,9 +427,9 @@ def test_a_subpackage_the_build_excludes_is_not_expected_in_the_install(tmp_path
         "an interpreter carrying exactly what a wheel of the pin installs is "
         "on the pin; a digest that counts unshipped source files says it never is"
     )
-    # Conversely, unexpected stray files (including under tessera._dev) must flag drift.
+    # Conversely, unexpected stray files (including _dev and standalone .pyc) must flag drift.
     site_pkg = next(python.parent.parent.glob("lib/python*/site-packages/tessera"))
-    for rel in ("unshipped.bazel", "_dev/evil.py"):
+    for rel in ("unshipped.bazel", "_dev/evil.py", "stray.pyc"):
         stray = site_pkg / rel
         stray.parent.mkdir(parents=True, exist_ok=True)
         stray.write_text("# stray file in site-packages\n", encoding="utf-8")
@@ -440,28 +440,55 @@ def test_a_subpackage_the_build_excludes_is_not_expected_in_the_install(tmp_path
 
 
 def test_expected_identity_follows_real_wheel_rules(tmp_path):
-    """Wheel build captures MANIFEST.in, recursive ** globs, and exclude-package-data."""
+    """Wheel build captures MANIFEST.in, recursive ** globs, exclude-package-data, RO sources, and symlinks."""
     mod = _load()
     src = tmp_path / "src-tree"
     _tessera_tree(src, "VERSION = 2\n")
-    (src / "pyproject.toml").write_text(
+    base_toml = (
         '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n'
         '[project]\nname = "tessera-quant"\nversion = "0.1.0"\n'
         '[tool.setuptools]\ninclude-package-data = true\n'
         '[tool.setuptools.packages.find]\nwhere = ["src"]\nexclude = ["tessera._dev*"]\n'
         '[tool.setuptools.package-data]\n'
         '"tessera.serving" = ["runtime_contract.json", "kernels/**/*.cu"]\n'
-        '[tool.setuptools.exclude-package-data]\n'
-        '"tessera.serving" = ["debug.txt"]\n', encoding="utf-8")
-    (src / "MANIFEST.in").write_text("include src/tessera/serving/extra.dat\n", encoding="utf-8")
+    )
+    (src / "pyproject.toml").write_text(
+        base_toml + '[tool.setuptools.exclude-package-data]\n"tessera.serving" = ["debug.txt"]\n',
+        encoding="utf-8")
+    (src / "MANIFEST.in").write_text(
+        "include src/tessera/serving/extra.dat\ninclude src/tessera/serving/debug.txt\n",
+        encoding="utf-8")
     serving = src / "src" / "tessera" / "serving"
     (serving / "extra.dat").write_bytes(b"manifest-shipped")
     (serving / "debug.txt").write_text("excluded", encoding="utf-8")
     (serving / "kernels").mkdir()
     (serving / "kernels" / "k.cu").write_text("// zero-dir ** match\n", encoding="utf-8")
-    # Matches an install carrying exactly the wheel's shipped files (not BUILD/debug/_dev).
+    # Positive control: debug.txt IS shipped when exclude-package-data is absent.
     expected = mod.expected_identity(src)
     assert expected["package_files"] == 6
+    (src / "pyproject.toml").write_text(base_toml, encoding="utf-8")
+    assert mod.expected_identity(src)["package_files"] == 7
+    (src / "pyproject.toml").write_text(
+        base_toml + '[tool.setuptools.exclude-package-data]\n"tessera.serving" = ["debug.txt"]\n',
+        encoding="utf-8")
+    # Readable immutable (0555) source directories still build cleanly in private staging.
+    ro = shutil.copytree(src, tmp_path / "ro-src")
+    for p in sorted(ro.rglob("*"), reverse=True):
+        p.chmod(0o555 if p.is_dir() else 0o444)
+    ro.chmod(0o555)
+    try:
+        assert mod.expected_identity(ro) == expected
+    finally:
+        mod._ensure_user_writable(ro)
+    # Directory symlinks inside source are refused before staging.
+    ext = tmp_path / "outside"
+    ext.mkdir()
+    (ext / "injected.py").write_text("X = 1\n", encoding="utf-8")
+    (src / "src" / "tessera" / "linked").symlink_to(ext, target_is_directory=True)
+    with pytest.raises(SystemExit, match="symlink"):
+        mod.expected_identity(src)
+    (src / "src" / "tessera" / "linked").unlink()
+    # Matches an install carrying exactly the wheel's shipped files (not BUILD/debug/_dev).
     python = _venv_with_tessera(tmp_path, "VERSION = 2\n")
     site_serving = next(python.parent.parent.glob("lib/python*/site-packages/tessera/serving"))
     (site_serving / "extra.dat").write_bytes(b"manifest-shipped")
@@ -472,6 +499,16 @@ def test_expected_identity_follows_real_wheel_rules(tmp_path):
     (site_serving / "extra.dat").unlink()
     installed_missing, _ = mod.installed_identity(str(python))
     assert mod.drift(installed_missing, expected) == ["package_sha256"]
+    # An unreadable installed subtree must fail closed instead of hashing as empty.
+    locked = site_serving / "locked"
+    locked.mkdir()
+    (locked / "hidden.py").write_text("X = 1\n", encoding="utf-8")
+    locked.chmod(0o000)
+    try:
+        bad, err = mod.installed_identity(str(python))
+        assert bad is None and err is not None and "PermissionError" in err
+    finally:
+        locked.chmod(0o700)
 
 
 def test_check_only_does_not_write_into_the_pins_root(tmp_path, tessera_clone):
