@@ -14,7 +14,6 @@ from types import MappingProxyType
 import re
 
 from .digests import DIRECT_ASCII_SPACED_STRICT, is_sha256hex
-from .memory_management import reserve_allocation
 from .schemas import Contract, strict_json_loads
 from .stage_inputs import read_bound, require_source_identity, same
 
@@ -99,6 +98,7 @@ def original_generation_coordinates(*, publisher_input, publisher_id, publisher_
     _require(len(set(source_paths.values())) == len(source_paths),
              'source mapping repeats a physical file')
     from .io_engine import SealedBuffer
+    from .memory_management import reserve_allocation
     from .staged_launch import read_contract_document
 
     raw, _readset_document = _control(readset_input, 'original material readset')

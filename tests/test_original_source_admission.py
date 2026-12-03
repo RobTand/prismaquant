@@ -174,7 +174,8 @@ def test_session_identity_directly_compares_shape_after_preparation_validation(
     # original-shape tests above. Keep the actual flat tensor digest unchanged.
     preparation["calibration"]["shape"] = [128, 2048]
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", dev_mode)
-    monkeypatch.setattr(sg, "normalize_original_diagnostic_preparation", sg._snapshot)
+    from prismaquant import original_diagnostic_inputs
+    monkeypatch.setattr(original_diagnostic_inputs, "normalize_original_diagnostic_preparation", sg._snapshot)
     with pytest.raises(RuntimeError, match="prepared/base full calibration shape"):
         sg.original_diagnostic_session_identity(
             base_plan=case["base"], base_plan_sha256="a" * 64, prepared=preparation,

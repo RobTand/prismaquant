@@ -89,7 +89,7 @@ def _fake_measure(peaks, fail_at=None):
 
 def _run(monkeypatch, *, refuse_label, peaks, fail_at=None):
     monkeypatch.setattr(profile, "measure_group", _fake_measure(peaks, fail_at))
-    monkeypatch.setattr("prismaquant.aura_cost._release_streamed_anchor_allocator_cache",
+    monkeypatch.setattr("prismaquant.memory_management.release_streamed_anchor_allocator_cache",
                         lambda device: None)
     runs, contexts = [], []
 

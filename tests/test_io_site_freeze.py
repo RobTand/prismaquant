@@ -47,7 +47,7 @@ ALLOWED: dict[str, tuple[int, str]] = {
     "prismaquant/incremental_probe.py::_ActRowCache.__init__": (1, "writer"),
     # The one sampler thread every periodic sampler is built on (PQ #1299).
     "prismaquant/io_spans.py::PeriodicSampler.__init__": (1, "sampler"),
-    "prismaquant/joint_adjoint_checkpoints.py::stream_exact_entry_tensors": (1, "reader"),
+    "prismaquant/joint_checkpoint_records.py::stream_exact_entry_tensors": (1, "reader"),
     "prismaquant/joint_quantum_handoff.py::HandoffStream.__enter__": (1, "writer"),
     "prismaquant/joint_replay_spill.py::StageBReplaySpill._start_arenas": (1, "writer"),
     "prismaquant/layer_streaming.py::_layer_read_pool": (1, "reader"),

@@ -236,9 +236,9 @@ def measure_group(run, group, *, device, host):
 
 def _admit(guard, label, reserve_device_bytes, *, device):
     """The live guard's verdict on one step, charged to the device side."""
-    from .aura_cost import _release_streamed_anchor_allocator_cache
+    from .memory_management import release_streamed_anchor_allocator_cache
 
-    _release_streamed_anchor_allocator_cache(device)
+    release_streamed_anchor_allocator_cache(device)
     # The workspace is device memory, so it is charged to the device side
     # when the guard holds one; a guard without a device envelope takes it
     # as a plain reservation, which is the stricter charge.

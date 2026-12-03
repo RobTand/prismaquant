@@ -9,6 +9,7 @@ import torch
 
 from prismaquant import aura_checkpoint_journal, aura_provenance
 import prismaquant.joint_adjoint_checkpoints as checkpoints
+from prismaquant import joint_checkpoint_records
 import prismaquant.joint_cost_quantum as quantum
 import test_stageb_one_pass_spill as spill_fixture
 
@@ -46,7 +47,7 @@ def test_first_real_chain_has_no_eager_checkpoint_activation_reads(campaign, mon
     """Principal RED: old core ignores the selection and reads before roll."""
     assert campaign.records[0]["adjoint"]["chain_layers"]
     _enable(monkeypatch)
-    original_stream = checkpoints.stream_exact_entry_tensors
+    original_stream = joint_checkpoint_records.stream_exact_entry_tensors
     original_roll = checkpoints.render_free_layer_roll
     seen = {"head_rows": 0, "rolls": 0}
 
@@ -65,7 +66,8 @@ def test_first_real_chain_has_no_eager_checkpoint_activation_reads(campaign, mon
         seen["rolls"] += 1
         return original_roll(*args, **kwargs)
 
-    monkeypatch.setattr(checkpoints, "stream_exact_entry_tensors", stream)
+    for module in (checkpoints, joint_checkpoint_records):
+        monkeypatch.setattr(module, "stream_exact_entry_tensors", stream)
     monkeypatch.setattr(checkpoints, "render_free_layer_roll", roll)
     payload, state = spill_fixture._quantum(campaign, monkeypatch, layer=0)
     assert not hasattr(state, "error"), repr(getattr(state, "error", None))

@@ -346,7 +346,7 @@ def _generation_directory(document) -> Path:
 
 def _sealed_checkpoints(space, marker, boundaries):
     """``(sealed {boundary: (record, directory)}, partial directories)``."""
-    from .joint_adjoint_band import BandRefused, read_sealed_checkpoint
+    from .stage_a_checkpoint_files import BandRefused, read_sealed_checkpoint
     from .joint_adjoint_checkpoints import occupied_checkpoint_directories
 
     sealed, partial = {}, []
@@ -383,7 +383,7 @@ def plan_chain_resume(space, document, *, recomputed, running_implementation_sha
     from .joint_adjoint_checkpoints import adjoint_receipt_path, require_dev_mode
 
     space = Path(space)
-    from .stage_a_retirement import refuse_retired_space
+    from .stage_a_checkpoint_files import refuse_retired_space
     refuse_retired_space(space, ChainResumeRefused,
                          what="a retired run has no checkpoints to resume from")
     if adjoint_receipt_path(space).exists():

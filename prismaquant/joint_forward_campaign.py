@@ -6,19 +6,35 @@ No numeric measurement or old boundary identity is changed.
 """
 from __future__ import annotations
 
-import json
+from .digests import bytes_sha256hex, text_sha256hex
+from .schemas import strict_json_loads
+from .staged_manifest import read_document
+
+PROOF_READ_MAX_BYTES = 64 << 20
+
+
+class ForwardRecoveryRefused(RuntimeError):
+    pass
+
+
+def read_recovery_proof(path, expected=None, *, limit=PROOF_READ_MAX_BYTES):
+    raw, _identity = read_document(path, limit)
+    sha = bytes_sha256hex(raw)
+    if expected is not None and sha != expected:
+        raise ForwardRecoveryRefused('recovery proof SHA256 mismatch')
+    def invalid(key):
+        return ForwardRecoveryRefused(f'invalid recovery JSON: {key}')
+    return strict_json_loads(raw, duplicate=invalid, constant=invalid), sha
 
 
 def resolve_forward_campaign(document, *, plan_sha256, prepared_sha256,
                              read_manifest_sha256, formats_by_qname,
                              calibration_shape):
     from .cost_stage_checkpoint import canonical_json_sha256
-    from .digests import bytes_sha256hex, text_sha256hex
     from .joint_campaign_ledger import (require_quantum_campaign, roster_digest)
-    from .joint_forward_resume import _read
 
     bound = document['source_campaign_record']
-    record, _ = _read(bound['path'], bound['sha256'])
+    record, _ = read_recovery_proof(bound['path'], bound['sha256'])
     campaign = record['campaign']
     # Existing consumer validates the record's own canonical identity, schema,
     # exact campaign digests, scope and checkpoint binding.

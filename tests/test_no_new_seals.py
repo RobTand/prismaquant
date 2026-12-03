@@ -57,6 +57,8 @@ MODULES = (
     "prismaquant/dev_mode.py",
     "prismaquant/glm_kda_capture_kernel.py",
     "prismaquant/joint_adjoint_band.py",
+    "prismaquant/stage_a_checkpoint_files.py",
+    "prismaquant/joint_checkpoint_records.py",
     "prismaquant/joint_adjoint_checkpoints.py",
     "prismaquant/joint_catalog_extension.py",
     "prismaquant/joint_catalog_schema.py",
@@ -360,7 +362,7 @@ ALLOWLIST = {
         "campaign's: the read set was built for a plan (ambiguous, #1147 report)"),
     ("prismaquant/joint_adjoint_band.py", "_json_file"): (
         1, INTEGRITY, "file bytes against their bound digest"),
-    ("prismaquant/joint_adjoint_band.py", "read_sealed_checkpoint"): (
+    ("prismaquant/stage_a_checkpoint_files.py", "read_sealed_checkpoint"): (
         1, INTEGRITY, "a checkpoint record reproduces its own seal"),
     ("prismaquant/joint_adjoint_band.py", "own_boundary_entry"): (
         1, STRUCTURE, "an entry's recorded session, slot and coordinates are the ones "

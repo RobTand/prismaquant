@@ -10,14 +10,15 @@ from pathlib import Path
 import re
 
 from .dev_mode import seal_check
-from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
-from .schemas import strict_json_loads
-from .staged_manifest import read_document
+from .digests import DIRECT_ASCII_STRICT
+from .joint_forward_campaign import (
+    PROOF_READ_MAX_BYTES, ForwardRecoveryRefused, read_recovery_proof, resolve_forward_campaign,
+)
+from .joint_checkpoint_records import reference_from_record
 from .stage_a_produced_output import (read_produced_selection, read_bound_document,
                                       publish_document, MAX_ENTRIES, MAX_PAYLOAD_BYTES)
 
 SCHEMA = 'prismaquant.joint_forward_recovery.v2'
-PROOF_READ_MAX_BYTES = 64 << 20
 MAX_CHAIN_BYTES = 128 << 20
 MAX_CHAIN_SEGMENTS = 16
 _STATE_KEYS = frozenset(('original_bind_identity', 'campaign_identity',
@@ -28,20 +29,10 @@ _CAPSULE_KEYS = _STATE_KEYS | frozenset(('schema', 'selection', 'checkpoint_exit
     'session', 'frontier', 'groups'))
 
 
-class ForwardRecoveryRefused(RuntimeError):
-    pass
-
-
 def _read(path, expected=None):
-    raw, _identity = read_document(path, PROOF_READ_MAX_BYTES)
-    sha = bytes_sha256hex(raw)
-    if expected is not None and sha != expected:
-        raise ForwardRecoveryRefused('recovery proof SHA256 mismatch')
-    def invalid(key):
-        return ForwardRecoveryRefused(f'invalid recovery JSON: {key}')
-    return strict_json_loads(raw, duplicate=invalid, constant=invalid), sha
+    return read_recovery_proof(path, expected, limit=PROOF_READ_MAX_BYTES)
 
-#: and stays a wall in both modes.
+
 _BIND_SEAL_KEYS = frozenset({'source_model', 'producer_source_sha256'})
 _CAMPAIGN_SEAL_KEYS = frozenset({
     'plan_sha256', 'prepared_sha256', 'read_manifest_sha256', 'campaign_scope'})
@@ -242,7 +233,6 @@ def chain_records(document):
 
 
 def attached_chain(capsule):
-    from .joint_adjoint_checkpoints import reference_from_record
     document, _ = _read(capsule['path'], capsule['sha256'])
     records = _verified_chain_records(document)
     identity = {'session': document['session'], 'frontier': document['frontier'],
@@ -260,12 +250,10 @@ class ForwardRecovery:
     receipt_binding: dict
 
     def install(self, storage):
-        from .joint_adjoint_checkpoints import reference_from_record
         storage.authorize_forward_inputs([reference_from_record(row)
             for rows in self.records.values() for row in rows])
 
     def batch_references(self, index):
-        from .joint_adjoint_checkpoints import reference_from_record
         return [reference_from_record(self.records[str(b)][index]) for b in range(self.frontier + 1)]
 
 
@@ -294,7 +282,6 @@ def await_forward_inputs(references):
 def require_published_campaign(document, *, bind_identity, campaign_identity):
     if 'published_campaign_identity' not in document:
         return
-    from .joint_forward_campaign import resolve_forward_campaign
     source = document['source_campaign_record']
     record = _read(source['path'], source['sha256'])[0]
     prepared = _read(record['campaign']['prepared_path'], campaign_identity['prepared_sha256'])[0]

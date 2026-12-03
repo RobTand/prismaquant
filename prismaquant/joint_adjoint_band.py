@@ -42,7 +42,6 @@ from .cost_stage_checkpoint import canonical_json_sha256
 from .joint_adjoint_checkpoints import (
     ADJOINT_BAND_SCHEMA,
     ADJOINT_CAPTURE_ENTRY_POINT,
-    ADJOINT_CHECKPOINT_SCHEMAS,
     CHAIN_REGIME_KEY,
     AdjointSliceRefused,
     ChainRegimeRefused,
@@ -53,9 +52,6 @@ from .joint_adjoint_checkpoints import (
     boundary_entry_directory,
     chain_regime_identity,
     checkpoint_cotangent_plane,
-    checkpoint_directory,
-    checkpoint_is_referenced,
-    checkpoint_seal_sha256,
     derive_checkpoint_boundaries,
     exact_entry_record,
     normalize_chain_regime,
@@ -79,6 +75,7 @@ from .stage_a_chain_resume import (
     load_chain_state,
     resume_declarations,
 )
+from .stage_a_checkpoint_files import BandRefused, read_sealed_checkpoint, refuse_retired_space
 from .stage_a_chain_seed import seed_marker_path, seed_receipt_path
 from .digests import (
     DIRECT_ASCII_INDENT2_LAX,
@@ -94,10 +91,6 @@ _ZERO_DIGEST = "0" * 64
 _ABSENT = object()
 
 
-class BandRefused(RuntimeError):
-    """The sealed sources do not reconstruct one checkpoint band."""
-
-
 _sha256_file = partial(file_sha256hex, block_size=1 << 20)
 
 
@@ -111,53 +104,6 @@ def _json_file(path, sha256=None, *, where: str):
 # --------------------------------------------------------------------------
 # The sealed checkpoint and the boundary generation
 # --------------------------------------------------------------------------
-
-
-def read_sealed_checkpoint(space: Path, boundary: int) -> tuple[dict, dict]:
-    """The durable ``checkpoint.json`` for ``boundary``, self-seal verified.
-
-    Returns the manifest record (the object Stage A's receipt lists under
-    ``checkpoints``) and its file binding. Every entry must sit in the
-    checkpoint's own ``entries`` directory with the size it declares; entry
-    bytes stay the quantum reader's to verify.
-    """
-    directory = checkpoint_directory(space, boundary)
-    path = directory / "checkpoint.json"
-    raw = path.read_bytes()
-    record = json.loads(raw)
-    if (not isinstance(record, dict) or record.get("schema") not in ADJOINT_CHECKPOINT_SCHEMAS
-            or record.get("boundary") != int(boundary)):
-        raise BandRefused(f"{path} is not the sealed checkpoint of boundary {boundary}")
-    if set(record) != {"schema", "boundary", "session", "activation_entries",
-                       "shared_state_entries", "cotangent_sha256"}:
-        raise BandRefused(f"{path} carries fields a sealed checkpoint does not")
-    if record["cotangent_sha256"] != checkpoint_seal_sha256(record):
-        raise BandRefused(f"{path} does not seal its own manifest")
-    if record["session"].get("kind") != "adjoint_checkpoint":
-        raise BandRefused(f"{path} is not an adjoint checkpoint session")
-    expected_parent = directory / "entries"
-    try:
-        # PQ #1036: a referenced checkpoint's cotangent rows are the owner's
-        # own entries at this boundary, in this generation's directory; the
-        # helper holds them to that identity. Its shared states, like every
-        # entry of a copied checkpoint, sit in the checkpoint's own entries.
-        checkpoint_cotangent_plane(record)
-    except ValueError as exc:
-        raise BandRefused(f"{path}: {exc}") from exc
-    own = (record["shared_state_entries"] if checkpoint_is_referenced(record)
-           else record["activation_entries"] + record["shared_state_entries"])
-    for entry in own:
-        if Path(entry["path"]).parent != expected_parent:
-            raise BandRefused(f"checkpoint entry {entry['name']} escaped {expected_parent}")
-    for entry in record["activation_entries"] + record["shared_state_entries"]:
-        entry_path = Path(entry["path"])
-        try:
-            size = entry_path.stat().st_size
-        except OSError as exc:
-            raise BandRefused(f"checkpoint entry {entry_path} is not durable") from exc
-        if size != entry["file_bytes"]:
-            raise BandRefused(f"checkpoint entry {entry_path} size differs from its manifest")
-    return record, {"path": str(path), "sha256": bytes_sha256hex(raw)}
 
 
 def checkpoint_batches(record: dict) -> int:
@@ -346,7 +292,6 @@ def build_band_receipt(*, output_root, boundary: int, plan_sha256: str, prepared
     output_root = Path(output_root)
     space = adjoint_space(output_root)
     refuse_seed_space(space)
-    from .stage_a_retirement import refuse_retired_space
     refuse_retired_space(space, BandRefused, what="its checkpoints feed no band")
     checkpoint, checkpoint_binding = read_sealed_checkpoint(space, boundary)
     marker = checkpoint["session"]
@@ -644,7 +589,6 @@ def band_from_request(request_path, *, boundary: int, request_sha256: str | None
         # A seed or retired space refuses before anything in it is read.
         space = adjoint_space(output_root)
         refuse_seed_space(space)
-        from .stage_a_retirement import refuse_retired_space
         refuse_retired_space(space, BandRefused, what="its checkpoints feed no band")
         state, state_source = sealed_chain_state(
             space, plan_sha256=plan_sha256, prepared_sha256=prepared_sha256,
