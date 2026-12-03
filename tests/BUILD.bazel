@@ -23507,6 +23507,23 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_shipcard_rs_lib",
+    srcs = [
+        "test_shipcard_rs.py",
+    ],
+    data = [
+        "//:README.md",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/io_buffers",
+        "//:prismaquant/shipcard_rs",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_packed_grouped_qdq_audit",
     path = "tests/test_packed_grouped_qdq_audit.py",
@@ -28076,6 +28093,21 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
+)
+
+pq_py_test(
+    name = "test_shipcard_rs",
+    path = "tests/test_shipcard_rs.py",
+    library = ":test_shipcard_rs_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(

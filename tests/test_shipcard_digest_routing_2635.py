@@ -80,6 +80,8 @@ def test_model_and_manifest_consumers_use_the_file_owner(tmp_path, monkeypatch):
         return digests.file_sha256hex(path)
 
     monkeypatch.setattr(shipcard, "file_sha256hex", owner)
+    for name in ("PQ_SHIPCARD_RS", "PQ_SHIPCARD_RS_SHA256"):  # the Python reference routes through the owner
+        monkeypatch.delenv(name, raising=False)
     payload = {
         "config_sha": hashlib.sha256(config).hexdigest(),
         "weights": {},

@@ -1,0 +1,17 @@
+[package]
+name = "pq-shipcard-rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Optional native engine for prismaquant/shipcard.py identity and content hashing (PQ #5649)"
+
+[workspace]
+
+[dependencies]
+rustix = { version = "1", features = ["fs", "std"] }
+ring = "0.17"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
