@@ -19,7 +19,6 @@ import math
 import os
 import random
 import sys
-from itertools import compress, islice
 from unittest import mock
 
 import pytest
@@ -455,12 +454,15 @@ def _is_mapped(descriptor):
     return True
 
 
-def test_the_ownership_flip_is_seen_by_the_lazy_callbacks():
-    """``state.reverse()`` in place reaches iterators built before it, which the load relies on."""
-    state, memfd = [1, 0], [7]
-    record, close = compress(memfd, islice(state, 1, 2)), compress(memfd, state)
-    state.reverse()
-    _require(list(record) == [7] and list(close) == [])
+def test_the_ownership_flip_reserves_the_slot_at_once():
+    """``state.reverse()`` alone makes a registered slot show up in ``_jq_sealed_fds()``, and back again."""
+    memfd, state = [7], [1, 0]
+    with mock.patch.object(bridge, "_JQ_SEALED", [(memfd, state)]):
+        _require(bridge._jq_sealed_fds() == ())
+        state.reverse()
+        _require(bridge._jq_sealed_fds() == (7,))
+        state.reverse()
+        _require(bridge._jq_sealed_fds() == ())
 
 
 @REAL
@@ -525,6 +527,11 @@ def _reserved():
     return len(bridge._jq_sealed_fds()) if hasattr(bridge, "_jq_sealed_fds") else len(bridge._JQ_SEALED)
 
 
+def _is_reserved(descriptor, count):
+    """That very descriptor is reserved; where only the old registry exists, that it grew."""
+    return descriptor in bridge._jq_sealed_fds() if hasattr(bridge, "_jq_sealed_fds") else len(bridge._JQ_SEALED) > count
+
+
 @REAL
 @pytest.mark.parametrize("fails", [True, False], ids=["rolled-back", "kept"])
 def test_a_load_interrupted_at_any_line_never_maps_a_library_without_a_reserved_memfd(tmp_path, fails):
@@ -564,13 +571,10 @@ def test_a_load_interrupted_at_any_line_never_maps_a_library_without_a_reserved_
             finally:
                 sys.settrace(None)
         for descriptor in memfds:
-            _require(not _is_mapped(descriptor) or _is_open(descriptor) and _reserved() > count,
+            _require(not _is_mapped(descriptor) or _is_open(descriptor) and _is_reserved(descriptor, count),
                      f"stop {stop}: memfd {descriptor} is mapped but closed or not reserved")
             if not interrupted:
                 _require(_is_open(descriptor) == _is_mapped(descriptor) == (not fails), "a finished load is inconsistent")
-        if hasattr(bridge, "_jq_sealed_fds"):  # let go of this run's reservations so the registry stays small
-            for memfd, state in bridge._JQ_SEALED:
-                state[1] = state[1] and not set(memfd) & set(memfds)
         if not interrupted:
             break
     else:

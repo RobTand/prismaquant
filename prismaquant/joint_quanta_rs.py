@@ -37,6 +37,7 @@ from contextlib import ExitStack
 import ctypes
 import fcntl
 from itertools import compress
+from operator import itemgetter
 import math
 import os
 import stat
@@ -204,7 +205,7 @@ def _jq_load_library(path: str, pin: str) -> ctypes.CDLL:
     try:
         blob = _jq_read_library(path, pin)
         creator, arguments = _jq_memfd_creator()
-        _JQ_SEALED[:] = [slot for slot in _JQ_SEALED if slot[1][1]]
+        _JQ_SEALED[:] = compress(_JQ_SEALED, map(itemgetter(1), map(itemgetter(1), _JQ_SEALED)))  # keep reserved
         memfd, lib, ok, state, outer = [], [], [], [1, 0], ExitStack()
         _JQ_SEALED.append((memfd, state))
         try:
