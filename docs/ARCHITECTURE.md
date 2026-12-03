@@ -25242,13 +25242,12 @@ default-on allocator legality invariant, not a cost-model preference and not an 
 toggle: for every unit with an exact shape and a source census, the integer comparison is
 `candidate_payload_bytes <= source_payload_bytes` (equality is legal). The source kind resolves
 through `SOURCE_PASSTHROUGH_CONTRACTS` to the registered format that owns a scaled physical
-layout. Plain tensors keep their safetensors dtype. `source_dtype_payload` supplies their
-serialized element width to both the allocator and footprint accounting. The allocator refuses
-a source when `source_format_contracts.source_footprint_owner_for_kind` cannot identify its owner.
-Registered formats use their producer's payload calculation in `footprint.format_tensor_payload_breakdown`. The
-per-unit comparison deliberately excludes shared/deduplicated sidecars, which remain charged
-once by whole-assignment accounting. `_source_bpp_applicability`
-(`allocator_candidates.py:393-470`) performs the exact-byte test before the candidate reaches
+layout. Plain tensors keep their safetensors dtype. The allocator and footprint accounting
+share the serialized element widths in `source_dtype_payload.py:7`.
+The allocator rejects a source when `source_footprint_owner_for_kind` returns no owner (`source_format_contracts.py:254`).
+Registered formats supply their own payload calculation (`footprint.py:92-96`).
+Whole-assignment accounting charges shared sidecars once. `_source_bpp_applicability`
+(`allocator_candidates.py:147-235`) performs the exact-byte test before the candidate reaches
 the DP; a legacy/offline call with no source census is explicitly `not_evaluated`, while a
 present but unknown source kind aborts candidate construction before a unit can disappear.
 
@@ -26001,13 +26000,14 @@ The identity is `artifact_bytes = floor + Σ_reencoded memory_bytes_for_shape`, 
 per-param rate breaks on a mixed source — a DSv4-Flash checkpoint (I8-nibble MXFP4 experts +
 E8M0 scales, F8 attention, BF16 floor) charged at the FP8_SOURCE 1 B/param layout removed more
 bytes than the checkpoint holds and drove the floor to −113 GB, letting an artifact more than
-twice the budget "fit". `footprint.source_tensor_bytes_manifest` now sums each
+twice the budget "fit". `source_tensor_bytes_manifest` (`footprint.py:318`) now sums each
 re-encoded Linear's **actual safetensors header byte span** (weight + scale siblings), resolving
 per-expert-on-disk names to the packed live names the allocator uses via the profile's
 `packed_expert_parent_for_projection` — the same bridge layer-streaming uses — and keeping
 tensors the live-name map declines rather than dropping them (`0a9dc00`). Three failure modes
 are **hard errors raised before any selection number is consumed**
-(`footprint.resolve_reencoded_source_bytes`, `footprint.check_floor_non_negative`): a re-encoded
+in `resolve_reencoded_source_bytes` (`footprint.py:653`) and `check_floor_non_negative`
+(`footprint.py:784`): a re-encoded
 name the manifest cannot resolve (its source bytes stay in the floor while its quantized bytes
 are still added — on a packed-MoE model that is the whole expert mass, after which every rung
 reads "below the floor"), two names resolving to the same source span (bytes removed twice, so
@@ -26146,7 +26146,7 @@ building super-item menus by iterating `FormatSpec` objects
 (`:2701`); `promote_serving_units`' `format_rank` lookup, which does not crash
 today only because aggregation guarantees a TCQ unit is a lone ungrouped
 Linear (`allocator_solver.py:340-342`); the byte-budget path's own registry
-lookup in `footprint.assignment_artifact_bytes`; `build_candidates` being called with neither
+lookup (`footprint.py:1047`); `build_candidates` being called with neither
 `cost_mode=` nor `trellis_provenance=`, so the currency gate compares against
 `os.environ.get("COST_MODE","aura")` — a variable `run-pipeline.sh` sets with
 `:=` and never exports — and the manifest identity and anchor contract are
