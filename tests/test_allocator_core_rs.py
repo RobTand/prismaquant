@@ -234,7 +234,25 @@ def test_a_numpy_scalar_operand_warns_once(clean_env):
             warnings.simplefilter("always")
             solve_allocation(stats, cands, 9.0, 0.01)
         counts.append(sum(issubclass(w.category, RuntimeWarning) for w in seen))
-    assert counts[0] >= 1 and counts[0] == counts[1]
+    assert counts == [1, 1]
+
+
+def test_a_rate_type_that_compares_equal_to_float_declines(clean_env):
+    class Lying(type):
+        __hash__ = type.__hash__
+
+        def __eq__(cls, other):
+            return True
+
+    class Rate(float, metaclass=Lying):
+        pass
+
+    stats, cands = _toy()
+    for cs in cands.values():
+        cs[1].bits_per_param = Rate(cs[1].bits_per_param)
+    want = solve_allocation(stats, cands, 6.0)
+    clean_env.setattr(rs, "engine", lambda: _Stub(3))  # the stub raises if it is ever called
+    assert repr(solve_allocation(stats, cands, 6.0)) == repr(want)
 
 
 def test_a_signaling_nan_gain_raises_invalid_as_numpy_does():
