@@ -26,6 +26,7 @@ ROW = struct.pack("=qdII", 5, 1.25, 1, 0)
 
 def _stub(tmp_path, monkeypatch, reply=b"", code=0):
     """Pin a script that checks the request, then answers ``reply`` and exits ``code``."""
+    tmp_path = tmp_path.resolve()
     (tmp_path / "reply").write_bytes(reply)
     program = tmp_path / "stub"
     program.write_text(f"#!{sys.executable}\nimport json, sys\n"
@@ -67,10 +68,18 @@ def test_bridge_maps_picks_and_raises_a_consistent_guard(tmp_path, monkeypatch):
     (_reply(ROW, rows=True, sizes=[2, 1]), 0, "counts"),
     (_reply(members=True), 0, "counts"),
     (_reply(sizes=[True]), 0, "counts"),
-    (_reply(sizes=[3]), 0, "exceed"),
-    (_reply(refused=[1, 1], sizes=[1]), 0, "refusal"),
+    (_reply(sizes=[3]), 0, "follow"),
+    (_reply(refused=[1, 1], sizes=[1]), 0, "follow"),
     (_reply(refused=[True, 1]), 0, "refusal"),
     (_reply(declined=1), 0, "decline"),
+    (_reply(declined=""), 0, "decline"),
+    (_reply(declined="d", sizes=[2, 1]), 0, "stop reply"),
+    (_reply(b"x", declined="d"), 0, "trailing"),
+    (_reply(b"x", refused=[2, 1]), 0, "trailing"),
+    (_reply().decode().encode("utf-16"), 0, "UTF-8"),
+    (_reply().decode().encode("utf-32"), 0, "UTF-8"),
+    (b'{"schema": "\xff"}\n', 0, "UTF-8"),
+    (b'{"schema": "\\ud800"}\n', 0, "surrogate"),
     (_reply(struct.pack("=qdII", 5, math.nan, 1, 0), rows=1, sizes=[2, 1]), 0, "non-finite"),
     (_reply(struct.pack("=qdII", 5, -math.inf, 1, 0), rows=1, sizes=[2, 1]), 0, "non-finite"),
     (_reply(struct.pack("=qdII", 5, 1.25, 2, 0), rows=1, sizes=[2, 1]), 0, "outside its menu"),
@@ -81,15 +90,25 @@ def test_malformed_replies_fail_closed(tmp_path, monkeypatch, reply, code, match
         _fold()
 
 
+def test_refusal_must_match_the_reduced_menus(tmp_path, monkeypatch):
+    monkeypatch.setattr(ac, "_GROUP_FOLD_MAX_PAIRS", 1)
+    _stub(tmp_path, monkeypatch, _reply(refused=[2, 2]))  # member 1 reduces to one row
+    with pytest.raises(ValueError, match="refusal"):
+        _fold()
+
+
 def test_configuration_fails_closed_before_the_input(tmp_path, monkeypatch):
     _stub(tmp_path, monkeypatch, _reply(ROW, rows=1, sizes=[2, 1]))
     path, pin = os.environ[ENV], os.environ[PIN]
+    tmp_path = tmp_path.resolve()
     (tmp_path / "link").symlink_to(path)
+    (tmp_path / "dir").symlink_to(tmp_path)
     os.mkfifo(tmp_path / "fifo")
     for env, match in [({PIN: None}, PIN), ({ENV: None}, ENV), ({ENV: ""}, ENV), ({ENV: f" {path}"}, ENV),
                        ({ENV: "stub"}, ENV), ({PIN: ""}, PIN), ({PIN: f"{pin} "}, PIN), ({PIN: pin.upper()}, PIN),
                        ({PIN: "0" * 64}, "does not hash"), ({ENV: str(tmp_path / "link")}, "symbolic"),
-                       ({ENV: str(tmp_path / "fifo")}, "regular file")]:
+                       ({ENV: str(tmp_path / "fifo")}, "regular file"), ({ENV: "/" + path}, ENV),
+                       ({ENV: f"{tmp_path}/./stub"}, ENV), ({ENV: str(tmp_path / "dir" / "stub")}, "symbolic|directory")]:
         with monkeypatch.context() as patch:
             for key, value in env.items():
                 patch.delenv(key) if value is None else patch.setenv(key, value)
