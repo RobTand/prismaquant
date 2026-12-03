@@ -97,7 +97,7 @@ def test_a_binary_that_is_not_the_pinned_executable_regular_file_raises_before_t
 
 def test_the_hash_binds_the_bytes_that_run(engine):
     path = engine(reply=b"original")
-    memfd = rs._engine(rs._config())
+    memfd = rs._engine(rs._pinned_engine_config())
     path.write_text("#!/bin/sh\necho swapped\n")
     ran = subprocess.run([f"/proc/self/fd/{memfd}"], input=b"", capture_output=True, pass_fds=(memfd,))
     assert ran.stdout == b"original"
@@ -109,11 +109,11 @@ def test_the_hash_binds_the_bytes_that_run(engine):
 
 def test_one_sealed_copy_serves_every_thread(engine):
     engine(reply=trace(TRACE))
-    first, seen, errors = rs._engine(rs._config()), set(), []
+    first, seen, errors = rs._engine(rs._pinned_engine_config()), set(), []
 
     def call():
         try:
-            seen.add(rs._engine(rs._config()))
+            seen.add(rs._engine(rs._pinned_engine_config()))
             assert rs.route_trace(b"{}")[1] == "exact"
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)

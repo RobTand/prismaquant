@@ -87,7 +87,7 @@ def _write_all(fd: int, data) -> None:
         view = view[os.write(fd, view):]
 
 
-def _config() -> tuple[str, str] | None:
+def _pinned_engine_config() -> tuple[str, str] | None:
     path, pin = os.environ.get(BINARY_ENV), os.environ.get(PIN_ENV)
     if path is None and pin is None:
         return None
@@ -128,7 +128,7 @@ def _may_execute(info: os.stat_result) -> bool:
     return bool(info.st_mode & 0o001)
 
 
-def _seal(source: int, path: str, pin: str) -> int:
+def _sealed_copy(source: int, path: str, pin: str) -> int:
     """A sealed ``memfd`` holding exactly the bytes whose SHA-256 is ``pin``."""
     memfd = -1
     try:
@@ -168,7 +168,7 @@ def _engine(config: tuple[str, str]) -> int:
         with _lock:
             memfd = _sealed.get(key)
             if memfd is None:
-                memfd = _sealed[key] = _seal(source, path, pin)
+                memfd = _sealed[key] = _sealed_copy(source, path, pin)
         return memfd
     finally:
         os.close(source)
@@ -201,7 +201,7 @@ def route_trace(payload) -> tuple[dict, str, dict, dict | None] | None:
     The same four values ``tessera_route_trace_gate`` derives with ``parse_route_trace_document``,
     ``trace_identity``, ``served_histogram`` and ``exact_served_modules``.
     """
-    config = _config()
+    config = _pinned_engine_config()
     if config is None:
         return None
     memfd = _engine(config)
