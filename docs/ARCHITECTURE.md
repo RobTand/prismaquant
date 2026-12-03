@@ -6072,7 +6072,8 @@ and the Python 3.12 compensated float `sum`, bit for bit. `trace` is the parse, 
 served modules of one rank's route trace (`tessera_route_trace_gate._compare_route_traces`). The Python code stays the default
 and the differential oracle. No pipeline default, stage, format, lane or ship gate changes.
 
-`prismaquant/frontier_trace_rs.py` is the only bridge. It imports only the standard library, so it adds no module to any import cycle.
+`prismaquant/frontier_trace_rs.py` is the only bridge. It imports only the standard library and `digests` (itself standard-library only), so it adds no module to any import cycle.
+The hash is taken by `digests.chunks_sha256hex`, the repository's one SHA-256 owner.
 Two variables turn the engine on: `PQ_FRONTIER_TRACE_RS` (the absolute path of the release binary) and
 `PQ_FRONTIER_TRACE_RS_SHA256` (its hash). With both unset, every call returns `None` and the reference runs.
 With either set, both must be valid, and this is checked before any input: a relative path, a bare name, a symlink, a non-regular file,

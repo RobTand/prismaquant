@@ -8,7 +8,8 @@ Two pure-CPU analyses have a standalone engine, ``rust/crates/pq-frontier-trace-
 * ``trace``: the parse, identity grade, served histogram and exact served modules of one rank's
   Tessera route trace (``tessera_route_trace_gate``), on the success path.
 
-Python stays the reference and the default. This leaf module imports only the standard library.
+Python stays the reference and the default. This leaf module imports only the standard library and
+``digests``, which itself imports only the standard library.
 
 Configuration is checked before any input is looked at. With neither variable set, every function
 returns ``None`` and the caller runs its Python reference. If either is set, both must be valid:
@@ -27,17 +28,17 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
-import hashlib
 import json
 import math
 import os
-import re
 import stat
 import struct
 import subprocess
 import sys
 from array import array
 from collections import Counter
+
+from .digests import chunks_sha256hex, is_sha256hex
 
 BINARY_ENV = "PQ_FRONTIER_TRACE_RS"
 PIN_ENV = "PQ_FRONTIER_TRACE_RS_SHA256"
@@ -56,7 +57,6 @@ _TIMEOUT_S = 3600
 _F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
 _SEALS = 0x1 | 0x2 | 0x4 | 0x8  # SEAL, SHRINK, GROW, WRITE
 _MFD_FLAGS = getattr(os, "MFD_CLOEXEC", 0x1) | getattr(os, "MFD_ALLOW_SEALING", 0x2)
-_PIN = re.compile(r"[0-9a-f]{64}")
 _HEADER_FIELDS = ("rank", "world_size", "rank_source", "rank_conflict", "platform", "identity_version")
 
 
@@ -64,13 +64,13 @@ class FrontierTraceRsError(RuntimeError):
     """The configured engine is unusable or answered wrongly. This is never a Python fallback."""
 
 
-def _config() -> tuple[str, str] | None:
+def _pinned_engine() -> tuple[str, str] | None:
     path, pin = os.environ.get(BINARY_ENV), os.environ.get(PIN_ENV)
     if path is None and pin is None:
         return None
     if not path or not os.path.isabs(path):
         raise FrontierTraceRsError(f"{BINARY_ENV} must be the absolute path of the binary")
-    if not pin or _PIN.fullmatch(pin) is None:
+    if not is_sha256hex(pin):
         raise FrontierTraceRsError(f"{PIN_ENV} must be the binary's SHA-256 as 64 lowercase hex digits")
     return path, pin
 
@@ -100,16 +100,21 @@ def _sealed_binary(path: str, pin: str) -> int:
         if not stat.S_ISREG(os.fstat(source).st_mode):
             raise FrontierTraceRsError(f"{path} is not a regular file")
         memfd = _memfd_create("pq-frontier-trace-rs")
-        digest, size = hashlib.sha256(), 0
-        while chunk := os.read(source, 1 << 20):
-            size += len(chunk)
-            if size > _MAX_BINARY_BYTES:
-                raise FrontierTraceRsError(f"{path} is over {_MAX_BINARY_BYTES} bytes")
-            digest.update(chunk)
-            view = memoryview(chunk)
-            while view:
-                view = view[os.write(memfd, view):]
-        if digest.hexdigest() != pin:
+        size = 0
+
+        def blocks():
+            nonlocal size
+            while chunk := os.read(source, 1 << 20):
+                size += len(chunk)
+                if size > _MAX_BINARY_BYTES:
+                    raise FrontierTraceRsError(f"{path} is over {_MAX_BINARY_BYTES} bytes")
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(memfd, view):]
+                yield chunk
+
+        digest = chunks_sha256hex(blocks())
+        if digest != pin:
             raise FrontierTraceRsError(f"{path} does not hash to {PIN_ENV}")
         fcntl.fcntl(memfd, _F_ADD_SEALS, _SEALS)
         return memfd
@@ -145,7 +150,7 @@ def _exchange(config: tuple[str, str], op: str, request: bytes) -> bytes | None:
 
 def bootstrap(samples_per_row, *, draws, seed, offset_ms) -> tuple[float, float, float] | None:
     """``(p2.5, p50, p97.5)`` of ``bootstrap_sum``'s sorted draw totals, or ``None`` for Python."""
-    config = _config()
+    config = _pinned_engine()
     if config is None:
         return None
     if not (sys.version_info >= (3, 12) and sys.byteorder == "little"
@@ -195,7 +200,7 @@ def route_trace(payload) -> tuple[dict, str, dict, dict | None] | None:
     The same four values ``tessera_route_trace_gate`` derives with ``parse_route_trace_document``,
     ``trace_identity``, ``served_histogram`` and ``exact_served_modules``.
     """
-    config = _config()
+    config = _pinned_engine()
     if config is None:
         return None
     if type(payload) not in (bytes, str):
