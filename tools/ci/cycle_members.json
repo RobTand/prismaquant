@@ -8221,6 +8221,8 @@
     "//:prismaquant/tessera_materialization",
     "//:prismaquant/tessera_rate_surface",
     "//:prismaquant/tessera_sampled_stack_proposal",
+    "//:rust/crates/pq-tessera-allocator-rs/bench",
+    "//:rust/crates/pq-tessera-allocator-rs/differential",
     "//tests:prismabuild_scan",
     "//tests:test_allocator_expert_projection_lib",
     "//tests:test_allocator_family_licence_lib",
