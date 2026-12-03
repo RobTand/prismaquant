@@ -32,6 +32,16 @@ from prismaquant.tessera_formats import (
 SHAPE = (2048, 1024)
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _cache_pure_tessera_layout_scalars():
+    from tessera import layout
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(layout, "_body_bits", cache(layout._body_bits))
+        patch.setattr(layout, "completion_capacity", cache(layout.completion_capacity))
+        yield
+
+
 def _default_serve_image() -> str:
     """The serve image the pinned contract publishes as its default."""
     import json
@@ -441,17 +451,17 @@ def test_the_dev_pin_attests_exactly_the_rungs_the_contract_publishes(dev_pin, a
     contract = trc.load_tessera_contract()
     context = _dense_context()
     expected = {
-        f"{family}_R{rung}"
+        f"{family}_R{rung}": cells
         for family in contract.reader_rate_range
         for rung in sorted({
             rate for cell in contract.cells if cell.family == family
             for rate in set(cell.rungs_q256) | set(cell.covered_rungs_q256)
         })
-        if contract.native_cells(family, rung, serving_context=context)
+        if (cells := contract.native_cells(family, rung, serving_context=context))
     }
     rungs = attested_tp1(context)
     names = [r.format_name for r in rungs]
-    assert set(names) == expected, (names, sorted(expected))
+    assert set(names) == expected.keys(), (names, sorted(expected))
     assert len(names) == len(set(names)), names
 
     # Multiple rungs are valid; duplicate aliases of one family/rate are not.
@@ -461,8 +471,7 @@ def test_the_dev_pin_attests_exactly_the_rungs_the_contract_publishes(dev_pin, a
     for rung in rungs:
         # Read off the cell, not typed: these cells are backed_with_serve_flag.
         assert rung.admission.route_status == tm.ROUTE_STATUS_BACKED_WITH_SERVE_FLAG
-        cells = contract.native_cells(
-            rung.admission.payload_family, rung.body_rate_q256, serving_context=context)
+        cells = expected[f"{rung.admission.payload_family}_R{rung.body_rate_q256}"]
         assert rung.admission.requires_serve_flags == tuple(sorted({
             flag for cell in cells for flag in cell.requires_serve_flags
         }))
