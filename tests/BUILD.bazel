@@ -6314,7 +6314,6 @@ pq_py_library(
         "//:prismaquant/container_runtime_identity",
         "//:prismaquant/digests",
         "//:prismaquant/schemas",
-        "//:tools/measure_served_gold",
         "//:tools/prismaquant_runtime_snapshot",
         "//:tools/serve_fingerprint",
         "@pq_pip//pytest",
@@ -10361,18 +10360,6 @@ pq_py_test(
     timeout = "moderate",
 )
 
-pq_py_library(
-    name = "test_serve_fingerprint_digest_routes_lib",
-    srcs = [
-        "test_serve_fingerprint_digest_routes.py",
-    ],
-    deps = [
-        "//:tools/__init__",
-        "//:tools/serve_fingerprint",
-        "@pq_pip//pytest",
-    ],
-)
-
 pq_py_test(
     name = "test_glm_mtp_census_calibration",
     path = "tests/test_glm_mtp_census_calibration.py",
@@ -13197,6 +13184,21 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_tessera_runtime_contract_v72",
+    path = "tests/test_tessera_runtime_contract_v72.py",
+    library = ":test_tessera_runtime_contract_v72_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_stage_minimal_covers",
     path = "tests/test_stage_minimal_covers.py",
     library = ":test_stage_minimal_covers_lib",
@@ -14594,6 +14596,21 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_served_task_witness",
+    path = "tests/test_served_task_witness.py",
+    library = ":test_served_task_witness_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -18142,6 +18159,22 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_tessera_runtime_contract_v72_lib",
+    srcs = [
+        "test_tessera_runtime_contract_v72.py",
+    ],
+    data = [
+        ":files/fixtures",
+        "test_tessera_runtime_contract_v72.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_prefetch_note_plan_window_1134",
     path = "tests/test_prefetch_note_plan_window_1134.py",
@@ -20688,6 +20721,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
@@ -29772,6 +29806,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
@@ -34871,6 +34906,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
@@ -36337,6 +36373,18 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_served_task_witness_lib",
+    srcs = [
+        "test_served_task_witness.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/served_task_witness",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_staged_whole_entry_transaction",
     path = "tests/test_staged_whole_entry_transaction.py",
@@ -36671,6 +36719,10 @@ pq_py_library(
 pq_py_library(
     name = "test_tessera_legal_domain_lib",
     srcs = [
+        "test_tessera_legal_domain.py",
+    ],
+    data = [
+        ":files/fixtures",
         "test_tessera_legal_domain.py",
     ],
     deps = [
@@ -42292,6 +42344,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
@@ -42587,6 +42640,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -43410,20 +43464,6 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
-)
-
-pq_py_test(
-    name = "test_serve_fingerprint_digest_routes",
-    path = "tests/test_serve_fingerprint_digest_routes.py",
-    library = ":test_serve_fingerprint_digest_routes_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_test(

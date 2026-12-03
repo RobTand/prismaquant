@@ -765,6 +765,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/served_task_witness",
+    srcs = [
+        "prismaquant/served_task_witness.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/staged_manifest",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "experiments/sparse_rate_context",
     srcs = [
         "experiments/sparse_rate_context.py",
@@ -4287,6 +4302,7 @@ pq_py_library(
         ":prismaquant/staged_whole_file",
         ":prismaquant/streaming_initialization",
         ":prismaquant/tensor_digests",
+        ":prismaquant/tessera_activation_attestation",
         ":prismaquant/tessera_campaign_reseal",
         ":prismaquant/tessera_campaign_scope",
         ":prismaquant/tessera_hessian",
@@ -10119,7 +10135,6 @@ pq_py_library(
     data = [
         "README.md",
         "prismaquant/container_runtime_identity.py",
-        "prismaquant/digests.py",
         "prismaquant/shipcard.py",
         "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
         "tools/build_streamed_full_kl_teacher.py",
@@ -10138,7 +10153,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
-        ":prismaquant/digests",
     ],
 )
 
@@ -13998,6 +14012,13 @@ pq_py_library(
     ],
     deps = [
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/tessera_activation_attestation",
+    srcs = [
+        "prismaquant/tessera_activation_attestation.py",
     ],
 )
 
