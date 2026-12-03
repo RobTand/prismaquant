@@ -394,10 +394,19 @@ def _outcome(call):
         return type(exc).__name__, str(exc)
 
 
+PIN = os.environ.get("PQ_RATE_SURFACE_RS_SHA256")
+
+
+def _engine_env(monkeypatch, path):
+    """Point PQ_RATE_SURFACE_RS (and its pin, if the run has one) at ``path``; None removes both."""
+    for name, value in (("PQ_RATE_SURFACE_RS", path), ("PQ_RATE_SURFACE_RS_SHA256", path and PIN)):
+        monkeypatch.setenv(name, value) if value is not None else monkeypatch.delenv(name, raising=False)
+
+
 def _both(monkeypatch, call):
-    monkeypatch.delenv("PQ_RATE_SURFACE_RS", raising=False)
+    _engine_env(monkeypatch, None)
     want = _outcome(call)
-    monkeypatch.setenv("PQ_RATE_SURFACE_RS", RS)
+    _engine_env(monkeypatch, RS)
     return want, _outcome(call)
 
 
@@ -416,7 +425,7 @@ def served(monkeypatch):
 
 
 def test_python_reference_never_spawns_the_rust_core(monkeypatch):
-    monkeypatch.delenv("PQ_RATE_SURFACE_RS", raising=False)
+    _engine_env(monkeypatch, None)
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("spawned"))
     records, kwargs = _gate_case(1)
     assert _outcome(lambda: rates.stack_transfer_regret_gate(records, **kwargs))[0] in {"ok", "TesseraFormatError"}
@@ -535,7 +544,7 @@ def test_the_executed_bytes_are_the_verified_bytes_even_if_the_file_changes_afte
 
 @pytest.mark.parametrize("engine", ["", pytest.param(RS, marks=needs_rs)])
 def test_an_infeasible_primary_budget_is_refused_before_a_huge_sensitivity_factor_overflows(monkeypatch, engine):
-    monkeypatch.setenv("PQ_RATE_SURFACE_RS", engine) if engine else monkeypatch.delenv("PQ_RATE_SURFACE_RS", raising=False)
+    _engine_env(monkeypatch, engine or None)
     records, kwargs = _gate_case(1)
     with pytest.raises(TesseraFormatError, match="cheapest assignment"):
         rates.stack_transfer_regret_gate(records, **{**kwargs, "byte_budget": 2, "budget_sensitivity": (1e308,)})
