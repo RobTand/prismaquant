@@ -3061,6 +3061,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "rust/crates/pq-frontier-trace-rs/differential",
+    srcs = [
+        "rust/crates/pq-frontier-trace-rs/differential.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/frontier_trace_rs",
+    ],
+)
+
+pq_py_library(
     name = "archive/pq_experiments_2026-11-09/experiments/pq87_paired_validation",
     srcs = [
         "archive/pq_experiments_2026-11-09/experiments/pq87_paired_validation.py",
@@ -4231,6 +4243,7 @@ pq_py_library(
         ":prismaquant/file_identity",
         ":prismaquant/fixed_head",
         ":prismaquant/fp8_dynamic",
+        ":prismaquant/frontier_trace_rs",
         ":prismaquant/gguf_formats",
         ":prismaquant/glm_source_derivative",
         ":prismaquant/gpu_guard",
@@ -7085,6 +7098,13 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/frontier_trace_rs",
+    srcs = [
+        "prismaquant/frontier_trace_rs.py",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/pact_quality_types",
     srcs = [
         "prismaquant/pact_quality_types.py",
@@ -8073,6 +8093,19 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//torch",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "rust/crates/pq-frontier-trace-rs/bench",
+    srcs = [
+        "rust/crates/pq-frontier-trace-rs/bench.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/frontier_trace_rs",
+        ":prismaquant/prefill_frontier",
     ],
 )
 

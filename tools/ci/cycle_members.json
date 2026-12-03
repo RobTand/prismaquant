@@ -3424,6 +3424,8 @@
     "//:prismaquant/pact_baseline",
     "//:prismaquant/prefill_frontier",
     "//:prismaquant/serve_constraints",
+    "//:rust/crates/pq-frontier-trace-rs/bench",
+    "//:rust/crates/pq-frontier-trace-rs/differential",
     "//tests:pact_v2_fixtures",
     "//tests:prismabuild_scan",
     "//tests:test_allocator_measured_runtime_cli_lib",
@@ -3440,6 +3442,7 @@
     "//tests:test_doc_claims_driver_truth_lib",
     "//tests:test_docs_staleness_lib",
     "//tests:test_exact_mckp_lib",
+    "//tests:test_frontier_trace_rs_lib",
     "//tests:test_full_engine_resource_report_lib",
     "//tests:test_full_engine_resource_report_v3_lib",
     "//tests:test_fused_tuple_pruner_lib",
@@ -8797,6 +8800,8 @@
   },
   "prismaquant/tessera_route_trace_gate.py": {
    "importers": [
+    "//:rust/crates/pq-frontier-trace-rs/bench",
+    "//:rust/crates/pq-frontier-trace-rs/differential",
     "//tests:prismabuild_scan",
     "//tests:tessera_serving_identity_snapshot",
     "//tests:test_aura_checkpoint_resume_identity_lib",
