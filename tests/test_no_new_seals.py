@@ -563,11 +563,9 @@ def test_d32_consumers_add_no_run_identity_refusals():
             'CaptureMetadataOwner._assert_unchanged': 0,
             'prefetch_capture': 3,  # manifest bytes, owned manifest binding, entry bytes
         },
-        'prismaquant/joint_aura.py': {
+        'prismaquant/joint_aura_rows.py': {
             'paired_assignment_difference': 0,
             '_validated_assignment': 1,  # operator coordinate against the row's own unit
-        },
-        'prismaquant/joint_aura_rows.py': {
             'require_probe_alignment': 1,  # same mathematical probe coordinates
         },
     }

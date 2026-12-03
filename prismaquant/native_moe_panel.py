@@ -1511,7 +1511,7 @@ def freeze_moe_panel(inputs, preflight, cost_rows, *, cost_sha256,
     RuntimeBinding is the existing cost/runtime join. No local or simultaneous
     group cost is computed by this boundary, and no leaf timing is summed.
     """
-    from .joint_aura import _validated_assignment
+    from .joint_aura_rows import _validated_assignment
     _sha(cost_sha256, "cost payload")
     if inputs.get("schema") != INPUT_SCHEMA:
         raise ValueError("native MoE input schema unsupported")

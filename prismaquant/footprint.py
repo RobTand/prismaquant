@@ -74,7 +74,7 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 from . import format_registry as fr
-from .allocator_solver import _shape_from_stats
+from .allocator_contracts import _shape_from_stats
 from .digests import DIRECT_UTF8_LAX, bytes_sha256hex
 from .name_projection import (
     MAPPED,

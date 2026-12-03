@@ -571,7 +571,7 @@ def test_super_item_stats_do_not_impersonate_one_member_shape():
     lie about its shape: without per-member features it falls back to the
     rank-1 (n_params,) view, and exact bytes stay available per format via
     ``_memory_bytes_by_format`` / the candidate."""
-    from prismaquant.allocator_solver import _shape_from_stats
+    from prismaquant.allocator_contracts import _shape_from_stats
 
     stats, cands, expert_names, _ = _mk_moe_fixture()
     costs = {n: {} for n in stats}

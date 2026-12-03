@@ -16,6 +16,7 @@ from math import inf, isfinite
 from numbers import Integral, Real
 from typing import TYPE_CHECKING
 
+from .allocator_contracts import _shape_from_stats
 from . import allocator_core_rs
 from . import format_registry as fr
 
@@ -24,7 +25,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     # Import-time-free: the solver must not depend on the serving-profile
     # loader at runtime (the lane is attached by candidate construction and
     # never read by the DP), but the annotation should still name the type.
-    from .serving_profiles import ResolvedServingLane
+    from .serving_profile_data import ResolvedServingLane
 
 
 class PackedExpertRoleUnknown(RuntimeError):
@@ -720,18 +721,6 @@ class DualInterval:
     @property
     def is_empty(self) -> bool:
         return self.lambda_lo > self.lambda_hi
-
-
-def _shape_from_stats(entry: dict) -> tuple[int, ...]:
-    out_features = int(entry.get("out_features", 0) or 0)
-    in_features = int(entry.get("in_features", 0) or 0)
-    num_experts = int(entry.get("num_experts", 0) or 0)
-    if num_experts > 0 and out_features > 0 and in_features > 0:
-        return (num_experts, out_features, in_features)
-    if out_features > 0 and in_features > 0:
-        return (out_features, in_features)
-    n_params = int(entry.get("n_params", 0) or 0)
-    return (n_params,)
 
 
 def predicted_dloss(h_trace: float, weight_mse: float,

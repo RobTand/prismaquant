@@ -833,7 +833,7 @@ def tessera_resolved_serving_lane(
     release publishes a fused mid-M table for these bytes: absence, priced as
     absence.
     """
-    from .serving_profiles import ResolvedServingLane, serving_runtime_version
+    from .serving_profile_data import ResolvedServingLane, serving_runtime_version
 
     if parse_tessera_format_name(name) is None:
         return None

@@ -16,7 +16,7 @@ import torch
 
 from prismaquant.cost_stage_checkpoint import atomic_write_bytes
 from prismaquant.digests import bytes_sha256hex
-from prismaquant.joint_aura import signed_probe_quadratic_summary
+from prismaquant.joint_aura_rows import signed_probe_quadratic_summary
 from prismaquant.residency_map import bind_residency_manifest, residency_report
 from prismaquant.staged_tier_policy import activate_staged_tier_policy
 from prismaquant.staged_whole_file import read_staged_whole_file

@@ -5,6 +5,7 @@ import dataclasses
 import pytest
 
 import prismaquant.format_registry as fr
+from prismaquant import serving_profile_data
 import prismaquant.serving_profiles as serving_profiles_module
 from prismaquant.serving_profiles import (
     ExportLaneSpec,
@@ -56,7 +57,7 @@ def test_serving_runtime_version_backs_nothing(monkeypatch):
     test pins that it stays the FAIL-CLOSED one: "" matches no lane spec's
     ``fused_mid_m_rungs_by_runtime_version`` key, so no rung is claimed backed.
     """
-    monkeypatch.setattr(serving_profiles_module, "_RUNTIME_VERSION", None)
+    monkeypatch.setattr(serving_profile_data, "_RUNTIME_VERSION", None)
 
     assert serving_profiles_module.serving_runtime_version() == ""
 

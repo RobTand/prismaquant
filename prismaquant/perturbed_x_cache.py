@@ -37,7 +37,8 @@ from prismaquant.memory_management import (
     model_device as _model_device,
     register_budget_evictor,
 )
-from prismaquant.nvfp4_activation_contract import (
+from .nvfp4_activation_contract import (
+    _served_nvfp4_act_qdq_enabled,
     require_matching_input_global_scale,
 )
 from .io_buffers import MemoryViewReader
@@ -107,23 +108,6 @@ def _maybe_clip_activations(
         return x
     return x.clamp(-float(max_abs), float(max_abs))
 
-
-
-def _served_nvfp4_act_qdq_enabled() -> bool:
-    """Opt-in serve-faithful NVFP4 activation emulation (default OFF).
-
-    When on, activation quantization in the emulation hooks for a spec whose
-    served contract is static-scale (``FormatSpec.static_activation_contract``,
-    i.e. stock NVFP4) models the SERVED two-level semantics (static
-    input_global_scale + FP8 snap of the per-16-group block scale, via the
-    contract's own oracle) instead of the dynamic exact-fp32-scale RTN.
-    Closes the M18-residual/C1 measurement gap the 2026-07-02 audit flagged;
-    default-off pending a served correlation study (the dynamic path is the
-    long-standing screen baseline).  A spec whose contract says
-    ``measured_as_served`` (a Tessera W4A4 rung) does not consult this lever:
-    the served oracle is its only measurement."""
-    return os.environ.get(
-        "PRISMAQUANT_NVFP4_ACT_EMULATE_SERVED_SCALES", "0") == "1"
 
 
 def _activation_qdq(

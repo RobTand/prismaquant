@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from prismaquant.joint_aura import paired_squared_probe_summary
+from prismaquant.joint_aura_rows import paired_squared_probe_summary
 
 
 def test_pair_retains_covariance_that_independent_standard_errors_lose():
