@@ -115,7 +115,7 @@ class TesseraEngineError(RuntimeError):
     """A configured ``pq-tessera-allocator-rs`` failed, or answered what Python cannot prove."""
 
 
-def _require(condition: bool, reason: str) -> None:
+def _prove(condition: bool, reason: str) -> None:
     if not condition:
         raise TesseraEngineError(f"engine answer rejected: {reason}")
 
@@ -210,14 +210,14 @@ def _rust_chosen(
     except (TypeError, KeyError, ValueError, TesseraFormatError) as error:
         raise TesseraEngineError(f"{op} reply is malformed: {error!r}") from error
     chosen = [records[i] for i in indices] if ordered else []
-    _require(bool(chosen) and len(exact) == len(chosen) - 1, f"{op} indices or marginal count")
+    _prove(bool(chosen) and len(exact) == len(chosen) - 1, f"{op} indices or marginal count")
     for (cheaper, dearer), (objective, mean) in zip(zip(chosen, chosen[1:]), exact):
         delta = dearer.memory_bytes - cheaper.memory_bytes
-        _require(delta > 0 and _is_marginal(
+        _prove(delta > 0 and _is_marginal(
             objective, cheaper.predicted_dloss_objective, dearer.predicted_dloss_objective, delta
         ) and _is_marginal(mean, cheaper.predicted_dloss_mean, dearer.predicted_dloss_mean, delta),
             f"{op} marginal differs from its losses")
-    _require(verify(chosen, exact), f"{op} indices are not the {op}")
+    _prove(verify(chosen, exact), f"{op} indices are not the {op}")
     return indices, exact
 
 
@@ -1801,7 +1801,7 @@ def _check_refinement(
     """
 
     rows = [*selected, *pending]
-    _require(len({tuple(row[:3]) for row in rows}) == len(rows), "duplicate bracket")
+    _prove(len({tuple(row[:3]) for row in rows}) == len(rows), "duplicate bracket")
     expected = set()
     for index, bracket in enumerate(brackets):
         bounds = (bracket.q_lo, *bracket.interior, bracket.q_hi)
@@ -1811,13 +1811,13 @@ def _check_refinement(
             middle = (lo + hi) // 2
             expected |= {(index, a, b, depth + 1) for a, b in ((lo, middle), (middle, hi))
                          if b - a >= minimum_q256_gap}
-    _require({tuple(row) for row in rows} == expected, "brackets are incomplete or invented")
-    _require(len(selected) <= max_new_points and (len(selected) == max_new_points or not pending),
+    _prove({tuple(row) for row in rows} == expected, "brackets are incomplete or invented")
+    _prove(len(selected) <= max_new_points and (len(selected) == max_new_points or not pending),
              "selection count")
     chosen, rest = (
         [_priority(brackets[i], alpha, lo, hi) for i, lo, hi, _ in group] for group in (selected, pending)
     )
-    _require(
+    _prove(
         all(a < b for a, b in zip(chosen, chosen[1:])) and all(a < b for a, b in zip(rest, rest[1:]))
         and (not chosen or not rest or chosen[-1] < rest[0]),
         "bracket priority order",
@@ -1884,11 +1884,11 @@ def _refine_rust(
         )
     except (TypeError, KeyError) as error:
         raise TesseraEngineError(f"refine reply is malformed: {error!r}") from error
-    _require(well_formed, "refine rows")
+    _prove(well_formed, "refine rows")
     _check_refinement(brackets, alpha, max_new_points, minimum_q256_gap, selected, pending)
     observed = set(observed_sorted)
     proposed = [(lo + hi) // 2 for _, lo, hi, _ in selected]
-    _require(len({*proposed, *observed}) == len(proposed) + len(observed), "proposed rate reused")
+    _prove(len({*proposed, *observed}) == len(proposed) + len(observed), "proposed rate reused")
     ranked = [
         {
             **brackets[index].common,
