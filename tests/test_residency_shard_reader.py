@@ -515,3 +515,42 @@ def test_descriptor_header_rejects_invalid_storage_before_payload(tmp_path, offs
     path.write_bytes(len(header).to_bytes(8, 'little') + header + b'ab')
     with path.open('rb') as stream, pytest.raises(ValueError, match='safetensors'):
         residency_shard_reader.DescriptorShardReader(stream.fileno(), 'pt')
+
+
+def test_timed_staged_head_read_excludes_device_transfer(tmp_path, shard, monkeypatch):
+    from prismaquant.io_spans import ExposedWaitLedger
+
+    path, _ = shard
+    root = _stage_root(tmp_path)
+    _bind(monkeypatch, _write_map(tmp_path, root, path, path.stat().st_size, _stage_whole(root, path)))
+    with safe_open(str(path), framework="pt") as reader:
+        expected = reader.get_tensor("f32")
+    model = torch.nn.Linear(32, 8, bias=False, device="meta")
+    now = 10.0
+    ledger = ExposedWaitLedger(clock=lambda: now)
+    read, transfer = residency_shard_reader._read_span, torch.Tensor.to
+    start, end = _header(path)["f32"]
+
+    def read_span(fd, length, offset, shape):
+        nonlocal now
+        if (offset, length) == (start, end - start):
+            now += 2
+        return read(fd, length, offset, shape)
+
+    def to(tensor, *args, **kwargs):
+        nonlocal now
+        if args and args[0] == "cpu":
+            now += 5
+        return transfer(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(residency_shard_reader, "_read_span", read_span)
+    monkeypatch.setattr(torch.Tensor, "to", to)
+    monkeypatch.setattr(layer_streaming, "_safe_open_kwargs",
+                        lambda _: {"framework": "pt", "device": "cpu"})
+    assert layer_streaming._materialize(
+        model, ["weight"], {"weight": str(path)}, {"weight": "f32"},
+        torch.device("cpu"), torch.float32,
+        observe_source_read=lambda: ledger.measure("source-read")) == 1
+    assert torch.equal(model.weight, expected)
+    assert now == 17.0
+    assert sum(r["end_unix"] - r["start_unix"] for r in ledger.snapshot()["intervals"]) == 2
