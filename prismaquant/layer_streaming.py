@@ -30,10 +30,11 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from .autoscale import declared_expert_dtype_covers, declared_fp4_expert_dtype
 from .io_spans import mem_available_bytes
 from .mxfp4_widen import E2M1_VALUES
 from .source_read_plan import (
+    declared_expert_dtype_covers,
+    declared_fp4_expert_dtype,
     live_weight_map,
     resident_head_prefixes,
     safetensors_prefix_length,
@@ -308,7 +309,7 @@ def streaming_source_plan(model_path: str, *, layers_prefix: str,
     else:
         profile = detect_profile(model_path)
     if root is None and _live_tree_head_extras(profile):
-        from .streaming_model import build_streaming_skeleton, load_streaming_auto_config
+        from .streaming_skeleton import build_streaming_skeleton, load_streaming_auto_config
         config = load_streaming_auto_config(model_path, model_path, local_files_only=True)
         root = build_streaming_skeleton(config,
             multimodal=construction_multimodal(profile, False))

@@ -6,7 +6,11 @@ import os
 import re
 from pathlib import Path
 from . import io_spans
-from prismaquant.source_read_plan import read_safetensors_header
+from .exact_activation_contract import normalize_verified_activation_load
+from .source_read_plan import (
+    _EXPERT_TENSOR_RE as _EXPERT_TENSOR_RE, _PACKED_BYTE_DTYPES,
+    declared_expert_dtype_covers, declared_fp4_expert_dtype, read_safetensors_header,
+)
 from .digests import DIRECT_ASCII_LAX
 
 
@@ -174,7 +178,6 @@ def streamed_calibration_resources(model_path, *, unit_shapes, counts,
             (nsamples, seqlen, max_act_rows, cache_slots, prefetch_workers)) or
             cache_slots < 2 or not math.isfinite(headroom_gb) or headroom_gb < 0):
         raise ValueError('invalid streamed calibration resource dimensions')
-    from .perturbed_x_cache import normalize_verified_activation_load
     capture_load_policy = normalize_verified_activation_load(capture_load_policy)
     if capture_load_policy is not None and capture_policy != 'shared-inputs-bounded-v1':
         raise ValueError('verified capture load admission requires bounded capture phases')
@@ -203,7 +206,7 @@ def streamed_calibration_resources(model_path, *, unit_shapes, counts,
     import torch
     from transformers import AutoConfig
     from transformers.core_model_loading import build_glob_alternation
-    from .streaming_model import _resolve_declared_model_cls
+    from .streaming_skeleton import _resolve_declared_model_cls
     declared_config = AutoConfig.from_pretrained(str(model_path), trust_remote_code=True)
     declared_class = _resolve_declared_model_cls(declared_config, None)
     get_dtype_plan = getattr(declared_class, '_get_dtype_plan', None)
@@ -510,7 +513,6 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
     validate_process_baseline_bytes(process_baseline_bytes)
     validate_process_baseline_policy(process_baseline_policy)
     import math
-    from .perturbed_x_cache import normalize_verified_activation_load
     capture_load_policy = normalize_verified_activation_load(capture_load_policy)
     if not unit_shapes or type(anchor_batch_size) is not int or anchor_batch_size < 1:
         raise ValueError('selected anchors require nonempty units and a positive batch size')
@@ -904,88 +906,6 @@ def _act_width(cfg: dict) -> int:
             except (TypeError, ValueError):
                 pass
     return max(w for w in widths if w > 0) if any(w > 0 for w in widths) else hidden
-
-
-# Per-expert routed-expert tensor qnames (`...experts.<id>....`). Matches
-# both live (`model.layers.N.mlp.experts.7.gate_proj.weight`) and DSv4
-# checkpoint (`layers.N.ffn.experts.7.w1.weight`) naming.
-_EXPERT_TENSOR_RE = re.compile(r"\.experts\.\d+\.")
-
-
-def declared_expert_dtype_covers(name: str) -> bool:
-    """Whether the checkpoint's `expert_dtype` declaration covers `name`.
-
-    **ROUTED experts only — verified against the real checkpoint.** The
-    declaration reads like a statement about all of a layer's experts, and
-    this predicate used to widen to `mlp.shared_experts.*` on that
-    reasoning. The real `deepseek-ai/DeepSeek-V4-Flash` headers say
-    otherwise (safetensors metadata, four shards spanning the model):
-
-        layers.N.ffn.experts.{i}.w{1,2,3}.weight   I8        <- nibble-packed
-        layers.N.ffn.experts.{i}.w{1,2,3}.scale    F8_E8M0
-        layers.N.ffn.shared_experts.w{1,2,3}.weight  F8_E4M3 <- block-FP8
-        layers.N.ffn.shared_experts.w{1,2,3}.scale   F8_E8M0
-
-    i.e. the shared expert is ordinary block-FP8, 2304/2304 routed-expert
-    weights are I8 and 9/9 shared-expert weights are F8_E4M3. The authors'
-    own converter agrees and is the tie-breaker: `inference/convert.py`
-    gates the fp4 path on ``"experts" in name and dtype == torch.int8``, so
-    an F8_E4M3 shared expert never enters it.
-
-    Widening to shared experts would therefore send a block-FP8 tensor into
-    the MXFP4 decode, where `_check_mxfp4_packed_grid` refuses a non-int8
-    weight — a hard DSv4 load failure. Keep this routed-only.
-
-    Nothing here inspects a tensor's shape or dtype: the trigger stays the
-    config declaration (`declared_fp4_expert_dtype`) and the packed layout
-    stays a hard assertion after the fact
-    (`layer_streaming._check_mxfp4_packed_grid`). Non-expert tensors
-    (attention projections, the router gate, norms) and the shared expert
-    keep the block-FP8 dequant path and its `_check_fp8_scale_grid`
-    assertion.
-    """
-    return bool(_EXPERT_TENSOR_RE.search(name))
-
-
-# safetensors dtype names for a 1-byte integer plane — what a nibble-packed
-# MXFP4 expert weight ships as. Both spellings must be priced the same way
-# the decode treats them: `layer_streaming._check_mxfp4_packed_grid` accepts
-# int8 *and* uint8 nibble-packs, so sizing only "I8" would leave a U8
-# checkpoint undercounted 4x.
-_PACKED_BYTE_DTYPES = frozenset({"I8", "U8"})
-
-
-def declared_fp4_expert_dtype(model_path: str, *,
-                              config: dict | None = None) -> bool:
-    """True when the checkpoint config *explicitly* declares packed-FP4
-    routed experts (DSv4-Flash: top-level `expert_dtype: "fp4"` alongside a
-    block-FP8 `quantization_config`; the MXFP4 scale siblings are E8M0).
-
-    This declaration — never a tensor-shape heuristic — is what gates the
-    streaming loader's MXFP4 decode (`layer_streaming` step 3b) and what
-    the resident-size estimators key on: a nibble-packed I8 expert byte
-    dequants to 2 logical elements of the execution dtype.
-
-    ``config`` is the checkpoint's parsed `config.json` when the caller
-    already read it, for example off the stage under the Stage B
-    preparation's strict reads (PQ #1219); the file is then not opened."""
-    try:
-        if config is not None:
-            cfg = config
-        else:
-            with open(os.path.join(model_path, "config.json")) as f:
-                cfg = json.load(f)
-        if not isinstance(cfg, dict):
-            return False
-        tc = cfg.get("text_config")
-        tc = tc if isinstance(tc, dict) else {}
-        val = cfg.get("expert_dtype") or tc.get("expert_dtype") or ""
-    except Exception:
-        # Absent, unreadable, or unexpectedly-shaped config: not declared.
-        # Sizing wrongly here silently mis-budgets the streaming cache, so
-        # every failure mode resolves to "verbatim" rather than to a guess.
-        return False
-    return str(val).lower() in {"fp4", "mxfp4", "mx_fp4"}
 
 
 def _safetensors_source_float_bytes(dtype_name: str) -> int | None:

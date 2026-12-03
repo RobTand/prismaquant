@@ -7,6 +7,24 @@ import re
 _FNAME_SUB = re.compile(r"[^A-Za-z0-9_-]")
 
 
+VERIFIED_ACTIVATION_LOAD_SCHEMA = 'prismaquant.verified_activation_load.v1'
+
+
+def normalize_verified_activation_load(config):
+    if config is None:
+        return None
+    if (not isinstance(config, dict) or set(config) !=
+            {'schema', 'max_buffer_bytes', 'max_scratch_bytes'} or
+            config.get('schema') != VERIFIED_ACTIVATION_LOAD_SCHEMA):
+        raise ValueError('verified activation load requires a complete closed v1 policy')
+    for key in ('max_buffer_bytes', 'max_scratch_bytes'):
+        if type(config[key]) is not int or config[key] <= 0:
+            raise ValueError(f'verified activation load requires positive {key}')
+    if config['max_scratch_bytes'] < 1024**2:
+        raise ValueError('verified activation load requires at least 1 MiB metadata scratch')
+    return dict(config)
+
+
 def activation_cache_filename(name: str) -> str:
     return _FNAME_SUB.sub("__", name) + ".pt"
 

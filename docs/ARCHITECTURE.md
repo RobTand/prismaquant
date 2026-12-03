@@ -1476,6 +1476,10 @@ source, logs, terminal outcome and CAS receipt are verified against parent
 committed with the resident owner. These checks establish accounting and
 refusal order, with no served or peak-memory claim.
 
+`streaming_skeleton.load_streaming_auto_config` reads the model config.
+`streaming_skeleton.build_streaming_skeleton` constructs the model on the meta device.
+Autoscale and the activation cache share the load policy in `exact_activation_contract`.
+
 As of: 2026-10-17, architecture audit continuation, resident source ownership.
 `load_resident_source_model` delivers resident text heads and body through
 the existing meta skeleton, source decoder, layer cache, prefetch and
@@ -9400,16 +9404,11 @@ declared input is then read through a lifetime-pinned lease window
   (`--replay-mode spill`, PQ #1138) read it off the stage and detect the
   model profile from those bytes (`detect_profile(config=)`, PQ #1139)
   instead of opening the pool copy;
-- for a source checkpoint with FP8 weights, the FP8 scale map the source
-  plan builds (`_build_fp8_scale_inv_map`, PQ #1219): its dequant block size
-  and MXFP4 declarations (`_declared_weight_block_size`,
-  `autoscale.declared_fp4_expert_dtype`, `_check_declared_mxfp4_scale_fmt`)
-  come from that same staged config (`config=`), and a profile's
-  `fp8_scale_pairs` (DeepSeek-V4's `.scale` pairing) scans the staged index
-  (`raw_weight_map=`) instead of opening its own. DeepSeek-V4 itself does not
-  reach the map through the source plan: its head extras come from the live
-  module tree, so the plan refuses it first. Nor does a Qwen3.5-MoE source
-  reach its profile's own index read (`source_tensor_name`).
+- For FP8 weights, `_build_fp8_scale_inv_map` passes the staged config to
+  `_declared_weight_block_size`, `source_read_plan.declared_fp4_expert_dtype`
+  and `_check_declared_mxfp4_scale_fmt`. DeepSeek-V4's `fp8_scale_pairs` reads
+  the supplied index. For live head tensors, `streaming_source_plan` uses
+  the supplied model or builds a meta skeleton.
 
 The bytes must hash to the map entry's digest and to the caller's own pinned
 digest. A read the stage does not hold refuses. It is never read from the pool.

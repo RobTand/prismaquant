@@ -48,6 +48,38 @@ Span = tuple[str, int, int]
 _LAYER_NAME = re.compile(r"^((?:[^.]+\.)*?layers\.)[0-9]+(?:\.|$)")
 
 
+# DSv4 stores routed experts as packed bytes and shared experts as block FP8.
+_EXPERT_TENSOR_RE = re.compile(r"\.experts\.\d+\.")
+_PACKED_BYTE_DTYPES = frozenset({"I8", "U8"})
+
+
+def declared_expert_dtype_covers(name: str) -> bool:
+    """Return whether the checkpoint declaration covers this routed expert."""
+    return bool(_EXPERT_TENSOR_RE.search(name))
+
+
+def declared_fp4_expert_dtype(model_path: str, *,
+                              config: dict | None = None) -> bool:
+    """Check the routed expert format in the supplied config or the checkpoint."""
+    try:
+        if config is not None:
+            cfg = config
+        else:
+            with open(os.path.join(model_path, "config.json")) as f:
+                cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            return False
+        tc = cfg.get("text_config")
+        tc = tc if isinstance(tc, dict) else {}
+        val = cfg.get("expert_dtype") or tc.get("expert_dtype") or ""
+    except Exception:
+        # Absent, unreadable, or unexpectedly-shaped config: not declared.
+        # Sizing wrongly here silently mis-budgets the streaming cache, so
+        # every failure mode resolves to "verbatim" rather than to a guess.
+        return False
+    return str(val).lower() in {"fp4", "mxfp4", "mx_fp4"}
+
+
 def resident_head_prefixes(base_prefix: str,
                            extra: Iterable[str] = ()) -> list[str]:
     """The live-name prefixes of the always-resident head.

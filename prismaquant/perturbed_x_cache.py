@@ -547,24 +547,6 @@ def release_activation_cache_file_pages(path, *, expected_stat, durable=True):
         os.close(descriptor)
 
 
-VERIFIED_ACTIVATION_LOAD_SCHEMA = 'prismaquant.verified_activation_load.v1'
-
-
-def normalize_verified_activation_load(config):
-    if config is None:
-        return None
-    if (not isinstance(config, dict) or set(config) !=
-            {'schema', 'max_buffer_bytes', 'max_scratch_bytes'} or
-            config.get('schema') != VERIFIED_ACTIVATION_LOAD_SCHEMA):
-        raise ValueError('verified activation load requires a complete closed v1 policy')
-    for key in ('max_buffer_bytes', 'max_scratch_bytes'):
-        if type(config[key]) is not int or config[key] <= 0:
-            raise ValueError(f'verified activation load requires positive {key}')
-    if config['max_scratch_bytes'] < 1024**2:
-        raise ValueError('verified activation load requires at least 1 MiB metadata scratch')
-    return dict(config)
-
-
 def bounded_cpu_float32_isfinite(tensor, *, max_scratch_bytes):
     """Validate a resident canonical tensor with two scalar reduction outputs.
 
@@ -871,6 +853,7 @@ def load_verified_activation_cache_entry(path, *, expected_sha256, policy,
 
 from .exact_activation_contract import (
     EXACT_ACTIVATION_SCHEMA, ExactActivationReference, activation_cache_filename,
+    VERIFIED_ACTIVATION_LOAD_SCHEMA, normalize_verified_activation_load,
 )
 
 # The block hashlib.file_digest read these entries in before the digest was
