@@ -28155,7 +28155,9 @@ open list.
 
 ### 5.1 The menu
 
-`format_registry.py`. For non-CB formats, `FormatSpec` byte accounting is
+`stock_formats.py` defines the stock formats and their aliases. Source footprint
+lookup and serving shape checks use it directly. `format_registry.py` exports
+the same definitions and resolves lane formats through their plugins. For non-CB formats, `FormatSpec` byte accounting is
 shape-exact rather than a nominal scalar:
 `scale_count_for_shape` handles `scale_block_shape`, per-channel `group_size==0`,
 and 3-D packed-expert stacks; `memory_bytes_for_shape` / `effective_bits_for_shape`

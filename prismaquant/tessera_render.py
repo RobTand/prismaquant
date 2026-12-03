@@ -739,10 +739,10 @@ def synthesize_tessera_spec(
     # Carried in the fields the registry already uses for exactly this --
     # ``act_bits``/``act_dtype_name``/``act_group_size``/``min_capability_sm``,
     # read through the single predicate ``FormatSpec.act_quant_changes_input``
-    # (``format_registry.py:101``) -- rather than in a new field, so the
+    # in ``stock_formats`` -- rather than in a new field, so the
     # allocator's bit-exact cost short-circuit, the KL validator's activation
     # assignment and the caches all see a Tessera rung's A side the way they
-    # see NVFP4's (``format_registry.py:738``) and FP8's (``:878``).
+    # see the NVFP4 and FP8_E4M3 stock rows.
     #
     # The activation side is the *serving* format's own, taken by reference
     # from its registry row: an A-side priced with a second implementation of

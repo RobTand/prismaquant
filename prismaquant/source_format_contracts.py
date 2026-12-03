@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from . import format_registry as fr
 from .source_dtype_payload import plain_source_dtype_tensor_payload_breakdown
+from .stock_formats import FormatSpec, get_stock_format
 
 
 ROUTE_DELEGATED_NATIVE = "delegated_native"
@@ -275,7 +275,7 @@ def source_footprint_owner_for_kind(
     )
 
 
-def source_format_for_kind(source_kind: str) -> fr.FormatSpec | None:
+def source_format_for_kind(source_kind: str) -> FormatSpec | None:
     """Resolve a census source kind to its registered footprint owner.
 
     ``SOURCE_FORMAT_BY_KIND`` is derived from
@@ -287,7 +287,7 @@ def source_format_for_kind(source_kind: str) -> fr.FormatSpec | None:
     owner = source_footprint_owner_for_kind(source_kind)
     if owner is None or owner.format_name is None:
         return None
-    return fr.get_format(owner.format_name)
+    return get_stock_format(owner.format_name)
 
 # Passthrough formats whose Δloss is EXACT BY CONSTRUCTION, so the allocator
 # synthesizes their candidate instead of requiring a cost-table column.
