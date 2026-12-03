@@ -18141,6 +18141,20 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_anchored_cost_rs_lib",
+    srcs = [
+        "test_anchored_cost_rs.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/anchored_cost_rs",
+        "//:prismaquant/anchored_shape",
+        "//:prismaquant/digests",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_routed_replay_owner_lib",
     srcs = [
         "test_routed_replay_owner.py",
@@ -20296,6 +20310,8 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/anchored_cost",
+        "//:prismaquant/anchored_cost_rs",
+        "//:prismaquant/anchored_shape",
         "//:prismaquant/cost_stage_checkpoint",
         "@pq_pip//pytest",
     ],
@@ -20633,6 +20649,7 @@ pq_py_test(
         "//:prismaquant/adaptive_anchored_shape.py",
         "//:prismaquant/allocator.py",
         "//:prismaquant/anchored_cost.py",
+        "//:prismaquant/anchored_cost_rs.py",
         "//:prismaquant/anchored_shape.py",
         "//:prismaquant/artifact_collection.py",
         "//:prismaquant/artifact_collection_legacy.py",
@@ -29369,6 +29386,16 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_anchored_cost_rs",
+    path = "tests/test_anchored_cost_rs.py",
+    library = ":test_anchored_cost_rs_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_stage_a_head_skip_lib",
     srcs = [
@@ -29705,6 +29732,7 @@ pq_py_test(
         "//:prismaquant/adaptive_anchored_shape.py",
         "//:prismaquant/allocator.py",
         "//:prismaquant/anchored_cost.py",
+        "//:prismaquant/anchored_cost_rs.py",
         "//:prismaquant/anchored_shape.py",
         "//:prismaquant/artifact_collection.py",
         "//:prismaquant/artifact_collection_legacy.py",
@@ -34809,6 +34837,7 @@ pq_py_test(
         "//:prismaquant/adaptive_anchored_shape.py",
         "//:prismaquant/allocator.py",
         "//:prismaquant/anchored_cost.py",
+        "//:prismaquant/anchored_cost_rs.py",
         "//:prismaquant/anchored_shape.py",
         "//:prismaquant/artifact_collection.py",
         "//:prismaquant/artifact_collection_legacy.py",
@@ -42302,6 +42331,7 @@ pq_py_test(
         "//:prismaquant/adaptive_anchored_shape.py",
         "//:prismaquant/allocator.py",
         "//:prismaquant/anchored_cost.py",
+        "//:prismaquant/anchored_cost_rs.py",
         "//:prismaquant/anchored_shape.py",
         "//:prismaquant/artifact_collection.py",
         "//:prismaquant/artifact_collection_legacy.py",

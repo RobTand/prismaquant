@@ -8168,6 +8168,7 @@
     "//tests:test_tautology_lib",
     "//tests:test_tensor_digest_retention_2638_lib",
     "//tests:test_tessera_campaign_namespace_1986_lib",
+    "//tests:test_tessera_campaign_packed_lib",
     "//tests:test_tessera_footprint_extents_lib",
     "//tests:test_tessera_footprint_lib",
     "//tests:test_tessera_forest_bytes_lib",
