@@ -13,8 +13,10 @@ import os
 import pickle
 import stat as stat_module
 from contextlib import contextmanager
+from functools import partial as _partial
 from pathlib import Path
 
+from . import joint_catalog_schema as _catalog
 from .cost_stage_checkpoint import canonical_json_sha256, publish_new_bytes
 from .dev_mode import dev_mode_enabled, dev_warning, seal_check
 from .digests import (
@@ -24,8 +26,12 @@ from .digests import (
     indent2_json_file_bytes,
 )
 from .file_identity import file_stat_signature
+from .joint_catalog_schema import (
+    CATALOG_SCHEMAS, CATALOG_SCHEMA_V1, CATALOG_SCHEMA_V2, _require,
+    catalog_sources, catalog_view, extended_roster, hessian_references,
+    read_catalog_json as _json, require_catalog_match as _same,
+)
 from .stage_inputs import bound_stat_fence as _bound_stat_fence, read_bound as _read_bound
-from .schemas import Contract
 
 SCHEMA = "prismaquant.joint_catalog_extension.v2"
 #: v1 bound one whole completed receipt; v2 (PQ #993) binds the Stage A run
@@ -66,25 +72,8 @@ _VERIFIED_PAIR = {}
 _VERIFIED_ENCODER_PROOFS = {}
 _SELECTED_CATALOG = {}
 ADOPTION_SCHEMA = "prismaquant.joint_catalog_source_adoption.v1"
-#: The adopted candidate catalog (the overlay). v1 names one added ``format``
-#: and one ``cost``/``reseal_proof``. v2 (PQ #1432) names a sorted list of
-#: added ``formats`` and a list of ``sources`` (each a measured ``cost``, its
-#: ``anchor_journal`` and a ``reseal_proof`` or null); ``cell_sources`` maps
-#: each cell, by position, to its source, so a cell carried from a v1 catalog
-#: keeps its exact bytes. ``carried_from`` names the catalogs whose cells were
-#: carried. Both schemas stay readable.
-CATALOG_SCHEMA_V1 = "prismaquant.t4_adopted_catalog.v1"
-CATALOG_SCHEMA_V2 = "prismaquant.t4_adopted_catalog.v2"
-CATALOG_SCHEMAS = (CATALOG_SCHEMA_V1, CATALOG_SCHEMA_V2)
 #: The one added format of every catalog before PQ #1432 (the R13 A4 build).
 R13_ADDED_FORMAT = "TESSERA_E2M1_K2_R896"
-
-
-_require = Contract(ValueError, "joint catalog extension: ").require
-
-
-def _same(a, b, message):
-    _require(a == b, message + " differs")
 
 
 #: Files whose stat fence drifted but whose content re-hashed to the recorded
@@ -176,15 +165,13 @@ def _fence_hashes(jobs):
     is charged no held bytes and the stream reads as far ahead as the
     engine's workers allow.
     """
-    from functools import partial
-
     from .io_engine import FixedBudget, ReadEntry, read_stream
     if not jobs:
         yield iter(())
         return
     entries = [ReadEntry(key=index, path=None, size=int(size), limit=int(size), held_bytes=0,
                          expected_sha256=None, decoder=None, group=index,
-                         reader=partial(_captured, job, *args, **kwargs))
+                         reader=_partial(_captured, job, *args, **kwargs))
                for index, (size, job, args, kwargs) in enumerate(jobs)]
 
     def results(stream):
@@ -271,55 +258,12 @@ def _seal(expected, actual, message, *, same=None):
                           "joint catalog extension: " + message + (" differs" if same is None else "")))
 
 
-def _json(bound, label):
-    return json.loads(_read_bound(bound, label))
+def _read_catalog_wire_contract():
+    from .tessera_legal_domain import packaged_contract_payload
+    return packaged_contract_payload()
 
 
-def added_format_recipe(fmt, *, contract=None):
-    """The wire recipe an added ``TESSERA_<FAMILY>_R<q256>`` candidate must carry.
-
-    Derived from the pinned Tessera contract (principle 14), never restated
-    here: the family's ``formats[]`` row in the packaged
-    ``runtime_contract.json`` (read through
-    ``tessera_legal_domain.packaged_contract_payload``, the one reader of that
-    table) publishes an ``attested_wire`` entry per attested rung. Every entry
-    must agree on every field but ``q256``; that shared template, the row's
-    ``grid`` and the requested ``q256`` are the recipe. A ``q256`` outside the
-    row's ``reader_rate_range_q256``, or off its ``reader_rate_step_q256``
-    from the range's low end, refuses. ``contract`` is the parsed payload, for
-    a caller that has already read it.
-    """
-    family, sep, rate = str(fmt).rpartition("_R")
-    _require(bool(sep and family and rate.isdigit()), f"added format {fmt!r} is not spelled FAMILY_R<q256>")
-    q256 = int(rate)
-    if contract is None:
-        from .tessera_legal_domain import packaged_contract_payload
-        contract = packaged_contract_payload()
-    rows = [row for row in contract.get("formats") or () if isinstance(row, dict) and row.get("family") == family]
-    _require(len(rows) == 1, f"the pinned Tessera contract publishes {len(rows)} format rows for {family}")
-    row = rows[0]
-    _require(row.get("kind") == "tessera_wire", f"{family} is not a Tessera wire family")
-    pattern = row.get("name_pattern")
-    if pattern is not None:
-        _same(pattern.format(k=q256), fmt, f"{fmt}: the contract's name pattern")
-    span = row.get("reader_rate_range_q256")
-    step = row.get("reader_rate_step_q256")
-    _require(isinstance(span, list) and len(span) == 2 and all(type(v) is int for v in span),
-             f"{family} publishes no reader_rate_range_q256")
-    _require(type(step) is int and step > 0, f"{family} publishes no reader_rate_step_q256")
-    low, high = span
-    _require(low <= q256 <= high, f"{fmt}: q256 {q256} is outside the reader range [{low}, {high}]")
-    _require((q256 - low) % step == 0, f"{fmt}: q256 {q256} is off the reader step {step} from {low}")
-    entries = row.get("attested_wire")
-    _require(isinstance(entries, list) and entries and all(isinstance(e, dict) for e in entries),
-             f"{family} publishes no attested_wire entries")
-    templates = [{key: value for key, value in entry.items() if key != "q256"} for entry in entries]
-    _require(all(template == templates[0] for template in templates),
-             f"{family}: attested_wire entries disagree on a field other than q256")
-    grid = row.get("grid")
-    _require(isinstance(grid, str) and templates[0].get("grid", grid) == grid,
-             f"{family}: attested_wire grid differs from the format row")
-    return {**templates[0], "grid": grid, "q256": q256}
+added_format_recipe = _partial(_catalog.added_format_recipe, _read_catalog_wire_contract)
 
 
 def added_format_recipes(contract=None):
@@ -329,8 +273,7 @@ def added_format_recipes(contract=None):
     is read once and each format's recipe derived once.
     """
     if contract is None:
-        from .tessera_legal_domain import packaged_contract_payload
-        contract = packaged_contract_payload()
+        contract = _read_catalog_wire_contract()
     memo = {}
 
     def recipe(fmt):
@@ -338,58 +281,6 @@ def added_format_recipes(contract=None):
             memo[fmt] = added_format_recipe(fmt, contract=contract)
         return memo[fmt]
     return recipe
-
-
-def catalog_sources(catalog):
-    """The measured sources a v1 or v2 catalog names, tolerant of partial documents.
-
-    A v1 catalog's one ``cost`` and ``reseal_proof`` form its one source.
-    """
-    if catalog.get("schema") == CATALOG_SCHEMA_V2:
-        return list(catalog.get("sources") or ())
-    return [{"cost": catalog.get("cost"), "anchor_journal": catalog.get("anchor_journal"),
-             "reseal_proof": catalog.get("reseal_proof")}]
-
-
-def catalog_view(catalog):
-    """Check a v1 or v2 catalog's structure and return what intake reads.
-
-    Returns ``{"formats", "sources", "cell_sources", "carried_from"}``:
-    the sorted added formats, the measured sources, each cell's source index
-    (by position) and the catalogs whose cells were carried. The cells
-    declare the coverage: every cell names its own ``format``, and the
-    declared formats are exactly the formats the cells name. No file is read.
-    """
-    _require(isinstance(catalog, dict), "candidate catalog is not a mapping")
-    schema = catalog.get("schema")
-    _require(schema in CATALOG_SCHEMAS, f"candidate overlay schema {schema!r} is not a known catalog schema")
-    cells = catalog.get("cells")
-    _require(isinstance(cells, list) and cells, "overlay cells are missing")
-    if schema == CATALOG_SCHEMA_V1:
-        _require(isinstance(catalog.get("format"), str), "v1 catalog names no added format")
-        formats = (catalog["format"],)
-        cell_sources = [0] * len(cells)
-    else:
-        formats = catalog.get("formats")
-        _require(isinstance(formats, list) and formats and all(isinstance(f, str) for f in formats)
-                 and formats == sorted(set(formats)), "v2 catalog formats must be a sorted unique list")
-        formats = tuple(formats)
-        cell_sources = catalog.get("cell_sources")
-        _require(isinstance(cell_sources, list) and len(cell_sources) == len(cells),
-                 "v2 catalog cell_sources must name one source per cell")
-    sources = catalog_sources(catalog)
-    _require(bool(sources) and all(isinstance(source, dict) and isinstance(source.get("cost"), dict)
-                                   for source in sources), "catalog names no measured cost source")
-    _require(all(type(index) is int and 0 <= index < len(sources) for index in cell_sources),
-             "catalog cell names no declared source")
-    for cell in cells:
-        _require(isinstance(cell, dict) and cell.get("format") in formats,
-                 "catalog cell format is not a declared added format")
-    _same(sorted({cell["format"] for cell in cells}), list(formats), "catalog declared formats")
-    carried = catalog.get("carried_from", [])
-    _require(isinstance(carried, list) and all(isinstance(b, dict) and set(b) == {"path", "sha256"}
-                                               for b in carried), "catalog carried_from must be bindings")
-    return {"formats": formats, "sources": sources, "cell_sources": cell_sources, "carried_from": carried}
 
 
 def catalog_control_bindings(catalog):
@@ -598,26 +489,6 @@ def require_selected_catalog_cell(data, name, fmt, *, validation=None, fences=No
     return {"qualification_activation": copy.deepcopy(row["activation"]),
             "adoption": copy.deepcopy(adoption), "wire_root": str(Path(row["wire"]).resolve().parent),
             "catalog": dict(bound), **proof}
-
-
-def extended_roster(formats, added):
-    """One unit's candidate roster with the ``added`` formats inserted before the terminal BF16.
-
-    Every sealed prepared roster is its sorted formats with BF16 appended.
-    The added formats a unit does not already offer go, sorted, between the
-    base formats (which keep their order) and that BF16:
-    ``(*base[:-1], *sorted(added), "BF16")``. ``added`` is one format or an
-    iterable of them; with the single R13 format this is the order the T4
-    overlay was assembled in. The loader, the overlay assembler and the pair
-    check all use this one order, because Stage B compares the prepared
-    roster with the loaded roster in order (RobTand/prismaquant#990).
-    """
-    formats = tuple(formats)
-    added = (added,) if isinstance(added, str) else tuple(added)
-    _require(bool(formats) and formats[-1] == "BF16", "base candidate roster must retain terminal BF16")
-    _require(len(set(added)) == len(added) and "BF16" not in added, "added candidates must be distinct Tessera formats")
-    _require(not set(added) & set(formats), "added candidate is already in the base roster")
-    return (*formats[:-1], *sorted(added), "BF16")
 
 
 def _pairs(prepared):
@@ -1082,41 +953,12 @@ def extension_campaign_identity(document):
     return dict(block["derived_from"]["campaign_identity"])
 
 
-def _hessian_reference_commitments(hessian, where):
-    """One workspace's authenticated canonical binding and per-unit H digests.
-
-    The reference file is opened through the producer's own reader, which
-    recomputes the capture seal from the per-unit commitments and checks the
-    canonical capture and census it names. Requiring that seal to equal the
-    ``capture_sha256`` the workspace's cost rows carry binds the file to the
-    prices, so the digests returned are the ones those rows were priced under.
-    """
+def _open_hessian_reference(path):
     from .tessera_calibration_cache import open_hessian_reference
-    path = hessian.get("capture_path") if isinstance(hessian, dict) else None
-    _require(isinstance(path, str) and bool(path), where + " Hessian reference path is missing")
-    with open_hessian_reference(path) as owner:
-        _same(owner.descriptor["capture_sha256"], hessian.get("capture_sha256"), where + " Hessian reference seal")
-        _same(owner.binding(), hessian.get("reference_binding"), where + " Hessian reference binding")
-        return owner.binding(), owner.committed_units()
+    return open_hessian_reference(path)
 
 
-def _overlay_hessian_commitments(overlay_hessian, panel_hessian):
-    """Per-unit H digests of the overlay's cost run and of the panel, from one capture.
-
-    A reference file's capture seal covers the unit roster it commits, so two
-    workspaces that reference one canonical capture under different rosters
-    or census paths carry different seals for identical Hessians. The identity
-    of a measured H is its content: the canonical capture digest, the census
-    digest and each unit's tensor digest. Without a reference binding on both
-    sides there is nothing finer than the seal, and a differing seal refuses.
-    """
-    _require(isinstance(overlay_hessian, dict) and overlay_hessian.get("reference_binding") is not None
-             and panel_hessian.get("reference_binding") is not None,
-             "overlay measured H capture_sha256 differs")
-    overlay_binding, overlay_units = _hessian_reference_commitments(overlay_hessian, "overlay measured")
-    panel_binding, panel_units = _hessian_reference_commitments(panel_hessian, "panel")
-    _same(overlay_binding, panel_binding, "overlay measured H canonical capture and census")
-    return overlay_units, panel_units
+_overlay_hessian_commitments = _partial(_catalog._overlay_hessian_commitments, _open_hessian_reference)
 
 
 def admitted_hessian_capture_seals(costs, *, references=None) -> frozenset:
@@ -1137,51 +979,6 @@ def admitted_hessian_capture_seals(costs, *, references=None) -> frozenset:
         seals.update(per_format.values())
     seals.discard(None)
     return frozenset(seals)
-
-
-def hessian_references(payload):
-    """Every Hessian reference a cost table's rows can name, found through hash-bound inputs.
-
-    A joined table keeps the panel's H provenance in ``provenance.hessian``;
-    the rows :func:`attach_candidate_overlay` added keep the overlay cost
-    run's ``capture_sha256`` (PQ #985). The overlay's own H provenance, the
-    one that names its ``hessian_capture.references.json``, is reached through
-    the chain the table already binds: ``provenance.catalog_extension`` ->
-    ``inputs.extended_plan`` -> ``inputs.candidate_overlay`` -> ``cost`` ->
-    ``provenance.hessian`` (or directly from ``provenance.candidate_overlay``
-    on a table built with the overlay attached). Every hop is read by path and
-    SHA-256, so no reference is taken on a name alone.
-
-    Returns ``{"primary": <the table's own capture_sha256>, "captures":
-    {capture_sha256: hessian provenance}}`` for
-    ``tessera_menu.assert_uniform_hessian_identity`` (RobTand/prismaquant#1270).
-    Nothing here opens a reference file; the gate does, for the rows that
-    need it.
-    """
-    provenance = (payload or {}).get("provenance") or {}
-    primary = provenance.get("hessian")
-    captures = {}
-
-    def add(hessian):
-        if isinstance(hessian, dict) and hessian.get("capture_sha256"):
-            captures.setdefault(hessian["capture_sha256"], dict(hessian))
-
-    add(primary)
-    overlays = []
-    if provenance.get("catalog_extension") is not None:
-        document = _json(provenance["catalog_extension"], "catalog extension")
-        plan = _json(document["inputs"]["extended_plan"], "extended plan")
-        overlays.append(plan.get("inputs", {}).get("candidate_overlay"))
-    overlays.append(provenance.get("candidate_overlay"))
-    for bound in overlays:
-        if bound is None:
-            continue
-        catalog = _json(bound, "candidate overlay")
-        for source in catalog_sources(catalog):
-            costs = pickle.loads(_read_bound(source["cost"], "overlay measured scalar costs"))
-            add((costs.get("provenance") or {}).get("hessian"))
-    return {"primary": primary.get("capture_sha256") if isinstance(primary, dict) else None,
-            "captures": captures}
 
 
 def attach_candidate_overlay(data, bound, *, verify_payloads=False, defer_render_hashes=False,

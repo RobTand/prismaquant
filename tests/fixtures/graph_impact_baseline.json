@@ -2,9 +2,9 @@
   "schema": "graph-impact.v1",
   "figures": {
     "u_pct": 38.47536926765138,
-    "loc_u_pct": 45.84070972248846,
+    "loc_u_pct": 45.69636296839366,
     "median_selected_pct": 8.6,
-    "p90_selected_pct": 81.7,
+    "p90_selected_pct": 81.6,
     "modules_over_half": 188,
     "conftest_source_modules": 0
   },

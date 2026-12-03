@@ -250,7 +250,7 @@ def derive_policy(inputs, *, host_bytes=28 * GIB, physical_bytes=100 * GIB, gpu_
     from .joint_retained_window_plan import (DECLARED_BUDGET_FIELDS, MEASURED_BUDGET_FIELDS,
         RetainedWindowBudget, derive_retained_window_budget, targets_from_statistics_plan)
     from .joint_statistics_plan import plan_joint_statistics_target_windows
-    from .joint_catalog_extension import CATALOG_SCHEMA_V1, catalog_view, extended_roster
+    from .joint_catalog_schema import CATALOG_SCHEMA_V1, catalog_view, extended_roster
     from .joint_served_activation import FORMAT_MAXIMA_KEY, policy_formats, verify_policy as verify_activation
 
     _require(set(inputs) == {"original_plan", "original_prepared", "candidate_overlay", "served_activation_policy"},

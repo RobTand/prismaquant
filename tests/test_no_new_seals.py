@@ -59,6 +59,7 @@ MODULES = (
     "prismaquant/joint_adjoint_band.py",
     "prismaquant/joint_adjoint_checkpoints.py",
     "prismaquant/joint_catalog_extension.py",
+    "prismaquant/joint_catalog_schema.py",
     "prismaquant/joint_campaign_ledger.py",
     "prismaquant/joint_cost_quantum.py",
     "prismaquant/joint_cost_read_schedule.py",

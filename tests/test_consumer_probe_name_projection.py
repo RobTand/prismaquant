@@ -3,7 +3,7 @@
 Pins the NameProjection rules (2026-08-22, ``walker/consumer-probe``):
 
 1. :meth:`NameProjection.block_id` is the shared
-   ``decision_units.block_id_from_qname`` rule, not a positional ``[:3]``
+   ``name_projection.block_id_from_qname`` rule, not a positional ``[:3]``
    slice of the qname. On every qname shape reachable in this repo today the
    two agree exactly.
 2. The layer refuses to run without a profile: the constructor rejects
