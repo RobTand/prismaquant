@@ -1308,8 +1308,8 @@ def test_the_route_is_a_property_of_the_grid_and_the_plane_together():
 
     The representation is deliberately not a new field.  ``act_bits`` /
     ``act_dtype_name`` / ``act_group_size`` / ``min_capability_sm`` are how
-    the registry entries for ``NVFP4`` and ``FP8_E4M3`` declare
-    the same thing, and ``FormatSpec.act_quant_changes_input`` is
+    ``NVFP4`` (``format_registry.py:738``) and ``FP8_E4M3`` (``:878``) declare
+    the same thing, and ``FormatSpec.act_quant_changes_input`` (``:101``) is
     the single predicate every consumer -- the bit-exact cost short-circuit,
     the KL validator's activation assignment, the caches -- reads it through.
     """

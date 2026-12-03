@@ -24,8 +24,8 @@ from typing import Any, Mapping
 from . import footprint as fp, format_registry as fr, name_projection
 from .allocator_solver import _shape_from_stats
 from .checkpoint_read_traffic import (
-    CODEBOOK_TENSOR_PREFIX, INTEGER_SAFETENSORS_DTYPES, READ_CLASS_TABLE, READ_SCOPE, SCHEMA,
-    STREAMED_CLASSES, CheckpointReadTraffic, EmbeddingDisposition, ReadTrafficError, RoutingFactor,
+    READ_CLASS_TABLE, READ_SCOPE, SCHEMA, STREAMED_CLASSES,
+    CheckpointReadTraffic, ReadTrafficError, RoutingFactor,
     _IntegerTensorTally, _apply_probabilities, _claim_from_report, _header_meta, _new_class_totals,
     quantization_targets, read_model_config, resolve_routing_factor, resolve_vocab_size,
 )

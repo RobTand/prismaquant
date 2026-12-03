@@ -1,14 +1,14 @@
-"""Single-owner NVFP4 W4A4 activation execution contract.
+"""NVFP4 W4A4 activation execution contract.
 
-The compressed-tensors tensor ABI already names the calibrated scalar
-``<target>.input_global_scale``.  This module owns the shared
-activation-scale convention around that tensor:
+The compressed-tensors ABI stores the calibrated scalar in
+``<target>.input_global_scale``. The ``native_render_policies`` module defines
+the scale policies and converts calibrated maximum magnitudes to input scales.
 
-* the versioned execution-contract and scale-policy identities;
-* calibrated max-abs -> input-global-scale conversion;
-* fused-sibling scale unification;
-* the canonical mapping digest stamped into ``quant_config.json``; and
-* the serve-faithful activation QDQ oracle used by producer tests/costs.
+This module defines the versioned execution contract and unifies scales
+across fused siblings. It computes the canonical mapping digest stored in
+``quant_config.json``. Producer tests and cost measurements use the activation
+quantization and dequantization functions here as a reference for serving
+arithmetic.
 
 Old artifacts can lack both the contract record and scalar tensors; legacy
 native artifacts may carry an unversioned/defaultable scalar.  Both remain

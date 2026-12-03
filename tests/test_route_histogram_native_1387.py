@@ -16,6 +16,7 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from unittest.mock import ANY, patch
 
 import pytest
 
@@ -352,11 +353,10 @@ def _layer_config(tmp_path, meta):
     return path
 
 
-def _write_native_card(tmp_path, monkeypatch, *, layer_config_path=None):
+def _write_native_card(tmp_path, *, layer_config_path=None):
     from prismaquant import export_native_compressed as exp
-    from prismaquant import read_traffic
+    from prismaquant.checkpoint_read_traffic import CheckpointReadTraffic
 
-    monkeypatch.setattr(read_traffic, "read_traffic_claim", lambda d: None)
     out = tmp_path / "exported"
     out.mkdir()
     (out / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
@@ -366,17 +366,17 @@ def _write_native_card(tmp_path, monkeypatch, *, layer_config_path=None):
         "model.layers.0.mlp.down_proj": "FP8_DYNAMIC",
         "model.layers.1.mlp.down_proj": "BF16",
     }
-    exp._write_shipcard(
-        out, source_model=str(out),
-        layer_config_path=layer_config_path,
-        assignment=assignment, config_assignment=assignment, hist={})
+    with patch.object(CheckpointReadTraffic, "read_traffic_claim", autospec=True, return_value=None) as claim:
+        exp._write_shipcard(
+            out, source_model=str(out), layer_config_path=layer_config_path,
+            assignment=assignment, config_assignment=assignment, hist={})
+    claim.assert_called_once_with(ANY, out)
     return out, json.loads((out / shipcard.SHIPCARD_FILENAME).read_text())
 
 
-def test_the_native_exporter_stamps_the_route_histogram(tmp_path, monkeypatch):
+def test_the_native_exporter_stamps_the_route_histogram(tmp_path):
     lc = _layer_config(tmp_path, {"target_profile": "research"})
-    _out, card = _write_native_card(
-        tmp_path, monkeypatch, layer_config_path=lc)
+    _out, card = _write_native_card(tmp_path, layer_config_path=lc)
     histogram = card["build"].get("route_histogram")
     assert histogram is not None, sorted(card["build"])
     assert histogram["schema"] == shipcard.ROUTE_HISTOGRAM_SCHEMA
@@ -386,15 +386,14 @@ def test_the_native_exporter_stamps_the_route_histogram(tmp_path, monkeypatch):
     assert [p for p in shipcard.verify(card) if "route_histogram" in p] == []
 
 
-def test_the_exporter_stamps_nothing_without_a_target_profile(
-        tmp_path, monkeypatch):
+def test_the_exporter_stamps_nothing_without_a_target_profile(tmp_path):
     """Deriving under profile None would report every unit against the
     research profile, a claim about a target the recipe never named."""
     for name, lc in (("no_config", None),
                      ("no_profile", _layer_config(tmp_path, {}))):
         sub = tmp_path / name
         sub.mkdir()
-        _out, card = _write_native_card(sub, monkeypatch, layer_config_path=lc)
+        _out, card = _write_native_card(sub, layer_config_path=lc)
         assert "route_histogram" not in card["build"], name
         assert "route_histogram_owed" not in card["build"], name
         assert [p for p in shipcard.verify(card)

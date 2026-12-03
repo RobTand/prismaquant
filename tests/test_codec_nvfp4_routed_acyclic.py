@@ -29,8 +29,14 @@ def test_cut_direct_imports():
 
 def test_freed_modules_have_singleton_components():
     members = json.loads((ROOT / "tools/ci/cycle_members.json").read_text())["members"]
-    for path in ("prismaquant/emu_forward_kl.py", "prismaquant/mxfp4_widen.py",
-                 "prismaquant/native_render_levers.py", "prismaquant/read_traffic.py"):
+    for path in (
+        "prismaquant/checkpoint_read_traffic.py", "prismaquant/emu_forward_kl.py",
+        "prismaquant/export_batched_gptq.py", "prismaquant/format_grids.py",
+        "prismaquant/mxfp4_widen.py", "prismaquant/native_render_codec.py",
+        "prismaquant/native_render_levers.py", "prismaquant/native_render_policies.py",
+        "prismaquant/packed_expert_split.py", "prismaquant/read_traffic.py",
+        "prismaquant/registry_nvfp4.py", "prismaquant/torch_types.py",
+    ):
         assert (ROOT / path).is_file()
         assert path not in members, f"{path} belongs to {members[path]['target']}"
 

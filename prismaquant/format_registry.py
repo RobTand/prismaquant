@@ -18,7 +18,7 @@ from prismaquant.nvfp4_activation_contract import (
     StaticActivationContract,
 )
 from .format_grids import (
-    _CODEBOOK_DEVICE_CACHE, _E2M1_POSITIVE, _codebook_on_device, _e2m1_codebook,
+    _codebook_on_device, _e2m1_codebook,
     _mx_rounded_amax_power2, cpu_e2m1_codebook,
 )
 from .registry_nvfp4 import _nvfp4_export_aligned_rtn, registry_rtn_levers

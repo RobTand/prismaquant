@@ -679,14 +679,9 @@ def pack_fp4_indices(fp4_indices: torch.Tensor, last_dim: int) -> torch.Tensor:
     return (pairs[..., 0] | (pairs[..., 1] << 4)).to(torch.uint8)
 
 
-DEFAULT_INPUT_GLOBAL_SCALE = (
-    UNCALIBRATED_INPUT_GLOBAL_SCALE
-)  # uncalibrated fallback; matches
-# compressed-tensors' 1.0 "no global scaling" fallback for uncalibrated or
-# degenerate nonpositive tensors.
-
-# Compatibility aliases retained for external callers/tests.  The versioned
-# activation-contract module is the sole owner of their values and policy.
+# native_render_policies.py defines the input scale policies and the legacy 1.0 fallback.
+DEFAULT_INPUT_GLOBAL_SCALE = UNCALIBRATED_INPUT_GLOBAL_SCALE
+# Keep the legacy names for the limits in format_grids.py.
 _FP4_E2M1_MAX = FP4_E2M1_MAX
 _FP8_E4M3_MAX = FP8_E4M3_MAX
 

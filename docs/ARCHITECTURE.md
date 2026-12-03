@@ -3853,10 +3853,9 @@ remain historical. Literal dispatch-name and mixed-group catch-all checks
 remain; incidental source/docstring wording assertions are removed rather
 than repinned. This bounded copy/alias removal does not complete the epic.
 
-Refs #2199/#1303: the immutable positive E2M1 magnitudes remain owned by
-`nvfp4_activation_contract._E2M1_POSITIVE`. Native and batched exporters,
-the format registry and the fused kernel Torch helpers consume that same
-tuple instead of maintaining independent literals or exporter aliases.
+`format_grids._E2M1_POSITIVE` defines the eight nonnegative E2M1 magnitudes
+for the registry, native and batched exporters, and fused kernel Torch helpers
+(#2199, #1303).
 The sorted unique mathematical codebook still has fifteen entries; the
 packed wire still has sixteen sign/magnitude codes, including negative zero
 at code 8. Tie, range, scaling and packing arithmetic are unchanged. CPU
@@ -11043,11 +11042,11 @@ Gates: `tests/test_tessera_row_stream.py`:
 Re-stamped (2026-09-26, `claude/numerics-pairs-1303`) for **one owner per
 numeric recipe the duplication baseline still paired** (PQ #1394, #1303 part 1,
 P1, part of epic #1295). The kneedle's log-distortion axis is
-`saturation_select.log_error_values`; the MX power-of-two amax rounding is
-`format_registry._mx_rounded_amax_power2`; the GGUF imatrix from the activation
-cache is `moe_imatrix.build_imatrix_from_act_cache`; the probe's per-channel
-marginals are `sensitivity_probe.dense_marginal_chunk`; and the layer-shard
-regexes are `incremental_shards.build_layer_shard_regexes`. Every old name
+`saturation_select.log_error_values`. MX rounding uses
+`_mx_rounded_amax_power2` in `format_grids.py:67`. The GGUF imatrix from the
+activation cache uses `moe_imatrix.build_imatrix_from_act_cache`. The probe computes
+per-channel marginals with `sensitivity_probe.dense_marginal_chunk`. The layer-shard
+regexes come from `incremental_shards.build_layer_shard_regexes`. Every old name
 binds its owner, no module gains a heavier import, and a GoldenTable of the
 pre-change outputs, compared by the SHA-256 of each tensor's bytes on CPU and
 CUDA, holds them bit-identical (`tests/test_numerics_pairs_1394.py`). No
