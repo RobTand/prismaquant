@@ -42,7 +42,7 @@ def _engine(tmp_path, monkeypatch, reply, code=0, name="engine"):
 def test_unset_engine_runs_reference(monkeypatch):
     monkeypatch.delenv(shipcard_rs.ENGINE, raising=False)
     monkeypatch.delenv(shipcard_rs.PIN, raising=False)
-    assert shipcard_rs.native_or_reference(shipcard_rs.engine(), "identity", lambda: "ref", root="/x") == "ref"
+    assert shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), "identity", lambda: "ref", root="/x") == "ref"
 
 
 @pytest.mark.parametrize("op,reply,code,mode,expected", [
@@ -73,7 +73,7 @@ def test_bridge_contract(tmp_path, monkeypatch, op, reply, code, mode, expected)
     _engine(tmp_path, monkeypatch, reply, code)
     monkeypatch.setenv("PQ_SHIPCARD_RS_MODE", mode)
     reference = lambda: [D] if mode else ["c" * 64]
-    run = lambda: shipcard_rs.native_or_reference(shipcard_rs.engine(), op, reference, root=tmp_path,
+    run = lambda: shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), op, reference, root=tmp_path,
                                                   scopes=[[False] * 3],
                                                   exact={"schema": "s", "algorithm": "sha256"} if "manifest" in op else None)
     if expected in ("ref", "fast"):
@@ -113,7 +113,7 @@ def test_configuration_fails_closed_before_any_input(tmp_path, monkeypatch, faul
 
 def test_engine_bytes_are_rehashed_on_every_call(tmp_path, monkeypatch):
     script = _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "first"})
-    calls = lambda: shipcard_rs.native_or_reference(shipcard_rs.engine(), "identity", lambda: "ref", root="/")
+    calls = lambda: shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), "identity", lambda: "ref", root="/")
     assert calls() == "ref"
     info = script.stat()
     with open(script, "r+b") as handle:  # same inode, size and times, other bytes
@@ -129,14 +129,14 @@ def test_execute_permission_reads_effective_ids(monkeypatch):
         monkeypatch.setattr(shipcard_rs.os, name, lambda value=value: value)
     row = lambda mode, uid, gid: os.stat_result((stat.S_IFREG | mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
     cases = [(0o100, 1000, 1), (0o011, 1000, 100), (0o010, 2, 200), (0o001, 2, 200), (0o001, 2, 3)]
-    assert [shipcard_rs._may_execute(row(*case)) for case in cases] == [True, False, True, False, True]
+    assert [shipcard_rs._sc_may_execute(row(*case)) for case in cases] == [True, False, True, False, True]
 
 
 @pytest.mark.parametrize("hook", ["open", "fstat", "close", "dup"])
 def test_descriptors_close_exactly_once_on_interrupt(tmp_path, monkeypatch, hook):
     """An interrupt after an acquisition, or inside a close, leaks no descriptor and closes none twice."""
     _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
-    sealed = shipcard_rs.engine() if hook == "dup" else None
+    sealed = shipcard_rs.shipcard_engine() if hook == "dup" else None
     opened, closed, real = [], [], {name: getattr(os, name) for name in ("open", "close", "fstat")}
     stop = {"open": lambda: len(opened) == 2, "fstat": lambda: True, "close": lambda: len(closed) == 1}
 
@@ -166,7 +166,7 @@ def test_descriptors_close_exactly_once_on_interrupt(tmp_path, monkeypatch, hook
         monkeypatch.setattr(io_buffers.fcntl, "fcntl", fcntl)
         monkeypatch.setattr(io_buffers, "_require_kernel_seals", lambda fd: (_ for _ in ()).throw(KeyboardInterrupt))
     with pytest.raises(KeyboardInterrupt):
-        shipcard_rs.native_or_reference(sealed, "identity", lambda: "ref", root="/") if sealed else shipcard_rs.engine()
+        shipcard_rs.native_or_reference(sealed, "identity", lambda: "ref", root="/") if sealed else shipcard_rs.shipcard_engine()
     monkeypatch.undo()
     assert opened and sorted(closed) == sorted(opened), (opened, closed)
     for fd in opened:

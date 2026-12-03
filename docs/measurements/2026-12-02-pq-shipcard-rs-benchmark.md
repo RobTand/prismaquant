@@ -78,7 +78,7 @@ phase timings (`bench-7/profile/<arm>.<api>.engine`).
   from reading each file once.**
 - **`accepted`, engine:** the engine runs for 0.22 s, of which hashing is
   0.07 s; the rest is the walk and the JSON reading and writing.
-- **Engine verification on each call** (`shipcard_rs.engine`: reread the
+- **Engine verification on each call** (`shipcard_rs.shipcard_engine`: reread the
   binary through `O_NOFOLLOW` descriptors, hash it, check the pin, seal it on
   first use) costs 7.4 ms to 10.5 ms per call, of which reading the binary is
   0.9 ms to 1.3 ms.

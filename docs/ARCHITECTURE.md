@@ -31119,7 +31119,7 @@ affinity allows. The engine is off by default. To use it, set
 its SHA-256 (`docs/design/runtime_flags.md` §6). `prismaquant/shipcard_rs.py`
 is the bridge; it imports only the standard library, `contract_checks` (the
 strict JSON reader), `digests` and `io_buffers`. Each public entry point calls
-`shipcard_rs.engine()` before it looks at its own input. On every call that
+`shipcard_rs.shipcard_engine()` before it looks at its own input. On every call that
 checks both variables, a lowercase 64-digit pin, an absolute normalized path
 with no surrounding whitespace or NUL reached with no symlink, a regular file
 this process may execute by its effective IDs, and a known

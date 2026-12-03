@@ -338,7 +338,7 @@ def compute_model_sha(
 def _model_shas(model_dir, scopes) -> list[str]:
     """Every scope's identity: one native pass, else the Python reference per scope."""
     return shipcard_rs.native_or_reference(
-        shipcard_rs.engine(), "identity", lambda: [_reference_model_sha(model_dir, *s) for s in scopes],
+        shipcard_rs.shipcard_engine(), "identity", lambda: [_reference_model_sha(model_dir, *s) for s in scopes],
         root=model_dir, scopes=[[bool(flag) for flag in s] for s in scopes])
 
 
@@ -483,7 +483,7 @@ def artifact_bytes(model_dir: str | os.PathLike) -> int:
 
 def build_weight_content_manifest(model_dir: str | os.PathLike) -> dict[str, Any]:
     """Hash each finished safetensors container once at the export boundary."""
-    engine = shipcard_rs.engine()
+    engine = shipcard_rs.shipcard_engine()
     root = Path(model_dir)
     files = sorted(root.glob("*.safetensors"))
     if not files:
@@ -906,7 +906,7 @@ def verify_safetensors_content_once(
     fresh pass over the copied containers.
     """
 
-    engine = shipcard_rs.engine()
+    engine = shipcard_rs.shipcard_engine()
     root = Path(model_dir)
     manifest_files = (
         _closed_weight_content_manifest(expected_weight_manifest, where=root)
