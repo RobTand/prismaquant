@@ -1036,6 +1036,9 @@ def campaign_cost_payload(
         measured_names: set[str] = set()
         for family, family_anchors in by_family.items():
             ordered = sorted(family_anchors, key=lambda a: a.body_rate_q256)
+            for field in ("activation_contract", "activation_quantized", "input_global_scale"):
+                if any(getattr(anchor, field) != getattr(ordered[0], field) for anchor in ordered[1:]):
+                    raise ValueError(f"{qname} {family}: incompatible anchor {field} values")
             for anchor in ordered:
                 rows[anchor.format_name] = {
                     # ``output_mse`` ONLY, deliberately no ``predicted_dloss``.
@@ -1098,6 +1101,7 @@ def campaign_cost_payload(
                 # built so leave-one-out reporting covers these units.
                 continue
             low, high = surface.q256_range
+            first = ordered[0]
             for rung in menus.get(qname, []):
                 if rung.family != family or rung.format_name in measured_names:
                     continue
@@ -1113,16 +1117,13 @@ def campaign_cost_payload(
                     "tessera_provenance": PROVENANCE_INTERPOLATED,
                     "tessera_family": family,
                     "tessera_body_rate_q256": rung.body_rate_q256,
-                    "activation_contract": rung.admission.activation_contract,
-                    # An interpolated row inherits the applicability of the
-                    # anchors it was interpolated between; they share a family,
-                    # so they share a scale plane and therefore an answer --
-                    # and, on a static-contract route, a unit-level A scale.
-                    **({"input_global_scale": float(ordered[0].input_global_scale)}
-                       if ordered[0].input_global_scale is not None else {}),
+                    "activation_contract": first.activation_contract,
+                    "activation_quantized": first.activation_quantized,
+                    **({"input_global_scale": float(first.input_global_scale)}
+                       if first.input_global_scale is not None else {}),
                     "hessian_identity": {
                         **hessian_identity,
-                        "applied": bool(ordered[0].hessian_applied),
+                        "applied": bool(first.hessian_applied),
                     },
                 }
                 formats.add(rung.format_name)
@@ -1150,8 +1151,8 @@ def campaign_cost_payload(
         },
         "non_interpolable": canonical_refusals(refused),
     })
-    # No COST_MODE stamp: its render-score objective was removed (#3448), so
-    # cost_currency refuses these rows in any run.
+    # Image calibration has a scoped currency gate. The old render-score
+    # COST_MODE is retired (#3448).
     if not isinstance(payload.get("provenance"), dict):
         payload["provenance"] = {}
     return payload

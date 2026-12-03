@@ -6814,8 +6814,8 @@ and the recipe namespace folds it to `model.layers.N…`. Three joins in
   The view now leaves out units the profile declares outside the text graph
   (`DECLARED_OUT_OF_GRAPH`), and records them under
   `source_precision_outside_graph`. The exporter already writes those tensors
-  at source precision and names them in `ignore`. A non-BF16 choice on such a
-  unit is refused, because the exporter would not write it as priced.
+  at source precision and names them in `ignore`. An explicit GLM vision Tessera
+  choice goes to the producer if it passes the export scope gate.
 
 The allocator's own `layer_config.json` is unchanged. Gate:
 `tests/test_tessera_glm_source_namespace.py` drives a layer-43 glm5_next
@@ -35384,14 +35384,16 @@ The GLM profile uses the declared lane plugin for fused ownership.
 The Tessera lane reads fused members from the runtime's dense_ownership module.
 It uses the existing parsed source config to identify KDA layers and standalone MLA queries.
 No second unit schema or member table exists in PrismaQuant.
-The existing pin-lift controls select commissioned projection units without a default change.
+The campaign inventories dense parameter owners before it applies profile pins.
+The default pricing roster omits the pinned attention, indexer, router, MLA key and value, and vision projections.
+`--allow-pinned` selects these owners by name. The population record lists the pins that stay out of pricing.
 The quality population derives its shared-expert parent from census names and the same profile fused-owner seam.
 It keeps no duplicate runtime group table.
 
 
 The source router has a two-dimensional parameter and a stock FP32 Linear operation.
-The profile can expose that actual parameter owner only when an explicit pin lift selects it.
-The campaign uses the existing module pre-hook and selected weight intake.
+The profile identifies the router as a dense owner. An explicit pin lift selects it for pricing.
+The campaign uses the existing module pre-hook and selected weight reader.
 It does not replace the source module or change its forward, dtype, bias, or tensor name.
 
 The campaign calls projection_routes.direct_consumer_resident_bytes for selected direct consumers.
@@ -35408,6 +35410,20 @@ MLA decode uses the declared BF16 matrix in the stock absorbed BMM path.
 
 Fresh publication, resume, and seed derive their expected activation contract from the same direct-consumer rule.
 Both direct consumers refuse quantized input observations in development and certified modes.
+Dense interpolation uses the anchors' activation contract, quantized-input observation, and static input scale.
+The cost table refuses a unit and family if its anchors disagree on any of these values.
+An explicit Tessera assignment can select a GLM router or vision projection for export.
+The planner writes only named router and vision rungs and uses the source config to resolve fused attention owners.
+Use `--cover as-allocated` for the protected GLM projections. The planner refuses a broadcast that would quantize them.
+Export and serving still require admission for the selected route from the pinned Tessera contract.
+
+Use a resident `--pinned-roster-only` campaign to price named GLM vision owners.
+Pass `--vision-calibration` with a regular safetensors file containing preprocessed `pixel_values` and `image_grid_thw`.
+Pass the file's independent digest with `--vision-calibration-sha256`.
+The collector requires observed image rows for each selected owner and binds the artifact digest in the calibration identity.
+Allocate the vision prices with `--allow-pinned` and a probe with measured per-owner Fisher traces.
+The allocator ranks these prices in a vision-only table and keeps unselected vision owners in BF16, even when you pass `--visual-format`.
+Issue #2652 tracks full-model GPU pricing and serving qualification.
 
 The activation rule and memory helper require the profile argument.
 A declared architecture must equal `Glm5NextForConditionalGeneration` before either helper selects a GLM direct consumer.

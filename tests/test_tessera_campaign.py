@@ -85,6 +85,35 @@ def _menu(qname, family, rungs):
     return {qname: [r for r in _research_menu_rows(family) if r.body_rate_q256 in rungs]}
 
 
+@pytest.mark.parametrize("leaf,contract", [("indexer.weights_proj", "a32"), ("kv_b_proj", "a16")])
+@pytest.mark.parametrize("changed", [{}, {"activation_contract": "fp8_e4m3"},
+                                     {"activation_quantized": True}, {"input_global_scale": 2.0}])
+def test_direct_interpolation_uses_one_activation_contract(leaf, contract, changed):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from prismaquant.tessera_campaign_table import CampaignAnchor, campaign_cost_payload
+
+    name = "model.language_model.layers.3.self_attn." + leaf
+    family = "TESSERA_E4M3_K1"
+    first = CampaignAnchor(
+        qname=name, family=family, format_name=family + "_R768", body_rate_q256=768,
+        dloss=0.01, dloss_stderr=0.0, memory_bytes=1000, bits_per_param=3.0,
+        activation_contract=contract, activation_quantized=False, wire_bytes=1000, seconds=1.0)
+    last = replace(first, format_name=family + "_R1280", body_rate_q256=1280, dloss=0.001, **changed)
+    middle = SimpleNamespace(family=family, format_name=family + "_R1024", body_rate_q256=1024,
+                             admission=SimpleNamespace(activation_contract="w8a8-fp8-e4m3-channel"))
+    args = ({name: {family: [last, first]}}, {name: [middle]})
+    if changed:
+        with pytest.raises(ValueError, match=f"incompatible anchor {next(iter(changed))}"):
+            campaign_cost_payload(*args, loo={}, provenance={})
+    else:
+        rows = campaign_cost_payload(*args, loo={}, provenance={})["costs"][name]
+        row = rows[middle.format_name]
+        assert row["activation_contract"] == contract
+        assert row["activation_quantized"] is False
+        assert "input_global_scale" not in row
+
+
 def test_measured_and_interpolated_rows_are_told_apart():
     from prismaquant.priced_cell import cost_entry_is_band_interpolated, cost_entry_source
     from prismaquant.tessera_campaign_table import campaign_cost_payload
