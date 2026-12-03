@@ -8,10 +8,13 @@ run), write-space isolation, chunk-granular progress cadence, §8.1 counter
 shapes, and the comparison tool on a synthetic pair.
 """
 from pathlib import Path
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+import copy
+from functools import cache
 import hashlib
 import json
 import os
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -1139,6 +1142,75 @@ def _run_quantum(tmp_path, monkeypatch, *, single, layer, receipt, output_root,
         units_done=len(payload["costs"]), units_total=len(resolved_names))
 
 
+_implementation_sha256 = cache(aura_provenance.producer_package_sha256)
+
+
+def _tree_digest(root: Path) -> dict[str, str]:
+    return {
+        str(p.relative_to(root)): (
+            hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "<dir>"
+        )
+        for p in sorted(root.rglob("*"))
+    }
+
+
+@pytest.fixture(scope="module")
+def _shared_campaign_base(tmp_path_factory):
+    """Build the read-only 2-layer single run and Stage A capture once per module."""
+    root = tmp_path_factory.mktemp("joint-cost-quantum-runtime")
+    matmul = torch.backends.cuda.matmul
+    saved_bf16 = matmul.allow_bf16_reduced_precision_reduction
+    with contextmanager(_offline_tier_policy.__wrapped__)():
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("PRISMAQUANT_DEV_MODE", "0")
+            mp.setattr(aura_provenance, "producer_package_sha256", _implementation_sha256)
+            single_root = root / "single"
+            single = _single_run(single_root, mp, checkpoint=single_root / "checkpoints")
+            output_root = root / "campaign"
+            identities = []
+            bind = StreamedBoundaryArtifacts.bind
+
+            def recorded(self, identity, **kw):
+                identities.append(copy.deepcopy(identity))
+                return bind(self, identity, **kw)
+
+            mp.setattr(StreamedBoundaryArtifacts, "bind", recorded)
+            matmul.allow_bf16_reduced_precision_reduction = True
+            try:
+                receipt = _campaign_receipt(root / "stage-a", mp, output_root)
+            finally:
+                matmul.allow_bf16_reduced_precision_reduction = saved_bf16
+            receipt = json.loads(json.dumps(receipt))
+            bind_identity = identities[-1]
+        yield root, single, receipt, bind_identity, _tree_digest(root)
+
+
+_ACTIVE_CAMPAIGN_BASE = None
+
+
+@pytest.fixture
+def campaign_base(_shared_campaign_base, monkeypatch):
+    root, single, receipt, bind_identity, expected = _shared_campaign_base
+    single_root = root / "single"
+    shared_campaign = root / "campaign"
+    assert _tree_digest(root) == expected
+    monkeypatch.setattr(aura_provenance, "producer_package_sha256", _implementation_sha256)
+    monkeypatch.setattr(aura_provenance, "checkpoint_git_commit", lambda: "1" * 40)
+    value = (
+        single,
+        single_root,
+        shared_campaign,
+        copy.deepcopy(receipt),
+        copy.deepcopy(bind_identity),
+    )
+    monkeypatch.setitem(globals(), "_ACTIVE_CAMPAIGN_BASE", value)
+    yield value
+    for space in (shared_campaign / "layer-quanta").glob("layer-*"):
+        shutil.rmtree(space)
+    assert _tree_digest(root) == expected
+
+
+@pytest.mark.usefixtures("campaign_base")
 def test_quantum_matches_single_run_bitwise(tmp_path, monkeypatch):
     """The §9.3 gate's dry run: stage A + one quantum vs the single consumer.
 
@@ -1148,7 +1220,11 @@ def test_quantum_matches_single_run_bitwise(tmp_path, monkeypatch):
     tolerance -- because both sides run the same kernels in the same order
     from the same digest-checked bytes.
     """
-    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
+    if _ACTIVE_CAMPAIGN_BASE is not None:
+        single, single_root, output_root, receipt, _bind_identity = _ACTIVE_CAMPAIGN_BASE
+    else:
+        single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
+        single_root = tmp_path / "single"
     payload_single = single[0]
     # The tail checkpoint exists, boundary entries all survived, receipt not
     # yet sealed on disk by the core (the CLI seals it).
@@ -1168,7 +1244,7 @@ def test_quantum_matches_single_run_bitwise(tmp_path, monkeypatch):
                     single_row["signed_components_per_probe"], (layer, name, fmt)
                 assert row["x2_per_probe"] == single_row["x2_per_probe"]
         # The journals hold identical measurement envelopes for this layer.
-        verdict = compare_layer(tmp_path / "single" / "checkpoints",
+        verdict = compare_layer(single_root / "checkpoints",
                                 Path(record["output_space"]["checkpoint_dir"]),
                                 layer=layer, qname_filter=None)
         assert verdict["verdict"] == "match", verdict
@@ -1176,7 +1252,7 @@ def test_quantum_matches_single_run_bitwise(tmp_path, monkeypatch):
 
 
 def test_the_core_refuses_a_live_bf16_flag_the_slice_does_not_record(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, campaign_base):
     """PQ #1065: the core compares the live flag with the verified slice.
 
     Stage A ran at PyTorch's default, so its slice carries no bf16 stamp; a
@@ -1187,22 +1263,10 @@ def test_the_core_refuses_a_live_bf16_flag_the_slice_does_not_record(
     from prismaquant.matmul_arithmetic import BF16_REDUCTION_ENV, BF16_REDUCTION_FIELD
 
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
-    single_root = tmp_path / "single"
-    single = _single_run(single_root, monkeypatch,
-                         checkpoint=single_root / "checkpoints")
-    output_root = tmp_path / "campaign"
-    runner_a, _ = _stage_a(tmp_path, monkeypatch)
+    single, _single_root, output_root, receipt, _bind_identity = campaign_base
     matmul = torch.backends.cuda.matmul
     saved = matmul.allow_bf16_reduced_precision_reduction
-    matmul.allow_bf16_reduced_precision_reduction = True
     try:
-        receipt = run_adjoint_capture_core(
-            runner_a, draw(), execution=_execution(tmp_path),
-            output_root=output_root, stride=2,
-            source_model_identity=_model_identity("joint-source"),
-            unit_roster_sha256=_hex("a"), plan_sha256=_hex("d"),
-            prepared_sha256=_hex("e"), read_manifest_sha256=_hex("f"),
-            implementation_sha256=aura_provenance.producer_package_sha256())
         assert BF16_REDUCTION_FIELD not in receipt["run_identity"]
         matmul.allow_bf16_reduced_precision_reduction = False
         with pytest.raises(QuantumIdentityRefused) as refused:
@@ -1269,7 +1333,8 @@ def _campaign_inputs(tmp_path, monkeypatch):
     return single, output_root, _campaign_receipt(tmp_path, monkeypatch, output_root)
 
 
-def test_the_proof_reads_only_the_shape_off_a_meta_skeleton(tmp_path, monkeypatch):
+def test_the_proof_reads_only_the_shape_off_a_meta_skeleton(
+        tmp_path, monkeypatch, campaign_base):
     """PQ #1102: a skeleton's dtype is torch's default, not the checkpoint's.
 
     The layer-44 quantum refused its own prepare on the first routed expert,
@@ -1277,7 +1342,7 @@ def test_the_proof_reads_only_the_shape_off_a_meta_skeleton(tmp_path, monkeypatc
     install the proof may compare only the shape; the installed tensor proves
     the dtype and bytes, and the replay is unchanged.
     """
-    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
+    single, _single_root, output_root, receipt, _bind_identity = campaign_base
     monkeypatch.setitem(globals(), "fixture", _skeleton_until_install(
         fixture, layer=1, skeleton_dtype=torch.float64))
     payload, _record, _counters = _run_quantum(
@@ -1292,14 +1357,15 @@ def test_the_proof_reads_only_the_shape_off_a_meta_skeleton(tmp_path, monkeypatc
             assert row["x2_per_probe"] == single_row["x2_per_probe"]
 
 
-def test_the_installed_source_still_proves_dtype_and_bytes(tmp_path, monkeypatch):
+def test_the_installed_source_still_proves_dtype_and_bytes(
+        tmp_path, monkeypatch, campaign_base):
     """PQ #1102: the skeleton check moved, it was not dropped.
 
     A layer that installs in a dtype the prepare never proved is refused at
     install, before its first render is consumed, and the refusal names both
     sides.
     """
-    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
+    single, _single_root, output_root, receipt, _bind_identity = campaign_base
     monkeypatch.setitem(globals(), "fixture", _skeleton_until_install(
         fixture, layer=1, installed_dtype=torch.float64))
     with pytest.raises(RuntimeError) as refused:
@@ -1312,8 +1378,9 @@ def test_the_installed_source_still_proves_dtype_and_bytes(tmp_path, monkeypatch
     assert "installed shape [16, 16] dtype torch.float64 bytes 2048" in message
 
 
-def test_quantum_writes_only_inside_its_output_space(tmp_path, monkeypatch):
-    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
+def test_quantum_writes_only_inside_its_output_space(
+        tmp_path, monkeypatch, campaign_base):
+    single, _single_root, output_root, receipt, _bind_identity = campaign_base
 
     def tree(root):
         return {str(p.relative_to(root)) for p in Path(root).rglob("*")}
@@ -1330,7 +1397,8 @@ def test_quantum_writes_only_inside_its_output_space(tmp_path, monkeypatch):
     assert (space / "checkpoints" / "manifest.json").is_file()
 
 
-def test_band_and_receipt_slices_give_byte_identical_payloads(tmp_path, monkeypatch):
+def test_band_and_receipt_slices_give_byte_identical_payloads(
+        tmp_path, monkeypatch, campaign_base):
     """Stream vs batch (PQ #993): the band's slice prices like the receipt's.
 
     A real Stage A run seals checkpoint 2 and its receipt; the band tool
@@ -1342,33 +1410,17 @@ def test_band_and_receipt_slices_give_byte_identical_payloads(tmp_path, monkeypa
     ``costs`` rows, ``stats``, the journal identity and the
     ``distributed_quantum`` block naming the slice digest.
     """
-    import copy
     import pickle
-    import shutil
     from prismaquant.cost_stage_checkpoint import canonical_json_bytes
     from prismaquant.joint_adjoint_band import build_band_receipt
     from prismaquant.joint_adjoint_slices import validate_band_receipt
 
-    single_root = tmp_path / "single"
-    single = _single_run(single_root, monkeypatch,
-                         checkpoint=single_root / "checkpoints")
-    output_root = tmp_path / "campaign"
-    identities = []
-    bind = StreamedBoundaryArtifacts.bind
-
-    def recorded(self, identity, **kw):
-        identities.append(copy.deepcopy(identity))
-        return bind(self, identity, **kw)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(StreamedBoundaryArtifacts, "bind", recorded)
-        receipt = _campaign_receipt(tmp_path, monkeypatch, output_root)
-    receipt = json.loads(json.dumps(receipt))
+    single, _single_root, output_root, receipt, bind_identity = campaign_base
     band = build_band_receipt(
         output_root=output_root, boundary=2, plan_sha256=_hex("d"),
         prepared_sha256=_hex("e"), read_manifest_sha256=_hex("f"),
         stride_value=2, stride_source=None, unit_roster_sha256=_hex("a"),
-        bind_identity=identities[-1])
+        bind_identity=bind_identity)
     validate_band_receipt(band)
     assert band["band"]["layers"] == [1, 0]
     for layer in band["band"]["layers"]:
@@ -1790,8 +1842,9 @@ def test_resolve_handshake_refuses_stale_records(tmp_path, monkeypatch):
             source_bytes=retained.source_bytes)
 
 
-def test_independent_draw_quantum_records_actual_observations(tmp_path, monkeypatch):
-    single, output_root, receipt = _campaign_inputs(tmp_path, monkeypatch)
+def test_independent_draw_quantum_records_actual_observations(
+        tmp_path, monkeypatch, campaign_base):
+    single, _single_root, output_root, receipt, _bind_identity = campaign_base
     panel = {"status": "diagnostic_pilot", "draw": "independent-context-fixture"}
     payload, _record, _counters = _run_quantum(
         tmp_path, monkeypatch, single=single, layer=1, receipt=receipt,
