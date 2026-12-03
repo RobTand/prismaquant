@@ -200,14 +200,14 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
         while built:
             built.pop().close()
         leaked, twice, opened = audit()
-        assert opened and not leaked and not twice, (target, where, leaked, twice)
+        assert not leaked and not twice, (target, where, leaked, twice)
         for fd in opened:
             with pytest.raises(OSError) as exc:
                 os.fstat(fd)
             assert exc.value.errno == errno.EBADF, (target, where, fd)
         if where is None:
             break
-    assert target > 30, target
+    assert target > 30 and len(opened) > 5, (target, opened)
     for target in range(1, 100):  # SealedBuffer.close: retried after an interrupt, it closes exactly once
         buffer = io_buffers.SealedBuffer(8)
         fd = buffer._fd
