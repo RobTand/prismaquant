@@ -32,11 +32,20 @@ struct Span {
 
 fn span<T>(ptr: *const T, len: usize, writes: bool) -> Result<Span, Refusal> {
     if len == 0 {
-        return Ok(Span { start: 0, end: 0, writes });
+        return Ok(Span {
+            start: 0,
+            end: 0,
+            writes,
+        });
     }
-    let bytes = len.checked_mul(size_of::<T>()).filter(|b| *b <= isize::MAX as usize);
+    let bytes = len
+        .checked_mul(size_of::<T>())
+        .filter(|b| *b <= isize::MAX as usize);
     let start = ptr as usize;
-    match (ptr.is_null() || !ptr.is_aligned(), bytes.and_then(|b| start.checked_add(b))) {
+    match (
+        ptr.is_null() || !ptr.is_aligned(),
+        bytes.and_then(|b| start.checked_add(b)),
+    ) {
         (false, Some(end)) => Ok(Span { start, end, writes }),
         _ => Err(Refusal::Args),
     }
@@ -118,12 +127,22 @@ pub unsafe extern "C" fn pqac_fit_shape(
             span(out_info, 2, true)?,
         ])?;
         // SAFETY: every range passed `span` and the exclusivity check above.
-        let (units, keys, values, features) =
-            unsafe { (view(units, n_obs), view(keys, n_obs), view(values, n_obs), view(features, n_features)) };
+        let (units, keys, values, features) = unsafe {
+            (
+                view(units, n_obs),
+                view(keys, n_obs),
+                view(values, n_obs),
+                view(features, n_features),
+            )
+        };
         let fit = shape::fit(units, keys, values, features, width, reference)?;
         // SAFETY: as above.
         let (coefficients, log_shape, info) = unsafe {
-            (view_mut(out_coefficients, width), view_mut(out_log_shape, n_keys), view_mut(out_info, 2))
+            (
+                view_mut(out_coefficients, width),
+                view_mut(out_log_shape, n_keys),
+                view_mut(out_info, 2),
+            )
         };
         copy(coefficients, &fit.coefficients)?;
         copy(log_shape, &fit.log_shape)?;
@@ -183,7 +202,14 @@ mod tests {
             Call {
                 units: vec![0, 0, 0, 1, 1, 1],
                 keys: vec![0, 1, 2, 0, 1, 2],
-                values: vec![law(0.0, 0.0), law(0.0, 1.0), law(0.0, 2.0), law(1.0, 0.0), law(1.0, 1.0), law(1.0, 2.0)],
+                values: vec![
+                    law(0.0, 0.0),
+                    law(0.0, 1.0),
+                    law(0.0, 2.0),
+                    law(1.0, 0.0),
+                    law(1.0, 1.0),
+                    law(1.0, 2.0),
+                ],
                 features: vec![0.0, 1.0, 2.0],
                 coefficients: vec![0.0; 1],
                 log_shape: vec![0.0; 3],
@@ -191,7 +217,13 @@ mod tests {
             }
         }
 
-        fn run(&mut self, n_obs: usize, values: *const f64, out_coefficients: *mut f64, out_log_shape: *mut f64) -> i32 {
+        fn run(
+            &mut self,
+            n_obs: usize,
+            values: *const f64,
+            out_coefficients: *mut f64,
+            out_log_shape: *mut f64,
+        ) -> i32 {
             // SAFETY: the buffers are live and sized as declared; refusals are what the tests probe.
             unsafe {
                 pqac_fit_shape(
@@ -211,7 +243,11 @@ mod tests {
         }
 
         fn ok(&mut self) -> i32 {
-            let (v, c, l) = (self.values.as_ptr(), self.coefficients.as_mut_ptr(), self.log_shape.as_mut_ptr());
+            let (v, c, l) = (
+                self.values.as_ptr(),
+                self.coefficients.as_mut_ptr(),
+                self.log_shape.as_mut_ptr(),
+            );
             self.run(6, v, c, l)
         }
     }
@@ -243,27 +279,56 @@ mod tests {
         let skewed = bytes.as_mut_ptr().wrapping_add(1);
         let (c, l) = (call.coefficients.as_mut_ptr(), call.log_shape.as_mut_ptr());
         assert_eq!(call.run(6, skewed as *const f64, c, l), ARGS);
-        assert_eq!(call.run(6, call.values.as_ptr(), skewed as *mut f64, l), ARGS);
+        assert_eq!(
+            call.run(6, call.values.as_ptr(), skewed as *mut f64, l),
+            ARGS
+        );
     }
 
     #[test]
     fn oversized_lengths_refuse() {
         let mut call = Call::new();
-        let (v, c, l) = (call.values.as_ptr(), call.coefficients.as_mut_ptr(), call.log_shape.as_mut_ptr());
+        let (v, c, l) = (
+            call.values.as_ptr(),
+            call.coefficients.as_mut_ptr(),
+            call.log_shape.as_mut_ptr(),
+        );
         assert_eq!(call.run(usize::MAX / 4, v, c, l), ARGS);
-        assert_eq!(call.run(isize::MAX as usize / size_of::<f64>() + 1, v, c, l), ARGS);
+        assert_eq!(
+            call.run(isize::MAX as usize / size_of::<f64>() + 1, v, c, l),
+            ARGS
+        );
     }
 
     #[test]
     fn overlapping_outputs_or_inputs_refuse() {
         let mut call = Call::new();
         let l = call.log_shape.as_mut_ptr();
-        assert_eq!(call.run(6, call.values.as_ptr(), l, l), ARGS, "two outputs on one buffer");
+        assert_eq!(
+            call.run(6, call.values.as_ptr(), l, l),
+            ARGS,
+            "two outputs on one buffer"
+        );
         let (v, c) = (call.values.as_ptr(), call.coefficients.as_mut_ptr());
-        assert_eq!(call.run(6, v, c, v as *mut f64), ARGS, "an output on an input");
+        assert_eq!(
+            call.run(6, v, c, v as *mut f64),
+            ARGS,
+            "an output on an input"
+        );
         let mut diff = vec![0.0_f64; 3];
         let d = diff.as_mut_ptr();
         // SAFETY: live buffers; the stats output deliberately overlaps the diff output.
-        assert_eq!(unsafe { pqac_dex(2, [1.0, 2.0].as_ptr(), [1.0, 1.0].as_ptr(), d, d.wrapping_add(1)) }, ARGS);
+        assert_eq!(
+            unsafe {
+                pqac_dex(
+                    2,
+                    [1.0, 2.0].as_ptr(),
+                    [1.0, 1.0].as_ptr(),
+                    d,
+                    d.wrapping_add(1),
+                )
+            },
+            ARGS
+        );
     }
 }
