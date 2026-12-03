@@ -48,7 +48,7 @@ TRACE_SCHEMA = "prismaquant.frontier_trace_rs.trace.v1"
 
 #: Below this size the engine's process start costs more than Python's own pass
 #: (docs/measurements/2026-12-03-pq-frontier-trace-rs-benchmark.md).
-MIN_TRACE_BYTES = 1_500_000
+MIN_TRACE_BYTES = 3_000_000
 
 _MAX_BINARY_BYTES = 256 << 20
 _TIMEOUT_S = 3600
