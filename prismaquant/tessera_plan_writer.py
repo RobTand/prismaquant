@@ -81,6 +81,10 @@ from .tessera_expert_projection import (
     CARRIED_PROJECTION_SCHEMA,
     PROJECTION_KEY,
 )
+from .activation_operators import (
+    candidate_activation, candidate_format, checkpoint_method,
+    grid_activation_contract, nvfp4_static_scale_bytes,
+)
 from .tessera_formats import (
     TesseraFormatError,
     is_tessera_group_option,
@@ -148,7 +152,7 @@ def tessera_surface() -> SimpleNamespace:
 
 
 def parse_entry(qname: str, entry) -> tuple:
-    """``(kind, payload)``: ``("tessera", (grid, rung, family))``, ``("bf16", None)`` or ``("other", label)``."""
+    """Read a layer choice and its optional activation operator."""
     if isinstance(entry, str):
         if entry in BF16_CHOICES:
             return ("bf16", None)
@@ -188,10 +192,20 @@ def parse_entry(qname: str, entry) -> tuple:
         body_q256 = entry.get("tessera_body_rate_q256")
         if body_q256 is not None and int(body_q256) != rung:
             raise PlanError(f"{qname}: tessera_body_rate_q256 {body_q256} disagrees with {fmt!r}")
-        return ("tessera", (grid, rung, family))
+        try:
+            if "activation_contract" in entry and not isinstance(entry["activation_contract"], str):
+                raise ValueError("activation_contract must be a string")
+            candidate = candidate_format(fmt, entry.get("activation_contract"))
+        except (KeyError, ValueError) as exc:
+            raise PlanError(f"{qname}: {exc}") from exc
+        return ("tessera", (grid, rung, family, candidate_activation(candidate)))
     label = entry.get("data_type") or entry.get("format") or entry.get("bits")
-    if str(label) in BF16_CHOICES:
+    if str(label) in BF16_CHOICES or (label == "float" and entry.get("bits") == 16):
+        if entry.get("activation_contract", "bf16_unquantized") != "bf16_unquantized":
+            raise PlanError(f"{qname}: BF16 requires bf16_unquantized activation_contract")
         return ("bf16", None)
+    if "activation_contract" in entry:
+        raise PlanError(f"{qname}: activation_contract requires a compatible Tessera format")
     return ("other", str(label))
 
 
@@ -284,7 +298,11 @@ def model_plan_context(model: Path, config: dict, surface, *, selected=()):
             raise PlanError("carried expert projection source identity disagrees with this checkpoint")
         current = surface.project_expert_plan({**dense, **packed, **routed},
                     json.loads((Path(model) / "config.json").read_text()), request)
-        if current["stacks"] != producer.get("stacks"):
+        def weight_projection(stacks):
+            return {stack: {key: value for key, value in record.items() if key != "activation_contract"}
+                    for stack, record in stacks.items()}
+
+        if weight_projection(current["stacks"]) != weight_projection(producer.get("stacks", {})):
             raise PlanError("carried expert projection disagrees with the producer's current source projection")
         bindings = carried.get("stacks")
         if not isinstance(bindings, dict) or set(bindings) != set(current["stacks"]):
@@ -306,6 +324,41 @@ def model_plan_context(model: Path, config: dict, surface, *, selected=()):
     return shapes, members, layouts
 
 
+def checkpoint_quant_method(plan: dict) -> str:
+    return checkpoint_method(
+        grid_activation_contract(entry["grid"], entry["activation_contract"])
+        for entry in plan.values() if isinstance(entry, dict) and "activation_contract" in entry)
+
+
+def _fused_module(surface, tensor, config, tensor_names):
+    architecture = next(iter(config.get("architectures") or ()), None)
+    return surface.fused_module(tensor, architecture, config=config, tensor_names=tensor_names)
+
+
+def static_activation_residency(plan, projection, surface, *, config=None, tensor_names=None):
+    """Count the scale tensors in the selected and legacy resident layouts."""
+    modules = {}
+    for tensor, entry in plan.items():
+        if not isinstance(entry, dict) or entry["grid"] not in ("E2M1x2", "E2M1"):
+            continue
+        stack = projection.get(tensor)
+        if stack is None:
+            fused = _fused_module(surface, tensor, config or {}, tensor_names)
+            owner = fused[0] if fused is not None else tensor
+        else:
+            owner = tensor
+        operator = grid_activation_contract(entry["grid"], entry.get("activation_contract"))
+        experts = None if stack is None else stack["experts"]
+        modules[owner] = (operator, experts)
+    static = grid_activation_contract("E2M1x2")
+    selected = sum(nvfp4_static_scale_bytes(operator, experts=experts)
+                   for operator, experts in modules.values())
+    baseline = sum(nvfp4_static_scale_bytes(static, experts=experts)
+                   for _, experts in modules.values())
+    return {"static_input_scale_bytes_per_rank": selected,
+            "resident_bytes_delta_from_legacy_per_rank": selected - baseline}
+
+
 def stack_plan(plan: dict, members: dict, layouts: dict, *,
                baseline_q256: dict | None = None) -> dict:
     """Replace logical leaves with the stack entry the exporter plans.
@@ -323,6 +376,12 @@ def stack_plan(plan: dict, members: dict, layouts: dict, *,
     result = dict(plan)
     for stack, tensors in sorted(members.items()):
         choices = [result.pop(tensor) for tensor in tensors]
+        operators = {value.get("activation_contract") for value in choices if isinstance(value, dict)}
+        if operators != {None}:
+            operators = {grid_activation_contract(value["grid"], value.get("activation_contract"))
+                         for value in choices if isinstance(value, dict)}
+        if len(operators) > 1:
+            raise PlanError(f"{stack}: routed stack must share one activation_contract")
         choice = choices[0] if choices else "BF16"
         if any(value != choice for value in choices):
             if any(not isinstance(value, dict) for value in choices):
@@ -345,6 +404,8 @@ def stack_plan(plan: dict, members: dict, layouts: dict, *,
                          if value["q256"] != baseline}
             entry: dict = {"grid": grids[0], "q256": int(baseline),
                            "source_layout": layouts[stack]}
+            if "activation_contract" in choice:
+                entry["activation_contract"] = choice["activation_contract"]
             if overrides:
                 entry["unit_q256"] = dict(sorted(overrides.items()))
             result[stack] = entry
@@ -364,7 +425,7 @@ def layer_of(qname: str, surface=None) -> int:
     return body_layer(tensor) if body_layer is not None else int(tensor.split(".")[2])
 
 
-def fused_key(qname: str, surface, *, glm_config=None, tensor_names=None):
+def fused_key(qname: str, surface, *, config=None, glm_config=None, tensor_names=None):
     """``(fused module qname, ordered member qnames)`` or ``None``.
 
     Delegated to the exporter's ``fused_module`` -- the exporter owns the
@@ -374,12 +435,10 @@ def fused_key(qname: str, surface, *, glm_config=None, tensor_names=None):
     converter once checked the fused invariant on two of those groups and
     skipped the rest (tessera#211).  One rule, one home.
     """
-    tensor = qname + ".weight"
-    if glm_config is None:
-        fused = surface.fused_module(tensor)
-    else:
-        fused = surface.fused_module(tensor, "Glm5NextForConditionalGeneration",
-                                     config=glm_config, tensor_names=tensor_names)
+    effective = config if config is not None else (
+        {"architectures": ["Glm5NextForConditionalGeneration"], **glm_config}
+        if glm_config is not None else None)
+    fused = _fused_module(surface, qname + ".weight", effective or {}, tensor_names)
     if fused is None:
         return None
     module, members = fused
@@ -429,7 +488,7 @@ def uniform_control_block(plan: dict, shapes: dict, surface, *, rule: str = "nea
 
 def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagreement: bool,
           surface, control_rule: str = "nearest", with_control: bool = True,
-          glm_config=None, vision_names=frozenset()):
+          model_config=None, glm_config=None, vision_names=frozenset()):
     meta = config.get("__prismaquant__")
     assignment = {k: v for k, v in config.items() if not k.startswith("__")}
     if not assignment:
@@ -507,7 +566,8 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
     # The fused invariant, checked before the encode rather than after it.
     groups, disagreements = {}, []
     for qname in chosen:
-        key = fused_key(qname, surface, glm_config=glm_config, tensor_names=shapes)
+        key = fused_key(qname, surface, config=model_config, glm_config=glm_config,
+                        tensor_names=shapes.keys())
         if key is None:
             continue
         module, members = key
@@ -521,6 +581,9 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
         # cannot describe two different sets.  A rate disagreement is not a
         # disagreement -- the roles are decoded from their own manifests and
         # the scheme carries a per-role ``q256`` list.
+        operators = {chosen[m][3] for m in present}
+        if len(operators) > 1:
+            raise PlanError(f"{module}: fused siblings must share one activation_contract")
         schemes = {surface.module_scheme_key(surface.grid_for_name(chosen[m][0]), chosen[m][1])
                    for m in present}
         if len(present) != len(members) or len(schemes) != 1:
@@ -571,12 +634,14 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
                     demoted_params += rows * columns
 
     total_params, total_charged = 0, Fraction(0)
-    for qname, (grid, rung, family) in sorted(chosen.items()):
+    for qname, (grid, rung, family, operator) in sorted(chosen.items()):
         tensor = qname + ".weight"
         if tensor not in shapes:
             raise PlanError(f"{qname} is not a 2-D body Linear in the model: no tensor {tensor}")
         rows, cols = shapes[tensor]
         plan[tensor] = {"grid": grid, "q256": rung}
+        if operator is not None:
+            plan[tensor]["activation_contract"] = operator
         bits = charged_bits(family, rung, (rows, cols))
         total_params += rows * cols
         total_charged += bits
@@ -584,6 +649,7 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
             "tensor": tensor, "qname": qname, "role": role_of(qname),
             "layer": None if qname in vision_names else layer_of(qname, surface),
             "family": family, "grid": grid, "q256": rung, "rows": rows, "columns": cols,
+            **({"activation_contract": operator} if operator is not None else {}),
             "params": rows * cols,
             "prismaquant_charged_bits": float(bits),
             "prismaquant_charged_bits_exact": [bits.numerator, bits.denominator],
@@ -593,6 +659,7 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
     provenance = {
         "schema": "prismaquant.tessera_plan.v1",
         "plan_schema": PLAN_SCHEMA,
+        "quant_method": checkpoint_quant_method(plan),
         "source_layer_config": None,                             # filled by main
         "prismaquant_meta": meta,
         "coverage": {
@@ -665,11 +732,13 @@ def plan_from_assignment(config: dict, shapes: dict, members: dict, layouts: dic
     for name in allocation:
         if not name.startswith("__") and name + ".weight" not in shapes:
             raise PlanError(f"{name}: allocation unit is absent from the producer's logical body projection")
+    config_path = Path(model) / "config.json"
+    model_config = json.loads(config_path.read_text()) if config_path.is_file() else (glm_config or {})
     plan, provenance = build_serving_plan(allocation, shapes, cover=cover,
                              allow_disagreement=allow_disagreement,
                              surface=surface, control_rule=control_rule,
-                             with_control=with_control, glm_config=glm_config,
-                             vision_names=vision_names)
+                             with_control=with_control, model_config=model_config,
+                             glm_config=glm_config, vision_names=vision_names)
     # The logical plan is what every shape-keyed reader takes: expert
     # stacks have no shape, so units_from_plan (real Tessera raises
     # "planned but has no shape") must see the leaves, never the stack.
@@ -704,15 +773,39 @@ def plan_from_assignment(config: dict, shapes: dict, members: dict, layouts: dic
                     "grid": choice["grid"]}
             for stack, choice in selected_stacks.items()}, "resident")
         provenance["research_selected_moe"] = research_input.record()
+    projection = None
     if selected_stacks:
-        _shards, dense, packed, routed = surface.quantizable(model)
-        surface.project_expert_plan({**dense, **packed, **routed},
-                                    json.loads((Path(model) / "config.json").read_text()),
+        _shards, dense, packed, routed = surface.quantizable(
+            model, **({"selected": selected} if selected else {}))
+        projection = surface.project_expert_plan({**dense, **packed, **routed},
+                                    model_config,
                                     selected_stacks)
+    if provenance["quant_method"] != "tessera":
+        provenance["activation_residency"] = static_activation_residency(
+            plan, {} if projection is None else projection["stacks"], surface,
+            config=model_config, tensor_names=shapes.keys())
     provenance["expert_stacks"] = {stack: {"units": stack_members, "planned_as": plan[stack]}
                                    for stack, stack_members in members.items()}
     provenance["immutable_bf16_routers"] = sorted(routers)
     return plan, provenance, logical_plan
+
+
+def uniform_activation_plan(logical_plan, control_plan):
+    """Apply the control's rates with each source unit's activation operator."""
+    result = dict(control_plan)
+    for tensor, original in logical_plan.items():
+        if not isinstance(original, dict):
+            continue
+        control = control_plan[tensor]
+        original_operator = grid_activation_contract(original["grid"], original.get("activation_contract"))
+        try:
+            grid_activation_contract(control["grid"], original_operator)
+        except (KeyError, ValueError) as exc:
+            raise PlanError(f"{tensor}: uniform grid {control['grid']} cannot execute {original_operator}") from exc
+        result[tensor] = dict(control)
+        if "activation_contract" in original:
+            result[tensor]["activation_contract"] = original_operator
+    return result
 
 
 def main(argv=None):
@@ -829,9 +922,9 @@ def main(argv=None):
         units = surface.units_from_plan(logical_plan, shapes)
         control = surface.uniform_control(units, rule=args.control_rule)
         args.write_uniform_plan.parent.mkdir(parents=True, exist_ok=True)
+        control_plan = uniform_activation_plan(logical_plan, control.plan)
         args.write_uniform_plan.write_bytes(
-            indent2_json_file_bytes(
-                stack_plan(control.plan, stack_members, layouts)))
+            indent2_json_file_bytes(stack_plan(control_plan, stack_members, layouts)))
         print(f"  -> {args.write_uniform_plan}  (uniform {control.grid} "
               f"R{control.q256}, the control arm)")
     print(f"  -> {args.out}\n  -> {sidecar}")

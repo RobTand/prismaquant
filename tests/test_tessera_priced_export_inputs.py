@@ -749,3 +749,31 @@ def test_priced_inputs_without_an_assignment_are_refused(tmp_path):
     assert export.main([
         "--model", str(tmp_path), "--hessian", str(tmp_path / "h.pt"),
     ]) == 2
+
+
+def test_dynamic_nvfp4_skips_dense_and_routed_input_scales(tmp_path):
+    from prismaquant.activation_operators import NVFP4_T2, candidate_format
+
+    routed = "model.layers.1.mlp.experts.0.gate_proj"
+    t1 = "TESSERA_E2M1_K2_R896"
+    t2 = candidate_format(t1, NVFP4_T2)
+    assignment = _assignment(tmp_path, formats={DENSE_E2M1: t2, routed: t2},
+                             hessian_block="modern-weights-only", scales=None)
+    report = export.require_priced_export_inputs(assignment)
+    assert report["quant_method"] == "tessera_activation_v1"
+    assert report["static_activation_contract_units"] == 0
+    assert report["input_global_scales"] == {}
+    assert report["input_scales_required"] is False
+    assignment = _assignment(tmp_path, formats={DENSE_E2M1: t1, routed: t2},
+                             hessian_block="modern-weights-only", scales=None)
+    with pytest.raises(export.TesseraExportLaneError, match="1 selected unit"):
+        export.require_priced_export_inputs(assignment)
+
+
+def test_legacy_e2m1_k1_export_keeps_the_static_input_scale_gate(tmp_path):
+    assignment = _assignment(tmp_path, formats={DENSE_E2M1: "TESSERA_E2M1_K1_R768"},
+                             hessian_block="modern-weights-only", scales={DENSE_E2M1: SCALE})
+    with pytest.raises(export.TesseraExportLaneError, match="no --input-scales file"):
+        export.require_priced_export_inputs(assignment)
+    report = export.require_priced_export_inputs(assignment, input_scales_path=_scales_file(tmp_path, [DENSE_E2M1]))
+    assert report["input_scales_bound_units"] == 1

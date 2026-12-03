@@ -55,6 +55,7 @@ from prismaquant.mtp_production_cache import (
 from prismaquant.perturbed_x_cache import calibration_data_hash
 from prismaquant.production_recache import _load_assignment
 from prismaquant.production_weight_cache import (
+    canonical_cache_candidate,
     fill_production_weight_cache, _load_col_weights,
 )
 from prismaquant.calibration_data import load_calibration
@@ -610,7 +611,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    formats = [f.strip().upper() for f in args.formats.split(",") if f.strip()]
+    formats = [canonical_cache_candidate(f) for f in args.formats.split(",") if f.strip()]
     levers = {
         name: True for name in (
             x.strip() for x in args.enable.split(",")

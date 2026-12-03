@@ -149,6 +149,9 @@ from typing import Any, Literal, Mapping, Protocol, Sequence
 
 from . import record_fields
 from .digests import canonical_json_sha256
+from .activation_operators import (
+    FAMILY_ACTIVATIONS as _FAMILY_ACTIVATIONS, candidate_activation, weight_format,
+)
 
 
 #: Schema of the eligibility table PrismaQuant consumes, published by Tessera's
@@ -308,11 +311,6 @@ LANE_ELIGIBILITY_SCHEMAS = frozenset({
 TESSERA_RESIDENCY_MODES = frozenset({"resident", "streamed"})
 TESSERA_EXECUTION_MODES = ("eager", "compiled")
 TESSERA_GRAPH_MODES = ("none", "full_replay")
-_FAMILY_ACTIVATIONS = {
-    "TESSERA_E2M1_K2": ("e2m1_group16_ue4m3_static", "e2m1_group16_ue4m3_dynamic_t2"),
-    "TESSERA_E4M3_K1": ("fp8_per_token_dynamic", "e4m3_per_row_unfloored_t2"),
-    "TESSERA_BF16_K1": ("bf16_unquantized",),
-}
 _LAUNCH_SCHEMAS = frozenset({
     LANE_ELIGIBILITY_SCHEMA_TESSERA_V4,
 } | SCOPED_LANE_SCHEMAS)
@@ -3144,7 +3142,7 @@ class NativeRungVerdict:
 
     kind: Literal["native", "table_absent", "rung_unpublished", "family_unpublished",
                   "legacy_scope", "context_missing", "evidence", "lane_requirements",
-                  "regime_population", "cell_missing", "pin"]
+                  "regime_population", "cell_missing", "pin", "activation_mismatch"]
     reason: str = ""
     cells: tuple[EligibilityCell, ...] = ()
     rate_q256: int | None = None
@@ -3183,6 +3181,17 @@ class NativeRungVerdict:
         return tuple(sorted({cell.requires_plugin for cell in self.cells if cell.requires_plugin}))
 
 
+def candidate_serving_context(name: str, family: str, context: ServingContext) -> ServingContext:
+    """Bind a format's selected operator to an optional recorded operator."""
+    from dataclasses import replace
+
+    explicit = candidate_activation(name)
+    selected = explicit or _FAMILY_ACTIVATIONS.get(family, (None,))[0]
+    if context.activation_contract not in (None, selected):
+        raise LaneEligibilityError(f"{name}: conflicts with the serving context activation_contract")
+    return replace(context, activation_contract=explicit) if explicit is not None else context
+
+
 def native_rung_verdict(
     name: str, table: EligibilityTable,
     formats: Mapping[str, Mapping[str, Any]], *,
@@ -3191,6 +3200,8 @@ def native_rung_verdict(
     """Decide the shape-free native rung policy before its independent pin."""
     from .tessera_serving_runtime_pin import TESSERA_SERVING_PLUGIN_NAME
 
+    if serving_context is None and candidate_activation(name) is not None:
+        return NativeRungVerdict('context_missing', f"{name}: an explicit activation_contract requires serving context")
     if not table.present:
         return NativeRungVerdict('table_absent', 'no packaged Tessera serving contract is readable' + (f' ({table.absent_reason})' if table.absent_reason else ''))
     family, _k, rate = resolve_payload_rung(name, published_formats=formats)
@@ -3198,6 +3209,11 @@ def native_rung_verdict(
         return NativeRungVerdict('rung_unpublished', f"{name} resolves to no rung the packaged Tessera contract's formats table publishes")
     if not table.governs(family):
         return NativeRungVerdict('family_unpublished', f'the packaged Tessera contract does not publish {family}')
+    if serving_context is not None:
+        try:
+            serving_context = candidate_serving_context(name, family, serving_context)
+        except LaneEligibilityError as exc:
+            return NativeRungVerdict('activation_mismatch', str(exc))
     scoped = table.schema in SCOPED_LANE_SCHEMAS
     if not scoped and serving_context is not None:
         return NativeRungVerdict('legacy_scope', legacy_runtime_scope_refusal(table.schema))
@@ -3364,7 +3380,7 @@ def resolve_payload_rung(
     if published_formats is None:
         published_formats = load_published_formats()
 
-    upper = str(format_name).upper()
+    upper = weight_format(str(format_name)).upper()
     candidates = sorted(
         ((_name_prefix(entry), str(fam), entry)
          for fam, entry in published_formats.items()),

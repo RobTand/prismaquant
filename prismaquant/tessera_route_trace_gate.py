@@ -572,14 +572,15 @@ def priced_histogram(
     config: Mapping[str, Any],
     *,
     platform: str,
-    executes_by_platform: Mapping[str, Mapping[str, "str | None"]],
+    executes_by_platform: Mapping[str, Mapping[str, "str | tuple[str, ...] | None"]],
     formats: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Count the artifact's Tessera modules per priced activation contract."""
+    from .activation_operators import checkpoint_method, resolve_activation_contract
+
     quant = config.get("quantization_config") if isinstance(config, Mapping) else None
-    if not isinstance(quant, Mapping) or quant.get("quant_method") != "tessera":
-        raise TesseraRouteTraceError(
-            "config.json quantization_config.quant_method is not 'tessera'")
+    if not isinstance(quant, Mapping):
+        raise TesseraRouteTraceError("config.json needs quantization_config")
     groups = quant.get("config_groups")
     if not isinstance(groups, Mapping) or not groups:
         raise TesseraRouteTraceError(
@@ -592,6 +593,7 @@ def priced_histogram(
     executes = executes_by_platform[platform]
     histogram: Counter = Counter()
     owners: dict[str, str] = {}
+    operators = set()
     for name, group in sorted(groups.items()):
         where = f"config_groups.{name}"
         if not isinstance(group, Mapping):
@@ -610,21 +612,33 @@ def priced_histogram(
         if structure not in TRACE_KIND_FOR_STRUCTURE:
             raise TesseraRouteTraceError(f"{where}: unsupported structure {structure!r}")
         payload_family = payload_family_for_grid(grid, formats, where=where)
+        try:
+            declared = scheme.get("activation_contract")
+            if "activation_contract" in scheme and not isinstance(declared, str):
+                raise ValueError("activation_contract must be a string")
+            operator = resolve_activation_contract(payload_family, declared)
+        except (ValueError, KeyError) as exc:
+            raise TesseraRouteTraceError(f"{where}: {exc}") from exc
+        operators.add(operator)
         if payload_family not in executes:
             raise TesseraRouteTraceError(
                 f"{where}: platform {platform!r} states nothing for "
                 f"{payload_family}; an unstated family is not a backed one")
-        contract = executes[payload_family]
-        if contract is None:
+        published = executes[payload_family]
+        backs = (operator in published if isinstance(published, tuple)
+                 else operator == published == resolve_activation_contract(payload_family))
+        if not backs:
             raise TesseraRouteTraceError(
                 f"{where}: priced {payload_family} ({family}, grid {grid}) but "
-                f"the pinned runtime has no native route for it on {platform!r}")
-        key = _key(family, TRACE_KIND_FOR_STRUCTURE[structure], contract)
+                f"the pinned runtime has no native route for {operator!r} on {platform!r}")
+        key = _key(family, TRACE_KIND_FOR_STRUCTURE[structure], operator)
         for owner in targets:
             if not isinstance(owner, str) or not owner or owner in owners:
                 raise TesseraRouteTraceError(f"{where}: malformed or duplicate target {owner!r}")
             owners[owner] = key
             histogram[key] += 1
+    if quant.get("quant_method") != checkpoint_method(operators):
+        raise TesseraRouteTraceError("config.json quant_method differs from selected activation contracts")
     return {"histogram": dict(sorted(histogram.items())), "owners": dict(sorted(owners.items()))}
 
 
@@ -798,7 +812,7 @@ def compare_route_traces(
     expected_ranks: int,
     config: Mapping[str, Any],
     platform: str,
-    executes_by_platform: Mapping[str, Mapping[str, "str | None"]],
+    executes_by_platform: Mapping[str, Mapping[str, "str | tuple[str, ...] | None"]],
     formats: Mapping[str, Mapping[str, Any]],
     serving_source_sha256: Any = _TRACKED_PIN,
 ) -> dict[str, Any]:
@@ -826,7 +840,7 @@ def _compare_route_traces(
     expected_ranks: int,
     config: Mapping[str, Any],
     platform: str,
-    executes_by_platform: Mapping[str, Mapping[str, "str | None"]],
+    executes_by_platform: Mapping[str, Mapping[str, "str | tuple[str, ...] | None"]],
     formats: Mapping[str, Mapping[str, Any]],
     serving_source_sha256: Any = _TRACKED_PIN,
     stop_before_price: bool,
@@ -1063,7 +1077,7 @@ def compare_artifact_route_traces(
     expected_ranks: int,
     config: Mapping[str, Any],
     platform: str,
-    executes_by_platform: Mapping[str, Mapping[str, "str | None"]],
+    executes_by_platform: Mapping[str, Mapping[str, "str | tuple[str, ...] | None"]],
     formats: Mapping[str, Mapping[str, Any]],
     serving_source_sha256: Any = _TRACKED_PIN,
 ) -> dict[str, Any]:
@@ -1215,7 +1229,7 @@ def compare_artifact_route_traces(
            + ", ".join(late_shown) if late else "")))
 
 
-def load_trace_contract() -> tuple[dict[str, dict[str, "str | None"]], dict[str, dict[str, Any]]]:
+def load_trace_contract() -> tuple[dict[str, dict[str, "str | tuple[str, ...] | None"]], dict[str, dict[str, Any]]]:
     """``(executes_by_platform, formats)`` from the pinned packaged contract.
 
     Read through the same dependency-free home the scoped census uses. An
@@ -1234,7 +1248,8 @@ def load_trace_contract() -> tuple[dict[str, dict[str, "str | None"]], dict[str,
         raise TesseraRouteTraceError(
             "the packaged Tessera contract publishes no lane_eligibility "
             "table; the priced activation contracts cannot be derived")
-    executes = {key: dict(entry.executes) for key, entry in sorted(table.platform_entries.items())}
+    executes = {key: dict(entry.activation_contracts or entry.executes)
+                for key, entry in sorted(table.platform_entries.items())}
     if not executes:
         raise TesseraRouteTraceError(
             "the packaged Tessera contract publishes no platform axis; what a "

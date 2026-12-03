@@ -101,6 +101,10 @@ def _empty_cache(cache_dir=None):
 def test_mtp_menu_uses_shared_renderer_and_appends_disk_cache(
     tmp_path, monkeypatch,
 ):
+    import json
+
+    from prismaquant.production_weight_cache import PACKED_EXPERT_RENDER_SCORE_SCHEMA
+
     _patch_auto_config(monkeypatch)
     activation_dir = tmp_path / "activations"
     weight_dir = tmp_path / "weights"
@@ -115,6 +119,12 @@ def test_mtp_menu_uses_shared_renderer_and_appends_disk_cache(
     _write_activation(activation_dir, "mtp.fc", rows)
     _write_activation(activation_dir, "mtp.proj", rows.flip(0))
     cache = _empty_cache(weight_dir)
+    weight_dir.mkdir()
+    sidecar = weight_dir / "render_scores.json"
+    packed_key = "mlp.experts.down_proj|NVFP4"
+    packed = {"schema": PACKED_EXPERT_RENDER_SCORE_SCHEMA, "qname": "mlp.experts.down_proj",
+              "format": "NVFP4", "render_format": "NVFP4", "score": 0.25}
+    sidecar.write_text(json.dumps({"records": {packed_key: packed}}))
 
     rendered = fill_profile_mtp_production_cache(
         cache,
@@ -138,6 +148,8 @@ def test_mtp_menu_uses_shared_renderer_and_appends_disk_cache(
     )
     assert cache.get("mtp.fc", "FP8_E4M3").shape == (4, 4)
     assert cache.metadata["requested_entries"] == 3
+    assert json.loads(sidecar.read_text())["records"][packed_key] == packed
+    assert packed_key not in cache.metadata["render_scores"]["records"]
     mtp_meta = cache.metadata["mtp_render"]
     assert mtp_meta["schema"] == MTP_RENDER_METADATA_SCHEMA
     assert mtp_meta["entries"] == 2

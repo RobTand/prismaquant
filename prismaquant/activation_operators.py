@@ -1,0 +1,89 @@
+"""Activation operator metadata and pricing keys."""
+
+NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
+FP8_T2 = "e4m3_per_row_unfloored_t2"
+
+TESSERA_QUANT_METHODS = ("tessera", "tessera_activation_v1")
+ACTIVATION_OPERATORS = {}
+for _name, _grouped, _terms, _row_scale, _scope in (
+    ("e2m1_group16_ue4m3_static", True, 1, "fp32_static_per_module", "static_per_module"),
+    ("fp8_per_token_dynamic", False, 1, "fp32_floored_dequant_multiplier", "per_row_rank_local_k"),
+    (NVFP4_T2, True, 2, "fp32_quant_multiplier", "per_term_per_row_full_logical_k"),
+    (FP8_T2, False, 2, "fp32_unfloored_dequant_multiplier", "per_term_per_row_full_logical_k"),
+):
+    ACTIVATION_OPERATORS[_name] = {
+        "grid": "E2M1" if _grouped else "E4M3FN",
+        "group_size": 16 if _grouped else None,
+        "block_scale_dtype": "UE4M3" if _grouped else None,
+        "row_scale": _row_scale,
+        "scale_scope": _scope,
+        "residual_dtype": "float32" if _terms == 2 else None,
+        "num_terms": _terms,
+        "term_policy": "all_active_rows",
+        "requires_input_global_scale": _grouped and _terms == 1,
+        "required_quant_method": TESSERA_QUANT_METHODS[_terms - 1],
+    }
+
+
+FAMILY_ACTIVATIONS = {
+    "TESSERA_E2M1_K2": ("e2m1_group16_ue4m3_static", NVFP4_T2),
+    "TESSERA_E4M3_K1": ("fp8_per_token_dynamic", FP8_T2),
+    "TESSERA_BF16_K1": ("bf16_unquantized",),
+}
+FAMILY_ACTIVATIONS["TESSERA_E2M1_K1"] = FAMILY_ACTIVATIONS["TESSERA_E2M1_K2"][:1]
+_GRID_FAMILIES = dict(zip(("E2M1x2", "E4M3", "BF16", "E2M1"), FAMILY_ACTIVATIONS))
+
+
+def resolve_activation_contract(family: str, operator: str | None = None) -> str:
+    compatible = FAMILY_ACTIVATIONS[family]
+    if operator is None:
+        return compatible[0]
+    if operator not in compatible:
+        raise ValueError(f"activation_contract {operator!r} is invalid for {family}; expected {compatible}")
+    return operator
+
+
+def grid_activation_contract(grid: str, operator: str | None = None) -> str:
+    return resolve_activation_contract(_GRID_FAMILIES[grid], operator)
+
+
+def requires_input_global_scale(operator: str) -> bool:
+    return operator != "bf16_unquantized" and ACTIVATION_OPERATORS[operator]["requires_input_global_scale"]
+
+
+def activation_quant_method(operator: str) -> str:
+    if operator == "bf16_unquantized":
+        return TESSERA_QUANT_METHODS[0]
+    return ACTIVATION_OPERATORS[operator]["required_quant_method"]
+
+
+def weight_format(name: str) -> str:
+    """Return the recipe and rate key for the weight render."""
+    return name.partition("@")[0] if name.startswith("TESSERA_") else name
+
+
+def candidate_activation(name: str) -> str | None:
+    return name.partition("@")[2] if name.startswith("TESSERA_") and "@" in name else None
+
+
+def candidate_format(name: str, operator: str | None = None) -> str:
+    base = weight_format(name)
+    encoded = candidate_activation(name)
+    if encoded is not None and operator is not None and operator != encoded:
+        raise ValueError(f"{name}: conflicting activation_contract {operator!r}")
+    operator = encoded if encoded is not None else operator
+    if operator is None:
+        return base
+    selected = resolve_activation_contract(base.rsplit("_R", 1)[0], operator)
+    return base if activation_quant_method(selected) == TESSERA_QUANT_METHODS[0] else f"{base}@{selected}"
+
+
+def checkpoint_method(operators) -> str:
+    legacy, activation = TESSERA_QUANT_METHODS
+    return activation if any(activation_quant_method(op) == activation for op in operators) else legacy
+
+
+def nvfp4_static_scale_bytes(operator: str, *, experts: int | None = None) -> int:
+    if not requires_input_global_scale(operator):
+        return 0
+    return 4 if experts is None else 12 * experts + 8

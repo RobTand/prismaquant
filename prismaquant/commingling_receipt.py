@@ -20,6 +20,7 @@ from typing import Any, Literal, TypeVar
 from .contract_checks import Contract, unique_json_object
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .staged_manifest import open_regular
+from .activation_operators import candidate_format, resolve_activation_contract
 from .tessera_legal_domain import CONTROL_FAMILIES, PRIMARY_FAMILIES
 
 __all__ = [
@@ -122,6 +123,10 @@ def _positive_coordinate(value, label):
 
 
 def _scope_mapping(value):
+    if isinstance(value, OperatorScope) and (value.activation_contract is None
+            or value.activation_contract == resolve_activation_contract(value.family)):
+        return {key: _scope_mapping(item) for key, item in vars(value).items()
+                if key != "activation_contract"}
     if is_dataclass(value):
         value = vars(value)
     if isinstance(value, Mapping):
@@ -190,12 +195,28 @@ class OperatorScope:
     reference_rungs: tuple[int, ...]
     alias: str
     launches: Mapping[str, LaunchPair]
+    activation_contract: str | None = None
+
+    @property
+    def format_scope(self):
+        return self.family, self.reference_rungs, self.activation_contract
+
+    def candidate(self, rung):
+        return candidate_format(f"{self.family}_R{rung}", self.activation_contract)
 
     @classmethod
     def parse(cls, raw):
-        d = _record_fields(cls, raw)
+        d = _record_fields(cls, {"activation_contract": None, **check.mapping(raw, where=cls.__name__)})
         check.require(d["structure"] in ("dense", "routed_moe"), "invalid operator structure")
-        _bound_label(d["family"], _FAMILIES, "operator family")
+        family = _bound_label(d["family"], _FAMILIES, "operator family")
+        operator = d["activation_contract"]
+        if family == "stock":
+            check.require(operator is None, "stock operator cannot declare Tessera activation_contract")
+        else:
+            try:
+                d["activation_contract"] = resolve_activation_contract(family, operator)
+            except (KeyError, ValueError) as exc:
+                raise check.exception(str(exc)) from exc
         for key in ("quantizer", "alias"):
             check.string(d[key], where=key)
         for key in ("modules", "role_order"):
@@ -277,7 +298,7 @@ class ComminglingScope:
             check.require(d["structure"] == "routed_moe" or op.structure == "dense", "routed operator in a dense scope")
             check.integer(op.rank, where="operator rank", minimum=0, maximum=d["tensor_parallel"] - 1)
             check.require(op.launches.keys() == d["phases"].keys(), "operator launches differ from phases")
-            owners.extend((op.rank, module, op.family, op.reference_rungs) for module in op.modules)
+            owners.extend((op.rank, module, *op.format_scope) for module in op.modules)
         _distinct(owners, "rank/module/format")
         d["fixed_launches"] = _receipt_map(d["fixed_launches"], "fixed_launches", lambda pairs:
             _distinct(map(_launch_pair, _row_array(pairs, "fixed_launches")), "fixed launch", allow_empty=True))
@@ -396,7 +417,8 @@ def _latency_rows(kind, raw, scope, evidence):
             check.require(set(d["readers"]) <= scope.operators.keys(), "unknown site reader")
             readers = [scope.operators[label] for label in d["readers"]]
             check.require(len({(r.rank, r.alias) for r in readers}) == 1, "site readers do not share an input alias")
-            quantizers = set(zip(d["aliases"], (r.quantizer for r in readers)))
+            quantizers = {(alias, r.quantizer, r.activation_contract)
+                          for alias, r in zip(d["aliases"], readers, strict=True)}
             check.require(len(quantizers) == len(set(d["aliases"])), "quantizer alias crosses activation contracts")
         else:
             d["active_set"] = frozenset(_names_in(d["active_set"], "active_set", allow_empty=True))
@@ -617,10 +639,10 @@ class ComminglingReceipt:
               evidence_root: Path | None = None):
         d = _record_fields(cls, document)
         check.require(d["schema"] == COMMINGLING_RECEIPT_SCHEMA, "unknown commingling receipt schema")
-        if isinstance(expected_scope, ComminglingScope):
-            expected_scope = _scope_mapping(expected_scope)
-        _scope_match(d["scope"], expected_scope)
         scope = ComminglingScope.parse(d["scope"])
+        if not isinstance(expected_scope, ComminglingScope):
+            expected_scope = ComminglingScope.parse(expected_scope)
+        _scope_match(_scope_mapping(scope), _scope_mapping(expected_scope))
         ticks_per_ms = _positive_coordinate(d["ticks_per_ms"], "ticks_per_ms")
         evidence = {}
         census = None

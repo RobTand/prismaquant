@@ -1,29 +1,23 @@
 import json
 from copy import deepcopy
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
 from prismaquant import lane_eligibility as lane
 from prismaquant import tessera_runtime_contract as runtime
-
-# Tessera 9b8e08867 runtime_contract.json with the changelog removed.
-# The measured GB10 vectors include the padded rows.
-FIXTURE = Path(__file__).parent / "fixtures" / "tessera_runtime_contract_v72.json"
-TESSERA_REF = "9b8e08867"
-PLATFORM = "sm_121"
-NVFP4 = "e2m1_group16_ue4m3_dynamic_t2"
-FP8 = "e4m3_per_row_unfloored_t2"
-STATIC = "e2m1_group16_ue4m3_static"
-FP8_DEFAULT = "fp8_per_token_dynamic"
-FAMILY = "TESSERA_E4M3_K1"
-IMAGE = "localhost/prismaquant/spark-vllm-nccl230@sha256:" + (
-    "5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a")
-BUILDS = {
-    NVFP4: "sha256:490b68417fc46c654f9fd935022270a386196b770aa31d94fc8057edfefac4cc",
-    FP8: "sha256:a0ae998f172aac3ca2d55e977886376bdfebc56149ce90aae2f26409dd36e326",
-}
+from tessera_runtime_contract_v72_fixtures import (
+    BUILDS,
+    FAMILY,
+    FIXTURE,
+    FP8,
+    FP8_DEFAULT,
+    IMAGE,
+    NVFP4,
+    PLATFORM,
+    STATIC,
+    TESSERA_REF,
+)
 
 
 @pytest.fixture
@@ -98,7 +92,7 @@ def test_v3_selects_the_same_operator_on_each_backend(payload, platform):
     record["generated"]["gcn_arch"] = platform
     for vector in record["contracts"][FP8]["vectors"]:
         vector["backend"] = "rocm"
-        vector["op"] = "example.hip.quantize_e4m3_t2"
+        vector["op"] = ROCM_FP8_OP
         vector["kernel_build"] = "sha256:" + "f" * 64
     block["platforms"][platform] = [record]
     table = _contract(payload).activation_quantizers
@@ -106,7 +100,7 @@ def test_v3_selects_the_same_operator_on_each_backend(payload, platform):
         FP8, platform=platform, executing_image=IMAGE, kernel_build="sha256:" + "f" * 64, table=table)
     assert stamp["backend"] == "rocm"
     assert stamp["platform"] == platform
-    assert stamp["op"] == "example.hip.quantize_e4m3_t2"
+    assert stamp["op"] == ROCM_FP8_OP
     assert stamp["generated"]["gcn_arch"] == platform
     assert _verify(payload, FP8)["backend"] == "cuda"
     duplicate = deepcopy(record)
@@ -115,8 +109,9 @@ def test_v3_selects_the_same_operator_on_each_backend(payload, platform):
     with pytest.raises(runtime.TesseraContractError, match="duplicate row-term attestation"):
         _contract(payload)
     block["platforms"][platform].pop()
-    record["contracts"][FP8]["vectors"][0]["op"] = "another.hip.op"
-    with pytest.raises(runtime.TesseraContractError, match="one op and kernel_build"):
+    for vector in record["contracts"][FP8]["vectors"]:
+        vector["op"] = "example.hip.quantize_e4m3_t2"
+    with pytest.raises(runtime.TesseraContractError, match="invalid row_terms_v1 op"):
         _contract(payload)
 
 
@@ -391,3 +386,102 @@ def test_legacy_contracts_accept_v2_without_activation_axes(payload, version):
     assert table.platform_executes(family, "gfx1151") is None
     assert table.platform_executes(family, "gfx1151", activation_contract=STATIC) is None
     assert table.platform_executes(family, "gfx1151", activation_contract=NVFP4) == "unstated"
+
+
+@pytest.mark.parametrize("version", [72, 73, 74])
+def test_fused_operator_licence_depends_on_contract_version(payload, version):
+    payload["contract_version"] = version
+    payload["quant_method"]["accepted"] = ["tessera", "tessera_activation_v1"]
+    assert _contract({**payload, "contract_version": 72}).supported_quant_methods == (
+        "tessera", "tessera_activation_v1")
+    fields = payload["fused_module"]["fields"]
+    fields.pop("activation_contract", None)
+    if version >= 74:
+        with pytest.raises(runtime.TesseraContractError, match="activation_contract must be shared"):
+            _contract(payload)
+    else:
+        assert "activation_contract" not in _contract(payload).fused_module.fields
+    fields["activation_contract"] = "shared"
+    assert _contract(payload).fused_module.fields["activation_contract"] == "shared"
+    fields["activation_contract"] = "per_member"
+    with pytest.raises(runtime.TesseraContractError, match="activation_contract must be shared"):
+        _contract(payload)
+    if version == 74:
+        payload["quant_method"]["accepted"] = ["tessera"]
+        with pytest.raises(runtime.TesseraContractError, match="quant_method disagrees"):
+            _contract(payload)
+
+
+ROCM_FP8_OP = "tessera.rdna_quant.e4m3_per_row_unfloored_t2_packed"
+
+
+def _bare_metal_fp8(payload, platform):
+    table = payload["activation_quantizers"]
+    entry = deepcopy(table["platforms"][PLATFORM][1])
+    entry["generated"].pop("compute_capability")
+    entry["generated"].update(image=None, vllm=None, gcn_arch=platform)
+    entry["contracts"].pop(NVFP4)
+    for vector in entry["contracts"][FP8]["vectors"]:
+        vector.update(backend="rocm", op=ROCM_FP8_OP, kernel_build="sha256:" + "b" * 64)
+    table["platforms"][platform] = [entry]
+    return entry
+
+
+@pytest.mark.parametrize("platform", ["gfx1151", "gfx1201"])
+def test_bare_metal_rocm_preserves_explicit_null_provenance(payload, platform):
+    assert payload["lane_eligibility"]["platforms"][platform]["serve_image"] is None
+    _bare_metal_fp8(payload, platform)
+    table = _contract(payload).activation_quantizers
+    entry, = table[platform].values()
+    row = entry[FP8]
+    assert row.generated.image is None
+    assert row.generated.vllm is None
+    assert row.answer()[:5] == [platform, FP8, None, "rocm", ROCM_FP8_OP]
+    stamp = runtime.require_activation_quantizer_attested(
+        FP8, platform=platform, table=table, executing_image=None, kernel_build=row.kernel_build)
+    assert stamp["generated"]["image"] is None
+    assert stamp["generated"]["vllm"] is None
+    assert stamp["generated"]["gcn_arch"] == platform
+    assert stamp["op"] == ROCM_FP8_OP
+    assert stamp["vectors"] == 9
+    with pytest.raises(runtime.TesseraContractError, match="requires the executing_image"):
+        runtime.require_activation_quantizer_attested(
+            FP8, platform=platform, table=table, kernel_build=row.kernel_build)
+    with pytest.raises(runtime.TesseraContractError, match="does not match kernel_build"):
+        runtime.require_activation_quantizer_attested(
+            FP8, platform=platform, table=table, executing_image=None, kernel_build=BUILDS[FP8])
+
+
+@pytest.mark.parametrize("kind", ["container", "cuda", "static", "v2", "wrong_backend", "half_null", "lane_backend", "lane_arch", "missing_lane_arch"])
+def test_null_provenance_refuses_outside_bare_metal_rocm(payload, kind):
+    block = payload["activation_quantizers"]
+    if kind == "cuda":
+        block["platforms"][PLATFORM][1]["generated"].update(image=None, vllm=None)
+        match = "generated.image"
+    else:
+        platform = "gfx1151"
+        entry = _bare_metal_fp8(payload, platform)
+        match = "generated.image"
+        if kind == "container":
+            payload["lane_eligibility"]["platforms"][platform]["serve_image"] = IMAGE
+        elif kind in ("lane_backend", "lane_arch", "missing_lane_arch"):
+            lane = payload["lane_eligibility"]["platforms"][platform]
+            if kind == "lane_backend":
+                lane["backend"] = "cuda"
+            elif kind == "lane_arch":
+                lane["gcn_arch"] = "gfx1201"
+            else:
+                del lane["gcn_arch"]
+        elif kind == "static":
+            entry["contracts"][STATIC] = deepcopy(block["platforms"][PLATFORM][0]["contracts"][STATIC])
+        elif kind == "v2":
+            block["schema"] = runtime.ACTIVATION_QUANTIZER_SCHEMA_V2
+            block["platforms"][PLATFORM].pop()
+            entry["generated"]["compute_capability"] = "11.5"
+        elif kind == "wrong_backend":
+            entry["contracts"][FP8]["vectors"][0]["backend"] = "cuda"
+            match = "invalid row_terms_v1 kind or backend"
+        elif kind == "half_null":
+            entry["generated"]["vllm"] = "0.30"
+    with pytest.raises(runtime.TesseraContractError, match=match):
+        runtime._parse_activation_quantizers(payload, str(FIXTURE))

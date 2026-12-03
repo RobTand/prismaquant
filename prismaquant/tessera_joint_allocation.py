@@ -42,11 +42,13 @@ def _add(target, key, value, where):
 
 
 def bind_allocation_payload(joint, data, prepared, cache_metadata, *, plan_sha256, prepared_binding,
-                            scope='ordinary_handoff'):
+                            scope='ordinary_handoff', activation_candidates=None, row_term_scopes=None, evaluation_plan=None):
     """Join already-authenticated artifacts without replacing any joint field."""
     from .cost_currency import require_run_currency, require_sampled_joint_run_currency
     from .schemas import validate_cost_payload, validate_probe_payload
     from . import tessera_expert_projection as tep
+    from .joint_served_activation import ROW_TERM_BINDINGS_KEY, pricing_formats, row_term_bindings
+    from .activation_operators import candidate_activation, weight_format
 
     _require(scope in ('ordinary_handoff', 'sampled_joint_panel'), 'unknown joint binding scope')
     if scope == 'ordinary_handoff':
@@ -75,6 +77,12 @@ def bind_allocation_payload(joint, data, prepared, cache_metadata, *, plan_sha25
     _same(prepared.get('calibration_input'), evidence.get('calibration_input'), 'prepared calibration')
     roster = {name: list(formats) for name, formats in data.formats_by_qname.items()}
     _same(prepared.get('formats_by_qname'), roster, 'prepared candidate roster')
+    roster = pricing_formats(roster, activation_candidates)
+    if scope == 'sampled_joint_panel' and evaluation_plan is not None:
+        from .tessera_joint_eval_panel import evaluation_formats
+
+        roster = evaluation_formats(evaluation_plan, roster)
+    activation_bindings = {ROW_TERM_BINDINGS_KEY: row_term_bindings(roster, row_term_scopes)}
     _same(set(joint['costs']), set(roster), 'joint unit roster')
     _same(set(joint['stats']), set(roster), 'joint statistic roster')
     for item in (prepared, evidence):
@@ -176,12 +184,22 @@ def bind_allocation_payload(joint, data, prepared, cache_metadata, *, plan_sha25
                 _require(not operator['activation']['quantizes_input'] and
                          all(value == 0 for value in row['x2_per_probe']), f'{name}: BF16 is not measured zero')
                 continue
-            pair = (name, fmt)
+            base = weight_format(fmt)
+            activation_id = candidate_activation(fmt)
+            pair = (name, base)
             receipt = verified[pair]
             for key in ('source_weight', 'rendered_weight'):
                 _same(operator[key], receipt[key], f'{name}@{fmt}: prepared {key}')
             priced_scale = None
-            if policy is None:
+            if activation_id is not None:
+                from .format_registry import get_format
+                from .joint_aura import activation_identity
+
+                _same(operator['activation'], activation_identity(get_format(fmt), activation_bindings, name),
+                      f'{name}@{fmt}: exact dynamic activation')
+                _require(operator.get('served_activation_policy') is None and row.get('input_global_scale') is None,
+                         'dynamic activation has a donor-scale policy or static scale')
+            elif policy is None:
                 _same(operator['activation'], receipt['activation'], f'{name}@{fmt}: prepared activation')
                 _require(operator.get('served_activation_policy') is None, 'unbound served activation override')
             else:
@@ -203,14 +221,18 @@ def bind_allocation_payload(joint, data, prepared, cache_metadata, *, plan_sha25
             _same(record['identity']['source'], source_record, f'{name}: original source identity')
             _same(source['shape'], source_record['shape'], f'{name}: original source dimensions')
             _same(source['dtype'].removeprefix('torch.'), source_record['dtype'].removeprefix('torch.'), f'{name}: original source dtype')
-            anchor_row = data.payload['costs'][name][fmt]
+            anchor_row = data.payload['costs'][name][base]
             _same(receipt['activation']['input_global_scale'], anchor_row.get('input_global_scale'), f'{name}@{fmt}: qualified original static scale')
-            if priced_scale is None:
+            if priced_scale is None and activation_id is None:
                 _same(operator['activation']['input_global_scale'], anchor_row.get('input_global_scale'), f'{name}@{fmt}: original static scale')
             for key in ROW_FIELDS:
+                if activation_id is not None and key in ('input_global_scale', 'activation_contract'):
+                    continue
                 if key in anchor_row:
                     value = priced_scale if key == 'input_global_scale' and priced_scale is not None else anchor_row[key]
                     _add(result['costs'][name][fmt], key, value, f'{name}@{fmt}')
+            if activation_id is not None:
+                _add(result['costs'][name][fmt], 'activation_contract', activation_id, f'{name}@{fmt}')
     for key in PROVENANCE_FIELDS:
         if key in original:
             _add(result['provenance'], key, original[key], 'joint provenance')
@@ -224,8 +246,9 @@ def bind_allocation_payload(joint, data, prepared, cache_metadata, *, plan_sha25
             for fmt in roster[name]:
                 if fmt == 'BF16':
                     continue
-                record = data.cells[name, fmt]['record']
-                _same(original_wires.get(name, {}).get(fmt), record, f'{name}@{fmt}: projected wire receipt')
+                base = weight_format(fmt)
+                record = data.cells[name, base]['record']
+                _same(original_wires.get(name, {}).get(base), record, f'{name}@{fmt}: projected wire receipt')
                 wires[name][fmt] = copy.deepcopy(record)
         _add(result, tep.EXPERT_WIRES_KEY, wires, 'joint payload')
         # The existing population/projection validator checks coverage without
@@ -306,7 +329,8 @@ def handoff(*, joint_binding, plan_binding, output_path):
     # hash each shared identity once instead (PQ #1256), as the allocator does.
     prepare_joint_aura_identities(joint)
     result = bind_allocation_payload(joint, data, prepared, cache.metadata,
-        plan_sha256=plan_binding['sha256'], prepared_binding=prepared_binding)
+        plan_sha256=plan_binding['sha256'], prepared_binding=prepared_binding,
+        activation_candidates=plan.get("activation_candidates"), row_term_scopes=plan.get("row_term_scopes"))
     result['provenance']['tessera_joint_allocation']['original_joint_cost'] = dict(joint_binding)
     output = Path(output_path)
     _require(not output.exists() and output.resolve() != Path(joint_binding['path']).resolve(), 'handoff output must be new')

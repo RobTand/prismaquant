@@ -32,14 +32,18 @@ from prismaquant.production_weight_cache import (
     NVFP4_JOINT_GLOBAL_WITNESS_KEY,
     ProductionWeightCache,
     _check_and_record_append_identity,
+    _load_render_score_sidecar,
+    _packed_render_scores,
+    _render_base_format,
     _weighted_render_family,
     _write_render_score_sidecar,
     build_mtp_append_identity,
+    canonical_cache_candidate,
     nvfp4_joint_global_witness_section,
     nvfp4_joint_global_witnesses,
 )
 from prismaquant.render_cache_paths import require_injective_cache_filenames
-from prismaquant.streaming_production_cache import _canon_fmt, _render_dense_layer
+from prismaquant.streaming_production_cache import _render_dense_layer
 
 
 MTP_RENDER_METADATA_SCHEMA = (
@@ -55,7 +59,7 @@ def _nonbf16_mtp_assignment(
         qname_s = str(qname)
         if not qname_s.startswith("mtp."):
             continue
-        fmt_canon = _canon_fmt(fmt)
+        fmt_canon = canonical_cache_candidate(fmt)
         if fmt_canon != "BF16":
             out[qname_s] = fmt_canon
     return out
@@ -299,7 +303,7 @@ def fill_profile_mtp_production_cache(
         return 0
 
     menu_formats = tuple(dict.fromkeys(
-        _canon_fmt(fmt) for fmt in formats if str(fmt).strip()
+        canonical_cache_candidate(fmt) for fmt in formats if str(fmt).strip()
     ))
     menu_formats = tuple(fmt for fmt in menu_formats if fmt != "BF16")
     if not assignment_scope and not menu_formats:
@@ -391,6 +395,11 @@ def fill_profile_mtp_production_cache(
             for fmt in fmts
         }
 
+        weight_pairs = {
+            (qname, canonical_cache_candidate(_render_base_format(fmt)))
+            for qname, fmt in expected_pairs
+        }
+
         cache_path = Path(cache.cache_dir) if cache.cache_dir else None
         requested_path = Path(cache_dir) if cache_dir is not None else None
         if cache_path is not None and requested_path is not None:
@@ -415,7 +424,7 @@ def fill_profile_mtp_production_cache(
         # stale-scope pruning below on purpose: a replaced stripe's manifest
         # key still names a disk shard that survives the prune and would
         # take the overwrite.
-        append_pairs = set(expected_pairs)
+        append_pairs = weight_pairs.copy()
         if cache_dir_path is not None:
             append_pairs.update(cache.weights)
         require_injective_cache_filenames(
@@ -474,7 +483,7 @@ def fill_profile_mtp_production_cache(
         # harmless and deliberately left recoverable, but stale manifest keys,
         # failures, or activation scales must not leak across stripes/reruns.
         for key in list(cache.weights):
-            if key[0].startswith("mtp.") and key not in expected_pairs:
+            if key[0].startswith("mtp.") and key not in weight_pairs:
                 cache.weights.pop(key)
         for key in list(cache.failed):
             if key[0].startswith("mtp."):
@@ -556,10 +565,10 @@ def fill_profile_mtp_production_cache(
             "activation_rows": dict(sorted(activation_rows.items())),
             "max_act_rows": int(max_act_rows),
         }
-        _write_render_score_sidecar(
-            None if cache_dir_path is None else cache_dir_path / "render_scores.json",
-            render_score_records,
-        )
+        if cache_dir_path is not None:
+            score_path = cache_dir_path / "render_scores.json"
+            _write_render_score_sidecar(score_path, render_score_records,
+                retained_packed=_packed_render_scores(_load_render_score_sidecar(score_path)))
         if progress:
             print(
                 f"[prod-cache/mtp] rendered {rendered} exact MTP cache "

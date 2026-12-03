@@ -58,7 +58,7 @@ def _surface(*, dense=None, routed=None, stacks=None, scheme=None):
     routed = dict(routed or {})
     stacks = stacks if stacks is not None else {}
 
-    def fused_module(tensor):
+    def fused_module(tensor, architecture=None, *, config=None, tensor_names=None):
         for module, members in FUSED.items():
             if tensor in members:
                 return module, members
@@ -561,3 +561,107 @@ def test_the_surface_imports_from_the_package_not_experiments():
     surface = writer.tessera_surface()
     assert surface.quantizable is module.quantizable
     assert surface.module_scheme_key is serving_plan.module_scheme_key
+
+
+@pytest.mark.parametrize("members", [QKV, GATE_UP])
+def test_two_term_fused_members_share_one_activation(members):
+    from prismaquant.activation_operators import FP8_T2
+
+    config = {name.removesuffix(".weight"): "TESSERA_E4M3_K1_R1024" for name in members}
+    options = dict(cover="as-allocated", allow_disagreement=True, surface=_surface(),
+                   with_control=False)
+    plan, provenance = writer.build_serving_plan(config, DENSE, **options)
+    assert provenance["quant_method"] == "tessera"
+    assert all(plan[name] == {"grid": "E4M3", "q256": 1024} for name in members)
+    selected = {"tessera_format": "TESSERA_E4M3_K1_R1024", "activation_contract": FP8_T2}
+    config[members[0].removesuffix(".weight")] = selected
+    with pytest.raises(writer.PlanError, match="fused siblings must share one activation_contract"):
+        writer.build_serving_plan(config, DENSE, **options)
+    config = dict.fromkeys(config, selected)
+    plan, provenance = writer.build_serving_plan(config, DENSE, **options)
+    assert provenance["quant_method"] == "tessera_activation_v1"
+    assert all(plan[name] == {"grid": "E4M3", "q256": 1024, "activation_contract": FP8_T2}
+               for name in members)
+    assert all(entry == "BF16" for name, entry in plan.items() if name not in members)
+
+
+def test_two_term_routed_operator_belongs_to_the_stack():
+    from prismaquant.activation_operators import NVFP4_T2
+
+    names = tuple(STACK_TENSORS)
+    layout = {STACK: "unpacked_per_expert"}
+    modules = {name: {"grid": "E2M1x2", "q256": 896, "activation_contract": NVFP4_T2}
+               for name in names}
+    stacked = writer.stack_plan(modules, {STACK: names}, layout)
+    assert stacked == {STACK: {**modules[names[0]], "source_layout": layout[STACK]}}
+    assert writer.checkpoint_quant_method(stacked) == "tessera_activation_v1"
+    modules[names[0]].pop("activation_contract")
+    with pytest.raises(writer.PlanError, match="routed stack must share one activation_contract"):
+        writer.stack_plan(modules, {STACK: names}, layout)
+
+
+def test_residency_delta_counts_one_fused_scale_and_one_stack():
+    from prismaquant.activation_operators import NVFP4_T2
+
+    static = {"grid": "E2M1x2", "q256": 896}
+    dynamic = {**static, "activation_contract": NVFP4_T2}
+    plan = {**dict.fromkeys(QKV, dynamic), **dict.fromkeys(GATE_UP, static),
+            STACK: dict(dynamic, source_layout="unpacked_per_expert")}
+    report = writer.static_activation_residency(plan, {STACK: {"experts": 8}}, _surface())
+    assert report == {"static_input_scale_bytes_per_rank": 4,
+                      "resident_bytes_delta_from_legacy_per_rank": -108}
+
+
+def test_glm_mla_operator_and_scale_count_use_checkpoint_config(tmp_path):
+    from tessera.metadata import fused_module
+
+    from prismaquant.activation_operators import NVFP4_T2, candidate_format
+
+    surface = _surface()
+    surface.fused_module = fused_module
+    names = ["model.layers.0.self_attn." + leaf for leaf in ("q_a_proj", "kv_a_proj_with_mqa")]
+    shapes = {name + ".weight": (64, 64) for name in names}
+    (tmp_path / "config.json").write_text(json.dumps({
+        "architectures": ["Glm5NextForConditionalGeneration"],
+        "text_config": {"layer_types": ["deepseek_sparse_attention"], "q_lora_rank": 32},
+    }))
+    base = "TESSERA_E2M1_K2_R896"
+    t2 = candidate_format(base, NVFP4_T2)
+    args = dict(model=tmp_path, cover="as-allocated", allow_disagreement=False,
+                surface=surface, with_control=False)
+    with pytest.raises(writer.PlanError, match="fused_qkv_a_proj.*must share one activation_contract"):
+        writer.plan_from_assignment(dict(zip(names, (base, t2))), shapes, {}, {}, **args)
+    plan, evidence, _logical = writer.plan_from_assignment(
+        dict.fromkeys(names, t2), shapes, {}, {}, **args)
+    assert all(plan[tensor]["activation_contract"] == NVFP4_T2 for tensor in shapes)
+    assert evidence["activation_residency"] == {
+        "static_input_scale_bytes_per_rank": 0,
+        "resident_bytes_delta_from_legacy_per_rank": -4,
+    }
+
+
+def test_uniform_rate_control_preserves_activation_and_refuses_another_grid():
+    from prismaquant.activation_operators import FP8_T2
+
+    tensor = "model.layers.0.mlp.down_proj.weight"
+    selected = {tensor: {"grid": "E4M3", "q256": 1024, "activation_contract": FP8_T2}}
+    uniform = {tensor: {"grid": "E4M3", "q256": 1152}}
+    assert writer.uniform_activation_plan(selected, uniform) == {
+        tensor: {"grid": "E4M3", "q256": 1152, "activation_contract": FP8_T2}}
+    assert "activation_contract" not in uniform[tensor]
+    with pytest.raises(writer.PlanError, match="uniform grid E2M1x2 cannot execute"):
+        writer.uniform_activation_plan(selected, {tensor: {"grid": "E2M1x2", "q256": 896}})
+
+
+def test_legacy_e2m1_k1_scale_is_counted_in_a_mixed_plan():
+    from prismaquant.activation_operators import NVFP4_T2
+
+    plan = {
+        "model.layers.0.mlp.down_proj.weight": {"grid": "E2M1", "q256": 768},
+        "model.layers.1.mlp.down_proj.weight": {
+            "grid": "E2M1x2", "q256": 896, "activation_contract": NVFP4_T2},
+    }
+    assert writer.static_activation_residency(plan, {}, _surface()) == {
+        "static_input_scale_bytes_per_rank": 4,
+        "resident_bytes_delta_from_legacy_per_rank": -4,
+    }
