@@ -12221,6 +12221,7 @@ pq_py_library(
         "//:prismaquant/read_traffic",
         "//:prismaquant/registry_nvfp4",
         "//:prismaquant/routed_experts",
+        "//:prismaquant/stock_formats",
         "//:prismaquant/torch_types",
         "//:tools/__init__",
         "//:tools/ci/gate_select",

@@ -10,6 +10,7 @@ from tools.ci.gate_select import dependencies
 ROOT = Path(__file__).resolve().parents[1]
 CUT_IMPORTS = {
     "prismaquant/format_registry.py": {"native_render_codec", "native_render_levers"},
+    "prismaquant/stock_formats.py": {"native_render_codec", "native_render_levers"},
     "prismaquant/nvfp4_activation_contract.py": {"format_registry", "measure_quant_cost"},
     "prismaquant/native_render_levers.py": {"native_render_codec", "nvfp4_activation_contract"},
     "prismaquant/native_render_codec.py": {"export_batched_gptq"},
