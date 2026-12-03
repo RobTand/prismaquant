@@ -1,0 +1,124 @@
+# pq-allocator-core-rs: parity and benchmark (PQ #5660)
+
+Status: measurement record, 2026-12-03. Scope: the opt-in Rust DP kernel behind
+`allocator_solver.solve_allocation`. The Python reference stays the default.
+
+## What moved, and what did not
+
+| Function | Engine | Why |
+|---|---|---|
+| `solve_allocation` DP sweep, argmax, backtrack | Rust (opt-in) | 4.3x to 5.4x faster whole call (table below) |
+| `_charged_bins`, `round`, `sum`, int division, dict order | Python | Kept on the Python side, so no CPython rounding rule is ported |
+| `_kneedle_convex_decreasing` | Python | Rust through ctypes measured slower or equal (table below) |
+| `prune_dominated` | Python | Rust through ctypes measured slower or equal (table below) |
+| `collapse_to_dp_bins` | Python | Uses `_charged_bins` (`round`); never ported |
+| `solve_scalar`, `refine_knee_golden` | Python | They orchestrate callbacks (`space.expand`, `solve_fn`). They have no numeric kernel; their cost is the DP, which they reach through `solve_allocation` |
+| `math.fsum` | not applicable | Used only on the PACT path (`allocator.py`, `pact_options` sums), not in these kernels |
+
+## Parity
+
+The differential test `tests/test_allocator_core_rs.py::test_engine_parity_differential` runs in
+ordinary pytest. It draws 6000 seeded cases with gains of `0.0`, `-0.0`, subnormals, `1e14`,
+`1e300`, `±3e30`, `±inf`, NaN, `bool`, `int`, `10**4300`, `2**53 + 1` and `-(2**63)`, and
+`n_params` up to `2**60`. It compares the returned dicts item by item, in order, with candidate
+identity, and compares exception type and text. It also counts the cases Rust answered.
+
+| Run (Flux job, head `5f2bc083`) | Cases | In domain | Answered by Rust | Mismatches |
+|---|---|---|---|---|
+| `pq-5660-check-5`, `PQ_ALLOCATOR_CORE_ENGINE=rust` | 6000 | 3687 | 3687 | 0 |
+| `pq-5660-check-5`, no library | 6000 | 3687 | 0 | 0 |
+
+"In domain" means that the reference reaches the DP and that every in-range gain is a `float`.
+The other cases are declined (non-float gain), or they return or raise before the DP. In those
+cases the reference runs and gives the same answer or exception. The full suite
+(`tests/test_allocator*.py`, `test_architecture_doc.py`, `test_docs_staleness.py`,
+`test_bazel_build_files.py`) passed with both engines: 403 passed each.
+
+The `idx_chosen < 0` backtrack branch (fall back to candidate 0) cannot be reached through
+`solve_allocation`. Each unit offers its baseline at 0 bins with a gain of 0, so bin 0 is always
+reached. A path that starts in an unreached bin carries `-1e30`, and the same options from bin 0
+reach a lower bin with a larger or equal value. Because argmax keeps the first maximum, the reached
+path always wins. The Rust unit test `unreached_bin_falls_back_to_candidate_zero` drives that
+branch directly through kernel input.
+
+## Benchmark (whole calls)
+
+Job `pq-5660-bench-4` (`f63nMnjS3xT`), dl380g10, 2 cores and 6 GiB declared, 2026-12-03 01:01:33Z
+to 01:02:08Z. "Before" is `origin/main` `b63c2554`, run with the Python engine. "After" is head
+`5f2bc083`, run with the library pinned at SHA-256
+`1f6d9ca7b5c4c75e90122bd2a17631d51c00fa8a8ae720637ab7b68cc02dec89`. A warm-up call comes before
+each timing. Each result is the median of 5 calls (min in parentheses). The model is synthetic:
+7 Linears per layer at Qwen-27B shapes, menu NVFP4 4.5 / FP8 8.25 / BF16 16 bpp, and
+`bit_precision=1e-4`.
+
+| Case | Before (ms) | After (ms) | Speed-up |
+|---|---|---|---|
+| `solve_allocation`, 448 units, target 4.75 (2502 bins) | 33.8 (33.0) | 7.1 (6.5) | 4.8x |
+| `solve_allocation`, 448 units, target 6.0 (15002 bins) | 148.5 (137.0) | 27.4 (26.9) | 5.4x |
+| `solve_allocation`, 2100 units, target 4.75 | 203.7 (192.4) | 47.6 (30.6) | 4.3x |
+| `solve_with_promotion` at 12 targets 4.6 to 5.7, 448 units | 972.3 (934.3) | 437.7 (330.8) | 2.2x |
+
+Kernel answers in the "after" runs: DP 18 of 18 and sweep 72 of 72, with 0 declines.
+
+Process totals (`/usr/bin/time`, the whole script with imports, warm-up, timed calls and profile):
+
+| Script | Wall | User CPU | Peak RSS |
+|---|---|---|---|
+| dp, before | 3.35 s | 3.08 s | 62.4 MiB |
+| dp, after | 1.15 s | 1.07 s | 72.1 MiB |
+| sweep, before | 8.94 s | 8.15 s | 225.2 MiB |
+| sweep, after | 5.74 s | 5.37 s | 226.0 MiB |
+
+The +10 MiB peak RSS for the dp script is the Rust choice table (units x bins `i32`), which is
+allocated in one block. numpy allocates the same table row by row.
+
+### Where the time went (cProfile of one warm whole call)
+
+- `solve_allocation`, 448 units at 4.75: before, 0.073 s, of which 0.058 s is the
+  `solve_allocation` body (numpy `where` and `full` per option). After, 0.018 s: the kernel call
+  (`allocator_core_rs.dp`) takes 0.011 s, and the Python option build (`_dp_options`, `_charged_bins`)
+  takes 0.003 s.
+- Sweep: before, 1.678 s, of which `solve_allocation` takes 1.272 s and promotion
+  (`promote_serving_units`) 0.312 s. After, 0.799 s: `solve_allocation` takes 0.367 s and promotion
+  0.348 s. Promotion and serving-unit naming are now 44% of the sweep.
+
+### Kernels kept in Python (bench `pq-5660-bench-2`, head `3abe607c`)
+
+Each value is the median time for 1000 calls.
+
+| Case | Python | Rust through ctypes |
+|---|---|---|
+| kneedle, 8 points | 8.7 ms | 14.0 ms |
+| kneedle, 24 points | 20.3 ms | 20.6 ms |
+| kneedle, 64 points | 46.3 ms | 35.3 ms |
+| `prune_dominated`, 4 rows | 2.4 ms | 10.7 ms |
+| `prune_dominated`, 32 rows | 18.9 ms | 21.1 ms |
+| `prune_dominated`, 256 rows | 186.9 ms | 194.1 ms |
+
+A Pareto curve has one point per `--pareto-targets` entry, which is typically fewer than 24.
+Kneedle runs three times per allocator run. At these sizes the ctypes call costs about as much as
+the Python work, so both kernels were removed (commit `1fb0f910`).
+
+### Host telemetry (Netdata)
+
+Query, from inside the job, before and after the timed runs:
+`curl -s "http://localhost:19999/api/v1/data?chart=system.cpu&after=-120&format=json"`.
+
+| Window | Samples | CPU busy mean | Min | Max |
+|---|---|---|---|---|
+| before | 120 x 1 s | 74.8% | 56.4% | 88.0% |
+| after | 120 x 1 s | 72.8% | 56.4% | 92.6% |
+
+The 1-minute load average was 72.1 at the start and 76.4 at the end, on 80 threads. The host was
+busy with other work during both windows. Both engines ran in the same job under the same load, so
+the ratios hold. The absolute times are noisy: for example, the after-sweep min is 330.8 ms and its
+median is 437.7 ms.
+
+## Receipts
+
+Under `/mnt/shared/flux-jobs/`: `pq-5660-check-5` (fmt, clippy, cargo test and both pytest runs:
+`*.log`, `*.exit` and `verdict.txt`), `pq-5660-bench-4` (`bench-*.json`, `time-*.txt`,
+`profile-*.txt` and `netdata-*.json`), and `pq-5660-bench-2` (the kernels kept in Python). The
+job runner and the bench script are in `pq-5660/` (`flux.sh` and `bench.py`), and each job has a
+copy of them. The job `pq-5660-bench-3` raced a concurrent rebuild of the shared target directory
+and failed on `SHA-256 mismatch`: the pin refused bytes that differed from the hashed ones.
