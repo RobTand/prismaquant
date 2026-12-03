@@ -30,7 +30,6 @@ tool's number.
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 from pathlib import Path
 from typing import Mapping
@@ -38,6 +37,7 @@ from typing import Mapping
 import torch
 
 from . import format_registry as fr
+from .format_registry import weighted_quantize_dequantize
 from prismaquant.source_format_contracts import PASSTHROUGH_SOURCE_REQUIREMENTS
 from .measure_quant_cost import canonical_linear_name
 from .digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
@@ -78,40 +78,6 @@ _sha256 = bytes_sha256hex
 # emulation — this asymmetry is deliberate: each format is measured with its
 # served activation behaviour.
 _ACT_EMULATION_FAMILIES = {"nv", "mx"}
-
-
-def _qdq_accepts_col_weights(spec: fr.FormatSpec) -> bool:
-    try:
-        sig = inspect.signature(spec.quantize_dequantize)
-    except (TypeError, ValueError):
-        return False
-    return "col_weights" in sig.parameters
-
-
-def weighted_quantize_dequantize(
-    spec: fr.FormatSpec,
-    w: torch.Tensor,
-    col_weights: torch.Tensor | None,
-) -> torch.Tensor:
-    """THE single weighted-render definition: reconstruct ``w`` in ``spec``'s
-    format, applying the per-input-column imatrix when the family's exporter
-    does.
-
-    One function, three callers by design (principle #8, one render): this
-    emulation path, the inline cost render
-    (``measure_quant_cost._cost_render_uses_imatrix``), and — since re-vet R3
-    / CB Milestone C — ``production_weight_cache.render_production_weight``.
-    ``col_weights=None`` reproduces the unweighted registry render exactly, so
-    every non-weighted family is bit-identical whether or not a caller has a
-    vector in hand.
-    """
-    if spec.family == "gguf":
-        from .gguf_formats import gguf_quantize_dequantize
-        cw = None if col_weights is None else col_weights.to(w.device)
-        return gguf_quantize_dequantize(w.clone(), spec.name, col_weights=cw)
-    if col_weights is not None and _qdq_accepts_col_weights(spec):
-        return spec.quantize_dequantize(w.clone(), col_weights=col_weights.to(w.device))
-    return spec.quantize_dequantize(w.clone())
 
 
 # Historical name, kept for this module's own call sites.

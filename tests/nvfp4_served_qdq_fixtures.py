@@ -45,14 +45,8 @@ def cpu_kernels():
 
 
 def cpu_positive_table(device):
-    """The eight positive E2M1 magnitudes, without the format registry.
-
-    ``owner._e2m1_positive_table`` imports ``prismaquant.format_registry`` on its
-    first call, which pulls in compressed_tensors and transformers, and that stack
-    reads ``torch.ops._c10d_functional`` while it loads.  A test that has
-    replaced ``torch.ops`` with a namespace must not be its first importer, and
-    the dispatch tests that use ``cpu_kernels`` never read the table values.
-    """
+    """Build the eight E2M1 magnitudes for dispatch tests. ``format_grids._e2m1_positive_table``
+    imports ``torch`` when called and uses ``torch_types`` for its return annotation."""
     return torch.tensor(owner._E2M1_POSITIVE, dtype=torch.float32, device=device)
 
 

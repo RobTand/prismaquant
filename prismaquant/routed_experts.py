@@ -16,6 +16,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .packed_expert_split import split_packed_expert_views
+
 
 # Historical receipt identity, retained across the move from measure_quant_cost.
 # This is an operation identifier rather than a Python import path.
@@ -727,13 +729,30 @@ class PackedExpertProjection:
         return gradient[self.expert_id, self.output_slice, :]
 
 
+def _packed_expert_projection_names(profile, param_name: str) -> tuple[str, ...]:
+    try:
+        if profile is None:
+            from .model_profiles import DefaultProfile
+            profile = DefaultProfile()
+        return tuple(profile.packed_expert_projection_names(param_name)) or (str(param_name),)
+    except Exception:
+        return (str(param_name),)
+
+
+def _split_packed_expert_tensor(
+    packed_param: torch.Tensor, param_name: str, profile,
+) -> list[tuple[str, torch.Tensor]]:
+    """Apply the profile's projection names to a packed expert tensor."""
+    return split_packed_expert_views(
+        packed_param, param_name, _packed_expert_projection_names(profile, param_name))
+
+
 def refresh_packed_expert_projections(members, profile) -> list[PackedExpertProjection]:
     """Rebind existing logical views after a streamed install or unload.
 
     The profile/export split is evaluated once per physical parameter. No
     checkpoint tensor or rendered tensor is copied or retained separately.
     """
-    from .export_native_compressed import _split_packed_expert_tensor
 
     splits = {}
     refreshed = []
@@ -760,7 +779,6 @@ def profile_declared_packed_expert_projections(
     This shares source topology, not an encoder or a serving grammar. Views
     retain the live weight device/dtype and do not allocate a second cache.
     """
-    from .export_native_compressed import _split_packed_expert_tensor
 
     profile = resolve_routed_expert_profile(model, profile)
     targets = set(profile_declared_routed_expert_targets(model, profile))

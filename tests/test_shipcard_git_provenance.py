@@ -22,9 +22,8 @@ def test_export_shipcard_uses_explicit_clean_git_identity_without_worktree(
     wrapper: an exporter running where `git` is unavailable must still stamp a
     clean commit from `PRISMAQUANT_IDENTITY_GIT_*` rather than inventing one.
     So it now composes the card exactly the way the surviving native exporter
-    does -- `export_native_compressed.py:8494` sets `build["git"] =
-    git_provenance()` and hands it to `build_shipcard` -- which is the live
-    path this assertion is about.
+    does. `export_native_compressed._write_shipcard` records
+    `git_provenance()` in `build["git"]` before it opens the card.
     """
     model = tmp_path / "artifact"
     model.mkdir()
