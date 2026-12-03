@@ -18109,10 +18109,8 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/anchored_cost",
         "//:prismaquant/anchored_cost_rs",
         "//:prismaquant/anchored_shape",
-        ":test_anchored_cost_lib",
         "@pq_pip//pytest",
     ],
 )
@@ -20257,6 +20255,8 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/anchored_cost",
+        "//:prismaquant/anchored_cost_rs",
+        "//:prismaquant/anchored_shape",
         "//:prismaquant/cost_stage_checkpoint",
         "@pq_pip//pytest",
     ],
@@ -29335,11 +29335,6 @@ pq_py_test(
     path = "tests/test_anchored_cost_rs.py",
     library = ":test_anchored_cost_rs_lib",
     deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
