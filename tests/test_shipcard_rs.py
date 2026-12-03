@@ -27,7 +27,7 @@ def _engine(tmp_path, reply, code=0):
 
 def test_unset_engine_runs_reference(monkeypatch):
     monkeypatch.delenv(shipcard_rs.ENGINE, raising=False)
-    assert shipcard_rs.run("identity", lambda: "ref", root="/x") == "ref"
+    assert shipcard_rs.native_or_reference("identity", lambda: "ref", root="/x") == "ref"
 
 
 @pytest.mark.parametrize("reply,code,mode,expected", [
@@ -42,17 +42,17 @@ def test_bridge_contract(tmp_path, monkeypatch, reply, code, mode, expected):
     monkeypatch.setenv(shipcard_rs.ENGINE, _engine(tmp_path, reply, code))
     monkeypatch.setenv("PQ_SHIPCARD_RS_MODE", mode)
     if expected in ("ref", "fast"):
-        assert shipcard_rs.run("identity", lambda: "ref", root=tmp_path) == expected
+        assert shipcard_rs.native_or_reference("identity", lambda: "ref", root=tmp_path) == expected
     else:
         with pytest.raises(RuntimeError, match=expected):
-            shipcard_rs.run("identity", lambda: "ref", root=tmp_path)
+            shipcard_rs.native_or_reference("identity", lambda: "ref", root=tmp_path)
 
 
 def test_compare_mode_refuses_engine_accepting_a_reference_refusal(tmp_path, monkeypatch):
     monkeypatch.setenv(shipcard_rs.ENGINE, _engine(tmp_path, {"status": "ok", "result": "x"}))
     monkeypatch.setenv("PQ_SHIPCARD_RS_MODE", "compare")
     with pytest.raises(RuntimeError, match="accepted input the Python reference refuses"):
-        shipcard_rs.run("identity", lambda: 1 / 0, root=tmp_path)
+        shipcard_rs.native_or_reference("identity", lambda: 1 / 0, root=tmp_path)
 
 
 def _value(rng, depth=0):

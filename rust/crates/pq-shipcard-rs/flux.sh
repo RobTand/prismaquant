@@ -5,6 +5,7 @@
 #   red         the bridge tests alone (expected to fail on a test-only revision)
 #   check       cargo fmt/build/clippy/test, the shipcard tests with the engine off, on and in
 #               compare mode, the randomized differential suite and the static gate checks
+#   diff        the randomized differential suite alone
 #   bench       before/after timings of the three hashing APIs
 set -euo pipefail
 : "${FLUX_JOB_ID:?run inside a Flux job}" "${OUT:?}"
@@ -92,6 +93,12 @@ check)
     echo "merge-tree rc=$rc" | tee -a "$OUT/summary.txt"
     [ "$rc" = 0 ] || status=1
     exit "$status"
+    ;;
+diff)
+    build
+    PQ_SHIPCARD_RS=$engine PQ_SHIPCARD_RS_CASES=${CASES:-2000} \
+        tests differential -n 0 -s tests/test_shipcard_rs.py::test_randomized_differential_parity
+    grep -h "pq-shipcard-rs parity" "$OUT/pytest-differential.log" | tee -a "$OUT/summary.txt"
     ;;
 bench)
     build

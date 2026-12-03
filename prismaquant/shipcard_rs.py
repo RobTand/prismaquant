@@ -20,7 +20,7 @@ from typing import Any, Callable
 ENGINE = "PQ_SHIPCARD_RS"
 
 
-def run(op: str, reference: Callable[[], Any], *, root: os.PathLike | str, **request: Any) -> Any:
+def native_or_reference(op: str, reference: Callable[[], Any], *, root: os.PathLike | str, **request: Any) -> Any:
     executable = os.environ.get(ENGINE)
     if not executable:
         return reference()
