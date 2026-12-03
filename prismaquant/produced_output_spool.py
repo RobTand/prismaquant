@@ -6,7 +6,7 @@ Reader holds and owned-copy completion precede release and deferred unlinks.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import dataclasses
 import os
 from pathlib import Path
@@ -63,8 +63,9 @@ class ProducedOutputWaitCancelled(RuntimeError):
 
 
 class ProducedOutputSpool:
-    def __init__(self, publication, *, root, max_bytes):
+    def __init__(self, publication, *, root, max_bytes, observe_wait=nullcontext):
         self.publication = publication
+        self.observe_wait = observe_wait
         self.max_bytes = _limit(max_bytes, MAX_PAYLOAD_BYTES)
         base = Path(root)
         # The operator provisions capacity and this host-local root. A job may
@@ -87,9 +88,9 @@ class ProducedOutputSpool:
         self.refusals, self.evictions = [], []
 
     @classmethod
-    def from_publication(cls, publication):
+    def from_publication(cls, publication, *, observe_wait=nullcontext):
         config = publication.declaration['spool']
-        return None if config is None else cls(publication, **config)
+        return None if config is None else cls(publication, observe_wait=observe_wait, **config)
 
     def reserve(self, batch_id, ceiling_bytes, *, wait=True):
         produced_identifier(batch_id); _limit(ceiling_bytes, self.max_bytes)
@@ -128,7 +129,8 @@ class ProducedOutputSpool:
             if not wait or not live:
                 raise ProducedWindowRefused(refusal_message)
             self._raise_if_cancelled()
-            self._cond.wait()
+            with self.observe_wait("boundary-reservation"):
+                self._cond.wait()
 
     def _check_root(self):
         directory = open_directory(str(self.root))
@@ -333,31 +335,32 @@ class ProducedOutputSpool:
                         continue
                     self._await_room(group['ceiling_bytes'], wait=True,
                         refusal_message='live readers retain rematerialization room')
-                    directory = group['directory']
-                    directory.mkdir(mode=0o700)
-                    group['identity'] = (directory.stat().st_dev, directory.stat().st_ino)
-                    restored = []
-                    from .stage_a_produced_output import read_bound_document
-                    manifest = read_bound_document(group['binding'])
-                    by_path = {row['path']: row for row in manifest['entries']}
-                    try:
-                        for local, canonical, kind, _identity in group['references']:
-                            descriptor = by_path[canonical.path]
-                            identity = io_engine.publish_copy(canonical.path, local.path,
-                                length=canonical.file_bytes, sha256=canonical.sha256,
-                                source_identity=descriptor['file_identity'],
-                                destination_directory_identity=group['identity'])
-                            restored.append((local, canonical, kind, identity))
-                    except BaseException:
-                        # A partial restore remains owned and charged, and
-                        # cannot be mistaken for a complete local read set.
+                    with self.observe_wait("boundary-read"):
+                        directory = group['directory']
+                        directory.mkdir(mode=0o700)
+                        group['identity'] = (directory.stat().st_dev, directory.stat().st_ino)
+                        restored = []
+                        from .stage_a_produced_output import read_bound_document
+                        manifest = read_bound_document(group['binding'])
+                        by_path = {row['path']: row for row in manifest['entries']}
+                        try:
+                            for local, canonical, kind, _identity in group['references']:
+                                descriptor = by_path[canonical.path]
+                                identity = io_engine.publish_copy(canonical.path, local.path,
+                                    length=canonical.file_bytes, sha256=canonical.sha256,
+                                    source_identity=descriptor['file_identity'],
+                                    destination_directory_identity=group['identity'])
+                                restored.append((local, canonical, kind, identity))
+                        except BaseException:
+                            # A partial restore remains owned and charged, and
+                            # cannot be mistaken for a complete local read set.
+                            group['released'] = False
+                            group['failure'] = RuntimeError('local rematerialization incomplete')
+                            raise
+                        group['references'] = restored
                         group['released'] = False
-                        group['failure'] = RuntimeError('local rematerialization incomplete')
-                        raise
-                    group['references'] = restored
-                    group['released'] = False
-                    for local, canonical, _kind, _identity in restored:
-                        self._local[canonical.path] = (key, local)
+                        for local, canonical, _kind, _identity in restored:
+                            self._local[canonical.path] = (key, local)
             finally:
                 for key in keys:
                     self._groups[key]['reading'] -= 1

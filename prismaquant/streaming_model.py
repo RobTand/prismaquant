@@ -15,7 +15,7 @@ import os
 import re
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from typing import Any, Iterator, NamedTuple
 from pathlib import Path
@@ -1988,6 +1988,7 @@ def _build_streaming_context(model_path: str, *,
                              planned_source_window_bytes: int | None = None,
                              source_scope: str | None = None,
                              resident_resource_check=None,
+                             observe_source_read=nullcontext,
                              ) -> StreamingContext:
     """One-time setup: AutoConfig + empty skeleton, then manually
     materialize only the always-resident head pieces. Decoder layers
@@ -2069,7 +2070,8 @@ def _build_streaming_context(model_path: str, *,
         # here rather than each call site threading `multimodal=True`.
         from .model_profiles import detect_profile
 
-        _profile = detect_profile(model_path)
+        with observe_source_read():
+            _profile = detect_profile(model_path)
         if construction_multimodal(_profile, False):
             print(f"{log_prefix} profile {_profile.name} has no text-only "
                   "skeleton route; using the multimodal construction "
@@ -2082,18 +2084,19 @@ def _build_streaming_context(model_path: str, *,
         print(f"{log_prefix} source scope {scope.name!r}: layers {list(scope.layers)} "
               f"under {scope.layers_prefix!r}", flush=True)
     else:
-        if original_material:
-            pass  # Configuration and profile were read through the owned bootstrap above.
-        elif multimodal:
-            staged = stage_multimodal(model_path)
-        else:
-            staged = stage_text_only(model_path)
-            if _bypass_hf_fp8_module_rewrite(model_path, **authenticated):
-                print(f"{log_prefix} manual meta streaming load avoids HF fp8 "
-                      "module rewrite; PrismaQuant will apply weight_scale_inv "
-                      "during layer loads", flush=True)
-        if not original_material:
-            config = load_streaming_auto_config(model_path, staged)
+        with observe_source_read():
+            if original_material:
+                pass  # Configuration and profile were read through the owned bootstrap above.
+            elif multimodal:
+                staged = stage_multimodal(model_path)
+            else:
+                staged = stage_text_only(model_path)
+                if _bypass_hf_fp8_module_rewrite(model_path, **authenticated):
+                    print(f"{log_prefix} manual meta streaming load avoids HF fp8 "
+                          "module rewrite; PrismaQuant will apply weight_scale_inv "
+                          "during layer loads", flush=True)
+            if not original_material:
+                config = load_streaming_auto_config(model_path, staged)
         skeleton = build_streaming_skeleton(config, multimodal=multimodal,
             log_prefix=log_prefix, attn_implementation=attn_implementation)
     skel_base, skel_layers = _get_layer_list(skeleton)
@@ -2125,22 +2128,23 @@ def _build_streaming_context(model_path: str, *,
         layers = [layers[str(index)] if index in source_layers else None
                   for index in range(num_layers)]
 
-    weight_shard, weight_ckpt = _build_weight_map(
-        model_path, multimodal=multimodal, **authenticated,
-        **({'profile': original_profile} if original_material else {}),
-        **({'live_name': scope.live_name} if scope is not None else {}))
-    # Native-FP8 source dequant map. Populated only for checkpoints that
-    # ship `.weight_scale_inv` siblings (MiniMax-M2/M2.7, DeepSeek-V3).
-    # Empty dict for plain BF16 checkpoints — `_read_layer_to_device`
-    # then skips the dequant pass entirely. This map is THE fix for the
-    # probe/cost/export mismatch where the streaming loader previously
-    # cast fp8 codes to bf16 without applying the 128x128 block scale,
-    # leaving every downstream pass operating on raw codes (range ±448)
-    # instead of true weights (range ±0.2).
-    fp8_scale_inv_map = _build_fp8_scale_inv_map(
-        model_path, multimodal=multimodal, **authenticated,
-        **({'profile': original_profile, 'config': original_config} if original_material else {}))
-    fp4_source = declared_fp4_expert_dtype(model_path, **({'config': original_config} if original_material else {}))
+    with observe_source_read():
+        weight_shard, weight_ckpt = _build_weight_map(
+            model_path, multimodal=multimodal, **authenticated,
+            **({'profile': original_profile} if original_material else {}),
+            **({'live_name': scope.live_name} if scope is not None else {}))
+        # Native-FP8 source dequant map. Populated only for checkpoints that
+        # ship `.weight_scale_inv` siblings (MiniMax-M2/M2.7, DeepSeek-V3).
+        # Empty dict for plain BF16 checkpoints — `_read_layer_to_device`
+        # then skips the dequant pass entirely. This map is THE fix for the
+        # probe/cost/export mismatch where the streaming loader previously
+        # cast fp8 codes to bf16 without applying the 128x128 block scale,
+        # leaving every downstream pass operating on raw codes (range ±448)
+        # instead of true weights (range ±0.2).
+        fp8_scale_inv_map = _build_fp8_scale_inv_map(
+            model_path, multimodal=multimodal, **authenticated,
+            **({'profile': original_profile, 'config': original_config} if original_material else {}))
+        fp4_source = declared_fp4_expert_dtype(model_path, **({'config': original_config} if original_material else {}))
     expert_packer = _build_expert_packer(model, weight_ckpt)
     concat_merger = _build_concat_merger(model, weight_ckpt)
     resident_demand = None
@@ -2179,6 +2183,7 @@ def _build_streaming_context(model_path: str, *,
                 device,
                 dtype,
                 fp8_scale_inv_map=fp8_scale_inv_map,
+                observe_source_read=observe_source_read,
                 **authenticated,
             )
             # Weight tying: a `tie_word_embeddings` checkpoint ships no
@@ -2287,16 +2292,17 @@ def _build_streaming_context(model_path: str, *,
                   f"+ safety={autoscale_diag['safety_gb']:.1f} GB "
                   f"(lps={autoscale_diag['layers_per_shard']})", flush=True)
 
-        estimated_layer_bytes, layer_bytes = _estimate_layer_cache_bytes(
-            weight_shard=weight_shard,
-            weight_ckpt=weight_ckpt,
-            layers_prefix=layers_prefix,
-            num_layers=num_layers,
-            target_dtype=dtype,
-            fp4_experts=fp4_source,
-            tensor_dtypes=_source_tensor_dtypes(model, dtype, concat_merger),
-            **authenticated,
-        )
+        with observe_source_read():
+            estimated_layer_bytes, layer_bytes = _estimate_layer_cache_bytes(
+                weight_shard=weight_shard,
+                weight_ckpt=weight_ckpt,
+                layers_prefix=layers_prefix,
+                num_layers=num_layers,
+                target_dtype=dtype,
+                fp4_experts=fp4_source,
+                tensor_dtypes=_source_tensor_dtypes(model, dtype, concat_merger),
+                **authenticated,
+            )
         worker_count, worker_src = _auto_prefetch_workers(
             cache_bytes, estimated_layer_bytes, requested=prefetch_workers)
         if max_cache_slots is not None:
