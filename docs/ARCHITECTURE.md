@@ -7253,8 +7253,8 @@ start of each render window, the main thread spent 22.9% of its render-window
 py-spy samples in `retained_window`'s loads, and the loader threads read over
 four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
 
-- **One engine.** `io_engine.read_stream` (`:1174`) takes an ordered stream of
-  `ReadEntry` (`:568`) and a budget, and reads the entries ahead of the
+- **One engine.** `io_engine.read_stream` (`io_engine.py:1148`) takes an ordered stream of
+  `ReadEntry` (`io_engine.py:365`) and a budget, and reads the entries ahead of the
   consumer on the module's one thread pool, sized by the whole CPU affinity.
   A stream holds one core back for its consumer only while the consumer
   needs it (`ReadStream._width`, PQ #1533): while its measured work, take to
@@ -8037,7 +8037,7 @@ unit counts are as before.
 Gates: `tests/test_stage_b_window_spans_1207.py`. No format, pipeline
 default, stage or ship gate changes.
 
-PrismaBuild's strict exact-entry reader waited for a declared entry's landing (2026-09-24,
+The strict exact-entry reader waited for a declared entry's landing (2026-09-24,
 `fix/1204-strict-entry-landing-wait`, PQ #1204). Under the strict tier
 policy, `prefetch_exact_activation_cache_entries` looked each entry up in the
 residency map and refused `staged-not-serving` when the map did not hold it
@@ -9240,7 +9240,7 @@ A staged-range reader waits on PrismaBuild's landing record, not a constant
   still refuses a fallback wait at or above the row's smallest grace; its
   message and docstring say the landing record bounds every other wait.
 
-The landing wait above belonged to PrismaBuild. For immutable inputs,
+The landing wait above followed PrismaBuild's landing record. For immutable inputs,
 `tests/test_native_strict_ownership.py` checks that a missing or changed shard
 refuses without a landing wait. `tests/test_stagea_startup_hygiene.py` checks checkpoint conflicts before GPU work.
 
@@ -12618,7 +12618,7 @@ When all covering files were missing, `staged_range_outcome` returned `RANGE_UNC
 for a declared span and `RANGE_UNDECLARED` for an undeclared span. Only a staged
 `lstat` with `errno.ENOENT` and no RAM offer counted as missing. The layer waited
 under one deadline and refused the read at expiry without reading pool bytes.
-An invalid extent, type, size or permission error still caused an immediate integrity refusal.
+An invalid extent, type or size still caused an immediate integrity refusal, as did any other errno including permission.
 The PB regression rewrote the map mid-wait. Immutable inputs now precede the reader.
 `tests/test_native_strict_ownership.py` checks that a missing, truncated or corrupt staged shard
 exposes no partial tensor, attempts no landing wait and reads zero pool bytes.
@@ -13343,6 +13343,7 @@ TIER-03 producer readset coverage, and TIER-04 legacy authorization stay
 named gaps in the September implementation. Native SSD reader coverage includes shard reads
 in `tests/test_native_strict_reader_contract.py` and cache, wire, activation and checkpoint reads
 in `tests/test_native_strict_app_consumers.py`. `tests/test_native_strict_refusals.py` also checks explicit offline reads.
+`tests/test_joint_cost_quantum_runtime.py` isolates offline tests from the campaign tier policy.
 
 Lease follow-on (PQ #850, same branch, unmerged): strict reads pin
 through the exact PB family (`injected_context`/`acquire_for`/
@@ -24470,8 +24471,10 @@ dW_{i,f} = Q_f(W_i) − W_i                               # production-rendered
 
 The probe is `kl_fisher.fisher_probe_scalar`. The row's `dw_source` records
 `production_render`, `rendered`, or `rtn`. RTN dW had little effect at fp4 and raised served KL by 36% at fp8.
-`run_streamed_production_anchor_aura` always passes its renderer and `require_production_cache=True`
-to `compute_aura_cost_streamed`. When a supplied cache lacks a requested render, `_delta_w` raises in strict mode.
+`run_streamed_production_anchor_aura` passes `anchor_renderer=renderer`, `production_cache=None` and
+`require_production_cache=True` to `compute_aura_cost_streamed`. The renderer path raises if the returned
+`(name, format)` pairs differ from the requested pairs (`aura_cost.py:1746`). For non-joint reads from a supplied
+cache, `_delta_w` raises on a missing render when `require_production_cache=True` (`aura_cost.py:1795`).
 Passthroughs are zero-cost by construction (`aura_cost.py:_ZERO_COST_FORMATS`). Every routed expert declared by the resolved
 `ModelProfile` is hard-excluded, independent of whether its physical weight is a packed 3-D
 Parameter or a per-expert 2-D `nn.Linear`
