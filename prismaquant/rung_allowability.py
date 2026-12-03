@@ -410,8 +410,7 @@ def _scope_key(scope: Mapping | None) -> tuple | None:
     if recipe is not None:
         if not isinstance(recipe, Mapping):
             raise RungAllowabilityError("allowability scope recipe must be a mapping")
-        normalized_recipe = _normalize_json_value(recipe, where="allowability scope recipe")
-        recipe_json = DIRECT_ASCII_SPACED_STRICT.text(normalized_recipe)
+        _, recipe_json = _strict_json_cache_pair(recipe, where="allowability scope recipe")
     key = (kind,
            scope.get("rows"), scope.get("columns"), scope.get("m"), routing,
            activation, recipe_json)
@@ -430,7 +429,7 @@ def _reject_surrogates(value: str, *, where: str) -> str:
     return value
 
 
-def _normalize_json_value(value: object, *, where: str) -> object:
+def _normalize_json_value(value: object, *, where: str, _seen: set[int]) -> object:
     """Validate and convert a JSON-compatible value into plain JSON containers."""
     if value is None or type(value) in (bool, int):
         return value
@@ -443,20 +442,50 @@ def _normalize_json_value(value: object, *, where: str) -> object:
             )
         return value
     if isinstance(value, (list, tuple)):
-        return [_normalize_json_value(item, where=where) for item in value]
+        marker = id(value)
+        if marker in _seen:
+            raise RungAllowabilityError(
+                f"{where} is not JSON-serialisable: circular reference detected"
+            )
+        _seen.add(marker)
+        try:
+            return [_normalize_json_value(item, where=where, _seen=_seen) for item in value]
+        finally:
+            _seen.remove(marker)
     if isinstance(value, Mapping):
-        out: dict[str, object] = {}
-        for key, item in value.items():
-            if type(key) is not str:
-                raise RungAllowabilityError(
-                    f"{where} is not JSON-serialisable: object keys must be strings, got {key!r}"
-                )
-            _reject_surrogates(key, where=where)
-            out[key] = _normalize_json_value(item, where=where)
-        return out
+        marker = id(value)
+        if marker in _seen:
+            raise RungAllowabilityError(
+                f"{where} is not JSON-serialisable: circular reference detected"
+            )
+        _seen.add(marker)
+        try:
+            out: dict[str, object] = {}
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise RungAllowabilityError(
+                        f"{where} is not JSON-serialisable: object keys must be strings, got {key!r}"
+                    )
+                _reject_surrogates(key, where=where)
+                out[key] = _normalize_json_value(item, where=where, _seen=_seen)
+            return out
+        finally:
+            _seen.remove(marker)
     raise RungAllowabilityError(
         f"{where} is not JSON-serialisable: unsupported type {type(value).__name__}"
     )
+
+
+def _strict_json_cache_pair(mapping: Mapping, *, where: str) -> tuple[dict[str, object], str]:
+    """Normalize a JSON object mapping and serialize its exact ASCII cache key."""
+    try:
+        normalized = _normalize_json_value(mapping, where=where, _seen=set())
+        key_text = DIRECT_ASCII_SPACED_STRICT.text(normalized)
+    except RungAllowabilityError:
+        raise
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise RungAllowabilityError(f"{where} is not JSON-serialisable: {exc}") from exc
+    return normalized, key_text
 
 
 # The early FP8 tables and the native TCQ4 table published kernel labels.
@@ -699,10 +728,9 @@ class RungAllowability:
         if class_identity is not None:
             if not isinstance(class_identity, Mapping):
                 raise RungAllowabilityError("canonical class identity must be a mapping")
-            normalized_class = _normalize_json_value(
+            normalized_class, class_key = _strict_json_cache_pair(
                 class_identity, where="canonical class identity"
             )
-            class_key = DIRECT_ASCII_SPACED_STRICT.text(normalized_class)
         key = (rung, cell_id, class_key)
         if key in self._times:
             return self._times[key]

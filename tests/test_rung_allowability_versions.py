@@ -705,6 +705,22 @@ def test_canonical_time_cache_order_and_admission_rung_types(tmp_path, formats):
     for bad_recipe in ({"plane": "\ud835\udec2"}, {"\ud800": 1}):
         with pytest.raises(reader.RungAllowabilityError, match="surrogate"):
             base_owner.refusal(896, scope={"recipe": bad_recipe})
+    # Cyclic containers and huge integers must raise RungAllowabilityError (not RecursionError/bare ValueError).
+    cyclic_dict: dict[str, object] = {}
+    cyclic_dict["self"] = cyclic_dict
+    cyclic_list: list[object] = []
+    cyclic_list.append(cyclic_list)
+    huge_int = {"seed": 10 ** 4500}
+    for malformed in (cyclic_dict, {"items": cyclic_list}, huge_int):
+        with pytest.raises(reader.RungAllowabilityError, match="JSON-serialisable"):
+            base_owner.refusal(896, scope={"recipe": malformed})
+        with pytest.raises(reader.RungAllowabilityError, match="JSON-serialisable"):
+            base_owner.canonical_time(896, cell_id="dense:c0:M8", class_identity=malformed)
+    # Non-cyclic shared sub-objects remain valid JSON-compatible structures.
+    shared = [4, 8]
+    dag_cls = dict(plain, shape=shared)
+    dag_cls["shared_alias"] = shared
+    assert base_owner.canonical_time(896, cell_id="dense:c0:M8", class_identity=dag_cls)["status"] == "wait"
     # Surrogate pair vs non-BMP Unicode scalar must never alias in canonical_time cache (either order).
     from tessera import rung_allowability as producer
     u_timing = copy.deepcopy(base_timing)
