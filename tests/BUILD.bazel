@@ -15007,6 +15007,7 @@ pq_py_library(
         "test_tessera_pin_provisioner.py",
     ],
     data = [
+        "//:MANIFEST.in",
         "//:pyproject.toml",
         "//:tools/provision_tessera_pin.py",
         "//:tools/resolve_tessera_dev_pin.py",
