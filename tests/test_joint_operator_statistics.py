@@ -1,5 +1,6 @@
 """Independent residual and ownership gates for deferred joint contractions."""
 import gc
+import struct
 import weakref
 
 import pytest
@@ -26,6 +27,99 @@ def _fixture(candidates=12):
     return layer, weight, specs, draws
 
 
+def test_lease_phases_batch_scalar_reads():
+    names = ('a', 'b', 'unrouted')
+    layers = {name: _linear(torch.ones(1, 2)) for name in names}
+    specs = {fmt: _spec(fmt, lambda x: x + 1) for fmt in ('q0', 'q1')}
+    delta = torch.ones(1, 2)
+    with _lease(layers, dict.fromkeys(names, specs)) as lease:
+        lease.begin_probe()
+        for name in names[:2]:
+            layers[name](torch.ones(1, 2)).sum().backward()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            lease.finish_observations()
+            diagnostics = lease.operator_diagnostics(collect_col_energy=False)
+            for name in names:
+                for fmt in specs:
+                    lease.project({(name, fmt): delta})
+            results = lease.finish_projections()
+        assert [row['g_trace'] for row in diagnostics.values()] == [2., 2., 0.]
+        assert results == {
+            (name, fmt): dict(weight=value, activation=value, mixed=value, total=3 * value)
+            for name, value in zip(names, (2., 2., 0.)) for fmt in specs}
+    scalar_reads = sum(event.count for event in profile.key_averages()
+                       if event.key == 'aten::_local_scalar_dense')
+    assert scalar_reads == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='scalar transfer profile needs CUDA')
+def test_cuda_phase_transfers_and_legacy_scalar_bits(tmp_path):
+    device = torch.device('cuda')
+    names = ('a', 'b', 'unrouted')
+    source = torch.tensor([[.25, -.25]], device=device)
+    x = torch.tensor([[.25, -.5]], device=device)
+    g = torch.tensor([[-.125]], device=device)
+    delta = torch.tensor([[-.5, 1.]], device=device)
+    def quantize(value):
+        return value + .25
+
+    specs = {fmt: _spec(fmt, quantize) for fmt in ('q0', 'q1')}
+    layers = {name: _linear(source).to(device) for name in names}
+    negative_zero = torch.tensor(-0., device=device)
+    activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+
+    def legacy_terms():
+        gw = g.T @ x
+        ga = g.T @ (x + .25 - x)
+        activation = [float((ga * source).sum()) for _ in names[:2]]
+        traces = [float(gw.square().sum()) for _ in names[:2]]
+        rows = []
+        for index, name in enumerate(names):
+            for fmt in specs:
+                if name == 'unrouted':
+                    assert bool(torch.isfinite(delta).all())
+                    rows.append((0.,) * 4)
+                    continue
+                weight = float((gw * delta).sum())
+                mixed = float((ga * delta).sum())
+                active = activation[index]
+                rows.append((weight, active, mixed, weight + active + mixed))
+        return rows, [*traces, 0.]
+
+    with torch.profiler.profile(activities=activities) as before:
+        legacy = legacy_terms()
+    with _lease(layers, dict.fromkeys(names, specs)) as lease:
+        lease.begin_probe()
+        for name in names[:2]:
+            layers[name](x).backward(g)
+        with torch.profiler.profile(activities=activities) as after:
+            lease.finish_observations()
+            traces = lease.operator_diagnostics(collect_col_energy=False)
+            for name in names:
+                for fmt in specs:
+                    lease.project({(name, fmt): delta})
+            terms = lease.finish_projections()
+
+    before.export_chrome_trace(str(tmp_path / 'legacy-trace.json'))
+    after.export_chrome_trace(str(tmp_path / 'batched-trace.json'))
+
+    def bits(rows, traces):
+        return [struct.pack('d', value) for row in [*rows, traces] for value in row]
+
+    assert bits([tuple(row.values()) for row in terms.values()],
+                [row['g_trace'] for row in traces.values()]) == bits(*legacy)
+    assert struct.pack('d', joint_aura._materialize_scalars({'zero': negative_zero})['zero']) == (
+        struct.pack('d', float(negative_zero))) == struct.pack('d', -0.)
+
+    def transfers(profile):
+        return sum(event.name.startswith('Memcpy DtoH') for event in profile.events())
+
+    counts = transfers(before), transfers(after)
+    print(f'CUDA device-to-host copies before and after batching: {counts}')
+    assert counts == (14, 3)
+    assert not any(event.name == 'aten::_local_scalar_dense' for event in after.events())
+
+
 def test_many_candidates_reuse_two_operator_planes_and_match_fp64_residuals():
     layer, weight, specs, draws = _fixture()
     before = layer.weight.detach().clone()
@@ -38,6 +132,7 @@ def test_many_candidates_reuse_two_operator_planes_and_match_fp64_residuals():
         assert lease.resident_statistics_bytes == 96
         lease.finish_observations()
         assert lease.telemetry['qdq_calls'] == len(draws)
+        references = {}
         for index, (fmt, spec) in enumerate(reversed(list(specs.items()))):
             delta = torch.full_like(weight, (index + 1) / 128)
             reference = {key: 0. for key in ('weight', 'activation', 'mixed', 'total')}
@@ -46,13 +141,15 @@ def test_many_candidates_reuse_two_operator_planes_and_match_fp64_residuals():
                     spec.activation_quantize_dequantize(x), g)
                 for key, value in terms.items():
                     reference[key] += value
-            actual = lease.project({('u', fmt): delta})
-            _assert_projection(actual[('u', fmt)], reference)
+            references['u', fmt] = reference
+            lease.project({('u', fmt): delta})
             ref = weakref.ref(delta)
             del delta
             assert ref() is None, 'candidate deltas must stay caller-owned'
         results = lease.finish_projections()
-        assert len(results) == len(specs)
+        assert results.keys() == references.keys()
+        for key, reference in references.items():
+            _assert_projection(results[key], reference)
         assert lease.resident_statistics_bytes == 0
     torch.testing.assert_close(layer.weight, before, rtol=0, atol=0)
 
@@ -81,15 +178,13 @@ def test_observation_release_drops_source_owners_before_candidate_projection():
         lease.finish_projections()
 
 
-def test_incomplete_duplicate_unknown_and_late_projection_refuse():
+def test_duplicate_unknown_and_late_projection_refuse():
     layer, _, specs, _ = _fixture(1)
     with _lease({'u': layer}, {'u': specs}) as lease:
         with pytest.raises(RuntimeError, match='ready'):
             lease.project({('u', 'q0'): torch.zeros(4, 3)})
         lease.begin_probe()
         lease.finish_observations()  # never-routed operators produce explicit zeros
-        with pytest.raises(RuntimeError, match='coverage'):
-            lease.finish_projections()
         with pytest.raises(ValueError, match='unknown'):
             lease.project({('u', 'bogus'): torch.zeros(4, 3)})
         lease.project({('u', 'q0'): torch.zeros(4, 3)})
@@ -99,6 +194,159 @@ def test_incomplete_duplicate_unknown_and_late_projection_refuse():
         assert all(row['total'] == 0 for row in lease.finish_projections().values())
         with pytest.raises(RuntimeError, match='ready'):
             lease.project({('u', 'identity'): torch.zeros(4, 3)})
+
+
+def test_incomplete_projection_seal_releases_queued_scalars_and_operators():
+    layer, _, specs, draws = _fixture(1)
+    with _lease({'u': layer}, {'u': specs}) as lease:
+        lease.begin_probe()
+        layer(draws[0][0]).backward(draws[0][1])
+        lease.finish_observations()
+        lease.project({('u', 'q0'): torch.zeros(4, 3)})
+        with pytest.raises(RuntimeError, match='coverage'):
+            lease.finish_projections()
+        assert not lease._projection_scalars
+        assert lease.resident_statistics_bytes == 0
+        with pytest.raises(RuntimeError, match='ready'):
+            lease.project({('u', 'identity'): torch.zeros(4, 3)})
+
+
+def test_stack_failure_releases_scalars_with_retained_traceback(monkeypatch):
+    layer, weight, specs, draws = _fixture(1)
+
+    def fail_stack(batch):
+        raise RuntimeError('stack failed')
+
+    with _lease({'u': layer}, {'u': specs}) as lease:
+        lease.begin_probe()
+        layer(draws[0][0]).backward(draws[0][1])
+        lease.finish_observations()
+        lease.project({('u', fmt): torch.zeros_like(weight) for fmt in specs})
+        owners = [weakref.ref(value) for row in lease._projection_scalars.values()
+                  for value in row if value is not None]
+        monkeypatch.setattr(torch, 'stack', fail_stack)
+        with pytest.raises(RuntimeError, match='stack failed') as error:
+            lease.finish_projections()
+        assert error.value.__traceback__ is not None
+        assert owners and all(ref() is None for ref in owners)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='stream ordering needs CUDA')
+def test_projection_seal_waits_for_the_candidate_stream(monkeypatch):
+    layer = _linear(torch.ones(1, 2)).cuda()
+    unrouted = _linear(torch.ones(1, 2)).cuda()
+    specs = {fmt: _spec(fmt, lambda x: x, act_bits=None) for fmt in ('a', 'b')}
+    reader = torch.cuda.default_stream()
+    producer = torch.cuda.Stream()
+    delta = torch.ones(1, 2, device='cuda')
+    producer.wait_stream(reader)
+    waits = []
+    wait_event = torch.cuda.Stream.wait_event
+    stack = torch.stack
+
+    def record_wait(stream, event):
+        waits.append(stream)
+        return wait_event(stream, event)
+
+    def check_wait(batch):
+        assert waits == [producer, reader]
+        return stack(batch)
+
+    with _lease({'u': layer, 'unrouted': unrouted}, {'u': specs, 'unrouted': {'a': specs['a']}}) as lease:
+        lease.begin_probe()
+        layer(delta).sum().backward()
+        lease.finish_observations()
+        monkeypatch.setattr(torch.cuda.Stream, 'wait_event', record_wait)
+        with torch.cuda.stream(producer):
+            lease.project({('u', 'a'): delta})
+            lease.project({('u', 'b'): delta * 2, ('unrouted', 'a'): delta})
+        monkeypatch.setattr(torch, 'stack', check_wait)
+        with torch.cuda.stream(reader):
+            results = lease.finish_projections()
+        assert [row['total'] for row in results.values()] == [2., 4., 0.]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='stream ordering needs CUDA')
+def test_observation_seal_waits_for_backward_stream(monkeypatch):
+    layer = _linear(torch.ones(1, 2)).cuda()
+    spec = _spec('a', lambda x: x, act_bits=None)
+    delta = torch.ones(1, 2, device='cuda')
+    reader = torch.cuda.default_stream()
+    producer = torch.cuda.Stream()
+    producer.wait_stream(reader)
+    waits = []
+    wait_event = torch.cuda.Stream.wait_event
+
+    def record_wait(stream, event):
+        waits.append(stream)
+        return wait_event(stream, event)
+
+    with _lease({'u': layer}, {'u': {'a': spec}}) as lease:
+        lease.begin_probe()
+        with torch.cuda.stream(producer):
+            layer(delta).sum().backward()
+        monkeypatch.setattr(torch.cuda.Stream, 'wait_event', record_wait)
+        with torch.cuda.stream(reader):
+            lease.finish_observations()
+            assert waits == [reader]
+            lease.project({('u', 'a'): delta})
+            assert lease.finish_projections()[('u', 'a')]['total'] == 2.
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='stream ordering needs CUDA')
+def test_diagnostics_wait_for_the_observation_seal(monkeypatch):
+    layer = _linear(torch.ones(1, 2)).cuda()
+    spec = _spec('a', lambda x: x, act_bits=None)
+    delta = torch.ones(1, 2, device='cuda')
+    producer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    producer.wait_stream(torch.cuda.default_stream())
+    waits = []
+    wait_event = torch.cuda.Stream.wait_event
+    square = torch.Tensor.square
+
+    def record_wait(stream, event):
+        waits.append(stream)
+        return wait_event(stream, event)
+
+    def check_wait(operator):
+        assert waits == [reader]
+        return square(operator)
+
+    with _lease({'u': layer}, {'u': {'a': spec}}) as lease:
+        lease.begin_probe()
+        with torch.cuda.stream(producer):
+            layer(delta).sum().backward()
+        lease.finish_observations()
+        monkeypatch.setattr(torch.cuda.Stream, 'wait_event', record_wait)
+        monkeypatch.setattr(torch.Tensor, 'square', check_wait)
+        with torch.cuda.stream(reader):
+            diagnostics = lease.operator_diagnostics(collect_col_energy=False)
+        assert diagnostics['u']['g_trace'] == 2.
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='stream ordering needs CUDA'))])
+def test_failed_observation_seal_releases_operators_with_retained_traceback(device):
+    source = torch.ones(1, 2)
+    layers = {name: _linear(source).to(device) for name in ('observed', 'changed')}
+    spec = _spec('a', lambda x: x + 1)
+    delta = source.to(device)
+    with _lease(layers, {name: {'a': spec} for name in layers}) as lease:
+        lease.begin_probe()
+        if device == 'cuda':
+            producer = torch.cuda.Stream()
+            producer.wait_stream(torch.cuda.default_stream())
+            with torch.cuda.stream(producer):
+                layers['observed'](delta).sum().backward()
+        else:
+            layers['observed'](delta).sum().backward()
+        owners = [weakref.ref(value) for value in lease._operators.values()]
+        with torch.no_grad():
+            layers['changed'].weight.add_(1)
+        with pytest.raises(RuntimeError, match='source weight changed for changed') as error:
+            lease.finish_observations()
+        assert error.value.__traceback__ is not None
+        assert len(owners) == 2 and all(ref() is None for ref in owners)
 
 
 def test_unconsumed_backward_refuses_observation_seal_and_cleans_up():
@@ -146,7 +394,7 @@ def test_cancellation_preserves_three_signed_components_and_new_identity():
         assert identity['operator_accumulation'] == 'sum_fp32_matrices_in_backward_invocation_order'
 
 
-def test_bad_candidate_quantum_is_atomic_and_never_retained():
+def test_bad_candidate_quantum_is_atomic_and_never_retained(monkeypatch):
     layer, _, specs, draws = _fixture(1)
     with _lease({'u': layer}, {'u': specs}) as lease:
         lease.begin_probe()
@@ -154,9 +402,25 @@ def test_bad_candidate_quantum_is_atomic_and_never_retained():
         lease.finish_observations()
         with pytest.raises(RuntimeError, match='shape'):
             lease.project({('u', 'q0'): torch.zeros(4, 3), ('u', 'identity'): torch.zeros(3, 4)})
-        result = lease.project({('u', fmt): torch.zeros(4, 3) for fmt in specs})
-        assert len(result) == 2
-        lease.finish_projections()
+        product_sum = lease._projection_product_sum
+        failed_delta = torch.ones(4, 3)
+        owners = []
+
+        def fail_second_candidate(operator, delta):
+            if delta is failed_delta:
+                raise RuntimeError('projection backend failed')
+            value = product_sum(operator, delta)
+            owners.append(weakref.ref(value))
+            return value
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lease, '_projection_product_sum', fail_second_candidate)
+            with pytest.raises(RuntimeError, match='backend failed') as error:
+                lease.project({('u', 'q0'): torch.zeros(4, 3), ('u', 'identity'): failed_delta})
+            assert error.value.__traceback__ is not None
+            assert len(owners) == 2 and all(ref() is None for ref in owners)
+        lease.project({('u', fmt): torch.zeros(4, 3) for fmt in specs})
+        assert lease.finish_projections().keys() == {('u', fmt) for fmt in specs}
 
 
 def test_distinct_dynamic_qdq_callables_are_charged_separately():
@@ -200,16 +464,31 @@ def test_second_backward_on_same_observation_refuses_double_counting():
 
 
 @pytest.mark.parametrize('bad', [float('nan'), float('inf')])
-def test_nonfinite_candidate_projection_cannot_publish_partial_quantum(bad):
+@pytest.mark.parametrize('routed', [False, True])
+def test_nonfinite_candidate_projection_cannot_publish_partial_quantum(bad, routed):
     layer, _, specs, draws = _fixture(1)
     with _lease({'u': layer}, {'u': specs}) as lease:
         lease.begin_probe()
-        layer(draws[0][0]).backward(draws[0][1])
+        if routed:
+            layer(draws[0][0]).backward(draws[0][1])
         lease.finish_observations()
-        with pytest.raises(RuntimeError, match='nonfinite'):
-            lease.project({('u', 'q0'): torch.zeros(4, 3), ('u', 'identity'): torch.full((4, 3), bad)})
-        lease.project({('u', fmt): torch.zeros(4, 3) for fmt in specs})
-        lease.finish_projections()
+        lease.project({('u', 'q0'): torch.zeros(4, 3), ('u', 'identity'): torch.full((4, 3), bad)})
+        kind = 'signed projection' if routed else 'unrouted candidate'
+        with pytest.raises(RuntimeError, match=rf"nonfinite {kind} for \('u', 'identity'\)"):
+            lease.finish_projections()
+        assert not lease._projection_scalars
+        assert lease.resident_statistics_bytes == 0
+
+
+def test_nonfinite_activation_projection_releases_operators():
+    layer = _linear(torch.full((1, 2), float('inf')))
+    with _lease({'u': layer}, {'u': {'q': _spec('q', lambda x: x + 1)}}) as lease:
+        lease.begin_probe()
+        layer(torch.ones(1, 2)).sum().backward()
+        with pytest.raises(RuntimeError, match='nonfinite activation projection for u'):
+            lease.finish_observations()
+        assert not lease.modules and not layer._forward_hooks
+        assert lease.resident_statistics_bytes == 0
 
 
 def test_packed_source_slices_and_unrouted_experts_match_independent_outputs():
@@ -292,9 +571,9 @@ def test_native_glm_projection_shapes_match_independent_fp64_outputs(shape):
                 expected[key] += value
             module.zero_grad(set_to_none=True)
         lease.finish_observations()
-        actual = lease.project({('u', 'synthetic'): delta})[('u', 'synthetic')]
+        lease.project({('u', 'synthetic'): delta})
+        actual = lease.finish_projections()[('u', 'synthetic')]
         _assert_projection(actual, expected)
-        lease.finish_projections()
 
 
 def test_caught_backward_qdq_failure_poisoned_observation_cannot_be_retried():

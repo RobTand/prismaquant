@@ -1,4 +1,5 @@
 """Application lifecycle fixtures; selected native execution is proved separately."""
+from contextlib import nullcontext
 from pathlib import Path
 
 from prismaquant.stage_a_produced_output import BoundaryProducedPublication, build_boundary_template, publish_document
@@ -35,11 +36,13 @@ def owner(tmp_path, **kwargs):
     read_order = kwargs.pop('read_order', 'probe_major')
     batch_range = kwargs.pop('batch_range', None)
     origin_lifetime = kwargs.pop('origin_lifetime', 'retain')
+    observe_wait = kwargs.pop('observe_wait', nullcontext)
     pub = publication(tmp_path, **kwargs)
     storage = StreamedBoundaryArtifacts({'schema': BOUNDARY_STORAGE_SCHEMA,
         'directory': str(Path(pub.output_prefix) / 'boundaries'),
         'max_resident_bytes': 1 << 20, 'max_auxiliary_bytes': 1 << 20,
-        'max_artifact_bytes': 1 << 24, 'prefetch_batches': pub.declaration['group_size']})
+        'max_artifact_bytes': 1 << 24, 'prefetch_batches': pub.declaration['group_size']},
+        observe_wait=observe_wait)
     storage.bind({'fixture': 'native-produced'}, n_probes=probes, published=True)
     storage.bind_produced_output(pub, group_size=pub.declaration['group_size'],
         n_batches=n_batches, max_entry_tensor_bytes=pub.declaration['max_entry_tensor_bytes'],

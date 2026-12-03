@@ -22,7 +22,7 @@ import sysconfig
 
 from . import flux_jobs
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, file_digest_sha256hex
-from .file_identity import descriptor_statx, file_stat_signature, durable_package_path
+from .file_identity import descriptor_mount, file_stat_signature, durable_package_path
 from .contract_checks import Contract, strict_json_loads
 from .staged_manifest import read_document, publish_staged_json, open_regular
 
@@ -250,23 +250,12 @@ def _runtime_imports():
 
 
 def _mount_device(path):
-    """Return the superblock device that /proc/self/maps names for path.
-
-    stat() can give a different device, for example a btrfs subvolume."""
     fd = os.open(path, os.O_PATH)
     try:
-        statx_mnt_id = 0x1000
-        raw = descriptor_statx(fd, statx_mnt_id)
-        if not int.from_bytes(raw[:4], sys.byteorder) & statx_mnt_id:
-            raise ValueError("statx did not return a mount ID")
-        mount = str(int.from_bytes(raw[144:152], sys.byteorder)).encode("ascii")
+        device, _ = descriptor_mount(fd)
+        return device
     finally:
         os.close(fd)
-    mounts = (line.split() for line in Path('/proc/self/mountinfo').read_bytes().splitlines())
-    for row in mounts:
-        if row[0] == mount:
-            return tuple(int(v) for v in row[2].split(b':'))
-    raise ValueError("native runtime mount ID absent from mountinfo")
 
 
 def _runtime_libraries():
