@@ -1555,6 +1555,9 @@ pq_py_library(
         "prismaquant/tensor_digests.py",
         "tools/duplication_inventory.py",
     ],
+    deps = [
+        "@pq_pip//numpy",
+    ],
 )
 
 pq_py_library(
