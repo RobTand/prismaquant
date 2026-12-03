@@ -25,6 +25,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/format_grids",
+    srcs = [
+        "prismaquant/format_grids.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/torch_types",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tests/test_rtx4090_artifact_census",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tests/test_rtx4090_artifact_census.py",
@@ -288,6 +300,7 @@ pq_py_library(
         ":prismaquant/aura_cost_cycle",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/routed_experts",
         ":prismaquant/tessera_calibration_forward",
         "@pq_pip//torch",
     ],
@@ -952,6 +965,7 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/prismaquant/nvfp4_cb_formats",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/emu_forward_kl",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
@@ -1083,6 +1097,22 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/routed_experts",
+    srcs = [
+        "prismaquant/routed_experts.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/default",
+        ":prismaquant/model_profiles/registry",
+        ":prismaquant/packed_expert_split",
+        ":prismaquant/probe_inventory",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "experiments/glm_workspace_inputs",
     srcs = [
         "experiments/glm_workspace_inputs.py",
@@ -1136,11 +1166,11 @@ pq_py_library(
         "//tests:test_glm5_next_streamed_forward_parity_lib",
         "//tests:test_glm_campaign_streaming_lib",
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/aura_cost_cycle",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/glm5_next",
         ":prismaquant/model_runtime",
+        ":prismaquant/routed_experts",
         ":prismaquant/tessera_calibration_forward",
         "@pq_pip//torch",
         "@pq_pip//transformers",
@@ -2295,6 +2325,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
+        ":prismaquant/routed_experts",
         "@pq_pip//torch",
     ],
 )
@@ -2834,6 +2865,7 @@ pq_py_library(
         ":prismaquant/gguf_gptq",
         ":prismaquant/gpu_guard",
         ":prismaquant/layer_config",
+        ":prismaquant/native_render_levers",
         ":prismaquant/research_cost_acceptance",
         "@pq_pip//gguf",
         "@pq_pip//numpy",
@@ -3080,6 +3112,7 @@ pq_py_library(
         ":prismaquant/layer_config",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/routed_experts",
         ":prismaquant/sensitivity_probe",
         "@pq_pip//numpy",
         "@pq_pip//torch",
@@ -3261,6 +3294,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
         ":prismaquant/probe_inventory",
+        ":prismaquant/routed_experts",
         ":prismaquant/tensor_digests",
         "@pq_pip//torch",
         "@pq_pip//transformers",
@@ -3750,6 +3784,7 @@ pq_py_library(
         ":prismaquant/kl_fisher",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/routed_experts",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/stage_inputs",
         "@pq_pip//torch",
@@ -4236,6 +4271,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/export_batched_gptq",
+    srcs = [
+        "prismaquant/export_batched_gptq.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/format_grids",
+        ":prismaquant/native_render_codec",
+        ":prismaquant/native_render_levers",
+    ],
+)
+
+pq_py_library(
     name = "tools/pq_block_reference_wire",
     srcs = [
         "tools/pq_block_reference_wire.py",
@@ -4485,8 +4533,6 @@ pq_py_library(
         "prismaquant/autoscale.py",
         "prismaquant/build_rtn_cache.py",
         "prismaquant/decision_units.py",
-        "prismaquant/emu_forward_kl.py",
-        "prismaquant/export_batched_gptq.py",
         "prismaquant/export_gguf_direct.py",
         "prismaquant/export_native_compressed.py",
         "prismaquant/footprint.py",
@@ -4505,16 +4551,11 @@ pq_py_library(
         "prismaquant/measure_quant_cost.py",
         "prismaquant/measured_runtime_prices.py",
         "prismaquant/moe_imatrix.py",
-        "prismaquant/mxfp4_widen.py",
         "prismaquant/name_projection.py",
-        "prismaquant/native_render_codec.py",
-        "prismaquant/native_render_levers.py",
         "prismaquant/nvfp4_activation_contract.py",
         "prismaquant/perturbed_x_cache.py",
         "prismaquant/priced_cell.py",
         "prismaquant/production_weight_cache.py",
-        "prismaquant/read_traffic.py",
-        "prismaquant/routed_experts.py",
         "prismaquant/rung_allowability.py",
         "prismaquant/runtime_shape_validators.py",
         "prismaquant/serving_profiles.py",
@@ -4563,15 +4604,18 @@ pq_py_library(
         ":prismaquant/allocator_core_rs",
         ":prismaquant/aura_provenance",
         ":prismaquant/calibration_data",
+        ":prismaquant/checkpoint_read_traffic",
         ":prismaquant/compressed_route_sweep_gate",
         ":prismaquant/contract_checks",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
         ":prismaquant/exact_activation_contract",
+        ":prismaquant/export_batched_gptq",
         ":prismaquant/export_output_safety",
         ":prismaquant/file_identity",
         ":prismaquant/fixed_head",
+        ":prismaquant/format_grids",
         ":prismaquant/fp8_dynamic",
         ":prismaquant/frontier_trace_rs",
         ":prismaquant/gguf_formats",
@@ -4607,6 +4651,10 @@ pq_py_library(
         ":prismaquant/model_walk",
         ":prismaquant/mount_facts",
         ":prismaquant/mx_formats",
+        ":prismaquant/mxfp4_widen",
+        ":prismaquant/native_render_codec",
+        ":prismaquant/native_render_levers",
+        ":prismaquant/native_render_policies",
         ":prismaquant/native_results",
         ":prismaquant/native_runtime_cohort",
         ":prismaquant/original_source_coordinates",
@@ -4617,11 +4665,13 @@ pq_py_library(
         ":prismaquant/quality_prefill_population",
         ":prismaquant/rank_placement",
         ":prismaquant/record_fields",
+        ":prismaquant/registry_nvfp4",
         ":prismaquant/render_cache_paths",
         ":prismaquant/render_score",
         ":prismaquant/research_cost_acceptance",
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
+        ":prismaquant/routed_experts",
         ":prismaquant/runtime_price_primitives",
         ":prismaquant/runtime_provenance",
         ":prismaquant/schemas",
@@ -4792,6 +4842,7 @@ pq_py_library(
         ":prismaquant/aura_cost_cycle",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/glm5_next",
+        ":prismaquant/routed_experts",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -4856,6 +4907,7 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/glm5_next",
         ":prismaquant/render_cache_paths",
+        ":prismaquant/routed_experts",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -5090,6 +5142,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/native_render_levers",
+    srcs = [
+        "prismaquant/native_render_levers.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/native_render_policies",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tests/test_serve_dispatch_table",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tests/test_serve_dispatch_table.py",
@@ -5287,6 +5350,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/glm_mtp_skeleton",
         ":prismaquant/kl_fisher",
+        ":prismaquant/routed_experts",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
@@ -5687,6 +5751,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/export_batched_gptq",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/production_recache",
@@ -5954,6 +6019,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/registry_nvfp4",
+    srcs = [
+        "prismaquant/registry_nvfp4.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/native_render_codec",
+        ":prismaquant/native_render_levers",
+        ":prismaquant/torch_types",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/data_manifest_contract",
     srcs = [
         "prismaquant/data_manifest_contract.py",
@@ -6050,6 +6129,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
         ":prismaquant/qnames",
+        ":prismaquant/routed_experts",
         ":prismaquant/schemas",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/source_load_contract",
@@ -6582,6 +6662,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/render_cache_paths",
         ":prismaquant/residency_map",
+        ":prismaquant/routed_experts",
         ":prismaquant/stage_inputs",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",
@@ -7666,6 +7747,7 @@ pq_py_library(
         ":prismaquant/produced_stager",
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
+        ":prismaquant/routed_experts",
         ":prismaquant/schemas",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/stage_a_produced_output",
@@ -7933,6 +8015,7 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/prismaquant/nvfp4_cb_formats",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/emu_forward_kl",
         ":prismaquant/index_entropy",
         "@pq_pip//pytest",
         "@pq_pip//torch",
@@ -7991,7 +8074,9 @@ pq_py_library(
         ":prismaquant/joint_run_progress",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/read_traffic",
         ":prismaquant/residency_map",
+        ":prismaquant/routed_experts",
         ":prismaquant/tessera_calibration_forward",
         ":prismaquant/tessera_campaign_selection",
         ":prismaquant/tessera_hessian",
@@ -8037,6 +8122,8 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
         ":prismaquant/model_walk",
+        ":prismaquant/native_render_codec",
+        ":prismaquant/native_render_levers",
         ":prismaquant/tensor_digests",
         "@pq_pip//pyarrow",
         "@pq_pip//torch",
@@ -8100,6 +8187,18 @@ pq_py_library(
         ":tools/__init__",
         ":tools/full_kl_teacher_payload",
         ":tools/prismaquant_source_bootstrap",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/mxfp4_widen",
+    srcs = [
+        "prismaquant/mxfp4_widen.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/format_grids",
+        "@pq_pip//torch",
     ],
 )
 
@@ -8474,6 +8573,7 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/glm5_next",
         ":prismaquant/residency_map",
+        ":prismaquant/routed_experts",
         ":prismaquant/stage_a_produced_output",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",
@@ -9341,6 +9441,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/routed_experts",
         "@pq_pip//torch",
     ],
 )
@@ -9706,6 +9807,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/checkpoint_read_traffic",
+    srcs = [
+        "prismaquant/checkpoint_read_traffic.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/source_read_plan",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/glm_mtp_quantum",
     srcs = [
         "prismaquant/glm_mtp_quantum.py",
@@ -9719,6 +9831,7 @@ pq_py_library(
         ":prismaquant/glm_mtp",
         ":prismaquant/glm_mtp_final_hidden",
         ":prismaquant/kl_fisher",
+        ":prismaquant/routed_experts",
         "@pq_pip//torch",
     ],
 )
@@ -10210,6 +10323,7 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
+        ":prismaquant/routed_experts",
         ":prismaquant/schemas",
         ":prismaquant/stage_inputs",
         ":prismaquant/tessera_reader",
@@ -11809,6 +11923,7 @@ pq_py_library(
         ":prismaquant/layer_config",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/routed_experts",
         ":prismaquant/sensitivity_probe",
         ":tools/prismaquant_runtime_snapshot",
         "@pq_pip//torch",
@@ -12094,6 +12209,16 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/packed_expert_split",
+    srcs = [
+        "prismaquant/packed_expert_split.py",
+    ],
+    deps = [
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tools/dsv4_afast_campaign_report",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tools/dsv4_afast_campaign_report.py",
@@ -12249,8 +12374,11 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/native_render_codec",
+        ":prismaquant/native_render_levers",
         ":prismaquant/probe_inventory",
         ":prismaquant/render_cache_paths",
+        ":prismaquant/routed_experts",
         "@pq_pip//torch",
     ],
 )
@@ -12440,6 +12568,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/routed_experts",
         ":prismaquant/tessera_calibration_forward",
         "@pq_pip//torch",
     ],
@@ -12951,6 +13080,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/native_render_codec",
+    srcs = [
+        "prismaquant/native_render_codec.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/format_grids",
+        ":prismaquant/fp8_dynamic",
+        ":prismaquant/mx_formats",
+        ":prismaquant/native_render_levers",
+        ":prismaquant/native_render_policies",
+        "@pq_pip//compressed_tensors",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "experiments/glm_menu_extent_profile",
     srcs = [
         "experiments/glm_menu_extent_profile.py",
@@ -13028,6 +13174,7 @@ pq_py_library(
         ":prismaquant/native_execution_contract",
         ":prismaquant/native_operator_panel",
         ":prismaquant/native_panel_binding",
+        ":prismaquant/routed_experts",
         ":prismaquant/schemas",
         ":prismaquant/source_load_contract",
         ":prismaquant/stage_inputs",
@@ -13121,6 +13268,20 @@ pq_py_library(
         ":prismaquant/model_profiles/default",
         "@pq_pip//pytest",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/read_traffic",
+    srcs = [
+        "prismaquant/read_traffic.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/checkpoint_read_traffic",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/registry",
     ],
 )
 
@@ -13754,8 +13915,8 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/gguf_formats",
+        ":prismaquant/native_render_codec",
         "@pq_pip//torch",
     ],
 )
@@ -13815,6 +13976,19 @@ pq_py_library(
         ":prismaquant/model_profiles/structure/__init__",
         ":prismaquant/source_read_plan",
         "@pq_pip//huggingface_hub",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/native_render_policies",
+    srcs = [
+        "prismaquant/native_render_policies.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/format_grids",
+        ":prismaquant/torch_types",
+        "@pq_pip//torch",
     ],
 )
 
@@ -13960,6 +14134,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
         ":prismaquant/per_row_pricing",
+        ":prismaquant/read_traffic",
         ":prismaquant/schemas",
         ":prismaquant/select_validated_frontier",
         ":prismaquant/source_prefetch",
@@ -14217,6 +14392,7 @@ pq_py_library(
         ":prismaquant/aura_cost_cycle",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/glm5_next",
+        ":prismaquant/routed_experts",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -15036,6 +15212,7 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/prismaquant/nvfp4_cb_formats",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/emu_forward_kl",
         ":prismaquant/index_entropy",
         "@pq_pip//torch",
         "@pq_pip//transformers",
@@ -15594,6 +15771,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
+        ":prismaquant/routed_experts",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/source_read_plan",
         ":prismaquant/stage_a_produced_output",
@@ -15919,6 +16097,16 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/torch_types",
+    srcs = [
+        "prismaquant/torch_types.py",
+    ],
+    deps = [
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "experiments/stageb_spill_record_memory",
     srcs = [
         "experiments/stageb_spill_record_memory.py",
@@ -16039,8 +16227,27 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
+        ":prismaquant/routed_experts",
         ":prismaquant/source_load_contract",
         "@pq_pip//safetensors",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/emu_forward_kl",
+    srcs = [
+        "prismaquant/emu_forward_kl.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/aura_provenance",
+        ":prismaquant/digests",
+        ":prismaquant/kl_fisher",
+        ":prismaquant/layer_config",
+        ":prismaquant/model_runtime",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -16066,6 +16273,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
+        ":prismaquant/routed_experts",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",
         ":prismaquant/tessera_calibration_forward",

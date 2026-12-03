@@ -259,13 +259,10 @@ def test_kl_preflight_is_quiet_for_stock_nvfp4_and_a16(tmp_path, monkeypatch):
 def test_the_fill_gate_answers_for_the_mixed_case_registry_row():
     """``INT4_W4A16_g128`` is the ONE registry row whose name is mixed case,
     and it is reachable: ``validation_harness._entry_format_name`` maps the
-    4-bit entry of a precision plan to it, so an assignment carries it into
-    ``render_formats_by_qname`` and hence into ``render_base_fmt_set``.
-
-    The fill hands this gate ``_render_base_format``'s output, which
-    upper-cases.  The gate must still ANSWER -- that row is W4A16, it has no
-    static activation contract, so no calibrated maximum is needed -- rather
-    than raise ``KeyError`` naming the registry (#218).
+    4-bit entry of a precision plan to it. The production cache checks the
+    requested formats for a static activation contract. The gate must accept
+    both the plan spelling and the uppercase name from ``_render_base_format``.
+    This W4A16 row needs no calibrated maximum (#218).
     """
     from prismaquant.production_weight_cache import (
         _format_uses_static_activation_clip,
@@ -273,7 +270,6 @@ def test_the_fill_gate_answers_for_the_mixed_case_registry_row():
         _render_base_format,
     )
 
-    # What the fill actually builds at production_weight_cache.py:6790.
     render_base_fmt_set = {
         _render_base_format(f) for f in ("INT4_W4A16_g128", "BF16")
     }

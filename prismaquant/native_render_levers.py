@@ -6,6 +6,11 @@ import math
 import os
 from typing import Mapping
 
+from .native_render_policies import (
+    LEGACY_INPUT_GLOBAL_SCALE_POLICY, NVFP4_SCALE_RULE_JOINT_MSE, NVFP4_SCALE_RULE_STATIC_6,
+    resolve_input_global_scale_policy, resolve_nvfp4_scale_rule,
+)
+
 SCHEMA = "prismaquant.native_render_levers.v1"
 
 
@@ -72,13 +77,13 @@ class NativeRenderLevers:
     gptq_fixed_damp: float = 1.0
     gptq_damp_roles: tuple[tuple[str, float], ...] = ()
     gptq_block_size: int = 128
-    nvfp4_scale_rule: str = "static_6"
+    nvfp4_scale_rule: str = NVFP4_SCALE_RULE_STATIC_6
     nvfp4_joint_scale_levels: tuple[float, ...] = (6.0, 4.0)
     nvfp4_joint_scale_global_grid: int = 5
     nvfp4_joint_scale_global_span_lo: float = 0.75
     nvfp4_joint_scale_global_span_hi: float = 1.25
     nvfp4_snapped_scale_scoring: bool = False
-    nvfp4_input_global_scale_policy: str = "legacy_6_over_calibration_amax.v1"
+    nvfp4_input_global_scale_policy: str = LEGACY_INPUT_GLOBAL_SCALE_POLICY
     act_clip_quantile: float | None = 0.999
     do_no_harm: bool = True
     mxfp8_joint_scale_shifts: tuple[int, ...] = (-1, 0)
@@ -174,8 +179,6 @@ class NativeRenderLevers:
         if not -1 <= values["render_gate_min_gain"] <= 1:
             refuse("render_gate_min_gain", "must be in [-1, 1]")
 
-        from .native_render_codec import resolve_nvfp4_scale_rule
-        from .nvfp4_activation_contract import resolve_input_global_scale_policy
         for key, resolver in (
             ("nvfp4_scale_rule", resolve_nvfp4_scale_rule),
             ("nvfp4_input_global_scale_policy", resolve_input_global_scale_policy),
@@ -192,8 +195,6 @@ class NativeRenderLevers:
     def resolve(cls, overrides: Mapping[str, object] | None = None, *,
                 gptq_default: bool = False, optional_flags_from_env: bool = False):
         """Bind existing defaults and every numerical environment control."""
-        from .native_render_codec import resolve_nvfp4_scale_rule
-        from .nvfp4_activation_contract import resolve_input_global_scale_policy
         if isinstance(overrides, cls):
             return overrides
         if overrides is not None and overrides.get("schema") == SCHEMA:
@@ -223,10 +224,10 @@ class NativeRenderLevers:
             values["gptq_damp_roles"] = tuple(tuple(row) for row in values["gptq_damp_roles"])
         values.setdefault("gptq_block_size", max(1, _int_value(os.environ.get("PRISMAQUANT_GPTQ_BLOCK_SIZE", os.environ.get("PRISMAQUANT_FP8_GPTQ_BLOCK_SIZE", "128")), 128)))
         if values["joint_scale_opt"] and "nvfp4_scale_rule" not in values and "PRISMAQUANT_NVFP4_SCALE_RULE" not in os.environ:
-            values["nvfp4_scale_rule"] = "joint_mse"
+            values["nvfp4_scale_rule"] = NVFP4_SCALE_RULE_JOINT_MSE
         rule = values.get("nvfp4_scale_rule")
         if rule is None:
-            rule = os.environ.get("PRISMAQUANT_NVFP4_SCALE_RULE", "static_6")
+            rule = os.environ.get("PRISMAQUANT_NVFP4_SCALE_RULE", NVFP4_SCALE_RULE_STATIC_6)
         values["nvfp4_scale_rule"] = resolve_nvfp4_scale_rule(rule)
         raw_levels = os.environ.get("PRISMAQUANT_NVFP4_JOINT_SCALE_LEVELS")
         try:
