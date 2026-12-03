@@ -21,7 +21,7 @@ import subprocess
 
 from .contract_checks import strict_json_loads
 from .digests import is_sha256hex
-from .io_buffers import SealedBuffer
+from .io_buffers import SealedBuffer, open_nofollow_directory
 
 ENV = "PQ_ALLOC_CANDIDATES_RS"
 PIN_ENV = "PQ_ALLOC_CANDIDATES_RS_SHA256"
@@ -35,16 +35,25 @@ def program() -> tuple[str, str] | None:
     path, pin = os.environ.get(ENV), os.environ.get(PIN_ENV)
     if path is None and pin is None:
         return None
-    if not path or path != path.strip() or not os.path.isabs(path):
-        raise ValueError(f"{ENV} must be the absolute path of the binary, not {path!r}")
+    if not path or path.startswith("//") or os.path.normpath(path) != path or not os.path.isabs(path):
+        raise ValueError(f"{ENV} must be the normalized absolute path of the binary, not {path!r}")
     if not is_sha256hex(pin):
         raise ValueError(f"{PIN_ENV} must be the binary's SHA-256 as 64 lowercase hex digits, not {pin!r}")
     return path, pin
 
 
 def _sealed(path: str, pin: str) -> SealedBuffer:
-    """The binary's bytes in a sealed memfd, refused unless they hash to ``pin``."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    """The binary's bytes in a sealed memfd, refused unless they hash to ``pin``.
+
+    No path component may be a symlink: each directory is opened with
+    ``O_NOFOLLOW`` and the file itself with ``O_NOFOLLOW | O_NONBLOCK``.
+    """
+    directory = open_nofollow_directory(os.path.dirname(path))
+    try:
+        fd = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=directory)
+    finally:
+        os.close(directory)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -98,10 +107,21 @@ def fold(native, menus, pareto, max_pairs, label):
     if child.returncode:
         raise ValueError(f"{label}: {native[0]} exited {child.returncode}: "
                          f"{child.stderr.decode(errors='replace')[:2000]}")
-    return _decode_reply(child.stdout, menus, max_pairs, f"{label}: {native[0]}")
+    return _decode_reply(child.stdout, menus, pareto, max_pairs, f"{label}: {native[0]}")
 
 
-def _decode_reply(stdout: bytes, menus, max_pairs, where):
+def _reduced(menu, pareto) -> int:
+    """How many rows of ``menu`` the fold keeps for one member (its reduction)."""
+    if not pareto:
+        return len(menu)
+    best, kept = math.inf, 0
+    for _, cost in sorted((row[0], row[1]) for row in menu):
+        if cost < best:
+            best, kept = cost, kept + 1
+    return kept
+
+
+def _decode_reply(stdout: bytes, menus, pareto, max_pairs, where):
     def bad(why):
         return ValueError(f"{where} sent an invalid reply: {why}")
 
@@ -111,8 +131,12 @@ def _decode_reply(stdout: bytes, menus, max_pairs, where):
     newline = stdout.find(b"\n")
     if newline < 0:
         raise bad("no header line")
-    header = strict_json_loads(stdout[:newline], duplicate=lambda k: bad(f"duplicate {k!r}"),
-                               constant=lambda n: bad(f"constant {n}"))
+    try:
+        header = strict_json_loads(stdout[:newline].decode("utf-8"), duplicate=lambda k: bad(f"duplicate {k!r}"),
+                                   constant=lambda n: bad(f"constant {n}"))
+        json.dumps(header, ensure_ascii=False).encode("utf-8")
+    except UnicodeError as error:
+        raise bad(f"header is not UTF-8 or holds a lone surrogate: {error}") from None
     if type(header) is not dict or header.keys() != _HEADER or header["schema"] != RESULT:
         raise bad(f"header {header!r}")
     sizes, refused, declined = header["sizes"], header["refused"], header["declined"]
@@ -120,21 +144,24 @@ def _decode_reply(stdout: bytes, menus, max_pairs, where):
     if not (counts((rows, header["members"])) and header["members"] == width and type(sizes) is list
             and 1 <= len(sizes) <= width and counts(sizes)):
         raise bad(f"counts {header!r}")
-    limits = [len(menus[0])] + [a * len(menu) for a, menu in zip(sizes, menus[1:])]
-    if any(size > limit for size, limit in zip(sizes, limits)):
-        raise bad(f"sizes {sizes} exceed the menus")
-    if declined is not None:
-        if type(declined) is not str or refused is not None or rows:
-            raise bad(f"decline {header!r}")
-        return None
-    if refused is not None:
+    reduced = [_reduced(menu, pareto) for menu in menus]
+    if sizes[0] != reduced[0] or any(
+            size > before * after if pareto else size != before * after
+            for size, before, after in zip(sizes[1:], sizes, reduced[1:])):
+        raise bad(f"sizes {sizes} do not follow from the menus")
+    body = stdout[newline + 1:]
+    if declined is not None or refused is not None:
         step = len(sizes)
-        if not (type(refused) is list and len(refused) == 2 and counts(refused) and step < width
-                and rows == 0 and refused[0] == sizes[-1] and refused[1] <= len(menus[step])
-                and refused[0] * refused[1] > max_pairs):
+        if body or rows or step == width or (declined is not None) == (refused is not None):
+            raise bad(f"stop reply {header!r} with {len(body)} trailing bytes")
+        if declined is not None:
+            if type(declined) is not str or not declined:
+                raise bad(f"decline {declined!r}")
+            return None
+        if not (type(refused) is list and len(refused) == 2 and counts(refused) and refused[0] == sizes[-1]
+                and refused[1] == reduced[step] and refused[0] * refused[1] > max_pairs):
             raise bad(f"refusal {refused!r} for sizes {sizes}")
         return [], sizes, refused
-    body = stdout[newline + 1:]
     if len(sizes) != width or sizes[-1] != rows or len(body) != rows * (16 + 4 * width):
         raise bad(f"{len(body)} body bytes for {rows} x {width}, sizes {sizes}")
     # Native-endian columns from the same host: bytes, costs, then picks per member.

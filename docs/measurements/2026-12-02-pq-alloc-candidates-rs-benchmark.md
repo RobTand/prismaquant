@@ -73,12 +73,12 @@ by own time (`profile-preserve-{python,rust}.txt` in the receipts):
 | Python | `_legacy_fused_frontier` (cross product and tuple building) | 5.455 | 10.194 |
 | Python | `sorted` (3 calls) | 3.810 | 4.738 |
 | Python | sort-key `lambda` (4,198,400 calls) | 0.929 | 0.929 |
-| Rust | `select.poll` (waiting on the child binary) | 2.175 | 2.188 |
+| Rust | `select.poll`: Python-side polling while it waits for the child binary's output (`selectors.select` cumulative 2.188 s) | 2.175 | 2.175 |
 | Rust | `alloc_candidates_rs._decode_reply` (format-name columns and result tuples) | 1.945 | 2.899 |
 | Rust | `memoryview.tolist` (4 calls) | 0.637 | 0.637 |
 | Rust | `max` / `all` (pick and cost checks) | 0.317 | 0.324 |
 
-With Rust the fold itself is the 2.2 s the bridge waits on the child. Most of
+With Rust the fold runs in the child while Python polls for its output: `select.poll` holds 2.175 s, and `selectors.select` 2.188 s cumulative. Most of
 the remaining Python time builds the 4.2 million result tuples that the
 `_legacy_fused_frontier` contract returns. A faster path would have to change
 that contract, so it is out of scope here.

@@ -26716,7 +26716,7 @@ Source: `rust/crates/pq-alloc-candidates-rs`, `prismaquant/alloc_candidates_rs.p
 the absolute path of a built binary of the crate, and
 `PQ_ALLOC_CANDIDATES_RS_SHA256` to its digest, to run the unbounded
 fused-group fold in Rust. The bridge reads the binary once without following a
-symlink, checks the digest, and executes those bytes from a sealed memfd. It
+symlink in any path component, checks the digest, and executes those bytes from a sealed memfd. It
 sends the member menus as JSON on stdin. The reply is a JSON header line, then
 native-endian byte, cost and pick columns; the bridge checks every count,
 refusal and cost in it and maps the picks back to format names. The Rust fold
