@@ -49,6 +49,18 @@ TEST_INPUTS = {
         data = ["//:files/prismaquant"],
         reason = "it scans every prismaquant module for imports of tools.",
     ),
+    "//tests:test_pq1317_native_identity": struct(
+        deps = ["//:prismaquant/__init__", "//:prismaquant/file_identity"],
+        reason = "the live probe loads the descriptor reader, and the staged harness copies it before loading it from the run directory.",
+    ),
+    "//tests:test_pq1317_native_v2_package": struct(
+        data = ["//:prismaquant/file_identity.py"],
+        reason = "the current harness binding reads the repository source named by its JSON manifest.",
+    ),
+    "//tests:test_pq3017_qualification_integration": struct(
+        deps = ["//:prismaquant/__init__", "//:prismaquant/file_identity"],
+        reason = "the live probe loads the descriptor reader, and child pytest validates the repository source named by the harness manifest.",
+    ),
     "//tests:test_prismabuild_ban": struct(
         data = ["//:files/prismaquant", "//:files/tools", "//tests:files"],
         reason = "it scans the live source tree for retired execution-system mechanisms.",
