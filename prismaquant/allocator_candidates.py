@@ -1,6 +1,6 @@
 """Candidate construction and coupled-candidate aggregation."""
 from __future__ import annotations
-from prismaquant import joint_aura_rows
+from .rung_allowability import cost_entry_is_joint_aura, joint_row_binds_cell
 
 from . import alloc_candidates_rs
 from . import priced_cell
@@ -852,7 +852,7 @@ def collect_activation_calibration_rows(
             entry, _entry_fmt = priced_cell.resolve_cost_row(costs[name], spec.name)
             if entry is None or "error" in entry:
                 continue
-            if joint_aura_rows.cost_entry_is_joint_aura(entry):
+            if cost_entry_is_joint_aura(entry):
                 continue
             if priced_cell.cost_entry_is_bit_exact(entry, spec.name):
                 continue
@@ -943,7 +943,7 @@ def price_paired_rate_trade(
             row, _entry_fmt = priced_cell.resolve_cost_row(costs.get(name, {}), fmt)
             if row is None or "error" in row:
                 raise ValueError(f"paired rate trade missing matched cost row: {name}@{fmt}")
-            if not joint_aura_rows.joint_row_binds_cell(row, name, _entry_fmt, where="paired rate trade"):
+            if not joint_row_binds_cell(row, name, _entry_fmt, where="paired rate trade"):
                 raise ValueError(f"paired rate trade requires matched joint AURA currency: {name}@{fmt}")
             rows[name] = row
         return rows
@@ -1203,7 +1203,7 @@ def _super_item_ucb_hedge(member_terms, ucb_z: float) -> tuple[float, float]:
         from .rung_allowability import complete_scientific_price
         if complete_scientific_price(cost_entry) is not None:
             continue
-        if joint_aura_rows.cost_entry_is_joint_aura(cost_entry):
+        if cost_entry_is_joint_aura(cost_entry):
             # The family transfer never scaled the full-residual member, so
             # it must not scale the hedge removed from that member either.
             gain = 1.0

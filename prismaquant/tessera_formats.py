@@ -501,7 +501,7 @@ def _served_recipe_for(base: str, base_size: int, arity: int, rung: int,
 
 @lru_cache(maxsize=1)
 def _packaged_contract() -> dict:
-    from .tessera_legal_domain import packaged_contract_payload
+    from .tessera_runtime_contract import packaged_contract_payload
 
     return packaged_contract_payload()
 
