@@ -195,12 +195,8 @@ class _RuntimeState:
     formats: tuple[str, ...]
     parent: _RuntimeState | None = None
     candidate: Candidate | None = None
-    #: One rank's frozen workspace identities and the bytes behind them, unioned
-    #: as units are folded in. Empty for a scalar row's frontier. It is state
-    #: rather than a post-search sum because a runtime-global workspace is
-    #: charged per identity and two prefixes that hold different identities are
-    #: not comparable: a unit folded into one of them later can add an identity
-    #: the other already holds.
+    #: Per-rank workspace identities and sizes. Only equal identity sets are
+    #: comparable because a later unit can share an existing workspace.
     workspace: tuple = ()
 
 
@@ -288,6 +284,41 @@ def _runtime_has_dominator(node: _RuntimeDominanceNode, query: tuple) -> bool:
                    for point in node.points)
     return (_runtime_has_dominator(node.left, query)
             or _runtime_has_dominator(node.right, query))
+
+
+def _runtime_frontier_filter(points):
+    """Return a filter keeping nondominated prefixes of one workspace bucket.
+
+    ``points`` must already be in sorted resource order, and the returned
+    stateful predicate must be called once per point in that exact order so
+    every earlier point satisfies ``bytes <= point[0]``.
+    """
+    if any(p[2:-1] != points[0][2:-1] for p in points):
+        tree = _runtime_dominance_tree(points)
+        return lambda p: not _runtime_has_dominator(tree, (*p[:-1], p[-1] - 1))
+
+    order = {loss: idx for idx, loss in enumerate(sorted({p[1] for p in points}), 1)}
+    bit: list[int | None] = [None] * (len(order) + 1)
+
+    def keep(point):
+        idx = order[point[1]]
+        rank = point[-1]
+        j = idx
+        while j:
+            best = bit[j]
+            if best is not None and best <= rank:
+                return False
+            j &= j - 1
+        j = idx
+        limit = len(bit)
+        while j < limit:
+            best = bit[j]
+            if best is None or rank < best:
+                bit[j] = rank
+            j += j & -j
+        return True
+
+    return keep
 
 
 def _runtime_int(value, label: str, *, positive: bool = False) -> int:
@@ -613,43 +644,26 @@ def solve_runtime_frontier(
                 prior = unique.get(key)
                 if prior is None or formats < prior.formats:
                     unique[key] = _RuntimeState(totals, formats, state, c, workspace)
-        ordered = sorted(unique.items())
-        if not ordered:
-            frontier = []
-        else:
-            # Intermediate dominance must also preserve the canonical prefix:
-            # maxima or rounded sums can erase strict differences in a later
-            # fold. At the final fold resource dominance alone is sufficient.
-            # Each final coordinate is unique, so querying one less excludes
-            # self without requiring numerical epsilons on measured resources.
-            ranks = {formats: i for i, formats in enumerate(
-                sorted(state.formats for _, state in ordered))}
-            entries = []
-            for index, ((vector, identities), state) in enumerate(ordered):
-                coordinate = ranks[state.formats] if name != names[-1] else index
-                entries.append((vector, identities, coordinate, state))
-            # Dominance is compared only inside one identical workspace identity
-            # set. A unit folded in later can add an identity one prefix already
-            # holds, so a cross-bucket comparison would read today's smaller
-            # number as tomorrow's and prune the alternative that fits. One
-            # tree per bucket keeps the exact orthant query and the existing
-            # frontier bound.
-            points_by_identity_set: dict[tuple, list] = {}
-            for vector, identities, coordinate, _state in entries:
-                points_by_identity_set.setdefault(identities, []).append(vector + (coordinate,))
-            trees = {identities: _runtime_dominance_tree(points)
-                     for identities, points in points_by_identity_set.items()}
-            frontier = []
-            for vector, identities, coordinate, state in entries:
-                if not _runtime_has_dominator(trees[identities], vector + (coordinate - 1,)):
-                    frontier.append(state)
-                    if len(frontier) > max_states:
-                        diag.update(refusal="max_states", refused_unit=name,
-                                    refusal_min_prefill_ms=max(s.totals[2] for s in frontier),
-                                    frontier_size_lower_bound=len(frontier))
-                        raise RuntimeFrontierLimitError(
-                            f"runtime frontier at {name!r} exceeds max_states={max_states}; "
-                            "exact search refused without truncating nondominated states")
+        # Keep lexical rank until the final fold. Then resource order excludes self.
+        ranks = {} if name == names[-1] else {
+            prefix: i for i, prefix in enumerate(sorted(state.formats for state in unique.values()))}
+        groups, entries = {}, []
+        for i, ((vector, identities), state) in enumerate(sorted(unique.items())):
+            point = (*vector, ranks[state.formats] if ranks else i)
+            groups.setdefault(identities, []).append(point)
+            entries.append((identities, point, state))
+        filters = {identities: _runtime_frontier_filter(points) for identities, points in groups.items()}
+        frontier = []
+        for identities, point, state in entries:
+            if filters[identities](point):
+                frontier.append(state)
+                if len(frontier) > max_states:
+                    diag.update(refusal="max_states", refused_unit=name,
+                                refusal_min_prefill_ms=max(s.totals[2] for s in frontier),
+                                frontier_size_lower_bound=len(frontier))
+                    raise RuntimeFrontierLimitError(
+                        f"runtime frontier at {name!r} exceeds max_states={max_states}; "
+                        "exact search refused without truncating nondominated states")
         diag["frontier_sizes"].append(len(frontier))
 
     frontier.sort(key=lambda state: (state.totals[1],
