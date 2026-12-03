@@ -656,6 +656,19 @@ class RungAllowability:
         if result.get("status") not in {"measured", "inherited", "wait", "hold",
                                         "unsupported", "failed"}:
             raise RungAllowabilityError("unrecognized canonical producer timing decision")
+        if class_identity is not None and result["status"] in {"measured", "inherited"}:
+            requested_class = dict(class_identity)
+            if result["status"] == "measured":
+                actual_class = self.class_identity(rung, result["measurement"])
+                matched = _exact_json_equals(actual_class, requested_class)
+            else:
+                matched = any(
+                    _exact_json_equals(group.get("identity"), requested_class)
+                    for group in self._table.get("geometry_classes", ())
+                    if isinstance(group, Mapping)
+                )
+            if not matched:
+                result = {"status": "wait", "reason": "different_geometry_class"}
         result["provenance"] = self.provenance()
         self._times[key] = result
         return result
@@ -763,18 +776,19 @@ def _expected_grid_value_bits(grid_name: Any) -> int:
     return grid.payload_bits // grid.arity
 
 
+def _exact_json_equals(a: Any, b: Any) -> bool:
+    """Recursive JSON equality preserving exact scalar types (rejects bool/float vs int)."""
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        return set(a) == set(b) and all(_exact_json_equals(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_exact_json_equals(x, y) for x, y in zip(a, b))
+    return type(a) is type(b) and a == b
+
+
 def _exact_recipe_equals(measured: Mapping, expected: Mapping) -> bool:
     """Exact key, value, and type equality (rejects bool/float masquerading as int)."""
-    if not isinstance(measured, Mapping) or set(measured) != set(expected):
-        return False
-    for key, exp in expected.items():
-        got = measured[key]
-        if exp is None:
-            if got is not None:
-                return False
-        elif type(got) is not type(exp) or got != exp:
-            return False
-    return True
+    return (isinstance(measured, Mapping) and isinstance(expected, Mapping)
+            and _exact_json_equals(measured, expected))
 
 
 def _table_geometry_cells(table: Mapping) -> list[tuple[tuple[int, ...], Mapping]] | None:

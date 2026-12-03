@@ -466,6 +466,13 @@ def test_native_explicit_rule_takes_precedence(t4_input, formats):
     live_owner = _load_t4(root, table, formats[T4])
     assert live_owner.allows(896, scope=_dense_tcq_scope(table))
     assert live_owner.refusal(896, scope={**_dense_tcq_scope(table), "recipe": None}) == "unmeasured_recipe_scope"
+    # canonical_time must require exact-typed recipe match on supplied class_identity.
+    dense_ident = next(c["identity"] for c in table["geometry_classes"] if c["identity"]["kernel_kind"] == "dense")
+    assert live_owner.canonical_time(896, class_identity=dense_ident)["status"] == "measured"
+    bad_ident = copy.deepcopy(dense_ident)
+    bad_ident["recipe"]["seed"] = False
+    bad_timing = live_owner.canonical_time(896, class_identity=bad_ident)
+    assert bad_timing["status"] == "wait" and bad_timing["reason"] == "different_geometry_class"
     # Every malformed window rule is still refused before deciding TCQ fallback.
     for bad in ({"step_q256": 0}, {"code_arity": 1}, {"run_tables": [[99]]}, {"wire": {}}):
         malformed = copy.deepcopy(formats[T4])
