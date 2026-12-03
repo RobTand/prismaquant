@@ -62,6 +62,7 @@ def test_configured_kernel_needs_its_pin_and_never_falls_back_silently(tmp_path,
 
 def test_bootstrap_wire_and_decline(tmp_path, monkeypatch):
     monkeypatch.delenv(bridge.BINARY_ENV, raising=False)
+    monkeypatch.delenv(bridge.PIN_ENV, raising=False)
     expected = bootstrap_sum(ROWS, draws=200, seed=3)
     seen = kernel(tmp_path, monkeypatch, record(tmp_path, REPLIES["values"]))
     result = bootstrap_sum(ROWS, draws=200, seed=-(2**40 + 5), offset_ms=2)
