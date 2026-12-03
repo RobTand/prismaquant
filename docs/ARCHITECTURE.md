@@ -28417,6 +28417,28 @@ so the refusal lists every such unit before the first forward. The question
 by comparing its name to `"NVFP4"`, which a Tessera name can never satisfy
 (`tests/test_served_activation_contract.py`).
 
+**Tessera v72 activation contract reader.** The reader checks the four
+quantized operators and their required quant methods. A family lists its
+compatible activation IDs, and each platform lists the IDs it implements
+for that family. A cell qualifies one ID. When a query omits the activation
+ID, the reader selects the family's legacy default. The cell key includes
+the activation ID and graph mode. A graph replay query requires
+`runtime.graph_mode="full_replay"`, independently of the execution mode.
+Legacy FP8 scales over the rank's local input columns. Each two-term
+operator scales over the full logical input width. BF16 cells use the
+unquantized identity. A stock override records the stock quant method
+and qualified runtime. It can declare a library.
+
+The v3 activation attestation keeps the v2 static group probes and adds
+`row_terms_v1` probes for dynamic NVFP4 and unfloored E4M3FN. Static v3
+probes require a cell that executes the operator on that platform. The
+reader selects row-term probes by platform, activation ID, executing
+image digest, and kernel build. Each record identifies its CUDA or ROCm
+backend. The CPU verifier checks both terms, including the stored scales
+and signed zeros.
+These probes attest activation bytes. Serving qualification and the exact
+Tessera pin remain independent gates.
+
 **Admission is a lookup, not a constant — and Tessera's own table is what it
 reads.** Principle 9 makes "a runtime executes this rung natively" a measured
 platform fact and principle 14 says the fact is read from the runtime's own
@@ -29507,6 +29529,47 @@ It requires a current checkpoint that its Hugging Face model classes can load.
 The shared HF capability guard refuses unsupported declared formats before preflight or measurement.
 The HF backend does not load Tessera serving bytes and cannot prove native task quality.
 Serving-backed Tessera task support with its vLLM plugin remains a production prerequisite.
+
+#### Serving runtime witness (#2458)
+
+PrismaQuant provides the standalone verifier for #2458.
+The D50 launch witness handoff is tracked in #2458. Task backend integration is tracked in #2911.
+
+The pinned Tessera producer owns the `tessera.endpoint_runtime_witness.v1` receipt.
+Set `TESSERA_ENDPOINT_WITNESS_ROOT` to a directory the serving process can write.
+Include `tessera` and `tessera_endpoint_witness` in `VLLM_PLUGINS`.
+Use the pinned checkout's `tools/probe_endpoint_witness.py` to request publication from the direct listener.
+The probe prints the published path after a second listener observation and byte verification.
+Give the consumer access to the published JSON and send its raw SHA-256 through the trusted producer handoff.
+
+The witness joins the listener address, served alias, and launch attempt to one observation of the actual engine ranks.
+The ranks report the loaded file digests, coverage of successful loader inputs, and resident tensor observations.
+The server reports the tokenizer source files, effective backend, vocabulary, and special token IDs.
+The witness covers the recorded loader inputs and resident observations. It does not establish numerical equivalence.
+
+Use the following command in a Python environment with Tessera installed from PrismaQuant's serving pin.
+
+```bash
+python -m prismaquant.served_task_witness WITNESS --witness-sha256 SHA256 \
+  --expected EXPECTED_JSON --served-dir ARTIFACT_DIR --tokenizer-dir TOKENIZER_DIR
+```
+
+`EXPECTED_JSON` supplies `endpoint`, `served_alias`, `attempt_id`, and the complete ordered `ranks` list.
+Its `artifacts` map gives `sha256` and `bytes` for each expected loaded file.
+Its `tokenizer` gives `files` in the same form, plus `backend`, `vocab`, and `special_ids`.
+Supply these facts independently of the witness. Omit `--tokenizer-dir` if the tokenizer files are in `ARTIFACT_DIR`.
+Supply both JSON inputs as regular files with no symbolic links in their paths.
+Use integer token IDs. An unset special token ID is `null`.
+The CLI returns a JSON verdict and exits with status 4 when it refuses evidence.
+
+Task consumers can call `verify_served_task_witness` with the published `path` and `sha256`, the same expectations, and the file roots.
+It checks the raw receipt bytes and delegates the join and file checks to `tessera.endpoint_witness`.
+A digest calculated from an untrusted copy cannot establish producer provenance.
+A valid offline verdict covers the recorded launch only. The pinned Tessera CLI provides a separate current-listener check.
+
+Tessera's single-rank Qwen3 smoke records a receipt and its fingerprint.
+Use the intended launch's own witness for task acceptance.
+[Tessera smoke record](https://github.com/RobTand/tessera/blob/e89757b9e39866dd253ca76215c112226724921f/docs/measurements/tessera-endpoint-witness-live-2026-10-09.md).
 
 The four task-suite test modules run in the ordinary gate. They do not import `lm_eval`.
 
