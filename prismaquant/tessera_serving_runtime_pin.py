@@ -462,14 +462,91 @@ _OVERRIDE_LIBRARY_MEMBERS = frozenset({
 })
 
 
+def _split_fnmatch_atoms(pattern: str) -> tuple[str, ...]:
+    """Split an fnmatch pattern into '*' or single-character fnmatch atoms."""
+    atoms: list[str] = []
+    idx, limit = 0, len(pattern)
+    while idx < limit:
+        char = pattern[idx]
+        if char == "*":
+            if not atoms or atoms[-1] != "*":
+                atoms.append("*")
+            idx += 1
+        elif char == "[":
+            end = idx + 1
+            if end < limit and pattern[end] == "!":
+                end += 1
+            if end < limit and pattern[end] == "]":
+                end += 1
+            while end < limit and pattern[end] != "]":
+                end += 1
+            if end >= limit:
+                atoms.append("[")
+                idx += 1
+            else:
+                atoms.append(pattern[idx:end + 1])
+                idx = end + 1
+        else:
+            atoms.append(char)
+            idx += 1
+    return tuple(atoms)
+
+
 def library_matchers_overlap(
     prefix_a: str, glob_a: str, prefix_b: str, glob_b: str,
 ) -> bool:
     """Exact decidable check: True iff any basename matches both fnmatch globs."""
     del prefix_a, prefix_b
-    from tools.serve_fingerprint import fnmatch_globs_overlap
+    atoms_a = _split_fnmatch_atoms(glob_a)
+    atoms_b = _split_fnmatch_atoms(glob_b)
+    # Endpoint-closure alphabet over Linux basename codepoints U = [1..0x10FFFF] \ {'/'}:
+    # every non-empty equivalence class of any Boolean combination of intervals whose
+    # endpoints appear in glob_a or glob_b contains at least one point in `codes`.
+    codes = {1, 46, 48, 0x10FFFF}
+    for char in glob_a + glob_b:
+        cp = ord(char)
+        for pt in (cp - 1, cp, cp + 1):
+            if 1 <= pt <= 0x10FFFF and pt != 47:
+                codes.add(pt)
+    alphabet = tuple(chr(pt) for pt in sorted(codes))
 
-    return fnmatch_globs_overlap(glob_a, glob_b)
+    def _mask(atom: str) -> int | None:
+        if atom == "*":
+            return None
+        bits = 0
+        for bit_idx, ch in enumerate(alphabet):
+            if fnmatch.fnmatchcase(ch, atom):
+                bits |= 1 << bit_idx
+        return bits
+
+    masks_a = tuple(_mask(atom) for atom in atoms_a)
+    masks_b = tuple(_mask(atom) for atom in atoms_b)
+    len_a, len_b = len(masks_a), len(masks_b)
+    visited = {(0, 0)}
+    frontier = [(0, 0)]
+    while frontier:
+        pos_a, pos_b = frontier.pop()
+        if pos_a == len_a and pos_b == len_b:
+            return True
+        star_a = pos_a < len_a and masks_a[pos_a] is None
+        star_b = pos_b < len_b and masks_b[pos_b] is None
+        candidates: list[tuple[int, int]] = []
+        if star_a:
+            candidates.append((pos_a + 1, pos_b))
+            if pos_b < len_b and (star_b or masks_b[pos_b]):
+                candidates.append((pos_a, pos_b + 1))
+        if star_b:
+            candidates.append((pos_a, pos_b + 1))
+            if pos_a < len_a and (star_a or masks_a[pos_a]):
+                candidates.append((pos_a + 1, pos_b))
+        if (pos_a < len_a and pos_b < len_b and not star_a and not star_b
+                and (masks_a[pos_a] & masks_b[pos_b])):
+            candidates.append((pos_a + 1, pos_b + 1))
+        for nxt in candidates:
+            if nxt not in visited:
+                visited.add(nxt)
+                frontier.append(nxt)
+    return False
 _FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _VERSION_RE = re.compile(r"[0-9]+(?:[.][0-9]+)*(?:[A-Za-z0-9.+-]*)?")
