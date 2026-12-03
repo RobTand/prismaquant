@@ -68,7 +68,12 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
         "$python" -m pytest -q -p no:cacheprovider tests/test_measured_prices_rs.py 2>&1 | tee "$OUT/green-head.log" ;;
     decline)
         # A stand-in that declines everything: the base differential (counts calls) passes it, the head's (counts "ok" replies) must not.
-        printf '#!%s\nimport sys\nsys.stdin.read()\nprint(\'{"schema": "prismaquant.measured_prices.result.v1", "status": "decline", "reason": "stand-in"}\')\n' "$python" > "$scratch/decline-kernel"
+        cat > "$scratch/decline-kernel" <<STANDIN
+#!$python
+import json, sys
+sys.stdin.read()
+print(json.dumps({"schema": "prismaquant.measured_prices.result.v1", "status": "decline", "reason": "stand-in"}))
+STANDIN
         chmod +x "$scratch/decline-kernel"
         export PRISMAQUANT_MEASURED_PRICES_RS=$scratch/decline-kernel
         PRISMAQUANT_MEASURED_PRICES_RS_SHA256=$(sha256sum "$scratch/decline-kernel" | cut -d' ' -f1); export PRISMAQUANT_MEASURED_PRICES_RS_SHA256
