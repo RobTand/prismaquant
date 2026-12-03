@@ -164,6 +164,22 @@ def v2_payload(v2_payload_template):
     return copy.deepcopy(v2_payload_template)
 
 
+@pytest.fixture(scope="module")
+def _saved_v2_teacher(tmp_path_factory, v2_payload_template):
+    path = tmp_path_factory.mktemp("teacher-v2") / "teacher.pt"
+    contract.atomic_torch_save(v2_payload_template, path)
+    return path, contract.teacher_meta(payload_path=path, elapsed_s=1.)
+
+
+@pytest.fixture
+def saved_v2_teacher(_saved_v2_teacher):
+    path, meta = _saved_v2_teacher
+    digest = meta["payload_sha256"]
+    assert contract.file_sha256(path) == digest
+    yield path, copy.deepcopy(meta)
+    assert contract.file_sha256(path) == digest
+
+
 @pytest.mark.parametrize("version", [1, 2])
 def test_payload_roundtrip_and_v1_exact_semantic_projection(version, request, tmp_path):
     payload = request.getfixturevalue(f"v{version}_payload")
@@ -173,9 +189,12 @@ def test_payload_roundtrip_and_v1_exact_semantic_projection(version, request, tm
                       ("calib_ids", "topk_ids", "topk_lps") else value
                       for key, value in payload.items() if key != "payload_semantic_sha256"}
         assert contract.canonical_sha256(projection) == payload["payload_semantic_sha256"]
-    path, meta_path = tmp_path / "teacher.pt", tmp_path / "meta.json"
-    contract.atomic_torch_save(payload, path)
-    meta = contract.teacher_meta(payload_path=path, elapsed_s=1.)
+        path = tmp_path / "teacher.pt"
+        contract.atomic_torch_save(payload, path)
+        meta = contract.teacher_meta(payload_path=path, elapsed_s=1.)
+    else:
+        path, meta = request.getfixturevalue("saved_v2_teacher")
+    meta_path = tmp_path / "meta.json"
     contract.atomic_json_write(meta, meta_path)
     loaded, evidence = contract.load_teacher_evidence(path, meta_path)
     assert evidence["schema"] == f"prismaquant.full_kl_teacher_evidence/{version}"
@@ -220,10 +239,9 @@ def test_v2_tensor_or_source_tamper_refuses(v2_payload, field):
         contract.validate_teacher_payload(v2_payload)
 
 
-def test_v2_meta_tamper_refuses_before_student_engine(v2_payload, tmp_path, monkeypatch):
-    payload_path, meta_path = tmp_path / "teacher.pt", tmp_path / "meta.json"
-    contract.atomic_torch_save(v2_payload, payload_path)
-    meta = contract.teacher_meta(payload_path=payload_path, elapsed_s=1.)
+def test_v2_meta_tamper_refuses_before_student_engine(saved_v2_teacher, tmp_path, monkeypatch):
+    payload_path, meta = saved_v2_teacher
+    meta_path = tmp_path / "meta.json"
     meta["final_logprobs_descriptor"]["sha256"] = "a" * 64
     contract.atomic_json_write(meta, meta_path)
     monkeypatch.setattr(gold, "_load_llm", lambda *a, **k: pytest.fail("loaded engine"))
@@ -523,3 +541,58 @@ def test_v2_full_glm_candidate_pairs_to_original_domain_despite_staged_text_conf
     monkeypatch.setattr(gold, "tokenizer_identity", lambda *a: {
         "content_sha256": v2_payload["calibration_contract"]["tokenizer"]["identity_sha256"]})
     gold._require_v2_candidate_identity(argparse.Namespace(model=str(tmp_path)), v2_payload)
+
+
+def test_stride_zero_broadcast_matches_contiguous_validation(v2_payload):
+    for collapsed in (
+        torch.zeros(1, dtype=torch.long).expand(4, 3),
+        torch.tensor(-1.0).expand(4, 3),
+        torch.tensor(-1.0).expand(4, 1),
+    ):
+        assert contract.tensor_descriptor(collapsed) == contract.tensor_descriptor(
+            collapsed.contiguous()
+        )
+    ids_row = v2_payload["topk_ids"][:1, :1].contiguous()
+    lps_row = v2_payload["topk_lps"][:1, :1].contiguous()
+    b_ids = ids_row.expand(v2_payload["topk_ids"].shape)
+    b_lps = lps_row.expand(v2_payload["topk_lps"].shape)
+    c_ids, c_lps = b_ids.contiguous(), b_lps.contiguous()
+    calib = v2_payload["calib_ids"].clone()
+    vocab = v2_payload["vocab_size"]
+    assert contract.PROMPT_TOP_K < vocab
+    calib[:, 1::2] = contract.PROMPT_TOP_K
+    assert contract.tensor_descriptor(b_ids) == contract.tensor_descriptor(c_ids)
+    assert contract.tensor_descriptor(b_lps) == contract.tensor_descriptor(c_lps)
+    cov_b, rows_b = contract._topk_coverage_details(b_ids, b_lps, vocab_size=vocab)
+    cov_c, rows_c = contract._topk_coverage_details(c_ids, c_lps, vocab_size=vocab)
+    assert cov_b == cov_c
+    assert torch.equal(rows_b, rows_c)
+    nll_b, miss_b = contract.teacher_forward_nll_per_position(
+        b_ids, b_lps, calib, vocab_size=vocab, _row_coverage=rows_b)
+    nll_c, miss_c = contract.teacher_forward_nll_per_position(
+        c_ids, c_lps, calib, vocab_size=vocab, _row_coverage=rows_c)
+    nll_orig, miss_orig = contract.teacher_forward_nll_per_position(
+        c_ids, c_lps, calib, vocab_size=vocab)
+    assert bool(miss_orig.any()) and not bool(miss_orig.all())
+    assert torch.equal(miss_b, miss_orig) and torch.equal(miss_c, miss_orig)
+    assert torch.equal(nll_b.view(torch.int64), nll_orig.view(torch.int64))
+    assert torch.equal(nll_c.view(torch.int64), nll_orig.view(torch.int64))
+    # Distinct-row dense parity and -0.0 sign-of-zero parity (all 3 arms).
+    z_ids = torch.tensor([[[0, 1]]], dtype=torch.int32).expand(2, 3, 2)
+    z_lps = torch.tensor([[[-0.0, -20.0]]], dtype=torch.float32).expand(2, 3, 2)
+    z_calib = torch.tensor([[0, 0, 5, 1], [1, 5, 0, 1]], dtype=torch.long)
+    _, z_rows = contract._topk_coverage_details(z_ids, z_lps, vocab_size=10)
+    z_fast, z_mf = contract.teacher_forward_nll_per_position(
+        z_ids, z_lps, z_calib, vocab_size=10, _row_coverage=z_rows)
+    z_orig, z_mo = contract.teacher_forward_nll_per_position(
+        z_ids.contiguous(), z_lps.contiguous(), z_calib, vocab_size=10)
+    assert torch.equal(z_mf, z_mo) and torch.equal(z_fast.view(torch.int64), z_orig.view(torch.int64))
+    d_ids = torch.tensor([[[0, 1], [2, 3]], [[4, 5], [1, 6]]], dtype=torch.int32)
+    d_lps = torch.tensor([[[-0.0, -20.0], [-0.1, -3.5]], [[-0.08, -4.0], [-0.05, -4.5]]], dtype=torch.float32)
+    d_calib = torch.tensor([[0, 0, 9], [1, 4, 6]], dtype=torch.long)
+    _, d_rows = contract._topk_coverage_details(d_ids, d_lps, vocab_size=10)
+    d_dense, d_md = contract.teacher_forward_nll_per_position(
+        d_ids, d_lps, d_calib, vocab_size=10, _row_coverage=d_rows)
+    d_orig, d_mo = contract.teacher_forward_nll_per_position(d_ids, d_lps, d_calib, vocab_size=10)
+    assert bool(d_mo.any()) and not bool(d_mo.all())
+    assert torch.equal(d_md, d_mo) and torch.equal(d_dense.view(torch.int64), d_orig.view(torch.int64))

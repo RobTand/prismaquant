@@ -96,7 +96,32 @@ def rendered_source(tmp_path_factory):
         "model_type": "test", "hidden_size": 32, "num_hidden_layers": 3, "num_experts": 32,
     }))
     save_file(_TinyLFMSource().state_dict(), str(model_dir / "model.safetensors"))
-    produced = _produce(model_dir, root / "rendered")
+    import inspect
+    from tessera import encode
+
+    real_viterbi = encode.viterbi_window
+    viterbi_sig = inspect.signature(real_viterbi)
+    solved = {}
+
+    def tensor_key(tensor):
+        return (tensor.dtype, tensor.shape, tensor.stride(),
+                tensor.detach().contiguous().view(torch.uint8).numpy().tobytes())
+
+    def viterbi(*args, **kwargs):
+        bound = viterbi_sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        key = tuple(
+            tensor_key(val) if isinstance(val, torch.Tensor) else val
+            for val in bound.arguments.values()
+        )
+        if key not in solved:
+            solved[key] = real_viterbi(*args, **kwargs)
+        states, sse = solved[key]
+        return states.clone(), sse.clone() if isinstance(sse, torch.Tensor) else sse
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(encode, "viterbi_window", viterbi)
+        produced = _produce(model_dir, root / "rendered")
     cache = pickle.loads(produced.read_bytes())
     assert set(cache.weights) == {(unit, FORMAT) for unit in UNITS}
     return model_dir, produced
