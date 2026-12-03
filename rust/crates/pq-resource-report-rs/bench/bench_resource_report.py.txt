@@ -1,7 +1,8 @@
 """Python oracle vs Rust engine through the public consume, on scaled ledgers.
 
 Run from the repository root in the test venv, with PQ_RESOURCE_REPORT_RS naming the
-release binary:  python rust/crates/pq-resource-report-rs/bench/bench.py <out-dir>
+release binary:  python rust/crates/pq-resource-report-rs/bench/bench_resource_report.py.txt <out-dir>
+(kept as .py.txt so the Bazel import graph does not take it as a repository module)
 Each measurement is its own process, so peak RSS is that run's own.
 """
 import cProfile, hashlib, json, os, pstats, random, resource, statistics, subprocess, sys, time
