@@ -29,7 +29,10 @@ def sha256(path):
 
 
 def bound_json(path, expected):
-    raw = Path(path).read_bytes()
+    return bound_json_bytes(Path(path).read_bytes(), expected, path=path)
+
+
+def bound_json_bytes(raw, expected, *, path):
     if hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError(f"JSON digest mismatch: {path}")
     return json.loads(raw)
@@ -232,14 +235,16 @@ class PromptLogitsCapture:
 
 def collect_tp_result(results, *, window_id, world_size, rows, vocab_size,
                       logits_layout="legacy_single"):
-    if len(results) != world_size or sorted(r["rank"] for r in results) != list(range(world_size)):
+    ranks = [row["rank"] for row in results]
+    if (len(ranks) != world_size or any(type(rank) is not int for rank in ranks)
+            or sorted(ranks) != list(range(world_size))):
         raise ValueError("missing or duplicate TP rank evidence")
     expected_calls = prompt_logit_shapes(rows, vocab_size, logits_layout)
     for r in results:
         calls = [None if x is None else tuple(x) for x in r["calls"]]
-        complete = ((sorted(calls) == expected_calls if logits_layout == "legacy_single"
-                     else calls == expected_calls) if None not in calls else False)
-        if (r["window_id"] != window_id or r["world_size"] != world_size
+        complete = (all(call is not None and all(type(size) is int for size in call) for call in calls)
+                    and (sorted(calls) if logits_layout == "legacy_single" else calls) == expected_calls)
+        if (r["window_id"] != window_id or type(r["world_size"]) is not int or r["world_size"] != world_size
                 or r.get("logits_layout", "legacy_single") != logits_layout
                 or not (complete or (r["rank"] != 0 and calls == [None] * len(expected_calls)))
                 or (r["rank"] != 0 and r["values"] is not None)):
