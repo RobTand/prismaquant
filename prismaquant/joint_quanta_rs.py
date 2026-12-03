@@ -36,7 +36,7 @@ from collections import deque
 from contextlib import ExitStack
 import ctypes
 import fcntl
-from itertools import compress, islice
+from itertools import compress
 import math
 import os
 import stat
@@ -58,7 +58,7 @@ _F_ADD_SEALS = 1033  # F_LINUX_SPECIFIC_BASE + 9: fcntl.h's F_ADD_SEALS, absent 
 _SEALS = 1 | 2 | 4 | 8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _libraries: dict = {}
-_JQ_SEALED: list = []  # append-only: the open memfd of each loaded library, for the life of the process
+_JQ_SEALED: list = []  # one ``(memfd list, state)`` slot per load; ``state[1]`` set means the memfd is reserved
 _parsed: dict = {}
 _lock = threading.Lock()
 
@@ -169,6 +169,11 @@ def _jq_check_library(lib: ctypes.CDLL) -> None:
         raise RuntimeError(f"{ENGINE} lacks an expected export: {exc}") from exc
 
 
+def _jq_sealed_fds() -> tuple:
+    """The memfds reserved for libraries that are, or may be, mapped: they stay open for the process."""
+    return tuple(fd for memfd, state in _JQ_SEALED if state[1] for fd in memfd)
+
+
 def _jq_settle(state: list, lib: list, ok: list) -> None:
     """The first exit step of a load: take ownership of the memfd back, once nothing is mapped.
 
@@ -185,22 +190,25 @@ def _jq_load_library(path: str, pin: str) -> ctypes.CDLL:
 
     glibc names a loaded object by its path, ``/proc/self/fd/<n>``; closing the memfd while the object
     is mapped would let a later load reuse ``n`` and be handed this object instead of its own. The
-    memfd's fate is one list, ``state = [close on exit, record on exit]``, read lazily by two C-level
-    callbacks registered before the memfd exists. ``state.reverse()`` is a single C call: it runs just
-    before ``dlopen``, so an interrupt at any later point, inside ``CDLL`` after the object is mapped
-    included, leaves ``[0, 1]`` and the memfd open and recorded in ``_JQ_SEALED``. ``_jq_settle``
-    reverses it again, in the same statement, only once ``dlclose`` has returned 0 or ``dlopen``
-    itself failed with an ``OSError``; then the memfd is closed and not recorded. The worst an
+    memfd's fate is one list, ``state = [close on exit, reserved]``, and its slot ``(memfd, state)``
+    joins ``_JQ_SEALED`` before the memfd exists. A close callback registered then reads it lazily.
+    ``state.reverse()`` is a single C call that runs just before ``dlopen``: from that instant the
+    slot reads as reserved, with no callback and no ``contextlib`` frame needed to record it, so an
+    interrupt at any later point, inside ``CDLL`` after the object is mapped or inside
+    ``ExitStack.__exit__`` included, leaves the memfd open and reserved. ``_jq_settle`` reverses it
+    again, in the same statement, only once ``dlclose`` has returned 0 or ``dlopen`` itself failed
+    with an ``OSError``; then the memfd is closed and the slot reads as released. The worst an
     interrupt can do is leave an unmapped memfd open; it can never leave a mapped object without its
-    memfd.
+    memfd. Released slots are pruned by the next load.
     """
     try:
         blob = _jq_read_library(path, pin)
         creator, arguments = _jq_memfd_creator()
+        _JQ_SEALED[:] = [slot for slot in _JQ_SEALED if slot[1][1]]
         memfd, lib, ok, state, outer = [], [], [], [1, 0], ExitStack()
+        _JQ_SEALED.append((memfd, state))
         try:
             try:
-                outer.callback(deque, map(_JQ_SEALED.append, compress(memfd, islice(state, 1, 2))), 0)
                 outer.callback(deque, map(os.close, filter((0).__le__, compress(memfd, state))), 0)
                 outer.callback(_jq_settle, state, lib, ok)
                 memfd.append(creator(*arguments))
