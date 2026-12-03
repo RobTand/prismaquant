@@ -17,16 +17,14 @@ The fix reads the tracked serving pin
 packages. So ``absent`` now means one thing only: there is no pin on disk.
 
 Every expectation below is READ off that same pinned file rather than typed
-here, so a re-pin that moves a platform, a family or a rung moves this test
-with it instead of leaving a literal that fails for the wrong reason. Nothing
-here substitutes a table or a verdict: the one monkeypatch in the file points
-the pin RESOLVER at a path that does not exist, which is the driver's input,
-not its answer.
+here, so a re-pin that moves a platform, a family or a rung also moves the
+expectations that use the packaged cells.
 """
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 from functools import cache
 from importlib.resources import as_file
 from types import MappingProxyType
@@ -229,3 +227,26 @@ def test_no_other_refusal_borrows_the_absent_token():
         f"serving_runtime_contract:{_pin_version()}:no_cell",
     ], sources
     assert not any("absent" in s for s in sources), sources
+
+
+@pytest.mark.parametrize("changed", [
+    {"activation_contract": "e4m3_per_row_unfloored_t2"},
+    {"graph_mode": "full_replay"},
+])
+def test_legacy_profile_reports_only_legacy_activation_without_replay(monkeypatch, changed):
+    table, formats, refusal = sp._cached_pinned_lane_tables()
+    assert not refusal
+    cell = next(c for c in table.cells if c.family == "TESSERA_E4M3_K1" and c.native)
+    fmt = _name_at(cell.family, cell.rungs_q256[0])
+    profile_lane = replace(_lane((cell.structure,)), activation_contract=cell.activation_contract)
+
+    def resolve(candidate):
+        monkeypatch.setattr(sp, "_cached_pinned_lane_tables",
+                            lambda: (replace(table, cells=(candidate,)), formats, ""))
+        return profile_lane.resolve(fmt, runtime_version=table.runtime_version, target_platform=cell.platform)
+
+    legacy = resolve(cell)
+    assert legacy.route_status_source.endswith(f":{cell.id}")
+    refused = resolve(replace(cell, **changed))
+    assert refused.route_status == ROUTE_STATUS_UNATTESTED
+    assert refused.route_status_source.endswith(":no_cell")

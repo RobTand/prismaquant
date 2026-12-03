@@ -19,11 +19,13 @@ import json
 import os
 from copy import deepcopy
 from fractions import Fraction
+from pathlib import Path
 
 import pytest
 
 from prismaquant import quality_prefill_population as population
 from prismaquant import tessera_legal_domain as domain
+from prismaquant.lane_eligibility import LaneEligibilityError
 from prismaquant.tessera_formats import (
     family_q256_bounds,
     get_tessera_family,
@@ -301,6 +303,16 @@ def test_every_fact_names_the_table_that_answered_it(inventory):
 @pytest.fixture(scope="module")
 def native_qualification():
     return domain.native_qualification_set()
+
+
+def test_attested_cells_rejects_a_malformed_v72_cell_id():
+    fixture = Path(__file__).parent / "fixtures" / "tessera_runtime_contract_v72.json"
+    payload = json.loads(fixture.read_bytes())
+    cell = payload["lane_eligibility"]["cells"][0]
+    assert cell["id"] in {row.cell_id for row in domain.attested_cells(payload)}
+    cell["id"] = "wrong-cell-id"
+    with pytest.raises(LaneEligibilityError, match="wrong-cell-id.*id must derive"):
+        domain.attested_cells(payload)
 
 
 def test_native_qualification_is_exactly_the_reviewed_primary_cells(native_qualification):
