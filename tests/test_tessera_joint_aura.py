@@ -828,7 +828,7 @@ def test_render_census_counts_every_vocabulary_value_and_refuses_unknown_ones():
 WIRE_RUNGS = ["TESSERA_E4M3_K1_R1024", "TESSERA_E2M1_K2_R896", "TESSERA_BF16_K1_R4096"]
 
 
-def _real_wire(fmt, shape=(64, 64), seed=549):
+def _real_wire(fmt, shape=(8, 64), seed=549):
     """A real Tessera wire for a small unit, encoded on the CPU.
 
     Through ``encode_tessera_unit`` -- the one call PrismaQuant makes into
