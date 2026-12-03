@@ -170,8 +170,8 @@ class Published(dict):
         self.announce = announce
 
     def __setitem__(self, key, descriptor):
-        self.announce(descriptor)
         super().__setitem__(key, descriptor)
+        self.announce(descriptor)
 
 
 def test_threads_that_race_to_seal_the_engine_never_close_a_descriptor_another_is_launching(tmp_path, monkeypatch):
@@ -185,26 +185,31 @@ def test_threads_that_race_to_seal_the_engine_never_close_a_descriptor_another_i
     stub(tmp_path, monkeypatch, {"outcome": "refusal", "message": "STUB"})
     real_memfd, real_run = bridge._memfd, bridge.subprocess.run
     guard, state = threading.Lock(), types.SimpleNamespace(arrived=0, first=None, descriptor=None, open_at_launch=[])
-    both_sealing, ready = threading.Event(), threading.Event()
+    both_sealing, first_stored, ready = threading.Event(), threading.Event(), threading.Event()
 
     def memfd():
         own = real_memfd()
         with guard:
             state.arrived += 1
-            both_sealing.set() if state.arrived == 2 else None
-        both_sealing.wait(timeout=1)  # bounded: under the lock the second thread cannot arrive
+            position = state.arrived
+            both_sealing.set() if position == 2 else None
+        if position == 1:
+            both_sealing.wait(timeout=1)  # bounded: under the lock the second thread cannot arrive
+        else:
+            assert first_stored.wait(timeout=5)  # the second thread checks the cache only after the first has stored
         return own
 
     def announce(descriptor):
         with guard:
             if state.first is None:
                 state.first, state.descriptor = threading.current_thread(), descriptor
+                first_stored.set()
             else:
                 ready.set()
 
     def run(*args, **kwargs):
         if threading.current_thread() is state.first:
-            ready.wait(timeout=5)
+            assert ready.wait(timeout=5)
             try:
                 os.fstat(state.descriptor)
                 state.open_at_launch.append(True)
