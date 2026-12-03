@@ -264,6 +264,31 @@ def test_postmerge_manifest_always_covers_both_architectures_and_hosted_arm64():
     assert found['architectures']['arm64']['population'] == ['//tests:one']
 
 
+@pytest.mark.parametrize('size,heavy_seconds,children', [
+    (0, 1, 0), (5, 1, 0), (30, 0.1, 0), (31, 1, 2),
+    (61, 1, 3), (5, 80, 2), (1, 80, 1), (180, 1, 6),
+])
+def test_impacted_pr_uses_only_the_needed_remote_runners(size, heavy_seconds, children):
+    tests = [f'//tests:test_{index:03d}' for index in range(180)]
+    builds = ['//:lib_a', '//:lib_b']
+    hosted = '//tests:test_hosted'
+    selected = tests[:size]
+    found = selection.selection_manifest(
+        {'selection': 'impacted', 'selected': [*selected, hosted], 'build': builds},
+        {'amd64': {'targets': tests + builds, 'tests': tests}}, hosted={hosted},
+        base='b' * 40, head='a' * 40, mode='pr',
+        durations={**dict.fromkeys(tests, 0.1 if heavy_seconds == 0.1 else 1), tests[0]: heavy_seconds})
+    row = found['architectures']['amd64']
+    assert (0 if found.get('inline') else len(row['shards'])) == children
+    assert found['hosted'] == [hosted]
+    assert row['tests'] == selected
+    assert sorted(label for shard in row['shards'] for label in shard) == builds + selected
+    if selected:
+        assert all(set(shard).intersection(selected) for shard in row['shards'])
+    else:
+        assert len(row['shards']) == 1
+
+
 def test_empty_docs_plan_and_partial_selection_keep_their_exact_scope():
     populations = {'amd64': {'targets': ['//:core', '//tests:test_consumer',
                                         '//tests:test_unrelated'], 'tests': sorted(TESTS)}}
@@ -274,8 +299,8 @@ def test_empty_docs_plan_and_partial_selection_keep_their_exact_scope():
         found = selection.selection_manifest(selected, populations, hosted=set(),
             base='b' * 40, head='a' * 40, mode='pr', shard_counts={'amd64': 2})
         assert found['architectures']['amd64']['population'] == expected
-        assert found['architectures']['amd64']['shards'] == ([] if not expected else [
-            ['//tests:test_consumer'], ['//:core']])
+        assert found.get('inline', False) is bool(expected)
+        assert found['architectures']['amd64']['shards'] == ([expected] if expected else [])
 
 
 @pytest.mark.parametrize('fault', ['missing_arch', 'unknown_selected', 'foreign_test', 'overlap'])
