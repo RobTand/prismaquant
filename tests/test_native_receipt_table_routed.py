@@ -1314,3 +1314,41 @@ def test_native_admission_reads_rank_after_verifying_late_binding(joined,tmp_pat
             if Path(item['row'][phase]['receipt_path']).name==path.name:
                 item['row'][phase]['receipt_sha256']=digest
     admit_native_rows(_gate_table(item,context,tmp_path),relation)
+
+
+def test_routed_cost_binding_validates_shared_probe_once_and_refuses_mutation(
+        joined, tmp_path, monkeypatch):
+    """Shared raw probe dicts are validated once across routed members and checked for mutation."""
+    spec, _panel, cost, _receipts = _write(joined, tmp_path, world_size=1)
+    # Round-trip through pickle so every member carries an ordinary shared probe dict.
+    cost = pickle.loads(pickle.dumps(cost))
+    source_mod = sys.modules["prismaquant.streamed_model_identity"]
+    real_validate = source_mod.validate_streamed_model_identity
+    calls = []
+
+    def counting_validate(identity, **kwargs):
+        calls.append(identity)
+        return real_validate(identity, **kwargs)
+
+    monkeypatch.setattr(source_mod, "validate_streamed_model_identity", counting_validate)
+    emitter.bind_native_receipt(spec, cost_payload=cost, cost_sha256="4" * 64,
+                                manifest_dir=tmp_path, table_dir=tmp_path)
+    assert len(calls) == 1
+
+    # Mutating a borrowed probe dict mid-binding must be refused at scope exit.
+    jar = sys.modules["prismaquant.joint_aura_rows"]
+    real_entry = jar.validate_joint_aura_entry
+    mutated = []
+
+    def mutate_once(entry):
+        ok = real_entry(entry)
+        if not mutated:
+            mutated.append(True)
+            first_row = next(iter(cost["costs"].values()))[FORMAT]
+            first_row["probe_identity"]["temperature"] = 2.0
+        return ok
+
+    monkeypatch.setattr(jar, "validate_joint_aura_entry", mutate_once)
+    with pytest.raises(RuntimePriceError, match="probe identity changed during routed binding"):
+        emitter.bind_native_receipt(spec, cost_payload=cost, cost_sha256="4" * 64,
+                                    manifest_dir=tmp_path, table_dir=tmp_path)
