@@ -105,7 +105,7 @@ The engine owns no such refusal; when it declines a request, the bridge runs the
 
 With `PQ_TESSERA_ALLOCATOR_RS` unset, Python runs. With it set, only an engine domain refusal or an integer outside the wire subset runs the reference.
 A present but empty or unsafe path (relative, bare name, symlink, FIFO, not executable), a missing or unrunnable binary, any exit status other than 0 and a verified 2, output that is not strict JSON with the exact keys, and an unproved answer raise `TesseraEngineError`.
-`tests/test_tessera_allocator_rs.py` covers each fault, each unsafe path, duplicate keys, `NaN`, extra keys, non-array fields, bad UTF-8, malformed declines, a dropped hull vertex, an empty or reordered refinement, `max_new_points` beyond 64 bits and beyond 4300 digits,
+`tests/test_tessera_allocator_rs.py` covers each fault, each unsafe path, duplicate keys, `NaN`, extra keys, non-array fields, bad UTF-8, a lone surrogate, malformed declines, an execute-only binary, a dropped hull vertex, an empty or reordered refinement, `max_new_points` beyond 64 bits and beyond 4300 digits,
 and a denied record with NaN metadata. The last test fails at `c2c764649` and passes here.
 It ran in job `f63VP7x4MY3` (20 failures at `70b1efa6b`, whose source is `c2c764649`).
 

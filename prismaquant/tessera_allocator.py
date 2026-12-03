@@ -138,10 +138,27 @@ def _no_constant(name: str) -> object:
     raise ValueError(f"non-finite JSON constant {name}")
 
 
-def _engine_json(data: bytes) -> object:
-    """Strict UTF-8 JSON: no duplicate key at any depth and no NaN or Infinity."""
+def _no_surrogates(value: object) -> object:
+    """Refuse a lone surrogate, which an escaped ``\\ud800`` smuggles past UTF-8 decoding."""
 
-    return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_pairs, parse_constant=_no_constant)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _no_surrogates(key)
+            _no_surrogates(item)
+    elif isinstance(value, list):
+        for item in value:
+            _no_surrogates(item)
+    elif isinstance(value, str):
+        value.encode("utf-8")
+    return value
+
+
+def _engine_json(data: bytes) -> object:
+    """Strict UTF-8 JSON: no duplicate key at any depth, no NaN or Infinity, no lone surrogate."""
+
+    return _no_surrogates(
+        json.loads(data.decode("utf-8"), object_pairs_hook=_unique_pairs, parse_constant=_no_constant)
+    )
 
 
 def _declined(stderr: bytes) -> bool:
@@ -161,22 +178,13 @@ def _declined(stderr: bytes) -> bool:
     )
 
 
-def _can_execute(info: os.stat_result) -> bool:
-    if os.geteuid() == 0:
-        return bool(info.st_mode & 0o111)
-    if info.st_uid == os.geteuid():
-        return bool(info.st_mode & stat.S_IXUSR)
-    if info.st_gid == os.getegid() or info.st_gid in os.getgroups():
-        return bool(info.st_mode & stat.S_IXGRP)
-    return bool(info.st_mode & stat.S_IXOTH)
-
-
 def _engine() -> str | None:
     """The engine path, validated; ``None`` only when ``PQ_TESSERA_ALLOCATOR_RS`` is absent.
 
     A variable that is present, even empty, must name an absolute, normalized path with no
-    symlink in any component, to a regular file the caller may execute. Every call checks it,
-    before any wire eligibility test, so a broken configuration cannot be bypassed.
+    symlink in any component, to a regular file the kernel would let the caller execute
+    (``faccessat2`` with effective ids, so execute-only binaries and ACLs count). Every call
+    checks it, before any wire eligibility test, so a broken configuration cannot be bypassed.
     """
 
     path = os.environ.get(TESSERA_ALLOCATOR_RS_ENV)
@@ -190,14 +198,16 @@ def _engine() -> str | None:
         fds.append(os.open("/", os.O_RDONLY | os.O_DIRECTORY))
         for part in parts[:-1]:
             fds.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
-        fds.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1]))
-        info = os.fstat(fds[-1])
-    except OSError as error:
+        leaf = getattr(os, "O_PATH", os.O_RDONLY | os.O_NONBLOCK) | os.O_NOFOLLOW
+        fds.append(os.open(parts[-1], leaf, dir_fd=fds[-1]))
+        regular = stat.S_ISREG(os.fstat(fds[-1]).st_mode)
+        executable = os.access(parts[-1], os.X_OK, dir_fd=fds[-2], effective_ids=True, follow_symlinks=False)
+    except (OSError, NotImplementedError) as error:
         raise TesseraEngineError(f"{TESSERA_ALLOCATOR_RS_ENV} {path!r} is unusable: {error}") from error
     finally:
         for fd in fds:
             os.close(fd)
-    if not stat.S_ISREG(info.st_mode) or not _can_execute(info):
+    if not regular or not executable:
         raise TesseraEngineError(f"{TESSERA_ALLOCATOR_RS_ENV} {path!r} is not an executable regular file")
     return path
 

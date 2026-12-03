@@ -15965,12 +15965,13 @@ NaN, infinity, a negative loss, a wrong JSON type, a duplicate or unknown field,
 `_rust` in `tessera_allocator.py` is the only bridge, and it fails closed. With the variable absent from the environment it returns `None` and the reference runs.
 A variable that is present, even empty, is checked first, before any wire eligibility test, on every call (`_engine`).
 It must be an absolute normalized path with no symlink in any component, opened component by component with `O_NOFOLLOW`,
-to a regular file that the caller's effective user, group or other execute bits permit. Anything else raises `TesseraEngineError`.
+to a regular file that the kernel lets the caller execute. The leaf opens with `O_PATH`, so an execute-only binary passes,
+and the execute decision is `faccessat2` with effective ids and `AT_SYMLINK_NOFOLLOW`, which honors ACLs. Anything else raises `TesseraEngineError`.
 With a valid path, the reference also runs when the engine exits 2 with a `domain` diagnostic and empty stdout,
 and when a request holds an integer outside the wire subset (beyond 64 bits, or beyond Python's decimal-text limit).
 A decline counts only if the last stderr line is strict JSON with exactly the keys `schema`, `kind` and `error`, `kind` equal to `domain` and a nonempty string `error`.
 A missing or unrunnable binary, any other exit status, and a reply that is not strict UTF-8 JSON raise `TesseraEngineError`.
-Strict JSON rejects a duplicate key at any depth and `NaN` or `Infinity`. A reply must carry exactly the keys of its op,
+Strict JSON rejects a duplicate key at any depth, `NaN` or `Infinity`, and a lone surrogate (an escaped `\ud800`) in any string or key. A reply must carry exactly the keys of its op,
 with arrays (never objects or strings) in every array field, and the schema of the engine.
 Python proves each answer before it uses it, and a failed proof raises the same error.
 It cross-multiplies every exact marginal against the two losses and the byte step.
