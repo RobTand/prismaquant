@@ -296,130 +296,43 @@ def _read_tessera_serving_pin_payload(
     return payload
 
 
-_BASENAME_CODEPOINT_UNIVERSE: tuple[tuple[int, int], ...] = ((1, 46), (48, 0x10FFFF))
-
-
-def _glob_char_intervals(
-    negated: bool, ranges: tuple[tuple[int, int], ...],
-) -> tuple[tuple[int, int], ...]:
-    merged: list[tuple[int, int]] = []
-    for lo, hi in sorted(ranges):
-        for ulo, uhi in _BASENAME_CODEPOINT_UNIVERSE:
-            clo, chi = max(lo, ulo), min(hi, uhi)
-            if clo <= chi:
-                if merged and clo <= merged[-1][1] + 1:
-                    merged[-1] = (merged[-1][0], max(merged[-1][1], chi))
-                else:
-                    merged.append((clo, chi))
-    if not negated:
-        return tuple(merged)
-    out: list[tuple[int, int]] = []
-    for ulo, uhi in _BASENAME_CODEPOINT_UNIVERSE:
-        cur = ulo
-        for lo, hi in merged:
-            if hi < cur:
-                continue
-            if lo > uhi:
-                break
-            if lo > cur:
-                out.append((cur, min(lo - 1, uhi)))
-            cur = hi + 1
-            if cur > uhi:
-                break
-        if cur <= uhi:
-            out.append((cur, uhi))
-    return tuple(out)
-
-
-def _tokenize_fnmatch_glob(
-    pattern: str,
-) -> tuple[tuple[tuple[int, int], ...] | None, ...]:
-    tokens: list[tuple[tuple[int, int], ...] | None] = []
-    i, n = 0, len(pattern)
-    while i < n:
-        ch = pattern[i]
-        i += 1
-        if ch == "*":
-            if not tokens or tokens[-1] is not None:
-                tokens.append(None)
-        elif ch == "?":
-            tokens.append(_BASENAME_CODEPOINT_UNIVERSE)
-        elif ch == "[":
-            j = i
-            if j < n and pattern[j] == "!":
-                j += 1
-            if j < n and pattern[j] == "]":
-                j += 1
-            while j < n and pattern[j] != "]":
-                j += 1
-            if j >= n:
-                code = ord("[")
-                tokens.append(((code, code),))
-            else:
-                stuff = pattern[i:j]
-                neg = stuff.startswith("!")
-                body = stuff[1:] if neg else stuff
-                ranges: list[tuple[int, int]] = []
-                k, m = 0, len(body)
-                while k < m:
-                    if k + 2 < m and body[k + 1] == "-":
-                        lo, hi = ord(body[k]), ord(body[k + 2])
-                        if lo <= hi:
-                            ranges.append((lo, hi))
-                        k += 3
-                    else:
-                        code = ord(body[k])
-                        ranges.append((code, code))
-                        k += 1
-                tokens.append(_glob_char_intervals(neg, tuple(ranges)))
-                i = j + 1
-        else:
-            code = ord(ch)
-            tokens.append(_glob_char_intervals(False, ((code, code),)))
-    return tuple(tokens)
+_FNMATCH_ATOM_RE = re.compile(r"\*+|\[(?:!|(?=[^!])).[^\]]*\]|.", re.DOTALL)
 
 
 def fnmatch_globs_overlap(glob_a: str, glob_b: str) -> bool:
     """Exact decidable check: True iff any basename matches both fnmatch globs."""
-    ta = _tokenize_fnmatch_glob(glob_a)
-    tb = _tokenize_fnmatch_glob(glob_b)
-    na, nb = len(ta), len(tb)
-    seen = {(0, 0)}
-    stack = [(0, 0)]
-    while stack:
-        i, j = stack.pop()
-        if i == na and j == nb:
-            return True
-        a_star = i < na and ta[i] is None
-        b_star = j < nb and tb[j] is None
-        nxt: list[tuple[int, int]] = []
-        if a_star:
-            nxt.append((i + 1, j))
-            if j < nb and (b_star or tb[j]):
-                nxt.append((i, j + 1))
-        if b_star:
-            nxt.append((i, j + 1))
-            if i < na and (a_star or ta[i]):
-                nxt.append((i + 1, j))
-        if i < na and j < nb and not a_star and not b_star:
-            ia = ib = 0
-            iv_a, iv_b = ta[i], tb[j]
-            hit = False
-            while ia < len(iv_a) and ib < len(iv_b):
-                if iv_a[ia][1] < iv_b[ib][0]:
-                    ia += 1
-                elif iv_b[ib][1] < iv_a[ia][0]:
-                    ib += 1
-                else:
-                    hit = True
-                    break
-            if hit:
-                nxt.append((i + 1, j + 1))
-        for state in nxt:
-            if state not in seen:
-                seen.add(state)
-                stack.append(state)
-    return False
+    a_toks = ["*" if t.startswith("*") else t for t in _FNMATCH_ATOM_RE.findall(glob_a)]
+    b_toks = ["*" if t.startswith("*") else t for t in _FNMATCH_ATOM_RE.findall(glob_b)]
+    # Endpoint-closure basename alphabet U = [1..0x10FFFF] \ {'/'}; evaluated directly
+    # with Python's own fnmatch.fnmatchcase so bracket semantics never diverge.
+    pts = {1, 46, 48, 0x10FFFF}
+    for ch in glob_a + glob_b:
+        cp = ord(ch)
+        pts.update(v for v in (cp - 1, cp, cp + 1) if 1 <= v <= 0x10FFFF and v != 47)
+    chars = [chr(v) for v in sorted(pts)]
+    a_sets = [None if t == "*" else frozenset(c for c in chars if fnmatch.fnmatchcase(c, t)) for t in a_toks]
+    b_sets = [None if t == "*" else frozenset(c for c in chars if fnmatch.fnmatchcase(c, t)) for t in b_toks]
+    # 2D dynamic program: prev[j] holds whether a_toks[:i] and b_toks[:j] share a basename.
+    cols = len(b_sets)
+    prev = [False] * (cols + 1)
+    prev[0] = True
+    for j in range(1, cols + 1):
+        prev[j] = prev[j - 1] and b_sets[j - 1] is None
+    for a_set in a_sets:
+        curr = [False] * (cols + 1)
+        curr[0] = prev[0] and a_set is None
+        for j in range(1, cols + 1):
+            b_set = b_sets[j - 1]
+            if a_set is None and b_set is None:
+                curr[j] = prev[j] or curr[j - 1]
+            elif a_set is None:
+                curr[j] = prev[j] or (curr[j - 1] and bool(b_set))
+            elif b_set is None:
+                curr[j] = curr[j - 1] or (prev[j] and bool(a_set))
+            else:
+                curr[j] = prev[j - 1] and bool(a_set & b_set)
+        prev = curr
+    return prev[cols]
 
 
 def _library_matchers_overlap(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:

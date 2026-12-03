@@ -201,6 +201,50 @@ def test_v2_native_tcq_uses_explicit_non_window_facts(publication, formats):
         with pytest.raises(reader.RungAllowabilityError, match="decode_width|run_widths"):
             reader.load_rung_allowability(
                 publication, format_entry=t4_entry, expected_kernel_build=bad_geom["kernel_build"])
+    # v2 quality.scope.recipe carrying seed=False while measured recipe carries 0 must refuse.
+    bad_q = copy.deepcopy(v2_win)
+    bad_q["rungs"][0]["quality"]["scope"]["recipe"]["seed"] = False
+    path.write_text(json.dumps(bad_q))
+    with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe"):
+        reader.load_rung_allowability(
+            publication, format_entry=t4_entry, expected_kernel_build=bad_q["kernel_build"])
+    # Governed BF16 format derives value_bits=16 from the canonical grid and refuses value_bits=8.
+    bf16_entry = copy.deepcopy(formats["TESSERA_E4M3_K1"])
+    bf16_entry.update(family="TESSERA_BF16_K1", grid="BF16")
+    bf16_tbl = _versioned_table(formats, "fleet.rung_allowability.v2")
+    bf16_tbl["format"] = "TESSERA_BF16_K1"
+    bf16_tbl["kernel_build"]["activation_contract"] = "bf16_unquantized"
+    bf16_tbl["rungs"] = bf16_tbl["rungs"][:1]
+    bf16_tbl["scope"].update(rung_min=1024, rung_max=1024)
+    bf16_tbl["rungs"][0]["quality"]["scope"].update(format="TESSERA_BF16_K1", grid="BF16")
+    bf16_dir = publication / "bf16"
+    bf16_path = bf16_dir / "TESSERA_BF16_K1" / BUILD["id"] / "v0001.json"
+    bf16_path.parent.mkdir(parents=True)
+    (bf16_dir / "index.json").write_text(json.dumps({
+        "schema": "fleet.rung_allowability.index.v2",
+        "formats": {"TESSERA_BF16_K1": {"kernel_builds": {BUILD["id"]: {
+            "current_version": 1, "versions": {"1": {
+                "path": str(bf16_path.relative_to(bf16_dir)),
+                "table_schema": "fleet.rung_allowability.v2",
+                "table_status": bf16_tbl["table_status"],
+            }}}}}},
+    }))
+    bf16_path.write_text(json.dumps(bf16_tbl))
+    with pytest.raises(reader.RungAllowabilityError, match="value_bits"):
+        reader.load_rung_allowability(bf16_dir, format_entry=bf16_entry, expected_kernel_build=bf16_tbl["kernel_build"])
+    bf16_tbl["rungs"][0]["measurements"][0]["geometry"]["decode_width"]["value_bits"] = 16
+    bf16_path.write_text(json.dumps(bf16_tbl))
+    assert reader.load_rung_allowability(
+        bf16_dir, format_entry=bf16_entry, expected_kernel_build=bf16_tbl["kernel_build"]).allows(1024)
+    # Legacy v1 E4M3 refuses explicit arity=2 while preserving default arity=1 when omitted.
+    v1_e4 = json.loads(TABLE_JSON)
+    v1_e4["rungs"][0]["measurements"][0]["geometry"]["decode_width"]["arity"] = 2
+    v1_e4_dir = publication / "v1_arity"
+    v1_e4_dir.mkdir()
+    v1_e4_path, _ = _versioned_publication(v1_e4_dir, formats, "fleet.rung_allowability.v1")
+    v1_e4_path.write_text(json.dumps(v1_e4))
+    with pytest.raises(reader.RungAllowabilityError, match="legacy v1 decode_width"):
+        _load(v1_e4_dir, formats)
     # A producer-valid pending row with incomplete geometry must not block an independently measured rung.
     with_pending = copy.deepcopy(v2_win)
     with_pending["scope"]["rung_max"] = 897
@@ -465,3 +509,20 @@ def test_window_family_cannot_fall_back_to_reader_range(tmp_path, formats):
         bad_win["geometry_classes"] = producer.measured_geometry_classes(bad_win)
         with pytest.raises(reader.RungAllowabilityError, match="decoder_kind and recipe.body"):
             _load_t4(tmp_path, bad_win, formats[FAMILY])
+    # v3 rejects seed=False in either the measured row or the requested candidate recipe.
+    step1_table = copy.deepcopy(table)
+    step1_table["scope"]["grid_step_q256"] = formats[FAMILY]["allowable_rungs"]["step_q256"]
+    good_owner = _load_t4(tmp_path, step1_table, formats[FAMILY])
+    valid_scope = {
+        "kernel_kind": "dense", "rows": 4, "columns": 8, "m": 8,
+        "activation_contract": "W8A8",
+        "recipe": copy.deepcopy(formats[FAMILY]["allowable_rungs"]["wire"]),
+    }
+    assert good_owner.allows(1024, scope=valid_scope)
+    bad_req = copy.deepcopy(valid_scope)
+    bad_req["recipe"]["seed"] = False
+    assert good_owner.refusal(1024, scope=bad_req) == "unmeasured_recipe_scope"
+    bad_row = copy.deepcopy(step1_table)
+    bad_row["rungs"][0]["measurements"][0]["geometry"]["recipe"]["seed"] = False
+    with pytest.raises(reader.RungAllowabilityError, match="recipe"):
+        _load_t4(tmp_path, bad_row, formats[FAMILY])

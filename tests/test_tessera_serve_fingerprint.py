@@ -613,25 +613,37 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
         "filename_glob": "tessera_window_gemv_prefill_*.so",
         "match": "basename_fnmatch",
     }
-    # Disjoint prefixes whose globs still intersect on a shared MLA basename (two-match case).
+    # Disjoint prefixes whose globs still intersect on a shared basename (including Python 3.12 [z-a!]).
     two_match_pin = copy.deepcopy(base)
     for row in two_match_pin["serving_native_extensions"]:
         if row["module_name_prefix"] == "tessera_routed_fused_e2m1":
             row["filename_glob"] = "tessera_*e2m1*.so"
+    bracket_overlap_pin = copy.deepcopy(base)
+    for row in bracket_overlap_pin["serving_native_extensions"]:
+        if row["module_name_prefix"] == "tessera_routed_fused_e2m1":
+            row["filename_glob"] = "tessera_[z-a!]*.so"
+    assert fnmatch.fnmatchcase("tessera_window_gemv_a.so", "tessera_[z-a!]*.so")
+    assert module.fnmatch_globs_overlap("tessera_[z-a!]*.so", "tessera_window_gemv*.so") is True
     for mutated in (
         {k: v for k, v in base.items() if k != "serving_stock_override_libraries"},
         {**base, "serving_stock_override_libraries": []},
         {**base, "serving_stock_override_libraries": base["serving_stock_override_libraries"] * 2},
         {**base, "serving_stock_override_libraries": [*base["serving_stock_override_libraries"], overlap_row]},
         two_match_pin,
+        bracket_overlap_pin,
     ):
         p = tmp_path / "pin.json"
         p.write_text(json.dumps(mutated), encoding="utf-8")
         with pytest.raises(ValueError):
             module._load_tessera_override_libraries_from_pin(p)
+    p = tmp_path / "pin_bracket_native.json"
+    p.write_text(json.dumps(bracket_overlap_pin), encoding="utf-8")
+    with pytest.raises(ValueError):
+        module._load_tessera_native_extensions_from_pin(p)
     for bad_pin in (
         {**base, "serving_stock_override_libraries": [*base["serving_stock_override_libraries"], overlap_row]},
         two_match_pin,
+        bracket_overlap_pin,
     ):
         with pytest.raises(TesseraServingRuntimePinError, match="overlap"):
             parse_tessera_serving_runtime_pin(bad_pin, where="overlap")
@@ -648,9 +660,26 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
     shared_raw["stock_activation_overrides"].append(shared_act)
     shared_contract = trc._parse(shared_raw, commit="test", sha="test", path=str(trc.contract_path()))
     trc.require_pin_native_extensions_match_contract(shared_contract, pin=pin)
-    # Malformed override library objects (missing source, invalid source_sha256, or overlapping globs) refuse.
+    # Direct comparator rejects duplicate prefixes (even when broader glob precedes valid row) and digest conflicts.
+    dup_native_ext = dataclasses.replace(contract.native_extensions[0], filename_glob="tessera_*.so")
+    dup_pin_ext = dataclasses.replace(pin.serving_native_extensions[0], filename_glob="tessera_*.so")
+    dup_pin_ov = dataclasses.replace(pin.serving_stock_override_libraries[0], filename_glob="tessera_*.so")
+    conflicting_act = copy.deepcopy(shared_act)
+    conflicting_act["library"]["source_sha256"] = "0" * 64
+    for bad_c, bad_p in (
+        (dataclasses.replace(contract, native_extensions=(dup_native_ext, *contract.native_extensions)), pin),
+        (contract, dataclasses.replace(pin, serving_native_extensions=(dup_pin_ext, *pin.serving_native_extensions))),
+        (contract, dataclasses.replace(pin, serving_stock_override_libraries=(dup_pin_ov, *pin.serving_stock_override_libraries))),
+        (dataclasses.replace(contract, stock_activation_overrides=(*contract.stock_activation_overrides, conflicting_act)), pin),
+    ):
+        with pytest.raises(TesseraServingRuntimePinError):
+            trc.require_pin_native_extensions_match_contract(bad_c, pin=bad_p)
+    # Malformed override library objects (missing/bad source path, disallowed/invalid source_sha256, overlapping globs).
     for mutator in (
         lambda r: r["stock_kernel_overrides"][0]["library"].pop("source"),
+        lambda r: r["stock_kernel_overrides"][0]["library"].update(source="csrc/."),
+        lambda r: r["stock_kernel_overrides"][0]["library"].update(source="csrc//mla_prefill_mg.cu"),
+        lambda r: r["stock_kernel_overrides"][0]["library"].update(source_sha256="0" * 64),
         lambda r: r["stock_activation_overrides"][0]["library"].update(source_sha256="not-a-sha256"),
         lambda r: r["stock_kernel_overrides"][0]["library"].update(filename_glob="tessera_*mla_prefill_*.so"),
     ):
@@ -664,6 +693,22 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
             stock_kernel_overrides=(
                 {**contract.stock_kernel_overrides[0],
                  "library": {k: v for k, v in contract.stock_kernel_overrides[0]["library"].items() if k != "source"}},
+                *contract.stock_kernel_overrides[1:],
+            ),
+        ),
+        dataclasses.replace(
+            contract,
+            stock_kernel_overrides=(
+                {**contract.stock_kernel_overrides[0],
+                 "library": {**contract.stock_kernel_overrides[0]["library"], "source": "csrc/."}},
+                *contract.stock_kernel_overrides[1:],
+            ),
+        ),
+        dataclasses.replace(
+            contract,
+            stock_kernel_overrides=(
+                {**contract.stock_kernel_overrides[0],
+                 "library": {**contract.stock_kernel_overrides[0]["library"], "source_sha256": "0" * 64}},
                 *contract.stock_kernel_overrides[1:],
             ),
         ),

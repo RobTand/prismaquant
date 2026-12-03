@@ -1278,12 +1278,26 @@ def require_pin_native_extensions_match_contract(
 
     if pin is None:
         pin = load_tessera_serving_runtime_pin()
-    published = {row["module_name_prefix"]: row
-                 for row in (ext.as_contract_row()
-                             for ext in contract.native_extensions)}
-    pinned = {row["module_name_prefix"]: row
-              for row in pin.native_extension_rows()}
     lines: list[str] = []
+    published: dict[str, dict[str, Any]] = {}
+    published_rows: list[dict[str, Any]] = []
+    for ext in contract.native_extensions:
+        row = ext.as_contract_row()
+        prefix = row["module_name_prefix"]
+        published_rows.append(row)
+        if prefix in published:
+            lines.append(f"  contract.native_extensions[{prefix!r}]: duplicate library prefix")
+        else:
+            published[prefix] = row
+    pinned: dict[str, dict[str, Any]] = {}
+    pinned_rows: list[dict[str, Any]] = []
+    for row in pin.native_extension_rows():
+        prefix = row["module_name_prefix"]
+        pinned_rows.append(row)
+        if prefix in pinned:
+            lines.append(f"  pin.serving_native_extensions[{prefix!r}]: duplicate library prefix")
+        else:
+            pinned[prefix] = row
     for prefix in sorted(set(published) | set(pinned)):
         if prefix not in pinned:
             lines.append(
@@ -1303,9 +1317,11 @@ def require_pin_native_extensions_match_contract(
                         f"{pinned[prefix].get(key)!r}")
     pub_overrides: dict[str, dict[str, str]] = {}
     pub_override_source: dict[str, str] = {}
-    for block_name, entries in (
-        ("stock_kernel_overrides", contract.stock_kernel_overrides),
-        ("stock_activation_overrides", contract.stock_activation_overrides),
+    pub_override_full_lib: dict[str, dict[str, Any]] = {}
+    pub_override_rows: list[dict[str, str]] = []
+    for block_name, entries, allow_digest in (
+        ("stock_kernel_overrides", contract.stock_kernel_overrides, False),
+        ("stock_activation_overrides", contract.stock_activation_overrides, True),
     ):
         for idx, ov in enumerate(entries):
             if not isinstance(ov, Mapping):
@@ -1316,36 +1332,48 @@ def require_pin_native_extensions_match_contract(
             try:
                 row = _validate_override_library_object(
                     ov["library"], f"{block_name}[{idx}].library",
+                    allow_source_sha256=allow_digest,
                 )
             except TesseraContractError as exc:
                 lines.append(f"  {exc}")
                 continue
+            full_lib = dict(ov["library"])
             prefix = row["module_name_prefix"]
             if prefix in published:
                 lines.append(
                     f"  {block_name}[{prefix!r}]: duplicate library prefix with native_extensions"
                 )
+                pub_override_rows.append(row)
                 continue
             if prefix in pub_overrides:
                 if (block_name == "stock_activation_overrides"
                         and pub_override_source.get(prefix) == "stock_activation_overrides"
-                        and pub_overrides[prefix] == row):
+                        and pub_override_full_lib.get(prefix) == full_lib):
                     continue
                 lines.append(
                     f"  {block_name}[{prefix!r}]: duplicate library prefix across contract tables"
                 )
+                pub_override_rows.append(row)
                 continue
             pub_overrides[prefix] = row
             pub_override_source[prefix] = block_name
-    pin_overrides = {
-        row["module_name_prefix"]: row
-        for row in pin.stock_override_library_rows()
-    }
-    for label, rows_map in (
-        ("contract", {**published, **pub_overrides}),
-        ("pin", {**pinned, **pin_overrides}),
+            pub_override_full_lib[prefix] = full_lib
+            pub_override_rows.append(row)
+    pin_overrides: dict[str, dict[str, str]] = {}
+    pin_override_rows: list[dict[str, str]] = []
+    for row in pin.stock_override_library_rows():
+        prefix = row["module_name_prefix"]
+        pin_override_rows.append(row)
+        if prefix in pinned or prefix in pin_overrides:
+            lines.append(
+                f"  pin.serving_stock_override_libraries[{prefix!r}]: duplicate library prefix"
+            )
+        else:
+            pin_overrides[prefix] = row
+    for label, items in (
+        ("contract", [*published_rows, *pub_override_rows]),
+        ("pin", [*pinned_rows, *pin_override_rows]),
     ):
-        items = list(rows_map.values())
         for i, row_a in enumerate(items):
             for row_b in items[i + 1:]:
                 if library_matchers_overlap(
@@ -2693,7 +2721,9 @@ def _validate_stock_activation_overrides(overrides: Any, payload: Mapping[str, A
         prefix = None
         if library is not None:
             spot = f"{at}.library"
-            validated_lib = _validate_override_library_object(library, spot)
+            validated_lib = _validate_override_library_object(
+                library, spot, allow_source_sha256=True,
+            )
             prefix, pattern = validated_lib["module_name_prefix"], validated_lib["filename_glob"]
         selector = (method, operator, runtime_key, prefix)
         if selector in selectors:
@@ -2713,14 +2743,16 @@ def _validate_stock_activation_overrides(overrides: Any, payload: Mapping[str, A
             activation_libraries.append(library)
 
 
-def _validate_override_library_object(library: Any, spot: str) -> dict[str, str]:
-    """Validate an override ``library`` object (source, optional source_sha256, and matcher)."""
+def _validate_override_library_object(
+    library: Any, spot: str, *, allow_source_sha256: bool = False,
+) -> dict[str, str]:
+    """Validate an override ``library`` object (source, registry-gated source_sha256, and matcher)."""
     from .tessera_serving_runtime_pin import _EXTENSION_PREFIX_RE, _SHA256_RE
 
     if not isinstance(library, Mapping):
         raise TesseraContractError(f"{spot} must be an object or null")
     required = {"module_name_prefix", "filename_glob", "match", "source"}
-    allowed = required | {"source_sha256"}
+    allowed = required | ({"source_sha256"} if allow_source_sha256 else set())
     missing = sorted(required - set(library))
     unknown = sorted(set(library) - allowed)
     if missing or unknown:
@@ -2739,9 +2771,10 @@ def _validate_override_library_object(library: Any, spot: str) -> dict[str, str]
         raise TesseraContractError(
             f"{spot}: invalid library matcher (prefix={prefix!r}, glob={pattern!r}, match={match!r})"
         )
+    parts = source.split("/") if isinstance(source, str) else []
     if (not isinstance(source, str) or not source.startswith("csrc/")
-            or len(source) <= len("csrc/") or source.endswith("/")
-            or ".." in source.split("/") or "\\" in source):
+            or "\\" in source or len(parts) < 2
+            or any(part in ("", ".", "..") for part in parts)):
         raise TesseraContractError(f"{spot}.source must name a packaged csrc/ file, got {source!r}")
     if "source_sha256" in library:
         digest = library["source_sha256"]
@@ -2776,7 +2809,9 @@ def _validate_stock_kernel_overrides(overrides: Any, payload: Mapping[str, Any],
             continue
         library = override["library"]
         spot = f"{at}.library"
-        validated = _validate_override_library_object(library, spot)
+        validated = _validate_override_library_object(
+            library, spot, allow_source_sha256=False,
+        )
         prefix, pattern = validated["module_name_prefix"], validated["filename_glob"]
         for other in registered:
             if library_matchers_overlap(
