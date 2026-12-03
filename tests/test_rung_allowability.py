@@ -20,7 +20,7 @@ BUILD = json.loads((FIXTURE / FAMILY / "fixture-t8" / "v0001.json").read_text())
 def publication(tmp_path, monkeypatch):
     root = tmp_path / "publication"
     shutil.copytree(FIXTURE, root)
-    producer = ExternalProducer()
+    producer = ExternalProducer(reuse_worker=True)
     monkeypatch.setattr(rung_allowability, "_producer_api", lambda: producer)
     return root
 
