@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run a pq-measured-prices-rs step in a Flux job on the exact PUSHED head.
-#   flux.sh LABEL MODE        MODE: lock | check | red | bench | regen | static
+#   flux.sh LABEL MODE        MODE: lock | check | red | decline | bench | regen | static
 # Receipts go to /mnt/shared/flux-jobs/LABEL. BASE_REV (default origin/main) is the "before" tree.
 set -euo pipefail
 crate=rust/crates/pq-measured-prices-rs
@@ -66,6 +66,16 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
         rc=0; (cd "$scratch/base" && "$python" -m pytest -q -p no:cacheprovider tests/test_measured_prices_rs.py) > "$OUT/red-base.log" 2>&1 || rc=$?
         echo "$rc" > "$OUT/red-base.exit"; test "$rc" != 0
         "$python" -m pytest -q -p no:cacheprovider tests/test_measured_prices_rs.py 2>&1 | tee "$OUT/green-head.log" ;;
+    decline)
+        # A stand-in that declines everything: the base differential (counts calls) passes it, the head's (counts "ok" replies) must not.
+        printf '#!%s\nimport sys\nsys.stdin.read()\nprint(\'{"schema": "prismaquant.measured_prices.result.v1", "status": "decline", "reason": "stand-in"}\')\n' "$python" > "$scratch/decline-kernel"
+        chmod +x "$scratch/decline-kernel"
+        export PRISMAQUANT_MEASURED_PRICES_RS=$scratch/decline-kernel
+        PRISMAQUANT_MEASURED_PRICES_RS_SHA256=$(sha256sum "$scratch/decline-kernel" | cut -d' ' -f1); export PRISMAQUANT_MEASURED_PRICES_RS_SHA256
+        for tree in base head; do
+            rc=0; (cd "$scratch/$tree" && PYTHONPATH=$PWD "$python" "$scratch/$tree/$crate/differential.py" --cases 20 && echo differential passed) > "$OUT/decline-$tree.log" 2>&1 || rc=$?
+            echo "$rc" > "$OUT/decline-$tree.exit"
+        done ;;
     bench)
         build; export_kernel
         kernel_pin=$PRISMAQUANT_MEASURED_PRICES_RS_SHA256 kernel=$PRISMAQUANT_MEASURED_PRICES_RS
