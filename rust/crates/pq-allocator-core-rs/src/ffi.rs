@@ -40,12 +40,18 @@ unsafe fn output<'a, T>(ptr: *mut T, len: usize) -> Result<&'a mut [T], Refusal>
 /// The byte range `len` elements at `ptr` occupy.
 fn span<T>(ptr: *const T, len: usize) -> (usize, usize) {
     let start = ptr as usize;
-    (start, start.saturating_add(len.saturating_mul(std::mem::size_of::<T>())))
+    (
+        start,
+        start.saturating_add(len.saturating_mul(std::mem::size_of::<T>())),
+    )
 }
 
 /// Refuse an output that overlaps any non-empty input.
 fn disjoint(out: (usize, usize), inputs: &[(usize, usize)]) -> Result<(), Refusal> {
-    if inputs.iter().any(|&(lo, hi)| lo < hi && lo < out.1 && out.0 < hi) {
+    if inputs
+        .iter()
+        .any(|&(lo, hi)| lo < hi && lo < out.1 && out.0 < hi)
+    {
         Err(Refusal::Args)
     } else {
         Ok(())
@@ -162,7 +168,19 @@ mod tests {
         let mut aliased = dbins;
         let shared = aliased.as_mut_ptr();
         // SAFETY: the kernel must refuse before it writes through the aliased pointer.
-        let status = unsafe { pqalloc_dp(1, 4, offsets.as_ptr(), 2, shared, gain.as_ptr(), shared, shared, shared) };
+        let status = unsafe {
+            pqalloc_dp(
+                1,
+                4,
+                offsets.as_ptr(),
+                2,
+                shared,
+                gain.as_ptr(),
+                shared,
+                shared,
+                shared,
+            )
+        };
         assert_eq!(status, 3);
         assert_eq!(call(&[1, 2], &dbins, &gain, out.as_mut_ptr()), 3);
         assert_eq!(call(&[0, 3], &dbins, &gain, out.as_mut_ptr()), 3);

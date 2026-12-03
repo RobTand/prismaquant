@@ -24864,6 +24864,22 @@ candidate, bins = `(target − min_bits)/bit_precision + 2`, and backtrack mirro
 charge exactly. `_charged_bins` (`:409-424`) charges any strictly positive Δbits at least one
 bin, so sub-half-bin upgrades are never free.
 
+As of: 2026-12-03, opt-in Rust engine, PQ #5660.
+Source: `rust/crates/pq-allocator-core-rs`, `prismaquant/allocator_core_rs.py` and
+`allocator_solver.solve_allocation` (`_dp_options`, `_solve_dp_rs`). The crate holds only the DP
+sweep, argmax and backtrack, with the `-1e30` sentinel arithmetic of the numpy reference. Python
+keeps `round`, `sum`, the int division, `_charged_bins` and the dict order, and hands the kernel
+integers and doubles. Set `PQ_ALLOCATOR_CORE_RS_LIB` (an absolute path to a regular file) and its
+`PQ_ALLOCATOR_CORE_RS_SHA256` to select Rust (`PQ_ALLOCATOR_CORE_ENGINE` is `auto`, `python` or
+`rust`). The default is Python. The configuration is checked on every call before any input is
+read. The bridge reads the file once through `O_NOFOLLOW | O_NONBLOCK`, hashes those bytes, and loads
+them from a sealed memfd. The kernel declines a non-float gain or a table it cannot allocate, and the
+reference then runs. A bad configuration, an internal kernel error or an index outside a menu raises
+`AllocatorCoreError`. `solve_scalar` and `refine_knee_golden` orchestrate callbacks and stay in
+Python; they reach the kernel through `solve_allocation`. Kneedle and `prune_dominated` were
+measured no faster through ctypes and stay in Python. See the
+[parity and benchmark report](measurements/2026-12-03-pq-allocator-core-rs-benchmark.md).
+
 **The DP unit is the serving-atomic unit, not the Linear** (#17, `f719d93`). A packed-MoE
 serving group is atomic at serve time — vLLM's FusedMoE loads every projection of every routed
 expert in a layer under ONE scheme — so "upgrade one expert row" is not a real option, and
