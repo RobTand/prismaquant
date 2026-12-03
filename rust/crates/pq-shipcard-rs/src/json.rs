@@ -408,6 +408,57 @@ fn write_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
+/// Digits and decimal exponent of Rust's `{:e}` text.
+fn sci_digits(text: &str) -> (Vec<u8>, i32) {
+    let (mantissa, exponent) = text.split_once('e').unwrap_or((text, "0"));
+    (mantissa.bytes().filter(|b| *b != b'.').collect(), exponent.parse().unwrap_or(0))
+}
+
+/// The `n`-digit decimal nearest to `x`, an exact tie going to the even digit,
+/// as CPython's `dtoa` mode 0 chooses. Rust's own rounding decides only when
+/// there is no exact tie: then every correct rounding agrees.
+fn nearest_digits(x: f64, n: usize) -> (Vec<u8>, i32) {
+    let (wider, _) = sci_digits(&format!("{:.*e}", n, x));
+    if wider.last() == Some(&b'5') {
+        // f64 has at most 767 significant digits, so this expansion is exact.
+        let (exact, mut exponent) = sci_digits(&format!("{x:.1100e}"));
+        let tie = exact.get(n) == Some(&b'5') && exact[n + 1..].iter().all(|b| *b == b'0');
+        if tie {
+            let mut digits = exact[..n].to_vec();
+            if digits[n - 1] % 2 == 1 {
+                let mut i = n;
+                while i > 0 && digits[i - 1] == b'9' {
+                    digits[i - 1] = b'0';
+                    i -= 1;
+                }
+                if i == 0 {
+                    digits.insert(0, b'1');
+                    digits.truncate(n);
+                    exponent += 1;
+                } else {
+                    digits[i - 1] += 1;
+                }
+            }
+            return (digits, exponent);
+        }
+    }
+    sci_digits(&format!("{:.*e}", n.saturating_sub(1), x))
+}
+
+/// CPython's `repr` digits for a finite positive double: the shortest that
+/// round-trip, and of those the nearest.
+fn repr_digits(x: f64) -> (String, i32) {
+    let shortest = sci_digits(&format!("{x:e}"));
+    let nearest = nearest_digits(x, shortest.0.len());
+    let text = |(d, e): &(Vec<u8>, i32)| format!("0.{}e{}", String::from_utf8_lossy(d), e + 1);
+    let (digits, exponent) = if nearest.0.len() == shortest.0.len() && text(&nearest).parse() == Ok(x) {
+        nearest
+    } else {
+        shortest
+    };
+    (String::from_utf8_lossy(&digits).into_owned(), exponent)
+}
+
 /// CPython `float.__repr__`: shortest round-trip digits, fixed notation for
 /// decimal-point positions in (-4, 16], exponent notation otherwise.
 pub fn py_float_repr(x: f64, out: &mut String) {
@@ -423,10 +474,8 @@ pub fn py_float_repr(x: f64, out: &mut String) {
     if x == 0.0 {
         return out.push_str("0.0");
     }
-    let sci = format!("{:e}", x.abs());
-    let (mantissa, exponent) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let decpt = exponent.parse::<i32>().unwrap_or(0) + 1;
+    let (digits, exponent) = repr_digits(x.abs());
+    let decpt = exponent + 1;
     let n = digits.len() as i32;
     if -4 < decpt && decpt <= 0 {
         out.push_str("0.");
@@ -476,6 +525,11 @@ mod tests {
             ("0.1", "0.1"),
             ("5e-324", "5e-324"),
             ("1.7976931348623157e308", "1.7976931348623157e+308"),
+            ("1654333496277095.2", "1654333496277095.2"),
+            ("1654333496277095.3", "1654333496277095.2"),
+            ("0.3", "0.3"),
+            ("2.5", "2.5"),
+            ("9007199254740993.0", "9007199254740992.0"),
         ] {
             assert_eq!(dump(input), repr, "{input}");
         }
