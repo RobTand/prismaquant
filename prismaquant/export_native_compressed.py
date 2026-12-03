@@ -54,6 +54,7 @@ from __future__ import annotations
 
 
 import prismaquant.native_render_codec as _native_render_codec
+from .export_batched_gptq import quantize_2d_nvfp4_group_batched
 from .native_render_levers import NativeRenderLevers
 
 # Export-run inputs; numerical routines receive these explicitly.
@@ -2978,7 +2979,7 @@ def materialize_tensors_streaming(
                     shape, len(items), export_dev)
                 for start in range(0, len(items), chunk_len):
                     chunk = items[start:start + chunk_len]
-                    compressed_per_linear = _native_render_codec.quantize_2d_nvfp4_group_batched(
+                    compressed_per_linear = quantize_2d_nvfp4_group_batched(
                         chunk, joint_globals, export_dev,
                         expert_chunk=chunk_len,
                      activations=_CACHED_ACTIVATIONS, input_global_scales=_INPUT_GLOBAL_SCALES, levers=_export_render_options())

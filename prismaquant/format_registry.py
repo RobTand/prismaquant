@@ -21,6 +21,7 @@ from .format_grids import (
     _CODEBOOK_DEVICE_CACHE, _E2M1_POSITIVE, _codebook_on_device, _e2m1_codebook,
     _mx_rounded_amax_power2, cpu_e2m1_codebook,
 )
+from .registry_nvfp4 import _nvfp4_export_aligned_rtn, registry_rtn_levers
 from prismaquant.schemas import (  # noqa: F401 -- re-exported for old import paths
     RETIRED_CODEBOOK_ARCHIVE,
     RetiredFormatError,
@@ -653,38 +654,6 @@ def _plain_fp8_autoround(elt="fp8_e4m3", act_bits=8):
         act_data_type=elt if act_bits == 8 else "float",
         act_dynamic=True,
     )
-
-
-def registry_rtn_levers():
-    """The native recipe the registry's NVFP4 RTN adapters render under.
-
-    Registry quantize/dequantize is the format-menu screen, not a recorded
-    production render: it honours the process numerical controls (for example
-    ``PRISMAQUANT_NVFP4_SCALE_RULE``), resolved once per adapter call.  Every
-    registry adapter that renders through the native codec uses this one
-    resolution so their bytes cannot diverge.
-    """
-    from .native_render_levers import NativeRenderLevers
-
-    return NativeRenderLevers.resolve()
-
-
-def _nvfp4_export_aligned_rtn(x: _registry.torch.Tensor) -> _registry.torch.Tensor:
-    """Use the export codec for NVFP4 weights. Pad the last dimension to 16."""
-    from . import native_render_codec as _native_render_codec
-
-    torch = _registry.torch
-    orig_shape = x.shape
-    in_features = int(orig_shape[-1])
-    flat = x.reshape(-1, in_features).to(torch.float32)
-    pad = (-in_features) % 16
-    if pad:
-        flat = torch.nn.functional.pad(flat, (0, pad))
-    out = _native_render_codec.rtn_dequant_nvfp4(
-        flat, group_size=16, levers=registry_rtn_levers())
-    if pad:
-        out = out[:, :in_features]
-    return out.reshape(orig_shape).to(x.dtype)
 
 
 # NVFP4 / NVFP4A16  (NVIDIA, group_size=16, FP8 scales)
