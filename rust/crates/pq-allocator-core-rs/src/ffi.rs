@@ -93,7 +93,14 @@ pub unsafe extern "C" fn pqalloc_dp(
         // SAFETY: forwarded caller contract.
         let out = unsafe { output(out, n_units)? };
         disjoint(out, &[(offsets.as_ptr() as *const u8, 8 * offsets.len())])?;
-        disjoint(out, &[(dbins.as_ptr(), dbins.len()), (idx.as_ptr(), idx.len()), (fallback.as_ptr(), fallback.len())])?;
+        disjoint(
+            out,
+            &[
+                (dbins.as_ptr(), dbins.len()),
+                (idx.as_ptr(), idx.len()),
+                (fallback.as_ptr(), fallback.len()),
+            ],
+        )?;
         disjoint(out, &[(gain.as_ptr(), gain.len())])?;
         if offsets.first() != Some(&0) || offsets.last().copied() != u64::try_from(n_options).ok() {
             return Err(Refusal::Args);
@@ -130,11 +137,22 @@ pub unsafe extern "C" fn pqalloc_dp(
 /// # Safety
 /// `x` and `y` must address `n` doubles and `out` one `u64`.
 #[no_mangle]
-pub unsafe extern "C" fn pqalloc_kneedle(n: usize, x: *const f64, y: *const f64, out: *mut u64) -> i32 {
+pub unsafe extern "C" fn pqalloc_kneedle(
+    n: usize,
+    x: *const f64,
+    y: *const f64,
+    out: *mut u64,
+) -> i32 {
     status(|| {
         // SAFETY: forwarded caller contract.
         let (x, y, out) = unsafe { (input(x, n)?, input(y, n)?, output(out, 1)?) };
-        disjoint(out, &[(x.as_ptr() as *const u8, 8 * n), (y.as_ptr() as *const u8, 8 * n)])?;
+        disjoint(
+            out,
+            &[
+                (x.as_ptr() as *const u8, 8 * n),
+                (y.as_ptr() as *const u8, 8 * n),
+            ],
+        )?;
         let knee = crate::kneedle(x, y)?;
         let slot = out.first_mut().ok_or(Refusal::Args)?;
         *slot = u64::try_from(knee).map_err(|_| Refusal::Args)?;
@@ -156,9 +174,18 @@ pub unsafe extern "C" fn pqalloc_prune(
 ) -> i32 {
     status(|| {
         // SAFETY: forwarded caller contract.
-        let (bytes, cost, out, out_len) =
-            unsafe { (input(bytes, n)?, input(cost, n)?, output(out, n)?, output(out_len, 1)?) };
-        let inputs = [(bytes.as_ptr() as *const u8, 8 * n), (cost.as_ptr() as *const u8, 8 * n)];
+        let (bytes, cost, out, out_len) = unsafe {
+            (
+                input(bytes, n)?,
+                input(cost, n)?,
+                output(out, n)?,
+                output(out_len, 1)?,
+            )
+        };
+        let inputs = [
+            (bytes.as_ptr() as *const u8, 8 * n),
+            (cost.as_ptr() as *const u8, 8 * n),
+        ];
         disjoint(out, &inputs)?;
         disjoint(out_len, &inputs)?;
         disjoint(out_len, &[(out.as_ptr() as *const u8, 8 * n)])?;

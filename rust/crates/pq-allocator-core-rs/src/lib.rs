@@ -49,7 +49,8 @@ pub fn dp(units: &[Unit], n_bins: usize) -> Result<Option<Vec<i64>>, Refusal> {
     let mut dp: Vec<f64> = Vec::new();
     let mut next: Vec<f64> = Vec::new();
     dp.try_reserve_exact(n_bins).map_err(|_| Refusal::Decline)?;
-    next.try_reserve_exact(n_bins).map_err(|_| Refusal::Decline)?;
+    next.try_reserve_exact(n_bins)
+        .map_err(|_| Refusal::Decline)?;
     dp.resize(n_bins, INF_NEG);
     next.resize(n_bins, INF_NEG);
     *dp.first_mut().ok_or(Refusal::Args)? = 0.0;
@@ -118,7 +119,10 @@ pub fn dp(units: &[Unit], n_bins: usize) -> Result<Option<Vec<i64>>, Refusal> {
 fn py_extreme(values: &[f64], better: impl Fn(f64, f64) -> bool) -> Option<(usize, f64)> {
     let mut iter = values.iter().copied().enumerate();
     let first = iter.next()?;
-    Some(iter.fold(first, |cur, item| if better(item.1, cur.1) { item } else { cur }))
+    Some(iter.fold(
+        first,
+        |cur, item| if better(item.1, cur.1) { item } else { cur },
+    ))
 }
 
 /// `allocator._kneedle_convex_decreasing` for equal-length float inputs.
@@ -131,8 +135,14 @@ pub fn kneedle(x: &[f64], y: &[f64]) -> Result<usize, Refusal> {
     }
     let lt = |a: f64, b: f64| a < b;
     let gt = |a: f64, b: f64| a > b;
-    let ((_, xmin), (_, xmax)) = (py_extreme(x, lt).ok_or(Refusal::Args)?, py_extreme(x, gt).ok_or(Refusal::Args)?);
-    let ((_, ymin), (_, ymax)) = (py_extreme(y, lt).ok_or(Refusal::Args)?, py_extreme(y, gt).ok_or(Refusal::Args)?);
+    let ((_, xmin), (_, xmax)) = (
+        py_extreme(x, lt).ok_or(Refusal::Args)?,
+        py_extreme(x, gt).ok_or(Refusal::Args)?,
+    );
+    let ((_, ymin), (_, ymax)) = (
+        py_extreme(y, lt).ok_or(Refusal::Args)?,
+        py_extreme(y, gt).ok_or(Refusal::Args)?,
+    );
     if xmax == xmin || ymax == ymin {
         return Ok(0);
     }
@@ -153,8 +163,17 @@ pub fn prune_dominated(bytes: &[i64], cost: &[f64]) -> Result<Vec<usize>, Refusa
         return Err(Refusal::Decline);
     }
     let mut order: Vec<usize> = (0..bytes.len()).collect();
-    let key = |i: usize| (bytes.get(i).copied().unwrap_or(0), cost.get(i).copied().unwrap_or(0.0));
-    order.sort_by(|&a, &b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
+    let key = |i: usize| {
+        (
+            bytes.get(i).copied().unwrap_or(0),
+            cost.get(i).copied().unwrap_or(0.0),
+        )
+    };
+    order.sort_by(|&a, &b| {
+        key(a)
+            .partial_cmp(&key(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut best = f64::INFINITY;
     Ok(order
         .into_iter()
@@ -175,7 +194,12 @@ mod tests {
     use super::*;
 
     fn unit<'a>(dbins: &'a [i64], gain: &'a [f64], idx: &'a [i64]) -> Unit<'a> {
-        Unit { dbins, gain, idx, fallback_dbins: dbins[0] }
+        Unit {
+            dbins,
+            gain,
+            idx,
+            fallback_dbins: dbins[0],
+        }
     }
 
     #[test]
@@ -215,7 +239,10 @@ mod tests {
 
     #[test]
     fn prune_keeps_the_first_of_equal_rows() {
-        assert_eq!(prune_dominated(&[4, 2, 2, 8], &[1.0, 3.0, 3.0, 0.5]).unwrap(), vec![1, 0, 3]);
+        assert_eq!(
+            prune_dominated(&[4, 2, 2, 8], &[1.0, 3.0, 3.0, 0.5]).unwrap(),
+            vec![1, 0, 3]
+        );
         assert_eq!(prune_dominated(&[1], &[f64::NAN]), Err(Refusal::Decline));
     }
 
