@@ -863,6 +863,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/allocator_core_rs",
+    srcs = [
+        "prismaquant/allocator_core_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/scripts/measure_encode_tiers",
     srcs = [
         "archive/gridbook_lane_2026-09-02/scripts/measure_encode_tiers.py",
@@ -4321,6 +4332,7 @@ pq_py_library(
         ":prismaquant/activation_index",
         ":prismaquant/activation_sampling",
         ":prismaquant/alloc_candidates_rs",
+        ":prismaquant/allocator_core_rs",
         ":prismaquant/aura_provenance",
         ":prismaquant/calibration_data",
         ":prismaquant/compressed_route_sweep_gate",

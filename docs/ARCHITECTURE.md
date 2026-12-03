@@ -25143,6 +25143,25 @@ candidate, bins = `(target − min_bits)/bit_precision + 2`, and backtrack mirro
 charge exactly. `_charged_bins` (`:409-424`) charges any strictly positive Δbits at least one
 bin, so sub-half-bin upgrades are never free.
 
+As of: 2026-12-03, opt-in Rust engine, PQ #5660.
+Source: `rust/crates/pq-allocator-core-rs`, `prismaquant/allocator_core_rs.py` and
+`allocator_solver.solve_allocation` (`_dp_options`, `_solve_dp_rs`). The crate holds only the DP
+sweep, argmax and backtrack, with the `-1e30` sentinel arithmetic of the numpy reference. Python
+keeps `round`, `sum`, the int division, `_charged_bins` and the dict order, and hands the kernel
+integers and doubles. Set `PQ_ALLOCATOR_CORE_RS_LIB` (an absolute path to a regular file) and its
+`PQ_ALLOCATOR_CORE_RS_SHA256` to select Rust (`PQ_ALLOCATOR_CORE_ENGINE` is `auto`, `python` or
+`rust`). The default is Python. The configuration is checked on every call, in every mode, before
+any input is read; the path must be normalized and absolute. The bridge opens the file one path
+component at a time with `O_NOFOLLOW` (`O_NONBLOCK` on the file), hashes the bytes once, and loads
+them from a sealed memfd under a lock. The bridge declines a gain whose type is not exactly `float`.
+The kernel declines a table it cannot allocate, and an add that raises a numpy event (`over`,
+`invalid`) that `numpy.geterr()` does not ignore; the reference then runs and reports the event. A bad configuration, a file that does
+not load, an internal kernel error or an index outside a menu raises `AllocatorCoreError`. `solve_scalar` and `refine_knee_golden` orchestrate callbacks and stay in
+Python; they reach the kernel through `solve_allocation`. Kneedle (11 points by default) and
+`prune_dominated` were measured slower or equal through ctypes at their production sizes and stay
+in Python. See the
+[parity and benchmark report](measurements/2026-12-03-pq-allocator-core-rs-benchmark.md).
+
 **The DP unit is the serving-atomic unit, not the Linear** (#17, `f719d93`). A packed-MoE
 serving group is atomic at serve time — vLLM's FusedMoE loads every projection of every routed
 expert in a layer under ONE scheme — so "upgrade one expert row" is not a real option, and

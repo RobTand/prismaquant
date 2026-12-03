@@ -35238,6 +35238,20 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_allocator_core_rs_lib",
+    srcs = [
+        "test_allocator_core_rs.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/allocator_core_rs",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_band_serial_dispatch",
     path = "tests/test_band_serial_dispatch.py",
@@ -38815,6 +38829,21 @@ pq_py_library(
         "//:tools/rebind_t4_qualified_results",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_allocator_core_rs",
+    path = "tests/test_allocator_core_rs.py",
+    library = ":test_allocator_core_rs_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(

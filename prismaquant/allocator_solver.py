@@ -16,6 +16,7 @@ from math import inf, isfinite
 from numbers import Integral, Real
 from typing import TYPE_CHECKING
 
+from . import allocator_core_rs
 from . import format_registry as fr
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -1486,6 +1487,45 @@ def selected_rung_dual_intervals(
     return out
 
 
+def _dp_options(baseline: Candidate, cs: list[Candidate], fraction: float,
+                n_bins: int, bit_precision: float) -> list[tuple[int, float, int]]:
+    """One unit's in-range DP options ``(bins, gain, candidate index)``."""
+    options = []
+    for idx, c in enumerate(cs):
+        d_avg_bits = (c.bits_per_param - baseline.bits_per_param) * fraction
+        dbins = _charged_bins(d_avg_bits, bit_precision)
+        if dbins < 0 or dbins >= n_bins:
+            continue
+        options.append((dbins, baseline.predicted_dloss - c.predicted_dloss, idx))
+    return options or [(0, 0.0, cs.index(baseline))]
+
+
+def _solve_dp_rs(lib, stats, candidates, baselines, total_params, n_bins, bit_precision, errstate):
+    """The Rust DP's chosen index per unit, None (infeasible) or ``DECLINED``.
+
+    Any error while preparing the input declines: the reference then raises it
+    at the point where it always did. Operands of any type but ``float`` (and
+    ``int`` sizes) decline before any arithmetic, so a numpy scalar's warning is
+    raised once, by the reference.
+    """
+    if not all(type(stats[name]["n_params"]) is int
+               and all(type(c.predicted_dloss) is float and (type(c.bits_per_param) is float or type(c.bits_per_param) is int) for c in cs)
+               for name, cs in candidates.items()):
+        allocator_core_rs.declines["dp"] += 1
+        return allocator_core_rs.DECLINED
+    try:
+        units, fallback = [], []
+        for name, cs in candidates.items():
+            baseline, fraction = baselines[name], stats[name]["n_params"] / total_params
+            units.append(_dp_options(baseline, cs, fraction, n_bins, bit_precision))
+            fallback.append(_charged_bins((cs[0].bits_per_param - baseline.bits_per_param) * fraction,
+                                          bit_precision))
+    except Exception:  # noqa: BLE001 - the reference raises it in its own order
+        allocator_core_rs.declines["dp"] += 1
+        return allocator_core_rs.DECLINED
+    return allocator_core_rs.dp(lib, n_bins, units, fallback, [len(cs) for cs in candidates.values()], errstate)
+
+
 def solve_allocation(stats: dict, candidates: dict[str, list[Candidate]],
                      target_bits: float, bit_precision: float = 0.001
                      ) -> tuple[dict[str, str], dict[str, Candidate]] | None:
@@ -1508,6 +1548,7 @@ def solve_allocation(stats: dict, candidates: dict[str, list[Candidate]],
     """
     import numpy as np
 
+    lib = allocator_core_rs.allocator_core_engine()
     names = list(candidates.keys())
     total_params = sum(stats[n]["n_params"] for n in names)
     if total_params == 0:
@@ -1523,6 +1564,14 @@ def solve_allocation(stats: dict, candidates: dict[str, list[Candidate]],
 
     excess = target_bits - min_bits
     n_bins = int(round(excess / bit_precision)) + 2
+    if lib is not None:
+        picks = _solve_dp_rs(lib, stats, candidates, baselines, total_params, n_bins, bit_precision, np.geterr())
+        if picks is None:
+            return None
+        if picks is not allocator_core_rs.DECLINED:
+            # The reference backtrack fills both dicts from the last unit back.
+            chosen_rs = {name: candidates[name][picks[i]] for i, name in reversed(list(enumerate(names)))}
+            return {name: c.fmt for name, c in chosen_rs.items()}, chosen_rs
 
     INF_NEG = -1e30
     dp = np.full(n_bins, INF_NEG, dtype=np.float64)
@@ -1533,18 +1582,7 @@ def solve_allocation(stats: dict, candidates: dict[str, list[Candidate]],
         baseline = baselines[name]
         cs = candidates[name]
         params = stats[name]["n_params"]
-        fraction = params / total_params
-        baseline_loss = baseline.predicted_dloss
-        options = []
-        for idx, c in enumerate(cs):
-            d_avg_bits = (c.bits_per_param - baseline.bits_per_param) * fraction
-            dbins = _charged_bins(d_avg_bits, bit_precision)
-            if dbins < 0 or dbins >= n_bins:
-                continue
-            dgain = baseline_loss - c.predicted_dloss
-            options.append((dbins, dgain, idx))
-        if not options:
-            options = [(0, 0.0, cs.index(baseline))]
+        options = _dp_options(baseline, cs, params / total_params, n_bins, bit_precision)
 
         opt_dbins = np.asarray([o[0] for o in options], dtype=np.int32)
         opt_dgain = np.asarray([o[1] for o in options], dtype=np.float64)
