@@ -107,7 +107,7 @@ def resolve(node, bindings, filename):
     return set()
 
 
-def references(tree: ast.AST, path: str) -> set[str]:
+def references(tree: ast.AST, path: str, *, child_nodes=ast.iter_child_nodes) -> set[str]:
     filename = REPOSITORY + '/' + path
     found = set()
     scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
@@ -140,9 +140,9 @@ def references(tree: ast.AST, path: str) -> set[str]:
                 elif not isinstance(child, mask_leaves):
                     if isinstance(child, ast.arg):
                         local.pop(child.arg, None)
-                    for nested in ast.iter_child_nodes(child):
+                    for nested in child_nodes(child):
                         mask(nested)
-            children = list(ast.iter_child_nodes(node))
+            children = tuple(child_nodes(node))
             for child in children:
                 mask(child)
             for child in children:
@@ -167,7 +167,7 @@ def references(tree: ast.AST, path: str) -> set[str]:
             for key in branches[0].keys() | branches[1].keys():
                 bindings[key] = branches[0].get(key, set()) | branches[1].get(key, set())
             return
-        for child in ast.iter_child_nodes(node):
+        for child in child_nodes(node):
             visit(child, bindings)
 
     visit(tree, {})
