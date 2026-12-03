@@ -10,7 +10,7 @@
 //! and lifetime cannot be checked here and remain the caller's duty.
 #![allow(unsafe_code)]
 use crate::shape::{self, Refusal};
-use std::mem::{align_of, size_of};
+use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
