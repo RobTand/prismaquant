@@ -389,3 +389,42 @@ class TestExcludedFromCostAndAllocation:
         allocation_excluded.extend(alloc.tied_lm_head_dp_exclusions(
             stats, {}, profile, path, allocation_excluded))
         assert allocation_excluded == ["lm_head"]
+
+
+def test_streamed_builder_times_head_reads_outside_rotary_initialization(tmp_path, monkeypatch):
+    from prismaquant import layer_streaming, streaming_model
+    from prismaquant.cost_streaming import build_streamed_causal_lm
+    from prismaquant.io_spans import ExposedWaitLedger
+
+    monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(tmp_path / "stage"))
+    source = _write_ckpt(tmp_path, "source", tied=True, with_lm_head=False)
+    now = 10.0
+    ledger = ExposedWaitLedger(clock=lambda: now)
+    source_open = layer_streaming._source_safe_open
+    init_rotary = streaming_model._init_rotary_inplace
+
+    def open_source(*args, **kwargs):
+        nonlocal now
+        now += 2
+        return source_open(*args, **kwargs)
+
+    def initialize_rotary(*args, **kwargs):
+        nonlocal now
+        now += 5
+        return init_rotary(*args, **kwargs)
+
+    monkeypatch.setattr(layer_streaming, "_source_safe_open", open_source)
+    monkeypatch.setattr(streaming_model, "_init_rotary_inplace", initialize_rotary)
+    runner = build_streamed_causal_lm(
+        source, device=torch.device("cpu"), dtype=torch.bfloat16,
+        offload_folder=str(tmp_path / "offload"), profile=None,
+        cache_headroom_gb=7, prefetch_workers=1, prefetch_min_available_gb=0,
+        observe_source_read=lambda: ledger.measure("source-read"))
+    try:
+        assert runner.model.get_output_embeddings().weight.shape == (VOCAB, HIDDEN)
+        assert now == 17.0
+        waits = ledger.snapshot()["intervals"]
+        assert [row for row in waits if row["end_unix"] > row["start_unix"]] == [
+            {"kind": "source-read", "start_unix": 10.0, "end_unix": 12.0}]
+    finally:
+        runner.shutdown()

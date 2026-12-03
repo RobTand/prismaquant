@@ -21,12 +21,14 @@ from __future__ import annotations
 
 from prismaquant import aura_provenance
 
+from concurrent.futures import Future
 import hashlib
 import json
 import os
 import pickle
 import sys
 from pathlib import Path
+from threading import Event, Thread
 from types import SimpleNamespace
 import uuid
 
@@ -52,8 +54,8 @@ from tests.campaign_sample_fixtures import bind as _bind, fixture, sha as _sha
 
 from test_joint_cost_quantum_runtime import _boundary_policy, _execution
 from test_layer_major_boundary_capture import draw
-from test_stage_a_chain_resume import CAP, ONE, THREE, TWO, _dense_runner, _interrupted, \
-    _without
+from test_stage_a_chain_resume import CAP, ONE, THREE, TWO, _Interrupted, _at, \
+    _dense_runner, _interrupted, _resume, _without
 from test_streamed_cost_checkpoints import _model_identity
 
 PLAN = "b" * 64
@@ -232,6 +234,133 @@ def _capture(campaign, root, monkeypatch, *, implementation=ONE, walk=False,
 
 def _receipt(root):
     return json.loads(adjoint_receipt_path(adjoint_space(root)).read_text())
+
+
+@pytest.mark.parametrize("baseline_watts", [19.0, None])
+def test_source_only_resume_reports_whole_row_waits(tmp_path, monkeypatch, baseline_watts):
+    from prismaquant import (cost_streaming, joint_adjoint_checkpoints,
+                             perturbed_x_cache, tessera_reader)
+    from prismaquant.streaming_model import StreamingContext
+    from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
+    from produced_native_fixtures import publication
+
+    campaign = _campaign(tmp_path, implementation=ONE)
+    root = tmp_path / "run"
+    with monkeypatch.context() as patch:
+        write = StreamedBoundaryArtifacts.write
+
+        def interrupt(storage, tensor, **coordinates):
+            if _at(3, 1, 2)(coordinates):
+                raise _Interrupted(coordinates)
+            return write(storage, tensor, **coordinates)
+
+        patch.setattr(StreamedBoundaryArtifacts, "write", interrupt)
+        with pytest.raises(_Interrupted):
+            _capture(campaign, root, patch)
+
+    _entry(monkeypatch, implementation=ONE, walk=False, generation=GENERATION)
+    now = 100.0
+    monkeypatch.setattr(stage_a, "time", SimpleNamespace(time=lambda: now))
+
+    def delay(owner, name, seconds):
+        original = getattr(owner, name)
+
+        def delayed(*args, **kwargs):
+            nonlocal now
+            now += seconds
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, delayed)
+
+    requested = Event()
+
+    class PendingSource(Future):
+        def result(self, timeout=30):
+            requested.set()
+            return super().result(timeout)
+
+    delivery = PendingSource()
+
+    def deliver_source():
+        nonlocal now
+        if requested.wait(30):
+            now += 1
+            delivery.set_result("layer 3")
+
+    def build(*args, **kwargs):
+        nonlocal now
+        now += 2  # Stand-in for device initialization.
+        runner = _dense_runner()
+        context = runner.context
+        context.observe_source_waits = StreamingContext.observe_source_waits.__get__(context)
+        install = context.install
+
+        def install_layer(layer, **options):
+            if layer == 3:
+                assert StreamingContext._prefetch_result(context, layer, delivery) == "layer 3"
+            return install(layer, **options)
+
+        context.install = install_layer
+        return runner
+
+    monkeypatch.setattr(cost_streaming, "build_streamed_causal_lm", build)
+    monkeypatch.setattr(sys.modules[StreamingContext.__module__], "time",
+                        SimpleNamespace(time=lambda: now))
+    native = publication(tmp_path / "native", output_prefix=root, spool_bytes=None,
+                         tensor_bytes=256)
+    monkeypatch.setattr(stage_a, "bind_stage_a_produced_output", lambda **kw: native)
+    monkeypatch.setattr(native, "finalize", lambda *a, **kw: None)
+    descriptor_for = native.descriptor_for
+
+    def verify_payload(reference, **options):
+        nonlocal now
+        if options.get("artifact_class", "payload") == "payload":
+            now += 1
+        return descriptor_for(reference, **options)
+
+    monkeypatch.setattr(native, "descriptor_for", verify_payload)
+    delay(tessera_reader, "load_declared_reader", 1)
+    delay(joint_adjoint_checkpoints, "load_checkpoint_shared_states", 3)
+    delay(perturbed_x_cache, "prefetch_exact_activation_cache_entries", 4)
+    delay(perturbed_x_cache, "write_exact_activation_cache_entry", 2)
+    delay(stage_a, "write_checkpoint_with_snapshot", 5)
+    delay(stage_a, "render_free_layer_roll", 10)
+    samples = [] if baseline_watts is None else [baseline_watts]
+    monkeypatch.setattr(_Sampler, "times", [100.5] if samples else [], raising=False)
+    monkeypatch.setattr(_Sampler, "samples", samples, raising=False)
+
+    worker = Thread(target=deliver_source)
+    worker.start()
+    try:
+        result = stage_a.run_adjoint_capture(
+            _config(campaign, root), plan_sha256=PLAN, prepared=campaign.prepared,
+            output_root=root, stride=2, chain_resume=_resume(root))
+    finally:
+        requested.set()
+        worker.join(timeout=30)
+    assert not worker.is_alive()
+    assert len(native._groups) >= 48
+    assert [row["boundary"] for row in result["checkpoints"]] == [5, 4, 2]
+    counters = json.loads((adjoint_space(root) / "counters.json").read_text())
+    report = counters["exposed_wait"]
+    assert report["instrumented"] is True
+    assert report["schema"] == "prismaquant.exposed_wait.v1"
+    assert report["idle_ceiling_w"] == baseline_watts
+    waits = report["total"]["by_kind"]
+    assert waits["boundary-publication"] == {"count": 48, "wait_s": 80.0}
+    assert "source-construction" not in waits
+    assert waits["checkpoint-read"] == {"count": 1, "wait_s": 3.0}
+    assert waits["boundary-read"] == {"count": 48, "wait_s": 192.0}
+    assert waits["boundary-write"] == {"count": 80, "wait_s": 160.0}
+    assert waits["checkpoint-write"] == {"count": 1, "wait_s": 5.0}
+    assert waits["source-prefetch"] == {"count": 1, "wait_s": 1.0}
+    assert report["total"]["wait_s"] == 442.0
+    idle_s = 1.0 if samples else 0.0
+    assert report["total"]["idle_band_s"] == idle_s
+    assert report["total"]["unsampled_s"] == 442.0 - idle_s
+    assert report["total"]["outside_phases_s"] == 0.0
+    assert counters["source_exposed_wait"]["total"]["by_kind"] == {
+        "source-prefetch": {"count": 1, "wait_s": 1.0}}
 
 
 def _plane(record):

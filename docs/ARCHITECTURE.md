@@ -8722,18 +8722,20 @@ said nothing about its own reads between the head and the records.
     measured load rate is `unmeasured`, with no bound. `bound` in the block
     records every take's rates, regime, `bound_s` and
     `excess_s = max(0, wait_s − bound_s)`, plus the row totals. A nonzero `excess_s` is the finding.
-  - **Stage A** (PQ #1875, part of #1663) scopes an observer on the existing
-    `StreamingContext` through `StreamedCausalLM`, from runner construction's
-    completion through capture, closing it before teardown. Only a pending
-    delivery's consumer `Future.result()` interval enters the shared ledger;
-    ready ownership adds none. Retry ownership and errors stay authoritative.
-    `source_exposed_wait` has `coverage: source-prefetch-only` and uses the
-    same report with a cutoff immediately before projection prewarm; absent
-    baseline samples stay unsampled and absent load rates stay unmeasured.
-    It excludes construction/head loads, boundary/checkpoint and other waits.
-    Whole-row `exposed_wait: {instrumented: false, reason, ...}` therefore
-    remains false, never promoted from a component or CPU fixture. Full
-    Stage A/GPU/profile coverage and PACT after #1654 remain in #1663.
+  - **Stage A** (PQ #1663) reports whole-row `exposed_wait` for a chain
+    resume that uses neither a forward-recovery capsule nor a split.
+    The ledger records startup reads, pending source delivery, checkpoint reads
+    and writes, boundary reads and writes, spool reservations, and publication.
+    The source loader measures reads on the host. Device transfer and rotary
+    initialization occur outside those intervals. The spool records a capacity
+    wait as `boundary-reservation` and records the subsequent restore as
+    `boundary-read`. Read-ahead, retention, and prefetch use the same spool
+    path. The prefetch tensor read has its own `boundary-read` interval.
+    The idle baseline ends before the CUDA allocator setup or projection
+    prewarm, whichever comes first. Without baseline samples, all wait
+    time is unsampled.
+    `source_exposed_wait` reports the pending source deliveries separately.
+    Other Stage A rows still report `exposed_wait.instrumented: false`.
   Gate: `tests/test_exposed_wait_1292.py`. The sink costs about 0.7 us per
   call, and a 96 x 8 file `ReadStream` fixture measured the same take time
   before and after (median 0.239 s vs 0.231 s; `cProfile` `take` 0.348 s vs
