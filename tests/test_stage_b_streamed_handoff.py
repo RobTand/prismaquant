@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -411,24 +412,28 @@ def test_leaving_without_a_finish_cancels_the_writer(tmp_path):
 
 
 _KILLED_CHILD = r"""
-import json, sys, signal
+import json, signal, sys
 from pathlib import Path
-root = Path(sys.argv[1])
-sys.path[:0] = [sys.argv[2], sys.argv[2] + "/tests", sys.argv[2] + "/tools"]
+sys.path[:0] = [sys.argv[2]]
 import torch
-from test_stage_b_streamed_handoff import (
-    N_BATCHES, N_PROBES, _emitter, _keys, _plane, _producer)
-record, adjoint_slice = _producer(root)
+from prismaquant.joint_quantum_handoff import HandoffEmitter, handoff_root
+spec = json.loads(Path(sys.argv[1]).read_text())
+n_probes, n_batches = spec["n_probes"], spec["n_batches"]
+record = spec["record"]
+keys = [(p, b) for p in range(n_probes) for b in range(n_batches)]
 plane = {}
-emitter = _emitter(root, record, adjoint_slice)
-with emitter.stream(grad_plane=plane, n_probes=N_PROBES, n_batches=N_BATCHES,
+emitter = HandoffEmitter(
+    record=record, adjoint_slice=spec["adjoint_slice"],
+    boundary_storage=spec["boundary_storage"], capture_batch=1)
+with emitter.stream(grad_plane=plane, n_probes=n_probes, n_batches=n_batches,
                     kda_capture_kernel=None) as stream:
-    for key in _keys()[:N_BATCHES + 1]:
-        plane[key] = _plane()[key]
+    for key in keys[:n_batches + 1]:
+        plane[key] = torch.full((2, 4), 10.0 * key[0] + key[1])
         stream.mark_final([key])
-    from prismaquant.joint_quantum_handoff import handoff_root
     with stream._cond:
-        assert stream._cond.wait_for(lambda: stream.telemetry['entries_before_finish'] == N_BATCHES + 1, timeout=60)
+        assert stream._cond.wait_for(
+            lambda: stream.telemetry["entries_before_finish"] == n_batches + 1,
+            timeout=60)
     print("MARKED " + str(handoff_root(record["output_space"]["root"])), flush=True)
     signal.pause()
 """
@@ -441,11 +446,20 @@ def test_a_killed_producer_leaves_no_handoff_a_consumer_can_bind(tmp_path):
     sha256, which the producer reports after the record group is written,
     so a producer killed before that leaves nothing to bind.
     """
+    record, adjoint_slice = _producer(tmp_path)
+    spec_path = tmp_path / "killed-child-spec.json"
+    spec_path.write_text(json.dumps({
+        "record": record,
+        "adjoint_slice": adjoint_slice,
+        "boundary_storage": _storage(tmp_path),
+        "n_probes": N_PROBES,
+        "n_batches": N_BATCHES,
+    }))
     child = subprocess.Popen(
-        [sys.executable, "-s", "-B", "-c", _KILLED_CHILD, str(tmp_path), str(ROOT)],
+        [sys.executable, "-s", "-B", "-c", _KILLED_CHILD, str(spec_path), str(ROOT)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         env={**os.environ, "PYTHONPATH": os.pathsep.join(
-            [str(ROOT), str(ROOT / "tests"), os.environ.get("PYTHONPATH", "")])})
+            [str(ROOT), os.environ.get("PYTHONPATH", "")])})
     try:
         line = child.stdout.readline().split()
         assert line and line[0] == "MARKED", child.stderr.read()
@@ -641,8 +655,58 @@ def _band_serial():
     return band
 
 
+def _tree_snapshot(root):
+    return {
+        str(path.relative_to(root)): (
+            hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        )
+        for path in sorted(root.rglob("*"))
+    }
+
+
+@pytest.fixture(scope="module")
+def _campaign_storage(tmp_path_factory):
+    return tmp_path_factory.mktemp("streamed-handoff-campaign"), {}
+
+
+@pytest.fixture
+def campaign_base(_campaign_storage, _offline_tier_policy, monkeypatch):
+    """Share one read-only Stage A + single-run campaign across quantum tests."""
+    storage, cache = _campaign_storage
+    band = _band_serial()
+    if "base" not in cache:
+        root = storage / "base"
+        root.mkdir()
+        try:
+            with monkeypatch.context() as mp:
+                mp.setenv("PRISMAQUANT_DEV_MODE", "0")
+                single, receipt, output_root = band._campaign(root, mp)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        cache["base"] = (root, single, receipt, output_root, _tree_snapshot(root))
+    root, single, receipt, output_root, snapshot = cache["base"]
+    monkeypatch.setattr(
+        band.aura_provenance, "producer_package_sha256", band._implementation_sha256
+    )
+    monkeypatch.setattr(
+        band.aura_provenance, "checkpoint_git_commit", lambda: "1" * 40
+    )
+    try:
+        yield single, json.loads(json.dumps(receipt)), output_root
+    finally:
+        layer_quanta = output_root / "layer-quanta"
+        for child in layer_quanta.glob("layer-*"):
+            if child.is_dir():
+                shutil.rmtree(child)
+        assert _tree_snapshot(root) == snapshot, (
+            "quantum test mutated the shared campaign base"
+        )
+
+
 @pytest.mark.parametrize("plane", ["dict", "scratch"])
-def test_the_handoff_is_written_while_the_final_passes_run(tmp_path, monkeypatch, plane):
+def test_the_handoff_is_written_while_the_final_passes_run(
+        tmp_path, monkeypatch, campaign_base, plane):
     """Red before PQ #1251: every handoff write followed the last pass.
 
     Each final store here waits, bounded, for the writer to write the slots
@@ -658,7 +722,7 @@ def test_the_handoff_is_written_while_the_final_passes_run(tmp_path, monkeypatch
         scratch.mkdir()
         monkeypatch.setenv("PRISMAQUANT_STAGE_B_COTANGENT_ROOT", str(scratch))
         monkeypatch.setenv("PRISMAQUANT_STAGE_B_COTANGENT_MAX_BYTES", str(1 << 20))
-    single, receipt, output_root = band._campaign(tmp_path, monkeypatch)
+    single, receipt, output_root = campaign_base
 
     events = []
     written = threading.Condition()
@@ -751,13 +815,13 @@ def test_the_handoff_is_written_while_the_final_passes_run(tmp_path, monkeypatch
 
 
 def test_a_pass_failure_cancels_the_writer_and_publishes_no_record(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, campaign_base):
     """The quantum fails in a final pass after the writer wrote entries: its
     error propagates, the writer is joined, and no record exists."""
     from prismaquant.joint_adjoint_checkpoints import PlaneHostStaging
 
     band = _band_serial()
-    single, receipt, output_root = band._campaign(tmp_path, monkeypatch)
+    single, receipt, output_root = campaign_base
     real_store = PlaneHostStaging.store
 
     def store(self, keys, rows, gradient):
