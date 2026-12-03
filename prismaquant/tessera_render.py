@@ -1074,6 +1074,7 @@ def encode_tessera_unit(
     hessian_required: bool = True,
     verify: bool = False,
     recipe=None,
+    unit_id: str | None = None,
 ):
     """``(render, blob)`` for one rung -- **the** call into Tessera's byte path.
 
@@ -1082,6 +1083,8 @@ def encode_tessera_unit(
     would ship are one encode with one set of inputs (principle 8).  The render
     returned is ``read_unit_artifact(blob)`` -- the bytes, decoded -- not a
     second reconstruction that happens to agree.
+
+    Pass ``unit_id`` for a projected wire. The default ID is the format name.
 
     ``activation_kwargs`` is what ``tessera_hessian.encoder_kwargs`` returned
     for THIS unit **on this rung's scale plane**: the block-LDL of its
@@ -1117,11 +1120,13 @@ def encode_tessera_unit(
     weights-only *deliberately*; the caller must then stamp that on every row.
     """
     from tessera.unit_artifact import read_unit_artifact
+    from .activation_operators import weight_format
 
     kwargs = _tessera_unit_encode_kwargs(
         format_name, activation_kwargs=activation_kwargs,
         hessian_required=hessian_required, verify=verify, recipe=recipe)
-    unit = _tessera_export.encode_linear(weight, **kwargs)
+    unit = _tessera_export.encode_linear(
+        weight, name=weight_format(format_name) if unit_id is None else unit_id, **kwargs)
     render = read_unit_artifact(unit.blob, device=str(weight.device))
     return render.to(dtype=weight.dtype, device=weight.device), unit.blob
 
@@ -1186,9 +1191,7 @@ def _tessera_unit_encode_kwargs(format_name, *, activation_kwargs,
             "not one that is applied and unrecorded."
         )
 
-    from .activation_operators import weight_format
-
-    kwargs = dict(grid=_grid_for(family), q256=int(rung), name=weight_format(format_name),
+    kwargs = dict(grid=_grid_for(family), q256=int(rung),
                   verify=bool(verify),
                   **{key: getattr(wire, key) for key in RECIPE_ENCODE_KEYS})
     if activation_kwargs:
@@ -1224,14 +1227,14 @@ def require_tessera_batch_encoder():
 
 def encode_tessera_units(weights, format_name: str, *, activation_kwargs=None,
                          hessian_required: bool = True, verify: bool = False,
-                         recipe=None):
+                         recipe=None, unit_ids=None):
     """Encode compatible units at one rung with their own activation inputs.
 
-    Each wire retains the scalar adapter's artifact name and is decoded by the
-    same reader. All unit inputs pass the scalar guard before the producer runs;
-    Tessera owns the joined trellis and validation of shared encoder settings.
+    The producer applies unit IDs in weight order. Omit them to use the format
+    name for each wire. All inputs pass the scalar guard before Tessera runs.
     """
     from tessera.unit_artifact import read_unit_artifact
+    from .activation_operators import weight_format
 
     weights = list(weights)
     if not weights:
@@ -1251,9 +1254,10 @@ def encode_tessera_units(weights, format_name: str, *, activation_kwargs=None,
     shared = ("grid", "q256", "verify", *RECIPE_ENCODE_KEYS)
     common = {key: admitted[0][key] for key in shared}
     units = require_tessera_batch_encoder()(
-        weights, names=[entry["name"] for entry in admitted],
+        weights,
+        names=[weight_format(format_name)] * len(weights) if unit_ids is None else unit_ids,
         per_unit=[{key: value for key, value in entry.items()
-                   if key not in {*shared, "name"}}
+                   if key not in shared}
                   for entry in admitted], **common)
     if len(units) != len(weights):
         raise RuntimeError("Tessera batch returned the wrong number of units")

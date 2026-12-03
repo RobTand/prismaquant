@@ -19,6 +19,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
+from . import measured_prices_rs
 from .rank_placement import device_placement_bytes as device_placement_bytes
 from .lane_eligibility import ServingContext
 from .serve_dispatch_table import DispatchTableError
@@ -683,27 +684,34 @@ def bootstrap_sum(samples_per_row, *, draws: int, seed: int, offset_ms: float = 
     correlated terms as independent and shrink the interval. ``None`` keeps
     the exact draws, and therefore the exact numbers, of every earlier call.
     """
-    if draws < 1:
-        raise RuntimePriceError("bootstrap draws must be at least 1")
-    samples_per_row = [list(samples) for samples in samples_per_row]
-    if multiplicities is not None:
-        multiplicities = list(multiplicities)
-        if len(multiplicities) != len(samples_per_row) or any(
-                type(count) is not int or count < 1 for count in multiplicities):
-            raise RuntimePriceError("bootstrap multiplicities need one positive integer per row")
-    rng = random.Random(seed)
-    totals = []
-    for _ in range(draws):
-        if multiplicities is None:
-            totals.append(offset_ms + sum(statistics.median(rng.choices(samples, k=len(samples)))
-                                          for samples in samples_per_row))
-        else:
-            totals.append(offset_ms + sum(count * statistics.median(rng.choices(samples, k=len(samples)))
-                                          for samples, count in zip(samples_per_row, multiplicities)))
-    totals.sort()
+    # The Rust kernel reproduces the Python draw loop bit for bit on the inputs it
+    # accepts and declines the rest (measured_prices_rs); Python stays the oracle.
+    # Its configuration is checked first, before `samples_per_row` is read.
+    with measured_prices_rs.kernel() as kernel:
+        if draws < 1:
+            raise RuntimePriceError("bootstrap draws must be at least 1")
+        samples_per_row = [list(samples) for samples in samples_per_row]
+        if multiplicities is not None:
+            multiplicities = list(multiplicities)
+            if len(multiplicities) != len(samples_per_row) or any(
+                    type(count) is not int or count < 1 for count in multiplicities):
+                raise RuntimePriceError("bootstrap multiplicities need one positive integer per row")
+        picks = measured_prices_rs.bootstrap(kernel, samples_per_row, draws=draws, seed=seed,
+                                             offset_ms=offset_ms, multiplicities=multiplicities)
+    if picks is None:
+        rng = random.Random(seed)
+        totals = []
+        for _ in range(draws):
+            if multiplicities is None:
+                totals.append(offset_ms + sum(statistics.median(rng.choices(samples, k=len(samples)))
+                                              for samples in samples_per_row))
+            else:
+                totals.append(offset_ms + sum(count * statistics.median(rng.choices(samples, k=len(samples)))
+                                              for samples, count in zip(samples_per_row, multiplicities)))
+        totals.sort()
+        picks = (totals[int(0.025 * draws)], totals[draws // 2], totals[min(draws - 1, int(0.975 * draws))])
     return {"draws": draws, "seed": seed, "confidence": BOOTSTRAP_CONFIDENCE,
-            "p2.5": totals[int(0.025 * draws)], "p50": totals[draws // 2],
-            "p97.5": totals[min(draws - 1, int(0.975 * draws))],
+            "p2.5": picks[0], "p50": picks[1], "p97.5": picks[2],
             "offset_ms": float(offset_ms),
             "samples_per_row": [len(samples) for samples in samples_per_row],
             **({"multiplicities": multiplicities} if multiplicities is not None else {})}

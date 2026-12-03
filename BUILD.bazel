@@ -1070,6 +1070,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "rust/crates/pq-measured-prices-rs/differential",
+    srcs = [
+        "rust/crates/pq-measured-prices-rs/differential.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/measured_prices_rs",
+    ],
+)
+
+pq_py_library(
     name = "experiments/pq1246_host_staging_measure",
     srcs = [
         "experiments/pq1246_host_staging_measure.py",
@@ -2847,6 +2859,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "rust/crates/pq-measured-prices-rs/bench",
+    srcs = [
+        "rust/crates/pq-measured-prices-rs/bench.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+    ],
+)
+
+pq_py_library(
     name = "docs/measurements/pq1317-gpu-tests/harness/container_entry",
     srcs = [
         "docs/measurements/pq1317-gpu-tests/harness/container_entry.py",
@@ -4273,6 +4296,7 @@ pq_py_library(
         ":prismaquant/layer_config",
         ":prismaquant/mapped_weights",
         ":prismaquant/matmul_arithmetic",
+        ":prismaquant/measured_prices_rs",
         ":prismaquant/memory_management",
         ":prismaquant/model_profiles/vllm_registry",
         ":prismaquant/model_runtime",
@@ -13206,6 +13230,17 @@ pq_py_library(
     ],
     deps = [
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/measured_prices_rs",
+    srcs = [
+        "prismaquant/measured_prices_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
     ],
 )
 
