@@ -3,7 +3,7 @@
 Date: 2026-12-03. Issue: PQ #5662. Source: `rust/crates/pq-frontier-trace-rs`, `prismaquant/frontier_trace_rs.py`.
 Measured source: commit `a6a7afc5e7e5d3e75101d4dada54e6c313c54bc9` (a clean `git clone` of it) against base `b63c2554fd5cb67259b37e829bdfacceb51610f3`.
 Release binary SHA-256: `392751f66997a2c633ed6a163eb2a3a247b5ea8f218f4e2917cb787983d2e178`. Python 3.12.12, Rust 1.99.1.
-Every number below came from a Flux job on dl380g10 (never on the host directly). Commits after the measured one change only documents.
+Every number below came from a Flux job on dl380g10 (never on the host directly). Commits after the measured one change only documents and generated Bazel inputs.
 An earlier version of this crate also carried a `bootstrap` op. It was removed: `measured_runtime_prices.bootstrap_sum`, the hot spot of
 `prefill_frontier.point_dispersion`, belongs to `pq-measured-prices-rs` (#5646, PR #5671). Its numbers are not part of this document.
 An earlier revision of this document (commit `b7f0030`) measured a bridge that hashed the binary once per process. The bridge now reads and hashes it on every call,

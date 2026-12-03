@@ -8811,6 +8811,7 @@
     "//tests:test_ci_tessera_install_lib",
     "//tests:test_doc_claims_driver_truth_lib",
     "//tests:test_docs_staleness_lib",
+    "//tests:test_frontier_trace_rs_lib",
     "//tests:test_graph_impact_pq_history_lib",
     "//tests:test_guarded_read_digest_retention_2637_lib",
     "//tests:test_import_cycle_wave1_3215_lib",
