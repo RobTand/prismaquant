@@ -116,6 +116,48 @@ def test_configuration_fails_closed_before_the_input(tmp_path, monkeypatch):
                 _fold([[(1 << 64, 0.5, "a")]])
 
 
+def _interrupt_close(monkeypatch, interrupt):
+    """Record ``os.open``/``os.close``; a close ``interrupt`` selects closes, then raises KeyboardInterrupt."""
+    opened, closed, real_open, real_close = [], [], os.open, os.close
+
+    def record_open(path, *args, **kwargs):
+        opened.append((real_open(path, *args, **kwargs), os.fspath(path)))
+        return opened[-1][0]
+
+    def interrupt_close(fd):
+        closed.append(fd)
+        real_close(fd)
+        if interrupt(fd, opened):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "open", record_open)
+    monkeypatch.setattr(os, "close", interrupt_close)
+    return opened, closed
+
+
+def _each_released_once(opened, closed):
+    for fd, _ in opened:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    assert sorted(closed) == sorted(fd for fd, _ in opened)
+
+
+def test_an_interrupted_directory_close_leaks_no_descriptor(tmp_path, monkeypatch):
+    _stub(tmp_path, monkeypatch, _reply(ROW, rows=1, sizes=[2, 1]))
+    opened, closed = _interrupt_close(monkeypatch, lambda fd, opened: opened[-1][1] == "stub" and fd == opened[-2][0])
+    with pytest.raises(KeyboardInterrupt):
+        _fold()
+    _each_released_once(opened, closed)
+
+
+def test_an_interrupted_parent_close_leaks_no_descriptor(tmp_path, monkeypatch):
+    from prismaquant.io_buffers import open_nofollow_directory
+    opened, closed = _interrupt_close(monkeypatch, lambda fd, opened: fd == opened[0][0])
+    with pytest.raises(KeyboardInterrupt):
+        open_nofollow_directory(str(tmp_path.resolve()))
+    _each_released_once(opened, closed)
+
+
 def _outcome(menus, pareto=True):
     try:
         return repr(ac._legacy_fused_frontier(menus, pareto, "group"))
