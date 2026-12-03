@@ -351,12 +351,30 @@ def test_native_reader_grid_intersects_each_producer_verdict(t4_input):
 
 
 def test_native_explicit_rule_takes_precedence(t4_input, formats):
+    from tessera import rung_allowability as producer
+    from prismaquant.lane_eligibility import LaneEligibilityError
+
     root, table, entry = t4_input
     # The live v75 T4 entry publishes a window allowable_rungs rule, which must
     # not bypass native-TCQ recipe scoping on a body="tcq" v3 table.
     live_owner = _load_t4(root, table, formats[T4])
     assert live_owner.allows(896, scope=_dense_tcq_scope(table))
     assert live_owner.refusal(896, scope={**_dense_tcq_scope(table), "recipe": None}) == "unmeasured_recipe_scope"
+    # Every malformed window rule is still refused before deciding TCQ fallback.
+    for bad in ({"step_q256": 0}, {"code_arity": 1}, {"run_tables": [[99]]}, {"wire": {}}):
+        malformed = copy.deepcopy(formats[T4])
+        malformed["allowable_rungs"].update(bad)
+        with pytest.raises(LaneEligibilityError):
+            _load_t4(root, table, malformed)
+    # Mixing a WINDOW class into a native-TCQ table must refuse even with v75 window rules.
+    mixed = copy.deepcopy(table)
+    window = json.loads((T4_FIXTURE.parent / "v3-whole.json").read_text())
+    geom = copy.deepcopy(window["rungs"][0]["measurements"][0]["geometry"])
+    geom["decode_width"].update(run_widths=[7], arity=2, value_bits=4)
+    mixed["rungs"][0]["measurements"][0]["geometry"] = geom
+    mixed["geometry_classes"] = producer.measured_geometry_classes(mixed)
+    with pytest.raises(reader.RungAllowabilityError, match="measured native TCQ geometry"):
+        _load_t4(root, mixed, formats[T4])
     rule = {**formats[FAMILY]["allowable_rungs"], "code_arity": 2, "range_q256": [768, 896],
             "wire": _dense_tcq_scope(table)["recipe"], "run_tables": [[6]], "excluded_run_tables": [], "excluded_q256": []}
     owner = _load_t4(root, table, dict(entry, allowable_rungs=rule))

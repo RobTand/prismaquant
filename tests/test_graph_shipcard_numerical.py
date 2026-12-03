@@ -114,7 +114,7 @@ def test_shared_rule_rederives_numerical_and_replay_refusals(tmp_path, numerical
     elif damage == "missing_replay":
         arm["graph"]["processes"][0]["owner_evidence"]["runner@deadbeef"]["replays"] = []
     elif damage == "missing_class_replay":
-        arm["graph"]["processes"] = arm["graph"]["processes"][:1]
+        arm["graph"]["processes"][0]["owner_evidence"]["runner@deadbeef"]["replays"].pop()
     receipt["verdict"] = "equal"
     _replace_case_receipt(tmp_path, record, receipt)
     problems = verify(card, model_dir=model, required=["native_export.graph"])

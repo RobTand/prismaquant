@@ -1285,6 +1285,35 @@ def require_pin_native_extensions_match_contract(
                         f"  {prefix!r}.{key}: contract "
                         f"{published[prefix].get(key)!r}, pin "
                         f"{pinned[prefix].get(key)!r}")
+    pub_overrides: dict[str, dict[str, str]] = {}
+    for ov in contract.stock_activation_overrides:
+        lib = ov.get("library") if isinstance(ov, Mapping) else None
+        if isinstance(lib, Mapping) and isinstance(lib.get("module_name_prefix"), str):
+            pub_overrides[lib["module_name_prefix"]] = {
+                "module_name_prefix": lib["module_name_prefix"],
+                "filename_glob": lib.get("filename_glob"),
+                "match": lib.get("match"),
+            }
+    pin_overrides = {
+        row["module_name_prefix"]: row
+        for row in pin.stock_activation_override_library_rows()
+    }
+    for prefix in sorted(set(pub_overrides) | set(pin_overrides)):
+        if prefix not in pin_overrides:
+            lines.append(
+                f"  stock_activation_overrides[{prefix!r}]: the contract publishes it "
+                "and the pin omits it -- a serve loading it would fingerprint as stock")
+        elif prefix not in pub_overrides:
+            lines.append(
+                f"  stock_activation_overrides[{prefix!r}]: the pin declares it and "
+                "the contract publishes no such override library")
+        elif pub_overrides[prefix] != pin_overrides[prefix]:
+            for key in sorted(set(pub_overrides[prefix]) | set(pin_overrides[prefix])):
+                if pub_overrides[prefix].get(key) != pin_overrides[prefix].get(key):
+                    lines.append(
+                        f"  stock_activation_overrides[{prefix!r}].{key}: contract "
+                        f"{pub_overrides[prefix].get(key)!r}, pin "
+                        f"{pin_overrides[prefix].get(key)!r}")
     if lines:
         raise TesseraServingRuntimePinError(
             "The Tessera serving pin's serving_native_extensions is not the "

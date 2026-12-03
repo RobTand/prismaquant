@@ -27,16 +27,19 @@ def graph_fixture(model, *, owner=None, tensor_parallel_size=2, model_sha=None):
                 "ir_op_priority": {}}
     choices = owner.CHOICES_PER_PASS if owner is not None else 48
     dispatch_attempt = "a" * 32
-    descriptor = {
-        "mode": "FULL",
-        "tokens": 1,
-        "num_reqs": 1,
-        "max_seq_len": scope["max_model_len"],
-        "uniform_token_count": 1,
-        "max_query_len": 1,
-        "num_active_loras": 0,
-        "num_ubatches": 1,
-    }
+    descriptors = [
+        {
+            "mode": "FULL",
+            "tokens": tokens,
+            "num_reqs": 1,
+            "max_seq_len": scope["max_model_len"],
+            "uniform_token_count": tokens,
+            "max_query_len": tokens,
+            "num_active_loras": 0,
+            "num_ubatches": 1,
+        }
+        for tokens in (1, 2)
+    ]
     graph = {
         "name": "fixture-graph", "pb_action": "fixture-equality-action",
         "execution": "graph", "enforce_eager": False,
@@ -58,8 +61,8 @@ def graph_fixture(model, *, owner=None, tensor_parallel_size=2, model_sha=None):
                         "runner@deadbeef": {
                             "capture_complete": True,
                             "capture_error": None,
-                            "captured": [dict(descriptor)],
-                            "replays": [{**descriptor, "count": 1}],
+                            "captured": [dict(d) for d in descriptors],
+                            "replays": [{**d, "count": 1} for d in descriptors],
                             "replay_failures": [],
                         },
                     },

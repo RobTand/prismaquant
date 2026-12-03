@@ -575,3 +575,27 @@ def test_the_other_lanes_are_still_matched_by_substring():
     for mapped in ("/repo/prismaquant/kernels/nvfp4_fused.so",
                    "/usr/lib/python3/site-packages/flashinfer/_kernels.so"):
         assert module.matches_tracked_extension(mapped) is True
+
+
+def test_stock_activation_override_libraries_are_transcribed_and_fingerprinted():
+    """Stock-activation-override libraries published in v74+ must move the fingerprint."""
+    module = _serve_fingerprint()
+    pin = load_tessera_serving_runtime_pin()
+    published = [
+        {k: ov["library"][k] for k in ("module_name_prefix", "filename_glob", "match")}
+        for ov in _packaged_contract().get("stock_activation_overrides", ())
+        if isinstance(ov.get("library"), dict)
+    ]
+    assert pin.stock_activation_override_library_rows() == published
+    assert list(module.TESSERA_STOCK_ACTIVATION_OVERRIDE_LIBRARIES) == published
+    assert published, "v75 publishes tessera_multi_term_nvfp4 under stock_activation_overrides"
+    for name in ("tessera_multi_term_nvfp4.so", "tessera_multi_term_nvfp4_sm120.so"):
+        assert module.matches_tracked_extension(f"/tmp/cache/{name}") is True
+    # Omitting an override library from the pin must refuse against the contract.
+    contract = trc._parse(
+        _packaged_contract(), commit="test", sha="test", path=str(trc.contract_path()))
+    stripped = json.loads(tessera_serving_runtime_pin_path().read_text(encoding="utf-8"))
+    stripped["serving_stock_activation_override_libraries"] = []
+    with pytest.raises(TesseraServingRuntimePinError, match="tessera_multi_term_nvfp4"):
+        trc.require_pin_native_extensions_match_contract(
+            contract, pin=parse_tessera_serving_runtime_pin(stripped, where="stripped"))

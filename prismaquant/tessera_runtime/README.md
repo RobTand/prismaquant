@@ -48,7 +48,7 @@ Changes from contract v69 (`e89757b9`) through v75 (`ea05d50e`):
 - v70 (Tessera #1699): IMG-N routed E4M3 decode/batch cells scope `executes` to `native_routed_window_classes_e4m3mma` at `R896`, `R928`, `R1024`, and `R1088`.
 - v71 (Tessera #1805): `TESSERA_E2M1_K2` publishes `allowable_rungs` (`[128, 1024]`, step 1, rates 1..8 and adjacent pairs on span-1 LUT16 L14); its four route-only cells cover `R896` on `run_tables: [[7]]`.
 - v72–v75: publishes `activation_operators` (4 quantizers), `supported_quant_methods` (`["tessera", "tessera_activation_v1"]`), `stock_activation_overrides` (SM121 IMG-N `compressed-tensors` NVFP4 T2), `fused_module.fields.activation_contract = "shared"`, and `tessera.activation-quantizer.v3` `row_terms_v1` vectors for `sm_121` and bare-metal ROCm `gfx1151`/`gfx1201`.
-- Native extension rows (`serving_native_extensions`) and cell count (18, all `route_only` grade) are unchanged. Export and serving gates remain independent.
+- Native extension rows (`serving_native_extensions`, 5 rows) and cell count (18, all `route_only` grade) are unchanged; `serving_stock_activation_override_libraries` carries `tessera_multi_term_nvfp4*.so` from `stock_activation_overrides[].library` into `tools/serve_fingerprint.py`. Export and serving gates remain independent.
 
 ## Previous v69 pin
 

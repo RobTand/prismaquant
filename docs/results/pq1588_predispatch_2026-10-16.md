@@ -102,18 +102,9 @@ The new routed E2M1 admission covers R896, outside these requested rows.
 
 ## Contract v75 refresh, 2026-12-03
 
-The packet records the v75 API values from Flux prepare job `f672rrZewdR`.
-The source is `/mnt/shared/flux-jobs/pq-5602-v75-pin-prep2-20261203T075419Z/packet_values.json`.
-The pin is `ea05d50e11a26230fc9134a9938462d3a9005857`.
-The contract SHA-256 is `649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67`.
-The exporter and grammar carry the `reader-pin-ea05d50e` byte state (`export.py` `17806f10...`, `grammar.py` `9f7b3d5b...`).
-All 14 requested rows retain their cell state, unpriced flags, and hour estimates.
-
-## Contract v75 refresh, 2026-12-03
-
 The packet records the v75 API values from Flux job `f672rrZewdR`.
 The source is `/mnt/shared/flux-jobs/pq-5602-v75-pin-prep2-20261203T075419Z/packet_values.json`.
 The pin is `ea05d50e11a26230fc9134a9938462d3a9005857`.
 The contract SHA-256 is `649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67`.
-The exporter and grammar record the `reader-pin-ea05d50e` byte state (`export.py` `17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318`, `grammar.py` `9f7b3d5be84802ce3f5ae3288b02a0e03ea230d40fa47946b136bf1b31e95606`).
+The exporter, wire recipes, and grammar record the `reader-pin-ea05d50e` byte state (`export.py` `17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318`, `wire_recipes.py` `7bfca65daec216c1a283151c87474eaf0edf9258ebe6b59f4a065c6a902dc6ba`, `grammar.py` `9f7b3d5be84802ce3f5ae3288b02a0e03ea230d40fa47946b136bf1b31e95606`).
 All 14 requested rows retain their cell state, unpriced flags, and hour estimates.

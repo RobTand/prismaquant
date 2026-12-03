@@ -409,6 +409,55 @@ TESSERA_NATIVE_EXTENSIONS = (
 )
 
 
+def _load_tessera_override_libraries_from_pin(
+    path: str | os.PathLike,
+) -> tuple[dict[str, str], ...]:
+    """The pin's ``serving_stock_activation_override_libraries`` rows, or a refusal."""
+    where = str(path)
+    payload = _read_tessera_serving_pin_payload(path)
+    if "serving_stock_activation_override_libraries" not in payload:
+        return ()
+    rows = payload["serving_stock_activation_override_libraries"]
+    if not isinstance(rows, list):
+        raise ValueError(
+            f"Tessera serving pin {where}: serving_stock_activation_override_libraries must be a list"
+        )
+    parsed: list[dict[str, str]] = []
+    for index, row in enumerate(rows):
+        at = f"{where}.serving_stock_activation_override_libraries[{index}]"
+        if not isinstance(row, dict) or set(row) != {"module_name_prefix", "filename_glob", "match"}:
+            observed = sorted(row) if isinstance(row, dict) else []
+            raise ValueError(
+                f"{at}: expected exactly ['filename_glob', 'match', 'module_name_prefix'], got {observed}"
+            )
+        prefix, glob, rule = row["module_name_prefix"], row["filename_glob"], row["match"]
+        if not isinstance(prefix, str) or not prefix:
+            raise ValueError(f"{at}.module_name_prefix must be a non-empty string")
+        if not isinstance(glob, str) or not glob:
+            raise ValueError(f"{at}.filename_glob must be a non-empty string")
+        if (not fnmatch.fnmatch(f"{prefix}.so", glob)
+                or not fnmatch.fnmatch(f"{prefix}0123456789abcdef.so", glob)):
+            raise ValueError(
+                f"{at}.filename_glob {glob!r} must match both {prefix}.so and {prefix}<suffix>.so"
+            )
+        if not isinstance(rule, str) or not rule:
+            raise ValueError(f"{at}.match must be a non-empty rule name")
+        parsed.append({
+            "module_name_prefix": prefix,
+            "filename_glob": glob,
+            "match": rule,
+        })
+    return tuple(parsed)
+
+
+TESSERA_STOCK_ACTIVATION_OVERRIDE_LIBRARIES = (
+    _load_tessera_override_libraries_from_pin(
+        Path(__file__).resolve().parents[1]
+        / TESSERA_SERVING_RUNTIME_PIN_RELATIVE
+    )
+)
+
+
 def _load_tessera_residency_env_from_pin(
     path: str | os.PathLike,
 ) -> str:
@@ -525,7 +574,7 @@ if not TESSERA_NATIVE_EXTENSIONS:
     raise ValueError(
         "TESSERA_NATIVE_EXTENSIONS is empty: a serve that maps the pinned "
         "runtime's decoder would fingerprint identically to a stock serve")
-for _entry in TESSERA_NATIVE_EXTENSIONS:
+for _entry in (*TESSERA_NATIVE_EXTENSIONS, *TESSERA_STOCK_ACTIVATION_OVERRIDE_LIBRARIES):
     extension_predicate(_entry)
 del _entry
 
@@ -541,7 +590,8 @@ def matches_tracked_extension(path: str) -> bool:
     if SUBSTRING_EXTENSION_PATTERN.search(path):
         return True
     return any(extension_predicate(entry)(path, entry)
-               for entry in TESSERA_NATIVE_EXTENSIONS)
+               for entry in (*TESSERA_NATIVE_EXTENSIONS,
+                             *TESSERA_STOCK_ACTIVATION_OVERRIDE_LIBRARIES))
 
 
 def native_extension_status(

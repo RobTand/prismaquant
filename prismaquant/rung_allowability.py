@@ -725,44 +725,61 @@ def _selected_table(root, index, family, expected_kernel_build, producer):
     return version, path, table
 
 
-def _is_native_tcq_table(table: Mapping) -> bool:
+def _classify_v3_table(table: Mapping) -> str:
+    """Classify a v3 table's geometry classes: none, empty, window, native_tcq, or mixed."""
     if table.get("schema") != V3_SCHEMA:
-        return False
+        return "none"
     classes = [row["identity"] for row in table.get("geometry_classes", ())]
-    return bool(classes) and all(
+    if not classes:
+        return "empty"
+    has_tcq = [
         cell.get("decoder_kind") == "native_tcq"
-        and isinstance(cell.get("recipe"), Mapping)
-        and cell["recipe"].get("body") == "tcq"
+        or (isinstance(cell.get("recipe"), Mapping) and cell["recipe"].get("body") == "tcq")
         for cell in classes
-    )
+    ]
+    if all(has_tcq):
+        if all(cell.get("decoder_kind") == "native_tcq"
+               and isinstance(cell.get("recipe"), Mapping)
+               and cell["recipe"].get("body") == "tcq"
+               for cell in classes):
+            return "native_tcq"
+        return "mixed"
+    if any(has_tcq):
+        return "mixed"
+    return "window"
 
 
 def _reader_rule(entry: Mapping, table: dict) -> Mapping | range:
     family = entry["family"]
     scope = table["scope"]
-    has_rule = "allowable_rungs" in entry
-    raw_rule = entry.get("allowable_rungs")
-    # Contract v71+ publishes window_rate_set allowable_rungs on TESSERA_E2M1_K2
-    # for the served window wire; a native_tcq v3 table measures body="tcq" and
-    # uses the published reader rate grid unless an explicit tcq rule governs it.
-    non_tcq_rule_for_native_tcq = (
-        has_rule
-        and isinstance(raw_rule, Mapping)
-        and isinstance(raw_rule.get("wire"), Mapping)
-        and raw_rule["wire"].get("body") != "tcq"
-        and _is_native_tcq_table(table)
-    )
-    if has_rule and not non_tcq_rule_for_native_tcq:
+    table_kind = _classify_v3_table(table)
+    if table_kind == "mixed":
+        raise RungAllowabilityError(
+            f"{family}: measured native TCQ geometry cannot be mixed with non-TCQ classes"
+        )
+    use_native_tcq_grid = False
+    if "allowable_rungs" in entry:
+        # Validate every supplied allowable_rungs rule unconditionally before
+        # deciding whether it governs a native-TCQ table.
         rule = _allowable_rung_tables(entry, f"formats[{family}]")
         if not rule:
             raise RungAllowabilityError(f"{family}: existing v11 allowable_rungs rule required")
-        step = entry["allowable_rungs"]["step_q256"]
-        rungs = MappingProxyType(rule)
+        # Contract v71+ publishes window_rate_set allowable_rungs on TESSERA_E2M1_K2
+        # for the served window wire; a native_tcq v3 table measures body="tcq" and
+        # uses the published reader rate grid unless an explicit tcq rule governs it.
+        if table_kind == "native_tcq" and entry["allowable_rungs"]["wire"]["body"] != "tcq":
+            use_native_tcq_grid = True
+        else:
+            step = entry["allowable_rungs"]["step_q256"]
+            rungs = MappingProxyType(rule)
     else:
+        use_native_tcq_grid = True
+
+    if use_native_tcq_grid:
         if (family != "TESSERA_E2M1_K2" or entry.get("kind") != "tessera_wire"
                 or entry.get("grid") != "E2M1x2" or table["schema"] != V3_SCHEMA):
             raise RungAllowabilityError(f"{family}: v11 allowable_rungs or a v3 native TCQ table required")
-        if not _is_native_tcq_table(table):
+        if table_kind != "native_tcq":
             raise RungAllowabilityError(f"{family}: measured native TCQ geometry required for every class")
         bounds, step = entry.get("reader_rate_range_q256"), entry.get("reader_rate_step_q256")
         if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2

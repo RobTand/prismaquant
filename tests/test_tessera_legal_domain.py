@@ -782,6 +782,18 @@ def test_the_importable_tessera_is_a_pin_and_not_the_working_checkout():
     assert (state["export_sha256"]
             != domain.TESSERA_SOURCE_STATES
             ["unpinned-working-checkout-a9eb572e"]["export.py"])
+    assert state["wire_recipes_sha256"] == domain.TESSERA_SOURCE_STATES[state["state"]].get("wire_recipes.py")
+
+
+def test_wire_recipes_change_unrecognises_source_state(monkeypatch):
+    real_digest = domain._file_digest
+    monkeypatch.setattr(
+        domain,
+        "_file_digest",
+        lambda path: ("0" * 64 if str(path).endswith("wire_recipes.py") else real_digest(path)),
+    )
+    state = domain.tessera_source_state()
+    assert state["state"] is None and not state["is_a_pin"]
 
 
 def test_the_rate_grammar_is_the_same_bytes_at_every_state():

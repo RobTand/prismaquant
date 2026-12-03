@@ -2632,7 +2632,7 @@ BF16 covers dense R769-R1279 and routed R1024 on IMG-N `5be13705` at TP1 only.
 The five measured BF16 dense rungs are 832, 880, 960, 1024, and 1088.
 E4M3 keeps its TP2 ceiling. IMG-G routed R768 uses the v66 class-launch receipt.
 PQ2471 grants narrow to BF16 TP1 and E4M3 TP2. They add no new rung or image.
-Contract v72–v75 also publish `activation_operators` (four `T=1`/`T=2` operators), `supported_quant_methods` (`["tessera", "tessera_activation_v1"]`), `stock_activation_overrides` (SM121 IMG-N `compressed-tensors` NVFP4 T2), `fused_module.fields.activation_contract = "shared"`, and `tessera.activation-quantizer.v3` `row_terms_v1` attestations for `sm_121` and bare-metal ROCm `gfx1151`/`gfx1201`.
+Contract v72–v75 also publish `activation_operators` (four `T=1`/`T=2` operators), `supported_quant_methods` (`["tessera", "tessera_activation_v1"]`), `stock_activation_overrides` (SM121 IMG-N `compressed-tensors` NVFP4 T2, whose `tessera_multi_term_nvfp4*.so` library matcher is transcribed into `serving_stock_activation_override_libraries` and tracked by `tools/serve_fingerprint.py`), `fused_module.fields.activation_contract = "shared"`, and `tessera.activation-quantizer.v3` `row_terms_v1` attestations for `sm_121` and bare-metal ROCm `gfx1151`/`gfx1201`.
 All 18 v75 cells have evidence grade `route_only`; none has an arithmetic receipt.
 Admission records show each parsed cell grade. The evidence policy stays unchanged.
 Tessera #1718 makes refusal text name `evidence.grade`. It states that route-only evidence does not attest arithmetic.

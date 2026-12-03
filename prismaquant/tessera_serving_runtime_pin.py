@@ -454,6 +454,12 @@ _MEMBERS_BY_SCHEMA = {
     TESSERA_SERVING_RUNTIME_PIN_SCHEMA: _REQUIRED_MEMBERS,
     TESSERA_SERVING_RUNTIME_PIN_SCHEMA_V3: _REQUIRED_MEMBERS_V3,
 }
+_OPTIONAL_MEMBERS = frozenset({"serving_stock_activation_override_libraries"})
+_OVERRIDE_LIBRARY_MEMBERS = frozenset({
+    "module_name_prefix",
+    "filename_glob",
+    "match",
+})
 _FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _VERSION_RE = re.compile(r"[0-9]+(?:[.][0-9]+)*(?:[A-Za-z0-9.+-]*)?")
@@ -557,6 +563,22 @@ class TesseraServingNativeExtension:
 
 
 @dataclass(frozen=True)
+class TesseraServingOverrideLibrary:
+    """One stock activation override library matcher transcribed from the contract."""
+
+    module_name_prefix: str
+    filename_glob: str
+    match: str
+
+    def as_contract_row(self) -> dict[str, str]:
+        return {
+            "module_name_prefix": self.module_name_prefix,
+            "filename_glob": self.filename_glob,
+            "match": self.match,
+        }
+
+
+@dataclass(frozen=True)
 class TesseraServingRuntimePin:
     schema: str
     repository: str
@@ -601,6 +623,12 @@ class TesseraServingRuntimePin:
     #: The serving code digest a v3 pin names; ``None`` under v2, which is
     #: what makes every code check a skip.
     serving_source_sha256: str | None = None
+    #: Loadable libraries published under ``stock_activation_overrides[].library``
+    #: (no ``when_unavailable`` block, tracked by ``serve_fingerprint`` so an
+    #: override serve never fingerprints identically to a stock serve).
+    serving_stock_activation_override_libraries: tuple[
+        TesseraServingOverrideLibrary, ...
+    ] = ()
 
     @property
     def serving_commit(self) -> str:
@@ -610,6 +638,11 @@ class TesseraServingRuntimePin:
     def native_extension_rows(self) -> list[dict]:
         """Every row as the contract spells it, in the pin's order."""
         return [ext.as_contract_row() for ext in self.serving_native_extensions]
+
+    def stock_activation_override_library_rows(self) -> list[dict[str, str]]:
+        """Every stock-activation-override library matcher, in the pin's order."""
+        return [lib.as_contract_row()
+                for lib in self.serving_stock_activation_override_libraries]
 
     @property
     def commit_is_resolved(self) -> bool:
@@ -640,7 +673,8 @@ def parse_tessera_serving_runtime_pin(
     schema = payload.get("schema") if isinstance(payload, Mapping) else None
     members = (_MEMBERS_BY_SCHEMA.get(schema, _REQUIRED_MEMBERS)
                if isinstance(schema, str) else _REQUIRED_MEMBERS)
-    if not isinstance(payload, Mapping) or set(payload) != members:
+    if (not isinstance(payload, Mapping)
+            or not (members <= set(payload) <= (members | _OPTIONAL_MEMBERS))):
         observed = sorted(payload) if isinstance(payload, Mapping) else []
         raise TesseraServingRuntimePinError(
             f"{where}: expected exactly {sorted(members)}, "
@@ -855,6 +889,49 @@ def parse_tessera_serving_runtime_pin(
             match=rule,
             when_unavailable=behaviours,
         ))
+    override_libraries: list[TesseraServingOverrideLibrary] = []
+    if "serving_stock_activation_override_libraries" in payload:
+        ov_rows = payload["serving_stock_activation_override_libraries"]
+        if not isinstance(ov_rows, (list, tuple)):
+            raise TesseraServingRuntimePinError(
+                f"{where}: serving_stock_activation_override_libraries must be a list"
+            )
+        seen_ov: set[str] = set()
+        for i, row in enumerate(ov_rows):
+            at = f"{where}.serving_stock_activation_override_libraries[{i}]"
+            if not isinstance(row, Mapping) or set(row) != _OVERRIDE_LIBRARY_MEMBERS:
+                observed = sorted(row) if isinstance(row, Mapping) else []
+                raise TesseraServingRuntimePinError(
+                    f"{at}: expected exactly {sorted(_OVERRIDE_LIBRARY_MEMBERS)}, got {observed}"
+                )
+            prefix = row["module_name_prefix"]
+            if not isinstance(prefix, str) or _EXTENSION_PREFIX_RE.fullmatch(prefix) is None:
+                raise TesseraServingRuntimePinError(
+                    f"{at}.module_name_prefix must be a lowercase module-name prefix, got {prefix!r}"
+                )
+            if prefix in seen_ov:
+                raise TesseraServingRuntimePinError(
+                    f"{at}.module_name_prefix {prefix!r} is declared twice"
+                )
+            seen_ov.add(prefix)
+            glob = row["filename_glob"]
+            if not isinstance(glob, str) or not glob:
+                raise TesseraServingRuntimePinError(f"{at}.filename_glob must be a non-empty string")
+            if (not fnmatch.fnmatch(f"{prefix}.so", glob)
+                    or not fnmatch.fnmatch(f"{prefix}0123456789abcdef.so", glob)):
+                raise TesseraServingRuntimePinError(
+                    f"{at}.filename_glob {glob!r} must match both {prefix}.so and {prefix}<suffix>.so"
+                )
+            rule = row["match"]
+            if rule != MATCH_BASENAME_FNMATCH:
+                raise TesseraServingRuntimePinError(
+                    f"{at}.match is {rule!r}; expected {MATCH_BASENAME_FNMATCH!r}"
+                )
+            override_libraries.append(TesseraServingOverrideLibrary(
+                module_name_prefix=prefix,
+                filename_glob=glob,
+                match=rule,
+            ))
     return TesseraServingRuntimePin(
         schema=str(payload["schema"]),
         repository=str(payload["repository"]),
@@ -868,6 +945,7 @@ def parse_tessera_serving_runtime_pin(
         serving_native_extensions=tuple(extensions),
         producer_commit=producer_commit,
         serving_source_sha256=serving_source_sha256,
+        serving_stock_activation_override_libraries=tuple(override_libraries),
     )
 
 

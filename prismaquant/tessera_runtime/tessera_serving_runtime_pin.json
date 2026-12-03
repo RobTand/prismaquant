@@ -84,5 +84,12 @@
         }
       }
     }
+  ],
+  "serving_stock_activation_override_libraries": [
+    {
+      "module_name_prefix": "tessera_multi_term_nvfp4",
+      "filename_glob": "tessera_multi_term_nvfp4*.so",
+      "match": "basename_fnmatch"
+    }
   ]
 }

@@ -54,8 +54,8 @@ _BASE_OUTCOMES = {
 _BASE_FILES = {
     "prismaquant/tessera_runtime": {
         "tessera_serving_runtime_pin.json": {
-            "bytes": 2603,
-            "sha256": "cdea2b34e70f66ddf06745e99f7fa4f6249fbdc526a0d9a9f9d29a6701bb3687",
+            "bytes": 2816,
+            "sha256": "d07167e9763bd9af92f894247e31c497eade1d8a3f92e76128665073f77645ba",
         },
     },
     "tools": {
@@ -88,8 +88,8 @@ _BASE_FILES = {
             "sha256": "b571e52aa7586213781b8798c9f1f330ceed0e4b226fdb98ec9d128cc54230cb",
         },
         "serve_fingerprint.py": {
-            "bytes": 103037,
-            "sha256": "1eaf4281cd64caf8476edc12a4e2d8f4a94a2a3816b738ecc8ecd7e8e8741d13",
+            "bytes": 105359,
+            "sha256": "0e2b8209214c851e4fc2269fc66f31d587fbeb8f77b6b6ac8631b09bd0d6b5d1",
         },
         "spec_decode_guard.py": {
             "bytes": 3733,

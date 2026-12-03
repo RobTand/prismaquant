@@ -221,15 +221,14 @@ def test_the_packaged_contract_prices_m44e1_as_served():
     executes, formats = gate.load_trace_contract()
     for family, grid in GRIDS.items():
         assert formats[family]["grid"] == grid
-    defaults = {
+    expected_executes = {
         platform: {
-            family: (contracts[0] if isinstance(contracts, tuple) and contracts
-                     else (None if isinstance(contracts, tuple) else contracts))
-            for family, contracts in entry.items()
+            family: (() if contract is None else (contract,))
+            for family, contract in entry.items()
         }
-        for platform, entry in executes.items()
+        for platform, entry in _contract()[0].items()
     }
-    assert defaults == _contract()[0]
+    assert executes == expected_executes
     verdict = gate.compare_route_traces(
         _traces(), expected_ranks=2, config=_config(), platform="sm_121",
         executes_by_platform=executes, formats=formats)

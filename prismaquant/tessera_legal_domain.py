@@ -294,6 +294,7 @@ TESSERA_SOURCE_STATES = {
     "reader-pin-ea05d50e": {
         "commit": "ea05d50e11a26230fc9134a9938462d3a9005857",
         "export.py": "17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318",
+        "wire_recipes.py": "7bfca65daec216c1a283151c87474eaf0edf9258ebe6b59f4a065c6a902dc6ba",
     },
     "unpinned-working-checkout-a9eb572e": {
         "commit": "a9eb572e1b90b17f716562192910681e65430fba",
@@ -358,14 +359,22 @@ def tessera_source_state() -> dict[str, object]:
     rather than guessed at -- the caller then knows its numbers came from a
     state this module has never compared against the pins.
     """
+    import inspect
     import tessera.export as _export
     import tessera.grammar as _grammar
 
     export_digest = _file_digest(_export.__file__)
     grammar_digest = _file_digest(_grammar.__file__)
+    recipe_mod = inspect.getmodule(getattr(_export, "wire_recipe", None))
+    wire_recipes_digest = (
+        _file_digest(recipe_mod.__file__)
+        if recipe_mod is not None and recipe_mod is not _export and getattr(recipe_mod, "__file__", None)
+        else None
+    )
     named = [
         name for name, state in TESSERA_SOURCE_STATES.items()
         if state["export.py"] == export_digest
+        and state.get("wire_recipes.py") == wire_recipes_digest
     ]
     state = named[0] if len(named) == 1 else None
     return {
@@ -377,6 +386,7 @@ def tessera_source_state() -> dict[str, object]:
         ),
         "export_path": _export.__file__,
         "export_sha256": export_digest,
+        "wire_recipes_sha256": wire_recipes_digest,
         "grammar_sha256": grammar_digest,
         "grammar_matches_every_state": grammar_digest in TESSERA_GRAMMAR_DIGESTS,
         "verdict": (
