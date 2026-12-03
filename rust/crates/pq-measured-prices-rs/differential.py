@@ -7,7 +7,7 @@ Each case draws random rows (1-6 rows of 1-9 floats from 1e-300 to 1e150), draws
 10000, the production default among them), an offset (float or int, negative too),
 optional multiplicities, and a seed from 0, negatives, and values above 2^32 and 2^64.
 The kernel result must equal the reference result bit for bit, and the kernel must have
-answered (not declined) the case. A second block feeds inputs outside the exact subset
+replied status ok (a decline fails the case). A second block feeds inputs outside the exact subset
 (ints, NaN, inf, empty rows, huge offsets and multiplicities) and requires the reference answer unchanged.
 Prints one JSON summary and exits nonzero on the first disagreement.
 """
@@ -40,18 +40,25 @@ def outcome(rows, kwargs):
 
 
 def compare(rows, kwargs, name):
+    """Run both engines; return how many kernel replies had status "ok" (declines do not count)."""
     with python_only():
         expected = outcome(rows, kwargs)
-    calls = []
+    statuses = []
     original = bridge._exchange
-    bridge._exchange = lambda request: calls.append(request) or original(request)
+
+    def counting(memfd, request):
+        reply = original(memfd, request)
+        statuses.append(reply["status"] if reply else None)
+        return reply
+
+    bridge._exchange = counting
     try:
         actual = outcome(rows, kwargs)
     finally:
         bridge._exchange = original
     assert expected == actual, (rows, kwargs, expected, actual)
     counts[name] = counts.get(name, 0) + 1
-    return bool(calls)
+    return statuses.count("ok")
 
 
 def main():
@@ -71,7 +78,7 @@ def main():
                       seed=rng.choice(seeds), offset_ms=rng.choice((0.0, 0.25, 3, -2.5)))
         if rng.random() < 0.4:
             kwargs["multiplicities"] = [rng.choice((1, 2, 5, 1000)) for _ in rows]
-        assert compare(rows, kwargs, "kernel_cases"), "the kernel declined an in-subset case"
+        assert compare(rows, kwargs, "kernel_cases") == 1, ("the kernel did not answer an in-subset case", rows, kwargs)
     outside = [([[1, 2, 3]], {}), ([[]], {}), ([[float("nan")]], {}), ([], {}), ([[1.0, 2.0]], {"offset_ms": 2**60}),
                ([[float("inf"), 1.0]], {}), ([[1e308, 1e308]], {"multiplicities": [2**60]})]
     for rows, extra in outside:

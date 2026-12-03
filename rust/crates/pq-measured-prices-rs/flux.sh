@@ -43,7 +43,7 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
     suite=(tests/test_measured_prices_rs.py tests/test_measured_runtime_prices.py tests/test_runtime_rank_resources.py
            tests/test_shape_runtime_prices.py tests/test_prefill_frontier.py tests/test_prefill_frontier_dispersion.py
            tests/test_native_receipt_table.py tests/test_runtime_provenance.py tests/test_native_receipt_table_routed.py
-           tests/test_architecture_doc.py tests/test_docs_staleness.py)
+           tests/test_architecture_doc.py tests/test_docs_staleness.py tests/test_bazel_build_files.py)
     case $mode in
     lock)
         cargo generate-lockfile --manifest-path "$manifest"
