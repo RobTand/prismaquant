@@ -13,16 +13,16 @@ import pickle
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
-import torch
-import torch.nn as nn
+if TYPE_CHECKING:
+    import torch
+    import torch.nn as nn
 
 from . import aura_provenance
 from .cost_stage_checkpoint import atomic_write_bytes, unit_path
 from .digests import (DIRECT_UTF8_INDENT2_STRICT, DIRECT_UTF8_STRICT,
                       bytes_sha256hex, canonical_json)
-from .perturbed_x_cache import calibration_data_hash
 
 AURA_CHECKPOINT_IDENTITY_SCHEMA = "prismaquant.aura_checkpoint.identity.v1"
 AURA_CHECKPOINT_MANIFEST_SCHEMA = "prismaquant.aura_checkpoint.manifest.v1"
@@ -412,7 +412,7 @@ def _decode_unit(
     seal_check(
         "AURA unit checkpoint identity", str(identity_sha256), envelope.get("identity_sha256"),
         where=str(path),
-        refusal=_checkpoint_identity_mismatch(
+        refusal=lambda: _checkpoint_identity_mismatch(
             field=f"unit[{qname}].identity_sha256",
             stored=envelope.get("identity_sha256"),
             expected=str(identity_sha256)))
@@ -502,7 +502,7 @@ def _open_journal_state(
         seal_check(
             "AURA checkpoint unit roster", [], [str(path.name) for path in unexpected[:8]],
             where=str(root),
-            refusal=_checkpoint_identity_mismatch(
+            refusal=lambda: _checkpoint_identity_mismatch(
                 field="units.unexpected",
                 stored=[str(path.name) for path in unexpected[:8]],
                 expected=[]))
@@ -541,6 +541,8 @@ def build_checkpoint_identity(
     git_commit: str,
     extra_identity: Mapping[str, object] | None,
 ) -> dict[str, object]:
+    from .perturbed_x_cache import calibration_data_hash
+
     raw_calib_sha256 = bytes_sha256hex(
         calib_ids.detach().cpu().contiguous().numpy().tobytes()
     )
