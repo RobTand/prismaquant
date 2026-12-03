@@ -1500,7 +1500,7 @@ def _dp_options(baseline: Candidate, cs: list[Candidate], fraction: float,
     return options or [(0, 0.0, cs.index(baseline))]
 
 
-def _solve_dp_rs(lib, stats, candidates, baselines, total_params, n_bins, bit_precision):
+def _solve_dp_rs(lib, stats, candidates, baselines, total_params, n_bins, bit_precision, errstate):
     """The Rust DP's chosen index per unit, None (infeasible) or ``DECLINED``.
 
     Any error while preparing the input declines: the reference then raises it
@@ -1516,7 +1516,7 @@ def _solve_dp_rs(lib, stats, candidates, baselines, total_params, n_bins, bit_pr
     except Exception:  # noqa: BLE001 - the reference raises it in its own order
         allocator_core_rs.declines["dp"] += 1
         return allocator_core_rs.DECLINED
-    return allocator_core_rs.dp(lib, n_bins, units, fallback, [len(cs) for cs in candidates.values()])
+    return allocator_core_rs.dp(lib, n_bins, units, fallback, [len(cs) for cs in candidates.values()], errstate)
 
 
 def solve_allocation(stats: dict, candidates: dict[str, list[Candidate]],
@@ -1558,7 +1558,7 @@ def solve_allocation(stats: dict, candidates: dict[str, list[Candidate]],
     excess = target_bits - min_bits
     n_bins = int(round(excess / bit_precision)) + 2
     if lib is not None:
-        picks = _solve_dp_rs(lib, stats, candidates, baselines, total_params, n_bins, bit_precision)
+        picks = _solve_dp_rs(lib, stats, candidates, baselines, total_params, n_bins, bit_precision, np.geterr())
         if picks is None:
             return None
         if picks is not allocator_core_rs.DECLINED:

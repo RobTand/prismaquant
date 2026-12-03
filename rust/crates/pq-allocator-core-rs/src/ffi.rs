@@ -7,7 +7,7 @@ use crate::{Refusal, Unit};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 const INFEASIBLE: i32 = 1;
 const PANICKED: i32 = 99;
 
@@ -16,34 +16,33 @@ pub extern "C" fn pqalloc_abi_version() -> u32 {
     ABI_VERSION
 }
 
-/// # Safety
-/// `ptr` must address `len` initialized elements, or be anything when `len` is 0.
-unsafe fn input<'a, T>(ptr: *const T, len: usize) -> Result<&'a [T], Refusal> {
-    match (ptr.is_null(), len) {
-        (_, 0) => Ok(&[]),
-        (true, _) => Err(Refusal::Args),
-        // SAFETY: forwarded caller contract.
-        (false, _) => Ok(unsafe { slice::from_raw_parts(ptr, len) }),
+/// The byte range `len` elements at `ptr` occupy, for a non-null, aligned pointer whose
+/// range fits in `isize` and does not wrap. Empty ranges are always valid.
+fn span<T>(ptr: *const T, len: usize) -> Result<(usize, usize), Refusal> {
+    let start = ptr as usize;
+    if len == 0 {
+        return Ok((start, start));
     }
-}
-
-/// # Safety
-/// `ptr` must address `len` writable elements that no input aliases.
-unsafe fn output<'a, T>(ptr: *mut T, len: usize) -> Result<&'a mut [T], Refusal> {
-    if ptr.is_null() {
+    let size = std::mem::size_of::<T>().max(1);
+    if ptr.is_null() || ptr.align_offset(std::mem::align_of::<T>()) != 0 || len > isize::MAX as usize / size {
         return Err(Refusal::Args);
     }
-    // SAFETY: forwarded caller contract.
-    Ok(unsafe { slice::from_raw_parts_mut(ptr, len) })
+    let end = len
+        .checked_mul(size)
+        .and_then(|bytes| start.checked_add(bytes))
+        .ok_or(Refusal::Args)?;
+    Ok((start, end))
 }
 
-/// The byte range `len` elements at `ptr` occupy.
-fn span<T>(ptr: *const T, len: usize) -> (usize, usize) {
-    let start = ptr as usize;
-    (
-        start,
-        start.saturating_add(len.saturating_mul(std::mem::size_of::<T>())),
-    )
+/// # Safety
+/// `ptr` must address `len` initialized elements; `span` has accepted `(ptr, len)`.
+unsafe fn input<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+    if len == 0 {
+        &[]
+    } else {
+        // SAFETY: forwarded caller contract; `span` checked null, alignment and size.
+        unsafe { slice::from_raw_parts(ptr, len) }
+    }
 }
 
 /// Refuse an output that overlaps any non-empty input.
@@ -67,7 +66,9 @@ fn status(run: impl FnOnce() -> Result<i32, Refusal>) -> i32 {
 }
 
 /// The DP of `solve_allocation`. Unit `u` owns options `offsets[u]..offsets[u+1]`
-/// of `dbins`/`gain`/`idx`; `out[u]` receives its chosen candidate index.
+/// of `dbins`/`gain`/`idx`; `out[u]` receives its chosen candidate index. `traps`
+/// holds the floating-point events (`crate::OVERFLOW`, `crate::INVALID`) the caller's
+/// numpy would report; the kernel declines when one of them occurs.
 ///
 /// # Safety
 /// Every pointer must address the stated number of elements of its type.
@@ -81,31 +82,35 @@ pub unsafe extern "C" fn pqalloc_dp(
     gain: *const f64,
     idx: *const i64,
     fallback_dbins: *const i64,
+    traps: u32,
     out: *mut i64,
 ) -> i32 {
     status(|| {
         let n_offsets = n_units.checked_add(1).ok_or(Refusal::Args)?;
         // Checked on the raw pointers, before any slice exists.
         let inputs = [
-            span(offsets, n_offsets),
-            span(dbins, n_options),
-            span(gain, n_options),
-            span(idx, n_options),
-            span(fallback_dbins, n_units),
+            span(offsets, n_offsets)?,
+            span(dbins, n_options)?,
+            span(gain, n_options)?,
+            span(idx, n_options)?,
+            span(fallback_dbins, n_units)?,
         ];
-        disjoint(span(out, n_units), &inputs)?;
-        // SAFETY: forwarded caller contract.
-        let (offsets, dbins, gain, idx, fallback) = unsafe {
+        let out_span = span(out, n_units)?;
+        if out.is_null() {
+            return Err(Refusal::Args);
+        }
+        disjoint(out_span, &inputs)?;
+        // SAFETY: forwarded caller contract, with every span checked above.
+        let (offsets, dbins, gain, idx, fallback, out) = unsafe {
             (
-                input(offsets, n_offsets)?,
-                input(dbins, n_options)?,
-                input(gain, n_options)?,
-                input(idx, n_options)?,
-                input(fallback_dbins, n_units)?,
+                input(offsets, n_offsets),
+                input(dbins, n_options),
+                input(gain, n_options),
+                input(idx, n_options),
+                input(fallback_dbins, n_units),
+                slice::from_raw_parts_mut(out, n_units),
             )
         };
-        // SAFETY: forwarded caller contract.
-        let out = unsafe { output(out, n_units)? };
         if offsets.first() != Some(&0) || offsets.last().copied() != u64::try_from(n_options).ok() {
             return Err(Refusal::Args);
         }
@@ -126,7 +131,7 @@ pub unsafe extern "C" fn pqalloc_dp(
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        match crate::dp(&units, n_bins)? {
+        match crate::dp(&units, n_bins, traps)? {
             Some(chosen) => {
                 out.copy_from_slice(&chosen);
                 Ok(0)
@@ -140,19 +145,28 @@ pub unsafe extern "C" fn pqalloc_dp(
 mod tests {
     use super::*;
 
+    /// # Safety
+    /// The pointers must address the stated element counts, or be refused by `span`.
+    unsafe fn raw(n_options: usize, dbins: *const i64, gain: *const f64, out: *mut i64) -> i32 {
+        let offsets = [0_u64, 2];
+        let fallback = [0_i64];
+        // SAFETY: forwarded caller contract.
+        unsafe { pqalloc_dp(1, 4, offsets.as_ptr(), n_options, dbins, gain, dbins, fallback.as_ptr(), 0, out) }
+    }
+
     fn call(offsets: &[u64], dbins: &[i64], gain: &[f64], out: *mut i64) -> i32 {
-        let n = dbins.len();
         // SAFETY: every pointer addresses the stated number of elements.
         unsafe {
             pqalloc_dp(
                 offsets.len() - 1,
                 4,
                 offsets.as_ptr(),
-                n,
+                dbins.len(),
                 dbins.as_ptr(),
                 gain.as_ptr(),
                 dbins.as_ptr(),
                 dbins.as_ptr(),
+                0,
                 out,
             )
         }
@@ -168,21 +182,41 @@ mod tests {
         let mut aliased = dbins;
         let shared = aliased.as_mut_ptr();
         // SAFETY: the kernel must refuse before it writes through the aliased pointer.
-        let status = unsafe {
-            pqalloc_dp(
-                1,
-                4,
-                offsets.as_ptr(),
-                2,
-                shared,
-                gain.as_ptr(),
-                shared,
-                shared,
-                shared,
-            )
-        };
-        assert_eq!(status, 3);
+        assert_eq!(unsafe { raw(2, shared, gain.as_ptr(), shared) }, 3);
         assert_eq!(call(&[1, 2], &dbins, &gain, out.as_mut_ptr()), 3);
         assert_eq!(call(&[0, 3], &dbins, &gain, out.as_mut_ptr()), 3);
+    }
+
+    #[test]
+    fn misaligned_oversized_and_wrapping_spans_are_refused() {
+        let gain = [0.0, 1.0];
+        let mut out = [0_i64];
+        let bytes = [0_u64; 4];
+        let misaligned = (bytes.as_ptr() as *const u8).wrapping_add(1) as *const i64;
+        let aligned = bytes.as_ptr() as *const i64;
+        let wrapping = (usize::MAX - 7) as *const i64;
+        // SAFETY: each call is refused by `span` before any pointer is read.
+        unsafe {
+            assert_eq!(raw(2, misaligned, gain.as_ptr(), out.as_mut_ptr()), 3);
+            assert_eq!(raw(usize::MAX / 4, aligned, gain.as_ptr(), out.as_mut_ptr()), 3);
+            assert_eq!(raw(isize::MAX as usize / 8 + 1, aligned, gain.as_ptr(), out.as_mut_ptr()), 3);
+            assert_eq!(raw(2, wrapping, gain.as_ptr(), out.as_mut_ptr()), 3);
+        }
+    }
+
+    #[test]
+    fn a_trapped_overflow_declines() {
+        let (offsets, dbins, gain) = ([0_u64, 2, 4], [0_i64, 1, 0, 1], [0.0, 1e308, 0.0, 1e308]);
+        let mut out = [0_i64; 2];
+        let run = |traps: u32, out: &mut [i64; 2]| {
+            // SAFETY: every pointer addresses the stated number of elements.
+            unsafe {
+                pqalloc_dp(2, 4, offsets.as_ptr(), 4, dbins.as_ptr(), gain.as_ptr(), dbins.as_ptr(),
+                           dbins.as_ptr(), traps, out.as_mut_ptr())
+            }
+        };
+        assert_eq!(run(crate::OVERFLOW, &mut out), 2);
+        assert_eq!(run(crate::INVALID, &mut out), 0);
+        assert_eq!(out, [1, 1]);
     }
 }

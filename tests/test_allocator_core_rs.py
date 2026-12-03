@@ -7,12 +7,16 @@ answered by Rust and match the reference exactly.
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import errno
 import hashlib
 import math
 import os
 import random
+import threading
 
+import numpy as np
 import pytest
 
 from prismaquant import allocator_core_rs as rs
@@ -59,13 +63,23 @@ def test_symlink_fifo_directory_and_wrong_bytes_are_refused(clean_env, tmp_path)
     os.mkfifo(tmp_path / "fifo.so")
     pin = hashlib.sha256(real.read_bytes()).hexdigest()
     clean_env.setenv(rs.SHA_ENV, pin)
-    for name, match in [("link.so", "cannot open"), ("fifo.so", "not a regular file"), ("", "not a regular file"),
+    (tmp_path / "linkdir").symlink_to(tmp_path, target_is_directory=True)
+    for name, match in [("link.so", "cannot open"), ("linkdir/lib.so", "cannot open"), ("fifo.so", "not a regular file"),
+                        ("", "not a regular file"),
                         ("lib.so", "cannot load")]:  # the pin matches, but the bytes are not a library
         clean_env.setenv(rs.LIB_ENV, str(tmp_path / name))
         _refusal(match)
     clean_env.setenv(rs.LIB_ENV, str(real))
     clean_env.setenv(rs.SHA_ENV, GOOD_PIN)
     _refusal("SHA-256 mismatch")
+
+
+@pytest.mark.parametrize("path", ["/a/../x.so", "//x.so", "/x.so ", " /x.so", "/a//x.so", "/a/./x.so", "/x\0.so"])
+def test_python_engine_refuses_a_path_that_is_not_normalized(clean_env, path):
+    clean_env.setenv(rs.ENGINE_ENV, "python")
+    clean_env.setenv(rs.SHA_ENV, GOOD_PIN)
+    clean_env.setenv(rs.LIB_ENV, path)
+    _refusal("normalized absolute path")
 
 
 def test_python_engine_checks_the_config_but_never_loads_the_library(clean_env):
@@ -83,6 +97,7 @@ class _Stub:
         self.code, self.value = code, value
 
     def pqalloc_dp(self, n_units, *args):
+        self.traps = args[-2]
         for unit in range(n_units if self.value is not None else 0):
             ctypes.c_int64.from_address(args[-1] + 8 * unit).value = self.value
         return self.code
@@ -110,6 +125,99 @@ def test_answers_and_declines_are_taken_as_given(clean_env):
     assert solve_allocation(*_toy(), 6.0) is None
     clean_env.setattr(rs, "engine", lambda: _Stub(0, 1))
     assert set(solve_allocation(*_toy(), 6.0)[0].values()) == {"FP8"}
+
+
+def test_float_subclasses_decline_and_numpy_traps_reach_the_kernel(clean_env):
+    class Loss(float):  # its own arithmetic: the gain it yields is a Loss, not a float
+        def __rsub__(self, other):
+            return Loss(float(other) - float(self))
+    stats, cands = _toy()
+    want = solve_allocation(stats, cands, 6.0)
+    stub = _Stub(0, 1)
+    clean_env.setattr(rs, "engine", lambda: stub)
+    for cs in cands.values():
+        cs[1].predicted_dloss = Loss(0.5)
+    before = rs.declines["dp"]
+    assert repr(solve_allocation(stats, cands, 6.0)) == repr(want)
+    assert rs.declines["dp"] == before + 1
+    for errstate, traps in [({}, 3), ({"all": "ignore"}, 0), ({"all": "ignore", "invalid": "raise"}, 2)]:
+        with np.errstate(**errstate):
+            solve_allocation(*_toy(), 6.0)
+        assert stub.traps == traps
+
+
+def _overflow_case():
+    stats = {"u0": {"n_params": 1000}, "u1": {"n_params": 1000}}
+    menu = lambda: [Candidate("F0", 4.5, 562, 1e308), Candidate("F1", 8.25, 1031, 0.0)]  # noqa: E731
+    return stats, {"u0": menu(), "u1": menu()}, 9.0, 0.01
+
+
+@pytest.mark.parametrize("over", ["raise", "warn", "ignore"])
+def test_numpy_overflow_reporting_matches_the_reference(monkeypatch, over):
+    outcomes, before = [], rs.calls["dp"]
+    for engine in ("auto", "python"):
+        monkeypatch.setenv(rs.ENGINE_ENV, engine)
+        with np.errstate(over=over), pytest.warns(RuntimeWarning) if over == "warn" else contextlib.nullcontext():
+            outcomes.append(_outcome(solve_allocation, *_overflow_case()))
+    assert _same(*outcomes)
+    assert outcomes[0][0] == ("raise" if over == "raise" else [("u1", "F1"), ("u0", "F1")])
+    assert rs.calls["dp"] - before == (CONFIGURED and over == "ignore")  # a reported event declines
+
+
+def test_concurrent_first_calls_load_the_library_once(clean_env):
+    class SignalLock:
+        def __init__(self):
+            self.inner, self.contended = threading.Lock(), threading.Event()
+
+        def __enter__(self):
+            if self.inner.locked():
+                self.contended.set()
+            self.inner.acquire()
+
+        def __exit__(self, *exc):
+            self.inner.release()
+
+    lock, entered, loads, results = SignalLock(), threading.Event(), [], []
+
+    def load(path, pin):
+        loads.append(path)
+        entered.set()
+        assert lock.contended.wait(timeout=30)
+        return object()
+
+    clean_env.setattr(rs, "_load_lock", lock, raising=False)
+    clean_env.setattr(rs, "_open_library", load)
+    clean_env.setenv(rs.LIB_ENV, "/concurrent/lib.so")
+    clean_env.setenv(rs.SHA_ENV, "1" * 64)
+    first = threading.Thread(target=lambda: results.append(rs.engine()))
+    first.start()
+    assert entered.wait(timeout=30)
+    second = threading.Thread(target=lambda: results.append(rs.engine()))
+    second.start()
+    first.join(timeout=60)
+    second.join(timeout=60)
+    assert len(loads) == 1 and len(results) == 2 and results[0] is results[1]
+
+
+def test_an_interrupted_load_closes_its_memfd(clean_env, tmp_path):
+    lib = tmp_path / "interrupt.so"
+    lib.write_bytes(b"\x7fELF interrupted")
+    fds, memfd, cdll = [], rs._memfd, rs.ctypes.CDLL
+
+    def interrupted(name, *args, **kwargs):
+        if name is None:  # libc, for the memfd_create fallback
+            return cdll(name, *args, **kwargs)
+        raise KeyboardInterrupt
+
+    clean_env.setattr(rs, "_memfd", lambda: fds.append(memfd()) or fds[-1])
+    clean_env.setattr(rs.ctypes, "CDLL", interrupted)
+    clean_env.setenv(rs.LIB_ENV, str(lib))
+    clean_env.setenv(rs.SHA_ENV, hashlib.sha256(lib.read_bytes()).hexdigest())
+    with pytest.raises(KeyboardInterrupt):
+        rs.engine()
+    with pytest.raises(OSError) as closed:
+        os.fstat(fds[0])
+    assert closed.value.errno == errno.EBADF
 
 
 # ---- differential parity --------------------------------------------------
@@ -151,7 +259,7 @@ def _same(a, b):
 
 
 def _dp_in_domain(stats, candidates, target, precision):
-    """True when the reference reaches the DP and every in-range gain is a float."""
+    """True when the reference reaches the DP, every in-range gain is a float, and numpy reports no event."""
     try:
         total = sum(s["n_params"] for s in stats.values())
         baselines = {n: min(cs, key=lambda c: c.bits_per_param) for n, cs in candidates.items()}
@@ -159,9 +267,11 @@ def _dp_in_domain(stats, candidates, target, precision):
         n_bins = int(round((target - floor) / precision)) + 2
         gains = [g for n, cs in candidates.items() for _, g, _ in
                  _dp_options(baselines[n], cs, stats[n]["n_params"] / total, n_bins, precision)]
-    except Exception:  # noqa: BLE001 - the reference raises before the DP
+        with np.errstate(over="raise", invalid="raise"):
+            solve_allocation(stats, candidates, target, precision)  # numpy would report an event
+    except Exception:  # noqa: BLE001 - the reference raises before or inside the DP
         return False
-    return target >= floor - 1e-6 and all(isinstance(g, float) for g in gains)
+    return target >= floor - 1e-6 and all(type(g) is float for g in gains)
 
 
 def _inf_baseline_case():
@@ -195,9 +305,9 @@ def test_engine_parity_differential(monkeypatch):
         answered += rs.calls["dp"] - before
         monkeypatch.setenv(rs.ENGINE_ENV, "python")
         want = _outcome(solve_allocation, stats, candidates, target, precision)
+        in_domain += _dp_in_domain(stats, candidates, target, precision)
         monkeypatch.delenv(rs.ENGINE_ENV)
         assert _same(got, want), (stats, candidates, target, precision)
-        in_domain += _dp_in_domain(stats, candidates, target, precision)
         cases += 1
     print("allocator-core-rs differential", {"cases": cases, "answered": answered, "in_domain": in_domain})
     assert in_domain > cases // 3

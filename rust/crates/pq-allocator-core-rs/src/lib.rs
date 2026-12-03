@@ -16,6 +16,27 @@ pub enum Refusal {
 
 /// The DP's sentinel for an unreached bin (`allocator_solver.solve_allocation`).
 const INF_NEG: f64 = -1e30;
+/// A finite + finite add that rounds to infinity: numpy's `over` event.
+pub const OVERFLOW: u32 = 1;
+/// An add of non-NaN operands that gives NaN (`inf - inf`): numpy's `invalid` event.
+pub const INVALID: u32 = 2;
+
+/// The numpy floating-point event `prior + gain = value` raises, if any.
+fn event(prior: f64, gain: f64, value: f64) -> u32 {
+    if value.is_finite() {
+        0
+    } else if value.is_nan() {
+        if prior.is_nan() || gain.is_nan() {
+            0
+        } else {
+            INVALID
+        }
+    } else if prior.is_finite() && gain.is_finite() {
+        OVERFLOW
+    } else {
+        0
+    }
+}
 
 /// One unit's DP options: `(bins, gain, candidate index)` in the reference's order.
 pub struct Unit<'a> {
@@ -36,8 +57,9 @@ fn bin(value: i64, n_bins: usize) -> Result<usize, Refusal> {
 /// The multi-choice knapsack sweep, argmax and backtrack of `solve_allocation`.
 ///
 /// Returns the chosen candidate index per unit, or `None` where the reference
-/// returns `None` (no finite bin, or every bin unreached).
-pub fn dp(units: &[Unit], n_bins: usize) -> Result<Option<Vec<i64>>, Refusal> {
+/// returns `None` (no finite bin, or every bin unreached). Declines when an add
+/// raises an event in `traps`, so that the reference reports it as numpy does.
+pub fn dp(units: &[Unit], n_bins: usize, traps: u32) -> Result<Option<Vec<i64>>, Refusal> {
     if n_bins == 0 {
         return Err(Refusal::Decline);
     }
@@ -67,12 +89,19 @@ pub fn dp(units: &[Unit], n_bins: usize) -> Result<Option<Vec<i64>>, Refusal> {
             let db = bin(db, n_bins)?;
             let targets = next.get_mut(db..).ok_or(Refusal::Args)?;
             let picks = row.get_mut(db..).ok_or(Refusal::Args)?;
+            let mut events = 0;
             for ((slot, pick), &prior) in targets.iter_mut().zip(picks.iter_mut()).zip(dp.iter()) {
                 let value = prior + dg;
+                if !value.is_finite() {
+                    events |= event(prior, dg, value);
+                }
                 if value > *slot {
                     *slot = value;
                     *pick = k;
                 }
+            }
+            if events & traps != 0 {
+                return Err(Refusal::Decline);
             }
         }
         std::mem::swap(&mut dp, &mut next);
@@ -133,19 +162,19 @@ mod tests {
     fn picks_the_best_gain_inside_the_budget() {
         let a = unit(&[0, 2, 4], &[0.0, 5.0, 6.0], &[0, 1, 2]);
         let b = unit(&[0, 2, 4], &[0.0, 4.0, 10.0], &[0, 1, 2]);
-        assert_eq!(dp(&[a, b], 5).unwrap(), Some(vec![0, 2]));
+        assert_eq!(dp(&[a, b], 5, 0).unwrap(), Some(vec![0, 2]));
     }
 
     #[test]
     fn first_option_wins_a_tie() {
         let a = unit(&[1, 1], &[3.0, 3.0], &[4, 7]);
-        assert_eq!(dp(&[a], 3).unwrap(), Some(vec![4]));
+        assert_eq!(dp(&[a], 3, 0).unwrap(), Some(vec![4]));
     }
 
     #[test]
     fn all_infinite_bins_are_infeasible() {
         let a = unit(&[0], &[f64::INFINITY], &[0]);
-        assert_eq!(dp(&[a], 2).unwrap(), None);
+        assert_eq!(dp(&[a], 2, 0).unwrap(), None);
     }
 
     #[test]
@@ -153,13 +182,13 @@ mod tests {
         // A gain above 1e30 lifts a path through the unreached bin 0 to the top.
         let b = unit(&[1], &[0.0], &[5]);
         let a = unit(&[2], &[3e30], &[1]);
-        assert_eq!(dp(&[b, a], 3).unwrap(), Some(vec![0, 1]));
+        assert_eq!(dp(&[b, a], 3, 0).unwrap(), Some(vec![0, 1]));
     }
 
     #[test]
     fn contract_breaks_are_refused() {
         let a = unit(&[5], &[1.0], &[0]);
-        assert_eq!(dp(&[a], 3), Err(Refusal::Args));
-        assert_eq!(dp(&[], 0), Err(Refusal::Decline));
+        assert_eq!(dp(&[a], 3, 0), Err(Refusal::Args));
+        assert_eq!(dp(&[], 0, 0), Err(Refusal::Decline));
     }
 }
