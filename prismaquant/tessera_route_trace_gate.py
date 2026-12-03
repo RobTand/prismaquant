@@ -144,6 +144,8 @@ import re
 from collections import Counter
 from typing import Any, Mapping, Sequence
 
+from . import frontier_trace_rs
+
 ROUTE_TRACE_SCHEMA = "tessera.route_trace/1"
 VERDICT_SCHEMA = "prismaquant.tessera_route_trace_verdict/1"
 
@@ -920,6 +922,12 @@ def _compare_route_traces(
     try:
         for label, payload in traces:
             where = f"trace[{label}]"
+            engine = frontier_trace_rs.route_trace(payload)
+            if engine is not None:
+                headers[label], grades[label], served_by_rank[label], modules = engine
+                if grades[label] == EXACT:
+                    served_modules[label] = modules
+                continue
             entries, header = parse_route_trace_document(payload, where=where)
             headers[label] = header
             grades[label] = trace_identity(entries, header, where=where)

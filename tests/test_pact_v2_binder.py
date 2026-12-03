@@ -19,6 +19,7 @@ from prismaquant.pact_v2_binder import (
 )
 from prismaquant.select_validated_frontier import measured_rows, select_frontier_point
 from tests.pact_v2_fixtures import (
+    historical_frontier_inputs,
     BF, BLEND, CELLS, CROSSING, D, FP4, FP8, P, PHASES, TIMES, WIDE, build_menu_case, census_row,
     family_set, member_prices, one_block, op_row, pin, price, receipt_fixture, register,
 )
@@ -133,15 +134,7 @@ def test_unreachable_or_inactive_missing_rows_and_reachable_holds(menu):
 
 
 def test_replay_3d_frontier_bytes_from_292083c93(tmp_path):
-    wire = receipt_fixture(tmp_path)
-    menu = []
-    for loss, size, rung in ((0, 1, 1024), (1, 0, 512)):
-        key = f"op-{rung}"
-        register(wire, key, op_row(BF, "x", ("x",), (rung,)))
-        menu.append(BlockOption({"x": BF+f"_R{rung}"}, loss, size, {D: 0}, (OperatorUse(key, "x", ("x",)),),
-                                (0,), (0,), (0,)))
-    wire["checkpoint_rows"] = [dict(phase=D, active_set=[BF], price=price(0))]
-    args = one_block(tmp_path, wire, menu[0], blocks=(tuple(menu),)).inputs(goal="frontier")
+    args = historical_frontier_inputs(tmp_path)
     raw = (Path(__file__).parent / "fixtures/pact_v2_frontier_292083c93.json").read_bytes()
     doc = json.loads(raw)
     assert [(p["loss"], p["wire_bytes"]) for p in doc["points"]] == [(0, 1), (1, 0)]

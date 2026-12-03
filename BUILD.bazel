@@ -1007,6 +1007,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "rust/crates/pq-alloc-candidates-rs/bench",
+    srcs = [
+        "rust/crates/pq-alloc-candidates-rs/bench.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/alloc_candidates_rs",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/joint_prewarm_phases",
     srcs = [
         "prismaquant/joint_prewarm_phases.py",
@@ -1153,6 +1166,19 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_solve_rs",
+    srcs = [
+        "prismaquant/pact_solve_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/io_buffers",
     ],
 )
 
@@ -1378,6 +1404,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/anchored_cost_rs",
         ":prismaquant/anchored_shape",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
@@ -2602,6 +2629,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/alloc_candidates_rs",
+    srcs = [
+        "prismaquant/alloc_candidates_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/io_buffers",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/export_gguf",
     srcs = [
         "prismaquant/export_gguf.py",
@@ -3100,6 +3140,18 @@ pq_py_library(
         ":tools/prismaquant_source_bootstrap",
         "@pq_pip//numpy",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "rust/crates/pq-frontier-trace-rs/differential",
+    srcs = [
+        "rust/crates/pq-frontier-trace-rs/differential.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/frontier_trace_rs",
     ],
 )
 
@@ -4263,6 +4315,7 @@ pq_py_library(
         ":prismaquant/activation_index",
         ":prismaquant/activation_operators",
         ":prismaquant/activation_sampling",
+        ":prismaquant/alloc_candidates_rs",
         ":prismaquant/aura_provenance",
         ":prismaquant/calibration_data",
         ":prismaquant/compressed_route_sweep_gate",
@@ -4275,6 +4328,7 @@ pq_py_library(
         ":prismaquant/file_identity",
         ":prismaquant/fixed_head",
         ":prismaquant/fp8_dynamic",
+        ":prismaquant/frontier_trace_rs",
         ":prismaquant/gguf_formats",
         ":prismaquant/glm_source_derivative",
         ":prismaquant/gpu_guard",
@@ -4315,6 +4369,7 @@ pq_py_library(
         ":prismaquant/research_cost_acceptance",
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
+        ":prismaquant/resource_report_rs",
         ":prismaquant/schemas",
         ":prismaquant/source_prefetch",
         ":prismaquant/source_read_plan",
@@ -5164,6 +5219,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/anchored_cost_rs",
+    srcs = [
+        "prismaquant/anchored_cost_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/tokenizer_identity",
     srcs = [
         "prismaquant/tokenizer_identity.py",
@@ -5646,6 +5712,7 @@ pq_py_library(
         ":prismaquant/tessera_publication",
         ":prismaquant/tessera_rate_surface",
         ":prismaquant/tessera_row_stream",
+        ":prismaquant/visual_linears",
         "@pq_pip//datasets",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
@@ -5807,6 +5874,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/pact_solve_rs",
         ":prismaquant/rank_placement",
     ],
 )
@@ -6674,6 +6742,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/resource_report_rs",
+    srcs = [
+        "prismaquant/resource_report_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "experiments/alloc_lead_asd/analyze_tiny_glm",
     srcs = [
         "experiments/alloc_lead_asd/analyze_tiny_glm.py",
@@ -7142,6 +7221,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/frontier_trace_rs",
+    srcs = [
+        "prismaquant/frontier_trace_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/pact_quality_types",
     srcs = [
         "prismaquant/pact_quality_types.py",
@@ -7449,6 +7539,18 @@ pq_py_library(
         "@pq_pip//pyarrow",
         "@pq_pip//torch",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "rust/crates/pq-anchored-cost-rs/bench",
+    srcs = [
+        "rust/crates/pq-anchored-cost-rs/bench.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/anchored_cost",
+        ":prismaquant/anchored_cost_rs",
     ],
 )
 
@@ -8130,6 +8232,19 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//torch",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "rust/crates/pq-frontier-trace-rs/bench",
+    srcs = [
+        "rust/crates/pq-frontier-trace-rs/bench.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/frontier_trace_rs",
+        ":prismaquant/prefill_frontier",
     ],
 )
 
@@ -9422,6 +9537,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "rust/benchmark",
+    srcs = [
+        "rust/benchmark.py",
+    ],
+    data = [
+        "//tests:fixtures/pact_v2_frontier_292083c93.json",
+    ],
+    deps = [
+        "//tests:pact_v2_fixtures",
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_v2_binder",
+        ":prismaquant/pact_v2_cli",
+    ],
+)
+
+pq_py_library(
     name = "experiments/joint_projection_reduce_production",
     srcs = [
         "experiments/joint_projection_reduce_production.py",
@@ -9921,6 +10053,18 @@ pq_py_library(
         ":prismaquant/stage_a_head",
         ":tools/__init__",
         ":tools/build_stagea_seed_package",
+    ],
+)
+
+pq_py_library(
+    name = "rust/crates/pq-tessera-allocator-rs/differential",
+    srcs = [
+        "rust/crates/pq-tessera-allocator-rs/differential.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/tessera_allocator",
     ],
 )
 
@@ -10978,6 +11122,32 @@ pq_py_library(
     deps = [
         ":tools/__init__",
         ":tools/serve_fingerprint",
+    ],
+)
+
+pq_py_library(
+    name = "rust/differential",
+    srcs = [
+        "rust/differential.py",
+    ],
+    data = [
+        "//tests:fixtures/pact_v2_frontier_292083c93.json",
+        "//tests:test_pact_exact_v2.py",
+        "//tests:test_pact_pareto_v2_cli.py",
+        "//tests:test_pact_v2_binder.py",
+        "//tests:test_pact_v2_promotion.py",
+    ],
+    deps = [
+        "//tests:pact_v2_fixtures",
+        "//tests:test_pact_exact_v2_lib",
+        "//tests:test_pact_pareto_v2_cli_lib",
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_exact_v2",
+        ":prismaquant/pact_solve_rs",
+        ":prismaquant/pact_v2_binder",
+        ":prismaquant/pact_v2_cli",
+        "@pq_pip//pytest",
     ],
 )
 
@@ -14532,6 +14702,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/dev_mode",
         ":prismaquant/joint_eval_observation",
+        ":prismaquant/visual_linears",
     ],
 )
 
@@ -14894,6 +15065,18 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/artifact_completeness",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "rust/crates/pq-tessera-allocator-rs/bench",
+    srcs = [
+        "rust/crates/pq-tessera-allocator-rs/bench.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/tessera_allocator",
     ],
 )
 

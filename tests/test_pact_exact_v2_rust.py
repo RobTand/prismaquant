@@ -1,0 +1,220 @@
+"""Check the Rust process boundary on the pure-Python test lane."""
+from dataclasses import replace
+import fcntl
+from fractions import Fraction
+import json
+import os
+import shlex
+import sys
+
+import pytest
+
+from prismaquant import pact_solve_rs as adapter
+from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
+from prismaquant.pact_exact_v2 import Caps, Limits, PactV2Problem, PlacementRule, PricedBlockOption, PricedExecutionPlan, solve_pact_v2
+from tests.pact_v2_fixtures import historical_frontier_inputs
+from prismaquant.pact_v2_binder import replay_pareto_v2, solve_and_publish_v2
+from rust.benchmark import read_frontier
+
+
+@pytest.fixture
+def problem():
+    n = 2**170
+    lane = (("stock", "linear"),)
+    option = PricedBlockOption((("x", "A"),), -n, n, (0,), (0,), (0,), frozenset(), (n+1,), lane, lane)
+    plan = PricedExecutionPlan(((option,),), (), frozenset(), {}, {frozenset(): (0,)},
+                               0, (0,), PlacementRule((0,)), (Fraction(1),), "wire-test")
+    return PactV2Problem(plan, Caps(n, (0,), (0,), n+1), 1, 1)
+
+
+def reply(problem):
+    n = problem.caps.wire
+    return dict(schema=adapter.RESULT, status="complete", first_refusal=None,
+                counters=dict(transitions=1, coverage_transitions=0, tuple_extensions=0, peak_states=1,
+                              dominance_checks=0, pruned_by_bound=0),
+                points=[dict(choices=[0], vector=[-n, n, n+1, 0, 0], peaks=[0, 0], phases=[n+1], identities=[])])
+
+
+def solve(problem):
+    return solve_pact_v2(problem, goal="optimum", limits=Limits(), backend="rust")
+
+
+def test_binary_pin_and_wire_round_trip(tmp_path, monkeypatch, problem):
+    program = tmp_path / "pact-solve-rs"
+    body = f"""import json, sys
+req = json.load(sys.stdin)
+assert req["schema"] == "prismaquant.pact_solve.request.v1"
+assert req["blocks"][0][0]["amounts"] == [-2**170, 2**170, 0]
+print({json.dumps(reply(problem))!r})
+"""
+    program.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(body)}\n")
+    monkeypatch.setenv("PACT_SOLVE_RS", str(program))
+    monkeypatch.delenv("PACT_SOLVE_RS_SHA256", raising=False)
+    with pytest.raises(ValueError, match="trusted binary"):
+        solve(problem)
+    monkeypatch.setenv("PACT_SOLVE_RS_SHA256", "0"*64)
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        solve(problem)
+    monkeypatch.setenv("PACT_SOLVE_RS_SHA256", bytes_sha256hex(program.read_bytes()))
+    point, = solve(problem).points
+    assert point.assignment == (("x", "A"),) and point.totals.workload_ticks == 2**170 + 1
+    program.unlink()
+    with pytest.raises(FileNotFoundError):
+        solve(problem)
+    assert solve_pact_v2(problem, goal="optimum", limits=Limits()).points == (point,)
+
+
+@pytest.mark.parametrize("target,key,value", [
+    ("root", "schema", "v0"), ("root", "extra", None), ("root", "status", "search_limit"),
+    ("root", "first_refusal", "limit"), ("root", "points", []), ("stats", "peak_states", True),
+    ("stats", "coverage_transitions", 8_000_000), ("stats", "tuple_extensions", 1),
+    ("point", "vector", [0]*5), ("point", "choices", [-1]), ("point", "choices", [False]),
+    ("point", "phases", [1]), ("point", "identities", [0]), ("point", "peaks", [False, False]),
+])
+def test_refuses_invalid_native_evidence(monkeypatch, problem, target, key, value):
+    doc = reply(problem)
+    {"root": doc, "stats": doc["counters"], "point": doc["points"][0]}[target][key] = value
+    monkeypatch.setattr(adapter, "_pact_solve_exchange", lambda request: (doc, "a"*64))
+    with pytest.raises(ValueError, match="invalid pact-solve-rs response"):
+        solve(problem)
+
+
+def test_refuses_exact_price_above_cap(monkeypatch, problem):
+    doc = reply(problem)
+    monkeypatch.setattr(adapter, "_pact_solve_exchange", lambda request: (doc, "a"*64))
+    with pytest.raises(ValueError, match="original caps"):
+        solve(replace(problem, caps=replace(problem.caps, wire=problem.caps.wire-1)))
+
+
+@pytest.mark.parametrize("raw", ['{"schema":0,"schema":1}', '{"a":NaN}', 'false false'])
+def test_rejects_ambiguous_stdout(tmp_path, monkeypatch, problem, raw):
+    program = tmp_path / "solver"
+    program.write_text(f"#!/bin/sh\nprintf %s {shlex.quote(raw)}\n")
+    monkeypatch.setenv("PACT_SOLVE_RS", str(program))
+    monkeypatch.setenv("PACT_SOLVE_RS_SHA256", bytes_sha256hex(program.read_bytes()))
+    with pytest.raises(ValueError):
+        solve(problem)
+
+def test_publication_replays_every_native_point_from_the_pins(tmp_path, monkeypatch):
+    args = historical_frontier_inputs(tmp_path)
+    calls = []
+
+    def change_frontier(request):
+        # Both assignments have valid signed prices. The second solve omits the non-first witness.
+        calls.append(request)
+        choices = [0, 1] if len(calls) == 1 else [0]
+        points = [dict(choices=[i], vector=[i, 1-i, 0, 0, 0], peaks=[0, 0], phases=[0], identities=[0])
+                  for i in choices]
+        return dict(schema=adapter.RESULT, status="complete", first_refusal=None, points=points,
+                    counters=dict(transitions=2, coverage_transitions=0, tuple_extensions=0,
+                                  peak_states=2, dominance_checks=0, pruned_by_bound=0)), "a"*64
+
+    monkeypatch.setattr(adapter, "_pact_solve_exchange", change_frontier)
+    with pytest.raises(ValueError, match="frontier replay differs"):
+        solve_and_publish_v2(**args, backend="rust")
+    assert len(calls) == 2 and calls[0] == calls[1]
+
+
+def install_reply(tmp_path, monkeypatch, choices, transitions=2):
+    points = [dict(choices=[i], vector=[i, 1-i, 0, 0, 0], peaks=[0, 0], phases=[0], identities=[0])
+              for i in choices]
+    doc = dict(schema=adapter.RESULT, status="complete" if points else "infeasible", first_refusal=None, points=points,
+               counters=dict(transitions=transitions, coverage_transitions=0, tuple_extensions=0,
+                             peak_states=2, dominance_checks=0, pruned_by_bound=0))
+    calls = tmp_path / "calls"
+    program = tmp_path / "native"
+    program.write_text(f"#!/bin/sh\necho called >> {shlex.quote(str(calls))}\nprintf %s {shlex.quote(json.dumps(doc))}\n")
+    pin = bytes_sha256hex(program.read_bytes())
+    monkeypatch.setenv("PACT_SOLVE_RS", str(program))
+    monkeypatch.setenv("PACT_SOLVE_RS_SHA256", pin)
+    return calls, pin
+
+
+@pytest.mark.parametrize("goal,choices", [("optimum", [1]), ("frontier", [0]), ("frontier", [])])
+def test_independent_python_proof_rejects_consistent_wrong_answers(tmp_path, monkeypatch, goal, choices):
+    inputs = historical_frontier_inputs(tmp_path) | {"goal": goal}
+    install_reply(tmp_path, monkeypatch, choices)
+    with pytest.raises(ValueError, match="independent Python"):
+        solve_and_publish_v2(**inputs, backend="rust")
+
+
+def test_infeasible_publication_replays_and_records_exact_binary(tmp_path, monkeypatch):
+    inputs = historical_frontier_inputs(tmp_path)
+    inputs["caps"] = replace(inputs["caps"], latency_ms=-1)
+    calls, pin = install_reply(tmp_path, monkeypatch, [])
+    doc = solve_and_publish_v2(**inputs, backend="rust")
+    assert calls.read_text().splitlines() == ["called", "called"]
+    assert doc["status"] == "infeasible" and doc["points"] == []
+    assert (doc["solver_backend"], doc["solver_binary_sha256"], doc["independent_python_verified"],
+            doc["replay_backend"]) == ("rust", pin, True, "rust")
+
+
+def test_unfinished_python_proof_cannot_publish(tmp_path, monkeypatch):
+    inputs = historical_frontier_inputs(tmp_path) | {"limits": Limits(max_transitions=1)}
+    install_reply(tmp_path, monkeypatch, [0, 1], transitions=1)
+    with pytest.raises(ValueError, match="independent Python proof: max_transitions"):
+        solve_and_publish_v2(**inputs, backend="rust")
+
+
+def test_replay_binds_the_binary_even_when_points_match(tmp_path, monkeypatch):
+    inputs = historical_frontier_inputs(tmp_path)
+    _, pin = install_reply(tmp_path, monkeypatch, [0, 1])
+    doc = solve_and_publish_v2(**inputs, backend="rust")
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    assert doc["solver_binary_sha256"] == pin
+    reference = solve_and_publish_v2(**inputs)
+    assert doc["points"] == reference["points"]
+    assert (reference["solver_backend"], reference["solver_binary_sha256"],
+            reference["independent_python_verified"], reference["replay_backend"]) == ("python", None, False, None)
+    program = tmp_path / "native"
+    program.write_bytes(program.read_bytes() + b"\n")
+    monkeypatch.setenv("PACT_SOLVE_RS_SHA256", bytes_sha256hex(program.read_bytes()))
+    with pytest.raises(ValueError, match="frontier replay differs"):
+        replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=doc["points"][1]["point_id"], **inputs)
+
+
+def test_native_process_executes_the_sealed_descriptor(tmp_path, monkeypatch, problem):
+    body = json.dumps(reply(problem))
+    program = tmp_path / "native"
+    program.write_text(f"#!/bin/sh\nprintf %s {shlex.quote(body)}\n")
+    monkeypatch.setenv("PACT_SOLVE_RS", str(program))
+    monkeypatch.setenv("PACT_SOLVE_RS_SHA256", bytes_sha256hex(program.read_bytes()))
+    run = adapter.subprocess.run
+
+    def inspect_seals(argv, **kwargs):
+        fd, = kwargs["pass_fds"]
+        assert argv == [f"/proc/self/fd/{fd}"]
+        # Linux F_GET_SEALS and its four immutable-file bits, including on portable CPython.
+        assert fcntl.fcntl(fd, 1034) & 0xf == 0xf
+        assert os.pread(fd, len(program.read_bytes()), 0) == program.read_bytes()
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(adapter.subprocess, "run", inspect_seals)
+    assert solve(problem).points[0].assignment == (("x", "A"),)
+
+
+def test_benchmark_compares_stored_frontier_bytes(tmp_path, monkeypatch):
+    pin = "a" * 64
+    monkeypatch.setenv("PACT_SOLVE_RS_SHA256", pin)
+    fixture = {"points": [{"loss": 7}]}
+    doc = fixture | dict(solver_backend="rust", solver_binary_sha256=pin, replay_backend="rust", independent_python_verified=True)
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    path = tmp_path / "frontier.json"
+    path.write_bytes(raw)
+    assert read_frontier(path, fixture=fixture, native=True) == doc
+    for drift in (raw + b"\n", b'{"replay_backend":"rust",' + raw[1:], raw.replace(pin.encode(), b"b" * 64)):
+        path.write_bytes(drift)
+        with pytest.raises(ValueError, match="canonical JSON"):
+            read_frontier(path, fixture=fixture, native=True)
+
+
+def test_benchmark_requires_external_pin_for_native_receipt(tmp_path, monkeypatch):
+    inputs = historical_frontier_inputs(tmp_path)
+    install_reply(tmp_path, monkeypatch, [0, 1])
+    receipt = solve_and_publish_v2(**inputs, backend="rust")
+    receipt["solver_binary_sha256"] = bytes_sha256hex(b"another executable")
+    path = tmp_path / "frontier.json"
+    path.write_bytes(DIRECT_ASCII_STRICT.encoded(receipt))
+    monkeypatch.delenv("PACT_SOLVE_RS_SHA256")
+    with pytest.raises(ValueError, match="PACT_SOLVE_RS_SHA256"):
+        read_frontier(path, native=True)

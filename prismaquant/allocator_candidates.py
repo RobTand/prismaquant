@@ -2,6 +2,7 @@
 from __future__ import annotations
 from prismaquant import joint_aura_rows
 
+from . import alloc_candidates_rs
 from . import priced_cell
 
 from . import source_format_contracts
@@ -2425,7 +2426,31 @@ def _bounded_quality_frontier(members, menus, label, preserve_assignments, compo
                           max_extensions=_GROUP_FOLD_MAX_PAIRS)
 
 
-def _legacy_fused_frontier(menus, reduce_rows, label):
+def _fold_guard_error(label, frontier, member):
+    return AssertionError(
+        f"group fold for {label} would build {frontier * member:,} "
+        f"intermediate options ({frontier:,} x {member:,}), over the "
+        f"{_GROUP_FOLD_MAX_PAIRS:,} guard. Reduce the per-unit "
+        "menu first (reduce_continuous_menu) -- truncating here "
+        "would make an exact construction silently approximate.")
+
+
+def _legacy_fused_frontier(menus, pareto, label):
+    """Fold member menus into the group frontier: Pareto, or every row sorted.
+
+    ``PQ_ALLOC_CANDIDATES_RS`` runs the fold in Rust (``alloc_candidates_rs``);
+    this Python fold is the reference it must match row for row, and it runs
+    whenever the Rust fold declines an input outside its domain.
+    """
+    native = alloc_candidates_rs.program()
+    reply = native and alloc_candidates_rs.fold(native, menus, pareto, _GROUP_FOLD_MAX_PAIRS, label)
+    if reply:
+        frontier, sizes, refused = reply
+        if refused is not None:
+            raise _fold_guard_error(label, *refused)
+        return frontier, sizes
+    reduce_rows = _pareto_frontier if pareto else (
+        lambda rows: sorted(rows, key=lambda row: (row[0], row[1], row[2])))
     frontier = [
         (bytes_, cost, (fmt,))
         for bytes_, cost, fmt in reduce_rows(menus[0])
@@ -2433,17 +2458,8 @@ def _legacy_fused_frontier(menus, reduce_rows, label):
     sizes = [len(frontier)]
     for menu in menus[1:]:
         member_rows = reduce_rows(menu)
-        pairs = len(frontier) * len(member_rows)
-        if pairs > _GROUP_FOLD_MAX_PAIRS:
-            raise AssertionError(
-                f"group fold for {label} "
-                f"would build {pairs:,} "
-                f"intermediate options ({len(frontier):,} x "
-                f"{len(member_rows):,}), over the "
-                f"{_GROUP_FOLD_MAX_PAIRS:,} guard. Reduce the per-unit "
-                "menu first (reduce_continuous_menu) -- truncating here "
-                "would make an exact construction silently approximate."
-            )
+        if len(frontier) * len(member_rows) > _GROUP_FOLD_MAX_PAIRS:
+            raise _fold_guard_error(label, len(frontier), len(member_rows))
         frontier = reduce_rows([
             (a_bytes + b_bytes, a_cost + b_cost, a_fmts + (b_fmt,))
             for a_bytes, a_cost, a_fmts in frontier
@@ -2562,10 +2578,6 @@ def tessera_group_composites(
     # that measurement even an intermediate byte/loss-dominated combination
     # may be uniquely fastest. Preserve all coherent combinations, with the
     # existing explicit memory guard, until the runtime solver can price them.
-    reduce_rows = (
-        (lambda rows: sorted(rows, key=lambda row: (row[0], row[1], row[2])))
-        if preserve_runtime_frontier or paired else _pareto_frontier
-    )
     out: list["Candidate"] = []
     index = 0
     for cell in sorted(shared_classes):
@@ -2576,7 +2588,8 @@ def tessera_group_composites(
             frontier, work = _bounded_quality_frontier(
                 members, menus, label, preserve_runtime_frontier or paired, compose_tuples)
         else:
-            frontier, sizes = _legacy_fused_frontier(menus, reduce_rows, label)
+            frontier, sizes = _legacy_fused_frontier(
+                menus, not (preserve_runtime_frontier or paired), label)
             work = {"fold_frontier": sizes}
         for total_bytes, total_cost, fmts in frontier:
             member_formats = dict(zip(members, fmts))

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import inspect
+import os
 import runpy
 import subprocess
 import sys
@@ -1391,3 +1392,204 @@ def test_a_qualification_from_the_other_mode_refuses(fake_measure, qualified_mod
     with pytest.raises(ValueError, match="native qualification differs"):
         served.measure(args)
     assert not Path(args.output).exists()
+
+
+@pytest.fixture
+def tr3_execution_dumps(fake_measure, runtime_bindings, monkeypatch):
+    args, _ = fake_measure
+    panel, inputs = served.load_panel(args.panel)
+    teacher_record = served.load_teacher(args.teacher, args.teacher_sha256, panel)
+    windows = [{**panel["windows"][0], "window_id": f"final-{i:04d}",
+                "document_id": f"doc-{i % 4}"} for i in range(25)]
+    panel["windows"] = windows
+    teacher_record["windows"] = windows
+    monkeypatch.setattr(served, "load_panel", lambda *a, **kw: (panel, inputs[:1] * 25))
+    monkeypatch.setattr(served, "summarize_panel", exp.summarize_panel)
+    monkeypatch.setattr(served, "self_manifest", lambda image, extra: {"image": image, **extra})
+    candidate = runtime_bindings[0]["candidate_identity"]
+    monkeypatch.setattr(served, "cached_checkpoint_identity", lambda *a: candidate)
+
+    def resolved(*, expected_kv_cache_dtype, compilation):
+        return served.observed_configuration(
+            _resolved_config(enforce_eager=compilation is None),
+            expected_kv_cache_dtype=expected_kv_cache_dtype, compilation=compilation)
+
+    monkeypatch.setattr(served, "observed_engine_configuration", lambda llm, *,
+                        requested_kv_cache_dtype, **kw: resolved(**kw))
+
+    def observe_workers(self, fn, kwargs):
+        configuration = resolved(expected_kv_cache_dtype=kwargs["expected_kv_cache_dtype"],
+                                 compilation=kwargs.get("compilation"))
+        return [{"rank": rank, "configuration": configuration} for rank in (1, 0)]
+
+    monkeypatch.setattr(_FakeLLM, "collective_rpc", observe_workers)
+    outputs = {}
+    for mode in ("compiled", "eager"):
+        args.execution_mode = mode
+        args.compilation_config = json.dumps(_FDO) if mode == "compiled" else None
+        output = Path(args.output).with_name(f"{mode}.json")
+        args.output = str(output)
+        args.qualify_then_score = str(output.with_suffix(".qualification.json"))
+        served.measure(args)
+        outputs[mode] = output
+    return outputs
+
+
+def test_tr3_pair_dumps_cli_binds_written_batch_dumps(tr3_execution_dumps, monkeypatch):
+    compiled, eager = (tr3_execution_dumps[mode] for mode in ("compiled", "eager"))
+    for dump in (compiled, eager):
+        assert json.loads(dump.read_bytes())["execution_mode"] == dump.stem
+        qualification = dump.with_suffix(".qualification.json")
+        assert json.loads(qualification.read_bytes())["execution_mode"] == dump.stem
+
+    compiled_sha, eager_sha = (hashlib.sha256(path.read_bytes()).hexdigest()
+                               for path in (compiled, eager))
+    output = eager.with_name("pair.json")
+    monkeypatch.setattr(sys, "argv", ["scorer", "pair-dumps", str(compiled), str(eager),
+                                      "--compiled-sha256", compiled_sha, "--eager-sha256", eager_sha,
+                                      "--output", str(output)])
+    served.main()
+    receipt = json.loads(output.read_bytes())
+    assert receipt["passed"] is True
+    assert receipt["serve_image"] == "image@sha256:" + "b" * 64
+    assert receipt["artifact_config_sha256"] == "4f5341e048984459471bfb9c894e6bf87e69b9c67402672af901631d1349f265"
+    assert receipt["compiled_file_sha256"] == compiled_sha and receipt["eager_file_sha256"] == eager_sha
+    assert receipt["measurement_fidelity"]["n_positions"] == 25 * 2047
+    output.unlink()
+    eager.write_bytes(eager.read_bytes() + b"\n")
+    with pytest.raises(SystemExit, match="2"):
+        served.main()
+    assert not output.exists()
+
+
+def test_tr3_pair_dumps_accepts_legacy_stamps_and_refuses_drift(tr3_execution_dumps):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    del compiled["execution_mode"], eager["execution_mode"]
+    receipt = served.check_paired_execution_dumps(compiled, eager)
+    assert receipt == served.check_paired_execution_dumps(eager, compiled)
+    compiled["runtime_binding"]["engine_kwargs"]["model"] = "/another/checkpoint/mount"
+    compiled["runtime_binding"]["worker_runtime"][0]["attention_runtime"][0]["allocated_kv_cache"]["shape"][0] = 12
+    compiled["serve_manifest"]["runtime_binding"] = copy.deepcopy(compiled["runtime_binding"])
+    assert served.check_paired_execution_dumps(compiled, eager)["passed"] is True
+    with pytest.raises(ValueError, match="one compiled and one eager"):
+        served.check_paired_execution_dumps(compiled, compiled)
+
+    mutations = [
+        (lambda d: d["runtime_binding"]["engine_kwargs"].update(tensor_parallel_size=4), "rank"),
+        (lambda d: d["runtime_binding"]["observed_worker_configuration"][1]["configuration"].pop(
+            "compilation_config"), "compilation"),
+        (lambda d: d.update(execution_mode="eager"), "execution mode"),
+        (lambda d: d["calibration_contract"].update(tokenizer_sha256="0" * 64), "calibration"),
+        (lambda d: d["serve_manifest"].update(image="image:latest"), "immutable serve image"),
+        (lambda d: d["runtime_binding"]["candidate_identity"]["metadata"][0].update(sha256="0" * 64),
+         "content-bound checkpoint"),
+        (lambda d: d["rank_calls"][1].pop(), "rank"),
+        (lambda d: d["per_position_kl"].pop(), "window"),
+    ]
+    for mutate, match in mutations:
+        bad = copy.deepcopy(compiled)
+        mutate(bad)
+        with pytest.raises(ValueError, match=match):
+            served.check_paired_execution_dumps(bad, eager)
+
+
+@pytest.mark.parametrize(("kind", "error"), [
+    ("symlink", "symbolic links"), ("fifo", "regular file"), ("hardlink", "same file"),
+])
+def test_tr3_pair_dumps_refuses_unsafe_inputs(tmp_path, kind, error):
+    compiled, eager, output = (tmp_path / name for name in ("compiled", "eager", "pair"))
+    compiled.write_bytes(b"not a JSON dump")
+    if kind == "symlink":
+        eager.symlink_to(compiled)
+    elif kind == "hardlink":
+        eager.hardlink_to(compiled)
+    else:
+        os.mkfifo(eager)
+    result = subprocess.run(
+        [sys.executable, str(Path(served.__file__).resolve()), "pair-dumps", str(compiled), str(eager),
+         "--compiled-sha256", "0" * 64, "--eager-sha256", "1" * 64, "--output", str(output)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 2 and error in result.stderr
+    assert not output.exists()
+
+
+def test_tr3_pair_dumps_requires_exact_tp_integers(tr3_execution_dumps):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    mutations = [
+        lambda d: d["runtime_binding"]["worker_runtime"][1].update(rank=True),
+        lambda d: d["runtime_binding"]["observed_worker_configuration"][0].update(rank=False),
+        lambda d: d["runtime_binding"]["worker_runtime"][0].update(world_size=2.0),
+        lambda d: d["rank_calls"][0][1].update(rank=True),
+        lambda d: d["rank_calls"][0][0].update(world_size=2.0),
+        lambda d: d["rank_calls"][0][0]["calls"][0].__setitem__(0, True),
+    ]
+    for mutate in mutations:
+        bad = copy.deepcopy(compiled)
+        mutate(bad)
+        bad["serve_manifest"]["runtime_binding"] = copy.deepcopy(bad["runtime_binding"])
+        with pytest.raises(ValueError, match="rank|geometry"):
+            served.check_paired_execution_dumps(bad, eager)
+
+
+def test_tr3_pair_dumps_refuses_nonlist_kv_shape(tr3_execution_dumps):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    for dump in (compiled, eager):
+        binding = dump["runtime_binding"]
+        attention = binding["worker_runtime"][0]["attention_runtime"][0]
+        attention["backend"] = "fixture.OtherBackend"
+        attention["allocated_kv_cache"]["shape"] = ""
+        dump["serve_manifest"]["runtime_binding"] = copy.deepcopy(binding)
+    with pytest.raises(ValueError, match="allocated KV geometry"):
+        served.check_paired_execution_dumps(compiled, eager)
+
+
+@pytest.mark.parametrize("value", [True, float("nan"), float("inf"), float("-inf")])
+def test_tr3_pair_dumps_refuses_invalid_kl_samples(tr3_execution_dumps, value):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    compiled["per_position_kl"][0][0] = value
+    with pytest.raises(ValueError, match="vector"):
+        served.check_paired_execution_dumps(compiled, eager)
+
+
+def test_tr3_pair_dumps_checks_second_teacher_kl(tr3_execution_dumps):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    teacher = "b" * 64
+    for dump in (compiled, eager):
+        for binding in (dump["runtime_binding"], dump["serve_manifest"]["runtime_binding"]):
+            binding["teacher2_sha256"] = teacher
+        dump["second_teacher_full_vocabulary_kl"] = {teacher: {
+            "teacher_source_execution": {"teacher": 2},
+            "per_position_kl": copy.deepcopy(dump["per_position_kl"]),
+        }}
+    assert served.check_paired_execution_dumps(compiled, eager)["passed"] is True
+    vectors = eager["second_teacher_full_vocabulary_kl"][teacher]["per_position_kl"]
+    for invalid in ("0.25", True, float("nan"), float("inf"), float("-inf")):
+        vectors[0][0] = invalid
+        with pytest.raises(ValueError, match="per-position KL vector"):
+            served.check_paired_execution_dumps(compiled, eager)
+
+
+def test_tr3_pair_dumps_requires_producer_identity(tr3_execution_dumps):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    for dump in (compiled, eager):
+        del dump["runtime_binding"]["producer_identity"]
+        del dump["serve_manifest"]["runtime_binding"]["producer_identity"]
+    with pytest.raises(ValueError, match="producer identity"):
+        served.check_paired_execution_dumps(compiled, eager)
+
+
+@pytest.mark.parametrize("side", ["compiled", "eager"])
+def test_tr3_pair_dumps_requires_matching_manifest_binding(tr3_execution_dumps, side):
+    compiled, eager = (json.loads(tr3_execution_dumps[mode].read_bytes())
+                       for mode in ("compiled", "eager"))
+    dump = compiled if side == "compiled" else eager
+    dump["serve_manifest"]["runtime_binding"]["engine_kwargs"]["enforce_eager"] = side == "compiled"
+    with pytest.raises(ValueError, match="manifest runtime binding"):
+        served.check_paired_execution_dumps(compiled, eager)

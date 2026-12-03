@@ -8,6 +8,7 @@ import io
 import mmap
 import os
 from pathlib import Path
+import shutil
 import weakref
 
 from .digests import bytes_sha256hex
@@ -164,6 +165,19 @@ class MemoryViewReader(io.RawIOBase):
 def _require_kernel_seals(fd):
     if kernel_seal_bits(fd) & _SEALS != _SEALS:
         raise RuntimeError("original material lacks required kernel seals")
+
+
+@contextmanager
+def sealed_executable(name, source):
+    """Yield a sealed Linux executable descriptor, positioned for identity verification."""
+    flags = _MFD_CLOEXEC | _MFD_ALLOW_SEALING | getattr(os, "MFD_EXEC", 0)
+    with os.fdopen(_create_memfd(name, flags), "w+b") as program:
+        shutil.copyfileobj(source, program)
+        program.flush()
+        fcntl.fcntl(program.fileno(), _F_ADD_SEALS, _SEALS)
+        _require_kernel_seals(program.fileno())
+        program.seek(0)
+        yield program
 
 
 class SealedBuffer:
@@ -344,8 +358,10 @@ def open_nofollow_directory(filename, *, create=False, identity=None):
                 except FileExistsError:
                     pass
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            os.close(directory)
-            directory = child
+            # Own the child before closing its parent: a failed close then
+            # releases the child once and never closes the parent twice.
+            parent, directory = directory, child
+            os.close(parent)
         if identity is not None:
             current = os.fstat(directory)
             if (current.st_dev, current.st_ino) != tuple(identity):
