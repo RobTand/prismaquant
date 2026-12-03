@@ -359,6 +359,7 @@ def test_load_contract_binds_every_tensor_and_the_input(checkpoint):
         experts_implementation="eager")
     contract = glm_mtp_capture.mtp_layer_initialization_contract(loaded, receipt, input_manifest=_input_ref())
     assert contract["schema"] == "prismaquant.mtp_layer_initialization.v1"
+    assert contract["model_class"] == "prismaquant.glm_mtp.Glm5NextMtpLayer"
     assert contract["layer_prefix"] == PREFIX
     assert contract["checkpoint_tensors"] == receipt["tensors"]
     assert contract["experts_implementation"] == "eager"

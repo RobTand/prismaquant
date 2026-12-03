@@ -7,6 +7,9 @@ import json
 from collections.abc import Iterable
 from typing import Any, TypedDict
 
+from .source_load_contract import (
+    MTP_LAYER_INITIALIZATION_SCHEMA, validate_pretrained_initialization_contract,
+)
 from .digests import DIRECT_ASCII_STRICT, is_sha256hex
 
 
@@ -243,48 +246,6 @@ def merge_streaming_selected_initialization_witnesses(
     return merged
 
 
-_INITIALIZATION_CONTRACT_ATTRIBUTE = "_prismaquant_pretrained_initialization_contract"
-_MTP_LAYER_INITIALIZATION_SCHEMA = "prismaquant.mtp_layer_initialization.v1"
-
-
-def clear_pretrained_initialization_contract(model):
-    """Retire an earlier completion before checkpoint finalization starts."""
-    model.__dict__.pop(_INITIALIZATION_CONTRACT_ATTRIBUTE, None)
-
-
-def record_pretrained_initialization(model, *, transformers_version):
-    """Record successful missing-state initialization on the loaded model."""
-    setattr(model, _INITIALIZATION_CONTRACT_ATTRIBUTE, {
-        "schema": "prismaquant.pretrained_initialization.v1",
-        "scope": "checkpoint_missing_state",
-        "status": "completed",
-        "transformers_version": transformers_version,
-    })
-
-
-def validate_pretrained_initialization_contract(value):
-    """Validate and copy a checkpoint initialization provenance descriptor."""
-    if not isinstance(value, dict) or set(value) != {
-        "schema", "scope", "status", "transformers_version"
-    } or value.get("schema") != "prismaquant.pretrained_initialization.v1" \
-            or value.get("scope") != "checkpoint_missing_state" \
-            or value.get("status") != "completed" \
-            or not isinstance(value.get("transformers_version"), str) \
-            or not value["transformers_version"].strip():
-        raise ValueError("Missing or invalid pretrained initialization contract")
-    return dict(value)
-
-
-def pretrained_initialization_contract(model):
-    """Require evidence that this model completed checkpoint initialization.
-
-    From-config skeletons have no such descriptor. This records the load
-    phase, not a general certification of subsequent model mutations.
-    """
-    return validate_pretrained_initialization_contract(
-        getattr(model, _INITIALIZATION_CONTRACT_ATTRIBUTE, None))
-
-
 def validate_source_initialization_contract(value):
     """Read a qualified source-loading route without conflating the routes.
 
@@ -292,10 +253,8 @@ def validate_source_initialization_contract(value):
     and the checkpoint load of one MTP layer outside that forward.
     """
     if isinstance(value, dict) and value.get("schema") == "prismaquant.streaming_initialization.v1":
-        from .streaming_initialization import validate_streaming_initialization_contract
         return validate_streaming_initialization_contract(value)
-    if isinstance(value, dict) and value.get("schema") == "prismaquant.mtp_layer_initialization.v1":
-        from .streaming_initialization import validate_mtp_layer_initialization_contract
+    if isinstance(value, dict) and value.get("schema") == MTP_LAYER_INITIALIZATION_SCHEMA:
         return validate_mtp_layer_initialization_contract(value)
     return validate_pretrained_initialization_contract(value)
 
@@ -319,7 +278,7 @@ def validate_mtp_layer_initialization_contract(value):
             "dtype", "layer_prefix", "experts_implementation", "checkpoint_tensors",
             "state", "state_sha256", "source_map_sha256", "input"}
     if (not isinstance(value, dict) or set(value) != keys or
-            value.get("schema") != _MTP_LAYER_INITIALIZATION_SCHEMA or
+            value.get("schema") != MTP_LAYER_INITIALIZATION_SCHEMA or
             value.get("scope") != "mtp_layer_checkpoint_load" or
             value.get("status") != "completed" or
             any(not isinstance(value.get(k), str) or not value[k]

@@ -4,13 +4,9 @@
 The package reads JSON contracts, tensor tables and native extension sources
 at runtime: model, serving and lane specs; exact IQ lookup tables; kernel
 qualifications and JIT source identities; and the Tessera integration contract.
-Those files are declared in
-`[tool.setuptools.package-data]`, which is easy to break silently: the package
-still imports, and the failure only appears when something asks for a profile
-— i.e. on a user's first real run, not in any import smoke test.
-
-`run-pipeline.sh` is checked for the same reason:
-they are the shipped orchestration surface.
+Package data is declared in `pyproject.toml` and `MANIFEST.in`. The package
+can import successfully even when a file needed at first use is missing.
+The archives must also contain the entry point `run-pipeline.sh`.
 
 Usage: check_dist.py <dist-dir> <source-root>
 """
@@ -30,6 +26,7 @@ def _expected(source_root: str) -> set[str]:
         "prismaquant/model_profiles/specs/*.json",
         "prismaquant/serving_profile_specs/*.json",
         "prismaquant/lane_specs/*.json",
+        "prismaquant/lane_specs/glm_fused_ownership/*.json",
         "prismaquant/data/*.pt",
         "prismaquant/data/*.json",
         "prismaquant/kernels/*.cpp",
@@ -62,10 +59,8 @@ def main() -> None:
     missing = sorted(n for n in expected if n not in names)
     if missing:
         sys.exit(f"wheel {os.path.basename(wheels[0])} is missing "
-                 f"{len(missing)} runtime data file(s): {missing}. Fix "
-                 "[tool.setuptools.package-data] in pyproject.toml — an "
-                 "installed prismaquant cannot resolve a profile without "
-                 "these, and it fails at first use, not at import.")
+                 f"{len(missing)} runtime data file(s): {missing}. Check "
+                 "[tool.setuptools.package-data] in pyproject.toml and MANIFEST.in.")
     print(f"wheel OK: all {len(expected)} runtime data files present")
 
     # The sdist prefixes everything with `<name>-<version>/`.

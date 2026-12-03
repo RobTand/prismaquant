@@ -17,7 +17,7 @@ produces, under the *same* legality.
 question                                     owner
 ===========================================  ==========================================
 which tensors are quantizable, and which     ``ModelProfile.build_model_graph``
-units must share one format                  (``model_profiles/structure.py``)
+units must share one format                  (``model_profiles/structure/__init__.py``)
 is (shape, format) legal on this profile,    ``allocator_candidates.check_format_applicability``
 including passthrough-source integrity
 what dtype is each source tensor             ``allocator_candidates._scan_source_dtype_manifest``

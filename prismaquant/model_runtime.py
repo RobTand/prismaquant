@@ -5,7 +5,7 @@ import contextlib as _contextlib
 from contextvars import ContextVar as _ContextVar
 from threading import Lock
 from .fla_config_pin import pin_fla_configs
-from .streaming_initialization import (
+from .source_load_contract import (
     clear_pretrained_initialization_contract,
     record_pretrained_initialization,
 )

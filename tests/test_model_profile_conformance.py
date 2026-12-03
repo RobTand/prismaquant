@@ -346,7 +346,7 @@ def test_has_mtp_implies_a_buildable_mtp_module(profile):
 # this one shape. A declaration can rot at either end, so both ends are
 # pinned:
 #
-#   json key -> parser    a key in `specs/*.json` that `structure.py`'s
+#   json key -> parser    a key in `specs/*.json` that the structure parser's
 #                         `from_dict` never names is dropped at load, so
 #                         the file describes a model the pipeline never
 #                         sees. Caught by `..._key_is_parsed`.
@@ -364,7 +364,7 @@ def test_has_mtp_implies_a_buildable_mtp_module(profile):
 
 _PACKAGE_ROOT = pathlib.Path(prismaquant.__file__).resolve().parent
 STRUCTURE_SPEC_DIR = _PACKAGE_ROOT / "model_profiles" / "specs"
-STRUCTURE_PARSER = _PACKAGE_ROOT / "model_profiles" / "structure.py"
+STRUCTURE_PARSER = _PACKAGE_ROOT / "model_profiles" / "structure/__init__.py"
 SERVING_SPEC_DIR = _PACKAGE_ROOT / "serving_profile_specs"
 SERVING_PARSER = _PACKAGE_ROOT / "serving_profiles.py"
 
@@ -432,7 +432,7 @@ SERVING_DOC_ONLY_KEYS = frozenset({
 })
 STRUCTURE_DOC_ONLY_FIELDS = frozenset({
     # Schema-version marker. Read by `from_dict` itself as a parse-time
-    # guard (structure.py raises on a version mismatch) and deliberately
+    # guard (the parser raises on a version mismatch) and deliberately
     # never again — nothing downstream branches on the schema version, and
     # a consumer that did would be a bug.
     "schema",
@@ -556,7 +556,7 @@ _SPEC_GETATTR_RECEIVER = r"[A-Za-z0-9_.]*spec[A-Za-z0-9_.]*"
 
 def _structure_field_readers(field_name: str) -> list[str]:
     """Modules that read `ModelStructureSpec.<field_name>`. The definition
-    site (structure.py) is excluded: a field the spec only ever reads back
+    site is excluded: a field the spec only ever reads back
     to itself has not reached base.py or any pipeline stage, which is
     exactly the gap R26 is about."""
     attr = re.compile(rf"\b{_SPEC_ATTR_RECEIVER}\.{re.escape(field_name)}\b")

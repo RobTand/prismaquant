@@ -211,6 +211,14 @@ def test_default_profile_common_fused_groups_are_profile_owned():
     )
 
 
+def test_graph_builder_detects_the_profile_from_the_model():
+    model = _Qwen3Toy()
+    model.config = {"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]}
+    graph = build_model_graph(model)
+    assert (graph.profile_name, graph.spec_id) == ("qwen3", "qwen3")
+    assert graph.by_recipe_name()["lm_head.weight"].pinned
+
+
 def test_qwen_model_graph_records_recipe_group_and_pinned_head():
     profile = Qwen3_5Profile()
     graph = profile.build_model_graph(_QwenToy())
