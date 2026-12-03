@@ -2438,12 +2438,13 @@ def _legacy_fused_frontier(menus, pareto, label):
     """Fold member menus into the group frontier: Pareto, or every row sorted.
 
     ``PQ_ALLOC_CANDIDATES_RS`` runs the fold in Rust (``alloc_candidates_rs``);
-    this Python fold is the reference it must match row for row.
+    this Python fold is the reference it must match row for row, and it runs
+    whenever the Rust fold declines an input outside its domain.
     """
-    program = alloc_candidates_rs.program()
-    if program:
-        frontier, sizes, refused = alloc_candidates_rs.fold(
-            program, menus, pareto, _GROUP_FOLD_MAX_PAIRS, label)
+    native = alloc_candidates_rs.program()
+    reply = native and alloc_candidates_rs.fold(native, menus, pareto, _GROUP_FOLD_MAX_PAIRS, label)
+    if reply:
+        frontier, sizes, refused = reply
         if refused is not None:
             raise _fold_guard_error(label, *refused)
         return frontier, sizes

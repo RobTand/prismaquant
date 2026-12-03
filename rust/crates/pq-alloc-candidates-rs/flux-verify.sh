@@ -46,18 +46,28 @@ cp "$CARGO_TARGET_DIR/release/pq-alloc-candidates-rs" "$binary"
 sha256sum "$binary" | tee "$OUT/binary.sha256"
 
 PY=$(bash tools/flux/test_venv.sh)
+pin=$(sha256sum "$binary" | cut -d' ' -f1)
 run_pytest() { (cd "$1" && shift && PYTHONPATH=. "$PY/bin/python" -m pytest -q -p no:cacheprovider -rfE "$@"); }
+native_pytest() { PQ_ALLOC_CANDIDATES_RS=$binary PQ_ALLOC_CANDIDATES_RS_SHA256=$pin run_pytest "$@"; }
 rc=0
 run_pytest "$scratch/red" -p no:xdist tests/test_alloc_candidates_rs.py > "$OUT/red.log" 2>&1 || rc=$?
-echo "RED exit=$rc (must be non-zero)"; tail -3 "$OUT/red.log"
+echo "RED exit=$rc (must be non-zero)"; grep -E "^(FAILED|ERROR)|passed|failed" "$OUT/red.log"
 test "$rc" != 0
-PQ_ALLOC_CANDIDATES_RS=$binary run_pytest "$scratch/head" -p no:xdist -s tests/test_alloc_candidates_rs.py | tee "$OUT/green.log"
+native_pytest "$scratch/head" -p no:xdist -s tests/test_alloc_candidates_rs.py | tee "$OUT/green.log"
 mapfile -t suite < <(git grep -l allocator_candidates -- 'tests/test_*.py')
+suite+=(tests/test_alloc_candidates_rs.py tests/test_architecture_doc.py tests/test_docs_staleness.py tests/test_bazel_build_files.py)
 run_pytest "$scratch/head" -n "$CORES" "${suite[@]}" > "$OUT/suite-python.log" 2>&1
 tail -1 "$OUT/suite-python.log"
-PQ_ALLOC_CANDIDATES_RS=$binary run_pytest "$scratch/head" -n "$CORES" "${suite[@]}" > "$OUT/suite-rust.log" 2>&1
+native_pytest "$scratch/head" -n "$CORES" "${suite[@]}" > "$OUT/suite-rust.log" 2>&1
 tail -1 "$OUT/suite-rust.log"
 
+netdata() {
+    local query="http://localhost:19999/api/v1/data?chart=system.cpu&after=-120&format=json"
+    echo "$query" > "$OUT/netdata-$1.query"
+    curl -s --max-time 10 "$query" > "$OUT/netdata-$1.json" || echo "curl exit $?" >> "$OUT/netdata-$1.query"
+    echo "netdata $1: $(wc -c < "$OUT/netdata-$1.json") bytes"
+}
+netdata before
 for workload in representative large preserve; do
     for engine in python rust; do
         PYTHONPATH=. /usr/bin/time -f '%e\t%U\t%S\t%M' -o "$OUT/bench-$workload-$engine.time" \
@@ -66,6 +76,15 @@ for workload in representative large preserve; do
     done
     python3 -c 'import json, sys; a, b = (json.load(open(p)) for p in sys.argv[1:]); assert a["digest"] == b["digest"], (a, b)' \
         "$OUT/bench-$workload-python.json" "$OUT/bench-$workload-rust.json"
+done
+netdata after
+for engine in python rust; do
+    PYTHONPATH=. "$PY/bin/python" -m cProfile -o "$OUT/profile-preserve-$engine.prof" \
+        "$crate/bench.py" "$engine" preserve "$binary" > "$OUT/profile-preserve-$engine.json"
+    test -s "$OUT/profile-preserve-$engine.json"
+    "$PY/bin/python" -c 'import pstats, sys; pstats.Stats(sys.argv[1]).sort_stats("tottime").print_stats(12)' \
+        "$OUT/profile-preserve-$engine.prof" > "$OUT/profile-preserve-$engine.txt"
+    grep -A16 "ncalls" "$OUT/profile-preserve-$engine.txt"
 done
 
 PATH="$PY/bin:$PATH" "$PY/bin/python" tools/bazel/build_files.py --check

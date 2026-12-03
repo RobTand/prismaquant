@@ -16,6 +16,7 @@ import sys
 import time
 
 from prismaquant import alloc_candidates_rs, allocator_candidates as ac
+from prismaquant.digests import bytes_sha256hex
 
 # (members as (rows, cols), rungs per member, lowest bpp, Pareto mode)
 WORKLOADS = {
@@ -39,9 +40,12 @@ def menus(workload):
 
 
 def main(engine, workload, binary=None):
-    os.environ.pop(alloc_candidates_rs.ENV, None)
+    for name in (alloc_candidates_rs.ENV, alloc_candidates_rs.PIN_ENV):
+        os.environ.pop(name, None)
     if engine == "rust":
         os.environ[alloc_candidates_rs.ENV] = binary
+        with open(binary, "rb") as program:
+            os.environ[alloc_candidates_rs.PIN_ENV] = bytes_sha256hex(program.read())
     data = menus(workload)
     usage = lambda who: resource.getrusage(who)
     before = [usage(resource.RUSAGE_SELF), usage(resource.RUSAGE_CHILDREN)]

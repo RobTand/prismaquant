@@ -34,6 +34,10 @@ pub struct Fold {
     /// `[frontier rows, reduced member rows]` of the step whose cross product
     /// is larger than `max_pairs`. The caller raises its guard error.
     pub refused: Option<[usize; 2]>,
+    /// Why the fold left its domain: a byte total outside `i64` or a cost
+    /// total that is not finite. Python's integers and floats go on where
+    /// these do not, so the caller runs its Python fold instead.
+    pub declined: Option<String>,
     pub bytes: Vec<i64>,
     pub costs: Vec<f64>,
     pub picks: Vec<u32>,
@@ -44,11 +48,29 @@ struct Header<'a> {
     schema: &'static str,
     sizes: &'a [usize],
     refused: Option<[usize; 2]>,
+    declined: Option<&'a str>,
     rows: usize,
     members: usize,
 }
 
 impl Fold {
+    fn stopped(
+        members: usize,
+        sizes: Vec<usize>,
+        refused: Option<[usize; 2]>,
+        declined: Option<String>,
+    ) -> Fold {
+        Fold {
+            members,
+            sizes,
+            refused,
+            declined,
+            bytes: Vec::new(),
+            costs: Vec::new(),
+            picks: Vec::new(),
+        }
+    }
+
     /// One JSON header line, then the native-endian `bytes`, `costs` and
     /// `picks` arrays. The reader runs on the same host, so native order is
     /// its order, and binary floats are exact by construction.
@@ -57,6 +79,7 @@ impl Fold {
             schema: RESULT,
             sizes: &self.sizes,
             refused: self.refused,
+            declined: self.declined.as_deref(),
             rows: self.bytes.len(),
             members: self.members,
         };
@@ -173,27 +196,29 @@ pub fn fold(request: &Request) -> Result<Fold, String> {
         let rows = reduce_member(menu, &member_ranks, pareto);
         let pairs = bytes.len() as u128 * rows.len() as u128;
         if pairs > u128::from(request.max_pairs) {
-            return Ok(Fold {
-                members: request.menus.len(),
-                sizes,
-                refused: Some([bytes.len(), rows.len()]),
-                bytes: Vec::new(),
-                costs: Vec::new(),
-                picks: Vec::new(),
-            });
+            let refused = Some([bytes.len(), rows.len()]);
+            return Ok(Fold::stopped(request.menus.len(), sizes, refused, None));
         }
         let capacity = usize::try_from(pairs).map_err(|_| "pair count overflows usize")?;
         let mut product = Vec::with_capacity(capacity);
         for parent in 0..bytes.len() {
             for &pick in &rows {
                 let row = &menu[pick as usize];
-                let total = bytes[parent]
-                    .checked_add(row.0)
-                    .ok_or_else(|| format!("member {member}: byte total overflows i64"))?;
                 let cost = costs[parent] + row.1;
-                if !cost.is_finite() {
-                    return Err(format!("member {member}: cost total is not finite"));
-                }
+                let Some(total) = bytes[parent]
+                    .checked_add(row.0)
+                    .filter(|_| cost.is_finite())
+                else {
+                    let reason = format!(
+                        "member {member}: a byte total leaves i64 or a cost total is not finite"
+                    );
+                    return Ok(Fold::stopped(
+                        request.menus.len(),
+                        sizes,
+                        None,
+                        Some(reason),
+                    ));
+                };
                 product.push(Pair {
                     bytes: total,
                     cost,
@@ -252,6 +277,7 @@ pub fn fold(request: &Request) -> Result<Fold, String> {
         members: width,
         sizes,
         refused: None,
+        declined: None,
         bytes,
         costs,
         picks: columns,
@@ -358,11 +384,23 @@ mod tests {
     }
 
     #[test]
+    fn totals_outside_i64_or_finite_floats_decline() {
+        for row in [
+            (i64::MAX, 1.0, "a"),
+            (i64::MIN, 1.0, "a"),
+            (1, f64::MAX, "a"),
+        ] {
+            let out = fold(&request(true, 10, vec![menu(&[row]), menu(&[row])])).unwrap();
+            assert!(out.declined.is_some());
+            assert_eq!(
+                (out.sizes, out.refused, out.bytes.len()),
+                (vec![1], None, 0)
+            );
+        }
+    }
+
+    #[test]
     fn invalid_input_fails_closed() {
-        let big = menu(&[(i64::MAX, 1.0, "a")]);
-        assert!(fold(&request(true, 10, vec![big.clone(), big])).is_err());
-        let huge = menu(&[(1, f64::MAX, "a")]);
-        assert!(fold(&request(true, 10, vec![huge.clone(), huge])).is_err());
         assert!(fold(&request(true, 10, vec![menu(&[(1, f64::NAN, "a")])])).is_err());
         assert!(fold(&request(true, 10, vec![])).is_err());
         let mut wrong = request(true, 10, vec![menu(&[(1, 1.0, "a")])]);

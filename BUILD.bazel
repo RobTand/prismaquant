@@ -999,6 +999,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/alloc_candidates_rs",
+        ":prismaquant/digests",
     ],
 )
 
@@ -2588,6 +2589,12 @@ pq_py_library(
     name = "prismaquant/alloc_candidates_rs",
     srcs = [
         "prismaquant/alloc_candidates_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/io_buffers",
     ],
 )
 

@@ -1,6 +1,8 @@
 //! Read one fold request as JSON on stdin and write its result on stdout:
 //! a JSON header line, then native-endian arrays (see `Fold::write`).
-//! Any invalid request exits 2 with the reason on stderr.
+//! A total outside `i64` or finite `f64` is declined in the header (exit 0);
+//! the caller runs its Python fold. Any invalid request exits 2 with the reason
+//! on stderr.
 
 use std::io::{BufWriter, Read, Write};
 use std::process::ExitCode;
