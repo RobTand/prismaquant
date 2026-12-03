@@ -209,7 +209,10 @@ class SealedBuffer:
         self.size = int(size)
         self._map = None
         self._fd = None
-        with ExitStack() as stack:
+        # Not `with`: CPython 3.12 emits a line event on a `with` exit outside
+        # its handler, so an interrupt there would skip the close.
+        stack = ExitStack()
+        try:
             fd = open_owned(owner or stack, _memfd_call(), b"pq-io", _MFD_CLOEXEC | _MFD_ALLOW_SEALING)
             if fd < 0:  # the libc call's failure; os.memfd_create raises instead
                 raise OSError(ctypes.get_errno(), "memfd_create('pq-io') failed")
@@ -219,6 +222,9 @@ class SealedBuffer:
                     fd, self.size,
                     flags=mmap.MAP_SHARED | getattr(mmap, "MAP_POPULATE", 0))
             self._fd, _ = fd, stack.pop_all()  # one line: owned by self, or closed by the stack
+        except BaseException:  # not `finally`: its line would run after self owns the descriptor
+            stack.close()
+            raise
 
     def fill_bytes(self, payload: bytes) -> None:
         """Fill owned writable pages from an already-delivered exact byte payload."""
@@ -308,9 +314,9 @@ class SealedBuffer:
         if self._map is not None:
             self._map.close()
             self._map = None
-        fd = self._fd
-        if fd is not None:
-            self._fd = os.close(fd)  # close and clear on one line: never closed twice
+        # One line closes and clears: an interrupt leaves the buffer open (close
+        # again) or closed and cleared, never closed with a stale number.
+        self._fd = None if self._fd is None else os.close(self._fd)
 
 
 

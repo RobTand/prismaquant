@@ -60,22 +60,28 @@ def _sc_read_executable(path: str) -> bytes:
             or os.path.normpath(path) != path):
         raise _sc_fault(f"needs an absolute normalized path, not {path!r}")
     parts = path.split("/")[1:]
-    with ExitStack() as stack:
-        try:
-            parent = open_owned(stack, os.open, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            for part in parts[:-1]:
-                parent = open_owned(stack, os.open, part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                    dir_fd=parent)
-            leaf = open_owned(stack, os.open, parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                              dir_fd=parent)
-            info = os.fstat(leaf)
-            if not stat.S_ISREG(info.st_mode) or not _sc_may_execute(info):
-                raise _sc_fault(f"{path!r} is not a regular file this process may execute")
-            chunks = []
-            while chunk := os.read(leaf, 1 << 20):
-                chunks.append(chunk)
-        except OSError as exc:
-            raise _sc_fault(f"cannot read {path!r} without following a symlink: {exc}") from None
+    # Not `with`: CPython 3.12 emits a line event on a `with` exit outside its
+    # handler, so an interrupt there skips the close. The body closes the stack
+    # itself as its last line, and `finally` closes it again (a no-op then).
+    stack = ExitStack()
+    try:
+        parent = open_owned(stack, os.open, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        for part in parts[:-1]:
+            parent = open_owned(stack, os.open, part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                dir_fd=parent)
+        leaf = open_owned(stack, os.open, parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                          dir_fd=parent)
+        info = os.fstat(leaf)
+        if not stat.S_ISREG(info.st_mode) or not _sc_may_execute(info):
+            raise _sc_fault(f"{path!r} is not a regular file this process may execute")
+        chunks = []
+        while chunk := os.read(leaf, 1 << 20):
+            chunks.append(chunk)
+        stack.close()
+    except OSError as exc:
+        raise _sc_fault(f"cannot read {path!r} without following a symlink: {exc}") from None
+    finally:
+        stack.close()
     payload = b"".join(chunks)
     if len(payload) != info.st_size:
         raise _sc_fault(f"{path!r} changed while it was read")
@@ -101,13 +107,16 @@ def shipcard_engine() -> SealedBuffer | None:
         raise _sc_fault(f"{path!r} does not match {PIN}")
     with _SC_LOCK:
         if pin not in _SC_SEALED:
-            with ExitStack() as stack:
-                buffer = SealedBuffer(len(payload), owner=stack)  # the stack closes its memfd until cached
+            stack = ExitStack()  # closes the memfd until the cache owns it (see _sc_read_executable)
+            try:
+                buffer = SealedBuffer(len(payload), owner=stack)
                 buffer.fill_bytes(payload)
                 if buffer.seal() != pin:
                     raise _sc_fault("sealed bytes differ from the pinned digest")
                 buffer.require_sealed()
                 _SC_SEALED[pin], _ = buffer, stack.pop_all()  # one line: cached, or closed by the stack
+            finally:
+                stack.close()
         return _SC_SEALED[pin]
 
 
@@ -179,16 +188,19 @@ def native_or_reference(sealed: SealedBuffer | None, op: str, reference: Callabl
         body = json.dumps(request, ensure_ascii=False).encode()
     except UnicodeEncodeError:  # A surrogate-escaped name: the engine reads UTF-8 only.
         return reference()
-    with ExitStack() as stack:
-        try:
-            fd = open_owned(stack, sealed.dup_sealed_fd)
-            child = subprocess.run([f"/proc/self/fd/{fd}"], pass_fds=(fd,), input=body,
-                                   capture_output=True, check=False)
-            reply = strict_json_loads(
-                child.stdout.decode("utf-8"), duplicate=lambda key: ValueError(f"duplicate key {key!r}"),
-                constant=lambda name: ValueError(f"nonfinite constant {name}")) if child.returncode == 0 else None
-        except (OSError, ValueError) as exc:
-            raise _sc_fault(f"{op} failed: {exc!r}") from None
+    stack = ExitStack()  # see _sc_read_executable
+    try:
+        fd = open_owned(stack, sealed.dup_sealed_fd)
+        child = subprocess.run([f"/proc/self/fd/{fd}"], pass_fds=(fd,), input=body,
+                               capture_output=True, check=False)
+        stack.close()
+        reply = strict_json_loads(
+            child.stdout.decode("utf-8"), duplicate=lambda key: ValueError(f"duplicate key {key!r}"),
+            constant=lambda name: ValueError(f"nonfinite constant {name}")) if child.returncode == 0 else None
+    except (OSError, ValueError) as exc:
+        raise _sc_fault(f"{op} failed: {exc!r}") from None
+    finally:
+        stack.close()
     if reply is None:
         raise _sc_fault(f"{op} exited {child.returncode}: {child.stderr.decode(errors='replace')[:2000]}")
     if os.environ.get("PQ_SHIPCARD_RS_PROFILE"):
