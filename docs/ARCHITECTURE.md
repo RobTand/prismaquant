@@ -31536,6 +31536,78 @@ verifies at `fe89b79a…` with its card in place. Tests:
 `test_documenting_an_artifact_does_not_invalidate_its_own_card`,
 `test_a_card_stamped_while_the_readme_was_hashed_still_verifies`.
 
+**Optional native hashing engine (#5649).** `rust/crates/pq-shipcard-rs` is a
+standalone Cargo crate (its own `[workspace]` and `Cargo.lock`) that computes
+three shipcard results: every requested `compute_model_sha` scope in one walk,
+so `accepted_model_shas()` reads each file once instead of three times (the
+weight-manifest sidecar is parsed and hashed from that one read); the
+`build_weight_content_manifest` digests; and the read loop of
+`verify_safetensors_content_once` (`_read_safetensors_containers`). Containers
+and files hash in parallel, on at most as many workers as the process's CPU
+affinity allows. The engine is off by default. To use it, set
+`PQ_SHIPCARD_RS` to the binary's absolute path and `PQ_SHIPCARD_RS_SHA256` to
+its SHA-256 (`docs/design/runtime_flags.md` §6). `prismaquant/shipcard_rs.py`
+is the bridge; it imports only the standard library, `contract_checks` (the
+strict JSON reader), `digests` and `io_buffers`. Each public entry point calls
+`shipcard_rs.shipcard_engine()` before it looks at its own input. On every call that
+checks both variables, a lowercase 64-digit pin, an absolute normalized path
+with no surrounding whitespace or NUL reached with no symlink, a regular file
+this process may execute by its effective IDs, and a known
+`PQ_SHIPCARD_RS_MODE`, then rereads and rehashes the opened file. Only bytes
+that match the pin are used: they are kept in a sealed memfd
+(`io_buffers.SealedBuffer`, cached by that digest) and that descriptor is
+executed, so the program that runs is the program that was hashed. The
+worker budget (`PQ_SHIPCARD_RS_THREADS`) is part of that configuration check.
+Every descriptor the bridge or `SealedBuffer` opens is acquired through
+`io_buffers.open_owned`, which registers a C-only close (`os.close` over the
+held list) on an `ExitStack` before the call that opens it. The stacks are
+closed as the last line of the guarded block and again in `finally`, not by a
+`with` block: CPython 3.12 emits a line event on a `with` exit outside its
+handler, and an interrupt there skipped the close. For the same reason the
+engine cache takes no lock. A descriptor moves from its stack to a C
+`io.FileIO` on one line (`io_buffers._file_owning`): a gate list turns the
+stack's close off, then the file takes the descriptor. `SealedBuffer` and
+`sealed_executable` own their memfds this way, and `SealedBuffer.close` is the
+file's close, one C call that clears the number before `close(2)`. The engine
+cache publishes a sealed buffer with `dict.setdefault` on the line that turns
+its stack's close off, and turns it back on only when another call published
+first. `tests/test_shipcard_rs.py` raises `KeyboardInterrupt` at every traced
+line of `shipcard_rs.py` and `io_buffers.py` in turn (engine read, sealing,
+duplicate, subprocess, a `SealedBuffer`, `sealed_executable`) and finds no
+descriptor left open and none closed twice; a `close()` retried after an
+interrupt closes once, and an interrupt raised inside `setdefault` after
+publishing leaves the cached engine open. An interrupt between two
+bytecodes of one line is not covered. The Python code stays the reference and
+the refusal owner. The engine either returns a result or declines, and a
+decline runs the reference, which returns or raises its own error. The engine
+declines every input it cannot prove it answers byte for byte: a symlink in
+the root path or anywhere in the tree, a special file, a non-UTF-8 name, a
+JSON value that Python reads and Rust cannot hold (lone surrogates, an integer
+longer than the caller's `sys.get_int_max_str_digits()`, deep nesting), and
+every input the reference refuses. It walks the root path component by
+component with `O_NOFOLLOW`, declines a trailing slash, and at the end of
+every operation walks the path again and declines when it names another
+directory. It opens files only beneath the root with
+`RESOLVE_NO_SYMLINKS`, `O_NOFOLLOW` and `O_NONBLOCK`, takes each size and
+digest from one descriptor, and declines a file whose stat moves while it is
+read. A configuration fault, an engine that cannot start or exits non-zero,
+and any reply outside the contract (strict UTF-8 JSON, no duplicate keys or
+nonfinite constants, the exact keys and types of each operation's result, a
+non-empty string reason on a decline, the exact manifest `schema` and
+`algorithm`) raise `RuntimeError`, never the
+`OSError` or `ValueError` a caller reads as a refusal, and never fall back in
+silence. `PQ_SHIPCARD_RS_MODE=compare` runs both and raises when their JSON
+differs; `PQ_SHIPCARD_RS_PROFILE=1` forwards the engine's phase timings to
+stderr. The engine takes no arguments, refuses a digit limit that does not fit
+its word size, and exits non-zero when it cannot write and flush its whole
+reply. The reference opens each weight container with `O_NONBLOCK`, so a
+FIFO is refused instead of blocking. The slot replay registry, card writing
+and locking, `git_provenance` and the D34 receipt validators stay in Python:
+they are plugin dispatch or cheap dictionary logic, not hot paths. Tests:
+`tests/test_shipcard_rs.py`; its randomized differential suite and the
+crate's own checks need a built engine and run in Flux.
+[Measurements](measurements/2026-12-02-pq-shipcard-rs-benchmark.md)
+
 **`tools/measure_served_gold.py` — the served lane's gold tool.** Both DSv4
 tools own an in-process `LLM`, so every other lane had been measuring its gold
 numbers with run-local scripts that emitted a bare metric and none of the

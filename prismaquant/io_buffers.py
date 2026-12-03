@@ -1,7 +1,9 @@
 """Descriptor IO primitives: sealed buffers, bounded copies and no-follow directories."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from collections import deque
+from contextlib import ExitStack, contextmanager
+from itertools import compress
 import ctypes
 import fcntl
 import io
@@ -40,34 +42,74 @@ _MFD_ALLOW_SEALING = getattr(os, "MFD_ALLOW_SEALING", 0x0002)
 _LIBC_MEMFD_CREATE = None
 
 
-def _create_memfd(name: str, flags: int) -> int:
-    """One anon_inode memfd, sealing-capable, this process owns.
+def _memfd_call():
+    """The call that creates one anon_inode memfd: ``(name: bytes, flags) -> fd``.
 
     ``os.memfd_create`` exists only in interpreters whose build headers had
     the syscall; a portable build (pq-cpu312, PB ded8698fa4d6) lacks it and
     every stream read died on the missing attribute. The runtime libc on the
     same box still wraps the syscall (glibc 2.27+, musl 1.1.20+), so fall
-    through to it. The MFD flag numbers are Linux UAPI, ABI-fixed.
+    through to it; that call returns -1 and sets ``errno`` on failure. The MFD
+    flag numbers are Linux UAPI, ABI-fixed.
     """
     global _LIBC_MEMFD_CREATE
     if hasattr(os, "memfd_create"):
-        return os.memfd_create(name, flags)
-
+        return os.memfd_create
     if _LIBC_MEMFD_CREATE is None:
         libc = ctypes.CDLL(None, use_errno=True)
         try:
             call = libc.memfd_create
         except AttributeError:
-            raise OSError(
-                f"this runtime libc exposes no memfd_create; sealed io "
-                f"buffers cannot hold {name!r} here") from None
+            raise OSError("this runtime libc exposes no memfd_create; sealed io buffers cannot be made here") from None
         call.argtypes = (ctypes.c_char_p, ctypes.c_int)
         call.restype = ctypes.c_int
         _LIBC_MEMFD_CREATE = call
-    fd = _LIBC_MEMFD_CREATE(name.encode(), flags)
-    if fd == -1:
-        raise OSError(ctypes.get_errno(), f"memfd_create({name!r}) failed")
-    return fd
+    return _LIBC_MEMFD_CREATE
+
+
+def _create_memfd(name: str, flags: int) -> int:
+    """One sealing-capable memfd this process owns, as the value of the call that makes it.
+
+    No line runs between creating the descriptor and returning it, so a caller
+    can own it first (:func:`open_owned`). The libc fallback returns -1 with
+    ``errno`` set instead of raising; callers check ``< 0`` once they own it.
+    """
+    return _memfd_call()(os.fsencode(name), flags)
+
+
+def open_owned(stack: ExitStack, opener, *args, gate=(1,), **kwargs) -> int:
+    """Acquire a descriptor that ``stack`` already owns.
+
+    The close is registered before ``opener`` runs, and the descriptor joins
+    the list that close reads on the line that acquires it, so an interrupt at
+    any line leaves it unopened or owned, and it is closed once. The close runs
+    only C code (a negative result, a libc failure, is skipped), so no Python
+    line inside the cleanup can be interrupted. ``gate`` is a list whose first
+    item says whether the stack still owns the descriptor: ``[1, 0]`` reversed
+    to ``[0, 1]`` hands it to a new owner (see :func:`_file_owning`).
+    """
+    held: list[int] = []
+    stack.callback(deque, map(os.close, filter((0).__le__, compress(held, gate))), 0)
+    held.append(opener(*args, **kwargs))
+    return held[0]
+
+
+def _file_owning(fd: int, gate: list[int], mode: str) -> io.FileIO:
+    """Hand ``fd`` from its stack (``gate``) to a C file on one line.
+
+    The gate flips, then ``io.FileIO`` takes the descriptor, with no line
+    between. The file closes it in one C call that clears its number before
+    ``close(2)``, so a close retried after an interrupt never closes twice. If
+    the file is not made because of any ``Exception`` (``OSError``,
+    ``MemoryError``, ...), the gate flips back and the stack closes the
+    descriptor; a ``BaseException`` such as ``KeyboardInterrupt`` propagates
+    without flipping it back.
+    """
+    try:
+        return None if gate.reverse() else io.FileIO(fd, mode)
+    except Exception:
+        gate.reverse()
+        raise
 
 
 def kernel_seal_bits(fd: int) -> int:
@@ -171,13 +213,23 @@ def _require_kernel_seals(fd):
 def sealed_executable(name, source):
     """Yield a sealed Linux executable descriptor, positioned for identity verification."""
     flags = _MFD_CLOEXEC | _MFD_ALLOW_SEALING | getattr(os, "MFD_EXEC", 0)
-    with os.fdopen(_create_memfd(name, flags), "w+b") as program:
+    stack, gate, raw = ExitStack(), [1, 0], None  # gate[0]: the stack, not the file, owns the memfd
+    try:
+        fd = open_owned(stack, _create_memfd, name, flags, gate=gate)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), f"memfd_create({name!r}) failed")
+        raw = _file_owning(fd, gate, "r+")
+        program = io.BufferedRandom(raw)
         shutil.copyfileobj(source, program)
         program.flush()
         fcntl.fcntl(program.fileno(), _F_ADD_SEALS, _SEALS)
         _require_kernel_seals(program.fileno())
         program.seek(0)
         yield program
+    finally:  # not `with`: see SealedBuffer.__init__
+        stack.close()
+        if raw is not None:
+            raw.close()
 
 
 class SealedBuffer:
@@ -204,21 +256,32 @@ class SealedBuffer:
     mapping until the last storage alias is released.
     """
 
-    __slots__ = ("size", "_fd", "_map")
+    __slots__ = ("size", "_file", "_map")
 
     def __init__(self, size: int):
         self.size = int(size)
-        self._map = None
-        self._fd = _create_memfd("pq-io", _MFD_CLOEXEC | _MFD_ALLOW_SEALING)
+        self._map = self._file = None
+        # Not `with`: CPython 3.12 emits a line event on a `with` exit outside
+        # its handler, so an interrupt there would skip the close. Once the file
+        # owns the memfd the stack's close is gated off.
+        stack, gate = ExitStack(), [1, 0]
         try:
-            os.ftruncate(self._fd, self.size)
+            fd = open_owned(stack, _create_memfd, "pq-io", _MFD_CLOEXEC | _MFD_ALLOW_SEALING, gate=gate)
+            if fd < 0:  # the libc call's failure; os.memfd_create raises instead
+                raise OSError(ctypes.get_errno(), "memfd_create('pq-io') failed")
+            os.ftruncate(fd, self.size)
             if self.size:
                 self._map = mmap.mmap(
-                    self._fd, self.size,
+                    fd, self.size,
                     flags=mmap.MAP_SHARED | getattr(mmap, "MAP_POPULATE", 0))
-        except BaseException:
-            os.close(self._fd)
-            raise
+            self._file = _file_owning(fd, gate, "r")
+        finally:
+            stack.close()
+
+    @property
+    def _fd(self) -> int | None:
+        """The open descriptor, or ``None`` once closed."""
+        return None if self._file is None or self._file.closed else self._file.fileno()
 
     def fill_bytes(self, payload: bytes) -> None:
         """Fill owned writable pages from an already-delivered exact byte payload."""
@@ -267,17 +330,17 @@ class SealedBuffer:
         _require_kernel_seals(self._fd)
 
     def dup_sealed_fd(self) -> int:
-        """Return a close-on-exec duplicate. The caller owns the descriptor."""
+        """Return a close-on-exec duplicate; the caller owns it from the return.
+
+        The seals belong to the file, so they are checked on this buffer's
+        descriptor before the duplicate exists, and the duplicate is the value
+        of the last call: register its close first (:func:`open_owned`).
+        """
         fd = self._fd
         if fd is None:
             raise RuntimeError("sealed io buffer is closed")
-        dup = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)
-        try:
-            _require_kernel_seals(dup)
-            return dup
-        except BaseException:
-            os.close(dup)
-            raise
+        _require_kernel_seals(fd)
+        return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)
 
     @contextmanager
     def readonly(self):
@@ -308,9 +371,8 @@ class SealedBuffer:
         if self._map is not None:
             self._map.close()
             self._map = None
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
+        if self._file is not None:
+            self._file.close()  # one C call clears the number, then closes; a retry does nothing
 
 
 
