@@ -501,6 +501,25 @@ def test_native_explicit_rule_takes_precedence(t4_input, formats):
     )
     with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe"):
         _load_t4(root, bad_t4_q, formats[T4])
+    # Quality-only measured row (0 perf cells) at native T4 R895 still validates quality.scope.recipe.
+    q_only_t4 = copy.deepcopy(table)
+    q_row = copy.deepcopy(q_only_t4["rungs"][0])
+    q_row.update(rung=895, measurements=[])
+    q_row["quality"].update(
+        measurement_status="measured",
+        scope={
+            "owner": "tessera.export.encode_linear", "format": T4, "grid": "E2M1x2",
+            "rung": 895, "arity": 2, "kernel_kinds": ["dense", "routed"],
+            "recipe": dict(table["rungs"][0]["measurements"][0]["geometry"]["recipe"], seed=False),
+        },
+    )
+    q_only_t4["scope"]["rung_min"] = 895
+    q_only_t4["rungs"].insert(0, q_row)
+    with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe"):
+        _load_t4(root, q_only_t4, formats[T4])
+    # typing.get_type_hints resolves _exact_json_equals cleanly.
+    import typing
+    assert typing.get_type_hints(reader._exact_json_equals)["return"] is bool
     # Every malformed window rule is still refused before deciding TCQ fallback.
     for bad in ({"step_q256": 0}, {"code_arity": 1}, {"run_tables": [[99]]}, {"wire": {}}):
         malformed = copy.deepcopy(formats[T4])
@@ -574,3 +593,42 @@ def test_window_family_cannot_fall_back_to_reader_range(tmp_path, formats):
     )
     with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe"):
         _load_t4(tmp_path, bad_pending_q, formats[FAMILY])
+    # Empty governed T8 table (0 perf cells) still validates measured quality.scope.recipe.
+    empty_q = copy.deepcopy(bad_pending_q)
+    empty_q["rungs"][0]["measurements"] = []
+    empty_q["geometry_classes"] = []
+    with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe"):
+        _load_t4(tmp_path, empty_q, formats[FAMILY])
+    # Two-class inherited timing: SPILLS=0 donors [896,897] (12 us) must not answer SPILLS=False at R900.
+    timing = json.loads((T4_FIXTURE.parent / "v3-timing.json").read_text())
+    timing["scope"]["rung_max"] = 900
+    a, b, pend = timing["rungs"]
+    p, q = copy.deepcopy(a), copy.deepcopy(b)
+    p["rung"], q["rung"], pend["rung"] = 898, 899, 900
+    timing["rungs"] = [a, b, p, q, pend]
+    for row, flag in ((a, 0), (b, 0), (p, False), (q, False)):
+        for m in row["measurements"]:
+            m["geometry"]["register_pressure"]["SPILLS"] = flag
+            if flag is False:
+                m["kernel_time_us"] *= 3
+                m["pass_times_us"] = [t * 3 for t in m["pass_times_us"]]
+    timing["geometry_classes"] = producer.measured_geometry_classes(timing)
+    timing_dir = tmp_path / "two_class_timing"
+    timing_dir.mkdir()
+    t_idx = {
+        "schema": "fleet.rung_allowability.index.v2",
+        "formats": {FAMILY: {"kernel_builds": {timing["kernel_build"]["id"]: {
+            "current_version": 1, "versions": {"1": {
+                "path": "table.json", "table_schema": timing["schema"],
+                "table_status": timing["table_status"],
+            }}}}}},
+    }
+    (timing_dir / "index.json").write_text(json.dumps(t_idx))
+    t_owner = _load_t4(timing_dir, timing, formats[FAMILY])
+    dense_classes = [g["identity"] for g in timing["geometry_classes"] if g["identity"]["kernel_kind"] == "dense"]
+    cls_int = next(c for c in dense_classes if type(c["register_pressure"]["SPILLS"]) is int)
+    cls_bool = next(c for c in dense_classes if c["register_pressure"]["SPILLS"] is False)
+    res_int = t_owner.canonical_time(900, class_identity=cls_int)
+    assert (res_int["status"], res_int["kernel_time_us"], res_int["anchors"]) == ("inherited", 12.0, [896, 897])
+    res_bool = t_owner.canonical_time(900, class_identity=cls_bool)
+    assert res_bool["status"] == "wait" and res_bool["reason"] == "different_geometry_class"
