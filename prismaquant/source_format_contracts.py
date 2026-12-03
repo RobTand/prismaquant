@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from . import format_registry as fr
-from .footprint import plain_source_dtype_tensor_payload_breakdown
+from .source_dtype_payload import plain_source_dtype_tensor_payload_breakdown
 
 
 ROUTE_DELEGATED_NATIVE = "delegated_native"
@@ -257,8 +257,8 @@ def source_footprint_owner_for_kind(
     """Resolve special scaled formats or an ordinary safetensors dtype.
 
     Scale-bearing native formats are owned by their registered producer
-    ``FormatSpec``.  Every other supported dtype is derived through
-    ``footprint``'s safetensors storage-width authority.  Sentinels such as
+    ``FormatSpec``.  Plain sources use the safetensors widths in
+    ``source_dtype_payload``.  Sentinels such as
     ``unknown``/``heterogeneous`` have neither owner and therefore fail closed.
     """
     kind = str(source_kind)
