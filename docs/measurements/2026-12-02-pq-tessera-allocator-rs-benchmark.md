@@ -1,94 +1,114 @@
 # Tessera allocator Rust engine on dl380g10
 
-Date: 2026-12-02. Issue: PQ #5642. Source: `rust/crates/pq-tessera-allocator-rs`, `prismaquant/tessera_allocator.py`.
-Measured source: commit `748d24a60b3459a8d2edeeda4dd598e7001eeeb0` against base `b63c2554fd5cb67259b37e829bdfacceb51610f3`.
-Release binary SHA-256: `46218f1e57d157ca16a9d52084dd9de59f16a39c944c5e0a53de4522a888b017`.
+Date: 2026-12-02 (review pass 2026-12-03). Issue: PQ #5642. Source: `rust/crates/pq-tessera-allocator-rs`, `prismaquant/tessera_allocator.py`.
+Measured source: commit `1b27428dffe8c3d54349fded9f929062b424606f` against base `b63c2554fd5cb67259b37e829bdfacceb51610f3`.
+Release binary SHA-256: `13477c1ef88632728deab949df268502b9092901be842d496b987b5e30faa323`.
+Earlier numbers for commit `748d24a60` are withdrawn. That code dropped an identity hash that the reference computes, so it was not comparable.
 
 ## Result
 
-The engine makes whole calls faster on large menus. On a small menu it is not faster.
-Most of a Python call is not the engine's work, and this limits the gain on every size.
+The engine helps on a large menu and is neutral or worse on a small one. The speedup is bounded by work the engine cannot do.
 
-| Menu | Whole-call result |
+| Menu | Whole-call result, base Python wall over Rust wall |
 |---|---|
-| 24 candidates (representative) | No gain. Process start and JSON transfer cost about as much as the work moved. Ratios scatter between 0.6× and 1.4×. |
-| 200 candidates | 2.0× to 3.2× faster than base in both observations. |
-| 1500 candidates | 2.1× to 7.5× faster than base. Observation 1 gives 4.3× to 7.5×. Observation 2 gives 2.1× to 2.8×. |
+| 24 candidates (representative) | 0.45× to 1.86×. No reliable gain. Three process launches cost about as much as the work moved. |
+| 200 candidates | 0.77× to 1.76×. No reliable gain. |
+| 1500 candidates | 1.2× to 1.8×. |
 
-The host was loaded. `/proc/loadavg` read about 71 to 75 on 80 cores before every job.
-Each Flux job admitted 2 cores, but other work shared the machine. The same Python code measured up to 2× apart between jobs.
-Use the ratios as a range, not as a point value. We took no Netdata series, so host load is known only from `loadavg`.
+The range comes from two observations of each job pair. Every call (four calls, two observations) is inside it.
+The host was loaded, so read each range as noise around a modest effect. Same-code Python differed by up to 1.3× between jobs.
+
+## Host telemetry
+
+Netdata at `http://127.0.0.1:19999` answered on dl380g10. Each query is
+`/api/v1/data?chart=CHART&after=START&before=END&points=1&group=average&format=json` over the job's own epoch window.
+Percentages are of the whole machine (80 cores). Each Flux job admitted 2 cores.
+
+| Job | Window (epoch s) | `system.cpu` user / system % | `system.load` load1 |
+|---|---|---|---:|
+| base, observation 1 (`f63XgSHtZPm`) | 1796257722 to 1796257754 | 44.9 / 10.3 | 54.2 |
+| branch, observation 1 (`f63Xw7qQ3XM`) | 1796257765 to 1796257820 | 45.3 / 12.1 | 57.0 |
+| base, observation 2 (`f63YsV78Vqy`) | 1796257879 to 1796257906 | 29.5 / 7.3 | 44.6 |
+| branch, observation 2 (`f63Z5w2emvw`) | 1796257915 to 1796257968 | 47.7 / 12.3 | 43.4 |
+
+The base and branch jobs of one observation ran back to back on a machine at 30% to 48% user CPU.
+`system.ram` over the same windows held 115 to 116 GiB used. Netdata gave no per-job series, so one job's own share of the load is not separable.
 
 ## What dominates a call
 
-The base profile (job `f635i5GtvgF`, 1500 candidates, one `adaptive_trellis_rate_surface` call, cProfile) reads:
-`identity_sha256` was called 5379 times and took 1.67 s of 1.80 s. Each call is a full `as_dict` and a canonical JSON hash.
-`_deep_thaw` took 0.93 s of that. `_marginal_segment`, which holds the exact arithmetic the engine replaces, took 0.19 s.
-The 200-candidate profile has the same shape (0.197 s of 0.250 s in `identity_sha256`).
-The engine cannot replace this hash. The digest site is pinned by `tests/test_digest_profiles_1301.py`.
-Caching `identity_sha256` on the frozen candidate would cut those hash calls and is the larger lever.
-We did not change it, because the issue asks for the solver core and the Python code is the differential oracle.
+Both profiles are one `adaptive_trellis_rate_surface` call with alpha on 1500 candidates, under cProfile.
 
-One Python change rides with this work: the duplicate-address check in `_validate_unit_measurements`
-stored an unused identity hash (commit `596a751bf`). The branch's Python-only column includes it.
+| Profile | Total | `identity_sha256` calls | Time in `identity_sha256` |
+|---|---:|---:|---:|
+| Base (job `f635i5GtvgF`, base source) | 1.798 s | 5379 | 1.668 s |
+| Branch, engine unset (job `f63Xw7qQ3XM`) | 1.384 s | 5379 | 1.273 s |
+| Branch, engine set (job `f63Xw7qQ3XM`) | 0.977 s | 3879 | 0.853 s |
+
+The 200-candidate profile with the engine set: 0.225 s in total, 680 calls, 0.159 s in `identity_sha256`.
+The branch row with the engine unset has the same call count as base. Its lower total is run-to-run variation, not a code change.
+Each `identity_sha256` is a full `as_dict` plus a canonical hash. It is 87% of the engine run at 1500 candidates and 71% at 200.
+The engine replaces `_marginal_segment`, the sort, the hull stack and the heap. In the base profile those took about 0.19 s of 1.80 s.
+The engine cannot replace the hash: `tests/test_digest_profiles_1301.py` pins that digest site, and a candidate's identity covers its whole footprint and serving gate.
+Caching `identity_sha256` on the frozen candidate would cut the hash calls and is the larger lever. It is outside this issue, and the Python code is the differential oracle.
 
 ## Wall-clock and CPU
 
-Each cell is the median wall-clock ms / mean CPU ms of one call. CPU time includes the child process.
+Each cell is median wall-clock ms / mean CPU ms of one call. CPU time includes the engine child process.
 Columns: base Python, branch Python (engine unset), branch Rust (engine set), and base Python wall over Rust wall.
-The first four columns are observation 1 (jobs `f63GuVqc2e3` base, `f63HNfUejou` branch).
-The last four are observation 2 (jobs `f63JvaEAYcX` base, `f63KKixG5xK` branch).
-Repetitions: 20 at 24 candidates, 5 at 200, 3 at 1500. One warm-up call precedes them.
+The first four columns are observation 1 (jobs `f63XgSHtZPm`, `f63Xw7qQ3XM`). The last four are observation 2 (jobs `f63YsV78Vqy`, `f63Z5w2emvw`).
+Repetitions: 20 at 24 candidates, 5 at 200, 3 at 1500, after one warm-up call.
 Workload: one tensor shape (512, 512), `TESSERA_E4M3_K1`, rates sampled from the legal q256 range, noisy exponential losses.
-`max_new_points` is 4, 64 and 500. The adaptive call with alpha uses the median loss divided by 1e5.
+`max_new_points` is 4, 64 and 500. The alpha call uses the median loss divided by 1e5.
 
 | Menu | Call | Base py | Branch py | Rust | Speedup | Base py | Branch py | Rust | Speedup |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| representative (24) | frontier | 7.7 / 8.1 | 6.6 / 6.8 | 10.5 / 9.0 | 0.74× | 15.8 / 15.0 | 10.9 / 10.5 | 12.0 / 9.0 | 1.32× |
-| representative (24) | hull | 14.4 / 14.8 | 10.0 / 10.4 | 17.8 / 16.8 | 0.81× | 20.7 / 18.1 | 16.1 / 15.8 | 14.5 / 15.0 | 1.42× |
-| representative (24) | adaptive | 17.7 / 17.8 | 15.3 / 17.2 | 28.8 / 23.5 | 0.61× | 18.8 / 20.7 | 24.6 / 23.9 | 29.4 / 25.6 | 0.64× |
-| representative (24) | adaptive_alpha | 27.9 / 28.8 | 17.7 / 18.5 | 20.8 / 22.3 | 1.34× | 19.3 / 20.6 | 25.7 / 24.5 | 23.7 / 23.8 | 0.81× |
-| wide (200) | frontier | 58.4 / 59.8 | 42.5 / 42.5 | 18.8 / 19.3 | 3.11× | 108.6 / 108.6 | 40.6 / 43.5 | 40.1 / 38.8 | 2.71× |
-| wide (200) | hull | 87.5 / 88.6 | 54.6 / 54.5 | 43.9 / 44.2 | 1.99× | 134.4 / 133.5 | 53.4 / 53.6 | 66.9 / 63.2 | 2.01× |
-| wide (200) | adaptive | 175.8 / 182.1 | 73.5 / 73.2 | 54.2 / 55.1 | 3.24× | 190.2 / 191.1 | 113.7 / 99.4 | 62.6 / 66.0 | 3.04× |
-| wide (200) | adaptive_alpha | 201.5 / 200.9 | 71.4 / 71.2 | 92.5 / 82.0 | 2.18× | 206.3 / 206.4 | 92.6 / 100.0 | 99.5 / 78.4 | 2.07× |
-| stress (1500) | frontier | 434.0 / 470.2 | 237.5 / 275.2 | 101.9 / 97.0 | 4.26× | 350.3 / 348.7 | 341.2 / 332.4 | 142.8 / 126.5 | 2.45× |
-| stress (1500) | hull | 614.1 / 593.8 | 449.5 / 456.4 | 112.9 / 118.4 | 5.44× | 458.4 / 461.5 | 387.4 / 385.4 | 215.4 / 209.1 | 2.13× |
-| stress (1500) | adaptive | 650.2 / 630.5 | 548.0 / 546.1 | 136.3 / 144.3 | 4.77× | 626.1 / 644.9 | 414.2 / 416.1 | 282.4 / 239.4 | 2.22× |
-| stress (1500) | adaptive_alpha | 1095.2 / 1096.3 | 552.3 / 552.3 | 145.8 / 153.5 | 7.51× | 695.2 / 701.6 | 386.4 / 392.5 | 250.0 / 226.1 | 2.78× |
+| representative (24) | frontier | 13.5 / 12.2 | 7.5 / 7.4 | 7.3 / 7.5 | 1.86× | 7.7 / 8.4 | 7.0 / 6.9 | 12.8 / 12.9 | 0.60× |
+| representative (24) | hull | 13.5 / 14.2 | 10.9 / 11.1 | 18.0 / 17.1 | 0.75× | 11.0 / 10.9 | 10.0 / 10.0 | 23.0 / 21.7 | 0.48× |
+| representative (24) | adaptive | 18.9 / 20.2 | 15.9 / 16.6 | 24.8 / 24.5 | 0.76× | 15.9 / 16.2 | 14.8 / 14.7 | 34.9 / 29.5 | 0.45× |
+| representative (24) | adaptive_alpha | 19.2 / 20.2 | 16.8 / 16.9 | 24.9 / 25.1 | 0.77× | 15.9 / 15.8 | 15.0 / 15.2 | 20.3 / 20.6 | 0.79× |
+| wide (200) | frontier | 56.5 / 58.2 | 49.5 / 50.2 | 55.0 / 52.0 | 1.03× | 62.8 / 59.9 | 50.0 / 50.9 | 35.7 / 38.5 | 1.76× |
+| wide (200) | hull | 76.0 / 75.1 | 64.1 / 64.0 | 53.9 / 64.6 | 1.41× | 76.6 / 78.4 | 65.7 / 65.9 | 50.1 / 50.7 | 1.53× |
+| wide (200) | adaptive | 105.3 / 112.8 | 96.0 / 105.4 | 137.6 / 118.6 | 0.77× | 111.1 / 108.3 | 96.0 / 99.9 | 102.6 / 103.7 | 1.08× |
+| wide (200) | adaptive_alpha | 104.3 / 106.6 | 97.2 / 96.8 | 94.6 / 102.8 | 1.10× | 96.7 / 103.2 | 114.8 / 121.9 | 86.7 / 89.8 | 1.12× |
+| stress (1500) | frontier | 414.0 / 407.6 | 348.9 / 359.1 | 225.8 / 236.1 | 1.83× | 330.4 / 331.0 | 313.6 / 320.6 | 208.3 / 216.4 | 1.59× |
+| stress (1500) | hull | 398.6 / 410.3 | 430.4 / 423.8 | 243.2 / 245.8 | 1.64× | 363.7 / 363.3 | 388.3 / 402.0 | 247.3 / 254.1 | 1.47× |
+| stress (1500) | adaptive | 675.0 / 799.9 | 584.8 / 593.0 | 410.0 / 426.1 | 1.65× | 508.0 / 506.5 | 571.1 / 595.2 | 423.2 / 455.5 | 1.20× |
+| stress (1500) | adaptive_alpha | 676.7 / 657.3 | 674.9 / 719.0 | 453.6 / 457.8 | 1.49× | 518.8 / 517.0 | 523.4 / 562.3 | 383.6 / 399.8 | 1.35× |
 
 ## Memory
 
-Peak resident set of the Python process: 228 to 232 MiB at 24 and 200 candidates, 243 to 246 MiB at 1500.
+Peak resident set of the Python process: 230 to 232 MiB at 24 and 200 candidates, 244 to 246 MiB at 1500.
 It is the same with the engine on or off, within 2 MiB.
-The engine process is separate. Its own `VmHWM`, read by the opt-in `PQ_TESSERA_ALLOCATOR_RS_PROFILE=1` line, was
-3.1 to 4.6 MiB at every size (4.6 MiB for the 452 KB frontier request at 1500 candidates).
-`RUSAGE_CHILDREN.ru_maxrss` is not used: a `vfork` child reports the parent's size before `exec`.
-
-Engine time inside the process, 1500 candidates: `frontier` 3.5 ms, `hull` 1.1 ms, `refine` 0.27 ms.
-The rest of the 136 to 282 ms call is Python: JSON encoding, three process launches, `identity_sha256` for the
-frontier and hull, and the validators that still run on the engine's output.
+The engine is a separate process. Its own `VmHWM`, from the opt-in `PQ_TESSERA_ALLOCATOR_RS_PROFILE=1` line, was 3.2 to 4.6 MiB at every size.
+It was 4.6 MiB for the 452 KB frontier request at 1500 candidates. `RUSAGE_CHILDREN.ru_maxrss` is not used, because a `vfork` child reports the parent's size before `exec`.
+Engine time inside the process at 1500 candidates: `frontier` 3.7 ms, `hull` 1.1 ms, `refine` 0.25 ms.
+The rest of a 200 to 450 ms call is Python: JSON encoding, three process launches, the hashes and the validators that run on every engine answer.
 
 ## Parity
 
-`rust/crates/pq-tessera-allocator-rs/differential.py` compares the reference and the engine outcome for outcome.
+`rust/crates/pq-tessera-allocator-rs/differential.py` compares the reference with the engine, outcome for outcome.
 An outcome is the canonical `as_dict()` bytes or the exception type and text.
-Job `f63Ev2oJHps` ran four seeds of 6000 cases at commit `748d24a60`. Each case runs the frontier, the hull and the adaptive proposal.
-That is 72,000 outcomes with no mismatch. The engine answered in 3,536 to 3,665 of 6,000 cases per op and per seed. Python raised before the engine call in the rest.
+Job `f63Zgd9e3F5` ran four seeds of 6000 cases at commit `1b27428df`. Each case runs the frontier, the hull and the adaptive proposal.
+That is 72,000 outcomes with no mismatch. No engine failure was raised.
+The bridge returned a proved engine answer for 14,513 of 24,000 cases per op. Python proved 43,539 frontier, 28,286 hull and 9,616 refine answers,
+counting the nested frontier and hull calls inside the adaptive call. In the other cases Python raised before the engine call.
 Generated inputs include `-0.0`, subnormals, losses near the binary64 maximum, equal bytes, equal losses, duplicate addresses,
 null standard error with z of 0 and above 0, denied records, one-candidate menus, alpha of None, 0, 1e-300 and 1.8e308,
 `minimum_q256_gap` of 2 to 50, and `max_new_points` of 0 to 1000.
-The reference refused and the engine replied in 5,553 outcomes. Every one was a Python-only check:
-"exact-byte hull must increase strictly in q" (4,311) or "derived marginal uncertainty radius is not finite" (1,242).
-No refusal the engine owns (exact marginal, byte step, binary64 domain) was answered by the engine.
+In 5,507 outcomes the reference refused and the engine's answer was accepted. Every one was a Python-only check:
+"exact-byte hull must increase strictly in q" (4,397) or "derived marginal uncertainty radius is not finite" (1,110).
+The engine owns no such refusal; when it declines a request, the bridge runs the reference and counts no answer.
 
-Other gates, job `f63Ev2kLKGB` at the same commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-16 Rust tests, and 262 Python tests, including the new bridge tests, the existing `tessera_allocator` tests and
-`tests/test_io_site_freeze.py`. The bridge tests failed before the bridge commit (job `f63EhjA813d`, 10 errors).
+## Failure behavior
+
+With `PQ_TESSERA_ALLOCATOR_RS` unset, Python runs. With it set, only an engine domain refusal or an integer outside the wire subset runs the reference.
+A missing or unrunnable binary, any exit status other than 0 and a verified 2, bad output and an unproved answer raise `TesseraEngineError`.
+`tests/test_tessera_allocator_rs.py` covers each fault, a dropped hull vertex, an empty or reordered refinement, `max_new_points` beyond 64 bits and beyond 4300 digits,
+and a denied record with NaN metadata. The last test fails at `c2c764649` and passes here.
+It ran in job `f63VP7x4MY3` (20 failures at `70b1efa6b`, whose source is `c2c764649`).
 
 ## Limits
 
 The engine is opt-in. Python still validates, hashes and builds every object.
-The engine decides frontier and hull membership. Python proves the frontier and checks hull slopes, but it does not
-re-derive hull membership of an omitted point. The differential suite qualifies that part.
+The engine decides frontier, hull and bracket order. Python proves each answer in exact arithmetic before use, so a wrong answer raises.
 `choice_at_lambda` stays in Python.
