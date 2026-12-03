@@ -7,11 +7,15 @@ from __future__ import annotations
 import math
 import os
 import random
+import stat
 import struct
+from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
 from prismaquant import anchored_cost_rs as rs
+from prismaquant.digests import bytes_sha256hex
 from prismaquant.anchored_shape import LogShapeObservation, fit_centered_log_shape
 
 needs_lib = pytest.mark.skipif(not os.environ.get(rs.LIB_ENV), reason="no pq-anchored-cost-rs library")
@@ -39,22 +43,6 @@ def test_engine_selection_never_falls_back_silently(monkeypatch):
     monkeypatch.setenv(rs.ENGINE_ENV, "fast")
     with pytest.raises(RuntimeError, match=rs.ENGINE_ENV):
         rs.engine()
-
-
-def test_wrong_digest_refuses_the_library(tmp_path, monkeypatch):
-    fake = tmp_path / "lib.so"
-    fake.write_bytes(b"not a library")
-    monkeypatch.setenv(rs.ENGINE_ENV, "rust")
-    monkeypatch.setenv(rs.LIB_ENV, str(fake))
-    monkeypatch.setenv(rs.SHA_ENV, "0" * 64)
-    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
-        rs.engine()
-
-
-@pytest.fixture
-def lib(monkeypatch):
-    monkeypatch.setenv(rs.ENGINE_ENV, "rust")
-    return rs.engine()
 
 
 def _panel(rng: random.Random):
@@ -124,3 +112,52 @@ def test_dex_kernel_matches_the_reference_diagnostic(lib):
         assert fast is not None and _bits(*fast[0], fast[1], fast[2]) == _bits(*diff, rms, worst)
     assert rs.calls["dex"] - before == accepted > CASES // 10
     print(f"dex parity: {CASES} cases, {accepted} bit-identical, {CASES - accepted} refused together")
+
+
+def _stub_cdll(monkeypatch) -> list[str]:
+    seen: list[str] = []
+
+    def cdll(path):
+        seen.append(path)
+        lib = MagicMock()
+        lib.pqac_abi_version.return_value = rs.ABI_VERSION
+        return lib
+
+    monkeypatch.setattr(rs.ctypes, "CDLL", cdll)
+    return seen
+
+
+def test_library_loads_from_a_private_copy_of_the_verified_bytes(tmp_path, monkeypatch):
+    seen = _stub_cdll(monkeypatch)
+    source = tmp_path / "lib.so"
+    source.write_bytes(b"one")
+    first = bytes_sha256hex(b"one")
+    rs._open_library(str(source), first)
+    loaded = Path(seen[0])
+    assert loaded != source and first in loaded.name and loaded.read_bytes() == b"one"
+    assert stat.S_IMODE(loaded.parent.stat().st_mode) == 0o700 and stat.S_IMODE(loaded.stat().st_mode) == 0o700
+    source.write_bytes(b"two")  # the same pathname with new bytes must not reuse the loaded library
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        rs._open_library(str(source), first)
+    rs._open_library(str(source), bytes_sha256hex(b"two"))
+    assert seen[1] != seen[0] and Path(seen[1]).read_bytes() == b"two"
+
+
+@pytest.mark.parametrize("kind", ["bare", "symlink", "fifo"])
+def test_library_path_must_be_an_explicit_regular_file(tmp_path, monkeypatch, kind):
+    seen = _stub_cdll(monkeypatch)
+    (tmp_path / "real.so").write_bytes(b"x")
+    os.symlink(tmp_path / "real.so", tmp_path / "link.so")
+    os.mkfifo(tmp_path / "pipe.so")
+    monkeypatch.chdir(tmp_path)
+    path = {"bare": "real.so", "symlink": str(tmp_path / "link.so"), "fifo": str(tmp_path / "pipe.so")}[kind]
+    with pytest.raises(RuntimeError, match="explicit path|regular file"):
+        rs._open_library(path, bytes_sha256hex(b"x"))
+    assert seen == []
+
+
+def test_mismatched_buffer_lengths_refuse_before_any_pointer_exists():
+    with pytest.raises(ValueError, match="length"):
+        rs.fit_shape(None, ["u", "u"], ["k"], [1.0, 2.0], {"k": (0.0,)}, "k")
+    with pytest.raises(ValueError, match="length"):
+        rs.dex(None, [1.0], [1.0, 2.0])

@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import pytest
 
@@ -893,3 +893,50 @@ def test_blank_unit_label_refuses_before_a_later_bad_cell(monkeypatch, engine):
                                        _receipt(request, scalar, plugin))
     with pytest.raises(AnchoredShapeError, match="observation unit"):
         fit_segment_shape(rows, segment=segment, candidates=_segment_candidates(units[0], "direction_alpha"))
+
+
+_Loose = dataclass(frozen=True)(type("_Loose", (CandidateSpec,), {"__post_init__": lambda self: None}))
+
+
+class _Float(float):
+    def __float__(self):  # Python reads this; a raw buffer read would see the stored value
+        return -super().__float__()
+
+
+def _fit_outcome(monkeypatch, engine, features, names):
+    monkeypatch.setenv(rs.ENGINE_ENV, engine)
+    plugin, segment = _SyntheticPlugin(), _segment(_EQUIVALENCE_A)
+    candidates = tuple(
+        _Loose(name, 1.0 + i, 100, _FAMILY, _EQUIVALENCE_A, row, float(i))
+        for i, (name, row) in enumerate(zip(names, features))
+    )
+    rows = []
+    for unit in ("unit.0", "unit.1"):
+        for i, name in enumerate(names):
+            scalar = ScalarRenderResult(int(unit[-1]) + 1.0 + 0.5**i, 11.0 * 0.5**i)
+            request = RenderRequest(unit, segment, name, "panel")
+            rows.append(ShapeObservation(unit, segment, name, scalar.predicted_dloss, scalar.weight_mse_diagnostic,
+                                         _receipt(request, scalar, plugin)))
+    try:
+        return fit_segment_shape(rows, segment=segment, candidates=candidates)
+    except Exception as exc:
+        return type(exc), str(exc)
+
+
+@needs_rust_lib
+@pytest.mark.parametrize("case", ["float_subclass", "bool", "huge_int", "none", "blank_key"])
+def test_inputs_outside_the_exact_types_get_the_reference_answer(monkeypatch, case):
+    plain, names = [(0.0,), (1.0,), (2.0,)], ("A0", "A1", "A2")
+    features = {
+        "float_subclass": [(_Float(0.0),), (_Float(1.0),), (_Float(2.0),)],
+        "bool": [(False,), (True,), (2.0,)],
+        "huge_int": [(0.0,), (1.0,), (10**400,)],
+        "none": [(0.0,), (1.0,), (None,)],
+        "blank_key": plain,
+    }[case]
+    names = ("A0", "A1", " ") if case == "blank_key" else names
+    before = dict(rs.calls)
+    expected = _fit_outcome(monkeypatch, "python", features, names)
+    assert _fit_outcome(monkeypatch, "rust", features, names) == expected
+    assert rs.calls == before  # the reference ran, not the kernel
+    assert (case == "float_subclass") == isinstance(expected, ShapeFit)
