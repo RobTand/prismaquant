@@ -5,6 +5,7 @@ fault, and any answer Python cannot prove, raises: a configured engine never sil
 """
 import dataclasses
 import json
+import os
 import struct
 import sys
 from types import MappingProxyType
@@ -36,7 +37,7 @@ def outcomes(menu, points=3):
 
 
 def script(tmp_path, body, executable=True):
-    path = tmp_path / "engine"
+    path = tmp_path.resolve() / "engine"
     path.write_text(f"#!{sys.executable}\nimport json, sys\nrequest = json.load(sys.stdin)\n{body}\n")
     path.chmod(0o755 if executable else 0o644)
     return str(path)
@@ -134,13 +135,15 @@ def drop_vertex(answer, menu):
     answer["marginals"] = [[str(x) for m in (e, e) for x in (m.numerator, m.denominator)] for e in exact]
 
 
-def serve(monkeypatch, op, answer):
+def serve(monkeypatch, tmp_path, op, answer):
+    engine(monkeypatch, script(tmp_path, "pass"))
     monkeypatch.setattr(ta, "_rust", lambda asked, **body: answer if asked == op else None)
 
 
-def test_checked_engine_answers_replace_the_reference(monkeypatch, menu):
+def test_checked_engine_answers_replace_the_reference(tmp_path, monkeypatch, menu):
     expected = outcomes(menu)
     answers = {op: reply(op, menu) for op in ("frontier", "hull", "refine")}
+    engine(monkeypatch, script(tmp_path, "pass"))
     monkeypatch.setattr(ta, "_rust", lambda op, **body: answers[op])
     monkeypatch.setattr(ta, "_candidate_order_key", lambda record: pytest.fail("reference sort ran"))
     monkeypatch.setattr(ta, "_refine_reference", lambda *args: pytest.fail("reference refinement ran"))
@@ -159,12 +162,74 @@ def test_checked_engine_answers_replace_the_reference(monkeypatch, menu):
     ("refine", lambda r, m: r["pending"].pop()),
     ("refine", lambda r, m: r["pending"].append(r["selected"].pop())),
 ])
-def test_a_wrong_engine_answer_raises(monkeypatch, menu, op, lie):
+def test_a_wrong_engine_answer_raises(tmp_path, monkeypatch, menu, op, lie):
     answer = reply(op, menu)
     lie(answer, menu)
-    serve(monkeypatch, op, answer)
+    serve(monkeypatch, tmp_path, op, answer)
     with pytest.raises(RuntimeError):
         outcomes(menu)
+
+
+def test_engine_path_is_validated_before_wire_eligibility(tmp_path, monkeypatch, menu):
+    real = script(tmp_path, "pass")
+    root = tmp_path.resolve()
+    (root / "link").symlink_to(real)
+    (root / "dir").symlink_to(root)
+    os.mkfifo(root / "fifo")
+    huge = ta.build_tessera_allocator_candidate(
+        "u", (256, 256), family=FAMILY, body_rate_q256=256, layout="tight", schedule=None,
+        alphabets=None, predicted_dloss=1.0, target_profile="research", sidecar_header_bytes=1 << 64)
+    for bad in ("", "  ", "engine", "./engine", str(root / "link"), str(root / "dir" / "engine"),
+                str(root / "fifo"), str(root), str(root / "missing"), script(tmp_path, "pass", executable=False)):
+        monkeypatch.setenv(ta.TESSERA_ALLOCATOR_RS_ENV, bad)
+        for records in (menu, [huge]):
+            with pytest.raises(ta.TesseraEngineError):
+                ta.tessera_pareto_frontier(records)
+
+
+REPLY = ta._RS_RESPONSE
+DECLINE = "prismaquant.tessera_allocator_rs.error.v1"
+
+
+def one(monkeypatch, tmp_path, stdout=None, stderr=None):
+    body = (f"sys.stdout.buffer.write({stdout!r})" if stdout is not None else "pass") + "\n"
+    if stderr is not None:
+        body += f"sys.stderr.buffer.write({stderr!r}); sys.exit(2)"
+    engine(monkeypatch, script(tmp_path, body))
+    return ta.tessera_pareto_frontier
+
+
+@pytest.mark.parametrize("stdout", [
+    b'{"schema":"%s","indices":[0],"marginals":[],"indices":[0]}' % REPLY.encode(),
+    b'{"schema":"%s","indices":[0],"marginals":[],"extra":NaN}' % REPLY.encode(),
+    b'{"schema":"%s","indices":[0],"marginals":[],"extra":1}' % REPLY.encode(),
+    b'{"schema":"%s","indices":[0],"marginals":{}}' % REPLY.encode(),
+    b'{"schema":"%s","indices":[0],"marginals":""}' % REPLY.encode(),
+    b'{"schema":"%s","indices":{},"marginals":[]}' % REPLY.encode(),
+    b'{"schema":"%s","indices":[0],"marginals":[]}\xff' % REPLY.encode(),
+])
+def test_a_reply_must_be_strict_json_with_exact_keys_and_list_types(tmp_path, monkeypatch, menu, stdout):
+    with pytest.raises(ta.TesseraEngineError):
+        one(monkeypatch, tmp_path, stdout=stdout)([menu[0]])
+
+
+def test_a_strict_reply_is_accepted(tmp_path, monkeypatch, menu):
+    reply = json.dumps({"schema": REPLY, "indices": [0], "marginals": []}).encode()
+    assert one(monkeypatch, tmp_path, stdout=reply)([menu[0]]).candidates == (menu[0],)
+
+
+@pytest.mark.parametrize("stderr", [
+    b'{"schema":"%s","kind":"domain"}' % DECLINE.encode(),
+    b'{"schema":"%s","kind":"domain","kind":"domain","error":"x"}' % DECLINE.encode(),
+    b'{"schema":"%s","kind":"domain","error":NaN}' % DECLINE.encode(),
+    b'{"schema":"%s","kind":"domain","error":""}' % DECLINE.encode(),
+    b'{"schema":"%s","kind":"domain","error":"x","extra":1}' % DECLINE.encode(),
+    b'{"schema":"%s","kind":"protocol","error":"x"}' % DECLINE.encode(),
+    b'{"schema":"%s","kind":"domain","error":"\xff"}' % DECLINE.encode(),
+])
+def test_an_exit_two_decline_must_be_exact(tmp_path, monkeypatch, menu, stderr):
+    with pytest.raises(ta.TesseraEngineError):
+        one(monkeypatch, tmp_path, stderr=stderr)([menu[0]])
 
 
 def test_a_denied_record_with_nan_metadata_still_fails_the_identity_digest(menu):
