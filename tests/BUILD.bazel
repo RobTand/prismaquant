@@ -6255,6 +6255,9 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    data = [
+        "//:files/prismaquant/model_profiles/specs",
+    ],
     timeout = "moderate",
 )
 
@@ -28522,6 +28525,7 @@ pq_py_library(
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/qwen3_5_dense",
         "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/model_profiles/spec_documents",
         "//:prismaquant/model_profiles/structure/__init__",
         "@pq_pip//pytest",
     ],
