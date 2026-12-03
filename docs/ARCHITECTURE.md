@@ -1,5 +1,38 @@
 # PrismaQuant Architecture
 
+Re-stamped 2026-12-02 for PQ #5643. Source: `rust/crates/pq-rate-surface-rs`, `prismaquant/tessera_rate_surface.py`
+(`_rs_call`, `_rs_predict`, `_rs_transfer_gate`, `_rs_scores`, `_greedy_allocate`, `allocation_regret`,
+`densify_rate_surface`, `stack_transfer_regret_gate`, `production_stack_transfer_regret_gate`).
+The CPU core of the rate surface has a Rust twin: a standalone crate (own empty `[workspace]`, own `Cargo.lock`,
+no root `rust/Cargo.toml`) that builds one binary. It reads one JSON request on stdin and writes one JSON result.
+It computes: `predict` (the log2 chord of `TesseraRateSurface` and the second-moment interpolation of
+`SecondMomentRateSurface`, for every dense rung of every surface in one call), the greedy byte allocation, the
+`stack_transfer_regret_gate` hot path (pooled slope fit, resampled intercepts, per-draw totals, regret) and the
+per-unit score tables of `production_stack_transfer_regret_gate`. `fsum`, `log2` and `pow` repeat CPython's
+operations, so results equal the Python reference bit for bit. Python's int / int division is correctly rounded;
+f64 division is the same only while both integers are at most 2**53, so the binary refuses a larger anchor span.
+Exit codes: 0 result, 2 a refusal of input the engine does not take (anything the reference raises on or computes
+from a non-finite value), 1 internal error, 3 stdout write failure, 101 panic. Only 2 sends the caller to its Python
+reference, which owns every exception. Any other exit status, an unreadable reply, or a reply that does not fit its
+request raises `RuntimeError`: `null`, wrong lengths, out-of-range indices, wrong types, duplicate keys, `NaN`/`Infinity`,
+keys other than the op's own, invalid UTF-8, or an assignment over the requested byte budget. A `StackRateSample`
+subclass, stacks that disagree on projections, currency or target rungs, list-backed surface anchors (a schedule callback
+may edit them while rungs are priced) and, for the production gate, reference values that are not plain `int`/`float`
+(it multiplies them without `float()`) stay in Python.
+`PQ_RATE_SURFACE_RS` names the binary. Unset, nothing changes, including the order in which the reference raises. When
+the variable is present at all, every public entry validates it first, before it judges its input: a normalized
+absolute path (empty, relative or `..` values fail) walked one directory descriptor at a time with `O_NOFOLLOW`, so no
+component may be a link, ending in a regular file that this process may execute by its own uid, gids and mode bits
+(ACLs are not consulted). The engine runs from a sealed `memfd` copy of the bytes that were read and verified
+(`F_SEAL_SEAL|SHRINK|GROW|WRITE`, executed through a read-only reopen), so changing the file afterwards changes
+nothing. The optional `PQ_RATE_SURFACE_RS_SHA256` pin must be 64 lowercase hex digits and match those bytes; a pin
+without `PQ_RATE_SURFACE_RS` raises. Each public call reads and verifies the file exactly once and passes those bytes to every engine run it makes. The binary flushes stdout
+before it exits 0; a failed write exits 3.
+`random.Random` still draws the resamples in Python, so the seed contract is unchanged. The `fit_stack_transfer_law`
+and `predict_stack_rates` public functions stay in Python: a lone call is dominated by a process spawn, and the gate
+fits its own laws inside the binary. The Python reference is the differential oracle
+(`tests/test_tessera_rate_surface.py`). Measurements: `docs/measurements/2026-12-02-pq-rate-surface-rs-benchmark.md`.
+
 Re-stamped 2026-11-20 for PQ #2900. Source: `tessera_campaign_table.py` (`StackExpertSample.reference_q256`, `_stack_rate_evidence`).
 
 Re-stamped 2026-11-16 for PQ #3720. Source: the v69 pin, reviewed answer, and routed E2M1 admission tests.

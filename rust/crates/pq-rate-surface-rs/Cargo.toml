@@ -1,0 +1,19 @@
+[package]
+name = "pq-rate-surface-rs"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Deterministic CPU core of prismaquant/tessera_rate_surface.py"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+# Self-contained: this empty table keeps the crate out of any parent workspace.
+[workspace]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true
+overflow-checks = true
