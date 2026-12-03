@@ -5,10 +5,12 @@ import json
 import os
 from pathlib import Path
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import pytest
 
+from prismaquant import anchored_cost_rs as rs
+from prismaquant.anchored_shape import AnchoredShapeError
 from prismaquant.anchored_cost import (
     AURA_CURRENCY,
     AnchorScalar,
@@ -858,3 +860,87 @@ def test_rank_detection_is_invariant_to_plugin_feature_units():
     )
     assert fit.design_rank == fit.design_rank_required == 1
     assert fit.ratio("A2", "A0") == pytest.approx(0.25)
+
+
+needs_rust_lib = pytest.mark.skipif(not os.environ.get(rs.LIB_ENV), reason="no pq-anchored-cost-rs library")
+
+
+@pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_rust_lib)])
+def test_public_api_agrees_across_engines(monkeypatch, engine):
+    units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
+    requests = plan_anchor_requests(units, plugin)
+    anchors = anchors_from_results(requests, _render_receipts(requests, plugin))
+    monkeypatch.setenv(rs.ENGINE_ENV, "python")
+    expected = (_fits(units, plugin), price_anchored_candidates(units, plugin, anchors, _fits(units, plugin)))
+    before = dict(rs.calls)
+    monkeypatch.setenv(rs.ENGINE_ENV, engine)
+    fits = _fits(units, plugin)
+    assert (fits, price_anchored_candidates(units, plugin, anchors, fits)) == expected
+    assert (rs.calls != before) == (engine == "rust")
+
+
+
+@pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_rust_lib)])
+def test_blank_unit_label_refuses_before_a_later_bad_cell(monkeypatch, engine):
+    monkeypatch.setenv(rs.ENGINE_ENV, engine)
+    units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
+    rows = list(_observations(units, "direction_alpha", plugin))
+    segment = rows[0].segment
+    for index, (qname, value) in ((0, (" ", 1.0)), (3, (rows[3].qname, 0.0))):
+        scalar = ScalarRenderResult(value, 11.0)
+        request = RenderRequest(qname, segment, rows[index].format_name, "panel")
+        rows[index] = ShapeObservation(qname, segment, rows[index].format_name, value, 11.0,
+                                       _receipt(request, scalar, plugin))
+    with pytest.raises(AnchoredShapeError, match="observation unit must be a nonempty string"):
+        fit_segment_shape(rows, segment=segment, candidates=_segment_candidates(units[0], "direction_alpha"))
+
+
+_Loose = dataclass(frozen=True)(type("_Loose", (CandidateSpec,), {"__post_init__": lambda self: None}))
+
+
+class _Float(float):
+    def __float__(self):  # Python reads this; a raw buffer read would see the stored value
+        return -super().__float__()
+
+
+def _fit_outcome(monkeypatch, engine, features, names, zero_last=False):
+    monkeypatch.setenv(rs.ENGINE_ENV, engine)
+    plugin, segment = _SyntheticPlugin(), _segment(_EQUIVALENCE_A)
+    candidates = tuple(
+        _Loose(name, 1.0 + i, 100, _FAMILY, _EQUIVALENCE_A, row, float(i))
+        for i, (name, row) in enumerate(zip(names, features))
+    )
+    rows = []
+    for unit in ("unit.0", "unit.1"):
+        for i, name in enumerate(names):
+            scalar = ScalarRenderResult(0.0 if zero_last and unit == "unit.1" and i == 2 else int(unit[-1]) + 1.0 + 0.5**i, 11.0 * 0.5**i)
+            request = RenderRequest(unit, segment, name, "panel")
+            rows.append(ShapeObservation(unit, segment, name, scalar.predicted_dloss, scalar.weight_mse_diagnostic,
+                                         _receipt(request, scalar, plugin)))
+    try:
+        return fit_segment_shape(rows, segment=segment, candidates=candidates)
+    except Exception as exc:
+        return type(exc), str(exc)
+
+
+@needs_rust_lib
+@pytest.mark.parametrize("case", ["float_subclass", "bool", "huge_int", "none", "blank_key", "blank_key_then_zero"])
+def test_inputs_outside_the_exact_types_get_the_reference_answer(monkeypatch, case):
+    plain, names = [(0.0,), (1.0,), (2.0,)], ("A0", "A1", "A2")
+    features = {
+        "float_subclass": [(_Float(0.0),), (_Float(1.0),), (_Float(2.0),)],
+        "bool": [(False,), (True,), (2.0,)],
+        "huge_int": [(0.0,), (1.0,), (10**400,)],
+        "none": [(0.0,), (1.0,), (None,)],
+        "blank_key": plain,
+        "blank_key_then_zero": plain,
+    }[case]
+    names = ("A0", "A1", " ") if case.startswith("blank_key") else names
+    before = dict(rs.calls)
+    zero = case.endswith("zero")
+    expected = _fit_outcome(monkeypatch, "python", features, names, zero)
+    assert _fit_outcome(monkeypatch, "rust", features, names, zero) == expected
+    if case.startswith("blank_key"):  # origin/main's own error, at the blank row, before any later zero cell
+        assert expected == (AnchoredShapeError, "observation key must be a nonempty string")
+    assert rs.calls["fit"] == before["fit"]  # the reference ran, not the kernel
+    assert (case == "float_subclass") == isinstance(expected, ShapeFit)
