@@ -12,12 +12,12 @@ This module imports nothing from ``shape_runtime_prices``: it moves plain JSON.
 from __future__ import annotations
 
 import functools
-import hashlib
 import json
 import os
 import subprocess
 from pathlib import Path
 
+from .digests import bytes_sha256hex
 from .io_buffers import _create_memfd
 
 BINARY_ENV = "PQ_SHAPE_PRICES_RS"
@@ -32,7 +32,7 @@ def enabled() -> bool:
 def _program(path: str, pin: str) -> int:
     """A sealed copy of the pinned binary; the file at ``path`` is read once and hashed."""
     data = Path(path).read_bytes()
-    if hashlib.sha256(data).hexdigest() != pin:
+    if bytes_sha256hex(data) != pin:
         raise ValueError(f"{BINARY_ENV} binary does not match {PIN_ENV}")
     fd = _create_memfd("pq-shape-prices-rs", getattr(os, "MFD_CLOEXEC", 1) | getattr(os, "MFD_EXEC", 0))
     with open(fd, "wb", closefd=False) as sealed:
