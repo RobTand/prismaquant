@@ -296,6 +296,18 @@ def _read_tessera_serving_pin_payload(
     return payload
 
 
+def _library_matchers_overlap(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """True when a loadable basename for either library matches the other's glob."""
+    pa, ga = a["module_name_prefix"], a["filename_glob"]
+    pb, gb = b["module_name_prefix"], b["filename_glob"]
+    samples_a = (f"{pa}.so", f"{pa}0123456789abcdef.so")
+    samples_b = (f"{pb}.so", f"{pb}0123456789abcdef.so")
+    return (
+        any(fnmatch.fnmatch(name, gb) for name in samples_a)
+        or any(fnmatch.fnmatch(name, ga) for name in samples_b)
+    )
+
+
 def _load_tessera_native_extensions_from_pin(
     path: str | os.PathLike,
 ) -> tuple[dict[str, Any], ...]:
@@ -325,6 +337,7 @@ def _load_tessera_native_extensions_from_pin(
             "fingerprint that reports every serve identical"
         )
     parsed: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for index, row in enumerate(rows):
         at = f"{where}.serving_native_extensions[{index}]"
         if not isinstance(row, dict) or set(row) != {
@@ -343,6 +356,9 @@ def _load_tessera_native_extensions_from_pin(
         if not isinstance(prefix, str) or not prefix:
             raise ValueError(
                 f"{at}.module_name_prefix must be a non-empty string")
+        if prefix in seen:
+            raise ValueError(f"{at}.module_name_prefix {prefix!r} is declared twice")
+        seen.add(prefix)
         if not isinstance(glob, str) or not glob:
             raise ValueError(
                 f"{at}.filename_glob must be a non-empty string")
@@ -354,8 +370,9 @@ def _load_tessera_native_extensions_from_pin(
                 f"{at}.filename_glob {glob!r} matches no library name the "
                 f"load path can produce ({prefix}<build identity>.so)"
             )
-        if not isinstance(rule, str) or not rule:
-            raise ValueError(f"{at}.match must be a non-empty rule name")
+        if rule != MATCH_BASENAME_FNMATCH:
+            raise ValueError(
+                f"{at}.match is {rule!r}; expected {MATCH_BASENAME_FNMATCH!r}")
         when = row["when_unavailable"]
         if not isinstance(when, dict) or not when:
             raise ValueError(
@@ -398,6 +415,14 @@ def _load_tessera_native_extensions_from_pin(
                 for mode, behaviour in sorted(behaviours.items())
             },
         })
+    for i, row_a in enumerate(parsed):
+        for row_b in parsed[i + 1:]:
+            if _library_matchers_overlap(row_a, row_b):
+                raise ValueError(
+                    f"{where}: library matchers {row_a['module_name_prefix']!r} "
+                    f"({row_a['filename_glob']!r}) and {row_b['module_name_prefix']!r} "
+                    f"({row_b['filename_glob']!r}) overlap on loadable basenames"
+                )
     return tuple(parsed)
 
 
@@ -423,11 +448,8 @@ def _load_tessera_override_libraries_from_pin(
             "kernel/activation override libraries would fingerprint an override "
             "serve identically to stock"
         )
-    native_prefixes = {
-        row.get("module_name_prefix")
-        for row in (payload.get("serving_native_extensions") or ())
-        if isinstance(row, dict)
-    }
+    native_rows = _load_tessera_native_extensions_from_pin(path)
+    native_prefixes = {row["module_name_prefix"] for row in native_rows}
     parsed: list[dict[str, str]] = []
     seen: set[str] = set()
     for index, row in enumerate(rows):
@@ -450,13 +472,22 @@ def _load_tessera_override_libraries_from_pin(
             raise ValueError(
                 f"{at}.filename_glob {glob!r} must match both {prefix}.so and {prefix}<suffix>.so"
             )
-        if not isinstance(rule, str) or not rule:
-            raise ValueError(f"{at}.match must be a non-empty rule name")
+        if rule != MATCH_BASENAME_FNMATCH:
+            raise ValueError(f"{at}.match is {rule!r}; expected {MATCH_BASENAME_FNMATCH!r}")
         parsed.append({
             "module_name_prefix": prefix,
             "filename_glob": glob,
             "match": rule,
         })
+    combined = [*native_rows, *parsed]
+    for i, row_a in enumerate(combined):
+        for row_b in combined[i + 1:]:
+            if _library_matchers_overlap(row_a, row_b):
+                raise ValueError(
+                    f"{where}: library matchers {row_a['module_name_prefix']!r} "
+                    f"({row_a['filename_glob']!r}) and {row_b['module_name_prefix']!r} "
+                    f"({row_b['filename_glob']!r}) overlap on loadable basenames"
+                )
     return tuple(parsed)
 
 

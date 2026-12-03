@@ -168,6 +168,44 @@ def test_v2_native_tcq_uses_explicit_non_window_facts(publication, formats):
     with pytest.raises(reader.RungAllowabilityError, match="v2 native_tcq"):
         reader.load_rung_allowability(
             publication, format_entry=formats["TESSERA_E2M1_K2"], expected_kernel_build=table["kernel_build"])
+    # A v2 WINDOW table for E2M1 must match the complete allowable_rungs.wire (including seed),
+    # and a legacy v1 table cannot establish the governed E2M1 wire.
+    t4_entry = formats["TESSERA_E2M1_K2"]
+    win_recipe = copy.deepcopy(t4_entry["allowable_rungs"]["wire"])
+    v2_win = _versioned_table(formats, "fleet.rung_allowability.v2")
+    v2_win["format"] = "TESSERA_E2M1_K2"
+    v2_win["kernel_build"]["activation_contract"] = "e2m1_group16_ue4m3_static"
+    v2_win["scope"].update(rung_min=896, rung_max=896, grid_step_q256=t4_entry["allowable_rungs"]["step_q256"])
+    v2_win["rungs"] = v2_win["rungs"][:1]
+    v2_win["rungs"][0]["rung"] = 896
+    m0 = v2_win["rungs"][0]["measurements"][0]
+    m0["geometry"]["decode_width"].update(value_bits=4, run_widths=[7], arity=2)
+    m0["geometry"]["recipe"] = copy.deepcopy(win_recipe)
+    v2_win["rungs"][0]["quality"]["scope"].update(
+        format="TESSERA_E2M1_K2", grid=t4_entry["grid"], arity=2, rung=896, recipe=copy.deepcopy(win_recipe))
+    path.write_text(json.dumps(v2_win))
+    assert reader.load_rung_allowability(
+        publication, format_entry=t4_entry, expected_kernel_build=v2_win["kernel_build"]).allows(896)
+    bad_seed = copy.deepcopy(v2_win)
+    bad_seed["rungs"][0]["measurements"][0]["geometry"]["recipe"]["seed"] = 17
+    bad_seed["rungs"][0]["quality"]["scope"]["recipe"]["seed"] = 17
+    path.write_text(json.dumps(bad_seed))
+    with pytest.raises(reader.RungAllowabilityError, match="does not match allowable_rungs.wire"):
+        reader.load_rung_allowability(
+            publication, format_entry=t4_entry, expected_kernel_build=bad_seed["kernel_build"])
+    v1_t4 = json.loads(TABLE_JSON)
+    v1_t4["format"] = "TESSERA_E2M1_K2"
+    v1_t4["kernel_build"]["activation_contract"] = "e2m1_group16_ue4m3_static"
+    v1_t4["scope"].update(rung_min=896, rung_max=896, grid_step_q256=t4_entry["allowable_rungs"]["step_q256"])
+    v1_t4["rungs"] = v1_t4["rungs"][:1]
+    v1_t4["rungs"][0]["rung"] = 896
+    path.write_text(json.dumps(v1_t4))
+    idx = json.loads((publication / "index.json").read_text())
+    idx["formats"]["TESSERA_E2M1_K2"]["kernel_builds"][BUILD["id"]]["versions"]["1"]["table_schema"] = "fleet.rung_allowability.v1"
+    (publication / "index.json").write_text(json.dumps(idx))
+    with pytest.raises(reader.RungAllowabilityError, match="legacy v1 table"):
+        reader.load_rung_allowability(
+            publication, format_entry=t4_entry, expected_kernel_build=v1_t4["kernel_build"])
 
 
 @pytest.mark.parametrize("plane", ["select", "label", "point", "nibbles", "lut_bytes",

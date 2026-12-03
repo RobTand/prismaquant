@@ -68,8 +68,8 @@ _BASE_FILES = {'prismaquant/tessera_runtime': {'tessera_serving_runtime_pin.json
                                                'sha256': 'cc3ff5c8772ed5855238efa6bb676b3807a0e61784e757c0019b22526a533013'},
            'prismaquant_source_bootstrap.py': {'bytes': 8458,
                                                'sha256': 'b571e52aa7586213781b8798c9f1f330ceed0e4b226fdb98ec9d128cc54230cb'},
-           'serve_fingerprint.py': {'bytes': 105861,
-                                    'sha256': 'cf9debd94e9887d68bce350eb7f08066e3e761379c6c20dc6df4fb807f6721d5'},
+           'serve_fingerprint.py': {'bytes': 107495,
+                                    'sha256': '65022685ae8202f9aa42fe00eee0d9edbd1ed978028c124d0039c7cc79b57e72'},
            'spec_decode_guard.py': {'bytes': 3733,
                                     'sha256': '1170ffdb48660956dee102b7278bd7491adc4e59989d753f9a0229774a593977'}}}
 

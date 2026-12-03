@@ -3142,15 +3142,19 @@ Body, independent MTP, final assignments and logical surfaces use that scope.
 An unresolved explicit scope waits. It never becomes an unscoped allowance.
 
 The producer owns geometry classification and the performance menu.
-An explicit v11 allowable-rung rule takes precedence. Without that rule,
-T4 requires v3 native-TCQ geometry; the published WINDOW L14 reader grid
-(`reader_rate_range_q256` / `reader_rate_step_q256`) only narrows TCQ
-admission. Each research candidate must match its own priced wire and a
-measured cell. The pinned producer admits dense and routed native span-2
-TCQ at R896 for the approved build and scope. R768 waits. Its missing
-half-bit coverage remains missing. The served WINDOW L14 wire needs its
-own evidence. Export and serving retain their independent gates.
-T8 R1280 remains a quality anchor only.
+An explicit v11 allowable-rung rule takes precedence whenever the measured
+wire recipe equals `allowable_rungs.wire` (legacy v1 tables remain E4M3-only
+and are refused for E2M1). When `TESSERA_E2M1_K2` omits `allowable_rungs` or
+publishes a WINDOW `allowable_rungs` rule (Contract v71+), a v3 `native_tcq`
+(`body="tcq"`) table takes the separate v3 native-TCQ fallback narrowed by
+the published reader rate grid (`reader_rate_range_q256` /
+`reader_rate_step_q256`) with per-cell recipe, activation, shape, and M scope
+checks; v2 `native_tcq` tables require an explicit matching `tcq` rule. Each
+research candidate must match its own priced wire and a measured cell. The
+pinned producer admits dense and routed native span-2 TCQ at R896 for the
+approved build and scope. R768 waits. Its missing half-bit coverage remains
+missing. The served WINDOW L14 wire needs its own evidence. Export and
+serving retain their independent gates. T8 R1280 remains a quality anchor only.
 
 Qualified neighbouring whole anchors supply the producer's linear chord.
 Both scientific currencies retain their actual quantity through the price owner.

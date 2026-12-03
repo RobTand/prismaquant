@@ -460,6 +460,18 @@ _OVERRIDE_LIBRARY_MEMBERS = frozenset({
     "filename_glob",
     "match",
 })
+
+
+def library_matchers_overlap(
+    prefix_a: str, glob_a: str, prefix_b: str, glob_b: str,
+) -> bool:
+    """True when a loadable basename for either library matches the other's glob."""
+    samples_a = (f"{prefix_a}.so", f"{prefix_a}0123456789abcdef.so")
+    samples_b = (f"{prefix_b}.so", f"{prefix_b}0123456789abcdef.so")
+    return (
+        any(fnmatch.fnmatch(name, glob_b) for name in samples_a)
+        or any(fnmatch.fnmatch(name, glob_a) for name in samples_b)
+    )
 _FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _VERSION_RE = re.compile(r"[0-9]+(?:[.][0-9]+)*(?:[A-Za-z0-9.+-]*)?")
@@ -932,6 +944,17 @@ def parse_tessera_serving_runtime_pin(
                 filename_glob=glob,
                 match=rule,
             ))
+    combined = [
+        (item.module_name_prefix, item.filename_glob)
+        for item in (*extensions, *override_libraries)
+    ]
+    for i, (pa, ga) in enumerate(combined):
+        for pb, gb in combined[i + 1:]:
+            if library_matchers_overlap(pa, ga, pb, gb):
+                raise TesseraServingRuntimePinError(
+                    f"{where}: library matchers {pa!r} ({ga!r}) and {pb!r} ({gb!r}) "
+                    "overlap on loadable basenames"
+                )
     return TesseraServingRuntimePin(
         schema=str(payload["schema"]),
         repository=str(payload["repository"]),

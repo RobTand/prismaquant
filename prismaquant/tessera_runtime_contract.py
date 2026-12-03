@@ -1259,6 +1259,8 @@ def require_pin_native_extensions_match_contract(
     """
     from .tessera_serving_runtime_pin import (
         TesseraServingRuntimePinError,
+        _EXTENSION_PREFIX_RE,
+        library_matchers_overlap,
         load_tessera_serving_runtime_pin,
     )
 
@@ -1288,28 +1290,75 @@ def require_pin_native_extensions_match_contract(
                         f"{published[prefix].get(key)!r}, pin "
                         f"{pinned[prefix].get(key)!r}")
     pub_overrides: dict[str, dict[str, str]] = {}
+    pub_override_source: dict[str, str] = {}
     for block_name, entries in (
         ("stock_kernel_overrides", contract.stock_kernel_overrides),
         ("stock_activation_overrides", contract.stock_activation_overrides),
     ):
-        for ov in entries:
-            lib = ov.get("library") if isinstance(ov, Mapping) else None
-            if isinstance(lib, Mapping) and isinstance(lib.get("module_name_prefix"), str):
-                prefix = lib["module_name_prefix"]
-                if prefix in published or prefix in pub_overrides:
-                    lines.append(
-                        f"  {block_name}[{prefix!r}]: duplicate library prefix across contract tables"
-                    )
+        for idx, ov in enumerate(entries):
+            if not isinstance(ov, Mapping):
+                lines.append(f"  {block_name}[{idx}]: override entry must be an object")
+                continue
+            if "library" not in ov or ov["library"] is None:
+                continue
+            lib = ov["library"]
+            if not isinstance(lib, Mapping):
+                lines.append(f"  {block_name}[{idx}].library: must be an object or null")
+                continue
+            prefix = lib.get("module_name_prefix")
+            glob = lib.get("filename_glob")
+            match = lib.get("match")
+            if (not isinstance(prefix, str) or _EXTENSION_PREFIX_RE.fullmatch(prefix) is None
+                    or not isinstance(glob, str) or not glob
+                    or match != MATCH_BASENAME_FNMATCH
+                    or not fnmatch.fnmatch(f"{prefix}.so", glob)
+                    or not fnmatch.fnmatch(f"{prefix}0123456789abcdef.so", glob)):
+                lines.append(
+                    f"  {block_name}[{idx}].library: invalid library matcher "
+                    f"(prefix={prefix!r}, glob={glob!r}, match={match!r})"
+                )
+                continue
+            row = {
+                "module_name_prefix": prefix,
+                "filename_glob": glob,
+                "match": match,
+            }
+            if prefix in published:
+                lines.append(
+                    f"  {block_name}[{prefix!r}]: duplicate library prefix with native_extensions"
+                )
+                continue
+            if prefix in pub_overrides:
+                if (block_name == "stock_activation_overrides"
+                        and pub_override_source.get(prefix) == "stock_activation_overrides"
+                        and pub_overrides[prefix] == row):
                     continue
-                pub_overrides[prefix] = {
-                    "module_name_prefix": prefix,
-                    "filename_glob": lib.get("filename_glob"),
-                    "match": lib.get("match"),
-                }
+                lines.append(
+                    f"  {block_name}[{prefix!r}]: duplicate library prefix across contract tables"
+                )
+                continue
+            pub_overrides[prefix] = row
+            pub_override_source[prefix] = block_name
     pin_overrides = {
         row["module_name_prefix"]: row
         for row in pin.stock_override_library_rows()
     }
+    for label, rows_map in (
+        ("contract", {**published, **pub_overrides}),
+        ("pin", {**pinned, **pin_overrides}),
+    ):
+        items = list(rows_map.values())
+        for i, row_a in enumerate(items):
+            for row_b in items[i + 1:]:
+                if library_matchers_overlap(
+                    row_a["module_name_prefix"], row_a["filename_glob"],
+                    row_b["module_name_prefix"], row_b["filename_glob"],
+                ):
+                    lines.append(
+                        f"  {label}: library matchers {row_a['module_name_prefix']!r} "
+                        f"({row_a['filename_glob']!r}) and {row_b['module_name_prefix']!r} "
+                        f"({row_b['filename_glob']!r}) overlap on loadable basenames"
+                    )
     for prefix in sorted(set(pub_overrides) | set(pin_overrides)):
         if prefix not in pin_overrides:
             lines.append(
@@ -2660,12 +2709,55 @@ def _validate_stock_activation_overrides(overrides: Any, payload: Mapping[str, A
         selectors.add(selector)
         if library is not None and library not in activation_libraries:
             for other in libraries:
-                if isinstance(other, Mapping) and "filename_glob" in other and (
-                        fnmatch.fnmatch(other["module_name_prefix"] + "0123456789abcdef.so", pattern)
-                        or fnmatch.fnmatch(prefix + "0123456789abcdef.so", other["filename_glob"])):
+                if (isinstance(other, Mapping)
+                        and isinstance(other.get("module_name_prefix"), str)
+                        and isinstance(other.get("filename_glob"), str)
+                        and (any(fnmatch.fnmatch(s, pattern) for s in (
+                            other["module_name_prefix"] + ".so",
+                            other["module_name_prefix"] + "0123456789abcdef.so"))
+                             or any(fnmatch.fnmatch(s, other["filename_glob"]) for s in (
+                                 prefix + ".so", prefix + "0123456789abcdef.so")))):
                     raise TesseraContractError(f"{at}.library.filename_glob overlaps another registered library")
             libraries.append(library)
             activation_libraries.append(library)
+
+
+def _validate_stock_kernel_overrides(overrides: Any, payload: Mapping[str, Any], path: str) -> None:
+    where = f"{path}.stock_kernel_overrides"
+    if not isinstance(overrides, list):
+        raise TesseraContractError(f"{where} must be an array")
+    if not overrides:
+        return
+    registered: list[Mapping[str, Any]] = [
+        entry for entry in payload.get("native_extensions", ())
+        if isinstance(entry, Mapping) and isinstance(entry.get("module_name_prefix"), str)
+        and isinstance(entry.get("filename_glob"), str)
+    ]
+    for i, override in enumerate(overrides):
+        at = f"{where}[{i}]"
+        if not isinstance(override, Mapping):
+            raise TesseraContractError(f"{at} must be an object")
+        if "library" not in override or override["library"] is None:
+            continue
+        library = override["library"]
+        spot = f"{at}.library"
+        if not isinstance(library, Mapping):
+            raise TesseraContractError(f"{spot} must be an object or null")
+        prefix = library.get("module_name_prefix")
+        pattern = library.get("filename_glob")
+        if (not isinstance(prefix, str) or not prefix or not isinstance(pattern, str) or not pattern
+                or library.get("match") != MATCH_BASENAME_FNMATCH
+                or not fnmatch.fnmatch(prefix + ".so", pattern)
+                or not fnmatch.fnmatch(prefix + "0123456789abcdef.so", pattern)):
+            raise TesseraContractError(f"{spot} must name a valid library basename matcher")
+        for other in registered:
+            if (any(fnmatch.fnmatch(s, pattern) for s in (
+                    other["module_name_prefix"] + ".so",
+                    other["module_name_prefix"] + "0123456789abcdef.so"))
+                    or any(fnmatch.fnmatch(s, other["filename_glob"]) for s in (
+                        prefix + ".so", prefix + "0123456789abcdef.so"))):
+                raise TesseraContractError(f"{spot}.filename_glob overlaps another registered library")
+        registered.append(library)
 
 
 def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
@@ -2729,6 +2821,8 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
         _require(payload, "native_extensions", path),
         where=f"{path}.native_extensions",
     )
+    kernel_overrides = payload.get("stock_kernel_overrides", [])
+    _validate_stock_kernel_overrides(kernel_overrides, payload, path)
     activation_metadata = _parse_activation_metadata(payload, path, contract_version)
 
     lane = _require(payload, "lane_eligibility", path)
@@ -2769,9 +2863,6 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
 
     versions = payload.get("versions", {})
     method = payload.get("quant_method", {})
-    kernel_overrides = payload.get("stock_kernel_overrides", [])
-    if not isinstance(kernel_overrides, list):
-        raise TesseraContractError(f"{path}.stock_kernel_overrides must be an array")
     return TesseraContract(
         reader_rate_range=reader_range,
         attested_rungs=attested,
