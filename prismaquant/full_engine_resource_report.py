@@ -1171,7 +1171,7 @@ def read_full_engine_resource_report(reference: Mapping, *, root: Path) -> Mappi
     the outer hash to reach the semantic checks below.
     """
     path, raw = ArtifactReader(Path(root)).bytes(reference, _WHERE)
-    outcome = resource_report_rs.run("read", raw)
+    outcome = resource_report_rs.decide("read", raw)
     if outcome is not None and outcome["outcome"] == "refusal":
         raise RuntimePriceError(outcome["message"])
     report = _strict_json(raw, path, _WHERE)
@@ -1781,7 +1781,7 @@ def consume_full_engine_resource_report(reference: Mapping, *, root: Path,
     Semantic faults are collected so a caller sees every one of them at once.
     """
     path, raw = ArtifactReader(Path(root)).bytes(reference, _WHERE)
-    outcome = resource_report_rs.run("consume", raw, expected_run_identity)
+    outcome = resource_report_rs.decide("consume", raw, expected_run_identity)
     if outcome is None:
         report = _validate_report(_strict_json(raw, path, _WHERE))
         return _consume_report(report, expected_run_identity)

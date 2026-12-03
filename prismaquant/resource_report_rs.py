@@ -26,7 +26,7 @@ def _json_native(value: Any) -> bool:
     return type(value) is dict and all(type(k) is str and _json_native(v) for k, v in value.items())
 
 
-def run(mode: str, raw: bytes, expected: Mapping | None = None) -> dict | None:
+def decide(mode: str, raw: bytes, expected: Mapping | None = None) -> dict | None:
     """The engine's outcome for ``mode`` (``read`` or ``consume``), or ``None``
     when Python must decide."""
     binary = os.environ.get(ENV)

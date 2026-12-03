@@ -1,11 +1,8 @@
-"""The Rust engine is differenced against the Python reader, which stays the oracle.
+"""The Rust engine, differenced against the Python reader that stays its oracle.
 
-``PQ_RESOURCE_REPORT_RS`` names the built binary; without it the differential
-tests skip, because the Bazel gate does not build the crate. Each case runs the
-public ``consume``/``read`` once with the engine and once without, and demands
-the same verdict or the same refusal text. ``defer`` is a legitimate answer, so
-the sweep also counts what Rust decided: a parity count padded with deferrals
-is a screen, not evidence.
+``PQ_RESOURCE_REPORT_RS`` names the built binary; without it the differential tests skip (the Bazel gate does
+not build the crate). Each case runs the public read/consume with and without the engine and demands the same
+verdict or refusal text; the sweep also counts what Rust decided, since a count padded with deferrals is a screen.
 """
 import copy
 import json
@@ -18,17 +15,20 @@ import pytest
 from prismaquant import full_engine_resource_report as consumer
 from prismaquant import resource_report_rs as bridge
 from prismaquant.measured_runtime_prices import RuntimePriceError
-from tests.test_full_engine_resource_report import (
-    CLOSED_STEPS, DOMAINS, NON_STEP_ROWS, closed_report, stepped, supplied, written)
-from tests.test_full_engine_resource_report_v3 import report as rank_report
+from prismaquant.full_engine_resource_report import DOMAINS
+from tests.full_engine_report_fixtures import CLOSED_STEPS, NON_STEP_ROWS, closed_report, stepped, supplied, written
 
 ENGINE = os.environ.get(bridge.ENV)
 needs_engine = pytest.mark.skipif(not ENGINE, reason=f"{bridge.ENV} names no built engine")
 STATS, MISMATCHES = {}, []
 
 
+def rank_report(rank):
+    path = Path(__file__).parent / "fixtures" / "tessera_full_engine_tp2" / f"report-rank{rank}.json"
+    return json.loads(path.read_bytes())
+
+
 def as_v2(doc):
-    """The v1 closed fixture spelled as a v2 envelope: same ledger, v2 blocks."""
     doc = copy.deepcopy(doc)
     doc["schema"] = consumer.REPORT_SCHEMA_V2
     doc["partition"]["observer_allocations"] = []
@@ -45,7 +45,6 @@ def as_v2(doc):
 
 
 def with_startup_and_kv(doc):
-    """Observations that close worker_startup and cache_capacity against the ledger's own rows."""
     doc = copy.deepcopy(doc)
     obs, derived = doc["observations"], doc["derived"]
     obs.update(allocator_config="expandable_segments:True", worker_startup_records=[{
@@ -63,7 +62,6 @@ def with_startup_and_kv(doc):
 
 
 def v3_with_views(rank):
-    """A real v3 producer report given complete step coverage and ownership views."""
     doc = rank_report(rank)
     obs, rows = doc["observations"], doc["observations"]["torch_allocations"]
     begin = min(row["allocate_index"] for row in rows) + 1
@@ -94,28 +92,29 @@ def paths(node, path=()):
         yield from paths(child, path + (key,))
 
 
+def edit(doc, path, new):
+    """``doc`` with the leaf at ``path`` replaced, or removed when ``new`` is the type ``object``."""
+    doc = copy.deepcopy(doc)
+    parent = doc
+    for key in path[:-1]:
+        parent = parent[key]
+    if new is object:
+        del parent[path[-1]]
+    else:
+        parent[path[-1]] = new
+    return doc
+
+
 def mutations(doc, rng, limit):
     """Single-leaf edits that pass or fail the reader at every depth."""
     every = [p for p in paths(doc) if p]
-    for path in (rng.sample(every, min(limit, len(every)))):
-        node = doc
-        for key in path[:-1]:
-            node = node[key]
-        old = node[path[-1]]
-        for new in (None, True, False, -1, 0, 1, old + 1 if type(old) is int else 2, "", " x", "x", 1.5, [], {}, ["x"], "0:9:9"):
-            edited = copy.deepcopy(doc)
-            target = edited
-            for key in path[:-1]:
-                target = target[key]
-            target[path[-1]] = new
-            yield edited
-        if isinstance(node, dict):
-            edited = copy.deepcopy(doc)
-            parent = edited
-            for key in path[:-1]:
-                parent = parent[key]
-            del parent[path[-1]]
-            yield edited
+    for path in rng.sample(every, min(limit, len(every))):
+        old, parent = doc, doc
+        for key in path:
+            parent, old = old, old[key]
+        for new in (None, True, False, -1, 0, 1, old + 1 if type(old) is int else 2, "", " x", "x", 1.5, [], {}, ["x"], "0:9:9",
+                    *([object] if isinstance(parent, dict) else [])):
+            yield edit(doc, path, new)
 
 
 def decide(monkeypatch, tmp_path, doc, engine, mode="consume", **kwargs):
@@ -139,7 +138,7 @@ def same(monkeypatch, tmp_path, label, doc, mode="consume", **kwargs):
     if rust != python:
         MISMATCHES.append((label, mode, kwargs, python, rust))
     raw = Path(written(tmp_path, doc)["path"]).read_bytes()
-    answered = bridge.run(mode, raw, kwargs.get("expected_run_identity")) is not None
+    answered = bridge.decide(mode, raw, kwargs.get("expected_run_identity")) is not None
     key = f"{label}/{mode}/{'decided' if answered else 'deferred'}/{python[0]}"
     STATS[key] = STATS.get(key, 0) + 1
 
@@ -151,10 +150,9 @@ def settled():
 
 
 def fixtures():
-    rows = [("0:30000:1", 3, 6, 100, "outside_units", "candidate", "non_step", None)]
     return {"supplied": supplied(), "stepped": stepped(), "closed": closed_report(),
             "closed_steps": closed_report(steps=CLOSED_STEPS, rows=NON_STEP_ROWS),
-            "closed_row": closed_report(steps=CLOSED_STEPS, rows=rows),
+            "closed_row": closed_report(steps=CLOSED_STEPS, rows=[("0:30000:1", 3, 6, 100, "outside_units", "candidate", "non_step", None)]),
             "v2": as_v2(closed_report(steps=CLOSED_STEPS)), "rank0": rank_report(0), "rank1": rank_report(1),
             "startup": with_startup_and_kv(closed_report(steps=CLOSED_STEPS)),
             "startup_v2": as_v2(with_startup_and_kv(closed_report(steps=CLOSED_STEPS))), "views": v3_with_views(0)}
@@ -213,7 +211,7 @@ def test_exotic_bytes_agree_or_defer(monkeypatch, tmp_path, edit):
 
 def test_without_the_variable_python_decides_and_the_engine_is_never_run(monkeypatch):
     monkeypatch.delenv(bridge.ENV, raising=False)
-    assert bridge.run("consume", b"{}") is None
+    assert bridge.decide("consume", b"{}") is None
 
 
 def test_a_crashing_engine_raises_instead_of_falling_back(monkeypatch, tmp_path):
@@ -235,6 +233,5 @@ def test_an_expected_identity_the_engine_cannot_read_stays_with_python(monkeypat
 def test_zz_the_sweep_reports_what_the_engine_decided():
     decided = sum(n for key, n in STATS.items() if "/decided/" in key)
     deferred = sum(n for key, n in STATS.items() if "/deferred/" in key)
-    if os.environ.get("PQ_PARITY_STATS"):
-        Path(os.environ["PQ_PARITY_STATS"]).write_text(json.dumps(STATS, indent=1, sort_keys=True))
+    Path(os.environ.get("PQ_PARITY_STATS", os.devnull)).write_text(json.dumps(STATS, indent=1, sort_keys=True))
     assert decided > 9 * deferred, STATS
