@@ -437,7 +437,8 @@ def test_two_term_joint_pricing_keeps_fp32_residual_without_a_scale(monkeypatch)
     assert observed["activation"] > .5
 
 
-def test_assignment_forward_accumulates_two_term_input_in_fp32(tmp_path):
+@pytest.mark.parametrize("grouped", [False, True])
+def test_assignment_forward_accumulates_two_term_input_in_fp32(tmp_path, grouped):
     from prismaquant.activation_operators import FP8_T2, candidate_format
     from prismaquant.perturbed_x_cache import PerturbedActivationCache
     from prismaquant.production_weight_cache import ProductionWeightCache
@@ -445,9 +446,20 @@ def test_assignment_forward_accumulates_two_term_input_in_fp32(tmp_path):
     name = "0"
     base = "TESSERA_E4M3_K1_R1024"
     weight = torch.tensor([[0., -1., 1.]], dtype=torch.bfloat16).repeat(384, 1)
-    model = torch.nn.Sequential(_linear(weight).bfloat16())
+    class GroupedLinear(torch.nn.Linear):
+        def forward(self, x):
+            groups = self.weight.reshape(2, -1, x.shape[-1])
+            return torch.bmm(x.transpose(0, 1), groups.transpose(1, 2)).transpose(0, 1)
+
+    if grouped:
+        layer = GroupedLinear(3, weight.shape[0], bias=False, dtype=weight.dtype)
+        layer.weight.data.copy_(weight)
+    else:
+        layer = _linear(weight).bfloat16()
+    model = torch.nn.Sequential(layer)
     cache = ProductionWeightCache(weights={(name, base): weight}, levers={})
-    hooks = PerturbedActivationCache(model, {name: candidate_format(base, FP8_T2)},
+    t2 = candidate_format(base, FP8_T2)
+    hooks = PerturbedActivationCache(model, {name: base},
                                      tmp_path, cal_hash="test", input_rows=0,
                                      production_weight_cache=cache)
     assert not hooks.missing
@@ -455,9 +467,22 @@ def test_assignment_forward_accumulates_two_term_input_in_fp32(tmp_path):
     # The high term contributes 416 - 448. The low term contributes
     # (288 + 448) * (16 / 448). Cast only the final output to BF16.
     expected = torch.tensor([[-32 + 736 * (16 / 448)]], dtype=x.dtype).expand(1, weight.shape[0])
+    if grouped:
+        x = x[:, None, :].expand(1, 2, 3)
+        expected = expected.reshape(1, 2, -1)
     hooks.install()
     try:
-        torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
+        with hooks.frozen_weight_cache(), hooks.override({name: t2}):
+            torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
     finally:
         hooks.remove()
+    t2_hooks = PerturbedActivationCache(model, {name: t2}, tmp_path, cal_hash="test",
+                                        input_rows=0, production_weight_cache=cache)
+    t2_hooks.install()
+    try:
+        with t2_hooks.frozen_weight_cache(), t2_hooks.override({name: "BF16"}):
+            torch.testing.assert_close(model(x), torch.full_like(expected, -6.), rtol=0, atol=0)
+        torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
+    finally:
+        t2_hooks.remove()
     torch.testing.assert_close(model(x), torch.full_like(expected, -6.), rtol=0, atol=0)

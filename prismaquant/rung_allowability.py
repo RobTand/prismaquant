@@ -438,22 +438,35 @@ class RungAllowability:
     _times: dict = field(default_factory=dict, repr=False, compare=False)
     index_source_path: str = ""
 
+    @property
+    def measured_activation(self):
+        """Canonical choice covered by this table's kernel build."""
+        from .activation_operators import ACTIVATION_OPERATORS, resolve_activation_contract
+
+        measured = self.kernel_build["activation_contract"]
+        # Earlier tables used kernel labels such as W8A8 for the original choice.
+        if measured in ACTIVATION_OPERATORS or measured == "bf16_unquantized":
+            return measured
+        return resolve_activation_contract(self.format)
+
     def scope_for_unit(self, format_name: str, *, unit: str, shape,
                        structure: str | None, m: int | None = None,
                        tensor_parallel: int = 1, routing: str | None = None, wire=None) -> dict | None:
         """Retain actual geometry and the independently observed activation build."""
         if self._table["schema"] != V3_SCHEMA:
             return None
+        from .activation_operators import candidate_activation, resolve_activation_contract
         from .measured_runtime_prices import rank_local_member_shapes
         from .tessera_formats import parse_tessera_format_name, tessera_served_wire_recipe
         family, rung = parse_tessera_format_name(format_name)
         if family.name != self.format:
             raise RungAllowabilityError("unit scope belongs to another format")
+        activation = resolve_activation_contract(family.name, candidate_activation(format_name))
         shape = tuple(shape)
         if len(shape) == 3 and structure == "routed_moe":
             shape = shape[1:]
         if len(shape) != 2:
-            return {"activation_contract": self.kernel_build["activation_contract"]}
+            return {"activation_contract": activation}
         if tensor_parallel > 1:
             from .shape_runtime_prices import ShapeRuntimeError, served_operator
             try:
@@ -462,7 +475,7 @@ class RungAllowability:
             except ShapeRuntimeError as exc:
                 if exc.__cause__ is not None:
                     raise
-                return {"activation_contract": self.kernel_build["activation_contract"]}
+                return {"activation_contract": activation}
             local = tuple(int(value) for value in operator.split("x"))
         else:
             local = rank_local_member_shapes({unit: shape}, tensor_parallel=tensor_parallel)[unit]
@@ -470,7 +483,7 @@ class RungAllowability:
             wire = tessera_served_wire_recipe(family, rung, structure=structure, refuse_unattested=False)
         return {"kernel_kind": structure, "rows": local[0], "columns": local[1],
                 "m": m, "routing": routing,
-                "activation_contract": self.kernel_build["activation_contract"], "recipe": wire.to_config()}
+                "activation_contract": activation, "recipe": wire.to_config()}
 
     def refusal(self, rung: int, *, scope: Mapping | None = None) -> str:
         """The owning admission verdict for one rung, optionally scoped.
@@ -499,11 +512,14 @@ class RungAllowability:
             if scope_key[6] is None:
                 return "unmeasured_recipe_scope"
         if scope_key is not None:
+            measured = self.kernel_build["activation_contract"]
+            if scope_key[5] not in (None, measured, self.measured_activation):
+                return "unmeasured_activation_scope"
             if self._table.get("schema") != V3_SCHEMA:
                 return "scoped_policy_requires_v3_table"
             call["cell_ids"] = list(self._resolve_cells(scope_key))
             if scope_key[5] is not None:
-                call["activation_contract"] = scope_key[5]
+                call["activation_contract"] = measured
             if scope_key[6] is not None:
                 call["recipe"] = json.loads(scope_key[6])
         decision = self._producer.admit_rung(self._table, format=self.format,

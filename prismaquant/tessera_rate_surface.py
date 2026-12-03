@@ -368,8 +368,11 @@ class SecondMomentRateSurface:
             raise TesseraFormatError(
                 f"{self.family}: anchor rungs span multiple activation contracts {sorted(contracts)}"
             )
+        from .activation_operators import FAMILY_ACTIVATIONS
+
         route = routes[0]
-        if self.activation_contract != route.contract:
+        compatible = (route.contract, *FAMILY_ACTIVATIONS.get(self.family, ())[1:])
+        if self.activation_contract not in compatible:
             raise TesseraFormatError(
                 f"{self.family}: activation_contract {self.activation_contract!r} disagrees "
                 f"with route contract {route.contract!r}"

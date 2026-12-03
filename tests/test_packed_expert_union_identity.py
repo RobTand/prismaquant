@@ -5,9 +5,9 @@ keys straight into ``cache.weights``.  ``union_production_cache`` treats three
 counters as invariants of a materialized cache and refuses the exact union at
 its first subcommand when any of them goes stale:
 
-  * ``requested_entries`` must equal the materialized key count
-    (``union_production_cache.py`` ``_render_identity``);
-  * one ``render_scores`` record per cache key (``_validate_render_scores``);
+  * ``requested_entries`` must equal the number of scored candidates;
+  * each ``render_scores`` record must resolve to a materialized weight.
+    Each materialized weight must have at least one score.
   * one ``render_gates`` record per non-MTP cache key (``_merge_render_gates``
     plus the merged-coverage check in ``union_shard_manifests``).
 
@@ -337,7 +337,7 @@ def test_manifest_refuses_a_dropped_packed_render_score(tmp_path):
         "records": records,
     }
 
-    with pytest.raises(ValueError, match="render-score records"):
+    with pytest.raises(ValueError, match="render-score coverage differs from stored weights"):
         _write_manifest(bundle, cache, cache_dir)
 
 
@@ -346,7 +346,7 @@ def test_manifest_refuses_a_stale_requested_entries_counter(tmp_path):
     cache.metadata["requested_entries"] = 1  # the pre-packed dense count
 
     with pytest.raises(
-        ValueError, match="requested_entries must equal its materialized"
+        ValueError, match="requested_entries differs from scored candidates"
     ):
         _write_manifest(bundle, cache, cache_dir)
 

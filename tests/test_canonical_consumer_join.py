@@ -462,7 +462,7 @@ def test_body_prices_the_qualified_chord_and_exact_fractional_bytes(monkeypatch)
     assert half.memory_bytes == candidates.serialized_candidate_payload(specs[0], (4, 8), qname="u")[0]
     scope = stats["u"]["_rung_allowability_scope_by_format"][half.fmt]
     assert (scope["rows"], scope["columns"], scope["m"]) == (4, 8, 8)
-    assert scope["activation_contract"] == owner.kernel_build["activation_contract"]
+    assert scope["activation_contract"] == "fp8_per_token_dynamic"
     assert scope["recipe"] == _first_row(owner._table, 896)["measurements"][0]["geometry"]["recipe"]
     assert build.cost_rows["u"][half.fmt]["canonical_quality"]["numerical_qualification_inherited"] is False
     with pytest.raises(ValueError, match="no serving-eligible"):
@@ -752,7 +752,7 @@ def test_direct_mtp_allowed_scope_and_native_gate_intersect(monkeypatch, rate, s
     scope = selected["rung_allowability_scopes"][unit]
     assert (scope["kernel_kind"], scope["rows"], scope["columns"], scope["m"]) == (structure, 64 // world, 128, 8)
     assert scope["routing"] == routing
-    assert scope["activation_contract"] == owner.kernel_build["activation_contract"]
+    assert scope["activation_contract"] == "fp8_per_token_dynamic"
     assert scope["recipe"] == owner.scope_for_unit(name, unit=unit, shape=(64, 128),
         structure=structure, m=8, tensor_parallel=world, routing=routing)["recipe"]
     kwargs["byte_budget"] = 2 * PARAMS
@@ -883,3 +883,33 @@ def test_surface_cannot_price_window_bytes_with_native_tcq_evidence(native_tcq):
                  activation_contract=native_tcq.kernel_build["activation_contract"], recipe=TCQ_RECIPE.to_config())
     assert native_tcq.allows(896, scope=scope)
     assert not densify_rate_surface(surface, shape, q256_values=[896], allowability_scope=scope)
+
+
+def test_unit_allowability_owns_candidate_activation_scope(monkeypatch):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant.shape_runtime_prices import ShapeKey, _canonical_operator_times
+    from prismaquant.tessera_menu import _admission_runtime, _route_admission
+
+    t1_owner = _owner("v3-whole.json", monkeypatch)
+    t2_table = copy.deepcopy(t1_owner._table)
+    t2_table["kernel_build"]["activation_contract"] = FP8_T2
+    t2_table["geometry_classes"] = t1_owner._producer.measured_geometry_classes(t2_table)
+    t2_owner = RungAllowability(FAMILY, t2_table["kernel_build"], t1_owner.table_version,
+        t1_owner.source_path, t2_table, t1_owner._producer, t1_owner._rule, t1_owner._rungs)
+    base = f"{FAMILY}_R1024"
+    t2 = candidate_format(base, FP8_T2)
+    runtime = _admission_runtime()
+    for owner, fmt, operator, admitted in (
+        (t1_owner, base, "fp8_per_token_dynamic", True),
+        (t1_owner, t2, FP8_T2, False),
+        (t2_owner, base, "fp8_per_token_dynamic", False),
+        (t2_owner, t2, FP8_T2, True),
+    ):
+        scope = owner.scope_for_unit(fmt, unit="u", shape=(4, 8), structure="dense", m=8)
+        assert scope["activation_contract"] == operator
+        assert owner.allows(1024, scope=scope) is admitted
+        verdict = _route_admission(fmt, runtime, allowability=owner, allowability_scope=scope)
+        assert verdict.measured_allowable is admitted
+        key = ShapeKey("dense", "4x8", FAMILY, 1024, 8, FP8_T2 if fmt == t2 else "")
+        times = _canonical_operator_times(owner, key, require_admission=False)
+        assert [row["kernel_time_us"] for row in times] == ([10.0] if admitted else [])

@@ -421,22 +421,58 @@ def test_paired_fused_trade_prices_all_four_assignments_or_refuses_the_extension
     assert seen == expected.keys()
 
 
-def test_quality_resolver_keeps_measured_two_term_anchor(monkeypatch):
+def test_quality_resolver_keeps_attested_two_term_anchors_and_interpolates(monkeypatch):
+    from hashlib import sha256
+
     from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant.joint_served_activation import row_term_bindings
+    from test_tessera_runtime_contract_v72 import BUILDS, FIXTURE, IMAGE, PLATFORM
 
     inputs = tables([Q], rates=(768, 1024, 1280), family=T8)
     _stats, costs, _contexts = inputs
-    base = _pr1b_fmt(1024, T8)
-    t2 = candidate_format(base, FP8_T2)
-    row = costs[Q][base]
-    operator = deepcopy(row["joint_operator_identity"])
-    operator["format"] = t2
-    operator["activation"].update(activation_contract=FP8_T2, input_global_scale=None)
-    costs[Q][t2] = make_joint_aura_entry(
-        operator_identity=operator, probe_identity=row["probe_identity"],
-        signed_components=row["signed_components_per_probe"])
-    resolver = prepare(inputs, [t2])
-    assert resolver.names(Q) == (t2,)
+    original = dict(costs[Q])
+    t2 = candidate_format(_pr1b_fmt(1024, T8), FP8_T2)
+    interior = candidate_format(_pr1b_fmt(896, T8), FP8_T2)
+
+    def add_anchors(binding=None):
+        for base, row in original.items():
+            name = candidate_format(base, FP8_T2)
+            operator = deepcopy(row["joint_operator_identity"])
+            operator["format"] = name
+            operator["activation"].update(activation_contract=FP8_T2, input_global_scale=None)
+            if binding is not None:
+                operator["activation"]["row_terms_v1"] = binding
+            costs[Q][name] = make_joint_aura_entry(
+                operator_identity=operator, probe_identity=row["probe_identity"],
+                signed_components=row["signed_components_per_probe"])
+
+    add_anchors()
+    with pytest.raises(ValueError, match="row_terms_v1 activation provenance"):
+        prepare(inputs, [t2])
+    raw = FIXTURE.read_bytes()
+    table = trc._parse_activation_quantizers(__import__("json").loads(raw), str(FIXTURE))
+    monkeypatch.setattr(trc, "packaged_activation_quantizers", lambda: (sha256(raw).hexdigest(), table))
+    scopes = {FP8_T2: dict(platform=PLATFORM, executing_image=IMAGE, kernel_build=BUILDS[FP8_T2])}
+    binding = row_term_bindings({Q: [t2]}, scopes)[FP8_T2]
+    add_anchors(binding)
+    resolver = prepare(inputs, [t2, interior])
     assert resolver.resolve(Q, t2).row["predicted_dloss"] == 9 / 4
     assert is_measured_witness(resolver.resolve(Q, t2))
-    assert resolver.resolve(Q, base).reason == "rung_not_admitted"
+    prediction = resolver.resolve(Q, interior)
+    assert getattr(prediction, "source", None) == "second_moment", prediction
+    assert prediction.row["predicted_dloss"] == pytest.approx((1 + sqrt(8)) ** 2 / 4)
+    assert not is_measured_witness(prediction)
+
+
+def test_menu_allowability_refuses_t1_timing_for_t2():
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant.tessera_menu import _admission_runtime, _route_admission
+
+    base = _pr1b_fmt(1024, T8)
+    t2 = candidate_format(base, FP8_T2)
+    runtime = _admission_runtime()
+    for measured, eligible in (("W8A8", False), (FP8_T2, True)):
+        owner = SimpleNamespace(format=T8, kernel_build={"activation_contract": measured},
+                                refusal=lambda q, *, scope: "" if q == 1024 else "not measured")
+        verdict = _route_admission(t2, runtime, allowability=owner, require_allowability=True)
+        assert verdict.measured_allowable is eligible

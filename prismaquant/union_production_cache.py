@@ -61,6 +61,9 @@ from prismaquant.footprint import assignment_serialization_sha256
 from prismaquant.schemas import refuse_retired_codebook_format
 from prismaquant.file_identity import file_stat_signature
 from prismaquant.production_weight_cache import (
+    _render_base_format,
+    _render_score_record_key,
+    canonical_cache_candidate,
     ACTIVATION_HOOK_SCOPE_KEY,
     ACTIVATION_HOOK_SCOPE_SCHEMA,
     NVFP4_JOINT_GLOBAL_WITNESS_KEY,
@@ -256,9 +259,9 @@ def _finalize_coverage(payload: Mapping[str, object]) -> dict[str, object]:
 
 def assignment_coverage(assignment: Mapping[str, str]) -> dict[str, object]:
     pairs = sorted(
-        [str(qname), fr.canonical_format_name(str(fmt).strip().upper())]
+        [str(qname), canonical_cache_candidate(fmt)]
         for qname, fmt in assignment.items()
-        if fr.canonical_format_name(str(fmt).strip().upper()) != "BF16"
+        if canonical_cache_candidate(fmt) != "BF16"
     )
     return _finalize_coverage({
         "schema": COVERAGE_SCHEMA,
@@ -279,10 +282,10 @@ def format_menu_coverage(
 ) -> dict[str, object]:
     names = sorted({str(name).strip() for name in qnames if str(name).strip()})
     canonical_formats = sorted({
-        fr.canonical_format_name(str(fmt).strip().upper())
+        canonical_cache_candidate(fmt)
         for fmt in formats
         if str(fmt).strip()
-        and fr.canonical_format_name(str(fmt).strip().upper()) != "BF16"
+        and canonical_cache_candidate(fmt) != "BF16"
     })
     if not names or not canonical_formats:
         raise ValueError("format-menu coverage requires qnames and formats")
@@ -322,7 +325,7 @@ def validate_expected_coverage(value: object) -> dict[str, object]:
         ):
             raise ValueError("union expected coverage contains malformed pair")
         qname, fmt = pair
-        canonical_fmt = fr.canonical_format_name(fmt.strip().upper())
+        canonical_fmt = canonical_cache_candidate(fmt)
         if canonical_fmt != fmt or fmt == "BF16":
             raise ValueError("union expected coverage contains noncanonical format")
         canonical_pairs.append([qname, fmt])
@@ -368,7 +371,7 @@ def load_stripe_plan_coverage(path: str | Path) -> dict[str, object]:
     ):
         raise ValueError("production-cache stripe plan is malformed")
     canonical_formats = [
-        fr.canonical_format_name(str(fmt).strip().upper()) for fmt in formats
+        canonical_cache_candidate(fmt) for fmt in formats
     ]
     if (
         any(fmt == "BF16" for fmt in canonical_formats)
@@ -488,7 +491,8 @@ def _cache_metadata(cache: ProductionWeightCache) -> dict[str, object]:
 
 
 def _validate_render_scores(
-    metadata: Mapping[str, object], *, where: str, expected_entries: int
+    cache: ProductionWeightCache, metadata: Mapping[str, object], *, where: str,
+    expected_scores=None,
 ) -> dict[str, object]:
     raw = metadata.get("render_scores")
     if not isinstance(raw, Mapping):
@@ -501,11 +505,19 @@ def _validate_render_scores(
         raise ValueError(
             f"{where} render_scores entry count differs from its records"
         )
-    if declared != int(expected_entries):
-        raise ValueError(
-            f"{where} has {expected_entries} cache entries but {declared} "
-            "render-score records"
-        )
+    covered = set()
+    for key in records:
+        name, sep, fmt = key.rpartition("|")
+        resolved = cache.resolve_key(name, fmt) if sep else None
+        if resolved is None:
+            raise ValueError(f"{where}: render score {key!r} has no stored weight")
+        covered.add(resolved)
+    if covered != cache.weights.keys():
+        raise ValueError(f"{where}: render-score coverage differs from stored weights")
+    if expected_scores is not None and records.keys() != expected_scores:
+        raise ValueError(f"{where}: render-score coverage differs from expected candidates")
+    if metadata.get("requested_entries") != declared:
+        raise ValueError(f"{where}: cache requested_entries differs from scored candidates")
     return canonical_json(raw, where=f"{where} render scores")
 
 
@@ -538,7 +550,7 @@ def _render_identity(
     ):
         raise ValueError("exact cache union requires requested_formats")
     formats = sorted({
-        fr.canonical_format_name(str(fmt).strip().upper())
+        canonical_cache_candidate(fmt)
         for fmt in requested_formats
     })
     if formats != coverage["formats"]:
@@ -552,14 +564,8 @@ def _render_identity(
         or not mechanism_order
     ):
         raise ValueError("exact cache union requires render_mechanism_order")
-    declared_entries = metadata.get("requested_entries")
-    if not isinstance(declared_entries, int) or declared_entries != len(cache):
-        raise ValueError(
-            "cache requested_entries must equal its materialized key count"
-        )
-    _validate_render_scores(
-        metadata, where="ProductionWeightCache shard", expected_entries=len(cache)
-    )
+    _validate_render_scores(cache, metadata, where="ProductionWeightCache shard",
+                            expected_scores=_expected_scores(cache, coverage))
     return {
         "schema": RENDER_IDENTITY_SCHEMA,
         "coverage_identity_sha256": coverage["identity_sha256"],
@@ -699,6 +705,11 @@ def _load_cache(path: Path) -> ProductionWeightCache:
     return cache
 
 
+def _expected_scores(cache, coverage):
+    return {_render_score_record_key(name, fmt) for name, fmt in coverage["pairs"]
+            if (name, canonical_cache_candidate(_render_base_format(fmt))) in cache.weights}
+
+
 def _expected_keys_for_coverage(
     cache: ProductionWeightCache,
     coverage: Mapping[str, object],
@@ -707,7 +718,7 @@ def _expected_keys_for_coverage(
 ) -> set[tuple[str, str]]:
     expected_coverage = validate_expected_coverage(coverage)
     expected = {
-        (str(pair[0]), str(pair[1])) for pair in expected_coverage["pairs"]
+        (name, canonical_cache_candidate(_render_base_format(fmt))) for name, fmt in expected_coverage["pairs"]
     }
     stored = set(cache.weights)
     extras = sorted(stored - expected)
@@ -1128,7 +1139,7 @@ def _merge_mtp_render(caches: Sequence[ProductionWeightCache]) -> dict | None:
             if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
                 raise ValueError("MTP formats_by_qname row is malformed")
             raw_normalized = [
-                fr.canonical_format_name(str(fmt).strip().upper())
+                canonical_cache_candidate(fmt)
                 for fmt in values
             ]
             if (
@@ -1143,7 +1154,7 @@ def _merge_mtp_render(caches: Sequence[ProductionWeightCache]) -> dict | None:
             if not isinstance(rows_value, int) or rows_value <= 0:
                 raise ValueError("MTP activation_rows value is malformed")
         declared_formats_raw = [
-            fr.canonical_format_name(str(fmt).strip().upper())
+            canonical_cache_candidate(fmt)
             for fmt in raw_formats
         ]
         if len(declared_formats_raw) != len(set(declared_formats_raw)):
@@ -1344,7 +1355,7 @@ def _merge_cache_metadata(
     render_common = None
     for index, (cache, item) in enumerate(zip(caches, metadata, strict=True)):
         scores = _validate_render_scores(
-            item, where=f"cache shard {index}", expected_entries=len(cache)
+            cache, item, where=f"cache shard {index}"
         )
         current_common = {
             key: copy.deepcopy(value)
@@ -1483,12 +1494,7 @@ def _merge_cache_metadata(
             "render_narrowed": merged_rendered != int(shared["hooked_qnames"]),
         }
 
-    entries = sum(len(cache) for cache in caches)
-    if len(render_records) != entries:
-        raise ValueError(
-            "merged render-score coverage differs from merged cache keys"
-        )
-    reference["requested_entries"] = entries
+    reference["requested_entries"] = len(render_records)
     reference["render_scores"] = {
         **(render_common or {}),
         "entries": len(render_records),
@@ -1505,10 +1511,12 @@ def _merge_cache_metadata(
         if mtp_render["scope"] != campaign["render"]["render_scope"]:
             raise ValueError("MTP render scope differs from campaign render scope")
         reference["mtp_render"] = mtp_render
+    entries = sum(map(len, caches))
     render_gates = _merge_render_gates(metadata)
     if render_gates is not None:
-        expected_gate_entries = entries - (
-            int(mtp_render["entries"]) if mtp_render is not None else 0
+        mtp_names = set(mtp_render["qnames"]) if mtp_render is not None else set()
+        expected_gate_entries = entries - sum(
+            name in mtp_names for cache in caches for name, _fmt in cache.weights
         )
         if render_gates["entries"] != expected_gate_entries:
             raise ValueError("merged render_gates coverage differs from cache keys")

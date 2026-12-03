@@ -570,7 +570,7 @@ def priced_histogram(
     config: Mapping[str, Any],
     *,
     platform: str,
-    executes_by_platform: Mapping[str, Mapping[str, "str | None"]],
+    executes_by_platform: Mapping[str, Mapping[str, "str | tuple[str, ...] | None"]],
     formats: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Count the artifact's Tessera modules per priced activation contract."""
@@ -618,21 +618,18 @@ def priced_histogram(
         except (ValueError, KeyError) as exc:
             raise TesseraRouteTraceError(f"{where}: {exc}") from exc
         operators.add(operator)
-        if checkpoint_method((operator,)) == "tessera_activation_v1":
-            contract = operator
-        elif payload_family not in executes:
+        if payload_family not in executes:
             raise TesseraRouteTraceError(
                 f"{where}: platform {platform!r} states nothing for "
                 f"{payload_family}; an unstated family is not a backed one")
-        else:
-            contract = executes[payload_family]
-            if contract is not None and contract != operator:
-                raise TesseraRouteTraceError(f"{where}: priced activation_contract differs from the platform")
-        if contract is None:
+        published = executes[payload_family]
+        backs = (operator in published if isinstance(published, tuple)
+                 else operator == published == resolve_activation_contract(payload_family))
+        if not backs:
             raise TesseraRouteTraceError(
                 f"{where}: priced {payload_family} ({family}, grid {grid}) but "
-                f"the pinned runtime has no native route for it on {platform!r}")
-        key = _key(family, TRACE_KIND_FOR_STRUCTURE[structure], contract)
+                f"the pinned runtime has no native route for {operator!r} on {platform!r}")
+        key = _key(family, TRACE_KIND_FOR_STRUCTURE[structure], operator)
         for owner in targets:
             if not isinstance(owner, str) or not owner or owner in owners:
                 raise TesseraRouteTraceError(f"{where}: malformed or duplicate target {owner!r}")
@@ -813,7 +810,7 @@ def compare_route_traces(
     expected_ranks: int,
     config: Mapping[str, Any],
     platform: str,
-    executes_by_platform: Mapping[str, Mapping[str, "str | None"]],
+    executes_by_platform: Mapping[str, Mapping[str, "str | tuple[str, ...] | None"]],
     formats: Mapping[str, Mapping[str, Any]],
     serving_source_sha256: Any = _TRACKED_PIN,
 ) -> dict[str, Any]:
@@ -841,7 +838,7 @@ def _compare_route_traces(
     expected_ranks: int,
     config: Mapping[str, Any],
     platform: str,
-    executes_by_platform: Mapping[str, Mapping[str, "str | None"]],
+    executes_by_platform: Mapping[str, Mapping[str, "str | tuple[str, ...] | None"]],
     formats: Mapping[str, Mapping[str, Any]],
     serving_source_sha256: Any = _TRACKED_PIN,
     stop_before_price: bool,
@@ -1072,7 +1069,7 @@ def compare_artifact_route_traces(
     expected_ranks: int,
     config: Mapping[str, Any],
     platform: str,
-    executes_by_platform: Mapping[str, Mapping[str, "str | None"]],
+    executes_by_platform: Mapping[str, Mapping[str, "str | tuple[str, ...] | None"]],
     formats: Mapping[str, Mapping[str, Any]],
     serving_source_sha256: Any = _TRACKED_PIN,
 ) -> dict[str, Any]:
@@ -1224,7 +1221,7 @@ def compare_artifact_route_traces(
            + ", ".join(late_shown) if late else "")))
 
 
-def load_trace_contract() -> tuple[dict[str, dict[str, "str | None"]], dict[str, dict[str, Any]]]:
+def load_trace_contract() -> tuple[dict[str, dict[str, "str | tuple[str, ...] | None"]], dict[str, dict[str, Any]]]:
     """``(executes_by_platform, formats)`` from the pinned packaged contract.
 
     Read through the same dependency-free home the scoped census uses. An
@@ -1243,7 +1240,8 @@ def load_trace_contract() -> tuple[dict[str, dict[str, "str | None"]], dict[str,
         raise TesseraRouteTraceError(
             "the packaged Tessera contract publishes no lane_eligibility "
             "table; the priced activation contracts cannot be derived")
-    executes = {key: dict(entry.executes) for key, entry in sorted(table.platform_entries.items())}
+    executes = {key: dict(entry.activation_contracts or entry.executes)
+                for key, entry in sorted(table.platform_entries.items())}
     if not executes:
         raise TesseraRouteTraceError(
             "the packaged Tessera contract publishes no platform axis; what a "

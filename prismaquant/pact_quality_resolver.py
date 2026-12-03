@@ -72,6 +72,10 @@ class QualityScopeKey:
             raise ValueError("activation_contract_mismatch")
         if activation_contract is not None and activation_contract != contract:
             raise ValueError("activation_contract_mismatch")
+        if selected is not None:
+            from .joint_served_activation import require_row_term_binding
+
+            require_row_term_binding(operator["format"], operator["activation"].get("row_terms_v1"))
         ids = tuple(row["probe_ids"])
         if any(type(v) is not int for v in ids):
             raise ValueError("probe_coordinates_mismatch")
@@ -237,7 +241,8 @@ class ScopedSecondMomentResolver:
         lo, hi = self._rates[i - 1:i + 1]
         bracket = (self._measured[lo], self._measured[hi])
         try:
-            if tessera_serving_route(scope.family, rung=q).contract != scope.activation_contract:
+            contract = candidate_activation(fmt) or tessera_serving_route(scope.family, rung=q).contract
+            if contract != scope.activation_contract:
                 return self._gap(fmt, "activation_contract_mismatch")
             moments = self._surface.predict_components(q)
         except (ValueError, ArithmeticError) as exc:

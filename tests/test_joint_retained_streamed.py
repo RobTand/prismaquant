@@ -20,7 +20,7 @@ from test_streamed_cost_checkpoints import _model_identity
 
 
 def _case(tmp_path, monkeypatch, retained, *, checkpoint=None, resume=False, proof_change=None,
-          skeleton=None, budget=None, observed=None, select_format=None):
+          skeleton=None, budget=None, observed=None, select_format=None, row_term_scopes=None):
     monkeypatch.setattr(aura_provenance, 'checkpoint_git_commit', lambda: '1' * 40)
     model, context, runner, cache = fixture()
     if observed is not None:
@@ -30,6 +30,13 @@ def _case(tmp_path, monkeypatch, retained, *, checkpoint=None, resume=False, pro
     context.settle_prefetched_layers = lambda layers: None
     context.source_residency_snapshot = lambda layers, include_head=False: {
         'owners': [], 'unique_storage_bytes': sum(p.numel() * p.element_size() for p in model.parameters())}
+    from prismaquant.activation_operators import weight_format
+    from prismaquant.joint_served_activation import row_term_bindings
+
+    if row_term_scopes is not None:
+        cache.weights = {(name, weight_format(select_format) if fmt == "FP8_E4M3" else fmt): value
+                         for (name, fmt), value in cache.weights.items()}
+        cache._joint_row_term_bindings = row_term_bindings({"unit": [select_format]}, row_term_scopes)
     files, proofs, file_shas = {}, {}, {}
     assets = tmp_path / 'assets'
     assets.mkdir(parents=True, exist_ok=True)
@@ -47,7 +54,7 @@ def _case(tmp_path, monkeypatch, retained, *, checkpoint=None, resume=False, pro
         "render_file_sha256": file_shas[key]} for key, value in proofs.items()}
     cache.require_file_load_sha256(file_shas, max_file_bytes=1 << 20)
     selected = (proofs if select_format is None else
-                {key: proof for key, proof in proofs.items() if key[1] == select_format})
+                {(key[0], select_format): proof for key, proof in proofs.items() if key[1] == weight_format(select_format)})
     if proof_change is not None:
         proof_change(proofs, files)
     b = budget if budget is not None else RetainedWindowBudget(
@@ -276,3 +283,40 @@ def test_diagnostic_roster_can_use_a_subset_of_the_prepared_render_seal(tmp_path
         assert set(rows) == {'FP8_E4M3', 'BF16'}
         assert rows['FP8_E4M3']['signed_components_per_probe'] == (
             full['costs'][name]['FP8_E4M3']['signed_components_per_probe'])
+
+
+
+def test_t2_checkpoint_refuses_resume_under_another_attested_kernel(tmp_path, monkeypatch):
+    import json
+
+    from prismaquant import tessera_runtime_contract as runtime
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from test_tessera_runtime_contract_v72 import BUILDS, FIXTURE, IMAGE, PLATFORM
+
+    t2 = candidate_format("TESSERA_E4M3_K1_R1024", FP8_T2)
+    original = FIXTURE.read_bytes()
+    current = [original]
+
+    def attestations():
+        raw = current[0]
+        return hashlib.sha256(raw).hexdigest(), runtime._parse_activation_quantizers(json.loads(raw), str(FIXTURE))
+
+    monkeypatch.setattr(runtime, "packaged_activation_quantizers", attestations)
+    scope = dict(platform=PLATFORM, executing_image=IMAGE, kernel_build=BUILDS[FP8_T2])
+    args = dict(checkpoint=tmp_path / "checkpoint", select_format=t2, row_term_scopes={FP8_T2: scope})
+    first, _, _ = _case(tmp_path, monkeypatch, True, **args)
+    resumed, reads, _ = _case(tmp_path, monkeypatch, True, resume=True, **args)
+    assert first["costs"] == resumed["costs"]
+    assert not reads
+
+    # Both scopes have verified probe bytes. Only the original binary owns the journal.
+    replacement = "sha256:" + "a" * 64
+    payload = json.loads(original)
+    for entry in payload["activation_quantizers"]["platforms"][PLATFORM]:
+        if FP8_T2 in entry["contracts"]:
+            for vector in entry["contracts"][FP8_T2]["vectors"]:
+                vector["kernel_build"] = replacement
+    current[0] = json.dumps(payload).encode()
+    scope["kernel_build"] = replacement
+    with pytest.raises(RuntimeError, match=r"checkpoint identity mismatch.*row_terms_v1"):
+        _case(tmp_path, monkeypatch, True, resume=True, **args)

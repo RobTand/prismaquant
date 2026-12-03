@@ -35323,7 +35323,10 @@ Timing rows and pools with an omitted operator apply to legacy T1.
 The same weight recipe and rate share one render, one wire digest, and one weight cache entry.
 
 For T2, Joint AURA computes `dx = QDQ_ID(x) - x` in FP32 before it computes the activation and mixed projections.
-Assignment KL also uses FP32 for T2 multiplication and rounds the output after accumulation.
+Assignment KL reads the active format on each forward, including a frozen-format override.
+For T2 it keeps the module's linear operation in FP32 and rounds the output after accumulation.
+The streaming and resident cache fills store one base weight shard and retain a score for each candidate.
+Cache union checks the candidate scores against the stored base weights.
 Each term uses its own row scale across the full logical input width.
 Dynamic NVFP4 also uses UE4M3 scales for each group of 16 values.
 Unfloored FP8 uses its input directly for E4M3FN encoding when the FP32 row scale rounds to zero.
@@ -35339,6 +35342,7 @@ The exporter writes `quant_method: tessera` for a T1-only plan.
 Any T2 module or stack selects `quant_method: tessera_activation_v1` for the checkpoint.
 Both methods require the Tessera shipcard gates.
 The census verifies the assigned operator against the written scheme, its manifest, and the observed route.
+The trace gate also requires the platform to publish the selected operator.
 
 Dynamic NVFP4 omits `trellis_input_global_scale` on dense modules and both routed input scales and expert ratios on routed stacks.
 Static T1 requires its calibrated scales. Relative to static NVFP4, the dynamic choice saves 4 resident bytes per dense module per rank.

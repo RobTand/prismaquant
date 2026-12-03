@@ -655,8 +655,8 @@ def _route_admission(
     when the exact pin refuses matched cells. Shape and shard accounting stay
     with their geometry owners.
     """
-    from dataclasses import replace
     from .activation_operators import candidate_activation
+    from .lane_eligibility import LaneEligibilityError, candidate_serving_context
     from .tessera_render import (
         snapshot_rung_admission, tessera_rung_is_serialisable,
     )
@@ -666,10 +666,11 @@ def _route_admission(
         raise TesseraMenuError(f"{name!r} is not a Tessera format name")
     family, rung = parsed
     operator = candidate_activation(name)
-    if serving_context is not None and operator is not None:
-        if serving_context.activation_contract not in (None, operator):
-            raise TesseraMenuError(f"{name}: conflicts with the serving context activation_contract")
-        serving_context = replace(serving_context, activation_contract=operator)
+    if serving_context is not None:
+        try:
+            serving_context = candidate_serving_context(name, family.name, serving_context)
+        except LaneEligibilityError as exc:
+            raise TesseraMenuError(str(exc)) from exc
     measured_allowable = None
     measured_reason = ""
     if require_allowability and allowability is None:
@@ -677,7 +678,16 @@ def _route_admission(
     if allowability is not None:
         if allowability.format != family.name:
             raise TesseraMenuError(f"{name}: allowability table belongs to another format")
-        measured_reason = allowability.refusal(rung, scope=allowability_scope)
+        from .activation_operators import FP8_T2, NVFP4_T2
+
+        measured = getattr(allowability, "measured_activation", None)
+        if measured is None:
+            measured = getattr(allowability, "kernel_build", {}).get("activation_contract")
+        measured_t2 = measured if measured in (FP8_T2, NVFP4_T2) else None
+        if operator != measured_t2:
+            measured_reason = "unmeasured_activation_scope"
+        else:
+            measured_reason = allowability.refusal(rung, scope=allowability_scope)
         if not measured_reason and serving_context is not None and (allowability_scope or {}).get("recipe"):
             served = tessera_served_wire_recipe(family, rung, structure=serving_context.structure,
                                                 refuse_unattested=False)

@@ -955,3 +955,36 @@ def test_union_rebinds_witnesses_of_transferred_shards_to_its_copies(tmp_path, m
         ("model.a", "NVFP4"): 0.25,
         ("model.c", "NVFP4"): 0.5,
     }
+
+
+def test_union_preserves_two_scores_per_shared_weight_across_shards(tmp_path):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+
+    base = "TESSERA_E4M3_K1_R1024"
+    t2 = candidate_format(base, FP8_T2)
+    names = ("model.a", "model.b")
+    coverage = union.format_menu_coverage(names, [base, t2])
+    assignment = dict.fromkeys(names, base)
+    manifests = []
+    for index, name in enumerate(names, start=1):
+        records = {f"{name}|{fmt}": {"score": score} for fmt, score in ((base, index), (t2, index + 5))}
+        manifests.append(_make_shard(tmp_path, shard_id=f"shard-{index}",
+            entries={(name, base): torch.full((2,), index, dtype=torch.bfloat16)},
+            assignment=assignment, coverage=coverage, render_scope="format-menu",
+            requested_formats=[base, t2],
+            extra_metadata=dict(requested_entries=2, render_scores={
+                "schema": "prismaquant.production_render_scores.v1", "entries": 2, "records": records})))
+    output = tmp_path / "bundle"
+    union.union_shard_manifests(manifests, coverage=coverage, output_bundle=output)
+    receipt, cache = union.verify_union_manifest(output / "union_manifest.json", coverage=coverage)
+    assert receipt["entries"] == 2
+    assert cache.metadata["requested_entries"] == 4
+    for index, name in enumerate(names, start=1):
+        assert cache.resolve_key(name, t2) == (name, base)
+        torch.testing.assert_close(cache.get(name, t2), torch.full((2,), index, dtype=torch.bfloat16))
+        assert cache.metadata["render_scores"]["records"][f"{name}|{t2}"]["score"] == index + 5
+    metadata = cache.metadata
+    records = metadata["render_scores"]["records"]
+    records["missing|" + t2] = records.pop(f"{names[0]}|{t2}")
+    with pytest.raises(ValueError, match="has no stored weight"):
+        union._validate_render_scores(cache, metadata, where="union")

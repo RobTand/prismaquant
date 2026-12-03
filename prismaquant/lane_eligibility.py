@@ -3181,6 +3181,17 @@ class NativeRungVerdict:
         return tuple(sorted({cell.requires_plugin for cell in self.cells if cell.requires_plugin}))
 
 
+def candidate_serving_context(name: str, family: str, context: ServingContext) -> ServingContext:
+    """Bind a format's selected operator to an optional recorded operator."""
+    from dataclasses import replace
+
+    explicit = candidate_activation(name)
+    selected = explicit or _FAMILY_ACTIVATIONS.get(family, (None,))[0]
+    if context.activation_contract not in (None, selected):
+        raise LaneEligibilityError(f"{name}: conflicts with the serving context activation_contract")
+    return replace(context, activation_contract=explicit) if explicit is not None else context
+
+
 def native_rung_verdict(
     name: str, table: EligibilityTable,
     formats: Mapping[str, Mapping[str, Any]], *,
@@ -3189,15 +3200,8 @@ def native_rung_verdict(
     """Decide the shape-free native rung policy before its independent pin."""
     from .tessera_serving_runtime_pin import TESSERA_SERVING_PLUGIN_NAME
 
-    operator = candidate_activation(name)
-    if operator is not None:
-        from dataclasses import replace
-
-        if serving_context is None:
-            return NativeRungVerdict('context_missing', f"{name}: an explicit activation_contract requires serving context")
-        if serving_context.activation_contract not in (None, operator):
-            return NativeRungVerdict('activation_mismatch', f"{name}: conflicts with the serving context activation_contract")
-        serving_context = replace(serving_context, activation_contract=operator)
+    if serving_context is None and candidate_activation(name) is not None:
+        return NativeRungVerdict('context_missing', f"{name}: an explicit activation_contract requires serving context")
     if not table.present:
         return NativeRungVerdict('table_absent', 'no packaged Tessera serving contract is readable' + (f' ({table.absent_reason})' if table.absent_reason else ''))
     family, _k, rate = resolve_payload_rung(name, published_formats=formats)
@@ -3205,6 +3209,11 @@ def native_rung_verdict(
         return NativeRungVerdict('rung_unpublished', f"{name} resolves to no rung the packaged Tessera contract's formats table publishes")
     if not table.governs(family):
         return NativeRungVerdict('family_unpublished', f'the packaged Tessera contract does not publish {family}')
+    if serving_context is not None:
+        try:
+            serving_context = candidate_serving_context(name, family, serving_context)
+        except LaneEligibilityError as exc:
+            return NativeRungVerdict('activation_mismatch', str(exc))
     scoped = table.schema in SCOPED_LANE_SCHEMAS
     if not scoped and serving_context is not None:
         return NativeRungVerdict('legacy_scope', legacy_runtime_scope_refusal(table.schema))

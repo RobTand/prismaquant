@@ -825,17 +825,41 @@ def test_trace_header_refuses_zero_world_size_without_input_changes():
     assert trace == before
 
 
-def test_trace_prices_activation_v1_from_the_written_operator():
+def test_trace_requires_platform_evidence_for_activation_v1(monkeypatch):
+    from types import SimpleNamespace
+
+    from prismaquant import tessera_route_receipt
     from prismaquant.activation_operators import FP8_T2
 
     config = _exact_config()
     quant = config["quantization_config"]
     group = next(group for group in quant["config_groups"].values() if group["scheme"]["grid"] == "E4M3")
     group["scheme"]["activation_contract"] = FP8_T2
-    executes, formats = _contract()
-    args = dict(platform="sm_121", executes_by_platform=executes, formats=formats)
-    with pytest.raises(gate.TesseraRouteTraceError, match="quant_method differs"):
-        gate.priced_histogram(config, **args)
+    legacy, formats = _contract()
+    platform = "sm_121"
+    family = "TESSERA_E4M3_K1"
+    ledger = {name: (row[0], row[1], FP8_T2, *row[3:]) if row[2] == FP8 else row
+              for name, row in EXACT_LEDGER.items()}
+    traces = _exact_traces(ledger)
+    base = SimpleNamespace(executes=legacy[platform], activation_contracts={})
+
+    def compare(entry):
+        table = SimpleNamespace(present=True, platform_entries={platform: entry})
+        monkeypatch.setattr(tessera_route_receipt, "_current_scoped_contract", lambda: (table, formats))
+        executes, published = gate.load_trace_contract()
+        return gate.compare_route_traces(traces, config=config, expected_ranks=2, platform=platform,
+            executes_by_platform=executes, formats=published)
+
     quant["quant_method"] = "tessera_activation_v1"
-    priced = gate.priced_histogram(config, **args)
-    assert all(priced["owners"][owner].endswith("/" + FP8_T2) for owner in group["targets"])
+    for executes in (base.executes, base.executes | {family: FP8_T2}):
+        with pytest.raises(gate.TesseraRouteTraceError, match="no native route"):
+            compare(SimpleNamespace(executes=executes, activation_contracts={}))
+    roster = {name: (operator,) for name, operator in legacy[platform].items() if operator is not None}
+    for missing in ((), (FP8,)):
+        with pytest.raises(gate.TesseraRouteTraceError, match="no native route"):
+            compare(SimpleNamespace(executes=base.executes, activation_contracts=roster | {family: missing}))
+    published = SimpleNamespace(executes=base.executes, activation_contracts=roster | {family: (FP8, FP8_T2)})
+    assert compare(published)["status"] == gate.AGREE
+    quant["quant_method"] = "tessera"
+    with pytest.raises(gate.TesseraRouteTraceError, match="quant_method differs"):
+        compare(published)

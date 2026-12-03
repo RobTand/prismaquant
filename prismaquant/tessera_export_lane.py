@@ -1328,7 +1328,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
         expand_stack_decision_assignment,
     )
     from .tessera_serving_scope import ServingTarget, unit_structure_from_profile
-    from .activation_operators import candidate_activation
+    from .activation_operators import candidate_activation, resolve_activation_contract
 
     path = packaged_contract_path()
     table = load_eligibility_table(contract_path=path)
@@ -1423,7 +1423,8 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
                         "the producer's explicit projection, not a guessed slice.")
                 geometry = matches[0][1]
             structure = structures[name]
-            expected = target.context(structure)
+            operator = candidate_activation(fmt)
+            expected = replace(target.context(structure), activation_contract=operator)
             owner = member_owners.get(name, name)
             context_payload = by_unit.get(owner)
             if name not in by_unit and name in mtp_names:
@@ -1438,7 +1439,10 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
             if not isinstance(context_payload, Mapping):
                 raise TesseraExportLaneError(f"{name}: allocation is missing per-unit serving context")
             recorded = ServingContext(**context_payload)
-            if recorded != expected:
+            family = fmt.partition("@")[0].rsplit("_R", 1)[0]
+            selected_operator = resolve_activation_contract(family, operator)
+            if (recorded.activation_contract not in (None, selected_operator)
+                    or replace(recorded, activation_contract=operator) != expected):
                 raise TesseraExportLaneError(
                     f"{name}: allocation context disagrees with the export target or source "
                     f"structure: recorded={recorded.as_dict()}, expected={expected.as_dict()}")
@@ -1449,9 +1453,6 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
                 # aggregation remains the producer's job, not a local guess.
                 role_split=False, in_features=columns, out_features=rows,
                 published_formats=formats)
-            operator = candidate_activation(fmt)
-            if operator is not None:
-                expected = replace(expected, activation_contract=operator)
             if name not in attested:
                 predicated = [cell.id for cell in table.cells
                               if cell.family == facts.payload_family and cell.covers_rung(facts)

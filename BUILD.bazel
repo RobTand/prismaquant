@@ -9007,6 +9007,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/activation_operators",
         ":prismaquant/digests",
         ":prismaquant/tessera_allocator",
         "@pq_pip//tessera_quant",
@@ -9544,6 +9545,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/activation_operators",
         ":prismaquant/calibration_data",
         ":prismaquant/cluster_campaign",
         ":prismaquant/cost_currency",

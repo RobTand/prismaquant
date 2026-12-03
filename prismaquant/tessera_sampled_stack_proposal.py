@@ -78,6 +78,16 @@ def _domain(families, costs, stats):
     return result
 
 
+
+def _missing_neighbor_formats(fmt, family, rate, members, costs):
+    from .activation_operators import candidate_activation, candidate_format
+
+    lo, hi = family_q256_bounds(family)
+    neighbors = (candidate_format(family.format_name(r), candidate_activation(fmt))
+                 for r in (rate - 1, rate + 1) if lo <= r <= hi)
+    return [neighbor for neighbor in neighbors if any(neighbor not in costs[n] for n in members)]
+
+
 def propose_bound_payload(payload, *, profile, mutable_budget_bytes, immutable_bytes,
                           reserve_bytes, full_legal_families, target_profile='research',
                           bit_precision=0.01, max_exact_attempts=16,
@@ -249,9 +259,7 @@ def propose_bound_payload(payload, *, profile, mutable_budget_bytes, immutable_b
         if parsed is None:
             continue
         family, rate = parsed
-        lo, hi = family_q256_bounds(family)
-        missing = [family.format_name(r) for r in (rate-1, rate+1)
-                   if lo <= r <= hi and any(family.format_name(r) not in costs[n] for n in members)]
+        missing = _missing_neighbor_formats(fmt, family, rate, members, costs)
         if missing:
             followup[stack] = {'common_panel_members': sorted(members),
                                'requested_rungs': missing,
@@ -366,7 +374,7 @@ def bind_pilot_from_inputs(*, joint_binding, plan_binding):
     bound = bind_allocation_payload(pilot, data, prepared, cache.metadata,
         plan_sha256=plan_binding['sha256'], prepared_binding=prepared_binding,
         scope='sampled_joint_panel', activation_candidates=plan.get('activation_candidates'),
-        row_term_scopes=plan.get('row_term_scopes'))
+        row_term_scopes=plan.get('row_term_scopes'), evaluation_plan=plan)
     return bound, plan
 
 

@@ -170,17 +170,13 @@ def tessera_attesting_cells(
     family, _k, rate = resolve_payload_rung(name, published_formats=formats)
     if rate is None or not table.governs(family):
         return ()
-    from dataclasses import replace
     from .activation_operators import candidate_activation
-    from .lane_eligibility import native_rung_cells
+    from .lane_eligibility import candidate_serving_context, native_rung_cells
 
-    operator = candidate_activation(name)
-    if operator is not None:
-        if serving_context is None:
-            return ()
-        if serving_context.activation_contract not in (None, operator):
-            raise ValueError(f"{name}: conflicts with the serving context activation_contract")
-        serving_context = replace(serving_context, activation_contract=operator)
+    if serving_context is not None:
+        serving_context = candidate_serving_context(name, family, serving_context)
+    elif candidate_activation(name) is not None:
+        return ()
     return native_rung_cells(
         table, family, rate, serving_context=serving_context,
         ignore_evidence=ignore_evidence)

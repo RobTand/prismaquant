@@ -37,7 +37,6 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import torch
 import torch.nn as nn
 
-from prismaquant import format_registry as fr
 from prismaquant.build_rtn_cache import iter_quantizable_tensors
 from prismaquant.measure_quant_cost import (
     ActivationIndex,
@@ -57,16 +56,13 @@ from prismaquant.production_weight_cache import (
     _store_rendered_weight_entry,
     _production_cache_git_commit,
     _production_cache_source_sha256,
+    canonical_cache_candidate,
     claim_streamed_cache_directory,
     fill_packed_expert_cache_entries,
     render_production_weight,
 )
 from prismaquant.render_cache_paths import require_injective_cache_filenames
 from prismaquant.streaming_model import _build_streaming_context
-
-
-def _canon_fmt(fmt: str) -> str:
-    return fr.canonical_format_name(str(fmt).strip().upper())
 
 
 def _layer_index_of(qname: str, layers_prefix: str) -> int | None:
@@ -82,7 +78,7 @@ def _nonbf16_assignment(render_assignment: Mapping[str, str]) -> dict[str, str]:
     """Canonicalize and drop BF16 entries (dense keys are live qnames)."""
     out: dict[str, str] = {}
     for qname, fmt in render_assignment.items():
-        fmt_canon = _canon_fmt(fmt)
+        fmt_canon = canonical_cache_candidate(fmt)
         if fmt_canon == "BF16":
             continue
         out[str(qname)] = fmt_canon
@@ -174,7 +170,8 @@ def _render_dense_layer(
         for f in fmts
     }
     needs_nvfp4 = "NVFP4" in render_base_fmts
-    needs_static_activation_max = _formats_need_static_activation_max(render_base_fmts)
+    needs_static_activation_max = _formats_need_static_activation_max(
+        fmt for choices in layer_formats.values() for fmt in choices)
     joint_scope = (
         dict(joint_scale_modules)
         if joint_scale_modules is not None
@@ -268,8 +265,10 @@ def _render_dense_layer(
             )
             export_scale = nvfp4_input_global_scale_from_max_abs(
                 float(max_abs), policy=stream_score_policy, levers=render_options)
+        by_render = defaultdict(list)
         for fmt in pending_formats:
-            render_fmt = _render_base_format(fmt)
+            by_render[_render_base_format(fmt)].append(fmt)
+        for render_fmt, candidates in by_render.items():
             gate_trace: list[dict[str, object]] = []
             w_dq = render_production_weight(
                 weight, render_fmt,
@@ -285,51 +284,52 @@ def _render_dense_layer(
             )
             w_dq = _canonical_rendered_weight_tensor(
                 w_dq, weight_dtype=weight.dtype, device=device)
-            score_key = _render_score_record_key(qname, fmt)
-            render_score = _render_score_record(
-                qname=qname,
-                fmt=fmt,
-                render_format=render_fmt,
-                reference_weight=weight,
-                rendered_weight=w_dq,
-                activations=X,
-                activation_max_abs=max_abs,
-                input_global_scale_policy=stream_score_policy,
-                levers=render_options,
-            )
-            render_score = _qualify_stored_candidate_render_score(
-                render_score, scored_dtype=w_dq.dtype)
-            render_score_records[score_key] = render_score
-            if not retain_rendered:
-                canonical_render = _canonical_rendered_weight_tensor(
-                    w_dq,
-                    weight_dtype=weight.dtype,
-                )
-                result = consume_render(
+            for fmt in candidates:
+                score_key = _render_score_record_key(qname, fmt)
+                render_score = _render_score_record(
                     qname=qname,
                     fmt=fmt,
+                    render_format=render_fmt,
                     reference_weight=weight,
-                    rendered_weight=canonical_render,
-                    render_score=render_score,
+                    rendered_weight=w_dq,
+                    activations=X,
+                    activation_max_abs=max_abs,
+                    input_global_scale_policy=stream_score_policy,
+                    levers=render_options,
                 )
-                del canonical_render
-                if not isinstance(result, Mapping):
-                    raise TypeError(
-                        "streamed render consumer must return a Mapping for "
-                        f"{qname}@{fmt}, got {type(result).__name__}"
+                render_score = _qualify_stored_candidate_render_score(
+                    render_score, scored_dtype=w_dq.dtype)
+                render_score_records[score_key] = render_score
+                if not retain_rendered:
+                    canonical_render = _canonical_rendered_weight_tensor(
+                        w_dq,
+                        weight_dtype=weight.dtype,
                     )
-            else:
+                    result = consume_render(
+                        qname=qname,
+                        fmt=fmt,
+                        reference_weight=weight,
+                        rendered_weight=canonical_render,
+                        render_score=render_score,
+                    )
+                    del canonical_render
+                    if not isinstance(result, Mapping):
+                        raise TypeError(
+                            "streamed render consumer must return a Mapping for "
+                            f"{qname}@{fmt}, got {type(result).__name__}"
+                        )
+            if retain_rendered:
                 shard = _store_rendered_weight_entry(
                     weights=cache.weights,
                     cache_dir_path=cache_dir_path,
                     qname=qname,
-                    fmt=fmt,
+                    fmt=render_fmt,
                     tensor=w_dq,
                     weight_dtype=weight.dtype,
                 )
                 if joint is not None and render_fmt == "NVFP4":
-                    cache.witness_nvfp4_joint_global(qname, fmt, joint, shard)
-            rendered += 1
+                    cache.witness_nvfp4_joint_global(qname, render_fmt, joint, shard)
+            rendered += len(candidates)
             del w_dq
         del X
         activations.clear()
@@ -365,7 +365,7 @@ def validate_completed_production_anchor_identity(value, *, where):
             or type(value.get("requested_entries")) is not int
             or value["requested_entries"] != sum(len(formats) for formats in plan.values())):
         raise ValueError(f"{where}: invalid production-anchor plan")
-    if any(_canon_fmt(fmt) != fmt or fmt in _ANCHOR_PASSTHROUGH_FORMATS
+    if any(canonical_cache_candidate(fmt) != fmt or fmt in _ANCHOR_PASSTHROUGH_FORMATS
            for formats in plan.values() for fmt in formats):
         raise ValueError(f"{where}: invalid production-anchor format")
     source = value.get("source_weights")
@@ -465,7 +465,7 @@ class StreamedProductionAnchorRenderer:
                 )
             formats: list[str] = []
             for raw_fmt in raw_formats:
-                fmt = _canon_fmt(str(raw_fmt))
+                fmt = canonical_cache_candidate(str(raw_fmt))
                 if fmt in _ANCHOR_PASSTHROUGH_FORMATS:
                     raise ValueError(
                         f"production anchor plan attempts to synthesize "
@@ -641,7 +641,7 @@ class StreamedProductionAnchorRenderer:
                 raise RuntimeError(
                     f"unplanned production anchor render requested for {name}"
                 )
-            formats = tuple(_canon_fmt(fmt) for fmt in raw_formats)
+            formats = tuple(canonical_cache_candidate(fmt) for fmt in raw_formats)
             if not formats or not set(formats).issubset(
                 self.formats_by_qname[name]
             ):
@@ -688,22 +688,14 @@ class StreamedProductionAnchorRenderer:
             declared_cold_qnames=self.cold_qnames,
             progress=False,
         )
-        expected = {
-            (qname, fmt)
-            for qname, formats in requested.items()
-            for fmt in formats
-        }
+        candidates = {(qname, fmt): self.cache.resolve_key(qname, fmt)
+                      for qname, formats in requested.items() for fmt in formats}
         observed = set(self.cache.weights)
-        if observed != expected:
-            raise RuntimeError(
-                "production anchor renderer did not materialize its exact "
-                f"layer plan: missing={sorted(expected - observed)[:8]} "
-                f"unexpected={sorted(observed - expected)[:8]}"
-            )
+        if None in candidates.values() or observed != set(candidates.values()):
+            raise RuntimeError("production anchor renderer did not materialize its exact layer plan")
         self.max_live_rendered = max(self.max_live_rendered, len(observed))
-        rendered = {
-            key: self.cache.weights.pop(key) for key in sorted(expected)
-        }
+        rendered = {pair: self.cache.weights[key] for pair, key in sorted(candidates.items())}
+        self.cache.weights.clear()
         self.render_count += len(rendered)
         return rendered
 
@@ -756,7 +748,7 @@ class StreamedProductionAnchorRenderer:
                 raise RuntimeError(
                     f"unplanned production anchor render requested for {name}"
                 )
-            formats = tuple(_canon_fmt(fmt) for fmt in raw_formats)
+            formats = tuple(canonical_cache_candidate(fmt) for fmt in raw_formats)
             if not formats or not set(formats).issubset(
                 self.formats_by_qname[name]
             ):
@@ -794,7 +786,7 @@ class StreamedProductionAnchorRenderer:
         def _consume_once(**kwargs) -> Mapping[str, object]:
             key = (
                 str(kwargs.get("qname")),
-                _canon_fmt(str(kwargs.get("fmt"))),
+                canonical_cache_candidate(str(kwargs.get("fmt"))),
             )
             if key not in expected:
                 raise RuntimeError(
@@ -1046,7 +1038,7 @@ def run_streaming_render(
     render_assignment = dict(render_assignment or {})
     assignment_nonbf16 = _nonbf16_assignment(render_assignment)
     requested_formats = tuple(
-        dict.fromkeys(_canon_fmt(f) for f in formats if str(f).strip())
+        dict.fromkeys(canonical_cache_candidate(f) for f in formats if str(f).strip())
     )
     cache = ProductionWeightCache(
         weights={},
@@ -1089,11 +1081,8 @@ def run_streaming_render(
     # here, before the first layer's shards are resumed or written. The packed
     # streaming leg refuses per layer inside ``fill_packed_expert_cache_entries``.
     require_injective_cache_filenames(
-        (
-            (qname, fmt)
-            for qname, fmts in render_formats_by_qname.items()
-            for fmt in fmts
-        ),
+        {(qname, _render_base_format(fmt))
+         for qname, fmts in render_formats_by_qname.items() for fmt in fmts},
         where="streaming production cache",
     )
     if cache_dir_path is not None:

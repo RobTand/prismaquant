@@ -2510,7 +2510,7 @@ class PerturbedActivationCache:
             self._handles.append(
                 plan.module.register_forward_hook(
                     self._make_post_hook(plan),
-                    with_kwargs=True)
+                    with_kwargs=True, always_call=True)
             )
 
     def remove(self) -> None:
@@ -2984,7 +2984,7 @@ class PerturbedActivationCache:
             and not _env_truthy("PRISMAQUANT_FUSED_KERNEL_OVER_PROD_CACHE")
         ):
             return None
-        if not isinstance(plan.module, nn.Linear) or len(plan.params) != 1:
+        if type(plan.module) is not nn.Linear or len(plan.params) != 1:
             return None
         param_plan = plan.params[0]
         if param_plan.attr != "weight":
@@ -3038,15 +3038,41 @@ class PerturbedActivationCache:
         return q.to(device=param.device, dtype=param.dtype)
 
     def _install_two_term_linear(self, plan: _ModulePlan) -> None:
-        spec = self._active_activation_spec(plan)
         module = plan.module
-        if spec is None or spec.activation_contract is None or not isinstance(module, nn.Linear):
+        if not self.include_activation_quant or not isinstance(module, nn.Linear):
             return
         forward = module.forward
+        subclass = type(module) is not nn.Linear
+        if subclass:
+            # Call the subclass implementation directly while functional_call
+            # supplies FP32 parameters. The cache hooks run on the outer call.
+            class LinearForward(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.linear = module
 
-        def two_term_forward(input):
-            return self._activation_linear(F.linear, input, module.weight, module.bias,
-                                           spec, _module_input_member_name(plan, input))
+                def forward(self, *args, **kwargs):
+                    return forward(*args, **kwargs)
+
+            reference = LinearForward()
+
+        def two_term_forward(*args, **kwargs):
+            spec = self._active_activation_spec(plan)
+            if getattr(spec, "activation_contract", None) is None:
+                return forward(*args, **kwargs)
+            where, key, x = _first_tensor_location(args, kwargs)
+            if not isinstance(x, torch.Tensor):
+                return forward(*args, **kwargs)
+            name = _module_input_member_name(plan, x)
+            if not subclass:
+                return self._activation_linear(F.linear, x, module.weight, module.bias, spec, name)
+            qdq = _activation_qdq(
+                x, spec, self._activation_scales, name, self._priced_input_global_scales, fp32=True)
+            args, kwargs = _replace_tensor_input(args, kwargs, where, key, qdq)
+            parameters = {name: p.float() for name, p in reference.named_parameters()
+                          if p.is_floating_point()}
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                return torch.func.functional_call(reference, parameters, args, kwargs).to(x.dtype)
 
         module.forward = two_term_forward
         self._fused_forward_originals.append((module, forward))
@@ -3054,8 +3080,9 @@ class PerturbedActivationCache:
     def _activation_linear(self, linear, x, weight, bias, spec, name):
         qdq = _activation_qdq(
             x, spec, self._activation_scales, name, self._priced_input_global_scales, fp32=True)
-        if spec.activation_contract is not None:
-            return linear(qdq, weight.float(), None if bias is None else bias.float()).to(x.dtype)
+        if getattr(spec, "activation_contract", None) is not None:
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                return linear(qdq, weight.float(), None if bias is None else bias.float()).to(x.dtype)
         return linear(qdq, weight, bias)
 
     def _reference_linear_forward(
@@ -3363,7 +3390,8 @@ class PerturbedActivationCache:
                     # gate_up's input through the quantizer twice.
                     act_spec = None
                 if (act_spec is not None and
-                        not (isinstance(plan.module, nn.Linear) and act_spec.activation_contract is not None)):
+                        not (isinstance(plan.module, nn.Linear)
+                             and getattr(act_spec, "activation_contract", None) is not None)):
                     # MED-3: act-clip to the calibrated max_abs before the
                     # quantizer, so outliers don't dominate per-group
                     # scales.  See ``_maybe_clip_activations`` for the

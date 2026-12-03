@@ -309,7 +309,7 @@ def require_assignment_rung_allowability(assignment, *, target_profile,
         from .rung_allowability import owner_for_format
         owner = owner_for_format(rung_allowability, fmt)
         if unit_scope is None and owner is not None and owner.scoped:
-            unit_scope = {"activation_contract": owner.kernel_build["activation_contract"]}
+            unit_scope = owner.scope_for_unit(fmt, unit=name, shape=(), structure=None)
         key = (fmt, None if context is None else context.key(),
                None if unit_scope is None else _frozen_scope(unit_scope))
         if key in checked:

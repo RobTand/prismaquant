@@ -21,6 +21,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping
 
+from .activation_operators import weight_format as weight_format_name
+
 if TYPE_CHECKING:
     from .pact_quality_types import QualityGap, QualityPrice, QualityResolver
 
@@ -42,12 +44,6 @@ def is_tessera_format_name(name: object) -> bool:
 
 
 # -- format family hooks (format_registry) ---------------------------------
-
-def weight_format_name(name: str) -> str:
-    from .activation_operators import weight_format
-
-    return weight_format(name)
-
 
 def synthesize_format(canonical: str):
     """A ``FormatSpec`` for one Tessera rung, or ``None`` for a non-rung."""

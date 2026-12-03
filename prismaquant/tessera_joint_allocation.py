@@ -42,7 +42,7 @@ def _add(target, key, value, where):
 
 
 def bind_allocation_payload(joint, data, prepared, cache_metadata, *, plan_sha256, prepared_binding,
-                            scope='ordinary_handoff', activation_candidates=None, row_term_scopes=None):
+                            scope='ordinary_handoff', activation_candidates=None, row_term_scopes=None, evaluation_plan=None):
     """Join already-authenticated artifacts without replacing any joint field."""
     from .cost_currency import require_run_currency, require_sampled_joint_run_currency
     from .schemas import validate_cost_payload, validate_probe_payload
@@ -78,6 +78,10 @@ def bind_allocation_payload(joint, data, prepared, cache_metadata, *, plan_sha25
     roster = {name: list(formats) for name, formats in data.formats_by_qname.items()}
     _same(prepared.get('formats_by_qname'), roster, 'prepared candidate roster')
     roster = pricing_formats(roster, activation_candidates)
+    if scope == 'sampled_joint_panel' and evaluation_plan is not None:
+        from .tessera_joint_eval_panel import evaluation_formats
+
+        roster = evaluation_formats(evaluation_plan, roster)
     activation_bindings = {ROW_TERM_BINDINGS_KEY: row_term_bindings(roster, row_term_scopes)}
     _same(set(joint['costs']), set(roster), 'joint unit roster')
     _same(set(joint['stats']), set(roster), 'joint statistic roster')

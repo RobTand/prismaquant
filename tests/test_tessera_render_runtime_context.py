@@ -157,3 +157,14 @@ def test_diagnostics_use_selected_activation_and_reject_conflicting_context(rele
         render.tessera_attesting_cells(name, table=matched, formats=formats, serving_context=conflicting)
     verdict = native_rung_verdict(name, matched, formats, serving_context=conflicting)
     assert verdict.kind == "activation_mismatch"
+
+
+def test_bare_candidate_refuses_explicit_two_term_context(released_table):
+    from prismaquant.activation_operators import FP8_T2
+
+    table, formats = released_table.eligibility, released_table.published_formats
+    context = _context(activation_contract=FP8_T2)
+    table = replace(table, cells=tuple(replace(c, activation_contract=FP8_T2) for c in table.cells))
+    assert native_rung_verdict(NAME, table, formats, serving_context=context).kind == "activation_mismatch"
+    with pytest.raises(ValueError, match="conflicts with the serving context"):
+        render.tessera_attesting_cells(NAME, table=table, formats=formats, serving_context=context)

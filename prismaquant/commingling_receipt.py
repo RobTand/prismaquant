@@ -417,7 +417,8 @@ def _latency_rows(kind, raw, scope, evidence):
             check.require(set(d["readers"]) <= scope.operators.keys(), "unknown site reader")
             readers = [scope.operators[label] for label in d["readers"]]
             check.require(len({(r.rank, r.alias) for r in readers}) == 1, "site readers do not share an input alias")
-            quantizers = set(zip(d["aliases"], (r.quantizer for r in readers)))
+            quantizers = {(alias, r.quantizer, r.activation_contract)
+                          for alias, r in zip(d["aliases"], readers, strict=True)}
             check.require(len(quantizers) == len(set(d["aliases"])), "quantizer alias crosses activation contracts")
         else:
             d["active_set"] = frozenset(_names_in(d["active_set"], "active_set", allow_empty=True))
@@ -638,10 +639,10 @@ class ComminglingReceipt:
               evidence_root: Path | None = None):
         d = _record_fields(cls, document)
         check.require(d["schema"] == COMMINGLING_RECEIPT_SCHEMA, "unknown commingling receipt schema")
-        if isinstance(expected_scope, ComminglingScope):
-            expected_scope = _scope_mapping(expected_scope)
-        _scope_match(d["scope"], expected_scope)
         scope = ComminglingScope.parse(d["scope"])
+        if not isinstance(expected_scope, ComminglingScope):
+            expected_scope = ComminglingScope.parse(expected_scope)
+        _scope_match(_scope_mapping(scope), _scope_mapping(expected_scope))
         ticks_per_ms = _positive_coordinate(d["ticks_per_ms"], "ticks_per_ms")
         evidence = {}
         census = None

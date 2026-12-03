@@ -222,6 +222,22 @@ def row_term_bindings(formats_by_qname, scopes):
     return result
 
 
+def require_row_term_binding(fmt, binding):
+    """Check the recorded identity against the runtime's verified row terms."""
+    from .activation_operators import candidate_activation
+
+    operator = candidate_activation(fmt)
+    _require(isinstance(binding, dict) and binding.get("activation_contract") == operator,
+             "missing row_terms_v1 activation provenance")
+    try:
+        scope = dict(platform=binding["platform"], executing_image=binding["image"],
+                     kernel_build=binding["kernel_build"])
+        expected = row_term_bindings({"unit": (fmt,)}, {operator: scope})
+    except (KeyError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"row_terms_v1 activation provenance: {exc}") from exc
+    _require(binding == expected[operator], "row_terms_v1 activation provenance differs")
+
+
 def joint_activation_maxima(cache):
     active = getattr(cache, "_joint_served_activation", None)
     maxima = (getattr(cache, "activation_max_abs", None) if active is None

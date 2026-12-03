@@ -412,12 +412,9 @@ def _canonical_operator_times(allowability, key: ShapeKey, *, require_admission=
         fmt = candidate_format(f"{key.family}_R{key.rate_q256}", key.activation_contract or None)
         scope = allowability.scope_for_unit(fmt,
             unit="operator", shape=(rows, columns), structure=key.structure, m=key.m)
-        if scope is None:
+        if scope is None or scope["activation_contract"] != allowability.measured_activation:
             return ()
-        measured = scope["activation_contract"]
-        measured_t2 = measured if measured in (FP8_T2, NVFP4_T2) else ""
-        if measured_t2 != key.activation_contract or (require_admission and not allowability.allows(
-                key.rate_q256, scope=scope)):
+        if require_admission and not allowability.allows(key.rate_q256, scope=scope):
             return ()
         resolved = canonical_rung_times(allowability, key.rate_q256,
             kernel_kind=key.structure, rows=rows, columns=columns, m=key.m)
@@ -428,7 +425,8 @@ def _canonical_operator_times(allowability, key: ShapeKey, *, require_admission=
                 return ()
             measurement = timing["measurement"]
             identity = allowability.class_identity(key.rate_q256, measurement)
-            if identity["activation_contract"] != scope["activation_contract"] or identity["recipe"] != scope["recipe"]:
+            if (identity["activation_contract"] != allowability.kernel_build["activation_contract"]
+                    or identity["recipe"] != scope["recipe"]):
                 return ()
             results.append({"cell_id": cell_id, "kernel_time_us": measurement["kernel_time_us"],
                 "class_identity": identity, "timing": timing})

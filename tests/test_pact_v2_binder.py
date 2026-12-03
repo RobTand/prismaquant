@@ -628,3 +628,27 @@ def test_physical_receipt_requires_the_same_activation_operator(tmp_path, receip
     else:
         assert doc["status"] == "coverage_error"
         assert "activation_contract mismatch" in doc["first_refusal"]
+
+
+def test_shared_fp8_alias_separates_t1_and_t2_and_default_scope_round_trips(tmp_path):
+    from prismaquant.activation_operators import FP8_T2
+
+    wire = receipt_fixture(tmp_path)
+    t1 = "fp8_per_token_dynamic"
+    for key, activation in (("one", t1), ("two", FP8_T2)):
+        register(wire, key, op_row(FP8, key, ("proj",), (1024,)) |
+                 dict(quantizer="fp8", activation_contract=activation))
+    wire["site_rows"] = [dict(phase=D, site="shared", readers=["one", "two"],
+                              aliases=["quantized", "quantized"], price=price(0))]
+    expected = ComminglingScope.parse(wire["scope"])
+
+    def load():
+        source = pin(tmp_path, "activation-receipt", wire)
+        return load_commingling_penalties(source.path, expected_sha256=source.sha256, expected_scope=expected)
+
+    with pytest.raises(ValueError, match="quantizer alias crosses activation contracts"):
+        load()
+    wire["site_rows"][0]["aliases"][1] = "quantized-t2"
+    loaded = load()
+    assert loaded.scope.operators["one"].activation_contract == t1
+    assert loaded.scope.digest() == expected.digest()
