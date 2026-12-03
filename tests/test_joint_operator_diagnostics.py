@@ -23,6 +23,7 @@ def test_diagnostics_match_complete_operator_and_do_not_own_it():
         assert result['u']['g_trace'] == float(expected.square().sum())
         torch.testing.assert_close(result['u']['col_energy'], expected.square().sum(0), rtol=0, atol=0)
         assert result['u']['col_energy'].device.type == 'cpu'
+        assert result['u']['col_energy'].untyped_storage().nbytes() == 3 * 4
         assert not result['u']['col_energy'].requires_grad
         lease.project({('u', fmt): torch.zeros_like(weight) for fmt in specs})
         lease.finish_projections()
