@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from functools import cache
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -244,6 +245,29 @@ def test_absent_intake_keeps_historical_checkpoint_settings_identity():
         calibration_input=None, calibration_input_sha256=None,
         calibration_corpus=None, calibration_input_receipt=None), **common)
     assert current == legacy
+
+
+def test_vision_calibration_refuses_fifo(monkeypatch, tmp_path):
+    from prismaquant import calibration_data, staged_tier_policy
+
+    path = tmp_path / "images.safetensors"
+    os.mkfifo(path)
+    monkeypatch.setattr(staged_tier_policy, "policy_is_active", lambda: False)
+    open_path, open_fd = Path.open, os.open
+
+    def path_open(self, *args, **kwargs):
+        assert self != path, "blocking Path.open on the calibration FIFO"
+        return open_path(self, *args, **kwargs)
+
+    def fd_open(name, flags, *args, **kwargs):
+        if name == path or name == str(path):
+            assert flags & os.O_NONBLOCK, "blocking os.open on the calibration FIFO"
+        return open_fd(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", path_open)
+    monkeypatch.setattr(os, "open", fd_open)
+    with pytest.raises(ValueError, match="regular file"):
+        calibration_data.load_vision_calibration(path, expected_sha256="0" * 64)
 
 
 def test_corpus_staged_reader_never_rereads_pool(monkeypatch, tmp_path):
