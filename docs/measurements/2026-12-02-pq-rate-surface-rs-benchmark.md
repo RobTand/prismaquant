@@ -39,7 +39,7 @@ at 63 rungs; `allocation_regret` on 400 units with 6 rungs each (3 anchors, so 3
 | transfer gate 28x256 | 5.307 / 5.306 | 5.636 / 5.581 | **0.473 / 0.476** | 11.2x |
 | production gate 12x128 | 1.417 / 1.416 | 1.435 / 1.435 | **0.1725 / 0.1731** | 8.2x |
 | `densify_rate_surface`, 63 rungs | 2.095 / 2.091 | 2.066 / 2.048 | 2.029 / 2.014 | 1.03x (not significant) |
-| `allocation_regret`, 400 units | 1.054 / 1.054 | 0.964 / 0.964 | **0.0479 / 0.0491** | 22x |
+| `allocation_regret`, 400 units | 1.041 / 1.041 | 0.964 / 0.964 | **0.0479 / 0.0491** | 22x |
 
 `densify_rate_surface` does not speed up: its time is lazy imports and candidate building (`build_tessera_allocator_candidate`,
 `tessera_served_wire_recipe`), and the 63 chords it prices take microseconds in Python. The batched call is there for scope, and costs one spawn.
@@ -53,7 +53,7 @@ The three repetitions of one cell span up to 40% (for example 1.15-1.65 s for th
 | transfer gate 28x256 | 34.5 / 34.6 / 37.3 | 7.0 |
 | production gate 12x128 | 37.0 / 38.0 / 35.3 | 5.1 |
 | `densify_rate_surface`, 63 rungs | 223.0 / 223.7 / 223.3 | 2.6 |
-| `allocation_regret`, 400 units | 34.2 / 34.6 / 34.6 | 3.2 |
+| `allocation_regret`, 400 units | 34.5 / 34.6 / 34.6 | 3.2 |
 
 The binary's own peak comes from `/usr/bin/time -v` on the same requests (job `rss`). The `ru_maxrss` of a child that Python forks
 reports the parent's image until `exec`, so the `rss_child_mib` column of the raw runs is not the binary's memory and is not used here.
@@ -88,7 +88,7 @@ Production gate 12x128, `before` (4.32 s profiled): `_predict_stack_rates` 0.84 
 Rust core with it set, and the full results (or the exception type and message) must be equal with `==`, so every float matches bit for bit.
 Each test also records `(op, exit status)` of every spawn, so a pass proves which call Rust served and which it refused.
 Cases: 120 transfer gates (including overflow and invalid inputs), 200 `allocation_regret` runs with interior rungs, 200 `_greedy_allocate` runs,
-6 surfaces for `predict` (chord, second moment, anchors and interior points, spans of exactly 2**53, spans above 2**53, `i64::MIN`),
+7 surfaces for `predict` (chord, second moment, anchors and interior points, spans of exactly 2**53, spans above 2**53, `i64::MIN`),
 2 `densify_rate_surface` surfaces, 12 production gates, and the subclass, exception-order and exit-code cases. The bridge tests that need no
 binary (a stub `subprocess.run`) run in every gate: `null`, wrong lengths, out-of-range indices, wrong types, exit codes 1, 3, 101 and -9 all raise.
 
