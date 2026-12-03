@@ -15,6 +15,7 @@ words every refusal.
 """
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import json
 import math
@@ -35,6 +36,17 @@ _F_ADD_SEALS = 1033
 _SEALS = 0x1 | 0x2 | 0x4 | 0x8
 # A trampoline that fexecve's the sealed descriptor with an empty environment: no path is ever executed.
 _EXEC = "import os; os.execve({fd}, ['pq-measured-prices-rs'], {{}})"
+
+
+def _memfd_create() -> int:
+    """A close-on-exec, sealable memfd (some CPython builds lack os.memfd_create)."""
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create("pq-measured-prices-rs", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.memfd_create(b"pq-measured-prices-rs", 0x1 | 0x2)  # MFD_CLOEXEC | MFD_ALLOW_SEALING
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "memfd_create failed")
+    return fd
 
 
 def _verified_bytes(path: str, pin: str) -> bytes:
@@ -69,7 +81,7 @@ def _kernel():
     if not is_sha256hex(pin or ""):
         raise ValueError(f"{BINARY_ENV} requires a trusted binary SHA-256 in {PIN_ENV}")
     data = _verified_bytes(path, pin)
-    memfd = os.memfd_create("pq-measured-prices-rs", os.MFD_ALLOW_SEALING)
+    memfd = _memfd_create()
     try:
         with os.fdopen(os.dup(memfd), "wb") as sink:
             sink.write(data)
