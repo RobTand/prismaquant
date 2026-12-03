@@ -86,6 +86,12 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
         done
         run "$scratch/base" before-roundtrip python roundtrip --repeats 20
         run "$scratch/head" after-roundtrip kernel roundtrip --repeats 20
+        # The kernel's own peak RSS and CPU: rusage of a child counts its pre-exec image, so time the binary itself.
+        printf '#!/bin/sh\nexec /usr/bin/time -f "%%e s wall %%U s user %%S s sys %%M KB peak RSS" -a -o "%s" "%s"\n' \
+            "$OUT/kernel-time.txt" "$kernel" > "$scratch/timed-kernel.sh"
+        chmod +x "$scratch/timed-kernel.sh"
+        PRISMAQUANT_MEASURED_PRICES_RS=$scratch/timed-kernel.sh PRISMAQUANT_MEASURED_PRICES_RS_SHA256=$(sha256sum "$scratch/timed-kernel.sh" | cut -d' ' -f1) \
+            PYTHONPATH=$scratch/head "$python" "$bench" bootstrap --rows 128 --repeats 3 > "$OUT/bench-after-timed-128.json"
         # In-process profile of one 16-row call: where the time goes before and after.
         PYTHONPATH=$scratch/base "$python" -m cProfile -s tottime "$bench" bootstrap --rows 16 --repeats 1 > "$OUT/profile-before.txt"
         PRISMAQUANT_MEASURED_PRICES_RS=$kernel PRISMAQUANT_MEASURED_PRICES_RS_SHA256=$kernel_pin PYTHONPATH=$scratch/head \
