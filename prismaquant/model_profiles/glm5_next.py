@@ -175,6 +175,7 @@ from __future__ import annotations
 
 import re
 
+from ..glm_fused_ownership import glm_fused_ownership_provider
 from .base import ModelProfile, _read_config_alias_with_fallback
 
 # Body-indexed nextn/MTP block. transformers refuses these keys
@@ -329,15 +330,6 @@ class Glm5NextProfile(ModelProfile):
         return values
 
 
-    @staticmethod
-    def _fused_ownership_lane():
-        from ..lane_spec import single_lane_plugin
-
-        owner = single_lane_plugin("glm_fused_sibling_group")
-        if owner is None:
-            raise LookupError("No declared lane provides GLM fused ownership")
-        return owner
-
     def _needs_declared_config(self, linear_qname: str) -> bool:
         leaf = linear_qname.rsplit(".", 1)[-1]
         if leaf not in _CONFIG_GATED_KDA_LEAVES:
@@ -349,11 +341,11 @@ class Glm5NextProfile(ModelProfile):
             raise ValueError(
                 f"glm5_next: {linear_qname!r} needs the declared config.json document; "
                 "a hand-built profile declares none")
-        owner = self._fused_ownership_lane()
+        owner = glm_fused_ownership_provider()
         return owner.glm_fused_sibling_group(linear_qname, config=self._declared_config)
 
     def fused_sibling_leaf_mapping(self) -> dict[str, tuple[str, ...]]:
-        return self._fused_ownership_lane().glm_fused_sibling_leaf_mapping()
+        return glm_fused_ownership_provider().glm_fused_sibling_leaf_mapping()
 
     def is_dense_parameter_owner(self, name, module) -> bool:
         if super().is_dense_parameter_owner(name, module):
@@ -624,7 +616,7 @@ class Glm5NextProfile(ModelProfile):
     # Discovery walk
     # ------------------------------------------------------------
     def _walk_glm_visual_exclusion_rules(self, *, include_visual: bool = False):
-        from prismaquant.model_walk import ClaimRule
+        from ..walk_claims import ClaimRule
 
         if include_visual:
             return []
@@ -636,7 +628,7 @@ class Glm5NextProfile(ModelProfile):
         )]
 
     def walk_claim_rules(self, *, include_visual: bool = False):
-        from prismaquant.model_walk import ClaimRule
+        from ..walk_claims import ClaimRule
 
         rules = [
             ClaimRule(
@@ -703,43 +695,12 @@ class Glm5NextProfile(ModelProfile):
     # Out-of-body source: the MTP layer
     # ------------------------------------------------------------
     def source_scope(self, name: str, model_path):
-        """``"mtp"``: the checkpoint's MTP layer, ``layers.<num_hidden_layers>``.
+        from ..glm_mtp_skeleton import mtp_source_scope
 
-        ``checkpoint_to_live_name`` drops that layer from the body's map. The
-        scope keeps its keys under their checkpoint names, which are also the
-        names of ``glm_mtp.MtpCheckpointModel``, its skeleton. Its captures
-        carry the MTP layer's load contract.
-        """
-        from prismaquant.model_runtime import initialize_model_runtime
-        initialize_model_runtime()
-        if name != "mtp":
+        scope = mtp_source_scope(name, model_path)
+        if scope is None:
             return super().source_scope(name, model_path)
-        import copy
-
-        from transformers import AutoConfig
-
-        from ..glm_mtp import (MtpCheckpointModel, mtp_checkpoint_prefix, mtp_layer_index,
-                               mtp_layer_skeleton)
-        from ..streaming_initialization import _MTP_LAYER_INITIALIZATION_SCHEMA
-        from .base import SourceScope
-
-        text_config = AutoConfig.from_pretrained(str(model_path)).text_config
-        index = mtp_layer_index(text_config)
-        prefix = mtp_checkpoint_prefix(index)
-
-        def live_name(key: str):
-            return key if key.startswith(prefix) else None
-
-        def build_skeleton(attn_implementation):
-            config = copy.deepcopy(text_config)
-            config._attn_implementation = attn_implementation
-            return MtpCheckpointModel(mtp_layer_skeleton(config))
-
-        return SourceScope(
-            name="mtp", layers=(index,), num_layers=index + 1,
-            layers_prefix=prefix[:-len(f"{index}.")],
-            load_contract_schema=_MTP_LAYER_INITIALIZATION_SCHEMA,
-            live_name=live_name, build_skeleton=build_skeleton)
+        return scope
 
     # ------------------------------------------------------------
     # Source keys this profile knowingly cannot bridge (none)

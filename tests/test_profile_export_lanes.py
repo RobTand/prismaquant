@@ -93,7 +93,7 @@ def test_the_lane_vocabulary_and_the_lane_declarations_are_one_set():
 
     `EXPORT_LANES` is where Rob's decision of 2026-09-02 lives -- the roster
     IS the input and there is nothing in the code to derive it from, so it is
-    declared in exactly ONE place (`model_profiles/structure.py`). What this
+    declared in exactly ONE place (`model_profiles/structure/__init__.py`). What this
     test used to do was re-type that place's contents into an assertion, which
     made the roster the specification: adding the sanctioned third lane broke
     a test that was supposed to COVER it. (`assert EXPORT_LANES ==

@@ -165,27 +165,21 @@ def test_a_naming_variant_must_declare_a_condition_and_a_map():
 
 
 def test_qwen3_5_dense_and_moe_are_the_only_specs_with_naming_variants():
-    """Every OTHER spec is untouched by the mechanism — checked over all of them.
-
-    The DSv4 W8A16 export handoff's frozen-source review cites this exact
-    property to justify re-freezing `base.py`/`registry.py`: if no other spec
-    declares a variant, `for_config` is never reached on any other lane and the
-    spec those profiles return is the file spec. A review note is only worth
-    what its assertion covers, so this enumerates the directory rather than a
-    hand-picked three.
+    """The DSv4 W8A16 handoff freezes `base.py` and `registry.py` because all
+    other profiles use their shipped specs without calling `for_config`.
     """
     import json
-    import pathlib
 
-    from prismaquant.model_profiles import structure as structure_mod
+    from prismaquant.model_profiles.spec_documents import read_structure_document, structure_spec_ids
 
-    specs_dir = pathlib.Path(structure_mod.__file__).parent / "specs"
-    files = sorted(specs_dir.glob("*.json"))
-    assert files, f"no structure specs found under {specs_dir}"
-    with_variants = sorted(
-        p.name for p in files
-        if json.loads(p.read_text()).get("naming_variants")
-    )
+    spec_ids = structure_spec_ids()
+    assert spec_ids, "no shipped model structure specs"
+    with_variants = []
+    for spec_id in spec_ids:
+        document = read_structure_document(spec_id)
+        assert document is not None, spec_id
+        if json.loads(document).get("naming_variants"):
+            with_variants.append(f"{spec_id}.json")
     assert with_variants == [
         "qwen3_5.json",
         "qwen3_5_dense.json",

@@ -17,6 +17,7 @@ import stat
 import threading
 from types import MappingProxyType
 
+from .source_load_contract import MTP_LAYER_INITIALIZATION_SCHEMA
 from .cost_stage_checkpoint import atomic_write_bytes, prepare_journal, write_unit
 from .digests import (
     DIRECT_ASCII_LAX,
@@ -297,7 +298,7 @@ def _producer_digests(producer_source):
 #: text forward, and the checkpoint load of an MTP layer outside it.
 SELECTED_SOURCE_LOAD_SCHEMAS = frozenset({
     'prismaquant.streaming_initialization.v1',
-    'prismaquant.mtp_layer_initialization.v1',
+    MTP_LAYER_INITIALIZATION_SCHEMA,
 })
 
 

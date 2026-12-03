@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .structure import ModelGraph, ModelStructureSpec, graph_for_profile
 from .base import ModelProfile
 from .default import DefaultProfile
 from .gemma4 import Gemma4Profile
@@ -386,3 +387,10 @@ def _resolve(model_type: str, archs: list[str]) -> ModelProfile:
         _refuse_dead_vendored_override(model_type)
         return inst
     return DefaultProfile(architectures=archs)
+
+
+def build_model_graph(model, profile=None, *, spec: ModelStructureSpec | None = None) -> ModelGraph:
+    """Extract a model graph with the supplied profile or detect one from the model."""
+    if profile is None:
+        profile = profile_from_model(model)
+    return graph_for_profile(model, profile, spec=spec)
