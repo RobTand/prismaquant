@@ -50,6 +50,10 @@ def campaign_argument_parser(*, description: str | None = None,
                     help="Independent SHA256 of --calibration-input, binding its draw provenance.")
     ap.add_argument("--calibration-corpus", default=None,
                     help="Actual UTF-8 corpus file matching the pinned draw's provenance.text_sha256.")
+    ap.add_argument("--vision-calibration",
+                    help="Preprocessed GLM image batch in safetensors. Use with --pinned-roster-only.")
+    ap.add_argument("--vision-calibration-sha256",
+                    help="Independent SHA256 of --vision-calibration.")
     ap.add_argument("--max-act-rows", type=int, default=512)
     ap.add_argument("--layer-stride", type=int, default=1,
                     help="price every Nth decoder layer (1 = every Linear)")

@@ -1,0 +1,31 @@
+[package]
+name = "pq-resource-report-rs"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pure-CPU reader and recomputation engine for tessera.full_engine_resource_report v1/v2/v3."
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "pq-resource-report-rs"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
