@@ -150,6 +150,8 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
     monkeypatch.setattr(os, "open", lambda *a, **k: opened.append(fd := real["open"](*a, **k)) or fd)
     monkeypatch.setattr(io_buffers, "_memfd_call", lambda: lambda *a: opened.append(fd := real["memfd"](*a)) or fd)
     monkeypatch.setattr(os, "close", lambda fd: closed.append(fd) or real["close"](fd))
+    pipe = os.pipe  # subprocess.run's own pipes: counted so a reused number is not read as a double close
+    monkeypatch.setattr(os, "pipe", lambda: opened.extend(ends := pipe()) or ends)
     monkeypatch.setattr(io_buffers.fcntl, "fcntl", lambda fd, cmd, arg=0: (
         opened.append(new := real["fcntl"](fd, cmd, arg)) or new) if cmd == io_buffers.fcntl.F_DUPFD_CLOEXEC
         else real["fcntl"](fd, cmd, arg))
