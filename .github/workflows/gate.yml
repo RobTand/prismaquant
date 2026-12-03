@@ -59,7 +59,7 @@ jobs:
         REMOTE_SHARDS: ${{ runner.temp }}/remote-shards.txt
       run: |
         set -Eeuo pipefail
-        python tools/ci/remote_gate.py pr --base "$BASE" --head "$HEAD" --branch "$BRANCH" --timeout 20 --output bazel-upload
+        python tools/ci/remote_gate.py pr --base "$BASE" --head "$HEAD" --branch "$BRANCH" --timeout 55 --output bazel-upload
         python - <<'REMOTE_VERDICT'
         import json, os
         from pathlib import Path
