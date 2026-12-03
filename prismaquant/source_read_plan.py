@@ -48,6 +48,86 @@ Span = tuple[str, int, int]
 _LAYER_NAME = re.compile(r"^((?:[^.]+\.)*?layers\.)[0-9]+(?:\.|$)")
 
 
+# Per-expert routed-expert tensor qnames (`...experts.<id>....`). Matches
+# both live (`model.layers.N.mlp.experts.7.gate_proj.weight`) and DSv4
+# checkpoint (`layers.N.ffn.experts.7.w1.weight`) naming.
+_EXPERT_TENSOR_RE = re.compile(r"\.experts\.\d+\.")
+# safetensors dtype names for a 1-byte integer plane — what a nibble-packed
+# MXFP4 expert weight ships as. Both spellings must be priced the same way
+# the decode treats them: `layer_streaming._check_mxfp4_packed_grid` accepts
+# int8 *and* uint8 nibble-packs, so sizing only "I8" would leave a U8
+# checkpoint undercounted 4x.
+_PACKED_BYTE_DTYPES = frozenset({"I8", "U8"})
+
+
+def declared_expert_dtype_covers(name: str) -> bool:
+    """Whether the checkpoint's `expert_dtype` declaration covers `name`.
+
+    **ROUTED experts only — verified against the real checkpoint.** The
+    declaration reads like a statement about all of a layer's experts, and
+    this predicate used to widen to `mlp.shared_experts.*` on that
+    reasoning. The real `deepseek-ai/DeepSeek-V4-Flash` headers say
+    otherwise (safetensors metadata, four shards spanning the model):
+
+        layers.N.ffn.experts.{i}.w{1,2,3}.weight   I8        <- nibble-packed
+        layers.N.ffn.experts.{i}.w{1,2,3}.scale    F8_E8M0
+        layers.N.ffn.shared_experts.w{1,2,3}.weight  F8_E4M3 <- block-FP8
+        layers.N.ffn.shared_experts.w{1,2,3}.scale   F8_E8M0
+
+    i.e. the shared expert is ordinary block-FP8, 2304/2304 routed-expert
+    weights are I8 and 9/9 shared-expert weights are F8_E4M3. The authors'
+    own converter agrees and is the tie-breaker: `inference/convert.py`
+    gates the fp4 path on ``"experts" in name and dtype == torch.int8``, so
+    an F8_E4M3 shared expert never enters it.
+
+    Widening to shared experts would therefore send a block-FP8 tensor into
+    the MXFP4 decode, where `_check_mxfp4_packed_grid` refuses a non-int8
+    weight — a hard DSv4 load failure. Keep this routed-only.
+
+    Nothing here inspects a tensor's shape or dtype: the trigger stays the
+    config declaration (`declared_fp4_expert_dtype`) and the packed layout
+    stays a hard assertion after the fact
+    (`layer_streaming._check_mxfp4_packed_grid`). Non-expert tensors
+    (attention projections, the router gate, norms) and the shared expert
+    keep the block-FP8 dequant path and its `_check_fp8_scale_grid`
+    assertion.
+    """
+    return bool(_EXPERT_TENSOR_RE.search(name))
+
+
+def declared_fp4_expert_dtype(model_path: str, *,
+                              config: dict | None = None) -> bool:
+    """True when the checkpoint config *explicitly* declares packed-FP4
+    routed experts (DSv4-Flash: top-level `expert_dtype: "fp4"` alongside a
+    block-FP8 `quantization_config`; the MXFP4 scale siblings are E8M0).
+
+    This declaration — never a tensor-shape heuristic — is what gates the
+    streaming loader's MXFP4 decode (`layer_streaming` step 3b) and what
+    the resident-size estimators key on: a nibble-packed I8 expert byte
+    dequants to 2 logical elements of the execution dtype.
+
+    ``config`` is the checkpoint's parsed `config.json` when the caller
+    already read it, for example off the stage under the Stage B
+    preparation's strict reads (PQ #1219); the file is then not opened."""
+    try:
+        if config is not None:
+            cfg = config
+        else:
+            with open(os.path.join(model_path, "config.json")) as f:
+                cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            return False
+        tc = cfg.get("text_config")
+        tc = tc if isinstance(tc, dict) else {}
+        val = cfg.get("expert_dtype") or tc.get("expert_dtype") or ""
+    except Exception:
+        # Absent, unreadable, or unexpectedly-shaped config: not declared.
+        # Sizing wrongly here silently mis-budgets the streaming cache, so
+        # every failure mode resolves to "verbatim" rather than to a guess.
+        return False
+    return str(val).lower() in {"fp4", "mxfp4", "mx_fp4"}
+
+
 def resident_head_prefixes(base_prefix: str,
                            extra: Iterable[str] = ()) -> list[str]:
     """The live-name prefixes of the always-resident head.

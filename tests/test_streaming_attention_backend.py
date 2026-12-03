@@ -4,6 +4,7 @@ import torch
 from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
 
 import prismaquant.streaming_model as streaming
+from prismaquant import streaming_skeleton
 
 
 @pytest.mark.parametrize('resolved_class', [False, True])
@@ -19,7 +20,7 @@ def test_streaming_skeleton_preserves_requested_or_default_backend(tmp_path, mon
     expected = (AutoModelForCausalLM.from_config(config).config._attn_implementation
                 if backend is None else backend)
     if resolved_class:
-        monkeypatch.setattr(streaming, '_skeleton_config_and_class',
+        monkeypatch.setattr(streaming_skeleton, '_skeleton_config_and_class',
             lambda cfg, **kwargs: (cfg, Qwen2ForCausalLM))
     class BuiltSkeleton(Exception):
         pass
