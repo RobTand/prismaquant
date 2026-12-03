@@ -84,6 +84,23 @@ def _frontier_row(args, *, path=None, label="served"):
     )
 
 
+@pytest.mark.parametrize("verified", [True, False])
+def test_native_promotion_requires_independent_proof(tmp_path, served, verified):
+    proposal, receipt, frontier = served
+    doc = json.loads(frontier.read_bytes()) | dict(solver_backend="rust", solver_binary_sha256="a"*64,
+                                                  replay_backend="rust", independent_python_verified=verified)
+    frontier.write_bytes(_canonical(doc))
+    pin = _sha(frontier.read_bytes())
+    proposal[META]["prefill_frontier_replay"]["frontier_sha256"] = pin
+    args = _write_inputs(tmp_path, proposal, receipt | {"frontier_sha256": pin}, frontier)
+    if verified:
+        promotion.admit_served_pact_v2_proposal(**args)
+        assert json.loads(args["output"].read_bytes())[META]["selection_status"] == "validated"
+    else:
+        with pytest.raises(ValueError, match="independent Python proof"):
+            promotion.admit_served_pact_v2_proposal(**args)
+
+
 @pytest.mark.parametrize("replayed", [True, False])
 def test_served_metrics_reach_saturation_and_r9(tmp_path, served, replayed):
     proposal, receipt, frontier = served

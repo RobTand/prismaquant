@@ -25,6 +25,9 @@ Three rules, all fail-closed:
    against a default, and a COST_MODE naming no objective is refused rather
    than defaulted.
 
+A hash-bound GLM image campaign has its own vision-only table. It uses
+render scores and cannot mix them with text or stock cost rows.
+
 Every usable Tessera-format row must carry the campaign's currency stamp;
 dropping that stamp cannot remove a price from this gate's jurisdiction. The
 currency is the one the lane declares on its format family
@@ -37,6 +40,7 @@ own those rows. Diagnostic error rows are not prices.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 from typing import Any
 from .joint_aura_rows import probe_identity_walls_differ
 
@@ -150,6 +154,21 @@ def require_run_currency(cost_data: Mapping[str, Any]) -> dict[str, Any]:
             ),
             "tessera_rows": 0,
         }
+    from .visual_linears import VISION_CALIBRATION_SCHEMA
+
+    identity = ((provenance or {}).get("hessian") or {}).get("calibration_identity") or {}
+    calibration = identity.get("calibration_input") or {}
+    if calibration.get("schema") == VISION_CALIBRATION_SCHEMA:
+        from .lane_spec import format_family_by_id
+
+        family = format_family_by_id("tessera")
+        if (not re.fullmatch(r"[0-9a-f]{64}", str(calibration.get("artifact_sha256")))
+                or any(not name.startswith("model.visual.") for name in costs)
+                or any(not family.claims(fmt) for _, fmt, _ in tessera)
+                or len(tessera) != sum(map(len, costs.values()))):
+            raise CostCurrencyError("GLM image calibration prices must cover only Tessera vision rows")
+        return {"cost_mode": "glm-image-calibration", "expected_currency": "render-score",
+                "tessera_rows": len(tessera), "vision_calibration_model": identity.get("model")}
     if not isinstance(cost_mode, str) or not cost_mode:
         raise CostCurrencyError(
             f"cost table carries {len(tessera)} Tessera-currency rows "
