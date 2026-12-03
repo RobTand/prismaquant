@@ -6064,6 +6064,21 @@ and refuses a point without a bootstrap, and the sweep replay stamps
 constants in `prefill_frontier.py` are removed. No default, stage, format,
 lane or ship gate changes. Gate: `tests/test_pact_frontier_intervals.py`.
 
+Re-stamped 2026-12-03 (PQ #5646): the `bootstrap_sum` draw loop can run in the
+standalone crate `rust/crates/pq-measured-prices-rs` through
+`prismaquant/measured_prices_rs.py`. It is opt-in: with
+`PRISMAQUANT_MEASURED_PRICES_RS` (binary) and `PRISMAQUANT_MEASURED_PRICES_RS_SHA256`
+(pin of its bytes) unset, the Python loop runs alone, and a set but broken binary
+raises. The kernel reproduces CPython 3.12's `random.Random(int)` stream, median and
+compensated `sum()` bit for bit, and declines what it cannot (int or empty rows,
+non-finite values, offsets or multiplicities above 2^53, older Python), which Python
+then answers. The pin binds the executed bytes (the binary is hashed from one descriptor
+and run from a sealed memfd), configuration is checked before the input, and
+every reply is validated. Measured 4.2-4.9x faster per call at 16 and 128 rows
+with a 15 ms fixed cost per call. Moving table parsing to Rust measured slower and was removed. Method,
+numbers and receipts: `docs/measurements/2026-12-02-pq-measured-prices-rs-benchmark.md`.
+No default, stage, format, lane or ship gate changes.
+
 Re-stamped 2026-10-09 (issue 2483, part of 2427): the PACT scope lives in the existing model profile contract.
 `ModelStructureSpec.pact` states dense end, band width, role TP splits and hidden streams; `ModelProfile` exposes
 layer, cohort, hidden and TP readers. `Glm5NextProfile` states the exact running cohort and layer count;
