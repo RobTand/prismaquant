@@ -38,7 +38,11 @@ When a same-repository PR closes, `cancel-closed-gate.yml` cancels matching
 Merge gate runs that GitHub created on or before the close time. It matches the
 source repository, branch, and commit. It also matches the PR number when GitHub
 returns a PR list. GitHub can return an empty list after Mergify deletes a draft branch.
-The Merge gate cleanup step cancels the associated BuildBuddy shards.
+The Merge gate cleanup step cancels the associated BuildBuddy runs.
+
+The Remote Bazel planner runs small selections directly when both the test
+count and estimated time fit one shard. It submits only the required child
+shards for larger selections, up to six. See [Remote gate execution](bazel.md#remote-gate-execution).
 
 `GATE_SHARDS` in `.github/workflows/gate.yml` is the full-population shard count.
 Both gates use the same duration-balanced matrix. Small selections can use one
@@ -81,7 +85,8 @@ and complete deselections are recorded separately from incomplete collection.
 ## Verdicts and retries
 
 Exit 0 is a pass; exit 1 is a test or static budget-policy failure; exit 75 means no verdict.
-The Remote Bazel controller verifies completed shard results first and publishes `fail` through the existing aggregate with exit 1.
+The Remote Bazel controller verifies completed results from the planner or its
+child shards. It publishes `fail` through the aggregate with exit 1.
 It prints `::error::failed test <label>` for each failed label; disconnected runs, deadlines, and missing or invalid evidence return 75.
 The retry planner retries only missing or invalid verdicts, once, in another job.
 A test failure survives a later pass and is never retried. Lost runners and setup
