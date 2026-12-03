@@ -5,20 +5,22 @@ from pathlib import Path
 import argparse
 import ast
 import contextlib
+from fractions import Fraction
 import json
+from math import ceil
 import os
 import re
-import shutil
 import subprocess
 from subprocess import Popen
 import sys
 import tempfile
 import time
-import traceback
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from tools.ci.bazel_gate import GateError, partition_population
+from tools.ci.bazel_gate import (
+    GateError, estimated_test_durations, execute_shard, partition_digest, partition_population, refuse_runner,
+)
 from tools.ci import bazel_artifacts as artifacts
 from tools.ci.bazel_artifacts import child_environment
 from prismaquant.digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
@@ -566,13 +568,27 @@ def selection_manifest(decision, populations, *, hosted, base, head, mode,
         if not full and not action_requested <= population:
             raise SelectionError('selection contains targets outside the queried population')
         labels = population if full else action_requested
+        selected_tests = tests & labels
         try:
-            shards = partition_population(labels, tests=tests & labels,
-                shard_count=shard_counts[architecture], durations=durations) if labels else []
+            count, costs = shard_counts[architecture], durations
+            if not full and labels:
+                # Keep exact decimal costs at the budget boundary.
+                costs = estimated_test_durations(tests, {
+                    label: Fraction(str(seconds)) for label, seconds in (durations or {}).items()
+                    if seconds > 0})
+                by_count = ceil(len(selected_tests) * count / len(tests)) if selected_tests else 0
+                by_time = ceil(count * sum(costs[label] for label in selected_tests)
+                               / sum(costs.values())) if costs else 0
+                demand = max(by_count, by_time)
+                if demand <= 1:
+                    document['inline'] = True
+                count = min(count, max(1, min(len(selected_tests), demand)))
+            shards = partition_population(labels, tests=selected_tests,
+                shard_count=count, durations=costs) if labels else []
         except (GateError, KeyError) as error:
             raise SelectionError('cannot partition queried population') from error
         document['architectures'][architecture] = {
-            'population': sorted(labels), 'tests': sorted(tests & labels), 'shards': shards}
+            'population': sorted(labels), 'tests': sorted(selected_tests), 'shards': shards}
     return document
 
 
@@ -600,7 +616,8 @@ def main(argv=None):
         artifacts.require_scan_python()
         phase = 'planning'
         with tempfile.TemporaryDirectory(prefix='pq-private-plan-') as private:
-            manifest = plan_revisions(Path.cwd(), Path(private),
+            root = Path.cwd()
+            manifest = plan_revisions(root, Path(private),
                 base=args.base, head=args.head, mode=args.mode)
             raw = DIRECT_ASCII_SPACED_LAX.encoded(manifest) + b'\n'
             result = {key: manifest[key] for key in (
@@ -609,24 +626,23 @@ def main(argv=None):
             result.update({'schema': 'prismaquant.bazel-gate.v1',
                 'operation': 'plan', 'verdict': 'pass',
                 'manifest_sha256': bytes_sha256hex(raw)})
+            if manifest.get('inline'):
+                phase = 'inline-execution'
+                row = manifest['architectures']['amd64']
+                targets, = row['shards']
+                shard = execute_shard({'mode': args.mode, 'base': args.base, 'head': args.head,
+                    'branch': args.branch, 'architecture': 'amd64', 'index': 0,
+                    'targets': targets, 'tests': row['tests'], 'require_execution': False}, root=root)
+                shard.update(manifest_sha256=result['manifest_sha256'], partition_sha256=partition_digest(targets))
+                result.update(verdict=shard['verdict'], inline_shard=shard)
             phase = 'publication'
             artifacts.publish_json(upload, {
                 'shard-manifest.json': raw,
                 'gate-result.json': DIRECT_ASCII_SPACED_LAX.encoded(result) + b'\n'}, keys)
-        return 0
-    except (SelectionError, ValueError, TypeError, KeyError, OSError, RuntimeError) as error:
-        if upload.is_symlink():
-            upload.unlink()
-        elif upload.exists():
-            shutil.rmtree(upload)
-        upload.mkdir(parents=True, exist_ok=True)
-        print('plan refused at ' + phase + '; upload refused', file=sys.stderr)
-        if phase == 'planning':
-            with contextlib.suppress(RuntimeError, OSError):
-                artifacts.publish_json(upload, {artifacts.REFUSAL_DETAIL: json.dumps({'phase': phase,
-                    'error': ''.join(traceback.format_exception(error))}).encode()}, keys)
-                print('Private detail: invocation artifact ' + artifacts.REFUSAL_DETAIL, file=sys.stderr)
-        return 75
+        return 0 if result['verdict'] == 'pass' else 1
+    except (ValueError, TypeError, KeyError, OSError, RuntimeError) as error:
+        return refuse_runner(upload, 'plan', phase, error,
+                             keys=keys if phase in ('planning', 'inline-execution') else ())
 
 
 if __name__ == '__main__':
