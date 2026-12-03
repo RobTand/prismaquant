@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Refuse a PR that adds more than LIMIT net lines to tests/*.py unless one of its commits says why.
 
-Usage: test_growth.py BASE [HEAD]. A queue draft holds one first-parent "Merge of #N" commit per PR; each is
-counted alone. Any other range is one PR. The reason is a commit trailer: "Test-lines: <why the tests must grow>".
+Run test_growth.py BASE [HEAD]. Each first-parent commit in a queue draft is a two-parent merge
+titled "Merge of PR N" or "Merge of #N". Count each draft PR alone. Count any other range as one PR.
+Use the commit trailer "Test-lines: <why the tests must grow>".
 LIMIT: the PQ+T lead's number (2026-11-17). Over the 250 merges of 2026-10-18..11-17, 17 were above it and held
 77 % of the net test growth.
 """
@@ -23,11 +24,15 @@ def net_test_lines(base, head):
 
 
 def refusals(base, head='HEAD'):
-    drafts = [(line[:40], line[41:]) for line in git_output('log', '--first-parent', '--format=%H %s', f'{base}..{head}')
-              .splitlines() if re.match(r'Merge of #\d+$', line[41:])]
+    span = f'{base}..{head}'
+    history = git_output('log', '--first-parent', '--format=%H%x00%P%x00%s', span)
+    records = [line.split('\0', 2) for line in history.splitlines()]
     # (what the PR brought, its own commits, its name)
-    prs = [((f'{merge}^1', merge), f'{merge}^1..{merge}^2', name) for merge, name in drafts] or [
-        ((base, head), f'{base}..{head}', 'this PR')]
+    if records and all(len(row) == 3 and len(row[1].split()) == 2
+                       and re.fullmatch(r'Merge of (?:PR |#)\d+', row[2]) for row in records):
+        prs = [((f'{sha}^1', sha), f'{sha}^1..{sha}^2', subject) for sha, _, subject in records]
+    else:
+        prs = [((base, head), span, 'this PR')]
     return [f'{name} adds {lines} net lines to tests/*.py (limit {LIMIT}); add a "Test-lines: <reason>" trailer'
             for change, commits, name in prs if (lines := net_test_lines(*change)) > LIMIT
             and not re.search(r'(?m)^Test-lines: \S', git_output('log', '--format=%B', commits))]

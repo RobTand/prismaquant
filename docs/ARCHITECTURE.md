@@ -937,11 +937,14 @@ targets of each BUILD file are ordered by the SHA-256 of their names. A new test
 adds its own two blocks only, at an unrelated place: sibling pull requests no
 longer conflict in tests/BUILD.bazel. Details: docs/bazel.md, "Selection".
 
-As of: 2026-11-17, gate test-growth check, PQ #3944.
+As of: 2026-12-03, gate test-growth check, PQ #3944 and #5710.
 Source: `tools/ci/test_growth.py` and `tools/ci/static_checks.sh`, based on main
-`f1c698b5`. The gate's Graph impact job and the pre-queue command refuse a PR that
+`f14ef7f34`. The gate's Graph impact job and the pre-queue command refuse a PR that
 adds more than 250 net lines to `tests/*.py` unless one of its commits has a
-`Test-lines: <reason>` trailer; a queue draft counts each "Merge of #N" alone.
+`Test-lines: <reason>` trailer. A queue draft has one or more commits on its
+first-parent path. Each has two parents and the subject "Merge of PR N" or
+"Merge of #N". The gate checks each draft PR separately. It checks any other
+range as one PR.
 250 is the PQ+T lead's number: 17 of 250 merges of 30 days were above it and held
 77 % of the net test growth.
 
