@@ -332,6 +332,8 @@ def checkpoint_quant_method(plan: dict) -> str:
 
 def _fused_module(surface, tensor, config, tensor_names):
     architecture = next(iter(config.get("architectures") or ()), None)
+    if architecture is None and not config:
+        return surface.fused_module(tensor)
     return surface.fused_module(tensor, architecture, config=config, tensor_names=tensor_names)
 
 

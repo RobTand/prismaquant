@@ -58,8 +58,11 @@ MANIFEST_SOURCE_BLOBS = {
 # perturbed_x_cache, PQ #5489: replaces _VerifiedBufferReader with shared
 # MemoryViewReader and routes _direct_io_alignment through descriptor_statx;
 # the five retained raw-hashlib scopes and read/write/seed contracts are unchanged.
-CURRENT_SOURCE_BLOBS = {'prismaquant/perturbed_x_cache.py': ('4fe8d27df03584659c314c666559598dc9b1cdd1',
-                                      'b80c2f3667f883c463125edd2c10c4803e864becdfc8b0f158a3240b7f364cc0'),
+# perturbed_x_cache, PQ #5602 Order 3: adds T=2 FP32 two-term activation replay
+# hooks in _activation_qdq / PerturbedActivationCache; the five retained
+# raw-hashlib scopes and read/write/seed contracts are unchanged.
+CURRENT_SOURCE_BLOBS = {'prismaquant/perturbed_x_cache.py': ('a4e63389455e2e97f47fe6fed7f71d3c98aca277',
+                                      '26cbc663ec1ccd14c272df2dc765ee34f6bd704a11df5479824ac700a04c8e79'),
  'prismaquant/digests.py': ('1605597e60e82ba7534e8d85ee689e68c6e898df',
                             '0e75e660ecff36efa5c27426dbe65823ad566b1ee12758cf44a49e317bfd92a7'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',

@@ -56,7 +56,7 @@ def activation_identity(spec, activation_max_abs: Mapping, qname: str) -> dict:
     from .joint_served_activation import ROW_TERM_BINDINGS_KEY, format_activation_maxima
     activation_max_abs = format_activation_maxima(activation_max_abs, spec)
     changes = spec.act_quant_changes_input
-    operator = spec.activation_contract
+    operator = getattr(spec, "activation_contract", None)
     binding = None
     if operator is not None:
         binding = (activation_max_abs or {}).get(ROW_TERM_BINDINGS_KEY, {}).get(operator)

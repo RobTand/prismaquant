@@ -128,7 +128,7 @@ ALLOWLIST = {
     ("prismaquant/aura_checkpoint_journal.py", "_decode_unit"): (
         1, INTEGRITY, "a unit checkpoint's envelope digest against its payload bytes"),
     ("prismaquant/aura_cost.py", "compute_aura_cost_streamed"): (
-        2, INTEGRITY, "render coverage against the roster and the render tensor proof"),
+        1, INTEGRITY, "render coverage against the roster and the render tensor proof"),
     ("prismaquant/joint_price_step.py", "JointResumeContract.require_probe"): (
         1, AMBIGUOUS, "full-run restored probe equality retains its existing strict policy"),
     ("prismaquant/joint_price_step.py", "JointResumeContract.require_activation"): (

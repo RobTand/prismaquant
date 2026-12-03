@@ -134,6 +134,26 @@ def _scope_mapping(value):
     return value
 
 
+def _normalize_raw_scope(value):
+    if isinstance(value, ComminglingScope):
+        return _scope_mapping(value)
+    if not isinstance(value, Mapping):
+        return value
+    operators = value.get("operators")
+    if not isinstance(operators, Mapping):
+        return value
+    normalized = {}
+    for label, op in operators.items():
+        if isinstance(op, Mapping) and "activation_contract" in op:
+            family = op.get("family")
+            contract = op.get("activation_contract")
+            if contract is None or (family in (*PRIMARY_FAMILIES, *CONTROL_FAMILIES)
+                                    and contract == resolve_activation_contract(family)):
+                op = {k: v for k, v in op.items() if k != "activation_contract"}
+        normalized[label] = op
+    return {**value, "operators": normalized}
+
+
 def _scope_match(actual, expected, path="scope"):
     if isinstance(actual, Mapping) and isinstance(expected, Mapping):
         check.exact_mapping(expected, keys=frozenset(actual), where=path)
@@ -639,10 +659,10 @@ class ComminglingReceipt:
               evidence_root: Path | None = None):
         d = _record_fields(cls, document)
         check.require(d["schema"] == COMMINGLING_RECEIPT_SCHEMA, "unknown commingling receipt schema")
+        check.require(isinstance(expected_scope, (Mapping, ComminglingScope)),
+                      "expected_scope must be a mapping or ComminglingScope")
+        _scope_match(_normalize_raw_scope(d["scope"]), _normalize_raw_scope(expected_scope))
         scope = ComminglingScope.parse(d["scope"])
-        if not isinstance(expected_scope, ComminglingScope):
-            expected_scope = ComminglingScope.parse(expected_scope)
-        _scope_match(_scope_mapping(scope), _scope_mapping(expected_scope))
         ticks_per_ms = _positive_coordinate(d["ticks_per_ms"], "ticks_per_ms")
         evidence = {}
         census = None

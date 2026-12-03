@@ -4111,7 +4111,9 @@ def run_layer_quantum(
             formats_by_qname, config.get("activation_candidates")))
         from .joint_served_activation import row_term_bindings
 
-        cache._joint_row_term_bindings = row_term_bindings(formats_by_qname, config.get("row_term_scopes"))
+        bindings = row_term_bindings(formats_by_qname, config.get("row_term_scopes"))
+        if bindings or hasattr(cache, "__dict__"):
+            cache._joint_row_term_bindings = bindings
         result["encoding_calibration_input"] = calibration
         ids, calibration, eval_panel = select_evaluation(ids, calibration, config)
         result["calibration_input"] = calibration

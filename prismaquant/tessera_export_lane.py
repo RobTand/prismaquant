@@ -1917,9 +1917,13 @@ def require_priced_export_inputs(
     from .nvfp4_activation_contract import (
         is_routed_expert_projection_name, routed_expert_scale_group,
     )
-    from .tessera_formats import parse_tessera_format_name
+    from .tessera_formats import (
+        parse_tessera_format_name, route_static_activation_contract,
+        tessera_serving_route, tessera_wire_recipe,
+    )
     from .activation_operators import (
-        candidate_activation, checkpoint_method, requires_input_global_scale, resolve_activation_contract,
+        activation_quant_method, candidate_activation, checkpoint_method,
+        requires_input_global_scale, resolve_activation_contract,
     )
 
     from .tessera_expert_projection import (
@@ -2114,10 +2118,15 @@ def require_priced_export_inputs(
         if parsed is None:
             raise TesseraExportLaneError(
                 f"{name}: {fmt!r} is not a Tessera format name")
-        family, _ = parsed
+        family, rung = parsed
         operator = resolve_activation_contract(family.name, candidate_activation(fmt))
         operators.add(operator)
-        if requires_input_global_scale(operator):
+        if requires_input_global_scale(operator) or (
+            activation_quant_method(operator) == "tessera"
+            and route_static_activation_contract(
+                tessera_serving_route(family, tessera_wire_recipe(family, rung), rung)
+            ) is not None
+        ):
             static_contract_units.append(name)
     report["quant_method"] = checkpoint_method(operators)
     report["static_activation_contract_units"] = len(static_contract_units)

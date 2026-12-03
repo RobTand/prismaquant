@@ -3187,7 +3187,7 @@ def candidate_serving_context(name: str, family: str, context: ServingContext) -
 
     explicit = candidate_activation(name)
     selected = explicit or _FAMILY_ACTIVATIONS.get(family, (None,))[0]
-    if context.activation_contract not in (None, selected):
+    if getattr(context, "activation_contract", None) not in (None, selected):
         raise LaneEligibilityError(f"{name}: conflicts with the serving context activation_contract")
     return replace(context, activation_contract=explicit) if explicit is not None else context
 
