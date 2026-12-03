@@ -2,7 +2,7 @@
 
 Every unweighted format must render identical bytes with or without column weights.
 For GGUF k-quants, the cache, exporter, and inline cost render must produce the
-same bytes using ``weighted_quantize_dequantize`` in ``format_registry.py:80``.
+same bytes using ``weighted_quantize_dequantize`` in ``stock_formats.py``.
 
 The retired codebook lane archive contains the tests for its serialization
 context (2026-09-25, #1304).
