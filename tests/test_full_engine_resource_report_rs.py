@@ -20,8 +20,9 @@ from prismaquant.measured_runtime_prices import RuntimePriceError
 from prismaquant.full_engine_resource_report import DOMAINS
 from tests.full_engine_report_fixtures import CLOSED_STEPS, NON_STEP_ROWS, closed_report, stepped, supplied, written
 
-ENGINE, PIN = os.environ.get(bridge.ENV), os.environ.get(bridge.PIN_ENV)
-needs_engine = pytest.mark.skipif(not (ENGINE and PIN), reason=f"{bridge.ENV} and {bridge.PIN_ENV} name no built engine")
+PIN_ENV = "PQ_RESOURCE_REPORT_RS_SHA256"
+ENGINE, PIN = os.environ.get(bridge.ENV), os.environ.get(PIN_ENV)
+needs_engine = pytest.mark.skipif(not (ENGINE and PIN), reason=f"{bridge.ENV} and {PIN_ENV} name no built engine")
 
 
 def rank_report(rank):
@@ -134,7 +135,7 @@ def parity(monkeypatch, tmp_path, request):
 
     def run(doc, engine, mode, kwargs):
         monkeypatch.setenv(bridge.ENV, ENGINE) if engine else monkeypatch.delenv(bridge.ENV, raising=False)
-        monkeypatch.setenv(bridge.PIN_ENV, PIN or "")
+        monkeypatch.setenv(PIN_ENV, PIN or "")
         call = consumer.consume_full_engine_resource_report if mode == "consume" else consumer.read_full_engine_resource_report
         try:
             return "ok", call(written(tmp_path, doc), root=tmp_path, **kwargs)
