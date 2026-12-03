@@ -100,6 +100,7 @@ __all__ = [
     "connected_serving_components",
     "UNIT_PACKED_MOE_EXPERTS",
     "fused_dense_group",
+    "fused_group_key",
     "fused_sibling_group_key",
     "VLLM",
     "block_id_from_qname",
@@ -381,6 +382,18 @@ _FUSED_DENSE_PATTERNS = (
 )
 
 
+def fused_group_key(profile, qname: str) -> str:
+    """Profile-aware fused-sibling group key, or the bare qname if none."""
+    try:
+        if profile is not None:
+            group = profile.fused_sibling_group(qname)
+            if group:
+                return group
+    except Exception:
+        pass
+    return qname
+
+
 def fused_dense_group(name: str) -> tuple[str, tuple[str, ...]] | None:
     """Return the legacy fallback group prefix and sibling leaf names."""
 
@@ -579,7 +592,7 @@ class NameProjection:
     # ---------------------------------------------------- forward paths --
     # Each wrapper validates the accessor's RESULT type and wraps accessors
     # failures; none swallows exceptions into a fallback (that best-effort
-    # shape is decision_units.fused_group_key's, and it is precisely what
+    # shape is fused_group_key's, and it is precisely what
     # this layer must not repeat).
 
     def live_to_recipe(self, live_name: str) -> str:
@@ -831,7 +844,7 @@ class NameProjection:
     def fused_sibling_group(self, qname: str) -> str | None:
         """Profile-declared fused-sibling group key, or None.
 
-        Unlike ``decision_units.fused_group_key`` this does NOT swallow
+        Unlike ``fused_group_key`` this does NOT swallow
         profile exceptions into an identity fallback: an accessor that
         fails is a declaration bug and refuses here.
         """

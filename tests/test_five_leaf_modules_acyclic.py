@@ -9,26 +9,27 @@ from tools.ci.gate_select import dependencies
 
 ROOT = Path(__file__).resolve().parents[1]
 INCOMING = (
-    ("prismaquant/production_weight_cache.py", "prismaquant/measure_quant_cost.py"),
-    ("prismaquant/production_weight_cache.py", "prismaquant/decision_units.py"),
-    ("prismaquant/perturbed_x_cache.py", "prismaquant/joint_replay_spill.py"),
-    ("prismaquant/tessera_formats.py", "prismaquant/tessera_legal_domain.py"),
+    (ROOT / "prismaquant/production_weight_cache.py", ROOT / "prismaquant/measure_quant_cost.py"),
+    (ROOT / "prismaquant/production_weight_cache.py", ROOT / "prismaquant/decision_units.py"),
+    (ROOT / "prismaquant/perturbed_x_cache.py", ROOT / "prismaquant/joint_replay_spill.py"),
+    (ROOT / "prismaquant/tessera_formats.py", ROOT / "prismaquant/tessera_legal_domain.py"),
 )
-OUTGOING = ("prismaquant/joint_aura_rows.py", "prismaquant/rung_allowability.py")
+OUTGOING = (ROOT / "prismaquant/joint_aura_rows.py", ROOT / "prismaquant/rung_allowability.py")
 
 
 def test_five_modules_are_singletons():
     members = json.loads((ROOT / "tools/ci/cycle_members.json").read_text())["members"]
     leaves = [target for _, target in INCOMING] + [OUTGOING[0]]
-    for source in leaves:
-        assert (ROOT / source).is_file()
+    for path in leaves:
+        source = path.relative_to(ROOT).as_posix()
+        assert path.is_file()
         assert source not in members, f"{source} belongs to {members[source]['target']}"
 
 
 @pytest.mark.parametrize("source,target", (*INCOMING, OUTGOING))
 def test_cut_import(source, target):
-    imports, _ = dependencies((ROOT / source).read_text(), source, production=True)
-    assert target.removesuffix(".py").replace("/", ".") not in imports
+    imports, _ = dependencies(source.read_text(), source.relative_to(ROOT).as_posix(), production=True)
+    assert f"prismaquant.{target.stem}" not in imports
 
 
 def test_column_weights_and_fused_group():

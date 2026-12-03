@@ -23,6 +23,18 @@ from .file_identity import file_stat_signature
 from .io_buffers import MemoryViewReader
 
 
+def _aligned_buffer(nbytes, block, pinned):
+    """A uint8 tensor of ``nbytes`` whose address is a multiple of ``block``.
+
+    It asks one ``block`` over ``nbytes`` and starts on the first grid
+    address in it, whatever alignment the allocator returned: on a GB10 the
+    pinned allocator returns small blocks off the 4 KiB grid (at a 0xa00
+    offset, PQ #1348).
+    """
+    raw = torch.empty(nbytes + block, dtype=torch.uint8, pin_memory=pinned)
+    return raw.narrow(0, (-raw.data_ptr()) % block, nbytes)
+
+
 class SerializedEntryDigest:
     """Hash a serializer's output while it is written, never on a second pass.
 

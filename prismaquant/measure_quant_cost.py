@@ -42,6 +42,7 @@ import torch.nn.functional as F
 
 from . import io_spans
 from . import routed_experts
+from .routed_experts import _item_col_weights as _item_col_weights
 from . import format_registry as fr
 from prismaquant.probe_inventory import (
     packed_expert_parent_for_projection as _packed_expert_parent_for_projection,
@@ -821,21 +822,6 @@ def _cost_render_uses_imatrix(spec: fr.FormatSpec) -> bool:
     the family's exporter. gguf tracks the PRISMAQUANT_GGUF_IMATRIX toggle (its
     export is optionally --imatrix-from-act-cache); no other family is."""
     return spec.family == "gguf" and _gguf_imatrix_enabled()
-
-
-def _item_col_weights(
-    col_weights: torch.Tensor | None, i: int, n: int
-) -> torch.Tensor | None:
-    """Per-input-column imatrix vector for stacked item ``i`` as 1-D
-    ``(in_features,)`` (the registry qdq broadcasts it to ``(out, in)``). A
-    per-item stack ``(N, ..., in)`` is indexed; a single pooled/broadcast
-    vector ``(1, 1, in)`` or ``(in,)`` is shared across all items."""
-    if col_weights is None:
-        return None
-    cw = col_weights
-    if cw.ndim >= 1 and cw.shape[0] == n:
-        cw = cw[i]
-    return cw.reshape(-1)
 
 
 def _batched_quantize(

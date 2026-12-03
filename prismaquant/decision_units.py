@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from . import format_registry as fr
 from .allocator_candidates import check_format_applicability
-from .name_projection import block_id_from_qname, strip_weight_leaf
+from .name_projection import block_id_from_qname, fused_group_key, strip_weight_leaf
 from .serving_profiles import resolve_target_profile
 
 
@@ -51,18 +51,6 @@ class BlockPair:
     unit_b: str
     block_id: str
     omega_ij: dict[tuple[str, str], float]
-
-
-def fused_group_key(profile, qname: str) -> str:
-    """Profile-aware fused-sibling group key, or the bare qname if none."""
-    try:
-        if profile is not None:
-            group = profile.fused_sibling_group(qname)
-            if group:
-                return group
-    except Exception:
-        pass
-    return qname
 
 
 def incomplete_fused_group_members(names: Iterable[str], profile) -> set[str]:
