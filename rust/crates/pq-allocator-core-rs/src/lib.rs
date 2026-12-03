@@ -76,7 +76,10 @@ pub fn dp(units: &[Unit], n_bins: usize, traps: u32) -> Result<Option<Vec<i64>>,
     dp.resize(n_bins, INF_NEG);
     next.resize(n_bins, INF_NEG);
     *dp.first_mut().ok_or(Refusal::Args)? = 0.0;
+    // Upper bound on |finite dp values| (the sentinel included), and whether dp may hold +inf.
+    let (mut bound, mut inf_seen) = (-INF_NEG, false);
     for unit in units {
+        let mut unit_bound = 0.0_f64;
         let n = unit.dbins.len();
         if n == 0 || unit.gain.len() != n || unit.idx.len() != n || i32::try_from(n).is_err() {
             return Err(Refusal::Args);
@@ -89,23 +92,27 @@ pub fn dp(units: &[Unit], n_bins: usize, traps: u32) -> Result<Option<Vec<i64>>,
             let db = bin(db, n_bins)?;
             let targets = next.get_mut(db..).ok_or(Refusal::Args)?;
             let picks = row.get_mut(db..).ok_or(Refusal::Args)?;
-            // The hot loop only notes a non-finite sum; the events are classified after it.
-            let mut nonfinite = false;
+            // An event needs a finite sum past f64::MAX or `inf + -inf`. The bound rules both out
+            // in O(1) for ordinary gains, so the exact scan runs only when one is possible.
+            let overflow_possible = dg.is_finite() && bound + dg.abs() >= f64::MAX / 2.0;
+            if traps != 0 && ((dg == f64::NEG_INFINITY && inf_seen) || overflow_possible) {
+                let span = dp.get(..n_bins - db).ok_or(Refusal::Args)?;
+                if span.iter().fold(0, |acc, &prior| acc | event(prior, dg, prior + dg)) & traps != 0 {
+                    return Err(Refusal::Decline);
+                }
+                inf_seen = true; // an untrapped overflow may have stored +inf
+            }
+            inf_seen |= dg == f64::INFINITY;
+            unit_bound = unit_bound.max(if dg.is_finite() { dg.abs() } else { 0.0 });
             for ((slot, pick), &prior) in targets.iter_mut().zip(picks.iter_mut()).zip(dp.iter()) {
                 let value = prior + dg;
-                nonfinite |= !value.is_finite();
                 if value > *slot {
                     *slot = value;
                     *pick = k;
                 }
             }
-            if nonfinite && traps != 0 {
-                let span = dp.get(..n_bins - db).ok_or(Refusal::Args)?;
-                if span.iter().fold(0, |acc, &prior| acc | event(prior, dg, prior + dg)) & traps != 0 {
-                    return Err(Refusal::Decline);
-                }
-            }
         }
+        bound += unit_bound;
         std::mem::swap(&mut dp, &mut next);
     }
     if !dp.iter().any(|v| v.is_finite()) {
