@@ -411,7 +411,10 @@ fn write_str(s: &str, out: &mut String) {
 /// Digits and decimal exponent of Rust's `{:e}` text.
 fn sci_digits(text: &str) -> (Vec<u8>, i32) {
     let (mantissa, exponent) = text.split_once('e').unwrap_or((text, "0"));
-    (mantissa.bytes().filter(|b| *b != b'.').collect(), exponent.parse().unwrap_or(0))
+    (
+        mantissa.bytes().filter(|b| *b != b'.').collect(),
+        exponent.parse().unwrap_or(0),
+    )
 }
 
 /// The `n`-digit decimal nearest to `x`, an exact tie going to the even digit,
@@ -451,11 +454,12 @@ fn repr_digits(x: f64) -> (String, i32) {
     let shortest = sci_digits(&format!("{x:e}"));
     let nearest = nearest_digits(x, shortest.0.len());
     let text = |(d, e): &(Vec<u8>, i32)| format!("0.{}e{}", String::from_utf8_lossy(d), e + 1);
-    let (digits, exponent) = if nearest.0.len() == shortest.0.len() && text(&nearest).parse() == Ok(x) {
-        nearest
-    } else {
-        shortest
-    };
+    let (digits, exponent) =
+        if nearest.0.len() == shortest.0.len() && text(&nearest).parse() == Ok(x) {
+            nearest
+        } else {
+            shortest
+        };
     (String::from_utf8_lossy(&digits).into_owned(), exponent)
 }
 
