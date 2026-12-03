@@ -95,15 +95,18 @@ its log. The engine binary is `a18a81e0c35d0f440ca73e685fc736246107fc2886217718e
 
 | Check | Result | Job | Log directory |
 |---|---|---|---|
-| `cargo fmt --check`, `cargo build --release --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, `Cargo.lock` unchanged | all exit 0; 5 tests passed | `f63wRUjHiQ7` | `/mnt/shared/flux-jobs/pq5648-frust-k0J93p` |
-| the two test files, engine on and pinned | 80 passed | `f63wRs9UrYX` | `/mnt/shared/flux-jobs/pq5648-fparity-wtzrPG` |
+| `cargo fmt --check`, `cargo build --release --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, `Cargo.lock` unchanged | all exit 0; 5 tests passed | `f64AmU1xvoh` | `/mnt/shared/flux-jobs/pq5648-frust-ZWTRqg` |
+| the two test files, engine on and pinned | 86 passed | `f64AmuQ8de7` | `/mnt/shared/flux-jobs/pq5648-fparity-64tmuy` |
 | each differential test alone (`perturbed`, `surrogate`, `exotic_bytes`) | passed (1, 1, 15) | same | same |
-| the two test files, both variables unset | 49 passed, 31 skipped | same | same |
-| 23 existing report/runtime suites plus the bridge tests, `test_docs_staleness`, `test_architecture_doc`, `test_bazel_build_files`, engine on | 1,422 passed, 1 skipped | `f63wRtT6Dv7` | `/mnt/shared/flux-jobs/pq5648-fsuites-S73vGI` |
-| same, engine off | 1,422 passed, 1 skipped | same | same |
-| `tools/ci/static_checks.sh` (`GATE_BASE=b63c2554`, `GATE_HEAD=d970c7a5`) and `build_files.py --check` | exit 0 and exit 0 | `f63wRs3YuR9` | `/mnt/shared/flux-jobs/pq5648-static-IwL7Kl` |
+| the two test files, both variables unset | 55 passed, 31 skipped | same | same |
+| 23 existing report/runtime suites plus the bridge tests, `test_docs_staleness`, `test_architecture_doc`, `test_bazel_build_files`, engine on | 1,428 passed, 1 skipped | `f64AmuT6cCo` | `/mnt/shared/flux-jobs/pq5648-fsuites-YVgBpO` |
+| same, engine off | 1,428 passed, 1 skipped | same | same |
+| `tools/ci/static_checks.sh` (`GATE_BASE=6c0016a9`, `GATE_HEAD=7c4808ac`) and `build_files.py --check` | exit 0 and exit 0 | `f64AmunNSsH` | `/mnt/shared/flux-jobs/pq5648-static-inN2AK` |
 | `git merge-tree --write-tree origin/main HEAD` | clean (exit 0) | | |
-| benchmark, telemetry, perf | tables above | `f63xTQxyiMd` | `/mnt/shared/flux-jobs/pq5648-fbench-wRPKC4` |
+| benchmark, telemetry, perf (at `d970c7a5`) | tables above | `f63xTQxyiMd` | `/mnt/shared/flux-jobs/pq5648-fbench-wRPKC4` |
+
+The rows above ran at code SHA `7c4808ac1ea6b82e15201fe34aeecefa8243576f`, except the
+benchmark. The engine binary did not change between the benchmark SHA and `7c4808ac`.
 
 RED, round 1 review: the new tests against the source at `ffa458a1`
 (`/mnt/shared/flux-jobs/pq5648-red2-tFJnDa`, job `f63jXwLVoWf`, old crate built from that
@@ -113,8 +116,14 @@ SHA): 42 failed, 15 passed. The old summary test alone, on `ffa458a1`
 RED, round 2 review: the new bridge tests (pin without path, descriptor leak on a failed
 write or seal, the seal race, UTF-16, UTF-32 and invalid UTF-8 replies) against the
 unchanged source of `206f05f9` (test commit `c3603610`,
-`/mnt/shared/flux-jobs/pq5648-red3-WcnwEW`, job `f63urjeHKhR`): 10 failed, 39 passed. The
-fixes are in `f07ab29e`; `d970c7a5` fixes two tests that left the pin variable set.
+`/mnt/shared/flux-jobs/pq5648-red3-WcnwEW`, job `f63urjeHKhR`): 10 failed, 39 passed.
+
+RED, round 3 review: escaped lone surrogates in replies, against the unchanged source of
+`a6f8501e` (test commit `4fb633d2`, `/mnt/shared/flux-jobs/pq5648-red4-HZ4VRk`, job
+`f64Ab79n1Mq`): 3 failed, 52 passed. The event-ordered seal-race test and the
+`BaseException` cleanup test pass on that source, which has the fixes. Run against the
+source of `206f05f9`, before the fixes, they fail (4 cleanup cases and the race test,
+`/mnt/shared/flux-jobs/pq5648-red5-WhXwI1`, job `f64CGfMxzEs`), so they test the faults.
 
 The 23 suites are `tests/test_full_engine_resource_report*.py`, `test_runtime_*`,
 `test_transient_charge_boundary.py`, `test_tolerant_tessera_readers.py`,
