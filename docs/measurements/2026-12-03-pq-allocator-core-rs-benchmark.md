@@ -23,16 +23,22 @@ ordinary pytest. It draws 6000 seeded cases with gains of `0.0`, `-0.0`, subnorm
 `n_params` up to `2**60`. It compares the returned dicts item by item, in order, with candidate
 identity, and compares exception type and text. It also counts the cases Rust answered.
 
-| Run (Flux job, head `5f2bc083`) | Cases | In domain | Answered by Rust | Mismatches |
+| Run (Flux job, head) | Cases | In domain | Answered by Rust | Mismatches |
 |---|---|---|---|---|
-| `pq-5660-check-5`, `PQ_ALLOCATOR_CORE_ENGINE=rust` | 6000 | 3687 | 3687 | 0 |
-| `pq-5660-check-5`, no library | 6000 | 3687 | 0 | 0 |
+| `pq-5660-check-8` (`b4559acd`), `PQ_ALLOCATOR_CORE_ENGINE=rust` | 6003 | 3690 | 3690 | 0 |
+| `pq-5660-check-8` (`b4559acd`), no library | 6003 | 3690 | 0 | 0 |
+| `pq-5660-check-5` (`5f2bc083`), `PQ_ALLOCATOR_CORE_ENGINE=rust` | 6000 | 3687 | 3687 | 0 |
+
+The three extra cases in `pq-5660-check-8` are the inf-baseline fallback case and the 300- and
+700-unit cases. To check eligibility on the production path, the same job ran the other 300
+`tests/test_allocator*.py` tests (the allocator CLI tests among them) with the Rust engine and read
+the counters: 158 DP calls answered, 0 declined.
 
 "In domain" means that the reference reaches the DP and that every in-range gain is a `float`.
 The other cases are declined (non-float gain), or they return or raise before the DP. In those
 cases the reference runs and gives the same answer or exception. The full suite
 (`tests/test_allocator*.py`, `test_architecture_doc.py`, `test_docs_staleness.py`,
-`test_bazel_build_files.py`) passed with both engines: 403 passed each.
+`test_bazel_build_files.py`) passed with both engines: 404 passed each in `pq-5660-check-8`.
 
 The `idx_chosen < 0` backtrack branch (fall back to candidate 0) is reached when a unit's own
 baseline gain is NaN, for example a baseline loss of `inf` (`inf - inf`). A NaN gain is never
@@ -45,7 +51,8 @@ differential includes it next to two cases of 300 and 700 units at `bit_precisio
 Job `pq-5660-bench-4` (`f63nMnjS3xT`), dl380g10, 2 cores and 6 GiB declared, 2026-12-03 01:01:33Z
 to 01:02:08Z. "Before" is `origin/main` `b63c2554`, run with the Python engine. "After" is head
 `5f2bc083`, run with the library pinned at SHA-256
-`1f6d9ca7b5c4c75e90122bd2a17631d51c00fa8a8ae720637ab7b68cc02dec89`. A warm-up call comes before
+`1f6d9ca7b5c4c75e90122bd2a17631d51c00fa8a8ae720637ab7b68cc02dec89`. Later commits changed only Python
+and docs: `pq-5660-check-8` built the same library bytes at `b4559acd`. A warm-up call comes before
 each timing. Each result is the median of 5 calls (min in parentheses). The model is synthetic:
 7 Linears per layer at Qwen-27B shapes, menu NVFP4 4.5 / FP8 8.25 / BF16 16 bpp, and
 `bit_precision=1e-4`.
@@ -118,7 +125,8 @@ median is 437.7 ms.
 
 ## Receipts
 
-Under `/mnt/shared/flux-jobs/`: `pq-5660-check-5` (fmt, clippy, cargo test and both pytest runs:
+Under `/mnt/shared/flux-jobs/`: `pq-5660-check-8` and `pq-5660-check-5` (fmt, clippy, cargo test,
+both pytest runs and the production counters:
 `*.log`, `*.exit` and `verdict.txt`), `pq-5660-bench-4` (`bench-*.json`, `time-*.txt`,
 `profile-*.txt` and `netdata-*.json`), and `pq-5660-bench-2` (the kernels kept in Python). The
 job runner and the bench script are in `pq-5660/` (`flux.sh` and `bench.py`), and each job has a
