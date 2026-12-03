@@ -59,6 +59,30 @@ fn bin(value: i64, n_bins: usize) -> Result<usize, Refusal> {
         .ok_or(Refusal::Args)
 }
 
+/// Whether any `prior + gain` over `span` raises an event in `traps`. Rarely called, so kept
+/// out of line: inlined, it changed the hot loop's code and cost 1.4x to 1.6x (pq-5660-ab-1).
+#[cold]
+#[inline(never)]
+fn trapped(span: &[f64], gain: f64, traps: u32) -> bool {
+    span.iter()
+        .fold(0, |acc, &prior| acc | event(prior, gain, prior + gain))
+        & traps
+        != 0
+}
+
+/// One option's relaxation: `next[b] = max(next[b], prior[b - db] + gain)`, keeping the first
+/// option on ties. Its own function so that its code does not depend on the code around it.
+#[inline(never)]
+fn relax(next: &mut [f64], picks: &mut [i32], prior: &[f64], gain: f64, k: i32) {
+    for ((slot, pick), &p) in next.iter_mut().zip(picks.iter_mut()).zip(prior) {
+        let value = p + gain;
+        if value > *slot {
+            *slot = value;
+            *pick = k;
+        }
+    }
+}
+
 /// The multi-choice knapsack sweep, argmax and backtrack of `solve_allocation`.
 ///
 /// Returns the chosen candidate index per unit, or `None` where the reference
@@ -104,26 +128,14 @@ pub fn dp(units: &[Unit], n_bins: usize, traps: u32) -> Result<Option<Vec<i64>>,
             if traps != 0
                 && ((dg == f64::NEG_INFINITY && inf_seen) || overflow_possible || is_snan(dg))
             {
-                let span = dp.get(..n_bins - db).ok_or(Refusal::Args)?;
-                if span
-                    .iter()
-                    .fold(0, |acc, &prior| acc | event(prior, dg, prior + dg))
-                    & traps
-                    != 0
-                {
+                if trapped(dp.get(..n_bins - db).ok_or(Refusal::Args)?, dg, traps) {
                     return Err(Refusal::Decline);
                 }
                 inf_seen = true; // an untrapped overflow may have stored +inf
             }
             inf_seen |= dg == f64::INFINITY;
             unit_bound = unit_bound.max(if dg.is_finite() { dg.abs() } else { 0.0 });
-            for ((slot, pick), &prior) in targets.iter_mut().zip(picks.iter_mut()).zip(dp.iter()) {
-                let value = prior + dg;
-                if value > *slot {
-                    *slot = value;
-                    *pick = k;
-                }
-            }
+            relax(targets, picks, &dp, dg, k);
         }
         bound += unit_bound;
         std::mem::swap(&mut dp, &mut next);
