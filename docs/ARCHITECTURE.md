@@ -24146,23 +24146,21 @@ The optional context key also binds checkpoint and tokenizer content
 (`incremental_probe.main`, `incremental_probe._probe_reuse_inputs_mismatch`,
 `incremental_probe._compute_precompute_key`).
 
-`tokenizer_identity.build_tokenizer_identity` is the package owner of the file roster
-and digest.
-The teacher adapter and probe use this owner.
+`prismaquant.tokenizer_identity.build_tokenizer_identity` computes the file roster
+and digest for `tools.full_kl_teacher_payload.tokenizer_identity` and
+`prismaquant.quality_replay._task_tokenizer_files`.
 The roster includes separate `chat_template.json` and `chat_template.jinja` files.
 It also includes regular files under `chat_templates/` and `additional_chat_templates/`.
 This directory rule is conservative. Even an unused file changes the identity.
 The schema remains `prismaquant.tokenizer_identity/1`.
 Models with separate template files get a new digest.
 Their stored teacher, task or WikiText identities can need fresh qualification.
-Models with only the former roster keep their old digest
-(`tokenizer_identity.build_tokenizer_identity`,
-`tools/full_kl_teacher_payload.py`, `tokenizer_identity`,
-`quality_replay._task_tokenizer_files`).
+Models with only the former roster keep their old digest.
 WikiText tokenizer descriptors accept normalized relative POSIX file paths.
 Absolute paths, parent components, the current-directory name and alternate spellings refuse.
-Byte counts must remain positive. Digest checks still apply
-(`tools/dsv4_wikitext_inputs.py`, `_validate_tokenizer_identity`).
+`tools.dsv4_wikitext_inputs._validate_tokenizer_identity` requires a positive
+byte count and a SHA-256 digest for each file. It recomputes the roster digest
+and checks it against the expected content digest.
 
 Precompute reuse restores the saved routing maps.
 Valid v2 precompute payloads remain reusable because their writer saved those maps.
@@ -29848,8 +29846,11 @@ an offline screen, and preflight remains available, but the required G3 stage
 prevents full aggregate runtime qualification until an independently verifiable
 artifact binding is implemented.
 
-`quality_replay.verify_g3_result` verifies owned KL and Boolean agreement arrays through `read_bound`.
-The producer and replay use `g3_numerics.g3_summary` for all four metrics, counts and per-window summaries.
+`prismaquant.quality_replay.verify_g3_result` reads the owned KL and Boolean
+agreement arrays through `prismaquant.stage_inputs.read_bound`. The producer
+and replay use `prismaquant.g3_numerics.g3_summary` to compute all four metrics
+and the per-window means. Replay checks the recorded window and position counts
+against the array dimensions.
 Missing arrays, corrupt bytes and a summary that differs from those arrays refuse in both modes.
 An edited metric and a matching edited gate cannot bypass that numerical replay.
 Replay runs no model inference.
