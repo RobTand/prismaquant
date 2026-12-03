@@ -143,6 +143,8 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
     """Raise KeyboardInterrupt at the 1st, 2nd, ... traced line of the bridge and of SealedBuffer."""
     from prismaquant import io_buffers
     _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
+    while shipcard_rs._SC_SEALED:  # engines sealed by earlier tests: the cache is meant to live on
+        shipcard_rs._SC_SEALED.popitem()[1].close()
     traced, opened, closed = {shipcard_rs.__file__, io_buffers.__file__}, [], []
     real = {"open": os.open, "memfd": io_buffers._memfd_call(), "close": os.close, "fcntl": io_buffers.fcntl.fcntl}
     monkeypatch.setattr(os, "open", lambda *a, **k: opened.append(fd := real["open"](*a, **k)) or fd)
@@ -172,7 +174,7 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
             pass
         finally:
             sys.settrace(None)
-        while shipcard_rs._SC_SEALED:  # the cache is meant to live on; empty it so each pass seals anew
+        while shipcard_rs._SC_SEALED:  # so each pass seals anew
             shipcard_rs._SC_SEALED.popitem()[1].close()
         assert sorted(closed) == sorted(opened), (target, opened, closed)
         for fd in opened:
