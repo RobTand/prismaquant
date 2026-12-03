@@ -165,6 +165,9 @@ def test_v2_native_tcq_uses_explicit_non_window_facts(publication, formats):
         publication, format_entry=entry, expected_kernel_build=table["kernel_build"])
     assert admitted.allows(896)
     assert admitted.provenance()["schema"] == "fleet.rung_allowability.v2"
+    with pytest.raises(reader.RungAllowabilityError, match="v2 native_tcq"):
+        reader.load_rung_allowability(
+            publication, format_entry=formats["TESSERA_E2M1_K2"], expected_kernel_build=table["kernel_build"])
 
 
 @pytest.mark.parametrize("plane", ["select", "label", "point", "nibbles", "lut_bytes",
@@ -380,24 +383,11 @@ def test_native_explicit_rule_takes_precedence(t4_input, formats):
     owner = _load_t4(root, table, dict(entry, allowable_rungs=rule))
     assert owner.refusal(896, scope={"kernel_kind": "dense", "rows": 4096, "columns": 4096,
                                      "m": 1}) == "excluded by the published allowable_rungs rule"
-    # Malformed v3 window recipe body (None or "unknown") must be refused.
-    for bad_body in (None, "unknown"):
-        bad_win = json.loads((T4_FIXTURE.parent / "v3-whole.json").read_text())
-        for row in bad_win["geometry_classes"]:
-            row["identity"]["recipe"]["body"] = bad_body
-        with pytest.raises(reader.RungAllowabilityError, match="decoder_kind and recipe.body"):
-            reader._reader_rule(formats[FAMILY], bad_win)
-    # A v2 native_tcq table is refused by v75's window rule and accepted by an explicit tcq rule.
-    v2_tcq = copy.deepcopy(table)
-    v2_tcq["schema"] = "fleet.rung_allowability.v2"
-    v2_tcq.pop("geometry_classes", None)
-    with pytest.raises(reader.RungAllowabilityError, match="v2 native_tcq"):
-        reader._reader_rule(formats[T4], v2_tcq)
-    tcq_rule = {**rule, "run_tables": [[7]]}
-    assert 896 in reader._reader_rule(dict(entry, allowable_rungs=tcq_rule), v2_tcq)
 
 
 def test_window_family_cannot_fall_back_to_reader_range(tmp_path, formats):
+    from tessera import rung_allowability as producer
+
     entry = dict(formats[FAMILY])
     del entry["allowable_rungs"]
     table = json.loads((T4_FIXTURE.parent / "v3-whole.json").read_text())
@@ -408,3 +398,11 @@ def test_window_family_cannot_fall_back_to_reader_range(tmp_path, formats):
     (tmp_path / "index.json").write_text(json.dumps(index))
     with pytest.raises(reader.RungAllowabilityError, match="v3 native TCQ table required"):
         _load_t4(tmp_path, table, entry)
+    for bad_body in (None, "unknown"):
+        bad_win = copy.deepcopy(table)
+        for row in bad_win["rungs"]:
+            for m in row["measurements"]:
+                m["geometry"]["recipe"]["body"] = bad_body
+        bad_win["geometry_classes"] = producer.measured_geometry_classes(bad_win)
+        with pytest.raises(reader.RungAllowabilityError, match="decoder_kind and recipe.body"):
+            _load_t4(tmp_path, bad_win, formats[FAMILY])
