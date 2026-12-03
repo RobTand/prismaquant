@@ -315,3 +315,94 @@ def test_official_preflight_refuses_research_marker_even_if_rung_is_native(tmp_p
             'proposal_sha256': 'a'*64}}}))
     with pytest.raises(tel.TesseraExportLaneError, match='ordinary native export preflight remains closed'):
         tel.preflight(tmp_path, assignment_path=path)
+
+
+def test_sampled_input_binding_accepts_only_the_planned_activation_subset(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import pickle
+
+    from prismaquant import calibration_data, tessera_joint_aura, tessera_runtime_contract as runtime
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant.format_registry import get_format
+    from prismaquant.joint_aura import activation_identity
+    from prismaquant.joint_served_activation import ROW_TERM_BINDINGS_KEY, row_term_bindings
+    from prismaquant.production_weight_cache import ProductionWeightCache
+    from prismaquant.tessera_sampled_stack_proposal import bind_pilot_from_inputs
+    from test_joint_aura_assignment_diagnostics import _rebuild
+    from tessera_runtime_contract_v72_fixtures import BUILDS, FIXTURE, IMAGE, PLATFORM
+
+    pilot, data, prepared, metadata, _kwargs = fixture()
+    enc = prepared["calibration_input"]
+    enc["artifact_sha256"] = "a" * 64
+    ids = torch.arange(8).reshape(2, 4)
+    panel = make_panel(ids, artifact_sha256=enc["artifact_sha256"], seed=1, size=1)
+    evidence = pilot["provenance"]["tessera_joint_anchors"]
+    pilot["provenance"]["joint_eval"] = evidence["joint_eval"] = panel
+    base = "TESSERA_E4M3_K1_R1024"
+    t2 = candidate_format(base, FP8_T2)
+    raw = FIXTURE.read_bytes()
+    table = runtime._parse_activation_quantizers(json.loads(raw), str(FIXTURE))
+    monkeypatch.setattr(runtime, "packaged_activation_quantizers", lambda: (hashlib.sha256(raw).hexdigest(), table))
+    scopes = {FP8_T2: dict(platform=PLATFORM, executing_image=IMAGE, kernel_build=BUILDS[FP8_T2])}
+    bindings = {ROW_TERM_BINDINGS_KEY: row_term_bindings({"unit": [t2]}, scopes)}
+
+    def bind_file(name, raw):
+        path = tmp_path / name
+        path.write_bytes(raw)
+        return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+
+    def probe_change(probe):
+        probe.update(calibration_sha256=panel["eval_ids_sha256"], calibration_shape=panel["shape"])
+
+    pilot["formats"] = ["BF16", t2]
+    for name, rows in pilot["costs"].items():
+        observations = dict(tokens=4, calls=4, count_scope="summed_over_probes", n_probes=4,
+                            per_probe=[dict(tokens=1, calls=1) for _ in range(4)])
+        stamps = dict(joint_eval_status="observed", joint_eval_observations=observations)
+        pilot["stats"][name].update(stamps)
+        activation = activation_identity(get_format(t2), bindings, name)
+        rows[t2] = _rebuild(rows.pop(base), probe_change=probe_change, operator_change=lambda op: op.update(
+            format=t2, activation=activation)) | stamps
+        rows["BF16"] = _rebuild(rows["BF16"], probe_change=probe_change) | stamps
+        data.cells[name, base]["render"] = str(tmp_path / (name + ".pt"))
+
+    cache = ProductionWeightCache(weights={pair: cell["render"] for pair, cell in data.cells.items()},
+                                  levers={}, metadata=metadata)
+    prepared["production_cache"] = bind_file("cache.pkl", pickle.dumps(cache))
+    plan = dict(schema=tessera_joint_aura.SCHEMA, inputs=data.inputs, joint_eval=panel,
+                calibration_input={"path": "calibration", "sha256": "a" * 64},
+                execution=dict(n_calib_samples=2, calib_seqlen=4),
+                activation_candidates={base: ["fp8_per_token_dynamic", FP8_T2]}, row_term_scopes=scopes,
+                joint_eval_targets={name: ["BF16", t2] for name in data.formats_by_qname})
+    monkeypatch.setattr(tessera_joint_aura, "load_measured_anchor_input", lambda *a, **k: data)
+    monkeypatch.setattr(calibration_data, "load_calibration_input", lambda *a, **k: (ids, enc))
+
+    def bind():
+        plan_binding = bind_file("plan.json", json.dumps(plan).encode())
+        prepared["plan_sha256"] = evidence["plan_sha256"] = plan_binding["sha256"]
+        evidence["prepared"] = bind_file("prepared.json", json.dumps(prepared).encode())
+        joint_binding = bind_file("pilot.pkl", pickle.dumps(pilot))
+        return bind_pilot_from_inputs(joint_binding=joint_binding, plan_binding=plan_binding)
+
+    bound, verified_plan = bind()
+    assert verified_plan == plan
+    for rows in bound["costs"].values():
+        assert set(rows) == {"BF16", t2}
+        assert rows[t2]["wire_bytes"] == 16
+        assert rows[t2]["activation_contract"] == FP8_T2
+    del plan["joint_eval_targets"]
+    with pytest.raises(ValueError, match="measured candidate roster"):
+        bind()
+
+
+def test_followup_requests_the_selected_stack_operator():
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant.tessera_formats import get_tessera_family
+    from prismaquant.tessera_sampled_stack_proposal import _missing_neighbor_formats
+
+    family = get_tessera_family("TESSERA_E4M3_K1")
+    t2 = candidate_format(family.format_name(1024), FP8_T2)
+    lower, upper = (candidate_format(family.format_name(r), FP8_T2) for r in (1023, 1025))
+    costs = {"expert0": {family.format_name(1023): {}, upper: {}}, "expert1": {upper: {}}}
+    assert _missing_neighbor_formats(t2, family, 1024, costs, costs) == [lower]

@@ -1088,3 +1088,20 @@ def test_expected_shape_scope_file_requires_exact_fields(tmp_path):
         path.write_text(json.dumps(payload))
         with pytest.raises(RuntimePriceError, match="expected scope: expected exactly fields"):
             srp._load_shape_table_scope(path)
+
+
+def test_shape_time_rows_and_pools_bind_the_activation_operator():
+    from prismaquant.activation_operators import FP8_T2
+
+    shape = "64x64"
+    t1 = _row("dense", shape, E4M3, 1024, 2048, DENSE_E4M3, (1., 2., 3.))
+    t1_pool = dict(structure="dense", rank_local_shape=shape, family=E4M3,
+                   kernel_lane=DENSE_E4M3, rates_q256=[1024, 1152])
+    key = srp.ShapeKey("dense", shape, E4M3, 1152, 2048, FP8_T2)
+    table = srp.parse_shape_table(_doc([t1], [t1_pool]))
+    assert table.lookup(key) is None
+    t2 = _row("dense", shape, E4M3, 1024, 2048, DENSE_E4M3, (4., 5., 6.))
+    t2["activation_contract"] = FP8_T2
+    table = srp.parse_shape_table(_doc([t1, t2], [t1_pool, {**t1_pool, "activation_contract": FP8_T2}]))
+    assert table.lookup(key).median_ms == 5.
+    assert table.lookup(srp.ShapeKey("dense", shape, E4M3, 1152, 2048)).median_ms == 2.

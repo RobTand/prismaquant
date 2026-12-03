@@ -20,7 +20,7 @@ from test_streamed_cost_checkpoints import _model_identity
 
 
 def _case(tmp_path, monkeypatch, retained, *, checkpoint=None, resume=False, proof_change=None,
-          skeleton=None, budget=None, observed=None):
+          skeleton=None, budget=None, observed=None, select_format=None, row_term_scopes=None):
     monkeypatch.setattr(aura_provenance, 'checkpoint_git_commit', lambda: '1' * 40)
     model, context, runner, cache = fixture()
     if observed is not None:
@@ -30,6 +30,13 @@ def _case(tmp_path, monkeypatch, retained, *, checkpoint=None, resume=False, pro
     context.settle_prefetched_layers = lambda layers: None
     context.source_residency_snapshot = lambda layers, include_head=False: {
         'owners': [], 'unique_storage_bytes': sum(p.numel() * p.element_size() for p in model.parameters())}
+    from prismaquant.activation_operators import weight_format
+    from prismaquant.joint_served_activation import row_term_bindings
+
+    if row_term_scopes is not None:
+        cache.weights = {(name, weight_format(select_format) if fmt == "FP8_E4M3" else fmt): value
+                         for (name, fmt), value in cache.weights.items()}
+        cache._joint_row_term_bindings = row_term_bindings({"unit": [select_format]}, row_term_scopes)
     files, proofs, file_shas = {}, {}, {}
     assets = tmp_path / 'assets'
     assets.mkdir(parents=True, exist_ok=True)
@@ -46,6 +53,8 @@ def _case(tmp_path, monkeypatch, retained, *, checkpoint=None, resume=False, pro
     cache.metadata["verified_cells"] = {key: {"rendered_weight": value,
         "render_file_sha256": file_shas[key]} for key, value in proofs.items()}
     cache.require_file_load_sha256(file_shas, max_file_bytes=1 << 20)
+    selected = (proofs if select_format is None else
+                {(key[0], select_format): proof for key, proof in proofs.items() if key[1] == weight_format(select_format)})
     if proof_change is not None:
         proof_change(proofs, files)
     b = budget if budget is not None else RetainedWindowBudget(
@@ -64,9 +73,10 @@ def _case(tmp_path, monkeypatch, retained, *, checkpoint=None, resume=False, pro
     with monkeypatch.context() as patch:
         patch.setattr(io_engine, 'load_file', recorded)
         result = aura.compute_aura_cost_streamed(runner, draw(),
-            ['FP8_DYNAMIC', 'NVFP4A16', 'BF16'], n_probes=4, probe_microbatch=1,
+            (['FP8_DYNAMIC', 'NVFP4A16', 'BF16'] if select_format is None else [select_format, 'BF16']),
+            n_probes=4, probe_microbatch=1,
             min_free_gib=0, production_cache=cache, joint_activation=True,
-            prepared_render_identities=proofs,
+            prepared_render_identities=selected,
             model_identity=_model_identity('joint-source'), operator_windows=operator_policy(),
             boundary_storage=boundary_policy(tmp_path / 'boundaries'), checkpoint_dir=checkpoint, resume=resume,
             **({'retained_operator_windows': execution} if retained else {}))
@@ -261,3 +271,57 @@ def test_a_missing_pwc_candidate_is_refused_before_any_capture_without_a_retaine
     assert boundaries == []
     assert observed['context'].install_calls == 0
     assert not list((tmp_path / 'boundaries').rglob('*.pt'))
+
+
+
+def test_diagnostic_roster_can_use_a_subset_of_the_prepared_render_seal(tmp_path, monkeypatch):
+    full, all_reads, _ = _case(tmp_path / 'full', monkeypatch, True, checkpoint=tmp_path / 'full-checkpoint')
+    subset, reads, _ = _case(tmp_path / 'subset', monkeypatch, True,
+                             checkpoint=tmp_path / 'subset-checkpoint', select_format='FP8_E4M3')
+    assert len(reads) * 2 == len(all_reads)
+    for name, rows in subset['costs'].items():
+        assert set(rows) == {'FP8_E4M3', 'BF16'}
+        assert rows['FP8_E4M3']['signed_components_per_probe'] == (
+            full['costs'][name]['FP8_E4M3']['signed_components_per_probe'])
+
+
+
+@pytest.mark.parametrize("kernel_only", [False, True], ids=["contract-and-kernel", "kernel-only"])
+def test_t2_checkpoint_refuses_resume_under_another_attested_kernel(tmp_path, monkeypatch, kernel_only):
+    import json
+
+    from prismaquant import tessera_runtime_contract as runtime
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from tessera_runtime_contract_v72_fixtures import BUILDS, FIXTURE, IMAGE, PLATFORM
+
+    t2 = candidate_format("TESSERA_E4M3_K1_R1024", FP8_T2)
+    original = FIXTURE.read_bytes()
+    current = [original]
+
+    def attestations():
+        raw = current[0]
+        digest = hashlib.sha256(original if kernel_only else raw).hexdigest()
+        return digest, runtime._parse_activation_quantizers(json.loads(raw), str(FIXTURE))
+
+    monkeypatch.setattr(runtime, "packaged_activation_quantizers", attestations)
+    scope = dict(platform=PLATFORM, executing_image=IMAGE, kernel_build=BUILDS[FP8_T2])
+    args = dict(checkpoint=tmp_path / "checkpoint", select_format=t2, row_term_scopes={FP8_T2: scope})
+    first, _, _ = _case(tmp_path, monkeypatch, True, **args)
+    resumed, reads, _ = _case(tmp_path, monkeypatch, True, resume=True, **args)
+    assert first["costs"] == resumed["costs"]
+    assert not reads
+
+    # Both scopes have verified probe bytes. Only the original binary owns the journal.
+    replacement = "sha256:" + "a" * 64
+    payload = json.loads(original)
+    for entry in payload["activation_quantizers"]["platforms"][PLATFORM]:
+        if FP8_T2 in entry["contracts"]:
+            for vector in entry["contracts"][FP8_T2]["vectors"]:
+                vector["kernel_build"] = replacement
+    current[0] = json.dumps(payload).encode()
+    scope["kernel_build"] = replacement
+    # Hold the digest fixed in the synthetic kernel-only case so that only
+    # the kernel's coordinate can explain the journal refusal.
+    field = "kernel_build" if kernel_only else "contract_sha256"
+    with pytest.raises(RuntimeError, match=rf"checkpoint identity mismatch.*row_terms_v1\.{field}"):
+        _case(tmp_path, monkeypatch, True, resume=True, **args)

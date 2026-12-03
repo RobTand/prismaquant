@@ -624,6 +624,7 @@ def compute_aura_cost_streamed(
         head_weight_delta = head_weight_delta.detach()
         score_dtype = torch.promote_types(torch.float32, torch.promote_types(
             head.weight.dtype, head_weight_delta.dtype))
+    from prismaquant.joint_served_activation import joint_activation_maxima
     from prismaquant.joint_aura import (
         normalize_sequence_attribution, sequence_attribution_candidates)
     if aggregation not in (WHOLE_DRAW, PER_SEQUENCE) or (aggregation == PER_SEQUENCE and not joint_activation):
@@ -929,14 +930,18 @@ def compute_aura_cost_streamed(
         # comparison per layer, at install, before the layer's first render is
         # consumed (``_require_installed_render_sources``).
         if prepared_render_identities is not None:
+            from .lane_spec import weight_format_name
+
             expected_pairs = {(name, fmt) for name in names for fmt in render_formats[name]}
+            expected_weights = {(name, weight_format_name(fmt)) for name, fmt in expected_pairs}
             if (production_cache is None or not isinstance(prepared_render_identities, dict)
                     or set(prepared_render_identities) != expected_pairs
-                    or set(production_cache._expected_file_sha256 or {}) != expected_pairs):
+                    or not expected_weights <= (production_cache._expected_file_sha256 or {}).keys()):
                 raise RuntimeError('prepared render identity/file SHA coverage differs from joint roster')
             verified = (production_cache.metadata or {}).get('verified_cells', {})
             for name, fmt in sorted(expected_pairs):
                 value = prepared_render_identities[name, fmt]
+                weight_key = (name, weight_format_name(fmt))
                 source = linears[name].weight
                 if (not isinstance(value, dict) or set(value) != {
                         'shape', 'dtype', 'logical_bytes', 'content_sha256'}
@@ -946,9 +951,9 @@ def compute_aura_cost_streamed(
                         or not isinstance(value['content_sha256'], str)
                         or len(value['content_sha256']) != 64
                         or any(c not in '0123456789abcdef' for c in value['content_sha256'])
-                        or verified.get((name, fmt), {}).get('rendered_weight') != value
-                        or verified.get((name, fmt), {}).get('render_file_sha256') !=
-                           production_cache._expected_file_sha256[name, fmt]):
+                        or verified.get(weight_key, {}).get('rendered_weight') != value
+                        or verified.get(weight_key, {}).get('render_file_sha256') !=
+                           production_cache._expected_file_sha256[weight_key]):
                     raise RuntimeError(f'prepared render tensor proof differs for {name}@{fmt}')
                 joint_cache_renders.setdefault(name, {})[fmt] = dict(value)
         elif production_cache is not None:
@@ -980,7 +985,7 @@ def compute_aura_cost_streamed(
             "probe_identity": joint_probe_identity,
             "cached_rendered_weights": joint_cache_renders,
             "activation_contracts": ({
-                name: {fmt: activation_identity(fr.get_format(fmt), production_cache.activation_max_abs or {}, name)
+                name: {fmt: activation_identity(fr.get_format(fmt), joint_activation_maxima(production_cache) or {}, name)
                        for fmt in unit_formats[name]}
                 for name in names
             } if production_cache is not None else None),
@@ -1382,7 +1387,7 @@ def compute_aura_cost_streamed(
         if not joint_activation:
             return
         cache_owner = production_cache if production_cache is not None else getattr(anchor_renderer, "cache", None)
-        scales = getattr(cache_owner, "activation_max_abs", None) or {}
+        scales = joint_activation_maxima(cache_owner) or {}
         activation = activation_identity(fr.get_format(fmt), scales, name)
         rendered_identity = _cb_cache_tensor_identity(rendered)
         if production_cache is not None and fmt in render_formats[name]:
@@ -2015,7 +2020,7 @@ def compute_aura_cost_streamed(
                     joint_lease = SignedJointProjectionLease(
                         {name: linears[name] for name in pending},
                         {name: {fmt: fr.get_format(fmt) for fmt in render_formats[name]} for name in pending},
-                        d_weights, activation_max_abs=getattr(cache_owner, "activation_max_abs", None),
+                        d_weights, activation_max_abs=joint_activation_maxima(cache_owner),
                         projection_backend=joint_projection_backend,
                         attribution=attribution_config is not None,
                         attribution_keys=attribution_keys,

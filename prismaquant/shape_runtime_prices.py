@@ -88,6 +88,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
+from .activation_operators import FP8_T2, NVFP4_T2, candidate_activation, candidate_format
 from .digests import (DIRECT_ASCII_SPACED_LAX, DIRECT_ASCII_STRICT, INSERTION_ASCII_SPACED_LAX,
                       bytes_sha256hex, file_sha256hex)
 from .lane_eligibility import (
@@ -236,9 +237,20 @@ class ShapeKey:
     family: str
     rate_q256: int
     m: int
+    activation_contract: str = ""
 
     def label(self) -> str:
-        return f"{self.structure}|{self.rank_local_shape}|{self.family}|R{self.rate_q256}|M{self.m}"
+        label = f"{self.structure}|{self.rank_local_shape}|{self.family}|R{self.rate_q256}|M{self.m}"
+        return f"{label}|{self.activation_contract}" if self.activation_contract else label
+
+
+def _explicit_activation(family, operator, where):
+    if operator is None:
+        return ""
+    try:
+        return candidate_activation(candidate_format(f"{family}_R1", operator)) or ""
+    except (KeyError, ValueError) as exc:
+        raise ShapeRuntimeError(f"{where}: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -250,6 +262,7 @@ class ShapeRow:
     def as_dict(self) -> dict:
         return {"structure": self.key.structure, "rank_local_shape": self.key.rank_local_shape,
                 "family": self.key.family, "rate_q256": self.key.rate_q256, "m": self.key.m,
+                **({"activation_contract": self.key.activation_contract} if self.key.activation_contract else {}),
                 "kernel_lane": self.kernel_lane.as_dict(), "measurement": self.measurement.as_dict()}
 
 
@@ -262,15 +275,18 @@ class RatePool:
     family: str
     kernel_lane: KernelLane
     rates_q256: tuple[int, ...]
+    activation_contract: str = ""
 
-    def covers(self, structure: str, shape: str, family: str, rate: int) -> bool:
-        return ((structure, shape, family) == (self.structure, self.rank_local_shape, self.family)
-                and rate in self.rates_q256)
+    def covers(self, key: ShapeKey) -> bool:
+        return ((key.structure, key.rank_local_shape, key.family, key.activation_contract)
+                == (self.structure, self.rank_local_shape, self.family, self.activation_contract)
+                and key.rate_q256 in self.rates_q256)
 
     def as_dict(self) -> dict:
         return {"structure": self.structure, "rank_local_shape": self.rank_local_shape,
                 "family": self.family, "kernel_lane": self.kernel_lane.as_dict(),
-                "rates_q256": list(self.rates_q256)}
+                "rates_q256": list(self.rates_q256),
+                **({"activation_contract": self.activation_contract} if self.activation_contract else {})}
 
 
 @dataclass(frozen=True)
@@ -321,9 +337,11 @@ class ShapeRuntimeTable:
                 "n_rate_pools": len(self.rate_pools),
                 "admission": None if self.admission is None else dict(self.admission)}
 
-    def pool_for(self, structure: str, shape: str, family: str, rate: int) -> RatePool | None:
+    def pool_for(self, structure: str, shape: str, family: str, rate: int,
+                 activation_contract: str = "") -> RatePool | None:
+        key = ShapeKey(structure, shape, family, rate, 0, activation_contract)
         for pool in self.rate_pools:
-            if pool.covers(structure, shape, family, rate):
+            if pool.covers(key):
                 return pool
         return None
 
@@ -333,7 +351,8 @@ class ShapeRuntimeTable:
         A pool that covers the key's rate answers for it (the pool is the
         table's explicit statement); otherwise the exact row does.
         """
-        pool = self.pool_for(key.structure, key.rank_local_shape, key.family, key.rate_q256)
+        pool = self.pool_for(key.structure, key.rank_local_shape, key.family, key.rate_q256,
+                             key.activation_contract)
         rows = self._index
         if pool is None:
             row = rows.get(key)
@@ -354,6 +373,8 @@ class ShapeRuntimeTable:
                   "cross_rate_spread_measured": len(medians) > 1}
         pool_id = (f"pool|{pool.structure}|{pool.rank_local_shape}|{pool.family}|"
                    f"R{'+'.join(str(r) for r in pool.rates_q256)}|M{key.m}")
+        if key.activation_contract:
+            pool_id += f"|{key.activation_contract}"
         return PricedTime(key, float(median(samples)), samples, pool.kernel_lane, pool_id,
                           "rate_pool", MappingProxyType(record))
 
@@ -380,6 +401,9 @@ def canonical_rung_times(allowability, rung: int, *, kernel_kind: str,
 
 def _canonical_operator_times(allowability, key: ShapeKey, *, require_admission=True) -> tuple[dict, ...]:
     """Resolve each actual kernel shape of one served operator."""
+    activation = allowability.measured_activation
+    if activation is None:
+        return ()
     if key.structure == STRUCTURE_DENSE:
         match = _DENSE_SHAPE.fullmatch(key.rank_local_shape)
         shapes = ((int(match[1]), int(match[2])),)
@@ -388,9 +412,12 @@ def _canonical_operator_times(allowability, key: ShapeKey, *, require_admission=
         shapes = ((int(match[2]), int(match[3])), (int(match[4]), int(match[5])))
     results = []
     for rows, columns in shapes:
-        scope = allowability.scope_for_unit(f"{key.family}_R{key.rate_q256}",
+        fmt = candidate_format(f"{key.family}_R{key.rate_q256}", key.activation_contract or None)
+        scope = allowability.scope_for_unit(fmt,
             unit="operator", shape=(rows, columns), structure=key.structure, m=key.m)
-        if scope is None or (require_admission and not allowability.allows(key.rate_q256, scope=scope)):
+        if scope is None or scope["activation_contract"] != activation:
+            return ()
+        if require_admission and not allowability.allows(key.rate_q256, scope=scope):
             return ()
         resolved = canonical_rung_times(allowability, key.rate_q256,
             kernel_kind=key.structure, rows=rows, columns=columns, m=key.m)
@@ -401,7 +428,8 @@ def _canonical_operator_times(allowability, key: ShapeKey, *, require_admission=
                 return ()
             measurement = timing["measurement"]
             identity = allowability.class_identity(key.rate_q256, measurement)
-            if identity["activation_contract"] != scope["activation_contract"] or identity["recipe"] != scope["recipe"]:
+            if (identity["activation_contract"] != allowability.kernel_build["activation_contract"]
+                    or identity["recipe"] != scope["recipe"]):
                 return ()
             results.append({"cell_id": cell_id, "kernel_time_us": measurement["kernel_time_us"],
                 "class_identity": identity, "timing": timing})
@@ -470,13 +498,14 @@ def _parse_shape_table(payload: Mapping, source_path: str) -> ShapeRuntimeTable:
     for index, raw in enumerate(body["rows"]):
         where = f"shape row {index}"
         item = _object(raw, ("structure", "rank_local_shape", "family", "rate_q256", "m",
-                             "kernel_lane", "measurement"), where)
+                             "kernel_lane", "measurement"), where, optional=("activation_contract",))
         structure = _string(item["structure"], where + ".structure")
         key = ShapeKey(structure, validate_shape(structure, _string(item["rank_local_shape"], where),
                                                  where + ".rank_local_shape"),
                        _string(item["family"], where + ".family"),
                        _integer(item["rate_q256"], where + ".rate_q256", 1),
-                       _integer(item["m"], where + ".m", 1))
+                       _integer(item["m"], where + ".m", 1),
+                       _explicit_activation(item["family"], item.get("activation_contract"), where))
         if key.m not in context.regimes:
             raise ShapeRuntimeError(f"{where}: M={key.m} is not a regime the context declares")
         try:
@@ -499,7 +528,7 @@ def _parse_shape_table(payload: Mapping, source_path: str) -> ShapeRuntimeTable:
     for index, raw in enumerate(body["rate_pools"]):
         where = f"rate pool {index}"
         item = _object(raw, ("structure", "rank_local_shape", "family", "kernel_lane", "rates_q256"),
-                       where)
+                       where, optional=("activation_contract",))
         structure = _string(item["structure"], where + ".structure")
         rates = item["rates_q256"]
         if (not isinstance(rates, list) or len(rates) < 2
@@ -507,14 +536,14 @@ def _parse_shape_table(payload: Mapping, source_path: str) -> ShapeRuntimeTable:
             raise ShapeRuntimeError(f"{where}: rates_q256 must list at least two ascending distinct rates")
         pool = RatePool(structure, validate_shape(structure, _string(item["rank_local_shape"], where)),
                         _string(item["family"], where + ".family"),
-                        KernelLane.from_dict(item["kernel_lane"], where + ".kernel_lane"), tuple(rates))
+                        KernelLane.from_dict(item["kernel_lane"], where + ".kernel_lane"), tuple(rates),
+                        _explicit_activation(item["family"], item.get("activation_contract"), where))
         for other in pools:
-            if (other.structure, other.rank_local_shape, other.family) == (
-                    pool.structure, pool.rank_local_shape, pool.family) and (
-                    set(other.rates_q256) & set(pool.rates_q256)):
+            if any(other.covers(ShapeKey(pool.structure, pool.rank_local_shape, pool.family,
+                                         rate, 0, pool.activation_contract)) for rate in pool.rates_q256):
                 raise ShapeRuntimeError(f"{where}: a rate may belong to one pool only")
         sources = [row for key, row in rows.items()
-                   if pool.covers(key.structure, key.rank_local_shape, key.family, key.rate_q256)]
+                   if pool.covers(key)]
         if not sources:
             raise ShapeRuntimeError(f"{where}: no row measures any pooled rate")
         disagreeing = sorted(row.key.label() for row in sources if row.kernel_lane != pool.kernel_lane)
@@ -568,7 +597,8 @@ def _rebind_shape_row_to_receipt(table: ShapeRuntimeTable, receipt_path: Path, r
                 projection["context"].as_dict()):
             raise ShapeRuntimeError("shape table context differs from its checker observation")
         expected_key = ShapeKey(projection["structure"], projection["rank_local_shape"],
-                                projection["family"], projection["rate_q256"], projection["m"])
+                                projection["family"], projection["rate_q256"], projection["m"],
+                                projection["activation_contract"])
         for row in table.rows:
             row_receipt = Path(row.measurement.receipt_path)
             if not row_receipt.is_absolute():
@@ -604,14 +634,16 @@ class ShapeTableScope:
 
 
 def _launch_refusal(table: EligibilityTable, scope: ShapeTableScope, *, structure: str,
-                    family: str, rate: int, m: int, lane: KernelLane) -> tuple[str | None, str | None]:
+                    family: str, rate: int, m: int, lane: KernelLane,
+                    activation_contract: str = "") -> tuple[str | None, str | None]:
     """``(cell_id, None)`` when a pinned cell names and admits this launch, else ``(None, why)``."""
     regime = regime_for_m(m)
     if regime not in table.regimes:
         return None, (f"the pinned table declares regimes {list(table.regimes)}, not {regime!r} "
                       f"(M={m})")
     context = ServingContext(scope.platform, structure, scope.residency,
-                             scope.runtime_image_digest, scope.execution_mode)
+                             scope.runtime_image_digest, scope.execution_mode,
+                             activation_contract=activation_contract or None)
     cells = [cell for cell in table.cells
              if cell.family == family and cell.regime == regime and cell.is_trellis
              and cell.covers_rate(rate)
@@ -684,7 +716,7 @@ def admit_shape_table(table: ShapeRuntimeTable, *, scope: ShapeTableScope,
         key = row.key
         cell_id, why = _launch_refusal(eligibility, scope, structure=key.structure,
                                        family=key.family, rate=key.rate_q256, m=key.m,
-                                       lane=row.kernel_lane)
+                                       lane=row.kernel_lane, activation_contract=key.activation_contract)
         if why:
             refusals.append(f"{key.label()} on {row.kernel_lane.as_pair()}: {why}")
         else:
@@ -693,13 +725,15 @@ def admit_shape_table(table: ShapeRuntimeTable, *, scope: ShapeTableScope,
     for pool in table.rate_pools:
         for m in table.context.regimes:
             if table.lookup(ShapeKey(pool.structure, pool.rank_local_shape, pool.family,
-                                     pool.rates_q256[0], m)) is None:
+                                     pool.rates_q256[0], m, pool.activation_contract)) is None:
                 continue
             for rate in pool.rates_q256:
                 cell_id, why = _launch_refusal(eligibility, scope, structure=pool.structure,
                                                family=pool.family, rate=rate, m=m,
-                                               lane=pool.kernel_lane)
-                label = ShapeKey(pool.structure, pool.rank_local_shape, pool.family, rate, m).label()
+                                               lane=pool.kernel_lane,
+                                               activation_contract=pool.activation_contract)
+                label = ShapeKey(pool.structure, pool.rank_local_shape, pool.family, rate, m,
+                                 pool.activation_contract).label()
                 if why:
                     refusals.append(f"pooled {label} on {pool.kernel_lane.as_pair()}: {why}")
                 else:
@@ -937,7 +971,11 @@ def build_shape_runtime_resources(table: ShapeRuntimeTable, candidates: Mapping[
             family, rate = families.pop(), rates.pop()
             if type(candidate.memory_bytes) is not int:
                 raise ShapeRuntimeError(f"{key}: candidate bytes must be an exact integer")
-            time_key = ShapeKey(structure, operators[unit], family, rate, regime_m)
+            activations = {candidate_activation(fmt) or "" for fmt in members.values()}
+            if len(activations) != 1:
+                gap(unit, candidate.fmt, "mixed_activation_operator", "the served operator must share one activation_contract")
+                continue
+            time_key = ShapeKey(structure, operators[unit], family, rate, regime_m, activations.pop())
             owner = None if rung_allowability is None else rung_allowability.get(family)
             found = table.lookup(time_key, allowability=owner)
             if found is None:
@@ -1290,6 +1328,10 @@ def _observation_projection(observation: Mapping) -> dict:
              if isinstance(record, Mapping)}
     if pairs != {(lane.symbol, lane.decoder)}:
         raise ShapeRuntimeError("observation lane differs from its raw route records")
+    activations = {_explicit_activation(family, record.get("contract"), "observation route contract")
+                   for record in records}
+    if len(activations) != 1:
+        raise ShapeRuntimeError("observation route records must share one activation_contract")
     projection = _object(top["operator_projection"], _OBSERVATION_PROJECTION,
                          "observation.operator_projection")
     if projection["batch_size"] != 1 or projection["rows"] != m:
@@ -1317,6 +1359,7 @@ def _observation_projection(observation: Mapping) -> dict:
     return {"panel_path": panel_path, "panel": panel, "request": request,
             "expected_runtime": expected_runtime, "context": context, "m": m, "structure": structure,
             "rank_local_shape": rank_local, "family": family, "rate_q256": rate, "lane": lane,
+            "activation_contract": activations.pop(),
             "samples_ms": finite, "warmup_iterations": warmup, "summary": summary,
             "cell_id": _string(top["cell_id"], "observation.cell_id"),
             "producer": producer, "replay": replay, "invocation": invocation,
@@ -1373,6 +1416,7 @@ def consume_shape_time_observation(observations: Sequence[Path], *, table_id: st
                and projection["family"] == previous["family"]
                and projection["rate_q256"] == previous["rate_q256"]
                and projection["m"] == previous["m"]
+               and projection["activation_contract"] == previous["activation_contract"]
                for previous in projections):
             raise ShapeRuntimeError(
                 f"observation {index}: duplicate shape key {projection['rank_local_shape']} "
@@ -1390,7 +1434,8 @@ def consume_shape_time_observation(observations: Sequence[Path], *, table_id: st
             receipt_path=projection["receipt_path"],
             receipt_sha256=projection["receipt_sha256"])
         key = ShapeKey(projection["structure"], projection["rank_local_shape"],
-                       projection["family"], projection["rate_q256"], projection["m"])
+                       projection["family"], projection["rate_q256"], projection["m"],
+                                projection["activation_contract"])
         rows.append(ShapeRow(key, projection["lane"], measurement))
     document = {"schema": SCHEMA, "table_id": table_id, "status": "proposal_data",
                 "composition": "sequential_operator_sum", "claims": dict(CLAIMS),

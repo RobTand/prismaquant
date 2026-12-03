@@ -66,6 +66,9 @@ def _metadata(
     records = {
         f"{qname}|{fmt}": {
             "schema": "test.render_score.v1",
+            "qname": qname,
+            "format": fmt,
+            "render_format": fmt,
             "score": float(index + 1),
         }
         for index, (qname, fmt) in enumerate(sorted(entries))
@@ -955,3 +958,126 @@ def test_union_rebinds_witnesses_of_transferred_shards_to_its_copies(tmp_path, m
         ("model.a", "NVFP4"): 0.25,
         ("model.c", "NVFP4"): 0.5,
     }
+
+
+def test_union_preserves_two_scores_per_shared_weight_across_shards(tmp_path):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+
+    base = "TESSERA_E4M3_K1_R1024"
+    t2 = candidate_format(base, FP8_T2)
+    names = ("model.a", "model.b")
+    coverage = union.format_menu_coverage(names, [base, t2])
+    assignment = dict.fromkeys(names, base)
+    manifests = []
+    for index, name in enumerate(names, start=1):
+        records = {
+            f"{name}|{fmt}": dict(qname=name, format=fmt, render_format=base, score=score)
+            for fmt, score in ((base, index), (t2, index + 5))
+        }
+        manifests.append(_make_shard(tmp_path, shard_id=f"shard-{index}",
+            entries={(name, base): torch.full((2,), index, dtype=torch.bfloat16)},
+            assignment=assignment, coverage=coverage, render_scope="format-menu",
+            requested_formats=[base, t2],
+            extra_metadata=dict(requested_entries=2, render_scores={
+                "schema": "prismaquant.production_render_scores.v1", "entries": 2, "records": records})))
+    output = tmp_path / "bundle"
+    union.union_shard_manifests(manifests, coverage=coverage, output_bundle=output)
+    receipt, cache = union.verify_union_manifest(output / "union_manifest.json", coverage=coverage)
+    assert receipt["entries"] == 2
+    assert cache.metadata["requested_entries"] == 4
+    for index, name in enumerate(names, start=1):
+        assert cache.resolve_key(name, t2) == (name, base)
+        torch.testing.assert_close(cache.get(name, t2), torch.full((2,), index, dtype=torch.bfloat16))
+        assert cache.metadata["render_scores"]["records"][f"{name}|{t2}"]["score"] == index + 5
+    metadata = cache.metadata
+    records = metadata["render_scores"]["records"]
+    left, right = (f"{names[0]}|{fmt}" for fmt in (base, t2))
+    records[left], records[right] = records[right], records[left]
+    with pytest.raises(ValueError, match="render score .* body identity differs"):
+        union._validate_render_scores(cache, metadata, where="union")
+    records[left], records[right] = records[right], records[left]
+    for field in ("qname", "render_format"):
+        original = records[right][field]
+        records[right][field] = "wrong"
+        with pytest.raises(ValueError, match="render score .* body identity differs"):
+            union._validate_render_scores(cache, metadata, where="union")
+        records[right][field] = original
+    records["missing|" + t2] = records.pop(right)
+    with pytest.raises(ValueError, match="has no stored weight"):
+        union._validate_render_scores(cache, metadata, where="union")
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh-shared", "t2-only-resume"])
+def test_real_resident_tessera_fill_unions_base_weight_and_candidate_scores(tmp_path, monkeypatch, resume):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant import production_weight_cache as pwc
+    from prismaquant.perturbed_x_cache import calibration_data_hash
+    from prismaquant.tessera_hessian import calibration_identity
+
+    class TinyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(16, 256)
+            self.left = torch.nn.Linear(256, 16, bias=False)
+            self.right = torch.nn.Linear(256, 16, bias=False)
+
+        def forward(self, ids):
+            x = self.embed(ids)
+            return self.left(x) + self.right(x)
+
+    base = "TESSERA_E4M3_K1_R1024"
+    t2 = candidate_format(base, FP8_T2)
+    formats = [t2] if resume else [base, t2]
+    names = ("left", "right")
+    coverage = union.format_menu_coverage(names, formats)
+    torch.manual_seed(17)
+    model = TinyModel().bfloat16().eval()
+    ids = torch.arange(16).reshape(2, 8)
+    levers = {"gptq": True, "tessera_hessian_identity": calibration_identity(
+        "resident Tessera fixture", [ids], fit_tokens=ids.numel())}
+    renders = []
+    render = pwc.render_production_weight
+
+    def count_render(weight, fmt, **kwargs):
+        renders.append((kwargs["qname"], fmt))
+        return render(weight, fmt, **kwargs)
+
+    monkeypatch.setattr(pwc, "render_production_weight", count_render)
+    manifests, expected = [], {}
+    for name in names:
+        bundle = tmp_path / name
+        weights = bundle / "weights"
+        arguments = dict(qnames=names, render_qnames=[name], cache_dir=weights,
+                         levers=levers, progress=False)
+        if resume:
+            first = pwc.fill_production_weight_cache(model, ids, formats=[base], **arguments)
+            shard = weights / first.weights[name, base]
+            original_bytes = shard.read_bytes()
+        cache = pwc.fill_production_weight_cache(model, ids, formats=formats, **arguments)
+        assert cache.failed == {}
+        assert set(cache.weights) == {(name, base)}
+        assert set(cache.metadata["render_scores"]["records"]) == {f"{name}|{fmt}" for fmt in formats}
+        assert cache.metadata["requested_entries"] == len(formats)
+        assert [(r["qname"], r["format"]) for r in cache.metadata["render_gates"]["records"]] == [(name, base)]
+        shard = weights / cache.weights[name, base]
+        if resume:
+            assert shard.read_bytes() == original_bytes
+        expected[name] = torch.load(shard, weights_only=True)
+        cache.metadata["calib_hash"] = calibration_data_hash(ids)
+        cache_path = bundle / "cache.pkl"
+        cache_path.write_bytes(pickle.dumps(cache))
+        manifest = bundle / "shard_manifest.json"
+        union.create_shard_manifest(cache_path=cache_path, cache_dir=weights, manifest_path=manifest,
+            shard_id=name, coverage=coverage, source_model_identity=_source_identity(),
+            settings={"schema": "test.union_settings.v1"}, code_identity=CODE_IDENTITY)
+        manifests.append(manifest)
+
+    assert renders == [(name, base) for name in names]
+    output = tmp_path / "union"
+    union.union_shard_manifests(manifests, coverage=coverage, output_bundle=output)
+    receipt, merged = union.verify_union_manifest(output / "union_manifest.json", coverage=coverage)
+    assert receipt["entries"] == len(names)
+    assert merged.metadata["requested_entries"] == len(names) * len(formats)
+    for name in names:
+        for fmt in formats:
+            torch.testing.assert_close(merged.get(name, fmt), expected[name], rtol=0, atol=0)

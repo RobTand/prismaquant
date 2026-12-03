@@ -306,6 +306,8 @@ def _declared_projections(scheme, where):
 
 
 def _priced_projection_population(binding, build, formats):
+    from dataclasses import replace
+    from .activation_operators import candidate_activation, checkpoint_method, resolve_activation_contract
     from .layer_config import canonicalize_assignment, layer_config_metadata, strip_weight
     from .lane_eligibility import ServingContext, resolve_payload_rung
     from .tessera_serving_scope import ServingTarget
@@ -326,7 +328,6 @@ def _priced_projection_population(binding, build, formats):
     manifest = _object(parse_census_json(binding.get("manifest_json"), where="manifest_json"), "manifest")
     _require("export_partition" not in manifest, "partition sidecars are not an assembled artifact")
     quant = _object(config.get("quantization_config"), "quantization_config")
-    _require(quant.get("quant_method") == "tessera", "artifact is not Tessera")
     schemes = {}
     for key, group in _object(quant.get("config_groups"), "config_groups").items():
         _object(group, f"config_groups.{key}")
@@ -350,7 +351,7 @@ def _priced_projection_population(binding, build, formats):
             _require(module.get("experts") == scheme["experts"], f"{owner}: expert population differs")
         roles = module.get("roles")
         _require(isinstance(roles, list) and roles, f"{owner}: manifest has no projections")
-        seen, owner_units = set(), []
+        seen, owner_units, operators = set(), [], set()
         for role in roles:
             _object(role, f"{owner} projection")
             key = (role.get("expert"), role.get("group"), role.get("role"))
@@ -368,16 +369,27 @@ def _priced_projection_population(binding, build, formats):
             unit = strip_weight(source)
             _require(unit in selected and unit not in by_unit, f"{owner}: unpriced or duplicate source projection {unit}")
             context = ServingContext(**_object(contexts.get(unit), f"scope.by_unit.{unit}"))
-            _require(context == target.context(structure), f"{unit}: price context differs from artifact structure/target")
             family, _k, rate = resolve_payload_rung(selected[unit], formats)
             _require(family in formats and rate == role["q256"] and formats[family].get("grid") == role["grid"],
                      f"{unit}: price family/grid/rung differs from written projection")
+            operator = resolve_activation_contract(family, candidate_activation(selected[unit]))
+            _require(replace(context, activation_contract=None) == target.context(structure)
+                     and context.activation_contract in (None, operator),
+                     f"{unit}: price context differs from artifact structure/target or activation_contract")
+            for record in (scheme, module):
+                written = record.get("activation_contract", resolve_activation_contract(family))
+                _require(written == operator, f"{unit}: written activation_contract differs from assignment")
+            operators.add(operator)
             by_unit[unit] = {"owner": owner, "format": selected[unit], "context": context.as_dict(),
-                             "rows": role["rows"], "columns": role["cols"], "payload_family": family}
+                             "rows": role["rows"], "columns": role["cols"], "payload_family": family,
+                             "activation_contract": operator}
             owner_units.append(unit)
         _require(seen == set(expected), f"{owner}: missing declared projections")
+        _require(len(operators) == 1, f"{owner}: activation_contract differs across projections")
         owners[owner] = {"structure": structure, "family": scheme["family"], "units": sorted(owner_units)}
     _require(set(by_unit) == set(selected), "not every Tessera-selected price unit has an artifact projection")
+    _require(quant.get("quant_method") == checkpoint_method(row["activation_contract"] for row in by_unit.values()),
+             "artifact quant_method differs from assigned activation contracts")
     return target, by_unit, owners
 
 
@@ -471,7 +483,8 @@ def check_scoped_route_receipt(census, binding, *, build, model_dir=None):
         for unit, row in units.items():
             facts = lane.unit_structural_facts(unit, row["format"], is_routed_moe=row["context"]["structure"] == "routed_moe",
                 role_split=False, in_features=row["columns"], out_features=row["rows"], published_formats=formats)
-            context = lane.ServingContext(**row["context"])
+            operator = row["activation_contract"]
+            context = lane.ServingContext(**{**row["context"], "activation_contract": operator})
             # Source member dimensions are not necessarily the fused executed
             # shape. Match endpoint support: do not evaluate such predicates
             # until that projection has one shared, attested home.
@@ -479,7 +492,7 @@ def check_scoped_route_receipt(census, binding, *, build, model_dir=None):
                              if cell.family == facts.payload_family and cell.covers_rung(facts)
                              and lane.cell_matches_serving_context(cell, context)),
                      f"{unit}: executed-unit predicates are unsupported by this receipt projection")
-            resolved = lane.resolve_unit_route(facts, table, **target.as_dict())
+            resolved = lane.resolve_unit_route(facts, table, **target.as_dict(), activation_contract=operator)
             _require(all(r.route_status in {lane.ROUTE_STATUS_BACKED, lane.ROUTE_STATUS_BACKED_WITH_SERVE_FLAG}
                          and r.qualification == lane.QUALIFICATION_DEVICE_QUALIFIED for r in resolved.regimes)
                      and len(resolved.regimes) == len(table.regimes), f"{unit}: current contract does not back every required regime")
@@ -515,7 +528,7 @@ def check_scoped_route_receipt(census, binding, *, build, model_dir=None):
                          f"{phase}.{name}: missing observed launch pair")
                 for unit in facts["units"]:
                     route = routes[unit][regime]
-                    _require(record.get("contract") == route.activation_contract,
+                    _require(record.get("contract") == route.activation_contract == units[unit]["activation_contract"],
                              f"{phase}.{name}: activation contract mismatch")
                     _require(any(decoder == expected_decoder and (symbol == expected_symbol or
                                  (structure == "routed_moe" and symbol.startswith(expected_symbol + ":") and

@@ -310,7 +310,7 @@ def require_assignment_rung_allowability(assignment, *, target_profile,
         from .rung_allowability import owner_for_format
         owner = owner_for_format(rung_allowability, fmt)
         if unit_scope is None and owner is not None and owner.scoped:
-            unit_scope = {"activation_contract": owner.kernel_build["activation_contract"]}
+            unit_scope = owner.scope_for_unit(fmt, unit=name, shape=(), structure=None)
         key = (fmt, None if context is None else context.key(),
                None if unit_scope is None else _frozen_scope(unit_scope))
         if key in checked:
@@ -2360,7 +2360,8 @@ def _fused_group_licence(licence) -> "tuple[str, frozenset[str]]":
         )
     shared = frozenset(
         field for field in FUSED_MODULE_RUNG_FIELDS
-        if licence.licence_for(field) == "shared"
+        if ((field != "activation_contract" or field in licence.fields)
+            and licence.licence_for(field) == "shared")
     )
     rate = str(licence.licence_for(FUSED_MODULE_RATE_FIELD))
     if rate == "shared":

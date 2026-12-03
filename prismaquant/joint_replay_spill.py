@@ -198,9 +198,9 @@ def require_row_local_activation_qdq(modules, specs_by_qname, activation_max_abs
                 device=device, dtype=dtype)
             with torch.no_grad():
                 whole = _activation_qdq(block.reshape(2, rows // 2, width), spec,
-                                        activation_max_abs, name).reshape(rows, width)
+                                        activation_max_abs, name, fp32=True).reshape(rows, width)
                 alone = torch.cat([_activation_qdq(block[row:row + 1], spec,
-                                                   activation_max_abs, name)
+                                                   activation_max_abs, name, fp32=True)
                                    for row in range(rows)])
             if not torch.equal(whole, alone):
                 raise ReplayRegimeInadmissible(

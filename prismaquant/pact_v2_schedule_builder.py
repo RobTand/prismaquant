@@ -11,6 +11,7 @@ from itertools import chain, pairwise
 from math import ceil, floor
 from pathlib import Path
 
+from .activation_operators import candidate_activation, resolve_activation_contract
 from .commingling_receipt import (
     COMMINGLING_RECEIPT_SCHEMA, BoundaryRow, CheckpointRow, ComminglingReceipt, ComminglingScope,
     EvidenceRef, LatencyPrice, ResidentInventoryRow, SiteKey, SiteRow, _latency_rows, _resident_inventory,
@@ -177,7 +178,7 @@ class _MeasuredOptions:
         self.shards = defaultdict(lambda: defaultdict(dict))
         for key, op in self.scope.operators.items():
             for module in op.modules:
-                self.shards[module][op.rank][op.family, op.reference_rungs] = key
+                self.shards[module][op.rank][op.format_scope] = key
 
     def census(self, owners):
         return self.receipt.resident_bytes_by_rank(phase=next(iter(self.scope.phases)), selected=owners,
@@ -199,16 +200,17 @@ class _MeasuredOptions:
             check.require(parsed and ranks, f"unattested fixed Tessera frame {module}/{fmt}")
             family, rung = parsed
             families.add(family.name)
+            operator = resolve_activation_contract(family.name, candidate_activation(fmt))
             for choices in ranks.values():
-                matches = [key for (name, rungs), key in choices.items()
-                           if name == family.name and rungs == (rung,) * len(rungs)]
+                matches = [key for (name, rungs, activation), key in choices.items()
+                           if name == family.name and activation == operator and rungs == (rung,) * len(rungs)]
                 check.require(len(matches) == 1, f"unattested or ambiguous fixed Tessera frame {module}/{fmt}")
                 owners.append((matches[0], module))
             total += self.frame_bytes(module, fmt)
         return total, families, owners
 
     def rank_operator(self, op, modules, rank):
-        choices = {self.shards[m].get(rank, {}).get((op.family, op.reference_rungs)) for m in modules}
+        choices = {self.shards[m].get(rank, {}).get(op.format_scope) for m in modules}
         check.require(len(choices) == 1 and None not in choices, f"ambiguous or missing rank {rank} operator for {modules}")
         key = choices.pop()
         check.require(self.scope.operators[key].role_order == op.role_order, f"{key}: rank role order differs")
@@ -217,7 +219,7 @@ class _MeasuredOptions:
     def bindings(self, reader, key, fmt, alias):
         op = _price_entry(self.scope.operators, key, "operator")
         check.require(reader.module in op.modules and op.alias == alias, f"{key}: module or input alias differs from scope")
-        check.require(len(reader.members) == len(op.role_order) and all(fmt == f"{op.family}_R{r}" for r in op.reference_rungs),
+        check.require(len(reader.members) == len(op.role_order) and all(fmt == op.candidate(r) for r in op.reference_rungs),
                       f"{key}: format or role order width differs from scope")
         for rank in sorted(self.shards[reader.module]):
             yield OperatorUse(self.rank_operator(op, (reader.module,), rank), reader.module, reader.members)

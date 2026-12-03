@@ -185,6 +185,7 @@ def compute_mtp_cost(model, embed_tokens, lm_head, calibration_ids, hidden_state
     rungs' serialized bytes from the merged campaign table.
     """
     from . import format_registry as fr
+    from .activation_operators import candidate_activation, weight_format
     from .glm_mtp_final_hidden import sequence_progress
     from .joint_aura import activation_identity, source_execution_identity
     from prismaquant.joint_aura_rows import joint_identity_sha256, make_joint_aura_entry, validated_probe_identity
@@ -207,7 +208,7 @@ def compute_mtp_cost(model, embed_tokens, lm_head, calibration_ids, hidden_state
         raise RuntimeError("an MTP unit has no priced rung")
     verified = production_cache.metadata["verified_cells"]
     missing = sorted((name, fmt) for name, formats in rungs.items() for fmt in formats
-                     if (name, fmt) not in verified)
+                     if (name, weight_format(fmt)) not in verified)
     if missing:
         raise RuntimeError(f"MTP renders were not qualified: {missing[:4]}")
     for name, formats in rungs.items():
@@ -236,11 +237,11 @@ def compute_mtp_cost(model, embed_tokens, lm_head, calibration_ids, hidden_state
     for name, module in modules.items():
         sources[name] = _cb_cache_tensor_identity(module.weight.detach())
         for fmt in rungs[name]:
-            cell = verified[(name, fmt)]
+            cell = verified[(name, weight_format(fmt))]
             if sources[name] != cell["source_weight"]:
                 raise RuntimeError(f"MTP source weight differs from the prepared one for {name}")
             activations[(name, fmt)] = activation_identity(specs[name][fmt], maxima, name)
-            if activations[(name, fmt)] != cell["activation"]:
+            if candidate_activation(fmt) is None and activations[(name, fmt)] != cell["activation"]:
                 raise RuntimeError(f"MTP activation contract differs from the prepared one for "
                                    f"{name}@{fmt}")
 
@@ -250,7 +251,7 @@ def compute_mtp_cost(model, embed_tokens, lm_head, calibration_ids, hidden_state
         if (name, fmt) in operators:
             return
         rendered_identity = _cb_cache_tensor_identity(rendered)
-        if rendered_identity != verified[(name, fmt)]["rendered_weight"]:
+        if rendered_identity != verified[(name, weight_format(fmt))]["rendered_weight"]:
             raise RuntimeError(f"MTP render differs from the prepared one for {name}@{fmt}")
         activation = activations[(name, fmt)]
         operators[(name, fmt)] = {
@@ -348,7 +349,7 @@ def compute_mtp_cost(model, embed_tokens, lm_head, calibration_ids, hidden_state
 
 def run_mtp_scope(runner, *, config, data, production_cache, calibration_ids, calibration,
                   source_model, projection_backend, operator_windows, device_bytes,
-                  read_ahead_bytes=256 << 20, progress=None) -> dict:
+                  read_ahead_bytes=256 << 20, progress=None, measurement_formats=None) -> dict:
     """``tessera_joint_aura run`` over the ``mtp`` source scope.
 
     ``runner`` is the scoped source runner, whose model is the MTP layer
@@ -412,8 +413,11 @@ def run_mtp_scope(runner, *, config, data, production_cache, calibration_ids, ca
                                         requires_grad=False)
     del embed_weight, head_weight
 
-    wire = {name: {fmt: row["wire_bytes"] for fmt, row in rows.items() if "wire_bytes" in row}
-            for name, rows in data.payload["costs"].items()}
+    from .activation_operators import weight_format
+
+    formats = data.formats_by_qname if measurement_formats is None else measurement_formats
+    wire = {name: {fmt: data.payload["costs"][name][weight_format(fmt)]["wire_bytes"]
+                   for fmt in priced_formats(choices)} for name, choices in formats.items()}
     guard = operator_window_guard(device, device_bytes=device_bytes)
     read, stream = hidden.final_hidden_stream(final, int(calibration_ids.shape[0]),
                                            read_ahead_bytes=int(read_ahead_bytes))
@@ -421,7 +425,7 @@ def run_mtp_scope(runner, *, config, data, production_cache, calibration_ids, ca
         payload = compute_mtp_cost(
             model, embed, lm_head, calibration_ids,
             ResidentHiddenStates(read, int(calibration_ids.shape[0])),
-            production_cache=production_cache, formats_by_qname=data.formats_by_qname,
+            production_cache=production_cache, formats_by_qname=formats,
             wire_bytes=wire, census=data.census, profile=runner.profile,
             n_probes=config["execution"]["n_probes"], seed_base=config["execution"]["seed_base"],
             source_model=source_model, projection_backend=projection_backend,

@@ -215,8 +215,14 @@ def canonicalize_format(entry: dict | str | int) -> str:
             # and for legality by ``get_format`` (which parses the rung and
             # refuses an illegal one); this module stays a mapper.
             name = str(entry.get("tessera_format", ""))
-            if not _TESSERA_FORMAT_NAME.fullmatch(name):
+            if not _TESSERA_FORMAT_NAME.fullmatch(name.partition("@")[0]):
                 raise ValueError(f"unsupported tessera scheme: {entry!r}")
+            if "activation_contract" in entry and not isinstance(entry["activation_contract"], str):
+                raise ValueError(f"invalid activation_contract for {name}")
+            if "@" in name or "activation_contract" in entry:
+                from .activation_operators import candidate_format
+
+                return candidate_format(name, entry.get("activation_contract"))
             return name
         if dt == "nv_fp" and bits == 4:
             return "NVFP4"
@@ -276,10 +282,12 @@ def canonicalize_format(entry: dict | str | int) -> str:
         raise ValueError(f"unsupported scheme: {entry!r}")
     if isinstance(entry, str):
         value = entry.lower()
-        if _TESSERA_FORMAT_NAME.fullmatch(value.upper()):
-            # Saved campaign strings and dictionary recipes name the same
-            # rung. Legality and target admission remain downstream gates.
-            return value.upper()
+        base, separator, operator = entry.partition("@")
+        if _TESSERA_FORMAT_NAME.fullmatch(base.upper()):
+            if separator:
+                return canonicalize_format({"data_type": "tessera", "tessera_format": base.upper(),
+                                            "activation_contract": operator})
+            return base.upper()
         if value.upper() in _GGUF_FORMAT_NAMES:
             return value.upper()
         refuse_retired_codebook_format(value)

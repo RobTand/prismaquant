@@ -20,6 +20,7 @@ from .pact_exact_v2 import (
     PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, solve_pact_v2,
 )
 from .pact_quality_resolver import QualityGap, QualityResolver, QualityScopeKey
+from .activation_operators import candidate_activation, resolve_activation_contract
 from .tessera_formats import parse_tessera_format_name
 
 SCHEMA = "prismaquant.pact_frontier.v2"
@@ -287,7 +288,7 @@ class _Inventory:
         owner_families = set()
         for key, m in owners:
             op = receipt.scope.operators[key]
-            by_module[m].add((op.family, op.reference_rungs))
+            by_module[m].add(op.format_scope)
             if op.family != "stock":
                 owner_families.add(op.family)
         for m, specs in by_module.items():
@@ -337,6 +338,8 @@ def _bind_option(receipt, labels, option, models, model_ticks, rank_owners, inve
             parsed = parse_tessera_format_name(fmt)
             coverage.require((parsed[0].name if parsed else "stock") == op.family, f"{member}/{fmt}: operator family mismatch")
             if parsed:
+                coverage.require(resolve_activation_contract(op.family, candidate_activation(fmt)) == op.activation_contract,
+                                 f"{member}/{fmt}: operator activation_contract mismatch")
                 rungs.append(parsed[1])
         other_rungs = bool(rungs) and tuple(rungs) != op.reference_rungs
         coverage.require(not other_rungs or receipt.inventory_basis == "decoded_copy_only",
@@ -385,7 +388,7 @@ def _check_site_bindings(receipt, labels, option, groups):
             uses = groups[group]
             if tuple(b.operator for b, _ in uses) != readers:
                 actual = [(role, option.assignment[m]) for b, op in uses for role, m in zip(op.role_order, b.members)]
-                reference = [(role, f"{op.family}_R{q}") for op in ops for role, q in zip(op.role_order, op.reference_rungs)]
+                reference = [(role, op.candidate(q)) for op in ops for role, q in zip(op.role_order, op.reference_rungs)]
                 coverage.require(len(uses) == 1 and actual == reference, f"{p}/{site}: fused reader tuple mismatch")
             seen[group] = site
         coverage.require(required <= seen.keys(), f"{p}: missing shared-input site binding")

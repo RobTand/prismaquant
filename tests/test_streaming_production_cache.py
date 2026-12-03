@@ -44,11 +44,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(),
-    reason="streaming production render is GPU-or-bust",
-)
-
 # Scratch root for the subprocess render (never /tmp — it is cleared on OOM).
 _SCRATCH_ROOT = "/home/rob/dq-runs"
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
@@ -406,6 +401,7 @@ def _equivalence_body(workdir: Path) -> None:
     print("STREAMING_EQUIVALENCE_OK", flush=True)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="resident parity uses CUDA")
 def test_streaming_render_matches_resident():
     """Drive the render-equivalence body in a fresh interpreter so the cuBLAS
     workspace is pinned from process start (deterministic GPTQ => bit-exact),
@@ -511,3 +507,66 @@ def test_streaming_render_refuses_a_colliding_dense_pair_before_any_write(
     # The refusal precedes the first layer render: the cache directory was
     # never created.
     assert not out_dir.exists()
+
+
+def test_cli_preserves_case_sensitive_activation_suffix(tmp_path, monkeypatch):
+    from prismaquant import build_production_cache as cli
+    from prismaquant.activation_operators import FP8_T2
+
+    base = "TESSERA_E4M3_K1_R1024"
+    t2 = f"{base}@{FP8_T2}"
+    model = tmp_path / "model"
+    model.mkdir()
+    monkeypatch.setattr(cli, "resolve_source_checkpoint_path", lambda path: model)
+    seen = []
+
+    def dispatch(args, formats, levers, dtype):
+        seen.extend(formats)
+        return 0
+
+    monkeypatch.setattr(cli, "_run_streaming", dispatch)
+    assert cli.main(["--model", str(model), "--output", str(tmp_path / "cache.pkl"),
+                     "--streaming", "--formats", f"{base.lower()},{base.lower()}@{FP8_T2}"]) == 0
+    assert seen == [base, t2]
+
+
+def test_streamed_fill_keeps_one_weight_shard_and_two_scores(tmp_path, monkeypatch):
+    from prismaquant import streaming_production_cache as stream
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant.tessera_render import encode_tessera_unit
+
+    base = "TESSERA_E4M3_K1_R1024"
+    t2 = candidate_format(base, FP8_T2)
+    model = nn.Module()
+    model.proj = nn.Linear(256, 16, dtype=torch.bfloat16, bias=False)
+    source = torch.linspace(-1, 1, 16 * 256).reshape(16, 256).bfloat16()
+    model.proj.weight.data.copy_(source)
+    expected, _wire = encode_tessera_unit(source, base, hessian_required=False)
+    seen = []
+    render_weight = stream.render_production_weight
+
+    def render(weight, fmt, **kwargs):
+        seen.append((kwargs["qname"], fmt))
+        return render_weight(weight, fmt, **kwargs)
+
+    class Activations:
+        def __contains__(self, name):
+            return name == "proj"
+
+        def load_with_row_indices(self, name):
+            assert name == "proj"
+            return torch.arange(256).reshape(1, 256), None
+
+    monkeypatch.setattr(stream, "render_production_weight", render)
+    cache = stream.run_streaming_render(model, layers_prefix="model.layers.", num_layers=1,
+        render_assignment=None, act_index=Activations(), formats=[base, t2],
+        levers={"gptq": False, "tessera_weights_only": True},
+        cache_dir_path=tmp_path / "weights", profile=None, skip_tokens=[], device=torch.device("cpu"),
+        render_scope="format-menu", calibration_hash="a" * 64, progress=False)
+    assert seen == [("proj", base)]
+    assert set(cache.weights) == {("proj", base)}
+    assert len(list((tmp_path / "weights").glob("*.pt"))) == 1
+    assert cache.coverage_report(["proj"], [base, t2])["hits"] == [("proj", base), ("proj", t2)]
+    for fmt in (base, t2):
+        torch.testing.assert_close(cache.get("proj", fmt), expected, rtol=0, atol=0)
+        assert cache.metadata["render_scores"]["records"][f"proj|{fmt}"]["format"] == fmt
