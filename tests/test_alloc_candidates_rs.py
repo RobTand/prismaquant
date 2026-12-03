@@ -92,9 +92,9 @@ def test_malformed_replies_fail_closed(tmp_path, monkeypatch, reply, code, match
 
 def test_refusal_must_match_the_reduced_menus(tmp_path, monkeypatch):
     monkeypatch.setattr(ac, "_GROUP_FOLD_MAX_PAIRS", 1)
-    _stub(tmp_path, monkeypatch, _reply(refused=[2, 2]))  # member 1 reduces to one row
+    _stub(tmp_path, monkeypatch, _reply(refused=[2, 2]))  # member 1's two rows reduce to one
     with pytest.raises(ValueError, match="refusal"):
-        _fold()
+        _fold([MENUS[0], [(3, 1.0, "c"), (4, 2.0, "d")]])
 
 
 def test_configuration_fails_closed_before_the_input(tmp_path, monkeypatch):
