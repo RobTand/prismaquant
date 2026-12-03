@@ -1816,7 +1816,8 @@ def test_two_term_fill_and_resume_share_the_base_shard(tmp_path, monkeypatch):
         cache = pwc.fill_production_weight_cache(model, ids, **(args | {"formats": formats}))
         assert cache.resolve_key("l1", t2) == ("l1", base)
         assert list(cache.weights) == [("l1", base)]
-        for fmt in (base, t2):
+        assert set(cache.metadata["render_scores"]["records"]) == {f"l1|{fmt}" for fmt in formats}
+        for fmt in formats:
             torch.testing.assert_close(cache.get("l1", fmt), expected, rtol=0, atol=0)
             score = cache.metadata["render_scores"]["records"][f"l1|{fmt}"]
             assert score["format"] == fmt and score["render_format"] == base

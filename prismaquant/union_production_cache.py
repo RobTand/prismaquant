@@ -506,11 +506,15 @@ def _validate_render_scores(
             f"{where} render_scores entry count differs from its records"
         )
     covered = set()
-    for key in records:
-        name, sep, fmt = key.rpartition("|")
+    for key, record in records.items():
+        name, sep, fmt = key.rpartition("|") if isinstance(key, str) else ("", "", "")
         resolved = cache.resolve_key(name, fmt) if sep else None
         if resolved is None:
             raise ValueError(f"{where}: render score {key!r} has no stored weight")
+        if (not isinstance(record, Mapping)
+                or (record.get("qname"), record.get("format"), record.get("render_format"))
+                != (name, fmt, _render_base_format(resolved[1]))):
+            raise ValueError(f"{where}: render score {key!r} body identity differs from its candidate or weight key")
         covered.add(resolved)
     if covered != cache.weights.keys():
         raise ValueError(f"{where}: render-score coverage differs from stored weights")

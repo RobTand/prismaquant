@@ -425,7 +425,8 @@ def test_quality_resolver_keeps_attested_two_term_anchors_and_interpolates(monke
     from hashlib import sha256
 
     from prismaquant.activation_operators import FP8_T2, candidate_format
-    from prismaquant.joint_served_activation import row_term_bindings
+    from prismaquant.joint_aura import activation_identity
+    from prismaquant.joint_served_activation import ROW_TERM_BINDINGS_KEY, row_term_bindings
     from test_tessera_runtime_contract_v72 import BUILDS, FIXTURE, IMAGE, PLATFORM
 
     inputs = tables([Q], rates=(768, 1024, 1280), family=T8)
@@ -434,14 +435,20 @@ def test_quality_resolver_keeps_attested_two_term_anchors_and_interpolates(monke
     t2 = candidate_format(_pr1b_fmt(1024, T8), FP8_T2)
     interior = candidate_format(_pr1b_fmt(896, T8), FP8_T2)
 
-    def add_anchors(binding=None):
+    def add_anchors(binding=None, *, relabel=False):
         for base, row in original.items():
             name = candidate_format(base, FP8_T2)
             operator = deepcopy(row["joint_operator_identity"])
             operator["format"] = name
             operator["activation"].update(activation_contract=FP8_T2, input_global_scale=None)
             if binding is not None:
-                operator["activation"]["row_terms_v1"] = binding
+                if relabel:
+                    assert operator["activation"]["activation_max_abs"] == 2.0
+                    operator["activation"]["row_terms_v1"] = binding
+                else:
+                    operator["activation"] = activation_identity(
+                        fr.get_format(name), {ROW_TERM_BINDINGS_KEY: {FP8_T2: binding}}, Q)
+                    assert operator["activation"]["activation_max_abs"] is None
             costs[Q][name] = make_joint_aura_entry(
                 operator_identity=operator, probe_identity=row["probe_identity"],
                 signed_components=row["signed_components_per_probe"])
@@ -454,6 +461,9 @@ def test_quality_resolver_keeps_attested_two_term_anchors_and_interpolates(monke
     monkeypatch.setattr(trc, "packaged_activation_quantizers", lambda: (sha256(raw).hexdigest(), table))
     scopes = {FP8_T2: dict(platform=PLATFORM, executing_image=IMAGE, kernel_build=BUILDS[FP8_T2])}
     binding = row_term_bindings({Q: [t2]}, scopes)[FP8_T2]
+    add_anchors(binding, relabel=True)
+    with pytest.raises(ValueError, match="T2 activation identity differs"):
+        prepare(inputs, [t2])
     add_anchors(binding)
     resolver = prepare(inputs, [t2, interior])
     assert resolver.resolve(Q, t2).row["predicted_dloss"] == 9 / 4
@@ -462,6 +472,15 @@ def test_quality_resolver_keeps_attested_two_term_anchors_and_interpolates(monke
     assert getattr(prediction, "source", None) == "second_moment", prediction
     assert prediction.row["predicted_dloss"] == pytest.approx((1 + sqrt(8)) ** 2 / 4)
     assert not is_measured_witness(prediction)
+
+    row = costs[Q][t2]
+    operator = deepcopy(row["joint_operator_identity"])
+    operator["activation"]["activation_max_abs"] = 2.0
+    costs[Q][t2] = make_joint_aura_entry(
+        operator_identity=operator, probe_identity=row["probe_identity"],
+        signed_components=row["signed_components_per_probe"])
+    with pytest.raises(ValueError, match="T2 activation identity differs"):
+        prepare(inputs, [t2])
 
 
 def test_menu_allowability_refuses_t1_timing_for_t2():

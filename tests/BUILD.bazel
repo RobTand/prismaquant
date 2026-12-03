@@ -13293,6 +13293,7 @@ pq_py_library(
         "//:prismaquant/activation_operators",
         "//:prismaquant/cost_stage_checkpoint",
         "//:prismaquant/file_identity",
+        "//:prismaquant/tessera_hessian",
         "//:prismaquant/union_production_cache",
         "@pq_pip//pytest",
         "@pq_pip//torch",
@@ -44087,6 +44088,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/activation_operators",
         "//:prismaquant/render_cache_paths",
         "//:prismaquant/union_production_cache",
         ":test_packed_expert_cross_domain_gate_lib",

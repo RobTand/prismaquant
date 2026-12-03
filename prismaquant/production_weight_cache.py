@@ -6111,9 +6111,12 @@ def fill_production_weight_cache(
         cache_dir_path / "render_scores.json"
         if cache_dir_path is not None else None
     )
-    render_score_records: dict[str, dict[str, object]] = (
-        _load_render_score_sidecar(render_score_sidecar_path)
-    )
+    requested_score_keys = {_render_score_record_key(qname, fmt)
+                            for qname, formats in render_formats_by_qname.items() for fmt in formats}
+    render_score_records = {
+        key: record for key, record in _load_render_score_sidecar(render_score_sidecar_path).items()
+        if key in requested_score_keys
+    }
     # Every retained cost enters the fill here -- the disk-resume branch below
     # keeps them by key, and a fully-rendered directory never reaches that
     # branch at all -- so this is the one place to ask whether they were
@@ -6540,10 +6543,12 @@ def fill_production_weight_cache(
                     if progress:
                         print(f"[prod-cache] FAILED {qname} @ {fmt}: {exc}", flush=True)
             if not resumed and scored:
-                if gate_trace:
-                    render_gate_records.append({
-                        "qname": qname, "format": render_fmt, "render_format": render_fmt, "trace": gate_trace,
-                    })
+                render_gate_records.append({
+                    "qname": qname, "format": render_fmt, "render_format": render_fmt,
+                    "trace": gate_trace,
+                    **({"progressive_gate": "not-run", "mechanism": "render_production_weight"}
+                       if not gate_trace else {}),
+                })
                 shard = _store_rendered_weight_entry(
                     weights=weights, cache_dir_path=cache_dir_path, qname=qname,
                     fmt=render_fmt, tensor=w_dq, weight_dtype=weight.dtype)
@@ -7145,7 +7150,6 @@ def _packed_expert_render_score_record(
 def _packed_expert_render_gate_record(
     *,
     qname: str,
-    fmt: str,
     render_format: str,
     render_mode: str,
     batched: bool,
@@ -7190,7 +7194,7 @@ def _packed_expert_render_gate_record(
         )
     record: dict[str, object] = {
         "qname": str(qname),
-        "format": _render_score_format(fmt),
+        "format": _render_base_format(render_format),
         "render_format": str(render_format).upper(),
         "schema": PACKED_EXPERT_RENDER_GATE_SCHEMA,
         "trace": [],
@@ -7239,21 +7243,10 @@ def _finalize_packed_expert_cache_metadata(
     coverage: Mapping[str, Mapping[str, object]],
     cache_dir_path: Path | None,
 ) -> None:
-    """Restore the cache's render-identity invariants after a packed append.
+    """Publish candidate scores and one gate record per stored weight.
 
-    ``union_production_cache`` treats three counters as invariants of a
-    materialized cache: ``requested_entries == len(cache)``, one
-    ``render_scores`` record per cache key, and one ``render_gates`` record
-    per non-MTP cache key.  A packed-expert append that only pushes keys
-    into ``cache.weights`` leaves all three stale and the exact union
-    refuses at its first subcommand.
-
-    The packed append is replaced as ONE exact scope (the MTP doctrine at
-    ``mtp_production_cache``): records for packed-expert tensor names that
-    are no longer cache keys are dropped, records for the keys present are
-    upserted, and every counter is RECOMPUTED from the cache rather than
-    incremented — the M4 lazy gap-fill calls this path repeatedly with
-    overlapping assignments, and an increment drifts on every rerun.
+    Drop packed scores whose base weights are gone. Replacing an existing
+    candidate score during a retry leaves the request count unchanged.
     """
     if cache.metadata is None:
         cache.metadata = {}
@@ -7263,7 +7256,7 @@ def _finalize_packed_expert_cache_metadata(
     def _is_orphan_packed_key(qname: str, fmt: str) -> bool:
         return (
             qname in packed_scope_names
-            and (qname, fmt) not in live_keys
+            and (qname, canonical_cache_candidate(_render_base_format(fmt))) not in live_keys
         )
 
     score_meta = _packed_expert_metadata_scope(metadata, "render_scores")
@@ -7312,7 +7305,9 @@ def _finalize_packed_expert_cache_metadata(
             pair = (str(value.get("qname", "")), str(value.get("format", "")))
             if _is_orphan_packed_key(*pair):
                 continue
-            merged_gates[pair] = dict(value)
+            if pair[0] in packed_scope_names:
+                pair = (pair[0], _render_base_format(pair[1]))
+            merged_gates[pair] = {**value, "format": pair[1]}
         for pair, value in gate_records.items():
             merged_gates[pair] = dict(value)
         ordered_gates = [
@@ -7334,7 +7329,8 @@ def _finalize_packed_expert_cache_metadata(
             sorted(merged_coverage.items())
         )
 
-    metadata["requested_entries"] = int(len(cache.weights))
+    pending = max(0, metadata.get("requested_entries", 0) - len(existing_scores))
+    metadata["requested_entries"] = len(merged_scores) + pending
     if cache_dir_path is not None:
         _write_render_score_sidecar(
             cache_dir_path / "render_scores.json", merged_scores,
@@ -7914,7 +7910,7 @@ def fill_packed_expert_cache_entries(
         )
         need_scale = cache.activation_max_abs.get(full) is None
         score_key = _render_score_record_key(full, fmt)
-        gate_key = (full, _render_score_format(fmt))
+        gate_key = (full, _render_base_format(render_fmt))
         need_score = not _has_render_score(full, fmt)
         # Fully done (shard + calibrated scale + render score): register the
         # path and re-stamp this entry's gate record, which the union counts
@@ -7924,7 +7920,6 @@ def fill_packed_expert_cache_entries(
                 weights[key] = fname
             packed_gate_records[gate_key] = _packed_expert_render_gate_record(
                 qname=full,
-                fmt=fmt,
                 render_format=render_fmt,
                 render_mode=render_mode,
                 batched=False,
@@ -8038,7 +8033,6 @@ def fill_packed_expert_cache_entries(
                 del resumed_render
             packed_gate_records[gate_key] = _packed_expert_render_gate_record(
                 qname=full,
-                fmt=fmt,
                 render_format=render_fmt,
                 render_mode=render_mode,
                 batched=False,
@@ -8269,7 +8263,6 @@ def fill_packed_expert_cache_entries(
         )
         packed_gate_records[gate_key] = _packed_expert_render_gate_record(
             qname=full,
-            fmt=fmt,
             render_format=render_fmt,
             render_mode=render_mode,
             batched=bool(use_batched),

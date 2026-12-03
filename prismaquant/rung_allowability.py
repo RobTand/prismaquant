@@ -423,6 +423,13 @@ def _scope_key(scope: Mapping | None) -> tuple | None:
     return key
 
 
+# The early FP8 tables and the native TCQ4 table published kernel labels.
+_LEGACY_ACTIVATION_LABELS = {
+    ("TESSERA_E4M3_K1", "W8A8"),
+    ("TESSERA_E2M1_K2", "e2m1_group16_ue4m3_static; BF16 inputs, fixed static global448*6/3, native quantizer"),
+}
+
+
 @dataclass(frozen=True)
 class RungAllowability:
     format: str
@@ -439,15 +446,17 @@ class RungAllowability:
     index_source_path: str = ""
 
     @property
-    def measured_activation(self):
-        """Canonical choice covered by this table's kernel build."""
-        from .activation_operators import ACTIVATION_OPERATORS, resolve_activation_contract
+    def measured_activation(self) -> str | None:
+        """Canonical choice covered by the kernel build, if recognized."""
+        from .activation_operators import FAMILY_ACTIVATIONS
 
+        compatible = FAMILY_ACTIVATIONS.get(self.format, ())
         measured = self.kernel_build["activation_contract"]
-        # Earlier tables used kernel labels such as W8A8 for the original choice.
-        if measured in ACTIVATION_OPERATORS or measured == "bf16_unquantized":
+        if measured in compatible:
             return measured
-        return resolve_activation_contract(self.format)
+        if (self.format, measured) in _LEGACY_ACTIVATION_LABELS:
+            return compatible[0]
+        return None
 
     def scope_for_unit(self, format_name: str, *, unit: str, shape,
                        structure: str | None, m: int | None = None,
@@ -502,6 +511,9 @@ class RungAllowability:
         return self.refusal(rung, scope=scope) == ""
 
     def _decide(self, rung: int, scope_key: tuple | None) -> str:
+        activation = self.measured_activation
+        if activation is None:
+            return "unmeasured_activation_scope"
         call = {}
         if isinstance(self._rule, range):
             if (scope_key is None or None in scope_key[:4]
@@ -513,7 +525,7 @@ class RungAllowability:
                 return "unmeasured_recipe_scope"
         if scope_key is not None:
             measured = self.kernel_build["activation_contract"]
-            if scope_key[5] not in (None, measured, self.measured_activation):
+            if scope_key[5] not in (None, measured, activation):
                 return "unmeasured_activation_scope"
             if self._table.get("schema") != V3_SCHEMA:
                 return "scoped_policy_requires_v3_table"

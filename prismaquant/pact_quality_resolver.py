@@ -73,9 +73,16 @@ class QualityScopeKey:
         if activation_contract is not None and activation_contract != contract:
             raise ValueError("activation_contract_mismatch")
         if selected is not None:
-            from .joint_served_activation import require_row_term_binding
+            from .format_registry import get_format
+            from .joint_aura import activation_identity
+            from .joint_served_activation import ROW_TERM_BINDINGS_KEY, require_row_term_binding
 
-            require_row_term_binding(operator["format"], operator["activation"].get("row_terms_v1"))
+            binding = operator["activation"].get("row_terms_v1")
+            require_row_term_binding(operator["format"], binding)
+            expected = activation_identity(get_format(operator["format"]),
+                {ROW_TERM_BINDINGS_KEY: {selected: binding}}, operator["qname"])
+            if _quality_digest(operator["activation"]) != _quality_digest(expected):
+                raise ValueError("T2 activation identity differs from the selected operator")
         ids = tuple(row["probe_ids"])
         if any(type(v) is not int for v in ids):
             raise ValueError("probe_coordinates_mismatch")

@@ -35318,7 +35318,8 @@ For each selected T2 operator, `row_term_scopes` gives the platform, executing i
 Use an explicit null executing image for a published bare-metal scope.
 Joint AURA verifies the pinned row-term vectors and records the scope and contract digest in each price and restart identity.
 Allocation verifies the same scope against the plan before it accepts a price.
-PACT also uses the activation operator to match quality anchors, physical receipts, and shape timings.
+PACT matches quality anchors, physical receipts, and shape timings by activation operator.
+A T2 quality anchor must carry the full activation identity from Joint AURA, including its verified row-term binding.
 Timing rows and pools with an omitted operator apply to legacy T1.
 The same weight recipe and rate share one render, one wire digest, and one weight cache entry.
 
@@ -35326,7 +35327,9 @@ For T2, Joint AURA computes `dx = QDQ_ID(x) - x` in FP32 before it computes the 
 Assignment KL reads the active format on each forward, including a frozen-format override.
 For T2 it keeps the module's linear operation in FP32 and rounds the output after accumulation.
 The streaming and resident cache fills store one base weight shard and retain a score for each candidate.
-Cache union checks the candidate scores against the stored base weights.
+A resident retry publishes scores for its requested menu. A packed retry retains all candidate scores for each stored weight.
+Cache union checks each score's candidate name and render format against the stored base weight.
+Rung allowability accepts canonical operators and two legacy labels. The E4M3 table uses `W8A8`. The native E2M1 TCQ4 table uses `e2m1_group16_ue4m3_static; BF16 inputs, fixed static global448*6/3, native quantizer`.
 Each term uses its own row scale across the full logical input width.
 Dynamic NVFP4 also uses UE4M3 scales for each group of 16 values.
 Unfloored FP8 uses its input directly for E4M3FN encoding when the FP32 row scale rounds to zero.

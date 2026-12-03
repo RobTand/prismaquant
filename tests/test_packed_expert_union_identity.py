@@ -130,6 +130,7 @@ def _dense_cache(cache_dir: Path) -> ProductionWeightCache:
                 f"{DENSE_QNAME}|{DENSE_FMT}": {
                     "qname": DENSE_QNAME,
                     "format": DENSE_FMT,
+                    "render_format": DENSE_FMT,
                     "metric": "output_mse",
                     "score": 1.0,
                 },
@@ -419,3 +420,42 @@ def test_packed_fill_refuses_a_colliding_expert_pair_before_any_write(
     assert "mlp_experts_gate_up_proj__NVFP4.pt" in message
     # No sidecar and no shard landed in the append directory.
     assert not any(cache_dir.iterdir())
+
+
+def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from test_packed_expert_cross_domain_gate import TinyPackedExperts
+
+    weights = tmp_path / "weights"
+    cache = _packed_only_cache(weights)
+    torch.manual_seed(11)
+    model = TinyLM().eval()
+    model.mlp.experts = TinyPackedExperts(intermediate_size=256)
+    rows = torch.arange(32).reshape(2, 16)
+    name = "mlp.experts.down_proj"
+    base = "TESSERA_E4M3_K1_R1024"
+    t2 = candidate_format(base, FP8_T2)
+
+    def fill(fmt):
+        return fill_packed_expert_cache_entries(
+            cache, model, rows, render_assignment={name: fmt},
+            levers={"gptq": False, "tessera_weights_only": True}, profile=None,
+            eval_rows_per_expert=8, cache_dir=weights, progress=False)
+
+    assert name in fill(base)
+    path = weights / cache.weights[name, base]
+    before = path.read_bytes()
+    assert not fill(t2)
+    t2_score = dict(cache.metadata["render_scores"]["records"][f"{name}|{t2}"])
+    # Older packed metadata used the candidate name for the weight gate.
+    cache.metadata["render_gates"]["records"][0]["format"] = t2
+    cache.metadata["requested_entries"] = len(cache.weights)
+    assert not fill(t2)
+    assert path.read_bytes() == before
+    assert set(cache.weights) == {(name, base)}
+    assert cache.metadata["requested_entries"] == 2
+    scores = cache.metadata["render_scores"]["records"]
+    assert set(scores) == {f"{name}|{fmt}" for fmt in (base, t2)}
+    assert scores[f"{name}|{t2}"] == t2_score
+    assert t2_score["render_format"] == base
+    assert [(r["qname"], r["format"]) for r in cache.metadata["render_gates"]["records"]] == [(name, base)]

@@ -886,6 +886,8 @@ def test_surface_cannot_price_window_bytes_with_native_tcq_evidence(native_tcq):
 
 
 def test_unit_allowability_owns_candidate_activation_scope(monkeypatch):
+    from dataclasses import replace
+
     from prismaquant.activation_operators import FP8_T2, candidate_format
     from prismaquant.shape_runtime_prices import ShapeKey, _canonical_operator_times
     from prismaquant.tessera_menu import _admission_runtime, _route_admission
@@ -896,10 +898,15 @@ def test_unit_allowability_owns_candidate_activation_scope(monkeypatch):
     t2_table["geometry_classes"] = t1_owner._producer.measured_geometry_classes(t2_table)
     t2_owner = RungAllowability(FAMILY, t2_table["kernel_build"], t1_owner.table_version,
         t1_owner.source_path, t2_table, t1_owner._producer, t1_owner._rule, t1_owner._rungs)
+    unknown = _mutated(t1_owner, lambda t: t["kernel_build"].update(activation_contract="W4A4"))
+    unknown = replace(unknown, kernel_build=unknown._table["kernel_build"])
+    assert unknown.measured_activation is None
+    assert not unknown.allows(1024)
     base = f"{FAMILY}_R1024"
     t2 = candidate_format(base, FP8_T2)
     runtime = _admission_runtime()
     for owner, fmt, operator, admitted in (
+        (unknown, base, "fp8_per_token_dynamic", False),
         (t1_owner, base, "fp8_per_token_dynamic", True),
         (t1_owner, t2, FP8_T2, False),
         (t2_owner, base, "fp8_per_token_dynamic", False),

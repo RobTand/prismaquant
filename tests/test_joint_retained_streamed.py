@@ -286,7 +286,8 @@ def test_diagnostic_roster_can_use_a_subset_of_the_prepared_render_seal(tmp_path
 
 
 
-def test_t2_checkpoint_refuses_resume_under_another_attested_kernel(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kernel_only", [False, True], ids=["contract-and-kernel", "kernel-only"])
+def test_t2_checkpoint_refuses_resume_under_another_attested_kernel(tmp_path, monkeypatch, kernel_only):
     import json
 
     from prismaquant import tessera_runtime_contract as runtime
@@ -299,7 +300,8 @@ def test_t2_checkpoint_refuses_resume_under_another_attested_kernel(tmp_path, mo
 
     def attestations():
         raw = current[0]
-        return hashlib.sha256(raw).hexdigest(), runtime._parse_activation_quantizers(json.loads(raw), str(FIXTURE))
+        digest = hashlib.sha256(original if kernel_only else raw).hexdigest()
+        return digest, runtime._parse_activation_quantizers(json.loads(raw), str(FIXTURE))
 
     monkeypatch.setattr(runtime, "packaged_activation_quantizers", attestations)
     scope = dict(platform=PLATFORM, executing_image=IMAGE, kernel_build=BUILDS[FP8_T2])
@@ -318,5 +320,8 @@ def test_t2_checkpoint_refuses_resume_under_another_attested_kernel(tmp_path, mo
                 vector["kernel_build"] = replacement
     current[0] = json.dumps(payload).encode()
     scope["kernel_build"] = replacement
-    with pytest.raises(RuntimeError, match=r"checkpoint identity mismatch.*row_terms_v1"):
+    # Hold the digest fixed in the synthetic kernel-only case so that only
+    # the kernel's coordinate can explain the journal refusal.
+    field = "kernel_build" if kernel_only else "contract_sha256"
+    with pytest.raises(RuntimeError, match=rf"checkpoint identity mismatch.*row_terms_v1\.{field}"):
         _case(tmp_path, monkeypatch, True, resume=True, **args)

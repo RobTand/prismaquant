@@ -401,6 +401,9 @@ def canonical_rung_times(allowability, rung: int, *, kernel_kind: str,
 
 def _canonical_operator_times(allowability, key: ShapeKey, *, require_admission=True) -> tuple[dict, ...]:
     """Resolve each actual kernel shape of one served operator."""
+    activation = allowability.measured_activation
+    if activation is None:
+        return ()
     if key.structure == STRUCTURE_DENSE:
         match = _DENSE_SHAPE.fullmatch(key.rank_local_shape)
         shapes = ((int(match[1]), int(match[2])),)
@@ -412,7 +415,7 @@ def _canonical_operator_times(allowability, key: ShapeKey, *, require_admission=
         fmt = candidate_format(f"{key.family}_R{key.rate_q256}", key.activation_contract or None)
         scope = allowability.scope_for_unit(fmt,
             unit="operator", shape=(rows, columns), structure=key.structure, m=key.m)
-        if scope is None or scope["activation_contract"] != allowability.measured_activation:
+        if scope is None or scope["activation_contract"] != activation:
             return ()
         if require_admission and not allowability.allows(key.rate_q256, scope=scope):
             return ()
