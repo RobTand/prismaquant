@@ -247,6 +247,15 @@ Do not create a bookkeeping issue just to deliver a slice.
     (The former second exception, that a delegated worker neither fixes nor
     files, is withdrawn: it described a constraint workers do not have.)
 
+15. **Standing discretion on strictly-better knobs; strip old cruft immediately (Rob, 2026-12-02 16:55 UTC).**
+    Leads have Rob's standing discretion to approve and promote knobs that are
+    **strictly better** (receipt-verified with zero regression) directly to
+    default-ON; escalate only genuine multi-objective trade-offs. Alongside
+    this authority, **strip old cruft as soon as new uplifts are enabled, and
+    do not pollute the codebase with feature flags**: delete superseded opt-in
+    flags, dead compatibility shims, and replaced scoring paths once the
+    strictly-better uplift lands rather than retaining toggleable legacy code.
+
 ## Code design principles — Rob, 2026-09-30
 
 When two principles collide, pick the one that cuts future cost in THIS codebase.
@@ -344,7 +353,7 @@ Before finishing:
    `--tail-eta auto`, record `eta=0` (`reason: absent`) when single-seed
    receipts lack repeat-tail series (explicit numeric `--tail-eta` keeps its
    supplied value).
-4. **Explicit `PASSTHROUGH` for eligible plan entries and hybrid schedules (`#5576`, `#5592`).**
+4. **Explicit `PASSTHROUGH` for eligible plan entries and hybrid schedules (`#5576`, `#5592`, `#5594`).**
    For eligible exporter plan entries that the model profile pins to BF16
    (such as LFM2.5 checkpoint tensors `model.layers.<N>.conv.in_proj.weight`
    and `model.layers.<N>.conv.out_proj.weight` — not vLLM's `short_conv`
@@ -353,7 +362,7 @@ Before finishing:
    and `--cached-units` refuses vLLM's sliced `short_conv.in_proj`). Per-block
    `candidate_formats` menus for hybrid dense+MoE schedules and `fixed_owners`
    propagation from `fixed_wire_manifest` into `PhysicalSchedule` / `bind_fixed`
-   are required for `#5592` and tracked on that branch.
+   landed in `#5594` and were validated end-to-end on `LFM2.5-8B-A1B` in `#5592`.
 5. **Pinned `runtime_contract.json` vs live MoE telemetry.**
    Verify cell agreement via `tessera.serving.census.cell_launch_agreement` and
    state the active matching mode: when `kernel_build` is supplied, the runtime
@@ -373,3 +382,11 @@ Before finishing:
    proposal. Check `dominance_checks` before attributing recoveries to 4D CDQ
    skyline pruning, and always state both solver cap mode (e.g., CUDA-graph
    M512 cap) and live serving execution mode (e.g., eager stock vLLM).
+7. **Stream-primed isolated CUDA timing in eager commingling probes (`#5592`).**
+   In eager-mode commingling probes, starting an isolated CUDA event pair on a
+   drained (synchronized) stream folds `+120–380 µs` of Python host-launch
+   latency into `pos == 0` draws and explodes A/A equivalence bands (`96%`
+   spike rate before priming). Prime the CUDA stream with a calibrated spin
+   before recording `start` (`ISOLATED_PRIME_CYCLES`), stamp the cycle count
+   into every census and trial, and enforce uniformity across all assembled
+   arms (`f63Lo5uugWK`: `238 -> 0` `> +100 µs` spikes).
