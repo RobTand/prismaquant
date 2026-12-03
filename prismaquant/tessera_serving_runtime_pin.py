@@ -465,13 +465,11 @@ _OVERRIDE_LIBRARY_MEMBERS = frozenset({
 def library_matchers_overlap(
     prefix_a: str, glob_a: str, prefix_b: str, glob_b: str,
 ) -> bool:
-    """True when a loadable basename for either library matches the other's glob."""
-    samples_a = (f"{prefix_a}.so", f"{prefix_a}0123456789abcdef.so")
-    samples_b = (f"{prefix_b}.so", f"{prefix_b}0123456789abcdef.so")
-    return (
-        any(fnmatch.fnmatch(name, glob_b) for name in samples_a)
-        or any(fnmatch.fnmatch(name, glob_a) for name in samples_b)
-    )
+    """Exact decidable check: True iff any basename matches both fnmatch globs."""
+    del prefix_a, prefix_b
+    from tools.serve_fingerprint import fnmatch_globs_overlap
+
+    return fnmatch_globs_overlap(glob_a, glob_b)
 _FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _VERSION_RE = re.compile(r"[0-9]+(?:[.][0-9]+)*(?:[A-Za-z0-9.+-]*)?")

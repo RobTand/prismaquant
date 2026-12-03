@@ -1226,6 +1226,19 @@ def _parse_native_extensions(
             when_unavailable=behaviours,
             lane=lane,
         ))
+    from .tessera_serving_runtime_pin import library_matchers_overlap
+
+    for i, ext_a in enumerate(parsed):
+        for ext_b in parsed[i + 1:]:
+            if library_matchers_overlap(
+                ext_a.module_name_prefix, ext_a.filename_glob,
+                ext_b.module_name_prefix, ext_b.filename_glob,
+            ):
+                raise TesseraContractError(
+                    f"{where}: library matchers {ext_a.module_name_prefix!r} "
+                    f"({ext_a.filename_glob!r}) and {ext_b.module_name_prefix!r} "
+                    f"({ext_b.filename_glob!r}) overlap on loadable basenames"
+                )
     return tuple(parsed)
 
 
@@ -1259,7 +1272,6 @@ def require_pin_native_extensions_match_contract(
     """
     from .tessera_serving_runtime_pin import (
         TesseraServingRuntimePinError,
-        _EXTENSION_PREFIX_RE,
         library_matchers_overlap,
         load_tessera_serving_runtime_pin,
     )
@@ -1301,28 +1313,14 @@ def require_pin_native_extensions_match_contract(
                 continue
             if "library" not in ov or ov["library"] is None:
                 continue
-            lib = ov["library"]
-            if not isinstance(lib, Mapping):
-                lines.append(f"  {block_name}[{idx}].library: must be an object or null")
-                continue
-            prefix = lib.get("module_name_prefix")
-            glob = lib.get("filename_glob")
-            match = lib.get("match")
-            if (not isinstance(prefix, str) or _EXTENSION_PREFIX_RE.fullmatch(prefix) is None
-                    or not isinstance(glob, str) or not glob
-                    or match != MATCH_BASENAME_FNMATCH
-                    or not fnmatch.fnmatch(f"{prefix}.so", glob)
-                    or not fnmatch.fnmatch(f"{prefix}0123456789abcdef.so", glob)):
-                lines.append(
-                    f"  {block_name}[{idx}].library: invalid library matcher "
-                    f"(prefix={prefix!r}, glob={glob!r}, match={match!r})"
+            try:
+                row = _validate_override_library_object(
+                    ov["library"], f"{block_name}[{idx}].library",
                 )
+            except TesseraContractError as exc:
+                lines.append(f"  {exc}")
                 continue
-            row = {
-                "module_name_prefix": prefix,
-                "filename_glob": glob,
-                "match": match,
-            }
+            prefix = row["module_name_prefix"]
             if prefix in published:
                 lines.append(
                     f"  {block_name}[{prefix!r}]: duplicate library prefix with native_extensions"
@@ -2695,31 +2693,67 @@ def _validate_stock_activation_overrides(overrides: Any, payload: Mapping[str, A
         prefix = None
         if library is not None:
             spot = f"{at}.library"
-            _admit(library, spot, required=("module_name_prefix", "filename_glob", "match", "source"))
-            prefix, pattern, source = (library[key] for key in ("module_name_prefix", "filename_glob", "source"))
-            if (not isinstance(prefix, str) or not prefix or not isinstance(pattern, str)
-                    or library["match"] != MATCH_BASENAME_FNMATCH
-                    or not fnmatch.fnmatch(prefix + "0123456789abcdef.so", pattern)
-                    or not isinstance(source, str) or not source.startswith("csrc/")
-                    or ".." in source.split("/")):
-                raise TesseraContractError(f"{spot} must name a packaged source and its library basename pattern")
+            validated_lib = _validate_override_library_object(library, spot)
+            prefix, pattern = validated_lib["module_name_prefix"], validated_lib["filename_glob"]
         selector = (method, operator, runtime_key, prefix)
         if selector in selectors:
             raise TesseraContractError(f"{at} repeats a stock activation override")
         selectors.add(selector)
         if library is not None and library not in activation_libraries:
+            from .tessera_serving_runtime_pin import library_matchers_overlap
             for other in libraries:
                 if (isinstance(other, Mapping)
                         and isinstance(other.get("module_name_prefix"), str)
                         and isinstance(other.get("filename_glob"), str)
-                        and (any(fnmatch.fnmatch(s, pattern) for s in (
-                            other["module_name_prefix"] + ".so",
-                            other["module_name_prefix"] + "0123456789abcdef.so"))
-                             or any(fnmatch.fnmatch(s, other["filename_glob"]) for s in (
-                                 prefix + ".so", prefix + "0123456789abcdef.so")))):
+                        and library_matchers_overlap(
+                            other["module_name_prefix"], other["filename_glob"],
+                            prefix, pattern)):
                     raise TesseraContractError(f"{at}.library.filename_glob overlaps another registered library")
             libraries.append(library)
             activation_libraries.append(library)
+
+
+def _validate_override_library_object(library: Any, spot: str) -> dict[str, str]:
+    """Validate an override ``library`` object (source, optional source_sha256, and matcher)."""
+    from .tessera_serving_runtime_pin import _EXTENSION_PREFIX_RE, _SHA256_RE
+
+    if not isinstance(library, Mapping):
+        raise TesseraContractError(f"{spot} must be an object or null")
+    required = {"module_name_prefix", "filename_glob", "match", "source"}
+    allowed = required | {"source_sha256"}
+    missing = sorted(required - set(library))
+    unknown = sorted(set(library) - allowed)
+    if missing or unknown:
+        raise TesseraContractError(
+            f"{spot}: invalid library fields (missing={missing}, unknown={unknown})"
+        )
+    prefix = library["module_name_prefix"]
+    pattern = library["filename_glob"]
+    match = library["match"]
+    source = library["source"]
+    if (not isinstance(prefix, str) or _EXTENSION_PREFIX_RE.fullmatch(prefix) is None
+            or not isinstance(pattern, str) or not pattern
+            or match != MATCH_BASENAME_FNMATCH
+            or not fnmatch.fnmatch(f"{prefix}.so", pattern)
+            or not fnmatch.fnmatch(f"{prefix}0123456789abcdef.so", pattern)):
+        raise TesseraContractError(
+            f"{spot}: invalid library matcher (prefix={prefix!r}, glob={pattern!r}, match={match!r})"
+        )
+    if (not isinstance(source, str) or not source.startswith("csrc/")
+            or len(source) <= len("csrc/") or source.endswith("/")
+            or ".." in source.split("/") or "\\" in source):
+        raise TesseraContractError(f"{spot}.source must name a packaged csrc/ file, got {source!r}")
+    if "source_sha256" in library:
+        digest = library["source_sha256"]
+        if not isinstance(digest, str) or _SHA256_RE.fullmatch(digest) is None:
+            raise TesseraContractError(
+                f"{spot}.source_sha256 must be a 64-hex lowercase SHA-256 digest, got {digest!r}"
+            )
+    return {
+        "module_name_prefix": prefix,
+        "filename_glob": pattern,
+        "match": match,
+    }
 
 
 def _validate_stock_kernel_overrides(overrides: Any, payload: Mapping[str, Any], path: str) -> None:
@@ -2728,6 +2762,7 @@ def _validate_stock_kernel_overrides(overrides: Any, payload: Mapping[str, Any],
         raise TesseraContractError(f"{where} must be an array")
     if not overrides:
         return
+    from .tessera_serving_runtime_pin import library_matchers_overlap
     registered: list[Mapping[str, Any]] = [
         entry for entry in payload.get("native_extensions", ())
         if isinstance(entry, Mapping) and isinstance(entry.get("module_name_prefix"), str)
@@ -2741,21 +2776,13 @@ def _validate_stock_kernel_overrides(overrides: Any, payload: Mapping[str, Any],
             continue
         library = override["library"]
         spot = f"{at}.library"
-        if not isinstance(library, Mapping):
-            raise TesseraContractError(f"{spot} must be an object or null")
-        prefix = library.get("module_name_prefix")
-        pattern = library.get("filename_glob")
-        if (not isinstance(prefix, str) or not prefix or not isinstance(pattern, str) or not pattern
-                or library.get("match") != MATCH_BASENAME_FNMATCH
-                or not fnmatch.fnmatch(prefix + ".so", pattern)
-                or not fnmatch.fnmatch(prefix + "0123456789abcdef.so", pattern)):
-            raise TesseraContractError(f"{spot} must name a valid library basename matcher")
+        validated = _validate_override_library_object(library, spot)
+        prefix, pattern = validated["module_name_prefix"], validated["filename_glob"]
         for other in registered:
-            if (any(fnmatch.fnmatch(s, pattern) for s in (
-                    other["module_name_prefix"] + ".so",
-                    other["module_name_prefix"] + "0123456789abcdef.so"))
-                    or any(fnmatch.fnmatch(s, other["filename_glob"]) for s in (
-                        prefix + ".so", prefix + "0123456789abcdef.so"))):
+            if library_matchers_overlap(
+                other["module_name_prefix"], other["filename_glob"],
+                prefix, pattern,
+            ):
                 raise TesseraContractError(f"{spot}.filename_glob overlaps another registered library")
         registered.append(library)
 

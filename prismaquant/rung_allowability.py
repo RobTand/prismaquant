@@ -725,22 +725,46 @@ def _selected_table(root, index, family, expected_kernel_build, producer):
     return version, path, table
 
 
-def _table_geometry_cells(table: Mapping) -> list[Mapping] | None:
-    """Measured cell geometry mappings for v2/v3 tables, or None for legacy v1."""
+_GRID_VALUE_BITS = {"E4M3": 8, "E2M1x2": 4}
+
+
+def _exact_recipe_equals(measured: Mapping, expected: Mapping) -> bool:
+    """Exact key, value, and type equality (rejects bool/float masquerading as int)."""
+    if not isinstance(measured, Mapping) or set(measured) != set(expected):
+        return False
+    for key, exp in expected.items():
+        got = measured[key]
+        if exp is None:
+            if got is not None:
+                return False
+        elif type(got) is not type(exp) or got != exp:
+            return False
+    return True
+
+
+def _table_geometry_cells(table: Mapping) -> list[tuple[tuple[int, ...], Mapping]] | None:
+    """Measured ``(rungs, geometry)`` pairs for v2/v3 tables, or None for legacy v1."""
     schema = table.get("schema")
     if schema == V3_SCHEMA:
-        return [row["identity"] for row in table.get("geometry_classes", ())]
+        return [
+            (tuple(row.get("observed_rungs", ())), row["identity"])
+            for row in table.get("geometry_classes", ())
+        ]
     if schema == "fleet.rung_allowability.v2":
         return [
-            m["geometry"]
+            ((row["rung"],), m["geometry"])
             for row in table.get("rungs", ())
             for m in row.get("measurements", ())
-            if isinstance(m, Mapping) and isinstance(m.get("geometry"), Mapping)
+            if isinstance(m, Mapping)
+            and m.get("measurement_status") == "measured"
+            and isinstance(m.get("geometry"), Mapping)
         ]
     return None
 
 
-def _classify_table_geometry(table: Mapping) -> tuple[str, list[Mapping]]:
+def _classify_table_geometry(
+    table: Mapping,
+) -> tuple[str, list[tuple[tuple[int, ...], Mapping]]]:
     """Classify measured geometry: legacy, empty, window, native_tcq, mixed, or invalid."""
     cells = _table_geometry_cells(table)
     if cells is None:
@@ -748,29 +772,71 @@ def _classify_table_geometry(table: Mapping) -> tuple[str, list[Mapping]]:
     if not cells:
         return "empty", []
     kinds: set[str] = set()
-    recipes: list[Mapping] = []
-    for cell in cells:
+    for _rungs, cell in cells:
         decoder_kind = cell.get("decoder_kind")
         recipe = cell.get("recipe")
         body = recipe.get("body") if isinstance(recipe, Mapping) else None
         if decoder_kind == "native_tcq" and body == "tcq":
             kinds.add("native_tcq")
-            recipes.append(recipe)
         elif (isinstance(decoder_kind, str) and decoder_kind
               and decoder_kind != "native_tcq" and body == "window"):
             kinds.add("window")
-            recipes.append(recipe)
         else:
             return "invalid", []
     if len(kinds) > 1:
         return "mixed", []
-    return next(iter(kinds)), recipes
+    return next(iter(kinds)), cells
+
+
+def _validate_governed_cells(
+    family: str,
+    entry: Mapping,
+    rule: Mapping[int, tuple[int, ...]],
+    rule_wire: Mapping,
+    measured_cells: list[tuple[tuple[int, ...], Mapping]],
+) -> None:
+    """Verify every measured cell's complete recipe and decoder geometry against the rule."""
+    expected_vb = _GRID_VALUE_BITS.get(entry.get("grid"))
+    expected_arity = entry["allowable_rungs"]["code_arity"]
+    for cell_rungs, cell in measured_cells:
+        if not _exact_recipe_equals(cell.get("recipe"), rule_wire):
+            raise RungAllowabilityError(
+                f"{family}: measured wire recipe does not match allowable_rungs.wire"
+            )
+        dw = cell.get("decode_width")
+        if not isinstance(dw, Mapping):
+            raise RungAllowabilityError(f"{family}: measured decode_width missing")
+        dw_wb = dw.get("window_bits")
+        if type(dw_wb) is not int or dw_wb != rule_wire["window_bits"]:
+            raise RungAllowabilityError(
+                f"{family}: measured decode_width.window_bits does not match allowable_rungs.wire"
+            )
+        dw_vb = dw.get("value_bits")
+        if expected_vb is not None and (type(dw_vb) is not int or dw_vb != expected_vb):
+            raise RungAllowabilityError(
+                f"{family}: measured decode_width.value_bits does not match grid {entry.get('grid')!r}"
+            )
+        dw_arity = dw.get("arity", 1)
+        if type(dw_arity) is not int or dw_arity != expected_arity:
+            raise RungAllowabilityError(
+                f"{family}: measured decode_width.arity does not match allowable_rungs.code_arity"
+            )
+        dw_rw = dw.get("run_widths")
+        if (not isinstance(dw_rw, (list, tuple)) or not dw_rw
+                or any(type(w) is not int for w in dw_rw)):
+            raise RungAllowabilityError(f"{family}: measured decode_width.run_widths must be integers")
+        rw_tuple = tuple(dw_rw)
+        for q in cell_rungs:
+            if q in rule and rw_tuple != tuple(rule[q]):
+                raise RungAllowabilityError(
+                    f"{family}: measured run_widths {list(rw_tuple)} do not match allowable_rungs at R{q}"
+                )
 
 
 def _reader_rule(entry: Mapping, table: dict) -> Mapping | range:
     family = entry["family"]
     scope = table["scope"]
-    table_kind, measured_recipes = _classify_table_geometry(table)
+    table_kind, measured_cells = _classify_table_geometry(table)
     if table_kind == "invalid":
         raise RungAllowabilityError(
             f"{family}: measured native TCQ geometry requires matching decoder_kind and "
@@ -794,10 +860,7 @@ def _reader_rule(entry: Mapping, table: dict) -> Mapping | range:
         # uses the published reader rate grid unless an explicit tcq rule governs it.
         if table_kind == "native_tcq":
             if rule_body == "tcq":
-                if any(dict(recipe) != dict(rule_wire) for recipe in measured_recipes):
-                    raise RungAllowabilityError(
-                        f"{family}: measured wire recipe does not match allowable_rungs.wire"
-                    )
+                _validate_governed_cells(family, entry, rule, rule_wire, measured_cells)
                 step = entry["allowable_rungs"]["step_q256"]
                 rungs = MappingProxyType(rule)
             elif table["schema"] == V3_SCHEMA:
@@ -813,20 +876,30 @@ def _reader_rule(entry: Mapping, table: dict) -> Mapping | range:
                     f"{family}: legacy v1 table cannot establish the governed allowable_rungs wire"
                 )
             for row in table.get("rungs", ()):
+                q = row.get("rung")
                 for m in row.get("measurements", ()):
-                    dw = (m.get("geometry") or {}).get("decode_width") if isinstance(m, Mapping) else None
-                    if isinstance(dw, Mapping) and (
-                            dw.get("value_bits") != 8 or dw.get("window_bits") != rule_wire.get("window_bits")):
+                    if not isinstance(m, Mapping) or m.get("measurement_status") != "measured":
+                        continue
+                    dw = (m.get("geometry") or {}).get("decode_width")
+                    dw_rw = dw.get("run_widths") if isinstance(dw, Mapping) else None
+                    if (not isinstance(dw, Mapping)
+                            or type(dw.get("value_bits")) is not int or dw["value_bits"] != 8
+                            or type(dw.get("window_bits")) is not int
+                            or dw["window_bits"] != rule_wire.get("window_bits")
+                            or not isinstance(dw_rw, (list, tuple)) or not dw_rw
+                            or any(type(w) is not int for w in dw_rw)
+                            or (q in rule and tuple(dw_rw) != tuple(rule[q]))):
                         raise RungAllowabilityError(
                             f"{family}: legacy v1 decode_width does not match allowable_rungs.wire"
                         )
             step = entry["allowable_rungs"]["step_q256"]
             rungs = MappingProxyType(rule)
         elif table_kind == "window":
-            if rule_body != "window" or any(dict(recipe) != dict(rule_wire) for recipe in measured_recipes):
+            if rule_body != "window":
                 raise RungAllowabilityError(
                     f"{family}: measured window wire recipe does not match allowable_rungs.wire"
                 )
+            _validate_governed_cells(family, entry, rule, rule_wire, measured_cells)
             step = entry["allowable_rungs"]["step_q256"]
             rungs = MappingProxyType(rule)
         else:

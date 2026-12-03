@@ -186,13 +186,34 @@ def test_v2_native_tcq_uses_explicit_non_window_facts(publication, formats):
     path.write_text(json.dumps(v2_win))
     assert reader.load_rung_allowability(
         publication, format_entry=t4_entry, expected_kernel_build=v2_win["kernel_build"]).allows(896)
-    bad_seed = copy.deepcopy(v2_win)
-    bad_seed["rungs"][0]["measurements"][0]["geometry"]["recipe"]["seed"] = 17
-    bad_seed["rungs"][0]["quality"]["scope"]["recipe"]["seed"] = 17
-    path.write_text(json.dumps(bad_seed))
-    with pytest.raises(reader.RungAllowabilityError, match="does not match allowable_rungs.wire"):
-        reader.load_rung_allowability(
-            publication, format_entry=t4_entry, expected_kernel_build=bad_seed["kernel_build"])
+    for bad_field, bad_val in (("seed", 17), ("seed", False), ("seed", 0.0), ("span", True)):
+        bad_rec = copy.deepcopy(v2_win)
+        bad_rec["rungs"][0]["measurements"][0]["geometry"]["recipe"][bad_field] = bad_val
+        bad_rec["rungs"][0]["quality"]["scope"]["recipe"][bad_field] = bad_val
+        path.write_text(json.dumps(bad_rec))
+        with pytest.raises(reader.RungAllowabilityError, match="does not match allowable_rungs.wire"):
+            reader.load_rung_allowability(
+                publication, format_entry=t4_entry, expected_kernel_build=bad_rec["kernel_build"])
+    for bad_dw in ({"window_bits": 13}, {"value_bits": 8}, {"run_widths": [5]}):
+        bad_geom = copy.deepcopy(v2_win)
+        bad_geom["rungs"][0]["measurements"][0]["geometry"]["decode_width"].update(bad_dw)
+        path.write_text(json.dumps(bad_geom))
+        with pytest.raises(reader.RungAllowabilityError, match="decode_width|run_widths"):
+            reader.load_rung_allowability(
+                publication, format_entry=t4_entry, expected_kernel_build=bad_geom["kernel_build"])
+    # A producer-valid pending row with incomplete geometry must not block an independently measured rung.
+    with_pending = copy.deepcopy(v2_win)
+    with_pending["scope"]["rung_max"] = 897
+    pending_m = copy.deepcopy(with_pending["rungs"][0]["measurements"][0])
+    pending_m["measurement_status"] = "pending"
+    pending_m["geometry"]["recipe"] = {"body": "unknown"}
+    with_pending["rungs"].append(dict(
+        with_pending["rungs"][0], rung=897, measurement_status="pending",
+        supported=None, measurements=[pending_m], quality={}))
+    path.write_text(json.dumps(with_pending))
+    admitted_pending = reader.load_rung_allowability(
+        publication, format_entry=t4_entry, expected_kernel_build=with_pending["kernel_build"])
+    assert admitted_pending.allows(896) and not admitted_pending.allows(897)
     v1_t4 = json.loads(TABLE_JSON)
     v1_t4["format"] = "TESSERA_E2M1_K2"
     v1_t4["kernel_build"]["activation_contract"] = "e2m1_group16_ue4m3_static"
