@@ -1,7 +1,8 @@
 """Descriptor IO primitives: sealed buffers, bounded copies and no-follow directories."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from collections import deque
+from contextlib import ExitStack, contextmanager
 import ctypes
 import fcntl
 import io
@@ -67,6 +68,19 @@ def _create_memfd(name: str, flags: int) -> int:
     if fd == -1:
         raise OSError(ctypes.get_errno(), f"memfd_create({name!r}) failed")
     return fd
+
+
+def open_owned(stack: ExitStack, opener, *args, close=os.close, **kwargs):
+    """Acquire a descriptor (or any resource ``close`` releases) that ``stack`` already owns.
+
+    The close is registered before ``opener`` runs, and its result joins the
+    list that close reads on the line that acquires it, so an interrupt at any
+    line leaves the resource unopened or owned, and it is closed once.
+    """
+    held: list = []
+    stack.callback(deque, map(close, held), 0)
+    held.append(opener(*args, **kwargs))
+    return held[0]
 
 
 def kernel_seal_bits(fd: int) -> int:
@@ -195,16 +209,15 @@ class SealedBuffer:
     def __init__(self, size: int):
         self.size = int(size)
         self._map = None
-        self._fd = _create_memfd("pq-io", _MFD_CLOEXEC | _MFD_ALLOW_SEALING)
-        try:
-            os.ftruncate(self._fd, self.size)
+        self._fd = None
+        with ExitStack() as stack:
+            fd = open_owned(stack, _create_memfd, "pq-io", _MFD_CLOEXEC | _MFD_ALLOW_SEALING)
+            os.ftruncate(fd, self.size)
             if self.size:
                 self._map = mmap.mmap(
-                    self._fd, self.size,
+                    fd, self.size,
                     flags=mmap.MAP_SHARED | getattr(mmap, "MAP_POPULATE", 0))
-        except BaseException:
-            os.close(self._fd)
-            raise
+            self._fd, _ = fd, stack.pop_all()  # one line: owned by self, or closed by the stack
 
     def fill_bytes(self, payload: bytes) -> None:
         """Fill owned writable pages from an already-delivered exact byte payload."""
@@ -253,19 +266,17 @@ class SealedBuffer:
         _require_kernel_seals(self._fd)
 
     def dup_sealed_fd(self) -> int:
-        """Return a close-on-exec duplicate. The caller owns the descriptor."""
+        """Return a close-on-exec duplicate; the caller owns it from the return.
+
+        The seals belong to the file, so they are checked on this buffer's
+        descriptor before the duplicate exists, and the duplicate is the value
+        of the last call: register its close first (:func:`open_owned`).
+        """
         fd = self._fd
         if fd is None:
             raise RuntimeError("sealed io buffer is closed")
-        dup = None
-        try:  # Ownership passes to the caller only on return; any exception closes it once.
-            dup = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)
-            _require_kernel_seals(dup)
-            owned, dup = dup, None
-            return owned
-        finally:
-            if dup is not None:
-                os.close(dup)
+        _require_kernel_seals(fd)
+        return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)
 
     @contextmanager
     def readonly(self):
@@ -296,9 +307,9 @@ class SealedBuffer:
         if self._map is not None:
             self._map.close()
             self._map = None
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
+        fd = self._fd
+        if fd is not None:
+            self._fd = os.close(fd)  # close and clear on one line: never closed twice
 
 
 

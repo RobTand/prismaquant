@@ -74,8 +74,9 @@ phase timings (`bench-7/profile/<arm>.<api>.engine`).
 - **`accepted`, base:** of 0.92 s, JSON decoding takes 0.42 s
   (`json.decoder.raw_decode`, including 0.16 s in the strict reader's
   duplicate-key hook, 120,009 calls), `iterencode` takes 0.15 s, and file
-  hashing (`HASH.update`) 0.12 s. **The `accepted` gain is from JSON work, not
-  from reading each file once.**
+  hashing (`HASH.update`) 0.12 s. JSON work is most of the Python cost of this
+  arm. The engine also reads each file once instead of three times, so these
+  profiles do not isolate the JSON share of the gain.
 - **`accepted`, engine:** the engine runs for 0.22 s, of which hashing is
   0.07 s; the rest is the walk and the JSON reading and writing.
 - **Engine verification on each call** (`shipcard_rs.shipcard_engine`: reread the
@@ -97,11 +98,12 @@ phase timings (`bench-7/profile/<arm>.<api>.engine`).
   isolate this job, so this file makes no energy or work-per-joule claim.
 - **Peak RSS** falls by 20 MiB for `accepted` and 13 MiB for `manifest`, and
   is unchanged for `verify` (26.6 MiB against 26.7 MiB).
-- **No hot-path regression from the per-call verification:** against the
-  previous engine (`bench-6`, `f64q2a4rbsm`, engine `9d9d4c31…`) the
-  8-thread arms took 3.24 s against 3.40 s (`manifest`), 6.35 s against
-  5.99 s (`verify`) and 0.43 s against 0.50 s (`accepted`), all within the
-  spread between runs.
+- **Per-call verification:** it adds 7 ms to 10 ms per call (profile above).
+  The `bench-7` timings stay in the range of the previous engine's run
+  (`bench-6`, `f64q2a4rbsm`, engine `9d9d4c31…`): 3.24 s against 3.40 s
+  (`manifest`), 6.35 s against 5.99 s (`verify`) and 0.43 s against 0.50 s
+  (`accepted`). Two jobs on a shared host do not prove the absence of a
+  regression; they show none larger than the spread between runs.
 - **The head with the engine off is the reference.** Its times stay within
   the run-to-run spread of the base.
 

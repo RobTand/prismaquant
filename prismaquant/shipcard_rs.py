@@ -25,11 +25,12 @@ import stat
 import subprocess
 import sys
 import threading
+from contextlib import ExitStack
 from typing import Any, Callable
 
 from .contract_checks import strict_json_loads
 from .digests import bytes_sha256hex, is_sha256hex
-from .io_buffers import SealedBuffer
+from .io_buffers import SealedBuffer, open_owned
 
 ENGINE = "PQ_SHIPCARD_RS"
 PIN = "PQ_SHIPCARD_RS_SHA256"
@@ -39,16 +40,6 @@ _SC_SEALED: dict[str, SealedBuffer] = {}  # by verified SHA-256; never closed, a
 
 def _sc_fault(message: str) -> RuntimeError:
     return RuntimeError(f"{ENGINE}: {message}")
-
-
-def _sc_close_all(fds: list[int]) -> None:
-    """Close each owned descriptor exactly once, even when a close raises."""
-    while fds:
-        fd = fds.pop()
-        try:
-            os.close(fd)
-        finally:
-            _sc_close_all(fds)
 
 
 def _sc_may_execute(info: os.stat_result) -> bool:
@@ -68,22 +59,23 @@ def _sc_read_executable(path: str) -> bytes:
     if (path != path.strip() or "\x00" in path or not path.startswith("/") or path.startswith("//")
             or os.path.normpath(path) != path):
         raise _sc_fault(f"needs an absolute normalized path, not {path!r}")
-    parts, fds = path.split("/")[1:], []
-    try:
-        fds.append(os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
-        for part in parts[:-1]:
-            fds.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fds[-1]))
-        fds.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fds[-1]))
-        info = os.fstat(fds[-1])
-        if not stat.S_ISREG(info.st_mode) or not _sc_may_execute(info):
-            raise _sc_fault(f"{path!r} is not a regular file this process may execute")
-        chunks = []
-        while chunk := os.read(fds[-1], 1 << 20):
-            chunks.append(chunk)
-    except OSError as exc:
-        raise _sc_fault(f"cannot read {path!r} without following a symlink: {exc}") from None
-    finally:
-        _sc_close_all(fds)
+    parts = path.split("/")[1:]
+    with ExitStack() as stack:
+        try:
+            parent = open_owned(stack, os.open, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            for part in parts[:-1]:
+                parent = open_owned(stack, os.open, part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                    dir_fd=parent)
+            leaf = open_owned(stack, os.open, parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                              dir_fd=parent)
+            info = os.fstat(leaf)
+            if not stat.S_ISREG(info.st_mode) or not _sc_may_execute(info):
+                raise _sc_fault(f"{path!r} is not a regular file this process may execute")
+            chunks = []
+            while chunk := os.read(leaf, 1 << 20):
+                chunks.append(chunk)
+        except OSError as exc:
+            raise _sc_fault(f"cannot read {path!r} without following a symlink: {exc}") from None
     payload = b"".join(chunks)
     if len(payload) != info.st_size:
         raise _sc_fault(f"{path!r} changed while it was read")
@@ -103,23 +95,31 @@ def shipcard_engine() -> SealedBuffer | None:
         return None
     if not path or pin is None or not is_sha256hex(pin):
         raise _sc_fault(f"needs both {ENGINE} and {PIN}, a 64-digit lowercase SHA-256")
+    _sc_threads()
     payload = _sc_read_executable(path)
     if bytes_sha256hex(payload) != pin:
         raise _sc_fault(f"{path!r} does not match {PIN}")
     with _SC_LOCK:
         if pin not in _SC_SEALED:
-            buffer = None
-            try:
-                buffer = SealedBuffer(len(payload))
+            with ExitStack() as stack:
+                buffer = open_owned(stack, SealedBuffer, len(payload), close=SealedBuffer.close)
                 buffer.fill_bytes(payload)
                 if buffer.seal() != pin:
                     raise _sc_fault("sealed bytes differ from the pinned digest")
                 buffer.require_sealed()
-                _SC_SEALED[pin], buffer = buffer, None
-            finally:
-                if buffer is not None:
-                    buffer.close()
+                _SC_SEALED[pin], _ = buffer, stack.pop_all()  # one line: cached, or closed by the stack
         return _SC_SEALED[pin]
+
+
+def _sc_threads() -> int:
+    """The engine's worker budget; checked with the rest of the configuration."""
+    try:
+        threads = min(int(os.environ.get("PQ_SHIPCARD_RS_THREADS") or len(os.sched_getaffinity(0))), 256)
+    except ValueError as exc:
+        raise _sc_fault(f"invalid PQ_SHIPCARD_RS_THREADS: {exc}") from None
+    if threads < 1:
+        raise _sc_fault("PQ_SHIPCARD_RS_THREADS must be at least 1")
+    return threads
 
 
 def _sc_value_ok(value) -> bool:
@@ -173,31 +173,22 @@ def native_or_reference(sealed: SealedBuffer | None, op: str, reference: Callabl
     """
     if sealed is None:
         return reference()
-    try:
-        threads = min(int(os.environ.get("PQ_SHIPCARD_RS_THREADS") or len(os.sched_getaffinity(0))), 256)
-    except ValueError as exc:
-        raise _sc_fault(f"invalid PQ_SHIPCARD_RS_THREADS: {exc}") from None
-    if threads < 1:
-        raise _sc_fault("PQ_SHIPCARD_RS_THREADS must be at least 1")
-    request = {"op": op, "root": os.fspath(root), "threads": threads,
+    request = {"op": op, "root": os.fspath(root), "threads": _sc_threads(),
                "int_max_str_digits": sys.get_int_max_str_digits(), **request}
     try:
         body = json.dumps(request, ensure_ascii=False).encode()
     except UnicodeEncodeError:  # A surrogate-escaped name: the engine reads UTF-8 only.
         return reference()
-    fd = None
-    try:
-        fd = sealed.dup_sealed_fd()
-        child = subprocess.run([f"/proc/self/fd/{fd}"], pass_fds=(fd,), input=body,
-                               capture_output=True, check=False)
-        reply = strict_json_loads(
-            child.stdout.decode("utf-8"), duplicate=lambda key: ValueError(f"duplicate key {key!r}"),
-            constant=lambda name: ValueError(f"nonfinite constant {name}")) if child.returncode == 0 else None
-    except (OSError, ValueError) as exc:
-        raise _sc_fault(f"{op} failed: {exc!r}") from None
-    finally:
-        if fd is not None:
-            os.close(fd)
+    with ExitStack() as stack:
+        try:
+            fd = open_owned(stack, sealed.dup_sealed_fd)
+            child = subprocess.run([f"/proc/self/fd/{fd}"], pass_fds=(fd,), input=body,
+                                   capture_output=True, check=False)
+            reply = strict_json_loads(
+                child.stdout.decode("utf-8"), duplicate=lambda key: ValueError(f"duplicate key {key!r}"),
+                constant=lambda name: ValueError(f"nonfinite constant {name}")) if child.returncode == 0 else None
+        except (OSError, ValueError) as exc:
+            raise _sc_fault(f"{op} failed: {exc!r}") from None
     if reply is None:
         raise _sc_fault(f"{op} exited {child.returncode}: {child.stderr.decode(errors='replace')[:2000]}")
     if os.environ.get("PQ_SHIPCARD_RS_PROFILE"):

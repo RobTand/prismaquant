@@ -84,7 +84,8 @@ def test_bridge_contract(tmp_path, monkeypatch, op, reply, code, mode, expected)
 
 
 @pytest.mark.parametrize("fault", ["pin only", "path only", "upper pin", "spaced pin", "relative", "//", "spaced path",
-                                   "nul", "symlink", "not executable", "fifo", "absent", "wrong pin", "mode"])
+                                   "nul", "symlink", "not executable", "fifo", "absent", "wrong pin", "mode",
+                                   "threads 0", "threads x"])
 def test_configuration_fails_closed_before_any_input(tmp_path, monkeypatch, fault):
     script = _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
     pin = os.environ[shipcard_rs.PIN]
@@ -102,13 +103,19 @@ def test_configuration_fails_closed_before_any_input(tmp_path, monkeypatch, faul
         change[fault] = (str(tmp_path / "pipe"), pin)
     elif fault == "mode":
         monkeypatch.setenv("PQ_SHIPCARD_RS_MODE", "fast")
+    elif fault.startswith("threads"):
+        monkeypatch.setenv("PQ_SHIPCARD_RS_THREADS", fault.split()[1])
     elif fault == "nul":  # the environment cannot hold NUL, so the bridge's view of it does
         monkeypatch.setattr(shipcard_rs.os, "environ", {shipcard_rs.ENGINE: f"{script}\x00", shipcard_rs.PIN: pin})
         change[fault] = ()
     for name, value in zip((shipcard_rs.ENGINE, shipcard_rs.PIN), change.get(fault, (str(script), pin))):
         monkeypatch.delenv(name) if value is None else monkeypatch.setenv(name, value)
-    with pytest.raises(RuntimeError, match=shipcard_rs.ENGINE):
-        shipcard.build_weight_content_manifest(tmp_path / "absent")  # the engine is checked before the input
+    absent = tmp_path / "absent"  # each entry point checks the engine before its input
+    for call in (lambda: shipcard.compute_model_sha(absent), lambda: shipcard.build_weight_content_manifest(absent),
+                 lambda: shipcard.verify_safetensors_content_once(absent, expected_weight_manifest=None,
+                                                                  expected_tensor_sha256={})):
+        with pytest.raises(RuntimeError, match=shipcard_rs.ENGINE):
+            call()
 
 
 def test_engine_bytes_are_rehashed_on_every_call(tmp_path, monkeypatch):
@@ -132,47 +139,49 @@ def test_execute_permission_reads_effective_ids(monkeypatch):
     assert [shipcard_rs._sc_may_execute(row(*case)) for case in cases] == [True, False, True, False, True]
 
 
-@pytest.mark.parametrize("hook", ["open", "fstat", "close", "dup"])
-def test_descriptors_close_exactly_once_on_interrupt(tmp_path, monkeypatch, hook):
-    """An interrupt after an acquisition, or inside a close, leaks no descriptor and closes none twice."""
+def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_path, monkeypatch):
+    """Raise KeyboardInterrupt at the 1st, 2nd, ... traced line of the bridge and of SealedBuffer."""
+    from prismaquant import io_buffers
     _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
-    sealed = shipcard_rs.shipcard_engine() if hook == "dup" else None
-    opened, closed, real = [], [], {name: getattr(os, name) for name in ("open", "close", "fstat")}
-    stop = {"open": lambda: len(opened) == 2, "fstat": lambda: True, "close": lambda: len(closed) == 1}
+    traced, opened, closed = {shipcard_rs.__file__, io_buffers.__file__}, [], []
+    real = {"open": os.open, "memfd_create": os.memfd_create, "close": os.close, "fcntl": io_buffers.fcntl.fcntl}
+    monkeypatch.setattr(os, "open", lambda *a, **k: opened.append(fd := real["open"](*a, **k)) or fd)
+    monkeypatch.setattr(os, "memfd_create", lambda *a: opened.append(fd := real["memfd_create"](*a)) or fd)
+    monkeypatch.setattr(os, "close", lambda fd: closed.append(fd) or real["close"](fd))
+    monkeypatch.setattr(io_buffers.fcntl, "fcntl", lambda fd, cmd, arg=0: (
+        opened.append(new := real["fcntl"](fd, cmd, arg)) or new) if cmd == io_buffers.fcntl.F_DUPFD_CLOEXEC
+        else real["fcntl"](fd, cmd, arg))
+    for target in range(1, 10_000):
+        lines, finished = 0, False
 
-    def wrapped(name):
-        def call(*args, **kwargs):
-            if name == hook == "open" and stop["open"]():
+        def trace(frame, event, arg):
+            nonlocal lines
+            if frame.f_code.co_filename not in traced:
+                return None
+            lines += event == "line"
+            if event == "line" and lines == target:
                 raise KeyboardInterrupt
-            closed.extend(args[:1] if name == "close" else ())
-            result = real[name](*args, **kwargs)
-            opened.extend([result] if name == "open" else [])
-            if name == hook != "open" and stop[name]():
-                raise KeyboardInterrupt
-            return result
-        return call
+            return trace
 
-    for name in ("open", "close", "fstat"):
-        monkeypatch.setattr(os, name, wrapped(name))
-    if hook == "dup":
-        from prismaquant import io_buffers
-        real_fcntl = io_buffers.fcntl.fcntl
-
-        def fcntl(fd, cmd, arg=0):
-            result = real_fcntl(fd, cmd, arg)
-            opened.extend([result] if cmd == io_buffers.fcntl.F_DUPFD_CLOEXEC else [])
-            return result
-
-        monkeypatch.setattr(io_buffers.fcntl, "fcntl", fcntl)
-        monkeypatch.setattr(io_buffers, "_require_kernel_seals", lambda fd: (_ for _ in ()).throw(KeyboardInterrupt))
-    with pytest.raises(KeyboardInterrupt):
-        shipcard_rs.native_or_reference(sealed, "identity", lambda: "ref", root="/") if sealed else shipcard_rs.shipcard_engine()
-    monkeypatch.undo()
-    assert opened and sorted(closed) == sorted(opened), (opened, closed)
-    for fd in opened:
-        with pytest.raises(OSError) as exc:
-            os.fstat(fd)
-        assert exc.value.errno == errno.EBADF
+        opened.clear(), closed.clear()
+        sys.settrace(trace)
+        try:
+            shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), "identity", lambda: "ref", root="/")
+            finished = True
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sys.settrace(None)
+        while shipcard_rs._SC_SEALED:  # the cache is meant to live on; empty it so each pass seals anew
+            shipcard_rs._SC_SEALED.popitem()[1].close()
+        assert sorted(closed) == sorted(opened), (target, opened, closed)
+        for fd in opened:
+            with pytest.raises(OSError) as exc:
+                os.fstat(fd)
+            assert exc.value.errno == errno.EBADF, (target, fd)
+        if finished:
+            break
+    assert target > 30, target
 
 
 def test_reference_refuses_a_fifo_container_without_blocking(tmp_path):

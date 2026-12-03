@@ -31126,9 +31126,15 @@ this process may execute by its effective IDs, and a known
 `PQ_SHIPCARD_RS_MODE`, then rereads and rehashes the opened file. Only bytes
 that match the pin are used: they are kept in a sealed memfd
 (`io_buffers.SealedBuffer`, cached by that digest) and that descriptor is
-executed, so the program that runs is the program that was hashed. Every
-descriptor is owned by one list or variable and closed exactly once, also
-when an interrupt arrives. The Python code stays the reference and
+executed, so the program that runs is the program that was hashed. The
+worker budget (`PQ_SHIPCARD_RS_THREADS`) is part of that configuration check.
+Every descriptor the bridge or `SealedBuffer` opens is acquired through
+`io_buffers.open_owned`, which registers its close on an `ExitStack` before
+the call that opens it, and `SealedBuffer.close` clears its descriptor on the
+line that closes it. `tests/test_shipcard_rs.py` raises `KeyboardInterrupt`
+at every traced line of `shipcard_rs.py` and `io_buffers.py` in turn and
+finds each descriptor closed exactly once. An interrupt between two bytecodes
+of one line is not covered. The Python code stays the reference and
 the refusal owner. The engine either returns a result or declines, and a
 decline runs the reference, which returns or raises its own error. The engine
 declines every input it cannot prove it answers byte for byte: a symlink in
