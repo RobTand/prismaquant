@@ -24,7 +24,6 @@ import os
 import stat
 import subprocess
 import sys
-import threading
 from contextlib import ExitStack
 from typing import Any, Callable
 
@@ -34,7 +33,6 @@ from .io_buffers import SealedBuffer, open_owned
 
 ENGINE = "PQ_SHIPCARD_RS"
 PIN = "PQ_SHIPCARD_RS_SHA256"
-_SC_LOCK = threading.Lock()
 _SC_SEALED: dict[str, SealedBuffer] = {}  # by verified SHA-256; never closed, a call may hold a duplicate
 
 
@@ -105,19 +103,21 @@ def shipcard_engine() -> SealedBuffer | None:
     payload = _sc_read_executable(path)
     if bytes_sha256hex(payload) != pin:
         raise _sc_fault(f"{path!r} does not match {PIN}")
-    with _SC_LOCK:
-        if pin not in _SC_SEALED:
-            stack = ExitStack()  # closes the memfd until the cache owns it (see _sc_read_executable)
-            try:
-                buffer = SealedBuffer(len(payload), owner=stack)
-                buffer.fill_bytes(payload)
-                if buffer.seal() != pin:
-                    raise _sc_fault("sealed bytes differ from the pinned digest")
-                buffer.require_sealed()
-                _SC_SEALED[pin], _ = buffer, stack.pop_all()  # one line: cached, or closed by the stack
-            finally:
-                stack.close()
-        return _SC_SEALED[pin]
+    if pin not in _SC_SEALED:
+        # No lock: a lock released by `with` or `finally` stays held when an
+        # interrupt lands on that line. Two threads may both seal; setdefault
+        # keeps one, and the other's stack closes its memfd.
+        stack = ExitStack()  # closes the memfd until the cache owns it (see _sc_read_executable)
+        try:
+            buffer = SealedBuffer(len(payload), owner=stack)
+            buffer.fill_bytes(payload)
+            if buffer.seal() != pin:
+                raise _sc_fault("sealed bytes differ from the pinned digest")
+            buffer.require_sealed()
+            stack.pop_all() if _SC_SEALED.setdefault(pin, buffer) is buffer else None  # one line: cached or closed
+        finally:
+            stack.close()
+    return _SC_SEALED[pin]
 
 
 def _sc_threads() -> int:
