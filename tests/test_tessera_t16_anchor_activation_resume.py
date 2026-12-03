@@ -2,7 +2,6 @@
 import json
 import pickle
 import shutil
-from types import SimpleNamespace
 
 import pytest
 
@@ -16,9 +15,8 @@ FMT = "TESSERA_BF16_K1_R1024"
 
 
 def t16_campaign_fixture(monkeypatch, path):
-    campaign, checkpoint, argv, model, inputs = _main_fixture(monkeypatch, path, priced=True)
-    inputs["menu"] = [SimpleNamespace(format_name=FMT, family="TESSERA_BF16_K1",
-        body_rate_q256=1024, bpp=4.0)]
+    campaign, checkpoint, argv, model, inputs = _main_fixture(
+        monkeypatch, path, priced=True, format_name=FMT, in_features=64)
     return campaign, checkpoint, argv, model, inputs
 
 
@@ -87,7 +85,8 @@ def test_t16_produced_wire_does_not_admit_incompatible_activation_metadata(
 
 
 def test_quantizing_route_may_observe_unchanged_actual_rows(monkeypatch, tmp_path):
-    campaign, _checkpoint, argv, _model, inputs = _main_fixture(monkeypatch, tmp_path, priced=True)
+    campaign, _checkpoint, argv, _model, inputs = _main_fixture(
+        monkeypatch, tmp_path, priced=True, in_features=64)
     inputs["rows"].zero_()
     assert campaign.main(argv) == 0
     payload = pickle.loads((tmp_path / "cost.pkl").read_bytes())

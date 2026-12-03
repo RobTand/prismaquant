@@ -29,7 +29,7 @@ from prismaquant import tessera_campaign_selection as campaign_selection
 from test_tessera_hessian_reference_handoff import POLICY as REFERENCE_POLICY, handoff  # noqa: F401
 
 UNITS = ["model.layers.0.a", "model.layers.0.b", "model.layers.1.c"]
-COLUMNS = 256
+COLUMNS = 64
 # Preserve full-width Hessians and multiple real output rows without pricing
 # model-sized encodes in streaming, resume and identity regressions.
 OUTPUT_FEATURES = 8
