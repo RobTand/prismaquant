@@ -29,7 +29,9 @@ from test_band_serial_spill import (  # noqa: F401 (module fixture)
     campaign,
     test_band_serial_under_the_spill_equals_the_chain_rebuild,
 )
-from test_quantum_band_serial import (  # noqa: F401
+from test_quantum_band_serial import (  # noqa: F401 (module fixture)
+    _shared_campaign_base,
+    campaign_base,
     test_band_serial_payloads_and_planes_equal_the_chain_rebuild,
 )
 # The band-serial tests run offline, as test_quantum_band_serial's do.
