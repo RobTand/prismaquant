@@ -391,7 +391,8 @@ Before finishing:
    drained (synchronized) stream folds host-launch latency into `pos == 0`
    draws and explodes A/A equivalence bands (`3,061/3,200 = 95.66%` spike rate
    across the 16 unprimed fit arms before priming). Prime the CUDA stream with
-   a calibrated spin before recording `start` (`isolated_stream_prime_cycles`
-   in `protocol.json`), stamp the cycle count into every census and trial, and
-   enforce uniformity across all assembled arms (`f63Lo5uugWK` vs `f62YbVKvV1h`:
+   a calibrated spin before recording `start`, stamp `isolated_stream_prime_cycles`
+   into every census and trial (recorded as `census_isolated_stream_prime_cycles`
+   and `trial_isolated_stream_prime_cycles` in `protocol.json`), and enforce
+   uniformity across all assembled arms (`f63Lo5uugWK` vs `f62YbVKvV1h`:
    `238 -> 0` `> +100 µs` spikes; `M512` band `338.75 -> 37.38 µs`, `9.06×`).
