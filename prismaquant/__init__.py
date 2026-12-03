@@ -25,8 +25,8 @@ _LAZY_EXPORTS = {
     "register_format": ".format_registry",
     "initialize_model_runtime": ".model_runtime",
     "genuine_weight_initialization": ".model_runtime",
-    "pretrained_initialization_contract": ".streaming_initialization",
-    "validate_pretrained_initialization_contract": ".streaming_initialization",
+    "pretrained_initialization_contract": ".source_load_contract",
+    "validate_pretrained_initialization_contract": ".source_load_contract",
     "validate_source_initialization_contract": ".streaming_initialization",
 }
 

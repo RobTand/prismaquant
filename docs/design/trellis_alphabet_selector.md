@@ -52,9 +52,9 @@ or otherwise injected assignment.
 
 ### 1.2 The shipping export dispatch is exhaustive
 
-The accepted `EXPORT_CONTAINER` vocabulary is exactly
-`compressed-tensors`, `nvfp4_cb`, and `gguf`; unknown values fail canonicalization
-([`model_profiles/structure.py:47-68`](../../prismaquant/model_profiles/structure.py#L47-L68)).
+At the traced revision, `EXPORT_CONTAINER` accepted `compressed-tensors`,
+`nvfp4_cb`, and `gguf`. The canonicalizer rejects unknown values
+([`model_profiles/structure/__init__.py:92–109`](../../prismaquant/model_profiles/structure/__init__.py#L92-L109)).
 `compressed-tensors` is the unset default
 ([`run-pipeline.sh:92`](../../prismaquant/run-pipeline.sh#L92)). These are all
 branches:

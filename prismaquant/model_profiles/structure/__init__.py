@@ -12,12 +12,13 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
-from pathlib import Path
+from importlib import import_module
 from typing import Any
 
 import torch.nn as nn
 
-from ..contract_checks import _optional_str
+from ...contract_checks import _optional_str
+from ..spec_documents import read_structure_document, structure_spec_ids
 
 
 SCHEMA = "prismaquant.model_structure.v1"
@@ -850,28 +851,8 @@ class ModelGraph:
 def load_structure_spec(profile_name: str) -> ModelStructureSpec | None:
     """Load ``model_profiles/specs/<profile_name>.json`` if it exists."""
 
-    resource = (
-        Path(__file__).resolve().parent
-        / "specs"
-        / f"{profile_name}.json"
-    )
-    try:
-        text = resource.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    return ModelStructureSpec.from_dict(json.loads(text))
-
-
-def structure_spec_ids() -> tuple[str, ...]:
-    """Every ``specs/<id>.json`` shipped with the package, sorted by id."""
-
-    specs_dir = Path(__file__).resolve().parent / "specs"
-    out: list[str] = []
-    for entry in specs_dir.iterdir():
-        name = entry.name
-        if name.endswith(".json") and not name.startswith("_"):
-            out.append(name[: -len(".json")])
-    return tuple(sorted(out))
+    text = read_structure_document(profile_name)
+    return None if text is None else ModelStructureSpec.from_dict(json.loads(text))
 
 
 def iter_structure_specs() -> tuple[ModelStructureSpec, ...]:
@@ -895,24 +876,8 @@ def apply_name_rewrites(name: str, rules: Iterable[NameRewriteRule]) -> str:
     return out
 
 
-def build_model_graph(
-    model,
-    profile=None,
-    *,
-    spec: ModelStructureSpec | None = None,
-) -> ModelGraph:
-    """Build a graph from a live transformers model.
-
-    The graph uses existing ``ModelProfile`` methods as the source of truth so
-    this can land without changing production behavior.  Specs are attached for
-    provenance and can be used by tests/tools to compare declarative and
-    executable profile behavior.
-    """
-
-    if profile is None:
-        from .registry import profile_from_model
-
-        profile = profile_from_model(model)
+def graph_for_profile(model, profile, *, spec: ModelStructureSpec | None = None) -> ModelGraph:
+    """Extract the tensors and optimization units for a known profile."""
     if spec is None:
         spec = load_structure_spec(profile.name)
 
@@ -1076,3 +1041,15 @@ def _ordered_unit_members(
         return priority.get(leaf, 99), tensor.recipe_name
 
     return tuple(t.recipe_name for t in sorted(tensors, key=key))
+
+
+# Profile detection needs the registry. Load it only for the public graph builder.
+_EXPORTS = {"build_model_graph": "..registry"}
+__all__ = [name for name in globals() if not name.startswith("_")] + list(_EXPORTS)
+
+
+def __getattr__(name):
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(import_module(module, __name__), name)

@@ -11,12 +11,12 @@ import json
 import pytest
 
 from prismaquant import allocator_candidates as ac
-from prismaquant import tessera_lane as lane
 from prismaquant import tessera_legal_domain as domain
 from prismaquant import tessera_menu as tm
 from prismaquant import tessera_runtime_contract as trc
 from prismaquant.allocator_solver import Candidate
 from prismaquant.lane_eligibility import ServingContext
+from prismaquant.tessera_glm_ownership import glm_fused_sibling_leaf_mapping
 
 #: Largest real fused-group member shape: dense MLP gate/up
 #: (``glm_linear_shapes``: rows = intermediate_size 12288, columns =
@@ -82,7 +82,7 @@ def test_combination_guard_stays_at_8m():
 
 
 def test_glm_fused_members_come_from_the_runtime():
-    mapping = lane.glm_fused_sibling_leaf_mapping()
+    mapping = glm_fused_sibling_leaf_mapping()
     assert {k: list(v) for k, v in mapping.items()} == {
         "gate_up_proj": ["gate_proj", "up_proj"],
         "in_proj_qkvbfg_a": ["q_proj", "k_proj", "v_proj",
