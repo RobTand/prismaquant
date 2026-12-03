@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .digests import (
-    DIRECT_ASCII_STRICT, DIRECT_ASCII_SPACED_LAX_DEFAULT_STR, DIRECT_UTF8_INDENT2_STRICT, text_sha256hex,
+    DIRECT_ASCII_STRICT, DIRECT_ASCII_SPACED_LAX_DEFAULT_STR, DIRECT_UTF8_INDENT2_STRICT,
+    bytes_sha256digest, text_sha256hex,
 )
 from .cost_stage_checkpoint import merge_identity_migrations
 from .schemas import strict_json_loads
@@ -1165,7 +1166,7 @@ def _keystream(seed: int, label: str):
     """
     counter = 0
     while True:
-        digest = bytes.fromhex(text_sha256hex(f"{int(seed)}:{label}:{counter}"))
+        digest = bytes_sha256digest(f"{int(seed)}:{label}:{counter}".encode("utf-8"))
         for offset in range(0, 32, 8):
             yield int.from_bytes(digest[offset:offset + 8], "big") / float(1 << 64)
         counter += 1
