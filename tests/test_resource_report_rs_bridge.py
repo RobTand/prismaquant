@@ -149,8 +149,8 @@ class Failing:
 @pytest.mark.parametrize("module, name", [("os", "write"), ("fcntl", "fcntl")])
 def test_a_failure_while_sealing_the_engine_closes_that_descriptor(tmp_path, monkeypatch, module, name, exc):
     stub(tmp_path, monkeypatch, DEFER)
-    before, made, real_memfd = lowest_free_descriptor(), [], bridge._memfd
-    monkeypatch.setattr(bridge, "_memfd", lambda: made.append(real_memfd()) or made[-1])
+    before, made, real_memfd = lowest_free_descriptor(), [], bridge._rr_memfd
+    monkeypatch.setattr(bridge, "_rr_memfd", lambda: made.append(real_memfd()) or made[-1])
     monkeypatch.setattr(bridge, module, Failing(getattr(bridge, module), name, exc))
     for _ in range(3):
         with pytest.raises(exc, match="injected"):
@@ -183,7 +183,7 @@ def test_threads_that_race_to_seal_the_engine_never_close_a_descriptor_another_i
     the first one's entry and the descriptor stays open.
     """
     stub(tmp_path, monkeypatch, {"outcome": "refusal", "message": "STUB"})
-    real_memfd, real_run = bridge._memfd, bridge.subprocess.run
+    real_memfd, real_run = bridge._rr_memfd, bridge.subprocess.run
     guard, state = threading.Lock(), types.SimpleNamespace(arrived=0, first=None, descriptor=None, open_at_launch=[])
     both_sealing, first_stored, ready = threading.Event(), threading.Event(), threading.Event()
 
@@ -219,7 +219,7 @@ def test_threads_that_race_to_seal_the_engine_never_close_a_descriptor_another_i
             ready.set()
         return real_run(*args, **kwargs)
 
-    monkeypatch.setattr(bridge, "_memfd", memfd)
+    monkeypatch.setattr(bridge, "_rr_memfd", memfd)
     monkeypatch.setattr(bridge, "_sealed", Published(announce))
     monkeypatch.setattr(bridge, "subprocess", types.SimpleNamespace(run=run))
     answers, start = [], threading.Barrier(2, timeout=5)

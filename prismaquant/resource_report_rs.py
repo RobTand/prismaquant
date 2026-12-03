@@ -51,7 +51,7 @@ def _unusable(what: str) -> RuntimeError:
     return RuntimeError(f"{ENV}: {what}")
 
 
-def _memfd() -> int:
+def _rr_memfd() -> int:
     """A sealable anonymous file; ``os.memfd_create`` is missing from some interpreter builds, libc has it."""
     flags = 0x1 | 0x2  # MFD_CLOEXEC | MFD_ALLOW_SEALING
     if hasattr(os, "memfd_create"):
@@ -66,13 +66,13 @@ def _memfd() -> int:
     return fd
 
 
-def _verified_copy(fd: int, path: str, pin: str) -> int:
+def _rr_verified_copy(fd: int, path: str, pin: str) -> int:
     """The bytes behind ``fd``, if they hash to ``pin``, in a sealed memfd that nothing can change."""
     with os.fdopen(os.dup(fd), "rb") as handle:
         data = handle.read()
     if not hmac.compare_digest(bytes_sha256hex(data), pin):
         raise _unusable(f"{path} does not hash to {PIN_ENV}")
-    memfd = _memfd()
+    memfd = _rr_memfd()
     try:
         view = memoryview(data)
         while view:
@@ -84,7 +84,7 @@ def _verified_copy(fd: int, path: str, pin: str) -> int:
     return memfd
 
 
-def _engine() -> int | None:
+def _rr_engine() -> int | None:
     """The sealed memfd that holds the verified engine, ``None`` when no engine is configured."""
     if ENV not in os.environ:
         if PIN_ENV in os.environ:
@@ -106,7 +106,7 @@ def _engine() -> int | None:
         key = (path, pin, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         with _lock:
             if key not in _sealed:
-                _sealed[key] = _verified_copy(fd, path, pin)
+                _sealed[key] = _rr_verified_copy(fd, path, pin)
             return _sealed[key]
     finally:
         os.close(fd)
@@ -156,7 +156,7 @@ def _strict_object(pairs: list) -> dict:
     return dict(pairs)
 
 
-def _reply(mode: str, text: bytes) -> dict:
+def _rr_reply(mode: str, text: bytes) -> dict:
     def refuse(why: str) -> RuntimeError:
         return _unusable(f"{mode} reply {why}")
 
@@ -200,7 +200,7 @@ def decide(mode: str, raw: bytes, expected: Mapping | None = None) -> dict | Non
     The engine configuration is checked before the input is, so a bad
     configuration raises whatever ``expected`` holds.
     """
-    memfd = _engine()
+    memfd = _rr_engine()
     line = None if memfd is None else _expected_line(expected)
     if line is None:
         return None
@@ -208,5 +208,5 @@ def decide(mode: str, raw: bytes, expected: Mapping | None = None) -> dict | Non
                           check=False, pass_fds=(memfd,))
     if done.returncode != 0:
         raise _unusable(f"{mode} exited {done.returncode}: {done.stderr.decode(errors='replace')}")
-    out = _reply(mode, done.stdout)
+    out = _rr_reply(mode, done.stdout)
     return None if out["outcome"] == "defer" else out
