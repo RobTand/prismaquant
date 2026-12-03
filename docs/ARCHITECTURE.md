@@ -6082,10 +6082,9 @@ Two variables turn the engine on: `PQ_FRONTIER_TRACE_RS` (the absolute path of t
 With either set, both must be valid, and every check runs on every call before the trace is looked at: an empty, space-padded, relative or bare path,
 a `//` prefix, an empty, `.` or `..` component, a symlink in any component (a descriptor walk with `O_DIRECTORY|O_NOFOLLOW`,
 then `O_NOFOLLOW|O_NONBLOCK` on the leaf), a non-regular file, a file the caller's effective user, group and supplementary groups may not execute,
-an empty or malformed hash, and a hash mismatch all raise `FrontierTraceRsError`. The bridge reads the binary into a sealed `memfd` while it
-hashes the bytes, and runs that copy, so the hash binds the bytes that execute. On every call the bridge first reads the file and hashes the bytes it read (about 1.7 ms for the 0.5 MB binary), because a stat that looks unchanged proves nothing about the bytes.
-Only then does it look in the cache, which is keyed by the verified digest, under a lock; it creates and seals the `memfd` copy only on a cache miss.
-A cached copy is never closed, so no thread loses a descriptor it uses.
+an empty or malformed hash, and a hash mismatch all raise `FrontierTraceRsError`. On every call the bridge reads the file and hashes the bytes it read (about 1.7 ms for the 0.5 MB binary), because a stat that looks unchanged proves nothing about the bytes.
+It checks the digest against the pin, and only then looks in the cache, which is keyed by the verified digest, under a lock; it creates and seals the `memfd` copy only on a cache miss.
+The sealed copy is what runs, so the hash binds the bytes that execute. A cached copy is never closed, so no thread loses a descriptor it uses.
 Every descriptor has an owner from the moment it exists, so an interrupt in the middle of a close leaks none, and an `OSError` from `fstat` or a read is a `FrontierTraceRsError`.
 Exit status 2 with empty stdout is the only engine decline; the reference then runs. A crash (a panic exits 101), any other status, a timeout and a reply that is
 not strict UTF-8, repeats a key, holds NaN, Infinity, any other non-finite number or a lone surrogate, has an unexpected key, a wrong type or a header whose fields
