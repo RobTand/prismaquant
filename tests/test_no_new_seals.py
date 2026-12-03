@@ -53,6 +53,7 @@ MODULES = (
     "prismaquant/cost_currency.py",
     'prismaquant/cost_streaming.py',
     'prismaquant/streamed_boundary_artifacts.py',
+    'prismaquant/streamed_identity_cache.py',
     'prismaquant/streamed_model_identity.py',
     "prismaquant/dev_mode.py",
     "prismaquant/glm_kda_capture_kernel.py",
@@ -161,11 +162,11 @@ ALLOWLIST = {
         1, INTEGRITY, "a source shard changed while it was hashed"),
     ('prismaquant/streamed_model_identity.py', "build_source_checkpoint_identity"): (
         1, INTEGRITY, "source metadata changed while it was hashed"),
-    ('prismaquant/streamed_model_identity.py', "_read_streamed_model_identity_cache"): (
+    ('prismaquant/streamed_identity_cache.py', "_read_streamed_model_identity_cache"): (
         1, INTEGRITY, "an identity cache for another source is not this source's hashes"),
     ('prismaquant/streamed_model_identity.py', "validate_source_model_binding"): (
         2, INTEGRITY, "a binding's checkpoint schema and content digest against its own serialized body"),
-    ('prismaquant/streamed_model_identity.py', "validate_streamed_model_identity"): (
+    ('prismaquant/streamed_identity_cache.py', "validate_streamed_model_identity"): (
         2, INTEGRITY, "the identity schema, and content_sha256 against its shard digests"),
     ('prismaquant/streamed_model_identity.py', "validate_cached_streamed_model_identity"): (
         1, INTEGRITY, "a cached identity whose tensor-to-shard map is not this checkpoint's"),

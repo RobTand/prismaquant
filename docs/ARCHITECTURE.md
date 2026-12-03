@@ -2078,7 +2078,7 @@ at a time.
 Rendered bytes and pre-guard admission are unchanged.
 
 Re-stamped 2026-10-17: fused NVFP4 shard witnesses use
-`streamed_model_identity.stat_fingerprint_reuse`, the shared file identity
+`streamed_identity_cache.stat_fingerprint_reuse`, the shared file identity
 predicate, to admit the same shard on another NFS mount. Its client-local
 device number may differ; the inode, size, mtime and ctime must still match.
 Readers on local filesystems require the original device number, including
@@ -2925,8 +2925,10 @@ Re-stamped 2026-10-14 (architecture refactor, base `138069b7993`):
 `cost_streaming` owns streamed causal-LM forwards and their model adapter.
 `streamed_boundary_artifacts` owns exact activation boundaries, produced-output
 lifetimes, partition plans and boundary-window prefetch. `streamed_model_identity`
-owns checkpoint identity, model identity and portable fingerprint reuse.
-All callers use these owners directly. The definitions and serialized contracts
+builds checkpoint and model identities. `streamed_identity_cache` owns shard
+discovery, fingerprint reuse and streamed identity cache validation.
+`tessera_calibration_cache` uses that module for capture proofs and
+`activation_cache_io` to write and verify activation entries. The definitions and serialized contracts
 are unchanged; the existing streaming context, caches and publication adapters
 still own residency and PrismaBuild interaction.
 
@@ -11129,7 +11131,7 @@ Re-stamped (2026-09-25, `claude/identity-cache-portable-1363`) for **source
 identity proofs that survive another NFS mount, checked by one predicate**
 (PQ #1363, P2). This amends the PQ #843 stamp below.
 
-- **The reuse rule.** `streamed_model_identity.stat_fingerprint_reuse` returns
+- **The reuse rule.** `streamed_identity_cache.stat_fingerprint_reuse` returns
   `exact`, `mount`, `dev` or `None`.
   - `mount` means only `st_dev` differs and the live file is on NFS (`nfs`
     or `nfs4` in `/proc/self/mountinfo`). There, the device number is the
@@ -29121,7 +29123,7 @@ published for it (schema v2; resident resume sidecar `nvfp4_joint_global_witness
 The shard is named by its manifest value
 and its `file_identity.file_stat_signature` (device, inode, size, mtime, ctime), read through
 the descriptor the publisher holds across its rename. The shared
-`streamed_model_identity.stat_fingerprint_reuse` predicate admits only `exact` or
+`streamed_identity_cache.stat_fingerprint_reuse` predicate admits only `exact` or
 `mount`: on an NFS reader a different client-local device number alone is admitted;
 inode, size, mtime and ctime must match. A local device difference refuses in both
 certified and dev mode. On dl380g10, the NFS server, `/mnt/shared` is local ZFS.

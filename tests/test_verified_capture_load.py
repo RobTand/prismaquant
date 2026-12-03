@@ -12,7 +12,7 @@ import zipfile
 import pytest
 import torch
 
-from prismaquant import perturbed_x_cache as px
+from prismaquant import activation_cache_io as px
 from prismaquant import tessera_calibration_cache as cc
 
 

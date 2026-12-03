@@ -834,7 +834,7 @@ def test_shard_manifest_refuses_a_witness_its_hashed_file_breaks(tmp_path):
 def test_union_boundary_names_a_server_local_device_mismatch(
     operation, tmp_path, monkeypatch,
 ):
-    from prismaquant import streamed_model_identity as identity
+    from prismaquant import streamed_identity_cache, streamed_model_identity as identity
 
     assignment = {"model.a": "NVFP4", "model.c": "NVFP4"}
     manifests = [
@@ -855,7 +855,7 @@ def test_union_boundary_names_a_server_local_device_mismatch(
         return {**observed, "device": observed["device"] + 1}
 
     monkeypatch.setattr(identity, "stat_fingerprint", another_device_view)
-    monkeypatch.setattr(identity, "_mount_filesystem_type", lambda _path: "zfs")
+    monkeypatch.setattr(streamed_identity_cache, "_mount_filesystem_type", lambda _path: "zfs")
 
     def check_boundary():
         if operation == "verify":
@@ -873,7 +873,7 @@ def test_union_boundary_names_a_server_local_device_mismatch(
     with pytest.raises(ValueError, match="device-only mismatch.*NFS client mount"):
         check_boundary()
     # Identical recorded fields through an NFS client retain their admission.
-    monkeypatch.setattr(identity, "_mount_filesystem_type", lambda _path: "nfs4")
+    monkeypatch.setattr(streamed_identity_cache, "_mount_filesystem_type", lambda _path: "nfs4")
     check_boundary()
 
 
