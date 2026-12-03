@@ -100,7 +100,7 @@ from prismaquant.allocator_candidates import (
     check_format_applicability,
 )
 from .serving_profiles import resolve_target_profile
-from .packed_expert_split import _packed_expert_projection_names, _split_packed_expert_tensor
+from .routed_experts import _packed_expert_projection_names, _split_packed_expert_tensor
 from prismaquant.probe_inventory import (
     is_packed_experts_module as _is_packed_experts_module,
     packed_expert_param_name_set as _packed_expert_param_name_set,
@@ -4723,7 +4723,9 @@ def _write_shipcard(
     becomes a refusal (`python -m prismaquant.shipcard_cli verify`) instead of an omission.
     """
 
-    from .checkpoint_read_traffic import read_traffic_claim
+    from . import footprint, name_projection
+    from .checkpoint_read_traffic import CheckpointReadTraffic
+    from .model_profiles import detect_profile_with_warning
     from . import shipcard as _shipcard
 
     def _hash(payload) -> str | None:
@@ -4748,7 +4750,8 @@ def _write_shipcard(
         # streamed topk/E of the time, so bpp and per-token read bytes rank
         # artifacts differently on a sparse MoE. Stamped beside the bpp,
         # measured from the shards this export just wrote.
-        "read_gb_per_token": read_traffic_claim(out_dir),
+        "read_gb_per_token": CheckpointReadTraffic(
+            footprint, name_projection, detect_profile_with_warning).read_traffic_claim(out_dir),
         "format_histogram": {f"{k[0]}/{k[1]}": v for k, v in hist.items()},
         "render_levers": _render_lever_provenance(),
     }

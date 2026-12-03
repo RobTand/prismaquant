@@ -1,12 +1,8 @@
 """Adapt last-axis format registry tensors to the two-dimensional NVFP4 codec."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
+from . import torch_types
 from .native_render_levers import NativeRenderLevers
-
-if TYPE_CHECKING:
-    import torch
 
 
 def registry_rtn_levers():
@@ -14,7 +10,7 @@ def registry_rtn_levers():
     return NativeRenderLevers.resolve()
 
 
-def _nvfp4_export_aligned_rtn(x: torch.Tensor) -> torch.Tensor:
+def _nvfp4_export_aligned_rtn(x: torch_types.Tensor) -> torch_types.Tensor:
     """Use the export codec for NVFP4 weights. Pad the last dimension to 16."""
     import torch
     from .native_render_codec import rtn_dequant_nvfp4

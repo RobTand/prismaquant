@@ -6,16 +6,11 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from types import ModuleType
+from typing import Any, Callable, Iterable, Mapping
 
-from . import footprint as fp
 from .source_read_plan import read_safetensors_header
-from .name_projection import (
-    DECLARED_OUT_OF_GRAPH,
-    MAPPED,
-    NameProjection,
-    strip_weight_leaf,
-)
+
 
 #: Tensor-name prefix the codebook subtables were written under. It came from
 #: ``cb_export_config`` until 2026-09-02, when the Gridbook codebook lane was
@@ -249,36 +244,6 @@ def resolve_vocab_size(config: Mapping[str, Any] | None) -> int | None:
     return None if found is None else found[0]
 
 
-def _module_stem(name: str) -> str:
-    """The module a tensor hangs off: its name minus the final leaf."""
-    base = strip_weight_leaf(str(name))
-    for suffix in fp._SIDECAR_SUFFIXES:
-        if base.endswith(suffix):
-            base = base[: -len(suffix)]
-            return base
-    head, _, _leaf = base.rpartition(".")
-    return head or base
-
-
-def scaled_module_stems(
-    header_meta: Mapping[str, tuple[str, tuple[int, ...]]],
-) -> frozenset[str]:
-    """Module stems that ship a float **scale** sidecar in this checkpoint.
-
-    A scale is what turns packed integers into numbers, so a stem carrying one
-    holds a quantized *operand*, not an index table.  The suffixes come from
-    ``footprint._SIDECAR_SUFFIXES`` -- the same producer-side constant the byte
-    partition already folds on -- rather than from a name guess invented here.
-    """
-    out: set[str] = set()
-    for name, (dtype, _shape) in header_meta.items():
-        if str(dtype).upper() in INTEGER_SAFETENSORS_DTYPES:
-            continue  # a scale is float; an integer sidecar is not one
-        if any(str(name).endswith(s) for s in fp._SIDECAR_SUFFIXES):
-            out.add(_module_stem(name))
-    return frozenset(out)
-
-
 def quantization_targets(model_path: str) -> tuple[str, ...]:
     """The module patterns this artifact declares as quantized, if any.
 
@@ -330,68 +295,6 @@ def _matches_quant_target(stem: str, targets: Iterable[str]) -> bool:
     return False
 
 
-def is_indexed_lookup(
-    dtype: str | None,
-    shape: tuple[int, ...] | None,
-    vocab_size: int | None,
-    *,
-    name: str | None = None,
-    scaled_stems: frozenset[str] | None = None,
-    quant_targets: tuple[str, ...] = (),
-) -> bool:
-    """Is this tensor a per-token *indexed lookup* rather than an operand?
-
-    Three facts, all read off the safetensors headers and the model config,
-    and **all required**:
-
-    1. the dtype is an integer type, so the tensor cannot be a float matmul
-       operand *on its own*;
-    2. its leading axis is the vocabulary, so a decode step addresses one row
-       of it by token id -- exactly the reason the embedding is excluded; and
-    3. its module is **not declared a quantized weight** -- neither by a float
-       scale sidecar (nothing turns those integers into numbers) nor by the
-       artifact's own ``config_groups[*].targets``.
-
-    Each of the first two was measured to be insufficient alone, on real
-    artifacts:
-
-    * dtype only -- the packed weight payload of both quantized lanes is
-      ``U8`` (81.65 GB of ``cb_qweight`` on the shipped DSv4 CB body, 15.7 GB
-      of NVFP4 ``weight_packed`` on Ornith-1.5-35B), streamed in full.  A
-      dtype-only rule excludes 94% of that artifact.
-    * dtype + vocabulary axis -- a **quantized ``lm_head``** is integer-dtyped
-      *and* vocabulary-keyed, and it is streamed in full.  On the
-      `embed-smoke` CB-head export that two-fact rule dropped 857,736 B of
-      real logits traffic, an **under**-count: the dangerous direction.
-    * the scale-sidecar half of fact 3 alone -- a CB payload keeps its scales
-      in the codebook sidecar, so ``lm_head.cb_qweight`` has no scale tensor
-      in the shard set; the artifact's declared ``targets`` is what covers it.
-
-    What survives all three is DSv4's ``ffn.gate.tid2eid`` -- I64
-    ``[129280, 6]``, token id -> its six expert ids, no scale anywhere on
-    ``ffn.gate`` and no quantization target naming it -- which is the case the
-    rule was derived from.
-
-    The residual is deliberate and one-directional: an integer table keyed by
-    anything other than the vocabulary, or one that happens to sit under a
-    quantized module, stays in ``held_fixed`` at ``p=1`` and **over**-counts.
-    """
-    if not dtype or str(dtype).upper() not in INTEGER_SAFETENSORS_DTYPES:
-        return False
-    if not shape or vocab_size is None:
-        return False
-    if int(shape[0]) != int(vocab_size):
-        return False
-    if scaled_stems is None or name is None:
-        # Fact 3 cannot be established, so the tensor is not classified as a
-        # lookup: it stays at p=1 and over-counts, never the reverse.
-        return False
-    stem = _module_stem(name)
-    if stem in scaled_stems:
-        return False
-    return not _matches_quant_target(stem, quant_targets)
-
-
 _TIE_KEYS = ("tie_word_embeddings", "tie_embeddings", "tie_embedding")
 
 
@@ -418,12 +321,6 @@ class EmbeddingDisposition:
         }
 
 
-def _matches_declared(base: str, declared: str) -> bool:
-    """``base`` is the tensor the profile means by ``declared``."""
-    declared = strip_weight_leaf(str(declared))
-    return base == declared or base.endswith("." + declared)
-
-
 def _declared_tie(config: Mapping[str, Any]) -> bool | None:
     for _label, scope in _config_scopes(config or {}):
         for key in _TIE_KEYS:
@@ -431,205 +328,6 @@ def _declared_tie(config: Mapping[str, Any]) -> bool | None:
             if isinstance(value, bool):
                 return value
     return None
-
-
-def resolve_embedding_disposition(
-    names: Iterable[str],
-    *,
-    profile,
-    config: Mapping[str, Any] | None = None,
-    context: str = "read_traffic",
-) -> EmbeddingDisposition:
-    """Decide whether the embedding table is per-token read traffic.
-
-    The invariant this rests on is that the **logits projection is streamed
-    exactly once per generated token**.  So the question is not "is this
-    model tied?" as a config fact but "does this checkpoint carry a separate
-    output projection?" as an observed one:
-
-    * a separate ``lm_head`` tensor exists -> it carries the p=1 logits
-      traffic and the embedding table is gathered only, ``p = 0``;
-    * no output projection tensor exists -> the embedding table *is* the
-      output projection and is streamed in full, ``p = 1``.
-
-    ``config['tie_word_embeddings']`` is a cross-check rather than the
-    decision: a config declaring the model untied while the checkpoint ships
-    no output projection is a contradiction, and one of the two descriptions
-    is of a different model.  Deciding by observation is also what keeps this
-    correct for a config that simply omits the key (transformers defaults it
-    to ``True``, which is exactly the kind of implicit default principle 2
-    forbids relying on).
-
-    ``names`` must carry **both** spellings of every tensor -- the checkpoint
-    key and the live name -- because the two declarations this reads are in
-    different namespaces: ``lm_head_name()`` is the checkpoint spelling (DSv4
-    says ``head``) while ``embedding_name()`` is the live one (``model.
-    embed_tokens``, where the checkpoint says ``embed``).
-    """
-    lm_head = strip_weight_leaf(str(profile.lm_head_name()))
-    embedding = strip_weight_leaf(str(profile.embedding_name()))
-    lm_head_present = False
-    embedding_present = False
-    for raw in names:
-        base = strip_weight_leaf(str(raw))
-        if _matches_declared(base, lm_head):
-            lm_head_present = True
-        elif _matches_declared(base, embedding):
-            embedding_present = True
-    tie = _declared_tie(config or {})
-
-    if lm_head_present:
-        reason = (
-            f"a separate output projection ({lm_head!r}) carries the "
-            "per-token logits traffic, so the embedding table is gathered "
-            "one row at a time"
-        )
-        if tie is True:
-            reason += (
-                "; config declares tie_word_embeddings=true and the "
-                "checkpoint materializes lm_head anyway -- the projection is "
-                "still streamed exactly once, counted there"
-            )
-        return EmbeddingDisposition(False, True, tie, reason)
-
-    if not embedding_present:
-        # Neither tensor is here (a body-only shard set, a sub-model). There
-        # is no embedding byte to classify either way.
-        return EmbeddingDisposition(
-            False, False, tie,
-            "this checkpoint carries neither an embedding table nor an "
-            "output projection",
-        )
-
-    if tie is False:
-        raise ReadTrafficError(
-            f"[read_traffic] {context}: the config declares "
-            f"tie_word_embeddings=false but no {lm_head!r} tensor exists in "
-            "this checkpoint, so nothing carries the per-token logits "
-            "traffic. Either the profile names the output projection wrongly "
-            "or the config describes a different model; refusing to guess "
-            "whether the embedding table is streamed."
-        )
-    return EmbeddingDisposition(
-        True, False, tie,
-        "no separate output projection exists, so the embedding table IS the "
-        "logits projection and the decode streams all of it every token"
-        + ("" if tie else " (config omits tie_word_embeddings; decided by "
-                          "the absence of an output projection tensor)"),
-    )
-
-
-def classify_read_class(
-    name: str,
-    *,
-    profile,
-    checkpoint_key: str | None = None,
-    in_assignment: bool = False,
-    embedding_streamed: bool | None = None,
-    dtype: str | None = None,
-    shape: tuple[int, ...] | None = None,
-    vocab_size: int | None = None,
-    scaled_stems: frozenset[str] | None = None,
-    quant_targets: tuple[str, ...] = (),
-    context: str = "read_traffic",
-    projection: NameProjection | None = None,
-) -> str:
-    """The read class of one tensor.  See :data:`READ_CLASS_TABLE`.
-
-    ``name`` is the live/allocator spelling; ``checkpoint_key`` is the source
-    spelling when they differ (the MTP sidecar is the case that matters — the
-    profile's ``checkpoint_to_live_name`` declines it, so the manifest falls
-    back to the raw key).  Both spellings are tested against every rule, so a
-    class is never missed on naming alone (project memory: a Linear has three
-    names).  The checkpoint→live bridge is the shared
-    :class:`~prismaquant.name_projection.NameProjection`, not a private
-    mapping here; pass the caller's instance (``projection=``) so every span
-    shares one projection.
-
-    ``embedding_streamed`` answers the one question a single tensor's name
-    cannot: a tied embedding IS the output projection and is read in full
-    every token.  It is only consulted for the embedding tensor itself, and
-    only :func:`resolve_embedding_disposition` may answer it — passing
-    nothing raises there rather than assuming untied.
-
-    Raises rather than falling through when a name is structurally a routed
-    expert but the profile cannot name its role: that is an undeclared
-    architecture, and pricing it at ``p=1`` would silently inflate the
-    ledger by the whole expert mass.
-    """
-    spellings = {str(name)}
-    if checkpoint_key:
-        spellings.add(str(checkpoint_key))
-    bases = {strip_weight_leaf(s) for s in spellings}
-
-    if any(base.startswith(CODEBOOK_TENSOR_PREFIX) for base in bases):
-        return "resident_codebooks"
-
-    mtp_prefixes = _mtp_prefixes(profile)
-    if any(base.startswith(p) for base in bases for p in mtp_prefixes):
-        return "excluded_mtp"
-
-    # Only the floor half passes a dtype: a unit the allocator assigned is a
-    # matmul operand by construction, and its stored bytes are a rendered
-    # weight format rather than the source dtype.  (An NVFP4-quantized SOURCE
-    # would present `lm_head.weight_packed` as U8 with a vocabulary-length
-    # leading axis, and it is a weight, not a lookup.)
-    if not in_assignment and is_indexed_lookup(
-        dtype, shape, vocab_size,
-        name=checkpoint_key or name, scaled_stems=scaled_stems,
-        quant_targets=quant_targets,
-    ):
-        return "excluded_indexed_lookup"
-
-    if any(_has_experts_segment(base) for base in bases):
-        # The `experts` path SEGMENT is the structural fact, and it is the
-        # same fact in all three namespaces (recipe / checkpoint / vLLM), so
-        # it -- not a leaf-name table -- is what decides the read class. All
-        # routed roles share one read probability, so naming the role would
-        # add nothing here; what must be declared is that this architecture
-        # HAS a routed MoE at all, and a name under `experts.` on a profile
-        # that declares none is a contradiction, not a default.
-        if not _declares_routed_moe(profile):
-            raise ReadTrafficError(
-                f"[read_traffic] {context}: {name!r} sits under a routed-"
-                "expert container but this model profile declares no routed "
-                "MoE structure (no per-expert regex, no packed-expert "
-                "params, no unpacked expert projections), so its read "
-                "probability is undeclared. Pricing it as always-active "
-                "would inflate expected read bytes by the entire expert mass."
-            )
-        return "routed_experts"
-
-    embedding = strip_weight_leaf(str(profile.embedding_name()))
-    if any(_matches_declared(base, embedding) for base in bases):
-        if embedding_streamed is None:
-            raise ReadTrafficError(
-                f"[read_traffic] {context}: {name!r} is this profile's "
-                "embedding table, whose read probability depends on whether "
-                "it is also the output projection (tie_word_embeddings). The "
-                "caller did not resolve that; call "
-                "resolve_embedding_disposition() over the checkpoint's tensor "
-                "names and pass embedding_streamed=. Assuming untied would "
-                "silently drop the whole logits projection from the ledger "
-                "on every tied model."
-            )
-        return "held_fixed" if embedding_streamed else "excluded_embedding"
-
-    # The profile declining to map a checkpoint key into the live graph is
-    # the architecture's OWN declaration that the tensor is not part of the
-    # text decode path (vision/audio towers).  It is a declaration, not a
-    # name test, which is why it is the rule rather than a prefix list.
-    # Routed through the shared name-projection layer: the DECLARED drop is
-    # data (DECLARED_OUT_OF_GRAPH), and an accessor that fails raises
-    # NameProjectionError instead of silently passing the key through.
-    if checkpoint_key is not None:
-        if projection is None:
-            projection = NameProjection(profile)
-        projected = projection.checkpoint_to_live(str(checkpoint_key))
-        if projected.outcome == DECLARED_OUT_OF_GRAPH:
-            return "excluded_non_text_graph"
-
-    return "dense" if in_assignment else "held_fixed"
 
 
 # ---------------------------------------------------------------------------
@@ -711,78 +409,6 @@ def _new_class_totals() -> dict[str, dict[str, Any]]:
     }
 
 
-def _finalize(
-    class_totals: Mapping[str, Mapping[str, Any]],
-    routing: RoutingFactor | None,
-    *,
-    reconciliation: Mapping[str, Any],
-    embedding: EmbeddingDisposition,
-    integer_tally: _IntegerTensorTally,
-    unpriced_assignment_names: tuple[str, ...] = (),
-    measured_from: str,
-) -> dict:
-    read_bytes = sum(
-        float(class_totals[name]["read_bytes"]) for name in STREAMED_CLASSES)
-    breakdown = {
-        "dense": int(round(class_totals["dense"]["read_bytes"])),
-        "routed": int(round(class_totals["routed_experts"]["read_bytes"])),
-        "held_fixed": int(round(class_totals["held_fixed"]["read_bytes"])),
-        "resident_codebooks": int(
-            class_totals["resident_codebooks"]["stored_bytes"]),
-    }
-    return {
-        "schema": SCHEMA,
-        "read_bytes_per_token": int(round(read_bytes)),
-        "read_gb_per_token": read_bytes / fp.GB,
-        "scope": READ_SCOPE,
-        "measured_from": measured_from,
-        "breakdown": breakdown,
-        "excluded": {
-            "embedding_bytes": int(
-                class_totals["excluded_embedding"]["stored_bytes"]),
-            "indexed_lookup_bytes": int(
-                class_totals["excluded_indexed_lookup"]["stored_bytes"]),
-            "mtp_bytes": int(class_totals["excluded_mtp"]["stored_bytes"]),
-            "non_text_graph_bytes": int(
-                class_totals["excluded_non_text_graph"]["stored_bytes"]),
-            "note": (
-                "real bytes with zero batch-1 text-decode traffic; indexed "
-                "lookups are addressed one row at a time, and the MTP sidecar "
-                "becomes per-token traffic under spec-decode and can be added "
-                "back from this figure exactly"
-            ),
-        },
-        "embedding": embedding.as_dict(),
-        "indexed_lookups": integer_tally.as_dict(),
-        "routing": (
-            {
-                "num_experts_per_tok": routing.num_experts_per_tok,
-                "n_routed_experts": routing.n_routed_experts,
-                "read_probability": routing.read_probability,
-                "source": routing.source,
-                "exactness": routing.exactness,
-            }
-            if routing is not None
-            else {"read_probability": None, "source": "no routed experts"}
-        ),
-        "classes": {
-            name: {
-                "stored_bytes": int(entry["stored_bytes"]),
-                "read_bytes": int(round(float(entry["read_bytes"]))),
-                "n_tensors": int(entry["n_tensors"]),
-                "read_probability": (
-                    routing.read_probability
-                    if name == "routed_experts" and routing is not None
-                    else READ_CLASS_TABLE[name]
-                ),
-            }
-            for name, entry in class_totals.items()
-        },
-        "reconciliation": dict(reconciliation),
-        "unpriced_assignment_names": list(unpriced_assignment_names),
-    }
-
-
 def _apply_probabilities(
     class_totals: dict[str, dict[str, Any]],
     routing: RoutingFactor | None,
@@ -842,125 +468,6 @@ def _exported_codebook_sidecar_bytes(
         return path.stat().st_size, f"{declared} (file bytes)"
 
 
-def _live_tensor_name(projection: NameProjection, key: str) -> str:
-    """Use the live spelling, or the checkpoint spelling for a declared drop."""
-    projected = projection.checkpoint_to_live(key)
-    return projected.target if projected.outcome == MAPPED else strip_weight_leaf(key)
-
-
-def exported_checkpoint_read_traffic(
-    export_dir: str | os.PathLike,
-    *,
-    profile=None,
-    config: Mapping[str, Any] | None = None,
-    context: str = "exported_checkpoint_read_traffic",
-) -> dict:
-    """The same stat, measured from an exported checkpoint's own headers.
-
-    This is the form the shipcard stamps, and it is the stronger of the two:
-    it reads the bytes the artifact actually ships rather than the bytes a
-    recipe predicts, so it cannot describe a different assignment than the
-    one on disk -- the failure mode that has now shipped twice on
-    ``achieved_bpp`` (see :func:`shipcard.allocator_achieved_bpp`).
-
-    Every tensor span in every shard is classified and counted exactly once;
-    the sum of stored bytes equals the checkpoint's own tensor-data total by
-    construction, which is asserted.
-    """
-    export_dir = str(export_dir)
-    if profile is None:
-        from prismaquant.model_profiles import detect_profile_with_warning
-        profile = detect_profile_with_warning(
-            export_dir, entrypoint="read-traffic")
-    if config is None:
-        config = read_model_config(export_dir)
-
-    projection = NameProjection(profile)
-    spans = fp.source_tensor_span_bytes(export_dir)
-
-    embedding = resolve_embedding_disposition(
-        [name for key in spans for name in (key, _live_tensor_name(projection, key))],
-        profile=profile, config=config, context=context,
-    )
-
-    vocab_size = resolve_vocab_size(config)
-    header_meta = _header_meta(export_dir)
-    scaled_stems = scaled_module_stems(header_meta)
-    quant_targets = quantization_targets(export_dir)
-    integer_tally = _IntegerTensorTally(vocab_size)
-
-    class_totals = _new_class_totals()
-    observed_expert_counts: dict[str, int] = {}
-    saw_routed = False
-    for key, nbytes in sorted(spans.items()):
-        dtype, shape = header_meta.get(key, (None, None))
-        klass = classify_read_class(
-            _live_tensor_name(projection, key), profile=profile, checkpoint_key=key,
-            in_assignment=False, embedding_streamed=embedding.streamed,
-            dtype=dtype, shape=shape, vocab_size=vocab_size,
-            scaled_stems=scaled_stems, quant_targets=quant_targets,
-            context=context, projection=projection)
-        integer_tally.note(dtype, shape, nbytes, klass)
-        # An exported artifact has no allocator/floor distinction on disk, so
-        # every always-active tensor lands in `held_fixed`; the recipe-side
-        # dense/held_fixed split is only available pre-export.
-        saw_routed |= klass == "routed_experts"
-        class_totals[klass]["stored_bytes"] += int(nbytes)
-        class_totals[klass]["n_tensors"] += 1
-
-    for name, (_dtype, shape) in header_meta.items():
-        if len(shape) == 3 and _has_experts_segment(strip_weight_leaf(name)):
-            observed_expert_counts[name] = shape[0]
-
-    ledger_total = sum(
-        int(entry["stored_bytes"]) for entry in class_totals.values())
-    measured_total = fp.source_checkpoint_bytes(export_dir)[0]
-    if ledger_total != measured_total:
-        raise ReadTrafficError(
-            f"[read_traffic] {context}: classified {ledger_total} of "
-            f"{measured_total} tensor-data bytes under {export_dir!r}. Every "
-            "shipped byte must be classified; an unclassified remainder is a "
-            "silently omitted term in the bandwidth figure."
-        )
-
-    # Resident, never per-token traffic -- and outside the shard ledger, so it
-    # is added only after the reconciliation above has passed.
-    codebook_bytes, codebook_source = _exported_codebook_sidecar_bytes(
-        export_dir, context=context)
-    if codebook_bytes:
-        class_totals["resident_codebooks"]["stored_bytes"] += int(codebook_bytes)
-        class_totals["resident_codebooks"]["n_tensors"] += 1
-
-    routing = resolve_routing_factor(
-        config, observed_expert_counts=observed_expert_counts, context=context,
-    ) if saw_routed else None
-    _apply_probabilities(class_totals, routing)
-    return _finalize(
-        class_totals, routing,
-        reconciliation={
-            "ledger_stored_bytes": ledger_total,
-            "checkpoint_tensor_data_bytes": measured_total,
-            "agrees": True,
-            "codebook_sidecar_bytes_outside_shards": int(codebook_bytes),
-            "codebook_sidecar_source": codebook_source,
-        },
-        embedding=embedding,
-        integer_tally=integer_tally,
-        # Deliberately NOT f"...under {export_dir}": during a staged export
-        # this function runs against the ATOMIC STAGING directory, which the
-        # publishing rename then destroys -- so an embedded absolute path is
-        # provenance naming a directory that no longer exists by the time
-        # anyone reads the card. The card already records the final location
-        # in `model_dir`. Describe WHAT was measured, matching the sibling
-        # assignment claim ("allocator assignment + source checkpoint spans").
-        measured_from="exported safetensors headers",
-    )
-
-
-# ---------------------------------------------------------------------------
-# The stamped form
-# ---------------------------------------------------------------------------
-
 def _claim_from_report(report: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "value": report["read_gb_per_token"],
@@ -980,30 +487,519 @@ def _claim_from_report(report: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def read_traffic_claim(
-    export_dir: str | os.PathLike | None,
-    *,
-    profile=None,
-    config: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """The value-plus-provenance dict stamped beside ``achieved_bpp``.
+@dataclass(frozen=True)
+class CheckpointReadTraffic:
+    """Classify checkpoint spans with the caller's footprint and name projection APIs."""
 
-    Advisory by construction, exactly like
-    :func:`shipcard.allocator_achieved_bpp`'s cross-check: a bug in this
-    accounting must never strand a finished export at card-writing time, so
-    a failure is reported as a named ``reason`` rather than raised.  The
-    number is either measured and complete or absent -- never partial, which
-    would be the silent-zero failure this module exists to avoid.
-    """
-    if not export_dir:
-        return {"value": None, "source": None, "reason": "no export directory"}
-    try:
-        report = exported_checkpoint_read_traffic(
-            export_dir, profile=profile, config=config)
-    except Exception as exc:  # advisory: never block a finished export
-        return {
-            "value": None,
-            "source": None,
-            "reason": f"{type(exc).__name__}: {exc}",
+    footprint: ModuleType
+    names: ModuleType
+    detect_profile: Callable
+
+    def _module_stem(self, name: str) -> str:
+        """The module a tensor hangs off: its name minus the final leaf."""
+        base = self.names.strip_weight_leaf(str(name))
+        for suffix in self.footprint._SIDECAR_SUFFIXES:
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+                return base
+        head, _, _leaf = base.rpartition(".")
+        return head or base
+
+    def scaled_module_stems(
+        self,
+        header_meta: Mapping[str, tuple[str, tuple[int, ...]]],
+    ) -> frozenset[str]:
+        """Module stems that ship a float **scale** sidecar in this checkpoint.
+
+        A scale is what turns packed integers into numbers, so a stem carrying one
+        holds a quantized *operand*, not an index table.  The suffixes come from
+        ``footprint._SIDECAR_SUFFIXES`` -- the same producer-side constant the byte
+        partition already folds on -- rather than from a name guess invented here.
+        """
+        out: set[str] = set()
+        for name, (dtype, _shape) in header_meta.items():
+            if str(dtype).upper() in INTEGER_SAFETENSORS_DTYPES:
+                continue  # a scale is float; an integer sidecar is not one
+            if any(str(name).endswith(s) for s in self.footprint._SIDECAR_SUFFIXES):
+                out.add(self._module_stem(name))
+        return frozenset(out)
+
+    def is_indexed_lookup(
+        self,
+        dtype: str | None,
+        shape: tuple[int, ...] | None,
+        vocab_size: int | None,
+        *,
+        name: str | None = None,
+        scaled_stems: frozenset[str] | None = None,
+        quant_targets: tuple[str, ...] = (),
+    ) -> bool:
+        """Is this tensor a per-token *indexed lookup* rather than an operand?
+
+        Three facts, all read off the safetensors headers and the model config,
+        and **all required**:
+
+        1. the dtype is an integer type, so the tensor cannot be a float matmul
+           operand *on its own*;
+        2. its leading axis is the vocabulary, so a decode step addresses one row
+           of it by token id -- exactly the reason the embedding is excluded; and
+        3. its module is **not declared a quantized weight** -- neither by a float
+           scale sidecar (nothing turns those integers into numbers) nor by the
+           artifact's own ``config_groups[*].targets``.
+
+        Each of the first two was measured to be insufficient alone, on real
+        artifacts:
+
+        * dtype only -- the packed weight payload of both quantized lanes is
+          ``U8`` (81.65 GB of ``cb_qweight`` on the shipped DSv4 CB body, 15.7 GB
+          of NVFP4 ``weight_packed`` on Ornith-1.5-35B), streamed in full.  A
+          dtype-only rule excludes 94% of that artifact.
+        * dtype + vocabulary axis -- a **quantized ``lm_head``** is integer-dtyped
+          *and* vocabulary-keyed, and it is streamed in full.  On the
+          `embed-smoke` CB-head export that two-fact rule dropped 857,736 B of
+          real logits traffic, an **under**-count: the dangerous direction.
+        * the scale-sidecar half of fact 3 alone -- a CB payload keeps its scales
+          in the codebook sidecar, so ``lm_head.cb_qweight`` has no scale tensor
+          in the shard set; the artifact's declared ``targets`` is what covers it.
+
+        What survives all three is DSv4's ``ffn.gate.tid2eid`` -- I64
+        ``[129280, 6]``, token id -> its six expert ids, no scale anywhere on
+        ``ffn.gate`` and no quantization target naming it -- which is the case the
+        rule was derived from.
+
+        The residual is deliberate and one-directional: an integer table keyed by
+        anything other than the vocabulary, or one that happens to sit under a
+        quantized module, stays in ``held_fixed`` at ``p=1`` and **over**-counts.
+        """
+        if not dtype or str(dtype).upper() not in INTEGER_SAFETENSORS_DTYPES:
+            return False
+        if not shape or vocab_size is None:
+            return False
+        if int(shape[0]) != int(vocab_size):
+            return False
+        if scaled_stems is None or name is None:
+            # Fact 3 cannot be established, so the tensor is not classified as a
+            # lookup: it stays at p=1 and over-counts, never the reverse.
+            return False
+        stem = self._module_stem(name)
+        if stem in scaled_stems:
+            return False
+        return not _matches_quant_target(stem, quant_targets)
+
+    def _matches_declared(self, base: str, declared: str) -> bool:
+        """``base`` is the tensor the profile means by ``declared``."""
+        declared = self.names.strip_weight_leaf(str(declared))
+        return base == declared or base.endswith("." + declared)
+
+    def resolve_embedding_disposition(
+        self,
+        names: Iterable[str],
+        *,
+        profile,
+        config: Mapping[str, Any] | None = None,
+        context: str = "read_traffic",
+    ) -> EmbeddingDisposition:
+        """Decide whether the embedding table is per-token read traffic.
+
+        The invariant this rests on is that the **logits projection is streamed
+        exactly once per generated token**.  So the question is not "is this
+        model tied?" as a config fact but "does this checkpoint carry a separate
+        output projection?" as an observed one:
+
+        * a separate ``lm_head`` tensor exists -> it carries the p=1 logits
+          traffic and the embedding table is gathered only, ``p = 0``;
+        * no output projection tensor exists -> the embedding table *is* the
+          output projection and is streamed in full, ``p = 1``.
+
+        ``config['tie_word_embeddings']`` is a cross-check rather than the
+        decision: a config declaring the model untied while the checkpoint ships
+        no output projection is a contradiction, and one of the two descriptions
+        is of a different model.  Deciding by observation is also what keeps this
+        correct for a config that simply omits the key (transformers defaults it
+        to ``True``, which is exactly the kind of implicit default principle 2
+        forbids relying on).
+
+        ``names`` must carry **both** spellings of every tensor -- the checkpoint
+        key and the live name -- because the two declarations this reads are in
+        different namespaces: ``lm_head_name()`` is the checkpoint spelling (DSv4
+        says ``head``) while ``embedding_name()`` is the live one (``model.
+        embed_tokens``, where the checkpoint says ``embed``).
+        """
+        lm_head = self.names.strip_weight_leaf(str(profile.lm_head_name()))
+        embedding = self.names.strip_weight_leaf(str(profile.embedding_name()))
+        lm_head_present = False
+        embedding_present = False
+        for raw in names:
+            base = self.names.strip_weight_leaf(str(raw))
+            if self._matches_declared(base, lm_head):
+                lm_head_present = True
+            elif self._matches_declared(base, embedding):
+                embedding_present = True
+        tie = _declared_tie(config or {})
+
+        if lm_head_present:
+            reason = (
+                f"a separate output projection ({lm_head!r}) carries the "
+                "per-token logits traffic, so the embedding table is gathered "
+                "one row at a time"
+            )
+            if tie is True:
+                reason += (
+                    "; config declares tie_word_embeddings=true and the "
+                    "checkpoint materializes lm_head anyway -- the projection is "
+                    "still streamed exactly once, counted there"
+                )
+            return EmbeddingDisposition(False, True, tie, reason)
+
+        if not embedding_present:
+            # Neither tensor is here (a body-only shard set, a sub-model). There
+            # is no embedding byte to classify either way.
+            return EmbeddingDisposition(
+                False, False, tie,
+                "this checkpoint carries neither an embedding table nor an "
+                "output projection",
+            )
+
+        if tie is False:
+            raise ReadTrafficError(
+                f"[read_traffic] {context}: the config declares "
+                f"tie_word_embeddings=false but no {lm_head!r} tensor exists in "
+                "this checkpoint, so nothing carries the per-token logits "
+                "traffic. Either the profile names the output projection wrongly "
+                "or the config describes a different model; refusing to guess "
+                "whether the embedding table is streamed."
+            )
+        return EmbeddingDisposition(
+            True, False, tie,
+            "no separate output projection exists, so the embedding table IS the "
+            "logits projection and the decode streams all of it every token"
+            + ("" if tie else " (config omits tie_word_embeddings; decided by "
+                              "the absence of an output projection tensor)"),
+        )
+
+    def classify_read_class(
+        self,
+        name: str,
+        *,
+        profile,
+        checkpoint_key: str | None = None,
+        in_assignment: bool = False,
+        embedding_streamed: bool | None = None,
+        dtype: str | None = None,
+        shape: tuple[int, ...] | None = None,
+        vocab_size: int | None = None,
+        scaled_stems: frozenset[str] | None = None,
+        quant_targets: tuple[str, ...] = (),
+        context: str = "read_traffic",
+        projection=None,
+    ) -> str:
+        """The read class of one tensor.  See :data:`READ_CLASS_TABLE`.
+
+        ``name`` is the live/allocator spelling; ``checkpoint_key`` is the source
+        spelling when they differ (the MTP sidecar is the case that matters — the
+        profile's ``checkpoint_to_live_name`` declines it, so the manifest falls
+        back to the raw key).  Both spellings are tested against every rule, so a
+        class is never missed on naming alone (project memory: a Linear has three
+        names).  The checkpoint→live bridge is the shared
+        :class:`~prismaquant.name_projection.NameProjection`, not a private
+        mapping here; pass the caller's instance (``projection=``) so every span
+        shares one projection.
+
+        ``embedding_streamed`` answers the one question a single tensor's name
+        cannot: a tied embedding IS the output projection and is read in full
+        every token.  It is only consulted for the embedding tensor itself, and
+        only :func:`resolve_embedding_disposition` may answer it — passing
+        nothing raises there rather than assuming untied.
+
+        Raises rather than falling through when a name is structurally a routed
+        expert but the profile cannot name its role: that is an undeclared
+        architecture, and pricing it at ``p=1`` would silently inflate the
+        ledger by the whole expert mass.
+        """
+        spellings = {str(name)}
+        if checkpoint_key:
+            spellings.add(str(checkpoint_key))
+        bases = {self.names.strip_weight_leaf(s) for s in spellings}
+
+        if any(base.startswith(CODEBOOK_TENSOR_PREFIX) for base in bases):
+            return "resident_codebooks"
+
+        mtp_prefixes = _mtp_prefixes(profile)
+        if any(base.startswith(p) for base in bases for p in mtp_prefixes):
+            return "excluded_mtp"
+
+        # Only the floor half passes a dtype: a unit the allocator assigned is a
+        # matmul operand by construction, and its stored bytes are a rendered
+        # weight format rather than the source dtype.  (An NVFP4-quantized SOURCE
+        # would present `lm_head.weight_packed` as U8 with a vocabulary-length
+        # leading axis, and it is a weight, not a lookup.)
+        if not in_assignment and self.is_indexed_lookup(
+            dtype, shape, vocab_size,
+            name=checkpoint_key or name, scaled_stems=scaled_stems,
+            quant_targets=quant_targets,
+        ):
+            return "excluded_indexed_lookup"
+
+        if any(_has_experts_segment(base) for base in bases):
+            # The `experts` path SEGMENT is the structural fact, and it is the
+            # same fact in all three namespaces (recipe / checkpoint / vLLM), so
+            # it -- not a leaf-name table -- is what decides the read class. All
+            # routed roles share one read probability, so naming the role would
+            # add nothing here; what must be declared is that this architecture
+            # HAS a routed MoE at all, and a name under `experts.` on a profile
+            # that declares none is a contradiction, not a default.
+            if not _declares_routed_moe(profile):
+                raise ReadTrafficError(
+                    f"[read_traffic] {context}: {name!r} sits under a routed-"
+                    "expert container but this model profile declares no routed "
+                    "MoE structure (no per-expert regex, no packed-expert "
+                    "params, no unpacked expert projections), so its read "
+                    "probability is undeclared. Pricing it as always-active "
+                    "would inflate expected read bytes by the entire expert mass."
+                )
+            return "routed_experts"
+
+        embedding = self.names.strip_weight_leaf(str(profile.embedding_name()))
+        if any(self._matches_declared(base, embedding) for base in bases):
+            if embedding_streamed is None:
+                raise ReadTrafficError(
+                    f"[read_traffic] {context}: {name!r} is this profile's "
+                    "embedding table, whose read probability depends on whether "
+                    "it is also the output projection (tie_word_embeddings). The "
+                    "caller did not resolve that; call "
+                    "resolve_embedding_disposition() over the checkpoint's tensor "
+                    "names and pass embedding_streamed=. Assuming untied would "
+                    "silently drop the whole logits projection from the ledger "
+                    "on every tied model."
+                )
+            return "held_fixed" if embedding_streamed else "excluded_embedding"
+
+        # The profile declining to map a checkpoint key into the live graph is
+        # the architecture's OWN declaration that the tensor is not part of the
+        # text decode path (vision/audio towers).  It is a declaration, not a
+        # name test, which is why it is the rule rather than a prefix list.
+        # Routed through the shared name-projection layer: the DECLARED drop is
+        # data (DECLARED_OUT_OF_GRAPH), and an accessor that fails raises
+        # NameProjectionError instead of silently passing the key through.
+        if checkpoint_key is not None:
+            if projection is None:
+                projection = self.names.NameProjection(profile)
+            projected = projection.checkpoint_to_live(str(checkpoint_key))
+            if projected.outcome == self.names.DECLARED_OUT_OF_GRAPH:
+                return "excluded_non_text_graph"
+
+        return "dense" if in_assignment else "held_fixed"
+
+    def _finalize(
+        self,
+        class_totals: Mapping[str, Mapping[str, Any]],
+        routing: RoutingFactor | None,
+        *,
+        reconciliation: Mapping[str, Any],
+        embedding: EmbeddingDisposition,
+        integer_tally: _IntegerTensorTally,
+        unpriced_assignment_names: tuple[str, ...] = (),
+        measured_from: str,
+    ) -> dict:
+        read_bytes = sum(
+            float(class_totals[name]["read_bytes"]) for name in STREAMED_CLASSES)
+        breakdown = {
+            "dense": int(round(class_totals["dense"]["read_bytes"])),
+            "routed": int(round(class_totals["routed_experts"]["read_bytes"])),
+            "held_fixed": int(round(class_totals["held_fixed"]["read_bytes"])),
+            "resident_codebooks": int(
+                class_totals["resident_codebooks"]["stored_bytes"]),
         }
-    return _claim_from_report(report)
+        return {
+            "schema": SCHEMA,
+            "read_bytes_per_token": int(round(read_bytes)),
+            "read_gb_per_token": read_bytes / self.footprint.GB,
+            "scope": READ_SCOPE,
+            "measured_from": measured_from,
+            "breakdown": breakdown,
+            "excluded": {
+                "embedding_bytes": int(
+                    class_totals["excluded_embedding"]["stored_bytes"]),
+                "indexed_lookup_bytes": int(
+                    class_totals["excluded_indexed_lookup"]["stored_bytes"]),
+                "mtp_bytes": int(class_totals["excluded_mtp"]["stored_bytes"]),
+                "non_text_graph_bytes": int(
+                    class_totals["excluded_non_text_graph"]["stored_bytes"]),
+                "note": (
+                    "real bytes with zero batch-1 text-decode traffic; indexed "
+                    "lookups are addressed one row at a time, and the MTP sidecar "
+                    "becomes per-token traffic under spec-decode and can be added "
+                    "back from this figure exactly"
+                ),
+            },
+            "embedding": embedding.as_dict(),
+            "indexed_lookups": integer_tally.as_dict(),
+            "routing": (
+                {
+                    "num_experts_per_tok": routing.num_experts_per_tok,
+                    "n_routed_experts": routing.n_routed_experts,
+                    "read_probability": routing.read_probability,
+                    "source": routing.source,
+                    "exactness": routing.exactness,
+                }
+                if routing is not None
+                else {"read_probability": None, "source": "no routed experts"}
+            ),
+            "classes": {
+                name: {
+                    "stored_bytes": int(entry["stored_bytes"]),
+                    "read_bytes": int(round(float(entry["read_bytes"]))),
+                    "n_tensors": int(entry["n_tensors"]),
+                    "read_probability": (
+                        routing.read_probability
+                        if name == "routed_experts" and routing is not None
+                        else READ_CLASS_TABLE[name]
+                    ),
+                }
+                for name, entry in class_totals.items()
+            },
+            "reconciliation": dict(reconciliation),
+            "unpriced_assignment_names": list(unpriced_assignment_names),
+        }
+
+    def _live_tensor_name(self, projection, key: str) -> str:
+        """Use the live spelling, or the checkpoint spelling for a declared drop."""
+        projected = projection.checkpoint_to_live(key)
+        return projected.target if projected.outcome == self.names.MAPPED else self.names.strip_weight_leaf(key)
+
+    def exported_checkpoint_read_traffic(
+        self,
+        export_dir: str | os.PathLike,
+        *,
+        profile=None,
+        config: Mapping[str, Any] | None = None,
+        context: str = "exported_checkpoint_read_traffic",
+    ) -> dict:
+        """The same stat, measured from an exported checkpoint's own headers.
+
+        This is the form the shipcard stamps, and it is the stronger of the two:
+        it reads the bytes the artifact actually ships rather than the bytes a
+        recipe predicts, so it cannot describe a different assignment than the
+        one on disk -- the failure mode that has now shipped twice on
+        ``achieved_bpp`` (see :func:`shipcard.allocator_achieved_bpp`).
+
+        Every tensor span in every shard is classified and counted exactly once;
+        the sum of stored bytes equals the checkpoint's own tensor-data total by
+        construction, which is asserted.
+        """
+        export_dir = str(export_dir)
+        if profile is None:
+            profile = self.detect_profile(
+                export_dir, entrypoint="read-traffic")
+        if config is None:
+            config = read_model_config(export_dir)
+
+        projection = self.names.NameProjection(profile)
+        spans = self.footprint.source_tensor_span_bytes(export_dir)
+
+        embedding = self.resolve_embedding_disposition(
+            [name for key in spans for name in (key, self._live_tensor_name(projection, key))],
+            profile=profile, config=config, context=context,
+        )
+
+        vocab_size = resolve_vocab_size(config)
+        header_meta = _header_meta(export_dir)
+        scaled_stems = self.scaled_module_stems(header_meta)
+        quant_targets = quantization_targets(export_dir)
+        integer_tally = _IntegerTensorTally(vocab_size)
+
+        class_totals = _new_class_totals()
+        observed_expert_counts: dict[str, int] = {}
+        saw_routed = False
+        for key, nbytes in sorted(spans.items()):
+            dtype, shape = header_meta.get(key, (None, None))
+            klass = self.classify_read_class(
+                self._live_tensor_name(projection, key), profile=profile, checkpoint_key=key,
+                in_assignment=False, embedding_streamed=embedding.streamed,
+                dtype=dtype, shape=shape, vocab_size=vocab_size,
+                scaled_stems=scaled_stems, quant_targets=quant_targets,
+                context=context, projection=projection)
+            integer_tally.note(dtype, shape, nbytes, klass)
+            # An exported artifact has no allocator/floor distinction on disk, so
+            # every always-active tensor lands in `held_fixed`; the recipe-side
+            # dense/held_fixed split is only available pre-export.
+            saw_routed |= klass == "routed_experts"
+            class_totals[klass]["stored_bytes"] += int(nbytes)
+            class_totals[klass]["n_tensors"] += 1
+
+        for name, (_dtype, shape) in header_meta.items():
+            if len(shape) == 3 and _has_experts_segment(self.names.strip_weight_leaf(name)):
+                observed_expert_counts[name] = shape[0]
+
+        ledger_total = sum(
+            int(entry["stored_bytes"]) for entry in class_totals.values())
+        measured_total = self.footprint.source_checkpoint_bytes(export_dir)[0]
+        if ledger_total != measured_total:
+            raise ReadTrafficError(
+                f"[read_traffic] {context}: classified {ledger_total} of "
+                f"{measured_total} tensor-data bytes under {export_dir!r}. Every "
+                "shipped byte must be classified; an unclassified remainder is a "
+                "silently omitted term in the bandwidth figure."
+            )
+
+        # Resident, never per-token traffic -- and outside the shard ledger, so it
+        # is added only after the reconciliation above has passed.
+        codebook_bytes, codebook_source = _exported_codebook_sidecar_bytes(
+            export_dir, context=context)
+        if codebook_bytes:
+            class_totals["resident_codebooks"]["stored_bytes"] += int(codebook_bytes)
+            class_totals["resident_codebooks"]["n_tensors"] += 1
+
+        routing = resolve_routing_factor(
+            config, observed_expert_counts=observed_expert_counts, context=context,
+        ) if saw_routed else None
+        _apply_probabilities(class_totals, routing)
+        return self._finalize(
+            class_totals, routing,
+            reconciliation={
+                "ledger_stored_bytes": ledger_total,
+                "checkpoint_tensor_data_bytes": measured_total,
+                "agrees": True,
+                "codebook_sidecar_bytes_outside_shards": int(codebook_bytes),
+                "codebook_sidecar_source": codebook_source,
+            },
+            embedding=embedding,
+            integer_tally=integer_tally,
+            # Deliberately NOT f"...under {export_dir}": during a staged export
+            # this function runs against the ATOMIC STAGING directory, which the
+            # publishing rename then destroys -- so an embedded absolute path is
+            # provenance naming a directory that no longer exists by the time
+            # anyone reads the card. The card already records the final location
+            # in `model_dir`. Describe WHAT was measured, matching the sibling
+            # assignment claim ("allocator assignment + source checkpoint spans").
+            measured_from="exported safetensors headers",
+        )
+
+    def read_traffic_claim(
+        self,
+        export_dir: str | os.PathLike | None,
+        *,
+        profile=None,
+        config: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """The value-plus-provenance dict stamped beside ``achieved_bpp``.
+
+        Advisory by construction, exactly like
+        :func:`shipcard.allocator_achieved_bpp`'s cross-check: a bug in this
+        accounting must never strand a finished export at card-writing time, so
+        a failure is reported as a named ``reason`` rather than raised.  The
+        number is either measured and complete or absent -- never partial, which
+        would be the silent-zero failure this module exists to avoid.
+        """
+        if not export_dir:
+            return {"value": None, "source": None, "reason": "no export directory"}
+        try:
+            report = self.exported_checkpoint_read_traffic(
+                export_dir, profile=profile, config=config)
+        except Exception as exc:  # advisory: never block a finished export
+            return {
+                "value": None,
+                "source": None,
+                "reason": f"{type(exc).__name__}: {exc}",
+            }
+        return _claim_from_report(report)

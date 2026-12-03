@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .packed_expert_split import _split_packed_expert_tensor
+from .packed_expert_split import split_packed_expert_views
 
 
 # Historical receipt identity, retained across the move from measure_quant_cost.
@@ -727,6 +727,24 @@ class PackedExpertProjection:
         if gradient.shape != self.parameter.shape:
             raise RuntimeError(f"packed projection gradient shape differs for {self.qname}")
         return gradient[self.expert_id, self.output_slice, :]
+
+
+def _packed_expert_projection_names(profile, param_name: str) -> tuple[str, ...]:
+    try:
+        if profile is None:
+            from .model_profiles import DefaultProfile
+            profile = DefaultProfile()
+        return tuple(profile.packed_expert_projection_names(param_name)) or (str(param_name),)
+    except Exception:
+        return (str(param_name),)
+
+
+def _split_packed_expert_tensor(
+    packed_param: torch.Tensor, param_name: str, profile,
+) -> list[tuple[str, torch.Tensor]]:
+    """Apply the profile's projection names to a packed expert tensor."""
+    return split_packed_expert_views(
+        packed_param, param_name, _packed_expert_projection_names(profile, param_name))
 
 
 def refresh_packed_expert_projections(members, profile) -> list[PackedExpertProjection]:

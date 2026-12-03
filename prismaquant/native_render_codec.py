@@ -3102,7 +3102,7 @@ def quantize_2d_group_same_shape(
 _batch_logger = logging.getLogger("prismaquant.export_batched_gptq")
 
 
-def _build_H_stack(
+def build_gptq_hessian_stack(
     activations_list: list[torch.Tensor],
     in_features: int,
     device: torch.device,
@@ -3276,7 +3276,7 @@ def gptq_obs_rounding_nvfp4_batched(
         Ec = e_end - e_start
         W = weights[e_start:e_end].clone()  # [Ec, out, in]
         # 1. Build H_stack + dead_mask for this E-chunk.
-        H_stack, dead_mask = _build_H_stack(
+        H_stack, dead_mask = build_gptq_hessian_stack(
             activations_list[e_start:e_end],
             in_features,
             device,
@@ -3620,13 +3620,7 @@ def quantize_2d_nvfp4_group_batched(
         acts_list.append(a if a is not None else torch.zeros(
             0, weights.shape[2], dtype=torch.float32, device=device))
 
-    # Per-Linear NVFP4 global_real overrides (from joint fused-sibling).
-    # When recipe_key isn't in joint_globals, the batched path computes
-    # per-Linear from the weights — pass `None` for that Linear. We
-    # represent the override array as a [E] tensor with NaN for "no
-    # override"; the batched function expects a single tensor of shape
-    # [E], so we must split into "all overridden" or "none overridden"
-    # groups within this function or fall back to per-Linear when mixed.
+    # Each batch takes either one joint scale per Linear or no overrides.
     overrides_list = [joint_globals.get(it[2]) for it in items]
     if all(v is not None for v in overrides_list):
         global_real_overrides = torch.stack(
@@ -3635,42 +3629,21 @@ def quantize_2d_nvfp4_group_batched(
     elif all(v is None for v in overrides_list):
         global_real_overrides = None
     else:
-        # Mixed — split into homogeneous sub-groups and recurse.
         with_idx = [i for i, v in enumerate(overrides_list) if v is not None]
         without_idx = [i for i, v in enumerate(overrides_list) if v is None]
-        results: list[dict] = [None] * n  # type: ignore[list-item]
-        if with_idx:
-            sub = [items[i] for i in with_idx]
+        results = {}
+        for indices in (with_idx, without_idx):
             sub_results = quantize_2d_nvfp4_group_batched(
-                sub, joint_globals, device, expert_chunk=expert_chunk,
+                [items[i] for i in indices], joint_globals, device, expert_chunk=expert_chunk,
                 activations=activations, input_global_scales=input_global_scales,
                 levers=levers,
             )
-            for i, r in zip(with_idx, sub_results):
-                results[i] = r
-        if without_idx:
-            sub = [items[i] for i in without_idx]
-            sub_results = quantize_2d_nvfp4_group_batched(
-                sub, joint_globals, device, expert_chunk=expert_chunk,
-                activations=activations, input_global_scales=input_global_scales,
-                levers=levers,
-            )
-            for i, r in zip(without_idx, sub_results):
-                results[i] = r
-        return results
+            results.update(zip(indices, sub_results))
+        return [results[i] for i in range(n)]
 
-    # Run the batched activation-aware passes. Match the per-Linear
-    # `quantize_2d` ordering: GPTQ → scale_sweep.
-    # Codex review #46 batched extension: per-Linear damping sweep.
-    # Run GPTQ at each candidate damp, measure activation-weighted
-    # output MSE per Linear, keep the best per Linear. Cost is
-    # n_candidates × the unswept GPTQ pass; gated by env so prod
-    # default keeps the existing single-damp speed.
+    # Match the scalar order. Apply GPTQ before the scale sweep.
     if levers.gptq:
-        # Default ON (validated on Qwen3-0.6B audit). =0 to disable.
-        damp_sweep_on = (
-            gptq_damp_sweep_enabled(levers=levers))
-        if damp_sweep_on:
+        if gptq_damp_sweep_enabled(levers=levers):
             damp_candidates = (0.001, 0.005, 0.01, 0.05, 0.1)
             best_w = None
             best_err = None  # [E] of activation-weighted MSE

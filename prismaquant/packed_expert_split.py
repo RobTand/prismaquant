@@ -4,29 +4,11 @@ from __future__ import annotations
 import torch
 
 
-def _packed_expert_projection_names(profile, param_name: str) -> tuple[str, ...]:
-    if profile is None:
-        try:
-            from .model_profiles import DefaultProfile
-            profile = DefaultProfile()
-        except Exception:
-            profile = None
-    if profile is not None:
-        try:
-            projections = tuple(profile.packed_expert_projection_names(param_name))
-            if projections:
-                return projections
-        except Exception:
-            pass
-    return (str(param_name),)
-
-
-def _split_packed_expert_tensor(
+def split_packed_expert_views(
     packed_param: torch.Tensor,
     param_name: str,
-    profile,
+    projections: tuple[str, ...],
 ) -> list[tuple[str, torch.Tensor]]:
-    projections = _packed_expert_projection_names(profile, param_name)
     if projections == (param_name,):
         return [(param_name, packed_param)]
     rows = int(packed_param.shape[1])

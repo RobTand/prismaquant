@@ -689,12 +689,8 @@ register_format(FormatSpec(
     act_group_size=16, family="nv", min_capability_sm=100,
     autoround_config=lambda: _nv_autoround(4, 16, 4),
     quantize_dequantize=_nvfp4_export_aligned_rtn,
-    # activations: per-group dynamic RTN, NOT the export codec — see
-    # _nvfp4_export_aligned_rtn docstring (batch-dependence).  This is the
-    # screen baseline; what the kernel actually executes -- static G plus
-    # UE4M3 block scales -- is the contract below, which a consumer holding
-    # the calibrated maximum prices through (opt-in for this row, see
-    # StaticActivationContract.measured_as_served).
+    # Screen with dynamic RTN. Price the served static scale through the
+    # activation contract when the caller has a calibrated maximum.
     activation_quantize_dequantize=_make_rtn("fp4_e2m1", 16),
     static_activation_contract=NVFP4_SERVED_ACTIVATION_CONTRACT,
 ))

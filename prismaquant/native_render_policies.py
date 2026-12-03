@@ -5,18 +5,13 @@ import math
 import os
 import struct
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
 
+from . import torch_types
 from .format_grids import FP4_E2M1_MAX, FP8_E4M3_MAX
-
-if TYPE_CHECKING:
-    import torch
 
 NVFP4_INPUT_GLOBAL_SCALE_SUFFIX = "input_global_scale"
 UNCALIBRATED_INPUT_GLOBAL_SCALE = 1.0
-LEGACY_INPUT_GLOBAL_SCALE_POLICY = (
-    "legacy_6_over_calibration_amax.v1"
-)
+LEGACY_INPUT_GLOBAL_SCALE_POLICY = "legacy_6_over_calibration_amax.v1"
 FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY = (
     "full_e4m3_range_448x6_over_calibration_amax.v1"
 )
@@ -32,23 +27,14 @@ NVFP4_SCALE_RULE_STATIC_6 = "static_6"
 NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE = "four_over_six_mse"
 NVFP4_SCALE_RULE_JOINT_MSE = "joint_mse"
 _NVFP4_SCALE_RULE_ALIASES = {
-    "": NVFP4_SCALE_RULE_STATIC_6,
-    "default": NVFP4_SCALE_RULE_STATIC_6,
-    "static": NVFP4_SCALE_RULE_STATIC_6,
-    "static_6": NVFP4_SCALE_RULE_STATIC_6,
-    "six": NVFP4_SCALE_RULE_STATIC_6,
-    "6": NVFP4_SCALE_RULE_STATIC_6,
-    "4/6": NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE,
-    "4over6": NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE,
-    "four_over_six": NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE,
-    "four_over_six_mse": NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE,
-    "mse": NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE,
-    "joint": NVFP4_SCALE_RULE_JOINT_MSE,
-    "joint_mse": NVFP4_SCALE_RULE_JOINT_MSE,
-    "joint_scale": NVFP4_SCALE_RULE_JOINT_MSE,
-    "joint_scale_opt": NVFP4_SCALE_RULE_JOINT_MSE,
-    "joint_scale_optimization": NVFP4_SCALE_RULE_JOINT_MSE,
-    "codebook_mse": NVFP4_SCALE_RULE_JOINT_MSE,
+    alias: rule
+    for rule, aliases in (
+        (NVFP4_SCALE_RULE_STATIC_6, ("", "default", "static", "six", "6")),
+        (NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE, ("4/6", "4over6", "four_over_six", "mse")),
+        (NVFP4_SCALE_RULE_JOINT_MSE, ("joint", "joint_scale", "joint_scale_opt",
+                                      "joint_scale_optimization", "codebook_mse")),
+    )
+    for alias in (rule, *aliases)
 }
 
 
@@ -66,15 +52,22 @@ def resolve_nvfp4_scale_rule(raw: str) -> str:
     try:
         return _NVFP4_SCALE_RULE_ALIASES[key]
     except KeyError as exc:
-        allowed = ", ".join(sorted({
-            NVFP4_SCALE_RULE_STATIC_6,
-            NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE,
-            NVFP4_SCALE_RULE_JOINT_MSE,
-        }))
+        allowed = ", ".join(sorted(set(_NVFP4_SCALE_RULE_ALIASES.values())))
         raise ValueError(
             f"unsupported {NVFP4_SCALE_RULE_ENV}={raw!r}; "
             f"expected one of: {allowed}"
         ) from exc
+
+
+_INPUT_POLICY_ALIASES = {
+    alias: policy
+    for policy, aliases in (
+        (LEGACY_INPUT_GLOBAL_SCALE_POLICY, ("legacy",)),
+        (FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY, ("full", "full_e4m3", "full_e4m3_range")),
+        (MSE_GRID_INPUT_GLOBAL_SCALE_POLICY, ("mse", "mse_grid")),
+    )
+    for alias in (policy, policy.removesuffix(".v1"), *aliases)
+}
 
 
 def resolve_input_global_scale_policy(
@@ -89,24 +82,6 @@ def resolve_input_global_scale_policy(
     identity is serialized.  No runtime consumer needs to consult the env.
     """
 
-    aliases = {
-        "legacy": LEGACY_INPUT_GLOBAL_SCALE_POLICY,
-        "legacy_6_over_calibration_amax": LEGACY_INPUT_GLOBAL_SCALE_POLICY,
-        LEGACY_INPUT_GLOBAL_SCALE_POLICY: LEGACY_INPUT_GLOBAL_SCALE_POLICY,
-        "full": FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY,
-        "full_e4m3": FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY,
-        "full_e4m3_range": FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY,
-        "full_e4m3_range_448x6_over_calibration_amax": (
-            FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY
-        ),
-        FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY: (
-            FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY
-        ),
-        "mse": MSE_GRID_INPUT_GLOBAL_SCALE_POLICY,
-        "mse_grid": MSE_GRID_INPUT_GLOBAL_SCALE_POLICY,
-        "mse_grid_calibrated": MSE_GRID_INPUT_GLOBAL_SCALE_POLICY,
-        MSE_GRID_INPUT_GLOBAL_SCALE_POLICY: MSE_GRID_INPUT_GLOBAL_SCALE_POLICY,
-    }
     if value is None:
         env = os.environ if environ is None else environ
         value = (
@@ -116,7 +91,7 @@ def resolve_input_global_scale_policy(
             )).strip() == "1"
             else LEGACY_INPUT_GLOBAL_SCALE_POLICY
         )
-    canonical = aliases.get(str(value).strip().lower())
+    canonical = _INPUT_POLICY_ALIASES.get(str(value).strip().lower())
     if canonical is None:
         raise ValueError(
             f"unknown NVFP4 input-global-scale policy {value!r}; expected "
@@ -167,7 +142,7 @@ def input_global_scale_from_max_abs(
     return result
 
 
-def input_global_scale_tensor(value: float) -> torch.Tensor:
+def input_global_scale_tensor(value: float) -> torch_types.Tensor:
     """Canonical compressed-tensors scalar representation: F32 shape ``[1]``."""
 
     rounded = struct.unpack("<f", struct.pack("<f", float(value)))[0]

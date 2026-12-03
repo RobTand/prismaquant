@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 from functools import cache
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    import torch
+from . import torch_types
 
 FP4_E2M1_MAX = 6.0
 FP8_E4M3_MAX = 448.0
 _E2M1_POSITIVE = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
-def _e2m1_codebook(*, device=None) -> torch.Tensor:
+
+def _e2m1_codebook(*, device=None) -> torch_types.Tensor:
     import torch
     values = set(_E2M1_POSITIVE)
     return torch.tensor(sorted(values | {-value for value in values}),
@@ -23,15 +22,15 @@ def cpu_e2m1_codebook():
     return _e2m1_codebook(device="cpu")
 
 
-_CODEBOOK_DEVICE_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
+_CODEBOOK_DEVICE_CACHE: dict[tuple[int, str, torch_types.dtype], torch_types.Tensor] = {}
 
 
 def _codebook_on_device(
-    codebook: torch.Tensor,
+    codebook: torch_types.Tensor,
     *,
-    device: torch.device,
-    dtype: torch.dtype,
-) -> torch.Tensor:
+    device: torch_types.device,
+    dtype: torch_types.dtype,
+) -> torch_types.Tensor:
     import torch
     if codebook.device == device and codebook.dtype == dtype:
         return codebook.contiguous()
@@ -59,13 +58,13 @@ def _codebook_on_device(
     return cached
 
 
-def _e2m1_positive_table(device) -> torch.Tensor:
+def _e2m1_positive_table(device) -> torch_types.Tensor:
     import torch
     grid = _codebook_on_device(cpu_e2m1_codebook(), device=device, dtype=torch.float32)
     return grid[-len(_E2M1_POSITIVE):]
 
 
-def _mx_rounded_amax_power2(amax: torch.Tensor) -> torch.Tensor:
+def _mx_rounded_amax_power2(amax: torch_types.Tensor) -> torch_types.Tensor:
     """Round the block maximum with the FP4 mantissa mask."""
     import torch
     x = amax.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny)
