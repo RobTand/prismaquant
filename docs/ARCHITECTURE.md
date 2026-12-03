@@ -31117,30 +31117,41 @@ and files hash in parallel, on at most as many workers as the process's CPU
 affinity allows. The engine is off by default. To use it, set
 `PQ_SHIPCARD_RS` to the binary's absolute path and `PQ_SHIPCARD_RS_SHA256` to
 its SHA-256 (`docs/design/runtime_flags.md` §6). `prismaquant/shipcard_rs.py`
-is the bridge; it imports only the standard library, `digests` and
-`io_buffers`. It checks the configuration before it looks at any input: both
-variables, a lowercase 64-digit pin, an absolute normalized path reached with
-no symlink, a regular file the caller may execute, and a known
-`PQ_SHIPCARD_RS_MODE`. It copies the verified bytes into a sealed memfd
-(`io_buffers.SealedBuffer`) and executes that descriptor, so the program that
-runs is the program that was hashed. The Python code stays the reference and
+is the bridge; it imports only the standard library, `contract_checks` (the
+strict JSON reader), `digests` and `io_buffers`. Each public entry point calls
+`shipcard_rs.engine()` before it looks at its own input. On every call that
+checks both variables, a lowercase 64-digit pin, an absolute normalized path
+with no surrounding whitespace or NUL reached with no symlink, a regular file
+this process may execute by its effective IDs, and a known
+`PQ_SHIPCARD_RS_MODE`, then rereads and rehashes the opened file. Only bytes
+that match the pin are used: they are kept in a sealed memfd
+(`io_buffers.SealedBuffer`, cached by that digest) and that descriptor is
+executed, so the program that runs is the program that was hashed. Every
+descriptor is owned by one list or variable and closed exactly once, also
+when an interrupt arrives. The Python code stays the reference and
 the refusal owner. The engine either returns a result or declines, and a
 decline runs the reference, which returns or raises its own error. The engine
 declines every input it cannot prove it answers byte for byte: a symlink in
 the root path or anywhere in the tree, a special file, a non-UTF-8 name, a
 JSON value that Python reads and Rust cannot hold (lone surrogates, an integer
 longer than the caller's `sys.get_int_max_str_digits()`, deep nesting), and
-every input the reference refuses. It opens files only beneath the root with
+every input the reference refuses. It walks the root path component by
+component with `O_NOFOLLOW`, declines a trailing slash, and at the end of
+every operation walks the path again and declines when it names another
+directory. It opens files only beneath the root with
 `RESOLVE_NO_SYMLINKS`, `O_NOFOLLOW` and `O_NONBLOCK`, takes each size and
 digest from one descriptor, and declines a file whose stat moves while it is
 read. A configuration fault, an engine that cannot start or exits non-zero,
 and any reply outside the contract (strict UTF-8 JSON, no duplicate keys or
 nonfinite constants, the exact keys and types of each operation's result, a
-non-empty string reason on a decline) raise `RuntimeError`, never the
+non-empty string reason on a decline, the exact manifest `schema` and
+`algorithm`) raise `RuntimeError`, never the
 `OSError` or `ValueError` a caller reads as a refusal, and never fall back in
 silence. `PQ_SHIPCARD_RS_MODE=compare` runs both and raises when their JSON
 differs; `PQ_SHIPCARD_RS_PROFILE=1` forwards the engine's phase timings to
-stderr. The reference opens each weight container with `O_NONBLOCK`, so a
+stderr. The engine takes no arguments, refuses a digit limit that does not fit
+its word size, and exits non-zero when it cannot write and flush its whole
+reply. The reference opens each weight container with `O_NONBLOCK`, so a
 FIFO is refused instead of blocking. The slot replay registry, card writing
 and locking, `git_provenance` and the D34 receipt validators stay in Python:
 they are plugin dispatch or cheap dictionary logic, not hot paths. Tests:

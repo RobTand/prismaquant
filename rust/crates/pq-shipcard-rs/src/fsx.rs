@@ -82,6 +82,9 @@ pub fn lstat_at(dir: impl AsFd, name: &str) -> R<Stat> {
 /// `O_NOFOLLOW`, so neither the root nor any parent can be a symlink (a
 /// trailing slash cannot make the kernel follow one either). `..` declines.
 pub fn open_root(path: &str) -> R<(OwnedFd, Stat)> {
+    if path.is_empty() || (path.len() > 1 && path.ends_with('/')) {
+        return decline("empty artifact path or trailing slash");
+    }
     let (start, rest) = match path.strip_prefix('/') {
         Some(rest) => ("/", rest),
         None => (".", path),
@@ -97,6 +100,17 @@ pub fn open_root(path: &str) -> R<(OwnedFd, Stat)> {
     }
     let opened = rustix::fs::fstat(&dir)?;
     Ok((dir, opened))
+}
+
+/// Walk the path again: it must still name the directory the run opened.
+pub fn require_same_root(path: &str, opened: &Stat) -> R<()> {
+    let now = content_stat(&open_root(path)?.1);
+    let then = content_stat(opened);
+    if (now.device, now.inode) == (then.device, then.inode) {
+        Ok(())
+    } else {
+        decline("artifact root changed during the run")
+    }
 }
 
 fn open_beneath(root: impl AsFd, rel: &str, extra: OFlags) -> R<OwnedFd> {
@@ -311,6 +325,12 @@ mod tests {
             assert!(open_root(&path(bad.clone())).is_err(), "{bad:?}");
         }
         assert!(open_root(&(path(base.join("link")) + "/")).is_err());
+        assert!(open_root(&(path(real.join("inner")) + "/")).is_err());
+        let (_, opened) = open_root(&path(real.join("inner"))).expect("open");
+        assert!(require_same_root(&path(real.join("inner")), &opened).is_ok());
+        std::fs::rename(real.join("inner"), real.join("moved")).expect("rename");
+        std::fs::create_dir(real.join("inner")).expect("mkdir");
+        assert!(require_same_root(&path(real.join("inner")), &opened).is_err());
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
 }

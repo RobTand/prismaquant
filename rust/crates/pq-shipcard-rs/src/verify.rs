@@ -196,8 +196,8 @@ pub fn read_containers(
         .filter(|n| n.ends_with(".safetensors"))
         .collect();
     // Walk the path again without following a link: the same directory must still be there.
-    let now = fsx::content_stat(&fsx::open_root(root_path)?.1);
-    if again != names || (now.device, now.inode) != (root_stat.device, root_stat.inode) {
+    fsx::require_same_root(root_path, &opened)?;
+    if again != names {
         return decline("artifact namespace changed during verification");
     }
     let (bytes, calls) = containers

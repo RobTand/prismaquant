@@ -257,13 +257,15 @@ class SealedBuffer:
         fd = self._fd
         if fd is None:
             raise RuntimeError("sealed io buffer is closed")
-        dup = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)
-        try:
+        dup = None
+        try:  # Ownership passes to the caller only on return; any exception closes it once.
+            dup = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)
             _require_kernel_seals(dup)
-            return dup
-        except BaseException:
-            os.close(dup)
-            raise
+            owned, dup = dup, None
+            return owned
+        finally:
+            if dup is not None:
+                os.close(dup)
 
     @contextmanager
     def readonly(self):

@@ -34,72 +34,92 @@ from .io_buffers import SealedBuffer
 ENGINE = "PQ_SHIPCARD_RS"
 PIN = "PQ_SHIPCARD_RS_SHA256"
 _LOCK = threading.Lock()
-_SEALED: dict[tuple[str, str], SealedBuffer] = {}  # never closed: a call may hold a duplicate
+_SEALED: dict[str, SealedBuffer] = {}  # by verified SHA-256; never closed, a call may hold a duplicate
 
 
 def _fault(message: str) -> RuntimeError:
     return RuntimeError(f"{ENGINE}: {message}")
 
 
+def _close_all(fds: list[int]) -> None:
+    """Close each owned descriptor exactly once, even when a close raises."""
+    while fds:
+        fd = fds.pop()
+        try:
+            os.close(fd)
+        finally:
+            _close_all(fds)
+
+
+def _may_execute(info: os.stat_result) -> bool:
+    """Execute permission for this process's effective IDs, from the opened file's mode."""
+    euid = os.geteuid()
+    if euid == 0:
+        return bool(info.st_mode & 0o111)
+    if info.st_uid == euid:
+        return bool(info.st_mode & stat.S_IXUSR)
+    if info.st_gid == os.getegid() or info.st_gid in os.getgroups():
+        return bool(info.st_mode & stat.S_IXGRP)
+    return bool(info.st_mode & stat.S_IXOTH)
+
+
 def _read_executable(path: str) -> bytes:
-    """The bytes of a regular, caller-executable file reached with no symlink on the way."""
-    if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path:
+    """The bytes of a regular, executable file reached with no symlink on the way."""
+    if (path != path.strip() or "\x00" in path or not path.startswith("/") or path.startswith("//")
+            or os.path.normpath(path) != path):
         raise _fault(f"needs an absolute normalized path, not {path!r}")
-    parts = path.split("/")[1:]
-    directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    parts, fds = path.split("/")[1:], []
     try:
+        fds.append(os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
         for part in parts[:-1]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                            dir_fd=directory)
-            os.close(directory)
-            directory = child
-        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                     dir_fd=directory)
-    except OSError as exc:
-        raise _fault(f"cannot open {path!r} without following a symlink: {exc}") from None
-    finally:
-        os.close(directory)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or not os.access(f"/proc/self/fd/{fd}", os.X_OK):
-            raise _fault(f"{path!r} is not a regular file the caller may execute")
+            fds.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fds[-1]))
+        fds.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fds[-1]))
+        info = os.fstat(fds[-1])
+        if not stat.S_ISREG(info.st_mode) or not _may_execute(info):
+            raise _fault(f"{path!r} is not a regular file this process may execute")
         chunks = []
-        while chunk := os.read(fd, 1 << 20):
+        while chunk := os.read(fds[-1], 1 << 20):
             chunks.append(chunk)
-        payload = b"".join(chunks)
-        if len(payload) != info.st_size:
-            raise _fault(f"{path!r} changed while it was read")
-        return payload
+    except OSError as exc:
+        raise _fault(f"cannot read {path!r} without following a symlink: {exc}") from None
     finally:
-        os.close(fd)
+        _close_all(fds)
+    payload = b"".join(chunks)
+    if len(payload) != info.st_size:
+        raise _fault(f"{path!r} changed while it was read")
+    return payload
 
 
-def _sealed_engine() -> SealedBuffer | None:
-    """The pinned engine in a sealed memfd, or ``None`` when no engine is configured."""
+def engine() -> SealedBuffer | None:
+    """The configured engine, verified now, in a sealed memfd; ``None`` when none is configured.
+
+    Every call checks the configuration and rereads and rehashes the file, so a
+    public entry point calls this before it looks at its own input.
+    """
     path, pin = os.environ.get(ENGINE), os.environ.get(PIN)
-    mode = os.environ.get("PQ_SHIPCARD_RS_MODE", "")
-    if mode not in ("", "compare"):
-        raise _fault(f"unknown PQ_SHIPCARD_RS_MODE {mode!r}")
+    if os.environ.get("PQ_SHIPCARD_RS_MODE", "") not in ("", "compare"):
+        raise _fault(f"unknown PQ_SHIPCARD_RS_MODE {os.environ['PQ_SHIPCARD_RS_MODE']!r}")
     if path is None and pin is None:
         return None
-    if not path or pin is None or type(pin) is not str or not is_sha256hex(pin):
+    if not path or pin is None or not is_sha256hex(pin):
         raise _fault(f"needs both {ENGINE} and {PIN}, a 64-digit lowercase SHA-256")
+    payload = _read_executable(path)
+    if bytes_sha256hex(payload) != pin:
+        raise _fault(f"{path!r} does not match {PIN}")
     with _LOCK:
-        if (path, pin) not in _SEALED:
-            payload = _read_executable(path)
-            if bytes_sha256hex(payload) != pin:
-                raise _fault(f"{path!r} does not match {PIN}")
-            buffer = SealedBuffer(len(payload))
+        if pin not in _SEALED:
+            buffer = None
             try:
+                buffer = SealedBuffer(len(payload))
                 buffer.fill_bytes(payload)
                 if buffer.seal() != pin:
                     raise _fault("sealed bytes differ from the pinned digest")
                 buffer.require_sealed()
-            except BaseException:
-                buffer.close()
-                raise
-            _SEALED[path, pin] = buffer
-        return _SEALED[path, pin]
+                _SEALED[pin], buffer = buffer, None
+            finally:
+                if buffer is not None:
+                    buffer.close()
+        return _SEALED[pin]
 
 
 def _engine_value_ok(value) -> bool:
@@ -145,9 +165,13 @@ def _result_ok(op: str, request: dict, result) -> bool:
     return _engine_value_ok(result) and (_engine_manifest_ok(result) if op == "weight_manifest" else _engine_receipt_ok(result))
 
 
-def native_or_reference(op: str, reference: Callable[[], Any], *, root: os.PathLike | str, **request: Any) -> Any:
-    engine = _sealed_engine()
-    if engine is None:
+def native_or_reference(sealed: SealedBuffer | None, op: str, reference: Callable[[], Any], *,
+                        root: os.PathLike | str, exact: dict | None = None, **request: Any) -> Any:
+    """Answer ``op`` with ``sealed`` (from :func:`engine`) or with ``reference``.
+
+    ``exact`` names result fields that must equal the given value and type.
+    """
+    if sealed is None:
         return reference()
     try:
         threads = min(int(os.environ.get("PQ_SHIPCARD_RS_THREADS") or len(os.sched_getaffinity(0))), 256)
@@ -161,8 +185,9 @@ def native_or_reference(op: str, reference: Callable[[], Any], *, root: os.PathL
         body = json.dumps(request, ensure_ascii=False).encode()
     except UnicodeEncodeError:  # A surrogate-escaped name: the engine reads UTF-8 only.
         return reference()
-    fd = engine.dup_sealed_fd()
+    fd = None
     try:
+        fd = sealed.dup_sealed_fd()
         child = subprocess.run([f"/proc/self/fd/{fd}"], pass_fds=(fd,), input=body,
                                capture_output=True, check=False)
         reply = strict_json_loads(
@@ -171,7 +196,8 @@ def native_or_reference(op: str, reference: Callable[[], Any], *, root: os.PathL
     except (OSError, ValueError) as exc:
         raise _fault(f"{op} failed: {exc!r}") from None
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
     if reply is None:
         raise _fault(f"{op} exited {child.returncode}: {child.stderr.decode(errors='replace')[:2000]}")
     if os.environ.get("PQ_SHIPCARD_RS_PROFILE"):
@@ -180,7 +206,9 @@ def native_or_reference(op: str, reference: Callable[[], Any], *, root: os.PathL
             and type(reply["reason"]) is str and reply["reason"] and _engine_value_ok(reply["reason"])):
         return reference()
     if not (type(reply) is dict and list(reply) == ["status", "result"] and reply["status"] == "ok"
-            and _result_ok(op, request, reply["result"])):
+            and _result_ok(op, request, reply["result"])
+            and (not exact or type(reply["result"]) is dict and all(
+                type(reply["result"].get(k)) is type(v) and reply["result"][k] == v for k, v in exact.items()))):
         raise _fault(f"{op} returned a reply outside the contract")
     result = reply["result"]
     if os.environ.get("PQ_SHIPCARD_RS_MODE") == "compare":

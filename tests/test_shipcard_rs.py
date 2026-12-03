@@ -7,11 +7,13 @@ refusal to be identical with the engine on and off.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
 import os
 import random
+import stat
 import struct
 import subprocess
 import sys
@@ -40,7 +42,7 @@ def _engine(tmp_path, monkeypatch, reply, code=0, name="engine"):
 def test_unset_engine_runs_reference(monkeypatch):
     monkeypatch.delenv(shipcard_rs.ENGINE, raising=False)
     monkeypatch.delenv(shipcard_rs.PIN, raising=False)
-    assert shipcard_rs.native_or_reference("identity", lambda: "ref", root="/x") == "ref"
+    assert shipcard_rs.native_or_reference(shipcard_rs.engine(), "identity", lambda: "ref", root="/x") == "ref"
 
 
 @pytest.mark.parametrize("op,reply,code,mode,expected", [
@@ -61,8 +63,9 @@ def test_unset_engine_runs_reference(monkeypatch):
     ("identity", {"status": "declined", "reason": "x", "more": 1}, 0, "", "outside the contract"),
     ("identity", {"status": "ok", "result": D}, 0, "", "outside the contract"),
     ("identity", {"status": "ok", "result": [D, D]}, 0, "", "outside the contract"),
-    ("weight_manifest", {"status": "ok", "result": {"schema": "s", "algorithm": "sha256",
-                         "files": {"a": {"bytes": True, "sha256": D}}}}, 0, "", "outside the contract"),
+    *[("weight_manifest", {"status": "ok", "result": {"schema": schema, "algorithm": algorithm,
+       "files": {"a": {"bytes": size, "sha256": D}}}}, 0, "", "outside the contract")
+      for schema, algorithm, size in (("s", "sha256", True), (1, "sha256", 1), ("s", [], 1), ("t", "sha256", 1))],
     ("verify_safetensors", {"status": "ok", "result": [{"device": 1, "inode": 2}, {}, False, 0]}, 0, "",
      "outside the contract"),
 ])
@@ -70,7 +73,9 @@ def test_bridge_contract(tmp_path, monkeypatch, op, reply, code, mode, expected)
     _engine(tmp_path, monkeypatch, reply, code)
     monkeypatch.setenv("PQ_SHIPCARD_RS_MODE", mode)
     reference = lambda: [D] if mode else ["c" * 64]
-    run = lambda: shipcard_rs.native_or_reference(op, reference, root=tmp_path, scopes=[[False] * 3])
+    run = lambda: shipcard_rs.native_or_reference(shipcard_rs.engine(), op, reference, root=tmp_path,
+                                                  scopes=[[False] * 3],
+                                                  exact={"schema": "s", "algorithm": "sha256"} if "manifest" in op else None)
     if expected in ("ref", "fast"):
         assert run() == (reference() if expected == "ref" else [D])
     else:
@@ -78,14 +83,15 @@ def test_bridge_contract(tmp_path, monkeypatch, op, reply, code, mode, expected)
             run()
 
 
-@pytest.mark.parametrize("fault", ["pin only", "path only", "upper pin", "spaced pin", "relative", "//",
-                                   "symlink", "not executable", "fifo", "absent", "wrong pin", "mode"])
+@pytest.mark.parametrize("fault", ["pin only", "path only", "upper pin", "spaced pin", "relative", "//", "spaced path",
+                                   "nul", "symlink", "not executable", "fifo", "absent", "wrong pin", "mode"])
 def test_configuration_fails_closed_before_any_input(tmp_path, monkeypatch, fault):
     script = _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
     pin = os.environ[shipcard_rs.PIN]
     change = {"pin only": (None, pin), "path only": (str(script), None), "upper pin": (str(script), pin.upper()),
               "spaced pin": (str(script), pin + " "), "relative": ("engine", pin), "//": ("/" + str(script), pin),
-              "absent": (str(tmp_path / "absent"), pin), "wrong pin": (str(script), "0" * 64)}
+              "absent": (str(tmp_path / "absent"), pin), "wrong pin": (str(script), "0" * 64),
+              "spaced path": (f"{script} ", pin)}
     if fault == "symlink":
         (tmp_path / "alias").symlink_to(script)
         change[fault] = (str(tmp_path / "alias"), pin)
@@ -96,10 +102,77 @@ def test_configuration_fails_closed_before_any_input(tmp_path, monkeypatch, faul
         change[fault] = (str(tmp_path / "pipe"), pin)
     elif fault == "mode":
         monkeypatch.setenv("PQ_SHIPCARD_RS_MODE", "fast")
+    elif fault == "nul":  # the environment cannot hold NUL, so the bridge's view of it does
+        monkeypatch.setattr(shipcard_rs.os, "environ", {shipcard_rs.ENGINE: f"{script}\x00", shipcard_rs.PIN: pin})
+        change[fault] = ()
     for name, value in zip((shipcard_rs.ENGINE, shipcard_rs.PIN), change.get(fault, (str(script), pin))):
         monkeypatch.delenv(name) if value is None else monkeypatch.setenv(name, value)
     with pytest.raises(RuntimeError, match=shipcard_rs.ENGINE):
-        shipcard_rs.native_or_reference("identity", lambda: pytest.fail("reference ran"), root="\udcff")
+        shipcard.build_weight_content_manifest(tmp_path / "absent")  # the engine is checked before the input
+
+
+def test_engine_bytes_are_rehashed_on_every_call(tmp_path, monkeypatch):
+    script = _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "first"})
+    calls = lambda: shipcard_rs.native_or_reference(shipcard_rs.engine(), "identity", lambda: "ref", root="/")
+    assert calls() == "ref"
+    info = script.stat()
+    with open(script, "r+b") as handle:  # same inode, size and times, other bytes
+        handle.write(script.read_bytes().replace(b"\\146", b"\\147", 1))
+    os.utime(script, ns=(info.st_atime_ns, info.st_mtime_ns))
+    assert (script.stat().st_ino, script.stat().st_size) == (info.st_ino, info.st_size)
+    with pytest.raises(RuntimeError, match="does not match"):
+        calls()
+
+
+def test_execute_permission_reads_effective_ids(monkeypatch):
+    for name, value in (("geteuid", 1000), ("getegid", 100), ("getgroups", [200])):
+        monkeypatch.setattr(shipcard_rs.os, name, lambda value=value: value)
+    row = lambda mode, uid, gid: os.stat_result((stat.S_IFREG | mode, 0, 0, 1, uid, gid, 0, 0, 0, 0))
+    cases = [(0o100, 1000, 1), (0o011, 1000, 100), (0o010, 2, 200), (0o001, 2, 200), (0o001, 2, 3)]
+    assert [shipcard_rs._may_execute(row(*case)) for case in cases] == [True, False, True, False, True]
+
+
+@pytest.mark.parametrize("hook", ["open", "fstat", "close", "dup"])
+def test_descriptors_close_exactly_once_on_interrupt(tmp_path, monkeypatch, hook):
+    """An interrupt after an acquisition, or inside a close, leaks no descriptor and closes none twice."""
+    _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
+    sealed = shipcard_rs.engine() if hook == "dup" else None
+    opened, closed, real = [], [], {name: getattr(os, name) for name in ("open", "close", "fstat")}
+    stop = {"open": lambda: len(opened) == 2, "fstat": lambda: True, "close": lambda: len(closed) == 1}
+
+    def wrapped(name):
+        def call(*args, **kwargs):
+            if name == hook == "open" and stop["open"]():
+                raise KeyboardInterrupt
+            closed.extend(args[:1] if name == "close" else ())
+            result = real[name](*args, **kwargs)
+            opened.extend([result] if name == "open" else [])
+            if name == hook != "open" and stop[name]():
+                raise KeyboardInterrupt
+            return result
+        return call
+
+    for name in ("open", "close", "fstat"):
+        monkeypatch.setattr(os, name, wrapped(name))
+    if hook == "dup":
+        from prismaquant import io_buffers
+        real_fcntl = io_buffers.fcntl.fcntl
+
+        def fcntl(fd, cmd, arg=0):
+            result = real_fcntl(fd, cmd, arg)
+            opened.extend([result] if cmd == io_buffers.fcntl.F_DUPFD_CLOEXEC else [])
+            return result
+
+        monkeypatch.setattr(io_buffers.fcntl, "fcntl", fcntl)
+        monkeypatch.setattr(io_buffers, "_require_kernel_seals", lambda fd: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        shipcard_rs.native_or_reference(sealed, "identity", lambda: "ref", root="/") if sealed else shipcard_rs.engine()
+    monkeypatch.undo()
+    assert opened and sorted(closed) == sorted(opened), (opened, closed)
+    for fd in opened:
+        with pytest.raises(OSError) as exc:
+            os.fstat(fd)
+        assert exc.value.errno == errno.EBADF
 
 
 def test_reference_refuses_a_fifo_container_without_blocking(tmp_path):
@@ -237,6 +310,20 @@ def test_engine_matches_interpreter_digit_limit_and_symlinked_roots(tmp_path, mo
             assert outcomes[0] == outcomes[1], (digits, root)
     finally:
         sys.set_int_max_str_digits(limit)
+
+
+@needs_engine
+def test_engine_cli_refuses_arguments_full_stdout_wide_limits_and_trailing_slash(tmp_path):
+    engine = os.environ[shipcard_rs.ENGINE]
+    request = lambda **kw: json.dumps({"op": "identity", "root": str(tmp_path), "threads": 1,
+                                       "int_max_str_digits": 0, "scopes": [[False] * 3], **kw}).encode()
+    run = lambda *args, data=None: subprocess.run([engine, *args], input=data or request(), capture_output=True)
+    assert run().returncode == 0
+    assert [run("--x").returncode, run(os.fsdecode(b"\xff")).returncode] == [2, 2]
+    assert run(data=request(int_max_str_digits=2**70)).returncode == 2
+    with open("/dev/full", "wb") as full:
+        assert subprocess.run([engine], input=request(), stdout=full, stderr=subprocess.DEVNULL).returncode == 1
+    assert json.loads(run(data=request(root=f"{tmp_path}/")).stdout)["status"] == "declined"
 
 
 @needs_engine

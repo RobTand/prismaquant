@@ -337,8 +337,9 @@ def compute_model_sha(
 
 def _model_shas(model_dir, scopes) -> list[str]:
     """Every scope's identity: one native pass, else the Python reference per scope."""
-    return shipcard_rs.native_or_reference("identity", lambda: [_reference_model_sha(model_dir, *s) for s in scopes],
-                           root=model_dir, scopes=[[bool(flag) for flag in s] for s in scopes])
+    return shipcard_rs.native_or_reference(
+        shipcard_rs.engine(), "identity", lambda: [_reference_model_sha(model_dir, *s) for s in scopes],
+        root=model_dir, scopes=[[bool(flag) for flag in s] for s in scopes])
 
 
 def _reference_model_sha(model_dir, legacy_native_scope, legacy_readme_hashed, legacy_figures_hashed) -> str:
@@ -482,11 +483,14 @@ def artifact_bytes(model_dir: str | os.PathLike) -> int:
 
 def build_weight_content_manifest(model_dir: str | os.PathLike) -> dict[str, Any]:
     """Hash each finished safetensors container once at the export boundary."""
+    engine = shipcard_rs.engine()
     root = Path(model_dir)
     files = sorted(root.glob("*.safetensors"))
     if not files:
         raise FileNotFoundError(f"no safetensors weights to attest under {root}")
-    return shipcard_rs.native_or_reference("weight_manifest", lambda: _reference_weight_content_manifest(root, files), root=root)
+    return shipcard_rs.native_or_reference(
+        engine, "weight_manifest", lambda: _reference_weight_content_manifest(root, files), root=root,
+        exact={"schema": WEIGHT_CONTENT_MANIFEST_SCHEMA, "algorithm": "sha256"})
 
 
 def _reference_weight_content_manifest(root: Path, files: list[Path]) -> dict[str, Any]:
@@ -902,6 +906,7 @@ def verify_safetensors_content_once(
     fresh pass over the copied containers.
     """
 
+    engine = shipcard_rs.engine()
     root = Path(model_dir)
     manifest_files = (
         _closed_weight_content_manifest(expected_weight_manifest, where=root)
@@ -928,6 +933,7 @@ def verify_safetensors_content_once(
         expected_tensor_sha256, where=root
     )
     root_identity, files, content_bytes_read, read_calls = shipcard_rs.native_or_reference(
+        engine,
         "verify_safetensors", lambda: _read_safetensors_containers(root, expected_names),
         root=root, names=expected_names)
 

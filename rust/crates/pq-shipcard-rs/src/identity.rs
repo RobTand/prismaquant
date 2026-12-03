@@ -119,7 +119,7 @@ pub fn model_shas(
     threads: usize,
     int_digits: usize,
 ) -> R<Vec<String>> {
-    let (root, _) = fsx::open_root(root_path)?;
+    let (root, opened) = fsx::open_root(root_path)?;
     let tree = fsx::walk(&root)?;
     let top: Vec<&Entry> = tree.iter().filter(|e| e.top).collect();
     for e in &top {
@@ -251,12 +251,13 @@ pub fn model_shas(
         }
         out.push(sha_text(&json::canonical(&obj(payload))));
     }
+    fsx::require_same_root(root_path, &opened)?;
     Ok(out)
 }
 
 /// `shipcard.build_weight_content_manifest`, every container hashed in parallel.
 pub fn weight_manifest(root_path: &str, threads: usize) -> R<J> {
-    let (root, _) = fsx::open_root(root_path)?;
+    let (root, opened) = fsx::open_root(root_path)?;
     let attest = || -> R<Vec<(String, fsx::ContentStat)>> {
         let mut rows = Vec::new();
         for name in fsx::names(&root)?
@@ -294,6 +295,7 @@ pub fn weight_manifest(root_path: &str, threads: usize) -> R<J> {
             )
         })
         .collect();
+    fsx::require_same_root(root_path, &opened)?;
     Ok(obj(vec![
         ("schema", J::Str(MANIFEST_SCHEMA.into())),
         ("algorithm", J::Str("sha256".into())),

@@ -48,7 +48,8 @@ fn run(request: &J) -> Result<Result<J, fsx::Decline>, String> {
     // The caller's sys.get_int_max_str_digits(); 0 means unlimited.
     let int_digits = field(request, "int_max_str_digits")?
         .as_u128()
-        .ok_or("int_max_str_digits must be a non-negative integer")? as usize;
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or("int_max_str_digits must be a non-negative integer that fits usize")?;
     Ok(match text(request, "op")? {
         "identity" => {
             let J::Arr(raw) = field(request, "scopes")? else {
@@ -75,6 +76,10 @@ fn run(request: &J) -> Result<Result<J, fsx::Decline>, String> {
 
 fn main() {
     let started = std::time::Instant::now();
+    if std::env::args_os().len() != 1 {
+        eprintln!("pq-shipcard-rs: takes no arguments; the request is JSON on stdin");
+        std::process::exit(2);
+    }
     let mut input = Vec::new();
     let reply = std::io::stdin()
         .read_to_end(&mut input)
@@ -105,7 +110,9 @@ fn main() {
     }
     let mut out = String::new();
     json::write(&reply, false, &mut out);
-    if std::io::stdout().write_all(out.as_bytes()).is_err() {
+    let mut stdout = std::io::stdout().lock();
+    if let Err(error) = stdout.write_all(out.as_bytes()).and_then(|()| stdout.flush()) {
+        eprintln!("pq-shipcard-rs: cannot write the reply: {error}");
         std::process::exit(1);
     }
 }
