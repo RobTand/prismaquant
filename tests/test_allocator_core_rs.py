@@ -189,7 +189,7 @@ def test_concurrent_first_calls_load_the_library_once(clean_env):
         return object()
 
     clean_env.setattr(rs, "_load_lock", lock, raising=False)
-    clean_env.setattr(rs, "_open_library", load)
+    clean_env.setattr(rs, "_alloc_core_open_library", load)
     clean_env.setenv(rs.LIB_ENV, "/concurrent/lib.so")
     clean_env.setenv(rs.SHA_ENV, "1" * 64)
     first = threading.Thread(target=lambda: results.append(rs.engine()))
@@ -205,14 +205,14 @@ def test_concurrent_first_calls_load_the_library_once(clean_env):
 def test_an_interrupted_load_closes_its_memfd(clean_env, tmp_path):
     lib = tmp_path / "interrupt.so"
     lib.write_bytes(b"\x7fELF interrupted")
-    fds, memfd, cdll = [], rs._memfd, rs.ctypes.CDLL
+    fds, memfd, cdll = [], rs._alloc_core_memfd, rs.ctypes.CDLL
 
     def interrupted(name, *args, **kwargs):
         if name is None:  # libc, for the memfd_create fallback
             return cdll(name, *args, **kwargs)
         raise KeyboardInterrupt
 
-    clean_env.setattr(rs, "_memfd", lambda: fds.append(memfd()) or fds[-1])
+    clean_env.setattr(rs, "_alloc_core_memfd", lambda: fds.append(memfd()) or fds[-1])
     clean_env.setattr(rs.ctypes, "CDLL", interrupted)
     clean_env.setenv(rs.LIB_ENV, str(lib))
     clean_env.setenv(rs.SHA_ENV, hashlib.sha256(lib.read_bytes()).hexdigest())
@@ -299,14 +299,14 @@ def test_an_interrupt_after_the_leaf_open_closes_the_leaf(clean_env, tmp_path):
 def test_an_interrupted_memfd_write_leaks_no_descriptor(clean_env, tmp_path):
     lib = tmp_path / "write.so"
     lib.write_bytes(b"\x7fELF write")
-    fds, memfd, dup, fdopen = [], rs._memfd, os.dup, os.fdopen
+    fds, memfd, dup, fdopen = [], rs._alloc_core_memfd, os.dup, os.fdopen
 
     def writing(fd, mode="r", *args, **kwargs):
         if "w" in mode:
             raise KeyboardInterrupt
         return fdopen(fd, mode, *args, **kwargs)
 
-    clean_env.setattr(rs, "_memfd", lambda: fds.append(memfd()) or fds[-1])
+    clean_env.setattr(rs, "_alloc_core_memfd", lambda: fds.append(memfd()) or fds[-1])
     clean_env.setattr(rs.os, "dup", lambda fd: fds.append(dup(fd)) or fds[-1])
     clean_env.setattr(rs.os, "fdopen", writing)
     clean_env.setenv(rs.LIB_ENV, str(lib))

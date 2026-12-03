@@ -70,7 +70,7 @@ def _open_nofollow(path: str) -> int:
     return leaf
 
 
-def _verified_bytes(path: str, pin: str) -> bytes:
+def _alloc_core_verified_bytes(path: str, pin: str) -> bytes:
     try:
         fd = _open_nofollow(path)
     except OSError as exc:
@@ -87,7 +87,7 @@ def _verified_bytes(path: str, pin: str) -> bytes:
     return data
 
 
-def _memfd() -> int:
+def _alloc_core_memfd() -> int:
     if hasattr(os, "memfd_create"):
         return os.memfd_create("pq-allocator-core-rs", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     create = ctypes.CDLL(None, use_errno=True).memfd_create
@@ -98,10 +98,10 @@ def _memfd() -> int:
     return fd
 
 
-def _open_library(path: str, pin: str) -> ctypes.CDLL | AllocatorCoreError:
+def _alloc_core_open_library(path: str, pin: str) -> ctypes.CDLL | AllocatorCoreError:
     """The loaded library, or the error that a library loaded under this name gave."""
-    data = _verified_bytes(path, pin)
-    fd = _memfd()
+    data = _alloc_core_verified_bytes(path, pin)
+    fd = _alloc_core_memfd()
     try:
         with os.fdopen(fd, "wb", closefd=False) as sink:
             sink.write(data)
@@ -143,14 +143,14 @@ def engine() -> ctypes.CDLL | None:
         raise AllocatorCoreError(f"{ENGINE_ENV}=rust requires {LIB_ENV}")
     with _load_lock:
         if (path, pin) not in _loaded:
-            _loaded[path, pin] = _open_library(path, pin)
+            _loaded[path, pin] = _alloc_core_open_library(path, pin)
         lib = _loaded[path, pin]
     if isinstance(lib, AllocatorCoreError):
         raise lib
     return lib
 
 
-def _addr(values: array) -> int:
+def _alloc_core_addr(values: array) -> int:
     return values.buffer_info()[0]
 
 
@@ -181,8 +181,9 @@ def dp(lib, n_bins: int, units, fallback: list[int], sizes: list[int], errstate:
     flat = [o for opts in units for o in opts]
     dbins, gain, idx = array("q", (o[0] for o in flat)), array("d", (o[1] for o in flat)), array("q", (o[2] for o in flat))
     fb, out = array("q", (min(b, n_bins) for b in fallback)), array("q", bytes(8 * len(units)))
-    code = lib.pqalloc_dp(len(units), n_bins, _addr(offsets), len(flat), _addr(dbins), _addr(gain), _addr(idx),
-                          _addr(fb), traps, _addr(out))
+    addr = _alloc_core_addr
+    code = lib.pqalloc_dp(len(units), n_bins, addr(offsets), len(flat), addr(dbins), addr(gain), addr(idx),
+                          addr(fb), traps, addr(out))
     if not _status("dp", code):
         return DECLINED
     if code == 1:
