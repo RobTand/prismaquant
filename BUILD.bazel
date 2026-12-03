@@ -627,6 +627,13 @@ pq_py_library(
     srcs = [
         "tools/inspect_t4_binding.py",
     ],
+    data = [
+        "prismaquant/digests.py",
+        "tools/inspect_t4_binding.py",
+    ],
+    deps = [
+        ":prismaquant/digests",
+    ],
 )
 
 filegroup(
@@ -5737,8 +5744,12 @@ pq_py_library(
         "prismaquant/__init__.py",
         "prismaquant/artifact_completeness.py",
         "prismaquant/container_runtime_identity.py",
+        "prismaquant/digests.py",
         "tools/__init__.py",
         "tools/prismaquant_runtime_snapshot.py",
+    ],
+    deps = [
+        ":prismaquant/digests",
     ],
 )
 
