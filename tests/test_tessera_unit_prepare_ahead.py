@@ -28,7 +28,7 @@ from prismaquant import tessera_render as render
 
 
 UNITS = ["model.layers.0.a", "model.layers.0.b", "model.layers.0.c", "model.layers.0.d"]
-WIDTH, HEIGHT, ROWS = 256, 8, 4
+WIDTH, HEIGHT, ROWS = 64, 8, 4
 FORMAT = "TESSERA_E4M3_K1_R1024"
 
 
