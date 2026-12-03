@@ -76,6 +76,8 @@ def test_scope_mismatches_refuse_in_both_modes(tmp_path, monkeypatch, numerical_
         receipt["model"]["config_sha256"] = value
     else:
         receipt["arms"][0][field] = value
+        if field == "tensor_parallel_size":
+            receipt["arms"][0]["graph"]["processes"] = receipt["arms"][0]["graph"]["processes"][:value]
     numerical_owner.finish(receipt)
     _replace_case_receipt(tmp_path, record, receipt)
     problems = verify(card, model_dir=model, required=["native_export.graph"])
@@ -108,11 +110,11 @@ def test_shared_rule_rederives_numerical_and_replay_refusals(tmp_path, numerical
     elif damage == "incomplete_population":
         arm["passes"].pop()
     elif damage == "missing_capture":
-        arm["graph"]["managers"] = {}
+        arm["graph"]["processes"][0]["owner_evidence"]["runner@deadbeef"]["captured"] = []
     elif damage == "missing_replay":
-        arm["graph"]["managers"]["full"]["replayed_sizes"] = {}
+        arm["graph"]["processes"][0]["owner_evidence"]["runner@deadbeef"]["replays"] = []
     elif damage == "missing_class_replay":
-        arm["graph"]["classes"]["replays"] = {}
+        arm["graph"]["processes"] = arm["graph"]["processes"][:1]
     receipt["verdict"] = "equal"
     _replace_case_receipt(tmp_path, record, receipt)
     problems = verify(card, model_dir=model, required=["native_export.graph"])

@@ -249,7 +249,10 @@ def t4_input(tmp_path, formats):
     import shutil
     shutil.copytree(T4_FIXTURE, tmp_path, dirs_exist_ok=True)
     table = json.loads((tmp_path / "table.json").read_text())
-    return tmp_path, table, formats[T4]
+    # Contract v71+ publishes window_rate_set allowable_rungs on T4; strip it
+    # here so these tests exercise the fallback native-TCQ reader-grid path.
+    entry = {k: v for k, v in formats[T4].items() if k != "allowable_rungs"}
+    return tmp_path, table, entry
 
 
 def _load_t4(root, table, entry, **build_changes):
@@ -349,6 +352,11 @@ def test_native_reader_grid_intersects_each_producer_verdict(t4_input):
 
 def test_native_explicit_rule_takes_precedence(t4_input, formats):
     root, table, entry = t4_input
+    # The live v75 T4 entry publishes a window allowable_rungs rule, which must
+    # not bypass native-TCQ recipe scoping on a body="tcq" v3 table.
+    live_owner = _load_t4(root, table, formats[T4])
+    assert live_owner.allows(896, scope=_dense_tcq_scope(table))
+    assert live_owner.refusal(896, scope={**_dense_tcq_scope(table), "recipe": None}) == "unmeasured_recipe_scope"
     rule = {**formats[FAMILY]["allowable_rungs"], "code_arity": 2, "range_q256": [768, 896],
             "wire": _dense_tcq_scope(table)["recipe"], "run_tables": [[6]], "excluded_run_tables": [], "excluded_q256": []}
     owner = _load_t4(root, table, dict(entry, allowable_rungs=rule))

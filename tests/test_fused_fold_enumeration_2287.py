@@ -93,7 +93,7 @@ def test_glm_fused_members_come_from_the_runtime():
     licence = _installed_fused_licence()
     assert licence.licence_for("q256") == "per_member"
     assert sorted(licence.shared_fields()) == [
-        "body", "columns", "family", "grid", "plane", "structure"]
+        "activation_contract", "body", "columns", "family", "grid", "plane", "structure"]
     assert sorted(licence.per_member_fields()) == ["q256", "rows"]
 
 
@@ -124,11 +124,11 @@ def test_routed_gate_up_fits_in_complete_combination_mode(routed_menu):
         licence=_installed_fused_licence(), report=report,
         preserve_runtime_frontier=True)
     assert len(options) == 262145
-    e4m3 = report["TESSERA_E4M3_K1[grid=E4M3,body=WINDOW,plane=channel]"]
+    e4m3 = report["TESSERA_E4M3_K1[grid=E4M3,body=WINDOW,plane=channel,activation_contract=fp8_per_token_dynamic]"]
     assert e4m3["member_menu"] == [512, 512]
     assert e4m3["fold_frontier"] == [512, 262144]
     assert e4m3["options"] == 262144
-    e2m1 = report["TESSERA_E2M1_K2[grid=E2M1x2,body=TCQ,plane=lut16]"]
+    e2m1 = report["TESSERA_E2M1_K2[grid=E2M1x2,body=TCQ,plane=lut16,activation_contract=e2m1_group16_ue4m3_static]"]
     assert e2m1["member_menu"] == [1, 1]
     assert e2m1["fold_frontier"] == [1, 1]
     assert e2m1["options"] == 1

@@ -1789,7 +1789,6 @@ def test_a_second_unit_asks_neither_rung_keyed_memo_again(monkeypatch):
 
     from tessera import layout
 
-    monkeypatch.setattr(layout, "_body_bits", cache(layout._body_bits))
     monkeypatch.setattr(layout, "completion_capacity", cache(layout.completion_capacity))
     tr.clear_serialisable_cache()
     tfm.clear_recipe_cache()
