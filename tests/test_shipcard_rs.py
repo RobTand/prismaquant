@@ -8,6 +8,7 @@ refusal to be identical with the engine on and off.
 from __future__ import annotations
 
 import errno
+import gc
 import hashlib
 import json
 import math
@@ -18,6 +19,8 @@ import struct
 import subprocess
 import sys
 from collections import Counter
+from io import BytesIO
+from types import SimpleNamespace
 
 import pytest
 
@@ -145,7 +148,7 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
     _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
     while shipcard_rs._SC_SEALED:  # engines sealed by earlier tests: the cache is meant to live on
         shipcard_rs._SC_SEALED.popitem()[1].close()
-    traced, events = {shipcard_rs.__file__, io_buffers.__file__}, []  # ("own" | "pipe" | "close", fd)
+    traced, events = {shipcard_rs.__file__, io_buffers.__file__}, []  # ("own" | "pipe" | "adopt" | "close", fd)
     real = {"open": os.open, "memfd": io_buffers._memfd_call(), "close": os.close, "fcntl": io_buffers.fcntl.fcntl,
             "pipe": os.pipe}
     monkeypatch.setattr(os, "open", lambda *a, **k: events.append(("own", fd := real["open"](*a, **k))) or fd)
@@ -156,14 +159,19 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
     monkeypatch.setattr(io_buffers.fcntl, "fcntl", lambda fd, cmd, arg=0: (
         events.append(("own", new := real["fcntl"](fd, cmd, arg))) or new) if cmd == io_buffers.fcntl.F_DUPFD_CLOEXEC
         else real["fcntl"](fd, cmd, arg))
+    # A C file that adopts a descriptor closes it itself, out of os.close's sight; os.close on it is a double close.
+    file_io = io_buffers.io.FileIO
+    monkeypatch.setattr(io_buffers, "io", SimpleNamespace(
+        FileIO=lambda fd, mode: events.append(("adopt", fd)) or file_io(fd, mode),
+        BufferedRandom=io_buffers.io.BufferedRandom, BytesIO=io_buffers.io.BytesIO))
 
     def audit():
-        """Descriptors this code opened and never closed, and closes of a number nobody held."""
+        """Descriptors still held by os.close alone, and closes of a number nobody or a file held."""
         held, stray = {}, []
         for kind, fd in events:
             if kind != "close":
                 held[fd] = kind
-            elif held.pop(fd, None) is None:
+            elif held.pop(fd, None) in (None, "adopt"):
                 stray.append(fd)
         return sorted(fd for fd, kind in held.items() if kind == "own"), stray, {fd for kind, fd in events if kind == "own"}
 
@@ -190,8 +198,13 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
         return where[0] if where else None
 
     built = []
-    run = lambda: (shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), "identity", lambda: "ref", root="/"),
-                   built.append(io_buffers.SealedBuffer(8)))
+
+    def run():
+        shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), "identity", lambda: "ref", root="/")
+        built.append(io_buffers.SealedBuffer(8))
+        with io_buffers.sealed_executable("pq-sweep", BytesIO(b"#!")) as program:
+            program.read()
+
     for target in range(1, 10_000):
         events.clear()
         where = interrupted(target, run)
@@ -199,6 +212,7 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
             shipcard_rs._SC_SEALED.popitem()[1].close()
         while built:
             built.pop().close()
+        gc.collect()  # a file dropped by an interrupt closes when collected
         leaked, twice, opened = audit()
         assert not leaked and not twice, (target, where, leaked, twice)
         for fd in opened:
@@ -208,15 +222,36 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
         if where is None:
             break
     assert target > 30 and len(opened) > 5, (target, opened)
-    for target in range(1, 100):  # SealedBuffer.close: retried after an interrupt, it closes exactly once
+    for target in range(1, 100):  # SealedBuffer.close, retried after an interrupt: closed, and no second close fails
         buffer = io_buffers.SealedBuffer(8)
         fd = buffer._fd
         events.clear()
         where = interrupted(target, buffer.close)
         buffer.close()
-        assert events == [("close", fd)] and buffer._fd is None, (target, where, events)
+        buffer.close()
+        assert ("close", fd) not in events and buffer._fd is None, (target, where, events)
+        with pytest.raises(OSError) as exc:
+            os.fstat(fd)
+        assert exc.value.errno == errno.EBADF, (target, where)
         if where is None:
             break
+
+
+def test_an_interrupt_after_publication_keeps_the_cached_engine_open(tmp_path, monkeypatch):
+    _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
+
+    class InterruptAfterPublishing(dict):
+        def setdefault(self, key, value):
+            super().setdefault(key, value)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(shipcard_rs, "_SC_SEALED", InterruptAfterPublishing())
+    with pytest.raises(KeyboardInterrupt):
+        shipcard_rs.shipcard_engine()
+    (buffer,) = shipcard_rs._SC_SEALED.values()
+    os.fstat(buffer._fd)  # still open: the stack did not close a published buffer
+    assert shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), "identity", lambda: "ref", root="/") == "ref"
+    buffer.close()
 
 
 def test_reference_refuses_a_fifo_container_without_blocking(tmp_path):

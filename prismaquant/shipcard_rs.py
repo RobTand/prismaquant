@@ -19,12 +19,15 @@ process's CPU affinity; the engine also caps them at its own affinity).
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import stat
 import subprocess
 import sys
+from collections import deque
 from contextlib import ExitStack
+from itertools import compress
 from typing import Any, Callable
 
 from .contract_checks import strict_json_loads
@@ -105,16 +108,20 @@ def shipcard_engine() -> SealedBuffer | None:
         raise _sc_fault(f"{path!r} does not match {PIN}")
     if pin not in _SC_SEALED:
         # No lock: a lock released by `with` or `finally` stays held when an
-        # interrupt lands on that line. Two threads may both seal; setdefault
-        # keeps one, and the other's stack closes its memfd.
-        stack = ExitStack()  # closes the memfd until the cache owns it (see _sc_read_executable)
+        # interrupt lands on that line. Two calls may both seal; setdefault
+        # keeps one. The stack closes the buffer's C file unless the gate has
+        # handed it to the cache: the gate flips before setdefault publishes,
+        # on the same line, and flips back only when another call won.
+        stack, gate, files = ExitStack(), [1, 0], []  # see _sc_read_executable for the stack
         try:
-            buffer = SealedBuffer(len(payload), owner=stack)
+            stack.callback(deque, map(io.FileIO.close, compress(files, gate)), 0)
+            files.append((buffer := SealedBuffer(len(payload)))._file)
             buffer.fill_bytes(payload)
             if buffer.seal() != pin:
                 raise _sc_fault("sealed bytes differ from the pinned digest")
             buffer.require_sealed()
-            stack.pop_all() if _SC_SEALED.setdefault(pin, buffer) is buffer else None  # one line: cached or closed
+            if (None if gate.reverse() else _SC_SEALED.setdefault(pin, buffer)) is not buffer:
+                gate.reverse()
         finally:
             stack.close()
     return _SC_SEALED[pin]
