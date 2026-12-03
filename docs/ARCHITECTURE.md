@@ -979,13 +979,19 @@ bazel-diff base half in the head workspace (`git read-tree`) on its warm
 Bazel server. The controller polls the plan every 2 s and submits shard runs
 with `wait_until: QUEUED`; shard awaits keep 15 s and the 58-minute deadline.
 
+As of 2026-12-02: Remote Bazel PR runner count, PQ #5601.
+Source: `tools/ci/bazel_selection.py`, `tools/ci/bazel_gate.py`, and `tools/ci/remote_gate.py`.
+The planner uses the eligible test count and estimated test time to size
+impacted PR selections. It runs work that fits both budgets in its own runner.
+For larger selections, it assigns up to six child shards. The controller
+verifies the planner's execution receipt against the same manifest and partition
+digests that bind child receipts. See [Remote gate execution](bazel.md#remote-gate-execution).
+
 As of: 2026-11-06, Remote Bazel PR fallback uses six shards, PQ #3345.
 Source: `tools/ci/bazel_selection.py` and `tools/ci/remote_gate.py`, based on
-main `118c4b17`. PR fallback now plans six timing-balanced shards and the
-controller admits six concurrent runs. An impacted PR selection is a subset
-of that population and uses the same six balanced shards (PQ #3410), so no PR
-shard carries more than a fallback shard. The 55-minute shard request cap, the
-58-minute await deadline and arm64 are unchanged.
+main `118c4b17`. At that revision, the controller admitted six concurrent,
+timing-balanced shards for both fallback and impacted PR selections (PQ #3410).
+The shard request cap was 55 minutes. The await deadline was 58 minutes.
 
 As of: 2026-11-06, Remote Bazel PR fallback sharding, PQ #3335.
 Source: `tools/ci/bazel_selection.py`, `tools/ci/bazel_gate.py` and

@@ -671,7 +671,7 @@ def test_excerpts_skip_null_or_partial_events_and_read_logs_only_for_failures(tm
     assert calls == ([] if status == 'PASSED' else ['bytestream://own-log'])
 
 
-@pytest.mark.parametrize('fault', [None, 'digest', 'head', 'union', 'partition'])
+@pytest.mark.parametrize('fault', [None, 'digest', 'head', 'union', 'partition', 'inline'])
 def test_immutable_manifest_loading_checks_digest_source_union_and_partition(fault):
     document = {'schema': 'prismaquant.bazel-shards.v1', 'mode': 'main',
                 'base': 'b' * 40, 'head': 'a' * 40,
@@ -681,6 +681,8 @@ def test_immutable_manifest_loading_checks_digest_source_union_and_partition(fau
         document['head'] = 'd' * 40
     if fault == 'union':
         document['architectures']['amd64']['shards'][1] = [LABEL]
+    if fault == 'inline':
+        document['inline'] = True
     raw = json.dumps(document).encode()
     reference = {'mode': 'main', 'base': 'b' * 40, 'head': 'a' * 40, 'branch': 'main',
                  'architecture': 'amd64', 'index': 0, 'require_execution': True,
