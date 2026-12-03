@@ -1,18 +1,26 @@
 # PrismaQuant Architecture
 
 Re-stamped 2026-12-02 for PQ #5643. Source: `rust/crates/pq-rate-surface-rs`, `prismaquant/tessera_rate_surface.py`
-(`_rs_call`, `_rs_transfer`, `_greedy_allocate`, `allocation_regret`, `stack_transfer_regret_gate`).
+(`_rs_call`, `_rs_predict`, `_rs_transfer_gate`, `_rs_scores`, `_greedy_allocate`, `allocation_regret`,
+`densify_rate_surface`, `stack_transfer_regret_gate`, `production_stack_transfer_regret_gate`).
 The CPU core of the rate surface has a Rust twin: a standalone crate (own empty `[workspace]`, own `Cargo.lock`,
 no root `rust/Cargo.toml`) that builds one binary. It reads one JSON request on stdin and writes one JSON result.
-It computes three things: the log2 chord between anchors, the greedy byte allocation, and the stack transfer regret
-gate (pooled slope fit, resampled intercepts, per-draw totals, regret). `fsum`, `log2` and `pow` repeat CPython's
-operations, so results equal the Python reference bit for bit. The binary refuses with exit 2 on anything the
-reference raises on or computes from a non-finite value; the Python caller then runs its reference, which owns every
-exception. `PQ_RATE_SURFACE_RS` names the binary. Unset, nothing changes. `random.Random` still draws the resamples
-in Python, so the seed contract is unchanged. `production_stack_transfer_regret_gate` and `densify_rate_surface` stay
-in Python: the first needs per-cell outputs, the second is dominated by schedule and candidate building.
-The Python reference is the differential oracle (`tests/test_tessera_rate_surface.py`). Measurements:
-`docs/measurements/2026-12-02-pq-rate-surface-rs-benchmark.md`.
+It computes: `predict` (the log2 chord of `TesseraRateSurface` and the second-moment interpolation of
+`SecondMomentRateSurface`, for every dense rung of every surface in one call), the greedy byte allocation, the
+`stack_transfer_regret_gate` hot path (pooled slope fit, resampled intercepts, per-draw totals, regret) and the
+per-unit score tables of `production_stack_transfer_regret_gate`. `fsum`, `log2` and `pow` repeat CPython's
+operations, so results equal the Python reference bit for bit. Python's int / int division is correctly rounded;
+f64 division is the same only while both integers are at most 2**53, so the binary refuses a larger anchor span.
+Exit codes: 0 result, 2 a refusal of input the engine does not take (anything the reference raises on or computes
+from a non-finite value), 1 internal error, 3 stdout write failure, 101 panic. Only 2 sends the caller to its Python
+reference, which owns every exception. Any other exit status, an unreadable reply, or a reply that does not fit its
+request (`null`, wrong lengths, out-of-range indices, wrong types) raises `RuntimeError`. A `StackRateSample`
+subclass, or stacks that disagree on projections, currency or target rungs, stay in Python.
+`PQ_RATE_SURFACE_RS` names the binary. Unset, nothing changes, including the order in which the reference raises.
+`random.Random` still draws the resamples in Python, so the seed contract is unchanged. The `fit_stack_transfer_law`
+and `predict_stack_rates` public functions stay in Python: a lone call is dominated by a process spawn, and the gate
+fits its own laws inside the binary. The Python reference is the differential oracle
+(`tests/test_tessera_rate_surface.py`). Measurements: `docs/measurements/2026-12-02-pq-rate-surface-rs-benchmark.md`.
 
 Re-stamped 2026-11-20 for PQ #2900. Source: `tessera_campaign_table.py` (`StackExpertSample.reference_q256`, `_stack_rate_evidence`).
 
