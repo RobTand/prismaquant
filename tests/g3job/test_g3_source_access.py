@@ -8,7 +8,7 @@ from safetensors.torch import save_file
 
 import g3_lib as library
 import g3_offline_decoded_kl as evaluator
-import g3_readset as readset
+import g3_source_reads as readset
 import g3_residency as residency
 
 QNAME = "model.language_model.layers.0.mlp.experts.0.gate_proj"

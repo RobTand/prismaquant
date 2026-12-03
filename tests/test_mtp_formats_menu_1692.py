@@ -22,7 +22,7 @@ pytest.importorskip("torch")
 from tests.test_glm_mtp_selection import (  # noqa: E402
     CONSTANTS, E4M3_SHARED, R832, R1024, ROUTED, SHARED, _bytes, _payload, _row,
     _allocator_attestation_fixture, _write_payload)
-from test_rung_allowability import allowability_cli_args, publication  # noqa: E402
+from _rung_publication import allowability_cli_args, publication  # noqa: E402
 
 BF16_WIRE = "TESSERA_BF16_K1_R1024"
 R896 = "TESSERA_E4M3_K1_R896"

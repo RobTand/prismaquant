@@ -1871,7 +1871,7 @@ def census_token_counts(census: "Mapping | None", observed: Mapping[str, int]):
 
 @functools.lru_cache(maxsize=4)
 def _bound_base_census(path: str, sha256: str):
-    from .glm_mtp_capture import read_bound_json
+    from .glm_census_inputs import read_bound_json
 
     return read_bound_json(path, sha256)[0]
 
@@ -1890,7 +1890,7 @@ def _derived_census_base(census: Mapping):
             f"calibration census carries two derived extensions {present!r}")
     if not present:
         return None
-    from .glm_mtp_capture import ATTENTION_CENSUS_EXTENSION_SCHEMA, CENSUS_EXTENSION_SCHEMA
+    from .glm_census_inputs import ATTENTION_CENSUS_EXTENSION_SCHEMA, CENSUS_EXTENSION_SCHEMA
 
     schemas = {"mtp_extension": CENSUS_EXTENSION_SCHEMA,
                "attention_extension": ATTENTION_CENSUS_EXTENSION_SCHEMA}

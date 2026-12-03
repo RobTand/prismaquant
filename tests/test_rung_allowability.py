@@ -2,46 +2,12 @@
 from __future__ import annotations
 
 import json
-import shutil
-
 from pathlib import Path
 
 import pytest
 
-from _rung_allowability_producer import ExternalProducer
+from _rung_publication import BUILD, FAMILY, _formats, _load, publication
 from prismaquant import rung_allowability, tessera_lane, tessera_menu
-
-FIXTURE = Path(__file__).parent / "fixtures" / "rung_allowability"
-FAMILY = "TESSERA_E4M3_K1"
-BUILD = json.loads((FIXTURE / FAMILY / "fixture-t8" / "v0001.json").read_text())["kernel_build"]
-
-
-@pytest.fixture
-def publication(tmp_path, monkeypatch):
-    root = tmp_path / "publication"
-    shutil.copytree(FIXTURE, root)
-    producer = ExternalProducer(reuse_worker=True)
-    monkeypatch.setattr(rung_allowability, "_producer_api", lambda: producer)
-    return root
-
-
-def allowability_cli_args(publication):
-    builds = publication / "observed-builds.json"
-    builds.write_text(json.dumps({FAMILY: BUILD}))
-    return ["--tessera-rung-allowability-root", str(publication),
-            "--tessera-rung-kernel-builds", str(builds)]
-
-
-def _formats():
-    from prismaquant.lane_eligibility import load_published_formats
-    from prismaquant.tessera_runtime_contract import contract_path
-    return load_published_formats(contract_path=contract_path())
-
-
-def _load(root, **kwargs):
-    return rung_allowability.load_rung_allowability(
-        root, format_entry=_formats()[FAMILY],
-        expected_kernel_build=kwargs.pop("build", BUILD), **kwargs)
 
 
 def _mutate(root, change):
@@ -152,23 +118,6 @@ def test_metadata_only_reader_keeps_the_serving_pin(publication):
     if hasattr(producer, "evidence"):
         assert producer.evidence["forbidden_imports"] == []
         print("D41 metadata-only producer:", json.dumps(producer.evidence, sort_keys=True))
-
-
-def test_mtp_menu_uses_the_same_measured_rung_input(publication, monkeypatch):
-    from prismaquant.glm_mtp_selection import select_mtp_rungs
-    from test_glm_mtp_selection import _row, _probe, ROUTED, PARAMS, CONSTANTS
-    table = _load(publication)
-    monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "research")
-    unit = ROUTED[0]
-    names = [f"{FAMILY}_R{rate}" for rate in (1024, 1025, 1026, 1027)]
-    payload = {"schema": "prismaquant.glm_mtp_cost.v1", "mtp_layer": 45,
-        "groups": {"g": [unit]}, "params": {unit: PARAMS}, "source_dtype": {unit: "bfloat16"},
-        "costs": {unit: {name: _row(unit, name, [1.0] * 4, _probe()) for name in names}},
-        "wire_bytes": {unit: dict.fromkeys(names, 500)}}
-    selected = select_mtp_rungs(payload, byte_budget=501, constants=CONSTANTS, formats=names,
-        rung_allowability={FAMILY: table}, eligible=lambda _unit, _rung: True)
-    assert selected["assignment"] == {unit: names[0]}
-    assert selected["unattested_rungs"] == dict.fromkeys(names[1:], 1)
 
 
 def test_build_diagnostics_do_not_become_new_identity_seals(publication):

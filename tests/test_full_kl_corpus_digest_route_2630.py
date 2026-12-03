@@ -52,6 +52,12 @@ _BASE_OUTCOMES = {
 }
 
 _BASE_FILES = {
+    "prismaquant": {
+        "measurement_fidelity.py": {
+            "bytes": 1198,
+            "sha256": "98e3be45bd3495c7c727ef887524a3929ab228428bb37a45792c067f56b11f51",
+        },
+    },
     "prismaquant/tessera_runtime": {
         "tessera_serving_runtime_pin.json": {
             "bytes": 3101,
@@ -72,8 +78,8 @@ _BASE_FILES = {
             "sha256": "22a7584f07cbcf2490bd0a437a11acbc4c20d6b6258d58b080a63a3d0bc3a2dd",
         },
         "gold_measurement_fidelity.py": {
-            "bytes": 6239,
-            "sha256": "b068d9e02b95f007491201b19131a5bc97a4cd902ea0c697dcbd50847a753930",
+            "bytes": 5216,
+            "sha256": "1827ff611c8126fee84e9d617ee87721877901d5e30c81fa4ad0a8d0c2a4ba89",
         },
         "measure_vllm_full_kl.py": {
             "bytes": 35436,
@@ -88,8 +94,8 @@ _BASE_FILES = {
             "sha256": "b571e52aa7586213781b8798c9f1f330ceed0e4b226fdb98ec9d128cc54230cb",
         },
         "serve_fingerprint.py": {
-            "bytes": 109228,
-            "sha256": "660bbc7a6b7a4f6504e102d71d8a67288216822614c25add7152dd3f4f0b8294",
+            "bytes": 109108,
+            "sha256": "0b9f5d006f3eb38e2ca3d172e15557e71611660ff9f292f063a89050309b2c59",
         },
         "spec_decode_guard.py": {
             "bytes": 3733,

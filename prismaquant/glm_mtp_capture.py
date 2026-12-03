@@ -40,17 +40,11 @@ import torch
 
 from . import glm_mtp
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, indent2_json_file_bytes
+from .glm_census_inputs import ATTENTION_CENSUS_EXTENSION_SCHEMA, CENSUS_EXTENSION_SCHEMA, read_bound_json
 from .glm_mtp_final_hidden import (  # noqa: F401 -- callers read them here
-    FINAL_HIDDEN_SCHEMA, final_hidden_stream, read_bound_json, require_final_hidden_source,
+    FINAL_HIDDEN_SCHEMA, final_hidden_stream, require_final_hidden_source,
     sequence_progress,
 )
-
-CENSUS_EXTENSION_SCHEMA = "prismaquant.glm_mtp.census_extension.v1"
-#: The scoped attention census (PQ #2579, part of #1842): the body census's
-#: schema over the lifted KDA, MLA and kv_b_proj Linears, bound to the base
-#: draw it names. It lives beside the MTP schema because it reuses the same
-#: derived pattern, not because attention runs on the MTP layer.
-ATTENTION_CENSUS_EXTENSION_SCHEMA = "prismaquant.glm_attention.census_extension.v1"
 
 
 def mtp_layer_initialization_contract(layer, receipt, *, input_manifest):

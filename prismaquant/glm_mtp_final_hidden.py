@@ -7,10 +7,7 @@ imports them back, so its callers keep the same names.
 """
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
-from .digests import bytes_sha256hex
+from .glm_census_inputs import read_bound_json
 
 
 FINAL_HIDDEN_SCHEMA = "prismaquant.glm_mtp.final_hidden.v1"
@@ -33,15 +30,6 @@ def sequence_progress(label, total):
                   flush=True)
 
     return report
-
-
-def read_bound_json(path, expected_sha256):
-    """``(document, sha256)`` of a JSON file whose bytes must hash as expected."""
-    raw = Path(path).read_bytes()
-    digest = bytes_sha256hex(raw)
-    if digest != expected_sha256:
-        raise RuntimeError(f"{path}: sha256 {digest} is not the bound {expected_sha256}")
-    return json.loads(raw), digest
 
 
 def require_final_hidden_source(manifest, canonical_capture, *, where):
