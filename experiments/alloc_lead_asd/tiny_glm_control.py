@@ -268,9 +268,9 @@ def statistics(rows, modules, device, spill=None):
                             row['x'].reshape(-1, row['x'].shape[-1]).to(device),
                             row['g'].reshape(-1, row['g'].shape[-1]).to(device), calls=1)
             lease.finish_observations()
-            terms = lease.project({(name, SPEC.name): torch.zeros_like(module.weight, dtype=torch.float32)
-                                   for name, module in modules.items()})
-            lease.finish_projections()
+            lease.project({(name, SPEC.name): torch.zeros_like(module.weight, dtype=torch.float32)
+                           for name, module in modules.items()})
+            terms = lease.finish_projections()
             result.update({f'{name}/p{probe}': value['activation'] for (name, fmt), value in terms.items()})
     return result
 
