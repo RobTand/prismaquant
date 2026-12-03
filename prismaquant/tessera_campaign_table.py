@@ -1221,7 +1221,7 @@ def draw_stack_sample(weights: "Mapping[str, float]", n: int, *,
     ``permutation``, ``start``, ``size``, ``size_sha256``, ``frame_size``,
     ``random_draws`` and ``method``.
     """
-    native = joint_quanta_rs.engine()
+    native = joint_quanta_rs.joint_quanta_engine()
     if native is not None and not native.exact_draw_inputs(weights, n, seed, stack):
         native = None
     names = sorted(weights)

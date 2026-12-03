@@ -40,6 +40,7 @@ from itertools import compress, islice
 import math
 import os
 import stat
+import sys
 import threading
 from array import array
 
@@ -196,16 +197,16 @@ def _jq_load_library(path: str, pin: str) -> ctypes.CDLL:
                     handle.write(blob)
                 fcntl.fcntl(memfd[0], _F_ADD_SEALS, _SEALS)
                 state.reverse()
+                lib, ok = None, False
                 try:
                     lib = ctypes.CDLL(f"/proc/self/fd/{memfd[0]}")
-                except OSError:
-                    state.reverse()  # dlopen itself failed: nothing is mapped
-                    raise
+                finally:  # dlopen itself failing (an OSError) maps nothing; any other exit may have mapped it
+                    lib is None and isinstance(sys.exc_info()[1], OSError) and state.reverse()
                 try:
                     _jq_check_library(lib)
-                except BaseException:
-                    _jq_dlclose(lib) == 0 and state.reverse()
-                    raise
+                    ok = True
+                finally:
+                    ok or _jq_dlclose(lib) == 0 and state.reverse()
             finally:
                 outer.close()
         finally:
@@ -292,7 +293,7 @@ class _Native:
         return list(pi), certainty, permutation, (start[0] if has_start else None), remaining, drawn
 
 
-def engine() -> _Native | None:
+def joint_quanta_engine() -> _Native | None:
     """The configured engine; ``None`` for the Python reference; raises when misconfigured."""
     configuration = _jq_configuration()
     if configuration is None:

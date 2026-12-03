@@ -46,7 +46,7 @@ def _outcome(call):
 
 
 def _reference(call):
-    with mock.patch.object(tct.joint_quanta_rs, "engine", lambda: None):
+    with mock.patch.object(tct.joint_quanta_rs, "joint_quanta_engine", lambda: None):
         return _outcome(call)
 
 
@@ -65,7 +65,7 @@ def real(clean):
 
 
 def test_unset_runs_the_reference(clean):
-    _require(bridge.engine() is None)
+    _require(bridge.joint_quanta_engine() is None)
     _require(tct.draw_stack_sample(dict.fromkeys("abcd", 1.0), 2, seed=1, stack="s")["method"])
 
 
@@ -119,7 +119,7 @@ def test_python_mode_checks_syntax_but_loads_nothing(clean, tmp_path):
     for name, value in {MODE: "python", ENGINE: f"{tmp_path}/absent.so", PIN: "0" * 64}.items():
         clean.setenv(name, value)
     with mock.patch.object(bridge, "_jq_load_library", side_effect=AssertionError("loaded in python mode")):
-        _require(bridge.engine() is None)
+        _require(bridge.joint_quanta_engine() is None)
         _require(tct.draw_stack_sample(dict.fromkeys("abcd", 1.0), 2, seed=1, stack="s")["method"])
 
 
@@ -291,7 +291,7 @@ def test_rust_mode_raises_on_a_decline_and_answers_what_it_proves(real):
 
 @REAL
 def test_the_library_faults_on_bad_buffers_instead_of_crashing_or_writing(real):
-    lib = bridge.engine()._lib
+    lib = bridge.joint_quanta_engine()._lib
     _require(lib.pq_draw(None, 4, 2, None, 0, None, None, None, None, None) == -1)
     sizes, flags, order = (ctypes.c_double * 4)(1, 1, 1, 1), (ctypes.c_ubyte * 4)(), (ctypes.c_uint32 * 4)()
     meta, start, prefix = (ctypes.c_int64 * 3)(), (ctypes.c_double * 1)(), (ctypes.c_ubyte * 2)(1, 2)
@@ -312,7 +312,7 @@ def test_the_library_faults_on_bad_buffers_instead_of_crashing_or_writing(real):
 def test_the_library_loads_from_a_sealed_memfd_never_a_temp_file(real, monkeypatch):
     monkeypatch.setattr(bridge, "_libraries", {})
     with mock.patch("tempfile.mkdtemp", side_effect=AssertionError("a temp directory was made")):
-        _require(bridge.engine() is not None)
+        _require(bridge.joint_quanta_engine() is not None)
 
 
 def test_a_memfd_is_sealed_against_writes():
