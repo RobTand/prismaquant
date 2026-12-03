@@ -7,6 +7,7 @@ native core may decline what the reference accepts (the caller then runs the ref
 may never accept what the reference refuses. ``PQ_SHAPE_PRICES_RS_CASES`` sets the case count.
 """
 import copy
+import json
 import os
 import random
 
@@ -109,7 +110,7 @@ def test_parse_agrees_with_the_reference():
             assert got is None, (body, ref)
             continue
         accepted += 1
-        assert got is not None, body
+        assert got is not None or str(2 ** 70) in json.dumps(body), body  # only an int beyond u64 may decline
         table = srp._parse_shape_table(body, "")
         assert table == ref and srp.identity_sha256(table.as_dict()) == srp.identity_sha256(ref.as_dict())
     assert accepted > CASES // 10
