@@ -2,6 +2,9 @@
 import hashlib
 import json
 import os
+import threading
+import time
+import types
 
 import pytest
 
@@ -17,9 +20,10 @@ DEFER = {"outcome": "defer", "why": "stub"}
 
 
 def stub(tmp_path, monkeypatch, reply, name="engine", code=0):
-    """A shell script that drains stdin and prints ``reply``, pinned by its own digest."""
-    path = tmp_path / name
-    path.write_text(f"#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\n{reply if isinstance(reply, str) else json.dumps(reply)}\nEOF\nexit {code}\n")
+    """A shell script that drains stdin and prints ``reply`` (bytes, text or JSON), pinned by its own digest."""
+    path, body = tmp_path / name, tmp_path / f"{name}.reply"
+    body.write_bytes(reply if isinstance(reply, bytes) else (reply if isinstance(reply, str) else json.dumps(reply)).encode())
+    path.write_text(f"#!/bin/sh\ncat >/dev/null\ncat '{body}'\nexit {code}\n")
     monkeypatch.setenv(bridge.ENV, str(path))
     monkeypatch.setenv(bridge.PIN_ENV, hashlib.sha256(path.read_bytes()).hexdigest())
     return path
@@ -108,3 +112,80 @@ def test_an_expected_identity_that_json_cannot_carry_exactly_stays_with_python(t
     assert bridge._expected_line({"device_id": [0, {"k": None}], "u": "é"}) is not None
     with pytest.raises(consumer.RuntimePriceError, match="STUB"):
         consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path, expected_run_identity={"device_id": 0})
+
+
+def test_a_pin_without_a_path_raises_even_for_an_identity_python_keeps(tmp_path, monkeypatch):
+    monkeypatch.delenv(bridge.ENV, raising=False)
+    monkeypatch.setenv(bridge.PIN_ENV, "0" * 64)
+    with pytest.raises(RuntimeError, match=bridge.PIN_ENV):
+        bridge.decide("read", b"{}", {"k": (1,)})
+    with pytest.raises(RuntimeError, match=bridge.PIN_ENV):
+        consumer.read_full_engine_resource_report(reference(tmp_path), root=tmp_path)
+
+
+def lowest_free_descriptor():
+    probe = os.dup(0)
+    os.close(probe)
+    return probe
+
+
+class Failing:
+    """``os`` or ``fcntl`` with one call that raises, so the other calls stay real."""
+
+    def __init__(self, real, name):
+        self.real, self.name = real, name
+
+    def __getattr__(self, attribute):
+        if attribute == self.name:
+            def fail(*args):
+                raise OSError("injected")
+            return fail
+        return getattr(self.real, attribute)
+
+
+@pytest.mark.parametrize("module, name", [("os", "write"), ("fcntl", "fcntl")])
+def test_a_failure_while_sealing_the_engine_leaks_no_descriptor(tmp_path, monkeypatch, module, name):
+    stub(tmp_path, monkeypatch, DEFER)
+    before = lowest_free_descriptor()
+    monkeypatch.setattr(bridge, module, Failing(getattr(bridge, module), name))
+    for _ in range(3):
+        with pytest.raises(OSError, match="injected"):
+            bridge.decide("read", b"{}")
+    assert lowest_free_descriptor() == before
+
+
+def test_threads_that_race_to_seal_the_engine_never_close_a_descriptor_another_is_launching(tmp_path, monkeypatch):
+    stub(tmp_path, monkeypatch, {"outcome": "refusal", "message": "STUB"})
+    real_memfd, real_run, made = bridge._memfd, bridge.subprocess.run, []
+
+    def slow_memfd():
+        made.append(real_memfd())
+        if len(made) == 1:
+            time.sleep(0.3)  # the first sealer is still busy when the second has finished
+        return made[-1]
+
+    monkeypatch.setattr(bridge, "_memfd", slow_memfd)
+    monkeypatch.setattr(bridge, "subprocess", types.SimpleNamespace(
+        run=lambda *args, **kwargs: (time.sleep(0.6), real_run(*args, **kwargs))[1]))
+    answers, gate = [], threading.Barrier(2)
+
+    def call():
+        gate.wait()
+        try:
+            answers.append(bridge.decide("read", b"{}"))
+        except Exception as exc:  # collected so the failure names the fault, not a thread traceback
+            answers.append(exc)
+
+    threads = [threading.Thread(target=call) for _ in range(2)]
+    [thread.start() for thread in threads]
+    [thread.join() for thread in threads]
+    assert [type(answer) for answer in answers] == [dict, dict], answers
+
+
+@pytest.mark.parametrize("reply", [
+    '{"outcome": "ok"}'.encode("utf-16"), '{"outcome": "ok"}'.encode("utf-16-le"), '{"outcome": "ok"}'.encode("utf-32"),
+    b'{"outcome": "defer", "why": "\xed\xa0\x80"}', b'{"outcome": "defer", "why": "\xff"}', b'\xef\xbb\xbf{"outcome": "ok"}'])
+def test_a_reply_that_is_not_strict_utf8_raises(tmp_path, monkeypatch, reply):
+    stub(tmp_path, monkeypatch, reply)
+    with pytest.raises(RuntimeError, match="not strict"):
+        bridge.decide("read", b"{}")

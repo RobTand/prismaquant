@@ -134,8 +134,8 @@ def parity(monkeypatch, tmp_path, request):
     tally, found = collections.Counter(), []
 
     def run(doc, engine, mode, kwargs):
-        monkeypatch.setenv(bridge.ENV, ENGINE) if engine else monkeypatch.delenv(bridge.ENV, raising=False)
-        monkeypatch.setenv(PIN_ENV, PIN or "")
+        for name, value in ((bridge.ENV, ENGINE), (PIN_ENV, PIN)):
+            monkeypatch.setenv(name, value) if engine else monkeypatch.delenv(name, raising=False)
         call = consumer.consume_full_engine_resource_report if mode == "consume" else consumer.read_full_engine_resource_report
         try:
             return "ok", call(written(tmp_path, doc), root=tmp_path, **kwargs)

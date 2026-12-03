@@ -406,7 +406,8 @@ def test_all_six_readers_admit_fields_through_the_one_helper(monkeypatch, tmp_pa
 
     monkeypatch.setattr(record_fields, "admit_fields", spy)
     _parse(_installed_contract())
-    monkeypatch.delenv("PQ_RESOURCE_REPORT_RS", raising=False)  # the spy watches the Python reader
+    for name in ("PQ_RESOURCE_REPORT_RS", "PQ_RESOURCE_REPORT_RS_SHA256"):  # the spy watches the Python reader
+        monkeypatch.delenv(name, raising=False)
     consume(tmp_path, _v2())
     _context(emitted)
     # The two native panel readers (#1565): the dense preflight through a
