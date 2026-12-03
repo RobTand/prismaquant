@@ -4310,6 +4310,7 @@ pq_py_library(
         ":prismaquant/research_cost_acceptance",
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
+        ":prismaquant/resource_report_rs",
         ":prismaquant/schemas",
         ":prismaquant/source_prefetch",
         ":prismaquant/source_read_plan",
@@ -6662,6 +6663,17 @@ pq_py_library(
     data = [
         ":files/prismaquant/kernels",
         "prismaquant/joint_projection_contract.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/resource_report_rs",
+    srcs = [
+        "prismaquant/resource_report_rs.py",
     ],
     deps = [
         ":prismaquant/__init__",
