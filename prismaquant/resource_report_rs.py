@@ -66,7 +66,7 @@ def _memfd() -> int:
     return fd
 
 
-def _seal(fd: int, path: str, pin: str) -> int:
+def _verified_copy(fd: int, path: str, pin: str) -> int:
     """The bytes behind ``fd``, if they hash to ``pin``, in a sealed memfd that nothing can change."""
     with os.fdopen(os.dup(fd), "rb") as handle:
         data = handle.read()
@@ -106,7 +106,7 @@ def _engine() -> int | None:
         key = (path, pin, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         with _lock:
             if key not in _sealed:
-                _sealed[key] = _seal(fd, path, pin)
+                _sealed[key] = _verified_copy(fd, path, pin)
             return _sealed[key]
     finally:
         os.close(fd)

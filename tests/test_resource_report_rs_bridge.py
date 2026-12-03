@@ -51,7 +51,8 @@ def test_a_bad_engine_configuration_raises_before_the_input_is_considered(tmp_pa
 
 
 def test_unset_means_python_and_a_pinned_stub_runs_the_verified_bytes(tmp_path, monkeypatch):
-    monkeypatch.delenv(bridge.ENV, raising=False)
+    for name in (bridge.ENV, bridge.PIN_ENV):
+        monkeypatch.delenv(name, raising=False)
     assert bridge.decide("consume", b"{}") is None
     path = stub(tmp_path, monkeypatch, {"outcome": "refusal", "message": "STUB"})
     with pytest.raises(consumer.RuntimePriceError, match="STUB"):
@@ -86,7 +87,8 @@ def test_a_crashing_engine_raises_and_a_valid_defer_falls_back_to_python(tmp_pat
         bridge.decide("read", b"{}")
     stub(tmp_path, monkeypatch, DEFER)
     python = consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path)
-    monkeypatch.delenv(bridge.ENV)
+    for name in (bridge.ENV, bridge.PIN_ENV):
+        monkeypatch.delenv(name)
     assert python == consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path)
 
 
