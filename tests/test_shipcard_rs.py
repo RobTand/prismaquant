@@ -145,16 +145,27 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
     _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
     while shipcard_rs._SC_SEALED:  # engines sealed by earlier tests: the cache is meant to live on
         shipcard_rs._SC_SEALED.popitem()[1].close()
-    traced, opened, closed = {shipcard_rs.__file__, io_buffers.__file__}, [], []
-    real = {"open": os.open, "memfd": io_buffers._memfd_call(), "close": os.close, "fcntl": io_buffers.fcntl.fcntl}
-    monkeypatch.setattr(os, "open", lambda *a, **k: opened.append(fd := real["open"](*a, **k)) or fd)
-    monkeypatch.setattr(io_buffers, "_memfd_call", lambda: lambda *a: opened.append(fd := real["memfd"](*a)) or fd)
-    monkeypatch.setattr(os, "close", lambda fd: closed.append(fd) or real["close"](fd))
-    pipe = os.pipe  # subprocess.run's own pipes: counted so a reused number is not read as a double close
-    monkeypatch.setattr(os, "pipe", lambda: opened.extend(ends := pipe()) or ends)
+    traced, events = {shipcard_rs.__file__, io_buffers.__file__}, []  # ("own" | "pipe" | "close", fd)
+    real = {"open": os.open, "memfd": io_buffers._memfd_call(), "close": os.close, "fcntl": io_buffers.fcntl.fcntl,
+            "pipe": os.pipe}
+    monkeypatch.setattr(os, "open", lambda *a, **k: events.append(("own", fd := real["open"](*a, **k))) or fd)
+    monkeypatch.setattr(io_buffers, "_memfd_call", lambda: lambda *a: events.append(("own", fd := real["memfd"](*a))) or fd)
+    monkeypatch.setattr(os, "close", lambda fd: events.append(("close", fd)) or real["close"](fd))
+    # subprocess.run's pipes may close outside os.close; they only mark a reused number as not ours.
+    monkeypatch.setattr(os, "pipe", lambda: events.extend(("pipe", fd) for fd in (ends := real["pipe"]())) or ends)
     monkeypatch.setattr(io_buffers.fcntl, "fcntl", lambda fd, cmd, arg=0: (
-        opened.append(new := real["fcntl"](fd, cmd, arg)) or new) if cmd == io_buffers.fcntl.F_DUPFD_CLOEXEC
+        events.append(("own", new := real["fcntl"](fd, cmd, arg))) or new) if cmd == io_buffers.fcntl.F_DUPFD_CLOEXEC
         else real["fcntl"](fd, cmd, arg))
+
+    def audit():
+        """Descriptors this code opened and never closed, and closes of a number nobody held."""
+        held, stray = {}, []
+        for kind, fd in events:
+            if kind != "close":
+                held[fd] = kind
+            elif held.pop(fd, None) is None:
+                stray.append(fd)
+        return sorted(fd for fd, kind in held.items() if kind == "own"), stray, {fd for kind, fd in events if kind == "own"}
 
     def interrupted(target, call):
         """Run ``call`` with an interrupt at its ``target``-th traced line; where it landed, or None."""
@@ -182,14 +193,14 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
     run = lambda: (shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), "identity", lambda: "ref", root="/"),
                    built.append(io_buffers.SealedBuffer(8)))
     for target in range(1, 10_000):
-        opened.clear(), closed.clear()
+        events.clear()
         where = interrupted(target, run)
         while shipcard_rs._SC_SEALED:  # so each pass seals anew
             shipcard_rs._SC_SEALED.popitem()[1].close()
         while built:
             built.pop().close()
-        leaked, twice = Counter(opened) - Counter(closed), Counter(closed) - Counter(opened)
-        assert not leaked and not twice, (target, where, dict(leaked), dict(twice))
+        leaked, twice, opened = audit()
+        assert opened and not leaked and not twice, (target, where, leaked, twice)
         for fd in opened:
             with pytest.raises(OSError) as exc:
                 os.fstat(fd)
@@ -199,10 +210,11 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
     assert target > 30, target
     for target in range(1, 100):  # SealedBuffer.close: retried after an interrupt, it closes exactly once
         buffer = io_buffers.SealedBuffer(8)
-        fd, closed[:] = buffer._fd, []
+        fd = buffer._fd
+        events.clear()
         where = interrupted(target, buffer.close)
         buffer.close()
-        assert closed == [fd] and buffer._fd is None, (target, where, closed)
+        assert events == [("close", fd)] and buffer._fd is None, (target, where, events)
         if where is None:
             break
 
