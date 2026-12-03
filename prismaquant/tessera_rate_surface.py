@@ -195,7 +195,7 @@ def _rs_read() -> bytes | None:
     return data
 
 
-def _memfd_create(flags: int) -> int:
+def _rs_memfd_create(flags: int) -> int:
     name = "pq-rate-surface-rs"
     if hasattr(os, "memfd_create"):
         return os.memfd_create(name, flags)
@@ -214,9 +214,9 @@ def _rs_seal(data: bytes) -> int:
     """A read-only descriptor of a sealed in-memory copy of ``data``, so the executed bytes cannot change."""
     flags = 1 | 2  # MFD_CLOEXEC | MFD_ALLOW_SEALING (some builds of os lack the names)
     try:
-        writable = _memfd_create(flags | 0x10)  # MFD_EXEC, known to kernels since 6.3
+        writable = _rs_memfd_create(flags | 0x10)  # MFD_EXEC, known to kernels since 6.3
     except OSError:
-        writable = _memfd_create(flags)
+        writable = _rs_memfd_create(flags)
     try:
         with os.fdopen(writable, "wb", closefd=False) as out:
             out.write(data)
@@ -240,13 +240,13 @@ def _rs_engine(data: bytes | None):
         os.close(fd)
 
 
-def _no_duplicates(pairs):
+def _rs_no_duplicates(pairs):
     if len({key for key, _ in pairs}) != len(pairs):
         raise ValueError("duplicate key")
     return dict(pairs)
 
 
-def _no_constant(name):
+def _rs_no_constant(name):
     raise ValueError(f"{name} is not JSON")
 
 
@@ -266,7 +266,7 @@ def _rs_call(op: str, build, keys: set, data: bytes | None) -> dict | None:
     if done.returncode:
         raise RuntimeError(f"pq-rate-surface-rs exit {done.returncode}: {done.stderr.decode(errors='replace').strip()}")
     try:
-        out = json.loads(done.stdout.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+        out = json.loads(done.stdout.decode("utf-8"), object_pairs_hook=_rs_no_duplicates, parse_constant=_rs_no_constant)
     except ValueError as exc:  # includes UnicodeDecodeError
         raise RuntimeError("pq-rate-surface-rs reply is not strict JSON") from exc
     if not isinstance(out, dict) or out.keys() != keys:
