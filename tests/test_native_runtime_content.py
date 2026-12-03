@@ -576,6 +576,8 @@ def test_transient_roster_mutation_refuses_after_names_are_restored(runtime_layo
 
 
 def test_missing_statx_mount_identity_refuses(tmp_path, monkeypatch):
+    from prismaquant import file_identity
+
     path = tmp_path / 'library.so'
     path.touch()
 
@@ -584,6 +586,6 @@ def test_missing_statx_mount_identity_refuses(tmp_path, monkeypatch):
         assert mask == 0x1000
         return bytes(256)
 
-    monkeypatch.setattr(nr, 'descriptor_statx', missing)
+    monkeypatch.setattr(file_identity, 'descriptor_statx', missing)
     with pytest.raises(ValueError, match='mount ID'):
         nr._mount_device(path)

@@ -27,6 +27,7 @@ import json
 import os
 import re
 import stat
+from functools import cache
 from pathlib import Path
 
 PROBE_DIR_ENV = "PQ1317_PROBE_DIR"
@@ -117,12 +118,33 @@ def _file_identity(info: os.stat_result) -> dict:
             "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns}
 
 
+@cache
+def _staged_descriptor_mount(expected: str | None):
+    path = Path(__file__).with_name("prismaquant") / "file_identity.py"
+    source = path.read_bytes()
+    if hashlib.sha256(source).hexdigest() != expected:
+        raise ValueError("staged file identity helper digest differs from launch digest")
+    namespace = {"__name__": "_pq1317_file_identity"}
+    exec(compile(source, str(path), "exec"), namespace)
+    return namespace["descriptor_mount"]
+
+
+def _descriptor_mount(fd: int):
+    expected = os.environ.get("PQ1317_FILE_IDENTITY_SHA256")
+    if expected is not None or Path(__file__).with_name("prismaquant").is_dir():
+        return _staged_descriptor_mount(expected)(fd)
+    from prismaquant.file_identity import descriptor_mount
+
+    return descriptor_mount(fd)
+
+
 def _digest(entry: dict) -> dict:
     """Read an opened backing file, never an unchecked pathname or cached digest.
 
     map_files can require privileges unavailable in a container. The fallback is
-    safe only if fstat on the *opened descriptor* matches maps' device/inode.
-    Check file stability and the mapping again after reading to reject races.
+    safe only if the opened descriptor's device and inode match maps.
+    Btrfs requires map_files because subvolumes can share maps device and inode.
+    Check the file identity, both digests, and the mapping to detect changes.
     Only acquisition failures permit another reader; all errors after a successful
     open are terminal, including failures before the first fstat is recorded.
     """
@@ -141,19 +163,32 @@ def _digest(entry: dict) -> dict:
             with handle:
                 before = os.fstat(handle.fileno())
                 identity = _file_identity(before)
-                attempt["opened_file"] = identity
+                attempt["opened_file"] = backing = identity.copy()
                 if not stat.S_ISREG(before.st_mode) or entry["inode"] == 0:
                     raise ValueError("mapping has no regular backing file")
-                if any(identity[key] != entry[key] for key in FILE_IDENTITY):
+                device, filesystem = _descriptor_mount(handle.fileno())
+                if filesystem == b"btrfs":
+                    if reader != "map_files":
+                        raise ValueError("btrfs mapping requires map_files to prove subvolume identity")
+                    backing["device_major"], backing["device_minor"] = device
+                if any(backing[key] != entry[key] for key in FILE_IDENTITY):
                     raise ValueError("opened file device/inode differs from mapping")
                 digest = hashlib.file_digest(handle, "sha256").hexdigest()
                 if _file_identity(os.fstat(handle.fileno())) != identity:
                     raise ValueError("backing file changed while hashing")
+                handle.seek(0)
+                if (hashlib.file_digest(handle, "sha256").hexdigest() != digest
+                        or _file_identity(os.fstat(handle.fileno())) != identity):
+                    raise ValueError("backing file changed while hashing")
                 if not any(all(current[key] == entry[key] for key in MAPPING_IDENTITY)
                            for current in _maps()):
                     raise ValueError("mapping changed while hashing")
+                if filesystem == b"btrfs":
+                    with Path(path).open("rb") as mapped:
+                        if not os.path.samestat(before, os.fstat(mapped.fileno())):
+                            raise ValueError("btrfs mapping changed while hashing")
             record.update(sha256=digest, identity_verified=True, reader=reader,
-                          backing_file=identity)
+                          backing_file=backing)
             return record
         except (OSError, ValueError) as error:
             # Once open succeeds, even an fstat/read/maps/close error is terminal.
