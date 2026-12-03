@@ -6,8 +6,10 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -431,7 +433,7 @@ def test_cancel_uses_the_buildbuddy_rpc_service_and_a_failure_never_hides_the_ve
     remote.cancel_runs(client, ['parent-0'])
     assert urls[0] == 'https://app.buildbuddy.io/rpc/BuildBuddyService/CancelExecutions'
     assert urls[1] == bazel_artifacts.API + 'GetInvocation'
-    assert capsys.readouterr().out == 'Remote Bazel shard not cancelled: parent-0\n'
+    assert capsys.readouterr().out == 'Remote Bazel run not cancelled: parent-0\n'
 
 
 def test_a_red_record_shard_keeps_the_record_going():
@@ -533,10 +535,13 @@ class ManifestClient:
 
 
 @pytest.mark.parametrize('mode,selection,maximum', [
-    ('pr', 'fallback', 6), ('pr', 'impacted', 6), ('main', 'fallback', 1),
+    ('pr', 'fallback', 6), ('pr', 'impacted', 3), ('main', 'fallback', 1),
 ])
 def test_manifest_controller_runs_exact_partitions_with_only_pr_overlap(mode, selection, maximum):
     document = controller_manifest(mode, selection)
+    if selection == 'impacted':
+        row = document['architectures']['amd64']
+        row['shards'] = [row['population'][index:index + 2] for index in range(0, 6, 2)]
     raw = json.dumps(document).encode()
     client = ManifestClient(document)
     found = remote.run_manifest(client, arguments(mode),
@@ -545,6 +550,8 @@ def test_manifest_controller_runs_exact_partitions_with_only_pr_overlap(mode, se
     assert found['scopes'] == document['scopes']
     assert found['all_scopes'] == document['all_scopes']
     assert client.max_active == maximum
+    if selection == 'impacted':
+        assert len(client.references) == 3
     assert not client.active
     assert set(found['architectures']) == set(document['architectures'])
     for reference in client.references.values():
@@ -593,9 +600,16 @@ class PlannedGateClient(ManifestClient):
     def __init__(self, document, fault=None):
         super().__init__(document)
         self.fault, self.plan_calls = fault, []
+        self.cancelled = []
         self.manifest_bytes = json.dumps(document).encode()
 
     def call(self, method, body, **kwargs):
+        if method == 'CancelExecutions':
+            self.cancelled.append(body['invocation_id'])
+            return {}
+        if (method == 'GetInvocation' and body.get('include_child_invocations')
+                and body['selector']['invocation_id'] == 'plan-parent'):
+            return {'invocation': [{'childInvocations': [{'invocationId': 'plan-bazel-child'}]}]}
         if (method == 'Run'
                 and body['steps'][0]['run'].startswith('python3 tools/ci/bazel_selection.py plan ')):
             self.plan_calls.append(method)
@@ -659,6 +673,132 @@ def test_complete_gate_uses_only_its_own_verified_plan_before_any_shard(mode, mo
     assert not client.active
 
 
+@pytest.mark.parametrize('include_test,exit_code,fault', [
+    (True, 0, None), (False, 0, None), (True, 3, None), (False, 1, None),
+    (True, 0, 'manifest'), (True, 0, 'partition'), (True, 0, 'missing'),
+    (True, 0, 'verdict'), (True, 0, 'statuses'), (True, 0, 'leak'),
+    (True, 0, 'planner-exit'), (True, 0, 'shard-verdict'), (True, 0, 'shard-manifest'),
+    (True, 0, 'diagnostics'), (True, 0, 'diagnostics-leak'),
+])
+def test_inline_gate_runs_one_bazel_command_and_verifies_its_scanned_receipt(
+        tmp_path, monkeypatch, capsys, include_test, exit_code, fault):
+    from tools.ci import bazel_gate, bazel_selection
+
+    test, hosted, build = '//tests:test_inline', '//tests:test_hosted', '//:library'
+    tests = [test, *(f'//tests:test_{index}' for index in range(11))]
+    selected = [test] if include_test else []
+    upload = tmp_path / 'plan-upload'
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('BUILDBUDDY_ARTIFACTS_DIRECTORY', str(upload))
+    monkeypatch.setenv('BUILDBUDDY_API_KEY', 'inline-scan-sentinel')
+    monkeypatch.setattr(remote.artifacts, 'require_scan_python', lambda: None)
+    monkeypatch.setattr(remote.artifacts, 'scan_runtime_available', lambda: True)
+    monkeypatch.setattr(bazel_selection, 'plan_revisions', lambda root, directory, **kwargs:
+        bazel_selection.selection_manifest(
+            {'selection': 'impacted', 'selected': [*selected, hosted], 'build': [build]},
+            {'amd64': {'targets': tests + [build], 'tests': tests}}, hosted={hosted}, **kwargs))
+    commands = []
+    diagnostics = fault in ('diagnostics', 'diagnostics-leak')
+    inventory_uri = 'bytestream://private-inventory-uri'
+
+    def bazel(command, **kwargs):
+        commands.append(command[:2])
+        assert not list(upload.iterdir())
+        assert '--config=remote' in command and '--jobs=16' in command
+        options = dict(word.split('=', 1) for word in command if '=' in word)
+        assert Path(options['--target_pattern_file']).read_text().splitlines() == [build, *selected]
+        events = [{'id': {'started': {}}, 'started': {
+            'uuid': 'inline-scan-sentinel' if fault == 'leak' else 'own-bazel-invocation'}}]
+        if include_test:
+            events.append({'id': {'testSummary': {'label': test}},
+                           'testSummary': {'overallStatus': 'FAILED' if exit_code else 'PASSED'}})
+        if diagnostics:
+            events.append({'testResult': {'testActionOutput': [
+                {'name': 'test.outputs/inventory.json', 'uri': inventory_uri}]}})
+            kwargs['stdout'].write('ERROR: UNAVAILABLE ' + inventory_uri + '\n')
+        Path(options['--build_event_json_file']).write_text('\n'.join(map(json.dumps, events)))
+        return SimpleNamespace(returncode=34 if diagnostics else exit_code)
+
+    def fetch(uri):
+        assert diagnostics and uri == inventory_uri
+        error = bazel_gate.ShardEvidenceError('inventory-remote-fetch', 'network-dns')
+        error.dns_detail = ('EAI_AGAIN', 3)
+        if fault == 'diagnostics-leak':
+            raise error from RuntimeError('inline-scan-sentinel')
+        raise error
+
+    monkeypatch.setattr(bazel_selection, 'execute_shard', lambda manifest, **kwargs:
+                        bazel_gate.execute_shard(manifest, runner=bazel, fetch=fetch, **kwargs))
+    runs = []
+
+    class Client:
+        def call(self, method, body, **kwargs):
+            if method == 'Run':
+                command = shlex.split(body['steps'][0]['run'])
+                assert command[:3] == ['python3', 'tools/ci/bazel_selection.py', 'plan']
+                assert not runs
+                runs.append(bazel_selection.main(command[2:]))
+                return {'invocation_id': 'plan-parent'}
+            if method == 'GetInvocation':
+                return {'invocation': [{'invocationId': 'plan-parent', 'commitSha': HEAD,
+                    'invocationStatus': 'COMPLETE_INVOCATION_STATUS', 'success': runs[0] == 0,
+                    'bazelExitCode': 1 if fault == 'planner-exit' else runs[0],
+                    'artifacts': [{'name': path.name, 'uri': 'bytestream://' + path.name}
+                                  for path in upload.iterdir()]}]}
+            assert method == 'GetFile'
+            name = body['uri'].removeprefix('bytestream://')
+            raw = (upload / name).read_bytes()
+            if name == 'shard-manifest.json':
+                return raw + b' ' if fault == 'manifest' else raw
+            receipt = json.loads(raw)
+            if fault == 'missing':
+                del receipt['inline_shard']
+            if fault == 'partition':
+                receipt['inline_shard']['partition_sha256'] = '0' * 64
+            if fault == 'shard-manifest':
+                receipt['inline_shard']['manifest_sha256'] = '0' * 64
+            if fault == 'shard-verdict':
+                receipt['inline_shard']['verdict'] = 'fail'
+            if fault == 'verdict':
+                receipt['inline_shard']['run']['returncode'] = 1
+            if fault == 'statuses':
+                receipt['inline_shard']['run']['statuses']['//tests:foreign'] = 'PASSED'
+            return json.dumps(receipt).encode()
+
+    if fault:
+        message = {'planner-exit': 'plan receipt does not match its source and manifest',
+                   'shard-verdict': 'inline shard verdict does not match its plan receipt',
+                   'shard-manifest': 'shard result has the wrong partition'}.get(fault)
+        with pytest.raises(remote.RemoteError, match=message):
+            remote.run_gate(Client(), arguments(), clock=lambda: 1)
+    else:
+        result = remote.run_gate(Client(), arguments(), clock=lambda: 1)
+        assert result['verdict'] == ('fail' if exit_code else 'pass')
+        assert result['hosted'] == [hosted]
+        assert result['tests'] == {'amd64': len(selected)}
+        shard, = result['architectures']['amd64']['shards']
+        assert shard['invocation'] == 'own-bazel-invocation'
+        assert shard['bazel_exit_code'] == exit_code
+        assert shard['failed'] == (selected if exit_code else [])
+    assert runs == [75 if diagnostics or fault == 'leak' else int(bool(exit_code))]
+    assert commands == [['bazel', 'test' if include_test else 'build']]
+    if diagnostics:
+        captured = capsys.readouterr()
+        assert ('plan refused at inventory-remote-fetch; category=network-dns; eai=EAI_AGAIN; '
+                'attempts=3; bazel_exit=34; error_class=UNAVAILABLE; upload refused\n'
+                'inventory sources: local=0 remote=1; failed at index 1 of 1\n') in captured.err
+        assert inventory_uri not in captured.err + captured.out
+        assert 'inline-scan-sentinel' not in captured.err + captured.out
+        if fault == 'diagnostics-leak':
+            assert 'Artifact secret detected; upload refused' in captured.out
+    if fault == 'diagnostics':
+        path, = upload.iterdir()
+        assert path.name == 'plan-refusal.json'
+        assert json.loads(path.read_text())['phase'] == 'inventory-remote-fetch'
+    if fault in ('leak', 'diagnostics-leak'):
+        assert not list(upload.iterdir())
+
+
 @pytest.mark.parametrize('fault', ['missing', 'duplicate', 'disconnected', 'digest',
     'base', 'head', 'mode', 'operation', 'scopes'])
 def test_invalid_plan_cannot_start_test_shards_or_retry(fault):
@@ -666,6 +806,24 @@ def test_invalid_plan_cannot_start_test_shards_or_retry(fault):
     with pytest.raises(remote.RemoteError):
         remote.run_gate(client, arguments(), clock=lambda: 1)
     assert client.plan_calls.count('Run') == 1
+    assert client.events == []
+
+
+def test_interrupt_cancels_the_planner_and_its_bazel_child(tmp_path, monkeypatch):
+    recorded = tmp_path / 'remote-shards.txt'
+    monkeypatch.setenv('REMOTE_SHARDS', str(recorded))
+
+    class InterruptedPlan(PlannedGateClient):
+        def call(self, method, body, **kwargs):
+            if method == 'GetInvocation' and not body.get('include_child_invocations'):
+                assert recorded.read_text() == 'plan-parent\n'
+                raise KeyboardInterrupt
+            return super().call(method, body, **kwargs)
+
+    client = InterruptedPlan(controller_manifest())
+    with pytest.raises(KeyboardInterrupt):
+        remote.run_gate(client, arguments(), clock=lambda: 1)
+    assert client.cancelled == ['plan-bazel-child', 'plan-parent']
     assert client.events == []
 
 
