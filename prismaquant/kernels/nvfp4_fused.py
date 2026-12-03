@@ -13,7 +13,6 @@ import torch
 import triton
 import triton.language as tl
 
-from prismaquant import format_registry as fr
 from prismaquant.nvfp4_activation_contract import _E2M1_POSITIVE
 from prismaquant.memory_management import (
     enforce_gpu_memory_budget,

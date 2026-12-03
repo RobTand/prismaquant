@@ -159,7 +159,7 @@ def test_activation_quant_predicate_has_one_definition():
     root = Path(fr.__file__).resolve().parent
     allowed = {
         # The definition itself.
-        "format_registry.py",
+        "stock_formats.py",
         # Parses compressed-tensors CONFIG dicts (act_bits as serialized
         # metadata), not FormatSpec objects.
         "validation_harness.py",

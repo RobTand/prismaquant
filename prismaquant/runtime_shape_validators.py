@@ -5,7 +5,7 @@ backend probes here so allocator and serving-profile core stay config-driven.
 """
 from __future__ import annotations
 
-from . import format_registry as fr
+from .stock_formats import canonical_format_name
 
 
 # The rungs whose SERVED path is the FlashInfer/CUTLASS MXFP8 GEMM. An
@@ -26,7 +26,7 @@ def flashinfer_mxfp8_problem_size_accepts(
 ) -> bool | None:
     """Return FlashInfer's MXFP8_E4M3/MXFP8_E5M2 GEMM shape verdict."""
     try:
-        canonical = fr.canonical_format_name(fmt)
+        canonical = canonical_format_name(fmt)
     except Exception:
         return None
     if canonical not in _FLASHINFER_MXFP8_GEMM_FORMATS:
