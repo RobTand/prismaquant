@@ -425,8 +425,9 @@ def test_packed_fill_refuses_a_colliding_expert_pair_before_any_write(
     assert not any(cache_dir.iterdir())
 
 
-@pytest.mark.parametrize("replaced", [False, True], ids=["intact", "replaced-shard"])
-def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path, replaced):
+@pytest.mark.parametrize("replaced,resident", [(False, False), (True, False), (False, True), (True, True)],
+                         ids=["intact", "replaced-shard", "resident", "replaced-resident-shard"])
+def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path, replaced, resident):
     from prismaquant.activation_operators import FP8_T2, candidate_format
     from test_packed_expert_cross_domain_gate import TinyPackedExperts
 
@@ -448,9 +449,13 @@ def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path, repla
 
     assert name in fill(base)
     path = weights / cache.weights[name, base]
+    if resident:
+        loaded = cache.get(name, base)
+        assert isinstance(loaded, torch.Tensor) and cache.weights[name, base] is loaded
     if replaced:
         torch.save(torch.zeros_like(torch.load(path, weights_only=True)), path)
-        cache = _packed_only_cache(weights)
+        if not resident:
+            cache = _packed_only_cache(weights)
         with pytest.raises(ValueError, match="render score.*shard SHA-256"):
             fill(t2)
         return
@@ -488,49 +493,62 @@ def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path, repla
     assert [(r["qname"], r["format"]) for r in cache.metadata["render_gates"]["records"]] == [(name, base)]
 
 
-@pytest.mark.parametrize("legacy_t2,dense_pending", [(False, False), (False, True), (True, False)],
-                         ids=["packed-only", "with-dense-pending", "legacy-t2-only"])
-def test_packed_retry_repairs_a_reserved_score(tmp_path, legacy_t2, dense_pending):
+@pytest.mark.parametrize("legacy_t2_shards,dense_pending", [(0, False), (0, True), (1, False), (2, False)],
+                         ids=["packed-only", "with-dense-pending", "legacy-t2-only", "legacy-two-repairs"])
+def test_packed_retry_repairs_a_reserved_score(tmp_path, legacy_t2_shards, dense_pending):
     from prismaquant.activation_operators import FP8_T2, candidate_format
     from test_packed_expert_cross_domain_gate import TinyPackedExperts
+
+    class TwinLM(TinyLM):
+        def __init__(self):
+            super().__init__()
+            self.second = TinyLM()
+
+        def forward(self, input_ids, use_cache=False):
+            return super().forward(input_ids, use_cache) + self.second(input_ids, use_cache)
 
     bundle = tmp_path / "packed"
     weights = bundle / "weights"
     cache = _packed_only_cache(weights)
     torch.manual_seed(11)
-    model = TinyLM().eval()
+    model = (TwinLM() if legacy_t2_shards == 2 else TinyLM()).eval()
     rows = torch.arange(32).reshape(2, 16)
-    qname = "mlp.experts.down_proj"
+    qnames = ["mlp.experts.down_proj"]
+    if legacy_t2_shards == 2:
+        model.second.mlp.experts = TinyPackedExperts(intermediate_size=256)
+        qnames.append("second.mlp.experts.down_proj")
     fmt = "NVFP4"
-    if legacy_t2:
+    if legacy_t2_shards:
         model.mlp.experts = TinyPackedExperts(intermediate_size=256)
         cache.levers["tessera_weights_only"] = True
         fmt = candidate_format("TESSERA_E4M3_K1_R1024", FP8_T2)
     base = fmt.partition("@")[0]
-    assignment = {DENSE_QNAME: DENSE_FMT, qname: fmt}
+    assignment = {DENSE_QNAME: DENSE_FMT, **dict.fromkeys(qnames, fmt)}
     cache.metadata["requested_formats"] = sorted(set(assignment.values()))
-    kwargs = dict(render_assignment=assignment, include_qnames=[qname],
-                  levers=cache.levers, profile=None, cache_dir=weights, progress=False)
+    kwargs = dict(render_assignment=assignment, levers=cache.levers, profile=None,
+                  cache_dir=weights, progress=False)
 
-    assert qname in fill_packed_expert_cache_entries(cache, model, rows, **kwargs)
+    assert set(fill_packed_expert_cache_entries(cache, model, rows, **kwargs)) == set(qnames)
     scores = cache.metadata["render_scores"]
     original = deepcopy(scores["records"])
     scores.update(entries=0, records={})
     (weights / "render_scores.json").unlink()
-    if legacy_t2:
+    if legacy_t2_shards:
         del cache._packed_requested_candidates
     if dense_pending:
         cache.metadata["requested_entries"] += 1
-    assert set(cache.weights) == {(qname, base)}
-    assert cache.metadata["requested_entries"] == 1 + dense_pending
-    shard = weights / cache.weights[qname, base]
-    before = shard.read_bytes()
-    assert original[f"{qname}|{fmt}"]["shard_sha256"] == sha256(before).hexdigest()
-
-    assert not fill_packed_expert_cache_entries(cache, model, rows, **kwargs)
-    assert cache.metadata["requested_entries"] == 1 + dense_pending
-    assert cache.metadata["render_scores"]["records"] == original
-    assert shard.read_bytes() == before
+    assert set(cache.weights) == {(qname, base) for qname in qnames}
+    assert cache.metadata["requested_entries"] == len(qnames) + dense_pending
+    for qname in qnames:
+        shard = weights / cache.weights[qname, base]
+        before = shard.read_bytes()
+        score_key = f"{qname}|{fmt}"
+        assert original[score_key]["shard_sha256"] == sha256(before).hexdigest()
+        assert not fill_packed_expert_cache_entries(cache, model, rows, include_qnames=[qname], **kwargs)
+        assert cache.metadata["requested_entries"] == len(qnames) + dense_pending
+        assert cache.metadata["render_scores"]["records"][score_key] == original[score_key]
+        assert shard.read_bytes() == before
+        cache = pickle.loads(pickle.dumps(cache))
     if dense_pending:
         with pytest.raises(ValueError, match="requested_entries differs from scored candidates"):
             _write_manifest(bundle, cache, weights, shard_id="packed", assignment=assignment)
@@ -545,8 +563,8 @@ def test_packed_retry_repairs_a_reserved_score(tmp_path, legacy_t2, dense_pendin
     output = tmp_path / "union"
     union.union_shard_manifests([dense_manifest, packed], assignment=assignment, output_bundle=output)
     _, merged = union.verify_union_manifest(output / "union_manifest.json", assignment=assignment)
-    assert merged.metadata["requested_entries"] == 2
-    assert merged.metadata["render_scores"]["records"][f"{qname}|{fmt}"] == original[f"{qname}|{fmt}"]
+    assert merged.metadata["requested_entries"] == len(qnames) + 1
+    assert {key: merged.metadata["render_scores"]["records"][key] for key in original} == original
 
 
 def test_packed_retry_reuses_int4_score(tmp_path, monkeypatch):
