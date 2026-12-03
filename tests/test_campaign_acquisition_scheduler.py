@@ -523,7 +523,7 @@ def test_tiered_campaign_encodes_only_uncovered_requested_cells(tmp_path, monkey
     module = "model.layers.0.feed_forward.experts"
     dense = "model.layers.1.mlp.down_proj"
     profile = Lfm2MoeProfile()
-    monkeypatch.setattr(profile, "campaign_dense_unit_names", lambda *a, **k: [dense])
+    monkeypatch.setattr(profile, "campaign_dense_owner_names", lambda _: [dense])
     records, expert_shapes, packed_shapes = {}, {}, {}
     expected = {(dense, FAMILY, q) for q in (768, 960, 1152)}
     for param, roles in [("gate_up_proj", ("w1", "w3")), ("down_proj", ("w2",))]:

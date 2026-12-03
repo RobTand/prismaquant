@@ -19,7 +19,7 @@ The mechanism ported here, not the trellis vocabulary:
 * an unstamped table carrying Tessera rows is refused rather than compared
   against a default, and a COST_MODE naming no objective is refused rather
   than defaulted;
-* a Tessera-currency table is refused on every run: the render-score
+* a generic Tessera-currency table is refused: the render-score
   objective it is measured in was removed (#3448), and ranking two
   numbers that are not the same kind of quantity is an error of UNITS, not
   of slope (cf. ``tessera_menu.surrogate_selection_caveat``, which records
@@ -58,6 +58,22 @@ def _payload(cost_mode, rows):
     if cost_mode is not None:
         payload["provenance"] = {"cost_mode": cost_mode}
     return payload
+
+
+def test_glm_image_currency_refuses_text_or_stock_costs():
+    fmt = "TESSERA_E4M3_K1_R1024"
+    unit = "model.visual.blocks.0.attn.proj"
+    payload = {"costs": {unit: {fmt: _tessera_row()}},
+               "provenance": {"hessian": {"calibration_identity": {
+                   "model": "fixture", "calibration_input": {
+                       "schema": "prismaquant.vision_calibration_input.v1",
+                       "artifact_sha256": "a" * 64}}}}}
+    assert require_run_currency(payload)["expected_currency"] == "render-score"
+    for unit, row in (("model.layers.0.mlp.down_proj", {fmt: _tessera_row()}),
+                      ("model.visual.blocks.1.attn.proj", {"NVFP4": _aura_row()})):
+        mixed = {**payload, "costs": {**payload["costs"], unit: row}}
+        with pytest.raises(CostCurrencyError, match="only Tessera vision rows"):
+            require_run_currency(mixed)
 
 
 def test_unstamped_table_with_tessera_rows_refuses():
