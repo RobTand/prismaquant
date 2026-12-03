@@ -2071,6 +2071,7 @@
     "//tests:test_joint_projection_backend_lib",
     "//tests:test_joint_qualification_windows_lib",
     "//tests:test_joint_quanta_join_lib",
+    "//tests:test_joint_retained_statistics_replay_lib",
     "//tests:test_joint_sequence_attribution_lib",
     "//tests:test_joint_served_activation_lib",
     "//tests:test_joint_statistics_plan_lib",
