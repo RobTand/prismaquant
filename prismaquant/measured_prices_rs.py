@@ -30,7 +30,9 @@ BINARY_ENV = "PRISMAQUANT_MEASURED_PRICES_RS"
 PIN_ENV = "PRISMAQUANT_MEASURED_PRICES_RS_SHA256"
 REQUEST = "prismaquant.measured_prices.request.v1"
 RESULT = "prismaquant.measured_prices.result.v1"
-_SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+# Linux ABI values: CPython 3.12's fcntl does not export them. SEAL | SHRINK | GROW | WRITE.
+_F_ADD_SEALS = 1033
+_SEALS = 0x1 | 0x2 | 0x4 | 0x8
 # A trampoline that fexecve's the sealed descriptor with an empty environment: no path is ever executed.
 _EXEC = "import os; os.execve({fd}, ['pq-measured-prices-rs'], {{}})"
 
@@ -71,7 +73,7 @@ def _kernel():
     try:
         with os.fdopen(os.dup(memfd), "wb") as sink:
             sink.write(data)
-        fcntl.fcntl(memfd, fcntl.F_ADD_SEALS, _SEALS)
+        fcntl.fcntl(memfd, _F_ADD_SEALS, _SEALS)
         yield memfd
     finally:
         os.close(memfd)
