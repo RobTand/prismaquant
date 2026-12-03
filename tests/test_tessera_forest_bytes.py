@@ -7,6 +7,7 @@ recipe. Large encoder checks require PRISMAQUANT_TESSERA_SLOW_ENCODE=1.
 
 import os
 from fractions import Fraction
+from functools import cache
 
 import pytest
 from tessera.errors import GrammarError
@@ -173,7 +174,7 @@ def test_the_hole_the_issue_measured_is_the_forest_and_nothing_else():
         "TESSERA_E2M1_K1", 512, (64, 512))
 
 
-def test_no_tessera_rung_has_a_rate_without_a_shape():
+def test_no_tessera_rung_has_a_rate_without_a_shape(monkeypatch):
     """The design consequence, stated so it cannot be quietly undone.
 
     Every wire Tessera writes now charges something per *unit*: a TCQ body its
@@ -184,8 +185,10 @@ def test_no_tessera_rung_has_a_rate_without_a_shape():
     ``FormatSpec.exact_bits_per_param``, is multiplied by a parameter count as
     an exact rate.
     """
+    from prismaquant import tessera_formats as tfm
     from prismaquant.tessera_formats import enumerate_grid_space, wire_overhead_q256
 
+    monkeypatch.setattr(tfm, "lloyd_max_grid", cache(tfm.lloyd_max_grid))
     checked = 0
     for spec in enumerate_grid_space():
         lo, hi = spec.mathematical_q256_bounds
@@ -239,33 +242,32 @@ def test_the_synthesized_format_spec_prices_by_shape_and_never_by_a_scalar():
 SWEEP_SHAPES = ((96, 320), (96, 768), (2048, 1024))
 
 
-def _grid_name(spec) -> str:
-    """Tessera's own name for a family's payload grid."""
-    return spec.base if spec.arity == 1 else f"{spec.base}x{spec.arity}"
-
-
-def test_every_realisable_rung_of_every_family_prices_what_tessera_prices():
+def test_every_realisable_rung_of_every_family_prices_what_tessera_prices(monkeypatch):
     """Both accountants price the served recipe at every realizable rung.
 
     The encoder tests separately check the research recipe. No comparison
     grants a serving cell or a tensor-parallel receipt.
     """
     from prismaquant.tessera_menu import menu_families
+    from tessera import layout
 
+    # The control calculator repeats these scalar operations for each column.
+    monkeypatch.setattr(layout, "_body_bits", cache(layout._body_bits))
+    monkeypatch.setattr(layout, "completion_capacity", cache(layout.completion_capacity))
     checked = 0
     refused = 0
     total_rungs = 0
     families = 0
     for spec in menu_families():
         families += 1
-        grid = grid_for_name(_grid_name(spec))
+        grid = grid_for_name(spec.base if spec.arity == 1 else f"{spec.base}x{spec.arity}")
         lo, hi = spec.mathematical_q256_bounds
         total_rungs += hi - lo + 1
         for rung in range(lo, hi + 1):
             recipe = served_recipe(grid, rung)
             for rows, columns in SWEEP_SHAPES:
                 try:
-                    priced = _priced_bytes(spec.name, rung, (rows, columns), recipe=recipe)
+                    priced = _priced_bytes(spec, rung, (rows, columns), recipe=recipe)
                 except TesseraFormatError:
                     # The quota does not close over these columns.  Then
                     # Tessera must refuse the same pair: the two accountants
