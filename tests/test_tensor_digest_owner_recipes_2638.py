@@ -30,7 +30,7 @@ TOKEN_SCOPE = "hashlib:prismaquant/tessera_hessian.py::token_ids_sha256"
 # buffer digest consolidation. Retained byte-contract goldens stay fixed.
 # #3457 drops three same-name helper entries of its deleted modules.
 # #5467 consolidates _optional_str into contract_checks.py; primitive_digest_sites unchanged.
-TOKEN_ONLY_BASELINE_SHA256 = "324d20d56fcf0efe23b3fbdc8f4715ad3c5f3bd4d9f8cbf817c6afea4376851e"
+TOKEN_ONLY_BASELINE_SHA256 = "69703a40843dd910fb06699dbb891b73aded3db75e906685fe859071c9117486"
 # Supplied main 6d8288ad had 277 primitive scopes. The migration removed
 # retired PB tooling in 8c336f2e3, 728a6e8fd, a4cf01ccc, adaf3d9f6,
 # 989eaa5fc and cb07374d5. 3ffa08ae7 consolidated SealedBuffer.seal;
@@ -38,6 +38,19 @@ TOKEN_ONLY_BASELINE_SHA256 = "324d20d56fcf0efe23b3fbdc8f4715ad3c5f3bd4d9f8cbf817
 # from the supplied-main list, including the retired cluster campaign main.
 # #3448 drops the four scopes of its deleted probe-resume modules.
 MAIN_SCOPES_SHA256 = "3fc8e85296ae0bf9e0f3b7861cbc346d855efa082fab64d3c444a24eab9f1c21"
+DIGEST_LEAF_SCOPES = {
+    "hashlib:stage_a_chain_seed.py::tensor_payload_sha256",
+    "hashlib:tessera_export_lane.py::hessian_capture_sha256",
+    "hashlib:inspect_t4_binding.py::main",
+    "hashlib:band_serial_handoff_live_pair.py::prepare",
+    "hashlib:prismaquant_runtime_snapshot.py::_closure_sha256",
+    "hashlib:serve_fingerprint.py::_canonical_sha256",
+    "hashlib:serve_fingerprint.py::artifact_binding",
+    "hashlib:serve_fingerprint.py::fingerprint",
+    "hashlib:serve_fingerprint.py::host_identity",
+    "hashlib:serve_fingerprint.py::models_endpoint_binding_from_bytes",
+    "sorted-json:stage_a_chain_resume.py::apply_chain_resume",
+}
 MIGRATION_REMOVED_SCOPES = {
     "hashlib:prismaquant/allocator.py::main", "hashlib:tools/build_glm_derivative_image.py::main",
     "hashlib:tools/capture_glm_routed_layers.py::main.publish",
@@ -169,10 +182,15 @@ def test_token_route_removes_only_enumerated_main_baseline_scopes():
     # Match by suffix rather than a literal ``tools/...`` path string so
     # ``tools/ci/build_files.py`` does not infer a spurious data dependency.
     package_scope, = (site for site in main_sites if site.endswith("/generate_transition_rewrites.py::_package_digest"))
-    removals = {TOKEN_SCOPE, package_scope, *MIGRATION_REMOVED_SCOPES}
+    leaf_scopes = {
+        site for site in main_sites
+        if f"{site.partition(':')[0]}:{site.rsplit('/', 1)[-1]}" in DIGEST_LEAF_SCOPES
+    }
+    assert len(leaf_scopes) == len(DIGEST_LEAF_SCOPES)
+    removals = {TOKEN_SCOPE, package_scope, *MIGRATION_REMOVED_SCOPES, *leaf_scopes}
     assert removals <= set(main_sites)
     assert set(baseline['primitive_digest_sites']) == set(main_sites) - removals
-    assert len(baseline['primitive_digest_sites']) == 212
+    assert len(baseline['primitive_digest_sites']) == 201
     canonical = json.dumps(baseline, sort_keys=True, separators=(",", ":")).encode()
     assert hashlib.sha256(canonical).hexdigest() == TOKEN_ONLY_BASELINE_SHA256, (
         "regenerate the reviewed native baseline after classifying source removals; "

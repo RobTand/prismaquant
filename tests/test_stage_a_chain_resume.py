@@ -37,10 +37,10 @@ import uuid
 import pytest
 import torch
 
-from prismaquant import joint_cost_stage_a as stage_a
+from prismaquant import digests, joint_cost_stage_a as stage_a
 from prismaquant import stage_a_chain_resume as resume_mod
 from prismaquant.cost_stage_checkpoint import canonical_json_bytes
-from prismaquant.digests import DIRECT_ASCII_STRICT, indent2_json_file_bytes
+from prismaquant.digests import DIRECT_ASCII_STRICT
 from prismaquant.streamed_boundary_artifacts import StreamedBoundaryArtifacts
 from prismaquant.cost_streaming import StreamedCausalLM
 from prismaquant.joint_adjoint_band import build_band_receipt
@@ -159,7 +159,7 @@ def test_resume_declaration_uses_shared_sha256_grammar(monkeypatch):
     assert seen == [ONE, TWO], "The recorder must get both digests in order."
 
 
-def test_resume_receipt_matches_original_publication(tmp_path):
+def test_resume_receipt_uses_strict_indent2_text(tmp_path, monkeypatch):
     plan = resume_mod.ChainResume(
         document={"boundary_storage": {"session": {"generation": 1001}}},
         boundary=2, checkpoints=[], checkpoint_directories=[], compatibility=None,
@@ -185,11 +185,29 @@ def test_resume_receipt_matches_original_publication(tmp_path):
   "switch_checkpoint": 2
 }
 '''
+    profile = getattr(digests, "DIRECT_ASCII_INDENT2_STRICT", None)
+    assert isinstance(profile, digests.JsonProfile)
+    encode = type(profile).text
+    seen = []
+
+    def record_encoding(encoder, value):
+        result = encode(encoder, value)
+        if encoder is profile:
+            seen.append((value, result))
+        return result
+
+    monkeypatch.setattr(type(profile), "text", record_encoding)
     record = resume_mod.apply_chain_resume(tmp_path, plan, split=split)
     assert record == json.loads(original)
-    assert indent2_json_file_bytes(record) == path.read_bytes() == original
+    assert seen == [(record, original[:-1].decode("ascii"))]
+    assert path.read_bytes() == original
 
-    for invalid in ({1: 0, "1": 0}, {"value": float("nan")}):
+    for invalid, error_type in (({1: 0, "1": 0}, TypeError), ({"value": float("nan")}, ValueError)):
+        with pytest.raises(error_type) as before:
+            json.dumps(invalid, sort_keys=True, indent=2, allow_nan=False)
+        with pytest.raises(error_type) as after:
+            profile.text(invalid)
+        assert str(after.value) == str(before.value)
         with pytest.raises(ValueError) as error:
             resume_mod.apply_chain_resume(tmp_path, plan, split=invalid)
         assert str(error.value) == "chain resume record is not canonical JSON data"

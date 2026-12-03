@@ -21,9 +21,16 @@ def test_comparison_profile_keeps_spaces_unicode_nonfinite_and_fallback():
         require_equal('metadata', {'a': value, 'b': {'z': 0}})
 
 
-def test_sampling_stream_keeps_sha256_counter_word_order():
-    stream = _keystream(42, 'audit:stack')
+@pytest.mark.parametrize("seed,label", [(42, "audit:stack"), (-17, "café😀")])
+def test_sampling_stream_keeps_sha256_counter_word_order(seed, label):
+    stream = _keystream(seed, label)
     for counter in range(3):
-        expected = hashlib.sha256(f'42:audit:stack:{counter}'.encode()).digest()
+        expected = hashlib.sha256(f'{seed}:{label}:{counter}'.encode()).digest()
         for offset in range(0, 32, 8):
             assert next(stream) == int.from_bytes(expected[offset:offset + 8], 'big') / (1 << 64)
+
+
+def test_sampling_stream_refuses_a_surrogate():
+    with pytest.raises(UnicodeEncodeError) as error:
+        next(_keystream(0, "\ud800"))
+    assert (error.value.encoding, error.value.object, error.value.start) == ("utf-8", "0:\ud800:0", 2)
