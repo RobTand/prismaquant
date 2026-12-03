@@ -25,7 +25,7 @@ audited back to the planes it was priced from.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
 
@@ -156,20 +156,14 @@ def _container_side_bytes(
     reach sigma) are priced at the codec's widest ratio. Returns
     ``(side_bytes_without_member_name, ratio_slack_bytes)``.
     """
-    def _as(cls, obj, **extra):
-        kw = {f.name: getattr(obj, f.name) for f in fields(cls)
-              if hasattr(obj, f.name)}
-        kw.update(extra)
-        return cls(**kw)
-
     descs = tuple(
         p if isinstance(p, PlaneDescriptor)
-        else _as(PlaneDescriptor, p, content_digest=ZERO_DIGEST)
+        else PlaneDescriptor(**vars(p), content_digest=ZERO_DIGEST)
         for p in planes
     )
     terminal = (
         record if isinstance(record, TerminalRecord)
-        else _as(TerminalRecord, record, payload_digest=ZERO_DIGEST)
+        else TerminalRecord(**vars(record), payload_digest=ZERO_DIGEST)
     )
     ratio = _max_ratio_bytes()
     placeholder_ratio = len(_CanonicalWriter().ratio(Fraction(1)).bytes)
@@ -187,7 +181,6 @@ def _container_side_bytes(
     # Reach is stored only when a byte-moving spelling is set; the flag is one
     # byte either way, and each stored sigma is one presence byte plus a ratio.
     reach = None
-    reach_slack = 0
     if body is BodyKind.WINDOW and (
             getattr(wire, "window_seed", 0)
             or getattr(wire, "window_sigma", None) is not None):
@@ -200,9 +193,10 @@ def _container_side_bytes(
             channel_sigma=wire.channel_sigma,
         )
     if reach is not None:
-        stored = sum(v is not None
-                     for v in (reach.window_sigma, reach.channel_sigma))
-        reach_slack = stored * ratio
+        slack += max(0, sum(
+            ratio - len(_CanonicalWriter().ratio(Fraction(float(v))).bytes)
+            for v in (reach.window_sigma, reach.channel_sigma) if v is not None
+        ))
     manifest = Manifest(
         encoder_profile_id=ZERO_DIGEST,
         branch=BranchIdentity(
@@ -222,23 +216,9 @@ def _container_side_bytes(
         # The exporter stamps a 32-byte fixture id on every real artifact.
         encoder_fixture_id=ZERO_DIGEST,
     )
-    # Only sigmas that were priced at 1.0-width placeholders need slack; a
-    # reach sigma is priced by its real value, so its slack is the gap to max.
-    slack += max(0, reach_slack - _reach_ratio_bytes(reach))
     side = (len(manifest.encode()) + _CONTAINER_HEADER_BYTES
             + _FUSED_HEADER.size + _FUSED_MEMBER.size)
     return side, slack
-
-
-def _reach_ratio_bytes(reach) -> int:
-    """Bytes the placeholder's own reach sigmas spent on their ratios."""
-    if reach is None:
-        return 0
-    total = 0
-    for value in (reach.window_sigma, reach.channel_sigma):
-        if value is not None:
-            total += len(_CanonicalWriter().ratio(Fraction(float(value))).bytes)
-    return total
 
 
 def tessera_tensor_payload_breakdown(
@@ -259,7 +239,8 @@ def tessera_tensor_payload_breakdown(
     structure: "str | None" = None,
     member_name: "str | None" = None,
     unit_id: str | None = None,
-) -> dict[str, object]:
+    total_bytes_only: bool = False,
+) -> "dict[str, object] | int":
     """Exact serialized bytes for one 2-D Linear weight at one Tessera rung.
 
     The total is the whole fused wire blob, not only the plane region (#1609):
@@ -359,21 +340,21 @@ def tessera_tensor_payload_breakdown(
         )
     # A schedule is only this rung's schedule if its quota matches.  Checking
     # here is what stops a mispriced candidate reaching the DP.
-    quota = sum(rates) * SUPERBLOCK_WEIGHTS
-    expected = rung * spec.arity * columns
-    if quota * 256 != expected * SUPERBLOCK_WEIGHTS:
+    rate_sum = sum(rates)
+    if rate_sum * 256 != rung * spec.arity * columns:
         raise TesseraFormatError(
-            f"{spec.name}: schedule sums to {sum(rates)} bits over {columns} "
+            f"{spec.name}: schedule sums to {rate_sum} bits over {columns} "
             f"columns, which is not rung {rung} (q256)"
         )
-    if any(not 1 <= r <= cap for r in rates):
+    distinct_rates = sorted(set(rates))
+    if distinct_rates[0] < 1 or distinct_rates[-1] > cap:
         raise TesseraFormatError(
             f"{spec.name}: schedule has a rate outside 1..{cap}"
         )
-    if body is BodyKind.WINDOW and window_bits < max(rates):
+    if body is BodyKind.WINDOW and window_bits < distinct_rates[-1]:
         raise TesseraFormatError(
             f"{spec.name}: window_bits {window_bits} cannot hold a rate-"
-            f"{max(rates)} position's bits"
+            f"{distinct_rates[-1]} position's bits"
         )
 
     # --- arity: the code grid is not the weight grid -----------------------
@@ -417,7 +398,7 @@ def tessera_tensor_payload_breakdown(
     # A window body has no forest: its ALPHABET plane is its table and its
     # DESCENDANT plane is empty.
     forest_alphabet, descendant_bytes = (
-        (0, 0) if body is BodyKind.WINDOW else forest_plane_bytes(rates, cap)
+        (0, 0) if body is BodyKind.WINDOW else forest_plane_bytes(tuple(distinct_rates), cap)
     )
     # `alphabet_bytes` is the already-counted figure, which is what a recorded
     # footprint carries; `alphabets` is the table itself.  Revalidating a report
@@ -450,7 +431,7 @@ def tessera_tensor_payload_breakdown(
         # SHOULD be refused: their `total_bytes` is light by exactly this.
         raise TesseraFormatError(
             f"{spec.name}: a TCQ body's ALPHABET plane is its forest -- "
-            f"{forest_alphabet} bytes over the {len(set(rates))} distinct "
+            f"{forest_alphabet} bytes over the {len(distinct_rates)} distinct "
             f"rate(s) rung {rung} schedules -- and the wire writes it whatever "
             f"the caller supplies; got alphabet_bytes={alphabet_bytes}"
         )
@@ -528,11 +509,10 @@ def tessera_tensor_payload_breakdown(
                               alphabet_bytes, descendant_bytes,
                               cap=cap, arity=spec.arity, span=span)
 
-    route = tessera_serving_route(spec, wire, rung)
     format_name = spec.format_name(rung, recipe=wire)
     arrangement = (
         ArrangementMode.BRESENHAM
-        if rates == TesseraFamily.column_schedule(spec, rung, columns, recipe=wire)
+        if schedule is None or rates == TesseraFamily.column_schedule(spec, rung, columns, recipe=wire)
         else ArrangementMode.STORED
     )
     frame_bytes, ratio_slack_bytes = _container_side_bytes(
@@ -546,6 +526,9 @@ def tessera_tensor_payload_breakdown(
     container_side_bytes = frame_bytes + ratio_slack_bytes + member_name_bytes
     total_bytes = (record.exact_bytes + sidecar_header_bytes
                    + container_side_bytes)
+    if total_bytes_only:
+        return total_bytes
+    route = tessera_serving_route(spec, wire, rung)
     exact_bpw = Fraction(total_bytes * 8, rows * columns)
     breakdown = {
         "schema": TESSERA_TENSOR_PAYLOAD_SCHEMA,
@@ -568,9 +551,9 @@ def tessera_tensor_payload_breakdown(
         "channel_sigma": getattr(wire, "channel_sigma", None),
         "rate_cap": cap,
         "superblock_weights": SUPERBLOCK_WEIGHTS,
-        "schedule_bits_per_code_row": sum(rates),
+        "schedule_bits_per_code_row": rate_sum,
         "code_rows": code_rows,
-        "distinct_rates": sorted(set(rates)),
+        "distinct_rates": distinct_rates,
         "alphabet_bytes": alphabet_bytes,
         "descendant_bytes": descendant_bytes,
         "sidecar_header_bytes": sidecar_header_bytes,
@@ -626,13 +609,14 @@ def _exact_bits_for_shape(
     self-eviction impossible, and it is asked of the family roster rather than
     written down here.
     """
-    payload = tessera_tensor_payload_breakdown(
+    total_bytes = tessera_tensor_payload_breakdown(
         (rows, columns),
         family=family_name,
         body_rate_q256=body_rate_q256,
         recipe=recipe,
+        total_bytes_only=True,
     )
-    return Fraction(int(payload["total_bytes"]) * 8)
+    return Fraction(total_bytes * 8)
 
 
 @lru_cache(maxsize=256)

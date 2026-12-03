@@ -48,19 +48,13 @@ from tessera.manifest import BodyKind
 REFERENCE_SHAPE = (4096, 4096)
 
 
-@pytest.fixture(scope="module")
-def scalar_grids():
-    """Lloyd-Max scalar grids contain only immutable data."""
+@pytest.fixture(scope="module", autouse=True)
+def reuse_scalar_grids():
     from prismaquant import tessera_formats as tfm
 
-    return cache(tfm.lloyd_max_grid)
-
-
-@pytest.fixture(autouse=True)
-def reuse_scalar_grids(monkeypatch, scalar_grids):
-    from prismaquant import tessera_formats as tfm
-
-    monkeypatch.setattr(tfm, "lloyd_max_grid", scalar_grids)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tfm, "lloyd_max_grid", cache(tfm.lloyd_max_grid))
+        yield
 
 
 def _render_seam_weight(name, recipe=None):
@@ -103,7 +97,7 @@ def _forest_bpp(spec, rung, shape, wire=None):
     rows, columns = shape
     rates = spec.column_schedule(rung, columns, recipe=wire)
     return Fraction(
-        sum(forest_plane_bytes(rates, family_rate_cap(spec, wire))) * 8,
+        sum(forest_plane_bytes(tuple(set(rates)), family_rate_cap(spec, wire))) * 8,
         rows * columns,
     )
 
@@ -1482,7 +1476,7 @@ def test_the_activation_side_is_the_serving_formats_own_quantiser():
     # And the W side: a spec synthesized for a recipe must *render* that
     # recipe, or the price and the callable inside one FormatSpec describe two
     # different artifacts.
-    weight = torch.randn(64, 512) * 0.02
+    weight = _render_seam_weight("TESSERA_E4M3_K1_R1024", recipe_from_wire_names(2, "lut16"))
     from prismaquant.tessera_render import render_tessera_weight
 
     rendered = w8.quantize_dequantize(weight)
@@ -1778,7 +1772,7 @@ def test_a_bound_that_reenters_the_memo_it_sizes_is_refused():
         doubled(2)
 
 
-def test_a_second_unit_asks_neither_rung_keyed_memo_again():
+def test_a_second_unit_asks_neither_rung_keyed_memo_again(monkeypatch):
     """The reuse these memos exist for is per UNIT, not per pass.
 
     Both answers are shape-independent, and ``tessera_campaign`` expands a menu
@@ -1793,6 +1787,10 @@ def test_a_second_unit_asks_neither_rung_keyed_memo_again():
     from prismaquant import tessera_menu as tm
     from prismaquant import tessera_render as tr
 
+    from tessera import layout
+
+    monkeypatch.setattr(layout, "_body_bits", cache(layout._body_bits))
+    monkeypatch.setattr(layout, "completion_capacity", cache(layout.completion_capacity))
     tr.clear_serialisable_cache()
     tfm.clear_recipe_cache()
     tm.expand_tessera_menu((256, 256), mode=tm.MENU_RESEARCH, step_q256=1)
