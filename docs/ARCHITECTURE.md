@@ -24283,11 +24283,16 @@ Source: `rust/crates/pq-anchored-cost-rs`, `prismaquant/anchored_cost_rs.py` and
 `prismaquant/anchored_cost.py` (`_fit_shape`, `_dex_differences`). The crate holds the
 centered log-shape fit (with `rank_and_solve`) and the weight-MSE residual diagnostic. It ports
 `math.fsum` and calls the C library's `log10`, so every result matches the Python reference bit for bit.
-Receipts, hashing, plugin calls, validation and pricing stay in Python. Set `PQ_ANCHORED_COST_RS_LIB` and its
-`PQ_ANCHORED_COST_RS_SHA256` to select Rust (`PQ_ANCHORED_COST_ENGINE` is `auto`, `python` or `rust`; `rust`
-refuses when the library is missing). The default is Python. The Rust kernels never word an error: when one
-refuses, Python re-runs its reference, which raises the native error; a refusal the reference accepts raises
-`AnchoredCostError`. The Rust price path was measured slower than Python and is not wired. See the
+Receipts, hashing, plugin calls, validation and pricing stay in Python. Set `PQ_ANCHORED_COST_RS_LIB` (an explicit
+path to a regular file, never a link) and its `PQ_ANCHORED_COST_RS_SHA256` to select Rust
+(`PQ_ANCHORED_COST_ENGINE` is `auto`, `python` or `rust`; `rust` refuses when the library is missing). The default is
+Python. The loader hashes the bytes it read and `dlopen`s a private `0o700` copy of exactly those bytes under `TMPDIR`.
+The kernel reads raw buffers, so only exact built-in inputs reach it: `CandidateSpec` itself (not a subclass), `str`
+labels that are not blank and plain `float` values. Any other input (a subclass, a `bool`, an `int`, `None`)
+runs the Python reference, which judges it. The Rust kernels never word an error: when one refuses, Python re-runs
+its reference, which raises the native error; a refusal the reference accepts raises `AnchoredCostError`. The FFI
+checks pointer alignment, size bounds, null pointers and output overlap before it reads any buffer. The Rust price path
+was measured no faster than Python and is not wired. See the
 [parity and benchmark report](measurements/2026-12-02-pq-anchored-cost-rs-benchmark.md).
 
 `prismaquant.dsv4_aura_cb_reprice`, launched by the frozen
