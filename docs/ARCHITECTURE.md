@@ -6064,37 +6064,41 @@ and refuses a point without a bootstrap, and the sweep replay stamps
 constants in `prefill_frontier.py` are removed. No default, stage, format,
 lane or ship gate changes. Gate: `tests/test_pact_frontier_intervals.py`.
 
-Opt-in Rust engine for the prefill bootstrap and the route-trace analysis (2026-12-03, #5662). The standalone crate
+Opt-in Rust engine for the route-trace analysis (2026-12-03, #5662). The standalone crate
 `rust/crates/pq-frontier-trace-rs` has its own empty `[workspace]` table, no dependencies and a committed `Cargo.lock`.
-It replaces two pure-CPU computations. `bootstrap` is `measured_runtime_prices.bootstrap_sum` for float samples (the
-dispersion of every prefill-frontier point). It reproduces the CPython Mersenne Twister, `random.choices`, `statistics.median`
-and the Python 3.12 compensated float `sum`, bit for bit. `trace` is the parse, identity grade, served histogram and exact
-served modules of one rank's route trace (`tessera_route_trace_gate._compare_route_traces`). The Python code stays the default
-and the differential oracle. No pipeline default, stage, format, lane or ship gate changes.
+It replaces one pure-CPU computation: the parse, identity grade, served histogram and exact served modules of one rank's route trace
+(`tessera_route_trace_gate._compare_route_traces`). The Python code stays the default and the differential oracle.
+No pipeline default, stage, format, lane or ship gate changes.
 
-`prismaquant/frontier_trace_rs.py` is the only bridge. It imports only the standard library and `digests` (itself standard-library only), so it adds no module to any import cycle.
-The hash is taken by `digests.chunks_sha256hex`, the repository's one SHA-256 owner.
+Two candidates stay in Python on purpose. `nondominated_flags`, `linear_grid` and the other frontier sweep helpers take 0.05 to 28 ms
+(n = 64 to 16,384), below the 2.6 to 6 ms an engine call costs before it computes anything. The bootstrap that `point_dispersion` calls,
+`measured_runtime_prices.bootstrap_sum`, is the hot spot of that module, and `pq-measured-prices-rs` (#5646) owns its engine, so
+`prefill_frontier` inherits that speed-up and this crate does not repeat it.
+
+`prismaquant/frontier_trace_rs.py` is the only bridge. It imports only the standard library and `digests` (itself standard-library only),
+so it adds no module to any import cycle. The hash is taken by `digests.chunks_sha256hex`, the repository's one SHA-256 owner.
 Two variables turn the engine on: `PQ_FRONTIER_TRACE_RS` (the absolute path of the release binary) and
-`PQ_FRONTIER_TRACE_RS_SHA256` (its hash). With both unset, every call returns `None` and the reference runs.
-With either set, both must be valid, and this is checked before any input: a relative path, a bare name, a symlink, a non-regular file,
-an empty or malformed hash and a hash mismatch raise `FrontierTraceRsError`. The bridge reads the binary into a sealed `memfd` while it
-hashes the bytes, and runs that copy, so the hash binds the bytes that execute. Exit status 2 with empty stdout is the only
-engine decline; the reference then runs. A crash (a panic exits 101), any other status, a timeout, and a reply that is short,
-unordered, mistyped or inconsistent with itself raise. A request outside the exact domain never reaches the engine: a sample that is not a
-finite `float` (an `int`, a `bool`, NaN, infinity), an empty row, a seed outside 0..2**64-1, a non-`float` offset, a size below the floor,
-and an interpreter older than 3.12 return `None`.
+`PQ_FRONTIER_TRACE_RS_SHA256` (its hash). With both unset, `route_trace` returns `None` and the reference runs.
+With either set, both must be valid, and every check runs on every call before the trace is looked at: an empty, space-padded, relative or bare path,
+a `//` prefix, an empty, `.` or `..` component, a symlink in any component (a descriptor walk with `O_DIRECTORY|O_NOFOLLOW`,
+then `O_NOFOLLOW|O_NONBLOCK` on the leaf), a non-regular file, a file the caller's effective user, group and supplementary groups may not execute,
+an empty or malformed hash, and a hash mismatch all raise `FrontierTraceRsError`. The bridge reads the binary into a sealed `memfd` while it
+hashes the bytes, and runs that copy, so the hash binds the bytes that execute. The sealed copy is cached for the process, keyed by the file's
+device, inode, size and times under a lock, and is never closed, so no thread loses a descriptor it uses. A changed file is read and hashed again.
+Exit status 2 with empty stdout is the only engine decline; the reference then runs. A crash (a panic exits 101), any other status, a timeout and a reply that is
+not strict UTF-8, repeats a key, holds NaN, Infinity or a lone surrogate, has an unexpected key or a wrong type, or contradicts itself raise.
+Input outside the exact domain never reaches the engine: a payload that is not `bytes` or `str`, a `str` that cannot encode, and a size below `MIN_TRACE_BYTES`
+return `None`.
 
-The `trace` op answers only the success path. Every condition on which the reference raises is a decline, so Python rewords the refusal
+The engine answers only the success path. Every condition on which the reference raises is a decline, so Python rewords the refusal
 with its own text and exception type. The engine's JSON reader accepts only documents that `json.loads` reads to the same value.
 It declines duplicate keys, lone surrogates, integers beyond 64 bits, NaN and Infinity tokens, a BOM, deep nesting, and a shape
-with a trailing newline. Python checks every reply field and re-derives the one invariant it can: for an exact trace, the count of
+with a trailing newline. Python re-derives the one invariant it can from the reply: for an exact trace, the count of
 each contract in `modules` equals the served histogram.
 
-Size floors keep small inputs in Python, because the engine costs a process start and a pin hash on every call: `MIN_BOOTSTRAP_WORK`
-(draws times samples) and `MIN_TRACE_BYTES`. `nondominated_flags`, `linear_grid` and the other frontier sweep helpers stay in Python:
-they take 0.1 to 33 ms, below the engine's call floor. `PQ_FRONTIER_TRACE_RS_ALWAYS=1` removes the floors for differential runs.
-Gates: `tests/test_frontier_trace_rs.py` and `rust/crates/pq-frontier-trace-rs/differential.py`, a randomized differential that fails on any
-engine answer that differs from Python and on any in-domain case the engine does not answer.
+`MIN_TRACE_BYTES` keeps small traces in Python, because an engine call costs a process start. `PQ_FRONTIER_TRACE_RS_ALWAYS=1` removes the floor for differential runs.
+Gates: `tests/test_frontier_trace_rs.py` and `rust/crates/pq-frontier-trace-rs/differential.py`, a randomized differential that fails (with `RuntimeError`, so it holds under `python -O`)
+on any engine answer that differs from Python and on any in-domain case the engine does not answer.
 [Measurements](measurements/2026-12-03-pq-frontier-trace-rs-benchmark.md)
 
 Re-stamped 2026-10-09 (issue 2483, part of 2427): the PACT scope lives in the existing model profile contract.
