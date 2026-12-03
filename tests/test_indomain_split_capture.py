@@ -1,7 +1,9 @@
 """The research quantum must consume the split its persisted receipt describes."""
 from pathlib import Path
 from types import SimpleNamespace
+import hashlib
 import json
+import shutil
 
 import pytest
 import torch
@@ -9,8 +11,34 @@ import torch
 from experiments import indomain_split_capture as capture
 
 
+def _file_digests(root):
+    return {path.relative_to(root): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in root.rglob("*") if path.is_file()}
+
+
+@pytest.fixture(scope="module")
+def _completed_toy(tmp_path_factory):
+    root = tmp_path_factory.mktemp("completed-split")
+    with torch.random.fork_rng(devices=[]), pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PRISMAQUANT_DEV_MODE", "0")
+        capture._toy_control_preflight(root, lambda _label: None)
+    return root, _file_digests(root)
+
+
+@pytest.fixture
+def completed_toy(tmp_path, _completed_toy):
+    root, digests = _completed_toy
+    assert _file_digests(root) == digests
+    shutil.copytree(root / "capture", tmp_path / "capture")
+    for leaf in ("census.json", "units.json", "tokens.safetensors", "corpus.txt"):
+        shutil.copyfile(root / leaf, tmp_path / leaf)
+    # Prep binds these original source and owner paths.
+    yield root / "source"
+    assert _file_digests(root) == digests
+
+
+@pytest.mark.usefixtures("completed_toy")
 def test_matching_split_publishes_disjoint_role_coordinates(tmp_path):
-    capture._toy_control_preflight(tmp_path, lambda _label: None)
     root = tmp_path / "capture"
     manifest = json.loads((root / "layers/L000/manifest.json").read_text())
     for name, roles in manifest["units"].items():
@@ -22,16 +50,10 @@ def test_matching_split_publishes_disjoint_role_coordinates(tmp_path):
             assert len(ids) == record["inputs"].shape[0]
 
 
-def test_quantum_refuses_a_different_fit_boundary_before_model_load(tmp_path, monkeypatch):
-    capture._toy_control_preflight(tmp_path, lambda _label: None)
-    args = SimpleNamespace(
-        capture_root=str(tmp_path / "capture"), calibration_census=str(tmp_path / "census.json"),
-        units=str(tmp_path / "units.json"), calibration_tokens=str(tmp_path / "tokens.safetensors"),
-        corpus_text=str(tmp_path / "corpus.txt"), model=str(tmp_path / "source"),
-        source_snapshot_root=None, total_samples=4, fit_stop=1, max_prefix_rows=4,
-        max_act_rows=7, attention_implementation="eager", device="cpu",
-        capture_layer_range="0:1", cache_dir=str(tmp_path / "unexpected-cache"),
-        streaming_cache_slots=2, streaming_prefetch_workers=1, streaming_cache_headroom_gb=0.0)
+def test_quantum_refuses_a_different_fit_boundary_before_model_load(tmp_path, monkeypatch, completed_toy):
+    args = _resume_args(tmp_path, source=completed_toy)
+    args.fit_stop = 1
+    args.cache_dir = str(tmp_path / "unexpected-cache")
     monkeypatch.setattr(capture, "build_streamed_causal_lm",
                         lambda *_args, **_kwargs: pytest.fail("mislabeled split reached model load"))
     with pytest.raises(capture.ResearchRefused, match="fit_stop"):
@@ -39,8 +61,7 @@ def test_quantum_refuses_a_different_fit_boundary_before_model_load(tmp_path, mo
 
 
 @pytest.mark.parametrize("change", ["counts", "hessian_shape", "prefix_shape", "payload_digest"])
-def test_join_refuses_role_metadata_not_verified_by_its_quantum(tmp_path, change):
-    capture._toy_control_preflight(tmp_path, lambda _label: None)
+def test_join_refuses_role_metadata_not_verified_by_its_quantum(tmp_path, completed_toy, change):
     root = tmp_path / "capture"
     path = root / "layers/L000/manifest.json"
     manifest = json.loads(path.read_text())
@@ -61,10 +82,7 @@ def test_join_refuses_role_metadata_not_verified_by_its_quantum(tmp_path, change
         roles["fit"]["sha256"] = capture._sha256_file(payload_path)
         roles["fit"]["bytes"] = payload_path.stat().st_size
     path.write_text(json.dumps(manifest))
-    args = SimpleNamespace(
-        capture_root=str(root), calibration_census=str(tmp_path / "census.json"),
-        model=str(tmp_path / "source"), source_snapshot_root=None, max_act_rows=7,
-        attention_implementation="eager", units=str(tmp_path / "units.json"))
+    args = _resume_args(tmp_path, source=completed_toy)
     with pytest.raises(capture.ResearchRefused, match="verified") as refused:
         capture.mode_join(args, lambda _label: None)
     assert str(refused.value) == f"{name}.fit: published data differs from verified receipt"
@@ -143,11 +161,11 @@ def test_toy_control_names_its_device_or_refuses(tmp_path, monkeypatch):
         capture._toy_control_preflight(tmp_path, lambda _label: None, device="cuda")
 
 
-def _resume_args(directory):
+def _resume_args(directory, *, source=None):
     return SimpleNamespace(
         capture_root=str(directory / "capture"), calibration_census=str(directory / "census.json"),
         units=str(directory / "units.json"), calibration_tokens=str(directory / "tokens.safetensors"),
-        corpus_text=str(directory / "corpus.txt"), model=str(directory / "source"),
+        corpus_text=str(directory / "corpus.txt"), model=str(source or directory / "source"),
         source_snapshot_root=None, total_samples=4, fit_stop=2, max_prefix_rows=4,
         max_act_rows=7, attention_implementation="eager", device="cpu",
         capture_layer_range="0:1", cache_dir=str(directory / "replay-cache"),
@@ -155,10 +173,9 @@ def _resume_args(directory):
 
 
 @pytest.mark.parametrize("change", ["selection", "missing_selection", "scoring_prefix"])
-def test_completed_adoption_rechecks_requested_prep_comparability(tmp_path, monkeypatch, capsys, change):
+def test_completed_adoption_rechecks_requested_prep_comparability(tmp_path, monkeypatch, capsys, completed_toy, change):
     """A request that is another measurement than the prep sealed refuses; it never replays."""
-    capture._toy_control_preflight(tmp_path, lambda _label: None)
-    args = _resume_args(tmp_path)
+    args = _resume_args(tmp_path, source=completed_toy)
     if change == "selection":
         units = json.loads((tmp_path / "units.json").read_text())
         units["groups"] = units["groups"][:1]
@@ -177,9 +194,8 @@ def test_completed_adoption_rechecks_requested_prep_comparability(tmp_path, monk
     assert "research_quantum_replay" not in capsys.readouterr().out
 
 
-def test_completed_matching_binding_adopts_the_stored_result_without_a_forward(tmp_path, monkeypatch, capsys):
-    capture._toy_control_preflight(tmp_path, lambda _label: None)
-    args = _resume_args(tmp_path)
+def test_completed_matching_binding_adopts_the_stored_result_without_a_forward(tmp_path, monkeypatch, capsys, completed_toy):
+    args = _resume_args(tmp_path, source=completed_toy)
     fragment = tmp_path / "capture/chain/capture-000-001.fragment.json"
     stored = fragment.read_bytes()
     monkeypatch.setattr(capture, "build_streamed_causal_lm",
@@ -191,9 +207,8 @@ def test_completed_matching_binding_adopts_the_stored_result_without_a_forward(t
     assert "research_quantum_replay" not in capsys.readouterr().out
 
 
-def test_completed_adoption_and_rejoin_preserve_canonical_join_document(tmp_path, monkeypatch, capsys):
-    capture._toy_control_preflight(tmp_path, lambda _label: None)
-    args = _resume_args(tmp_path)
+def test_completed_adoption_and_rejoin_preserve_canonical_join_document(tmp_path, monkeypatch, capsys, completed_toy):
+    args = _resume_args(tmp_path, source=completed_toy)
     join_path = capture.join_document_path(tmp_path / "capture")
     stored = join_path.read_bytes()
     monkeypatch.setattr(capture, "build_streamed_causal_lm",
@@ -207,14 +222,13 @@ def test_completed_adoption_and_rejoin_preserve_canonical_join_document(tmp_path
 
 @pytest.mark.parametrize("tamper", ["role_bytes", "role_bytes_with_local_receipt", "layer_manifest"])
 def test_completed_adoption_refuses_a_publication_that_differs_from_its_verified_receipt(
-        tmp_path, monkeypatch, capsys, tamper):
+        tmp_path, monkeypatch, capsys, completed_toy, tamper):
     """A matching binding adopts only a publication that equals the quantum's verified receipt.
 
     The join tests hold this rule for the join. Adoption has its own call site, so a
     changed role file or layer manifest must refuse there too: it is neither adopted
     nor replayed.
     """
-    capture._toy_control_preflight(tmp_path, lambda _label: None)
     root = tmp_path / "capture"
     fragment_path = root / "chain/capture-000-001.fragment.json"
     stored_fragment = fragment_path.read_bytes()
@@ -239,7 +253,7 @@ def test_completed_adoption_refuses_a_publication_that_differs_from_its_verified
                         lambda *_args, **_kwargs: pytest.fail("a changed publication reached a forward"))
     capsys.readouterr()
     with pytest.raises(capture.ResearchRefused, match="verified") as refused:
-        capture.mode_quantum(_resume_args(tmp_path), lambda _label: None)
+        capture.mode_quantum(_resume_args(tmp_path, source=completed_toy), lambda _label: None)
     if tamper != "role_bytes":
         assert str(refused.value) == f"{name}.fit: published data differs from verified receipt"
     assert fragment_path.read_bytes() == stored_fragment
@@ -299,9 +313,9 @@ def test_completed_binding_mismatch_replays_instead_of_reusing(tmp_path, monkeyp
     assert fragment["capture_binding"]["max_prefix_rows"] == args.max_prefix_rows
 
 
-def _published_toy_layer(tmp_path):
+@pytest.fixture
+def _published_toy_layer(tmp_path, completed_toy):
     """A published toy layer: its capture root, census, manifest and the role records it holds."""
-    capture._toy_control_preflight(tmp_path, lambda _label: None)
     root = tmp_path / "capture"
     census_path = tmp_path / "census.json"
     census = json.loads(census_path.read_text())
@@ -312,18 +326,20 @@ def _published_toy_layer(tmp_path):
     return root, census_path, census, manifest, records
 
 
-def _published_toy_layer_with_moved_census(tmp_path):
+@pytest.fixture
+def _published_toy_layer_with_moved_census(_published_toy_layer):
     """The same layer, with its census statistics moved one row and 1.0 off the observed forward."""
-    root, census_path, census, manifest, records = _published_toy_layer(tmp_path)
+    root, census_path, census, manifest, records = _published_toy_layer
     for name in manifest["units"]:
         census["counts"][name] += 1
         census["max_abs"][name] += 1.0
     return root, census_path, census, manifest, records
 
 
-def test_priority_units_publish_their_role_pair_before_the_rest_of_their_layer(tmp_path, monkeypatch, capsys):
+def test_priority_units_publish_their_role_pair_before_the_rest_of_their_layer(
+        _published_toy_layer, monkeypatch, capsys):
     """The layer manifest first holds only the priority unit, atomically; the rest follow in the same capture."""
-    root, census_path, census, manifest, records = _published_toy_layer(tmp_path)
+    root, census_path, census, manifest, records = _published_toy_layer
     names = sorted(manifest["units"])
     assert len(names) >= 2
     priority = names[-1]  # last by name: only the priority rule can publish it first
@@ -350,9 +366,10 @@ def test_priority_units_publish_their_role_pair_before_the_rest_of_their_layer(t
     assert snapshots[-1] == [priority, *[name for name in names if name != priority]]
 
 
-def test_publication_sizes_roles_from_observed_forward_not_planning_census(tmp_path, monkeypatch):
+def test_publication_sizes_roles_from_observed_forward_not_planning_census(
+        _published_toy_layer_with_moved_census, monkeypatch):
     """Dev mode, the entry's default: a moved census statistic is stamped and never sizes a role (D32)."""
-    root, census_path, census, manifest, records = _published_toy_layer_with_moved_census(tmp_path)
+    root, census_path, census, manifest, records = _published_toy_layer_with_moved_census
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
     observed = manifest["full_counts"]
     verified = capture.persist_split_records(
@@ -368,9 +385,10 @@ def test_publication_sizes_roles_from_observed_forward_not_planning_census(tmp_p
                                         manifest, verified, census, manifest["split_sha256"])
 
 
-def test_certified_mode_refuses_a_moved_census_statistic_at_publication(tmp_path, monkeypatch):
+def test_certified_mode_refuses_a_moved_census_statistic_at_publication(
+        _published_toy_layer_with_moved_census, monkeypatch):
     """Certified mode keeps the refusal that dev mode turns into a stamp (D32)."""
-    root, census_path, census, manifest, records = _published_toy_layer_with_moved_census(tmp_path)
+    root, census_path, census, manifest, records = _published_toy_layer_with_moved_census
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
     with pytest.raises(capture.ResearchRefused, match="research_census_statistics differs"):
         capture.persist_split_records(

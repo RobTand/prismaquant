@@ -11,6 +11,7 @@ serialized file are all digest-bound.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from itertools import chain, repeat
 import json
 import math
 import os
@@ -20,7 +21,11 @@ from typing import Any
 
 import torch
 
-from prismaquant.digests import DIRECT_UTF8_INDENT2_STRICT, bytes_sha256hex
+from prismaquant.digests import (
+    DIRECT_UTF8_INDENT2_STRICT,
+    bytes_sha256hex,
+    chunks_sha256hex,
+)
 from prismaquant.tokenizer_identity import (
     TOKENIZER_IDENTITY_SCHEMA,
     build_tokenizer_identity,
@@ -144,44 +149,46 @@ def topk_coverage_policy() -> dict[str, object]:
     }
 
 
-def topk_coverage_summary(
+def _topk_coverage_details(
     topk_ids: torch.Tensor,
     topk_lps: torch.Tensor,
     *,
     vocab_size: int,
-) -> dict[str, object]:
-    """Validate every top-K row and derive coverage from tensor values.
-
-    The returned values are computed in float64 from the serialized float32
-    log probabilities.  No caller-provided summary participates in this
-    calculation.
-    """
+) -> tuple[dict[str, object], torch.Tensor]:
+    """Validate every top-K row and derive coverage summary + per-row mass."""
     if topk_ids.dtype != torch.int32 or topk_lps.dtype != torch.float32:
         raise TeacherPayloadError("teacher top-k tensor dtypes are invalid")
     if topk_ids.shape != topk_lps.shape or topk_ids.ndim != 3:
         raise TeacherPayloadError("teacher top-k tensor shapes differ")
-    if not torch.isfinite(topk_lps).all():
+
+    unique_ids, unique_lps = topk_ids, topk_lps
+    if unique_ids.numel() > 0:
+        if unique_ids.stride(0) == 0 and unique_lps.stride(0) == 0:
+            unique_ids, unique_lps = unique_ids[:1], unique_lps[:1]
+        if unique_ids.stride(1) == 0 and unique_lps.stride(1) == 0:
+            unique_ids, unique_lps = unique_ids[:, :1], unique_lps[:, :1]
+
+    if not torch.isfinite(unique_lps).all():
         raise TeacherPayloadError("teacher topk_lps contains non-finite values")
-    if int(topk_ids.min()) < 0 or int(topk_ids.max()) >= vocab_size:
+    if int(unique_ids.min()) < 0 or int(unique_ids.max()) >= vocab_size:
         raise TeacherPayloadError(
             "teacher top-k token ids are non-finite or out of range"
         )
 
-    # Sorting ids, rather than relying on their probability order, makes the
-    # uniqueness check exact and vectorized over all 4,088 release rows.
-    ids_by_value = torch.sort(topk_ids, dim=-1).values
+    ids_by_value = torch.sort(unique_ids, dim=-1).values
     if bool((ids_by_value[..., 1:] == ids_by_value[..., :-1]).any()):
         raise TeacherPayloadError("teacher top-k rows contain duplicate token ids")
-    if bool((topk_lps[..., 1:] > topk_lps[..., :-1]).any()):
+    if bool((unique_lps[..., 1:] > unique_lps[..., :-1]).any()):
         raise TeacherPayloadError(
             "teacher top-k log probabilities are not nonincreasing"
         )
-    if bool((topk_lps > 0.0).any()):
+    if bool((unique_lps > 0.0).any()):
         raise TeacherPayloadError("teacher log probabilities exceed zero")
 
-    coverage = topk_lps.to(dtype=torch.float64).exp().sum(dim=-1)
-    if not torch.isfinite(coverage).all():
+    unique_coverage = unique_lps.to(dtype=torch.float64).exp().sum(dim=-1)
+    if not torch.isfinite(unique_coverage).all():
         raise TeacherPayloadError("teacher top-k probability mass is non-finite")
+    coverage = unique_coverage.expand(topk_ids.shape[:2]).contiguous()
     coverage_mean = float(coverage.mean().item())
     coverage_min = float(coverage.min().item())
     coverage_max = float(coverage.max().item())
@@ -212,11 +219,30 @@ def topk_coverage_summary(
             f"coverage quantiles p0.1={q[0]:.4f} p1={q[1]:.4f} "
             f"p5={q[2]:.4f} p50={q[3]:.4f}"
         )
-    return {
-        "topk_coverage_mean": coverage_mean,
-        "topk_coverage_min": coverage_min,
-        "topk_coverage_policy": topk_coverage_policy(),
-    }
+    return (
+        {
+            "topk_coverage_mean": coverage_mean,
+            "topk_coverage_min": coverage_min,
+            "topk_coverage_policy": topk_coverage_policy(),
+        },
+        coverage,
+    )
+
+
+def topk_coverage_summary(
+    topk_ids: torch.Tensor,
+    topk_lps: torch.Tensor,
+    *,
+    vocab_size: int,
+) -> dict[str, object]:
+    """Validate every top-K row and derive coverage from tensor values.
+
+    The returned values are computed in float64 from the serialized float32
+    log probabilities.  No caller-provided summary participates in this
+    calculation.
+    """
+    summary, _ = _topk_coverage_details(topk_ids, topk_lps, vocab_size=vocab_size)
+    return summary
 
 
 def _beta_continued_fraction(a: float, b: float, x: float) -> float:
@@ -342,6 +368,7 @@ def teacher_forward_nll_per_position(
     calib_ids: torch.Tensor,
     *,
     vocab_size: int,
+    _row_coverage: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Recover the teacher's own teacher-forced NLL from the payload alone.
 
@@ -378,19 +405,51 @@ def teacher_forward_nll_per_position(
     # magnitude it is rounding, not probability.
     tail_resolution = support * float(torch.finfo(torch.float32).eps)
 
+    if (
+        _row_coverage is not None
+        and n_samples > 0
+        and sequence > 1
+        and topk_ids.stride(0) == 0
+        and topk_ids.stride(1) == 0
+        and topk_lps.stride(0) == 0
+        and topk_lps.stride(1) == 0
+    ):
+        ids_row = topk_ids[0, 0]
+        lps_row = topk_lps[0, 0].to(dtype=torch.float64)
+        order = torch.argsort(ids_row)
+        sorted_ids = ids_row[order]
+        targets = calib_ids[:, 1:].to(dtype=topk_ids.dtype)
+        pos = torch.searchsorted(sorted_ids, targets)
+        clamped = pos.clamp_max(support - 1)
+        found = (pos < support) & (sorted_ids[clamped] == targets)
+        target_lp = lps_row[order[clamped]] + 0.0
+        tail = (1.0 - _row_coverage[0, 0]).clamp_min(0.0)
+        bound = torch.minimum(tail, lps_row[-1].exp()).clamp_min(tail_resolution)
+        nll = torch.where(found, -target_lp, -bound.log())
+        if not torch.isfinite(nll).all():
+            raise TeacherPayloadError("teacher per-position NLL is non-finite")
+        return nll, ~found
+
     nll = torch.empty((n_samples, sequence - 1), dtype=torch.float64)
     missing = torch.empty((n_samples, sequence - 1), dtype=torch.bool)
     for sample in range(n_samples):
         ids = topk_ids[sample]
-        lps = topk_lps[sample].to(dtype=torch.float64)
         targets = calib_ids[sample, 1:].to(dtype=ids.dtype).unsqueeze(-1)
         hit = ids == targets
         found = hit.any(dim=-1)
         # Top-K ids are already validated unique, so at most one term survives.
-        target_lp = torch.where(hit, lps, torch.zeros((), dtype=torch.float64))
-        target_lp = target_lp.sum(dim=-1)
-        tail = (1.0 - lps.exp().sum(dim=-1)).clamp_min(0.0)
-        smallest_in_support = lps[..., -1].exp()
+        if _row_coverage is not None:
+            target_lp = torch.zeros(ids.shape[0], dtype=torch.float64)
+            if bool(found.any()):
+                target_lp[found] = topk_lps[sample][hit].to(dtype=torch.float64) + 0.0
+            tail = (1.0 - _row_coverage[sample]).clamp_min(0.0)
+            smallest_in_support = topk_lps[sample, :, -1].to(dtype=torch.float64).exp()
+        else:
+            lps = topk_lps[sample].to(dtype=torch.float64)
+            target_lp = torch.where(hit, lps, torch.zeros((), dtype=torch.float64))
+            target_lp = target_lp.sum(dim=-1)
+            tail = (1.0 - lps.exp().sum(dim=-1)).clamp_min(0.0)
+            smallest_in_support = lps[..., -1].exp()
         bound = torch.minimum(tail, smallest_in_support).clamp_min(tail_resolution)
         nll[sample] = torch.where(found, -target_lp, -bound.log())
         missing[sample] = ~found
@@ -469,6 +528,7 @@ def teacher_forward_fidelity_summary(
     calib_ids: torch.Tensor,
     *,
     vocab_size: int,
+    _row_coverage: torch.Tensor | None = None,
 ) -> dict[str, object]:
     """Refuse a teacher whose own NLL degrades as its context grows.
 
@@ -517,7 +577,7 @@ def teacher_forward_fidelity_summary(
     either check fails; otherwise returns the profile.
     """
     nll, missing = teacher_forward_nll_per_position(
-        topk_ids, topk_lps, calib_ids, vocab_size=vocab_size
+        topk_ids, topk_lps, calib_ids, vocab_size=vocab_size, _row_coverage=_row_coverage
     )
     scored_positions = int(nll.numel())
     blocks = _octave_position_blocks(int(nll.shape[1]))
@@ -656,12 +716,34 @@ def tensor_descriptor(value: torch.Tensor) -> dict[str, object]:
     """Hash a tensor's contiguous CPU storage, independent of torch.save."""
     if not isinstance(value, torch.Tensor):
         raise TeacherPayloadError("tensor descriptor requires a torch.Tensor")
-    tensor = value.detach().to("cpu").contiguous()
-    raw = tensor.view(torch.uint8).numpy().tobytes(order="C")
+    tensor = value.detach().to("cpu")
+    repeat_count = 1
+    inner = tensor
+    if tensor.numel() > 0:
+        while inner.ndim > 1 and inner.stride(0) == 0:
+            repeat_count *= int(inner.shape[0])
+            inner = inner[0]
+    raw_src = inner.contiguous()
+    if raw_src.ndim > 0 and raw_src.numel() > 0 and raw_src.stride(-1) != 1:
+        raw_src = raw_src.clone(memory_format=torch.contiguous_format)
+    raw_mv = memoryview(raw_src.view(torch.uint8).reshape(-1).numpy())
+    if repeat_count == 1:
+        sha256 = bytes_sha256hex(raw_mv)
+    else:
+        pack = min(repeat_count, max(1, 65536 // len(raw_mv)))
+        if pack > 1:
+            raw_bytes = bytes(raw_mv)
+            full, rem = divmod(repeat_count, pack)
+            chunks = repeat(raw_bytes * pack, full)
+            sha256 = chunks_sha256hex(
+                chain(chunks, (raw_bytes * rem,)) if rem else chunks
+            )
+        else:
+            sha256 = chunks_sha256hex(repeat(raw_mv, repeat_count))
     return {
         "dtype": str(tensor.dtype).removeprefix("torch."),
         "shape": [int(dimension) for dimension in tensor.shape],
-        "sha256": bytes_sha256hex(raw),
+        "sha256": sha256,
     }
 
 
@@ -692,7 +774,11 @@ def tokenizer_identity(model_dir: str | os.PathLike) -> dict[str, object]:
         raise TeacherPayloadError(str(exc)) from exc
 
 
-def tensor_semantic_projection(payload: Mapping[str, Any]) -> dict[str, object]:
+def tensor_semantic_projection(
+    payload: Mapping[str, Any],
+    *,
+    descriptors: Mapping[str, dict[str, object]] | None = None,
+) -> dict[str, object]:
     """Replace tensor bodies with byte descriptors for a stable payload hash."""
     expected = set(payload) - {"payload_semantic_sha256"}
     tensor_keys = teacher_tensor_keys(payload)
@@ -703,8 +789,12 @@ def tensor_semantic_projection(payload: Mapping[str, Any]) -> dict[str, object]:
         )
     projection: dict[str, object] = {}
     for key in sorted(expected):
-        value = payload[key]
-        projection[key] = tensor_descriptor(value) if key in tensor_keys else value
+        if key in tensor_keys:
+            projection[key] = (
+                descriptors[key] if descriptors is not None else tensor_descriptor(payload[key])
+            )
+        else:
+            projection[key] = payload[key]
     return projection
 
 
@@ -1003,8 +1093,10 @@ def validate_calibration_contract(
     return dict(contract)
 
 
-def validate_teacher_payload(payload: object) -> dict[str, Any]:
-    """Fail closed over every payload field and tensor byte descriptor."""
+def _validate_teacher_payload_details(
+    payload: object,
+) -> tuple[dict[str, Any], dict[str, object], dict[str, dict[str, object]]]:
+    """Fail closed over every payload field and return reusable coverage/descriptors."""
     if not isinstance(payload, Mapping):
         raise TeacherPayloadError("teacher payload is not an object")
     expected_keys = {
@@ -1051,13 +1143,15 @@ def validate_teacher_payload(payload: object) -> dict[str, Any]:
         topk_lps.shape
     ) != expected_topk_shape:
         raise TeacherPayloadError("teacher topk_lps shape/dtype is invalid")
-    topk_coverage_summary(topk_ids, topk_lps, vocab_size=vocab_size)
+    coverage, row_coverage = _topk_coverage_details(
+        topk_ids, topk_lps, vocab_size=vocab_size
+    )
     # Coverage cannot see an unfaithful forward: a confidently wrong teacher is
     # still sharply peaked.  The context-monotonicity gate can, and it runs on
     # every validation -- build, sidecar and replay -- so a payload that fails
     # it is never written and never grades a student.
     teacher_forward_fidelity_summary(
-        topk_ids, topk_lps, calib_ids, vocab_size=vocab_size
+        topk_ids, topk_lps, calib_ids, vocab_size=vocab_size, _row_coverage=row_coverage
     )
     identity = payload.get("source_model_identity")
     try:
@@ -1080,23 +1174,46 @@ def validate_teacher_payload(payload: object) -> dict[str, Any]:
         raise TeacherPayloadError("teacher calibration contract digest differs")
     if payload.get("starts") != contract.get("starts"):
         raise TeacherPayloadError("teacher starts differ from calibration contract")
-    observed_semantic = payload_semantic_sha256(payload)
+    descriptors = {
+        key: tensor_descriptor(payload[key]) for key in teacher_tensor_keys(payload)
+    }
+    observed_semantic = canonical_sha256(
+        tensor_semantic_projection(payload, descriptors=descriptors)
+    )
     if payload.get("payload_semantic_sha256") != observed_semantic:
         raise TeacherPayloadError("teacher semantic payload digest differs")
-    return dict(payload)
+    return dict(payload), coverage, descriptors
 
 
-def _v2_evidence_fields(payload: Mapping[str, Any]) -> dict[str, object]:
+def validate_teacher_payload(payload: object) -> dict[str, Any]:
+    """Fail closed over every payload field and tensor byte descriptor."""
+    validated, _coverage, _descriptors = _validate_teacher_payload_details(payload)
+    return validated
+
+
+def _v2_evidence_fields(
+    payload: Mapping[str, Any],
+    *,
+    descriptors: Mapping[str, dict[str, object]],
+) -> dict[str, object]:
     if payload.get("schema") != TEACHER_PAYLOAD_V2_SCHEMA:
         return {}
     final = payload["final_logprobs"]
+    final_desc = (
+        None
+        if final is None
+        else {
+            **descriptors["final_logprobs"],
+            "shape": list(descriptors["final_logprobs"]["shape"]),
+        }
+    )
     return {
         "source_execution": payload["source_execution"],
         "producer_identity": payload["producer_identity"],
         "fit_overlap_status": payload["fit_overlap_status"],
         "wikitext_inputs_sha256": payload["wikitext_inputs_sha256"],
         "model_identity": payload["model_identity"],
-        "final_logprobs_descriptor": None if final is None else tensor_descriptor(final),
+        "final_logprobs_descriptor": final_desc,
     }
 
 
@@ -1107,14 +1224,11 @@ def teacher_meta(
 ) -> dict[str, object]:
     """Construct a sidecar strictly from the serialized tensor payload."""
     path = Path(payload_path).resolve(strict=True)
-    validated = validate_teacher_payload(safe_load_torch_payload(path))
+    validated, coverage, descriptors = _validate_teacher_payload_details(
+        safe_load_torch_payload(path)
+    )
     if not math.isfinite(elapsed_s) or elapsed_s < 0.0:
         raise TeacherPayloadError("teacher elapsed time is invalid")
-    coverage = topk_coverage_summary(
-        validated["topk_ids"],
-        validated["topk_lps"],
-        vocab_size=int(validated["vocab_size"]),
-    )
     return {
         "schema": (TEACHER_META_V2_SCHEMA if validated["schema"] == TEACHER_PAYLOAD_V2_SCHEMA
                    else TEACHER_META_SCHEMA),
@@ -1126,10 +1240,8 @@ def teacher_meta(
         "source_model_identity_sha256": validated["source_model_identity_sha256"],
         "calibration_contract": validated["calibration_contract"],
         "calibration_contract_sha256": validated["calibration_contract_sha256"],
-        "tensor_descriptors": {
-            key: tensor_descriptor(validated[key]) for key in teacher_tensor_keys(validated)
-        },
-        **_v2_evidence_fields(validated),
+        "tensor_descriptors": descriptors,
+        **_v2_evidence_fields(validated, descriptors=descriptors),
         "teacher_shape": list(validated["topk_lps"].shape),
         **coverage,
         "elapsed_s": float(elapsed_s),
@@ -1195,7 +1307,7 @@ def load_teacher_evidence(
         raise
     except Exception as exc:
         raise TeacherPayloadError("could not load teacher payload evidence") from exc
-    validated = validate_teacher_payload(payload)
+    validated, coverage, descriptors = _validate_teacher_payload_details(payload)
     v2 = validated["schema"] == TEACHER_PAYLOAD_V2_SCHEMA
     if not isinstance(meta, Mapping) or meta.get("schema") != (
             TEACHER_META_V2_SCHEMA if v2 else TEACHER_META_SCHEMA):
@@ -1204,6 +1316,7 @@ def load_teacher_evidence(
         "payload_bytes"
     ) != payload_file.stat().st_size:
         raise TeacherPayloadError("teacher serialized payload bytes differ")
+    v2_fields = _v2_evidence_fields(validated, descriptors=descriptors)
     expected_meta_fields = {
         "schema", "payload", "payload_sha256", "payload_bytes",
         "payload_semantic_sha256", "source_model",
@@ -1212,7 +1325,7 @@ def load_teacher_evidence(
         "topk_coverage_mean", "topk_coverage_min", "topk_coverage_policy",
         "elapsed_s",
     }
-    expected_meta_fields |= set(_v2_evidence_fields(validated))
+    expected_meta_fields |= set(v2_fields)
     if set(meta) != expected_meta_fields:
         raise TeacherPayloadError("teacher metadata fields are not closed")
     comparisons = {
@@ -1221,16 +1334,10 @@ def load_teacher_evidence(
         "source_model_identity_sha256": validated["source_model_identity_sha256"],
         "calibration_contract": validated["calibration_contract"],
         "calibration_contract_sha256": validated["calibration_contract_sha256"],
-        "tensor_descriptors": {
-            key: tensor_descriptor(validated[key]) for key in teacher_tensor_keys(validated)
-        },
-        **_v2_evidence_fields(validated),
+        "tensor_descriptors": descriptors,
+        **v2_fields,
         "teacher_shape": list(validated["topk_lps"].shape),
-        **topk_coverage_summary(
-            validated["topk_ids"],
-            validated["topk_lps"],
-            vocab_size=int(validated["vocab_size"]),
-        ),
+        **coverage,
     }
     if any(meta.get(key) != value for key, value in comparisons.items()):
         raise TeacherPayloadError("teacher metadata differs from payload semantics")
@@ -1255,7 +1362,7 @@ def load_teacher_evidence(
         "topk_coverage_mean": meta["topk_coverage_mean"],
         "topk_coverage_min": meta["topk_coverage_min"],
         "topk_coverage_policy": meta["topk_coverage_policy"],
-        **_v2_evidence_fields(validated),
+        **v2_fields,
     }
     return validated, evidence
 
