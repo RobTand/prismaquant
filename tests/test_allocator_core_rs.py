@@ -14,7 +14,10 @@ import hashlib
 import math
 import os
 import random
+import struct
+import sys
 import threading
+import warnings
 
 import numpy as np
 import pytest
@@ -218,6 +221,84 @@ def test_an_interrupted_load_closes_its_memfd(clean_env, tmp_path):
     with pytest.raises(OSError) as closed:
         os.fstat(fds[0])
     assert closed.value.errno == errno.EBADF
+
+
+def test_a_numpy_scalar_operand_warns_once(clean_env):
+    big = np.float64(sys.float_info.max)
+    stats = {"u0": {"n_params": 1000}}
+    counts = []
+    for engine in (None, _Stub(3)):  # the stub raises if it is ever called
+        clean_env.setattr(rs, "engine", lambda: engine)
+        cands = {"u0": [Candidate("F0", 4.5, 562, big), Candidate("F1", 8.25, 1031, -big)]}
+        with warnings.catch_warnings(record=True) as seen, np.errstate(over="warn"):
+            warnings.simplefilter("always")
+            solve_allocation(stats, cands, 9.0, 0.01)
+        counts.append(sum(issubclass(w.category, RuntimeWarning) for w in seen))
+    assert counts[0] >= 1 and counts[0] == counts[1]
+
+
+def test_a_signaling_nan_gain_raises_invalid_as_numpy_does():
+    snan = struct.unpack("<d", struct.pack("<Q", 0x7FF0000000000001))[0]
+    lib = rs.engine() if CONFIGURED else None
+    for gain in (snan, math.nan):
+        try:
+            with np.errstate(invalid="raise"):
+                np.zeros(2) + gain
+            numpy_raises = False
+        except FloatingPointError:
+            numpy_raises = True
+        assert numpy_raises == (gain is snan)
+        for invalid in ("raise", "ignore") if lib is not None else ():
+            got = rs.dp(lib, 2, [[(0, gain, 0)]], [0], [1], {"over": "ignore", "invalid": invalid})
+            assert got is (rs.DECLINED if numpy_raises and invalid == "raise" else None)
+
+
+def test_an_interrupt_after_the_leaf_open_closes_the_leaf(clean_env, tmp_path):
+    (tmp_path / "leaf.so").write_bytes(b"leaf")
+    seen, real_open, real_close = {}, os.open, os.close
+
+    def opening(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == "leaf.so":
+            seen["leaf"] = fd
+        return fd
+
+    def closing(fd):
+        real_close(fd)
+        if "leaf" in seen and fd != seen["leaf"] and not seen.get("fired"):
+            seen["fired"] = True
+            raise KeyboardInterrupt
+
+    clean_env.setattr(rs.os, "open", opening)
+    clean_env.setattr(rs.os, "close", closing)
+    with pytest.raises(KeyboardInterrupt):
+        rs._open_nofollow(str(tmp_path / "leaf.so"))
+    with pytest.raises(OSError) as closed:
+        os.fstat(seen["leaf"])
+    assert closed.value.errno == errno.EBADF
+
+
+def test_an_interrupted_memfd_write_leaks_no_descriptor(clean_env, tmp_path):
+    lib = tmp_path / "write.so"
+    lib.write_bytes(b"\x7fELF write")
+    fds, memfd, dup, fdopen = [], rs._memfd, os.dup, os.fdopen
+
+    def writing(fd, mode="r", *args, **kwargs):
+        if "w" in mode:
+            raise KeyboardInterrupt
+        return fdopen(fd, mode, *args, **kwargs)
+
+    clean_env.setattr(rs, "_memfd", lambda: fds.append(memfd()) or fds[-1])
+    clean_env.setattr(rs.os, "dup", lambda fd: fds.append(dup(fd)) or fds[-1])
+    clean_env.setattr(rs.os, "fdopen", writing)
+    clean_env.setenv(rs.LIB_ENV, str(lib))
+    clean_env.setenv(rs.SHA_ENV, hashlib.sha256(lib.read_bytes()).hexdigest())
+    with pytest.raises(KeyboardInterrupt):
+        rs.engine()
+    for fd in fds:
+        with pytest.raises(OSError) as closed:
+            os.fstat(fd)
+        assert closed.value.errno == errno.EBADF
 
 
 # ---- differential parity --------------------------------------------------

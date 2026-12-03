@@ -21,15 +21,20 @@ pub const OVERFLOW: u32 = 1;
 /// An add of non-NaN operands that gives NaN (`inf - inf`): numpy's `invalid` event.
 pub const INVALID: u32 = 2;
 
+/// A signaling NaN: an add with one raises `invalid`, as `inf - inf` does.
+fn is_snan(x: f64) -> bool {
+    x.is_nan() && x.to_bits() & (1 << 51) == 0
+}
+
 /// The numpy floating-point event `prior + gain = value` raises, if any.
 fn event(prior: f64, gain: f64, value: f64) -> u32 {
     if value.is_finite() {
         0
     } else if value.is_nan() {
-        if prior.is_nan() || gain.is_nan() {
-            0
-        } else {
+        if is_snan(prior) || is_snan(gain) || !(prior.is_nan() || gain.is_nan()) {
             INVALID
+        } else {
+            0
         }
     } else if prior.is_finite() && gain.is_finite() {
         OVERFLOW
@@ -92,10 +97,11 @@ pub fn dp(units: &[Unit], n_bins: usize, traps: u32) -> Result<Option<Vec<i64>>,
             let db = bin(db, n_bins)?;
             let targets = next.get_mut(db..).ok_or(Refusal::Args)?;
             let picks = row.get_mut(db..).ok_or(Refusal::Args)?;
-            // An event needs a finite sum past f64::MAX or `inf + -inf`. The bound rules both out
+            // An event needs a finite sum past f64::MAX, `inf + -inf` or a signaling NaN. The bound rules both out
             // in O(1) for ordinary gains, so the exact scan runs only when one is possible.
             let overflow_possible = dg.is_finite() && bound + dg.abs() >= f64::MAX / 2.0;
-            if traps != 0 && ((dg == f64::NEG_INFINITY && inf_seen) || overflow_possible) {
+            // dp never holds a NaN, so only the gain can be a signaling NaN.
+            if traps != 0 && ((dg == f64::NEG_INFINITY && inf_seen) || overflow_possible || is_snan(dg)) {
                 let span = dp.get(..n_bins - db).ok_or(Refusal::Args)?;
                 if span
                     .iter()
@@ -197,6 +203,16 @@ mod tests {
         let b = unit(&[1], &[0.0], &[5]);
         let a = unit(&[2], &[3e30], &[1]);
         assert_eq!(dp(&[b, a], 3, 0).unwrap(), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn a_signaling_nan_gain_is_an_invalid_event() {
+        let snan = f64::from_bits(0x7ff0_0000_0000_0001);
+        let a = unit(&[0], &[snan], &[0]);
+        assert_eq!(dp(std::slice::from_ref(&a), 2, INVALID), Err(Refusal::Decline));
+        assert_eq!(dp(std::slice::from_ref(&a), 2, OVERFLOW).unwrap(), None);
+        let quiet = unit(&[0], &[f64::NAN], &[0]);
+        assert_eq!(dp(&[quiet], 2, INVALID).unwrap(), None);
     }
 
     #[test]

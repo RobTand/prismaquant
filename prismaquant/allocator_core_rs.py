@@ -53,15 +53,21 @@ def _check_path(path: str) -> None:
 def _open_nofollow(path: str) -> int:
     """Open ``path`` one component at a time, refusing a symlink anywhere in it."""
     *parents, name = path.split("/")[1:]
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    fd, leaf = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC), None
     try:
         for part in parents:
             parent, fd = fd, os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
             os.close(parent)
         # O_NONBLOCK keeps a FIFO from hanging the open.
-        return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+        leaf = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except BaseException:
+            if leaf is not None:
+                os.close(leaf)
+            raise
+    return leaf
 
 
 def _verified_bytes(path: str, pin: str) -> bytes:
@@ -97,7 +103,7 @@ def _open_library(path: str, pin: str) -> ctypes.CDLL | AllocatorCoreError:
     data = _verified_bytes(path, pin)
     fd = _memfd()
     try:
-        with os.fdopen(os.dup(fd), "wb") as sink:
+        with os.fdopen(fd, "wb", closefd=False) as sink:
             sink.write(data)
         fcntl.fcntl(fd, _F_ADD_SEALS, _SEALS)
         lib = ctypes.CDLL(f"/proc/self/fd/{fd}")
@@ -166,8 +172,7 @@ def dp(lib, n_bins: int, units, fallback: list[int], sizes: list[int], errstate:
     ``errstate`` is ``numpy.geterr()``: the kernel declines on any event numpy would report.
     """
     traps = sum(bit for name, bit in TRAPS.items() if errstate[name] != "ignore")
-    if (not 0 < n_bins < 2**62 or not all(b >= 0 for b in fallback)
-            or not all(type(g) is float for opts in units for _, g, _ in opts)):
+    if not 0 < n_bins < 2**62 or not all(b >= 0 for b in fallback):
         declines["dp"] += 1
         return DECLINED
     offsets = array("Q", [0])

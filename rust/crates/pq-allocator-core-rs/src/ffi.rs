@@ -111,7 +111,11 @@ pub unsafe extern "C" fn pqalloc_dp(
                 input(gain, n_options),
                 input(idx, n_options),
                 input(fallback_dbins, n_units),
-                slice::from_raw_parts_mut(out, n_units),
+                if n_units == 0 {
+                    &mut []
+                } else {
+                    slice::from_raw_parts_mut(out, n_units)
+                },
             )
         };
         if offsets.first() != Some(&0) || offsets.last().copied() != u64::try_from(n_options).ok() {
@@ -229,6 +233,19 @@ mod tests {
             );
             assert_eq!(raw(2, wrapping, gain.as_ptr(), out.as_mut_ptr()), 3);
         }
+    }
+
+    #[test]
+    fn no_units_never_slice_a_misaligned_output() {
+        let offsets = [0_u64];
+        let bytes = [0_u64; 2];
+        let misaligned = (bytes.as_ptr() as *mut u8).wrapping_add(1) as *mut i64;
+        // SAFETY: no output element exists, so the misaligned pointer is never read or written.
+        let status = unsafe {
+            pqalloc_dp(0, 4, offsets.as_ptr(), 0, std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                       std::ptr::null(), 0, misaligned)
+        };
+        assert_eq!(status, 0);
     }
 
     #[test]
