@@ -15946,6 +15946,31 @@ coverage only; `adaptive_converged: null` makes explicit that this adapter
 defines no stopping rule and demands no full-grid measurement. The opt-in adapter changes no
 pipeline default or shipping gate.
 
+Opt-in Rust engine for the research allocator (2026-12-02, #5642). The standalone crate
+`rust/crates/pq-tessera-allocator-rs` has its own empty `[workspace]` table and committed `Cargo.lock`.
+It replaces three computations of `tessera_allocator.py`: the exact-byte Pareto frontier, the lower convex hull,
+and the heap and bisection half of `adaptive_trellis_rate_surface`. The Python code stays as the default and as
+the differential oracle. Set `PQ_TESSERA_ALLOCATOR_RS` to the release binary to use the engine.
+The engine is off when the variable is unset. No pipeline default, ship gate or serving lane changes.
+
+The engine reads one JSON request on stdin and writes one JSON reply on stdout. The `op` field is `frontier`, `hull` or `refine`.
+Binary64 values cross the boundary as bit patterns, so no decimal text rounds them. Every integer is range checked.
+NaN, infinity, a negative loss, a wrong JSON type, a duplicate or unknown field, trailing bytes and a foreign schema all exit 2.
+Exit 2 writes no stdout. `-0.0` is accepted, as Python accepts it.
+Marginal losses per byte use exact big-integer rationals, so the hull and the heap order match the Python cross-products.
+The engine refuses a ratio that Python could not turn into a finite binary64, and it refuses a tie that only the Python
+identity digest can break. The Python reference then decides, and it raises its own exception.
+
+`_rust` in `tessera_allocator.py` is the only bridge. A missing binary, a nonzero exit, an undecodable reply or a foreign
+schema returns `None`, and the reference path runs. Python also checks each answer before it uses it.
+It cross-multiplies every exact marginal against the two losses and the byte step.
+It proves that the chosen frontier dominates every other record, with the reference order key settling exact ties.
+It requires strictly falling hull slopes and the hull endpoints.
+A wrong answer falls back; it does not raise. The segment, hull and surface validators of the reference still run on the engine's output.
+`choice_at_lambda` stays in Python: it has no caller outside the module and costs one bisection.
+Most of a whole call is outside the engine. `identity_sha256` of each candidate (`as_dict` plus a canonical hash)
+is uncached, and the engine cannot replace it. [Measurements](measurements/2026-12-02-pq-tessera-allocator-rs-benchmark.md)
+
 Re-stamped (2026-09-13, `integrate/pq503-release-20260913`) to enforce the
 already-declared research-only boundary on `--exhaustive-rate-grid`. The
 explicit complete-grid request now refuses the attested and readable menus;
