@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -448,6 +449,23 @@ def test_a_subpackage_the_build_excludes_is_not_expected_in_the_install(tmp_path
     bad, err = mod.installed_identity(str(python))
     assert bad is None and err is not None and "symlink" in err
     link.unlink()
+    # Non-regular or unreadable entries inside __pycache__ must not get the bytecode exemption.
+    fifo = pycache / "fake.pyc"
+    os.mkfifo(fifo)
+    try:
+        bad, err = mod.installed_identity(str(python))
+        assert bad is None and err is not None and "non-regular" in err
+    finally:
+        fifo.unlink()
+    unreadable_pyc = pycache / "secret.pyc"
+    unreadable_pyc.write_bytes(b"bytecode")
+    unreadable_pyc.chmod(0o000)
+    try:
+        bad, err = mod.installed_identity(str(python))
+        assert bad is None and err is not None and "PermissionError" in err
+    finally:
+        unreadable_pyc.chmod(0o600)
+        unreadable_pyc.unlink()
 
 
 def test_expected_identity_follows_real_wheel_rules(tmp_path):
@@ -504,7 +522,21 @@ def test_expected_identity_follows_real_wheel_rules(tmp_path):
     (src_pc / "marker.txt").symlink_to(ext / "injected.py")
     with pytest.raises(SystemExit, match="symlink"):
         mod.expected_identity(src)
-    shutil.rmtree(src_pc)
+    (src_pc / "marker.txt").unlink()
+    os.mkfifo(src_pc / "fake.pyc")
+    try:
+        with pytest.raises(ValueError, match="non-regular"):
+            mod.tree_digest(src)
+    finally:
+        (src_pc / "fake.pyc").unlink()
+    (src_pc / "unreadable.pyc").write_bytes(b"bytecode")
+    (src_pc / "unreadable.pyc").chmod(0o000)
+    try:
+        with pytest.raises(PermissionError):
+            mod.tree_digest(src)
+    finally:
+        (src_pc / "unreadable.pyc").chmod(0o600)
+        shutil.rmtree(src_pc)
     # Matches an install carrying exactly the wheel's shipped files (not BUILD/debug/_dev).
     python = _venv_with_tessera(tmp_path, "VERSION = 2\n")
     site_serving = next(python.parent.parent.glob("lib/python*/site-packages/tessera/serving"))

@@ -54,6 +54,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -126,23 +127,42 @@ def _raise_walk_error(exc: OSError) -> None:
 
 
 def _reject_symlinks(root: Path, *, skip_dirs: frozenset[str] = frozenset({".git"})) -> None:
-    """Refuse any symlink inside ``root`` (file or directory) with traversal errors fatal."""
-    if root.is_symlink():
+    """Refuse symlinks and non-regular files inside ``root`` with traversal errors fatal."""
+    st = os.lstat(root)
+    if stat.S_ISLNK(st.st_mode):
         raise ValueError(f"symlink root refused: {root}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"non-directory root refused: {root}")
     root_str = str(root)
     for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error, followlinks=False):
         for name in dirnames:
             full = os.path.join(dirpath, name)
-            if os.path.islink(full):
+            dst = os.lstat(full)
+            if stat.S_ISLNK(dst.st_mode):
                 raise ValueError(f"symlink directory refused: {full}")
+            if not stat.S_ISDIR(dst.st_mode):
+                raise ValueError(f"non-directory entry refused: {full}")
         if dirpath == root_str:
             dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
         else:
             dirnames.sort()
         for name in filenames:
             full = os.path.join(dirpath, name)
-            if os.path.islink(full):
+            fst = os.lstat(full)
+            if stat.S_ISLNK(fst.st_mode):
                 raise ValueError(f"symlink file refused: {full}")
+            if not stat.S_ISREG(fst.st_mode):
+                raise ValueError(f"non-regular file refused: {full}")
+
+
+def _verify_readable_regular(full: str) -> None:
+    """Confirm ``full`` is a readable regular file (never following symlinks or blocking)."""
+    fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"non-regular file refused: {full}")
+    finally:
+        os.close(fd)
 
 
 def _ensure_user_writable(root: Path) -> None:
@@ -175,9 +195,16 @@ def tree_digest(root: Path, skip=None) -> tuple[str, int]:
         else:
             dirnames.sort()
         for name in filenames:
-            path = Path(dirpath) / name
+            full = os.path.join(dirpath, name)
+            fst = os.lstat(full)
+            if stat.S_ISLNK(fst.st_mode):
+                raise ValueError(f"symlink file refused: {full}")
+            if not stat.S_ISREG(fst.st_mode):
+                raise ValueError(f"non-regular file refused: {full}")
+            path = Path(full)
             rel = path.relative_to(root)
             if rel.parent.name == "__pycache__" and path.suffix in {".pyc", ".pyo"}:
+                _verify_readable_regular(full)
                 continue
             if rel.name in SKIP_NAMES:
                 continue
@@ -501,22 +528,34 @@ def installed_identity(python: str,
     # directly inside __pycache__ so stray files under .git or __pycache__,
     # standalone .pyc modules, unreadable subtrees, and symlinks are caught.
     probe = (
-        "import hashlib,json,os,sys\n"
+        "import hashlib,json,os,stat,sys\n"
         "from importlib import metadata,util\n"
         "from pathlib import Path\n"
         "def _fail(err): raise err\n"
+        "def _check_readable_reg(full):\n"
+        "    fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)\n"
+        "    try:\n"
+        "        if not stat.S_ISREG(os.fstat(fd).st_mode):\n"
+        "            raise ValueError('non-regular file in Tessera package refused')\n"
+        "    finally:\n"
+        "        os.close(fd)\n"
         "def digest(root):\n"
         "    entries=[]\n"
         "    for dp, dns, fns in os.walk(root, onerror=_fail, followlinks=False):\n"
         "        dns.sort()\n"
         "        for d in dns:\n"
-        "            if os.path.islink(os.path.join(dp, d)): raise ValueError('symlinked Tessera package refused')\n"
+        "            dst = os.lstat(os.path.join(dp, d))\n"
+        "            if stat.S_ISLNK(dst.st_mode): raise ValueError('symlinked Tessera package refused')\n"
+        "            if not stat.S_ISDIR(dst.st_mode): raise ValueError('non-directory entry in Tessera package refused')\n"
         "        for f in fns:\n"
         "            full = os.path.join(dp, f)\n"
-        "            if os.path.islink(full): raise ValueError('symlinked Tessera package refused')\n"
+        "            fst = os.lstat(full)\n"
+        "            if stat.S_ISLNK(fst.st_mode): raise ValueError('symlinked Tessera package refused')\n"
+        "            if not stat.S_ISREG(fst.st_mode): raise ValueError('non-regular file in Tessera package refused')\n"
         "            p = Path(full)\n"
         "            rel = p.relative_to(root)\n"
         "            if rel.parent.name == '__pycache__' and p.suffix in ('.pyc', '.pyo'):\n"
+        "                _check_readable_reg(full)\n"
         "                continue\n"
         "            entries.append((rel, p))\n"
         "    entries.sort(key=lambda item: item[0])\n"
