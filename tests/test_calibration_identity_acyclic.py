@@ -5,23 +5,24 @@ from pathlib import Path
 from tools.ci.gate_select import dependencies
 
 ROOT = Path(__file__).resolve().parents[1]
-CALIBRATION = "prismaquant/tessera_calibration_cache.py"
-ACTIVATION_IO = "prismaquant/activation_cache_io.py"
-IDENTITY_CACHE = "prismaquant/streamed_identity_cache.py"
+CALIBRATION = ROOT / "prismaquant/tessera_calibration_cache.py"
+ACTIVATION_IO = ROOT / "prismaquant/activation_cache_io.py"
+IDENTITY_CACHE = ROOT / "prismaquant/streamed_identity_cache.py"
 
 
 def test_calibration_modules_are_singletons():
     members = json.loads((ROOT / "tools/ci/cycle_members.json").read_text())["members"]
-    for path in (CALIBRATION, "prismaquant/streamed_model_identity.py",
-                 "prismaquant/build_rtn_cache.py", ACTIVATION_IO, IDENTITY_CACHE):
-        assert path not in members, f"{path} belongs to {members[path]['target']}"
-        assert (ROOT / path).is_file()
+    for path in (CALIBRATION, ROOT / "prismaquant/streamed_model_identity.py",
+                 ROOT / "prismaquant/build_rtn_cache.py", ACTIVATION_IO, IDENTITY_CACHE):
+        source = path.relative_to(ROOT).as_posix()
+        assert source not in members, f"{source} belongs to {members[source]['target']}"
+        assert path.is_file()
 
 
 def test_calibration_imports_point_downward():
     forbidden = {"prismaquant.perturbed_x_cache", "prismaquant.streamed_model_identity"}
     for path in (CALIBRATION, ACTIVATION_IO, IDENTITY_CACHE):
-        imports, _ = dependencies((ROOT / path).read_text(), path, production=True)
+        imports, _ = dependencies(path.read_text(), path.relative_to(ROOT).as_posix(), production=True)
         assert imports.isdisjoint(forbidden), (path, imports & forbidden)
         if path != CALIBRATION:
             assert "prismaquant.tessera_calibration_cache" not in imports
@@ -48,3 +49,25 @@ def test_entry_io_and_identity_reexports():
         "stat_fingerprint_reusable", "_read_streamed_model_identity_cache", "validate_streamed_model_identity",
     ):
         assert getattr(streamed_model_identity, name) is getattr(streamed_identity_cache, name)
+
+
+def test_legacy_writer_and_verified_reader_bind_the_same_bytes(tmp_path):
+    import hashlib
+
+    import torch
+
+    from prismaquant import activation_cache_io, perturbed_x_cache
+
+    sink = perturbed_x_cache.SerializedEntryDigest()
+    inputs = torch.tensor([[1.25, -7.0]])
+    path = perturbed_x_cache.write_activation_cache_entry(tmp_path, "layer", inputs, serialized_digest=sink)
+    raw = path.read_bytes()
+    expected = hashlib.sha256(raw).hexdigest()
+    assert (sink.bytes, sink.hexdigest()) == (len(raw), expected)
+    payload, receipt = activation_cache_io.load_verified_activation_cache_entry(
+        path, expected_sha256=expected, max_storage_bytes=8,
+        policy=dict(schema="prismaquant.verified_activation_load.v1",
+                    max_buffer_bytes=len(raw), max_scratch_bytes=1024**2))
+    assert torch.equal(payload["inputs"], inputs)
+    assert receipt["source_read_bytes"] == len(raw)
+    assert receipt["artifact_sha256"] == expected

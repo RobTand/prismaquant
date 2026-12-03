@@ -253,7 +253,7 @@ def test_streamed_identity_validation_uses_shared_sha256_grammar(
     single_file_source_checkpoint, tmp_path, monkeypatch
 ):
     _assert_streamed_identity_digest_outcomes()
-    consumer = sys.modules["prismaquant.streamed_model_identity"]
+    from prismaquant import streamed_identity_cache as consumer
     owner = sys.modules["prismaquant.digests"]
     root, runner, _ = single_file_source_checkpoint
     _, identity = _build_single_file_proof_fixture(root, runner, tmp_path)
@@ -264,8 +264,7 @@ def test_streamed_identity_validation_uses_shared_sha256_grammar(
         calls.append(value)
         return real_is_sha256hex(value)
 
-    monkeypatch.setattr(owner, "is_sha256hex", record, raising=False)
-    monkeypatch.setattr(consumer, "is_sha256hex", record, raising=False)
+    monkeypatch.setattr(consumer, "is_sha256hex", record)
     consumer.validate_streamed_model_identity(identity, where="single-file grammar fixture")
     assert calls == [str(identity["content_sha256"]).lower(), *(
         str(shard["sha256"]).lower() for shard in identity["shards"]

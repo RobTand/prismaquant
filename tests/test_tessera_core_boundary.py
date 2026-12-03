@@ -52,7 +52,7 @@ from tests.boundary_gate import assert_equal, code_strings, escape, python_files
 CORE = (
     "allocator*", "aura_cost", "cost_*", "prepriced_cost", "pipeline",
     "format_registry", "serving_profiles", "shipcard*", "production_weight_cache",
-    "perturbed_x_cache", "select_validated_frontier",
+    "perturbed_x_cache", "activation_cache_io", "select_validated_frontier",
     "layer_config", "autoscale", "unit_topology_restamp", "lane_spec",
     "kl_measurement", "export_native_compressed", "validate_*",
 )
@@ -163,6 +163,7 @@ def test_scanner_sees_every_reference_form():
 
 def test_core_set_is_the_declared_fence():
     assert is_core("prismaquant/allocator_solver.py")
+    assert is_core("prismaquant/activation_cache_io.py")
     assert is_core("prismaquant/model_profiles/specs/x.py")
     assert is_core("prismaquant/validate_native_export.py")
     assert not is_core("prismaquant/tessera_menu.py")

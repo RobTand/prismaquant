@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from prismaquant import streamed_model_identity as cs_identity
+from prismaquant import streamed_identity_cache, streamed_model_identity as cs_identity
 from prismaquant.streamed_model_identity import (
     build_source_checkpoint_identity,
     stat_fingerprint_reusable,
@@ -49,7 +49,7 @@ def test_device_only_difference_reuses_in_dev(monkeypatch, field, value):
 
 
 def _filesystem(monkeypatch, fstype):
-    monkeypatch.setattr(cs_identity, "_mount_filesystem_type", lambda _path: fstype)
+    monkeypatch.setattr(streamed_identity_cache, "_mount_filesystem_type", lambda _path: fstype)
 
 
 def test_device_only_difference_is_strict_in_certified(monkeypatch):
@@ -94,7 +94,7 @@ def test_mountinfo_names_the_longest_mount_holding_the_path(monkeypatch, tmp_pat
         "97 22 0:66 /pool/pq1363-models /pq1363-models rw - nfs4 dl380g10:/pool rw",
         "not a mountinfo line",
     ]) + "\n")
-    monkeypatch.setattr(cs_identity, "_MOUNTINFO", info)
+    monkeypatch.setattr(streamed_identity_cache, "_MOUNTINFO", info)
     assert cs_identity._mount_filesystem_type("/pq1363/shared/pq1363-models/a.safetensors") == "nfs4"
     assert cs_identity._mount_filesystem_type("/pq1363/shared") == "nfs4"
     assert cs_identity._mount_filesystem_type("/pq1363/shared/local disk/a") == "ext4"
@@ -102,7 +102,7 @@ def test_mountinfo_names_the_longest_mount_holding_the_path(monkeypatch, tmp_pat
     assert cs_identity._mount_filesystem_type("/pq1363-models/GLM/a.safetensors") == "nfs4"
     assert cs_identity.device_number_is_client_local("/pq1363-models/GLM/a.safetensors")
     assert not cs_identity.device_number_is_client_local("/home/rob/a")
-    monkeypatch.setattr(cs_identity, "_MOUNTINFO", tmp_path / "missing")
+    monkeypatch.setattr(streamed_identity_cache, "_MOUNTINFO", tmp_path / "missing")
     assert cs_identity._mount_filesystem_type("/pq1363/shared/a") is None
     assert not cs_identity.device_number_is_client_local("/pq1363/shared/a")
 

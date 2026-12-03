@@ -598,11 +598,11 @@ def test_witness_binding_names_each_way_bytes_can_differ(tmp_path):
 def test_fused_export_and_resume_accept_the_same_shard_on_another_nfs_mount(
     rendered, filesystem, builder, tmp_path, monkeypatch,
 ):
-    from prismaquant import streamed_model_identity as identity
+    from prismaquant import streamed_identity_cache
 
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
     monkeypatch.delenv("PRISMAQUANT_NVFP4_SCALE_RULE", raising=False)
-    monkeypatch.setattr(identity, "_mount_filesystem_type", lambda _path: filesystem)
+    monkeypatch.setattr(streamed_identity_cache, "_mount_filesystem_type", lambda _path: filesystem)
     cache_dir = tmp_path / "pwc"
     fill = _resident_fill if builder == "resident" else _streamed_fill
     cache = fill(rendered, cache_dir)
@@ -631,10 +631,10 @@ def test_fused_export_and_resume_accept_the_same_shard_on_another_nfs_mount(
 def test_fused_witness_refuses_other_local_devices_even_in_dev_mode(
     filesystem, dev_mode, tmp_path, monkeypatch,
 ):
-    from prismaquant import streamed_model_identity as identity
+    from prismaquant import streamed_identity_cache
 
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", dev_mode)
-    monkeypatch.setattr(identity, "_mount_filesystem_type", lambda _path: filesystem)
+    monkeypatch.setattr(streamed_identity_cache, "_mount_filesystem_type", lambda _path: filesystem)
     shard = tmp_path / "entry__NVFP4.pt"
     shard.write_bytes(b"rendered bytes")
     observed = file_stat_signature(shard.lstat())
@@ -650,9 +650,9 @@ def test_fused_witness_refuses_other_local_devices_even_in_dev_mode(
 def test_export_witness_refusal_distinguishes_view_and_metadata_changes(
     cause, tmp_path, monkeypatch,
 ):
-    from prismaquant import streamed_model_identity as identity
+    from prismaquant import streamed_identity_cache
 
-    monkeypatch.setattr(identity, "_mount_filesystem_type", lambda _path: "zfs")
+    monkeypatch.setattr(streamed_identity_cache, "_mount_filesystem_type", lambda _path: "zfs")
     shard = tmp_path / "entry__NVFP4.pt"
     expected = torch.eye(2)
     torch.save(expected, shard)
@@ -695,10 +695,10 @@ def test_export_witness_refusal_distinguishes_view_and_metadata_changes(
 def test_fused_witness_refuses_file_identity_drift_across_nfs_mounts(
     field, tmp_path, monkeypatch,
 ):
-    from prismaquant import streamed_model_identity as identity
+    from prismaquant import streamed_identity_cache
 
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1")
-    monkeypatch.setattr(identity, "_mount_filesystem_type", lambda _path: "nfs4")
+    monkeypatch.setattr(streamed_identity_cache, "_mount_filesystem_type", lambda _path: "nfs4")
     shard = tmp_path / "entry__NVFP4.pt"
     shard.write_bytes(b"rendered bytes")
     changed = list(file_stat_signature(shard.lstat()))
@@ -803,7 +803,7 @@ def test_resident_resume_warns_about_a_resumed_shard_without_a_witness(
 def test_resume_device_guidance_accounts_for_witness_sidecar_rewrites(
     render_missing, rendered, tmp_path, monkeypatch, capsys,
 ):
-    from prismaquant import streamed_model_identity as identity
+    from prismaquant import streamed_identity_cache
 
     monkeypatch.delenv("PRISMAQUANT_NVFP4_SCALE_RULE", raising=False)
     cache_dir = tmp_path / "resident"
@@ -817,7 +817,7 @@ def test_resume_device_guidance_accounts_for_witness_sidecar_rewrites(
     renewed = sorted(FUSED)[0]
     if render_missing:
         (cache_dir / cache_weight_filename(renewed, "NVFP4")).unlink()
-    monkeypatch.setattr(identity, "_mount_filesystem_type", lambda _path: "zfs")
+    monkeypatch.setattr(streamed_identity_cache, "_mount_filesystem_type", lambda _path: "zfs")
     capsys.readouterr()
     resumed = _resident_fill(rendered, cache_dir)
     warning = capsys.readouterr().out
@@ -829,7 +829,7 @@ def test_resume_device_guidance_accounts_for_witness_sidecar_rewrites(
     expected = {f"{renewed}|NVFP4"} if render_missing else {f"{name}|NVFP4" for name in FUSED}
     assert persisted == expected
 
-    monkeypatch.setattr(identity, "_mount_filesystem_type", lambda _path: "nfs4")
+    monkeypatch.setattr(streamed_identity_cache, "_mount_filesystem_type", lambda _path: "nfs4")
     rechecked = _resident_fill(rendered, cache_dir)
     assert set(nvfp4_joint_global_witnesses(rechecked.metadata, where="test")) == (
         adopted if render_missing else {(name, "NVFP4") for name in FUSED})

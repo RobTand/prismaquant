@@ -19,7 +19,7 @@ import pytest
 import torch
 
 from prismaquant import aura_checkpoint_journal as journal
-from prismaquant import streamed_model_identity as identity
+from prismaquant import streamed_identity_cache, streamed_model_identity as identity
 from prismaquant.cost_streaming import build_streamed_causal_lm
 from prismaquant.cost_stage_checkpoint import canonical_json_sha256
 from prismaquant.model_profiles import detect_profile
@@ -309,7 +309,7 @@ def test_strict_seed_preserves_existing_nfs_device_only_reuse(tmp_path, monkeypa
     for fingerprint in record['fingerprints']:
         fingerprint['device'] += 1
     path.write_text(json.dumps(record))
-    monkeypatch.setattr(identity, 'device_number_is_client_local', lambda _path: True)
+    monkeypatch.setattr(streamed_identity_cache, 'device_number_is_client_local', lambda _path: True)
     actual = identity._hash_source_shards
 
     def no_bulk_hash(work):

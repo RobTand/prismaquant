@@ -61,8 +61,11 @@ MANIFEST_SOURCE_BLOBS = {
 # perturbed_x_cache, PQ #5602 Order 3: adds T=2 FP32 two-term activation replay
 # hooks in _activation_qdq / PerturbedActivationCache; the five retained
 # raw-hashlib scopes and read/write/seed contracts are unchanged.
-CURRENT_SOURCE_BLOBS = {'prismaquant/perturbed_x_cache.py': ('fc218f32ec4ec5248a8dcd414e00f0b1fdf580b0',
-                                      'b75aeebbd91916b4ccf62fa7ff0dece8ad23a854c80f885d6243565ea59f92ad'),
+# In #5757 the serializer and verified reader feed the same bytes to IncrementalSha256.
+CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('0c018c21f123564b1ef2afd0d8f94486a7d291a4',
+                                            'a8f3fd2dff523dd88de4b2faeba8176f4dfb840f451ff177dde8ef4f3b16ef9a'),
+ 'prismaquant/perturbed_x_cache.py': ('ea51db53e203702dbab6442da9be256e316efbeb',
+                                      '00c19390de54638632b17f280ab09ec54092aefa61b23ec930bb746a3c58c625'),
  'prismaquant/digests.py': ('5741954a507145c068e888879fa6a9972e0a1f0b',
                             'f3fb08e46eb1f003438ec35bcc920f970723a4bcbf0f89314146575448096e3e'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',
@@ -79,11 +82,9 @@ CURRENT_REFERENCES = {
 
 SCOPES = {
     "prismaquant/perturbed_x_cache.py": [
-        "SerializedEntryDigest.__init__",
         "_read_exact_entry",
         "_seed_from",
         "calibration_data_hash",
-        "load_verified_activation_cache_entry",
     ],
 }
 
@@ -156,6 +157,7 @@ def _manifest_calls(refresh: dict, repo: Path = REPO) -> dict[str, dict]:
         if rel in refresh["owner_contracts"]:
             assert refresh["owner_contracts"][rel]["source_blob"] == identity["git_blob"], rel
 
+    for rel in MANIFEST_SOURCE_BLOBS.keys() | CURRENT_SOURCE_BLOBS.keys():
         path = repo / rel
         assert not path.is_symlink(), rel
         raw = path.read_bytes()
@@ -207,6 +209,15 @@ def test_retained_sites_keep_raw_hashlib(retained_rows):
         tree = ast.parse((REPO / rel).read_text())
         for scope in scopes:
             assert _uses_raw_hashlib(_scope_node(tree, scope)), rel + "::" + scope
+
+
+def test_moved_activation_scopes_use_the_incremental_digest():
+    tree = ast.parse((REPO / "prismaquant/activation_cache_io.py").read_text())
+    for scope in ("SerializedEntryDigest.__init__", "load_verified_activation_cache_entry"):
+        node = _scope_node(tree, scope)
+        assert any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                   and call.func.id == "IncrementalSha256" for call in ast.walk(node))
+        assert not _uses_raw_hashlib(node)
 
 
 def test_manifest_records_no_exact_owner(retained_rows):

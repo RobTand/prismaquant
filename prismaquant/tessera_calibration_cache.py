@@ -16,6 +16,7 @@ from pathlib import Path
 import stat
 import threading
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from .source_load_contract import MTP_LAYER_INITIALIZATION_SCHEMA
 from .cost_stage_checkpoint import atomic_write_bytes, prepare_journal, write_unit
@@ -31,9 +32,13 @@ from .digests import (
     hex_chain_sha256hex,
     indent2_json_file_bytes,
 )
+from .exact_activation_contract import activation_cache_filename, normalize_verified_activation_load
 from .file_identity import file_stat_signature
 from .memory_management import reserve_allocation
 from .dev_mode import NOT_COMPUTED, dev_mode_enabled, dev_stamp, seal_check
+
+if TYPE_CHECKING:  # capture_identity reads the distribution metadata without importing Transformers.
+    import transformers
 
 SCHEMA = 'prismaquant.tessera_calibration_cache.v2'
 STAGE = 'tessera_calibration_capture'
@@ -317,7 +322,7 @@ def streamed_identity_proof_digests(root, cache_path, source_files=None, *, live
     the shards against the checkpoint index alone.
     Returns ``({shard name: sha256}, proof sha256)``.
     """
-    from .streamed_model_identity import (
+    from .streamed_identity_cache import (
         _local_checkpoint_shards,
         _read_streamed_model_identity_cache,
         stat_fingerprint,
@@ -865,7 +870,7 @@ class CaptureSourceAuthentication:
         """Hold a recording owner's held object to the object its prep stat."""
         if self._fingerprints is None or name not in self._fingerprints:
             return
-        from .streamed_model_identity import stat_fingerprint, stat_fingerprint_reusable
+        from .streamed_identity_cache import stat_fingerprint, stat_fingerprint_reusable
         live = stat_fingerprint(str((self.root/name).resolve()), observed)
         seal_check('capture prep source stat', self._fingerprints[name], live, where=name,
             same=stat_fingerprint_reusable(live, self._fingerprints[name]),
@@ -1514,7 +1519,6 @@ def _capture_storage_bytes(name, census, max_rows):
 
 
 def _load_execution(policy, identity, output=None, *, identity_sha256=None):
-    from .perturbed_x_cache import normalize_verified_activation_load
     policy = normalize_verified_activation_load(policy)
     if policy is None:
         return None
@@ -1562,7 +1566,6 @@ def preflight_verified_capture_entries(root, entries, *, names, policy, census, 
     first failure raised is the one the serial loop raised.
     """
     from .io_engine import ENGINE
-    from .perturbed_x_cache import activation_cache_filename, normalize_verified_activation_load
     policy = normalize_verified_activation_load(policy)
     if policy is None:
         raise ValueError('verified capture preflight requires an explicit load policy')
@@ -1597,7 +1600,7 @@ def _verified_capture_entry(path, name, *, expected_sha256, census, max_rows,
 
     ``execution`` folds the receipt here when it is given; a reader that
     loads entries out of order passes ``None`` and folds in name order."""
-    from .perturbed_x_cache import load_verified_activation_cache_entry
+    from .activation_cache_io import load_verified_activation_cache_entry
     def validate(payload, *, check_finite):
         if (not isinstance(payload, dict) or set(payload) !=
                 {'inputs', 'hessian', 'name', 'source', 'count', 'max_abs'}):
@@ -1606,7 +1609,7 @@ def _verified_capture_entry(path, name, *, expected_sha256, census, max_rows,
         if not x.is_contiguous() or not h.is_contiguous():
             raise RuntimeError(f'{name}: verified capture requires contiguous canonical tensors')
         if check_finite:
-            from .perturbed_x_cache import bounded_cpu_float32_isfinite
+            from .activation_cache_io import bounded_cpu_float32_isfinite
             for tensor in (x, h):
                 if not bounded_cpu_float32_isfinite(tensor,
                         max_scratch_bytes=policy['max_scratch_bytes']):
@@ -1640,7 +1643,7 @@ def fold_load_receipt(execution, receipt):
 
 def capture_entry_fingerprint(path):
     """The stat fingerprint of one regular, nonsymlink capture entry file."""
-    from .streamed_model_identity import stat_fingerprint
+    from .streamed_identity_cache import stat_fingerprint
     observed = Path(path).lstat()
     if not stat.S_ISREG(observed.st_mode):
         raise RuntimeError(f'{path}: capture entry must be a regular nonsymlink file')
@@ -1675,8 +1678,7 @@ def _write_capture_entry(root, name, *, inputs, hessian, count, max_abs):
     just written was the capture seal's whole final phase on s27. Returns
     ``(path, record, fingerprint)``.
     """
-    from .perturbed_x_cache import (SerializedEntryDigest, activation_cache_filename,
-                                    write_activation_cache_entry)
+    from .activation_cache_io import SerializedEntryDigest, write_activation_cache_entry
     digest = SerializedEntryDigest()
     path = write_activation_cache_entry(Path(root)/'inputs', name, inputs, source=SOURCE,
         durable=True, serialized_digest=digest, hessian=hessian, count=count, max_abs=max_abs)
@@ -1690,7 +1692,7 @@ def _write_capture_entry(root, name, *, inputs, hessian, count, max_abs):
 
 def _require_verified_entry(path, name, record, verified):
     """An entry this capture wrote or verified, still the object it was then."""
-    from .streamed_model_identity import stat_fingerprint_reusable
+    from .streamed_identity_cache import stat_fingerprint_reusable
     if (not isinstance(verified, dict) or verified.get('sha256') != record['sha256']
             or verified.get('path') != record['path']):
         raise RuntimeError(f'{name}: verified capture record differs from the journal')
@@ -1737,7 +1739,6 @@ def publish_capture(root, *, census_path, identity, acts=None, hessians=None,
     journal, and the manifest seals ``bind_capture_source(identity,
     source_files)``. Without it ``identity`` must already bind its source.
     """
-    from .perturbed_x_cache import activation_cache_filename
     root = Path(root).resolve()
     census = json.loads(Path(census_path).read_text())
     if source_files is None:
@@ -1791,7 +1792,7 @@ def publish_capture(root, *, census_path, identity, acts=None, hessians=None,
                     resource_check=resource_check, release_file_pages=release_file_pages,
                     file_stat=file_stat)
         if release_file_pages and not loaded_verified:
-            from .perturbed_x_cache import release_activation_cache_file_pages
+            from .activation_cache_io import release_activation_cache_file_pages
             release_activation_cache_file_pages(path, expected_stat=file_stat)
         if name not in completed:
             write_unit(journal,stage=STAGE,qname=name,identity_sha256=digest,state=record)
@@ -1836,7 +1837,6 @@ class CaptureWriter:
         self.seal_load_execution = None
         self.names = _capture_scope_names(self.census, identity)
         import shutil
-        from .perturbed_x_cache import activation_cache_filename
         self.root.mkdir(parents=True, exist_ok=True)
         entries = {name: 4*(int(self.census['unit_shapes'][name][1])**2 +
             min(int(self.census['counts'][name]), identity['max_act_rows'])*
@@ -1863,7 +1863,6 @@ class CaptureWriter:
         self.verified = {}
 
     def write(self, *, acts, hessians, counts, maxima):
-        from .perturbed_x_cache import activation_cache_filename
         names = set(acts)
         if (not names <= set(self.names) or names.intersection(self.records) or
                 any(set(values) != names for values in (hessians, counts, maxima))):
@@ -1913,7 +1912,7 @@ class CaptureWriter:
                     max_abs=maxima[name])
                 file_stat = path.stat() if self.release_file_pages else None
             if self.release_file_pages and (self.load_execution is None or previous is None):
-                from .perturbed_x_cache import release_activation_cache_file_pages
+                from .activation_cache_io import release_activation_cache_file_pages
                 release_activation_cache_file_pages(path, expected_stat=file_stat)
             if previous is None:
                 write_unit(self.journal, stage=STAGE, qname=name,
@@ -2067,7 +2066,6 @@ class CaptureMetadataOwner:
         return self._manifest
 
     def load_execution(self, policy, output=None):
-        from .perturbed_x_cache import normalize_verified_activation_load
         policy = normalize_verified_activation_load(policy)
         if policy is None:
             return None
@@ -2409,7 +2407,6 @@ class _ConcurrentReservation:
 
 
 def _capture_entry_artifact(path, manifest, name):
-    from .perturbed_x_cache import activation_cache_filename
     relative = str(Path('inputs') / activation_cache_filename(name))
     if manifest['entries'][name].get('path') != relative:
         raise RuntimeError(f'{name}: noncanonical capture artifact path')
@@ -2422,7 +2419,6 @@ def prefetch_capture(path, *, expected_identity=None, census, names, device,
                      load_execution=None, metadata_owner=None):
     """Verify selected files and make all selected X/H resident before encoding."""
     import torch
-    from .perturbed_x_cache import activation_cache_filename
     path = Path(path)
     if metadata_owner is None:
         if expected_identity is None:
@@ -2510,7 +2506,7 @@ def prefetch_capture(path, *, expected_identity=None, census, names, device,
             acts[name],hessians[name] = x.to(device),h.to(device)
             counts[name],maxima[name] = payload['count'],payload['max_abs']
             if release_file_pages:
-                from .perturbed_x_cache import release_activation_cache_file_pages
+                from .activation_cache_io import release_activation_cache_file_pages
                 if str(device).startswith('cuda'):
                     torch.cuda.synchronize(device)
             del payload, x, h, _entry_receipt
