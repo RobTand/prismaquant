@@ -162,34 +162,60 @@ def test_a_failure_while_sealing_the_engine_closes_that_descriptor(tmp_path, mon
         assert closed.value.errno == errno.EBADF
 
 
-def test_threads_that_race_to_seal_the_engine_never_close_a_descriptor_another_is_launching(tmp_path, monkeypatch):
-    """Events order the two threads at the seal and the launch; no timed delay orders them.
+class Published(dict):
+    """The descriptor cache, announcing every store so a test can order threads at the publication."""
 
-    Without the lock the second thread seals, stores and waits to launch while the first stores over it and
-    closes its descriptor. With the lock the second thread waits at the lock and finds the first one's entry.
+    def __init__(self, announce):
+        super().__init__()
+        self.announce = announce
+
+    def __setitem__(self, key, descriptor):
+        self.announce(descriptor)
+        super().__setitem__(key, descriptor)
+
+
+def test_threads_that_race_to_seal_the_engine_never_close_a_descriptor_another_is_launching(tmp_path, monkeypatch):
+    """Events order the threads at the publication and the launch; no timed delay orders them.
+
+    Both threads seal. The first to publish then waits at its launch until the second has published or
+    reached its own launch. Without the lock the second publication replaces the entry and closes the
+    first descriptor, so it is closed when the first thread launches. With the lock the second thread finds
+    the first one's entry and the descriptor stays open.
     """
     stub(tmp_path, monkeypatch, {"outcome": "refusal", "message": "STUB"})
     real_memfd, real_run = bridge._memfd, bridge.subprocess.run
-    roles, roles_lock = [], threading.Lock()
-    second_sealed, first_stored = threading.Event(), threading.Event()
+    guard, state = threading.Lock(), types.SimpleNamespace(arrived=0, first=None, descriptor=None, open_at_launch=[])
+    both_sealing, ready = threading.Event(), threading.Event()
 
     def memfd():
         own = real_memfd()
-        with roles_lock:
-            first = not roles
-            roles.append(threading.current_thread()) if first else second_sealed.set()
-        if first:
-            second_sealed.wait(timeout=1)  # bounded: the lock keeps the second thread from ever sealing
+        with guard:
+            state.arrived += 1
+            both_sealing.set() if state.arrived == 2 else None
+        both_sealing.wait(timeout=1)  # bounded: under the lock the second thread cannot arrive
         return own
 
+    def announce(descriptor):
+        with guard:
+            if state.first is None:
+                state.first, state.descriptor = threading.current_thread(), descriptor
+            else:
+                ready.set()
+
     def run(*args, **kwargs):
-        if threading.current_thread() is roles[0]:
-            first_stored.set()
+        if threading.current_thread() is state.first:
+            ready.wait(timeout=5)
+            try:
+                os.fstat(state.descriptor)
+                state.open_at_launch.append(True)
+            except OSError:
+                state.open_at_launch.append(False)
         else:
-            first_stored.wait(timeout=5)
+            ready.set()
         return real_run(*args, **kwargs)
 
     monkeypatch.setattr(bridge, "_memfd", memfd)
+    monkeypatch.setattr(bridge, "_sealed", Published(announce))
     monkeypatch.setattr(bridge, "subprocess", types.SimpleNamespace(run=run))
     answers, start = [], threading.Barrier(2, timeout=5)
 
@@ -204,7 +230,9 @@ def test_threads_that_race_to_seal_the_engine_never_close_a_descriptor_another_i
     [thread.start() for thread in threads]
     [thread.join(timeout=10) for thread in threads]
     assert not any(thread.is_alive() for thread in threads)
+    assert state.open_at_launch == [True]
     assert answers == [{"outcome": "refusal", "message": "STUB"}] * 2
+    os.fstat(state.descriptor)  # still open once both have returned
 
 
 @pytest.mark.parametrize("reply", [
