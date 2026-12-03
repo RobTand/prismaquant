@@ -67,6 +67,31 @@ def __dir__():
     return sorted(globals().keys() | _LAZY_NAMES)
 
 
+def _qdq_accepts_col_weights(spec: FormatSpec) -> bool:
+    import inspect
+
+    try:
+        sig = inspect.signature(spec.quantize_dequantize)
+    except (TypeError, ValueError):
+        return False
+    return "col_weights" in sig.parameters
+
+
+def weighted_quantize_dequantize(
+    spec: FormatSpec,
+    w: _registry.torch.Tensor,
+    col_weights: _registry.torch.Tensor | None,
+) -> _registry.torch.Tensor:
+    """Render a cloned weight with the format's per-column imatrix, when supported."""
+    if spec.family == "gguf":
+        from .gguf_formats import gguf_quantize_dequantize
+        cw = None if col_weights is None else col_weights.to(w.device)
+        return gguf_quantize_dequantize(w.clone(), spec.name, col_weights=cw)
+    if col_weights is not None and _qdq_accepts_col_weights(spec):
+        return spec.quantize_dequantize(w.clone(), col_weights=col_weights.to(w.device))
+    return spec.quantize_dequantize(w.clone())
+
+
 def act_bits_quantize_input(act_bits: "int | None") -> bool:
     """The predicate of ``FormatSpec.act_quant_changes_input``, for callers
     that hold an ``act_bits`` value without a ``FormatSpec`` around it.

@@ -100,6 +100,7 @@ from prismaquant.allocator_candidates import (
     check_format_applicability,
 )
 from .serving_profiles import resolve_target_profile
+from .packed_expert_split import _packed_expert_projection_names, _split_packed_expert_tensor
 from prismaquant.probe_inventory import (
     is_packed_experts_module as _is_packed_experts_module,
     packed_expert_param_name_set as _packed_expert_param_name_set,
@@ -1845,23 +1846,6 @@ def _build_target_list(vllm_names: list[str]) -> list[str]:
 # Module / parameter discovery — the probe's own helpers
 # (``sensitivity_probe``), so the export sees the same units as the probe.
 # ---------------------------------------------------------------------------
-def _packed_expert_projection_names(profile, param_name: str) -> tuple[str, ...]:
-    if profile is None:
-        try:
-            from .model_profiles import DefaultProfile
-            profile = DefaultProfile()
-        except Exception:
-            profile = None
-    if profile is not None:
-        try:
-            projections = tuple(profile.packed_expert_projection_names(param_name))
-            if projections:
-                return projections
-        except Exception:
-            pass
-    return (str(param_name),)
-
-
 def _vllm_moe_scheme_projection_names(profile, param_name: str) -> tuple[str, ...]:
     """vLLM FusedMoE scheme-probe / ignore projection names for a packed
     expert param — the canonical ``gate_proj``/``up_proj``/``down_proj``
@@ -1897,28 +1881,6 @@ def _all_packed_expert_projection_names(profile) -> tuple[str, ...]:
             projections.append(projection)
             seen.add(projection)
     return tuple(projections)
-
-
-def _split_packed_expert_tensor(
-    packed_param: torch.Tensor,
-    param_name: str,
-    profile,
-) -> list[tuple[str, torch.Tensor]]:
-    projections = _packed_expert_projection_names(profile, param_name)
-    if projections == (param_name,):
-        return [(param_name, packed_param)]
-    rows = int(packed_param.shape[1])
-    n_parts = len(projections)
-    if rows % n_parts != 0:
-        raise ValueError(
-            f"packed expert tensor {param_name!r} with rows={rows} cannot "
-            f"split evenly into configured projections {projections!r}"
-        )
-    chunk = rows // n_parts
-    return [
-        (proj_name, packed_param[:, i * chunk:(i + 1) * chunk, :])
-        for i, proj_name in enumerate(projections)
-    ]
 
 
 # ---------------------------------------------------------------------------
@@ -4761,7 +4723,7 @@ def _write_shipcard(
     becomes a refusal (`python -m prismaquant.shipcard_cli verify`) instead of an omission.
     """
 
-    from . import read_traffic as _read_traffic
+    from .checkpoint_read_traffic import read_traffic_claim
     from . import shipcard as _shipcard
 
     def _hash(payload) -> str | None:
@@ -4786,7 +4748,7 @@ def _write_shipcard(
         # streamed topk/E of the time, so bpp and per-token read bytes rank
         # artifacts differently on a sparse MoE. Stamped beside the bpp,
         # measured from the shards this export just wrote.
-        "read_gb_per_token": _read_traffic.read_traffic_claim(out_dir),
+        "read_gb_per_token": read_traffic_claim(out_dir),
         "format_histogram": {f"{k[0]}/{k[1]}": v for k, v in hist.items()},
         "render_levers": _render_lever_provenance(),
     }
@@ -5281,7 +5243,7 @@ def _main_impl(argv: Sequence[str] | None = None):
               "Linears. Raw activation cache will not drive body export.",
               flush=True)
     elif args.activation_cache_dir:
-        from .measure_quant_cost import ActivationIndex
+        from .activation_index import ActivationIndex
         cache_dir = Path(args.activation_cache_dir)
         if not cache_dir.exists():
             print(f"[export-stream] WARN activation cache dir {cache_dir} "

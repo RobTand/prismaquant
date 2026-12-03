@@ -3896,7 +3896,7 @@ def render_production_weight(
         # R3: the weighted families' one render definition, shared with the
         # inline cost render and the emulation path; the registry QDQ when
         # ``col_weights`` is inert.
-        from prismaquant.emu_forward_kl import weighted_quantize_dequantize
+        from prismaquant.format_registry import weighted_quantize_dequantize
 
         baseline = weighted_quantize_dequantize(
             spec,
