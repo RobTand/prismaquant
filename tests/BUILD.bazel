@@ -34973,6 +34973,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/allocator_core_rs",
+        "@pq_pip//numpy",
         "@pq_pip//pytest",
     ],
 )
