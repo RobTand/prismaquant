@@ -175,8 +175,10 @@ Do not create a bookkeeping issue just to deliver a slice.
     unfixed. Only the mixed commit is forbidden.
 
     **File instead when the fix is not yours to make:**
-    - it needs a decision only Rob prices -- a default moves, an artifact's bytes
-      move, a format menu or serving lane changes, a ship gate is involved;
+    - it needs a decision only Rob prices -- a default moves (outside a lead's
+      Principle 15 standing discretion for receipt-verified, strictly-better
+      knobs), an artifact's bytes move, a format menu or serving lane changes,
+      a ship gate is involved;
     - it needs a measurement you are not set up to take -- a served A/B, a
       second model, the other box;
     - it lives in another agent's live branch (read theirs, never edit theirs);
@@ -362,7 +364,9 @@ Before finishing:
    and `--cached-units` refuses vLLM's sliced `short_conv.in_proj`). Per-block
    `candidate_formats` menus for hybrid dense+MoE schedules and `fixed_owners`
    propagation from `fixed_wire_manifest` into `PhysicalSchedule` / `bind_fixed`
-   landed in `#5594` and were validated end-to-end on `LFM2.5-8B-A1B` in `#5592`.
+   landed in `#5594`; `#5592` validated per-block menus and `ModelTopology`
+   `fixed_resident` accounting end-to-end on `LFM2.5-8B-A1B` (`fixed_wire = 0`,
+   without exercising `fixed_wire_manifest` -> `fixed_owners` propagation).
 5. **Pinned `runtime_contract.json` vs live MoE telemetry.**
    Verify cell agreement via `tessera.serving.census.cell_launch_agreement` and
    state the active matching mode: when `kernel_build` is supplied, the runtime
@@ -384,9 +388,10 @@ Before finishing:
    M512 cap) and live serving execution mode (e.g., eager stock vLLM).
 7. **Stream-primed isolated CUDA timing in eager commingling probes (`#5592`).**
    In eager-mode commingling probes, starting an isolated CUDA event pair on a
-   drained (synchronized) stream folds `+120–380 µs` of Python host-launch
-   latency into `pos == 0` draws and explodes A/A equivalence bands (`96%`
-   spike rate before priming). Prime the CUDA stream with a calibrated spin
-   before recording `start` (`ISOLATED_PRIME_CYCLES`), stamp the cycle count
-   into every census and trial, and enforce uniformity across all assembled
-   arms (`f63Lo5uugWK`: `238 -> 0` `> +100 µs` spikes).
+   drained (synchronized) stream folds host-launch latency into `pos == 0`
+   draws and explodes A/A equivalence bands (`3,061/3,200 = 95.66%` spike rate
+   across the 16 unprimed fit arms before priming). Prime the CUDA stream with
+   a calibrated spin before recording `start` (`isolated_stream_prime_cycles`
+   in `protocol.json`), stamp the cycle count into every census and trial, and
+   enforce uniformity across all assembled arms (`f63Lo5uugWK` vs `f62YbVKvV1h`:
+   `238 -> 0` `> +100 µs` spikes; `M512` band `338.75 -> 37.38 µs`, `9.06×`).
