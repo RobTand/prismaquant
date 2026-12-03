@@ -9409,6 +9409,7 @@ declared input is then read through a lifetime-pinned lease window
   and `_check_declared_mxfp4_scale_fmt`. DeepSeek-V4's `fp8_scale_pairs` reads
   the supplied index. For live head tensors, `streaming_source_plan` uses
   the supplied model or builds a meta skeleton.
+  Nor does a Qwen3.5-MoE source reach its profile's own index read (`source_tensor_name`).
 
 The bytes must hash to the map entry's digest and to the caller's own pinned
 digest. A read the stage does not hold refuses. It is never read from the pool.
