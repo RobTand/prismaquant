@@ -9966,6 +9966,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "rust/crates/pq-tessera-allocator-rs/differential",
+    srcs = [
+        "rust/crates/pq-tessera-allocator-rs/differential.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/tessera_allocator",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/compressed_route_sweep_gate",
     srcs = [
         "prismaquant/compressed_route_sweep_gate.py",
@@ -14928,6 +14940,18 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/artifact_completeness",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "rust/crates/pq-tessera-allocator-rs/bench",
+    srcs = [
+        "rust/crates/pq-tessera-allocator-rs/bench.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/tessera_allocator",
     ],
 )
 
