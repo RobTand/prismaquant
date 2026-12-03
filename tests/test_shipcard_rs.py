@@ -237,6 +237,21 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
             break
 
 
+def test_a_file_that_fails_to_adopt_leaves_the_descriptor_to_its_stack(monkeypatch):
+    from prismaquant import io_buffers
+    made, closed, memfd, close = [], [], io_buffers._memfd_call(), os.close
+    monkeypatch.setattr(io_buffers, "_memfd_call", lambda: lambda *a: made.append(fd := memfd(*a)) or fd)
+    monkeypatch.setattr(os, "close", lambda fd: closed.append(fd) or close(fd))
+    monkeypatch.setattr(io_buffers, "io", SimpleNamespace(FileIO=lambda fd, mode: (_ for _ in ()).throw(MemoryError)))
+    with pytest.raises(MemoryError):
+        io_buffers.SealedBuffer(8)
+    monkeypatch.undo()
+    assert len(made) == 1 and closed == made, (made, closed)
+    with pytest.raises(OSError) as exc:
+        os.fstat(made[0])
+    assert exc.value.errno == errno.EBADF
+
+
 def test_an_interrupt_after_publication_keeps_the_cached_engine_open(tmp_path, monkeypatch):
     _engine(tmp_path, monkeypatch, {"status": "declined", "reason": "x"})
 
