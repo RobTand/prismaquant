@@ -100,6 +100,7 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
         "$python" tools/bazel/build_files.py
         git status --short | tee "$OUT/regen-status.txt"; git diff > "$OUT/regen.patch" ;;
     static)
+        export PATH=$(dirname "$python"):$PATH
         GATE_BASE=$base GATE_HEAD=$head tools/ci/static_checks.sh 2>&1 | tee "$OUT/static_checks.log"
         "$python" tools/bazel/build_files.py --check 2>&1 | tee "$OUT/build_files_check.log"
         git -C "$repo" merge-tree --write-tree "$base" "$head" | tee "$OUT/merge-tree.txt" ;;
