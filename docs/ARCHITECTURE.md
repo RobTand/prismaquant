@@ -11694,10 +11694,10 @@ legacy fields, the kwarg set and `reference_binding` must still be uniform
 (a difference is refused as before), and the capture seal may differ only
 when `reference_binding` is present and, for every row under a seal other
 than the table's own, both reference files, opened through
-`joint_catalog_extension._overlay_hessian_commitments`, commit that unit
+`joint_catalog_schema._overlay_hessian_commitments`, commit that unit
 with the same per-unit H digest. A unit either file does not commit, or
 whose digests differ, is refused as `qname[format]`. The files are found
-by `joint_catalog_extension.hessian_references(payload)` through the
+by `joint_catalog_schema.hessian_references(payload)` through the
 table's own hash-bound chain (`provenance.catalog_extension` → extended
 plan → `candidate_overlay` → overlay `cost` → `provenance.hessian`, or
 `provenance.candidate_overlay` directly), resolved only when a second seal

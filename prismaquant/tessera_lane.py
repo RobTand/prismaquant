@@ -368,7 +368,7 @@ def allocation_hessian_identity(costs, cost_data) -> dict:
     (RobTand/prismaquant#1270); the files are found through the table's own
     hash-bound inputs, and only when a second seal appears.
     """
-    from .joint_catalog_extension import hessian_references
+    from .joint_catalog_schema import hessian_references
     from .tessera_menu import assert_uniform_hessian_identity
 
     tessera_hessian_identity = assert_uniform_hessian_identity(

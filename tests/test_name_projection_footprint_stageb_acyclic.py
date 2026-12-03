@@ -1,5 +1,6 @@
 """Keep name projection, source storage and the Stage B catalog below their callers."""
 import json
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,18 @@ def test_shared_modules_are_singletons_and_do_not_import_the_pricing_cycle():
     for module in (joint_catalog_schema, source_dtype_payload):
         assert module.__name__.replace(".", "/") + ".py" not in members
         assert _imports(module).isdisjoint(pricing)
+
+
+def test_catalog_and_stage_b_plans_have_singleton_components():
+    from prismaquant import joint_statistics_plan
+
+    root = Path(__file__).resolve().parents[1]
+    members = json.loads((root / "tools/ci/cycle_members.json").read_text())["members"]
+    for module in (joint_catalog_extension, joint_stageb_resources, joint_statistics_plan):
+        path = module.__name__.replace(".", "/") + ".py"
+        assert path not in members, f"{path} belongs to {members[path]['target']}"
+    sizes = Counter(entry["target"] for entry in members.values())
+    assert max(sizes.values(), default=1) <= 47
 
 
 def test_block_and_source_payload_keep_their_public_imports():

@@ -509,18 +509,17 @@ def _packaged_contract() -> dict:
 def _served_route_refusal(spec, rung: int, structure: str, recipe) -> "str | None":
     """Why the pinned contract attests no served wire here, or ``None``.
 
-    Two contract facts, both read, neither restated: the family row's
-    ``attested_wire`` template (``joint_catalog_extension.added_format_recipe``,
-    the one reader of it) and the ``structure`` cells' ``rungs_q256``. A rung
-    the family row publishes no template for is not refused here: the export
-    route gate owns the reader range.
+    ``joint_catalog_schema.added_format_recipe`` reads the family's
+    ``attested_wire`` template. For a mismatch, report the cells for this
+    structure and rung from the same contract. The export route gate checks
+    the reader range when the family has no template for the rung.
     """
-    from .joint_catalog_extension import added_format_recipe
+    from .joint_catalog_schema import added_format_recipe
 
     contract = _packaged_contract()
     fmt = f"{spec.name}_R{int(rung)}"
     try:
-        attested = dict(added_format_recipe(fmt, contract=contract))
+        attested = dict(added_format_recipe(_packaged_contract, fmt, contract=contract))
     except ValueError:
         return None
     attested.pop("grid")
