@@ -29,8 +29,9 @@ def test_shared_modules_are_singletons_and_do_not_import_the_pricing_cycle():
 
     root = Path(__file__).resolve().parents[1]
     members = json.loads((root / "tools/ci/cycle_members.json").read_text())["members"]
+    target = members.get("prismaquant/activation_fair_pricing.py", {}).get("target")
     pricing = {p[:-3].replace("/", ".").removesuffix(".__init__") for p, entry in members.items()
-               if entry["target"] == "//:prismaquant/activation_fair_pricing_cycle"}
+               if entry["target"] == target}
     assert joint_catalog_schema.__name__ in _imports(joint_stageb_resources)
     for module in (joint_catalog_schema, source_dtype_payload):
         assert module.__name__.replace(".", "/") + ".py" not in members
@@ -57,17 +58,30 @@ def test_catalog_exports_and_reader_contracts():
 
     extension = joint_catalog_extension
     for name in ("CATALOG_SCHEMA_V1", "CATALOG_SCHEMA_V2", "CATALOG_SCHEMAS", "catalog_sources",
-                 "catalog_view", "extended_roster", "hessian_references", "_json", "_require", "_same"):
+                 "catalog_view", "extended_roster", "hessian_references", "_require"):
         assert getattr(extension, name) is getattr(schema, name)
+    assert extension._json is schema.read_catalog_json
+    assert extension._same is schema.require_catalog_match
+    assert extension.added_format_recipe.func is schema.added_format_recipe
+    assert extension._hessian_reference_commitments.func is schema._hessian_reference_commitments
+    assert extension._overlay_hessian_commitments.func is schema._overlay_hessian_commitments
     catalog = dict(schema=schema.CATALOG_SCHEMA_V1, format="X", cells=[{"format": "X"}], cost={"path": "cost"})
     assert extension.catalog_view(catalog) == dict(formats=("X",), cell_sources=[0], carried_from=[],
                                                  sources=[{"cost": {"path": "cost"}, "anchor_journal": None,
                                                            "reseal_proof": None}])
     assert extension.extended_roster(["A", "BF16"], ["C", "B"]) == ("A", "B", "C", "BF16")
+    digest = "a" * 64
+    hessian = {"capture_sha256": digest, "capture_path": "panel.json"}
+    assert extension.hessian_references({"provenance": {"hessian": hessian}}) == {
+        "primary": digest, "captures": {digest: hessian}}
     contract = {"formats": [dict(family="X", kind="tessera_wire", grid="G", reader_rate_step_q256=1,
                                  reader_rate_range_q256=[4, 8], attested_wire=[{"span": 1, "q256": 4}])]}
     expected = {"grid": "G", "span": 1, "q256": 7}
     assert extension.added_format_recipe("X_R7", contract=contract) == expected
-    assert schema.added_format_recipe("X_R7", read_contract=lambda: contract) == expected
+    assert schema.added_format_recipe(lambda: contract, "X_R7") == expected
+    with pytest.raises(ValueError, match="not spelled FAMILY_R<q256>"):
+        schema.added_format_recipe(pytest.fail, "invalid")
     with pytest.raises(ValueError, match="overlay measured H capture_sha256 differs"):
         extension._overlay_hessian_commitments({}, {})
+    with pytest.raises(ValueError, match="overlay measured H capture_sha256 differs"):
+        schema._overlay_hessian_commitments(pytest.fail, {}, {})
