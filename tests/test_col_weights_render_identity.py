@@ -1,18 +1,11 @@
-"""Re-vet R3: `col_weights` on the production render path.
+"""Check byte identity for production renders with ``col_weights`` (R3).
 
-Two contracts, both load-bearing:
+Every unweighted format must render identical bytes with or without column weights.
+For GGUF k-quants, the cache, exporter, and inline cost render must produce the
+same bytes using ``weighted_quantize_dequantize`` in ``format_registry.py:80``.
 
-1. **Strictly additive.** Passing `col_weights` must leave every non-weighted
-   family's rendered bytes BIT-IDENTICAL. That is the whole risk of touching a
-   shared render path, so it is pinned here rather than argued in a docstring.
-2. **One render.** For the weighted families (GGUF k-quants) the cache
-   render must equal the exporter's / inline cost render's weighted render
-   exactly — `emu_forward_kl.weighted_quantize_dequantize` is the single
-   definition all three consume.
-
-The codebook rungs that were the other weighted family, and the cases that
-pinned their serialization context, were archived with the retired codebook
-lane on 2026-09-25 (#1304).
+The retired codebook lane archive contains the tests for its serialization
+context (2026-09-25, #1304).
 """
 import pytest
 import torch

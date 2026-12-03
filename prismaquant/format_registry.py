@@ -16,8 +16,12 @@ from typing import Callable, Iterable
 from prismaquant.nvfp4_activation_contract import (
     NVFP4_SERVED_ACTIVATION_CONTRACT,
     StaticActivationContract,
-    _E2M1_POSITIVE,
 )
+from .format_grids import (
+    _codebook_on_device, _e2m1_codebook,
+    _mx_rounded_amax_power2, cpu_e2m1_codebook,
+)
+from .registry_nvfp4 import _nvfp4_export_aligned_rtn, registry_rtn_levers
 from prismaquant.schemas import (  # noqa: F401 -- re-exported for old import paths
     RETIRED_CODEBOOK_ARCHIVE,
     RetiredFormatError,
@@ -61,6 +65,31 @@ def __getattr__(name):
 
 def __dir__():
     return sorted(globals().keys() | _LAZY_NAMES)
+
+
+def _qdq_accepts_col_weights(spec: FormatSpec) -> bool:
+    import inspect
+
+    try:
+        sig = inspect.signature(spec.quantize_dequantize)
+    except (TypeError, ValueError):
+        return False
+    return "col_weights" in sig.parameters
+
+
+def weighted_quantize_dequantize(
+    spec: FormatSpec,
+    w: _registry.torch.Tensor,
+    col_weights: _registry.torch.Tensor | None,
+) -> _registry.torch.Tensor:
+    """Render a cloned weight with the format's per-column imatrix, when supported."""
+    if spec.family == "gguf":
+        from .gguf_formats import gguf_quantize_dequantize
+        cw = None if col_weights is None else col_weights.to(w.device)
+        return gguf_quantize_dequantize(w.clone(), spec.name, col_weights=cw)
+    if col_weights is not None and _qdq_accepts_col_weights(spec):
+        return spec.quantize_dequantize(w.clone(), col_weights=col_weights.to(w.device))
+    return spec.quantize_dequantize(w.clone())
 
 
 def act_bits_quantize_input(act_bits: "int | None") -> bool:
@@ -422,17 +451,6 @@ def _rtn_uniform_int(w: _registry.torch.Tensor, bits: int, group_size: int,
     return w_rec.reshape(orig_shape).to(w.dtype)
 
 
-def _mx_rounded_amax_power2(amax: _registry.torch.Tensor) -> _registry.torch.Tensor:
-    """Round the block maximum with the FP4 mantissa mask."""
-    torch = _registry.torch
-    x = amax.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny)
-    raw = x.view(torch.int32).to(torch.int64)
-    val_to_add = 1 << (23 - 1 - 1)
-    sign_exponent_mask = ((1 << (8 + 1)) - 1) << 23
-    rounded = torch.bitwise_and(raw + val_to_add, sign_exponent_mask)
-    return rounded.to(torch.int32).view(torch.float32)
-
-
 def _snap_scale_e8m0(
     scale: _registry.torch.Tensor,
     *,
@@ -469,13 +487,6 @@ def _fp_values(exponents, mantissas, bias, maximum=math.inf):
     return sorted(values)
 
 
-def _e2m1_codebook(*, device=None) -> _registry.torch.Tensor:
-    torch = _registry.torch
-    values = set(_E2M1_POSITIVE)
-    return torch.tensor(sorted(values | {-value for value in values}),
-                        dtype=torch.float32, device=device)
-
-
 def _build_codebooks():
     torch = _registry.torch
     values = {
@@ -484,46 +495,10 @@ def _build_codebooks():
         "fp8_e4m3": _fp_values(16, 8, 7, 448.0),
         "fp8_e5m2": _fp_values(31, 4, 15),
     }
-    codebooks = {"fp4_e2m1": _e2m1_codebook(device="cpu")}
+    codebooks = {"fp4_e2m1": cpu_e2m1_codebook()}
     codebooks.update((name, torch.tensor(grid, dtype=torch.float32, device="cpu"))
                      for name, grid in values.items())
     return codebooks
-
-
-_CODEBOOK_DEVICE_CACHE: dict[tuple[int, str, _registry.torch.dtype], _registry.torch.Tensor] = {}
-
-
-def _codebook_on_device(
-    codebook: _registry.torch.Tensor,
-    *,
-    device: _registry.torch.device,
-    dtype: _registry.torch.dtype,
-) -> _registry.torch.Tensor:
-    torch = _registry.torch
-    if codebook.device == device and codebook.dtype == dtype:
-        return codebook.contiguous()
-    key = (id(codebook), str(device), dtype)
-    cached = _CODEBOOK_DEVICE_CACHE.get(key)
-    if cached is not None and cached.device == device and cached.dtype == dtype:
-        return cached
-    source = codebook
-    if (
-        torch.device(device).type == "cuda"
-        and codebook.device.type == "cpu"
-        and torch.cuda.is_available()
-        and not codebook.is_pinned()
-    ):
-        try:
-            source = codebook.pin_memory()
-        except RuntimeError:
-            source = codebook
-    cached = source.to(
-        device=device,
-        dtype=dtype,
-        non_blocking=bool(source.device.type == "cpu" and source.is_pinned()),
-    ).contiguous()
-    _CODEBOOK_DEVICE_CACHE[key] = cached
-    return cached
 
 
 def _make_rtn(codebook_name: str, group_size: int, mx_scale: bool = False):
@@ -706,38 +681,6 @@ def _plain_fp8_autoround(elt="fp8_e4m3", act_bits=8):
     )
 
 
-def registry_rtn_levers():
-    """The native recipe the registry's NVFP4 RTN adapters render under.
-
-    Registry quantize/dequantize is the format-menu screen, not a recorded
-    production render: it honours the process numerical controls (for example
-    ``PRISMAQUANT_NVFP4_SCALE_RULE``), resolved once per adapter call.  Every
-    registry adapter that renders through the native codec uses this one
-    resolution so their bytes cannot diverge.
-    """
-    from .native_render_levers import NativeRenderLevers
-
-    return NativeRenderLevers.resolve()
-
-
-def _nvfp4_export_aligned_rtn(x: _registry.torch.Tensor) -> _registry.torch.Tensor:
-    """Use the export codec for NVFP4 weights. Pad the last dimension to 16."""
-    from . import native_render_codec as _native_render_codec
-
-    torch = _registry.torch
-    orig_shape = x.shape
-    in_features = int(orig_shape[-1])
-    flat = x.reshape(-1, in_features).to(torch.float32)
-    pad = (-in_features) % 16
-    if pad:
-        flat = torch.nn.functional.pad(flat, (0, pad))
-    out = _native_render_codec.rtn_dequant_nvfp4(
-        flat, group_size=16, levers=registry_rtn_levers())
-    if pad:
-        out = out[:, :in_features]
-    return out.reshape(orig_shape).to(x.dtype)
-
-
 # NVFP4 / NVFP4A16  (NVIDIA, group_size=16, FP8 scales)
 register_format(FormatSpec(
     name="NVFP4",
@@ -746,12 +689,8 @@ register_format(FormatSpec(
     act_group_size=16, family="nv", min_capability_sm=100,
     autoround_config=lambda: _nv_autoround(4, 16, 4),
     quantize_dequantize=_nvfp4_export_aligned_rtn,
-    # activations: per-group dynamic RTN, NOT the export codec — see
-    # _nvfp4_export_aligned_rtn docstring (batch-dependence).  This is the
-    # screen baseline; what the kernel actually executes -- static G plus
-    # UE4M3 block scales -- is the contract below, which a consumer holding
-    # the calibrated maximum prices through (opt-in for this row, see
-    # StaticActivationContract.measured_as_served).
+    # Screen with dynamic RTN. Price the served static scale through the
+    # activation contract when the caller has a calibrated maximum.
     activation_quantize_dequantize=_make_rtn("fp4_e2m1", 16),
     static_activation_contract=NVFP4_SERVED_ACTIVATION_CONTRACT,
 ))
