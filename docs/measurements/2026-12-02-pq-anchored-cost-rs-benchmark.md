@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-02
 - **Base:** `origin/main` `b63c2554fd5cb67259b37e829bdfacceb51610f3`
-- **Measured head:** `ce5b1f3c68f1e0e2af583782c3ec15d94ea0c2d2` (later commits add only this report and generated checks)
+- **Measured head:** `ce5b1f3c68f1e0e2af583782c3ec15d94ea0c2d2` (later commits change only this report, generated BUILD entries, the test location, and the leaf's digest helper; the library bytes are identical, SHA-256 `a66ab41f...`)
 - **Host:** Flux job on `dl380g10`, 2 cores, x86_64, CPython 3.12.12, rustc 1.99.1, release build
 
 ## What moved
@@ -47,19 +47,24 @@ The inputs mix random panels, rank-deficient designs, single-rung units, duplica
 feature scales from 1e-150 to 1e308, and values at 5e-324, 1e-300, 1e300, 1.8e308, 0, -0, -1, inf, nan.
 Job `f63DdADhya7`. Default test size is 4 000 cases per kernel.
 
-Whole-API pass, final head, job `f63DUCqsaXZ`: `tests/test_anchored_cost_rs.py`, `test_anchored_cost.py`,
+Whole-API pass, final head `c006e6a94630faab21fb6e49e0626044d9cc6101`, job `f63PFSzugb1`:
+`tests/test_anchored_cost_rs.py`, `test_anchored_cost.py` (which holds the two engine-parameterized end-to-end tests),
 `test_anchored_aura_admission.py` and `test_stock_anchored_cost.py` run once per engine.
 `engine=python`: 58 passed. `engine=rust`: 58 passed, 0 skipped. The Rust pass proves the engine ran:
 the tests assert the bridge call counters rise, and the benchmark records them (`fit: 302, dex: 151`
-for 150 calls).
+for 150 calls). The doc tests (`test_architecture_doc.py`, `test_docs_staleness.py`): 20 passed.
 
 RED to GREEN: at test-only commit `32c8b5e4f49f58c682ce906d9acd702d5242c684` the new test file fails
 (`ImportError: cannot import name 'anchored_cost_rs'`, job `f638qeE9Pn7`); at the head it passes.
 
-Rust gate on the head (job `f63DPNr5DcK`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+Rust gate on `ce5b1f3` (job `f63DPNr5DcK`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
 (denies `unwrap`, `expect`, `panic`, indexing), `cargo test --release`, `cargo build --release`: all pass. The FFI wraps
 each entry in `catch_unwind` and refuses null pointers.
 Library SHA-256 `a66ab41f98b12e9f676f788e6a3a61294c3bfb5232d36a17557d622e1eef08cb`.
+
+Static gate (`tools/ci/static_checks.sh`, job `f63KpPRWjRZ`, base `b63c2554f`): test growth within 250
+(161 net test lines), graph impact `SCC max 85 -> 85` (no new cycle; the leaf imports only `digests`),
+`build_files.py --check` rc 0. `git merge-tree --write-tree origin/main HEAD` is clean.
 
 ## Benchmark
 
