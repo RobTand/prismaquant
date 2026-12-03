@@ -1984,6 +1984,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/runtime_provenance",
         "@pq_pip//pytest",
     ],
 )
@@ -2648,7 +2649,10 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/digests",
+        "//:prismaquant/full_engine_resource_report",
+        "//:prismaquant/runtime_provenance",
         "//:prismaquant/serve_constraints",
+        "//:prismaquant/transient_charge_boundary",
         ":test_full_engine_resource_report_lib",
         ":test_runtime_fixed_resource_admission_lib",
         "@pq_pip//pytest",
@@ -3582,6 +3586,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/full_engine_resource_report",
         "//:prismaquant/resource_report_rs",
         ":full_engine_report_fixtures",
         "@pq_pip//pytest",
@@ -6623,6 +6628,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/digests",
+        "//:prismaquant/runtime_provenance",
         "//:prismaquant/tessera_reader",
         "@pq_pip//pytest",
         "@pq_pip//tessera_quant",
@@ -6865,6 +6871,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/serve_constraints",
+        "//:prismaquant/serve_dispatch_table",
         "@pq_pip//pytest",
     ],
 )
@@ -7739,6 +7746,7 @@ pq_py_library(
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/pact_exact_v2",
         "//:prismaquant/rank_placement",
+        "//:prismaquant/runtime_provenance",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
@@ -7932,6 +7940,8 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/full_engine_resource_report",
+        "//:prismaquant/runtime_provenance",
         ":test_full_engine_resource_report_lib",
         "@pq_pip//pytest",
     ],
@@ -8463,11 +8473,6 @@ pq_py_test(
     path = "tests/test_resource_report_rs_bridge.py",
     library = ":test_resource_report_rs_bridge_lib",
     deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -10130,7 +10135,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/full_engine_resource_report",
         "//:prismaquant/resource_report_rs",
         ":full_engine_report_fixtures",
         "@pq_pip//pytest",
@@ -10680,6 +10685,7 @@ pq_py_library(
         "//:prismaquant/native_panel_kind",
         "//:prismaquant/native_receipt_table",
         "//:prismaquant/native_row_admission",
+        "//:prismaquant/runtime_provenance",
         "//:prismaquant/tessera_joint_aura",
         ":test_allocator_measured_runtime_cli_lib",
         ":test_native_moe_panel_lib",
@@ -11145,7 +11151,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/full_engine_resource_report",
     ],
 )
 
@@ -12093,6 +12099,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/native_receipt_table",
+        "//:prismaquant/native_runtime_cohort",
         "@pq_pip//pytest",
     ],
 )
@@ -14455,10 +14462,12 @@ pq_py_library(
         "//:prismaquant/contract_checks",
         "//:prismaquant/joint_cost_read_schedule",
         "//:prismaquant/joint_head_walk_quanta",
+        "//:prismaquant/native_runtime_cohort",
         "//:prismaquant/quality_prefill_contract",
         "//:prismaquant/quality_prefill_coverage",
         "//:prismaquant/quality_prefill_knee",
         "//:prismaquant/quality_prefill_screen",
+        "//:prismaquant/runtime_provenance",
         "//:prismaquant/schemas",
         "//:prismaquant/tessera_campaign_table",
         "//:prismaquant/tessera_joint_aura",
@@ -18174,6 +18183,7 @@ pq_py_library(
         "//:prismaquant/digests",
         "//:prismaquant/layer_config",
         "//:prismaquant/native_row_admission",
+        "//:prismaquant/transient_charge_boundary",
         "@pq_pip//torch",
     ],
 )
@@ -18349,6 +18359,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/full_engine_resource_report",
         "@pq_pip//pytest",
     ],
 )
@@ -19367,6 +19378,7 @@ pq_py_library(
         "//:prismaquant/native_row_admission",
         "//:prismaquant/pact_selection",
         "//:prismaquant/prefill_frontier",
+        "//:prismaquant/transient_charge_boundary",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -21116,6 +21128,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/serve_dispatch_table.py",
         "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
@@ -24860,8 +24873,9 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/digests",
+        "//:prismaquant/runtime_price_primitives",
+        "//:prismaquant/runtime_provenance",
         "//:prismaquant/tessera_reader",
         "@pq_pip//pytest",
     ],
@@ -25367,6 +25381,7 @@ pq_py_library(
         "//:prismaquant/native_row_admission",
         "//:prismaquant/prefill_frontier",
         "//:prismaquant/serve_constraints",
+        "//:prismaquant/transient_charge_boundary",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -27995,6 +28010,7 @@ pq_py_test(
         "//:prismaquant/model_walk",
         "//:prismaquant/native_operator_panel",
         "//:prismaquant/production_recache",
+        "//:prismaquant/runtime_provenance",
         "//:prismaquant/tessera_allocator",
         "//:prismaquant/tessera_sampled_stack_proposal",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -29580,6 +29596,33 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_runtime_pricing_acyclic_lib",
+    srcs = [
+        "test_runtime_pricing_acyclic.py",
+    ],
+    data = [
+        "//:prismaquant/full_engine_resource_report.py",
+        "//:prismaquant/native_runtime_cohort.py",
+        "//:prismaquant/runtime_price_primitives.py",
+        "//:prismaquant/runtime_provenance.py",
+        "//:prismaquant/serve_dispatch_table.py",
+        "//:prismaquant/transient_charge_boundary.py",
+        "//:tools/ci/cycle_members.json",
+        "test_runtime_pricing_acyclic.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/full_engine_resource_report",
+        "//:prismaquant/native_runtime_cohort",
+        "//:prismaquant/runtime_price_primitives",
+        "//:prismaquant/runtime_provenance",
+        "//:prismaquant/serve_dispatch_table",
+        "//:prismaquant/transient_charge_boundary",
+    ],
+)
+
+pq_py_library(
     name = "test_allocator_solver_bins_lib",
     srcs = [
         "test_allocator_solver_bins.py",
@@ -30440,6 +30483,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/serve_dispatch_table.py",
         "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
@@ -30933,6 +30977,7 @@ pq_py_library(
         "//:prismaquant/layer_config",
         "//:prismaquant/native_row_admission",
         "//:prismaquant/serve_constraints",
+        "//:prismaquant/transient_charge_boundary",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -31341,6 +31386,21 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pq_profile_child",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_runtime_pricing_acyclic",
+    path = "tests/test_runtime_pricing_acyclic.py",
+    library = ":test_runtime_pricing_acyclic_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -33419,6 +33479,12 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/kernels/__init__",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/structure/__init__",
+        "//:prismaquant/vendored/__init__",
+        "//:prismaquant/vendored/transformers_deepseek_v4/__init___cycle",
+        "//:prismaquant/vendored/transformers_qwen3/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
@@ -34341,8 +34407,8 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/serve_constraints",
+        "//:prismaquant/transient_charge_boundary",
         "@pq_pip//pytest",
     ],
 )
@@ -35681,6 +35747,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/serve_dispatch_table.py",
         "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
@@ -37151,6 +37218,7 @@ pq_py_library(
         "//:prismaquant/allocator",
         "//:prismaquant/export_gguf",
         "//:prismaquant/gguf_formats",
+        "//:prismaquant/serve_dispatch_table",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -38439,6 +38507,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/allocator",
+        "//:prismaquant/serve_dispatch_table",
         "@pq_pip//pytest",
     ],
 )
@@ -38457,6 +38526,7 @@ pq_py_library(
         "//:prismaquant/per_row_pricing",
         "//:prismaquant/schemas",
         "//:prismaquant/select_validated_frontier",
+        "//:prismaquant/serve_dispatch_table",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -39476,6 +39546,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/transient_charge_boundary",
         "@pq_pip//pytest",
     ],
 )
@@ -41613,6 +41684,8 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/full_engine_resource_report",
+        "//:prismaquant/runtime_provenance",
         ":full_engine_report_fixtures",
         "@pq_pip//pytest",
     ],
@@ -43260,6 +43333,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/serve_dispatch_table.py",
         "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
@@ -45547,9 +45621,9 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/allocator",
         "//:prismaquant/digests",
+        "//:prismaquant/serve_dispatch_table",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
@@ -45648,6 +45722,7 @@ pq_py_library(
         "//:prismaquant/cost_stage_checkpoint",
         "//:prismaquant/native_operator_panel",
         "//:prismaquant/native_row_admission",
+        "//:prismaquant/runtime_provenance",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],

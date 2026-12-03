@@ -7,7 +7,7 @@ No operator field is silently treated as a shared runtime coordinate.
 from __future__ import annotations
 import copy
 from collections.abc import Mapping
-from .measured_runtime_prices import RuntimePriceError, identity_sha256
+from .runtime_price_primitives import RuntimePriceError, identity_sha256
 from .schemas import Contract
 
 SCHEMA='prismaquant.native_runtime_cohort.v1'
