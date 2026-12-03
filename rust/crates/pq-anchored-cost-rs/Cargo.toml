@@ -1,0 +1,27 @@
+[package]
+name = "pq-anchored-cost-rs"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Anchored AURA cost shape-fit and residual kernels for prismaquant.anchored_cost"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
+[profile.release]
+opt-level = 3
+panic = "unwind"
+
+# Self-contained: this crate is its own workspace root.
+[workspace]
