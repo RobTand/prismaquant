@@ -165,7 +165,7 @@ charged. Every transient term is a **simultaneous** maximum over its interval
 
 ### 1.3 Where the two are differently bounded
 
-The `FIXED_TERM_FIELDS` docstring (`runtime_provenance.py:461-466`) says the
+The `FIXED_TERM_FIELDS` comment (now at `runtime_price_primitives.py:47-53`) says the
 two sides are "differently bounded". These are the terms:
 
 1. **The returned output.** The native row counts it inside `peak_scratch_bytes`.
