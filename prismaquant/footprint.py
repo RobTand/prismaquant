@@ -82,17 +82,9 @@ from .name_projection import (
     packed_expert_alias,
     strip_weight_leaf,
 )
+from .source_dtype_payload import _ST_DTYPE_BYTES, plain_source_dtype_tensor_payload_breakdown
 from prismaquant.source_read_plan import read_safetensors_header
 from .visual_linears import NVFP4_WEIGHT_ONLY_STATS_KEY
-
-# safetensors header dtype -> bytes per element (header carries the source
-# dtype string; we only need it to derive source-bytes-per-param when the
-# checkpoint is not uniformly one dtype).
-_ST_DTYPE_BYTES = {
-    "F64": 8, "F32": 4, "F16": 2, "BF16": 2,
-    "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U8": 1,
-    "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1, "BOOL": 1,
-}
 
 GB = 1_000_000_000.0  # decimal GB, matching index.json total_size reporting
 
@@ -134,44 +126,6 @@ def format_tensor_payload_breakdown(
         "identity_key": None,
         "sidecar_identity_key": None,
         "sidecar_payload_bytes": 0,
-    }
-
-
-def plain_source_dtype_tensor_payload_breakdown(
-    source_dtype: str,
-    shape: tuple[int, ...],
-) -> dict:
-    """Return exact bytes for a source tensor with no scale sidecars.
-
-    ``_scan_source_dtype_manifest`` preserves the safetensors dtype token for
-    ordinary FP16/FP32/integer sources.  The byte width comes from this
-    module's existing safetensors dtype authority, not from an allocator bpp
-    table.  Block-scaled FP8 and MXFP4 never use this path: their census kinds
-    resolve to registered source formats that include their scale planes.
-    """
-    dtype = str(source_dtype).strip().upper()
-    fp_alias = re.fullmatch(r"FP([0-9]+)", dtype)
-    if fp_alias is not None:
-        dtype = f"F{fp_alias.group(1)}"
-    try:
-        element_bytes = int(_ST_DTYPE_BYTES[dtype])
-    except KeyError as exc:
-        raise ValueError(
-            f"source dtype {source_dtype!r} has no safetensors storage-width "
-            "entry"
-        ) from exc
-    dims = tuple(int(dim) for dim in shape)
-    if not dims or any(dim <= 0 for dim in dims):
-        raise ValueError(
-            f"source dtype {dtype} needs a positive tensor shape, got {dims}"
-        )
-    n_params = int(math.prod(dims))
-    return {
-        "source_dtype": dtype,
-        "shape": list(dims),
-        "params": n_params,
-        "tensor_payload_bytes": n_params * element_bytes,
-        "element_storage_bytes": element_bytes,
     }
 
 
