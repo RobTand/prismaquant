@@ -26,6 +26,7 @@ def _bits(*values) -> tuple[bytes, ...]:
 
 def test_engine_selection_never_falls_back_silently(monkeypatch):
     monkeypatch.delenv(rs.LIB_ENV, raising=False)
+    monkeypatch.delenv(rs.SHA_ENV, raising=False)
     for mode in ("python", "auto"):
         monkeypatch.setenv(rs.ENGINE_ENV, mode)
         assert rs.engine() is None
