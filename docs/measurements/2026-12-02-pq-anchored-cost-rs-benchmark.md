@@ -129,9 +129,12 @@ The job queried the worker's Netdata at the start and at the end of the run
 | 120 s before | 73.4 % (55.3 to 89.5) | 58.9 / 13.7 % | 0.71 % | 0 |
 | 79 s during | 71.3 % (45.5 to 84.2) | 57.3 / 13.2 % | 0.74 % | 0 |
 
-Ambient host load, stated as measured: about 70 % busy from other jobs before and during the benchmark, with no steal and
-under 1 % iowait. The samples are host-wide one-second readings, not tied to individual runs, so they are not used to explain
-any single run's variance. The fit gain (about 2x on the large panel) exceeds the observed spread in every job.
+Ambient host load, stated as measured: aggregate host-wide CPU about 70 % busy before and during the benchmark, with no steal
+and under 1 % iowait. The samples are host-wide one-second readings, not tied to individual runs, so they are not used to explain
+any single run's variance. The fit gain is larger than the run-to-run spread in this job (`f63fb3f2yDZ`: large-panel medians
+5.259 to 6.661 ms for Rust against 11.926 to 14.692 ms for head Python). It is not larger in every job: in `f63DqpyU38B` the
+head-Python large-panel medians spread over 10.019 ms (12.953 to 22.972 ms) while the head-Python-to-Rust median gap was 4.559 ms
+(14.153 to 9.594 ms), so a single run there cannot show the gain; the 2x figure rests on the medians of repeated runs.
 
 ### Profile (principle 15)
 

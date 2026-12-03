@@ -891,7 +891,7 @@ def test_blank_unit_label_refuses_before_a_later_bad_cell(monkeypatch, engine):
         request = RenderRequest(qname, segment, rows[index].format_name, "panel")
         rows[index] = ShapeObservation(qname, segment, rows[index].format_name, value, 11.0,
                                        _receipt(request, scalar, plugin))
-    with pytest.raises(AnchoredShapeError, match="observation unit"):
+    with pytest.raises(AnchoredShapeError, match="observation unit must be a nonempty string"):
         fit_segment_shape(rows, segment=segment, candidates=_segment_candidates(units[0], "direction_alpha"))
 
 
