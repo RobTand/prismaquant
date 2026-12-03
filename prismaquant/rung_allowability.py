@@ -942,11 +942,18 @@ def _validate_native_tcq_recipes(
     for row in table.get("rungs", ()):
         quality = row.get("quality")
         scope = quality.get("scope") if isinstance(quality, Mapping) else None
+        quality_measured = (
+            isinstance(quality, Mapping) and quality.get("measurement_status") == "measured"
+        )
         if not (isinstance(scope, Mapping) and "recipe" in scope):
+            if quality_measured:
+                raise RungAllowabilityError(
+                    f"{family}: measured quality.scope.recipe is required"
+                )
             continue
         has_measured = (
             row.get("measurement_status") == "measured"
-            or quality.get("measurement_status") == "measured"
+            or quality_measured
             or any(
                 isinstance(m, Mapping) and m.get("measurement_status") == "measured"
                 for m in row.get("measurements", ())
@@ -964,11 +971,18 @@ def _validate_quality_recipes(family: str, table: Mapping, rule_wire: Mapping) -
     for row in table.get("rungs", ()):
         quality = row.get("quality")
         scope = quality.get("scope") if isinstance(quality, Mapping) else None
+        quality_measured = (
+            isinstance(quality, Mapping) and quality.get("measurement_status") == "measured"
+        )
         if not (isinstance(scope, Mapping) and "recipe" in scope):
+            if quality_measured:
+                raise RungAllowabilityError(
+                    f"{family}: measured quality.scope.recipe is required"
+                )
             continue
         has_measured = (
             row.get("measurement_status") == "measured"
-            or quality.get("measurement_status") == "measured"
+            or quality_measured
             or any(
                 isinstance(m, Mapping) and m.get("measurement_status") == "measured"
                 for m in row.get("measurements", ())

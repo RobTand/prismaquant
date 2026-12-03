@@ -517,6 +517,20 @@ def test_native_explicit_rule_takes_precedence(t4_input, formats):
     q_only_t4["rungs"].insert(0, q_row)
     with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe"):
         _load_t4(root, q_only_t4, formats[T4])
+    # Deleting recipe or scope from a measured quality-only row must also refuse; valid recipe loads.
+    q_only_t4_valid = copy.deepcopy(q_only_t4)
+    q_only_t4_valid["rungs"][0]["quality"]["scope"]["recipe"] = copy.deepcopy(
+        table["rungs"][0]["measurements"][0]["geometry"]["recipe"]
+    )
+    assert _load_t4(root, q_only_t4_valid, formats[T4]).format == T4
+    q_only_t4_no_recipe = copy.deepcopy(q_only_t4_valid)
+    del q_only_t4_no_recipe["rungs"][0]["quality"]["scope"]["recipe"]
+    with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe is required"):
+        _load_t4(root, q_only_t4_no_recipe, formats[T4])
+    q_only_t4_no_scope = copy.deepcopy(q_only_t4_valid)
+    del q_only_t4_no_scope["rungs"][0]["quality"]["scope"]
+    with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe is required"):
+        _load_t4(root, q_only_t4_no_scope, formats[T4])
     # typing.get_type_hints resolves _exact_json_equals cleanly.
     import typing
     assert typing.get_type_hints(reader._exact_json_equals)["return"] is bool
@@ -599,6 +613,19 @@ def test_window_family_cannot_fall_back_to_reader_range(tmp_path, formats):
     empty_q["geometry_classes"] = []
     with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe"):
         _load_t4(tmp_path, empty_q, formats[FAMILY])
+    empty_q_valid = copy.deepcopy(empty_q)
+    empty_q_valid["rungs"][0]["quality"]["scope"]["recipe"] = copy.deepcopy(
+        formats[FAMILY]["allowable_rungs"]["wire"]
+    )
+    assert _load_t4(tmp_path, empty_q_valid, formats[FAMILY]).format == FAMILY
+    empty_q_no_recipe = copy.deepcopy(empty_q_valid)
+    del empty_q_no_recipe["rungs"][0]["quality"]["scope"]["recipe"]
+    with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe is required"):
+        _load_t4(tmp_path, empty_q_no_recipe, formats[FAMILY])
+    empty_q_no_scope = copy.deepcopy(empty_q_valid)
+    del empty_q_no_scope["rungs"][0]["quality"]["scope"]
+    with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe is required"):
+        _load_t4(tmp_path, empty_q_no_scope, formats[FAMILY])
     # Two-class inherited timing: SPILLS=0 donors [896,897] (12 us) must not answer SPILLS=False at R900.
     timing = json.loads((T4_FIXTURE.parent / "v3-timing.json").read_text())
     timing["scope"]["rung_max"] = 900
