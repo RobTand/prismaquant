@@ -3543,6 +3543,24 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_full_engine_resource_report_rs_lib",
+    srcs = [
+        "test_full_engine_resource_report_rs.py",
+    ],
+    data = [
+        ":files/fixtures",
+        "test_full_engine_resource_report_rs.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/resource_report_rs",
+        ":full_engine_report_fixtures",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_joint_aura_projection_lib",
     srcs = [
         "test_joint_aura_projection.py",
@@ -5746,6 +5764,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -6630,6 +6649,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -8027,6 +8047,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -8300,6 +8321,21 @@ pq_py_test(
     path = "tests/test_quality_prefill_knee.py",
     library = ":test_quality_prefill_knee_lib",
     deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_resource_report_rs_bridge",
+    path = "tests/test_resource_report_rs_bridge.py",
+    library = ":test_resource_report_rs_bridge_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -8906,6 +8942,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -9258,6 +9295,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -9935,6 +9973,20 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_resource_report_rs_bridge_lib",
+    srcs = [
+        "test_resource_report_rs_bridge.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/resource_report_rs",
+        ":full_engine_report_fixtures",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_library(
@@ -10918,6 +10970,21 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "full_engine_report_fixtures",
+    srcs = [
+        "full_engine_report_fixtures.py",
+    ],
+    data = [
+        ":files/fixtures",
+        "full_engine_report_fixtures.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+    ],
 )
 
 pq_py_library(
@@ -20785,6 +20852,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -25403,6 +25471,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -26332,6 +26401,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -34296,6 +34366,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -40361,6 +40432,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -40802,13 +40874,10 @@ pq_py_library(
     srcs = [
         "test_full_engine_resource_report.py",
     ],
-    data = [
-        ":files/fixtures",
-        "test_full_engine_resource_report.py",
-    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        ":full_engine_report_fixtures",
         "@pq_pip//pytest",
     ],
 )
@@ -42258,6 +42327,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "g3job/__init__.py",
         "g3job/data-manifest.json",
         "glm-dense-authentic-activation-quantizers.json",
@@ -42488,6 +42558,21 @@ pq_py_test(
         "//:prismaquant/vendored/__init__",
         "//:prismaquant/vendored/transformers_deepseek_v4/__init___cycle",
         "//:prismaquant/vendored/transformers_qwen3/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_full_engine_resource_report_rs",
+    path = "tests/test_full_engine_resource_report_rs.py",
+    library = ":test_full_engine_resource_report_rs_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
