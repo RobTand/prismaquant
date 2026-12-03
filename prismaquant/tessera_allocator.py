@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import stat
 import struct
 import subprocess
 from types import MappingProxyType
@@ -126,27 +127,102 @@ def _bits(value: float) -> int:
     return struct.unpack("<Q", struct.pack("<d", value))[0]
 
 
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate JSON key")
+    return dict(pairs)
+
+
+def _no_constant(name: str) -> object:
+    raise ValueError(f"non-finite JSON constant {name}")
+
+
+def _strict_json(data: bytes) -> object:
+    """Strict UTF-8 JSON: no duplicate key at any depth and no NaN or Infinity."""
+
+    return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_pairs, parse_constant=_no_constant)
+
+
 def _declined(stderr: bytes) -> bool:
+    """The last stderr line is exactly a ``domain`` diagnostic with a nonempty message."""
+
     try:
-        last = json.loads(stderr.splitlines()[-1])
+        last = _strict_json(stderr.splitlines()[-1])
     except (IndexError, ValueError):
         return False
-    return isinstance(last, dict) and last.get("schema") == _RS_ERROR and last.get("kind") == "domain"
+    return (
+        type(last) is dict
+        and set(last) == {"schema", "kind", "error"}
+        and last["schema"] == _RS_ERROR
+        and last["kind"] == "domain"
+        and type(last["error"]) is str
+        and bool(last["error"])
+    )
+
+
+def _can_execute(info: os.stat_result) -> bool:
+    if os.geteuid() == 0:
+        return bool(info.st_mode & 0o111)
+    if info.st_uid == os.geteuid():
+        return bool(info.st_mode & stat.S_IXUSR)
+    if info.st_gid == os.getegid() or info.st_gid in os.getgroups():
+        return bool(info.st_mode & stat.S_IXGRP)
+    return bool(info.st_mode & stat.S_IXOTH)
+
+
+def _engine() -> str | None:
+    """The engine path, validated; ``None`` only when ``PQ_TESSERA_ALLOCATOR_RS`` is absent.
+
+    A variable that is present, even empty, must name an absolute, normalized path with no
+    symlink in any component, to a regular file the caller may execute. Every call checks it,
+    before any wire eligibility test, so a broken configuration cannot be bypassed.
+    """
+
+    path = os.environ.get(TESSERA_ALLOCATOR_RS_ENV)
+    if path is None:
+        return None
+    parts = path.split("/")[1:] if path.startswith("/") else []
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise TesseraEngineError(f"{TESSERA_ALLOCATOR_RS_ENV} must be an absolute normalized path: {path!r}")
+    fds: list[int] = []
+    try:
+        fds.append(os.open("/", os.O_RDONLY | os.O_DIRECTORY))
+        for part in parts[:-1]:
+            fds.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+        fds.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1]))
+        info = os.fstat(fds[-1])
+    except OSError as error:
+        raise TesseraEngineError(f"{TESSERA_ALLOCATOR_RS_ENV} {path!r} is unusable: {error}") from error
+    finally:
+        for fd in fds:
+            os.close(fd)
+    if not stat.S_ISREG(info.st_mode) or not _can_execute(info):
+        raise TesseraEngineError(f"{TESSERA_ALLOCATOR_RS_ENV} {path!r} is not an executable regular file")
+    return path
+
+
+_REPLY_KEYS = {
+    "frontier": {"schema", "indices", "marginals"},
+    "hull": {"schema", "indices", "marginals"},
+    "refine": {"schema", "selected", "pending"},
+}
 
 
 def _rust(op: str, **body: object) -> Mapping[str, object] | None:
     """Run one op on the opt-in binary named by ``PQ_TESSERA_ALLOCATOR_RS``.
 
-    ``None`` means "run the Python reference". That happens only when the variable is unset,
+    ``None`` means "run the Python reference". That happens only when the variable is absent,
     when the request holds an integer beyond Python's decimal-text limit (outside the wire
     subset), or when the engine declines a well-formed request: exit 2, a ``domain`` diagnostic
-    on stderr and nothing on stdout. Every other outcome with the variable set is an engine
-    failure and raises: a missing or unrunnable binary, any other exit status, undecodable
-    output and a foreign schema.
+    on stderr and nothing on stdout. Every other outcome with the variable present is an engine
+    failure and raises: an invalid path (see ``_engine``), a missing or unrunnable binary, any
+    other exit status, output that is not strict JSON with exactly the op's keys, and a foreign
+    schema.
     """
 
-    path = os.environ.get(TESSERA_ALLOCATOR_RS_ENV)
-    if not path:
+    path = _engine()
+    if path is None:
         return None
     try:
         request = json.dumps({"schema": _RS_REQUEST, "op": op, **body}).encode()
@@ -161,11 +237,11 @@ def _rust(op: str, **body: object) -> Mapping[str, object] | None:
     if done.returncode != 0:
         raise TesseraEngineError(f"{path!r} exited {done.returncode}: {done.stderr[-300:]!r}")
     try:
-        reply = json.loads(done.stdout)
+        reply = _strict_json(done.stdout)
     except ValueError as error:
-        raise TesseraEngineError(f"{path!r} wrote undecodable output") from error
-    if not isinstance(reply, dict) or reply.get("schema") != _RS_RESPONSE:
-        raise TesseraEngineError(f"{path!r} answered a foreign schema")
+        raise TesseraEngineError(f"{path!r} wrote output that is not strict JSON: {error}") from error
+    if type(reply) is not dict or set(reply) != _REPLY_KEYS.get(op) or reply["schema"] != _RS_RESPONSE:
+        raise TesseraEngineError(f"{path!r} answered a foreign schema or the wrong keys for {op}")
     return reply
 
 
@@ -190,19 +266,22 @@ def _rust_chosen(
     ``verify(chosen, exact)`` true. Anything else raises ``TesseraEngineError``.
     """
 
-    if any(not 0 <= record.memory_bytes < 1 << 64 for record in records):
+    if _engine() is None or any(not 0 <= record.memory_bytes < 1 << 64 for record in records):
         return None
     reply = _rust(op, **body)
     if reply is None:
         return None
     try:
-        indices = reply["indices"]
+        indices, rows = reply["indices"], reply["marginals"]
+        if type(indices) is not list or type(rows) is not list or any(
+                type(row) is not list or len(row) != 4 for row in rows):
+            raise ValueError("indices and marginals must be arrays of arrays")
         exact = [
             (
                 TesseraExactMarginal(_decimal(a), _decimal(b)),
                 TesseraExactMarginal(_decimal(c), _decimal(d)),
             )
-            for a, b, c, d in reply["marginals"]
+            for a, b, c, d in rows
         ]
         ordered = all(type(i) is int and 0 <= i < len(records) for i in indices) and (
             all(a < b for a, b in zip(indices, indices[1:])) if ascending else len(set(indices)) == len(indices)
@@ -1838,7 +1917,7 @@ def _refine_rust(
     """
 
     rates = (*observed_sorted, *(q for b in brackets for q in (b.q_lo, b.q_hi)))
-    if (max_new_points >= 1 << 64 or minimum_q256_gap >= 1 << 63
+    if (_engine() is None or max_new_points >= 1 << 64 or minimum_q256_gap >= 1 << 63
             or any(not -(1 << 63) <= q < 1 << 63 for q in rates)):
         return None
     segments = [
@@ -1876,7 +1955,9 @@ def _refine_rust(
     if reply is None:
         return None
     try:
-        selected, pending = list(reply["selected"]), list(reply["pending"])
+        selected, pending = reply["selected"], reply["pending"]
+        if type(selected) is not list or type(pending) is not list:
+            raise TypeError("selected and pending must be arrays")
         well_formed = all(
             type(row) is list and len(row) == 4 and all(type(value) is int for value in row)
             and 0 <= row[0] < len(brackets) and row[3] >= 0

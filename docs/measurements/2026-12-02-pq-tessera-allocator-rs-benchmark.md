@@ -20,19 +20,21 @@ The host was loaded, so read each range as noise around a modest effect. Same-co
 
 ## Host telemetry
 
-Netdata at `http://127.0.0.1:19999` answered on dl380g10. Each query is
-`/api/v1/data?chart=CHART&after=START&before=END&points=1&group=average&format=json` over the job's own epoch window.
+Netdata at `http://127.0.0.1:19999` answered on dl380g10. The query is
+`/api/v1/data?chart=CHART&after=START&before=END&points=END-START+1&group=average&format=json`, one sample per second.
+The averages use only the rows with START <= time <= END, over each job's own epoch window. `system.ram` is in MiB.
 Percentages are of the whole machine (80 cores). Each Flux job admitted 2 cores.
+Output: `/home/rob/tmp/pq5642/netdata-exact.log`.
 
-| Job | Window (epoch s) | `system.cpu` user / system % | `system.load` load1 |
-|---|---|---|---:|
-| base, observation 1 (`f63XgSHtZPm`) | 1796257722 to 1796257754 | 44.9 / 10.3 | 54.2 |
-| branch, observation 1 (`f63Xw7qQ3XM`) | 1796257765 to 1796257820 | 45.3 / 12.1 | 57.0 |
-| base, observation 2 (`f63YsV78Vqy`) | 1796257879 to 1796257906 | 29.5 / 7.3 | 44.6 |
-| branch, observation 2 (`f63Z5w2emvw`) | 1796257915 to 1796257968 | 47.7 / 12.3 | 43.4 |
+| Job | Window (epoch s), samples | `system.cpu` user / system % | `system.load` load1 | RAM used GiB |
+|---|---|---|---:|---:|
+| base, observation 1 (`f63XgSHtZPm`) | 1796257722 to 1796257754, 33 | 47.7 / 13.2 | 55.0 | 112.9 |
+| branch, observation 1 (`f63Xw7qQ3XM`) | 1796257765 to 1796257820, 56 | 47.8 / 12.0 | 56.8 | 113.7 |
+| base, observation 2 (`f63YsV78Vqy`) | 1796257879 to 1796257906, 28 | 39.6 / 10.8 | 51.3 | 110.6 |
+| branch, observation 2 (`f63Z5w2emvw`) | 1796257915 to 1796257968, 54 | 42.6 / 11.5 | 43.3 | 112.5 |
 
-The base and branch jobs of one observation ran back to back on a machine at 30% to 48% user CPU.
-`system.ram` over the same windows held 115 to 116 GiB used. Netdata gave no per-job series, so one job's own share of the load is not separable.
+The base and branch jobs of one observation ran back to back on a machine at 40% to 48% user CPU.
+Netdata gave no per-job series, so one job's own share of the load is not separable.
 
 ## What dominates a call
 
@@ -102,8 +104,8 @@ The engine owns no such refusal; when it declines a request, the bridge runs the
 ## Failure behavior
 
 With `PQ_TESSERA_ALLOCATOR_RS` unset, Python runs. With it set, only an engine domain refusal or an integer outside the wire subset runs the reference.
-A missing or unrunnable binary, any exit status other than 0 and a verified 2, bad output and an unproved answer raise `TesseraEngineError`.
-`tests/test_tessera_allocator_rs.py` covers each fault, a dropped hull vertex, an empty or reordered refinement, `max_new_points` beyond 64 bits and beyond 4300 digits,
+A present but empty or unsafe path (relative, bare name, symlink, FIFO, not executable), a missing or unrunnable binary, any exit status other than 0 and a verified 2, output that is not strict JSON with the exact keys, and an unproved answer raise `TesseraEngineError`.
+`tests/test_tessera_allocator_rs.py` covers each fault, each unsafe path, duplicate keys, `NaN`, extra keys, non-array fields, bad UTF-8, malformed declines, a dropped hull vertex, an empty or reordered refinement, `max_new_points` beyond 64 bits and beyond 4300 digits,
 and a denied record with NaN metadata. The last test fails at `c2c764649` and passes here.
 It ran in job `f63VP7x4MY3` (20 failures at `70b1efa6b`, whose source is `c2c764649`).
 
