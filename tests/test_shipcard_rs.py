@@ -154,14 +154,15 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
         opened.append(new := real["fcntl"](fd, cmd, arg)) or new) if cmd == io_buffers.fcntl.F_DUPFD_CLOEXEC
         else real["fcntl"](fd, cmd, arg))
     for target in range(1, 10_000):
-        lines, finished = 0, False
+        lines, finished, where = 0, False, None
 
         def trace(frame, event, arg):
-            nonlocal lines
+            nonlocal lines, where
             if frame.f_code.co_filename not in traced:
                 return None
             lines += event == "line"
             if event == "line" and lines == target:
+                where = (os.path.basename(frame.f_code.co_filename), frame.f_lineno)
                 raise KeyboardInterrupt
             return trace
 
@@ -176,11 +177,11 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
             sys.settrace(None)
         while shipcard_rs._SC_SEALED:  # so each pass seals anew
             shipcard_rs._SC_SEALED.popitem()[1].close()
-        assert sorted(closed) == sorted(opened), (target, opened, closed)
+        assert sorted(closed) == sorted(opened), (target, where, opened, closed)
         for fd in opened:
             with pytest.raises(OSError) as exc:
                 os.fstat(fd)
-            assert exc.value.errno == errno.EBADF, (target, fd)
+            assert exc.value.errno == errno.EBADF, (target, where, fd)
         if finished:
             break
     assert target > 30, target

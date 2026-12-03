@@ -65,15 +65,17 @@ def _memfd_call():
     return _LIBC_MEMFD_CREATE
 
 
-def open_owned(stack: ExitStack, opener, *args, close=os.close, **kwargs):
-    """Acquire a descriptor (or any resource ``close`` releases) that ``stack`` already owns.
+def open_owned(stack: ExitStack, opener, *args, **kwargs) -> int:
+    """Acquire a descriptor that ``stack`` already owns.
 
-    The close is registered before ``opener`` runs, and its result joins the
-    list that close reads on the line that acquires it, so an interrupt at any
-    line leaves the resource unopened or owned, and it is closed once.
+    The close is registered before ``opener`` runs, and the descriptor joins
+    the list that close reads on the line that acquires it, so an interrupt at
+    any line leaves it unopened or owned, and it is closed once. The close runs
+    only C code (a negative result, a libc failure, is skipped), so no Python
+    line inside the cleanup can be interrupted.
     """
-    held: list = []
-    stack.callback(deque, map(close, filter(lambda r: not isinstance(r, int) or r >= 0, held)), 0)
+    held: list[int] = []
+    stack.callback(deque, map(os.close, filter((0).__le__, held)), 0)
     held.append(opener(*args, **kwargs))
     return held[0]
 
@@ -201,12 +203,14 @@ class SealedBuffer:
 
     __slots__ = ("size", "_fd", "_map")
 
-    def __init__(self, size: int):
+    def __init__(self, size: int, *, owner: ExitStack | None = None):
+        """``owner``, when given, owns the descriptor's close until the caller
+        calls its ``pop_all()``; otherwise the buffer owns it once built."""
         self.size = int(size)
         self._map = None
         self._fd = None
         with ExitStack() as stack:
-            fd = open_owned(stack, _memfd_call(), b"pq-io", _MFD_CLOEXEC | _MFD_ALLOW_SEALING)
+            fd = open_owned(owner or stack, _memfd_call(), b"pq-io", _MFD_CLOEXEC | _MFD_ALLOW_SEALING)
             if fd < 0:  # the libc call's failure; os.memfd_create raises instead
                 raise OSError(ctypes.get_errno(), "memfd_create('pq-io') failed")
             os.ftruncate(fd, self.size)

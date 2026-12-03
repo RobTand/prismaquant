@@ -102,7 +102,7 @@ def shipcard_engine() -> SealedBuffer | None:
     with _SC_LOCK:
         if pin not in _SC_SEALED:
             with ExitStack() as stack:
-                buffer = open_owned(stack, SealedBuffer, len(payload), close=SealedBuffer.close)
+                buffer = SealedBuffer(len(payload), owner=stack)  # the stack closes its memfd until cached
                 buffer.fill_bytes(payload)
                 if buffer.seal() != pin:
                     raise _sc_fault("sealed bytes differ from the pinned digest")
