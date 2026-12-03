@@ -486,6 +486,19 @@ def test_only_a_refusal_runs_the_reference_and_a_good_reply_is_used(monkeypatch,
     assert rates._greedy_allocate(*_GREEDY) == {"a": 1, "b": 2}
 
 
+def test_one_public_call_reads_and_verifies_the_engine_once(monkeypatch, engine):
+    reads, read = [], rates._rs_read
+    monkeypatch.setattr(rates, "_rs_read", lambda: reads.append(1) or read())
+    _stub(monkeypatch, 2)  # the engine refuses everything, so the reference runs its inner allocations
+    surfaces, truth, sizes, _ = _surfaces_case(3)
+    rates.allocation_regret(surfaces, truth, unit_bytes=sizes, byte_budget=sum(max(row.values()) for row in sizes.values()))
+    assert len(reads) == 1
+    records, _ = _population(random.Random(0))
+    bytes_ = {n: {640: 700, 768: 800, 960: 1000} for n in records}
+    rates.stack_transfer_regret_gate(records, unit_bytes=bytes_, byte_budget=2400, draws=50, seed=3)
+    assert len(reads) == 2
+
+
 @pytest.mark.parametrize("kind", ["empty", "blank", "relative", "missing", "symlink", "directory", "fifo", "plain", "parent-symlink",
                                   "dotdot", "double-slash", "other-exec", "empty-pin", "short-pin", "upper-pin", "wrong-pin"])
 def test_a_broken_engine_setting_fails_before_any_input_is_judged(monkeypatch, tmp_path, engine, kind):

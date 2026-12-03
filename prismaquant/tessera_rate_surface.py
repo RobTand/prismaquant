@@ -930,9 +930,12 @@ def leave_one_anchor_out(
     }
 
 
+_UNSET = object()
+
+
 def _greedy_allocate(score: Mapping[str, Mapping[int, float]],
                      unit_bytes: Mapping[str, Mapping[int, int]],
-                     byte_budget: int) -> dict[str, int]:
+                     byte_budget: int, *, _engine=_UNSET) -> dict[str, int]:
     """Greedy marginal allocation: the rule the lambda path uses.
 
     Factored out of :func:`allocation_regret` so the stack regret gate runs
@@ -940,7 +943,8 @@ def _greedy_allocate(score: Mapping[str, Mapping[int, float]],
     only for separable convex per-unit curves; the regret comparison stays
     valid because both arms run this same rule.
     """
-    engine = _rs_read()  # once per call; a broken PQ_RATE_SURFACE_RS fails here, before any input is judged
+    # A caller that already read and verified the engine passes its bytes (or None) so the file is read once per call.
+    engine = _rs_read() if _engine is _UNSET else _engine
     if engine is not None:
         names = sorted(score)
 
@@ -1038,8 +1042,8 @@ def allocation_regret(
         }
         for i, unit_name in enumerate(names)
     }
-    on_interpolated = _greedy_allocate(predicted_score, unit_bytes, byte_budget)
-    on_truth = _greedy_allocate(truth, unit_bytes, byte_budget)
+    on_interpolated = _greedy_allocate(predicted_score, unit_bytes, byte_budget, _engine=engine)
+    on_truth = _greedy_allocate(truth, unit_bytes, byte_budget, _engine=engine)
     loss_interpolated = sum(
         truth[unit_name][rate] for unit_name, rate in on_interpolated.items()
     )
@@ -1591,8 +1595,8 @@ def stack_transfer_regret_gate(
         def regrets_at(budget: int) -> list[float]:
             values = []
             for truth in draw_scores:
-                on_predicted = _greedy_allocate(base_predicted, unit_bytes, budget)
-                on_truth = _greedy_allocate(truth, unit_bytes, budget)
+                on_predicted = _greedy_allocate(base_predicted, unit_bytes, budget, _engine=engine)
+                on_truth = _greedy_allocate(truth, unit_bytes, budget, _engine=engine)
                 loss_predicted = math.fsum(
                     truth[unit][rate] for unit, rate in on_predicted.items())
                 loss_truth = math.fsum(
@@ -1608,7 +1612,7 @@ def stack_transfer_regret_gate(
             budgeted = max(1, int(byte_budget * factor))
             sensitivity[str(factor)] = (_regret_point(budgeted, regrets_at(budgeted)) if budgeted >= cheapest
                                         else {"byte_budget": budgeted, "feasible": False})
-        assign = lambda: _greedy_allocate(base_predicted, unit_bytes, byte_budget)
+        assign = lambda: _greedy_allocate(base_predicted, unit_bytes, byte_budget, _engine=engine)
     else:
         ordered, sensitivity, assignment = fitted
         assign = lambda: assignment
