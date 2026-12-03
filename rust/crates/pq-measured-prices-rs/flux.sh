@@ -59,7 +59,8 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
         # The same suite again with the kernel configured, so every table and bootstrap goes through it.
         export_kernel
         "$python" -m pytest -q -p no:cacheprovider "${suite[@]}" 2>&1 | tee "$OUT/pytest-kernel.log"
-        PYTHONPATH=$PWD "$python" "$crate/differential.py" | tee "$OUT/differential.json" ;;
+        PYTHONPATH=$PWD "$python" "$crate/differential.py" | tee "$OUT/differential.json"
+        PYTHONPATH=$PWD "$python" -O "$crate/differential.py" | tee "$OUT/differential-O.json" ;;
     red)
         # The new test must fail on the base tree (no bridge module) and pass on the head.
         cp tests/test_measured_prices_rs.py "$scratch/base/tests/"
@@ -67,7 +68,7 @@ if [[ -n ${FLUX_JOB_ID:-} ]]; then
         echo "$rc" > "$OUT/red-base.exit"; test "$rc" != 0
         "$python" -m pytest -q -p no:cacheprovider tests/test_measured_prices_rs.py 2>&1 | tee "$OUT/green-head.log" ;;
     decline)
-        # A stand-in that declines everything: the base differential (counts calls) passes it, the head's (counts "ok" replies) must not.
+        # A stand-in that declines everything, under normal, -O and zero-case runs: the head's differential must fail all three.
         cat > "$scratch/decline-kernel" <<STANDIN
 #!$python
 import json, sys
@@ -77,9 +78,16 @@ STANDIN
         chmod +x "$scratch/decline-kernel"
         export PRISMAQUANT_MEASURED_PRICES_RS=$scratch/decline-kernel
         PRISMAQUANT_MEASURED_PRICES_RS_SHA256=$(sha256sum "$scratch/decline-kernel" | cut -d' ' -f1); export PRISMAQUANT_MEASURED_PRICES_RS_SHA256
+        diff_run() { # tree label interpreter-flag cases
+            local rc=0
+            (cd "$scratch/$1" && PYTHONPATH=$PWD "$python" $3 "$scratch/$1/$crate/differential.py" --cases "$4" && echo differential passed) \
+                > "$OUT/decline-$1-$2.log" 2>&1 || rc=$?
+            echo "$rc" > "$OUT/decline-$1-$2.exit"
+        }
         for tree in base head; do
-            rc=0; (cd "$scratch/$tree" && PYTHONPATH=$PWD "$python" "$scratch/$tree/$crate/differential.py" --cases 20 && echo differential passed) > "$OUT/decline-$tree.log" 2>&1 || rc=$?
-            echo "$rc" > "$OUT/decline-$tree.exit"
+            diff_run $tree normal "" 20
+            diff_run $tree O -O 20
+            diff_run $tree zero-cases "" 0
         done ;;
     bench)
         build; export_kernel

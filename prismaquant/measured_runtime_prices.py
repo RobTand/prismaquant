@@ -682,18 +682,20 @@ def bootstrap_sum(samples_per_row, *, draws: int, seed: int, offset_ms: float = 
     correlated terms as independent and shrink the interval. ``None`` keeps
     the exact draws, and therefore the exact numbers, of every earlier call.
     """
-    if draws < 1:
-        raise RuntimePriceError("bootstrap draws must be at least 1")
-    samples_per_row = [list(samples) for samples in samples_per_row]
-    if multiplicities is not None:
-        multiplicities = list(multiplicities)
-        if len(multiplicities) != len(samples_per_row) or any(
-                type(count) is not int or count < 1 for count in multiplicities):
-            raise RuntimePriceError("bootstrap multiplicities need one positive integer per row")
     # The Rust kernel reproduces the Python draw loop bit for bit on the inputs it
     # accepts and declines the rest (measured_prices_rs); Python stays the oracle.
-    picks = measured_prices_rs.bootstrap(samples_per_row, draws=draws, seed=seed,
-                                         offset_ms=offset_ms, multiplicities=multiplicities)
+    # Its configuration is checked first, before `samples_per_row` is read.
+    with measured_prices_rs.kernel() as kernel:
+        if draws < 1:
+            raise RuntimePriceError("bootstrap draws must be at least 1")
+        samples_per_row = [list(samples) for samples in samples_per_row]
+        if multiplicities is not None:
+            multiplicities = list(multiplicities)
+            if len(multiplicities) != len(samples_per_row) or any(
+                    type(count) is not int or count < 1 for count in multiplicities):
+                raise RuntimePriceError("bootstrap multiplicities need one positive integer per row")
+        picks = measured_prices_rs.bootstrap(kernel, samples_per_row, draws=draws, seed=seed,
+                                             offset_ms=offset_ms, multiplicities=multiplicities)
     if picks is None:
         rng = random.Random(seed)
         totals = []

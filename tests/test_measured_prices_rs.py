@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -146,3 +147,41 @@ def test_a_malformed_ok_reply_is_refused(tmp_path, monkeypatch, reply):
     kernel(tmp_path, monkeypatch, f"print({json.dumps(reply)!r})")
     with pytest.raises(RuntimeError, match="malformed"):
         bootstrap_sum(ROWS, draws=10, seed=1)
+
+
+def test_a_count_outside_the_native_subset_declines_to_python(tmp_path, monkeypatch):
+    seen = kernel(tmp_path, monkeypatch, record(tmp_path, REPLIES["values"]))
+    result = bootstrap_sum([[1.0]], draws=10, seed=1, multiplicities=[2**64])
+    assert (result["p2.5"], result["p50"], result["p97.5"]) == (2.0**64,) * 3 and not seen.exists()
+
+
+@pytest.mark.parametrize("text", [
+    '{"schema": "%s", "status": "decline", "status": "ok", "values": [1, 2, 3]}' % bridge.RESULT,
+    '{"schema": "%s", "status": "ok", "values": [3, 2, 1], "values": [1, 2, 3]}' % bridge.RESULT])
+def test_a_reply_with_a_repeated_key_is_refused(tmp_path, monkeypatch, text):
+    kernel(tmp_path, monkeypatch, f"print({text!r})")
+    with pytest.raises(RuntimeError, match="malformed"):
+        bootstrap_sum(ROWS, draws=10, seed=1)
+
+
+def test_the_sealed_descriptor_is_closed_when_sealing_fails(tmp_path, monkeypatch):
+    kernel(tmp_path, monkeypatch, "pass")
+    made = []
+    create = bridge._memfd_create
+    monkeypatch.setattr(bridge, "_memfd_create", lambda: made.append(create()) or made[-1])
+    monkeypatch.setattr(bridge, "fcntl", SimpleNamespace(fcntl=lambda *a: (_ for _ in ()).throw(OSError("seal"))))
+    with pytest.raises(OSError, match="seal"):
+        bootstrap_sum(ROWS, draws=10, seed=1)
+    with pytest.raises(OSError):
+        os.fstat(made[0])
+
+
+def test_a_failing_rows_iterator_cannot_mask_a_bad_pin(tmp_path, monkeypatch):
+    kernel(tmp_path, monkeypatch, "pass", pin=False)
+
+    def rows():
+        raise KeyError("rows failed")
+        yield
+
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        bootstrap_sum(rows(), draws=10, seed=1)

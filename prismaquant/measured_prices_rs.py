@@ -43,6 +43,7 @@ def _memfd_create() -> int:
     if hasattr(os, "memfd_create"):
         return os.memfd_create("pq-measured-prices-rs", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     libc = ctypes.CDLL(None, use_errno=True)
+    libc.memfd_create.argtypes, libc.memfd_create.restype = [ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
     fd = libc.memfd_create(b"pq-measured-prices-rs", 0x1 | 0x2)  # MFD_CLOEXEC | MFD_ALLOW_SEALING
     if fd < 0:
         raise OSError(ctypes.get_errno(), "memfd_create failed")
@@ -70,7 +71,7 @@ def _verified_bytes(path: str, pin: str) -> bytes:
 
 
 @contextmanager
-def _kernel():
+def kernel():
     """A sealed descriptor holding the verified kernel bytes, or None when unconfigured."""
     path, pin = os.environ.get(BINARY_ENV), os.environ.get(PIN_ENV)
     if path is None and pin is None:
@@ -83,7 +84,7 @@ def _kernel():
     data = _verified_bytes(path, pin)
     memfd = _memfd_create()
     try:
-        with os.fdopen(os.dup(memfd), "wb") as sink:
+        with os.fdopen(memfd, "wb", closefd=False) as sink:
             sink.write(data)
         fcntl.fcntl(memfd, _F_ADD_SEALS, _SEALS)
         yield memfd
@@ -95,12 +96,18 @@ def _reject_constant(name):
     raise ValueError(f"non-finite JSON constant {name}")
 
 
+def _no_repeated_keys(pairs):
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("repeated JSON key")
+    return dict(pairs)
+
+
 def _reply(done) -> dict:
     if done.returncode:
         raise RuntimeError(f"pq-measured-prices-rs exited {done.returncode}: "
                            f"{done.stderr.decode(errors='replace').strip()}")
     try:
-        reply = json.loads(done.stdout, parse_constant=_reject_constant)
+        reply = json.loads(done.stdout, parse_constant=_reject_constant, object_pairs_hook=_no_repeated_keys)
     except ValueError as exc:
         raise RuntimeError(f"pq-measured-prices-rs returned malformed JSON: {exc}") from exc
     if not isinstance(reply, dict) or reply.get("schema") != RESULT:
@@ -129,25 +136,27 @@ def _exchange(memfd: int, request: dict) -> dict | None:
     return _reply(done)
 
 
-def bootstrap(samples_per_row, *, draws: int, seed: int, offset_ms, multiplicities):
+def bootstrap(memfd, samples_per_row, *, draws: int, seed: int, offset_ms, multiplicities):
     """``(p2.5, p50, p97.5)`` of the operator-sum bootstrap, or None to run Python.
 
-    CPython 3.12 made ``sum()`` over floats Neumaier-compensated, and the kernel
-    reproduces that, so earlier interpreters take the reference loop.
+    ``memfd`` is what :func:`kernel` yielded (None when unconfigured). CPython 3.12 made
+    ``sum()`` over floats Neumaier-compensated, and the kernel reproduces that, so earlier
+    interpreters take the reference loop. Counts outside 1..2^53-1 are not in the exact subset.
     """
-    with _kernel() as memfd:
-        if (memfd is None or sys.version_info < (3, 12) or type(draws) is not int or type(seed) is not int
-                or not (type(offset_ms) is float or (type(offset_ms) is int and abs(offset_ms) < 2**53))
-                or not samples_per_row or not all(
-                    len(samples) and all(type(v) is float for v in samples) for samples in samples_per_row)):
-            return None
-        key, magnitude = [], abs(seed)
-        while magnitude:
-            key.append(magnitude & 0xFFFFFFFF)
-            magnitude >>= 32
-        reply = _exchange(memfd, {
-            "op": "bootstrap", "draws": draws, "seed_key": key or [0], "offset_ms": float(offset_ms),
-            "indices": [int(0.025 * draws), draws // 2, min(draws - 1, int(0.975 * draws))],
-            "rows": [list(samples) for samples in samples_per_row],
-            "multiplicities": None if multiplicities is None else list(multiplicities)})
+    if (memfd is None or sys.version_info < (3, 12) or type(draws) is not int or type(seed) is not int
+            or not (type(offset_ms) is float or (type(offset_ms) is int and abs(offset_ms) < 2**53))
+            or not samples_per_row or not all(
+                len(samples) and all(type(v) is float for v in samples) for samples in samples_per_row)
+            or not (multiplicities is None or (len(multiplicities) == len(samples_per_row) and all(
+                type(count) is int and 1 <= count < 2**53 for count in multiplicities)))):
+        return None
+    key, magnitude = [], abs(seed)
+    while magnitude:
+        key.append(magnitude & 0xFFFFFFFF)
+        magnitude >>= 32
+    reply = _exchange(memfd, {
+        "op": "bootstrap", "draws": draws, "seed_key": key or [0], "offset_ms": float(offset_ms),
+        "indices": [int(0.025 * draws), draws // 2, min(draws - 1, int(0.975 * draws))],
+        "rows": [list(samples) for samples in samples_per_row],
+        "multiplicities": None if multiplicities is None else list(multiplicities)})
     return tuple(map(float, reply["values"])) if reply and reply["status"] == "ok" else None

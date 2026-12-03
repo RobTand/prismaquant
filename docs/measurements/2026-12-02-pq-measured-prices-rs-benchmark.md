@@ -49,7 +49,7 @@ sealed-memfd bridge (`bench-6`, `f63Z8qqNzzB`, head `4b4af22`, box 52.6% busy). 
 | 128 | 4.736 s | 0.972 s | 4.9x |
 
 Fixed cost of one call: 15.2 ms (one row, one draw; was 4.1-5.5 ms before the bridge, because the kernel is now started
-through a Python trampoline that `fexecve`s the sealed descriptor). The kernel binary still peaks at 2.0 MB
+through one child process whose Python trampoline `execve`s the sealed descriptor). The kernel binary still peaks at 2.0 MB
 (`kernel-time.txt`, 2,020 / 2,016 / 2,020 KB). The two earlier jobs follow.
 
 Jobs `f63HAcqjBT5` (`pq-5646-bench-4`, head `98bc619`) and `f63JcfNZoQ3` (`pq-5646-bench-5`, head
@@ -83,8 +83,8 @@ The spread inside one arm reaches 1.4x (Python 128 rows: 5.1-7.1 s), which is wh
 
 ## Parity
 
-`rust/crates/pq-measured-prices-rs/differential.py`, job `f63EYQQsxQo` (`pq-5646-check-6`, head `c829fbb`):
-3,000 random cases, all answered by the kernel and bit-equal to the Python loop (the comparison is
+`rust/crates/pq-measured-prices-rs/differential.py`, job `pq-5646-check-10` (head `10dbcc0`; the final-head job is named in the hand-off):
+3,000 random cases, each answered by the kernel with a `status: ok` reply (a decline fails the case; the suite refuses to run under `python -O` or with 0 cases without verifying) and bit-equal to the Python loop (the comparison is
 `json.dumps` of the whole result dict, so `-0.0` vs `0.0` and 1-ulp differences fail), plus 7
 out-of-subset inputs whose answers must stay the reference's. Cases cover rows of 1-6 series of 1-9 floats
 from 1e-300 to 1e150, draws from 1 to 10,000, float/int/negative offsets, multiplicities, and seeds
@@ -107,10 +107,10 @@ RED/GREEN (`pq-5646-red-1`, `f63FuG1iMe7`): `tests/test_measured_prices_rs.py` f
 - The Python interpreter that starts the trampoline is trusted as before. The kernel runs only from the sealed memfd
   holding the hashed bytes; a swap of the file after the check changes nothing (`test_the_verified_bytes_are_the_bytes_that_run`).
 - Bit parity depends on CPython 3.12+ summation. The bridge refuses older interpreters; the gate pins 3.12.
-- Per-call cost is two process spawns. Python takes about 3.7 us per 20-sample row-draw (4.7 s / 1.28 M at 128 rows),
+- Per-call cost is one child creation (Python startup) followed by a descriptor `execve` into the kernel. Python takes about 3.7 us per 20-sample row-draw (4.7 s / 1.28 M at 128 rows),
   so a call below roughly 4,000 row-draws loses to the Python loop (fixed cost 15 ms).
 
-Receipts: `/mnt/shared/flux-jobs/pq-5646-{lock-1,check-6,red-1,bench-1,bench-4,bench-5,regen-1}`.
+Receipts: `/mnt/shared/flux-jobs/pq-5646-{lock-1,check-6,check-10,red-1,bench-1,bench-4,bench-5,regen-1}`.
 
 ## Review fixes (head after `edc3249f`)
 

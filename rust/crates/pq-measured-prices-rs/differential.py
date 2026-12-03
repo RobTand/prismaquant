@@ -56,7 +56,8 @@ def compare(rows, kwargs, name):
         actual = outcome(rows, kwargs)
     finally:
         bridge._exchange = original
-    assert expected == actual, (rows, kwargs, expected, actual)
+    if expected != actual:
+        raise RuntimeError(f"kernel and reference disagree: {(rows, kwargs, expected, actual)}")
     counts[name] = counts.get(name, 0) + 1
     return statuses.count("ok")
 
@@ -66,7 +67,10 @@ def main():
     parser.add_argument("--seed", type=int, default=20261202)
     parser.add_argument("--cases", type=int, default=3000)
     args = parser.parse_args()
-    assert os.environ.get(bridge.BINARY_ENV) and os.environ.get(bridge.PIN_ENV), "configure the kernel"
+    if not (os.environ.get(bridge.BINARY_ENV) and os.environ.get(bridge.PIN_ENV)):
+        raise RuntimeError("configure the kernel")
+    if args.cases < 1:
+        raise RuntimeError("--cases must be at least 1")
     rng = random.Random(args.seed)
     seeds = [0, -1, 237, 2**31, 2**32 - 1, 2**32, 2**32 + 1, 2**63, 2**64 - 1, 2**64, -(2**64) - 3,
              rng.getrandbits(128), -rng.getrandbits(200)]
@@ -78,11 +82,14 @@ def main():
                       seed=rng.choice(seeds), offset_ms=rng.choice((0.0, 0.25, 3, -2.5)))
         if rng.random() < 0.4:
             kwargs["multiplicities"] = [rng.choice((1, 2, 5, 1000)) for _ in rows]
-        assert compare(rows, kwargs, "kernel_cases") == 1, ("the kernel did not answer an in-subset case", rows, kwargs)
+        if compare(rows, kwargs, "kernel_cases") != 1:
+            raise RuntimeError(f"the kernel did not answer an in-subset case: {(rows, kwargs)}")
     outside = [([[1, 2, 3]], {}), ([[]], {}), ([[float("nan")]], {}), ([], {}), ([[1.0, 2.0]], {"offset_ms": 2**60}),
                ([[float("inf"), 1.0]], {}), ([[1e308, 1e308]], {"multiplicities": [2**60]})]
     for rows, extra in outside:
         compare(rows, dict(draws=20, seed=1, **extra), "outside_subset_cases")
+    if counts.get("kernel_cases") != args.cases:
+        raise RuntimeError(f"verified {counts.get('kernel_cases')} kernel cases, not {args.cases}")
     print(json.dumps({"seed": args.seed, "result": "parity", **dict(sorted(counts.items()))}, indent=1))
 
 
