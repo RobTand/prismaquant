@@ -10,7 +10,6 @@ served validation remain independent gates. No measured table ships here.
 from __future__ import annotations
 
 import json
-import math
 import random
 import statistics
 from dataclasses import dataclass, replace
@@ -29,7 +28,6 @@ from .runtime_price_primitives import (
     _integer, _number, _object, _sha, _string, identity_sha256,
 )
 from .schemas import strict_json_loads
-from .digests import DIRECT_ASCII_STRICT, is_sha256hex
 
 SCHEMA = "prismaquant.measured_runtime_prices.v1"
 CONTEXT_SCHEMA = "prismaquant.measured_runtime_context.v1"

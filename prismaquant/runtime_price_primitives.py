@@ -36,7 +36,21 @@ RANK_TIMING_RULE = "slowest_rank_median_of_one_whole_owner_apply"
 RANK_ADDITIVE_TERMS = ("resident_bytes", "workspace_resident_bytes")
 RANK_PEAK_TERMS = ("peak_scratch_bytes", "activation_bytes")
 
-#: The full-engine partition supplies these fixed terms. The boundary checks candidate transients by ownership.
+#: Which recomputed term carries the evidence for each declared fixed field.
+#:
+#: ``serialized_bytes`` has no entry: the serialized-byte partition is its own
+#: rule in the design and this schema version emits no observation for it.
+#: Neither ``prefill_ms`` nor ``decode_ms`` has one either -- the report has no
+#: timing term at all -- and both refuse by name below, which is why wiring
+#: this gate cannot by itself open the prefill axis.
+#:
+#: The candidate transients are deliberately absent as well. A native row's
+#: scratch charge includes its returned output, while the full-engine
+#: partition classifies bytes by lifetime inside the unit interval; the two are
+#: differently bounded, so an equality between them would either refuse every
+#: real report on a definitional gap or agree by coincidence. They are compared
+#: under the versioned boundary instead (``transient_charge_boundary``, D37):
+#: an identity of ownership on the one measured assignment, never a value.
 FIXED_TERM_FIELDS = {"fixed_resident": "resident_bytes",
                      "fixed_activation": "activation_bytes",
                      "fixed_scratch": "peak_scratch_bytes",

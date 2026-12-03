@@ -6,7 +6,6 @@ reads producer evidence and never imports the Tessera serving runtime.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import io
 import json
 import statistics
@@ -19,7 +18,6 @@ from .runtime_price_primitives import (
     RankResources, RuntimePriceError, RuntimeRankResources, _equal, _integer, _mapping, _object,
     _sha, _strict_json, _string, identity_sha256,
 )
-from .schemas import strict_json_loads
 from .digests import (
     DIRECT_ASCII_LAX, SOURCE_TREE_V1, LegacyNulSourceSha256, bytes_sha256hex,
     compare_source_profiles, source_tree_profiles,
