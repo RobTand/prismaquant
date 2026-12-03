@@ -423,63 +423,103 @@ def test_paired_fused_trade_prices_all_four_assignments_or_refuses_the_extension
 
 def test_quality_resolver_keeps_attested_two_term_anchors_and_interpolates(monkeypatch):
     from hashlib import sha256
+    import json
+
+    import torch
 
     from prismaquant.activation_operators import FP8_T2, candidate_format
-    from prismaquant.joint_aura import activation_identity
+    from prismaquant.joint_aura import SignedJointProjectionLease, activation_identity
     from prismaquant.joint_served_activation import ROW_TERM_BINDINGS_KEY, row_term_bindings
+    from prismaquant.production_weight_cache import _cb_cache_tensor_identity
     from test_tessera_runtime_contract_v72 import BUILDS, FIXTURE, IMAGE, PLATFORM
 
-    inputs = tables([Q], rates=(768, 1024, 1280), family=T8)
+    rates = (768, 1024, 1280)
+    inputs = tables([Q], rates=rates, family=T8)
     _stats, costs, _contexts = inputs
-    original = dict(costs[Q])
-    t2 = candidate_format(_pr1b_fmt(1024, T8), FP8_T2)
+    bases = [_pr1b_fmt(q, T8) for q in rates]
+    names = [candidate_format(fmt, FP8_T2) for fmt in bases]
+    t2 = names[1]
     interior = candidate_format(_pr1b_fmt(896, T8), FP8_T2)
+    original = costs[Q][bases[1]]
+    probe = original["probe_identity"]
 
-    def add_anchors(binding=None, *, relabel=False):
-        for base, row in original.items():
-            name = candidate_format(base, FP8_T2)
-            operator = deepcopy(row["joint_operator_identity"])
-            operator["format"] = name
-            operator["activation"].update(activation_contract=FP8_T2, input_global_scale=None)
-            if binding is not None:
-                if relabel:
-                    assert operator["activation"]["activation_max_abs"] == 2.0
-                    operator["activation"]["row_terms_v1"] = binding
-                else:
-                    operator["activation"] = activation_identity(
-                        fr.get_format(name), {ROW_TERM_BINDINGS_KEY: {FP8_T2: binding}}, Q)
-                    assert operator["activation"]["activation_max_abs"] is None
-            costs[Q][name] = make_joint_aura_entry(
-                operator_identity=operator, probe_identity=row["probe_identity"],
-                signed_components=row["signed_components_per_probe"])
+    def publish(operator, components):
+        return make_joint_aura_entry(operator_identity=operator, probe_identity=probe,
+                                    signed_components=components)
 
-    add_anchors()
+    relabeled = deepcopy(original["joint_operator_identity"])
+    relabeled["format"] = t2
+    relabeled["activation"].update(activation_contract=FP8_T2, input_global_scale=None)
+    costs[Q][t2] = publish(relabeled, original["signed_components_per_probe"])
     with pytest.raises(ValueError, match="row_terms_v1 activation provenance"):
         prepare(inputs, [t2])
+
     raw = FIXTURE.read_bytes()
-    table = trc._parse_activation_quantizers(__import__("json").loads(raw), str(FIXTURE))
+    table = trc._parse_activation_quantizers(json.loads(raw), str(FIXTURE))
     monkeypatch.setattr(trc, "packaged_activation_quantizers", lambda: (sha256(raw).hexdigest(), table))
     scopes = {FP8_T2: dict(platform=PLATFORM, executing_image=IMAGE, kernel_build=BUILDS[FP8_T2])}
-    binding = row_term_bindings({Q: [t2]}, scopes)[FP8_T2]
-    add_anchors(binding, relabel=True)
+    bindings = row_term_bindings({Q: names}, scopes)
+    relabeled["activation"]["row_terms_v1"] = bindings[FP8_T2]
+    assert relabeled["activation"]["activation_max_abs"] == 2.0
+    costs[Q][t2] = publish(relabeled, original["signed_components_per_probe"])
     with pytest.raises(ValueError, match="T2 activation identity differs"):
         prepare(inputs, [t2])
-    add_anchors(binding)
+
+    maxima = {ROW_TERM_BINDINGS_KEY: bindings}
+    layer = torch.nn.Linear(256, 64, bias=False)
+    with torch.no_grad():
+        layer.weight.zero_()
+        layer.weight[0, 2] = 2
+    x = torch.zeros(1, 256)
+    x[0, :3] = torch.tensor([448., 432., 426.])
+    deltas = {}
+    for fmt, weight_projection in zip(names, (4., 2., 1.), strict=True):
+        delta = torch.zeros_like(layer.weight)
+        delta[0, 0] = weight_projection / 448
+        deltas[Q, fmt] = delta
+    specs = {fmt: fr.get_format(fmt) for fmt in names}
+    components = {fmt: [] for fmt in names}
+    with SignedJointProjectionLease({Q: layer}, {Q: specs}, deltas,
+                                    activation_max_abs=maxima) as lease:
+        for column in (0, 1):
+            lease.begin_probe()
+            layer(x)[0, column].backward()
+            signed = lease.finish_probe()
+            for fmt in names:
+                components[fmt].append(signed[Q, fmt])
+    for fmt in names:
+        operator = dict(original["joint_operator_identity"], format=fmt,
+            source_weight=_cb_cache_tensor_identity(layer.weight),
+            rendered_weight=_cb_cache_tensor_identity(layer.weight + deltas[Q, fmt]),
+            activation=activation_identity(specs[fmt], maxima, Q))
+        assert operator["activation"]["activation_max_abs"] is None
+        costs[Q][fmt] = publish(operator, components[fmt])
+
+    # Term zero maps 426 to 416. Term one adds E4M3FN code 288 at scale 16/448.
+    dq = torch.tensor(416 + 288 * (16 / 448)).item()
+    activation = 2 * (dq - 426)
+    assert components[t2][0]["activation"] == pytest.approx(activation)
     resolver = prepare(inputs, [t2, interior])
-    assert resolver.resolve(Q, t2).row["predicted_dloss"] == 9 / 4
-    assert is_measured_witness(resolver.resolve(Q, t2))
+    price = resolver.resolve(Q, t2)
+    assert price.row["predicted_dloss"] == pytest.approx((activation + 2) ** 2 / 4)
+    assert is_measured_witness(price)
     prediction = resolver.resolve(Q, interior)
     assert getattr(prediction, "source", None) == "second_moment", prediction
-    assert prediction.row["predicted_dloss"] == pytest.approx((1 + sqrt(8)) ** 2 / 4)
+    assert prediction.row["predicted_dloss"] == pytest.approx((activation + sqrt(8)) ** 2 / 4)
     assert not is_measured_witness(prediction)
 
     row = costs[Q][t2]
     operator = deepcopy(row["joint_operator_identity"])
     operator["activation"]["activation_max_abs"] = 2.0
-    costs[Q][t2] = make_joint_aura_entry(
-        operator_identity=operator, probe_identity=row["probe_identity"],
-        signed_components=row["signed_components_per_probe"])
+    costs[Q][t2] = publish(operator, components[t2])
     with pytest.raises(ValueError, match="T2 activation identity differs"):
+        prepare(inputs, [t2])
+    costs[Q][t2] = dict(row, input_global_scale=1.0)
+    with pytest.raises(ValueError, match="dynamic activation has a donor-scale policy or static scale"):
+        prepare(inputs, [t2])
+    operator = dict(row["joint_operator_identity"], served_activation_policy={"source": "donor"})
+    costs[Q][t2] = publish(operator, components[t2])
+    with pytest.raises(ValueError, match="dynamic activation has a donor-scale policy or static scale"):
         prepare(inputs, [t2])
 
 

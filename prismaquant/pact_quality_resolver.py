@@ -83,6 +83,8 @@ class QualityScopeKey:
                 {ROW_TERM_BINDINGS_KEY: {selected: binding}}, operator["qname"])
             if _quality_digest(operator["activation"]) != _quality_digest(expected):
                 raise ValueError("T2 activation identity differs from the selected operator")
+            if row.get("input_global_scale") is not None or operator.get("served_activation_policy") is not None:
+                raise ValueError("dynamic activation has a donor-scale policy or static scale")
         ids = tuple(row["probe_ids"])
         if any(type(v) is not int for v in ids):
             raise ValueError("probe_coordinates_mismatch")

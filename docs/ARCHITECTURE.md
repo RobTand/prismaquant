@@ -35327,7 +35327,8 @@ For T2, Joint AURA computes `dx = QDQ_ID(x) - x` in FP32 before it computes the 
 Assignment KL reads the active format on each forward, including a frozen-format override.
 For T2 it keeps the module's linear operation in FP32 and rounds the output after accumulation.
 The streaming and resident cache fills store one base weight shard and retain a score for each candidate.
-A resident retry publishes scores for its requested menu. A packed retry retains all candidate scores for each stored weight.
+A resident retry publishes scores for its requested menu. The shared sidecar also retains packed scores for the packed append to load.
+A packed retry retains all candidate scores for each stored weight. Repairing a missing score uses the existing request slot.
 Cache union checks each score's candidate name and render format against the stored base weight.
 Rung allowability accepts canonical operators and two legacy labels. The E4M3 table uses `W8A8`. The native E2M1 TCQ4 table uses `e2m1_group16_ue4m3_static; BF16 inputs, fixed static global448*6/3, native quantizer`.
 Each term uses its own row scale across the full logical input width.

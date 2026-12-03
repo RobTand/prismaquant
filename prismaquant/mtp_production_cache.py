@@ -32,6 +32,8 @@ from prismaquant.production_weight_cache import (
     NVFP4_JOINT_GLOBAL_WITNESS_KEY,
     ProductionWeightCache,
     _check_and_record_append_identity,
+    _load_render_score_sidecar,
+    _packed_render_scores,
     _render_base_format,
     _weighted_render_family,
     _write_render_score_sidecar,
@@ -563,10 +565,10 @@ def fill_profile_mtp_production_cache(
             "activation_rows": dict(sorted(activation_rows.items())),
             "max_act_rows": int(max_act_rows),
         }
-        _write_render_score_sidecar(
-            None if cache_dir_path is None else cache_dir_path / "render_scores.json",
-            render_score_records,
-        )
+        if cache_dir_path is not None:
+            score_path = cache_dir_path / "render_scores.json"
+            _write_render_score_sidecar(score_path, render_score_records,
+                retained_packed=_packed_render_scores(_load_render_score_sidecar(score_path)))
         if progress:
             print(
                 f"[prod-cache/mtp] rendered {rendered} exact MTP cache "

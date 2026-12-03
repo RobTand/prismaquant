@@ -2670,16 +2670,24 @@ def _load_render_score_sidecar(path: Path | None) -> dict[str, dict[str, object]
     return out
 
 
+def _packed_render_scores(records):
+    return {key: record for key, record in records.items()
+            if record.get("schema") == PACKED_EXPERT_RENDER_SCORE_SCHEMA}
+
+
 def _write_render_score_sidecar(
     path: Path | None,
     records: Mapping[str, Mapping[str, object]],
+    *,
+    retained_packed: Mapping[str, Mapping[str, object]] | None = None,
 ) -> None:
     if path is None:
         return
 
+    published = {**(retained_packed or {}), **records}
     payload = {
         "schema": "prismaquant.production_render_scores.v1",
-        "records": dict(sorted((str(k), dict(v)) for k, v in records.items())),
+        "records": dict(sorted((str(k), dict(v)) for k, v in published.items())),
     }
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(DIRECT_ASCII_INDENT2_LAX.text(payload))
@@ -6113,10 +6121,10 @@ def fill_production_weight_cache(
     )
     requested_score_keys = {_render_score_record_key(qname, fmt)
                             for qname, formats in render_formats_by_qname.items() for fmt in formats}
-    render_score_records = {
-        key: record for key, record in _load_render_score_sidecar(render_score_sidecar_path).items()
-        if key in requested_score_keys
-    }
+    previous_scores = _load_render_score_sidecar(render_score_sidecar_path)
+    retained_packed_scores = _packed_render_scores(previous_scores)
+    render_score_records = {key: record for key, record in previous_scores.items()
+                            if key in requested_score_keys}
     # Every retained cost enters the fill here -- the disk-resume branch below
     # keeps them by key, and a fully-rendered directory never reaches that
     # branch at all -- so this is the one place to ask whether they were
@@ -6561,7 +6569,8 @@ def fill_production_weight_cache(
             del w_dq
             if progress and done % 25 == 0:
                 print(f"[prod-cache] {done}/{n}", flush=True)
-                _write_render_score_sidecar(render_score_sidecar_path, render_score_records)
+                _write_render_score_sidecar(render_score_sidecar_path, render_score_records,
+                                            retained_packed=retained_packed_scores)
         # Free this Linear's activation tensor — won't render this qname
         # again, and the activation can be tens of MB on big models.
         activations.pop(qname, None)
@@ -6596,7 +6605,8 @@ def fill_production_weight_cache(
             f"{len(failed)} failures",
             flush=True,
         )
-    _write_render_score_sidecar(render_score_sidecar_path, render_score_records)
+    _write_render_score_sidecar(render_score_sidecar_path, render_score_records,
+                                retained_packed=retained_packed_scores)
     render_gate_summary = _summarize_render_gate_records(render_gate_records)
     cache = ProductionWeightCache(
         weights=weights,
@@ -7241,6 +7251,8 @@ def _finalize_packed_expert_cache_metadata(
     score_records: Mapping[str, Mapping[str, object]],
     gate_records: Mapping[tuple[str, str], Mapping[str, object]],
     coverage: Mapping[str, Mapping[str, object]],
+    reserved_repairs: set[str],
+    retained_packed_scores: Mapping[str, Mapping[str, object]],
     cache_dir_path: Path | None,
 ) -> None:
     """Publish candidate scores and one gate record per stored weight.
@@ -7329,11 +7341,15 @@ def _finalize_packed_expert_cache_metadata(
             sorted(merged_coverage.items())
         )
 
+    repaired = len(reserved_repairs & merged_scores.keys())
     pending = max(0, metadata.get("requested_entries", 0) - len(existing_scores))
-    metadata["requested_entries"] = len(merged_scores) + pending
+    dense_failures = sum(qname not in packed_scope_names for qname, _fmt in (cache.failed or {}))
+    metadata["requested_entries"] = len(merged_scores) + pending - min(
+        repaired, max(0, pending - dense_failures))
     if cache_dir_path is not None:
         _write_render_score_sidecar(
             cache_dir_path / "render_scores.json", merged_scores,
+            retained_packed=retained_packed_scores,
         )
 
 
@@ -7667,7 +7683,29 @@ def fill_packed_expert_cache_entries(
         raise RuntimeError(
             "ProductionWeightCache render_scores.records is not a mapping"
         )
+    retained_packed_scores = (
+        _packed_render_scores(_load_render_score_sidecar(cache_dir_path / "render_scores.json"))
+        if cache_dir_path is not None and module_acts_override is None else {}
+    )
+    reserved_repairs = set()
     packed_score_records: dict[str, dict[str, object]] = {}
+    for _q, _mod, _parent, _param, full, fmt in in_scope:
+        render_fmt = canonical_cache_candidate(_render_base_format(fmt))
+        weight_key = (full, render_fmt)
+        score_key = _render_score_record_key(full, fmt)
+        if weight_key in cache.weights:
+            # A repair on an existing weight can satisfy a pending request.
+            if score_key not in existing_score_records:
+                reserved_repairs.add(score_key)
+        elif score_key in retained_packed_scores:
+            record = retained_packed_scores[score_key]
+            if ((record.get("qname"), record.get("format"), record.get("render_format"))
+                    != (full, _render_score_format(fmt), _render_base_format(render_fmt))):
+                raise RuntimeError(f"packed render score {score_key!r} body identity differs")
+            shard = cache_dir_path / cache_weight_filename(full, render_fmt)
+            if shard.is_file() and _stored_candidate_render_score_dtype(record) is not None:
+                packed_score_records[score_key] = record
+
     packed_gate_records: dict[tuple[str, str], dict[str, object]] = {}
     existing_coverage_records = _packed_expert_metadata_scope(
         cache.metadata or {}, "packed_expert_coverage",
@@ -7688,7 +7726,7 @@ def fill_packed_expert_cache_entries(
     # so they answer the same question before this append prices anything
     # else (#227).
     _check_resumed_render_score_policies(
-        existing_score_records,
+        {**existing_score_records, **packed_score_records},
         policy=packed_score_policy,
         where="packed expert cache resume",
     )
@@ -8299,6 +8337,8 @@ def fill_packed_expert_cache_entries(
         score_records=packed_score_records,
         gate_records=packed_gate_records,
         coverage=coverage,
+        reserved_repairs=reserved_repairs,
+        retained_packed_scores=retained_packed_scores,
         cache_dir_path=cache_dir_path,
     )
 
