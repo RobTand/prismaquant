@@ -4,8 +4,8 @@
 
 use crate::fsx::{self, ContentStat, R, decline};
 use crate::json::{self, J, int, obj};
+use ring::digest::{Context, SHA256};
 use rustix::fs::FileType;
-use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
 
@@ -92,8 +92,8 @@ pub fn header_spans(header: &J, data_bytes: u64) -> R<Vec<(u128, u128, String)>>
 fn read_exact(
     file: &mut File,
     length: u128,
-    full: &mut Sha256,
-    mut tensor: Option<&mut Sha256>,
+    full: &mut Context,
+    mut tensor: Option<&mut Context>,
     keep: bool,
 ) -> R<(Vec<u8>, u64)> {
     let mut kept = Vec::new();
@@ -131,7 +131,7 @@ pub struct Container {
 fn verify_container(root: &std::os::fd::OwnedFd, name: &str) -> R<Container> {
     let (mut file, opened) = fsx::open_regular(root, name)?;
     let initial = fsx::content_stat(&opened);
-    let mut full = Sha256::new();
+    let mut full = Context::new(&SHA256);
     let (prefix, mut calls) = read_exact(&mut file, 8, &mut full, None, true)?;
     let mut raw = [0u8; 8];
     raw.copy_from_slice(&prefix);
@@ -147,9 +147,9 @@ fn verify_container(root: &std::os::fd::OwnedFd, name: &str) -> R<Container> {
     let spans = header_spans(&header, initial.bytes - 8 - header_length)?;
     let mut tensors = Vec::with_capacity(spans.len());
     for (start, end, tensor) in spans {
-        let mut digest = Sha256::new();
+        let mut digest = Context::new(&SHA256);
         calls += read_exact(&mut file, end - start, &mut full, Some(&mut digest), false)?.1;
-        tensors.push((tensor, fsx::hex(&digest.finalize())));
+        tensors.push((tensor, fsx::hex(digest.finish().as_ref())));
     }
     if fsx::content_stat(&rustix::fs::fstat(&file)?) != initial {
         return decline("file stat changed during content verification");
@@ -162,7 +162,7 @@ fn verify_container(root: &std::os::fd::OwnedFd, name: &str) -> R<Container> {
     tensors.sort();
     Ok(Container {
         stat: initial,
-        sha256: fsx::hex(&full.finalize()),
+        sha256: fsx::hex(full.finish().as_ref()),
         tensors,
         bytes_read: initial.bytes,
         read_calls: calls,

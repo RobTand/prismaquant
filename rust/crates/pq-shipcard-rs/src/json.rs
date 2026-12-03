@@ -6,6 +6,7 @@
 //! never "Python refuses". `write` reproduces `json.dumps(..., sort_keys=True,
 //! separators=(",", ":"), ensure_ascii=True, allow_nan=True)` byte for byte.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -128,6 +129,7 @@ impl Parser<'_> {
     fn object(&mut self, depth: usize) -> Result<J, String> {
         self.i += 1;
         let mut items: Vec<(String, J)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
         self.ws();
         if self.eat("}") {
             return Ok(J::Obj(items));
@@ -144,10 +146,13 @@ impl Parser<'_> {
             }
             self.ws();
             let value = self.value(depth + 1)?;
-            match items.iter_mut().find(|(k, _)| *k == key) {
+            match index.get(&key) {
                 Some(_) if self.strict => return Err("duplicate key".into()),
-                Some(slot) => slot.1 = value,
-                None => items.push((key, value)),
+                Some(&at) => items[at].1 = value,
+                None => {
+                    index.insert(key.clone(), items.len());
+                    items.push((key, value));
+                }
             }
             self.ws();
             if self.eat("}") {

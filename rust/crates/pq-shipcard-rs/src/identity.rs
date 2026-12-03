@@ -6,7 +6,6 @@
 
 use crate::fsx::{self, Entry, R, decline};
 use crate::json::{self, J, int, obj, py_eq};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 
@@ -51,7 +50,7 @@ fn is_stage(name: &str) -> Option<bool> {
 }
 
 pub fn sha_text(text: &str) -> String {
-    fsx::hex(&Sha256::digest(text.as_bytes()))
+    fsx::hex(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref())
 }
 
 fn hex64(v: Option<&J>) -> bool {

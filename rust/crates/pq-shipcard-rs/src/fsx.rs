@@ -6,8 +6,8 @@
 //! from the same descriptor, and a file whose stat moves while it is read is
 //! declined, so no name is resolved twice for one claim.
 
+use ring::digest::{Context, SHA256};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags, Stat};
-use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
@@ -176,7 +176,7 @@ fn unchanged(file: &File, before: &Stat, rel: &str) -> R<()> {
 /// The whole file: its size and SHA-256 from one descriptor.
 pub fn hash_file(root: impl AsFd, rel: &str) -> R<(u64, String)> {
     let (mut file, st) = open_regular(root, rel)?;
-    let mut digest = Sha256::new();
+    let mut digest = Context::new(&SHA256);
     let mut buffer = vec![0u8; CHUNK];
     let mut total = 0u64;
     loop {
@@ -191,7 +191,7 @@ pub fn hash_file(root: impl AsFd, rel: &str) -> R<(u64, String)> {
     if total != st.st_size as u64 {
         return decline(format!("{rel}: size differs from bytes read"));
     }
-    Ok((total, hex(&digest.finalize())))
+    Ok((total, hex(digest.finish().as_ref())))
 }
 
 /// The whole file's bytes, for the small JSON documents an identity parses.

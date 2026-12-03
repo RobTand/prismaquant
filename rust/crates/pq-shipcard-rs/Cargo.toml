@@ -9,7 +9,7 @@ description = "Optional native engine for prismaquant/shipcard.py identity and c
 
 [dependencies]
 rustix = { version = "1", features = ["fs", "std"] }
-sha2 = "0.10"
+ring = "0.17"
 
 [profile.release]
 panic = "abort"
