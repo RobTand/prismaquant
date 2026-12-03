@@ -125,7 +125,7 @@ def _alloc_core_open_library(path: str, pin: str) -> ctypes.CDLL | AllocatorCore
     return lib
 
 
-def engine() -> ctypes.CDLL | None:
+def allocator_core_engine() -> ctypes.CDLL | None:
     """The verified library, or None when the Python reference is selected."""
     mode = os.environ.get(ENGINE_ENV, "auto")
     if mode not in {"auto", "python", "rust"}:

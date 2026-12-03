@@ -1548,7 +1548,7 @@ def solve_allocation(stats: dict, candidates: dict[str, list[Candidate]],
     """
     import numpy as np
 
-    lib = allocator_core_rs.engine()
+    lib = allocator_core_rs.allocator_core_engine()
     names = list(candidates.keys())
     total_params = sum(stats[n]["n_params"] for n in names)
     if total_params == 0:

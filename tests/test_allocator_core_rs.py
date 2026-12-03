@@ -90,7 +90,7 @@ def test_python_engine_checks_the_config_but_never_loads_the_library(clean_env):
     clean_env.setenv(rs.LIB_ENV, "/nonexistent/libpq.so")
     _refusal("SHA-256")
     clean_env.setenv(rs.SHA_ENV, GOOD_PIN)
-    assert rs.engine() is None
+    assert rs.allocator_core_engine() is None
 
 
 class _Stub:
@@ -113,20 +113,20 @@ def _toy():
 
 @pytest.mark.parametrize("code, value", [(3, None), (99, None), (-1, None), (0, 2), (0, -1)])
 def test_internal_errors_and_invalid_replies_raise(monkeypatch, code, value):
-    monkeypatch.setattr(rs, "engine", lambda: _Stub(code, value))
+    monkeypatch.setattr(rs, "allocator_core_engine", lambda: _Stub(code, value))
     with pytest.raises(rs.AllocatorCoreError):
         solve_allocation(*_toy(), 6.0)
 
 
 def test_answers_and_declines_are_taken_as_given(clean_env):
     want = solve_allocation(*_toy(), 6.0)
-    clean_env.setattr(rs, "engine", lambda: _Stub(2))
+    clean_env.setattr(rs, "allocator_core_engine", lambda: _Stub(2))
     before = dict(rs.declines)
     assert repr(solve_allocation(*_toy(), 6.0)) == repr(want)  # a decline runs the reference
     assert rs.declines["dp"] == before["dp"] + 1
-    clean_env.setattr(rs, "engine", lambda: _Stub(1))
+    clean_env.setattr(rs, "allocator_core_engine", lambda: _Stub(1))
     assert solve_allocation(*_toy(), 6.0) is None
-    clean_env.setattr(rs, "engine", lambda: _Stub(0, 1))
+    clean_env.setattr(rs, "allocator_core_engine", lambda: _Stub(0, 1))
     assert set(solve_allocation(*_toy(), 6.0)[0].values()) == {"FP8"}
 
 
@@ -137,7 +137,7 @@ def test_float_subclasses_decline_and_numpy_traps_reach_the_kernel(clean_env):
     stats, cands = _toy()
     want = solve_allocation(stats, cands, 6.0)
     stub = _Stub(0, 1)
-    clean_env.setattr(rs, "engine", lambda: stub)
+    clean_env.setattr(rs, "allocator_core_engine", lambda: stub)
     for cs in cands.values():
         cs[1].predicted_dloss = Loss(0.5)
     before = rs.declines["dp"]
@@ -192,10 +192,10 @@ def test_concurrent_first_calls_load_the_library_once(clean_env):
     clean_env.setattr(rs, "_alloc_core_open_library", load)
     clean_env.setenv(rs.LIB_ENV, "/concurrent/lib.so")
     clean_env.setenv(rs.SHA_ENV, "1" * 64)
-    first = threading.Thread(target=lambda: results.append(rs.engine()))
+    first = threading.Thread(target=lambda: results.append(rs.allocator_core_engine()))
     first.start()
     assert entered.wait(timeout=30)
-    second = threading.Thread(target=lambda: results.append(rs.engine()))
+    second = threading.Thread(target=lambda: results.append(rs.allocator_core_engine()))
     second.start()
     first.join(timeout=60)
     second.join(timeout=60)
@@ -217,7 +217,7 @@ def test_an_interrupted_load_closes_its_memfd(clean_env, tmp_path):
     clean_env.setenv(rs.LIB_ENV, str(lib))
     clean_env.setenv(rs.SHA_ENV, hashlib.sha256(lib.read_bytes()).hexdigest())
     with pytest.raises(KeyboardInterrupt):
-        rs.engine()
+        rs.allocator_core_engine()
     with pytest.raises(OSError) as closed:
         os.fstat(fds[0])
     assert closed.value.errno == errno.EBADF
@@ -228,7 +228,7 @@ def test_a_numpy_scalar_operand_warns_once(clean_env):
     stats = {"u0": {"n_params": 1000}}
     counts = []
     for engine in (None, _Stub(3)):  # the stub raises if it is ever called
-        clean_env.setattr(rs, "engine", lambda: engine)
+        clean_env.setattr(rs, "allocator_core_engine", lambda: engine)
         cands = {"u0": [Candidate("F0", 4.5, 562, big), Candidate("F1", 8.25, 1031, -big)]}
         with warnings.catch_warnings(record=True) as seen, np.errstate(over="warn"):
             warnings.simplefilter("always")
@@ -251,13 +251,13 @@ def test_a_rate_type_that_compares_equal_to_float_declines(clean_env):
     for cs in cands.values():
         cs[1].bits_per_param = Rate(cs[1].bits_per_param)
     want = solve_allocation(stats, cands, 6.0)
-    clean_env.setattr(rs, "engine", lambda: _Stub(3))  # the stub raises if it is ever called
+    clean_env.setattr(rs, "allocator_core_engine", lambda: _Stub(3))  # the stub raises if it is ever called
     assert repr(solve_allocation(stats, cands, 6.0)) == repr(want)
 
 
 def test_a_signaling_nan_gain_raises_invalid_as_numpy_does():
     snan = struct.unpack("<d", struct.pack("<Q", 0x7FF0000000000001))[0]
-    lib = rs.engine() if CONFIGURED else None
+    lib = rs.allocator_core_engine() if CONFIGURED else None
     for gain in (snan, math.nan):
         try:
             with np.errstate(invalid="raise"):
@@ -312,7 +312,7 @@ def test_an_interrupted_memfd_write_leaks_no_descriptor(clean_env, tmp_path):
     clean_env.setenv(rs.LIB_ENV, str(lib))
     clean_env.setenv(rs.SHA_ENV, hashlib.sha256(lib.read_bytes()).hexdigest())
     with pytest.raises(KeyboardInterrupt):
-        rs.engine()
+        rs.allocator_core_engine()
     for fd in fds:
         with pytest.raises(OSError) as closed:
             os.fstat(fd)
