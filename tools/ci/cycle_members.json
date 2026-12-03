@@ -8993,6 +8993,7 @@
   },
   "prismaquant/tessera_serving_runtime_pin.py": {
    "importers": [
+    "//:prismaquant/served_task_witness",
     "//:prismaquant/tessera_export_lane_cycle",
     "//:tools/ci/bazel_selection",
     "//tests:prismabuild_scan",
