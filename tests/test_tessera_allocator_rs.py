@@ -6,6 +6,7 @@ fault, and any answer Python cannot prove, raises: a configured engine never sil
 import dataclasses
 import json
 import os
+import shutil
 import struct
 import sys
 from types import MappingProxyType
@@ -56,16 +57,6 @@ def test_a_configured_engine_fault_raises(tmp_path, monkeypatch, menu, body):
     engine(monkeypatch, script(tmp_path, body))
     with pytest.raises(RuntimeError):
         ta.tessera_pareto_frontier(menu)
-
-
-def test_a_missing_or_unrunnable_engine_raises(tmp_path, monkeypatch, menu):
-    garbage = tmp_path / "garbage"
-    garbage.write_bytes(b"\x00\x01 not an executable")
-    garbage.chmod(0o755)
-    for path in (tmp_path / "missing", script(tmp_path, "pass", executable=False), garbage):
-        engine(monkeypatch, path)
-        with pytest.raises(RuntimeError):
-            ta.tessera_pareto_frontier(menu)
 
 
 def test_an_explicit_domain_refusal_runs_the_reference(tmp_path, monkeypatch, menu):
@@ -176,6 +167,8 @@ def test_engine_path_is_validated_before_wire_eligibility(tmp_path, monkeypatch,
     (root / "link").symlink_to(real)
     (root / "dir").symlink_to(root)
     os.mkfifo(root / "fifo")
+    (root / "garbage").write_bytes(b"\x00\x01 not an executable")
+    (root / "garbage").chmod(0o755)
     huge = ta.build_tessera_allocator_candidate(
         "u", (256, 256), family=FAMILY, body_rate_q256=256, layout="tight", schedule=None,
         alphabets=None, predicted_dloss=1.0, target_profile="research", sidecar_header_bytes=1 << 64)
@@ -185,6 +178,9 @@ def test_engine_path_is_validated_before_wire_eligibility(tmp_path, monkeypatch,
         for records in (menu, [huge]):
             with pytest.raises(ta.TesseraEngineError):
                 ta.tessera_pareto_frontier(records)
+    engine(monkeypatch, root / "garbage")  # a valid path, but the kernel cannot run it
+    with pytest.raises(ta.TesseraEngineError):
+        ta.tessera_pareto_frontier(menu)
 
 
 REPLY = ta._RS_RESPONSE
@@ -226,10 +222,20 @@ def test_a_strict_reply_is_accepted(tmp_path, monkeypatch, menu):
     b'{"schema":"%s","kind":"domain","error":"x","extra":1}' % DECLINE.encode(),
     b'{"schema":"%s","kind":"protocol","error":"x"}' % DECLINE.encode(),
     b'{"schema":"%s","kind":"domain","error":"\xff"}' % DECLINE.encode(),
+    b'{"schema":"%s","kind":"domain","error":"\\ud800"}' % DECLINE.encode(),
 ])
 def test_an_exit_two_decline_must_be_exact(tmp_path, monkeypatch, menu, stderr):
     with pytest.raises(ta.TesseraEngineError):
         one(monkeypatch, tmp_path, stderr=stderr)([menu[0]])
+
+
+def test_an_execute_only_binary_is_accepted_by_the_path_check(tmp_path, monkeypatch, menu):
+    path = tmp_path.resolve() / "engine"
+    shutil.copy(shutil.which("false"), path)
+    path.chmod(0o100)
+    engine(monkeypatch, path)
+    with pytest.raises(ta.TesseraEngineError, match="exited 1"):
+        ta.tessera_pareto_frontier(menu)
 
 
 def test_a_denied_record_with_nan_metadata_still_fails_the_identity_digest(menu):
