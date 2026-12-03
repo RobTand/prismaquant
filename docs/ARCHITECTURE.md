@@ -24288,8 +24288,12 @@ path to a regular file, never a link) and its `PQ_ANCHORED_COST_RS_SHA256` to se
 (`PQ_ANCHORED_COST_ENGINE` is `auto`, `python` or `rust`; `rust` refuses when the library is missing). The default is
 Python. The loader hashes the bytes it read and `dlopen`s a private `0o700` copy of exactly those bytes under `TMPDIR`.
 The kernel reads raw buffers, so only exact built-in inputs reach it: `CandidateSpec` itself (not a subclass), `str`
-labels that are not blank and plain `float` values. Any other input (a subclass, a `bool`, an `int`, `None`)
-runs the Python reference, which judges it. The Rust kernels never word an error: when one refuses, Python re-runs
+labels that are not blank, and plain `float` values. A validated spec already holds `float` features (an `int` is
+normalized to `float` first), and observation values go through `float()` before the check, so plain `int` inputs
+dispatch to Rust as floats. Anything else (a `CandidateSpec` subclass, a `str` or `float` subclass, a blank label)
+takes the Python reference, which judges it and keeps `origin/main`'s errors and row order. For a `CandidateSpec`
+subclass the fit runs in Python, and the residual diagnostic still runs in Rust on the resulting floats.
+The Rust kernels never word an error: when one refuses, Python re-runs
 its reference, which raises the native error; a refusal the reference accepts raises `AnchoredCostError`. The FFI
 checks pointer alignment, size bounds, null pointers and output overlap before it reads any buffer. The Rust price path
 was measured no faster than Python and is not wired. See the

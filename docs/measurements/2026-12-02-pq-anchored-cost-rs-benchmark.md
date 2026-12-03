@@ -98,7 +98,7 @@ Wall ms per call (min / median / max over the 3 runs of each run's median), CPU 
 | | **head Rust** | **5.259 / 5.657 / 6.661** | **6.352** | 31.1 |
 | `price_anchored_candidates`, 1000 units x 2 segments x 8 rungs | base Python | 140.310 / 161.544 / 261.159 | 170.708 | 46.1 |
 | | head Python | 143.235 / 153.527 / 253.046 | 152.967 | 46.1 |
-| | head Rust (only fit and dex are Rust here) | 136.447 / 151.653 / 165.176 | 157.036 | 46.0 |
+| | head Rust (timed call is the same Python code) | 136.447 / 151.653 / 165.176 | 157.036 | 46.0 |
 
 Earlier jobs of the same harness (`f63DqpyU38B`, `f63CChJJyd1`, code before the loader and FFI change, fit code
 identical) gave fit 8x4: 0.445 / 0.468 / 0.272 ms (base / head Python / Rust median) and fit 64x16:
@@ -108,8 +108,10 @@ Reading:
 
 - **Fit: 1.5x faster on the small panel (0.441 to 0.297 ms) and 2.1x on the large panel (11.9 to 5.7 ms)**, in wall and CPU. Across the
   three jobs the large-panel gain is 1.5x to 2.2x. RSS rises by 0.7 MiB (the loaded library).
-- **Pricing code is identical on all three arms** apart from the fit and residual calls it makes once per segment;
-  its spread (140 to 261 ms across runs of one arm) is noise, so no pricing speedup or slowdown is claimed.
+- **The timed pricing call is the same Python code on all three arms.** `bench.py` builds the fits in setup, before it
+  times `price_anchored_candidates` (`bench.py` lines 89 to 102). The head-Rust arm's 4 fit and 2 dex kernel calls
+  (`engine_calls`) all happen there, not in the timed call. Its spread (140 to 261 ms across runs of one arm) is
+  therefore noise, and no pricing speedup or slowdown is claimed.
 - Head Python is not slower than base Python for the fit cases beyond noise.
 
 ### Host telemetry (Netdata, principle 13)
@@ -127,8 +129,9 @@ The job queried the worker's Netdata at the start and at the end of the run
 | 120 s before | 73.4 % (55.3 to 89.5) | 58.9 / 13.7 % | 0.71 % | 0 |
 | 79 s during | 71.3 % (45.5 to 84.2) | 57.3 / 13.2 % | 0.74 % | 0 |
 
-The host ran at about 70 % busy from other jobs before and during the benchmark, with no steal and under 1 % iowait. That load explains the run-to-run
-spread in the table; the fit gain is larger than that spread in every job.
+Ambient host load, stated as measured: about 70 % busy from other jobs before and during the benchmark, with no steal and
+under 1 % iowait. The samples are host-wide one-second readings, not tied to individual runs, so they are not used to explain
+any single run's variance. The fit gain (about 2x on the large panel) exceeds the observed spread in every job.
 
 ### Profile (principle 15)
 
