@@ -1423,7 +1423,7 @@ def artifact_lane(card: Mapping[str, Any], *, model_dir=None) -> str | None:
                 spec = load_lane_spec(name)
             except KeyError:
                 matches = [item for item in all_lane_specs()
-                           if item.quant_method and item.quant_method.strip().lower() == name]
+                           if name in item.quant_methods]
                 if len(matches) != 1:
                     raise ValueError(f"{source} declares an unknown or ambiguous lane {raw!r}") from None
                 spec = matches[0]
@@ -2042,8 +2042,7 @@ def _is_rate_axis_artifact(
     from prismaquant.lane_spec import rate_axis_lanes
 
     lanes = rate_axis_lanes()
-    methods = {spec.quant_method.strip().lower()
-               for spec in lanes if spec.quant_method}
+    methods = {method for spec in lanes for method in spec.quant_methods}
     containers = {spec.export_container.strip().lower() for spec in lanes}
     build = card.get("build")
     if isinstance(build, Mapping):

@@ -433,3 +433,32 @@ def test_the_source_model_identity_is_validated_once_not_per_row(env, monkeypatc
         assert type(row["probe_identity"]) is dict
     monkeypatch.setattr(cost_streaming_identity, "validate_streamed_model_identity", original)
     assert all(joint_aura_rows.validate_joint_aura_entry(row) for row in rows)
+
+
+def test_mtp_prices_two_term_activation_from_the_qualified_base_render(env, monkeypatch):
+    from prismaquant import tessera_runtime_contract as runtime
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant.joint_served_activation import row_term_bindings
+    from tessera_runtime_contract_v72_fixtures import BUILDS, FIXTURE, IMAGE, PLATFORM
+
+    import hashlib
+    import json
+
+    raw = FIXTURE.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    attestation = runtime._parse_activation_quantizers(json.loads(raw), str(FIXTURE))
+    monkeypatch.setattr(runtime, "packaged_activation_quantizers", lambda: (digest, attestation))
+    t2 = candidate_format(E4M3_RUNG, FP8_T2)
+    target = next(iter(env.modules))
+    env.formats[target].append(t2)
+    env.wire[target][t2] = env.wire[target][E4M3_RUNG]
+    with pytest.raises(ValueError, match="missing verified row_terms_v1 binding"):
+        env.run()
+    env.cache._joint_row_term_bindings = row_term_bindings(
+        env.formats, {FP8_T2: dict(platform=PLATFORM, executing_image=IMAGE, kernel_build=BUILDS[FP8_T2])})
+    rows = env.run()["costs"][target]
+    t1_op = rows[E4M3_RUNG]["joint_operator_identity"]
+    t2_op = rows[t2]["joint_operator_identity"]
+    assert t2_op["rendered_weight"] == t1_op["rendered_weight"]
+    assert t2_op["activation"]["row_terms_v1"]["contract_sha256"] == digest
+    assert rows[t2]["x2_per_probe"] != rows[E4M3_RUNG]["x2_per_probe"]

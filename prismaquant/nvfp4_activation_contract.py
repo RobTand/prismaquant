@@ -1643,6 +1643,40 @@ def nvfp4_e2m1_code(normalized: _this.torch.Tensor) -> _this.torch.Tensor:
     return index | (torch.signbit(normalized).to(index.dtype) << 3)
 
 
+def nvfp4_two_term_parts(rows):
+    """Return packed E2M1, row multipliers, UE4M3 and FP32 values per term."""
+    torch = _this.torch
+    if rows.ndim != 2 or not rows.shape[1] or rows.shape[1] % 16:
+        raise ValueError("dynamic NVFP4 requires complete rows of group-16 inputs")
+    x = rows.float()
+    limit = torch.finfo(torch.float32).max
+    parts = []
+    for _ in range(2):
+        peak = x.abs().amax(dim=1, keepdim=True)
+        torch._assert_async(peak.isfinite().all(), "expected finite FP32 activations and residuals")
+        multiplier = torch.where((peak.double() / 2688).float() == 0, 1.,
+                                 (2688 / peak.double()).float().clamp_max(limit))
+        groups = x.unflatten(1, (-1, 16))
+        amax = groups.abs().amax(dim=2, keepdim=True)
+        scale = ((amax.double() / 6).float() * multiplier.unsqueeze(-1)).clamp_max(448)
+        group_codes = scale.to(torch.float8_e4m3fn)
+        scale = group_codes.float()
+        normalized = torch.where(scale == 0, 0., ((groups * multiplier.unsqueeze(-1)) / scale).clamp(-6, 6))
+        code = nvfp4_e2m1_code(normalized)
+        packed = (code[..., ::2] | (code[..., 1::2] << 4)).flatten(1).to(torch.uint8)
+        values = _e2m1_positive_table(x.device)[code & 7]
+        values = torch.copysign(values, normalized)
+        decoded = ((values * scale) / multiplier.unsqueeze(-1)).clamp(-limit, limit).flatten(1)
+        parts.append((packed, multiplier, group_codes.flatten(1), decoded))
+        x = x - decoded
+    return tuple(parts)
+
+
+def nvfp4_two_term_qdq(x):
+    hi, lo = nvfp4_two_term_parts(x.reshape(-1, x.shape[-1]))
+    return (hi[3] + lo[3]).reshape(x.shape)
+
+
 class ActivationScaleContractError(RuntimeError):
     """A consumer had to price the served static-scale contract and had no
     calibrated maximum to derive its ``input_global_scale`` from.

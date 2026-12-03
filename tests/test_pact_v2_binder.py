@@ -600,3 +600,48 @@ def test_multilayer_schedule_binds_repeated_boundary_classes_and_refuses_id_coll
         refused = case.run(caps=caps, schedule=replace(case.schedule, edges={D: colliding_edges}))
         assert (refused["status"], refused["points"]) == ("coverage_error", [])
         assert "duplicate edge" in refused["first_refusal"]
+
+
+@pytest.mark.parametrize("receipt_matches", [True, False])
+def test_physical_receipt_requires_the_same_activation_operator(tmp_path, receipt_matches):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+
+    wire = receipt_fixture(tmp_path)
+    scope = op_row(FP8, "x", ("x",), (1024,))
+    if receipt_matches:
+        scope["activation_contract"] = FP8_T2
+    register(wire, "fp8", scope)
+    wire["checkpoint_rows"] = [dict(phase=D, active_set=[FP8], price=price(0))]
+    fmt = candidate_format(f"{FP8}_R1024", FP8_T2)
+    option = BlockOption({"x": fmt}, 0, 1, {D: 0}, (OperatorUse("fp8", "x", ("x",)),),
+                         (1024 * 1028,), (0,), (0,))
+    doc = one_block(tmp_path, wire, option).run()
+    if receipt_matches:
+        assert best(doc)["assignment"] == {"x": fmt}
+    else:
+        assert doc["status"] == "coverage_error"
+        assert "activation_contract mismatch" in doc["first_refusal"]
+
+
+def test_shared_fp8_alias_separates_t1_and_t2_and_default_scope_round_trips(tmp_path):
+    from prismaquant.activation_operators import FP8_T2
+
+    wire = receipt_fixture(tmp_path)
+    t1 = "fp8_per_token_dynamic"
+    for key, activation in (("one", t1), ("two", FP8_T2)):
+        register(wire, key, op_row(FP8, key, ("proj",), (1024,)) |
+                 dict(quantizer="fp8", activation_contract=activation))
+    wire["site_rows"] = [dict(phase=D, site="shared", readers=["one", "two"],
+                              aliases=["quantized", "quantized"], price=price(0))]
+    expected = ComminglingScope.parse(wire["scope"])
+
+    def load():
+        source = pin(tmp_path, "activation-receipt", wire)
+        return load_commingling_penalties(source.path, expected_sha256=source.sha256, expected_scope=expected)
+
+    with pytest.raises(ValueError, match="quantizer alias crosses activation contracts"):
+        load()
+    wire["site_rows"][0]["aliases"][1] = "quantized-t2"
+    loaded = load()
+    assert loaded.scope.operators["one"].activation_contract == t1
+    assert loaded.scope.digest() == expected.digest()

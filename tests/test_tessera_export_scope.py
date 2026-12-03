@@ -675,3 +675,24 @@ def test_shell_admits_an_undeclared_lane_only_through_the_research_override():
     assert "require_lane_supported(profile" in gate
     # the override is part of the settings hash
     assert '"TESSERA_RESEARCH_ROUTE_OVERRIDE=$TESSERA_RESEARCH_ROUTE_OVERRIDE"' in driver
+
+
+@pytest.mark.parametrize("choice_t2,context_t2", [(True, True), (False, True), (True, False)])
+def test_export_binds_the_recorded_operator(case, monkeypatch, choice_t2, context_t2):
+    from prismaquant import lane_eligibility
+    from prismaquant.activation_operators import FP8_T2
+
+    if choice_t2:
+        case.payload[DENSE]["activation_contract"] = FP8_T2
+    _scope(case)["by_unit"][DENSE]["activation_contract"] = FP8_T2 if context_t2 else "fp8_per_token_dynamic"
+    _save(case)
+    table = lane_eligibility.load_eligibility_table(contract_path=case.contract)
+    scoped = replace(table, cells=tuple(replace(cell, activation_contract=FP8_T2)
+        if cell.structure == "dense" else cell for cell in table.cells))
+    monkeypatch.setattr(lane_eligibility, "load_eligibility_table", lambda **kwargs: scoped)
+    if choice_t2 != context_t2:
+        with pytest.raises(export.TesseraExportLaneError, match="allocation context disagrees"):
+            export.require_assignment_scope(case.model, case.assignment, target=Target())
+        return
+    result = export.require_assignment_scope(case.model, case.assignment, target=Target())
+    assert {row["activation_contract"] for row in result["by_unit"][DENSE]["regime_routes"]} == {FP8_T2}

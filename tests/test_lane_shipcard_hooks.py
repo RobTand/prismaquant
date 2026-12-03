@@ -165,3 +165,16 @@ def test_the_route_histogram_obligation_is_the_lanes_declaration(monkeypatch):
     silent = dataclasses.replace(real, route_histogram_required=False)
     monkeypatch.setattr(lane_spec, "lane_spec_for_container", lambda _lane: silent)
     assert shipcard._verify_route_histogram({"lane": "tessera", "build": {}}) == []
+
+
+def test_activation_v1_artifact_owes_tessera_shipcard_gates(tmp_path):
+    import json
+
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"quantization_config": {"quant_method": "tessera_activation_v1"}}))
+    assert shipcard.artifact_lane({}, model_dir=tmp_path) == "tessera"
+    assert shipcard._is_rate_axis_artifact({}, model_dir=tmp_path)
+    assert "route.census" in shipcard.required_slots({}, model_dir=tmp_path)
+    config.write_text(json.dumps({"quantization_config": {"quant_method": "tessera_activation_v2"}}))
+    with pytest.raises(ValueError, match="unknown or ambiguous lane"):
+        shipcard.artifact_lane({}, model_dir=tmp_path)

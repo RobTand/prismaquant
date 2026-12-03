@@ -9,6 +9,7 @@ from math import fsum, isfinite
 from types import MappingProxyType
 from typing import Any
 
+from .activation_operators import FP8_T2, NVFP4_T2, candidate_activation, candidate_format
 from .digests import canonical_json_sha256
 from .joint_aura_rows import JOINT_CURRENCY, PER_SEQUENCE, validate_joint_aura_entry
 from .pact_quality_types import (
@@ -39,6 +40,10 @@ class QualityScopeKey:
     probe_ids: tuple[int, ...]
     sequence_attribution: str | None
 
+    def candidate(self, rung):
+        operator = self.activation_contract if self.activation_contract in (FP8_T2, NVFP4_T2) else None
+        return candidate_format(f"{self.family}_R{rung}", operator)
+
     @property
     def digest(self) -> str:
         return _quality_digest(asdict(self))
@@ -61,9 +66,25 @@ class QualityScopeKey:
         parsed = parse_tessera_format_name(operator["format"])
         if parsed is None or parsed[0].name != family:
             raise ValueError("anchor_scope_mismatch")
-        contract = tessera_serving_route(parsed[0], rung=parsed[1]).contract
+        selected = candidate_activation(operator["format"])
+        contract = selected or tessera_serving_route(parsed[0], rung=parsed[1]).contract
+        if operator["activation"].get("activation_contract") != selected:
+            raise ValueError("activation_contract_mismatch")
         if activation_contract is not None and activation_contract != contract:
             raise ValueError("activation_contract_mismatch")
+        if selected is not None:
+            from .format_registry import get_format
+            from .joint_aura import activation_identity
+            from .joint_served_activation import ROW_TERM_BINDINGS_KEY, require_row_term_binding
+
+            binding = operator["activation"].get("row_terms_v1")
+            require_row_term_binding(operator["format"], binding)
+            expected = activation_identity(get_format(operator["format"]),
+                {ROW_TERM_BINDINGS_KEY: {selected: binding}}, operator["qname"])
+            if _quality_digest(operator["activation"]) != _quality_digest(expected):
+                raise ValueError("T2 activation identity differs from the selected operator")
+            if row.get("input_global_scale") is not None or operator.get("served_activation_policy") is not None:
+                raise ValueError("dynamic activation has a donor-scale policy or static scale")
         ids = tuple(row["probe_ids"])
         if any(type(v) is not int for v in ids):
             raise ValueError("probe_coordinates_mismatch")
@@ -143,7 +164,7 @@ class ScopedSecondMomentResolver:
         rates = tuple(admitted_rungs)
         if any(type(rate) is not int for rate in (*rates, *validated_rows)):
             raise ValueError("q256 coordinates must be exact integers")
-        self._menu = {f"{scope.family}_R{q}": q for q in sorted(set(rates))}
+        self._menu = {scope.candidate(q): q for q in sorted(set(rates))}
         self._rates = tuple(sorted(validated_rows))
         self._measured: dict[int, QualityPrice | QualityGap] = {}
         self._fit_error = self._loo_error = self._loo = self._loo_ref = None
@@ -151,7 +172,7 @@ class ScopedSecondMomentResolver:
         refs = {}
         for q in self._rates:
             row = validated_rows[q]
-            fmt = f"{scope.family}_R{q}"
+            fmt = scope.candidate(q)
             try:
                 if q not in anchor_contexts:
                     raise ValueError("missing_anchor_context")
@@ -229,7 +250,8 @@ class ScopedSecondMomentResolver:
         lo, hi = self._rates[i - 1:i + 1]
         bracket = (self._measured[lo], self._measured[hi])
         try:
-            if tessera_serving_route(scope.family, rung=q).contract != scope.activation_contract:
+            contract = candidate_activation(fmt) or tessera_serving_route(scope.family, rung=q).contract
+            if contract != scope.activation_contract:
                 return self._gap(fmt, "activation_contract_mismatch")
             moments = self._surface.predict_components(q)
         except (ValueError, ArithmeticError) as exc:

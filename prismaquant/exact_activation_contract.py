@@ -11,6 +11,29 @@ def activation_cache_filename(name: str) -> str:
     return _FNAME_SUB.sub("__", name) + ".pt"
 
 
+def fp8_two_term_parts(rows):
+    """Return the E4M3FN codes, row scales and FP32 reconstruction per term."""
+    import torch
+
+    parts = []
+    x = rows.float()
+    for _ in range(2):
+        amax = x.abs().amax(dim=1, keepdim=True)
+        torch._assert_async(amax.isfinite().all(), "expected finite FP32 activations and residuals")
+        scale = (amax.double() / 448).float()
+        normalized = x / torch.where(scale == 0, 1., scale)
+        codes = normalized.clamp(-448, 448).to(torch.float8_e4m3fn)
+        decoded = codes.float() * scale
+        parts.append((codes, scale, decoded))
+        x = x - decoded
+    return tuple(parts)
+
+
+def fp8_two_term_qdq(x):
+    hi, lo = fp8_two_term_parts(x.reshape(-1, x.shape[-1]))
+    return (hi[2] + lo[2]).reshape(x.shape)
+
+
 EXACT_ACTIVATION_SCHEMA = 'prismaquant.exact_activation_entry.v1'
 
 

@@ -396,3 +396,93 @@ def test_activation_qdq_device_change_is_refused_without_cuda():
 
 
 from priced_model_screen import priced_model_screen  # noqa: F401  (module-scoped model screen)
+
+
+def test_two_term_joint_pricing_keeps_fp32_residual_without_a_scale(monkeypatch):
+    from dataclasses import replace
+
+    from prismaquant.exact_activation_contract import fp8_two_term_qdq
+    from prismaquant.joint_aura import activation_identity
+    from prismaquant.activation_operators import FP8_T2
+
+    monkeypatch.setenv("PRISMAQUANT_PROD_ACT_SCALES", "1")
+    name = "layer"
+    fmt = "TESSERA_E4M3_K1_R1024@" + FP8_T2
+    spec = replace(_spec(fmt, fp8_two_term_qdq), activation_contract=FP8_T2)
+    x = torch.tensor([[448., 432., 426.]], dtype=torch.bfloat16)
+    weight = torch.tensor([[0., 0., 2.]], dtype=x.dtype)
+    delta = torch.tensor([[0., 0., 1.]])
+    module = _linear(weight).bfloat16()
+    from prismaquant.joint_served_activation import ROW_TERM_BINDINGS_KEY
+
+    maximum = {name: .1, ROW_TERM_BINDINGS_KEY: {FP8_T2: {"activation_contract": FP8_T2}}}
+    receipt = activation_identity(spec, maximum, name)
+    assert receipt["activation_contract"] == FP8_T2
+    assert receipt["input_global_scale"] is None
+    assert receipt["activation_max_abs"] is None
+    assert receipt["clip_enabled"] is False
+
+    # The high term maps 432 to 448 and 426 to 416 at scale 1.
+    # The low term has peak 16 and rounds residual 10 / scale to code 288.
+    # The FP32 result is closer to 426 than to 428, so BF16 loses the delta.
+    low_scale = torch.tensor(16. / 448, dtype=torch.float32)
+    qx = torch.tensor([[448., 432., 416. + 288 * low_scale.item()]])
+    gradient = torch.ones(1, 1, dtype=x.dtype)
+    with SignedJointProjectionLease({name: module}, {name: {fmt: spec}},
+                                    {(name, fmt): delta}, activation_max_abs=maximum) as lease:
+        lease.begin_probe()
+        module(x).backward(gradient)
+        observed = lease.finish_probe()[name, fmt]
+    _assert_projection(observed, _oracle(weight, delta, x, qx, gradient))
+    assert observed["activation"] > .5
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_assignment_forward_accumulates_two_term_input_in_fp32(tmp_path, grouped):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from prismaquant.perturbed_x_cache import PerturbedActivationCache
+    from prismaquant.production_weight_cache import ProductionWeightCache
+
+    name = "0"
+    base = "TESSERA_E4M3_K1_R1024"
+    weight = torch.tensor([[0., -1., 1.]], dtype=torch.bfloat16).repeat(384, 1)
+    class GroupedLinear(torch.nn.Linear):
+        def forward(self, x):
+            groups = self.weight.reshape(2, -1, x.shape[-1])
+            return torch.bmm(x.transpose(0, 1), groups.transpose(1, 2)).transpose(0, 1)
+
+    if grouped:
+        layer = GroupedLinear(3, weight.shape[0], bias=False, dtype=weight.dtype)
+        layer.weight.data.copy_(weight)
+    else:
+        layer = _linear(weight).bfloat16()
+    model = torch.nn.Sequential(layer)
+    cache = ProductionWeightCache(weights={(name, base): weight}, levers={})
+    t2 = candidate_format(base, FP8_T2)
+    hooks = PerturbedActivationCache(model, {name: base},
+                                     tmp_path, cal_hash="test", input_rows=0,
+                                     production_weight_cache=cache)
+    assert not hooks.missing
+    x = torch.tensor([[448., 432., 426.]], dtype=torch.bfloat16)
+    # The high term contributes 416 - 448. The low term contributes
+    # (288 + 448) * (16 / 448). Cast only the final output to BF16.
+    expected = torch.tensor([[-32 + 736 * (16 / 448)]], dtype=x.dtype).expand(1, weight.shape[0])
+    if grouped:
+        x = x[:, None, :].expand(1, 2, 3)
+        expected = expected.reshape(1, 2, -1)
+    hooks.install()
+    try:
+        with hooks.frozen_weight_cache(), hooks.override({name: t2}):
+            torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
+    finally:
+        hooks.remove()
+    t2_hooks = PerturbedActivationCache(model, {name: t2}, tmp_path, cal_hash="test",
+                                        input_rows=0, production_weight_cache=cache)
+    t2_hooks.install()
+    try:
+        with t2_hooks.frozen_weight_cache(), t2_hooks.override({name: "BF16"}):
+            torch.testing.assert_close(model(x), torch.full_like(expected, -6.), rtol=0, atol=0)
+        torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
+    finally:
+        t2_hooks.remove()
+    torch.testing.assert_close(model(x), torch.full_like(expected, -6.), rtol=0, atol=0)

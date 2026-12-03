@@ -131,6 +131,7 @@ def _activation_qdq(
     activation_max_abs: dict,
     param_name: str | None,
     priced_input_global_scales: Mapping[str, float] | None = None,
+    *, fp32: bool = False,
 ) -> torch.Tensor:
     """Shared activation quantize-dequantize for the emulation hooks.
 
@@ -160,6 +161,9 @@ def _activation_qdq(
     two different quantizers (#227).  Absent -- no production cache, or a cache
     with no served rows -- there is nothing to disagree with and the hook is
     unchanged."""
+    if getattr(act_spec, "activation_contract", None) is not None:
+        qdq = act_spec.activation_quantize_dequantize(x)
+        return qdq if fp32 else qdq.to(x.dtype)
     from .joint_served_activation import format_activation_maxima
     activation_max_abs = format_activation_maxima(activation_max_abs, act_spec)
     contract = getattr(act_spec, "static_activation_contract", None)
@@ -196,6 +200,9 @@ def _packed_activation_qdq_is_row_local(spec) -> bool:
     quantizers may reduce over the batch and must use the eager reference.
     """
     contract = getattr(spec, "static_activation_contract", None)
+    if getattr(spec, "activation_contract", None) is not None:
+        # Grouped MM uses low-precision inputs. T2 needs FP32 accumulation.
+        return False
     if contract is not None and contract.measured_as_served:
         return True
     quantize = spec.activation_quantize_dequantize
@@ -2492,6 +2499,7 @@ class PerturbedActivationCache:
         for plan in self.plans:
             if self._try_install_nvfp4_fused_forward(plan):
                 continue
+            self._install_two_term_linear(plan)
             self._install_packed_expert_activation_quant(plan)
             self._handles.append(
                 plan.module.register_forward_pre_hook(
@@ -2502,7 +2510,7 @@ class PerturbedActivationCache:
             self._handles.append(
                 plan.module.register_forward_hook(
                     self._make_post_hook(plan),
-                    with_kwargs=True)
+                    with_kwargs=True, always_call=True)
             )
 
     def remove(self) -> None:
@@ -2976,7 +2984,7 @@ class PerturbedActivationCache:
             and not _env_truthy("PRISMAQUANT_FUSED_KERNEL_OVER_PROD_CACHE")
         ):
             return None
-        if not isinstance(plan.module, nn.Linear) or len(plan.params) != 1:
+        if type(plan.module) is not nn.Linear or len(plan.params) != 1:
             return None
         param_plan = plan.params[0]
         if param_plan.attr != "weight":
@@ -3029,28 +3037,64 @@ class PerturbedActivationCache:
             return param
         return q.to(device=param.device, dtype=param.dtype)
 
+    def _install_two_term_linear(self, plan: _ModulePlan) -> None:
+        module = plan.module
+        if not self.include_activation_quant or not isinstance(module, nn.Linear):
+            return
+        forward = module.forward
+        subclass = type(module) is not nn.Linear
+        if subclass:
+            # Call the subclass implementation directly while functional_call
+            # supplies FP32 parameters. The cache hooks run on the outer call.
+            class LinearForward(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.linear = module
+
+                def forward(self, *args, **kwargs):
+                    return forward(*args, **kwargs)
+
+            reference = LinearForward()
+
+        def two_term_forward(*args, **kwargs):
+            spec = self._active_activation_spec(plan)
+            if getattr(spec, "activation_contract", None) is None:
+                return forward(*args, **kwargs)
+            where, key, x = _first_tensor_location(args, kwargs)
+            if not isinstance(x, torch.Tensor):
+                return forward(*args, **kwargs)
+            name = _module_input_member_name(plan, x)
+            if not subclass:
+                return self._activation_linear(F.linear, x, module.weight, module.bias, spec, name)
+            qdq = _activation_qdq(
+                x, spec, self._activation_scales, name, self._priced_input_global_scales, fp32=True)
+            args, kwargs = _replace_tensor_input(args, kwargs, where, key, qdq)
+            parameters = {name: p.float() for name, p in reference.named_parameters()
+                          if p.is_floating_point()}
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                return torch.func.functional_call(reference, parameters, args, kwargs).to(x.dtype)
+
+        module.forward = two_term_forward
+        self._fused_forward_originals.append((module, forward))
+
+    def _activation_linear(self, linear, x, weight, bias, spec, name):
+        qdq = _activation_qdq(
+            x, spec, self._activation_scales, name, self._priced_input_global_scales, fp32=True)
+        if getattr(spec, "activation_contract", None) is not None:
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                return linear(qdq, weight.float(), None if bias is None else bias.float()).to(x.dtype)
+        return linear(qdq, weight, bias)
+
     def _reference_linear_forward(
         self,
         plan: _ModulePlan,
         param_plan: _ParamPlan,
         x: torch.Tensor,
     ) -> torch.Tensor:
-        act_spec = self._active_activation_spec(plan)
-        if act_spec is not None:
-            # MED-3: act-clip the input to the calibrated max_abs before
-            # per-group RTN.  The dynamic per-group quantizer in
-            # `act_spec.activation_quantize_dequantize` would otherwise
-            # set its scales from the input's per-group max — outliers
-            # then dominate.  Production export does the same clipping
-            # as `_resolve_act_clip_quantile`, so this matches what the
-            # shipped artifact sees at runtime.  `Q(x/s)*s == Q(x)` for
-            # purely dynamic Q, so the previous "pre-scale + post-multiply"
-            # formulation was a no-op (codex round-3).
-            x = _activation_qdq(
-                x, act_spec, self._activation_scales, param_plan.name,
-                self._priced_input_global_scales,
-            )
+        spec = self._active_activation_spec(plan)
         weight = self._weight_for_reference_forward(plan, param_plan)
+        if spec is not None:
+            return self._activation_linear(F.linear, x, weight, plan.module.bias, spec, param_plan.name)
         return F.linear(x, weight, plan.module.bias)
 
     def _packed_nvfp4_weight_for(
@@ -3275,10 +3319,8 @@ class PerturbedActivationCache:
                 if member is not None and isinstance(input, torch.Tensor):
                     if _packed_expert_slice_index(
                             weight, params[id(base)]) is not None:
-                        input = _activation_qdq(
-                            input, member.spec, owner._activation_scales,
-                            member.name,
-                            owner._priced_input_global_scales)
+                        return owner._activation_linear(
+                            orig_linear, input, weight, bias, member.spec, member.name)
                 return orig_linear(input, weight, bias)
 
             original_grouped = getattr(F, "grouped_mm", None)
@@ -3347,7 +3389,9 @@ class PerturbedActivationCache:
                     # its own calibrated scale. Quantizing here too would put
                     # gate_up's input through the quantizer twice.
                     act_spec = None
-                if act_spec is not None:
+                if (act_spec is not None and
+                        not (isinstance(plan.module, nn.Linear)
+                             and getattr(act_spec, "activation_contract", None) is not None)):
                     # MED-3: act-clip to the calibrated max_abs before the
                     # quantizer, so outliers don't dominate per-group
                     # scales.  See ``_maybe_clip_activations`` for the

@@ -712,7 +712,10 @@ class ServingLaneSpec:
                 (),
                 f"serving_runtime_contract:{version}:no_target_platform",
             )
+        from .activation_operators import candidate_activation
+
         canonical = fr.canonical_format_name(fmt)
+        operator = candidate_activation(canonical)
         # The published formats come off the SAME pinned file as the table; a
         # name resolved without them names a family no cell carries, and the
         # lane would report ``no_cell`` for the wrong reason.
@@ -722,7 +725,7 @@ class ServingLaneSpec:
             if cell.structure in self.route_status_structures
             and cell.platform == platform
             and cell.family == family
-            and cell_matches_activation_scope(cell)
+            and cell_matches_activation_scope(cell, activation_contract=operator)
         ]
         if not cells:
             return (

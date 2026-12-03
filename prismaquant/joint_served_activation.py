@@ -19,6 +19,7 @@ from .digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
 FORMAT = "TESSERA_E2M1_K2_R896"
 SCHEMA = "prismaquant.joint_served_activation_policy.v1"
 SCHEMA_V2 = "prismaquant.joint_served_activation_policy.v2"
+ROW_TERM_BINDINGS_KEY = "__prismaquant_row_term_bindings_v1__"
 FORMAT_MAXIMA_KEY = "__prismaquant_joint_format_maxima_v1__"
 _VERIFIED = {}
 _GROUP_INDEX = {}
@@ -79,7 +80,7 @@ def derive_policy(original_prepared, *, formats=None, read_bound=None):
         formats = list(formats)
         _require(formats and formats == sorted(set(formats)), "policy formats must be a sorted unique list")
         for fmt in formats:
-            _require(getattr(get_format(fmt), "act_bits", None) == 4,
+            _require(get_format(fmt).static_activation_contract is not None,
                      f"policy may only price A4 formats; {fmt} is not A4")
         scope = {"schema": SCHEMA_V2, "formats": formats}
     # Only newly added routed A4 candidates change pricing semantics. Existing
@@ -123,6 +124,24 @@ def verify_policy(bound, *, original_prepared=None, read_bound=None):
     if original_prepared is not None:
         _require(policy["original_prepared"] == original_prepared, "original prepared binding differs")
     return policy
+
+
+def pricing_formats(roster, selections=None):
+    """Resolve explicit operator choices over the qualified weight formats."""
+    if selections is None:
+        return roster
+    from .activation_operators import candidate_format
+
+    _require(isinstance(selections, dict) and selections, "activation_candidates must be a nonempty object")
+    available = {fmt for formats in roster.values() for fmt in formats}
+    for fmt, choices in selections.items():
+        _require(fmt in available and fmt.startswith("TESSERA_") and "@" not in fmt,
+                 f"activation_candidates names an unqualified weight format {fmt!r}")
+        _require(isinstance(choices, list) and choices and all(isinstance(choice, str) for choice in choices)
+                 and len(set(choices)) == len(choices), f"{fmt}: expected distinct activation_contract choices")
+    return {name: tuple(candidate_format(fmt, operator) if operator is not None else fmt
+                        for fmt in formats for operator in selections.get(fmt, (None,)))
+            for name, formats in roster.items()}
 
 
 def format_activation_maxima(maxima, spec):
@@ -170,11 +189,61 @@ def _attach_policy(cache, bound, policy):
     return policy
 
 
+def row_term_bindings(formats_by_qname, scopes):
+    """Replay the declared serving scopes against the exact pinned probe bytes."""
+    from .activation_operators import candidate_activation
+
+    operators = {operator for formats in formats_by_qname.values() for fmt in formats
+                 if (operator := candidate_activation(fmt)) is not None}
+    if not operators:
+        return {}
+    from .tessera_runtime_contract import (
+        packaged_activation_quantizers, require_activation_quantizer_attested,
+    )
+
+    _require(isinstance(scopes, dict) and operators <= scopes.keys(),
+             "T2 pricing requires row_term_scopes for the selected activation operators")
+    digest, table = packaged_activation_quantizers()
+    result = {}
+    for operator in sorted(operators):
+        scope = scopes[operator]
+        _require(isinstance(scope, dict) and set(scope) == {"platform", "executing_image", "kernel_build"}
+                 and isinstance(scope["platform"], str)
+                 and (scope["executing_image"] is None or isinstance(scope["executing_image"], str))
+                 and isinstance(scope["kernel_build"], str),
+                 f"{operator}: row term scope requires platform, executing_image and kernel_build")
+        stamp = require_activation_quantizer_attested(
+            operator, table=table, contract_sha256=digest, **scope)
+        _require(stamp["attests"] == ["row_terms_v1"], f"{operator}: requires row_terms_v1 proof")
+        result[operator] = {field: stamp[field] for field in
+                            ("activation_contract", "platform", "backend", "op", "kernel_build", "contract_sha256")}
+        result[operator].update(image=stamp["generated"]["image"],
+                                scope="bare_metal" if stamp["generated"]["image"] is None else "container")
+    return result
+
+
+def require_row_term_binding(fmt, binding):
+    """Check the recorded identity against the runtime's verified row terms."""
+    from .activation_operators import candidate_activation
+
+    operator = candidate_activation(fmt)
+    _require(isinstance(binding, dict) and binding.get("activation_contract") == operator,
+             "missing row_terms_v1 activation provenance")
+    try:
+        scope = dict(platform=binding["platform"], executing_image=binding["image"],
+                     kernel_build=binding["kernel_build"])
+        expected = row_term_bindings({"unit": (fmt,)}, {operator: scope})
+    except (KeyError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"row_terms_v1 activation provenance: {exc}") from exc
+    _require(binding == expected[operator], "row_terms_v1 activation provenance differs")
+
+
 def joint_activation_maxima(cache):
     active = getattr(cache, "_joint_served_activation", None)
-    if active is None:
-        return cache.activation_max_abs
-    return cache._joint_activation_maxima_view
+    maxima = (getattr(cache, "activation_max_abs", None) if active is None
+              else cache._joint_activation_maxima_view)
+    bindings = getattr(cache, "_joint_row_term_bindings", None)
+    return ChainMap({ROW_TERM_BINDINGS_KEY: bindings}, maxima or {}) if bindings else maxima
 
 
 def policy_group(policy, name, fmt):

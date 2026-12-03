@@ -170,8 +170,13 @@ def tessera_attesting_cells(
     family, _k, rate = resolve_payload_rung(name, published_formats=formats)
     if rate is None or not table.governs(family):
         return ()
-    from .lane_eligibility import native_rung_cells
+    from .activation_operators import candidate_activation
+    from .lane_eligibility import candidate_serving_context, native_rung_cells
 
+    if serving_context is not None:
+        serving_context = candidate_serving_context(name, family, serving_context)
+    elif candidate_activation(name) is not None:
+        return ()
     return native_rung_cells(
         table, family, rate, serving_context=serving_context,
         ignore_evidence=ignore_evidence)
@@ -688,7 +693,11 @@ def synthesize_tessera_spec(
     parsed = parse_tessera_format_name(name)
     if parsed is None:
         return None
+    from .activation_operators import FP8_T2, NVFP4_T2, candidate_activation, candidate_format, weight_format
+
     family, rung = parsed
+    name = candidate_format(name)
+    operator = candidate_activation(name)
     wire = _render_wire_recipe(
         family, rung, recipe=recipe,
         structure=None if serving_context is None else serving_context.structure,
@@ -777,6 +786,13 @@ def synthesize_tessera_spec(
             else dataclasses.replace(source_contract, measured_as_served=True)
         )
 
+    if operator in (FP8_T2, NVFP4_T2):
+        from .exact_activation_contract import fp8_two_term_qdq
+        from .nvfp4_activation_contract import nvfp4_two_term_qdq
+
+        activation_qdq = fp8_two_term_qdq if operator == FP8_T2 else nvfp4_two_term_qdq
+        static_activation_contract = None
+
     # The layer_config entry, which is how an allocation survives the trip to
     # disk and back.  ``schemas.validate_layer_config_payload`` requires
     # ``data_type``, and ``layer_config.canonicalize_format`` has to be able to
@@ -791,7 +807,8 @@ def synthesize_tessera_spec(
         cfg = {
             "data_type": "tessera",
             "bits": -(-bpp.numerator // bpp.denominator),
-            "tessera_format": name,
+            "tessera_format": weight_format(name),
+            **({"activation_contract": operator} if operator is not None else {}),
             "tessera_family": family.name,
             "tessera_body_rate_q256": int(rung),
             "tessera_body": str(getattr(wire.body, "name", wire.body)),
@@ -827,7 +844,8 @@ def synthesize_tessera_spec(
         act_group_size=route.act_group_size,
         family=family.name,
         min_capability_sm=route.min_capability_sm,
-        quantize_dequantize=tessera_quantize_dequantize(name, wire),
+        quantize_dequantize=tessera_quantize_dequantize(weight_format(name), wire),
+        activation_contract=operator,
         activation_quantize_dequantize=activation_qdq,
         static_activation_contract=static_activation_contract,
         # The lane capabilities its family declares (``lane_specs/tessera.json``),
@@ -1102,12 +1120,13 @@ def encode_tessera_unit(
     weights-only *deliberately*; the caller must then stamp that on every row.
     """
     from tessera.unit_artifact import read_unit_artifact
+    from .activation_operators import weight_format
 
     kwargs = _tessera_unit_encode_kwargs(
         format_name, activation_kwargs=activation_kwargs,
         hessian_required=hessian_required, verify=verify, recipe=recipe)
     unit = _tessera_export.encode_linear(
-        weight, name=format_name if unit_id is None else unit_id, **kwargs)
+        weight, name=weight_format(format_name) if unit_id is None else unit_id, **kwargs)
     render = read_unit_artifact(unit.blob, device=str(weight.device))
     return render.to(dtype=weight.dtype, device=weight.device), unit.blob
 
@@ -1215,6 +1234,7 @@ def encode_tessera_units(weights, format_name: str, *, activation_kwargs=None,
     name for each wire. All inputs pass the scalar guard before Tessera runs.
     """
     from tessera.unit_artifact import read_unit_artifact
+    from .activation_operators import weight_format
 
     weights = list(weights)
     if not weights:
@@ -1234,7 +1254,8 @@ def encode_tessera_units(weights, format_name: str, *, activation_kwargs=None,
     shared = ("grid", "q256", "verify", *RECIPE_ENCODE_KEYS)
     common = {key: admitted[0][key] for key in shared}
     units = require_tessera_batch_encoder()(
-        weights, names=[format_name] * len(weights) if unit_ids is None else unit_ids,
+        weights,
+        names=[weight_format(format_name)] * len(weights) if unit_ids is None else unit_ids,
         per_unit=[{key: value for key, value in entry.items()
                    if key not in shared}
                   for entry in admitted], **common)

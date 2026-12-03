@@ -159,8 +159,10 @@ def _native_tcq_publication(publication, formats):
 
 def test_v2_native_tcq_uses_explicit_non_window_facts(publication, formats):
     path, table, entry = _native_tcq_publication(publication, formats)
+    table["kernel_build"]["activation_contract"] = "e2m1_group16_ue4m3_static"
     path.write_text(json.dumps(table))
-    admitted = reader.load_rung_allowability(publication, format_entry=entry, expected_kernel_build=BUILD)
+    admitted = reader.load_rung_allowability(
+        publication, format_entry=entry, expected_kernel_build=table["kernel_build"])
     assert admitted.allows(896)
     assert admitted.provenance()["schema"] == "fleet.rung_allowability.v2"
 

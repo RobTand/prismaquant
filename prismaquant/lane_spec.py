@@ -415,6 +415,7 @@ class LaneSpec:
     #: declares to select its serving runtime, or ``None`` when the container
     #: declares none.  The ship record reads an artifact's lane from it.
     quant_method: str | None = None
+    quant_method_aliases: tuple[str, ...] = ()
     #: Every allocation for this lane writes ``serving_lane_provenance`` into
     #: its recipe, so the lane's ship record owes that provenance's route
     #: histogram (``build.route_histogram``, principle 12).
@@ -425,6 +426,11 @@ class LaneSpec:
     #: enumerating them here would be a second roster to keep in step with
     #: ``model_profiles/registry.py``.
     ANY_ARCHITECTURE = "*"
+
+    @property
+    def quant_methods(self) -> tuple[str, ...]:
+        primary = (self.quant_method,) if self.quant_method else ()
+        return tuple(method.strip().lower() for method in (*primary, *self.quant_method_aliases))
 
     def wires(self, profile_name: str) -> bool:
         """Is ``profile_name`` declared wired for this lane?"""
@@ -443,6 +449,9 @@ class LaneSpec:
                 "`plugin`; a family's names resolve to specs, renders and "
                 "admissions only through its lane's plugin module")
         serve = payload.get("serve", {}) or {}
+        methods = payload.get("quant_method_aliases", ())
+        if not isinstance(methods, (tuple, list)) or not all(isinstance(m, str) and m.strip() for m in methods):
+            raise ValueError("quant_method_aliases must be a list of nonempty strings")
         return cls(
             id=str(payload["id"]),
             export_container=str(payload["export_container"]),
@@ -477,6 +486,7 @@ class LaneSpec:
             layer_config_meta_prefixes=tuple(
                 str(p) for p in payload.get("layer_config_meta_prefixes", ())),
             quant_method=_opt_str(payload.get("quant_method")),
+            quant_method_aliases=tuple(methods),
             route_histogram_required=bool(
                 payload.get("route_histogram_required", False)),
         )
@@ -644,6 +654,14 @@ def family_hook(family: LaneFormatFamily, name: str):
             f"lane {family.lane!r} declares format family {family.id!r} but "
             f"its plugin provides no {name!r} hook")
     return hook
+
+
+def weight_format_name(name: str) -> str:
+    """Resolve a candidate to the name that owns its weight render."""
+    if "@" not in name:
+        return name
+    family = format_family_for_name(name)
+    return name if family is None else family_hook(family, "weight_format_name")(name)
 
 
 def lane_hooks(name: str) -> tuple[tuple[str, Any], ...]:
