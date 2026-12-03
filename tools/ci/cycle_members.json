@@ -272,6 +272,7 @@
     "//:prismaquant/tessera_sampled_stack_proposal",
     "//tests:prismabuild_scan",
     "//tests:test_activation_fair_pricing_lib",
+    "//tests:test_allocator_core_rs_lib",
     "//tests:test_allocator_dual_interval_lib",
     "//tests:test_allocator_family_licence_lib",
     "//tests:test_allocator_menu_floor_3132_lib",
