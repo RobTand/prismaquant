@@ -102,6 +102,7 @@ __all__ = [
     "fused_dense_group",
     "fused_sibling_group_key",
     "VLLM",
+    "block_id_from_qname",
     "strip_weight_leaf",
     "production_cache_name_candidates",
 ]
@@ -140,6 +141,19 @@ _PROJECTABLE_PAIRS = {
 }
 #: The (source, target) pairs :meth:`NameProjection.project` serves.
 PROJECTABLE_PAIRS = tuple(sorted(_PROJECTABLE_PAIRS))
+
+
+def block_id_from_qname(qname: str) -> str:
+    """Return the architectural block ID a quantizable Linear belongs to."""
+    parts = qname.split(".")
+    for idx, token in enumerate(parts):
+        if token == "layers" and idx + 1 < len(parts):
+            try:
+                int(parts[idx + 1])
+            except ValueError:
+                continue
+            return ".".join(parts[: idx + 2])
+    return qname
 
 
 def strip_weight_leaf(tensor_name: str) -> str:
@@ -968,9 +982,7 @@ class NameProjection:
         return group
 
     def block_id(self, qname: str) -> str:
-        """Architectural block id of a unit (shared helper, not a copy)."""
-        from .decision_units import block_id_from_qname
-
+        """Return the architectural block that owns the unit."""
         return block_id_from_qname(strip_weight_leaf(str(qname)))
 
     # -------------------------------------------------- packed experts --
