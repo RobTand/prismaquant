@@ -169,6 +169,17 @@ def _jq_check_library(lib: ctypes.CDLL) -> None:
         raise RuntimeError(f"{ENGINE} lacks an expected export: {exc}") from exc
 
 
+def _jq_settle(state: list, lib: list, ok: list) -> None:
+    """The first exit step of a load: take ownership of the memfd back, once nothing is mapped.
+
+    Not a ``try``/``except``: a trace-raised interrupt on the first line of a nested ``try`` can skip
+    every enclosing handler, so the region holds no nested ``try`` and this runs as a stack callback.
+    Skipped, or interrupted, it leaves ``state`` as it is, which is the safe direction.
+    """
+    ok or state[1] and (not lib and isinstance(sys.exc_info()[1], OSError) and state.reverse()
+                        or lib and _jq_dlclose(lib[0]) == 0 and state.reverse())
+
+
 def _jq_load_library(path: str, pin: str) -> ctypes.CDLL:
     """Verify, seal and load the library. Its memfd stays open for as long as the mapping lives.
 
@@ -177,19 +188,21 @@ def _jq_load_library(path: str, pin: str) -> ctypes.CDLL:
     memfd's fate is one list, ``state = [close on exit, record on exit]``, read lazily by two C-level
     callbacks registered before the memfd exists. ``state.reverse()`` is a single C call: it runs just
     before ``dlopen``, so an interrupt at any later point, inside ``CDLL`` after the object is mapped
-    included, leaves ``[0, 1]`` and the memfd open and recorded in ``_JQ_SEALED``. It runs again, in
-    the same statement, only once ``dlclose`` has returned 0, or when ``dlopen`` itself failed, and
-    then the memfd is closed and not recorded. The worst an interrupt can do is leave an unmapped
-    memfd open; it can never leave a mapped object without its memfd.
+    included, leaves ``[0, 1]`` and the memfd open and recorded in ``_JQ_SEALED``. ``_jq_settle``
+    reverses it again, in the same statement, only once ``dlclose`` has returned 0 or ``dlopen``
+    itself failed with an ``OSError``; then the memfd is closed and not recorded. The worst an
+    interrupt can do is leave an unmapped memfd open; it can never leave a mapped object without its
+    memfd.
     """
     try:
         blob = _jq_read_library(path, pin)
         creator, arguments = _jq_memfd_creator()
-        memfd, state, outer = [], [1, 0], ExitStack()
+        memfd, lib, ok, state, outer = [], [], [], [1, 0], ExitStack()
         try:
             try:
                 outer.callback(deque, map(_JQ_SEALED.append, compress(memfd, islice(state, 1, 2))), 0)
                 outer.callback(deque, map(os.close, filter((0).__le__, compress(memfd, state))), 0)
+                outer.callback(_jq_settle, state, lib, ok)
                 memfd.append(creator(*arguments))
                 if memfd[0] < 0:
                     raise OSError(ctypes.get_errno(), "memfd_create failed")
@@ -197,23 +210,16 @@ def _jq_load_library(path: str, pin: str) -> ctypes.CDLL:
                     handle.write(blob)
                 fcntl.fcntl(memfd[0], _F_ADD_SEALS, _SEALS)
                 state.reverse()
-                lib, ok = None, False
-                try:
-                    lib = ctypes.CDLL(f"/proc/self/fd/{memfd[0]}")
-                finally:  # dlopen itself failing (an OSError) maps nothing; any other exit may have mapped it
-                    lib is None and isinstance(sys.exc_info()[1], OSError) and state.reverse()
-                try:
-                    _jq_check_library(lib)
-                    ok = True
-                finally:
-                    ok or _jq_dlclose(lib) == 0 and state.reverse()
+                lib.append(ctypes.CDLL(f"/proc/self/fd/{memfd[0]}"))
+                _jq_check_library(lib[0])
+                ok.append(1)
             finally:
                 outer.close()
         finally:
             outer.close()
     except (OSError, AttributeError) as exc:
         raise RuntimeError(f"{ENGINE} cannot be loaded: {exc}") from exc
-    return lib
+    return lib[0]
 
 
 def _jq_only(values, kind) -> bool:
