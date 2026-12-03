@@ -1,9 +1,9 @@
 """The bridge's fail-closed contract, run against stub engines so it needs no built binary."""
+import errno
 import hashlib
 import json
 import os
 import threading
-import time
 import types
 
 import pytest
@@ -132,47 +132,69 @@ def lowest_free_descriptor():
 
 
 class Failing:
-    """``os`` or ``fcntl`` with one call that raises, so the other calls stay real."""
+    """``os`` or ``fcntl`` with one call that raises ``exc``, so the other calls stay real."""
 
-    def __init__(self, real, name):
-        self.real, self.name = real, name
+    def __init__(self, real, name, exc):
+        self.real, self.name, self.exc = real, name, exc
 
     def __getattr__(self, attribute):
         if attribute == self.name:
             def fail(*args):
-                raise OSError("injected")
+                raise self.exc("injected")
             return fail
         return getattr(self.real, attribute)
 
 
+@pytest.mark.parametrize("exc", [OSError, KeyboardInterrupt])
 @pytest.mark.parametrize("module, name", [("os", "write"), ("fcntl", "fcntl")])
-def test_a_failure_while_sealing_the_engine_leaks_no_descriptor(tmp_path, monkeypatch, module, name):
+def test_a_failure_while_sealing_the_engine_closes_that_descriptor(tmp_path, monkeypatch, module, name, exc):
     stub(tmp_path, monkeypatch, DEFER)
-    before = lowest_free_descriptor()
-    monkeypatch.setattr(bridge, module, Failing(getattr(bridge, module), name))
+    before, made, real_memfd = lowest_free_descriptor(), [], bridge._memfd
+    monkeypatch.setattr(bridge, "_memfd", lambda: made.append(real_memfd()) or made[-1])
+    monkeypatch.setattr(bridge, module, Failing(getattr(bridge, module), name, exc))
     for _ in range(3):
-        with pytest.raises(OSError, match="injected"):
+        with pytest.raises(exc, match="injected"):
             bridge.decide("read", b"{}")
-    assert lowest_free_descriptor() == before
+    assert len(made) == 3 and lowest_free_descriptor() == before
+    for descriptor in made:
+        with pytest.raises(OSError) as closed:
+            os.fstat(descriptor)
+        assert closed.value.errno == errno.EBADF
 
 
 def test_threads_that_race_to_seal_the_engine_never_close_a_descriptor_another_is_launching(tmp_path, monkeypatch):
+    """Events order the two threads at the seal and the launch; no timed delay orders them.
+
+    Without the lock the second thread seals, stores and waits to launch while the first stores over it and
+    closes its descriptor. With the lock the second thread waits at the lock and finds the first one's entry.
+    """
     stub(tmp_path, monkeypatch, {"outcome": "refusal", "message": "STUB"})
-    real_memfd, real_run, made = bridge._memfd, bridge.subprocess.run, []
+    real_memfd, real_run = bridge._memfd, bridge.subprocess.run
+    roles, roles_lock = [], threading.Lock()
+    second_sealed, first_stored = threading.Event(), threading.Event()
 
-    def slow_memfd():
-        made.append(real_memfd())
-        if len(made) == 1:
-            time.sleep(0.3)  # the first sealer is still busy when the second has finished
-        return made[-1]
+    def memfd():
+        own = real_memfd()
+        with roles_lock:
+            first = not roles
+            roles.append(threading.current_thread()) if first else second_sealed.set()
+        if first:
+            second_sealed.wait(timeout=1)  # bounded: the lock keeps the second thread from ever sealing
+        return own
 
-    monkeypatch.setattr(bridge, "_memfd", slow_memfd)
-    monkeypatch.setattr(bridge, "subprocess", types.SimpleNamespace(
-        run=lambda *args, **kwargs: (time.sleep(0.6), real_run(*args, **kwargs))[1]))
-    answers, gate = [], threading.Barrier(2)
+    def run(*args, **kwargs):
+        if threading.current_thread() is roles[0]:
+            first_stored.set()
+        else:
+            first_stored.wait(timeout=5)
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(bridge, "_memfd", memfd)
+    monkeypatch.setattr(bridge, "subprocess", types.SimpleNamespace(run=run))
+    answers, start = [], threading.Barrier(2, timeout=5)
 
     def call():
-        gate.wait()
+        start.wait()
         try:
             answers.append(bridge.decide("read", b"{}"))
         except Exception as exc:  # collected so the failure names the fault, not a thread traceback
@@ -180,8 +202,9 @@ def test_threads_that_race_to_seal_the_engine_never_close_a_descriptor_another_i
 
     threads = [threading.Thread(target=call) for _ in range(2)]
     [thread.start() for thread in threads]
-    [thread.join() for thread in threads]
-    assert [type(answer) for answer in answers] == [dict, dict], answers
+    [thread.join(timeout=10) for thread in threads]
+    assert not any(thread.is_alive() for thread in threads)
+    assert answers == [{"outcome": "refusal", "message": "STUB"}] * 2
 
 
 @pytest.mark.parametrize("reply", [
@@ -191,3 +214,20 @@ def test_a_reply_that_is_not_strict_utf8_raises(tmp_path, monkeypatch, reply):
     stub(tmp_path, monkeypatch, reply)
     with pytest.raises(RuntimeError, match="not strict"):
         bridge.decide("read", b"{}")
+
+
+ESCAPE = "\\" + "u"  # a JSON escape written without the tool chain turning it into a character
+
+
+@pytest.mark.parametrize("reply", [
+    '{"outcome": "defer", "why": "' + ESCAPE + 'd800"}', '{"outcome": "refusal", "message": "x' + ESCAPE + 'dfff"}',
+    '{"outcome": "defer", "why": "' + ESCAPE + 'dc00' + ESCAPE + 'd800"}'])
+def test_a_reply_string_with_an_escaped_lone_surrogate_raises(tmp_path, monkeypatch, reply):
+    stub(tmp_path, monkeypatch, reply)
+    with pytest.raises(RuntimeError, match="surrogate"):
+        bridge.decide("read", b"{}")
+
+
+def test_an_escaped_surrogate_pair_is_one_character_and_is_accepted(tmp_path, monkeypatch):
+    stub(tmp_path, monkeypatch, '{"outcome": "defer", "why": "' + ESCAPE + 'd83d' + ESCAPE + 'de00"}')
+    assert bridge.decide("read", b"{}") is None
