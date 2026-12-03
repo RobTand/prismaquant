@@ -1950,7 +1950,7 @@ def assert_uniform_hessian_identity(costs: "dict", *, references=None) -> dict:
     the row's unit carries the same per-unit H digest in each.  A unit either
     file does not commit, or whose digests differ, is refused by
     ``qname[format]``.  ``references`` is
-    ``joint_catalog_extension.hessian_references(payload)`` (or a callable
+    ``joint_catalog_schema.hessian_references(payload)`` (or a callable
     returning it, resolved only when a second seal appears): the table's own
     seal as ``primary`` and every seal it can reach through hash-bound
     inputs under ``captures``; without it a second seal refuses as before.
@@ -2073,7 +2073,7 @@ def _content_equal_hessian_identity(seen, capture_rows, references, required,
         refuse("The rows agree on the draw and the reference binding but name "
                f"{len(capture_rows)} reference files, and no reference file was "
                "supplied to compare their per-unit content "
-               "(joint_catalog_extension.hessian_references).")
+               "(joint_catalog_schema.hessian_references).")
     primary = references.get("primary")
     files = references["captures"]
     if primary not in capture_rows:
@@ -2091,13 +2091,14 @@ def _content_equal_hessian_identity(seen, capture_rows, references, required,
             normalize_reference_binding(primary_binding)) != binding:
         refuse("The table's own reference file binds a different canonical "
                "capture or census than its rows.")
-    from .joint_catalog_extension import _overlay_hessian_commitments
+    from .joint_catalog_schema import _overlay_hessian_commitments
+    from .tessera_calibration_cache import open_hessian_reference
     row_captures: dict = {}
     for digest in sorted(capture_rows):
         if digest == primary:
             continue
         secondary_units, primary_units = _overlay_hessian_commitments(
-            dict(files[digest]), dict(files[primary]))
+            open_hessian_reference, dict(files[digest]), dict(files[primary]))
         for name, fmt in capture_rows[digest]:
             if name not in secondary_units or name not in primary_units:
                 refuse(f"Capture {str(digest if name not in secondary_units else primary)[:12]} "
