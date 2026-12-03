@@ -292,7 +292,7 @@ def test_t2_checkpoint_refuses_resume_under_another_attested_kernel(tmp_path, mo
 
     from prismaquant import tessera_runtime_contract as runtime
     from prismaquant.activation_operators import FP8_T2, candidate_format
-    from test_tessera_runtime_contract_v72 import BUILDS, FIXTURE, IMAGE, PLATFORM
+    from tessera_runtime_contract_v72_fixtures import BUILDS, FIXTURE, IMAGE, PLATFORM
 
     t2 = candidate_format("TESSERA_E4M3_K1_R1024", FP8_T2)
     original = FIXTURE.read_bytes()

@@ -1043,7 +1043,6 @@ pq_py_library(
         ":test_joint_operator_windows_lib",
         ":test_layer_major_boundary_capture_lib",
         ":test_streamed_cost_checkpoints_lib",
-        ":test_tessera_runtime_contract_v72_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -8413,7 +8412,6 @@ pq_py_library(
         ":test_joint_aura_assignment_diagnostics_lib",
         ":test_tessera_expert_projection_lib",
         ":test_tessera_joint_allocation_lib",
-        ":test_tessera_runtime_contract_v72_lib",
         "@pq_pip//pytest",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -16568,7 +16566,6 @@ pq_py_library(
         "//:prismaquant/fused_tuple_pruner",
         "//:prismaquant/joint_projection_contract",
         "//:prismaquant/pact_quality_resolver",
-        ":test_tessera_runtime_contract_v72_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -18149,10 +18146,6 @@ pq_py_library(
 pq_py_library(
     name = "test_tessera_runtime_contract_v72_lib",
     srcs = [
-        "test_tessera_runtime_contract_v72.py",
-    ],
-    data = [
-        ":files/fixtures",
         "test_tessera_runtime_contract_v72.py",
     ],
     deps = [
@@ -37911,7 +37904,6 @@ pq_py_library(
         "//:prismaquant/tessera_joint_aura",
         ":test_joint_aura_assignment_diagnostics_lib",
         ":test_tessera_expert_projection_lib",
-        ":test_tessera_runtime_contract_v72_lib",
         "@pq_pip//pytest",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -39713,7 +39705,6 @@ pq_py_library(
         "//:prismaquant/glm_mtp_selection",
         "//:prismaquant/model_runtime",
         "//:prismaquant/tessera_joint_aura",
-        ":test_tessera_runtime_contract_v72_lib",
         "@pq_pip//pytest",
         "@pq_pip//transformers",
     ],

@@ -435,7 +435,7 @@ def test_handoff_binds_two_activation_prices_to_one_render(monkeypatch, damage):
 
     from prismaquant import tessera_runtime_contract as runtime
     from prismaquant.joint_served_activation import ROW_TERM_BINDINGS_KEY, row_term_bindings
-    from test_tessera_runtime_contract_v72 import BUILDS, FIXTURE, IMAGE, PLATFORM
+    from tessera_runtime_contract_v72_fixtures import BUILDS, FIXTURE, IMAGE, PLATFORM
 
     import hashlib
     import json

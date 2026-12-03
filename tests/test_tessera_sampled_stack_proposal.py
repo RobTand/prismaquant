@@ -330,7 +330,7 @@ def test_sampled_input_binding_accepts_only_the_planned_activation_subset(tmp_pa
     from prismaquant.production_weight_cache import ProductionWeightCache
     from prismaquant.tessera_sampled_stack_proposal import bind_pilot_from_inputs
     from test_joint_aura_assignment_diagnostics import _rebuild
-    from test_tessera_runtime_contract_v72 import BUILDS, FIXTURE, IMAGE, PLATFORM
+    from tessera_runtime_contract_v72_fixtures import BUILDS, FIXTURE, IMAGE, PLATFORM
 
     pilot, data, prepared, metadata, _kwargs = fixture()
     enc = prepared["calibration_input"]

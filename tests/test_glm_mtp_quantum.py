@@ -439,7 +439,7 @@ def test_mtp_prices_two_term_activation_from_the_qualified_base_render(env, monk
     from prismaquant import tessera_runtime_contract as runtime
     from prismaquant.activation_operators import FP8_T2, candidate_format
     from prismaquant.joint_served_activation import row_term_bindings
-    from test_tessera_runtime_contract_v72 import BUILDS, FIXTURE, IMAGE, PLATFORM
+    from tessera_runtime_contract_v72_fixtures import BUILDS, FIXTURE, IMAGE, PLATFORM
 
     import hashlib
     import json

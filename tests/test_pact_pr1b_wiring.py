@@ -431,7 +431,7 @@ def test_quality_resolver_keeps_attested_two_term_anchors_and_interpolates(monke
     from prismaquant.joint_aura import SignedJointProjectionLease, activation_identity
     from prismaquant.joint_served_activation import ROW_TERM_BINDINGS_KEY, row_term_bindings
     from prismaquant.production_weight_cache import _cb_cache_tensor_identity
-    from test_tessera_runtime_contract_v72 import BUILDS, FIXTURE, IMAGE, PLATFORM
+    from tessera_runtime_contract_v72_fixtures import BUILDS, FIXTURE, IMAGE, PLATFORM
 
     rates = (768, 1024, 1280)
     inputs = tables([Q], rates=rates, family=T8)
