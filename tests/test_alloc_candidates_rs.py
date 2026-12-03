@@ -6,6 +6,7 @@ binary in ``PQ_ALLOC_CANDIDATES_RS`` and its pin in
 """
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -137,8 +138,9 @@ def _interrupt_close(monkeypatch, interrupt):
 
 def _each_released_once(opened, closed):
     for fd, _ in opened:
-        with pytest.raises(OSError):
+        with pytest.raises(OSError) as closed_fd:
             os.fstat(fd)
+        assert closed_fd.value.errno == errno.EBADF
     assert sorted(closed) == sorted(fd for fd, _ in opened)
 
 
