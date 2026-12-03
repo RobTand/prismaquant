@@ -14,7 +14,10 @@ take the median, add the rows, then read three order statistics. It reproduces C
 
 The bridge is `prismaquant/measured_prices_rs.py`. It is opt-in: with
 `PRISMAQUANT_MEASURED_PRICES_RS` (binary) and `PRISMAQUANT_MEASURED_PRICES_RS_SHA256` (pin) unset,
-the Python reference runs alone. A set but broken kernel raises. The kernel declines what it does
+the Python reference runs alone. A set but broken kernel raises, and the binary and pin are checked on every call before the input is looked at.
+The pinned bytes are the executed bytes: the file is opened once (`O_NOFOLLOW|O_NONBLOCK`, absolute path, regular file only),
+hashed, copied into a sealed memfd and run from that descriptor; every reply is validated (three finite non-bool
+non-decreasing numbers under an exact key set). The kernel declines what it does
 not reproduce bit for bit (int or empty rows, NaN or inf, offsets or multiplicities above 2^53,
 Python older than 3.12) and the Python loop answers those. No public API changed.
 
@@ -30,11 +33,24 @@ aggregation. A first version moved `OperatorMeasurement` acceptance to Rust. Mea
 Encoding every sample for the process boundary costs more than the Python validation it
 replaces, so that path was deleted (commit "Keep only the bootstrap kernel"). `build_runtime_resources`
 took 3.1 ms (400 units) and 40 ms (4,000 units) and `compose_rank_totals` 0.4 ms and 2.3 ms in the same job.
-The fixed cost of one kernel call is 4-5 ms (table below), so the small cases cannot win and the large
+The fixed cost of one kernel call is 4-15 ms (table below), so the small cases cannot win and the large
 ones would pay the same per-row encoding that lost for parse. They are left in Python and not
 implemented in Rust. A Rust verification core pays only when its consumers also move to Rust.
 
 ## Result: `bootstrap_sum`, 10,000 draws, seed 237
+
+Measured twice: before review (`bench-4`, `bench-5`, head `98bc619`/`5596bcc`, binary run by path) and after the
+sealed-memfd bridge (`bench-6`, `f63Z8qqNzzB`, head `4b4af22`, box 52.6% busy). The first two were taken on a 69-75% busy box.
+`bench-6` is the number that describes the code now:
+
+| rows x 20 samples | Python wall | Rust wall (memfd bridge) | speedup |
+|---|---|---|---|
+| 16 | 0.519 s | 0.124 s | 4.2x |
+| 128 | 4.736 s | 0.972 s | 4.9x |
+
+Fixed cost of one call: 15.2 ms (one row, one draw; was 4.1-5.5 ms before the bridge, because the kernel is now started
+through a Python trampoline that `fexecve`s the sealed descriptor). The kernel binary still peaks at 2.0 MB
+(`kernel-time.txt`, 2,020 / 2,016 / 2,020 KB). The two earlier jobs follow.
 
 Jobs `f63HAcqjBT5` (`pq-5646-bench-4`, head `98bc619`) and `f63JcfNZoQ3` (`pq-5646-bench-5`, head
 `5596bcc`), release binary sha256 `3c9734da39ee7b43c920d32297f49e3d1db28098196806b99ed8b352d9ed0f69` in both.
@@ -48,7 +64,7 @@ decode included). The result digest is equal before and after in every run.
 | 128 | bench-4 | 5.704 s | 1.277 s | 4.5x | 5.84 s | 1.24 s |
 | 128 | bench-5 | 6.281 s | 1.129 s | 5.6x | 6.43 s | 1.10 s |
 
-Fixed cost of one call (one row, one draw, 20 repeats, `after-roundtrip`): 4.1 ms (bench-4), 5.5 ms (bench-5).
+Fixed cost of one call (one row, one draw, 20 repeats, `after-roundtrip`), run by path: 4.1 ms (bench-4), 5.5 ms (bench-5).
 
 Peak RSS: the Python process is 28.5 MB before and after. The kernel binary itself peaks at about
 2.0 MB (`/usr/bin/time -f %M`, `kernel-time.txt` in bench-5: 2,020 / 2,016 / 2,020 KB for three 128-row calls).
@@ -88,10 +104,19 @@ RED/GREEN (`pq-5646-red-1`, `f63FuG1iMe7`): `tests/test_measured_prices_rs.py` f
 ## Limits
 
 - The kernel path is opt-in and is not wired into `run-pipeline.sh`. Which jobs set the two variables is a separate decision.
-- The pin checks the binary bytes that are read; the file is then executed by path, so a swap between the check and the
-  spawn is not prevented. The same trust applies to the Python interpreter file.
+- The Python interpreter that starts the trampoline is trusted as before. The kernel runs only from the sealed memfd
+  holding the hashed bytes; a swap of the file after the check changes nothing (`test_the_verified_bytes_are_the_bytes_that_run`).
 - Bit parity depends on CPython 3.12+ summation. The bridge refuses older interpreters; the gate pins 3.12.
-- Per-call cost is a process spawn. Python takes about 4.5 us per 20-sample row-draw (5.7 s / 1.28 M at 128 rows),
-  so a call below roughly 1,000 row-draws loses to the Python loop (fixed cost 4-5 ms).
+- Per-call cost is two process spawns. Python takes about 3.7 us per 20-sample row-draw (4.7 s / 1.28 M at 128 rows),
+  so a call below roughly 4,000 row-draws loses to the Python loop (fixed cost 15 ms).
 
 Receipts: `/mnt/shared/flux-jobs/pq-5646-{lock-1,check-6,red-1,bench-1,bench-4,bench-5,regen-1}`.
+
+## Review fixes (head after `edc3249f`)
+
+An independent review of `edc3249f` found four faults; each was reproduced before it was fixed.
+RED on the old tree: `pq-5646-red-2` / `-4` (`f63FuG1iMe7` lineage; 14 of 25 new tests fail on `edc3249f`, all 25 pass on the head).
+(1) pin bound to executed bytes, symlink / FIFO / bare-name refusal; (2) configuration checked before input eligibility;
+(3) strict validation of `ok` and `decline` replies, `NaN`/`Infinity` refused at parse; (4) `differential.py` counts `"ok"`
+replies. For (4), job `pq-5646-decline-2` runs both differentials against a kernel that declines everything: the old one
+exits 0, the new one exits 1.

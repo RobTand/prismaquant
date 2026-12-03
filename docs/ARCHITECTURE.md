@@ -6072,8 +6072,10 @@ standalone crate `rust/crates/pq-measured-prices-rs` through
 raises. The kernel reproduces CPython 3.12's `random.Random(int)` stream, median and
 compensated `sum()` bit for bit, and declines what it cannot (int or empty rows,
 non-finite values, offsets or multiplicities above 2^53, older Python), which Python
-then answers. Measured 4-5.6x faster per call at 16 and 128 rows with a 4-5 ms fixed
-cost per call. Moving table parsing to Rust measured slower and was removed. Method,
+then answers. The pin binds the executed bytes (the binary is hashed from one descriptor
+and run from a sealed memfd), configuration is checked before the input, and
+every reply is validated. Measured 4.2-4.9x faster per call at 16 and 128 rows
+with a 15 ms fixed cost per call. Moving table parsing to Rust measured slower and was removed. Method,
 numbers and receipts: `docs/measurements/2026-12-02-pq-measured-prices-rs-benchmark.md`.
 No default, stage, format, lane or ship gate changes.
 
