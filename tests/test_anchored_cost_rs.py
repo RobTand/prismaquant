@@ -1,0 +1,164 @@
+"""Rust anchored-cost engine (#5647); kernel tests need PQ_ANCHORED_COST_RS_LIB and its SHA-256."""
+from __future__ import annotations
+
+import math
+import os
+import random
+import stat
+import struct
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from prismaquant import anchored_cost_rs as rs
+from prismaquant.anchored_shape import LogShapeObservation, fit_centered_log_shape
+from prismaquant.digests import bytes_sha256hex
+
+needs_lib = pytest.mark.skipif(not os.environ.get(rs.LIB_ENV), reason="no pq-anchored-cost-rs library")
+CASES = int(os.environ.get("PQ_ANCHORED_COST_PARITY_CASES", "4000"))
+EXTREMES = (5e-324, 1e-300, 1e300, 1.7976931348623157e308, 0.0, -0.0, -1.0, math.inf, math.nan)
+
+
+def _bits(*values) -> tuple[bytes, ...]:
+    return tuple(struct.pack("<d", float(v)) for v in values)
+
+
+def test_engine_selection_never_falls_back_silently(monkeypatch):
+    monkeypatch.delenv(rs.LIB_ENV, raising=False)
+    monkeypatch.delenv(rs.SHA_ENV, raising=False)
+    for mode in ("python", "auto"):
+        monkeypatch.setenv(rs.ENGINE_ENV, mode)
+        assert rs.engine() is None
+    monkeypatch.setenv(rs.ENGINE_ENV, "rust")
+    with pytest.raises(RuntimeError, match=rs.LIB_ENV):
+        rs.engine()
+    monkeypatch.setenv(rs.LIB_ENV, "/nonexistent/libpq.so")
+    with pytest.raises(RuntimeError, match=rs.SHA_ENV):
+        rs.engine()
+    monkeypatch.setenv(rs.ENGINE_ENV, "fast")
+    with pytest.raises(RuntimeError, match=rs.ENGINE_ENV):
+        rs.engine()
+
+
+@pytest.fixture
+def lib(monkeypatch):
+    monkeypatch.setenv(rs.ENGINE_ENV, "rust")
+    return rs.engine()
+
+
+def _panel(rng: random.Random):
+    width, n_keys = rng.randint(1, 3), rng.randint(2, 6)
+    scale = rng.choice((1.0, 1.0, 1e-7, 1e3, 1e150, 1e-150, 1e308))
+    pick = lambda: rng.choice((rng.uniform(-1, 1), float(rng.randint(-3, 3)), 0.0)) * scale  # noqa: E731
+    features = {f"k{i}": tuple(pick() for _ in range(width)) for i in range(n_keys)}
+    if rng.random() < 0.1:  # rank-deficient
+        features = {k: (row[0],) + row[:1] * (width - 1) for k, row in features.items()}
+    slope = [rng.uniform(-2, 2) for _ in range(width)]
+    observations = []
+    for u in range(rng.randint(1, 6)):
+        level = rng.uniform(-5, 5)
+        for key in rng.sample(sorted(features), 1 if rng.random() < 0.04 else rng.randint(2, n_keys)):
+            value = 10.0 ** max(-300.0, min(300.0, level + sum(s * f for s, f in zip(slope, features[key]))))
+            if rng.random() < 0.05:
+                value = rng.choice(EXTREMES[:4])  # the positive finite extremes
+            observations.append(LogShapeObservation(f"unit{u}", key, value))
+    if rng.random() < 0.03:
+        observations.append(observations[0])
+    return observations, features
+
+
+@needs_lib
+def test_fit_kernel_matches_python_bit_for_bit_and_refuses_together(lib):
+    rng, accepted, before = random.Random(5647), 0, rs.calls["fit"]
+    for _ in range(CASES):
+        observations, features = _panel(rng)
+        reference = rng.choice(sorted(features))
+        fast = rs.fit_shape(lib, [o.unit for o in observations], [o.key for o in observations],
+                            [o.value for o in observations], features, reference)
+        try:
+            fit = fit_centered_log_shape(observations, features, reference_key=reference)
+        except Exception:
+            assert fast is None
+            continue
+        accepted += 1
+        assert fast is not None
+        coefficients, log_shape, rank, n_units = fast
+        assert _bits(*coefficients) == _bits(*fit.coefficients)
+        assert list(log_shape) == list(fit.log_shape_by_key)
+        assert _bits(*log_shape.values()) == _bits(*fit.log_shape_by_key.values())
+        assert (rank, n_units) == (fit.design_rank, fit.n_units)
+    assert rs.calls["fit"] - before == accepted > CASES // 10
+    print(f"fit parity: {CASES} cases, {accepted} bit-identical, {CASES - accepted} refused together")
+
+
+def _floats(rng: random.Random, n: int) -> list[float]:
+    return [rng.choice(EXTREMES) if rng.random() < 0.08 else 10.0 ** rng.uniform(-30, 30) for _ in range(n)]
+
+
+@needs_lib
+def test_dex_kernel_matches_the_reference_diagnostic(lib):
+    rng, accepted, before = random.Random(5648), 0, rs.calls["dex"]
+    for _ in range(CASES):
+        n = rng.randint(1, 6)
+        aura, weight = _floats(rng, n), _floats(rng, n)
+        fast = rs.dex(lib, aura, weight)
+        try:
+            diff = [math.log10(a / w) for a, w in zip(aura, weight)]
+            rms = math.sqrt(math.fsum(d * d for d in diff) / len(diff))
+            worst = max(abs(d) for d in diff)
+        except (ZeroDivisionError, ValueError, OverflowError):
+            assert fast is None
+            continue
+        accepted += 1
+        assert fast is not None and _bits(*fast[0], fast[1], fast[2]) == _bits(*diff, rms, worst)
+    assert rs.calls["dex"] - before == accepted > CASES // 10
+
+
+def _stub_cdll(monkeypatch) -> list[str]:
+    seen: list[str] = []
+
+    def cdll(path):
+        seen.append(path)
+        lib = MagicMock()
+        lib.pqac_abi_version.return_value = rs.ABI_VERSION
+        return lib
+
+    monkeypatch.setattr(rs.ctypes, "CDLL", cdll)
+    return seen
+
+
+def test_library_loads_from_a_private_copy_of_the_verified_bytes(tmp_path, monkeypatch):
+    seen = _stub_cdll(monkeypatch)
+    source = tmp_path / "lib.so"
+    source.write_bytes(b"one")
+    first = bytes_sha256hex(b"one")
+    rs._open_library(str(source), first)
+    loaded = Path(seen[0])
+    modes = {stat.S_IMODE(path.stat().st_mode) for path in (loaded, loaded.parent)}
+    assert loaded != source and first in loaded.name and loaded.read_bytes() == b"one" and modes == {0o700}
+    source.write_bytes(b"two")  # same pathname, new bytes: no reuse of the loaded library
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        rs._open_library(str(source), first)
+    rs._open_library(str(source), bytes_sha256hex(b"two"))
+    assert seen[1] != seen[0] and Path(seen[1]).read_bytes() == b"two"
+
+
+@pytest.mark.parametrize("kind", ["bare", "symlink", "fifo"])
+def test_library_path_must_be_an_explicit_regular_file(tmp_path, monkeypatch, kind):
+    seen = _stub_cdll(monkeypatch)
+    (tmp_path / "real.so").write_bytes(b"x")
+    os.symlink(tmp_path / "real.so", tmp_path / "link.so")
+    os.mkfifo(tmp_path / "pipe.so")
+    monkeypatch.chdir(tmp_path)
+    path = {"bare": "real.so", "symlink": str(tmp_path / "link.so"), "fifo": str(tmp_path / "pipe.so")}[kind]
+    with pytest.raises(RuntimeError, match="explicit path|plain file|regular file"):
+        rs._open_library(path, bytes_sha256hex(b"x"))
+    assert seen == []
+
+
+def test_mismatched_buffer_lengths_refuse_before_any_pointer_exists():
+    for call in (lambda: rs.fit_shape(None, ["u", "u"], ["k"], [1.0, 2.0], {"k": (0.0,)}, "k"),
+                 lambda: rs.dex(None, [1.0], [1.0, 2.0])):
+        with pytest.raises(ValueError, match="length"):
+            call()
