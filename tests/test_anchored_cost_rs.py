@@ -52,7 +52,7 @@ def _panel(rng: random.Random):
     scale = rng.choice((1.0, 1.0, 1e-7, 1e3, 1e150, 1e-150, 1e308))
     pick = lambda: rng.choice((rng.uniform(-1, 1), float(rng.randint(-3, 3)), 0.0)) * scale  # noqa: E731
     features = {f"k{i}": tuple(pick() for _ in range(width)) for i in range(n_keys)}
-    if rng.random() < 0.1:  # rank-deficient: one repeated column
+    if rng.random() < 0.1:  # rank-deficient
         features = {k: (row[0],) + row[:1] * (width - 1) for k, row in features.items()}
     slope = [rng.uniform(-2, 2) for _ in range(width)]
     observations = []
@@ -113,7 +113,6 @@ def test_dex_kernel_matches_the_reference_diagnostic(lib):
         accepted += 1
         assert fast is not None and _bits(*fast[0], fast[1], fast[2]) == _bits(*diff, rms, worst)
     assert rs.calls["dex"] - before == accepted > CASES // 10
-    print(f"dex parity: {CASES} cases, {accepted} bit-identical, {CASES - accepted} refused together")
 
 
 def _stub_cdll(monkeypatch) -> list[str]:
@@ -136,9 +135,9 @@ def test_library_loads_from_a_private_copy_of_the_verified_bytes(tmp_path, monke
     first = bytes_sha256hex(b"one")
     rs._open_library(str(source), first)
     loaded = Path(seen[0])
-    assert loaded != source and first in loaded.name and loaded.read_bytes() == b"one"
-    assert stat.S_IMODE(loaded.parent.stat().st_mode) == 0o700 and stat.S_IMODE(loaded.stat().st_mode) == 0o700
-    source.write_bytes(b"two")  # the same pathname with new bytes must not reuse the loaded library
+    modes = {stat.S_IMODE(path.stat().st_mode) for path in (loaded, loaded.parent)}
+    assert loaded != source and first in loaded.name and loaded.read_bytes() == b"one" and modes == {0o700}
+    source.write_bytes(b"two")  # same pathname, new bytes: no reuse of the loaded library
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
         rs._open_library(str(source), first)
     rs._open_library(str(source), bytes_sha256hex(b"two"))
@@ -159,7 +158,7 @@ def test_library_path_must_be_an_explicit_regular_file(tmp_path, monkeypatch, ki
 
 
 def test_mismatched_buffer_lengths_refuse_before_any_pointer_exists():
-    with pytest.raises(ValueError, match="length"):
-        rs.fit_shape(None, ["u", "u"], ["k"], [1.0, 2.0], {"k": (0.0,)}, "k")
-    with pytest.raises(ValueError, match="length"):
-        rs.dex(None, [1.0], [1.0, 2.0])
+    for call in (lambda: rs.fit_shape(None, ["u", "u"], ["k"], [1.0, 2.0], {"k": (0.0,)}, "k"),
+                 lambda: rs.dex(None, [1.0], [1.0, 2.0])):
+        with pytest.raises(ValueError, match="length"):
+            call()

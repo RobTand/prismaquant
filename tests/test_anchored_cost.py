@@ -903,7 +903,7 @@ class _Float(float):
         return -super().__float__()
 
 
-def _fit_outcome(monkeypatch, engine, features, names):
+def _fit_outcome(monkeypatch, engine, features, names, zero_last=False):
     monkeypatch.setenv(rs.ENGINE_ENV, engine)
     plugin, segment = _SyntheticPlugin(), _segment(_EQUIVALENCE_A)
     candidates = tuple(
@@ -913,7 +913,7 @@ def _fit_outcome(monkeypatch, engine, features, names):
     rows = []
     for unit in ("unit.0", "unit.1"):
         for i, name in enumerate(names):
-            scalar = ScalarRenderResult(int(unit[-1]) + 1.0 + 0.5**i, 11.0 * 0.5**i)
+            scalar = ScalarRenderResult(0.0 if zero_last and unit == "unit.1" and i == 2 else int(unit[-1]) + 1.0 + 0.5**i, 11.0 * 0.5**i)
             request = RenderRequest(unit, segment, name, "panel")
             rows.append(ShapeObservation(unit, segment, name, scalar.predicted_dloss, scalar.weight_mse_diagnostic,
                                          _receipt(request, scalar, plugin)))
@@ -924,7 +924,7 @@ def _fit_outcome(monkeypatch, engine, features, names):
 
 
 @needs_rust_lib
-@pytest.mark.parametrize("case", ["float_subclass", "bool", "huge_int", "none", "blank_key"])
+@pytest.mark.parametrize("case", ["float_subclass", "bool", "huge_int", "none", "blank_key", "blank_key_then_zero"])
 def test_inputs_outside_the_exact_types_get_the_reference_answer(monkeypatch, case):
     plain, names = [(0.0,), (1.0,), (2.0,)], ("A0", "A1", "A2")
     features = {
@@ -933,10 +933,14 @@ def test_inputs_outside_the_exact_types_get_the_reference_answer(monkeypatch, ca
         "huge_int": [(0.0,), (1.0,), (10**400,)],
         "none": [(0.0,), (1.0,), (None,)],
         "blank_key": plain,
+        "blank_key_then_zero": plain,
     }[case]
-    names = ("A0", "A1", " ") if case == "blank_key" else names
+    names = ("A0", "A1", " ") if case.startswith("blank_key") else names
     before = dict(rs.calls)
-    expected = _fit_outcome(monkeypatch, "python", features, names)
-    assert _fit_outcome(monkeypatch, "rust", features, names) == expected
+    zero = case.endswith("zero")
+    expected = _fit_outcome(monkeypatch, "python", features, names, zero)
+    assert _fit_outcome(monkeypatch, "rust", features, names, zero) == expected
+    if case.startswith("blank_key"):  # origin/main's own error, at the blank row, before any later zero cell
+        assert expected == (AnchoredShapeError, "observation key must be a nonempty string")
     assert rs.calls["fit"] == before["fit"]  # the reference ran, not the kernel
     assert (case == "float_subclass") == isinstance(expected, ShapeFit)

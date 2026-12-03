@@ -1055,7 +1055,10 @@ def _fit_currency(
             raise AnchoredCostError(
                 f"{currency_name} fit requires positive finite cells"
             )
-        if not (isinstance(observation.qname, str) and observation.qname.strip()):
+        if not all(
+            isinstance(label, str) and label.strip()
+            for label in (observation.qname, observation.format_name)
+        ):
             # The shared observation type owns the label refusal and its timing.
             LogShapeObservation(observation.qname, observation.format_name, value)
         panel.append((observation.qname, observation.format_name, value))
