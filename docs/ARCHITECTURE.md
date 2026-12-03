@@ -16057,6 +16057,45 @@ coverage only; `adaptive_converged: null` makes explicit that this adapter
 defines no stopping rule and demands no full-grid measurement. The opt-in adapter changes no
 pipeline default or shipping gate.
 
+Opt-in Rust engine for the research allocator (2026-12-02, #5642). The standalone crate
+`rust/crates/pq-tessera-allocator-rs` has its own empty `[workspace]` table and committed `Cargo.lock`.
+It replaces three computations of `tessera_allocator.py`: the exact-byte Pareto frontier, the lower convex hull,
+and the heap and bisection ordering of `adaptive_trellis_rate_surface`. The Python code stays as the default and as
+the differential oracle. Set `PQ_TESSERA_ALLOCATOR_RS` to the release binary to use the engine.
+The engine is off when the variable is unset. No pipeline default, ship gate or serving lane changes.
+
+The engine reads one JSON request on stdin and writes one JSON reply on stdout. The `op` field is `frontier`, `hull` or `refine`.
+Binary64 values cross the boundary as bit patterns, so no decimal text rounds them. Every integer is range checked.
+Marginal losses per byte use exact big-integer rationals, so the hull and the heap order match the Python cross-products.
+Exit status 2 means the engine declines a well-formed request: a ratio Python could not turn into a finite binary64,
+an order-key tie that only the Python identity digest can break, or a rate sum beyond 64 bits.
+It writes a `domain` diagnostic on stderr and nothing on stdout. Every other failure exits 1 (a panic, 101) with a `protocol` diagnostic:
+NaN, infinity, a negative loss, a wrong JSON type, a duplicate or unknown field, trailing bytes and a foreign schema.
+`-0.0` is accepted, as Python accepts it.
+
+`_rust` in `tessera_allocator.py` is the only bridge, and it fails closed. With the variable absent from the environment it returns `None` and the reference runs.
+A variable that is present, even empty, is checked first, before any wire eligibility test, on every call (`_engine`).
+It must be an absolute normalized path with no symlink in any component, opened component by component with `O_NOFOLLOW`,
+to a regular file that the kernel lets the caller execute. The leaf opens with `O_PATH`, so an execute-only binary passes,
+and the execute decision is `faccessat2` with effective ids and `AT_SYMLINK_NOFOLLOW`, which honors ACLs. Anything else raises `TesseraEngineError`.
+With a valid path, the reference also runs when the engine exits 2 with a `domain` diagnostic and empty stdout,
+and when a request holds an integer outside the wire subset (beyond 64 bits, or beyond Python's decimal-text limit).
+A decline counts only if the last stderr line is strict JSON with exactly the keys `schema`, `kind` and `error`, `kind` equal to `domain` and a nonempty string `error`.
+A missing or unrunnable binary, any other exit status, and a reply that is not strict UTF-8 JSON raise `TesseraEngineError`.
+Strict JSON rejects a duplicate key at any depth, `NaN` or `Infinity`, and a lone surrogate (an escaped `\ud800`) in any string or key. A reply must carry exactly the keys of its op,
+with arrays (never objects or strings) in every array field, and the schema of the engine.
+Python proves each answer before it uses it, and a failed proof raises the same error.
+It cross-multiplies every exact marginal against the two losses and the byte step.
+A frontier answer must leave every other record weakly dominated by a chosen record, with the reference order key settling exact ties.
+A hull answer must keep both endpoints, have strictly falling slopes, and leave every omitted frontier point on or above the chord of its two hull neighbours, in exact integer arithmetic.
+A refinement answer must be the complete bracket set: the observed-boundary roots plus the two children of every selected bracket that another selection followed.
+It must select the cap or leave nothing pending, and its priorities must rise strictly through the selections and then through the pending rows.
+The segment, hull and surface validators of the reference still run on the engine's output.
+`choice_at_lambda` stays in Python: it has no caller outside the module and costs one bisection.
+Most of a whole call is outside the engine. `identity_sha256` of each candidate (`as_dict` plus a canonical hash)
+is uncached, and the engine cannot replace it. The engine speeds up only the largest menus.
+[Measurements](measurements/2026-12-02-pq-tessera-allocator-rs-benchmark.md)
+
 Re-stamped (2026-09-13, `integrate/pq503-release-20260913`) to enforce the
 already-declared research-only boundary on `--exhaustive-rate-grid`. The
 explicit complete-grid request now refuses the attested and readable menus;
