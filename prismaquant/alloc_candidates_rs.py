@@ -52,9 +52,11 @@ def _sealed(path: str, pin: str) -> SealedBuffer:
     try:
         fd = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                      dir_fd=directory)
-    finally:
+    except BaseException:
         os.close(directory)
+        raise
     try:
+        os.close(directory)  # inside the try that owns fd, so a failed close cannot leak it
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"{ENV} must name a regular file: {path}")
