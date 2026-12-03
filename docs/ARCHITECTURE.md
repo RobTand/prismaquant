@@ -25247,7 +25247,7 @@ share the serialized element widths in `source_dtype_payload.py:7`.
 The allocator rejects a source when `source_footprint_owner_for_kind` returns no owner (`source_format_contracts.py:254`).
 Registered formats supply their own payload calculation (`footprint.py:92-96`).
 Whole-assignment accounting charges shared sidecars once. `_source_bpp_applicability`
-(`allocator_candidates.py:147-238`) performs the exact-byte test before the candidate reaches
+(`allocator_candidates.py:148-239`) performs the exact-byte test before the candidate reaches
 the DP; a legacy/offline call with no source census is explicitly `not_evaluated`, while a
 present but unknown source kind aborts candidate construction before a unit can disappear.
 
