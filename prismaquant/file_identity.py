@@ -59,6 +59,22 @@ def descriptor_statx(fd, mask):
     return buf.raw
 
 
+def descriptor_mount(fd: int) -> tuple[tuple[int, int], bytes]:
+    """Get the superblock device and filesystem type of an open descriptor."""
+    statx_mnt_id = 0x1000
+    raw = descriptor_statx(fd, statx_mnt_id)
+    if not int.from_bytes(raw[:4], sys.byteorder) & statx_mnt_id:
+        raise ValueError("statx did not return a mount ID")
+    mount = str(int.from_bytes(raw[144:152], sys.byteorder)).encode("ascii")
+    for line in Path('/proc/self/mountinfo').read_bytes().splitlines():
+        fields, _, filesystem = line.partition(b' - ')
+        row = fields.split()
+        if row[0] == mount:
+            major, minor = row[2].split(b':')
+            return (int(major), int(minor)), filesystem.split()[0]
+    raise ValueError("native runtime mount ID absent from mountinfo")
+
+
 @contextmanager
 def capture_writer_identity(handle, paths, identities, *, directory_fd):
     """Retain only aliases of the held writer, including a failed partial file."""
