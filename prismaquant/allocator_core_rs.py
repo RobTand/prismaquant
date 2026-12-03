@@ -25,12 +25,12 @@ import stat
 ENGINE_ENV, LIB_ENV, SHA_ENV = "PQ_ALLOCATOR_CORE_ENGINE", "PQ_ALLOCATOR_CORE_RS_LIB", "PQ_ALLOCATOR_CORE_RS_SHA256"
 ABI_VERSION = 1
 DECLINED = object()
-calls = {"dp": 0, "kneedle": 0, "prune": 0}  # kernel answers: proof the engine ran
-declines = {"dp": 0, "kneedle": 0, "prune": 0}
+calls = {"dp": 0}  # kernel answers: proof the engine ran
+declines = {"dp": 0}
 # Linux ABI values CPython's fcntl does not export: F_ADD_SEALS; SEAL | SHRINK | GROW | WRITE.
 _F_ADD_SEALS, _SEALS = 1033, 0x1 | 0x2 | 0x4 | 0x8
 _P, _S = ctypes.c_void_p, ctypes.c_size_t
-_SIGNATURES = {"dp": [_S, _S, _P, _S, _P, _P, _P, _P, _P], "kneedle": [_S, _P, _P, _P], "prune": [_S, _P, _P, _P, _P]}
+_SIGNATURES = {"dp": [_S, _S, _P, _S, _P, _P, _P, _P, _P]}
 # One library per (path, pin). Its memfd stays open, so no later library can reuse
 # the descriptor number and with it the name the dynamic loader caches.
 _loaded: dict[tuple[str, str], ctypes.CDLL] = {}
@@ -146,32 +146,3 @@ def dp(lib, n_bins: int, units, fallback: list[int], sizes: list[int]):
     if not all(0 <= i < n for i, n in zip(out, sizes)):
         raise AllocatorCoreError("pq-allocator-core-rs dp returned an index outside a menu")
     return list(out)
-
-
-def kneedle(lib, x, y):
-    """The knee index, or DECLINED for inputs that are not equal-length floats."""
-    if len(x) != len(y) or not all(isinstance(v, float) for v in (*x, *y)):
-        declines["kneedle"] += 1
-        return DECLINED
-    xs, ys, out = array("d", x), array("d", y), array("Q", [0])
-    if not _status("kneedle", lib.pqalloc_kneedle(len(xs), _addr(xs), _addr(ys), _addr(out))):
-        return DECLINED
-    if not (out[0] == 0 or out[0] < len(xs)):
-        raise AllocatorCoreError("pq-allocator-core-rs kneedle returned an index outside the curve")
-    return int(out[0])
-
-
-def prune(lib, rows):
-    """Indices of the rows ``prune_dominated`` keeps, in order, or DECLINED."""
-    if not all(type(r[0]) is int and -2**63 <= r[0] < 2**63 and isinstance(r[1], float) for r in rows):
-        declines["prune"] += 1
-        return DECLINED
-    n = len(rows)
-    size, cost = array("q", (r[0] for r in rows)), array("d", (r[1] for r in rows))
-    out, count = array("Q", bytes(8 * max(n, 1))), array("Q", [0])
-    if not _status("prune", lib.pqalloc_prune(n, _addr(size), _addr(cost), _addr(out), _addr(count))):
-        return DECLINED
-    kept = list(out[:count[0]]) if count[0] <= n else None
-    if kept is None or len(set(kept)) != len(kept) or not all(i < n for i in kept):
-        raise AllocatorCoreError("pq-allocator-core-rs prune returned an invalid row set")
-    return kept

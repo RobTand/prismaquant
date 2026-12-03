@@ -37,16 +37,15 @@ unsafe fn output<'a, T>(ptr: *mut T, len: usize) -> Result<&'a mut [T], Refusal>
     Ok(unsafe { slice::from_raw_parts_mut(ptr, len) })
 }
 
-/// Refuse an output that overlaps any input: the kernels read inputs after writing.
-fn disjoint<T, U>(out: &[T], inputs: &[(*const U, usize)]) -> Result<(), Refusal> {
-    let lo = out.as_ptr() as usize;
-    let hi = lo.saturating_add(std::mem::size_of_val(out));
-    let overlaps = inputs.iter().any(|&(ptr, len)| {
-        let start = ptr as usize;
-        let end = start.saturating_add(len.saturating_mul(std::mem::size_of::<U>()));
-        len != 0 && start < hi && lo < end
-    });
-    if overlaps {
+/// The byte range `len` elements at `ptr` occupy.
+fn span<T>(ptr: *const T, len: usize) -> (usize, usize) {
+    let start = ptr as usize;
+    (start, start.saturating_add(len.saturating_mul(std::mem::size_of::<T>())))
+}
+
+/// Refuse an output that overlaps any non-empty input.
+fn disjoint(out: (usize, usize), inputs: &[(usize, usize)]) -> Result<(), Refusal> {
+    if inputs.iter().any(|&(lo, hi)| lo < hi && lo < out.1 && out.0 < hi) {
         Err(Refusal::Args)
     } else {
         Ok(())
@@ -80,6 +79,15 @@ pub unsafe extern "C" fn pqalloc_dp(
 ) -> i32 {
     status(|| {
         let n_offsets = n_units.checked_add(1).ok_or(Refusal::Args)?;
+        // Checked on the raw pointers, before any slice exists.
+        let inputs = [
+            span(offsets, n_offsets),
+            span(dbins, n_options),
+            span(gain, n_options),
+            span(idx, n_options),
+            span(fallback_dbins, n_units),
+        ];
+        disjoint(span(out, n_units), &inputs)?;
         // SAFETY: forwarded caller contract.
         let (offsets, dbins, gain, idx, fallback) = unsafe {
             (
@@ -92,16 +100,6 @@ pub unsafe extern "C" fn pqalloc_dp(
         };
         // SAFETY: forwarded caller contract.
         let out = unsafe { output(out, n_units)? };
-        disjoint(out, &[(offsets.as_ptr() as *const u8, 8 * offsets.len())])?;
-        disjoint(
-            out,
-            &[
-                (dbins.as_ptr(), dbins.len()),
-                (idx.as_ptr(), idx.len()),
-                (fallback.as_ptr(), fallback.len()),
-            ],
-        )?;
-        disjoint(out, &[(gain.as_ptr(), gain.len())])?;
         if offsets.first() != Some(&0) || offsets.last().copied() != u64::try_from(n_options).ok() {
             return Err(Refusal::Args);
         }
@@ -132,69 +130,41 @@ pub unsafe extern "C" fn pqalloc_dp(
     })
 }
 
-/// `_kneedle_convex_decreasing`; `out[0]` receives the knee index.
-///
-/// # Safety
-/// `x` and `y` must address `n` doubles and `out` one `u64`.
-#[no_mangle]
-pub unsafe extern "C" fn pqalloc_kneedle(
-    n: usize,
-    x: *const f64,
-    y: *const f64,
-    out: *mut u64,
-) -> i32 {
-    status(|| {
-        // SAFETY: forwarded caller contract.
-        let (x, y, out) = unsafe { (input(x, n)?, input(y, n)?, output(out, 1)?) };
-        disjoint(
-            out,
-            &[
-                (x.as_ptr() as *const u8, 8 * n),
-                (y.as_ptr() as *const u8, 8 * n),
-            ],
-        )?;
-        let knee = crate::kneedle(x, y)?;
-        let slot = out.first_mut().ok_or(Refusal::Args)?;
-        *slot = u64::try_from(knee).map_err(|_| Refusal::Args)?;
-        Ok(0)
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// `prune_dominated`; `out` receives the kept row indices and `out_len[0]` their count.
-///
-/// # Safety
-/// `bytes`/`cost`/`out` must address `n` elements each and `out_len` one `u64`.
-#[no_mangle]
-pub unsafe extern "C" fn pqalloc_prune(
-    n: usize,
-    bytes: *const i64,
-    cost: *const f64,
-    out: *mut u64,
-    out_len: *mut u64,
-) -> i32 {
-    status(|| {
-        // SAFETY: forwarded caller contract.
-        let (bytes, cost, out, out_len) = unsafe {
-            (
-                input(bytes, n)?,
-                input(cost, n)?,
-                output(out, n)?,
-                output(out_len, 1)?,
+    fn call(offsets: &[u64], dbins: &[i64], gain: &[f64], out: *mut i64) -> i32 {
+        let n = dbins.len();
+        // SAFETY: every pointer addresses the stated number of elements.
+        unsafe {
+            pqalloc_dp(
+                offsets.len() - 1,
+                4,
+                offsets.as_ptr(),
+                n,
+                dbins.as_ptr(),
+                gain.as_ptr(),
+                dbins.as_ptr(),
+                dbins.as_ptr(),
+                out,
             )
-        };
-        let inputs = [
-            (bytes.as_ptr() as *const u8, 8 * n),
-            (cost.as_ptr() as *const u8, 8 * n),
-        ];
-        disjoint(out, &inputs)?;
-        disjoint(out_len, &inputs)?;
-        disjoint(out_len, &[(out.as_ptr() as *const u8, 8 * n)])?;
-        let kept = crate::prune_dominated(bytes, cost)?;
-        for (slot, &i) in out.iter_mut().zip(&kept) {
-            *slot = u64::try_from(i).map_err(|_| Refusal::Args)?;
         }
-        let len = out_len.first_mut().ok_or(Refusal::Args)?;
-        *len = u64::try_from(kept.len()).map_err(|_| Refusal::Args)?;
-        Ok(0)
-    })
+    }
+
+    #[test]
+    fn null_aliased_and_malformed_arguments_are_refused() {
+        let (offsets, dbins, gain) = ([0_u64, 2], [0_i64, 1], [0.0, 1.0]);
+        let mut out = [9_i64];
+        assert_eq!(call(&offsets, &dbins, &gain, out.as_mut_ptr()), 0);
+        assert_eq!(out, [1]);
+        assert_eq!(call(&offsets, &dbins, &gain, std::ptr::null_mut()), 3);
+        let mut aliased = dbins;
+        let shared = aliased.as_mut_ptr();
+        // SAFETY: the kernel must refuse before it writes through the aliased pointer.
+        let status = unsafe { pqalloc_dp(1, 4, offsets.as_ptr(), 2, shared, gain.as_ptr(), shared, shared, shared) };
+        assert_eq!(status, 3);
+        assert_eq!(call(&[1, 2], &dbins, &gain, out.as_mut_ptr()), 3);
+        assert_eq!(call(&[0, 3], &dbins, &gain, out.as_mut_ptr()), 3);
+    }
 }

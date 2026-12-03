@@ -58,7 +58,6 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .glm_mtp_selection import MtpCostInput
 
-from . import allocator_core_rs
 from . import format_registry as fr
 from .assignment_space import AggregationPolicy, AssignmentSpace
 from .allocator_solver import (
@@ -275,9 +274,6 @@ _RD_LOG_LINEAR_R2_THRESHOLD = 0.99
 # ---------------------------------------------------------------------------
 def _kneedle_convex_decreasing(x: list[float], y: list[float]) -> int:
     """Return index of the knee in a convex-decreasing curve."""
-    lib = allocator_core_rs.engine()
-    if lib is not None and (knee := allocator_core_rs.kneedle(lib, x, y)) is not allocator_core_rs.DECLINED:
-        return knee
     if len(x) < 3:
         return 0
     xs = [xi for xi in x]

@@ -1353,9 +1353,6 @@ def prune_dominated(
     Ties on both axes keep the first row in the sorted order, so the reduction
     is deterministic.
     """
-    lib = allocator_core_rs.engine()
-    if lib is not None and (kept := allocator_core_rs.prune(lib, rows)) is not allocator_core_rs.DECLINED:
-        return [rows[i] for i in kept]
     ordered = sorted(rows, key=lambda r: (int(r[0]), float(r[1])))
     kept: list[tuple[int, float, object]] = []
     best = float("inf")

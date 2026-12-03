@@ -16,8 +16,7 @@ import random
 import pytest
 
 from prismaquant import allocator_core_rs as rs
-from prismaquant.allocator import _kneedle_convex_decreasing
-from prismaquant.allocator_solver import Candidate, _dp_options, prune_dominated, solve_allocation
+from prismaquant.allocator_solver import Candidate, _dp_options, solve_allocation
 
 CONFIGURED = bool(os.environ.get(rs.LIB_ENV))
 GOOD_PIN = "0" * 64
@@ -34,8 +33,6 @@ def _refusal(match):
     with pytest.raises(rs.AllocatorCoreError, match=match):
         # Empty inputs return before any eligibility check: the config is read first.
         solve_allocation({}, {}, 4.0)
-    with pytest.raises(rs.AllocatorCoreError, match=match):
-        _kneedle_convex_decreasing([], [])
 
 
 @pytest.mark.parametrize("env, match", [
@@ -77,24 +74,15 @@ def test_python_engine_never_loads_the_library(clean_env):
 
 
 class _Stub:
-    """A library double: every kernel returns ``code`` and writes ``value`` to its first output."""
+    """A library double: the DP returns ``code`` and writes ``value`` to every unit's output."""
 
     def __init__(self, code, value=None):
         self.code, self.value = code, value
 
-    def _reply(self, out):
-        if self.value is not None:
-            ctypes.c_int64.from_address(out).value = self.value
+    def pqalloc_dp(self, n_units, *args):
+        for unit in range(n_units if self.value is not None else 0):
+            ctypes.c_int64.from_address(args[-1] + 8 * unit).value = self.value
         return self.code
-
-    def pqalloc_dp(self, *args):
-        return self._reply(args[-1])
-
-    def pqalloc_kneedle(self, n, x, y, out):
-        return self._reply(out)
-
-    def pqalloc_prune(self, n, size, cost, out, count):
-        return self._reply(count)
 
 
 def _toy():
@@ -102,28 +90,23 @@ def _toy():
     return stats, {n: [Candidate("NVFP4", 4.5, 562, 2.0), Candidate("FP8", 8.25, 1031, 0.5)] for n in stats}
 
 
-_CALLS = {
-    "dp": lambda: solve_allocation(*_toy(), 6.0),
-    "kneedle": lambda: _kneedle_convex_decreasing([1.0, 2.0, 3.0], [3.0, 1.0, 0.5]),
-    "prune": lambda: prune_dominated([(2, 0.5, "b"), (1, 1.0, "a")]),
-}
-
-
-@pytest.mark.parametrize("kernel", _CALLS)
-@pytest.mark.parametrize("code, value", [(3, None), (99, None), (-1, None), (0, 7)])
-def test_internal_errors_and_invalid_replies_raise(monkeypatch, kernel, code, value):
+@pytest.mark.parametrize("code, value", [(3, None), (99, None), (-1, None), (0, 2), (0, -1)])
+def test_internal_errors_and_invalid_replies_raise(monkeypatch, code, value):
     monkeypatch.setattr(rs, "engine", lambda: _Stub(code, value))
     with pytest.raises(rs.AllocatorCoreError):
-        _CALLS[kernel]()
+        solve_allocation(*_toy(), 6.0)
 
 
-@pytest.mark.parametrize("kernel", _CALLS)
-def test_a_decline_runs_the_reference(clean_env, kernel):
-    want = _CALLS[kernel]()
+def test_answers_and_declines_are_taken_as_given(clean_env):
+    want = solve_allocation(*_toy(), 6.0)
     clean_env.setattr(rs, "engine", lambda: _Stub(2))
-    before = rs.declines[kernel]
-    assert repr(_CALLS[kernel]()) == repr(want)
-    assert rs.declines[kernel] == before + 1
+    before = dict(rs.declines)
+    assert repr(solve_allocation(*_toy(), 6.0)) == repr(want)  # a decline runs the reference
+    assert rs.declines["dp"] == before["dp"] + 1
+    clean_env.setattr(rs, "engine", lambda: _Stub(1))
+    assert solve_allocation(*_toy(), 6.0) is None
+    clean_env.setattr(rs, "engine", lambda: _Stub(0, 1))
+    assert set(solve_allocation(*_toy(), 6.0)[0].values()) == {"FP8"}
 
 
 # ---- differential parity --------------------------------------------------
@@ -180,26 +163,18 @@ def _dp_in_domain(stats, candidates, target, precision):
 
 def test_engine_parity_differential(monkeypatch):
     rng = random.Random(5660)
-    answered = {k: 0 for k in rs.calls}
-    in_domain = {k: 0 for k in rs.calls}
-    for _ in range(4000):
+    answered = in_domain = cases = 0
+    for _ in range(6000):
         stats, candidates, target, precision = _case(rng)
-        losses = [c.predicted_dloss for cs in candidates.values() for c in cs]
-        x = sorted(rng.uniform(4, 9) for _ in range(rng.randint(0, 12)))
-        y = [rng.choice([rng.uniform(0, 5), *_LOSSES]) for _ in x]
-        rows = [(int(c.memory_bytes), c.predicted_dloss, c.fmt) for cs in candidates.values() for c in cs]
-        before = dict(rs.calls)
-        got = [_outcome(solve_allocation, stats, candidates, target, precision),
-               _outcome(_kneedle_convex_decreasing, x, y), _outcome(prune_dominated, rows)]
-        for kernel in rs.calls:
-            answered[kernel] += rs.calls[kernel] - before[kernel]
+        before = rs.calls["dp"]
+        got = _outcome(solve_allocation, stats, candidates, target, precision)
+        answered += rs.calls["dp"] - before
         monkeypatch.setenv(rs.ENGINE_ENV, "python")
-        want = [_outcome(solve_allocation, stats, candidates, target, precision),
-                _outcome(_kneedle_convex_decreasing, x, y), _outcome(prune_dominated, rows)]
+        want = _outcome(solve_allocation, stats, candidates, target, precision)
         monkeypatch.delenv(rs.ENGINE_ENV)
-        assert all(map(_same, got, want)), (stats, candidates, target, precision, x, y)
-        in_domain["dp"] += _dp_in_domain(stats, candidates, target, precision)
-        in_domain["kneedle"] += 1
-        in_domain["prune"] += all(isinstance(v, float) and not math.isnan(v) for v in losses)
-    print("allocator-core-rs differential", {"answered": answered, "in_domain": in_domain})
-    assert answered == (in_domain if CONFIGURED else {k: 0 for k in rs.calls})
+        assert _same(got, want), (stats, candidates, target, precision)
+        in_domain += _dp_in_domain(stats, candidates, target, precision)
+        cases += 1
+    print("allocator-core-rs differential", {"cases": cases, "answered": answered, "in_domain": in_domain})
+    assert in_domain > cases // 3
+    assert answered == (in_domain if CONFIGURED else 0)

@@ -115,79 +115,6 @@ pub fn dp(units: &[Unit], n_bins: usize) -> Result<Option<Vec<i64>>, Refusal> {
     Ok(Some(chosen))
 }
 
-/// Python's `min`/`max` over floats: replace only on a strict comparison.
-fn py_extreme(values: &[f64], better: impl Fn(f64, f64) -> bool) -> Option<(usize, f64)> {
-    let mut iter = values.iter().copied().enumerate();
-    let first = iter.next()?;
-    Some(iter.fold(
-        first,
-        |cur, item| if better(item.1, cur.1) { item } else { cur },
-    ))
-}
-
-/// `allocator._kneedle_convex_decreasing` for equal-length float inputs.
-pub fn kneedle(x: &[f64], y: &[f64]) -> Result<usize, Refusal> {
-    if x.len() != y.len() {
-        return Err(Refusal::Args);
-    }
-    if x.len() < 3 {
-        return Ok(0);
-    }
-    let lt = |a: f64, b: f64| a < b;
-    let gt = |a: f64, b: f64| a > b;
-    let ((_, xmin), (_, xmax)) = (
-        py_extreme(x, lt).ok_or(Refusal::Args)?,
-        py_extreme(x, gt).ok_or(Refusal::Args)?,
-    );
-    let ((_, ymin), (_, ymax)) = (
-        py_extreme(y, lt).ok_or(Refusal::Args)?,
-        py_extreme(y, gt).ok_or(Refusal::Args)?,
-    );
-    if xmax == xmin || ymax == ymin {
-        return Ok(0);
-    }
-    let diffs: Vec<f64> = x
-        .iter()
-        .zip(y)
-        .map(|(&xi, &yi)| (yi - ymin) / (ymax - ymin) - (1.0 - (xi - xmin) / (xmax - xmin)))
-        .collect();
-    Ok(py_extreme(&diffs, lt).ok_or(Refusal::Args)?.0)
-}
-
-/// `allocator_solver.prune_dominated`: indices of the kept rows, NaN-free costs only.
-pub fn prune_dominated(bytes: &[i64], cost: &[f64]) -> Result<Vec<usize>, Refusal> {
-    if bytes.len() != cost.len() {
-        return Err(Refusal::Args);
-    }
-    if cost.iter().any(|c| c.is_nan()) {
-        return Err(Refusal::Decline);
-    }
-    let mut order: Vec<usize> = (0..bytes.len()).collect();
-    let key = |i: usize| {
-        (
-            bytes.get(i).copied().unwrap_or(0),
-            cost.get(i).copied().unwrap_or(0.0),
-        )
-    };
-    order.sort_by(|&a, &b| {
-        key(a)
-            .partial_cmp(&key(b))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let mut best = f64::INFINITY;
-    Ok(order
-        .into_iter()
-        .filter(|&i| {
-            let c = key(i).1;
-            let keep = c < best;
-            if keep {
-                best = c;
-            }
-            keep
-        })
-        .collect())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -227,23 +154,6 @@ mod tests {
         let b = unit(&[1], &[0.0], &[5]);
         let a = unit(&[2], &[3e30], &[1]);
         assert_eq!(dp(&[b, a], 3).unwrap(), Some(vec![0, 1]));
-    }
-
-    #[test]
-    fn kneedle_matches_the_reference_curve() {
-        let x = [4.501, 4.550, 4.600, 4.650, 4.700, 4.751, 4.851, 5.001];
-        let y = [487.33, 84.30, 28.74, 12.45, 5.24, 1.73, 0.0977, 0.0614];
-        assert_eq!(kneedle(&x, &y).unwrap(), 2);
-        assert_eq!(kneedle(&x[..2], &y[..2]).unwrap(), 0);
-    }
-
-    #[test]
-    fn prune_keeps_the_first_of_equal_rows() {
-        assert_eq!(
-            prune_dominated(&[4, 2, 2, 8], &[1.0, 3.0, 3.0, 0.5]).unwrap(),
-            vec![1, 0, 3]
-        );
-        assert_eq!(prune_dominated(&[1], &[f64::NAN]), Err(Refusal::Decline));
     }
 
     #[test]
