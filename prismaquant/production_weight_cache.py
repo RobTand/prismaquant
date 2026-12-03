@@ -475,7 +475,7 @@ class ProductionWeightCache:
         UMA box alongside the model + working set)."""
         self._lru_max_bytes = int(max_bytes)
         self._lru_order = []
-        self._lru_paths = {}
+        self._lru_paths = self._lru_paths or {}
         self._lru_bytes = 0
         self._file_load_receipts = None
 

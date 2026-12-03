@@ -493,6 +493,61 @@ def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path, repla
     assert [(r["qname"], r["format"]) for r in cache.metadata["render_gates"]["records"]] == [(name, base)]
 
 
+@pytest.mark.parametrize("replaced", [False, True], ids=["intact", "replaced-shard"])
+def test_packed_retry_verifies_backing_after_enabling_lru(tmp_path, replaced):
+    from prismaquant.activation_operators import FP8_T2, candidate_format
+    from test_packed_expert_cross_domain_gate import TinyPackedExperts
+
+    bundle = tmp_path / "packed"
+    weights = bundle / "weights"
+    torch.manual_seed(11)
+    model = TinyLM().eval()
+    model.mlp.experts = TinyPackedExperts(intermediate_size=256)
+    rows = torch.arange(32).reshape(2, 16)
+    qname = "mlp.experts.down_proj"
+    base = "TESSERA_E4M3_K1_R1024"
+    t2 = candidate_format(base, FP8_T2)
+    levers = {"gptq": True, "tessera_weights_only": True}
+
+    def fill(cache, fmt):
+        return fill_packed_expert_cache_entries(cache, model, rows,
+            render_assignment={qname: fmt}, levers=levers, profile=None,
+            cache_dir=weights, progress=False)
+
+    original = _packed_only_cache(weights)
+    assert qname in fill(original, base)
+    retry = _packed_only_cache(weights)
+    retry.weights.update(original.weights)
+    retry.levers.update(levers)
+    shard = weights / retry.weights[qname, base]
+    digest = sha256(shard.read_bytes()).hexdigest()
+    loaded = retry.get(qname, base)
+    retry.enable_lru(loaded.numel() * loaded.element_size())
+    assert retry.weights[qname, base] is loaded
+
+    if replaced:
+        torch.save(torch.zeros_like(loaded), shard)
+        with pytest.raises(ValueError, match="render score.*shard SHA-256"):
+            fill(retry, t2)
+        return
+
+    assert not fill(retry, t2)
+    assert retry.metadata["render_scores"]["records"][f"{qname}|{t2}"]["shard_sha256"] == digest
+    assert retry.compact_for_pickle() == 1
+    assignment = {DENSE_QNAME: DENSE_FMT, qname: t2}
+    retry.metadata["requested_formats"] = sorted(set(assignment.values()))
+    packed = _write_manifest(bundle, retry, weights, shard_id="packed", assignment=assignment)
+    sibling = tmp_path / "dense"
+    dense = _dense_cache(sibling / "weights")
+    dense.levers.update(levers)
+    dense.metadata["requested_formats"] = retry.metadata["requested_formats"]
+    dense_manifest = _write_manifest(sibling, dense, sibling / "weights", assignment=assignment)
+    output = tmp_path / "union"
+    union.union_shard_manifests([dense_manifest, packed], assignment=assignment, output_bundle=output)
+    _, merged = union.verify_union_manifest(output / "union_manifest.json", assignment=assignment)
+    assert merged.metadata["render_scores"]["records"][f"{qname}|{t2}"]["shard_sha256"] == digest
+
+
 @pytest.mark.parametrize("legacy_t2_shards,dense_pending", [(0, False), (0, True), (1, False), (2, False)],
                          ids=["packed-only", "with-dense-pending", "legacy-t2-only", "legacy-two-repairs"])
 def test_packed_retry_repairs_a_reserved_score(tmp_path, legacy_t2_shards, dense_pending):
