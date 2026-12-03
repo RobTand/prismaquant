@@ -1,11 +1,13 @@
 """The Rust fused-group fold matches the Python reference row for row (PQ #5644).
 
 The differential test needs a built ``rust/crates/pq-alloc-candidates-rs``
-binary in ``PQ_ALLOC_CANDIDATES_RS``; the bridge test needs none.
+binary in ``PQ_ALLOC_CANDIDATES_RS`` and its pin in
+``PQ_ALLOC_CANDIDATES_RS_SHA256``; the bridge tests pin a stub script.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import struct
@@ -14,42 +16,102 @@ import sys
 import pytest
 
 from prismaquant import allocator_candidates as ac
+from prismaquant.digests import bytes_sha256hex
 
-ENV = "PQ_ALLOC_CANDIDATES_RS"
-NATIVE = os.environ.get(ENV)
+ENV, PIN = "PQ_ALLOC_CANDIDATES_RS", "PQ_ALLOC_CANDIDATES_RS_SHA256"
+NATIVE = (os.environ.get(ENV), os.environ.get(PIN))
+MENUS = [[(1, 0.5, "a"), (2, 0.25, "b")], [(3, 1.0, "c")]]
+ROW = struct.pack("=qdII", 5, 1.25, 1, 0)
 
 
-def _fake(tmp_path, reply, code=0):
+def _stub(tmp_path, monkeypatch, reply=b"", code=0):
+    """Pin a script that checks the request, then answers ``reply`` and exits ``code``."""
     (tmp_path / "reply").write_bytes(reply)
-    program = tmp_path / "fake-fold"
+    program = tmp_path / "stub"
     program.write_text(f"#!{sys.executable}\nimport json, sys\n"
                        "assert json.load(sys.stdin)['schema'] == 'prismaquant.alloc_candidates.fold.request.v1'\n"
                        f"sys.stdout.buffer.write(open({str(tmp_path / 'reply')!r}, 'rb').read())\n"
                        f"sys.stderr.write('bad request'); sys.exit({code})\n")
     program.chmod(0o755)
-    return str(program)
+    monkeypatch.setenv(ENV, str(program))
+    monkeypatch.setenv(PIN, bytes_sha256hex(program.read_bytes()))
 
 
 def _reply(body=b"", **fields):
-    header = {"schema": "prismaquant.alloc_candidates.fold.result.v1", "sizes": [], "refused": None,
-              "rows": 0, "members": 2, **fields}
+    header = {"schema": "prismaquant.alloc_candidates.fold.result.v1", "sizes": [2], "refused": None,
+              "declined": None, "rows": 0, "members": 2, **fields}
     return json.dumps(header).encode() + b"\n" + body
 
 
-def test_bridge_maps_picks_and_fails_closed(tmp_path, monkeypatch):
-    menus = [[(1, 0.5, "a"), (2, 0.25, "b")], [(3, 1.0, "c")]]
-    run = lambda reply, code=0: (monkeypatch.setenv(ENV, _fake(tmp_path, reply, code)),
-                                 ac._legacy_fused_frontier(menus, True, "g"))[1]
-    row = struct.pack("=qdII", 5, 1.25, 1, 0)
-    assert run(_reply(row, rows=1, sizes=[2, 1])) == ([(5, 1.25, ("b", "c"))], [2, 1])
-    with pytest.raises(AssertionError, match=r"would build 6 intermediate options \(2 x 3\)"):
-        run(_reply(refused=[2, 3]))
-    with pytest.raises(ValueError, match="exited 2: bad request"):
-        run(_reply(), code=2)
-    with pytest.raises(ValueError, match="answered schema"):
-        run(_reply(schema="other"))
-    with pytest.raises(ValueError, match="body bytes"):
-        run(_reply(row[:-4], rows=1))
+def _fold(menus=MENUS):
+    return ac._legacy_fused_frontier(menus, True, "g")
+
+
+def test_bridge_maps_picks_and_raises_a_consistent_guard(tmp_path, monkeypatch):
+    _stub(tmp_path, monkeypatch, _reply(ROW, rows=1, sizes=[2, 1]))
+    assert _fold() == ([(5, 1.25, ("b", "c"))], [2, 1])
+    monkeypatch.setattr(ac, "_GROUP_FOLD_MAX_PAIRS", 1)
+    _stub(tmp_path, monkeypatch, _reply(refused=[2, 1]))
+    with pytest.raises(AssertionError, match=r"would build 2 intermediate options \(2 x 1\)"):
+        _fold()
+
+
+@pytest.mark.parametrize("reply, code, match", [
+    (_reply(), 2, "exited 2: bad request"),
+    (_reply(schema="other"), 0, "header"),
+    (_reply(extra=1), 0, "header"),
+    (_reply()[:-1], 0, "no header line"),
+    (b'{"schema": 1, "schema": 2}\n', 0, "duplicate"),
+    (b'{"schema": NaN}\n', 0, "constant"),
+    (_reply(ROW[:-4], rows=1, sizes=[2, 1]), 0, "body bytes"),
+    (_reply(ROW, rows=True, sizes=[2, 1]), 0, "counts"),
+    (_reply(members=True), 0, "counts"),
+    (_reply(sizes=[True]), 0, "counts"),
+    (_reply(sizes=[3]), 0, "exceed"),
+    (_reply(refused=[1, 1], sizes=[1]), 0, "refusal"),
+    (_reply(refused=[True, 1]), 0, "refusal"),
+    (_reply(declined=1), 0, "decline"),
+    (_reply(struct.pack("=qdII", 5, math.nan, 1, 0), rows=1, sizes=[2, 1]), 0, "non-finite"),
+    (_reply(struct.pack("=qdII", 5, -math.inf, 1, 0), rows=1, sizes=[2, 1]), 0, "non-finite"),
+    (_reply(struct.pack("=qdII", 5, 1.25, 2, 0), rows=1, sizes=[2, 1]), 0, "outside its menu"),
+])
+def test_malformed_replies_fail_closed(tmp_path, monkeypatch, reply, code, match):
+    _stub(tmp_path, monkeypatch, reply, code)
+    with pytest.raises(ValueError, match=match):
+        _fold()
+
+
+def test_configuration_fails_closed_before_the_input(tmp_path, monkeypatch):
+    _stub(tmp_path, monkeypatch, _reply(ROW, rows=1, sizes=[2, 1]))
+    path, pin = os.environ[ENV], os.environ[PIN]
+    (tmp_path / "link").symlink_to(path)
+    os.mkfifo(tmp_path / "fifo")
+    for env, match in [({PIN: None}, PIN), ({ENV: None}, ENV), ({ENV: ""}, ENV), ({ENV: f" {path}"}, ENV),
+                       ({ENV: "stub"}, ENV), ({PIN: ""}, PIN), ({PIN: f"{pin} "}, PIN), ({PIN: pin.upper()}, PIN),
+                       ({PIN: "0" * 64}, "does not hash"), ({ENV: str(tmp_path / "link")}, "symbolic"),
+                       ({ENV: str(tmp_path / "fifo")}, "regular file")]:
+        with monkeypatch.context() as patch:
+            for key, value in env.items():
+                patch.delenv(key) if value is None else patch.setenv(key, value)
+            with pytest.raises((ValueError, OSError), match=match):
+                _fold([[(1 << 64, 0.5, "a")]])
+
+
+def _outcome(menus, pareto=True):
+    try:
+        return repr(ac._legacy_fused_frontier(menus, pareto, "group"))
+    except Exception as error:
+        return f"{type(error).__name__}: {error}"
+
+
+@pytest.mark.parametrize("menus", [[[(2, 0.25, "b")], member] for member in (
+    [(1 << 63, 0.5, "a")], [(-(1 << 63) - 1, 0.5, "a")], [(10 ** 400, 0.5, "a")], [(True, 0.5, "a")],
+    [(1, 1, "a")], [(1, True, "a")], [(1, math.nan, "a")], [(1, math.inf, "a")], [(1, 0.5, "é")],
+    [(1, 0.5, 7)], [[1, 0.5, "a"]])] + [[]])
+def test_inputs_outside_the_domain_run_the_python_fold(tmp_path, monkeypatch, menus):
+    expected = _outcome(menus)
+    _stub(tmp_path, monkeypatch, code=3)
+    assert _outcome(menus) == expected
 
 
 def _menu(rng):
@@ -61,26 +123,23 @@ def _menu(rng):
             for _ in range(rng.randrange(0, 30))]
 
 
-def _outcome(menus, pareto):
-    try:
-        return repr(ac._legacy_fused_frontier(menus, pareto, "group"))
-    except AssertionError as error:
-        return f"AssertionError: {error}"
-
-
-@pytest.mark.skipif(not NATIVE, reason=f"set {ENV} to a built binary")
+@pytest.mark.skipif(not all(NATIVE), reason=f"set {ENV} and {PIN} to a built binary")
 def test_rust_fold_matches_python_on_random_menus(monkeypatch):
     rng = random.Random(5644)
     cases = int(os.environ.get("PQ_ALLOC_CANDIDATES_RS_CASES", "3000"))
+    overflow = [[[(1 << 62, 0.5, "a")], [(1 << 62, 0.5, "b")]], [[(-(1 << 62), 0.5, "a")]] * 3,
+                [[(1, 1e308, "a")], [(1, 1e308, "b")]], [[(1, -1e308, "a")], [(1, -1e308, "b")]]]
     refused = 0
-    for case in range(cases):
-        menus = [_menu(rng) for _ in range(rng.randrange(1, 5))]
+    for case in range(cases + len(overflow)):
+        menus = overflow[case - cases] if case >= cases else [_menu(rng) for _ in range(rng.randrange(1, 5))]
         pareto = rng.random() < 0.5
         monkeypatch.setattr(ac, "_GROUP_FOLD_MAX_PAIRS", rng.choice((50, 400, 8_000_000)))
         monkeypatch.delenv(ENV)
+        monkeypatch.delenv(PIN)
         expected = _outcome(menus, pareto)
-        monkeypatch.setenv(ENV, NATIVE)
+        monkeypatch.setenv(ENV, NATIVE[0])
+        monkeypatch.setenv(PIN, NATIVE[1])
         assert _outcome(menus, pareto) == expected, (case, menus, pareto)
         refused += expected.startswith("AssertionError")
-    print(f"parity: {cases} cases, {refused} guard refusals, all identical")
+    print(f"parity: {cases} random + {len(overflow)} overflow cases, {refused} guard refusals, all identical")
     assert 0 < refused < cases
