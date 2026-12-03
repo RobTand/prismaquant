@@ -23,6 +23,7 @@ from prismaquant import tessera_route_trace_gate as gate
 
 CONFIG = {k: os.environ[k] for k in (bridge.BINARY_ENV, bridge.PIN_ENV)}
 NETDATA = "http://localhost:19999/api/v1/data?chart=system.cpu&after={}&before={}&format=json"
+rng = random.Random(5662)
 SAVE = sys.argv[1] if len(sys.argv) > 1 else None  # a directory that keeps every full Netdata reply
 
 
