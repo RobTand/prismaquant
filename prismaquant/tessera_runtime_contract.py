@@ -2773,7 +2773,7 @@ def _validate_override_library_object(
         )
     parts = source.split("/") if isinstance(source, str) else []
     if (not isinstance(source, str) or not source.startswith("csrc/")
-            or "\\" in source or len(parts) < 2
+            or "\\" in source or "\x00" in source or len(parts) < 2
             or any(part in ("", ".", "..") for part in parts)):
         raise TesseraContractError(f"{spot}.source must name a packaged csrc/ file, got {source!r}")
     if "source_sha256" in library:

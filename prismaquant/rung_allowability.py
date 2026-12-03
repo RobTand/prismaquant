@@ -844,18 +844,63 @@ def _classify_table_geometry(
     return next(iter(kinds)), cells
 
 
+_RECIPE_KEYS = frozenset({"body", "span", "plane", "window_bits", "seed", "sigma", "channel_sigma"})
+
+
+def _validate_native_tcq_recipes(
+    family: str,
+    table: Mapping,
+    measured_cells: list[tuple[tuple[int, ...], Mapping]],
+) -> None:
+    """Verify fallback native-TCQ recipes carry exact scalar types and producer-approved fields."""
+    from tessera import rung_allowability as producer_mod
+
+    menu = getattr(producer_mod, "E2M1_K2_PERFORMANT_MENU", None)
+    approved_recipe = (
+        menu.get("recipe")
+        if (isinstance(menu, Mapping)
+            and table.get("kernel_build", {}).get("id") == menu.get("kernel_build_id")
+            and isinstance(menu.get("recipe"), Mapping))
+        else None
+    )
+    for _rungs, cell in measured_cells:
+        rec = cell.get("recipe")
+        if (not isinstance(rec, Mapping) or set(rec) != _RECIPE_KEYS
+                or type(rec["body"]) is not str or rec["body"] != "tcq"
+                or type(rec["span"]) is not int or rec["span"] < 1
+                or type(rec["plane"]) is not str or not rec["plane"]
+                or type(rec["window_bits"]) is not int or rec["window_bits"] != 0
+                or type(rec["seed"]) is not int
+                or not all(rec[k] is None or type(rec[k]) in (int, float)
+                           for k in ("sigma", "channel_sigma"))):
+            raise RungAllowabilityError(
+                f"{family}: measured native_tcq recipe carries invalid field types"
+            )
+        if approved_recipe is not None and not _exact_recipe_equals(rec, approved_recipe):
+            raise RungAllowabilityError(
+                f"{family}: measured native_tcq recipe disagrees with producer-approved recipe"
+            )
+
+
 def _validate_quality_recipes(family: str, table: Mapping, rule_wire: Mapping) -> None:
-    """Verify every measured row's quality.scope.recipe exact-matches the governed wire."""
+    """Verify quality.scope.recipe exact-matches the governed wire on any row with measured cells."""
     for row in table.get("rungs", ()):
-        if row.get("measurement_status") != "measured":
-            continue
         quality = row.get("quality")
         scope = quality.get("scope") if isinstance(quality, Mapping) else None
-        if isinstance(scope, Mapping) and "recipe" in scope:
-            if not _exact_recipe_equals(scope["recipe"], rule_wire):
-                raise RungAllowabilityError(
-                    f"{family}: measured quality.scope.recipe does not match allowable_rungs.wire"
-                )
+        if not (isinstance(scope, Mapping) and "recipe" in scope):
+            continue
+        has_measured = (
+            row.get("measurement_status") == "measured"
+            or quality.get("measurement_status") == "measured"
+            or any(
+                isinstance(m, Mapping) and m.get("measurement_status") == "measured"
+                for m in row.get("measurements", ())
+            )
+        )
+        if has_measured and not _exact_recipe_equals(scope["recipe"], rule_wire):
+            raise RungAllowabilityError(
+                f"{family}: measured quality.scope.recipe does not match allowable_rungs.wire"
+            )
 
 
 def _validate_v3_row_recipe_types(family: str, table: Mapping) -> None:
@@ -891,8 +936,7 @@ def _validate_v3_row_recipe_types(family: str, table: Mapping) -> None:
                 )
         quality = row.get("quality")
         qscope = quality.get("scope") if isinstance(quality, Mapping) else None
-        if (row.get("measurement_status") == "measured" and isinstance(qscope, Mapping)
-                and "recipe" in qscope and measured_recipes
+        if (isinstance(qscope, Mapping) and "recipe" in qscope and measured_recipes
                 and not all(_exact_recipe_equals(qscope["recipe"], mr) for mr in measured_recipes)):
             raise RungAllowabilityError(
                 f"{family}: measured quality.scope.recipe disagrees with measured row recipe at R{q}"
@@ -1032,6 +1076,7 @@ def _reader_rule(entry: Mapping, table: dict) -> Mapping | range:
             raise RungAllowabilityError(f"{family}: v11 allowable_rungs or a v3 native TCQ table required")
         if table_kind != "native_tcq":
             raise RungAllowabilityError(f"{family}: measured native TCQ geometry required for every class")
+        _validate_native_tcq_recipes(family, table, measured_cells)
         bounds, step = entry.get("reader_rate_range_q256"), entry.get("reader_rate_step_q256")
         if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
                 or any(type(q) is not int for q in bounds) or bounds[0] < 1 or bounds[0] > bounds[1]

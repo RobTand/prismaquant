@@ -473,6 +473,25 @@ def test_native_explicit_rule_takes_precedence(t4_input, formats):
     bad_ident["recipe"]["seed"] = False
     bad_timing = live_owner.canonical_time(896, class_identity=bad_ident)
     assert bad_timing["status"] == "wait" and bad_timing["reason"] == "different_geometry_class"
+    # Fallback native-TCQ refuses seed=False even when measurement, class, and request all carry False.
+    bad_tcq = copy.deepcopy(table)
+    for m in bad_tcq["rungs"][0]["measurements"]:
+        m["geometry"]["recipe"]["seed"] = False
+    bad_tcq["geometry_classes"] = producer.measured_geometry_classes(bad_tcq)
+    with pytest.raises(reader.RungAllowabilityError, match="native_tcq recipe"):
+        _load_t4(root, bad_tcq, formats[T4])
+    # Pending v3 T4 rung with measured cells still validates quality.scope.recipe exact types.
+    bad_t4_q = copy.deepcopy(table)
+    bad_t4_q["rungs"][0]["quality"].update(
+        measurement_status="measured",
+        scope={
+            "owner": "tessera.export.encode_linear", "format": T4, "grid": "E2M1x2",
+            "rung": 896, "arity": 2, "kernel_kinds": ["dense", "routed"],
+            "recipe": dict(table["rungs"][0]["measurements"][0]["geometry"]["recipe"], seed=False),
+        },
+    )
+    with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe"):
+        _load_t4(root, bad_t4_q, formats[T4])
     # Every malformed window rule is still refused before deciding TCQ fallback.
     for bad in ({"step_q256": 0}, {"code_arity": 1}, {"run_tables": [[99]]}, {"wire": {}}):
         malformed = copy.deepcopy(formats[T4])
@@ -533,3 +552,16 @@ def test_window_family_cannot_fall_back_to_reader_range(tmp_path, formats):
     bad_row["rungs"][0]["measurements"][0]["geometry"]["recipe"]["seed"] = False
     with pytest.raises(reader.RungAllowabilityError, match="recipe"):
         _load_t4(tmp_path, bad_row, formats[FAMILY])
+    # Pending v3 governed window rung with measured cells still validates quality.scope.recipe.
+    bad_pending_q = copy.deepcopy(step1_table)
+    bad_pending_q["rungs"][0]["measurement_status"] = "pending"
+    bad_pending_q["rungs"][0]["quality"].update(
+        measurement_status="measured",
+        scope={
+            "owner": "tessera.export.encode_linear", "format": FAMILY, "grid": "E4M3",
+            "rung": 1024, "arity": 1, "kernel_kinds": ["dense", "routed"],
+            "recipe": dict(formats[FAMILY]["allowable_rungs"]["wire"], seed=False),
+        },
+    )
+    with pytest.raises(reader.RungAllowabilityError, match="quality.scope.recipe"):
+        _load_t4(tmp_path, bad_pending_q, formats[FAMILY])

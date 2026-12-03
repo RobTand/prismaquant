@@ -297,6 +297,7 @@ def _read_tessera_serving_pin_payload(
 
 
 _FNMATCH_ATOM_RE = re.compile(r"\*+|\[(?:!|(?=[^!])).[^\]]*\]|.", re.DOTALL)
+_EXTENSION_PREFIX_RE = re.compile(r"[a-z][a-z0-9_]*")
 
 
 def fnmatch_globs_overlap(glob_a: str, glob_b: str) -> bool:
@@ -385,9 +386,9 @@ def _load_tessera_native_extensions_from_pin(
             )
         prefix, glob, rule = (
             row["module_name_prefix"], row["filename_glob"], row["match"])
-        if not isinstance(prefix, str) or not prefix:
+        if not isinstance(prefix, str) or _EXTENSION_PREFIX_RE.fullmatch(prefix) is None:
             raise ValueError(
-                f"{at}.module_name_prefix must be a non-empty string")
+                f"{at}.module_name_prefix must be a lowercase module-name prefix, got {prefix!r}")
         if prefix in seen:
             raise ValueError(f"{at}.module_name_prefix {prefix!r} is declared twice")
         seen.add(prefix)
@@ -492,8 +493,9 @@ def _load_tessera_override_libraries_from_pin(
                 f"{at}: expected exactly ['filename_glob', 'match', 'module_name_prefix'], got {observed}"
             )
         prefix, glob, rule = row["module_name_prefix"], row["filename_glob"], row["match"]
-        if not isinstance(prefix, str) or not prefix:
-            raise ValueError(f"{at}.module_name_prefix must be a non-empty string")
+        if not isinstance(prefix, str) or _EXTENSION_PREFIX_RE.fullmatch(prefix) is None:
+            raise ValueError(
+                f"{at}.module_name_prefix must be a lowercase module-name prefix, got {prefix!r}")
         if prefix in seen or prefix in native_prefixes:
             raise ValueError(f"{at}.module_name_prefix {prefix!r} is declared twice")
         seen.add(prefix)

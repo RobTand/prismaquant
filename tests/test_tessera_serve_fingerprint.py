@@ -640,6 +640,23 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
     p.write_text(json.dumps(bracket_overlap_pin), encoding="utf-8")
     with pytest.raises(ValueError):
         module._load_tessera_native_extensions_from_pin(p)
+    # Slash in module_name_prefix must be refused by all three pin readers.
+    for reg, standalone_loader in (
+        ("serving_native_extensions", module._load_tessera_native_extensions_from_pin),
+        ("serving_stock_override_libraries", module._load_tessera_override_libraries_from_pin),
+    ):
+        slash_pin = copy.deepcopy(base)
+        good_prefix = slash_pin[reg][0]["module_name_prefix"]
+        slash_pin[reg][0].update(
+            module_name_prefix="pkg/" + good_prefix,
+            filename_glob="pkg/" + good_prefix + "*.so",
+        )
+        sp = tmp_path / f"slash_{reg}.json"
+        sp.write_text(json.dumps(slash_pin), encoding="utf-8")
+        with pytest.raises(TesseraServingRuntimePinError):
+            parse_tessera_serving_runtime_pin(slash_pin, where="slash")
+        with pytest.raises(ValueError, match="lowercase module-name prefix"):
+            standalone_loader(sp)
     for bad_pin in (
         {**base, "serving_stock_override_libraries": [*base["serving_stock_override_libraries"], overlap_row]},
         two_match_pin,
@@ -679,7 +696,9 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
         lambda r: r["stock_kernel_overrides"][0]["library"].pop("source"),
         lambda r: r["stock_kernel_overrides"][0]["library"].update(source="csrc/."),
         lambda r: r["stock_kernel_overrides"][0]["library"].update(source="csrc//mla_prefill_mg.cu"),
+        lambda r: r["stock_kernel_overrides"][0]["library"].update(source="csrc/mla_prefill_mg.cu\x00.cu"),
         lambda r: r["stock_kernel_overrides"][0]["library"].update(source_sha256="0" * 64),
+        lambda r: r["stock_activation_overrides"][0]["library"].update(source="csrc/multi_term_nvfp4.cu\x00.cu"),
         lambda r: r["stock_activation_overrides"][0]["library"].update(source_sha256="not-a-sha256"),
         lambda r: r["stock_kernel_overrides"][0]["library"].update(filename_glob="tessera_*mla_prefill_*.so"),
     ):
