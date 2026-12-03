@@ -86,7 +86,8 @@ def _make_shard(root, *, shard_id, entries, assignment, extra_metadata, code_ide
                 "scope": "linear", "gate_metric": "output_mse"}],
             "render_scores": {"schema": "prismaquant.production_render_scores.v1",
                 "entries": 1, "records": {f"{qname}|{fmt}": {
-                    "schema": "test.render_score.v1", "score": 1.0}}},
+                    "schema": "test.render_score.v1", "qname": qname,
+                    "format": fmt, "render_format": fmt, "score": 1.0}}},
             **extra_metadata})
     cache_path, manifest = bundle / "cache.pkl", bundle / "shard_manifest.json"
     cache_path.write_bytes(pickle.dumps(cache, protocol=pickle.HIGHEST_PROTOCOL))

@@ -80,7 +80,13 @@ def _source_identity() -> dict:
 def _metadata(entries, assignment, *, extra=None) -> tuple[dict, dict]:
     levers = {"gptq": True, "joint_scale_opt": True}
     records = {
-        f"{qname}|{fmt}": {"schema": "test.render_score.v1", "score": 1.0}
+        f"{qname}|{fmt}": {
+            "schema": "test.render_score.v1",
+            "qname": qname,
+            "format": fmt,
+            "render_format": fmt,
+            "score": 1.0,
+        }
         for (qname, fmt) in sorted(entries)
     }
     metadata = {
