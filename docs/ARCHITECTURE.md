@@ -17001,6 +17001,36 @@ a v2 preparation requires a fresh prepare. No format, default, wire or serving
 gate changes. Gate: `tests/test_tessera_joint_aura.py`,
 `tests/test_tessera_joint_allocation.py`.
 
+Re-stamped (2026-12-02, RobTand/prismaquant#5648) for an optional Rust engine under
+the same consumer. `rust/crates/pq-resource-report-rs` (a self-contained crate: its
+own empty `[workspace]`, no dependencies, `forbid(unsafe_code)`, clippy denying
+`unwrap`/`expect`/`panic`/indexing/unchecked arithmetic) is the pure-CPU half of
+`full_engine_resource_report`: the strict v1/v2/v3 reader and the recomputation
+(`consume`). It opens no file: Python keeps `ArtifactReader`'s read and SHA-256
+check and hands the verified bytes over, so what the engine reads is exactly what
+Python would have parsed. The engine answers with a verdict, a refusal in Python's
+own words, or `defer` for whatever it cannot decide exactly as Python would (a
+parse error, duplicate keys, nonfinite numbers, integers outside `i64`, non-ASCII
+text it would have to `repr`, floats it would have to `repr`, BOM or UTF-16 input,
+lone surrogates, deep nesting, arithmetic overflow, a Python `TypeError` path).
+`prismaquant/resource_report_rs.py` is the only bridge: it runs the binary named
+by `PQ_RESOURCE_REPORT_RS` (unset: Python decides everything, the shipped default)
+and falls back to Python only for an unset variable, `defer`, or an
+`expected_run_identity` that is not JSON-native; a crashing binary or a malformed
+reply raises. The Python reader and recomputation stay in the module unchanged as
+the fallback and as the differential oracle, so the public API
+(`read_full_engine_resource_report`, `consume_full_engine_resource_report`,
+`ReportVerdict`) is unchanged. The bridge module imports no package module, so the
+import graph gains one leaf and no cycle edge. The Bazel gate does not build the
+crate, so the Rust path is proven in Flux runs only, by
+`tests/test_full_engine_resource_report_rs.py` (engine against oracle, skipped
+without `PQ_RESOURCE_REPORT_RS`) and by the existing report/runtime suites run
+with the engine on and off. Measured effect:
+[docs/measurements/2026-12-02-pq-resource-report-rs-benchmark.md](measurements/2026-12-02-pq-resource-report-rs-benchmark.md).
+With the engine on, the reader's `record_fields.admit_fields` calls happen in
+Rust, so the spy test in `tests/test_tolerant_tessera_readers.py` runs with the
+engine off. No format, default, serving lane, pin or ship gate changes.
+
 Re-stamped (2026-09-12, `pq/420-full-engine-report-consumer`) for the pure
 artifact consumer half of the fixed-resource admission design's "freeze and
 implement producer schema" prerequisite
