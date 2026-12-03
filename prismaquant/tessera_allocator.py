@@ -138,7 +138,7 @@ def _no_constant(name: str) -> object:
     raise ValueError(f"non-finite JSON constant {name}")
 
 
-def _strict_json(data: bytes) -> object:
+def _engine_json(data: bytes) -> object:
     """Strict UTF-8 JSON: no duplicate key at any depth and no NaN or Infinity."""
 
     return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_pairs, parse_constant=_no_constant)
@@ -148,7 +148,7 @@ def _declined(stderr: bytes) -> bool:
     """The last stderr line is exactly a ``domain`` diagnostic with a nonempty message."""
 
     try:
-        last = _strict_json(stderr.splitlines()[-1])
+        last = _engine_json(stderr.splitlines()[-1])
     except (IndexError, ValueError):
         return False
     return (
@@ -237,7 +237,7 @@ def _rust(op: str, **body: object) -> Mapping[str, object] | None:
     if done.returncode != 0:
         raise TesseraEngineError(f"{path!r} exited {done.returncode}: {done.stderr[-300:]!r}")
     try:
-        reply = _strict_json(done.stdout)
+        reply = _engine_json(done.stdout)
     except ValueError as error:
         raise TesseraEngineError(f"{path!r} wrote output that is not strict JSON: {error}") from error
     if type(reply) is not dict or set(reply) != _REPLY_KEYS.get(op) or reply["schema"] != _RS_RESPONSE:
