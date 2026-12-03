@@ -711,6 +711,7 @@ class TesseraContract:
         str, "ActivationQuantizerAttestation | RowTermAttestation"]]] = field(default_factory=dict)
     activation_operators: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     supported_quant_methods: tuple[str, ...] = ()
+    stock_kernel_overrides: tuple[Mapping[str, Any], ...] = ()
     stock_activation_overrides: tuple[Mapping[str, Any], ...] = ()
 
     @property
@@ -1104,7 +1105,8 @@ _CONTRACT_MEMBERS_READ = (
     "schema", "contract_version", "quant_method", "versions", "native_extensions",
     "formats", "lane_eligibility", "tensor_parallel", "expert_parallel",
     "fused_module", "activation_quantizers", "producer_interface",
-    "activation_operators", "supported_quant_methods", "stock_activation_overrides",
+    "activation_operators", "supported_quant_methods",
+    "stock_kernel_overrides", "stock_activation_overrides",
 )
 
 #: The ``formats[]`` row members PrismaQuant reads somewhere.  The rows travel
@@ -1286,32 +1288,42 @@ def require_pin_native_extensions_match_contract(
                         f"{published[prefix].get(key)!r}, pin "
                         f"{pinned[prefix].get(key)!r}")
     pub_overrides: dict[str, dict[str, str]] = {}
-    for ov in contract.stock_activation_overrides:
-        lib = ov.get("library") if isinstance(ov, Mapping) else None
-        if isinstance(lib, Mapping) and isinstance(lib.get("module_name_prefix"), str):
-            pub_overrides[lib["module_name_prefix"]] = {
-                "module_name_prefix": lib["module_name_prefix"],
-                "filename_glob": lib.get("filename_glob"),
-                "match": lib.get("match"),
-            }
+    for block_name, entries in (
+        ("stock_kernel_overrides", contract.stock_kernel_overrides),
+        ("stock_activation_overrides", contract.stock_activation_overrides),
+    ):
+        for ov in entries:
+            lib = ov.get("library") if isinstance(ov, Mapping) else None
+            if isinstance(lib, Mapping) and isinstance(lib.get("module_name_prefix"), str):
+                prefix = lib["module_name_prefix"]
+                if prefix in published or prefix in pub_overrides:
+                    lines.append(
+                        f"  {block_name}[{prefix!r}]: duplicate library prefix across contract tables"
+                    )
+                    continue
+                pub_overrides[prefix] = {
+                    "module_name_prefix": prefix,
+                    "filename_glob": lib.get("filename_glob"),
+                    "match": lib.get("match"),
+                }
     pin_overrides = {
         row["module_name_prefix"]: row
-        for row in pin.stock_activation_override_library_rows()
+        for row in pin.stock_override_library_rows()
     }
     for prefix in sorted(set(pub_overrides) | set(pin_overrides)):
         if prefix not in pin_overrides:
             lines.append(
-                f"  stock_activation_overrides[{prefix!r}]: the contract publishes it "
+                f"  stock_overrides[{prefix!r}]: the contract publishes it "
                 "and the pin omits it -- a serve loading it would fingerprint as stock")
         elif prefix not in pub_overrides:
             lines.append(
-                f"  stock_activation_overrides[{prefix!r}]: the pin declares it and "
+                f"  stock_overrides[{prefix!r}]: the pin declares it and "
                 "the contract publishes no such override library")
         elif pub_overrides[prefix] != pin_overrides[prefix]:
             for key in sorted(set(pub_overrides[prefix]) | set(pin_overrides[prefix])):
                 if pub_overrides[prefix].get(key) != pin_overrides[prefix].get(key):
                     lines.append(
-                        f"  stock_activation_overrides[{prefix!r}].{key}: contract "
+                        f"  stock_overrides[{prefix!r}].{key}: contract "
                         f"{pub_overrides[prefix].get(key)!r}, pin "
                         f"{pin_overrides[prefix].get(key)!r}")
     if lines:
@@ -2757,6 +2769,9 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
 
     versions = payload.get("versions", {})
     method = payload.get("quant_method", {})
+    kernel_overrides = payload.get("stock_kernel_overrides", [])
+    if not isinstance(kernel_overrides, list):
+        raise TesseraContractError(f"{path}.stock_kernel_overrides must be an array")
     return TesseraContract(
         reader_rate_range=reader_range,
         attested_rungs=attested,
@@ -2779,6 +2794,7 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
                          for e in formats if "allowable_rungs" in e}
         if table.schema in ("tessera.lane-eligibility.v11",
                             "tessera.lane-eligibility.v12") else {},
+        stock_kernel_overrides=tuple(deepcopy(kernel_overrides)),
         **activation_metadata,
     )
 

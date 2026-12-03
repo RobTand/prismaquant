@@ -725,34 +725,48 @@ def _selected_table(root, index, family, expected_kernel_build, producer):
     return version, path, table
 
 
-def _classify_v3_table(table: Mapping) -> str:
-    """Classify a v3 table's geometry classes: none, empty, window, native_tcq, or mixed."""
-    if table.get("schema") != V3_SCHEMA:
-        return "none"
-    classes = [row["identity"] for row in table.get("geometry_classes", ())]
-    if not classes:
+def _classify_table_geometry(table: Mapping) -> str:
+    """Classify measured geometry: legacy, empty, window, native_tcq, mixed, or invalid."""
+    schema = table.get("schema")
+    if schema == V3_SCHEMA:
+        cells = [row["identity"] for row in table.get("geometry_classes", ())]
+    elif schema == "fleet.rung_allowability.v2":
+        cells = [
+            m["geometry"]
+            for row in table.get("rungs", ())
+            for m in row.get("measurements", ())
+            if isinstance(m, Mapping) and isinstance(m.get("geometry"), Mapping)
+        ]
+    else:
+        return "legacy"
+    if not cells:
         return "empty"
-    has_tcq = [
-        cell.get("decoder_kind") == "native_tcq"
-        or (isinstance(cell.get("recipe"), Mapping) and cell["recipe"].get("body") == "tcq")
-        for cell in classes
-    ]
-    if all(has_tcq):
-        if all(cell.get("decoder_kind") == "native_tcq"
-               and isinstance(cell.get("recipe"), Mapping)
-               and cell["recipe"].get("body") == "tcq"
-               for cell in classes):
-            return "native_tcq"
+    kinds: set[str] = set()
+    for cell in cells:
+        decoder_kind = cell.get("decoder_kind")
+        recipe = cell.get("recipe")
+        body = recipe.get("body") if isinstance(recipe, Mapping) else None
+        if decoder_kind == "native_tcq" and body == "tcq":
+            kinds.add("native_tcq")
+        elif (isinstance(decoder_kind, str) and decoder_kind
+              and decoder_kind != "native_tcq" and body == "window"):
+            kinds.add("window")
+        else:
+            return "invalid"
+    if len(kinds) > 1:
         return "mixed"
-    if any(has_tcq):
-        return "mixed"
-    return "window"
+    return next(iter(kinds))
 
 
 def _reader_rule(entry: Mapping, table: dict) -> Mapping | range:
     family = entry["family"]
     scope = table["scope"]
-    table_kind = _classify_v3_table(table)
+    table_kind = _classify_table_geometry(table)
+    if table_kind == "invalid":
+        raise RungAllowabilityError(
+            f"{family}: measured native TCQ geometry requires matching decoder_kind and "
+            "recipe.body ('native_tcq'/'tcq' or window/'window')"
+        )
     if table_kind == "mixed":
         raise RungAllowabilityError(
             f"{family}: measured native TCQ geometry cannot be mixed with non-TCQ classes"
@@ -764,11 +778,26 @@ def _reader_rule(entry: Mapping, table: dict) -> Mapping | range:
         rule = _allowable_rung_tables(entry, f"formats[{family}]")
         if not rule:
             raise RungAllowabilityError(f"{family}: existing v11 allowable_rungs rule required")
+        rule_body = entry["allowable_rungs"]["wire"]["body"]
         # Contract v71+ publishes window_rate_set allowable_rungs on TESSERA_E2M1_K2
-        # for the served window wire; a native_tcq v3 table measures body="tcq" and
+        # for the served window wire; a v3 native_tcq table measures body="tcq" and
         # uses the published reader rate grid unless an explicit tcq rule governs it.
-        if table_kind == "native_tcq" and entry["allowable_rungs"]["wire"]["body"] != "tcq":
-            use_native_tcq_grid = True
+        if table_kind == "native_tcq":
+            if rule_body == "tcq":
+                step = entry["allowable_rungs"]["step_q256"]
+                rungs = MappingProxyType(rule)
+            elif table["schema"] == V3_SCHEMA:
+                use_native_tcq_grid = True
+            else:
+                raise RungAllowabilityError(
+                    f"{family}: v2 native_tcq measurements do not match "
+                    f"allowable_rungs wire body {rule_body!r}"
+                )
+        elif table_kind == "window" and rule_body != "window":
+            raise RungAllowabilityError(
+                f"{family}: measured window geometry does not match "
+                f"allowable_rungs wire body {rule_body!r}"
+            )
         else:
             step = entry["allowable_rungs"]["step_q256"]
             rungs = MappingProxyType(rule)

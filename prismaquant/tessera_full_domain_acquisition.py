@@ -440,8 +440,11 @@ def load_joint_campaign_acquisition(binding: dict, *, units: Sequence[str] | Non
     claimed_state = document.get("producer_source_state")
     require(isinstance(claimed_state, dict), "joint acquisition requires producer source state")
     same(claimed_state.get("schema"), state["schema"], "producer_source_state.schema")
-    for field in ("export_sha256", "grammar_sha256"):
-        recorded_same(claimed_state.get(field), state[field], f"producer_source_state.{field}")
+    fields = ("export_sha256", "grammar_sha256")
+    if state.get("wire_recipes_sha256") is not None or "wire_recipes_sha256" in claimed_state:
+        fields = (*fields, "wire_recipes_sha256")
+    for field in fields:
+        recorded_same(claimed_state.get(field), state.get(field), f"producer_source_state.{field}")
 
     reports = document.get("reports")
     require(isinstance(reports, list) and bool(reports), "joint acquisition requires reports")

@@ -577,25 +577,47 @@ def test_the_other_lanes_are_still_matched_by_substring():
         assert module.matches_tracked_extension(mapped) is True
 
 
-def test_stock_activation_override_libraries_are_transcribed_and_fingerprinted():
-    """Stock-activation-override libraries published in v74+ must move the fingerprint."""
+def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, monkeypatch):
+    """All published stock kernel/activation override libraries must move the fingerprint."""
     module = _serve_fingerprint()
     pin = load_tessera_serving_runtime_pin()
+    raw_contract = _packaged_contract()
     published = [
         {k: ov["library"][k] for k in ("module_name_prefix", "filename_glob", "match")}
-        for ov in _packaged_contract().get("stock_activation_overrides", ())
+        for block in ("stock_kernel_overrides", "stock_activation_overrides")
+        for ov in raw_contract.get(block, ())
         if isinstance(ov.get("library"), dict)
     ]
-    assert pin.stock_activation_override_library_rows() == published
-    assert list(module.TESSERA_STOCK_ACTIVATION_OVERRIDE_LIBRARIES) == published
-    assert published, "v75 publishes tessera_multi_term_nvfp4 under stock_activation_overrides"
-    for name in ("tessera_multi_term_nvfp4.so", "tessera_multi_term_nvfp4_sm120.so"):
+    assert pin.stock_override_library_rows() == published
+    assert list(module.TESSERA_STOCK_OVERRIDE_LIBRARIES) == published
+    assert len(published) == 3
+    for name in ("tessera_mla_prefill_abc.so", "tessera_mhc_fused_abc.so",
+                 "tessera_multi_term_nvfp4.so", "tessera_multi_term_nvfp4_sm120.so"):
         assert module.matches_tracked_extension(f"/tmp/cache/{name}") is True
-    # Omitting an override library from the pin must refuse against the contract.
-    contract = trc._parse(
-        _packaged_contract(), commit="test", sha="test", path=str(trc.contract_path()))
-    stripped = json.loads(tessera_serving_runtime_pin_path().read_text(encoding="utf-8"))
-    stripped["serving_stock_activation_override_libraries"] = []
+    # Unlinked (still-mapped) libraries carry " (deleted)" in /proc/<pid>/maps.
+    maps = tmp_path / "999" / "maps"
+    maps.parent.mkdir()
+    maps.write_text(
+        "7f00-7f01 r-xp 00000000 00:00 1 /tmp/my cache/tessera_multi_term_nvfp4.so (deleted)\n"
+        "7f02-7f03 r-xp 00000000 00:00 2 /tmp/tessera_mla_prefill_0123.so (deleted)\n",
+        encoding="utf-8")
+    monkeypatch.setattr(module, "Path", lambda p: Path(str(p).replace("/proc", str(tmp_path))))
+    found, _, _ = module.residency_scan(["999"])
+    assert found == ["tessera_mla_prefill_0123.so", "tessera_multi_term_nvfp4.so"]
+    # Standalone loader refuses absent, empty, or duplicate override tables.
+    base = json.loads(tessera_serving_runtime_pin_path().read_text(encoding="utf-8"))
+    for mutated in (
+        {k: v for k, v in base.items() if k != "serving_stock_override_libraries"},
+        {**base, "serving_stock_override_libraries": []},
+        {**base, "serving_stock_override_libraries": base["serving_stock_override_libraries"] * 2},
+    ):
+        p = tmp_path / "pin.json"
+        p.write_text(json.dumps(mutated), encoding="utf-8")
+        with pytest.raises(ValueError):
+            module._load_tessera_override_libraries_from_pin(p)
+    # Omitting an override library from the pin refuses against the contract.
+    contract = trc._parse(raw_contract, commit="test", sha="test", path=str(trc.contract_path()))
+    stripped = {**base, "serving_stock_override_libraries": []}
     with pytest.raises(TesseraServingRuntimePinError, match="tessera_multi_term_nvfp4"):
         trc.require_pin_native_extensions_match_contract(
             contract, pin=parse_tessera_serving_runtime_pin(stripped, where="stripped"))

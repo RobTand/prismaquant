@@ -85,7 +85,17 @@
       }
     }
   ],
-  "serving_stock_activation_override_libraries": [
+  "serving_stock_override_libraries": [
+    {
+      "module_name_prefix": "tessera_mla_prefill_",
+      "filename_glob": "tessera_mla_prefill_*.so",
+      "match": "basename_fnmatch"
+    },
+    {
+      "module_name_prefix": "tessera_mhc_fused_",
+      "filename_glob": "tessera_mhc_fused_*.so",
+      "match": "basename_fnmatch"
+    },
     {
       "module_name_prefix": "tessera_multi_term_nvfp4",
       "filename_glob": "tessera_multi_term_nvfp4*.so",

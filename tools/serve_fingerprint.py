@@ -412,19 +412,26 @@ TESSERA_NATIVE_EXTENSIONS = (
 def _load_tessera_override_libraries_from_pin(
     path: str | os.PathLike,
 ) -> tuple[dict[str, str], ...]:
-    """The pin's ``serving_stock_activation_override_libraries`` rows, or a refusal."""
+    """The pin's ``serving_stock_override_libraries`` rows, or a refusal."""
     where = str(path)
     payload = _read_tessera_serving_pin_payload(path)
-    if "serving_stock_activation_override_libraries" not in payload:
-        return ()
-    rows = payload["serving_stock_activation_override_libraries"]
-    if not isinstance(rows, list):
+    rows = payload.get("serving_stock_override_libraries")
+    if not isinstance(rows, list) or not rows:
         raise ValueError(
-            f"Tessera serving pin {where}: serving_stock_activation_override_libraries must be a list"
+            f"Tessera serving pin {where} publishes no non-empty "
+            "'serving_stock_override_libraries' table: omitting published stock "
+            "kernel/activation override libraries would fingerprint an override "
+            "serve identically to stock"
         )
+    native_prefixes = {
+        row.get("module_name_prefix")
+        for row in (payload.get("serving_native_extensions") or ())
+        if isinstance(row, dict)
+    }
     parsed: list[dict[str, str]] = []
+    seen: set[str] = set()
     for index, row in enumerate(rows):
-        at = f"{where}.serving_stock_activation_override_libraries[{index}]"
+        at = f"{where}.serving_stock_override_libraries[{index}]"
         if not isinstance(row, dict) or set(row) != {"module_name_prefix", "filename_glob", "match"}:
             observed = sorted(row) if isinstance(row, dict) else []
             raise ValueError(
@@ -433,6 +440,9 @@ def _load_tessera_override_libraries_from_pin(
         prefix, glob, rule = row["module_name_prefix"], row["filename_glob"], row["match"]
         if not isinstance(prefix, str) or not prefix:
             raise ValueError(f"{at}.module_name_prefix must be a non-empty string")
+        if prefix in seen or prefix in native_prefixes:
+            raise ValueError(f"{at}.module_name_prefix {prefix!r} is declared twice")
+        seen.add(prefix)
         if not isinstance(glob, str) or not glob:
             raise ValueError(f"{at}.filename_glob must be a non-empty string")
         if (not fnmatch.fnmatch(f"{prefix}.so", glob)
@@ -450,7 +460,7 @@ def _load_tessera_override_libraries_from_pin(
     return tuple(parsed)
 
 
-TESSERA_STOCK_ACTIVATION_OVERRIDE_LIBRARIES = (
+TESSERA_STOCK_OVERRIDE_LIBRARIES = (
     _load_tessera_override_libraries_from_pin(
         Path(__file__).resolve().parents[1]
         / TESSERA_SERVING_RUNTIME_PIN_RELATIVE
@@ -574,7 +584,7 @@ if not TESSERA_NATIVE_EXTENSIONS:
     raise ValueError(
         "TESSERA_NATIVE_EXTENSIONS is empty: a serve that maps the pinned "
         "runtime's decoder would fingerprint identically to a stock serve")
-for _entry in (*TESSERA_NATIVE_EXTENSIONS, *TESSERA_STOCK_ACTIVATION_OVERRIDE_LIBRARIES):
+for _entry in (*TESSERA_NATIVE_EXTENSIONS, *TESSERA_STOCK_OVERRIDE_LIBRARIES):
     extension_predicate(_entry)
 del _entry
 
@@ -591,7 +601,7 @@ def matches_tracked_extension(path: str) -> bool:
         return True
     return any(extension_predicate(entry)(path, entry)
                for entry in (*TESSERA_NATIVE_EXTENSIONS,
-                             *TESSERA_STOCK_ACTIVATION_OVERRIDE_LIBRARIES))
+                             *TESSERA_STOCK_OVERRIDE_LIBRARIES))
 
 
 def native_extension_status(
@@ -1195,10 +1205,12 @@ def residency_scan(
             continue
         readable.append(int(pid))
         for line in text.splitlines():
-            parts = line.split()
+            parts = line.split(None, 5)
             if len(parts) < 6:
                 continue
-            path = parts[-1]
+            path = parts[5].strip()
+            if path.endswith(" (deleted)"):
+                path = path[:-len(" (deleted)")]
             if not path.startswith("/"):
                 continue
             if ".so" not in path:
