@@ -9,8 +9,6 @@
   through the shared raw SHA-256 recipe (part of #2663).
 - Use the shared byte digest for the runtime snapshot closure (#2628).
   The standalone tool keeps the same entry order and JSON bytes.
-- Use the shared byte digest for five serve fingerprint identities (#2627).
-  The standalone tool loads the owner from the source tree.
 
 - Use the strict sorted ASCII JSON profile for Stage A resume receipt text
   (#5353). The receipt still ends with one LF.

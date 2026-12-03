@@ -30,7 +30,7 @@ TOKEN_SCOPE = "hashlib:prismaquant/tessera_hessian.py::token_ids_sha256"
 # buffer digest consolidation. Retained byte-contract goldens stay fixed.
 # #3457 drops three same-name helper entries of its deleted modules.
 # #5467 consolidates _optional_str into contract_checks.py; primitive_digest_sites unchanged.
-TOKEN_ONLY_BASELINE_SHA256 = "69703a40843dd910fb06699dbb891b73aded3db75e906685fe859071c9117486"
+TOKEN_ONLY_BASELINE_SHA256 = "3c667255258d6357b24a80c84a6dadbbd70c3007cc05cfaa67661b219cb1c76f"
 # Supplied main 6d8288ad had 277 primitive scopes. The migration removed
 # retired PB tooling in 8c336f2e3, 728a6e8fd, a4cf01ccc, adaf3d9f6,
 # 989eaa5fc and cb07374d5. 3ffa08ae7 consolidated SealedBuffer.seal;
@@ -44,11 +44,6 @@ DIGEST_LEAF_SCOPES = {
     "hashlib:inspect_t4_binding.py::main",
     "hashlib:band_serial_handoff_live_pair.py::prepare",
     "hashlib:prismaquant_runtime_snapshot.py::_closure_sha256",
-    "hashlib:serve_fingerprint.py::_canonical_sha256",
-    "hashlib:serve_fingerprint.py::artifact_binding",
-    "hashlib:serve_fingerprint.py::fingerprint",
-    "hashlib:serve_fingerprint.py::host_identity",
-    "hashlib:serve_fingerprint.py::models_endpoint_binding_from_bytes",
     "sorted-json:stage_a_chain_resume.py::apply_chain_resume",
 }
 MIGRATION_REMOVED_SCOPES = {
@@ -190,7 +185,7 @@ def test_token_route_removes_only_enumerated_main_baseline_scopes():
     removals = {TOKEN_SCOPE, package_scope, *MIGRATION_REMOVED_SCOPES, *leaf_scopes}
     assert removals <= set(main_sites)
     assert set(baseline['primitive_digest_sites']) == set(main_sites) - removals
-    assert len(baseline['primitive_digest_sites']) == 201
+    assert len(baseline['primitive_digest_sites']) == 206
     canonical = json.dumps(baseline, sort_keys=True, separators=(",", ":")).encode()
     assert hashlib.sha256(canonical).hexdigest() == TOKEN_ONLY_BASELINE_SHA256, (
         "regenerate the reviewed native baseline after classifying source removals; "
