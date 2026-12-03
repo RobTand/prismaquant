@@ -377,12 +377,19 @@ TESSERA_SERVING_RUNTIME_CONTRACT_SHA256_PENDING = "PENDING_TESSERA_CONTRACT_SHA2
 #: API-only exact-v60 backport reviewed 2026-10-16: public producer metadata
 #: owns smoke grammar, lane decisions, fused ownership and image replay.
 #: Contract bytes, native qualification and both admission policies are unchanged.
+#: Re-pinned 2026-12-03 to ea05d50e11 (contract v75, lane schema v12, 18 cells;
+#: #5602): scopes IMG-N routed E4M3 to the class-launch pair (v70), adds
+#: TESSERA_E2M1_K2 allowable_rungs + cell run_tables [[7]] (v71), adds
+#: activation_operators / supported_quant_methods / stock_activation_overrides
+#: and tessera.activation-quantizer.v3 row_terms_v1 vectors for sm_121 and
+#: bare-metal ROCm gfx1151/gfx1201 (v72-v75), and marks fused_module
+#: activation_contract shared (v74). Native extension rows are unchanged.
 TESSERA_SERVING_RUNTIME_PINNED_COMMIT = (
-    "e89757b9e39866dd253ca76215c112226724921f"
+    "ea05d50e11a26230fc9134a9938462d3a9005857"
 )
 TESSERA_SERVING_RUNTIME_PINNED_VERSION = "0.1.0"
 TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
-    "e819d2e90c0b5fe27f11283890d1fec53054d88fbe29d7f9cc473a08682e7b5a"
+    "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
 )
 #: The v3 split (#1561).  ``TESSERA_SERVING_RUNTIME_PINNED_COMMIT`` above is
 #: the SERVING commit; the producer commit and the serving code digest are
@@ -392,7 +399,7 @@ TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
 #: which names the venv; ``tests/test_tessera_serving_code_identity.py``
 #: enforces that, because this module imports nothing from the package.
 TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT = (
-    "e89757b9e39866dd253ca76215c112226724921f"
+    "ea05d50e11a26230fc9134a9938462d3a9005857"
 )
 TESSERA_SERVING_RUNTIME_PINNED_SERVING_SOURCE_SHA256: str | None = None
 

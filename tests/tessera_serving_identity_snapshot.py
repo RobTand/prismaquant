@@ -29,6 +29,7 @@ exact d2e98b3c, then aaa417003f on 2026-10-16 for the additional producer APIs.
 Packaged v60 bytes and every parsed admission answer stay equal.
 PQ #3677 re-takes the snapshot in Flux at 8bf496ab/v68, with 18 cells and TP1 for BF16 and E2M1.
 PQ #3720 re-takes the snapshot at e89757b9/v69. Whole TP1 routed E2M1 R896 now admits.
+PQ #5602 re-takes the snapshot in Flux at ea05d50e/v75 (v70-v75: IMG-N E4M3 class launches, E2M1 allowable_rungs/run_tables, v3 activation quantizers, shared fused activation_contract).
 This is an admission snapshot, never compiled/model/performance qualification.
 
 Run as ``python -m tests.tessera_serving_identity_snapshot`` to print it.

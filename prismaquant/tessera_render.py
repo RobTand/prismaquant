@@ -954,8 +954,16 @@ def _encoder_accepts_hessian() -> "tuple[bool, tuple[str, ...], tuple[str, ...]]
     """
     import inspect
 
-    params = tuple(
-        inspect.signature(_tessera_export.encode_linear_planes).parameters)
+    target = _tessera_export.encode_linear_planes
+    sig = inspect.signature(target)
+    if (getattr(target, "__module__", None) == _tessera_export.__name__
+            and any(p.kind is inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values())):
+        linear_encoding = getattr(_tessera_export, "linear_encoding", None)
+        inner = getattr(linear_encoding, "encode_linear_planes", None)
+        if callable(inner):
+            sig = inspect.signature(inner)
+    params = tuple(sig.parameters)
     required = tuple(sorted(
         set().union(*(_encoder_kwargs_for_plane(plane)
                       for plane in _tessera_export._PLANE_NAMES))))

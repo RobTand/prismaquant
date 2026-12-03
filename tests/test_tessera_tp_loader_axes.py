@@ -273,10 +273,8 @@ def test_the_reviewed_answer_carries_the_axis_statuses():
         entry = answer["families"][family]
         expected = {
             "reader_rate_range_q256", "attested_rungs_q256", "max_world_size",
-            "loader_axes",
+            "loader_axes", "allowable_rungs",
         }
-        if family in {FP8, BF16}:
-            expected.add("allowable_rungs")
         assert set(entry) == expected
         assert set(entry["loader_axes"]) == {"row", "column"}
         assert set(entry["loader_axes"].values()) <= {"sharded", "refused"}

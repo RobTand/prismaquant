@@ -39,10 +39,21 @@ git -C "$TS" cat-file -p "$SHA:src/tessera/serving/runtime_contract.json" | sha2
 The commands name the canonical remote rather than somebody's checkout,
 because a digest bound from a working tree records what that tree happened to
 contain, which nobody else can re-derive.
-## Current v69 pin
+## Current v75 pin
 
-The pin names `e89757b9e39866dd253ca76215c112226724921f`, contract v69, lane schema v12, with 18 cells.
-The packaged contract SHA-256 is `e819d2e90c0b5fe27f11283890d1fec53054d88fbe29d7f9cc473a08682e7b5a`.
+The pin names `ea05d50e11a26230fc9134a9938462d3a9005857`, contract v75, lane schema v12, with 18 cells.
+The packaged contract SHA-256 is `649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67`.
+Changes from contract v69 (`e89757b9`) through v75 (`ea05d50e`):
+
+- v70 (Tessera #1699): IMG-N routed E4M3 decode/batch cells scope `executes` to `native_routed_window_classes_e4m3mma` at `R896`, `R928`, `R1024`, and `R1088`.
+- v71 (Tessera #1805): `TESSERA_E2M1_K2` publishes `allowable_rungs` (`[128, 1024]`, step 1, rates 1..8 and adjacent pairs on span-1 LUT16 L14); its four route-only cells cover `R896` on `run_tables: [[7]]`.
+- v72–v75: publishes `activation_operators` (4 quantizers), `supported_quant_methods` (`["tessera", "tessera_activation_v1"]`), `stock_activation_overrides` (SM121 IMG-N `compressed-tensors` NVFP4 T2), `fused_module.fields.activation_contract = "shared"`, and `tessera.activation-quantizer.v3` `row_terms_v1` vectors for `sm_121` and bare-metal ROCm `gfx1151`/`gfx1201`.
+- Native extension rows (`serving_native_extensions`) and cell count (18, all `route_only` grade) are unchanged. Export and serving gates remain independent.
+
+## Previous v69 pin
+
+The previous pin named `e89757b9e39866dd253ca76215c112226724921f`, contract v69, lane schema v12, with 18 cells.
+The packaged contract SHA-256 was `e819d2e90c0b5fe27f11283890d1fec53054d88fbe29d7f9cc473a08682e7b5a`.
 E2M1 R896 covers IMG-G at TP1.
 Tessera #1719 removes the routed E2M1 start-state requirement. Whole TP1 units now pass the lane predicate.
 Receipt-bound launches retain their measured scope. No cell, wire, or arithmetic evidence changes.
