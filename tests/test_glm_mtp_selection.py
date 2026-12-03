@@ -25,7 +25,7 @@ from prismaquant import joint_aura as joint  # noqa: E402
 from prismaquant import mtp_rung_selection as canon  # noqa: E402
 from prismaquant.streamed_model_identity import STREAMED_MODEL_IDENTITY_SCHEMA  # noqa: E402
 from prismaquant.glm_mtp import mtp_objective_identity, with_mtp_objective  # noqa: E402
-from test_rung_allowability import allowability_cli_args, publication  # noqa: E402
+from _rung_publication import FAMILY, _load, allowability_cli_args, publication  # noqa: E402
 
 PREFIX = "model.language_model.layers.45.mlp."
 ROUTED = tuple(f"{PREFIX}experts.{e}.{p}" for e in range(2) for p in ("gate_proj", "up_proj", "down_proj"))
@@ -126,6 +126,22 @@ def _bytes(fmt_routed, fmt_shared):
 # A cost side that varies (about 5% of the cycle across the menu), so the
 # degenerate branch is reached only for want of acceptance data.
 CONSTANTS = {"t_ms": 40.0, "d0_ms": 6.0, "c_ms_per_bit": 0.2, "source": "fixture"}
+
+
+def test_mtp_menu_uses_the_same_measured_rung_input(publication, monkeypatch):
+    from prismaquant.glm_mtp_selection import select_mtp_rungs
+    table = _load(publication)
+    monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "research")
+    unit = ROUTED[0]
+    names = [f"{FAMILY}_R{rate}" for rate in (1024, 1025, 1026, 1027)]
+    payload = {"schema": "prismaquant.glm_mtp_cost.v1", "mtp_layer": 45,
+        "groups": {"g": [unit]}, "params": {unit: PARAMS}, "source_dtype": {unit: "bfloat16"},
+        "costs": {unit: {name: _row(unit, name, [1.0] * 4, _probe()) for name in names}},
+        "wire_bytes": {unit: dict.fromkeys(names, 500)}}
+    selected = select_mtp_rungs(payload, byte_budget=501, constants=CONSTANTS, formats=names,
+        rung_allowability={FAMILY: table}, eligible=lambda _unit, _rung: True)
+    assert selected["assignment"] == {unit: names[0]}
+    assert selected["unattested_rungs"] == dict.fromkeys(names[1:], 1)
 
 
 def test_group_product_menu_sums_rows_per_uniform_group():

@@ -5,7 +5,7 @@ import importlib
 import importlib.util
 import sys
 from pathlib import Path
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 from . import _make_config_shim
 
@@ -269,7 +269,11 @@ def register_deepseek_v4() -> None:
     # Register with the auto-classes so AutoConfig / AutoModelForCausalLM work.
     from transformers import AutoConfig
     from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
-    from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4ForCausalLM
+    if TYPE_CHECKING:
+        # Keep the vendored modeling_deepseek_v4 source in Bazel's registration dependencies.
+        from .transformers_deepseek_v4.modeling_deepseek_v4 import DeepseekV4ForCausalLM
+    else:
+        from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4ForCausalLM
 
     # AutoConfig first: on a transformers without a native deepseek_v4 the model
     # mapping cannot resolve the config class at all until this lands.

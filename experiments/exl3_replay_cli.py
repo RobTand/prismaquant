@@ -116,7 +116,7 @@ def run(args):
     replay is retained by build_report as invalid diagnostic evidence.
     """
     from experiments import measure_glm_tr3_vllm as native
-    from experiments import diagnose_exl3_grouped_down_replay as driver
+    from experiments import exl3_replay_diagnostic as driver
     from tools.gold_engine_options import gold_engine_kwargs
     from vllm import LLM, SamplingParams
 

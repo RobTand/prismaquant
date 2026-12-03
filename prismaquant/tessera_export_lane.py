@@ -160,7 +160,7 @@ def export_setup(model_path: str | Path, plan: Mapping[str, Any]) -> dict:
     from .export_partition import whole_layer_partitions
     from .model_profiles import detect_profile
     from .name_projection import NameProjection
-    from .tessera_plan_writer import tessera_surface
+    from .tessera_export_surface import tessera_surface
     from tessera import serving_parts
     from tessera.grammar import require_column_groups
     from .tessera_render import TESSERA_HALF

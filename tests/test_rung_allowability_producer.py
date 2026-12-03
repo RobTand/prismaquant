@@ -255,7 +255,7 @@ def validate_table(payload):
     def test_publication_restores_consumer_producer_binding(self):
         from pytest import MonkeyPatch
         from prismaquant import rung_allowability as consumer
-        from test_rung_allowability import publication
+        from _rung_publication import publication
 
         original = consumer._producer_api
         with MonkeyPatch.context() as monkeypatch:

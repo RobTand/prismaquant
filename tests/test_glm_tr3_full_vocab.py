@@ -33,6 +33,13 @@ def runtime_bindings(runtime_records):
     return tuple(json.loads(raw)["runtime_binding"] for raw in runtime_records)
 
 
+def test_producer_identity_hashes_the_served_fidelity_implementation(monkeypatch):
+    monkeypatch.setattr(teacher, "_teacher_producer_identity", lambda: {})
+    files = served.producer_identity()["measurement_tool_files"]
+    source = Path(inspect.getfile(served.tr3_kl_fidelity))
+    assert files["prismaquant/measurement_fidelity.py"] == hashlib.sha256(source.read_bytes()).hexdigest()
+
+
 def test_native_restart_kv_capacity_does_not_invalidate_qualification(runtime_bindings):
     qualified, restarted = runtime_bindings
     assert qualified != restarted  # Actual attempt 07 versus attempt 08 allocations.

@@ -100,17 +100,16 @@ _GOLD_PRODUCER_TOOL_FILES = {
         "prismaquant/container_runtime_identity.py",
         "tools/full_kl_teacher_payload.py",
     ),
-    # `gold_measurement_fidelity.py` binds the bytes that decide which
-    # estimator a result says it is.  A number labelled full-vocabulary that
-    # was top-K, or the reverse, is a worse confound than a wrong version
-    # string, so the label's source travels in the producer identity.
+    # Bind the estimator label and the shared fidelity schema to each result.
     "measure_vllm_full_kl": (
+        "prismaquant/measurement_fidelity.py",
         "tools/gold_engine_options.py",
         "tools/gold_measurement_fidelity.py",
         "tools/full_kl_teacher_payload.py",
         "tools/measure_vllm_full_kl.py",
     ),
     "measure_vllm_wikitext_ppl": (
+        "prismaquant/measurement_fidelity.py",
         "tools/gold_engine_options.py",
         "tools/gold_measurement_fidelity.py",
         "tools/full_kl_teacher_payload.py",

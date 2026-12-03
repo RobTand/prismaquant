@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from experiments import diagnose_exl3_grouped_down_replay as driver
+from experiments import exl3_replay_diagnostic as driver
 from experiments import exl3_replay_cli as cli
 from experiments import measure_glm_tr3_vllm as native
 

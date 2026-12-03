@@ -3,10 +3,6 @@
 Legacy exports conflate several byte and unit scopes.  This adapter preserves
 the recorded producer inventory, independently observes the current package,
 and names each census explicitly.  It never repairs or rewrites an artifact.
-
-It is a layer on :mod:`prismaquant.artifact_collection`, not a copy: every
-envelope, reference and strict-JSON primitive it uses is imported from there
-(PQ #1302).
 """
 from __future__ import annotations
 
@@ -15,16 +11,16 @@ from collections.abc import Mapping, Sequence
 import json
 from pathlib import Path
 
-from prismaquant.artifact_collection import (
+from .artifact_envelope import (
     ArtifactCollectionError,
     LEGACY_AUDIT_SCHEMA,
     _exact_keys,
-    _fail,
-    _mapping,
+    reject_record as _fail,
+    record_mapping as _mapping,
     _strict_json,
     make_reference,
-    seal_record,
-    verify_record,
+    seal_collection_envelope,
+    verify_envelope,
 )
 from prismaquant.digests import bytes_sha256hex
 
@@ -336,9 +332,7 @@ def audit_legacy_export(
     ):
         locators.setdefault(digest, []).append(str(path.resolve()))
     locators = {key: sorted(set(values)) for key, values in locators.items()}
-    return verify_legacy_audit(
-        seal_record(LEGACY_AUDIT_SCHEMA, payload, locators=locators)
-    )
+    return verify_legacy_audit(seal_collection_envelope(LEGACY_AUDIT_SCHEMA, payload, locators=locators))
 
 
 def validate_legacy_audit_payload(payload: Mapping[str, object]) -> None:
@@ -617,7 +611,7 @@ def validate_legacy_audit_payload(payload: Mapping[str, object]) -> None:
 
 
 def verify_legacy_audit(record: Mapping[str, object]) -> dict[str, object]:
-    verified = verify_record(record)
+    verified = verify_envelope(record, {LEGACY_AUDIT_SCHEMA: validate_legacy_audit_payload})
     if verified["schema"] != LEGACY_AUDIT_SCHEMA:
         _fail("record.schema", f"expected {LEGACY_AUDIT_SCHEMA!r}")
     return verified
