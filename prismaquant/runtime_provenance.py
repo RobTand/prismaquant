@@ -14,9 +14,10 @@ import tarfile
 from pathlib import Path
 from typing import Mapping
 
-from .measured_runtime_prices import (
-    OFF_STEP_FIELD, RuntimePriceError, _integer, _object,
-    _sha, _string, identity_sha256, RankResources, RuntimeRankResources,
+from .runtime_price_primitives import (
+    FIXED_TERM_FIELDS, OFF_STEP_FIELD, UNOBSERVED_FIXED_FIELDS, ArtifactReader, RankFixedCharge,
+    RankResources, RuntimePriceError, RuntimeRankResources, _equal, _integer, _mapping, _object,
+    _sha, _strict_json, _string, identity_sha256,
 )
 from .schemas import strict_json_loads
 from .digests import (
@@ -25,86 +26,6 @@ from .digests import (
 )
 
 SCHEMA = "prismaquant.runtime_provenance_relation.v1"
-
-
-def _equal(actual, expected, where):
-    # Python otherwise considers True == 1, including inside nested dicts.
-    if isinstance(expected, Mapping) and isinstance(actual, Mapping):
-        if set(actual) != set(expected):
-            raise RuntimePriceError(f"{where}: evidence mismatch")
-        for key in expected:
-            _equal(actual[key], expected[key], where + " " + str(key))
-    elif isinstance(expected, (list, tuple)) and isinstance(actual, (list, tuple)):
-        if len(actual) != len(expected):
-            raise RuntimePriceError(f"{where}: evidence mismatch")
-        for left, right in zip(actual, expected):
-            _equal(left, right, where)
-    elif ((type(actual) is not type(expected) and isinstance(expected, (bool, int)))
-            or actual != expected):
-        raise RuntimePriceError(f"{where}: evidence mismatch")
-
-
-def _mapping(value, where):
-    if not isinstance(value, Mapping):
-        raise RuntimePriceError(f"{where}: expected an object")
-    return value
-
-
-@dataclass
-class ArtifactReader:
-    root: Path
-
-    def bytes(self, reference, where, *, max_bytes=None):
-        reference = _mapping(reference, where)
-        # An owner may bind an exact byte length as well as the digest (the
-        # shape-time observation does): a length is a weaker check on its own
-        # but kills a truncated or padded artifact the digest already refuses,
-        # and a reference that carries one is held to it rather than ignored.
-        _object(reference, ("path", "sha256") if "bytes" not in reference
-                else ("path", "bytes", "sha256"), where)
-        path = Path(_string(reference["path"], where + " path"))
-        if not path.is_absolute():
-            path = self.root / path
-        if max_bytes is not None:
-            max_bytes = _integer(max_bytes, where + " byte cap", 1)
-            if "bytes" in reference and _integer(reference["bytes"], where + " bytes", 1) > max_bytes:
-                raise RuntimePriceError(f"{where}: declared artifact exceeds its byte cap")
-        try:
-            if max_bytes is None:
-                raw = path.read_bytes()
-            else:
-                with path.open("rb") as handle:
-                    raw = handle.read(max_bytes + 1)
-        except OSError as exc:
-            raise RuntimePriceError(f"{where}: cannot read artifact {path}: {exc}") from exc
-        if max_bytes is not None and len(raw) > max_bytes:
-            raise RuntimePriceError(f"{where}: artifact exceeds its byte cap")
-        if "bytes" in reference:
-            _equal(len(raw), _integer(reference["bytes"], where + " bytes", 1),
-                   where + " artifact byte length")
-        _equal(bytes_sha256hex(raw), _sha(reference["sha256"], where),
-               where + " artifact SHA-256")
-        return path, raw
-
-    def json(self, reference, where):
-        path, raw = self.bytes(reference, where)
-        return path, _strict_json(raw, path, where)
-
-
-def _strict_json(raw, path, where):
-    """Producer JSON with the same bar as every other artifact read here.
-
-    Duplicate keys and nonfinite numbers are refused rather than resolved by
-    last-wins or float parsing, so a manifest that carries a family's name
-    twice or through a NaN cannot slip past the coverage check below.
-    """
-    try:
-        value = strict_json_loads(
-            raw, duplicate=lambda key: RuntimePriceError(f"{where}: duplicate JSON key {key!r}"),
-            constant=lambda value: ValueError("nonfinite JSON number " + value))
-    except (ValueError, UnicodeError) as exc:
-        raise RuntimePriceError(f"{where}: invalid JSON artifact {path}: {exc}") from exc
-    return _mapping(value, where)
 
 
 def _source_digest(files):
@@ -622,33 +543,6 @@ def _load_runtime_relation(reference, *, context, root):
 #: refused by name rather than read, because none of them is recomputable.
 FIXED_RESOURCE_REPORT_REFERENCE = ("path", "sha256")
 
-#: Which recomputed term carries the evidence for each declared fixed field.
-#:
-#: ``serialized_bytes`` has no entry: the serialized-byte partition is its own
-#: rule in the design and this schema version emits no observation for it.
-#: Neither ``prefill_ms`` nor ``decode_ms`` has one either -- the report has no
-#: timing term at all -- and both refuse by name below, which is why wiring
-#: this gate cannot by itself open the prefill axis.
-#:
-#: The candidate transients are deliberately absent as well. A native row's
-#: scratch charge includes its returned output, while the full-engine
-#: partition classifies bytes by lifetime inside the unit interval; the two are
-#: differently bounded, so an equality between them would either refuse every
-#: real report on a definitional gap or agree by coincidence. They are compared
-#: under the versioned boundary instead (``transient_charge_boundary``, D37):
-#: an identity of ownership on the one measured assignment, never a value.
-FIXED_TERM_FIELDS = {"fixed_resident": "resident_bytes",
-                     "fixed_activation": "activation_bytes",
-                     "fixed_scratch": "peak_scratch_bytes",
-                     "fixed_kv": "kv_bytes"}
-
-#: Fields of the fixed charge this report schema carries no observation for at
-#: all -- not a term that failed to recompute, but an axis the capture does not
-#: observe. They are declared ``0`` and named as unevidenced, and the gate
-#: refuses them by name below.
-UNOBSERVED_FIXED_FIELDS = ("prefill_ms", "decode_ms", "serialized_bytes")
-
-
 #: A sealed per-rank partition of a full-engine capture: the one document an
 #: admitted per-rank fixed charge is read from. It asserts no charge of its own
 #: -- each rank row references **that rank's own sealed capture** (whose run
@@ -675,22 +569,6 @@ _RANK_PARTITION_RANK_FIELDS = ("rank", "world_size", "runtime_manifest_sha256",
 WORLD_IDENTITY_FIELDS = ("assignment_sha256", "canonical_units_sha256",
                          "configuration_sha256", "model_sha256",
                          "runtime_manifest_sha256", "workload_sha256")
-
-
-@dataclass(frozen=True)
-class RankFixedCharge:
-    """The verdict of recomputing one per-rank fixed charge, and its evidence.
-
-    Only this object may become an admitted ``RankDeviceBounds``
-    (``measured_runtime_prices.RankDeviceBounds.recomputed``): the charge is a
-    result here rather than a field a caller supplies beside a claim.
-    """
-
-    world_size: int
-    charge_per_rank: tuple[int, ...]
-    per_rank_terms: tuple
-    evidence: Mapping
-    partition_sha256: str
 
 
 def recompute_rank_fixed_charge(reference, *, root, expected_run_identity=None,

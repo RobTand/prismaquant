@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
-from .measured_runtime_prices import RuntimePriceError
+from .runtime_price_primitives import RuntimePriceError
 
 #: The one registered boundary.
 BOUNDARY_V1 = "prismaquant.transient_charge_boundary.v1"

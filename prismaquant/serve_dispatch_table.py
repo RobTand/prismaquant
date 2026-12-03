@@ -68,6 +68,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from .runtime_price_primitives import DispatchTableError
+
 SCHEMA = "prismaquant.serve_dispatch_table.v1"
 
 #: The two phases policy §1 constrains separately ("Prefill and decode are
@@ -120,16 +122,6 @@ STATISTICS = (
 _REQUIRED_PROVENANCE = (
     "source", "date", "gpu", "measured_quantity", "units", "derivation",
 )
-
-
-class DispatchTableError(ValueError):
-    """A dispatch table failed schema or provenance validation.
-
-    One exception type for both, deliberately: a row with a malformed cost and
-    a row with no source are the same failure from the operator's side — the
-    table cannot be trusted to price a serving decision — and both must stop
-    the load rather than degrade it.
-    """
 
 
 @dataclass(frozen=True)
