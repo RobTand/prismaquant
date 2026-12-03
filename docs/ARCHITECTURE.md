@@ -7147,11 +7147,10 @@ four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
   instead grew the mimalloc footprint by about one window per window. The
   sealed memfd returned exactly what it held on every drop (0.938 GiB per
   probe window, no growth over 4 windows).
-  `tests/test_io_engine_sealed_memory.py` holds the row to it: freeing
-  read-ahead renders, by reclaim or by a consumer's release, must drop the
-  guard's committed reading by their files' pages, to within the kernel's
-  per-CPU accounting batch. *A reclaim frees only what the allocator gives
-  back; measure the drop, not the `del`.*
+  `tests/test_io_engine_sealed_memory.py` checks which sealed mappings
+  remain after reclaim, take, consumer release, and close.
+  `tests/test_committed_memory_1157.py` checks the guard's shared-memory
+  accounting separately.
 - **Reclaim.** Renders read ahead belong to the stream, not to the PWC, until
   their window takes them. `ReadStream.reclaim` (`:908`) drops the
   farthest-ahead ones first.
@@ -8722,18 +8721,20 @@ said nothing about its own reads between the head and the records.
     measured load rate is `unmeasured`, with no bound. `bound` in the block
     records every take's rates, regime, `bound_s` and
     `excess_s = max(0, wait_s − bound_s)`, plus the row totals. A nonzero `excess_s` is the finding.
-  - **Stage A** (PQ #1875, part of #1663) scopes an observer on the existing
-    `StreamingContext` through `StreamedCausalLM`, from runner construction's
-    completion through capture, closing it before teardown. Only a pending
-    delivery's consumer `Future.result()` interval enters the shared ledger;
-    ready ownership adds none. Retry ownership and errors stay authoritative.
-    `source_exposed_wait` has `coverage: source-prefetch-only` and uses the
-    same report with a cutoff immediately before projection prewarm; absent
-    baseline samples stay unsampled and absent load rates stay unmeasured.
-    It excludes construction/head loads, boundary/checkpoint and other waits.
-    Whole-row `exposed_wait: {instrumented: false, reason, ...}` therefore
-    remains false, never promoted from a component or CPU fixture. Full
-    Stage A/GPU/profile coverage and PACT after #1654 remain in #1663.
+  - **Stage A** (PQ #1663) reports whole-row `exposed_wait` for a chain
+    resume that uses neither a forward-recovery capsule nor a split.
+    The ledger records startup reads, pending source delivery, checkpoint reads
+    and writes, boundary reads and writes, spool reservations, and publication.
+    The source loader measures reads on the host. Device transfer and rotary
+    initialization occur outside those intervals. The spool records a capacity
+    wait as `boundary-reservation` and records the subsequent restore as
+    `boundary-read`. Read-ahead, retention, and prefetch use the same spool
+    path. The prefetch tensor read has its own `boundary-read` interval.
+    The idle baseline ends before the CUDA allocator setup or projection
+    prewarm, whichever comes first. Without baseline samples, all wait
+    time is unsampled.
+    `source_exposed_wait` reports the pending source deliveries separately.
+    Other Stage A rows still report `exposed_wait.instrumented: false`.
   Gate: `tests/test_exposed_wait_1292.py`. The sink costs about 0.7 us per
   call, and a 96 x 8 file `ReadStream` fixture measured the same take time
   before and after (median 0.239 s vs 0.231 s; `cProfile` `take` 0.348 s vs
@@ -17952,6 +17953,15 @@ arithmetic differs from norms of BF16 leaf gradients; a caller must identify
 that difference and admit one matrix scratch separately. This accessor alone
 does not enable streamed replay. Gate: `tests/test_joint_operator_diagnostics.py`.
 
+The observation seal and diagnostics each copy a batch of reduced scalars per
+device and dtype. `project` validates each candidate quantum and retains only
+scalar tensors. `finish_projections` checks coverage and copies the queued
+scalars to the host before it validates finiteness and returns signed terms.
+A failed projection seal releases the queued scalars and operators. Replay
+consumes the probe's terms only after its seal succeeds.
+CUDA events order observation, diagnostics, candidate projection, and the
+projection seal when those phases use different streams.
+
 Re-stamped (2026-09-08, `feat/joint-statistics-target-windows`) for whole-target
 operator-statistics planning (#385). The planner and both existing joint
 projection leases share one target-validation and activation-group requirement
@@ -25321,6 +25331,41 @@ A decoded-copy census adds its measured backings to the option's declared non-de
 A whole-option resident price from the tuple pruner already includes those backings.
 The binder counts them once across all phases and blocks.
 
+**PACT v2 physical schedule builder (PQ #5576).** `prismaquant/pact_v2_schedule_builder.py` prices multi-layer dense and hybrid MoE traces from measured inputs.
+`BlockTopology` records the layer, group, module, members in role order, input alias, operator suffix, and optional shared-input readers and sites.
+`EdgeTopology` records the edge class, adjacent block indices, and multiplicity. `ModelTopology` holds the ordered trace and its fixed charges.
+`build_sequential_topology` joins adjacent blocks in the given layer order, including pairs across layer boundaries.
+
+`build_physical_schedule` requires measured `b2_losses`, exact whole-module `wire_bytes`, and `isolated_phase_ms` for each applicable option.
+It refuses missing prices. It charges each module's frame once across TP ranks.
+It binds shards by rank, module, family, and reference rungs and checks role order.
+For a shared-input site, it expands a single rank-0 reader list across participating ranks.
+It binds repeated labels by occurrence in block reader order.
+It sums isolated site-reader times for the reference rank. The binder adds the signed site residual.
+
+A full `resident_tensors` census supplies resident totals and checks any explicit `resident_bytes` against the census.
+A `decoded_copy_only` census requires explicit totals that include the decoded backings.
+`fixed_wire_manifest` maps fixed quantizable modules outside the block menus to attested Tessera formats.
+Their exact frame bytes must sum to `fixed_wire`. The builder adds their families to `fixed_families` and checks their census bytes at the selected rungs.
+`fixed_resident` must cover the fixed census on each rank.
+
+`BuiltSchedule` contains the schedule, canonical `raw_bytes`, `sha256`, and `uniform_reference_stats`.
+For each uniform format, the stats give `wire_bytes`, `resident_bytes`, `resident_by_rank`, `loss_b2`, and `isolated_ms` by phase.
+`write_physical_schedule` publishes the bytes atomically and returns a `PinnedFile`. It accepts an existing regular file only if its bytes match.
+`python -m prismaquant.pact_v2_schedule_builder` requires `--inputs`, `--inputs-sha256`, `--receipt`, `--receipt-sha256`, and `--output`.
+The inputs JSON contains `expected_scope`, `topology`, `candidate_formats`, `byte_scope`, and the price tables (`b2_losses`, `wire_bytes`, `isolated_phase_ms`, and optional `resident_bytes`). Encode two-part table keys as nested JSON objects.
+The command prints the schedule SHA-256.
+
+`assemble_commingling_receipt` assembles `prismaquant.commingling_penalties.v1` boundary, site, and checkpoint rows in memory.
+`BuiltReceipt` contains the receipt, canonical `raw_bytes`, and `sha256`.
+It rounds CI95 endpoints outward and the matched A/A `q95` band inward to integer ticks before it classifies each price.
+A mixed-family checkpoint requires a held-out interval within the held-out A/A equivalence band.
+If the held-out comparison is absent or fails equivalence, the builder clears the fitted bounds and records `hold`.
+The scope records `tessera_e4m3_decode_once` as the string `"unset"`, `"0"`, or `"1"`.
+For a full census, the builder requires every backing row to name the `resident_tensors` evidence reference. The receipt loader verifies the files.
+
+CPU controls run in `tests/test_pact_v2_schedule_builder.py`.
+
 `solve_and_publish_v2` reads the pinned schedule, receipt and workload and returns a `prismaquant.pact_frontier.v2` proposal.
 `workload_sha256` hashes the canonical JSON of the published workload.
 `workload_file_sha256` hashes the original file bytes and is null for an inline workload.
@@ -25347,10 +25392,51 @@ By default, replay expects the digest of the frontier's canonical JSON bytes.
 Use `--point-id` or `--assignment-sha256` to select one point. An optimum replay defaults to its selected point.
 Replay writes a new research-only layer config. It refuses an existing file or symlink.
 
-`validate_assignments_kl` records source standing in the resolved assignment when it records KL.
-`select_validated_frontier` refuses both v2 proposals and v1 research-only replays. It checks stored standing and any available source or destination config.
-Stored standing preserves this refusal after the source file is removed.
 The existing commands in `allocator.py` and `prefill_frontier.py` keep their legacy defaults. The shape-table path uses the v1 hull by default.
+
+**PACT v2 served validation (PQ #5575).** `prismaquant/pact_v2_promotion.py` admits a replayed or raw PACT v2 proposal for frontier selection after served validation.
+`PactV2ServedValidation.parse` checks the exact fields of `prismaquant.pact_v2_served_validation.v1`.
+It rejects duplicate JSON keys and non-finite numbers, including metric overflow.
+
+- The required SHA-256 fields are `frontier_sha256`, `point_id`, `assignment_sha256`, `scope_digest`, `proposal_config_sha256`, `exported_wire_sha256`, `runtime_contract_sha256`, and `teacher_logits_sha256`.
+- `serve_mode` is `"resident"` or `"streamed"`. `tessera_e4m3_decode_once` is `"unset"`, `"0"`, or `"1"`.
+- `eval_window_count >= 2`. `payload_bpp` and `ppl` are positive. `full_vocab_kl_mean` and `full_vocab_kl_stderr` are nonnegative.
+- `kl_tail` contains nonnegative values for `kl_p95 <= kl_p99 <= kl_max`.
+- `live_resident_bytes`, `solver_resident_by_rank`, and `resident_cap_bytes` contain nonnegative integers in rank order. The arrays have the same count. The cap field can be null.
+- `native_dispatches >= 1`, `fallback_dispatches == 0`, and `verdict == "pass"`.
+- `export_metadata_sha256` is optional and binds the supplied export metadata.
+
+`admit_served_pact_v2_proposal` checks independent SHA-256 pins for the proposal config, receipt, frontier, teacher logits, runtime contract, and exported wire.
+The pinned `prismaquant.pact_frontier.v2` must have `status="complete"` and the receipt's scope.
+Exactly one point must match `point_id` and bind the assignment and solver resident bytes. The frontier must bind the resident caps.
+Each rank must satisfy `live <= resident_cap_bytes` when a cap exists and `abs(live - solver) <= max_resident_delta_bytes`.
+If `resident_cap_bytes is None`, each rank must satisfy `live == solver`.
+The function checks the schema and canonical JSON digest of any supplied `tessera_hessian` or `tessera_serving_scope` under `export_metadata_sha256`.
+
+`python -m prismaquant.pact_v2_promotion` requires `--proposal-config`, `--served-validation-receipt`, `--frontier`, and `--output`.
+It also requires `--proposal-config-sha256`, `--served-validation-receipt-sha256`, `--frontier-sha256`, `--expected-teacher-sha256`, `--expected-runtime-contract-sha256`, and `--expected-exported-wire-sha256`.
+`--max-resident-delta-bytes` defaults to zero. Optional `--tessera-hessian` and `--tessera-serving-scope` take JSON paths.
+Admission publishes the layer config atomically with `nofollow=True` and refuses to overwrite an existing output.
+It records `selection_status="validated"`, `research_only=False`, `certifies_placement=False`, and `certifies_p95=False` in `__prismaquant__`.
+It keeps the original proposal metadata as `proposal_provenance` and stores the receipt summary as `pact_v2_served_validation`.
+`pact_v2_served_validation_inputs` stores the original `proposal_json`, `receipt_json`, and `max_resident_delta_bytes`.
+
+`validated_pact_v2_receipt` reconstructs the admitted metadata from the embedded inputs and checks the assignment digest.
+`build_validated_frontier_row` requires `expected_receipt_sha256` and binds the row by `served_validation_receipt_sha256` and `assignment_sha256`.
+`validate_assignments_kl` uses `layer_config.assignment_standing_fields` through `assignment_standing` to record source standing in `resolved_assignment_payload`.
+If a row has `resolved_assignment_payload_sha256`, selection requires the corresponding payload and checks its digest and assignment identity.
+`select_validated_frontier` refuses raw `prismaquant.pact_v2_assignment.v1` proposals and research-only `prismaquant.prefill_frontier.replay.v1` configs.
+Stored standing preserves this refusal after the source file is removed.
+
+For an admitted row, the selector requires the source config, checks both row pins, and requires any resolved assignment to match the served assignment.
+It takes `bpp`, `kl`, `kl_stderr`, `ppl`, `kl_p95`, `kl_p99`, and `kl_max` from the receipt.
+`best-kl` ranks by `kl` (tie-breaking on `bpp`), `saturation` also uses `kl_stderr`, and the default R9 tail veto reads `kl_max`; `ppl` and `kl_p95` are retained on the row without driving these picks.
+`budget` selection requires an integer whole-artifact upper bound. The served receipt supplies payload bpp and leaves that bound unpriced.
+
+The selected config carries the verified export metadata; when the selected assignment contains a rate-axis format, `select_validated_frontier` computes `uniform_control` fresh for the current selection run and writes it onto the selected config, replacing any prior `uniform_control` entry rather than carrying forward an earlier acknowledgement.
+The selector refuses tampered or stripped admission metadata. It refuses a destination with unrelated metadata or a receipt bound to a different assignment.
+
+CPU controls run in `tests/test_pact_v2_promotion.py`.
 
 On 2026-12-01, the GLM-5.3 additive probe supplied 132 units and 544 options.
 Its SHA-256 was `099795071f0994e54924fdce8c43c1230ad59c5c96ff8ed30e25206b261e4e95`.
@@ -25376,6 +25462,8 @@ An independent search indexed by wire alone found the same minimum and the same 
 CPU controls run in `tests/test_pact_exact_v2.py`.
 
 On 2026-12-02, the full-28-layer `Qwen3-0.6B` (196/196 decoder Linears, 112/112 native SM121 fused modules, 0% BF16 decoder dilution) GB10 end-to-end validation (`docs/measurements/2026-12-02-pact-v2-full-model-gb10-e2e.md`, #5514) completed `prismaquant.pact_v2_cli` solve, byte-identical replay, R1 standing refusal, and stock vLLM served A/B on `sparky` (`img-n`, pinned Tessera `e89757b9`): CUDA-graph `aa-graph-do1-v2` (`f5wbmZuw6f1`, `DECODE_ONCE="1"`) cleared 144/144 edges and 14/14 M1/M512 checkpoints (with 3 holds on M8 `{T4,T8,T16}` and M2048 `{T8,T16}`/`{T4,T8,T16}`) and matched `resident_by_rank` to live vLLM `resident_tensors` to `0 B` across all three served PACT arms; eager `aa-eager-do0` (`f5wPvQ7gXjm`, `DECODE_ONCE="0"`) held 14 edges and 6 M1/M8 mixed-`T4` checkpoints (`+271.7` to `+404.0 µs`, `28–61σ` vs zero / `12–38σ` above A/A `q95`) and positively returned `coverage_error` in `pact_v2_cli` (`f5x7A2nNgCF`); in live stock vLLM (`serve-4a/4b/4c`), `pact_decode_381bpp_tight_ram` (180 W4A16 + 16 W4A8) cut KL `4.46×` vs `uniform_W4A4_R896` at identical bytes (`t = -8.06`, 8/8 windows) while cutting `DECODE_ONCE="1"` RAM `44.8%` vs `pact_decode_381bpp_unconstrained`, and `pact_serving_400bpp` (87 W4A16 + 109 W4A8) achieved the lowest point-estimate KL (`0.11345 ± 0.01071`, within sampling noise of uniform W4A16/W4A8 at fewer wire bytes).
+
+On 2026-12-02, the revised #5574 exact solver recovered and replayed five of six previously limited M512 cases (all five review re-solves recorded `dominance_checks = 0`, while the sixth case still exhausted 8,000,000 checks at block 55). The eager stock vLLM crossover `f5xnEZEby27` matched solver resident bytes (`0 B` delta) for all three PACT arms; `pact_400bpp_6p83ms` (named for its CUDA-graph M512 solver cap) reached `50,779 tok/s` (`mean TTFT = 40.33 ms`) on four eager 512-token prompts, compared with `48,969 tok/s` for the BF16 teacher. For #5575, `f5yRhkv3Nsy` served all 10 arms and admitted six PACT configs before a legacy uniform row failed the fourth CPU selector call's assignment identity check. CPU proof `f5yXGg32PVh` regenerated the six served receipts from the live scores, paired them with identity-bound uniform rows, preserved its input receipts through per-token R9 selection, and confirmed unadmitted-replay and tamper refusal. [Qwen3 Wave 2A measurements, §6](measurements/2026-12-02-pact-v2-full-model-gb10-e2e.md#6-wave-2a-addendum)
 
 **PACT selection record (2026-09-28, PQ #1585).**
 `prismaquant/pact_selection.py` turns one frontier per regime M into three
@@ -25486,10 +25574,10 @@ bound; `--kl-scope full_sequence` since M26) → `select_validated_frontier` →
 `MSE_PROMOTION` rewrite → `production_recache` re-fits activation scales for the selected
 assignment.
 
-A rate-axis pick is not a selection until a byte-matched uniform arm corroborates it
-(#117): `select_validated_frontier` re-ranks only the allocator's own Pareto rows and
-carries no uniform arm, so on a non-uniform Tessera assignment it cannot see uniform
-beating the pick at matched bytes. It therefore writes the recipe files the control loop
+A rate-axis pick requires a byte-matched uniform arm before publication (#117).
+`select_validated_frontier` ranks measured allocator rows and admitted PACT v2 rows.
+The selector has no byte-matched uniform comparison for a non-uniform Tessera pick.
+It writes the recipe files the control loop
 needs, stamps `uniform_control.status: outstanding` (selected label, measured KL, bytes,
 and what would pass) into the layer config and the selection summary, and exits nonzero
 (`RATE_AXIS_UNCERTIFIED_EXIT`) rather than certifying. The refusal is a gate, not a wall:
@@ -29432,6 +29520,47 @@ It requires a current checkpoint that its Hugging Face model classes can load.
 The shared HF capability guard refuses unsupported declared formats before preflight or measurement.
 The HF backend does not load Tessera serving bytes and cannot prove native task quality.
 Serving-backed Tessera task support with its vLLM plugin remains a production prerequisite.
+
+#### Serving runtime witness (#2458)
+
+PrismaQuant provides the standalone verifier for #2458.
+The D50 launch witness handoff is tracked in #2458. Task backend integration is tracked in #2911.
+
+The pinned Tessera producer owns the `tessera.endpoint_runtime_witness.v1` receipt.
+Set `TESSERA_ENDPOINT_WITNESS_ROOT` to a directory the serving process can write.
+Include `tessera` and `tessera_endpoint_witness` in `VLLM_PLUGINS`.
+Use the pinned checkout's `tools/probe_endpoint_witness.py` to request publication from the direct listener.
+The probe prints the published path after a second listener observation and byte verification.
+Give the consumer access to the published JSON and send its raw SHA-256 through the trusted producer handoff.
+
+The witness joins the listener address, served alias, and launch attempt to one observation of the actual engine ranks.
+The ranks report the loaded file digests, coverage of successful loader inputs, and resident tensor observations.
+The server reports the tokenizer source files, effective backend, vocabulary, and special token IDs.
+The witness covers the recorded loader inputs and resident observations. It does not establish numerical equivalence.
+
+Use the following command in a Python environment with Tessera installed from PrismaQuant's serving pin.
+
+```bash
+python -m prismaquant.served_task_witness WITNESS --witness-sha256 SHA256 \
+  --expected EXPECTED_JSON --served-dir ARTIFACT_DIR --tokenizer-dir TOKENIZER_DIR
+```
+
+`EXPECTED_JSON` supplies `endpoint`, `served_alias`, `attempt_id`, and the complete ordered `ranks` list.
+Its `artifacts` map gives `sha256` and `bytes` for each expected loaded file.
+Its `tokenizer` gives `files` in the same form, plus `backend`, `vocab`, and `special_ids`.
+Supply these facts independently of the witness. Omit `--tokenizer-dir` if the tokenizer files are in `ARTIFACT_DIR`.
+Supply both JSON inputs as regular files with no symbolic links in their paths.
+Use integer token IDs. An unset special token ID is `null`.
+The CLI returns a JSON verdict and exits with status 4 when it refuses evidence.
+
+Task consumers can call `verify_served_task_witness` with the published `path` and `sha256`, the same expectations, and the file roots.
+It checks the raw receipt bytes and delegates the join and file checks to `tessera.endpoint_witness`.
+A digest calculated from an untrusted copy cannot establish producer provenance.
+A valid offline verdict covers the recorded launch only. The pinned Tessera CLI provides a separate current-listener check.
+
+Tessera's single-rank Qwen3 smoke records a receipt and its fingerprint.
+Use the intended launch's own witness for task acceptance.
+[Tessera smoke record](https://github.com/RobTand/tessera/blob/e89757b9e39866dd253ca76215c112226724921f/docs/measurements/tessera-endpoint-witness-live-2026-10-09.md).
 
 The four task-suite test modules run in the ordinary gate. They do not import `lm_eval`.
 

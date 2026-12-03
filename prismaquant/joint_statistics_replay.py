@@ -564,8 +564,9 @@ def observe_and_project_retained_windows(
 
     The selected-key-only PWC preflight and scalar target planner run before
     any cache load. Every target window owns one PWC context; each probe owns a
-    new statistics lease. ``consume_probe`` receives scalar signed components
-    and compact diagnostics only after that lease has released its matrices.
+    new statistics lease. ``consume_probe`` receives terms and diagnostics
+    only after the projection seal validates the candidates and releases the
+    matrices. Metadata callbacks can run before candidate finiteness checks.
     Callbacks must not retain borrowed source/render tensor references.
 
     ``spill`` selects the one-pass replay (PQ #994): an object whose

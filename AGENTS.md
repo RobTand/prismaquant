@@ -305,10 +305,7 @@ When writing tests:
 - Fix the cause of a failing test. Never retry, quarantine, skip (including
   isolation skips), enlarge tolerances, or weaken a failing assertion to obtain
   a pass. Retries and isolation skips fix neither an ambient-total oracle nor
-  an ownership-publication race. The one exception is the merge gate's
-  quarantine list (`docs/ci_gate.md`): a test that already fails or flakes on
-  `main` may be listed there only with an open issue that owns its fix, so the
-  queue keeps moving while the cause is fixed.
+  an ownership-publication race.
 - Require substantive independent review of the guidance and existing positive
   regression coverage. Mechanical checks and passing commands alone cannot
   establish their quality.
@@ -324,3 +321,52 @@ Before finishing:
   based on a run.
 - Leave experimental methods opt-in until the validation gate in
   `docs/design/design_guidelines.md` is satisfied.
+
+## PACT v2 & Tessera Serving Standing Traps (2026-12-02)
+
+1. **Zero-byte resident reconciliation (`#5575`, `pact_v2_promotion.py`).**
+   Verify live vLLM `resident_tensors(mod)` unique CUDA storage matches solver
+   `resident_by_rank` to `0 B` (`--max-resident-delta-bytes 0`) in the same
+   accounting scope; never join raw storage pointers across separate process
+   lifetimes.
+2. **Fail-closed promotion & standing (`#5575`, `select_validated_frontier.py`).**
+   Never strip `__prismaquant__` metadata or bypass `pact_v2_promotion`. Raw
+   `prismaquant.pact_v2_assignment.v1` and unadmitted
+   `prismaquant.prefill_frontier.replay.v1` configs must fail closed at
+   selection. Verify inputs through single-read SHA-256 pins and keep uniform
+   control rows identity-bound (`assignment_sha256`).
+3. **R9 `kl_max` population basis (`validate_assignments_kl.py`).**
+   Production R9 computes `kl_max` over per-sequence KL window means, not
+   per-token maxima. Always state the tail basis explicitly and, under
+   `--tail-eta auto`, record `eta=0` (`reason: absent`) when single-seed
+   receipts lack repeat-tail series (explicit numeric `--tail-eta` keeps its
+   supplied value).
+4. **Explicit `PASSTHROUGH` for eligible plan entries and hybrid schedules (`#5576`, `#5592`).**
+   For eligible exporter plan entries that the model profile pins to BF16
+   (such as LFM2.5 checkpoint tensors `model.layers.<N>.conv.in_proj.weight`
+   and `model.layers.<N>.conv.out_proj.weight` — not vLLM's `short_conv`
+   names, and excluding non-plan tensors like norms), emit explicit
+   `"PASSTHROUGH"` in raw `--plan-json` (omission applies the default grid,
+   and `--cached-units` refuses vLLM's sliced `short_conv.in_proj`). Per-block
+   `candidate_formats` menus for hybrid dense+MoE schedules and `fixed_owners`
+   propagation from `fixed_wire_manifest` into `PhysicalSchedule` / `bind_fixed`
+   are required for `#5592` and tracked on that branch.
+5. **Pinned `runtime_contract.json` vs live MoE telemetry.**
+   Verify cell agreement via `tessera.serving.census.cell_launch_agreement` and
+   state the active matching mode: when `kernel_build` is supplied, the runtime
+   matcher compares that build key, and the routed census supplies a symbol
+   alias, so check literal image digest and raw `(symbol, decoder)` separately
+   whenever literal equality is required. Never infer qualification beyond
+   matched cells or assume historical decoder names match current
+   `WINDOW_CLASS_LAUNCHES` symbols. For routed MoE stacks, bind all leaf
+   members in producer order (`export_serving.py`), charge actual container
+   lengths (not bare blob lengths), do not reuse dense-only shape equality
+   against routed TP1 telemetry (`N=3584, K=2048` vs aggregate manifest
+   `rows=5632`), and reduce routed A4 input scales to the runtime's two
+   operative group scales (`w13`, `w2` per `nvfp4_moe_route.py`) in B2
+   scoring.
+6. **Exact 4D solver & replay attribution (`#5574`, `pact_exact_v2.py`).**
+   Require byte-identical `replay_pareto_v2` verification on every promoted
+   proposal. Check `dominance_checks` before attributing recoveries to 4D CDQ
+   skyline pruning, and always state both solver cap mode (e.g., CUDA-graph
+   M512 cap) and live serving execution mode (e.g., eager stock vLLM).

@@ -41,7 +41,7 @@ import os
 import pickle
 import socket
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 import torch
@@ -947,9 +947,10 @@ def _restore_resumed_chain(runner, storage, space, plan, *, inputs, partitions, 
     num_layers = int(plan.document["num_layers"])
     storage.authorize_resume_inputs(own, list(plane.values()), boundary=plan.boundary)
     storage.adopt_committed_checkpoints(plan.checkpoints, plan.checkpoint_directories)
-    shared_adjoint, shared_pass = load_checkpoint_shared_states(
-        space, plan.checkpoints[-1],
-        shared_state_max_bytes=storage.config["max_auxiliary_bytes"])
+    with storage.observe_wait("checkpoint-read"):
+        shared_adjoint, shared_pass = load_checkpoint_shared_states(
+            space, plan.checkpoints[-1],
+            shared_state_max_bytes=storage.config["max_auxiliary_bytes"])
     return _chain_at_checkpoint(
         runner, storage, rows=rows, plane=plane, shared_adjoint=shared_adjoint,
         shared_pass=shared_pass, partitions=partitions, n_probes=n_probes,
@@ -1057,7 +1058,7 @@ def run_adjoint_capture_core(
     min_free_gib=0.0, progress=None, produced_output=None, forward_recovery=None,
     chain_batch_size=1, chain_probe_fusion=False, chain_resume=None,
     arithmetic_extra=None, chain_seed=None, chain_split=None, forward_split=None,
-    selected_row_diagnostic=None, original_diagnostic_context=None,
+    selected_row_diagnostic=None, original_diagnostic_context=None, observe_wait=nullcontext,
 ) -> dict:
     """Forward boundaries, tail cotangents, strided render-free chain.
 
@@ -1308,7 +1309,7 @@ def run_adjoint_capture_core(
             artifact_budget_stamp, dict):
         raise AdjointIdentityRefused(
             "stage A artifact_budget_stamp must be a mapping or None")
-    storage = StreamedBoundaryArtifacts(storage_policy)
+    storage = StreamedBoundaryArtifacts(storage_policy, observe_wait=observe_wait)
 
     # One entry per batch in each probe's plane; the dispatcher seals the
     # spool window from the same partition (PQ #1121).
@@ -1347,7 +1348,8 @@ def run_adjoint_capture_core(
     chain_state = None
     if chain_resume is not None:
         try:
-            chain_state = load_chain_state(space, chain_resume["chain_state_sha256"])
+            with observe_wait("resume-state"):
+                chain_state = load_chain_state(space, chain_resume["chain_state_sha256"])
         except ChainResumeRefused as exc:
             raise AdjointIdentityRefused(f"chain resume refused: {exc}") from exc
     else:
@@ -1403,18 +1405,19 @@ def run_adjoint_capture_core(
     if chain_state is not None:
         from .cost_stage_checkpoint import canonical_json
         try:
-            resume_plan = plan_chain_resume(
-                space, chain_state, recomputed=canonical_json({
-                    "run_identity": run_identity, "stride": stride_block,
-                    "bind_identity": bind_identity, "arithmetic": arithmetic,
-                    "n_batches": len(row_offsets), "num_layers": num_layers,
-                    "artifact_budget_override": artifact_budget_stamp,
-                    "boundary_policy": storage.identity,
-                    "boundary_directory": str(boundary_entry_directory(space)),
-                }, where="Stage A chain resume"),
-                running_implementation_sha256=implementation_sha256,
-                declaration=chain_resume.get("declaration"),
-                resume_from=chain_resume.get("resume_from"))
+            with observe_wait("resume-state"):
+                resume_plan = plan_chain_resume(
+                    space, chain_state, recomputed=canonical_json({
+                        "run_identity": run_identity, "stride": stride_block,
+                        "bind_identity": bind_identity, "arithmetic": arithmetic,
+                        "n_batches": len(row_offsets), "num_layers": num_layers,
+                        "artifact_budget_override": artifact_budget_stamp,
+                        "boundary_policy": storage.identity,
+                        "boundary_directory": str(boundary_entry_directory(space)),
+                    }, where="Stage A chain resume"),
+                    running_implementation_sha256=implementation_sha256,
+                    declaration=chain_resume.get("declaration"),
+                    resume_from=chain_resume.get("resume_from"))
         except ChainResumeRefused as exc:
             raise AdjointIdentityRefused(f"chain resume refused: {exc}") from exc
         # The resume continues under the stored identities. Certified mode
@@ -1562,8 +1565,9 @@ def run_adjoint_capture_core(
         else:
             # A split quantum is one owner of the run's generation among
             # several: its status is its own file (PQ #738).
-            storage.rebind(resume_plan.session, identity=bind_identity,
-                           n_probes=n_probes, owner_label=label)
+            with observe_wait("resume-state"):
+                storage.rebind(resume_plan.session, identity=bind_identity,
+                               n_probes=n_probes, owner_label=label)
         if produced_output is not None and not (forward is not None and not forward_quantum):
             # After bind, because the entry directory this owner chose is
             # what must sit inside the publication's bound output prefix;
@@ -1658,19 +1662,20 @@ def run_adjoint_capture_core(
                     nbytes *= dim
                 for probe in range(n_probes):
                     specs[probe, batch_offset + batch] = (nbytes, shape, str(runner.dtype))
-            return open_adjoint_checkpoint(
-                space, boundary=boundary, session=checkpoint_session(),
-                specs=specs,
-                shared_adjoint_keys=[(probe, batch_offset + batch)
-                                     for probe in range(len(cotangents))
-                                     for batch in range(len(cotangents[probe]))],
-                shared_pass_keys=range(batch_offset, batch_offset + len(batches)),
-                owner=storage,
-                # PQ #1036: the checkpoint names the owner's entries at this
-                # boundary instead of writing a second copy of the plane.
-                referenced=True,
-                **({"directory": partial_directory(space, boundary, *samples)}
-                   if ranged else {}))
+            with observe_wait("checkpoint-open"):
+                return open_adjoint_checkpoint(
+                    space, boundary=boundary, session=checkpoint_session(),
+                    specs=specs,
+                    shared_adjoint_keys=[(probe, batch_offset + batch)
+                                         for probe in range(len(cotangents))
+                                         for batch in range(len(cotangents[probe]))],
+                    shared_pass_keys=range(batch_offset, batch_offset + len(batches)),
+                    owner=storage,
+                    # PQ #1036: the checkpoint names the owner's entries at this
+                    # boundary instead of writing a second copy of the plane.
+                    referenced=True,
+                    **({"directory": partial_directory(space, boundary, *samples)}
+                       if ranged else {}))
 
         def checkpoint_session():
             return {"generation": storage.session["generation"],
@@ -1680,11 +1685,12 @@ def run_adjoint_capture_core(
         def seal_checkpoint(attempt) -> None:
             shared_pass = {batch_offset + batch: batches[batch].shared_pass_state
                            for batch in range(len(batches))}
-            record = write_checkpoint_with_snapshot(
-                storage, space, boundary=attempt.boundary,
-                session=checkpoint_session(), attempt=attempt,
-                cotangents=cotangents, shared_pass=shared_pass,
-                **({"batch_offset": batch_offset} if ranged else {}))
+            with observe_wait("checkpoint-write"):
+                record = write_checkpoint_with_snapshot(
+                    storage, space, boundary=attempt.boundary,
+                    session=checkpoint_session(), attempt=attempt,
+                    cotangents=cotangents, shared_pass=shared_pass,
+                    **({"batch_offset": batch_offset} if ranged else {}))
             checkpoints.append(record)
             log(f"checkpoint published at boundary {attempt.boundary} "
                 f"({attempt.written_activations} cotangent entries)")
@@ -1698,8 +1704,9 @@ def run_adjoint_capture_core(
             offsets = (row_offsets if samples is None
                        else row_offsets[samples[0]:samples[1]])
             if not quantum:
-                resume_record = apply_chain_resume(
-                    space, resume_plan, producer=producer_binding(produced_output))
+                with observe_wait("resume-state"):
+                    resume_record = apply_chain_resume(
+                        space, resume_plan, producer=producer_binding(produced_output))
             batches, cotangents, grad_outs = _restore_resumed_chain(
                 runner, storage, space, resume_plan, inputs=inputs,
                 partitions=[calib_ids[offset:offset + batch_rows] for offset in offsets],
@@ -2763,42 +2770,52 @@ def run_adjoint_capture(
     sampler = GpuPowerSampler().start()
     kernel = _stage_a_kernel_profiler()
     runner = None
-    source_waits = ExposedWaitLedger()
+    waits = ExposedWaitLedger(clock=time.time)
+    whole_row = (chain_resume is not None and forward_recovery is None
+                 and chain_split is None)
+    observe_wait = waits.measure if whole_row else nullcontext
     source_observation = ExitStack()
     gpu_work_started = None
     started, before_io = time.time(), _io_counters()
     try:
+        if os.environ.get("PRISMAQUANT_MAX_GPU_MEM_GB", "").strip():
+            gpu_work_started = time.time()
         result["device_envelope"] = _stage_a_device_envelope(config)
         if result["device_envelope"] is not None:
             print("joint_cost_stage_a: enforced Torch allocator envelope "
                   f"{result['device_envelope']['device_envelope_bytes']} bytes "
                   "before backend/model allocation; native CUDA allocations "
                   "require the independent native resource envelope", flush=True)
-        reader = load_declared_reader(config.get("reader"))
-        reader_identity = None if reader is None else reader.identity
-        implementation = _aura_source_sha256()
-        gpu_work_started = time.time()
+        with observe_wait("startup-read"):
+            reader = load_declared_reader(config.get("reader"))
+            reader_identity = None if reader is None else reader.identity
+            implementation = _aura_source_sha256()
+        if gpu_work_started is None:
+            gpu_work_started = time.time()
         projection_backend = prewarm_projection_backend(
             execution.get("projection_backend"), device="cuda")
         result["projection_backend"] = projection_backend.identity
-        completion = _preflight_run_prepared(
-            prepared, plan_sha256=plan_sha256, implementation_sha256=implementation,
-            reader_identity=reader_identity, projection_backend=projection_backend.identity)
+        with observe_wait("head-read"):
+            completion = _preflight_run_prepared(
+                prepared, plan_sha256=plan_sha256, implementation_sha256=implementation,
+                reader_identity=reader_identity, projection_backend=projection_backend.identity)
         from .stage_inputs import recorded_same
         recorded_same(completion.get("plan_sha256"), plan_sha256, "prepared plan")
         data = None
         if head_walk:
-            data = load_measured_anchor_input(
-                config["inputs"], reader=reader, synthesis_device="cuda",
-                progress_phase="head",
-                head_checkpoint=space / "head-walk",
-                head_resume=bool(resume or chain_resume is not None),
-                require_existing_renders=True, verify_payloads=False,
-                historical_encoder_reuse=config.get("historical_encoder_reuse"))
+            with observe_wait("head-read"):
+                data = load_measured_anchor_input(
+                    config["inputs"], reader=reader, synthesis_device="cuda",
+                    progress_phase="head",
+                    head_checkpoint=space / "head-walk",
+                    head_resume=bool(resume or chain_resume is not None),
+                    require_existing_renders=True, verify_payloads=False,
+                    historical_encoder_reuse=config.get("historical_encoder_reuse"))
             _same(config["model"], data.census["model"], "requested source model")
             _same(data.census["attention_implementation"], "eager",
                   "qualified source attention")
-        ids, calibration = load_stage_a_calibration(config)
+        with observe_wait("calibration-read"):
+            ids, calibration = load_stage_a_calibration(config)
         if data is not None:
             original_draw = data.payload["provenance"]["hessian"]["calibration_identity"]
             for name in ("fit_ids_sha256", "text_sha256", "nsamples", "seqlen", "seed"):
@@ -2817,8 +2834,6 @@ def run_adjoint_capture(
             result["joint_eval"] = eval_panel
         result["head"] = head.record
 
-        identity_cache_path = (seed_source_identity_cache(config, space / "run")
-                               if source_authentication is None else None)
         # The single-run path threads the plan's derivative binding and its
         # source-prefetch budget into the model build (tessera_joint_aura's
         # execute()); stage A builds the same model and threads the same two
@@ -2827,15 +2842,19 @@ def run_adjoint_capture(
         # own answer to #737's single-worker pin. An explicitly recorded
         # override (#819) replaces the budget for this run only; the plan's
         # block is what the deviation stamp names as sealed.
-        source_profile = stage_a_source_profile(config, source_authentication)
+        with observe_wait("source-read"):
+            identity_cache_path = (seed_source_identity_cache(config, space / "run")
+                                   if source_authentication is None else None)
+            source_profile = stage_a_source_profile(config, source_authentication)
         runner = build_streamed_causal_lm(
             config["model"], device=torch.device("cuda"), dtype=torch.bfloat16,
             offload_folder=str(space / "run" / "offload"),
             profile=source_profile, attn_implementation="eager",
             source_authentication=source_authentication,
             source_derivative=execution.get("source_derivative"),
+            **({"observe_source_read": lambda: waits.measure("source-read")} if whole_row else {}),
             **prefetch["run_used"])
-        source_observation.enter_context(runner.observe_source_waits(source_waits.sink))
+        source_observation.enter_context(runner.observe_source_waits(waits.sink))
         require_capture_compatibility(config.get("source_capture_compatibility"),
                                       capture=config["canonical_capture"],
                                       model=runner.model)
@@ -2845,7 +2864,8 @@ def run_adjoint_capture(
             # records NOT_COMPUTED (PQ #1147).
             source = NOT_COMPUTED
         else:
-            source = _stage_a_source_identity(runner, config, identity_cache_path)
+            with observe_wait("source-identity"):
+                source = _stage_a_source_identity(runner, config, identity_cache_path)
         # A run seal (PQ #1147): dev mode stamps a source other than the
         # prepared one and continues.
         seal_check("prepared source identity", completion.get("source_model_identity"),
@@ -2888,7 +2908,7 @@ def run_adjoint_capture(
             chain_batch_size=chain_batch_size, chain_probe_fusion=chain_probe_fusion,
             chain_resume=chain_resume, chain_seed=chain_seed, chain_split=chain_split,
             forward_split=forward_split,
-            selected_row_diagnostic=selected_row_diagnostic,
+            selected_row_diagnostic=selected_row_diagnostic, observe_wait=observe_wait,
             arithmetic_extra={
                 "container_content_sha256": result["env"]["container_content_sha256"],
                 "projection_backend": projection_backend.identity})
@@ -2923,12 +2943,13 @@ def run_adjoint_capture(
                 else {key: receipt["plane_comparison"][key]
                       for key in ("boundary", "equal", "different", "bitwise_equal")})
         else:
-            write_adjoint_receipt(space, receipt)
-            result["adjoint_receipt"] = {
-                "path": str(space / "adjoint-capture.json"),
-                "sha256": bytes_sha256hex(
-                    (space / "adjoint-capture.json").read_bytes()),
-            }
+            with observe_wait("receipt-publication"):
+                write_adjoint_receipt(space, receipt)
+                result["adjoint_receipt"] = {
+                    "path": str(space / "adjoint-capture.json"),
+                    "sha256": bytes_sha256hex(
+                        (space / "adjoint-capture.json").read_bytes()),
+                }
         result["checkpoints"] = [
             {"boundary": entry["boundary"],
              "cotangent_sha256": entry["cotangent_sha256"]}
@@ -2946,7 +2967,8 @@ def run_adjoint_capture(
         kernel.__exit__(None, None, None)
         if runner is not None:
             completed, runner = runner, None
-            completed.shutdown()
+            with observe_wait("source-shutdown"):
+                completed.shutdown()
         gpu = sampler.stop()
         result["env"]["finished_epoch"] = time.time()
         result["phases"].append({"phase": "adjoint-capture", "start_epoch": started,
@@ -2959,15 +2981,17 @@ def run_adjoint_capture(
         if residency is not None:
             result["residency"] = residency
 
-    source_snapshot = source_waits.snapshot()
-    source_report = exposed_wait_report(
-        source_snapshot['intervals'], source_snapshot['takes'],
+    snapshot = waits.snapshot()
+    report_options = dict(
         power_times=getattr(sampler, 'times', ()),
         power_samples=getattr(sampler, 'samples', ()),
         interval_s=getattr(sampler, 'interval_s', 1.0),
         phase_windows=[{'name': 'adjoint-capture', 'start_unix': started,
                         'end_unix': result['env']['finished_epoch']}],
         envelope_w=140.0, baseline_end_unix=gpu_work_started)
+    source_report = exposed_wait_report(
+        [row for row in snapshot["intervals"] if row["kind"] == "source-prefetch"],
+        snapshot["takes"], **report_options)
     source_report['coverage'] = 'source-prefetch-only'
     counters = {
         "schema": QUANTUM_COUNTERS_SCHEMA.replace(
@@ -2984,11 +3008,10 @@ def run_adjoint_capture(
         "kernel_active_ratio": (
             kernel.kernel_active_s / (result["phases"][0]["end_epoch"] - started)
             if not kernel.error else None),
-        # PQ #1663: source delivery is one observed component, not proof of
-        # complete row coverage. Construction, boundary/checkpoint and other
-        # consumer waits remain outside this scoped source-prefetch observer.
         "source_exposed_wait": source_report,
-        "exposed_wait": {
+        "exposed_wait": dict(
+            exposed_wait_report(**snapshot, **report_options), instrumented=True
+        ) if whole_row else {
             "schema": EXPOSED_WAIT_SCHEMA, "instrumented": False,
             "reason": ("source-prefetch waits recorded separately; "
                        "boundary/checkpoint blocked intervals not fully instrumented"),

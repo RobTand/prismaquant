@@ -1695,6 +1695,11 @@ pq_py_test(
     path = "tests/test_bazel_remote_gate.py",
     library = ":test_bazel_remote_gate_lib",
     deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -2408,6 +2413,9 @@ pq_py_library(
         "test_pq1317_native_identity.py",
     ],
     deps = [
+        ":fixtures/pq3017/native-v2/native_probe",
+        ":fixtures/pq3017/run2/native_probe",
+        ":pq1317_bindings",
         "@pq_pip//pytest",
     ],
 )
@@ -7146,6 +7154,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/file_identity",
         "//:prismaquant/kernels/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -7376,7 +7385,9 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/allocator",
+        "//:prismaquant/aura_cost_cycle",
         "//:prismaquant/incremental_probe",
+        "//:prismaquant/io_spans",
         "//:prismaquant/tied_embeddings",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
@@ -12218,6 +12229,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/io_engine",
+        "//:prismaquant/io_spans",
         "//:prismaquant/produced_output_spool",
         ":produced_native_fixtures",
         "@pq_pip//pytest",
@@ -13224,6 +13236,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
+        "//:prismaquant/file_identity",
         "//:prismaquant/native_results",
         ":native_runtime_fixtures",
         "@pq_pip//pytest",
@@ -14590,6 +14603,21 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_served_task_witness",
+    path = "tests/test_served_task_witness.py",
+    library = ":test_served_task_witness_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -20701,6 +20729,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
@@ -29397,6 +29426,7 @@ pq_py_library(
         "//:prismaquant/stage_a_head",
         "//:prismaquant/staged_tier_policy",
         "//:prismaquant/tessera_joint_aura",
+        "//:prismaquant/tessera_reader",
         ":campaign_sample_fixtures",
         ":produced_native_fixtures",
         ":test_joint_cost_quantum_runtime_lib",
@@ -29807,6 +29837,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
@@ -34340,6 +34371,7 @@ pq_py_test(
     path = "tests/test_pq3017_qualification_integration.py",
     library = ":test_pq3017_qualification_integration_lib",
     deps = [
+        "//:prismaquant/file_identity",
         ":conftest",
         ":fixtures/pq3017/native-v2/bf16_oracle",
         ":fixtures/pq3017/native-v2/container_entry",
@@ -34925,6 +34957,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
@@ -35244,6 +35277,11 @@ pq_py_test(
     path = "tests/test_bazel_artifacts.py",
     library = ":test_bazel_artifacts_lib",
     deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "long",
@@ -36385,6 +36423,18 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_served_task_witness_lib",
+    srcs = [
+        "test_served_task_witness.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/served_task_witness",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_test(
@@ -38065,6 +38115,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        "//:prismaquant/io_spans",
         "//:prismaquant/residency_map",
         "//:prismaquant/residency_shard_reader",
         "//:prismaquant/staged_manifest",
@@ -42335,6 +42386,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
@@ -45097,6 +45149,8 @@ pq_py_test(
     path = "tests/test_pq1317_native_identity.py",
     library = ":test_pq1317_native_identity_lib",
     deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/file_identity",
         ":conftest",
         ":fixtures/pq3017/native-v2/container_entry",
         ":fixtures/pq3017/native-v2/native_probe",
