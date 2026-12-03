@@ -243,7 +243,7 @@ impl Moment<'_> {
         if ratio.is_nan() {
             return refuse("cosine is not a number");
         }
-        Ok(if ratio > 1.0 { 1.0 } else if ratio < -1.0 { -1.0 } else { ratio })
+        Ok(ratio.clamp(-1.0, 1.0))
     }
 
     fn loss(&self, energy: f64, cross: f64) -> R<f64> {
