@@ -113,13 +113,7 @@ def test_a_contract_without_the_block_still_parses():
 # --- the vocabulary is compared, never defaulted ----------------------------
 
 def test_an_unknown_grammar_is_refused_rather_than_read_with_this_one():
-    """v3 is the case v2 used to be: a grammar nobody taught this reader.
-
-    v2 became readable at RobTand/prismaquant#926 -- it is the same
-    attestation object, published as a list of one per serving image -- so the
-    unknown case moves to the next name rather than disappearing.
-    """
-    for unknown in ("tessera.activation-quantizer.v3",
+    for unknown in ("tessera.activation-quantizer.v4",
                     "tessera.activation-quantizer.v0", "", None):
         payload = _payload()
         payload["activation_quantizers"]["schema"] = unknown
