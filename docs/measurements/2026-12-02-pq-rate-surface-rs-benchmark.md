@@ -29,7 +29,7 @@ Every run printed `result_sha256` of the full result. It was identical across `b
 
 Workloads (script below): the transfer gate on 12 stacks x 128 experts and on 28 stacks x 256 experts (3 projections, 3 target rungs,
 64 draws, 4 budgets); the production gate on 12 stacks x 128 experts with 6 units and a stub solver; `densify_rate_surface` of one surface
-at 63 rungs; `allocation_regret` on 400 units with 6 rungs each (3 anchors, so 3 interior rungs per unit are interpolated, 1 200 chords per call).
+at 63 rungs; `allocation_regret` on 400 units with 6 rungs each (3 anchors, so 3 interior rungs per unit are interpolated, 2 400 `predict` calls, 1 200 of them interpolated, and two greedy allocations per call).
 
 ## Wall and CPU time (median of 3, seconds)
 
@@ -77,6 +77,11 @@ Transfer gate 28x256, `before` (14.8 s profiled): `_predict_stack_rates` 3.24 s 
 Production gate 12x128, `before` (4.32 s profiled): `_predict_stack_rates` 0.84 s own / 2.35 s cumulative, `math.fsum` 0.57 s / 1.93 s,
 `weight` 0.33 s, `__post_init__` 0.18 s / 1.14 s. `after (rust)` (0.24 s profiled): `select.poll` 0.079 s, `json` encoding 0.034 s,
 `dataclasses.asdict` of the evidence digest 0.027 s, the stub solver 0.041 s.
+
+`allocation_regret` 400 units, `before` (2.16 s profiled): `_greedy_allocate` 1.57 s own / 2.15 s cumulative (2 calls), of which `sorted` 0.38 s
+(710 802 calls) and `list.index` 0.20 s (710 000 calls); the 2 400 `predict` calls cost 0.009 s in total. So this speedup comes from the greedy loop,
+not from the chords. `after (rust)` (0.068 s profiled): `select.poll` 0.037 s (waiting for the binary), `json` encoding 0.007 s,
+`fork_exec` 0.004 s, `_rs_floats` 0.005 s cumulative; the whole call is 3 spawns (one `predict`, two `greedy`).
 
 `densify_rate_surface` 63 rungs, `before` and `after (rust)` profile alike (3.29 s and 3.46 s profiled): extension and bytecode loading
 (`_imp.create_dynamic` 0.29 s, `marshal.loads` 0.14 s), `alphabet.tuple_grid` 0.22 s, `build_tessera_allocator_candidate` 0.54 s cumulative.

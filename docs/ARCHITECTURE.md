@@ -14,9 +14,17 @@ f64 division is the same only while both integers are at most 2**53, so the bina
 Exit codes: 0 result, 2 a refusal of input the engine does not take (anything the reference raises on or computes
 from a non-finite value), 1 internal error, 3 stdout write failure, 101 panic. Only 2 sends the caller to its Python
 reference, which owns every exception. Any other exit status, an unreadable reply, or a reply that does not fit its
-request (`null`, wrong lengths, out-of-range indices, wrong types) raises `RuntimeError`. A `StackRateSample`
-subclass, or stacks that disagree on projections, currency or target rungs, stay in Python.
-`PQ_RATE_SURFACE_RS` names the binary. Unset, nothing changes, including the order in which the reference raises.
+request raises `RuntimeError`: `null`, wrong lengths, out-of-range indices, wrong types, duplicate keys, `NaN`/`Infinity`,
+keys other than the op's own, invalid UTF-8, or an assignment over the requested byte budget. A `StackRateSample`
+subclass, stacks that disagree on projections, currency or target rungs, list-backed surface anchors (a schedule callback
+may edit them while rungs are priced) and, for the production gate, reference values that are not plain `int`/`float`
+(it multiplies them without `float()`) stay in Python.
+`PQ_RATE_SURFACE_RS` names the binary. Unset, nothing changes, including the order in which the reference raises. When
+the variable is present at all, every public entry validates it first, before it judges its input: an absolute path
+(empty or relative values fail), opened once with `O_NOFOLLOW|O_NONBLOCK`, a regular file with an executable bit, and
+the engine runs from that descriptor (`/proc/self/fd/N`), so the checked bytes are the executed bytes. The optional
+`PQ_RATE_SURFACE_RS_SHA256` pin must be 64 lowercase hex digits and match the file, or the call raises. The binary
+flushes stdout before it exits 0; a failed write exits 3.
 `random.Random` still draws the resamples in Python, so the seed contract is unchanged. The `fit_stack_transfer_law`
 and `predict_stack_rates` public functions stay in Python: a lone call is dominated by a process spawn, and the gate
 fits its own laws inside the binary. The Python reference is the differential oracle
