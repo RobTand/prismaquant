@@ -754,6 +754,7 @@ def build_streamed_causal_lm(
     sealed_head_tensors=None,
     planned_source_window_bytes: int | None = None,
     source_scope: str | None = None,
+    observe_source_read=None,
 ) -> StreamedCausalLM:
     """Build the repository's existing streaming context and wrap it.
 
@@ -788,6 +789,7 @@ def build_streamed_causal_lm(
         **({'planned_source_window_bytes': planned_source_window_bytes}
            if planned_source_window_bytes is not None else {}),
         **({'source_scope': source_scope} if source_scope is not None else {}),
+        **({'observe_source_read': observe_source_read} if observe_source_read is not None else {}),
     )
     runner = None
     try:
