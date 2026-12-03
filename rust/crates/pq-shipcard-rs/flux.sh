@@ -76,11 +76,16 @@ check)
     tests off "${files[@]}" || status=1
     PQ_SHIPCARD_RS=$engine tests on "${files[@]}" || status=1
     PQ_SHIPCARD_RS=$engine PQ_SHIPCARD_RS_MODE=compare tests compare "${files[@]}" || status=1
-    PQ_SHIPCARD_RS=$engine PQ_SHIPCARD_RS_CASES=${CASES:-2000} \
+    PQ_SHIPCARD_RS=$engine PQ_SHIPCARD_RS_CASES=${CASES:-10000} \
         tests differential -n 0 -s tests/test_shipcard_rs.py::test_randomized_differential_parity || status=1
     grep -h "pq-shipcard-rs parity" "$OUT/pytest-differential.log" | tee -a "$OUT/summary.txt" || status=1
     tests docs tests/test_architecture_doc.py tests/test_docs_staleness.py tests/test_docs_entrypoints.py \
         tests/test_io_site_freeze.py tests/test_tensor_digest_owner_recipes_2638.py || status=1
+    # The whole-repository readers of the CI-speed census (engine off, as at the gate).
+    readers=/home/rob/tmp/ci-speed/readers-times.tsv
+    cp "$readers" "$OUT/readers.tsv"
+    mapfile -t files < <(awk -F'\t' 'NR > 1 {print $5}' "$readers" | sort -u | while read -r t; do [ -e "$t" ] && echo "$t"; done)
+    tests readers "${files[@]}" || status=1
     venv=$(bash tools/flux/test_venv.sh)
     rc=0
     PATH=$venv/bin:$PATH GATE_BASE=$base GATE_HEAD=$rev tools/ci/static_checks.sh > "$OUT/static-checks.log" 2>&1 || rc=$?
@@ -98,7 +103,7 @@ check)
     ;;
 diff)
     build
-    PQ_SHIPCARD_RS=$engine PQ_SHIPCARD_RS_CASES=${CASES:-2000} \
+    PQ_SHIPCARD_RS=$engine PQ_SHIPCARD_RS_CASES=${CASES:-10000} \
         tests differential -n 0 -s tests/test_shipcard_rs.py::test_randomized_differential_parity
     grep -h "pq-shipcard-rs parity" "$OUT/pytest-differential.log" | tee -a "$OUT/summary.txt"
     ;;
