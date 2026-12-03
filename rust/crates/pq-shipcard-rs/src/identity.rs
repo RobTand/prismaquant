@@ -7,7 +7,6 @@
 use crate::fsx::{self, Entry, R, decline};
 use crate::json::{self, J, int, obj, py_eq};
 use std::collections::BTreeMap;
-use std::os::fd::OwnedFd;
 
 pub const MANIFEST_SCHEMA: &str = "prismaquant.weight_content_manifest/1";
 const SHIPCARD: &str = "shipcard.json";
