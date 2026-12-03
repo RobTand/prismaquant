@@ -61,8 +61,8 @@ MANIFEST_SOURCE_BLOBS = {
 # perturbed_x_cache, PQ #5602 Order 3: adds T=2 FP32 two-term activation replay
 # hooks in _activation_qdq / PerturbedActivationCache; the five retained
 # raw-hashlib scopes and read/write/seed contracts are unchanged.
-CURRENT_SOURCE_BLOBS = {'prismaquant/perturbed_x_cache.py': ('a4e63389455e2e97f47fe6fed7f71d3c98aca277',
-                                      '26cbc663ec1ccd14c272df2dc765ee34f6bd704a11df5479824ac700a04c8e79'),
+CURRENT_SOURCE_BLOBS = {'prismaquant/perturbed_x_cache.py': ('fc218f32ec4ec5248a8dcd414e00f0b1fdf580b0',
+                                      'b75aeebbd91916b4ccf62fa7ff0dece8ad23a854c80f885d6243565ea59f92ad'),
  'prismaquant/digests.py': ('5741954a507145c068e888879fa6a9972e0a1f0b',
                             'f3fb08e46eb1f003438ec35bcc920f970723a4bcbf0f89314146575448096e3e'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',

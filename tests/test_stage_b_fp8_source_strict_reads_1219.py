@@ -4,7 +4,7 @@
 strict reads. For a source checkpoint with FP8 weights the source plan's
 ``_build_fp8_scale_inv_map`` still opened ``config.json`` at its pool path for
 the dequant block size and the MXFP4 declarations
-(``_declared_weight_block_size``, ``autoscale.declared_fp4_expert_dtype``,
+(``_declared_weight_block_size``, ``source_read_plan.declared_fp4_expert_dtype``,
 ``_check_declared_mxfp4_scale_fmt``), and DeepSeek-V4's ``fp8_scale_pairs``
 opened the checkpoint index there. These tests use a real FP8 checkpoint
 (``float8_e4m3fn`` weights, ``weight_scale_inv`` block scales, a
@@ -217,13 +217,13 @@ def _dsv4_model(root: Path) -> tuple[Path, dict, dict]:
 @pytest.mark.own_process
 def test_deepseek_v4_pairs_its_scales_from_the_callers_index(tmp_path, monkeypatch):
     from prismaquant.model_profiles import detect_profile
-    from prismaquant import streaming_model as sm
+    from prismaquant import streaming_model as sm, streaming_skeleton
     from prismaquant.source_read_plan import base_prefix_of_layers
 
     model, raw, config = _dsv4_model(tmp_path)
     profile = detect_profile(str(model), config=config)
     assert profile.name == "deepseek_v4"
-    real_builder = sm.build_streaming_skeleton
+    real_builder = streaming_skeleton.build_streaming_skeleton
     skeletons = []
 
     def observe_real_meta_construction(*args, **kwargs):
@@ -242,7 +242,7 @@ def test_deepseek_v4_pairs_its_scales_from_the_callers_index(tmp_path, monkeypat
     # D5-mandated live-head coverage supersedes the old blanket refusal. The
     # actual loader constructs only a meta tree; its verified payload readers
     # are untouched, and this tripwire refuses a constructor that uses them.
-    monkeypatch.setattr(sm, "build_streaming_skeleton", observe_real_meta_construction)
+    monkeypatch.setattr(streaming_skeleton, "build_streaming_skeleton", observe_real_meta_construction)
     plan = ls.streaming_source_plan(str(model), layers_prefix="model.layers.",
                                     layers=[0], source_reads=_StageReads(
                                         model, tmp_path / "stage"))
