@@ -97,7 +97,12 @@ pub fn dp(units: &[Unit], n_bins: usize, traps: u32) -> Result<Option<Vec<i64>>,
             let overflow_possible = dg.is_finite() && bound + dg.abs() >= f64::MAX / 2.0;
             if traps != 0 && ((dg == f64::NEG_INFINITY && inf_seen) || overflow_possible) {
                 let span = dp.get(..n_bins - db).ok_or(Refusal::Args)?;
-                if span.iter().fold(0, |acc, &prior| acc | event(prior, dg, prior + dg)) & traps != 0 {
+                if span
+                    .iter()
+                    .fold(0, |acc, &prior| acc | event(prior, dg, prior + dg))
+                    & traps
+                    != 0
+                {
                     return Err(Refusal::Decline);
                 }
                 inf_seen = true; // an untrapped overflow may have stored +inf
