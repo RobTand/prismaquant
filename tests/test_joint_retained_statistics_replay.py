@@ -250,6 +250,27 @@ def _run_probe_major(modules, specs, cache, policy):
     return per_probe
 
 
+def test_retained_replay_refuses_nonfinite_terms_before_consuming_probe(tmp_path, monkeypatch):
+    from prismaquant.joint_aura import JointOperatorStatisticsLease
+
+    modules, specs, cache, _, policy, budget = _fixture(tmp_path)
+    original = JointOperatorStatisticsLease.project
+    projected, consumed = [], []
+
+    def enqueue(lease, deltas):
+        if not projected:
+            deltas = {key: torch.full_like(delta, float('nan')) for key, delta in deltas.items()}
+        original(lease, deltas)
+        projected.extend(deltas)
+
+    monkeypatch.setattr(JointOperatorStatisticsLease, 'project', enqueue)
+    with pytest.raises(RuntimeError, match='nonfinite signed projection'):
+        _run_retained(modules, specs, cache, policy, budget,
+                      consume_hook=lambda *args: consumed.append(args))
+    assert projected
+    assert not consumed
+
+
 def test_retained_replay_matches_probe_major_signed_components_and_loads_once(
         tmp_path, monkeypatch):
     modules, specs, cache, paths, policy, budget = _fixture(tmp_path)
