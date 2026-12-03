@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from prismaquant import production_weight_cache, stage_a_chain_seed
+from prismaquant import digests, production_weight_cache, stage_a_chain_seed
 
 
 def _observe_digest_updates(monkeypatch, owner):
@@ -53,7 +53,7 @@ def test_tensor_digest_feeds_are_bounded(monkeypatch, path):
         assert owner._TENSOR_DIGEST_CHUNK_BYTES == 8 << 20
         monkeypatch.setattr(owner, "_TENSOR_DIGEST_CHUNK_BYTES", 7)
         expected_updates = [(memoryview, 7)] * 3 + [(memoryview, 3)]
-    updates = _observe_digest_updates(monkeypatch, owner)
+    updates = _observe_digest_updates(monkeypatch, digests if path == "stage-a" else owner)
 
     for data, shape, size, digest, feeds in (
         (tensor, [3, 2], 24, transposed_digest, expected_updates),
