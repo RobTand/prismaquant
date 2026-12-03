@@ -188,7 +188,8 @@ def test_an_interrupt_at_any_line_leaks_no_descriptor_and_closes_none_twice(tmp_
             shipcard_rs._SC_SEALED.popitem()[1].close()
         while built:
             built.pop().close()
-        assert sorted(closed) == sorted(opened), (target, where, opened, closed)
+        leaked, twice = Counter(opened) - Counter(closed), Counter(closed) - Counter(opened)
+        assert not leaked and not twice, (target, where, dict(leaked), dict(twice))
         for fd in opened:
             with pytest.raises(OSError) as exc:
                 os.fstat(fd)
