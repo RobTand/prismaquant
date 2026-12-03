@@ -1,6 +1,7 @@
 """Read catalog metadata and check it against the supplied wire and Hessian contracts.
 
-A v1 catalog has one measured cost source. In v2, each cell names its source by index.
+A v1 catalog has one measured cost source. V2 indexes each cell's source so a
+carried v1 cell keeps its original bytes and measured cost (PQ #1432).
 Callers supply the readers for the installed wire contract and authenticated Hessian files.
 """
 import json
@@ -67,7 +68,7 @@ def catalog_view(catalog):
 
 
 def extended_roster(formats, added):
-    """Insert each added format in sorted order before the terminal BF16."""
+    """Insert sorted additions before BF16 so the loaded roster matches Stage B's prepared order (PQ #990)."""
     formats = tuple(formats)
     added = (added,) if isinstance(added, str) else tuple(added)
     _require(bool(formats) and formats[-1] == "BF16", "base candidate roster must retain terminal BF16")

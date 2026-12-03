@@ -63,7 +63,6 @@ def test_catalog_exports_and_reader_contracts():
     assert extension._json is schema.read_catalog_json
     assert extension._same is schema.require_catalog_match
     assert extension.added_format_recipe.func is schema.added_format_recipe
-    assert extension._hessian_reference_commitments.func is schema._hessian_reference_commitments
     assert extension._overlay_hessian_commitments.func is schema._overlay_hessian_commitments
     catalog = dict(schema=schema.CATALOG_SCHEMA_V1, format="X", cells=[{"format": "X"}], cost={"path": "cost"})
     assert extension.catalog_view(catalog) == dict(formats=("X",), cell_sources=[0], carried_from=[],

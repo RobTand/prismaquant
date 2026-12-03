@@ -32,7 +32,6 @@ from .joint_catalog_schema import (
     read_catalog_json as _json, require_catalog_match as _same,
 )
 from .stage_inputs import bound_stat_fence as _bound_stat_fence, read_bound as _read_bound
-from .schemas import Contract
 
 SCHEMA = "prismaquant.joint_catalog_extension.v2"
 #: v1 bound one whole completed receipt; v2 (PQ #993) binds the Stage A run
@@ -959,7 +958,6 @@ def _open_hessian_reference(path):
     return open_hessian_reference(path)
 
 
-_hessian_reference_commitments = _partial(_catalog._hessian_reference_commitments, _open_hessian_reference)
 _overlay_hessian_commitments = _partial(_catalog._overlay_hessian_commitments, _open_hessian_reference)
 
 
