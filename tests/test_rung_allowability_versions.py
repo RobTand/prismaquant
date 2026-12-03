@@ -27,7 +27,7 @@ def formats():
 
 @pytest.fixture
 def publication(tmp_path, monkeypatch):
-    producer = ExternalProducer()
+    producer = ExternalProducer(reuse_worker=True)
     monkeypatch.setattr(reader, "_producer_api", lambda: producer)
     return tmp_path
 
