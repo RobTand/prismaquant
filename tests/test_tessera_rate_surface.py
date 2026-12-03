@@ -7,11 +7,15 @@ Issue #5504: ``SecondMomentRateSurface`` preserves the activation floor and
 signed weight-activation cross-moment across W4A4, W4A8, and W4A16 regimes.
 """
 
+import dataclasses
+import itertools
+import json
 import math
 import os
 import random
 import subprocess
 import sys
+import types
 
 import pytest
 
@@ -396,19 +400,66 @@ def _both(monkeypatch, call):
     return want, _outcome(call)
 
 
+@pytest.fixture
+def served(monkeypatch):
+    """(op, exit status) of every spawn of the Rust core, so a test can prove which call Rust served."""
+    calls, run = [], subprocess.run
+
+    def spy(*args, **kwargs):
+        done = run(*args, **kwargs)
+        calls.append((json.loads(kwargs["input"])["op"], done.returncode))
+        return done
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    return calls
+
+
 def test_python_reference_never_spawns_the_rust_core(monkeypatch):
     monkeypatch.delenv("PQ_RATE_SURFACE_RS", raising=False)
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("spawned"))
     records, kwargs = _gate_case(1)
     assert _outcome(lambda: rates.stack_transfer_regret_gate(records, **kwargs))[0] in {"ok", "TesseraFormatError"}
+    assert rates._greedy_allocate({"a": {1: 2.0, 2: 1.0}}, {"a": {1: 1, 2: 2}}, 2) == {"a": 2}
 
 
-@pytest.fixture
-def served(monkeypatch):
-    """Exit status of every spawn of the Rust core, so a test can prove Rust did the work."""
-    codes, run = [], subprocess.run
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: codes.append((done := run(*a, **k)).returncode) or done)
-    return codes
+_GREEDY = ({"a": {1: 2.0, 2: 1.0}, "b": {1: 2.0, 2: 1.0}}, {"a": {1: 1, 2: 2}, "b": {1: 1, 2: 2}}, 4)
+
+
+@pytest.mark.parametrize(("code", "reply"), [
+    (0, "null"), (0, "[]"), (0, "not json"), (0, "{}"), (0, '{"chosen": null}'), (0, '{"chosen": [2]}'),
+    (0, '{"chosen": [1]}'), (0, '{"chosen": [1, 2]}'), (0, '{"chosen": [1, true]}'), (0, '{"chosen": [1, "1"]}'),
+    (1, ""), (3, ""), (101, ""), (-9, "")])
+def test_bridge_fails_closed_on_a_bad_reply_with_the_engine_off_by_default(monkeypatch, code, reply):
+    monkeypatch.setenv("PQ_RATE_SURFACE_RS", "/fake/engine")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, code, reply, "boom"))
+    with pytest.raises(RuntimeError, match="pq-rate-surface-rs"):
+        rates._greedy_allocate(*_GREEDY)
+
+
+@pytest.mark.parametrize("reply", ["null", '{"predicted": []}', '{"predicted": [[1.0]]}', '{"predicted": [[null, 1.0]]}',
+                                   '{"predicted": [[1, 2.0]]}', '{"predicted": [[1.0, 2.0], [3.0]]}'])
+def test_bridge_checks_every_predicted_row(monkeypatch, reply):
+    monkeypatch.setenv("PQ_RATE_SURFACE_RS", "/fake/engine")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, reply, ""))
+    with pytest.raises(RuntimeError, match="pq-rate-surface-rs"):
+        rates._rs_predict([(_surface(), [300, 600])])
+
+
+def test_only_a_refusal_runs_the_reference_and_a_good_reply_is_used(monkeypatch):
+    monkeypatch.setenv("PQ_RATE_SURFACE_RS", "/fake/engine")
+    reply = lambda code, out: lambda *a, **k: subprocess.CompletedProcess(a, code, out, "")
+    monkeypatch.setattr(subprocess, "run", reply(2, ""))
+    assert rates._greedy_allocate(*_GREEDY) == {"a": 2, "b": 2}
+    monkeypatch.setattr(subprocess, "run", reply(0, '{"chosen": [0, 1]}'))
+    assert rates._greedy_allocate(*_GREEDY) == {"a": 1, "b": 2}
+
+
+@pytest.mark.parametrize("engine", ["", pytest.param(RS, marks=needs_rs)])
+def test_an_infeasible_primary_budget_is_refused_before_a_huge_sensitivity_factor_overflows(monkeypatch, engine):
+    monkeypatch.setenv("PQ_RATE_SURFACE_RS", engine)
+    records, kwargs = _gate_case(1)
+    with pytest.raises(TesseraFormatError, match="cheapest assignment"):
+        rates.stack_transfer_regret_gate(records, **{**kwargs, "byte_budget": 1, "budget_sensitivity": (1e308,)})
 
 
 @needs_rs
@@ -420,33 +471,128 @@ def test_transfer_gate_runs_in_rust_and_matches_python_bit_for_bit(monkeypatch, 
         assert got == want, seed
         outcomes.append(want[0])
     assert outcomes.count("ok") > 60 and len(set(outcomes)) > 1  # parity holds on passes and on refusals
-    assert served.count(0) > 60 and set(served) == {0, 2}  # Rust served the passes and refused the rest
+    assert served.count(("transfer_regret", 0)) > 60 and ("transfer_regret", 2) in served
 
 
 @needs_rs
-def test_greedy_and_chord_match_python_bit_for_bit(monkeypatch, served):
+def test_a_subclass_that_overrides_the_reference_total_is_left_to_python(monkeypatch, served):
+    class Doubled(rates.StackRateSample):
+        def reference_total(self):
+            return 2.0 * super().reference_total()
+
+    records, kwargs = _gate_case(8)
+    records = {n: Doubled(**{f.name: getattr(r, f.name) for f in dataclasses.fields(r)}) for n, r in records.items()}
+    want, got = _both(monkeypatch, lambda: rates.stack_transfer_regret_gate(records, **kwargs))
+    assert got == want and want[0] == "ok"
+    assert not served
+
+
+def _surfaces_case(seed):
+    rng = random.Random(seed)
+    grid = sorted(rng.sample(range(256, 2048, 16), 5))
+    names = [f"u{i}" for i in range(rng.randint(1, 5))]
+    truth = {n: {q: 2.0 ** -(i * 0.7 + rng.uniform(0.0, 0.3)) for i, q in enumerate(grid)} for n in names}
+    sizes = {n: {q: q * rng.randint(1, 3) + rng.randint(0, 9) for q in grid} for n in names}
+    surfaces = {n: rates.TesseraRateSurface(n, "TESSERA_E2M1_K1", "tight", "c", tuple(grid[::2]),
+                tuple(truth[n][q] for q in grid[::2]), (0.1,) * 3) for n in names}  # grid[1], grid[3] are interior
+    budget = rng.randint(sum(min(s.values()) for s in sizes.values()) - 2, sum(max(s.values()) for s in sizes.values()))
+    return surfaces, truth, sizes, budget
+
+
+@needs_rs
+def test_interior_chords_and_greedy_match_python_bit_for_bit(monkeypatch, served):
     for seed in range(200):
-        rng = random.Random(seed)
-        names = [f"u{i}" for i in range(rng.randint(1, 5))]
-        grid = sorted(rng.sample(range(256, 2048, 16), 5))
-        sizes = {n: {q: q * rng.randint(1, 3) + rng.randint(0, 9) for q in grid} for n in names}
-        truth = {n: {q: 2.0 ** -(i * 0.7 + rng.uniform(0.0, 0.3)) for i, q in enumerate(grid)} for n in names}
-        surfaces = {n: rates.TesseraRateSurface(n, "TESSERA_E2M1_K1", "tight", "c", tuple(grid[:3]),
-                    tuple(truth[n][q] for q in grid[:3]), (0.1,) * 3) for n in names}
-        truth = {n: {q: v for q, v in truth[n].items() if q <= grid[2]} for n in names}
-        sizes = {n: {q: sizes[n][q] for q in truth[n]} for n in names}
-        budget = rng.randint(sum(min(s.values()) for s in sizes.values()) - 2, sum(max(s.values()) for s in sizes.values()))
+        surfaces, truth, sizes, budget = _surfaces_case(seed)
+        before = len(served)
         want, got = _both(monkeypatch, lambda: rates.allocation_regret(surfaces, truth, unit_bytes=sizes, byte_budget=budget))
         assert got == want, seed
+        assert ("predict", 0) in served[before:], seed  # this very call priced its interior rungs in Rust
         want, got = _both(monkeypatch, lambda: rates._greedy_allocate(truth, sizes, budget))
         assert got == want, seed
-    assert served.count(0) > 300
+    assert served.count(("greedy", 0)) > 300
+
+
+def _moment(**kw):
+    return rates.SecondMomentRateSurface(**{**dict(
+        unit_name="m", family="TESSERA_E4M3_K1", layout="tight", currency="c",
+        activation_contract=rates.tessera_serving_route("TESSERA_E4M3_K1", rung=768).contract, probe_count=3,
+        activation_energy=2.0, anchor_q256=(768, 1024, 1280), anchor_weight_energy=(4.0, 2.0, 0.5),
+        anchor_cross_moment=(1.0, -0.5, 0.25), anchor_stderr=(0.1, 0.1, 0.1)), **kw})
+
+
+@pytest.mark.parametrize(("surface", "rungs", "ran"), [
+    (_surface(lo=256, mid=512, hi=768), (256, 300, 512, 600, 768), "chord"),
+    (rates.TesseraRateSurface("w", "TESSERA_E2M1_K1", "tight", "c", (0, 2 ** 54 + 2), (4.0, 1.0), (0.1, 0.1)), (2 ** 53 + 1,), "refused"),
+    (rates.TesseraRateSurface("m", "TESSERA_E2M1_K1", "tight", "c", (0, 2 ** 53), (4.0, 1.0), (0.1, 0.1)), (2 ** 52 + 1,), "chord"),
+    (rates.TesseraRateSurface("e", "TESSERA_E2M1_K1", "tight", "c", (-2 ** 63, -2 ** 63 + 4), (4.0, 1.0), (0.1, 0.1)), (-2 ** 63 + 2,), "chord"),
+    (_moment(), (768, 800, 1024, 1100, 1280), "moment"),
+    (_moment(activation_energy=0.0, anchor_cross_moment=(0.0, 0.0, 0.0)), (900, 1280), "moment")])
+@needs_rs
+def test_dense_rung_prices_match_python_exactly_and_wide_spans_are_refused(monkeypatch, served, surface, rungs, ran):
+    want, got = _both(monkeypatch, lambda: rates._rs_predict([(surface, rungs)]) or [{r: surface.predict(r) for r in rungs}])
+    assert got == want and want[0] == "ok"
+    assert served == [("predict", 2 if ran == "refused" else 0)]
 
 
 @needs_rs
-def test_unfit_input_is_refused_to_the_python_reference(monkeypatch):
-    records, kwargs = _gate_case(3)
-    kwargs["unit_bytes"] = {n: {r: float(b) for r, b in row.items()} for n, row in kwargs["unit_bytes"].items()}
-    want, got = _both(monkeypatch, lambda: rates.stack_transfer_regret_gate(records, **kwargs))
-    assert got == want
-    assert subprocess.run([RS], input="{", capture_output=True, text=True).returncode == 2
+@pytest.mark.parametrize(("surface", "shape", "rungs", "alphabets"), [
+    (_surface(), (96, 256), [384, 640, 768], {1: [0] * 4, 2: [0] * 8, 3: [0] * 16}), (_moment(), (64, 256), [896, 1152, 1280], None)])
+def test_densify_prices_its_dense_rungs_in_one_rust_call(monkeypatch, served, surface, shape, rungs, alphabets):
+    price = lambda: [(c.body_rate_q256, c.predicted_dloss_mean, c.predicted_dloss_stderr, c.variant_label)
+                     for c in rates.densify_rate_surface(surface, shape, q256_values=rungs, alphabets=alphabets)]
+    want, got = _both(monkeypatch, price)
+    assert got == want and want[0] == "ok" and len(want[1]) == 3
+    assert served == [("predict", 0)]
+
+
+def _population(rng, stacks=3):
+    targets, projections = (640, 768), ("down", "up")
+    records = {f"s{i}": _stack(rng, f"s{i}", 6, targets, projections, 3.0, "positive") for i in range(stacks)}
+    return records, {f"u{i}": tuple((n, e, p) for e in s.experts for p in s.projections)
+                     for i, (n, s) in enumerate(records.items())}
+
+
+class _Problem:
+    """The scalar solver's surface that the production gate reads; the exact optimum by enumeration."""
+    currency, solver_contract, legal_formats = "c", "stub", {f"u{i}": ("A", "B") for i in range(3)}
+    sizes = {"A": 100, "B": 60}
+
+    def budget_scope(self):
+        return {"stub": 1}
+
+    def evidence_inputs(self):
+        return {"stub": 1}
+
+    def prepare(self, table):
+        loss = lambda assignment: math.fsum(table[u][f] for u, f in assignment.items())
+        fits = lambda assignment, cap: sum(self.sizes[f] for f in assignment.values()) <= cap
+
+        def solve(cap):
+            options = [dict(zip(table, c)) for c in itertools.product("AB", repeat=len(table)) if fits(dict(zip(table, c)), cap)]
+            best = min(options, key=loss, default=None)
+            return best and types.SimpleNamespace(assignment=best, exact_bytes=sum(self.sizes[f] for f in best.values()))
+        return solve, loss
+
+
+@needs_rs
+def test_production_gate_scores_in_rust_and_matches_python_bit_for_bit(monkeypatch, served):
+    for seed in range(12):
+        records, population = _population(random.Random(seed))
+        call = lambda: rates.production_stack_transfer_regret_gate(
+            records, problem=_Problem(), population=population, format_rates={"A": 960, "B": 640}, byte_budget=240 + 10 * seed,
+            draws=50, seed=seed)
+        want, got = _both(monkeypatch, call)
+        assert got == want and want[0] == "ok", seed
+    assert served.count(("transfer_scores", 0)) >= 10
+
+
+@needs_rs
+def test_the_engine_never_panics_on_extremes_and_exit_codes_are_distinct():
+    run = lambda text: subprocess.run([RS], input=text, capture_output=True, text=True)
+    query = lambda q, rung: json.dumps(dict(op="predict", queries=[dict(surface=dict(kind="chord", q=q, d=[2.0, 1.0]), rungs=[rung])]))
+    low = -2 ** 63
+    done = run(query([low, low + 4], low + 2))
+    assert done.returncode == 0 and json.loads(done.stdout) == {"predicted": [[2.0 ** 0.5]]}
+    done = run(query([low, 2 ** 63 - 1], 0))
+    assert done.returncode == 2 and "panic" not in done.stderr
+    assert run("{").returncode == 1 and run('{"op": "greedy", "units": [], "budget": 1.5}').returncode == 2

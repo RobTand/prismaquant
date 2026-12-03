@@ -153,48 +153,138 @@ pub fn greedy(units: &[Unit], budget: i64) -> R<Vec<usize>> {
 }
 
 // ---------------------------------------------------------------------------------------
-// Log2 chord between measured anchors (`TesseraRateSurface.predict`)
+// Surfaces between measured anchors (`TesseraRateSurface.predict`, `SecondMomentRateSurface.predict`)
 // ---------------------------------------------------------------------------------------
+
+/// What `predict` reads from one surface.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Surface {
+    Chord { q: Vec<i64>, d: Vec<f64> },
+    Moment { q: Vec<i64>, energy: Vec<f64>, cross: Vec<f64>, activation: f64, probes: i64 },
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Surface {
-    q: Vec<i64>,
-    d: Vec<f64>,
+pub struct Query {
+    surface: Surface,
     rungs: Vec<i64>,
 }
 
-/// Exact integer operands: Python's int/int true division then equals f64 division.
-const EXACT: i64 = 1 << 53;
+/// Integers up to 2**53 convert to f64 exactly, so f64 division equals Python's int / int.
+const EXACT: i128 = 1 << 53;
 
-fn chord(surface: &Surface, rung: i64) -> R<f64> {
-    let (q, d) = (&surface.q, &surface.d);
-    if q.len() < 2 || d.len() != q.len() {
-        return refuse("a surface needs matching anchors, at least two");
+/// `_anchor_bracket`: endpoint indices and the fraction across their interval.
+fn bracket(q: &[i64], rung: i64) -> R<(usize, usize, f64)> {
+    let (first, last) = (*at(q, 0)?, *at(q, q.len().saturating_sub(1))?);
+    if q.len() < 2 || q.windows(2).any(|w| w.first() >= w.get(1)) {
+        return refuse("anchor rungs must be at least two and strictly increasing");
     }
-    if q.windows(2).any(|w| w.first() >= w.get(1)) || q.iter().any(|r| r.abs() >= EXACT) {
-        return refuse("anchor rungs must be increasing and below 2**53");
-    }
-    if !d.iter().all(|&x| finite_positive(x)) {
-        return refuse("anchor losses must be finite and positive");
-    }
-    if rung.abs() >= EXACT || rung < *at(q, 0)? || rung > *at(q, q.len() - 1)? {
+    if rung < first || rung > last {
         return refuse("rung outside the measured envelope");
     }
     let upper = q.partition_point(|&r| r < rung);
     if *at(q, upper)? == rung {
-        return Ok(*at(d, upper)?);
+        return Ok((upper, upper, 0.0));
     }
     let lower = upper.checked_sub(1).ok_or("no lower anchor")?;
-    let (q_low, q_high) = (*at(q, lower)?, *at(q, upper)?);
-    let weight = (rung - q_low) as f64 / (q_high - q_low) as f64;
-    let log_low = at(d, lower)?.log2();
-    let change = weight * (at(d, upper)?.log2() - log_low);
-    let value = pow(2.0, log_low + change);
-    if !value.is_finite() {
-        return refuse("chord overflow");
+    let span = i128::from(*at(q, upper)?) - i128::from(*at(q, lower)?);
+    if span > EXACT {
+        // The quotient of two integers above 2**53 is rounded once in Python and twice here.
+        return refuse("anchor span above 2**53");
     }
-    Ok(value)
+    let across = i128::from(rung) - i128::from(*at(q, lower)?);
+    Ok((lower, upper, across as f64 / span as f64))
+}
+
+fn log2_chord(low: f64, high: f64, weight: f64) -> R<f64> {
+    if !finite_positive(low) || !finite_positive(high) {
+        return refuse("a log2 chord needs finite positive endpoints");
+    }
+    let log_low = low.log2();
+    let value = pow(2.0, log_low + weight * (high.log2() - log_low));
+    if value.is_finite() { Ok(value) } else { refuse("chord overflow") }
+}
+
+fn chord(q: &[i64], d: &[f64], rung: i64) -> R<f64> {
+    if d.len() != q.len() || !d.iter().all(|&x| finite_positive(x)) {
+        return refuse("anchor losses must be finite, positive and one per rung");
+    }
+    let (lower, upper, weight) = bracket(q, rung)?;
+    if lower == upper {
+        return Ok(*at(d, lower)?);
+    }
+    log2_chord(*at(d, lower)?, *at(d, upper)?, weight)
+}
+
+/// `SecondMomentRateSurface`: anchors keep their moments; energy and cosine interpolate between them.
+struct Moment<'a> {
+    q: &'a [i64],
+    energy: &'a [f64],
+    cross: &'a [f64],
+    activation: f64,
+    probes: f64,
+}
+
+impl Moment<'_> {
+    fn bound(&self, energy: f64) -> f64 {
+        black_box(self.activation).sqrt() * black_box(energy).sqrt()
+    }
+
+    fn cosine(&self, index: usize) -> R<f64> {
+        if self.activation == 0.0 {
+            return Ok(0.0);
+        }
+        let bound = self.bound(*at(self.energy, index)?);
+        if bound == 0.0 {
+            return refuse("zero Cauchy-Schwarz bound");
+        }
+        let ratio = *at(self.cross, index)? / bound;
+        if ratio.is_nan() {
+            return refuse("cosine is not a number");
+        }
+        Ok(if ratio > 1.0 { 1.0 } else if ratio < -1.0 { -1.0 } else { ratio })
+    }
+
+    fn loss(&self, energy: f64, cross: f64) -> R<f64> {
+        let loss = fsum(&[self.activation, cross, cross, energy])? / (2.0 * self.probes);
+        if !loss.is_finite() {
+            return refuse("second-moment loss exceeds the finite range");
+        }
+        Ok(if loss > 0.0 { loss } else { 0.0 })
+    }
+
+    fn predict(&self, rung: i64) -> R<f64> {
+        let (n, q) = (self.q.len(), self.q);
+        if self.energy.len() != n || self.cross.len() != n || !self.energy.iter().all(|&e| finite_positive(e))
+            || !self.cross.iter().all(|c| c.is_finite()) || !self.activation.is_finite() || self.activation < 0.0
+        {
+            return refuse("malformed second-moment anchors");
+        }
+        let (lo, hi, weight) = bracket(q, rung)?;
+        let (mut energy, mut cosine) = (*at(self.energy, lo)?, self.cosine(lo)?);
+        let cross = if lo == hi {
+            *at(self.cross, lo)?
+        } else {
+            energy = log2_chord(energy, *at(self.energy, hi)?, weight)?;
+            cosine = (1.0 - weight) * cosine + weight * self.cosine(hi)?;
+            cosine * self.bound(energy)
+        };
+        self.loss(energy, cross)
+    }
+}
+
+fn predict(query: &Query) -> R<Vec<f64>> {
+    match &query.surface {
+        Surface::Chord { q, d } => query.rungs.iter().map(|&r| chord(q, d, r)).collect(),
+        Surface::Moment { q, energy, cross, activation, probes } => {
+            if *probes < 1 || i128::from(*probes) > EXACT / 2 {
+                return refuse("probe_count must be positive and below 2**52");
+            }
+            let moment = Moment { q, energy, cross, activation: *activation, probes: *probes as f64 };
+            query.rungs.iter().map(|&r| moment.predict(r)).collect()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -212,7 +302,8 @@ pub struct Stack {
     sampled: Vec<usize>,
     /// target x sampled x projection.
     rows: Vec<Vec<Vec<f64>>>,
-    /// Byte cost for each rung of the menu.
+    /// Byte cost for each rung of the menu (the regret gate only).
+    #[serde(default)]
     bytes: Vec<i64>,
 }
 
@@ -225,6 +316,8 @@ struct Prepared {
     /// `[target][projection][k]`: log2 of the sampled mse.
     log_y: Vec<Vec<Vec<f64>>>,
     weights: Vec<f64>,
+    /// `[expert][projection]`: output_mse at the reference rung, as given.
+    raw: Vec<Vec<f64>>,
     reference_total: f64,
 }
 
@@ -272,7 +365,14 @@ fn prepare(stack: &Stack, targets: usize) -> R<Prepared> {
     for (row, weight) in stack.reference.iter().zip(&stack.weights) {
         terms.push(weight * fsum(row)?);
     }
-    Ok(Prepared { log_reference, log_x, log_y, weights: stack.weights.clone(), reference_total: fsum(&terms)? })
+    Ok(Prepared {
+        log_reference,
+        log_x,
+        log_y,
+        weights: stack.weights.clone(),
+        raw: stack.reference.clone(),
+        reference_total: fsum(&terms)?,
+    })
 }
 
 /// A fitted law, `[target][projection]`: pooled OLS slope of log2 mse(target) on
@@ -326,15 +426,23 @@ fn fit_law(pooled: &[&Prepared], targets: usize) -> R<Law> {
     Ok(law)
 }
 
+/// What `_predict_stack_rates` yields per target rung.
+struct Predicted {
+    totals: Vec<f64>,
+    /// `[target][projection][expert]`: weight x predicted mse, the term every total and cell score sums.
+    weighted: Vec<Vec<Vec<f64>>>,
+}
+
 /// The stack total at every target rung, from intercepts fitted on `drawn` sampled positions.
 /// Also evaluates, and refuses on, every term of the reference's model-error block that can raise.
-fn predict_totals(stack: &Prepared, law: &Law, drawn: &[usize]) -> R<Vec<f64>> {
+fn predict_stack(stack: &Prepared, law: &Law, drawn: &[usize]) -> R<Predicted> {
     let n = drawn.len() as f64;
-    let mut totals = Vec::with_capacity(law.slope.len());
+    let mut out = Predicted { totals: Vec::with_capacity(law.slope.len()), weighted: Vec::new() };
     for (t, slope) in law.slope.iter().enumerate() {
         let projections = slope.len();
         let sums_safely = f64::MAX / projections as f64;
         let mut shares = Vec::with_capacity(projections);
+        let mut cells = Vec::with_capacity(projections);
         let mut per_expert_peak = 0.0_f64;
         for (p, &b) in slope.iter().enumerate() {
             let (log_x, log_y) = (at(&stack.log_x, p)?, at(at(&stack.log_y, t)?, p)?);
@@ -350,6 +458,7 @@ fn predict_totals(stack: &Prepared, law: &Law, drawn: &[usize]) -> R<Vec<f64>> {
                 weighted.push(weight * prediction);
             }
             shares.push(fsum(&weighted)?);
+            cells.push(weighted);
         }
         if !per_expert_peak.is_finite() || per_expert_peak > sums_safely {
             return refuse("a per-expert prediction sum could leave the finite range");
@@ -358,10 +467,9 @@ fn predict_totals(stack: &Prepared, law: &Law, drawn: &[usize]) -> R<Vec<f64>> {
         if !finite_positive(total) {
             return refuse("predicted total is not a positive finite cost");
         }
-        let sd_root_n = |p: usize| -> R<f64> { Ok(*at(at(&law.residual, t)?, p)? / n.sqrt()) };
         let mut squares = Vec::with_capacity(projections);
         for (p, share) in shares.iter().enumerate() {
-            squares.push(pow((share / total) * sd_root_n(p)?, 2.0));
+            squares.push(pow((share / total) * (*at(at(&law.residual, t)?, p)? / n.sqrt()), 2.0));
         }
         let common = fsum(&squares)?.sqrt();
         let worst = at(&law.residual, t)?.iter().copied().fold(f64::MIN, f64::max);
@@ -369,9 +477,10 @@ fn predict_totals(stack: &Prepared, law: &Law, drawn: &[usize]) -> R<Vec<f64>> {
         if !common.is_finite() || !smearing.is_finite() {
             return refuse("model error is not finite");
         }
-        totals.push(total);
+        out.totals.push(total);
+        out.weighted.push(cells);
     }
-    Ok(totals)
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -426,18 +535,12 @@ fn transfer_regret(transfer: &Transfer) -> R<serde_json::Value> {
         .iter()
         .map(|s| prepare(s, transfer.targets.len()))
         .collect::<R<Vec<_>>>()?;
-    // Hold-out law per stack, fitted over every other stack.
-    let mut laws = Vec::with_capacity(count);
-    for held in 0..count {
-        let pooled: Vec<&Prepared> =
-            prepared.iter().enumerate().filter(|(i, _)| *i != held).map(|(_, p)| p).collect();
-        laws.push(fit_law(&pooled, transfer.targets.len())?);
-    }
+    let laws = fit_held_out_laws(&prepared, transfer.targets.len())?;
     // Score row of a stack: the reference total, then the predicted target totals.
     let score_row = |index: usize, drawn: &[usize]| -> R<Vec<f64>> {
         let stack = at(&prepared, index)?;
         let mut row = vec![stack.reference_total];
-        row.extend(predict_totals(stack, at(&laws, index)?, drawn)?);
+        row.extend(predict_stack(stack, at(&laws, index)?, drawn)?.totals);
         Ok(row)
     };
     let mut base = Vec::with_capacity(count);
@@ -451,9 +554,7 @@ fn transfer_regret(transfer: &Transfer) -> R<serde_json::Value> {
         }
         let mut scores = Vec::with_capacity(count);
         for (index, (drawn, stack)) in draw.iter().zip(&transfer.stacks).enumerate() {
-            if drawn.len() != stack.sampled.len() || drawn.iter().any(|&k| k >= stack.sampled.len()) {
-                return refuse("malformed resample");
-            }
+            check_resample(stack, drawn)?;
             scores.push(score_row(index, drawn)?);
         }
         truths.push(menu_units(transfer, &scores)?);
@@ -493,30 +594,141 @@ fn transfer_regret(transfer: &Transfer) -> R<serde_json::Value> {
 }
 
 // ---------------------------------------------------------------------------------------
+// Production gate: per-unit score tables from the same predictions (`production_stack_transfer_regret_gate`)
+// ---------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScoreUnit {
+    /// One per format: the index of its target rung, null for the reference rung.
+    rungs: Vec<Option<usize>>,
+    /// `(stack, expert position, projection)` of every cell the unit sums.
+    cells: Vec<(usize, usize, usize)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scores {
+    target_count: usize,
+    stacks: Vec<Stack>,
+    draws: Vec<Vec<Vec<usize>>>,
+    units: Vec<ScoreUnit>,
+}
+
+/// `[unit][format]` for one evidence set: `fsum(weight x cell)` over the unit's cells.
+fn score_table(request: &Scores, prepared: &[Prepared], predicted: &[Predicted]) -> R<Vec<Vec<f64>>> {
+    let mut table = Vec::with_capacity(request.units.len());
+    for unit in &request.units {
+        let mut row = Vec::with_capacity(unit.rungs.len());
+        for target in &unit.rungs {
+            let mut terms = Vec::with_capacity(unit.cells.len());
+            for &(s, e, p) in &unit.cells {
+                let stack = at(prepared, s)?;
+                terms.push(match target {
+                    None => *at(&stack.weights, e)? * *at(at(&stack.raw, e)?, p)?,
+                    Some(t) => *at(at(at(&at(predicted, s)?.weighted, *t)?, p)?, e)?,
+                });
+            }
+            row.push(fsum(&terms)?);
+        }
+        table.push(row);
+    }
+    Ok(table)
+}
+
+fn transfer_scores(request: &Scores) -> R<serde_json::Value> {
+    let count = request.stacks.len();
+    if count < 2 || request.target_count == 0 {
+        return refuse("the gate needs two stacks and a target");
+    }
+    let prepared = request.stacks.iter().map(|s| prepare(s, request.target_count)).collect::<R<Vec<_>>>()?;
+    let laws = fit_held_out_laws(&prepared, request.target_count)?;
+    let predict_all = |draw: Option<&Vec<Vec<usize>>>| -> R<Vec<Predicted>> {
+        let mut all = Vec::with_capacity(count);
+        for (index, stack) in request.stacks.iter().enumerate() {
+            let everyone: Vec<usize> = (0..stack.sampled.len()).collect();
+            let drawn = match draw {
+                None => &everyone,
+                Some(rows) => at(rows, index)?,
+            };
+            check_resample(stack, drawn)?;
+            all.push(predict_stack(at(&prepared, index)?, at(&laws, index)?, drawn)?);
+        }
+        Ok(all)
+    };
+    let base = score_table(request, &prepared, &predict_all(None)?)?;
+    let mut draws = Vec::with_capacity(request.draws.len());
+    for draw in &request.draws {
+        if draw.len() != count {
+            return refuse("one resample per stack per draw");
+        }
+        draws.push(score_table(request, &prepared, &predict_all(Some(draw))?)?);
+    }
+    Ok(json!({ "base": base, "draws": draws }))
+}
+
+fn check_resample(stack: &Stack, drawn: &[usize]) -> R<()> {
+    if drawn.len() != stack.sampled.len() || drawn.iter().any(|&k| k >= stack.sampled.len()) {
+        return refuse("malformed resample");
+    }
+    Ok(())
+}
+
+/// Hold-out law per stack, fitted over every other stack.
+fn fit_held_out_laws(prepared: &[Prepared], targets: usize) -> R<Vec<Law>> {
+    (0..prepared.len())
+        .map(|held| {
+            let pooled: Vec<&Prepared> =
+                prepared.iter().enumerate().filter(|(i, _)| *i != held).map(|(_, p)| p).collect();
+            fit_law(&pooled, targets)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Greedy { units: Vec<Unit>, budget: i64 },
-    Chord { surfaces: Vec<Surface> },
+    Predict { queries: Vec<Query> },
     TransferRegret(Box<Transfer>),
+    TransferScores(Box<Scores>),
 }
 
-/// Run one request; `Err` is a refusal, never a result.
-pub fn run(text: &str) -> R<String> {
-    let request: Request = serde_json::from_str(text).map_err(|e| e.to_string())?;
+/// Why a request produced no result: a refusal is the engine declining input outside its domain
+/// (the caller runs its reference); an internal failure is a defect and must not be papered over.
+#[derive(Debug, PartialEq)]
+pub enum Fail {
+    Refused(String),
+    Internal(String),
+}
+
+impl From<String> for Fail {
+    fn from(reason: String) -> Self {
+        Fail::Refused(reason)
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(reason: &str) -> Self {
+        Fail::Refused(reason.to_string())
+    }
+}
+
+pub fn run(text: &str) -> Result<String, Fail> {
+    let request: Request = serde_json::from_str(text).map_err(|e| {
+        if e.is_data() { Fail::Refused(e.to_string()) } else { Fail::Internal(e.to_string()) }
+    })?;
     let out = match request {
         Request::Greedy { units, budget } => json!({ "chosen": greedy(&units, budget)? }),
-        Request::Chord { surfaces } => {
-            let mut predicted = Vec::with_capacity(surfaces.len());
-            for surface in &surfaces {
-                predicted.push(surface.rungs.iter().map(|&r| chord(surface, r)).collect::<R<Vec<f64>>>()?);
-            }
-            json!({ "predicted": predicted })
+        Request::Predict { queries } => {
+            json!({ "predicted": queries.iter().map(predict).collect::<R<Vec<_>>>()? })
         }
         Request::TransferRegret(transfer) => transfer_regret(&transfer)?,
+        Request::TransferScores(scores) => transfer_scores(&scores)?,
     };
-    serde_json::to_string(&out).map_err(|e| e.to_string())
+    serde_json::to_string(&out).map_err(|e| Fail::Internal(e.to_string()))
 }
 
 #[cfg(test)]
@@ -553,18 +765,43 @@ mod tests {
 
     #[test]
     fn chord_reads_anchors_and_interpolates_in_log2() {
-        let s = Surface { q: vec![0, 4, 8], d: vec![8.0, 2.0, 1.0], rungs: vec![] };
-        assert_eq!(chord(&s, 4), Ok(2.0));
-        assert_eq!(chord(&s, 2), Ok(4.0));
-        assert!(chord(&s, 9).is_err());
-        let flat = Surface { d: vec![8.0, -1.0, 1.0], ..s };
-        assert!(chord(&flat, 2).is_err());
+        let (q, d) = ([0, 4, 8], [8.0, 2.0, 1.0]);
+        assert_eq!(chord(&q, &d, 4), Ok(2.0));
+        assert_eq!(chord(&q, &d, 2), Ok(4.0));
+        assert!(chord(&q, &d, 9).is_err());
+        assert!(chord(&q, &[8.0, -1.0, 1.0], 2).is_err());
     }
 
     #[test]
-    fn run_refuses_bad_json_and_unknown_fields() {
-        assert!(run("{").is_err());
-        assert!(run(r#"{"op":"greedy","units":[],"budget":1,"extra":1}"#).is_err());
+    fn a_span_above_two_pow_53_is_refused_and_extremes_do_not_panic() {
+        let big = (1_i64 << 54) + 2;
+        assert_eq!(bracket(&[0, big], (1 << 53) + 1), Err("anchor span above 2**53".to_string()));
+        assert_eq!(bracket(&[0, 1 << 53], (1 << 52) + 1).map(|b| b.2), Ok(0.5 + 0.5_f64.powi(53)));
+        assert!(bracket(&[i64::MIN, i64::MAX], 0).is_err());
+        assert_eq!(bracket(&[i64::MIN, i64::MIN + 2], i64::MIN + 1), Ok((0, 1, 0.5)));
+        assert!(chord(&[i64::MIN, i64::MIN + 4], &[2.0, 1.0], i64::MIN + 1).is_ok());
+    }
+
+    #[test]
+    fn moment_surface_keeps_anchors_and_floors_at_zero() {
+        let m = Moment { q: &[0, 4], energy: &[4.0, 1.0], cross: &[0.0, -1.0], activation: 1.0, probes: 1.0 };
+        assert_eq!(m.predict(0), Ok(2.5));
+        assert_eq!(m.predict(4), Ok(0.0));
+        assert!(m.predict(5).is_err());
+    }
+
+    #[test]
+    fn refusals_and_internal_failures_are_distinct() {
+        assert!(matches!(run("{"), Err(Fail::Internal(_))));
+        assert!(matches!(run(r#"{"op":"greedy","units":[],"budget":1.5}"#), Err(Fail::Refused(_))));
+        assert!(matches!(run(r#"{"op":"greedy","units":[],"budget":1,"extra":1}"#), Err(Fail::Refused(_))));
         assert_eq!(run(r#"{"op":"greedy","units":[],"budget":1}"#), Ok(r#"{"chosen":[]}"#.to_string()));
+        let min = format!(
+            r#"{{"op":"predict","queries":[{{"surface":{{"kind":"chord","q":[{},{}],"d":[2.0,1.0]}},"rungs":[{}]}}]}}"#,
+            i64::MIN,
+            i64::MIN + 4,
+            i64::MIN + 2
+        );
+        assert!(run(&min).is_ok());
     }
 }

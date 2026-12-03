@@ -1,24 +1,27 @@
-//! JSON in on stdin, JSON out on stdout. Exit 2 with a reason on stderr is a refusal:
-//! the caller then runs its Python reference, which owns every exception.
+//! JSON in on stdin, JSON out on stdout. Exit codes: 0 result; 2 refusal of input outside the engine's
+//! domain (the caller then runs its Python reference, which owns every exception); 1 internal error;
+//! 3 stdout write failed; 101 panic. Only 2 is ever a deliberate refusal.
 use std::io::{Read, Write};
+use pq_rate_surface_rs::Fail;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let outcome = std::panic::catch_unwind(|| {
         let mut text = String::new();
-        std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string())?;
+        std::io::stdin().read_to_string(&mut text).map_err(|e| Fail::Internal(e.to_string()))?;
         pq_rate_surface_rs::run(&text)
     });
     match outcome {
         Ok(Ok(out)) if std::io::stdout().write_all(out.as_bytes()).is_ok() => ExitCode::SUCCESS,
         Ok(Ok(_)) => ExitCode::from(3),
-        Ok(Err(reason)) => {
+        Ok(Err(Fail::Refused(reason))) => {
             eprintln!("refused: {reason}");
             ExitCode::from(2)
         }
-        Err(_) => {
-            eprintln!("refused: internal panic");
-            ExitCode::from(2)
+        Ok(Err(Fail::Internal(reason))) => {
+            eprintln!("internal error: {reason}");
+            ExitCode::from(1)
         }
+        Err(_) => ExitCode::from(101),
     }
 }
