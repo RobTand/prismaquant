@@ -1152,6 +1152,10 @@ def _parse_native_extensions(
             "keys reproducibility on, so an empty table is refused rather "
             "than read as 'loads nothing'."
         )
+    from .tessera_serving_runtime_pin import (
+        _EXTENSION_PREFIX_RE,
+        library_matchers_overlap,
+    )
     parsed: list[TesseraNativeExtension] = []
     seen: set[str] = set()
     for i, entry in enumerate(entries):
@@ -1159,10 +1163,12 @@ def _parse_native_extensions(
         if not isinstance(entry, Mapping):
             raise TesseraContractError(f"{at} must be a JSON object")
         _admit(entry, at, required=_NATIVE_EXTENSION_MEMBERS)
-        prefix = str(entry["module_name_prefix"])
-        if not prefix:
+        raw_prefix = entry["module_name_prefix"]
+        if not isinstance(raw_prefix, str) or _EXTENSION_PREFIX_RE.fullmatch(raw_prefix) is None:
             raise TesseraContractError(
-                f"{at}.module_name_prefix must be a non-empty string")
+                f"{at}.module_name_prefix must be a lowercase module-name prefix, got {raw_prefix!r}"
+            )
+        prefix = raw_prefix
         if prefix in seen:
             raise TesseraContractError(
                 f"{at}.module_name_prefix {prefix!r} is declared twice")
@@ -1226,8 +1232,6 @@ def _parse_native_extensions(
             when_unavailable=behaviours,
             lane=lane,
         ))
-    from .tessera_serving_runtime_pin import library_matchers_overlap
-
     for i, ext_a in enumerate(parsed):
         for ext_b in parsed[i + 1:]:
             if library_matchers_overlap(

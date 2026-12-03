@@ -473,6 +473,15 @@ def test_native_explicit_rule_takes_precedence(t4_input, formats):
     bad_ident["recipe"]["seed"] = False
     bad_timing = live_owner.canonical_time(896, class_identity=bad_ident)
     assert bad_timing["status"] == "wait" and bad_timing["reason"] == "different_geometry_class"
+    # Non-integer rungs (e.g. 896.0) are refused before cache lookup in both call orders.
+    fresh_a = _load_t4(root, table, formats[T4])
+    assert fresh_a.canonical_time(896, class_identity=dense_ident)["status"] == "measured"
+    with pytest.raises(reader.RungAllowabilityError, match="positive integer rung"):
+        fresh_a.canonical_time(896.0, class_identity=dense_ident)
+    fresh_b = _load_t4(root, table, formats[T4])
+    with pytest.raises(reader.RungAllowabilityError, match="positive integer rung"):
+        fresh_b.canonical_time(896.0, class_identity=dense_ident)
+    assert fresh_b.canonical_time(896, class_identity=dense_ident)["status"] == "measured"
     # Fallback native-TCQ refuses seed=False even when measurement, class, and request all carry False.
     bad_tcq = copy.deepcopy(table)
     for m in bad_tcq["rungs"][0]["measurements"]:

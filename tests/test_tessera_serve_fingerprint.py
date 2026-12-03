@@ -657,6 +657,15 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
             parse_tessera_serving_runtime_pin(slash_pin, where="slash")
         with pytest.raises(ValueError, match="lowercase module-name prefix"):
             standalone_loader(sp)
+    # Published runtime-contract reader also rejects slash prefixes in native_extensions.
+    slash_contract = copy.deepcopy(raw_contract)
+    good_nat = slash_contract["native_extensions"][0]["module_name_prefix"]
+    slash_contract["native_extensions"][0].update(
+        module_name_prefix="pkg/" + good_nat,
+        filename_glob="pkg/" + good_nat + "*.so",
+    )
+    with pytest.raises(trc.TesseraContractError, match="lowercase module-name prefix"):
+        trc._parse(slash_contract, commit="test", sha="test", path=str(trc.contract_path()))
     for bad_pin in (
         {**base, "serving_stock_override_libraries": [*base["serving_stock_override_libraries"], overlap_row]},
         two_match_pin,

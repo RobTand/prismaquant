@@ -644,6 +644,10 @@ class RungAllowability:
         """
         if self._table.get("schema") != V3_SCHEMA:
             return {"status": "wait", "reason": "canonical_timing_requires_v3_table"}
+        if type(rung) is not int or rung < 1:
+            raise RungAllowabilityError(
+                f"canonical_time requires a positive integer rung, got {rung!r}"
+            )
         if class_identity is not None and not isinstance(class_identity, Mapping):
             raise RungAllowabilityError("canonical class identity must be a mapping")
         key = (rung, cell_id, None if class_identity is None else
