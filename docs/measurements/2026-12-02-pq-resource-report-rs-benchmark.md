@@ -1,6 +1,6 @@
 # pq-resource-report-rs: before and after
 
-2026-12-02/03 · RobTand/prismaquant#5648 · Flux, host `sparky` (aarch64) · code SHA `941bd797475adde0fb6dac8a9468ee3a791f04c4`
+2026-12-02/03 · RobTand/prismaquant#5648 · Flux, host `sparklina` · code SHA `d970c7a518adc8cd5874cdc3d6d8bc97b4f2eda3`
 
 This records what the Rust engine in `rust/crates/pq-resource-report-rs` changes for
 `full_engine_resource_report.consume_full_engine_resource_report`, and how its output
@@ -24,15 +24,15 @@ checkpoint loop is O(C x N) in both engines. The real v3 fixtures are 82 KB; the
 
 | allocations x checkpoints | file | Python wall (min) | Rust wall (min) | speed-up | Python CPU | Rust CPU | Python peak RSS | Rust peak RSS |
 |---|---|---|---|---|---|---|---|---|
-| 60 x 3 | 0.06 MB | 1.79 ms (1.64) | 3.80 ms (1.73) | **0.47x on the median (slower)**, 0.95x on the minimum | 19.5 ms | 19.6 ms | 40.2 MB | 40.2 MB |
-| 2,000 x 20 | 3.6 MB | 76.7 ms (72.1) | 33.8 ms (33.4) | 2.3x | 93.3 ms | 52.9 ms | 56.0 MB | 56.0 MB |
-| 20,000 x 50 | 75.1 MB | 2.26 s (2.13) | 0.671 s (0.665) | 3.4x | 2.27 s | 0.724 s | 531 MB | 634 MB |
-| 100,000 x 50 | 381.8 MB | 13.06 s (12.72) | 3.56 s (3.52) | 3.7x | 13.2 s | 3.77 s | 2,574 MB | 3,182 MB |
+| 60 x 3 | 0.06 MB | 2.05 ms (1.46) | 2.27 ms (1.81) | **0.90x on the median, 0.81x on the minimum (slower)** | 20.2 ms | 20.4 ms | 38.0 MB | 38.0 MB |
+| 2,000 x 20 | 3.6 MB | 87.2 ms (81.4) | 39.9 ms (38.5) | 2.2x | 105.9 ms | 58.9 ms | 53.9 MB | 53.9 MB |
+| 20,000 x 50 | 75.1 MB | 2.79 s (2.63) | 0.752 s (0.729) | 3.7x | 2.79 s | 0.820 s | 529 MB | 634 MB |
+| 100,000 x 50 | 381.8 MB | 14.57 s (13.56) | 3.57 s (3.56) | 4.1x | 14.9 s | 3.79 s | 2,571 MB | 3,182 MB |
 
 Notes, stated plainly:
 
-* A small report is slower with the engine. The process start costs about 0.1 ms to
-  2 ms, and five calls vary. The real fixtures are in this range. Set the variable for
+* A small report is slower with the engine. The process start costs about 0.2 ms to
+  0.35 ms, and five calls vary. The real fixtures are in this range. Set the variable for
   large ledgers only.
 * The engine uses more memory at scale. It holds the parsed document and typed copies
   of every allocation (peak RSS is about 8x the file). Python holds one parsed tree.
@@ -41,40 +41,43 @@ Notes, stated plainly:
 
 ## Host telemetry (principle 15)
 
-Query, run inside the benchmark job on `sparky` before and after the run (job log
-`/mnt/shared/flux-jobs/pq5648-fbench-kOaStR/`, files `netdata-before.json`,
-`netdata-after.json`): `curl -s "http://localhost:19999/api/v1/data?chart=system.cpu&after=-120&format=json"`.
-Netdata answered (exit 0). Rows are percent of all cores, one per second.
+The benchmark job read Netdata on its own host, `sparklina`, before and after the run,
+with `curl -s --max-time 15 -o <file> "http://localhost:19999/api/v1/data?chart=system.cpu&after=-120&format=json"`
+(exit 0 both times). The complete responses are saved in the job log directory
+`/mnt/shared/flux-jobs/pq5648-fbench-wRPKC4/`. Every number below was computed from those
+files. Values are percent of all cores, one row per second, 120 rows each.
 
-* `sparky` before the run: `user` 0.1 to 5.6%, `system` 0.2 to 1.1% over the last 120 s;
-  `/proc/loadavg` 1.62 1.95 1.66. The box was nearly idle.
-* `sparky` after the run (the last 120 s are the 100,000-allocation measurement):
-  `user` 2.5 to 4.9%, `system` 0.7 to 4.1%; `/proc/loadavg` 1.93 1.86 1.65. One busy
-  process on a 20-core box, as expected for a single-thread run.
-* `dl380g10` (this agent's host, not the benchmark host), same query after the run:
-  `user` 64 to 73%, `system` 6 to 16%. It was busy with other work, and no measurement
-  ran there.
+| file | bytes | window (Unix time) | `user` | `system` | `iowait` | `/proc/loadavg` |
+|---|---|---|---|---|---|---|
+| `netdata-before.json` | 8,492 | 1796260862 to 1796260981 | 0.854 to 12.29 | 0.452 to 2.159 | 0.050 to 1.256 | 1.23 1.34 1.27 |
+| `netdata-after.json` | 8,418 | 1796260995 to 1796261114 | 3.663 to 19.09 | 0.301 to 3.869 | 0.050 to 4.479 | 1.88 1.50 1.33 |
+
+The box was not idle before the run (`user` up to 12.3%), so other work shared it. The
+"after" window starts 14 s after the "before" window ends and covers the whole
+benchmark. No other host was measured. The benchmark ran only on `sparklina`, so there
+is no second-box series.
 
 ## Where the time went
 
-Python, `cProfile`, 20,000 x 50, two calls. Of 9.76 s with profiler overhead,
-`_checkpoint`/`_storage` take 5.53 s over 770,816 storage rows and `raw_decode` 2.24 s.
+Python, `cProfile`, 20,000 x 50, two calls. Of 11.25 s with profiler overhead,
+`_checkpoint`/`_storage` take 5.96 s over 770,816 storage rows and `raw_decode` 2.89 s.
 The recomputation is the rest.
 
-Rust path, same input: `subprocess.communicate` waits in `poll` for 1.10 s of 1.51 s
+Rust path, same input: `subprocess.communicate` waits in `poll` for 1.28 s of 1.77 s
 profiled over two calls. That wait is the engine run. The Python side is the report read
-and its SHA-256 (about 0.1 s) and the reply decode.
+and its SHA-256 (0.10 s) and the reply decode.
 
 Inside the final engine, `perf record -F 999` on the 75 MB report (job log
-`/mnt/shared/flux-jobs/pq5648-fbench-kOaStR/`, `perf.data`; the engine alone took
-0.53 s wall, 0.38 s user, 0.14 s system, 649 MB RSS):
+`/mnt/shared/flux-jobs/pq5648-fbench-wRPKC4/`, `perf.data`; the engine alone took
+0.57 s wall, 0.38 s user, 0.18 s system, 649 MB RSS):
 
 | share | where |
 |---|---|
-| 22% | JSON parser (`P::value` 14.1%, `P::string` 7.8%) |
-| 31% | allocator (`_int_free` 8.0, `malloc` 6.4, `malloc_consolidate` 6.3, `_int_malloc` 5.7, `cfree` 2.4, `unlink_chunk` 1.8) |
-| 7% | SipHash sets and maps in the recomputation |
-| 4% | `memcmp` |
+| 18% | JSON parser (`P::value` 10.6%, `P::string` 7.1%) |
+| 29% | allocator (`malloc_consolidate` 5.9, `_int_malloc` 5.7, `_int_free` 5.6, `malloc` 5.0, `cfree` 3.8, `unlink_chunk` 2.8) |
+| 16% | SipHash sets and maps in the recomputation |
+| 4.5% | `memcmp` |
+| 5.4% | kernel |
 
 The first profile of the engine (before the duplicate-key check was changed to compare
 small objects pairwise) had 28% in SipHash set inserts. That change took the engine from
@@ -87,24 +90,26 @@ its log. The engine binary is `a18a81e0c35d0f440ca73e685fc736246107fc2886217718e
 
 | Check | Result | Job | Log directory |
 |---|---|---|---|
-| `cargo fmt --check`, `cargo build --release --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, `Cargo.lock` unchanged | all exit 0; 5 tests passed | `f63g616hPom` | `/mnt/shared/flux-jobs/pq5648-frust-pEhA69` |
-| the two test files, engine on and pinned | 70 passed | `f63g6Q14JJj` | `/mnt/shared/flux-jobs/pq5648-fparity-ZCIf6N` |
+| `cargo fmt --check`, `cargo build --release --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, `Cargo.lock` unchanged | all exit 0; 5 tests passed | `f63wRUjHiQ7` | `/mnt/shared/flux-jobs/pq5648-frust-k0J93p` |
+| the two test files, engine on and pinned | 80 passed | `f63wRs9UrYX` | `/mnt/shared/flux-jobs/pq5648-fparity-wtzrPG` |
 | each differential test alone (`perturbed`, `surrogate`, `exotic_bytes`) | passed (1, 1, 15) | same | same |
-| the two test files, variable unset | 39 passed, 31 skipped | same | same |
-| 23 existing report/runtime suites plus the bridge tests, `test_docs_staleness`, `test_architecture_doc`, `test_bazel_build_files`, engine on | 1,412 passed, 1 skipped | `f63g6Pu8MBM` | `/mnt/shared/flux-jobs/pq5648-fsuites-2Lrg7G` |
-| same, engine off | 1,412 passed, 1 skipped | same | same |
-| `tools/ci/static_checks.sh` (`GATE_BASE=b63c2554`, `GATE_HEAD=941bd797`) and `build_files.py --check` | exit 0 and exit 0 | `f63jXvX4CVd` | `/mnt/shared/flux-jobs/pq5648-static-vTqhzK` |
+| the two test files, both variables unset | 49 passed, 31 skipped | same | same |
+| 23 existing report/runtime suites plus the bridge tests, `test_docs_staleness`, `test_architecture_doc`, `test_bazel_build_files`, engine on | 1,422 passed, 1 skipped | `f63wRtT6Dv7` | `/mnt/shared/flux-jobs/pq5648-fsuites-S73vGI` |
+| same, engine off | 1,422 passed, 1 skipped | same | same |
+| `tools/ci/static_checks.sh` (`GATE_BASE=b63c2554`, `GATE_HEAD=d970c7a5`) and `build_files.py --check` | exit 0 and exit 0 | `f63wRs3YuR9` | `/mnt/shared/flux-jobs/pq5648-static-IwL7Kl` |
 | `git merge-tree --write-tree origin/main HEAD` | clean (exit 0) | | |
-| benchmark, telemetry, perf | tables above | `f63kC3gd3Ew` | `/mnt/shared/flux-jobs/pq5648-fbench-kOaStR` |
+| benchmark, telemetry, perf | tables above | `f63xTQxyiMd` | `/mnt/shared/flux-jobs/pq5648-fbench-wRPKC4` |
 
-The first six rows ran at `d43455770fe0cd1fcdb528a468c6aa6c5e3f62c6`; the only later
-code change is the `BUILD.bazel` regeneration for the bridge's `digests` import
-(`941bd797`), which static checks and the benchmark cover.
-
-RED for the review round: the new tests against the source at `ffa458a1`
+RED, round 1 review: the new tests against the source at `ffa458a1`
 (`/mnt/shared/flux-jobs/pq5648-red2-tFJnDa`, job `f63jXwLVoWf`, old crate built from that
 SHA): 42 failed, 15 passed. The old summary test alone, on `ffa458a1`
 (`/mnt/shared/flux-jobs/pq5648-red0-NylCYz`, job `f63bgrk2CFH`): fails with empty counts.
+
+RED, round 2 review: the new bridge tests (pin without path, descriptor leak on a failed
+write or seal, the seal race, UTF-16, UTF-32 and invalid UTF-8 replies) against the
+unchanged source of `206f05f9` (test commit `c3603610`,
+`/mnt/shared/flux-jobs/pq5648-red3-WcnwEW`, job `f63urjeHKhR`): 10 failed, 39 passed. The
+fixes are in `f07ab29e`; `d970c7a5` fixes two tests that left the pin variable set.
 
 The 23 suites are `tests/test_full_engine_resource_report*.py`, `test_runtime_*`,
 `test_transient_charge_boundary.py`, `test_tolerant_tessera_readers.py`,
