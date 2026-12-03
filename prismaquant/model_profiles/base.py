@@ -25,43 +25,13 @@ from __future__ import annotations
 import json
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable
 from pathlib import Path
 
 import torch.nn as nn
 
+from .source_scope import SourceScope
 from ..incremental_shards import build_layer_shard_regexes
-
-
-@dataclass(frozen=True)
-class SourceScope:
-    """Checkpoint layers outside the decoder body that selected snapshots read.
-
-    A profile declares one by name (:meth:`ModelProfile.source_scope`). The
-    streamed source context builds ``build_skeleton``'s meta model in place of
-    the body skeleton and maps checkpoint keys through ``live_name``, so the
-    one loader (weight map, packer, authentication, layer cache and prefetch
-    pool) reads these layers: selected snapshots read them, and preparation
-    installs them (PQ #1338). A scope has no body forward and no
-    initialization audit.
-
-    * ``layers``: the checkpoint layer indices the scope covers.
-    * ``num_layers``: the index bound the loader checks layers against.
-    * ``layers_prefix``: the live-name prefix before the layer index.
-    * ``load_contract_schema``: the census load contract a capture over this
-      scope carries.
-    * ``live_name``: checkpoint key to live name, or None to drop the key.
-    * ``build_skeleton``: ``attn_implementation`` to the meta model.
-    """
-
-    name: str
-    layers: tuple[int, ...]
-    num_layers: int
-    layers_prefix: str
-    load_contract_schema: str
-    live_name: Callable[[str], str | None]
-    build_skeleton: Callable[[str | None], nn.Module]
 
 
 def _read_config_value(config, name):
@@ -1698,7 +1668,7 @@ class ModelProfile(ABC):
 
     def _walk_visual_exclusion_rules(self, *, include_visual: bool = False):
         """Keep artifact-scope vision exclusions separate from tensor claims."""
-        from prismaquant.model_walk import ClaimRule
+        from ..walk_claims import ClaimRule
 
         visual_prefix = self.visual_layer_prefix()
         if include_visual or not visual_prefix:
@@ -1766,7 +1736,7 @@ class ModelProfile(ABC):
         removes rule 11 turns every Linear into a walk failure, which is loud
         by design.
         """
-        from prismaquant.model_walk import ClaimRule
+        from ..walk_claims import ClaimRule
 
         rules = []
         spec = self.structure_spec()
@@ -1891,9 +1861,9 @@ class ModelProfile(ABC):
         single graph artifact for future allocator/cache/export migration while
         preserving the current cache and prefetch implementations.
         """
-        from .structure import build_model_graph
+        from .structure import graph_for_profile
 
-        return build_model_graph(model, self, spec=self.structure_spec())
+        return graph_for_profile(model, self, spec=self.structure_spec())
 
 
 # ---------------------------------------------------------------------------

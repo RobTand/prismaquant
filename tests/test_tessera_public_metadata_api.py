@@ -90,7 +90,7 @@ def test_producer_consumers_execute_without_serving_or_tensor_imports(tmp_path, 
     if consumer == 'fused':
         child += '''
 from tessera.metadata import fused_module
-from prismaquant.tessera_lane import glm_fused_sibling_group, glm_fused_sibling_leaf_mapping
+from prismaquant.tessera_glm_ownership import glm_fused_sibling_group, glm_fused_sibling_leaf_mapping
 expected = [
     ('gate_up_proj', ('gate_proj', 'up_proj')),
     ('in_proj_qkvbfg_a', ('q_proj', 'k_proj', 'v_proj', 'b_proj', 'f_a_proj', 'g_a_proj')),

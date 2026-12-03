@@ -1,68 +1,35 @@
-"""PrismaQuant model profiles — architecture-specific adapters.
+"""Public model profile types and detection functions."""
+from importlib import import_module
 
-Exports:
-  - ModelProfile: abstract base class
-  - DefaultProfile: generic fallback
-  - Qwen3Profile: covers original Qwen3 dense and routed-MoE text models
-  - Qwen3_5Profile: covers Qwen3.5 and Qwen3.6 MoE (w/ MTP)
-  - Gemma4Profile: covers Gemma 4 dense + MoE multimodal
-  - detect_profile(model_path): auto-detect profile from HF config
-  - DeadVendoredOverrideError: detection refused — a profile matched but its
-    vendored-modelling override is known dead (distinct from "nothing matched",
-    which answers DefaultProfile)
-  - register_profile(cls): register a custom profile at runtime
-  - ModelGraph / ModelStructureSpec: typed model decomposition artifacts
+_EXPORTS = {
+    "ModelProfile": ".base",
+    "DeadVendoredOverrideError": ".registry",
+    "DefaultProfile": ".default",
+    "DeepseekV4Profile": ".deepseek_v4",
+    "Qwen3Profile": ".qwen3",
+    "Qwen3_5Profile": ".qwen3_5",
+    "Qwen3_5DenseProfile": ".qwen3_5_dense",
+    "Gemma4Profile": ".gemma4",
+    "HyV3Profile": ".hy_v3",
+    "LagunaProfile": ".laguna",
+    "Lfm2MoeProfile": ".lfm2_moe",
+    "detect_profile": ".registry",
+    "detect_profile_with_warning": ".registry",
+    "profile_from_config": ".registry",
+    "profile_from_model": ".registry",
+    "register_profile": ".registry",
+    "ModelGraph": ".structure",
+    "ModelStructureSpec": ".structure",
+    "ModelTensor": ".structure",
+    "OptimizationUnit": ".structure",
+    "build_model_graph": ".registry",
+    "load_structure_spec": ".structure",
+}
+__all__ = list(_EXPORTS)
 
-MiniMaxM2Profile was archived 2026-04-24; see archive/minimax_m2p7_2026-04-24/README.md.
-"""
-from .base import ModelProfile
-from .default import DefaultProfile
-from .deepseek_v4 import DeepseekV4Profile
-from .gemma4 import Gemma4Profile
-from .hy_v3 import HyV3Profile
-from .laguna import LagunaProfile
-from .lfm2_moe import Lfm2MoeProfile
-from .qwen3 import Qwen3Profile
-from .qwen3_5 import Qwen3_5Profile
-from .qwen3_5_dense import Qwen3_5DenseProfile
-from .registry import (
-    DeadVendoredOverrideError,
-    detect_profile,
-    detect_profile_with_warning,
-    profile_from_config,
-    profile_from_model,
-    register_profile,
-)
-from .structure import (
-    ModelGraph,
-    ModelStructureSpec,
-    ModelTensor,
-    OptimizationUnit,
-    build_model_graph,
-    load_structure_spec,
-)
 
-__all__ = [
-    "ModelProfile",
-    "DeadVendoredOverrideError",
-    "DefaultProfile",
-    "DeepseekV4Profile",
-    "Qwen3Profile",
-    "Qwen3_5Profile",
-    "Qwen3_5DenseProfile",
-    "Gemma4Profile",
-    "HyV3Profile",
-    "LagunaProfile",
-    "Lfm2MoeProfile",
-    "detect_profile",
-    "detect_profile_with_warning",
-    "profile_from_config",
-    "profile_from_model",
-    "register_profile",
-    "ModelGraph",
-    "ModelStructureSpec",
-    "ModelTensor",
-    "OptimizationUnit",
-    "build_model_graph",
-    "load_structure_spec",
-]
+def __getattr__(name):
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(import_module(module, __name__), name)

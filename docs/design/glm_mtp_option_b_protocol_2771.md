@@ -20,7 +20,9 @@ Reconciliation precedes adoption: see the child ledger below. M's
 [`mtp_rung_selection.md`](mtp_rung_selection.md) is a normative selector policy
 (attributed there to Robert, 2026-07-20), not an approved, content-bound GLM
 Option B comparison protocol. Its throughput formula and calibration requirement
-do not settle whole-artifact body tradeoffs. M's `glm5_next.py:718–755`,
+do not settle whole-artifact body tradeoffs. M's `Glm5NextProfile.source_scope`
+(now [`glm5_next.py:697–703`](../../prismaquant/model_profiles/glm5_next.py#L697-L703)
+and [`glm_mtp_skeleton.py:206–232`](../../prismaquant/glm_mtp_skeleton.py#L206-L232)),
 `allocator.py:912–953`, and `docs/ARCHITECTURE.md:9985–10021` establish dedicated
 MTP source scope and independent sub-budget selection before body allocation,
 not completed Option B. E's enumeration implementation is likewise not a

@@ -64,9 +64,10 @@ def mtp_layer_initialization_contract(layer, receipt, *, input_manifest):
     import transformers
 
     from prismaquant.stage_a_chain_seed import tensor_payload_sha256
-    from prismaquant.streaming_initialization import (_MTP_LAYER_INITIALIZATION_SCHEMA,
-                                             _initialization_digest,
-                                             validate_mtp_layer_initialization_contract)
+    from .source_load_contract import MTP_LAYER_INITIALIZATION_SCHEMA
+    from .streaming_initialization import (
+        _initialization_digest, validate_mtp_layer_initialization_contract,
+    )
 
     state = {name: {"shape": [int(n) for n in tensor.shape], "dtype": str(tensor.dtype),
                     "sha256": tensor_payload_sha256(tensor)}
@@ -77,7 +78,7 @@ def mtp_layer_initialization_contract(layer, receipt, *, input_manifest):
         raise RuntimeError(f"MTP layer holds several load dtypes: {dtypes}")
     model_class = type(layer)
     return validate_mtp_layer_initialization_contract({
-        "schema": _MTP_LAYER_INITIALIZATION_SCHEMA,
+        "schema": MTP_LAYER_INITIALIZATION_SCHEMA,
         "scope": "mtp_layer_checkpoint_load", "status": "completed",
         "transformers_version": transformers.__version__,
         "model_class": f"{model_class.__module__}.{model_class.__qualname__}",

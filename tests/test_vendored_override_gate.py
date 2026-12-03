@@ -750,9 +750,9 @@ def test_the_census_sees_every_handler_shape_that_swallows(shape):
 
     `DeadVendoredOverrideError` subclasses `RuntimeError` so that "existing
     `except RuntimeError` handlers and the gate's original contract are
-    unchanged" (`model_profiles/registry.py:98,114`) — which is precisely why
+    unchanged" (`model_profiles/registry.py:99,116`) — which is precisely why
     such a handler swallows the refusal, and `detect_profile` itself raises a
-    bare `RuntimeError` for a non-directory `model_path` (`registry.py:169`),
+    bare `RuntimeError` for a non-directory `model_path` (`registry.py:170`),
     so narrowing one of these handlers from `Exception` to `RuntimeError` is
     the ordinary edit that silently reopens #202 at that site. Pre-#217 the
     census reported all of these as refusing.

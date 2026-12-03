@@ -452,7 +452,7 @@ class DeepseekV4Profile(ModelProfile):
         `probe_skip_module_class_names`), so the base rules claim its
         weight as an ordinary `decide` and the allocator prices it like
         any other Linear."""
-        from prismaquant.model_walk import ClaimRule
+        from ..walk_claims import ClaimRule
 
         rules = [
             ClaimRule(
