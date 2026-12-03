@@ -5660,7 +5660,7 @@ def run_loaded_campaign(request: LoadedCensusRequest | LoadedPricingRequest, *,
                         activations=([] if staged is None else [staged[1]]) +
                                     [scoring_rows[name].to(device) for name in serial],
                         static_input_scales=static_scales,
-                        structures=encode_structure, **common)
+                        structures=encode_structure, projected_units=projected_units, **common)
                 except (HessianContractError, _ActivationScaleContractError,
                         PublicationError, ServedQuantizerUnboundError):
                     # A staged artifact that did not reach its disk is not one
