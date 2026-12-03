@@ -29511,6 +29511,47 @@ The shared HF capability guard refuses unsupported declared formats before prefl
 The HF backend does not load Tessera serving bytes and cannot prove native task quality.
 Serving-backed Tessera task support with its vLLM plugin remains a production prerequisite.
 
+#### Serving runtime witness (#2458)
+
+PrismaQuant provides the standalone verifier for #2458.
+The D50 launch witness handoff is tracked in #2458. Task backend integration is tracked in #2911.
+
+The pinned Tessera producer owns the `tessera.endpoint_runtime_witness.v1` receipt.
+Set `TESSERA_ENDPOINT_WITNESS_ROOT` to a directory the serving process can write.
+Include `tessera` and `tessera_endpoint_witness` in `VLLM_PLUGINS`.
+Use the pinned checkout's `tools/probe_endpoint_witness.py` to request publication from the direct listener.
+The probe prints the published path after a second listener observation and byte verification.
+Give the consumer access to the published JSON and send its raw SHA-256 through the trusted producer handoff.
+
+The witness joins the listener address, served alias, and launch attempt to one observation of the actual engine ranks.
+The ranks report the loaded file digests, coverage of successful loader inputs, and resident tensor observations.
+The server reports the tokenizer source files, effective backend, vocabulary, and special token IDs.
+The witness covers the recorded loader inputs and resident observations. It does not establish numerical equivalence.
+
+Use the following command in a Python environment with Tessera installed from PrismaQuant's serving pin.
+
+```bash
+python -m prismaquant.served_task_witness WITNESS --witness-sha256 SHA256 \
+  --expected EXPECTED_JSON --served-dir ARTIFACT_DIR --tokenizer-dir TOKENIZER_DIR
+```
+
+`EXPECTED_JSON` supplies `endpoint`, `served_alias`, `attempt_id`, and the complete ordered `ranks` list.
+Its `artifacts` map gives `sha256` and `bytes` for each expected loaded file.
+Its `tokenizer` gives `files` in the same form, plus `backend`, `vocab`, and `special_ids`.
+Supply these facts independently of the witness. Omit `--tokenizer-dir` if the tokenizer files are in `ARTIFACT_DIR`.
+Supply both JSON inputs as regular files with no symbolic links in their paths.
+Use integer token IDs. An unset special token ID is `null`.
+The CLI returns a JSON verdict and exits with status 4 when it refuses evidence.
+
+Task consumers can call `verify_served_task_witness` with the published `path` and `sha256`, the same expectations, and the file roots.
+It checks the raw receipt bytes and delegates the join and file checks to `tessera.endpoint_witness`.
+A digest calculated from an untrusted copy cannot establish producer provenance.
+A valid offline verdict covers the recorded launch only. The pinned Tessera CLI provides a separate current-listener check.
+
+Tessera's single-rank Qwen3 smoke records a receipt and its fingerprint.
+Use the intended launch's own witness for task acceptance.
+[Tessera smoke record](https://github.com/RobTand/tessera/blob/e89757b9e39866dd253ca76215c112226724921f/docs/measurements/tessera-endpoint-witness-live-2026-10-09.md).
+
 The four task-suite test modules run in the ordinary gate. They do not import `lm_eval`.
 
 Task inputs declare tokenizer, tasks, device, dtype, sample count, few-shot count and all four seeds.

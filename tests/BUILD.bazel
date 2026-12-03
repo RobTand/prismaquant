@@ -14593,6 +14593,21 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_served_task_witness",
+    path = "tests/test_served_task_witness.py",
+    library = ":test_served_task_witness_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_file_identity",
     path = "tests/test_file_identity.py",
     library = ":test_file_identity_lib",
@@ -20695,6 +20710,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
@@ -29780,6 +29796,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
@@ -34878,6 +34895,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
@@ -36342,6 +36360,18 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_served_task_witness_lib",
+    srcs = [
+        "test_served_task_witness.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/served_task_witness",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_test(
@@ -42288,6 +42318,7 @@ pq_py_test(
         "//:prismaquant/saturation_select.py",
         "//:prismaquant/select_validated_frontier.py",
         "//:prismaquant/serve_constraints.py",
+        "//:prismaquant/served_task_witness.py",
         "//:prismaquant/serving_runtime_patch_set.py",
         "//:prismaquant/ship_gates.py",
         "//:prismaquant/shipcard_cli.py",
