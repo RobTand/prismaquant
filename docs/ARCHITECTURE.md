@@ -7077,15 +7077,15 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
 143.5 s replay wall.
 
 - **Spill chunks are range entries.** `io_engine.ReadEntry.reader`
-  (`io_engine.py:619`) makes an entry that is not a file: the stream calls it
+  (`io_engine.py:406`) makes an entry that is not a file: the stream calls it
   on the engine's pool and delivers what it returns. It has no path to pin
   and no serialized buffer, so it is charged its held bytes only.
-  `StageBReplaySpill._open_replay_stream` (`joint_replay_spill.py:1064`)
+  `StageBReplaySpill._open_replay_stream` (`joint_replay_spill.py:1229`)
   opens one stream at the first replay, over every chunk of every pending
   window and probe in replay order, one group per chunk. A chunk is read only
-  once its probe's capture has ended (`_chunk_ready`, `:1090`). Each chunk's
+  once its probe's capture has ended (`_chunk_ready`, `joint_replay_spill.py:1270`). Each chunk's
   reader allocates its own pinned buffer and issues its 1 MiB direct reads in
-  order (`_read_chunk`, `:1095`); the engine reads as many chunks at once as
+  order (`_read_chunk`, `joint_replay_spill.py:1275`). The engine reads as many chunks at once as
   its measured rates ask for. `READ_WORKERS`, the reader thread and its
   buffer queue are gone, and `tests/test_io_site_freeze.py` drops `_chunks`
   and `_start_read_buffers`.
@@ -7177,12 +7177,12 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
     (`guard_reclaim_*`).
 - **Pinned buffers charged what they hold.** torch's pinned allocator rounds
   a request up to a power of two. A buffer asks one grid block over its size,
-  to align its start (`_aligned_buffer`, `joint_replay_spill.py:642`), so the
+  to align its start (`_aligned_buffer`, `joint_replay_spill.py:719`), so the
   old 64 MiB read buffer held 128 MiB and each 256 MiB arena 512 MiB, while
   the guard was charged the request: half of what was held. The read buffers
   and arenas are now one grid block under `READ_BYTES` and `ARENA_BYTES`, so
   their requests are those powers of two exactly, and the charge is the
-  rounded request (`_host_buffer_bytes`, `:630`). The block over stays: the
+  rounded request (`_host_buffer_bytes`, `joint_replay_spill.py:707`). The block over stays: the
   GB10 pinned allocator returns small blocks off the 4 KiB grid.
 - **Renders kept on the device.** `joint_statistics_replay.RetainedRenderDeviceCache`
   keeps each render a window's first probe
@@ -7270,12 +7270,11 @@ four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
   `tests/test_io_site_freeze.py` (PQ #1297) freezes every other thread or
   executor site; this change removes `ProductionWeightCache.retained_window`'s
   pool from that list. The per-file read moved from `production_weight_cache`
-  into the engine unchanged: `read_file` (`:220`) reads one file once under its
-  tier's fences and hashes it once, `load_file` (`:409`) resolves the tier
-  through PrismaBuild's residency map and decodes with the caller's decoder,
-  and `pin_group` (`:496`) pins a group's staged files under one reader lease
+  into the engine. `read_file` (`io_engine.py:135`) reads and hashes one file.
+  `load_file` (`io_engine.py:225`) selects the read path and calls the supplied decoder.
+  `pin_group` (`io_engine.py:298`) acquires a lease for a group's staged files
   (PQ #1210). A stream holds each read to the entry's expected digest before
-  its decoder runs (`_verified_decode`, `:1119`), so bytes that are not the
+  its decoder runs (`_verified_decode`, `io_engine.py:1091`), so bytes that are not the
   expected ones are never deserialized, and delivers a group whole and in
   order. The first failed entry raises `EntryError` at the consumer, naming
   the entry.
@@ -7287,7 +7286,7 @@ four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
   row's cgroup cap, aggregate envelope and host floor, less the phase's own
   reservations, with the host reservation also held against the cgroup cap on
   its own. The engine reads the next entry only while its serialized buffer
-  plus its decoded bytes fit that headroom (`ReadStream._fits`, `:933`), and
+  plus its decoded bytes fit that headroom (`ReadStream._fits`, `io_engine.py:884`), and
   keeps the serialized buffers in flight within the sealed load buffer. The
   checks that bracket the replay now name the side each reservation lands on,
   so a device reservation no longer takes host headroom: the render load
@@ -7337,15 +7336,14 @@ four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
   remain after reclaim, take, consumer release, and close.
   `tests/test_committed_memory_1157.py` checks the guard's shared-memory
   accounting separately.
-- **Reclaim.** Renders read ahead belong to the stream, not to the PWC, until
-  their window takes them. `ReadStream.reclaim` (`:908`) drops the
-  farthest-ahead ones first.
-  - The guard asks the registered stream (`CaptureMemoryGuard._reclaim`) before a check would refuse on a term that
-    reads committed bytes: the cgroup, aggregate or combined term. Then it
-    reads the process again.
+- **Reclaim.** The stream owns each render until its window takes it.
+  `io_engine.ReadStream.reclaim` drops the farthest-ahead renders first.
+  - The cgroup, aggregate and combined terms read committed bytes. The host term reads available bytes.
+    If one of these checks still fails, `CaptureMemoryGuard._reclaim` asks the stream to free the shortfall.
+    The guard takes a new reading after each reclaim.
   - A dropped render is read again later.
-  - The layer quantum's source baseline is taken with the stream paused and
-    its measured bytes left out (`ReadStream.paused`, `:798`).
+  - The layer quantum takes its source baseline inside `io_engine.ReadStream.paused`
+    and excludes the stream's measured bytes.
 - **Depth and the cgroup term (PQ #1383).** The stream's depth is
   the value that `GuardReadBudget.headroom_bytes` derives from
   `CaptureMemoryGuard.headroom_bytes`. That is the room under every term that a
@@ -8039,44 +8037,32 @@ unit counts are as before.
 Gates: `tests/test_stage_b_window_spans_1207.py`. No format, pipeline
 default, stage or ship gate changes.
 
-A strict exact-entry read waits for a declared entry's landing (2026-09-24,
+PrismaBuild's strict exact-entry reader waited for a declared entry's landing (2026-09-24,
 `fix/1204-strict-entry-landing-wait`, PQ #1204). Under the strict tier
 policy, `prefetch_exact_activation_cache_entries` looked each entry up in the
 residency map and refused `staged-not-serving` when the map did not hold it
 yet. The Stage B chain roll reads its boundary window through that reader, so
 a row failed whenever the roll reached an entry before PrismaBuild's mover
 landed it. Row 37 of band 040 (PB `0b0642250b51`) died that way, 197 s in,
-while the checkpoint loader in the same process had waited on the landing
-record and succeeded. The loader waits before it calls the reader
-(`joint_checkpoint_records._await_checkpoint_entries`); the chain roll
-(`streamed_boundary_artifacts.StreamedBoundaryArtifacts.prefetch`) waits only for its
-forward inputs.
+while the checkpoint loader in the same process waited on the landing record and succeeded.
+The chain roll waited only for its forward inputs.
 
-- **The wait.** `perturbed_x_cache._await_entry_landing` runs
-  `residency_shard_reader.await_staged_spans` over one whole-file span per
-  missing entry, with the loader's proof check
-  (`stage_cover_is_published`, batched per window). It is the same wait: the
-  landing record governs it, the deadline applies only where no record covers
-  the entries, and it writes the same log lines and `record_range_wait`
-  counts.
-- **Where it runs.** `_strict_lease_groups` looks every entry up first, as
-  before. It awaits the entries of one resolver that missed in a single call,
-  looks them up again, and then groups the window for its one lease per tier
-  (PQ #997, #1142). `_acquire_bulk_window`, the single-entry strict reader
-  behind `load_verified_activation_cache_entry`, waits the same way. An entry
-  the map already holds costs one lookup, as before.
-- **What still refuses at once.** An unbound sealed readset does not wait, as
-  in `layer_streaming._await_layer_readset`. An entry the bound readset does
-  not declare, a covering entry that fails a hard check, and every refusal of
-  the landing record end the wait at once. Each refusal is still
-  `staged-not-serving`.
-- **Current window reads.** The landing protocol above predates immutable
-  readsets. With the tier policy active, `stream_exact_entry_tensors` checks
-  coverage once per window. Then `read_exact_entry_tensors` calls
-  `prefetch_exact_activation_cache_entries` to verify the window.
+For #1204, `perturbed_x_cache._await_entry_landing` called `residency_shard_reader.await_staged_spans`
+with one whole-file span per missing entry. It used the loader's batched `stage_cover_is_published` check,
+log messages and `record_range_wait` counters. The landing record governed the wait.
+A deadline applied only to entries outside its coverage.
+`_strict_lease_groups` checked all misses for one resolver together, repeated their lookups,
+and acquired one lease per tier (PQ #997, #1142). An entry already in the map cost one lookup.
+`_acquire_bulk_window`, the single-entry reader for `load_verified_activation_cache_entry`, used the same wait.
+The reader skipped the wait if the readset was unbound. An undeclared entry, a failed
+integrity check or a refusal from the landing record ended the read with `staged-not-serving`.
 
-Gates: the #1204 tests in `tests/test_strict_reader_tier_enforcement.py`. No
-format, pipeline default, stage or ship gate changes.
+Native readers require complete, immutable inputs. With the tier policy active, `stream_exact_entry_tensors`
+calls `joint_checkpoint_records._await_checkpoint_entries` to check coverage once per window.
+Then `read_exact_entry_tensors` calls `prefetch_exact_activation_cache_entries` to verify its contents.
+`tests/test_stage_cover_mid_copy_mover.py` checks declared spans.
+`tests/test_native_strict_refusals.py` checks that an unmapped, missing or corrupt entry
+exposes no tensors from the group and reads zero pool bytes.
 
 Stage B plans and admits its chain phase (2026-09-24,
 `fix/1163-chain-phase-admission`, PQ #1163). A chain-mode quantum rolls each
@@ -8584,9 +8570,8 @@ is read on a background thread while the consumer takes the current one, and
 the entries of a window are read on `PRISMAQUANT_LAYER_READ_THREADS` threads.
 Every per-entry check and refusal kind is unchanged. On the R13 layer-044
 plane, Stage B checkpoint-load went from 6.8 to 45.9 entries/s, 115 to
-770 MB/s (bench action `9e83f378e35c`). Gate:
-`tests/test_strict_reader_tier_enforcement.py`. No format, default, stage or
-ship gate changes.
+770 MB/s (bench action `9e83f378e35c`). `tests/test_native_strict_windows.py`
+checks the resident budget, one lease per group and the order of failures.
 
 Stage A chain split dispatch (2026-09-24, `ws-pl/stage-a-split-dispatch`,
 PQ #738). A split round now has a dispatcher. Until `pbcampaign` carries
@@ -9255,10 +9240,9 @@ A staged-range reader waits on PrismaBuild's landing record, not a constant
   still refuses a fallback wait at or above the row's smallest grace; its
   message and docstring say the landing record bounds every other wait.
 
-Gates: `tests/test_staged_wait_follows_pb_landing.py`,
-`tests/test_stagea_startup_hygiene.py`,
-`tests/test_strict_reader_tier_enforcement.py`. No format, pipeline default,
-stage or ship gate changes.
+The landing wait above belonged to PrismaBuild. For immutable inputs,
+`tests/test_native_strict_ownership.py` checks that a missing or changed shard
+refuses without a landing wait. `tests/test_stagea_startup_hygiene.py` checks checkpoint conflicts before GPU work.
 
 The Stage A chain reads nothing below its walk, a Stage A row reserves its
 plan's memory bound, and the Stage B preparation declares its read phases as
@@ -10184,9 +10168,9 @@ forward-input readiness wait asks one batched proof question per poll
 (`staged_lease.stage_covers_are_published`). No proof carries between
 windows: every window's acquire re-verifies each key under the ownership
 lock, so a range evicted between windows (PrismaBuild #904) is re-staged or
-refused, never read stale. Gates: `tests/test_strict_reader_tier_enforcement.py`,
-`tests/test_stage_cover_mid_copy_mover.py`. No format, default or ship gate
-changes.
+refused, never read stale. For immutable inputs, `tests/test_native_strict_windows.py` checks
+that grouped reads share one lease. `tests/test_stage_cover_mid_copy_mover.py` checks
+that missing or changed staged bytes refuse the read.
 
 Stage A's chain regime (2026-09-23, `ws-sa/stagea-throughput-997`, PQ #997):
 the render-free chain (`render_free_layer_roll`) can now carry B samples per
@@ -12254,9 +12238,9 @@ byte counts** (PQ #1026): the exact-entry readers (`read_single`,
 serve against the tier that served them, so the per-tier sum equals the bytes
 read; `handoff_template_path` takes an optional `template_id`, and the live
 pair passes one named for its root; see "Band-serial Stage B quanta (#996)"
-and §12 D44. No format, default, stage or ship gate changes. Gates:
-`tests/test_strict_reader_tier_enforcement.py`,
-`tests/test_verified_capture_load.py`.
+and §12 D44. `tests/test_native_strict_windows.py` checks the staged bytes for grouped
+and single reads. `tests/test_native_strict_app_consumers.py` checks them for verified activation
+loads. `tests/test_verified_capture_load.py` covers capture reads.
 
 Re-stamped (2026-09-23, `ws-1a/bf16-reduction-1028`) for **the bf16
 reduction flag's launch setting and stamp** (PQ #1028):
@@ -12404,7 +12388,7 @@ the stride against its derivation when it binds a slice, and
 `verify_adjoint_slice` checks where the header's stride places each
 record's layer. Gates: `tests/test_quantum_executable_readset.py`,
 `tests/test_quantum_boundary_readset.py`,
-`tests/test_strict_reader_tier_enforcement.py`,
+`tests/test_native_strict_app_consumers.py`,
 `tests/test_dispatch_joint_quanta.py`.
 
 Re-stamped (2026-09-23, `ws-1a/stageb-one-pass-spill-994`) for **the Stage B
@@ -12625,12 +12609,19 @@ keeps the successful pin and descriptor for the complete reader lifetime.
 Ordinary successful reads do no extra metadata work. Unknown authority,
 changed identity, and other SDK integrity refusals stop immediately; when
 no alternative can serve, hard file failures remain integrity refusals and
-missing/all-retiring alternatives serve no bytes. No HDD fallback, lease
-bypass, phase-policy change, or PB runtime change is introduced. Gates:
-`tests/test_staged_range_retiring_cover.py` uses real PB fragments, sidecars,
-pins, retiring marks, SSD/RAM admission, and exact releases.
+missing/all-retiring alternatives serve no bytes. The September tests used real PB
+fragments, sidecars and pins to check SSD/RAM admission and release.
 
-Re-stamped (2026-09-21, `fix/pq-903-stale-missing-waitable`) for **a stale covering row waiting instead of refusing** (PQ #903). After #902 every covering entry is asked, but every covering staged file missing still refused at once, even when the sealed readset declares the span and the layer's own range has not landed yet: the map is behind the file system (partial eviction or recompose lag), not the bytes unavailable. `ResidencyResolver._range_answer` now carries a typed missing cause (`errno.ENOENT` on the staged `lstat` with no RAM offer, never a `strerror` substring match); `staged_range_outcome` reports all-missing + declared as `RANGE_UNCOVERED` (same silent `range_misses` waitable miss as no covering entry) and all-missing + undeclared as `RANGE_UNDECLARED`. Any hard failure -- entry runs past the declared file, staged copy not regular, wrong size, or unreadable for any other errno including permission -- still refuses at once and reports the first hard reason (integrity first). The layer pre-flight waits on the waitable miss under its single deadline and the read below still refuses after the bound with no pool read. No format, lane, pin, kernel order or ship gate changes. Gates: `tests/test_staged_range_every_covering_entry.py`, `tests/test_strict_reader_tier_enforcement.py` (mid-wait map rewrite with real PB writers and lease paths).
+Re-stamped (2026-09-21, `fix/pq-903-stale-missing-waitable`) for **a stale covering row waiting instead of refusing** (PQ #903).
+A missing staged file could mean the map lagged behind an eviction or recompose.
+When all covering files were missing, `staged_range_outcome` returned `RANGE_UNCOVERED`
+for a declared span and `RANGE_UNDECLARED` for an undeclared span. Only a staged
+`lstat` with `errno.ENOENT` and no RAM offer counted as missing. The layer waited
+under one deadline and refused the read at expiry without reading pool bytes.
+An invalid extent, type, size or permission error still caused an immediate integrity refusal.
+The PB regression rewrote the map mid-wait. Immutable inputs now precede the reader.
+`tests/test_native_strict_ownership.py` checks that a missing, truncated or corrupt staged shard
+exposes no partial tensor, attempts no landing wait and reads zero pool bytes.
 
 Re-stamped (2026-09-21, `muse/stager904-reconciled-20260921`) for
 **retirement and close ownership** (PQ #918, #919, #920, #922): an unresolved queued or running stager
@@ -13349,8 +13340,9 @@ library scope) behavior is byte-identical. Boundary bulk reads need no
 `cost_streaming.py` change: `ExactBoundaryStorage.prefetch` already
 delegates to the gated exact-entry seam. RNG-02/SM-03 lease pinning,
 TIER-03 producer readset coverage, and TIER-04 legacy authorization stay
-named gaps. Gate: `tests/test_strict_reader_tier_enforcement.py` (plus
-`tests/test_joint_cost_quantum_runtime.py` offline isolation).
+named gaps in the September implementation. Native SSD reader coverage includes shard reads
+in `tests/test_native_strict_reader_contract.py` and cache, wire, activation and checkpoint reads
+in `tests/test_native_strict_app_consumers.py`. `tests/test_native_strict_refusals.py` also checks explicit offline reads.
 
 Lease follow-on (PQ #850, same branch, unmerged): strict reads pin
 through the exact PB family (`injected_context`/`acquire_for`/
@@ -13392,10 +13384,9 @@ complete). Selection stays separate from admission — the SDK's
 ownership-lock acquire remains the authority, movers are never invented
 from paths, and missing, contradictory or stale actual coverage refuses
 fail-closed with zero pool bytes. `covers_for_leads` remains as a legacy
-helper for callers naming one mover deliberately. Gate:
-`tests/test_stage_minimal_covers.py` beside
-`tests/test_strict_reader_tier_enforcement.py` (RAM-first preference and
-pin-lifetime behavior unchanged and still gated there).
+helper for callers naming one mover deliberately. The native SSD tests check
+that a missing unrelated object cannot block the requested read (`tests/test_stage_minimal_covers.py`)
+and that each window releases its own descriptors (`tests/test_native_strict_windows.py`).
 
 Re-stamped (2026-09-20, `flash/source-identity-portable-dev-20260920`) for
 **dev-portable source-identity reuse across hosts** (PQ #843). The six-field
@@ -24478,10 +24469,10 @@ dW_{i,f} = Q_f(W_i) − W_i                               # production-rendered
 ```
 
 The probe is `kl_fisher.fisher_probe_scalar`. The row's `dw_source` records
-`production_render`, `rendered`, or `rtn` — immaterial at fp4, decisive
-at fp8 (+36% served KL under RTN dW); `--require-production-cache` makes a missing rendered row
-fatal and the pipeline always passes it (`run-pipeline.sh:886`). Passthroughs are zero-cost by
-construction (`aura_cost.py:_ZERO_COST_FORMATS`). Every routed expert declared by the resolved
+`production_render`, `rendered`, or `rtn`. RTN dW had little effect at fp4 and raised served KL by 36% at fp8.
+`run_streamed_production_anchor_aura` always passes its renderer and `require_production_cache=True`
+to `compute_aura_cost_streamed`. When a supplied cache lacks a requested render, `_delta_w` raises in strict mode.
+Passthroughs are zero-cost by construction (`aura_cost.py:_ZERO_COST_FORMATS`). Every routed expert declared by the resolved
 `ModelProfile` is hard-excluded, independent of whether its physical weight is a packed 3-D
 Parameter or a per-expert 2-D `nn.Linear`
 (`routed_experts.py:ProfileRoutedExpertClassifier`,
@@ -31891,7 +31882,8 @@ parameter — `next(model.parameters())` returned a meta visual weight on the wr
 moved the activation snapshot to meta. Streamed AURA uses `runner.device`.
 `kl_measurement.measure_assignment_kl`, `validate_assignments_kl._measure_inplace_assignment_kl`,
 `validate_assignments_kl.main`, and `validation_harness._validation_cuda_graph_run`
-use the first parameter's device.
+use `next(model.parameters()).device`. On a partially-meta skeleton, verify that the first
+parameter is on the intended compute device before running these paths.
 
 **glm5_next streamed-forward wiring (2026-08-26).** The concat bridge was necessary but not
 sufficient: `glm5_next` is also the first architecture here whose decoder stack runs on
