@@ -427,9 +427,15 @@ def test_a_subpackage_the_build_excludes_is_not_expected_in_the_install(tmp_path
         "an interpreter carrying exactly what a wheel of the pin installs is "
         "on the pin; a digest that counts unshipped source files says it never is"
     )
-    # Conversely, unexpected stray files (including _dev and standalone .pyc) must flag drift.
+    # Conversely, unexpected stray files (_dev, standalone .pyc, .git, non-bytecode in __pycache__) flag drift.
     site_pkg = next(python.parent.parent.glob("lib/python*/site-packages/tessera"))
-    for rel in ("unshipped.bazel", "_dev/evil.py", "stray.pyc"):
+    pycache = site_pkg / "__pycache__"
+    pycache.mkdir(exist_ok=True)
+    (pycache / "encode.cpython-312.pyc").write_bytes(b"bytecode")
+    assert mod.main(["--python", str(python), "--pin-source", str(pin),
+                     "--clone", str(clone), "--pins-root", str(tmp_path / "pins"),
+                     "--check-only"]) == 0, "interpreter bytecode under __pycache__ must stay clean"
+    for rel in ("unshipped.bazel", "_dev/evil.py", "stray.pyc", ".git/stray.txt", "__pycache__/marker.txt"):
         stray = site_pkg / rel
         stray.parent.mkdir(parents=True, exist_ok=True)
         stray.write_text("# stray file in site-packages\n", encoding="utf-8")
@@ -437,6 +443,11 @@ def test_a_subpackage_the_build_excludes_is_not_expected_in_the_install(tmp_path
                          "--clone", str(clone), "--pins-root", str(tmp_path / "pins"),
                          "--check-only"]) == 1, f"stray {rel} in site-packages must trigger drift"
         stray.unlink()
+    link = pycache / "marker.txt"
+    link.symlink_to(site_pkg / "encode.py")
+    bad, err = mod.installed_identity(str(python))
+    assert bad is None and err is not None and "symlink" in err
+    link.unlink()
 
 
 def test_expected_identity_follows_real_wheel_rules(tmp_path):
@@ -480,7 +491,7 @@ def test_expected_identity_follows_real_wheel_rules(tmp_path):
         assert mod.expected_identity(ro) == expected
     finally:
         mod._ensure_user_writable(ro)
-    # Directory symlinks inside source are refused before staging.
+    # Directory symlinks and symlinks under __pycache__ inside source are refused before staging.
     ext = tmp_path / "outside"
     ext.mkdir()
     (ext / "injected.py").write_text("X = 1\n", encoding="utf-8")
@@ -488,6 +499,12 @@ def test_expected_identity_follows_real_wheel_rules(tmp_path):
     with pytest.raises(SystemExit, match="symlink"):
         mod.expected_identity(src)
     (src / "src" / "tessera" / "linked").unlink()
+    src_pc = src / "src" / "tessera" / "__pycache__"
+    src_pc.mkdir()
+    (src_pc / "marker.txt").symlink_to(ext / "injected.py")
+    with pytest.raises(SystemExit, match="symlink"):
+        mod.expected_identity(src)
+    shutil.rmtree(src_pc)
     # Matches an install carrying exactly the wheel's shipped files (not BUILD/debug/_dev).
     python = _venv_with_tessera(tmp_path, "VERSION = 2\n")
     site_serving = next(python.parent.parent.glob("lib/python*/site-packages/tessera/serving"))
