@@ -264,6 +264,9 @@ def _tessera_tree(root: Path, encoder_body: str) -> None:
     (dev / "__init__.py").write_text("", encoding="utf-8")
     (dev / "tooling.py").write_text("# repository tooling, not shipped\n",
                                     encoding="utf-8")
+    # Build metadata inside src/tessera that setuptools never packages into wheels.
+    (package / "unshipped.bazel").write_text("# unshipped bazel target file\n",
+                                             encoding="utf-8")
 
 
 @pytest.fixture(scope="module")
@@ -424,6 +427,13 @@ def test_a_subpackage_the_build_excludes_is_not_expected_in_the_install(tmp_path
         "an interpreter carrying exactly what a wheel of the pin installs is "
         "on the pin; a digest that counts unshipped source files says it never is"
     )
+    # Conversely, an unexpected stray file inside site-packages must still flag drift.
+    stray = next(python.parent.parent.glob("lib/python*/site-packages/tessera")) / "unshipped.bazel"
+    stray.write_text("# stray file in site-packages\n", encoding="utf-8")
+    rc_stray = mod.main(["--python", str(python), "--pin-source", str(pin),
+                         "--clone", str(clone), "--pins-root", str(tmp_path / "pins"),
+                         "--check-only"])
+    assert rc_stray == 1, "a stray non-package-data file in site-packages must trigger drift"
 
 
 def test_check_only_does_not_write_into_the_pins_root(tmp_path, tessera_clone):

@@ -167,30 +167,75 @@ def unshipped_packages(source: Path) -> list[str]:
     return list(find.get("exclude", []))
 
 
-def _package_skip(patterns: list[str], package: str = "tessera"):
+def shipped_package_data(source: Path) -> dict[str, list[str]] | None:
+    """Per-package data globs the build backend ships alongside ``.py`` files.
+
+    Non-Python files inside ``src/tessera`` (such as ``BUILD.bazel``) are not
+    installed into ``site-packages`` unless ``[tool.setuptools.package-data]``
+    declares them (or ``include-package-data`` is enabled).  Reading that
+    table from ``pyproject.toml`` keeps ``expected_identity`` aligned with the
+    wheel setuptools actually builds, without hardcoding filenames here.
+    """
+    pyproject = source / PYPROJECT_IN_TREE
+    if not pyproject.is_file():
+        raise SystemExit(f"{source} carries no {PYPROJECT_IN_TREE}")
+    config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    setuptools_cfg = config.get("tool", {}).get("setuptools", {})
+    if setuptools_cfg.get("include-package-data") or "package-data" not in setuptools_cfg:
+        return None
+    raw = setuptools_cfg["package-data"]
+    return {str(pkg): [str(pat) for pat in pats] for pkg, pats in raw.items()}
+
+
+def _match_package_data(sub: str, pattern: str) -> bool:
+    if "**" in pattern:
+        return fnmatch(sub, pattern)
+    sub_parts = sub.split("/")
+    pat_parts = pattern.split("/")
+    return (len(sub_parts) == len(pat_parts)
+            and all(fnmatch(part, pat) for part, pat in zip(sub_parts, pat_parts)))
+
+
+def _package_skip(patterns: list[str], package: str = "tessera",
+                  package_data: dict[str, list[str]] | None = None):
     """A ``tree_digest`` predicate for those patterns, over package paths."""
 
-    if not patterns:
+    if not patterns and package_data is None:
         return None
 
     def skip(rel: Path) -> bool:
-        dotted = ".".join((package, *rel.parts[:-1]))
-        return any(fnmatch(dotted, pattern) for pattern in patterns)
+        parts = rel.parts
+        dotted = ".".join((package, *parts[:-1]))
+        if any(fnmatch(dotted, pattern) for pattern in patterns):
+            return True
+        if package_data is None or rel.suffix == ".py":
+            return False
+        for depth in range(len(parts) - 1, -1, -1):
+            owner = ".".join((package, *parts[:depth]))
+            sub = "/".join(parts[depth:])
+            for pattern in (*package_data.get(owner, ()),
+                            *package_data.get("*", ()),
+                            *package_data.get("", ())):
+                if _match_package_data(sub, pattern):
+                    return False
+        return True
 
     return skip
 
 
-def package_digest(root: Path, unshipped: list[str] | None = None):
+def package_digest(root: Path, unshipped: list[str] | None = None,
+                   package_data: dict[str, list[str]] | None = None):
     """The digest of the ``tessera`` package alone, as an install would see it.
 
     A source tree carries ``pyproject.toml``, tests and CI that an install
     does not, so the two are only comparable over the package directory.  Paths
     are taken relative to it, so the same package under ``src/`` and under
-    ``site-packages/`` digests identically -- and subpackages the build config
-    excludes are dropped on both sides, because an install never has them and
-    a source tree always does.
+    ``site-packages/`` digests identically -- and subpackages or non-data files
+    the build config excludes are dropped on the source side, because an
+    install never has them and a source tree does.
     """
-    return tree_digest(root, _package_skip(unshipped or []))
+    return tree_digest(root, _package_skip(unshipped or [],
+                                           package_data=package_data))
 
 
 def _archive_into(commit: str, clone: Path, dest: Path) -> None:
@@ -458,13 +503,16 @@ def installed_identity(python: str,
 
 
 def expected_identity(source: Path,
-                      unshipped: list[str] | None = None) -> dict:
+                      unshipped: list[str] | None = None,
+                      package_data: dict[str, list[str]] | None = None) -> dict:
     """What a correct install of the pinned tree would report."""
 
     pkg = source / PACKAGE_IN_TREE
     if not pkg.is_dir():
         raise SystemExit(f"{source} carries no {PACKAGE_IN_TREE}")
-    digest, count = package_digest(pkg, unshipped)
+    if package_data is None and (source / PYPROJECT_IN_TREE).is_file():
+        package_data = shipped_package_data(source)
+    digest, count = package_digest(pkg, unshipped, package_data=package_data)
     return {
         "contract_sha256": hashlib.sha256(
             (source / CONTRACT_IN_TREE).read_bytes()).hexdigest(),
