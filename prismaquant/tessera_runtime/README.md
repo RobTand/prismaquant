@@ -41,7 +41,8 @@ because a digest bound from a working tree records what that tree happened to
 contain, which nobody else can re-derive.
 ## Current v75 pin
 
-The pin names `ea05d50e11a26230fc9134a9938462d3a9005857`, contract v75, lane schema v12, with 18 cells.
+The pin names `130ae7679d7f699a3898a2ec98ee16fb04a6db7f`, contract v75, lane schema v12, with 18 cells.
+On native IMG-N `tessera_activation_v1` T=2 routes, Tessera #2339 fills the ShortConv profile output from the returned states.
 The packaged contract SHA-256 is `649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67`.
 Changes from contract v69 (`e89757b9`) through v75 (`ea05d50e`):
 
