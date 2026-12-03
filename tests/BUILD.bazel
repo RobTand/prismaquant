@@ -27870,6 +27870,7 @@ pq_py_library(
         "//:prismaquant/tessera_census_cache.py",
         "//:prismaquant/visual_linears.py",
         "//:tools/benchmarks/joint_validation_pair.py",
+        "//:tools/duplication_inventory.py",
         "//:tools/full_kl_teacher_payload.py",
         "//:tools/measure_served_gold.py",
         "//:tools/tessera_campaign_container.py",

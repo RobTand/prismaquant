@@ -26,6 +26,8 @@ import json
 import random
 import subprocess
 from collections import defaultdict, deque
+from itertools import repeat
+from operator import and_, mul, xor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +41,8 @@ MIN_LINES = 6
 MIN_SHINGLES = 20
 SHINGLE = 6
 _K, _BANDS = 64, 16
+_HASH_MUL = 0x9E3779B97F4A7C15
+_HASH_MASK = (1 << 61) - 1
 # CLI entry points are expected once per script, not duplication.
 ENTRY_POINTS = frozenset({"main", "_main", "parse_args", "_parse_args",
                           "build_parser", "_build_parser", "cli"})
@@ -47,6 +51,38 @@ ENTRY_POINTS = frozenset({"main", "_main", "parse_args", "_parse_args",
 # still cover this exact file; adjacent adapters retain every check.
 STANDALONE_HELPER_NAMESPACES = frozenset({'tools.ci.graph_impact'})
 DIGEST_OWNERS = frozenset({"prismaquant/digests.py", "prismaquant/tensor_digests.py"})
+
+_AST_NODE_META: dict[type, tuple[str, tuple[str, ...], int]] = {}
+_NP_STATE = None
+
+
+def _load_numpy_minhash():
+    global _NP_STATE
+    if _NP_STATE is not None:
+        return _NP_STATE
+    try:
+        import numpy as np
+    except ImportError:
+        _NP_STATE = False
+    else:
+        _NP_STATE = (np, np.uint64(_HASH_MUL), np.uint64(_HASH_MASK))
+    return _NP_STATE
+
+
+def _node_meta(cls: type) -> tuple[str, tuple[str, ...], int]:
+    meta = _AST_NODE_META.get(cls)
+    if meta is not None:
+        return meta
+    tag = 1 if issubclass(cls, ast.Attribute) else (2 if issubclass(cls, ast.Call) else 0)
+    meta = (cls.__name__, getattr(cls, "_fields", ()), tag)
+    _AST_NODE_META[cls] = meta
+    return meta
+
+
+def _iter_stmt_children(node: ast.AST):
+    """Yield direct child statement/clause nodes in AST ``_fields`` order."""
+    for field in ("body", "handlers", "orelse", "finalbody", "cases"):
+        yield from node.__dict__.get(field) or ()
 
 
 def _files(root: Path):
@@ -57,14 +93,41 @@ def _files(root: Path):
 
 
 def _tokens(node: ast.AST) -> list[str]:
-    out = []
-    for sub in ast.walk(node):
-        kind = type(sub).__name__
-        if isinstance(sub, ast.Attribute):
-            kind += "." + sub.attr
-        elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
-            kind += ":" + sub.func.id
-        out.append(kind)
+    out: list[str] = []
+    append = out.append
+    todo: list[ast.AST] = [node]
+    todo_append = todo.append
+    idx = 0
+    meta_map = _AST_NODE_META
+    get_meta = _node_meta
+    ast_type = ast.AST
+    name_type = ast.Name
+    list_type = list
+    while idx < len(todo):
+        sub = todo[idx]
+        idx += 1
+        cls = type(sub)
+        meta = meta_map.get(cls)
+        if meta is None:
+            meta = get_meta(cls)
+        kind, fields, tag = meta
+        if tag == 1:
+            kind = f"{kind}.{sub.attr}"
+        elif tag == 2 and isinstance(sub.func, name_type):
+            kind = f"{kind}:{sub.func.id}"
+        append(kind)
+        if fields:
+            sub_dict = sub.__dict__
+            for field in fields:
+                val = sub_dict.get(field)
+                if val is None:
+                    continue
+                if type(val) is list_type:
+                    for item in val:
+                        if isinstance(item, ast_type):
+                            todo_append(item)
+                elif isinstance(val, ast_type):
+                    todo_append(val)
     return out
 
 
@@ -73,6 +136,27 @@ def _shingles(tokens: list[str]) -> frozenset[int]:
         int.from_bytes(hashlib.blake2b(
             "\x1f".join(tokens[i:i + SHINGLE]).encode(), digest_size=8).digest(), "big")
         for i in range(max(0, len(tokens) - SHINGLE + 1)))
+
+
+def _minhash_signature(shingles: frozenset[int], salts: list[int], *, _salts_arr=None) -> list[int]:
+    if not salts:
+        return []
+    np_state = _load_numpy_minhash()
+    if np_state:
+        np, mul_u64, mask_u64 = np_state
+        salts_arr = np.array(salts, dtype=np.uint64)[None, :] if _salts_arr is None else _salts_arr
+        arr = np.fromiter(shingles, dtype=np.uint64, count=len(shingles))
+        if arr.size <= 4096:
+            return ((((arr[:, None] ^ salts_arr) * mul_u64) & mask_u64).min(axis=0)).tolist()
+        acc = None
+        for start in range(0, arr.size, 4096):
+            part = (((arr[start:start + 4096, None] ^ salts_arr) * mul_u64) & mask_u64).min(axis=0)
+            acc = part if acc is None else np.minimum(acc, part)
+        return acc.tolist()
+    return [
+        min(map(and_, map(mul, map(xor, shingles, repeat(s)), repeat(_HASH_MUL)), repeat(_HASH_MASK)))
+        for s in salts
+    ]
 
 
 def _import_aliases(tree: ast.AST) -> dict[str, str]:
@@ -85,20 +169,23 @@ def _import_aliases(tree: ast.AST) -> dict[str, str]:
     shadowing, star imports and global/nonlocal declarations are unresolved.
     """
     aliases: dict[str, str] = {}
-    pending = deque(ast.iter_child_nodes(tree))
+    pending = deque(_iter_stmt_children(tree))
+    skip_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    import_type = ast.Import
+    import_from_type = ast.ImportFrom
     while pending:
         node = pending.popleft()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
-                             ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp,
-                             ast.GeneratorExp)):
+        if isinstance(node, skip_types):
             continue
-        pending.extend(ast.iter_child_nodes(node))
-        if isinstance(node, ast.Import):
+        if isinstance(node, import_type):
             for alias in node.names:
                 aliases[alias.asname or alias.name] = alias.name
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, import_from_type) and node.module:
+            module = node.module
             for alias in node.names:
-                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+                aliases[alias.asname or alias.name] = f"{module}.{alias.name}"
+        else:
+            pending.extend(_iter_stmt_children(node))
     return aliases
 
 
@@ -109,59 +196,6 @@ def _resolved_callee(func: ast.expr, aliases: dict[str, str]) -> str | None:
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
         return aliases.get(func.value.id, func.value.id) + "." + func.attr
     return None
-
-
-def _iter_scoped_calls(tree: ast.Module):
-    """Yield ``(call, scope, aliases)`` from the existing scope traversal.
-
-    The scope is the dotted chain of function/class names, or ``<module>``
-    at module level. A site is identified by scope, not line number, so the
-    baseline does not churn when unrelated lines shift; several calls of
-    one family inside the same scope count as one ratcheted site.
-    Definition headers use the enclosing environment while retaining their
-    historical function/class site label. Class imports apply to the class
-    body, but methods and nested expression scopes do not close over them.
-    The alias collector's documented static limits still apply here.
-    """
-    def walk(node, scope, aliases, enclosing):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            scope = scope + [node.name]
-            for field, value in ast.iter_fields(node):
-                if field == "body":
-                    continue
-                values = value if isinstance(value, list) else [value]
-                for child in values:
-                    if isinstance(child, ast.AST):
-                        yield from walk(child, scope, aliases, enclosing)
-            local = {**enclosing, **_import_aliases(node)}
-            closure = enclosing if isinstance(node, ast.ClassDef) else local
-            for child in node.body:
-                yield from walk(child, scope, local, closure)
-            return
-        if isinstance(node, ast.Lambda):
-            yield from walk(node.args, scope, aliases, enclosing)
-            yield from walk(node.body, scope, enclosing, enclosing)
-            return
-        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            # Only the first iterator is evaluated in the enclosing class
-            # body; the rest runs in the comprehension's implicit scope.
-            for index, generator in enumerate(node.generators):
-                yield from walk(generator.iter, scope,
-                                aliases if index == 0 else enclosing, enclosing)
-                yield from walk(generator.target, scope, enclosing, enclosing)
-                for condition in generator.ifs:
-                    yield from walk(condition, scope, enclosing, enclosing)
-            values = (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)
-            for child in values:
-                yield from walk(child, scope, enclosing, enclosing)
-            return
-        if isinstance(node, ast.Call):
-            yield node, ".".join(scope) or "<module>", aliases
-        for child in ast.iter_child_nodes(node):
-            yield from walk(child, scope, aliases, enclosing)
-
-    aliases = _import_aliases(tree)
-    yield from walk(tree, [], aliases, aliases)
 
 
 def digest_sites(root: Path = ROOT) -> list[str]:
@@ -188,23 +222,80 @@ def digest_sites(root: Path = ROOT) -> list[str]:
 
 
 def _digest_sites(rel: str, tree: ast.Module) -> set[str]:
-    sites = set()
-    for call, scope, aliases in _iter_scoped_calls(tree):
-        callee = _resolved_callee(call.func, aliases)
-        if callee is None:
-            continue
-        if callee.startswith("hashlib."):
-            sites.add(f"hashlib:{rel}::{scope}")
-        elif callee in ("json.dumps", "json.JSONEncoder") and any(
-                keyword.arg == "sort_keys"
-                and isinstance(keyword.value, ast.Constant)
-                and keyword.value.value is True
-                for keyword in call.keywords):
-            sites.add(f"sorted-json:{rel}::{scope}")
+    """Return ``family:file::scope`` strings from the lexical scope traversal.
+
+    The scope is the dotted chain of function/class names, or ``<module>``
+    at module level. A site is identified by scope, not line number, so the
+    baseline does not churn when unrelated lines shift; several calls of
+    one family inside the same scope count as one ratcheted site.
+    Definition headers use the enclosing environment while retaining their
+    historical function/class site label. Class imports apply to the class
+    body, but methods and nested expression scopes do not close over them.
+    The alias collector's documented static limits still apply here.
+    """
+    sites: set[str] = set()
+    def_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    comp_types = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+    def visit_children(node, scope_label, scope_parts, aliases, enclosing, *, skip=None):
+        node_dict = node.__dict__
+        for field in _node_meta(type(node))[1]:
+            if field == skip:
+                continue
+            value = node_dict.get(field)
+            if isinstance(value, list):
+                for child in value:
+                    if isinstance(child, ast.AST):
+                        visit(child, scope_label, scope_parts, aliases, enclosing)
+            elif isinstance(value, ast.AST):
+                visit(value, scope_label, scope_parts, aliases, enclosing)
+
+    def visit(node, scope_label, scope_parts, aliases, enclosing):
+        if isinstance(node, def_types):
+            next_parts = scope_parts + [node.name]
+            next_label = ".".join(next_parts)
+            visit_children(node, next_label, next_parts, aliases, enclosing, skip="body")
+            own = _import_aliases(node)
+            local = {**enclosing, **own} if own else enclosing
+            closure = enclosing if isinstance(node, ast.ClassDef) else local
+            for child in node.body:
+                visit(child, next_label, next_parts, local, closure)
+            return
+        if isinstance(node, ast.Lambda):
+            visit(node.args, scope_label, scope_parts, aliases, enclosing)
+            visit(node.body, scope_label, scope_parts, enclosing, enclosing)
+            return
+        if isinstance(node, comp_types):
+            # Only the first iterator is evaluated in the enclosing class
+            # body; the rest runs in the comprehension's implicit scope.
+            for index, generator in enumerate(node.generators):
+                visit(generator.iter, scope_label, scope_parts,
+                      aliases if index == 0 else enclosing, enclosing)
+                visit(generator.target, scope_label, scope_parts, enclosing, enclosing)
+                for condition in generator.ifs:
+                    visit(condition, scope_label, scope_parts, enclosing, enclosing)
+            for child in ((node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)):
+                visit(child, scope_label, scope_parts, enclosing, enclosing)
+            return
+        if isinstance(node, ast.Call):
+            callee = _resolved_callee(node.func, aliases)
+            if callee is not None:
+                if callee.startswith("hashlib."):
+                    sites.add(f"hashlib:{rel}::{scope_label}")
+                elif callee in ("json.dumps", "json.JSONEncoder"):
+                    if any(keyword.arg == "sort_keys"
+                           and isinstance(keyword.value, ast.Constant)
+                           and keyword.value.value is True
+                           for keyword in node.keywords):
+                        sites.add(f"sorted-json:{rel}::{scope_label}")
+        visit_children(node, scope_label, scope_parts, aliases, enclosing)
+
+    root_aliases = _import_aliases(tree)
+    visit(tree, "<module>", [], root_aliases, root_aliases)
     return sites
 
 
-def file_inventory(rel, source, *, include_same_file, salts):
+def file_inventory(rel, source, *, include_same_file, salts, _salts_arr=None):
     fingerprints = []
     functions = {}
     namespace = rel.removesuffix('.py').replace('/', '.')
@@ -215,7 +306,7 @@ def file_inventory(rel, source, *, include_same_file, salts):
              and namespace not in STANDALONE_HELPER_NAMESPACES]
 
     def walk(node, scope):
-        for child in ast.iter_child_nodes(node):
+        for child in _iter_stmt_children(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 qual = scope + [child.name]
                 location = f"{rel}:{child.lineno}" if include_same_file else rel
@@ -230,15 +321,18 @@ def file_inventory(rel, source, *, include_same_file, salts):
                         body = body[1:]
                     shingles = _shingles([t for stmt in body for t in _tokens(stmt)])
                     if len(shingles) >= MIN_SHINGLES:
-                        signature = [min(((h ^ s) * 0x9E3779B97F4A7C15) & ((1 << 61) - 1) for h in shingles)
-                                     for s in salts]
+                        signature = _minhash_signature(shingles, salts, _salts_arr=_salts_arr)
                         fingerprints.append((identity, list(shingles), signature))
                 walk(child, qual)
             else:
                 walk(child, scope)
 
     walk(tree, [])
-    return fingerprints, functions, sorted(_digest_sites(rel, tree)), names
+    if source.isascii() and "hashlib" not in source and "sort_keys" not in source:
+        digest_calls = []
+    else:
+        digest_calls = sorted(_digest_sites(rel, tree))
+    return fingerprints, functions, digest_calls, names
 
 
 def _scan_paths(root: Path, paths: list[Path], *, include_same_file: bool, cache=None) -> dict:
@@ -248,11 +342,14 @@ def _scan_paths(root: Path, paths: list[Path], *, include_same_file: bool, cache
     names: dict[str, set[str]] = defaultdict(set)
     rng = random.Random(7)
     salts = [rng.getrandbits(61) for _ in range(_K)]
+    np_state = _load_numpy_minhash()
+    salts_arr = np_state[0].array(salts, dtype=np_state[0].uint64)[None, :] if np_state else None
     rows = _K // _BANDS
     buckets = defaultdict(list)
 
     def collect(rel, source):
-        return file_inventory(rel, source, include_same_file=include_same_file, salts=salts)
+        return file_inventory(
+            rel, source, include_same_file=include_same_file, salts=salts, _salts_arr=salts_arr)
 
     for path in paths:
         rel = path.relative_to(root).as_posix()
@@ -265,18 +362,34 @@ def _scan_paths(root: Path, paths: list[Path], *, include_same_file: bool, cache
             names[name].add(rel)
         for identity, shingles, signature in local:
             index = len(fingerprints)
-            fingerprints.append((identity, frozenset(shingles)))
+            fingerprints.append((identity, identity.split("::", 1)[0], frozenset(shingles)))
             for band in range(_BANDS):
                 buckets[(band, tuple(signature[band * rows:(band + 1) * rows]))].append(index)
     pairs = set()
+    seen_pairs: set[tuple[int, int]] = set()
     for members in buckets.values():
-        for i in range(len(members)):
-            for j in range(i + 1, len(members)):
-                a, b = fingerprints[members[i]], fingerprints[members[j]]
-                if not include_same_file and a[0].split("::")[0] == b[0].split("::")[0]:
+        m_len = len(members)
+        if m_len < 2:
+            continue
+        for i in range(m_len):
+            mi = members[i]
+            id_a, file_a, sh_a = fingerprints[mi]
+            len_a = len(sh_a)
+            for j in range(i + 1, m_len):
+                mj = members[j]
+                key = (mi, mj) if mi < mj else (mj, mi)
+                if key in seen_pairs:
                     continue
-                if len(a[1] & b[1]) / len(a[1] | b[1]) >= THRESHOLD:
-                    pairs.add(tuple(sorted((a[0], b[0]))))
+                seen_pairs.add(key)
+                id_b, file_b, sh_b = fingerprints[mj]
+                if not include_same_file and file_a == file_b:
+                    continue
+                len_b = len(sh_b)
+                if min(len_a, len_b) / max(len_a, len_b) < THRESHOLD:
+                    continue
+                inter = len(sh_a & sh_b)
+                if inter / (len_a + len_b - inter) >= THRESHOLD:
+                    pairs.add((id_a, id_b) if id_a <= id_b else (id_b, id_a))
     return {
         "near_duplicates": sorted([list(p) for p in pairs]),
         "same_name_helpers": {n: sorted(m) for n, m in sorted(names.items()) if len(m) > 1},
