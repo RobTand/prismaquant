@@ -10,7 +10,6 @@ served validation remain independent gates. No measured table ships here.
 from __future__ import annotations
 
 import json
-import math
 import random
 import statistics
 from dataclasses import dataclass, replace
@@ -22,9 +21,13 @@ from typing import Any, Mapping, Sequence
 from . import measured_prices_rs
 from .rank_placement import device_placement_bytes as device_placement_bytes
 from .lane_eligibility import ServingContext
-from .serve_dispatch_table import DispatchTableError
+from .runtime_price_primitives import (
+    FIXED_TERM_FIELDS, OFF_STEP_FIELD, RANK_ADDITIVE_TERMS, RANK_FIELDS, RANK_PEAK_TERMS,
+    RANK_RESOURCES_SCHEMA, RANK_TIMING_RULE, RANK_VECTOR_FIELDS, UNOBSERVED_FIXED_FIELDS,
+    DispatchTableError, RankFixedCharge, RankResources, RuntimePriceError, RuntimeRankResources,
+    _integer, _number, _object, _sha, _string, identity_sha256,
+)
 from .schemas import strict_json_loads
-from .digests import DIRECT_ASCII_STRICT, is_sha256hex
 
 SCHEMA = "prismaquant.measured_runtime_prices.v1"
 CONTEXT_SCHEMA = "prismaquant.measured_runtime_context.v1"
@@ -35,17 +38,6 @@ PROVENANCE_TABLE_SCHEMA = "prismaquant.measured_runtime_prices.v2"
 PROVENANCE_IDENTITY_KIND = "prismaquant.runtime_provenance_relation.v1"
 RESOURCE_FIELDS = ("prefill_ms", "decode_ms", "serialized_bytes", "resident_bytes",
                    "peak_scratch_bytes", "activation_bytes", "kv_bytes")
-#: The off-step half of the placement obligation
-#: `max(scalar_budget_bytes, non_step_transient_peak_bytes)`, the producer's
-#: frozen `PLACEMENT_OBLIGATION` contract string. The seven fields above
-#: price one engine step; this prices what the engine still holds while no step
-#: is running. The admission gate demands the obligation be recomputable and
-#: nothing consumed it, so the DP pruned against the smaller of two numbers
-#: whenever the off-step peak was the larger. Absent means "not priced", never
-#: zero: a maximum taken against a default would read as the other side having
-#: been checked. Optional on the wire so every table emitted before this field
-#: existed keeps its digest.
-OFF_STEP_FIELD = "non_step_transient_peak_bytes"
 RESOURCE_FIELDS_WITH_OFF_STEP = RESOURCE_FIELDS + (OFF_STEP_FIELD,)
 #: A native row's returned output per measured phase, in logical bytes -- the
 #: observation's ``output_bytes`` (``native_operator_panel.consume_native_receipt``).
@@ -57,33 +49,6 @@ OUTPUT_BYTES_FIELD = "output_bytes"
 #: The transient charge boundary a context names (``RuntimeContext``).
 CONTEXT_BOUNDARY_FIELD = "transient_charge_boundary"
 
-#: The per-rank spelling of a row's resources, for a serving unit measured
-#: under tensor parallelism. One ranked MoE owner has no single scalar answer
-#: to "how many device bytes does this row cost": the ranks hold different
-#: halves of the same stack, so a rank sum and a rank maximum are both numbers
-#: no device ever held. The scalar fields above keep their meaning exactly, and
-#: a row whose price is per-rank says so on its face rather than shipping one
-#: of those two reductions under an existing name.
-#:
-#: ``prefill_ms``/``decode_ms`` stay ONE whole-owner measurement in both
-#: spellings. The tensor-parallel world's collective cost is inside that
-#: number; a rank record carries no timing, because a per-rank timing would
-#: invite a sum of ranks where a whole-owner apply was measured once.
-RANK_RESOURCES_SCHEMA = "prismaquant.runtime_rank_resources.v1"
-#: One rank's own record. Every axis is required: an undefined axis is an
-#: absence of evidence and never an implied zero, which is the whole reason
-#: this spelling exists next to the scalar one.
-RANK_FIELDS = ("rank", "resident_bytes", "peak_scratch_bytes",
-               "activation_bytes", "workspace_resident_bytes", "workspace_sha256",
-               "bound_sha256")
-RANK_VECTOR_FIELDS = ("schema", "world_size", "timing_rule", "prefill_ms", "decode_ms",
-                      "rank_medians_ms", "wire_bytes", "wire_sha256", "ranks")
-#: The one timing rule this spelling carries. A routed owner apply at a world
-#: above one was timed once on every rank, each including the runtime's own
-#: final all-reduce, so the world's own step cannot be faster than its slowest
-#: rank: the priced number is that rank's median, and every rank's median is
-#: retained beside it. It is never a sum of leaf timings and never a mean.
-RANK_TIMING_RULE = "slowest_rank_median_of_one_whole_owner_apply"
 #: The versioned input a per-rank device budget arrives under. Two things are
 #: declared together because either alone is a number nobody can check: the
 #: budget each rank has, and the fixed whole-engine charge that has to be added
@@ -98,17 +63,8 @@ RANK_DEVICE_BOUNDS_FIELDS = ("schema", "world_size", "provenance", "budgets_per_
 #: partition this consumer recomputed, and the axis admits.
 RANK_DEVICE_PROVENANCE = ("pending_measurement", "recomputed_full_engine_partition")
 _RANK_DEVICE_EVIDENCE_FIELDS = ("full_engine_report", "per_rank_partition")
-#: Terms that add across sequentially priced units, per rank. The wire extent
-#: is deliberately absent: one artifact is one charge, counted once by
-#: ``RuntimeRankResources.wire_bytes``, not once per rank that holds a copy of
-#: the same container.
-RANK_ADDITIVE_TERMS = ("resident_bytes", "workspace_resident_bytes")
-#: Terms that are independent per-rank maxima across those same units.
-RANK_PEAK_TERMS = ("peak_scratch_bytes", "activation_bytes")
-#: Terms a ranked consumer may not publish a device total without. The fixed
-#: whole-engine terms come from the full-engine gate, which today refuses every
-#: v2 table; the workspace is no longer one of them, because it has a versioned
-#: composition rule (``RANK_WORKSPACE_RULE``).
+#: A ranked device total requires the fixed whole-engine terms and the off-step peak.
+#: RANK_WORKSPACE_RULE accounts for rank workspace separately.
 RANK_WITHHELD_TERMS = ("fixed_resident_bytes", "fixed_activation_bytes",
                        "fixed_scratch_bytes", "fixed_kv_bytes", OFF_STEP_FIELD)
 #: How one process-global workspace becomes a per-rank charge, versioned because
@@ -121,42 +77,6 @@ RANK_WITHHELD_TERMS = ("fixed_resident_bytes", "fixed_activation_bytes",
 #: cannot be two allocations -- and distinct identities add, because they are
 #: distinct allocations.
 RANK_WORKSPACE_RULE = "sum_of_distinct_frozen_workspace_identities_per_rank"
-
-
-class RuntimePriceError(DispatchTableError):
-    """Missing, malformed, stale, or mismatched measured proposal evidence."""
-
-
-def _object(value: Any, fields: tuple[str, ...], where: str, *, optional=()) -> Mapping:
-    required = set(fields)
-    if not isinstance(value, Mapping) or not required <= value.keys() <= required.union(optional):
-        raise RuntimePriceError(f"{where}: expected exactly fields {sorted(fields)}" +
-                                (f" with optional fields {sorted(optional)}" if optional else ""))
-    return value
-
-
-def _string(value: Any, where: str) -> str:
-    if not isinstance(value, str) or not value.strip() or value != value.strip():
-        raise RuntimePriceError(f"{where}: expected a nonempty trimmed string")
-    return value
-
-
-def _sha(value: Any, where: str) -> str:
-    if not is_sha256hex(value):
-        raise RuntimePriceError(f"{where}: expected lowercase SHA-256")
-    return value
-
-
-def _integer(value: Any, where: str, minimum: int = 0) -> int:
-    if type(value) is not int or value < minimum:
-        raise RuntimePriceError(f"{where}: expected integer >= {minimum}")
-    return value
-
-
-def _number(value: Any, where: str, *, positive: bool = False) -> float:
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or (positive and value == 0):
-        raise RuntimePriceError(f"{where}: expected finite {'positive' if positive else 'nonnegative'} number")
-    return float(value)
 
 
 def _timestamp(value: Any, where: str) -> datetime:
@@ -175,9 +95,6 @@ def _json(path: str | Path) -> dict:
                                  RuntimePriceError(f"{path}: duplicate JSON key {key!r}"))
     except (OSError, ValueError) as exc:
         raise RuntimePriceError(f"cannot load {path}: {exc}") from exc
-
-
-identity_sha256 = DIRECT_ASCII_STRICT.sha256
 
 
 @dataclass(frozen=True)
@@ -388,165 +305,6 @@ class RuntimeResources:
             fields += (OFF_STEP_FIELD,) if OFF_STEP_FIELD in payload else ()
             fields += (OUTPUT_BYTES_FIELD,) if OUTPUT_BYTES_FIELD in payload else ()
         return cls(**_object(payload, fields, "resources"))
-
-
-@dataclass(frozen=True)
-class RankResources:
-    """One rank's own share of a priced row; nothing here is a reduction.
-
-    ``resident_bytes`` is what that rank holds; the module's *wire extent* is
-    one canonical owner charge on the vector (``wire_bytes``), because the
-    producer frames one whole-module container per rank and shards it locally --
-    the same bytes, not one artifact per rank;
-    ``peak_scratch_bytes`` and ``activation_bytes`` are that rank's own peaks
-    over the row's measured phases, not a maximum taken over its peers.
-    ``workspace_resident_bytes``/``workspace_sha256`` are the rank's *runtime
-    workspace* -- persistent engine state the row did not allocate itself --
-    carried with its frozen identity so no consumer has to guess whether two
-    rows are describing the same allocation.
-    """
-
-    rank: int
-    resident_bytes: int
-    peak_scratch_bytes: int
-    activation_bytes: int
-    workspace_resident_bytes: int
-    workspace_sha256: str
-    #: The digest this rank's own resource record carried before its roster was
-    #: attached (``runtime_provenance.routed_rank_bound``). Carried so two
-    #: ranks' records can be checked against each other's observation of them.
-    bound_sha256: str
-
-    def __post_init__(self):
-        _integer(self.rank, "per-rank resource rank")
-        for name in RANK_ADDITIVE_TERMS + RANK_PEAK_TERMS:
-            _integer(getattr(self, name), name)
-        _sha(self.workspace_sha256, "workspace_sha256")
-        _sha(self.bound_sha256, "bound_sha256")
-
-    def as_dict(self) -> dict:
-        return {name: getattr(self, name)
-                for name in ("rank",) + RANK_ADDITIVE_TERMS + RANK_PEAK_TERMS
-                + ("workspace_sha256", "bound_sha256")}
-
-    @classmethod
-    def from_dict(cls, payload: Mapping, *, where: str = "per-rank resources") -> "RankResources":
-        return cls(**_object(payload, RANK_FIELDS, where))
-
-
-@dataclass(frozen=True)
-class RuntimeRankResources:
-    """A row's per-rank resource vector, with one whole-owner timing pair.
-
-    ``world_size`` must equal the table context's ``tensor_parallel``: a vector
-    covering fewer ranks than the priced world is exactly the imbalance this
-    spelling exists to expose, and a vector covering more is pricing a box the
-    row was not measured on. The rank roster must be ``0..world_size-1`` once
-    each and in order, so a missing rank is a refusal rather than a hole a
-    later sum would quietly close.
-    """
-
-    prefill_ms: float
-    decode_ms: float | None
-    world_size: int
-    #: ``{"prefill": [...], "decode": [...]}``, one median per rank in rank
-    #: order. ``prefill_ms``/``decode_ms`` are the slowest rank's entry.
-    rank_medians_ms: Mapping[str, tuple[float, ...]]
-    #: The module's wire extent, counted ONCE for the whole owner: the producer
-    #: frames one canonical whole-module container and shards it locally, so
-    #: every rank holds a view of the same artifact rather than an artifact of
-    #: its own. ``wire_sha256`` binds the ordered member wire identities the
-    #: extent was summed from, so two ranks cannot disagree about the bytes.
-    wire_bytes: int
-    wire_sha256: str
-    ranks: tuple[RankResources, ...]
-
-    def __post_init__(self):
-        _number(self.prefill_ms, "prefill_ms")
-        if self.decode_ms is not None:
-            _number(self.decode_ms, "decode_ms")
-        _integer(self.wire_bytes, "wire_bytes")
-        _sha(self.wire_sha256, "wire_sha256")
-        _integer(self.world_size, "world_size", 1)
-        if not isinstance(self.ranks, tuple) or len(self.ranks) != self.world_size:
-            size = len(self.ranks) if isinstance(self.ranks, (tuple, list)) else "no"
-            raise RuntimePriceError(
-                f"per-rank resources must carry exactly one record per rank: world_size "
-                f"{self.world_size} against {size} records")
-        for entry in self.ranks:
-            if not isinstance(entry, RankResources):
-                raise RuntimePriceError("per-rank resources must be RankResources records")
-        covered = tuple(entry.rank for entry in self.ranks)
-        if covered != tuple(range(self.world_size)):
-            raise RuntimePriceError(
-                f"per-rank resources must cover ranks 0..{self.world_size - 1} once each and "
-                f"in order, and they cover {list(covered)}")
-        if (not isinstance(self.rank_medians_ms, Mapping)
-                or set(self.rank_medians_ms) != {"prefill", "decode"}):
-            raise RuntimePriceError(
-                "per-rank resources carry one prefill and one decode median for every rank")
-        medians = {}
-        for phase in ("prefill", "decode"):
-            values = self.rank_medians_ms[phase]
-            if (not isinstance(values, (tuple, list)) or len(values) != self.world_size):
-                raise RuntimePriceError(
-                    f"per-rank {phase} medians must name every rank of this world")
-            if phase == "decode" and self.decode_ms is None:
-                # A row that measured no decode carries no rank median either:
-                # an explicit absence, never a zero a reader could price.
-                if any(value is not None for value in values):
-                    raise RuntimePriceError(
-                        "a per-rank row with no priced decode carries no rank decode median")
-                medians[phase] = tuple(None for _ in values)
-            else:
-                medians[phase] = tuple(_number(value, f"rank {phase} median") for value in values)
-        object.__setattr__(self, "rank_medians_ms", MappingProxyType(medians))
-        for phase, priced in (("prefill", self.prefill_ms), ("decode", self.decode_ms)):
-            if priced is not None and priced != max(medians[phase]):
-                raise RuntimePriceError(
-                    f"a per-rank row prices the slowest rank's {phase} median, and this row "
-                    f"prices {priced} against {max(medians[phase])}")
-
-    def rank(self, index: int) -> RankResources:
-        if type(index) is not int or not 0 <= index < self.world_size:
-            raise RuntimePriceError(f"rank {index!r} is outside this row's world of {self.world_size}")
-        return self.ranks[index]
-
-    def as_dict(self) -> dict:
-        return {"schema": RANK_RESOURCES_SCHEMA, "world_size": self.world_size,
-                "timing_rule": RANK_TIMING_RULE,
-                "prefill_ms": self.prefill_ms, "decode_ms": self.decode_ms,
-                "rank_medians_ms": {phase: list(values)
-                                    for phase, values in self.rank_medians_ms.items()},
-                "wire_bytes": self.wire_bytes, "wire_sha256": self.wire_sha256,
-                "ranks": [entry.as_dict() for entry in self.ranks]}
-
-    @classmethod
-    def from_dict(cls, payload: Mapping, *, tensor_parallel: int,
-                  where: str = "row resources") -> "RuntimeRankResources":
-        fields = _object(payload, RANK_VECTOR_FIELDS, where)
-        if fields["schema"] != RANK_RESOURCES_SCHEMA:
-            raise RuntimePriceError(
-                f"{where}: unknown per-rank resource schema {fields['schema']!r}")
-        if fields["timing_rule"] != RANK_TIMING_RULE:
-            raise RuntimePriceError(
-                f"{where}: unknown per-rank timing rule {fields['timing_rule']!r}; a rank whose "
-                "timing rule is not this one priced something else")
-        if fields["world_size"] != tensor_parallel:
-            raise RuntimePriceError(
-                f"{where}: per-rank resources cover a world of {fields['world_size']!r} where "
-                f"this table's context declares tensor_parallel {tensor_parallel}")
-        ranks = fields["ranks"]
-        if not isinstance(ranks, (list, tuple)):
-            raise RuntimePriceError(f"{where}: per-rank resources must be an explicit ordered list")
-        medians = fields["rank_medians_ms"]
-        if not isinstance(medians, Mapping):
-            raise RuntimePriceError(f"{where}: per-rank medians must be an explicit mapping")
-        return cls(fields["prefill_ms"], fields["decode_ms"], fields["world_size"],
-                   {phase: medians[phase] for phase in ("prefill", "decode") if phase in medians},
-                   fields["wire_bytes"], fields["wire_sha256"],
-                   tuple(RankResources.from_dict(entry, where=f"{where} rank record")
-                         for entry in ranks))
 
 
 def parse_row_resources(payload: Any, *, tensor_parallel: int,
@@ -953,41 +711,12 @@ FIXED_RESOURCE_SCOPES = ("admitted", SHAPE_ONLY_SCOPE)
 
 
 def shape_only_fixed_resources(table: MeasuredRuntimeTable) -> tuple[RuntimeResources, dict]:
-    """The fixed charge for a consumer that reads none of the refused terms.
+    """Return resources for a shape-only sweep after fixed-resource admission refused the table.
 
-    ``admit_fixed_resources`` refuses every v2 table at the producer's current
-    schema version, and the refusal names its own subject: *"the native-row and
-    full-engine transient charge boundary is not versioned, so no candidate
-    activation or scratch term may be compared to a priced row"* (PQ debt D37).
-    That is about the four device terms in
-    ``runtime_provenance.FIXED_TERM_FIELDS`` and about the off-step transient
-    peak. It is not about ``runtime_provenance.UNOBSERVED_FIXED_FIELDS`` -- the
-    three fields the report schema carries no observation for at all, which the
-    same gate refuses only when a table declares one nonzero.
-
-    So this splits the table's declared charge along the gate's own line:
-
-    * the four device terms and the off-step peak are **withheld**. They are
-      zeroed in the returned object and named in the stamp, and the caller has
-      already refused every path that could compare one to a budget. Nothing
-      may publish a device number built from them:
-      ``serve_constraints.evaluate_measured_assignment`` withholds
-      ``device_memory_bytes`` under this scope rather than publish a sum with a
-      term missing from it.
-    * ``UNOBSERVED_FIXED_FIELDS`` are **checked, not trusted**. This re-runs the
-      gate's own ``if value:`` rule here, because a prefill sweep does read
-      ``prefill_ms`` as the offset of its SLO axis.
-
-    Nothing here relaxes a gate. ``admit_fixed_resources`` still refuses, this
-    table is still not admitted, ``fixed_resources_admitted`` stays ``False``
-    everywhere it is read, and three refusals are *added* on paths that would
-    otherwise read what the gate refused.
-
-    Returns ``(resources, stamp)``. The stamp carries the gate's refusal
-    verbatim and is written onto whatever document the caller emits.
+    The sweep can read fixed timing and serialized fields only when all three are zero.
+    Withhold the four fixed device terms and the off-step peak. The stamp lists them
+    and carries the original refusal. Callers withhold device totals under this scope.
     """
-    from .runtime_provenance import FIXED_TERM_FIELDS, UNOBSERVED_FIXED_FIELDS
-
     if table.runtime_provenance is None:
         raise RuntimePriceError(
             f"the {SHAPE_ONLY_SCOPE} fixed-resource scope narrows a refusal this table never "
@@ -1005,10 +734,7 @@ def shape_only_fixed_resources(table: MeasuredRuntimeTable) -> tuple[RuntimeReso
                 f"carries no timing or serialized partition, so this table's fixed {field} "
                 f"({value}) has no evidence")
     withheld = sorted([*FIXED_TERM_FIELDS.values(), OFF_STEP_FIELD])
-    # Rows that price themselves per rank withhold a second set of terms, on
-    # their own axis: the rank vector is published per rank, and no scalar
-    # device number may be built from it while the fixed charge and the
-    # runtime-global workspace have no versioned value.
+    # Ranked rows also withhold each rank's fixed device charge.
     ranked_rows = [row for row in getattr(table, "rows", ())
                    if isinstance(getattr(row, "resources", None), RuntimeRankResources)]
     stamp = {
@@ -1444,8 +1170,6 @@ class RankDeviceBounds:
         rather than one, and this constructor is the one place that decides
         whether a per-rank charge may reach a placement.
         """
-        from .runtime_provenance import RankFixedCharge
-
         if not isinstance(recomputation, RankFixedCharge):
             raise RuntimePriceError(
                 "an admitted per-rank charge is read from a "

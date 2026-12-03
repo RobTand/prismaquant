@@ -660,6 +660,7 @@ pq_py_library(
         ":prismaquant/pact_baseline",
         ":prismaquant/pact_hull",
         ":prismaquant/pact_selection",
+        ":prismaquant/runtime_provenance",
         ":prismaquant/select_validated_frontier",
     ],
 )
@@ -858,6 +859,18 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/native_runtime_cohort",
+    srcs = [
+        "prismaquant/native_runtime_cohort.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/runtime_price_primitives",
+        ":prismaquant/schemas",
     ],
 )
 
@@ -2362,6 +2375,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/native_operator_panel",
         ":prismaquant/native_receipt_table",
+        ":prismaquant/runtime_provenance",
     ],
 )
 
@@ -2734,6 +2748,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/runtime_price_primitives",
+    srcs = [
+        "prismaquant/runtime_price_primitives.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/prepriced_cost",
     srcs = [
         "prismaquant/prepriced_cost.py",
@@ -2858,6 +2884,20 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/qwen3_5",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/runtime_provenance",
+    srcs = [
+        "prismaquant/runtime_provenance.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/full_engine_resource_report",
+        ":prismaquant/runtime_price_primitives",
+        ":prismaquant/transient_charge_boundary",
     ],
 )
 
@@ -4451,7 +4491,6 @@ pq_py_library(
         "prismaquant/export_native_compressed.py",
         "prismaquant/footprint.py",
         "prismaquant/format_registry.py",
-        "prismaquant/full_engine_resource_report.py",
         "prismaquant/joint_aura.py",
         "prismaquant/joint_aura_rows.py",
         "prismaquant/joint_catalog_extension.py",
@@ -4470,7 +4509,6 @@ pq_py_library(
         "prismaquant/name_projection.py",
         "prismaquant/native_render_codec.py",
         "prismaquant/native_render_levers.py",
-        "prismaquant/native_runtime_cohort.py",
         "prismaquant/nvfp4_activation_contract.py",
         "prismaquant/perturbed_x_cache.py",
         "prismaquant/priced_cell.py",
@@ -4478,9 +4516,7 @@ pq_py_library(
         "prismaquant/read_traffic.py",
         "prismaquant/routed_experts.py",
         "prismaquant/rung_allowability.py",
-        "prismaquant/runtime_provenance.py",
         "prismaquant/runtime_shape_validators.py",
-        "prismaquant/serve_dispatch_table.py",
         "prismaquant/serving_profiles.py",
         "prismaquant/shape_runtime_prices.py",
         "prismaquant/shipcard.py",
@@ -4502,7 +4538,6 @@ pq_py_library(
         "prismaquant/tessera_serving_runtime_pin.py",
         "prismaquant/tessera_serving_scope.py",
         "prismaquant/tessera_shipcard.py",
-        "prismaquant/transient_charge_boundary.py",
     ],
     data = [
         ":files/prismaquant/lane_specs",
@@ -4573,6 +4608,7 @@ pq_py_library(
         ":prismaquant/mount_facts",
         ":prismaquant/mx_formats",
         ":prismaquant/native_results",
+        ":prismaquant/native_runtime_cohort",
         ":prismaquant/original_source_coordinates",
         ":prismaquant/pact_quality_types",
         ":prismaquant/probe_inventory",
@@ -4586,7 +4622,8 @@ pq_py_library(
         ":prismaquant/research_cost_acceptance",
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
-        ":prismaquant/resource_report_rs",
+        ":prismaquant/runtime_price_primitives",
+        ":prismaquant/runtime_provenance",
         ":prismaquant/schemas",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/shipcard_rs",
@@ -4608,6 +4645,7 @@ pq_py_library(
         ":prismaquant/tessera_menu_modes",
         ":prismaquant/tessera_reuse_authority",
         ":prismaquant/tied_embeddings",
+        ":prismaquant/transient_charge_boundary",
         ":prismaquant/visual_linears",
         "@pq_pip//accelerate",
         "@pq_pip//compressed_tensors",
@@ -5059,6 +5097,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/serve_dispatch_table",
         "@pq_pip//pytest",
     ],
 )
@@ -5075,6 +5114,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/native_row_admission",
+        ":prismaquant/runtime_provenance",
     ],
 )
 
@@ -5377,6 +5417,18 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "prismaquant/serve_dispatch_table",
+    srcs = [
+        "prismaquant/serve_dispatch_table.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/runtime_price_primitives",
+    ],
+)
+
 filegroup(
     name = "files/archive/mse_promotion_2026-07-30",
     srcs = glob(["archive/mse_promotion_2026-07-30/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -5591,6 +5643,7 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/prismaquant/nvfp4_cb_footprint",
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/serve_dispatch_table",
         "@pq_pip//pytest",
     ],
 )
@@ -5840,6 +5893,17 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/sensitivity_probe",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/transient_charge_boundary",
+    srcs = [
+        "prismaquant/transient_charge_boundary.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/runtime_price_primitives",
     ],
 )
 
@@ -6441,6 +6505,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/serve_dispatch_table",
     ],
 )
 
@@ -7696,7 +7761,10 @@ pq_py_library(
         ":prismaquant/native_execution_binding",
         ":prismaquant/native_panel_kind",
         ":prismaquant/native_row_admission",
+        ":prismaquant/native_runtime_cohort",
         ":prismaquant/record_fields",
+        ":prismaquant/runtime_provenance",
+        ":prismaquant/transient_charge_boundary",
     ],
 )
 
@@ -9227,6 +9295,8 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
         ":prismaquant/native_panel_kind",
+        ":prismaquant/native_runtime_cohort",
+        ":prismaquant/runtime_provenance",
     ],
 )
 
@@ -10668,9 +10738,11 @@ pq_py_library(
         ":prismaquant/pact_baseline",
         ":prismaquant/pact_hull",
         ":prismaquant/research_cost_acceptance",
+        ":prismaquant/runtime_provenance",
         ":prismaquant/saturation_select",
         ":prismaquant/schemas",
         ":prismaquant/serve_constraints",
+        ":prismaquant/serve_dispatch_table",
         ":prismaquant/tied_embeddings",
         ":prismaquant/visual_linears",
     ],
@@ -12653,6 +12725,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_fair_pricing_cycle",
+        ":prismaquant/runtime_provenance",
         "@pq_pip//pytest",
     ],
 )
@@ -14516,6 +14589,7 @@ pq_py_library(
         ":prismaquant/activation_fair_pricing_cycle",
         ":prismaquant/digests",
         ":prismaquant/layer_config",
+        ":prismaquant/runtime_provenance",
         ":prismaquant/schemas",
     ],
 )
@@ -14595,6 +14669,19 @@ pq_py_library(
         ":prismaquant/residency_map",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/full_engine_resource_report",
+    srcs = [
+        "prismaquant/full_engine_resource_report.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/record_fields",
+        ":prismaquant/resource_report_rs",
+        ":prismaquant/runtime_price_primitives",
     ],
 )
 

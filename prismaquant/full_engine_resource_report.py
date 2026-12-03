@@ -32,8 +32,9 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from . import record_fields, resource_report_rs
-from .measured_runtime_prices import RuntimePriceError, _integer, _object, _sha, _string
-from .runtime_provenance import ArtifactReader, _equal, _strict_json
+from .runtime_price_primitives import (
+    ArtifactReader, RuntimePriceError, _equal, _integer, _object, _sha, _strict_json, _string,
+)
 
 REPORT_SCHEMA = "tessera.full_engine_resource_report.v1"
 #: The producer's second envelope (the runtime's PR 556): the same seven members, plus
