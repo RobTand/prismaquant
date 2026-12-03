@@ -31129,12 +31129,20 @@ that match the pin are used: they are kept in a sealed memfd
 executed, so the program that runs is the program that was hashed. The
 worker budget (`PQ_SHIPCARD_RS_THREADS`) is part of that configuration check.
 Every descriptor the bridge or `SealedBuffer` opens is acquired through
-`io_buffers.open_owned`, which registers its close on an `ExitStack` before
-the call that opens it, and `SealedBuffer.close` clears its descriptor on the
-line that closes it. `tests/test_shipcard_rs.py` raises `KeyboardInterrupt`
-at every traced line of `shipcard_rs.py` and `io_buffers.py` in turn and
-finds each descriptor closed exactly once. An interrupt between two bytecodes
-of one line is not covered. The Python code stays the reference and
+`io_buffers.open_owned`, which registers a C-only close (`os.close` over the
+held list) on an `ExitStack` before the call that opens it. The stacks are
+closed as the last line of the guarded block and again in `finally`, not by a
+`with` block: CPython 3.12 emits a line event on a `with` exit outside its
+handler, and an interrupt there skipped the close. For the same reason the
+engine cache takes no lock: the sealed engine is handed over with
+`dict.setdefault` on one line, and a losing copy is closed by its stack.
+`SealedBuffer(size, owner=stack)` leaves its memfd's close on the caller's
+stack until the caller keeps the buffer; `SealedBuffer.close` closes and
+clears its descriptor on one line. `tests/test_shipcard_rs.py` raises
+`KeyboardInterrupt` at every traced line of `shipcard_rs.py` and
+`io_buffers.py` in turn and finds each descriptor closed exactly once, and a
+`close()` retried after an interrupt closes once. An interrupt between two
+bytecodes of one line is not covered. The Python code stays the reference and
 the refusal owner. The engine either returns a result or declines, and a
 decline runs the reference, which returns or raises its own error. The engine
 declines every input it cannot prove it answers byte for byte: a symlink in
