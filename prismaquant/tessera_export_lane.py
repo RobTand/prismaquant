@@ -174,25 +174,26 @@ def export_setup(model_path: str | Path, plan: Mapping[str, Any]) -> dict:
     inventory = serving_parts.source_inventory(source)
     surface = tessera_surface()
     surface.validate_serving_plan(dict(plan))
-    _shards, dense, packed, routed = surface.quantizable(source)
+    entries = {name: value for name, value in plan.items() if name != "schema"}
+    glm = architectures == ["Glm5NextForConditionalGeneration"]
+    selected = {name for name, value in entries.items() if isinstance(value, dict)} if glm else set()
+    _shards, dense, packed, routed = surface.quantizable(source, selected=selected)
     stacks = surface.expert_stacks(routed)
     packed_stacks = surface.packed_expert_stacks(packed)
     if set(stacks) & set(packed_stacks):
         raise TesseraExportLaneError("expert stack appears in both source layouts")
-    entries = {name: value for name, value in plan.items() if name != "schema"}
     stack_entries = {}
     for name, value in entries.items():
         if name in stacks or name in packed_stacks:
-            if not isinstance(value, dict):
-                raise TesseraExportLaneError(f"{name}: a stack plan requires its explicit source layout")
-            stack_entries[name] = value
+            if isinstance(value, dict):
+                stack_entries[name] = value
         elif name not in dense and name not in routed:
             raise TesseraExportLaneError(f"{name}: unsupported module kind or absent source tensor")
         elif isinstance(value, dict):
             if name in routed:
                 raise TesseraExportLaneError(f"{name}: routed units require a stack plan")
             grid = surface.grid_for_name(value["grid"])
-            if surface.MOE_ROUTER.match(name):
+            if surface.MOE_ROUTER.match(name) and name not in selected:
                 raise TesseraExportLaneError(f"{name}: unsupported module kind for quantization: router")
             try:
                 require_column_groups(dense[name][1], TESSERA_HALF)
@@ -212,7 +213,8 @@ def export_setup(model_path: str | Path, plan: Mapping[str, Any]) -> dict:
         for name, shape in sorted(shapes.items()):
             units.append({"tensor": name, "shape": list(shape), "kind": kind,
                           "source_shard": inventory[name],
-                          "recipe_unit": names.recipe_unit(names.checkpoint_to_live(name).target)})
+                          "recipe_unit": names.recipe_unit(names.checkpoint_to_live(
+                              name, multimodal=name in selected).target)})
     partitions = whole_layer_partitions(inventory, serving_parts)
     from .lane_spec import lane_spec_for_container
     lane = lane_spec_for_container("tessera")
@@ -707,10 +709,24 @@ def require_serving_target(target=None, *, table=None):
     return validated
 
 
+def _selected_glm_vision(profile, names) -> set[str]:
+    if profile.declared_architectures() != ("Glm5NextForConditionalGeneration",):
+        return set()
+    prefixes = tuple(root + "." for root in profile.visual_root_prefixes())
+    candidates = {name for name in names if name.startswith(prefixes)}
+    if candidates:
+        from tessera.export_serving import VISION_LINEAR
+
+        return {name for name in candidates if VISION_LINEAR.fullmatch(name + ".weight")}
+    return candidates
+
+
 def _source_unit_shapes(model_path: str | Path, profile,
                         shards: dict[str, str] | None = None, *,
                         source_scope=None,
-                        source_names: set[str] | None = None) -> dict[str, list[tuple[str, tuple]]]:
+                        source_names: set[str] | None = None,
+                        selected_vision: frozenset[str] | set[str] = frozenset(),
+                        ) -> dict[str, list[tuple[str, tuple]]]:
     """Read source headers and the shared name projection; never load weights.
 
     Keyed by the SOURCE unit: the checkpoint tensor name without its
@@ -724,7 +740,7 @@ def _source_unit_shapes(model_path: str | Path, profile,
     source units then found no shape at all (PrismaQuant #1388).  The name
     projection still decides which tensors are body units (``MAPPED``). An
     explicitly declared out-of-body source scope may add its own checkpoint
-    names without changing that body map.
+    names. An explicit GLM vision selection uses the profile's multimodal map.
 
     ``shards``, when given, is filled with ``{tensor: shard basename}`` for
     every mapped tensor, so a carried producer roster can be checked against
@@ -753,11 +769,11 @@ def _source_unit_shapes(model_path: str | Path, profile,
             seen.add(name)
             if source_names is not None:
                 source_names.add(name)
-            projected = projection.checkpoint_to_live(name)
+            unit = strip_weight_leaf(name)
+            projected = projection.checkpoint_to_live(name, multimodal=unit in selected_vision)
             if (projected.outcome != MAPPED and
                     (source_scope is None or source_scope.live_name(name) is None)):
                 continue
-            unit = strip_weight_leaf(name)
             shape = metadata.get("shape") if isinstance(metadata, Mapping) else None
             if not isinstance(shape, list) or any(
                     isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0
@@ -1378,7 +1394,8 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
                         body_projection.checkpoint_to_live(tensor).outcome == MAPPED):
                     raise TesseraExportLaneError(
                         f'{name}: MTP priced wire is outside the disjoint profile MTP source scope')
-        shapes = _source_unit_shapes(model_path, profile, shards, source_scope=mtp_scope)
+        shapes = _source_unit_shapes(model_path, profile, shards, source_scope=mtp_scope,
+                                     selected_vision=_selected_glm_vision(profile, selected))
         structures = {name: unit_structure_from_profile(name, profile) for name in selected}
         # The producer's projection first: it is the structural refusal, it is
         # cheaper than a route resolution, and it is what attests the executed
@@ -2397,14 +2414,9 @@ def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
     (``{"bits": 16, "data_type": "float"}``) is not in the translator's grammar
     and was refused as a quantised non-Tessera choice (PrismaQuant #1388).
 
-    Units the model profile declares outside the text graph (GLM's
-    ``model.visual.*`` tower) are left out of the view when they are BF16:
-    the translator plans the decoder body only and refuses a name outside it,
-    and the exporter already writes every non-body tensor at source precision
-    and names it in ``ignore``, so the omitted choice and the written bytes
-    agree.  A non-BF16 choice on such a unit is refused -- the exporter would
-    write it BF16, which is not what the allocation priced.  The omitted names
-    are recorded in the view's metadata.
+    Keep explicitly selected GLM vision rungs for the producer. Record BF16
+    units outside the text graph as source-precision omissions. The exporter
+    copies those tensors at source precision.
 
     Tessera still owns conversion from layer-config entries to wire plans.
     Called after scope/wire admission.
@@ -2439,9 +2451,6 @@ def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
             raise TesseraExportLaneError(f"expert projection: {exc}") from exc
         names = sorted(expanded)
 
-    def producer_entry(entry):
-        return "BF16" if canonicalize_format(entry) == "BF16" else entry
-
     name_projection = NameProjection(profile)
     source_names: set[str] | None = None
     if model_path is not None:
@@ -2459,26 +2468,32 @@ def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
         if model_path is None:
             raise TesseraExportLaneError('MTP export assignment needs its source model')
         mtp_scope = profile.source_scope('mtp', model_path)
+    vision_names = _selected_glm_vision(profile, names)
     projected: dict = {}
     outside_graph: list[str] = []
     for name in names:
-        entry = producer_entry(entries[owners.get(name, name)])
+        entry = entries[owners.get(name, name)]
+        fmt = canonicalize_format(entry)
+        if fmt == "BF16":
+            entry = "BF16"
+        selected_vision = name in vision_names and fmt.startswith("TESSERA_")
         if (entry == "BF16" and source_names is not None
                 and name + ".weight" not in source_names and name not in source_names):
             raise TesseraExportLaneError(
                 f"{name}: explicitly assigned BF16 source unit does not exist")
         if (name_projection.checkpoint_to_live(name + ".weight").outcome
                 == DECLARED_OUT_OF_GRAPH and
+                not selected_vision and
                 (mtp_scope is None or mtp_scope.live_name(name + '.weight') is None)):
             if entry != "BF16":
                 raise TesseraExportLaneError(
                     f"{name}: the model profile declares this unit outside the text "
-                    f"graph, and the allocation chose {entry!r} for it; the producer "
-                    "plans the decoder body only and writes this unit at source "
-                    "precision, so the priced choice would not be the written one")
+                    f"graph, and the allocation chose {entry!r} for it; "
+                    "this export requires source precision for the unit")
             outside_graph.append(name)
             continue
         if (entry != "BF16" and not name.startswith(body_root)
+                and not selected_vision
                 and (mtp_scope is None or mtp_scope.live_name(name + '.weight') is None)):
             raise TesseraExportLaneError(
                 f"{name}: low-bit source unit is not owned by the profile's decoder "
