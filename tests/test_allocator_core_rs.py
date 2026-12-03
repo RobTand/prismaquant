@@ -340,19 +340,19 @@ def _same(a, b):
 
 
 def _dp_in_domain(stats, candidates, target, precision):
-    """True when the reference reaches the DP, every in-range gain is a float, and numpy reports no event."""
+    """True when the reference reaches the DP, every loss is a float, and numpy reports no event."""
     try:
         total = sum(s["n_params"] for s in stats.values())
         baselines = {n: min(cs, key=lambda c: c.bits_per_param) for n, cs in candidates.items()}
         floor = sum(baselines[n].bits_per_param * stats[n]["n_params"] for n in candidates) / total
         n_bins = int(round((target - floor) / precision)) + 2
-        gains = [g for n, cs in candidates.items() for _, g, _ in
-                 _dp_options(baselines[n], cs, stats[n]["n_params"] / total, n_bins, precision)]
+        for n, cs in candidates.items():
+            _dp_options(baselines[n], cs, stats[n]["n_params"] / total, n_bins, precision)
         with np.errstate(over="raise", invalid="raise"):
             solve_allocation(stats, candidates, target, precision)  # numpy would report an event
     except Exception:  # noqa: BLE001 - the reference raises before or inside the DP
         return False
-    return target >= floor - 1e-6 and all(type(g) is float for g in gains)
+    return target >= floor - 1e-6 and all(type(c.predicted_dloss) is float for cs in candidates.values() for c in cs)
 
 
 def _inf_baseline_case():

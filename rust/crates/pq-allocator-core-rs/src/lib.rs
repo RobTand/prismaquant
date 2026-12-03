@@ -207,8 +207,8 @@ mod tests {
 
     #[test]
     fn a_signaling_nan_gain_is_an_invalid_event() {
-        let snan = f64::from_bits(0x7ff0_0000_0000_0001);
-        let a = unit(&[0], &[snan], &[0]);
+        let snan = [f64::from_bits(0x7ff0_0000_0000_0001)];
+        let a = unit(&[0], &snan, &[0]);
         assert_eq!(dp(std::slice::from_ref(&a), 2, INVALID), Err(Refusal::Decline));
         assert_eq!(dp(std::slice::from_ref(&a), 2, OVERFLOW).unwrap(), None);
         let quiet = unit(&[0], &[f64::NAN], &[0]);
