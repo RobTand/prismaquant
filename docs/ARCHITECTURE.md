@@ -5945,8 +5945,8 @@ refusal, for marked native cards.
 Re-stamped 2026-09-28 (PQ #1431, `sonnet/1431-reclaim-declarations`): the
 Stage B render stream and spill replay reclaimers now declare that their
 frees lower `MemAvailable` as well as committed bytes
-(`RENDER_STREAM_RECLAIM_LOWERS`, `SPILL_REPLAY_RECLAIM_LOWERS`,
-`joint_statistics_replay.py:363,372`). The GB10 probe measured both frees
+(`joint_statistics_replay.RENDER_STREAM_RECLAIM_LOWERS` and
+`joint_statistics_replay.SPILL_REPLAY_RECLAIM_LOWERS`). The GB10 probe measured both frees
 returning about the bytes freed to the host; the declaration of `committed`
 alone was wrong. The probe's midpoint criterion stays, but its host reading is
 the rise of the host reading the guard acts on: `MemAvailable` plus the pages
@@ -7090,15 +7090,15 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
   buffer queue are gone, and `tests/test_io_site_freeze.py` drops `_chunks`
   and `_start_read_buffers`.
 - **The spill yields to the next window's renders.** Its budget is
-  `GuardReadBudget` (`joint_statistics_replay.py:217`) with `yield_to` and
+  `joint_statistics_replay.GuardReadBudget` with `yield_to` and
   `floor_bytes`: the guard's live headroom less what the render stream's next
-  group will still hold (`ReadStream.unread_bytes`, `io_engine.py:760`), and
+  group will still hold (`io_engine.ReadStream.unread_bytes`), and
   never less than the two chunk buffers the replay phase reserves.
 - **Read-ahead depth follows measured consumer growth (PQ #2602, child of
   #1347).** As of: 2026-11-02. A reading of the process does not see the
   growth of the window the consumer is about to work, so read-ahead admitted
   against all of the live headroom is reclaimed, and read again, when that
-  growth lands. `GuardReadBudget` (`joint_statistics_replay.py:225`) now
+  growth lands. `GuardReadBudget.headroom_bytes`
   takes a per-window growth reserve off the live reading, from the stream it
   budgets (`ReadStream` binds itself with `bind_growth_source`;
   `ReadStream.window_growth_bytes`, `io_engine.py`):
@@ -7127,18 +7127,17 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
   claimed here.
 - **One pool, one reclaim order, and each step read (PQ #1383).** On a GB10
   the host and the device share one pool, so a shortfall can have several
-  reclaimers. `register_replay_reclaimers` (`joint_statistics_replay.py:375`,
-  called at `joint_cost_quantum.py:2383`) registers them in order of refill
-  cost: spill chunks read ahead (`reclaim_replay`,
-  `joint_replay_spill.py:1024`, which also hands the pinned allocator's idle
+  reclaimers. `joint_statistics_replay.register_replay_reclaimers`, called by
+  the layer quantum, registers them in order of refill
+  cost: spill chunks read ahead (`reclaim_replay` in
+  `joint_replay_spill.py`, which also hands the pinned allocator's idle
   blocks back; a 64 MiB re-read from local NVMe), then renders kept on the
   device (a device copy of a render already resident on the host), then
   renders read ahead (GBs re-read from the stage).
   - Each reclaimer declares which of the guard's three readings its frees
     lower: the cgroup's committed bytes, the CUDA reservation, or
-    `MemAvailable` (`*_RECLAIM_LOWERS`, `joint_statistics_replay.py:353`).
-    Each refusal term reads some of them (`TERM_READINGS`,
-    `memory_management.py:65`). For example, the cgroup term reads only
+    `MemAvailable` (the `*_RECLAIM_LOWERS` constants in `joint_statistics_replay.py`).
+    Each refusal term reads some of them (`memory_management.TERM_READINGS`). For example, the cgroup term reads only
     committed bytes, and the device envelope only the reservation.
   - Measured on the GB10, read at once after the free: the spill chunks and
     the renders read ahead lower committed bytes, since pinned buffers and
@@ -7160,7 +7159,7 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
     `/proc/meminfo`; a check runs per operator or allocation, not per token. The earlier declaration that shmem frees leave
     `MemAvailable` alone (a -28 MB reading) was that second case.
   - A check that would refuse makes one pass in order
-    (`CaptureMemoryGuard._reclaim`, `:702`). A reclaimer is asked only while
+    (`CaptureMemoryGuard._reclaim`). A reclaimer is asked only while
     a term that reads one of its readings is exceeded, and for the largest
     such excess. After each ask, the guard reads the process again.
   - The pass stops only when no term is exceeded. What a reclaimer reports
@@ -7185,10 +7184,10 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
   their requests are those powers of two exactly, and the charge is the
   rounded request (`_host_buffer_bytes`, `:630`). The block over stays: the
   GB10 pinned allocator returns small blocks off the 4 KiB grid.
-- **Renders kept on the device.** `RetainedRenderDeviceCache`
-  (`joint_statistics_replay.py:259`) keeps each render a window's first probe
+- **Renders kept on the device.** `joint_statistics_replay.RetainedRenderDeviceCache`
+  keeps each render a window's first probe
   copies to the device, in the render's own dtype, while
-  `CaptureMemoryGuard.device_headroom_bytes` (`memory_management.py:626`)
+  `CaptureMemoryGuard.device_headroom_bytes`
   admits it. That reading is the guard's own envelope, never
   `torch.cuda.mem_get_info`: the device envelope less the CUDA caching
   allocator's reservation, the host floor against `MemAvailable` (a CUDA
@@ -7197,10 +7196,9 @@ reader threads, two 64 MiB buffers deep, and its consumer waited 90 s of its
   phase's reservations; the smallest wins. Later probes widen the kept copy to FP32 instead of copying the
   host render again. The copy and the widening are exact, so every delta has
   the same bytes. A render the headroom does not admit takes the old path.
-  The cache is a device-side reclaimer: the guard now also calls reclaimers
-  registered with `device=True` (`:652`) on a device-envelope shortfall
-  (`:443`), and the cache empties the CUDA caching allocator after it drops
-  renders. Unguarded, it keeps nothing (`UNGUARDED_RENDER_CACHE_BYTES`).
+  The cache registers `RENDER_CACHE_RECLAIM_LOWERS` with the guard.
+  On a device-envelope shortfall, `CaptureMemoryGuard._reclaim` can ask the cache
+  to drop renders and empty the CUDA caching allocator. Unguarded, it keeps nothing (`UNGUARDED_RENDER_CACHE_BYTES`).
 - **Operator records once per window.** `record_operator` runs on a window's
   first probe and once more after its last probe, before `after_window`
   commits; the probes between read the resident render the first probe
@@ -7282,8 +7280,8 @@ four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
   order. The first failed entry raises `EntryError` at the consumer, naming
   the entry.
 - **Depth is the row's live headroom.** Stage B's budget is
-  `joint_statistics_replay.GuardReadBudget` (`:230`) over the capture guard.
-  `CaptureMemoryGuard.headroom_bytes` (`memory_management.py:596`) is the
+  `joint_statistics_replay.GuardReadBudget` over the capture guard.
+  `CaptureMemoryGuard.headroom_bytes` is the
   largest host allocation that keeps every term of the current phase's check
   passing: cgroup committed bytes plus the CUDA reservation, against the
   row's cgroup cap, aggregate envelope and host floor, less the phase's own
@@ -7342,16 +7340,15 @@ four synchronous 8 MiB `pread` streams at about 0.9 GB/s.
 - **Reclaim.** Renders read ahead belong to the stream, not to the PWC, until
   their window takes them. `ReadStream.reclaim` (`:908`) drops the
   farthest-ahead ones first.
-  - The guard asks it (`CaptureMemoryGuard.add_reclaimer`,
-    `memory_management.py:677`) before a check would refuse on a term that
+  - The guard asks the registered stream (`CaptureMemoryGuard._reclaim`) before a check would refuse on a term that
     reads committed bytes: the cgroup, aggregate or combined term. Then it
     reads the process again.
   - A dropped render is read again later.
   - The layer quantum's source baseline is taken with the stream paused and
     its measured bytes left out (`ReadStream.paused`, `:798`).
 - **Depth and the cgroup term (PQ #1383).** The stream's depth is
-  `GuardReadBudget.headroom_bytes` → `CaptureMemoryGuard.headroom_bytes`
-  (`memory_management.py:648`). That is the room under every term that a
+  the value that `GuardReadBudget.headroom_bytes` derives from
+  `CaptureMemoryGuard.headroom_bytes`. That is the room under every term that a
   host allocation moves, and the cgroup term is one of them, with the
   current phase's host reservation held against the cap.
   - The depth is read each time a read is admitted, and it knows only the
@@ -8641,21 +8638,16 @@ ship gate changes. A run without the split flags writes the same bytes.
 The dispatcher derives Stage B's load-phase grace (2026-09-24,
 `ws-sb4/stage-io-baseline`, PB #480). `checkpoint-load` and `handoff-load`
 commit no progress units, so their grace is the phase's whole time budget.
-It was a blanket 1800 s. `tools/dispatch_joint_quanta.py` now derives it per
-row as W + ceil(bytes / floor). W is the spec's
-`PRISMAQUANT_STAGED_RANGE_WAIT_S`. The reader sets one deadline, start + W,
-for every staged wait in the phase
-(`prismaquant/joint_adjoint_checkpoints.py:1989`,
-`prismaquant/joint_quantum_handoff.py:1033`), so the phase waits at most W in
-total outside a PrismaBuild landing record. Since PQ #1143 a spill
-consumer's `handoff-load` holds only the owner states and the shared-pass
-entries; each probe's plane is read in its `spill-pP` phase, whose waits
-have one bound per stream window, and whose compute grace counts those
-bytes in its read term. The bytes are the phase's count
-in the row's read plan. The built-in floor, 62,954,973 B/s, is the slowest
+In `tools/dispatch_joint_quanta.py`, `load_phase_grace` uses
+`ceil(phase_bytes / floor_bytes_per_s)` when the row declares a positive byte
+count and has a matching measured floor. `joint_checkpoint_records._await_checkpoint_entries`
+checks immutable coverage for each window. A spill consumer loads only the
+owner states and shared-pass entries during `handoff-load`. Each probe reads
+its plane during `spill-pP`, which counts those bytes in its compute grace.
+The built-in floor, 62,954,973 B/s, is the slowest
 30 s read window of the R13 layer-044 v4 and v5 gates (action keys
 `70e7baeb…`, `2dc14529…`), measured with one reader on the dl380g10 link.
-For layer 44 the grace is 300 + 546 = 846 s.
+For layer 44 the one-reader floor gives a load grace of 546 s.
 
 The floor applies only at the concurrency it was measured at. The link-reader
 count is the number of quantum rows the dispatch publishes, never a silent 1.
@@ -8671,7 +8663,7 @@ resubmitted row keeps the link count recorded in its first
 this dispatch another count, so it stays the same action. A phase whose plan declares no bytes, or 0 bytes, also
 takes the blanket grace.
 
-Each row's stamps (mode, grace, W, bytes, reader count and its source,
+Each row's stamps (mode, grace, bytes, reader count and its source,
 scope, and the floor with its source keys, or the reason for the blanket
 grace) ride the payload as `--progress-grace-derivation`. They also go into
 the dry-run row and the `quantum-submitted` state event. The quantum copies
@@ -11640,14 +11632,14 @@ units) included, stopped at `context_by_unit_from_stats` with "missing
 per-unit router_path/expert_id topology". Two changes:
 
 - The producer writes the probe's facts from the probe's sources.
-  `aura_cost.aura_unit_topology` (`:650`) gives an nn.Linear
+  `aura_cost.aura_unit_topology` gives an nn.Linear
   `router_path`/`expert_id` from `sensitivity_probe.discover_moe_structure`
   (`None`/`None` when no router places it) and a packed expert's per-expert
   view `_packed_experts_module` + `num_experts`, the count of the full profile
-  split, as `tessera_campaign` records for the same members. Both assemblers
-  merge it into every row (`aura_cost.py:1741`, `:1872`); the Stage B layer
-  quantum computes it with its roster, off the skeleton, before any window
-  loads (`joint_cost_quantum.py:1042`). A Linear the profile declares routed
+  split, as `tessera_campaign` records for the same members.
+  `aura_cost._assemble_streamed_aura_payload` includes the topology in each
+  unit's statistics. The Stage B layer quantum computes it from the roster
+  and skeleton before it loads a window. A Linear the profile declares routed
   that the walk cannot place gets no keys, so the scope reports it missing
   instead of recording an unobserved dense fact.
 - A table built before this is re-stamped, never guessed.
@@ -24476,8 +24468,8 @@ The report remains non-blocking and does not change allocation
 (`pipeline.assignment_kl_measurement`, `pipeline.STAGE_SETTINGS_KEYS`,
 `run-pipeline.sh`, `aura_assignment_kl`).
 
-`aura_cost.py`. Cost is the KL-adjoint inner product with the production-rendered weight error
-(`:5-14`, impl `:695-725`):
+In `aura_cost.py`, `_assemble_streamed_aura_payload` records the cost from
+probe inner products with the production-rendered weight error.
 
 ```
 predicted_dloss[i,f] = 0.5 · mean_k ( <gW_i^(k), dW_{i,f}> )²
@@ -24485,8 +24477,8 @@ gW_i^(k) = ∂/∂W_i fisher_probe_scalar(logits; seed=k)   # KL/GN Fisher, rade
 dW_{i,f} = Q_f(W_i) − W_i                               # production-rendered
 ```
 
-The probe is `kl_fisher.fisher_probe_scalar` (`kl_fisher.py:77-131`). `dW` provenance is
-recorded per row as `rendered` vs `rtn` (`aura_cost.py:184-223`) — immaterial at fp4, decisive
+The probe is `kl_fisher.fisher_probe_scalar`. The row's `dw_source` records
+`production_render`, `rendered`, or `rtn` — immaterial at fp4, decisive
 at fp8 (+36% served KL under RTN dW); `--require-production-cache` makes a missing rendered row
 fatal and the pipeline always passes it (`run-pipeline.sh:886`). Passthroughs are zero-cost by
 construction (`aura_cost.py:_ZERO_COST_FORMATS`). Every routed expert declared by the resolved
@@ -31896,9 +31888,10 @@ the body walk). Two companion fixes ride with it: the tensor-sink rename compose
 is an idempotent no-op for every text-only-skeleton family), and
 `fill_packed_expert_cache_entries` probes its compute device from the first **non-meta**
 parameter — `next(model.parameters())` returned a meta visual weight on the wrapper and
-silently `.to(meta)`'d the activation snapshot (the same fragile probe still exists in
-`aura_cost.py:1147`, `kl_measurement.py:1078`, `validate_assignments_kl.py:987/:1579`,
-`validation_harness.py:63`; audit before running those stages on a partially-meta skeleton).
+moved the activation snapshot to meta. Streamed AURA uses `runner.device`.
+`kl_measurement.measure_assignment_kl`, `validate_assignments_kl._measure_inplace_assignment_kl`,
+`validate_assignments_kl.main`, and `validation_harness._validation_cuda_graph_run`
+use the first parameter's device.
 
 **glm5_next streamed-forward wiring (2026-08-26).** The concat bridge was necessary but not
 sufficient: `glm5_next` is also the first architecture here whose decoder stack runs on
