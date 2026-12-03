@@ -69,7 +69,7 @@ def test_unset_engine_runs_reference(monkeypatch):
 def test_bridge_contract(tmp_path, monkeypatch, op, reply, code, mode, expected):
     _engine(tmp_path, monkeypatch, reply, code)
     monkeypatch.setenv("PQ_SHIPCARD_RS_MODE", mode)
-    reference = lambda: ["b" * 64] if "differs" in expected else [D] if mode else ["c" * 64]
+    reference = lambda: [D] if mode else ["c" * 64]
     run = lambda: shipcard_rs.native_or_reference(op, reference, root=tmp_path, scopes=[[False] * 3])
     if expected in ("ref", "fast"):
         assert run() == (reference() if expected == "ref" else [D])
