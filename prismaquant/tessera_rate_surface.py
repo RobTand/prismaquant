@@ -195,13 +195,28 @@ def _rs_read() -> bytes | None:
     return data
 
 
+def _memfd_create(flags: int) -> int:
+    name = "pq-rate-surface-rs"
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name, flags)
+    import ctypes  # a Python built without the wrapper: call libc, whose signature we state
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.memfd_create.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+    libc.memfd_create.restype = ctypes.c_int
+    fd = libc.memfd_create(name.encode(), flags)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    return fd
+
+
 def _rs_seal(data: bytes) -> int:
     """A read-only descriptor of a sealed in-memory copy of ``data``, so the executed bytes cannot change."""
-    flags = os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+    flags = 1 | 2  # MFD_CLOEXEC | MFD_ALLOW_SEALING (some builds of os lack the names)
     try:
-        writable = os.memfd_create("pq-rate-surface-rs", flags | 0x10)  # MFD_EXEC, known to kernels since 6.3
+        writable = _memfd_create(flags | 0x10)  # MFD_EXEC, known to kernels since 6.3
     except OSError:
-        writable = os.memfd_create("pq-rate-surface-rs", flags)
+        writable = _memfd_create(flags)
     try:
         with os.fdopen(writable, "wb", closefd=False) as out:
             out.write(data)
