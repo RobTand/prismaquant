@@ -186,7 +186,7 @@ def test_shared_skeleton_constructor_keeps_models_on_meta_and_preserves_resolver
 
     initialize_model_runtime()
     import transformers
-    from prismaquant import streaming_model as streaming
+    from prismaquant import streaming_skeleton as streaming
     config, resolved, calls = object(), object(), []
     class Model:
         @staticmethod

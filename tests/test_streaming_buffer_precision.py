@@ -121,13 +121,13 @@ def test_checkpoint_strict_fp32_parameters_keep_source_bytes(tmp_path, mode, mon
         device=torch.device('cpu'), dtype=torch.bfloat16, offload_folder=str(tmp_path))
     try:
         if mode == 'selected':
-            from prismaquant import autoscale, model_profiles, streaming_model
+            from prismaquant import autoscale, model_profiles, streaming_skeleton
             from prismaquant.cost_streaming import StreamedCausalLM
             from prismaquant.model_profiles import DefaultProfile
             profile = DefaultProfile()
             monkeypatch.setattr(profile, 'body_layer_prefix', lambda: 'layers')
             monkeypatch.setattr(model_profiles, 'detect_profile', lambda _: profile)
-            monkeypatch.setattr(streaming_model, '_resolve_declared_model_cls', lambda *_: PolicyModel)
+            monkeypatch.setattr(streaming_skeleton, '_resolve_declared_model_cls', lambda *_: PolicyModel)
             shapes = {'layers.0.strict': [1, 1], 'layers.0.ordinary': [1, 1]}
             plan = autoscale.selected_anchor_resources(strict_checkpoint, unit_shapes=shapes,
                 counts=dict.fromkeys(shapes, 1), max_act_rows=1, cache_slots=2,

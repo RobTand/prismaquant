@@ -230,7 +230,7 @@ def test_plain_text_config_takes_the_old_path_untouched(tmp_path, monkeypatch):
     def _must_not_run(*a, **k):  # pragma: no cover - asserted not called
         raise AssertionError("wrapper fallback ran for a plain text config")
 
-    monkeypatch.setattr("prismaquant.streaming_model._resolve_text_only_skeleton",
+    monkeypatch.setattr("prismaquant.streaming_skeleton._resolve_text_only_skeleton",
                         _must_not_run)
 
     resolved_cfg, model_cls = _skeleton_config_and_class(

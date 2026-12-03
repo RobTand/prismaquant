@@ -53,12 +53,12 @@ def _checkpoint(tmp_path, unselected=UNSELECTED):
 
 
 def _plan(tmp_path, monkeypatch, policy):
-    from prismaquant import autoscale, model_profiles, streaming_model
+    from prismaquant import autoscale, model_profiles, streaming_skeleton
     from prismaquant.model_profiles import DefaultProfile
     profile = DefaultProfile()
     monkeypatch.setattr(profile, 'body_layer_prefix', lambda: 'layers')
     monkeypatch.setattr(model_profiles, 'detect_profile', lambda _: profile)
-    monkeypatch.setattr(streaming_model, '_resolve_declared_model_cls', lambda *_: torch.nn.Module)
+    monkeypatch.setattr(streaming_skeleton, '_resolve_declared_model_cls', lambda *_: torch.nn.Module)
     shapes = {f'layers.{layer}.shared': SELECTED for layer in range(LAYERS)}
     return autoscale.selected_anchor_resources(tmp_path, unit_shapes=shapes,
         counts=dict.fromkeys(shapes, 1), max_act_rows=1, cache_slots=2,
