@@ -79,6 +79,8 @@ check)
     PQ_SHIPCARD_RS=$engine PQ_SHIPCARD_RS_CASES=${CASES:-2000} \
         tests differential -n 0 -s tests/test_shipcard_rs.py::test_randomized_differential_parity || status=1
     grep -h "pq-shipcard-rs parity" "$OUT/pytest-differential.log" | tee -a "$OUT/summary.txt" || status=1
+    tests docs tests/test_architecture_doc.py tests/test_docs_staleness.py tests/test_docs_entrypoints.py \
+        tests/test_io_site_freeze.py tests/test_tensor_digest_owner_recipes_2638.py || status=1
     venv=$(bash tools/flux/test_venv.sh)
     rc=0
     PATH=$venv/bin:$PATH GATE_BASE=$base GATE_HEAD=$rev tools/ci/static_checks.sh > "$OUT/static-checks.log" 2>&1 || rc=$?
