@@ -31469,14 +31469,19 @@ held list) on an `ExitStack` before the call that opens it. The stacks are
 closed as the last line of the guarded block and again in `finally`, not by a
 `with` block: CPython 3.12 emits a line event on a `with` exit outside its
 handler, and an interrupt there skipped the close. For the same reason the
-engine cache takes no lock: the sealed engine is handed over with
-`dict.setdefault` on one line, and a losing copy is closed by its stack.
-`SealedBuffer(size, owner=stack)` leaves its memfd's close on the caller's
-stack until the caller keeps the buffer; `SealedBuffer.close` closes and
-clears its descriptor on one line. `tests/test_shipcard_rs.py` raises
-`KeyboardInterrupt` at every traced line of `shipcard_rs.py` and
-`io_buffers.py` in turn and finds each descriptor closed exactly once, and a
-`close()` retried after an interrupt closes once. An interrupt between two
+engine cache takes no lock. A descriptor moves from its stack to a C
+`io.FileIO` on one line (`io_buffers._file_owning`): a gate list turns the
+stack's close off, then the file takes the descriptor. `SealedBuffer` and
+`sealed_executable` own their memfds this way, and `SealedBuffer.close` is the
+file's close, one C call that clears the number before `close(2)`. The engine
+cache publishes a sealed buffer with `dict.setdefault` on the line that turns
+its stack's close off, and turns it back on only when another call published
+first. `tests/test_shipcard_rs.py` raises `KeyboardInterrupt` at every traced
+line of `shipcard_rs.py` and `io_buffers.py` in turn (engine read, sealing,
+duplicate, subprocess, a `SealedBuffer`, `sealed_executable`) and finds no
+descriptor left open and none closed twice; a `close()` retried after an
+interrupt closes once, and an interrupt raised inside `setdefault` after
+publishing leaves the cached engine open. An interrupt between two
 bytecodes of one line is not covered. The Python code stays the reference and
 the refusal owner. The engine either returns a result or declines, and a
 decline runs the reference, which returns or raises its own error. The engine
