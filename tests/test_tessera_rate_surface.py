@@ -459,7 +459,7 @@ def test_an_infeasible_primary_budget_is_refused_before_a_huge_sensitivity_facto
     monkeypatch.setenv("PQ_RATE_SURFACE_RS", engine)
     records, kwargs = _gate_case(1)
     with pytest.raises(TesseraFormatError, match="cheapest assignment"):
-        rates.stack_transfer_regret_gate(records, **{**kwargs, "byte_budget": 1, "budget_sensitivity": (1e308,)})
+        rates.stack_transfer_regret_gate(records, **{**kwargs, "byte_budget": 2, "budget_sensitivity": (1e308,)})
 
 
 @needs_rs
@@ -480,7 +480,8 @@ def test_a_subclass_that_overrides_the_reference_total_is_left_to_python(monkeyp
         def reference_total(self):
             return 2.0 * super().reference_total()
 
-    records, kwargs = _gate_case(8)
+    records, _ = _population(random.Random(0))
+    kwargs = dict(unit_bytes={n: {640: 700, 768: 800, 960: 1000} for n in records}, byte_budget=2400, draws=50, seed=3)
     records = {n: Doubled(**{f.name: getattr(r, f.name) for f in dataclasses.fields(r)}) for n, r in records.items()}
     want, got = _both(monkeypatch, lambda: rates.stack_transfer_regret_gate(records, **kwargs))
     assert got == want and want[0] == "ok"
