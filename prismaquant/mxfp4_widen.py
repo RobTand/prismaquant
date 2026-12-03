@@ -54,7 +54,7 @@ from __future__ import annotations
 
 import torch
 
-from .nvfp4_activation_contract import _E2M1_POSITIVE
+from .format_grids import _E2M1_POSITIVE
 
 
 __all__ = [

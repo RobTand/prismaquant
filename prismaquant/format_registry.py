@@ -16,7 +16,10 @@ from typing import Callable, Iterable
 from prismaquant.nvfp4_activation_contract import (
     NVFP4_SERVED_ACTIVATION_CONTRACT,
     StaticActivationContract,
-    _E2M1_POSITIVE,
+)
+from .format_grids import (
+    _CODEBOOK_DEVICE_CACHE, _E2M1_POSITIVE, _codebook_on_device, _e2m1_codebook,
+    _mx_rounded_amax_power2, cpu_e2m1_codebook,
 )
 from prismaquant.schemas import (  # noqa: F401 -- re-exported for old import paths
     RETIRED_CODEBOOK_ARCHIVE,
@@ -422,17 +425,6 @@ def _rtn_uniform_int(w: _registry.torch.Tensor, bits: int, group_size: int,
     return w_rec.reshape(orig_shape).to(w.dtype)
 
 
-def _mx_rounded_amax_power2(amax: _registry.torch.Tensor) -> _registry.torch.Tensor:
-    """Round the block maximum with the FP4 mantissa mask."""
-    torch = _registry.torch
-    x = amax.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny)
-    raw = x.view(torch.int32).to(torch.int64)
-    val_to_add = 1 << (23 - 1 - 1)
-    sign_exponent_mask = ((1 << (8 + 1)) - 1) << 23
-    rounded = torch.bitwise_and(raw + val_to_add, sign_exponent_mask)
-    return rounded.to(torch.int32).view(torch.float32)
-
-
 def _snap_scale_e8m0(
     scale: _registry.torch.Tensor,
     *,
@@ -469,13 +461,6 @@ def _fp_values(exponents, mantissas, bias, maximum=math.inf):
     return sorted(values)
 
 
-def _e2m1_codebook(*, device=None) -> _registry.torch.Tensor:
-    torch = _registry.torch
-    values = set(_E2M1_POSITIVE)
-    return torch.tensor(sorted(values | {-value for value in values}),
-                        dtype=torch.float32, device=device)
-
-
 def _build_codebooks():
     torch = _registry.torch
     values = {
@@ -484,46 +469,10 @@ def _build_codebooks():
         "fp8_e4m3": _fp_values(16, 8, 7, 448.0),
         "fp8_e5m2": _fp_values(31, 4, 15),
     }
-    codebooks = {"fp4_e2m1": _e2m1_codebook(device="cpu")}
+    codebooks = {"fp4_e2m1": cpu_e2m1_codebook()}
     codebooks.update((name, torch.tensor(grid, dtype=torch.float32, device="cpu"))
                      for name, grid in values.items())
     return codebooks
-
-
-_CODEBOOK_DEVICE_CACHE: dict[tuple[int, str, _registry.torch.dtype], _registry.torch.Tensor] = {}
-
-
-def _codebook_on_device(
-    codebook: _registry.torch.Tensor,
-    *,
-    device: _registry.torch.device,
-    dtype: _registry.torch.dtype,
-) -> _registry.torch.Tensor:
-    torch = _registry.torch
-    if codebook.device == device and codebook.dtype == dtype:
-        return codebook.contiguous()
-    key = (id(codebook), str(device), dtype)
-    cached = _CODEBOOK_DEVICE_CACHE.get(key)
-    if cached is not None and cached.device == device and cached.dtype == dtype:
-        return cached
-    source = codebook
-    if (
-        torch.device(device).type == "cuda"
-        and codebook.device.type == "cpu"
-        and torch.cuda.is_available()
-        and not codebook.is_pinned()
-    ):
-        try:
-            source = codebook.pin_memory()
-        except RuntimeError:
-            source = codebook
-    cached = source.to(
-        device=device,
-        dtype=dtype,
-        non_blocking=bool(source.device.type == "cpu" and source.is_pinned()),
-    ).contiguous()
-    _CODEBOOK_DEVICE_CACHE[key] = cached
-    return cached
 
 
 def _make_rtn(codebook_name: str, group_size: int, mx_scale: bool = False):

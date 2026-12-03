@@ -20,13 +20,20 @@ claims no versioned fused contract.
 from __future__ import annotations
 
 from sys import modules as _modules
+from .format_grids import FP4_E2M1_MAX, FP8_E4M3_MAX, _E2M1_POSITIVE, _e2m1_positive_table
+from .native_render_policies import (
+    FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY, LEGACY_INPUT_GLOBAL_SCALE_POLICY,
+    MSE_GRID_INPUT_GLOBAL_SCALE_POLICY, NVFP4_INPUT_GLOBAL_SCALE_POLICIES,
+    NVFP4_INPUT_GLOBAL_SCALE_SUFFIX, UNCALIBRATED_INPUT_GLOBAL_SCALE,
+    input_global_scale_from_max_abs, input_global_scale_tensor,
+    resolve_input_global_scale_policy, resolve_input_global_scale_value,
+)
 from .name_projection import fused_dense_group, fused_sibling_group_key
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
 import math
-import os
 from pathlib import Path
 import re
 import struct
@@ -52,15 +59,7 @@ NVFP4_ACTIVATION_CONTRACT_SCHEMA = (
     "prismaquant.nvfp4_w4a4_activation.v1"
 )
 NVFP4_ACTIVATION_EXECUTION = "e2m1_group16_ue4m3_static"
-NVFP4_INPUT_GLOBAL_SCALE_SUFFIX = "input_global_scale"
 
-# Public numerical/compatibility constants.  Exporters and loaders must import
-# these rather than grow a second activation-scale convention.  In particular,
-# the uncalibrated value is a legacy compressed-tensors compatibility fallback;
-# versioned scale policies never select it implicitly.
-UNCALIBRATED_INPUT_GLOBAL_SCALE = 1.0
-FP4_E2M1_MAX = 6.0
-FP8_E4M3_MAX = 448.0
 FP4_GROUP_SIZE = 16
 
 #: The two arithmetic owners a priced activation row can have.  The name IS the
@@ -86,25 +85,12 @@ SERVED_QUANTIZER_IDENTITY_SCHEMA = (
     "prismaquant.served_quantizer_identity.v1"
 )
 
-LEGACY_INPUT_GLOBAL_SCALE_POLICY = (
-    "legacy_6_over_calibration_amax.v1"
-)
-FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY = (
-    "full_e4m3_range_448x6_over_calibration_amax.v1"
-)
-MSE_GRID_INPUT_GLOBAL_SCALE_POLICY = "mse_grid_calibrated.v1"
 #: The key the campaign's ``input_scales.safetensors`` carries its policy under
 #: in the container's ``__metadata__``, and the key the export gate reads it
 #: back from.  Spelled once so the writer and the reader cannot drift: a scale
 #: file whose label and whose values were produced by two different policies is
 #: exactly what RobTand/prismaquant#624 asks a gate to refuse.
 INPUT_GLOBAL_SCALE_POLICY_METADATA_KEY = "input_global_scale_policy"
-NVFP4_INPUT_GLOBAL_SCALE_POLICIES = frozenset({
-    LEGACY_INPUT_GLOBAL_SCALE_POLICY,
-    FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY,
-    MSE_GRID_INPUT_GLOBAL_SCALE_POLICY,
-})
-
 # ---------------------------------------------------------------------------
 # Executed activation-scale grouping (RobTand/prismaquant#624)
 # ---------------------------------------------------------------------------
@@ -613,8 +599,6 @@ NVFP4_STAGE_CALIBRATION_SOURCES = {
     }),
 }
 
-_E2M1_POSITIVE = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-
 #: The seven ties of the positive E2M1 grid, in normalised units
 #: (``t = |x| * G / stored_scale``).  Every one of them is a point where the
 #: rounding RULE decides -- not the arithmetic -- so a quantiser attestation
@@ -625,139 +609,6 @@ E2M1_MIDPOINTS = tuple(
     (_E2M1_POSITIVE[i] + _E2M1_POSITIVE[i + 1]) / 2.0
     for i in range(len(_E2M1_POSITIVE) - 1)
 )
-
-
-def resolve_input_global_scale_policy(
-    value: str | None = None,
-    *,
-    environ: Mapping[str, str] | None = None,
-) -> str:
-    """Resolve one explicit, stampable input-global-scale policy.
-
-    ``PRISMAQUANT_NVFP4_INPUT_GSCALE_FP8_RANGE`` remains a compatibility
-    input, but it is resolved once at export startup and the resulting policy
-    identity is serialized.  No runtime consumer needs to consult the env.
-    """
-
-    aliases = {
-        "legacy": LEGACY_INPUT_GLOBAL_SCALE_POLICY,
-        "legacy_6_over_calibration_amax": LEGACY_INPUT_GLOBAL_SCALE_POLICY,
-        LEGACY_INPUT_GLOBAL_SCALE_POLICY: LEGACY_INPUT_GLOBAL_SCALE_POLICY,
-        "full": FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY,
-        "full_e4m3": FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY,
-        "full_e4m3_range": FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY,
-        "full_e4m3_range_448x6_over_calibration_amax": (
-            FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY
-        ),
-        FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY: (
-            FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY
-        ),
-        "mse": MSE_GRID_INPUT_GLOBAL_SCALE_POLICY,
-        "mse_grid": MSE_GRID_INPUT_GLOBAL_SCALE_POLICY,
-        "mse_grid_calibrated": MSE_GRID_INPUT_GLOBAL_SCALE_POLICY,
-        MSE_GRID_INPUT_GLOBAL_SCALE_POLICY: MSE_GRID_INPUT_GLOBAL_SCALE_POLICY,
-    }
-    if value is None:
-        env = os.environ if environ is None else environ
-        value = (
-            FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY
-            if str(env.get(
-                "PRISMAQUANT_NVFP4_INPUT_GSCALE_FP8_RANGE", "0"
-            )).strip() == "1"
-            else LEGACY_INPUT_GLOBAL_SCALE_POLICY
-        )
-    canonical = aliases.get(str(value).strip().lower())
-    if canonical is None:
-        raise ValueError(
-            f"unknown NVFP4 input-global-scale policy {value!r}; expected "
-            f"one of {sorted(NVFP4_INPUT_GLOBAL_SCALE_POLICIES)}"
-        )
-    return canonical
-
-
-def input_global_scale_from_max_abs(
-    max_abs: float,
-    *,
-    policy: str,
-    nonpositive_fallback: float | None = None,
-) -> float:
-    """Return a finite positive F32-representable calibrated scalar.
-
-    ``nonpositive_fallback`` exists only for legacy compressed-tensors export,
-    whose historical all-zero behavior serialized ``1.0``.  It is opt-in so a
-    versioned activation contract continues to reject missing/degenerate
-    calibration.  Non-finite positive values and NaNs always fail closed.
-    """
-
-    canonical = resolve_input_global_scale_policy(policy)
-    if canonical == MSE_GRID_INPUT_GLOBAL_SCALE_POLICY:
-        raise ValueError(
-            "mse_grid_calibrated.v1 requires activation samples; call "
-            "select_mse_grid_input_global_scale"
-        )
-    value = float(max_abs)
-    if value <= 0.0 and nonpositive_fallback is not None:
-        return float(input_global_scale_tensor(nonpositive_fallback).item())
-    if not math.isfinite(value) or value <= 0.0:
-        raise ValueError(
-            f"NVFP4 activation calibration max_abs must be finite and > 0, "
-            f"got {max_abs!r}"
-        )
-    numerator = FP4_E2M1_MAX
-    if canonical == FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY:
-        numerator *= FP8_E4M3_MAX
-    # The artifact tensor is F32.  Digest and export the rounded value, not a
-    # Python-f64 value that the loader can never observe.
-    result = struct.unpack("<f", struct.pack("<f", numerator / value))[0]
-    if not math.isfinite(result) or result <= 0.0:
-        raise ValueError(
-            f"NVFP4 input_global_scale is not finite/positive after F32 "
-            f"rounding: max_abs={value}, policy={canonical}, value={result}"
-        )
-    return result
-
-
-def input_global_scale_tensor(value: float) -> _this.torch.Tensor:
-    """Canonical compressed-tensors scalar representation: F32 shape ``[1]``."""
-
-    rounded = struct.unpack("<f", struct.pack("<f", float(value)))[0]
-    if not math.isfinite(rounded) or rounded <= 0.0:
-        raise ValueError(
-            f"input_global_scale must be finite and > 0, got {value!r}"
-        )
-    torch = _this.torch
-    return torch.tensor([rounded], dtype=torch.float32)
-
-
-def resolve_input_global_scale_value(
-    override: float | None = None,
-    *,
-    target: str | None = None,
-    calibrated_scales: Mapping[str, float] | None = None,
-    allow_uncalibrated_fallback: bool = False,
-) -> float:
-    """Resolve explicit override -> calibrated mapping -> legacy fallback.
-
-    The fallback is deliberately disabled by default.  Calling with
-    ``allow_uncalibrated_fallback=True`` preserves old native-export bytes but
-    also means the result cannot attest the versioned fused-W4A4 contract.
-    """
-
-    value = override
-    if value is None and target is not None and calibrated_scales:
-        value = calibrated_scales.get(str(target))
-    if value is None:
-        if not allow_uncalibrated_fallback:
-            raise ValueError(
-                "NVFP4 activation contract has no calibrated "
-                f"{NVFP4_INPUT_GLOBAL_SCALE_SUFFIX}"
-                + (f" for {target!r}" if target is not None else "")
-            )
-        value = UNCALIBRATED_INPUT_GLOBAL_SCALE
-    # Preserve legacy override/map semantics.  Artifact construction performs
-    # the existing F32 cast; strict contract paths use input_global_scale_tensor
-    # when they build and digest their physical mapping.
-    return float(value)
 
 
 def group_fused_sibling_targets(
@@ -869,7 +720,7 @@ def load_activation_cache_samples(
 ) -> dict[str, _this.torch.Tensor]:
     """Load only relevant input samples from the existing probe cache."""
 
-    from prismaquant.measure_quant_cost import ActivationIndex
+    from prismaquant.activation_index import ActivationIndex
 
     root = Path(cache_dir)
     if not root.is_dir():
@@ -1555,21 +1406,6 @@ def nvfp4_stored_scale_from_amax(amax: _this.torch.Tensor, g) -> _this.torch.Ten
     torch = _this.torch
     return (amax / FP4_E2M1_MAX * g).clamp(max=FP8_E4M3_MAX).to(
         torch.float8_e4m3fn)
-
-
-def _e2m1_positive_table(device) -> _this.torch.Tensor:
-    """The eight positive E2M1 magnitudes, device-resident.
-
-    The registry already owns device-resident format constants; its sorted
-    E2M1 table ends with these eight positive encodings, including ``+0``.
-    Reuse that view instead of copying a Python tuple to CUDA on every call.
-    """
-    from .format_registry import _CODEBOOKS, _codebook_on_device
-
-    torch = _this.torch
-    return _codebook_on_device(
-        _CODEBOOKS["fp4_e2m1"], device=device, dtype=torch.float32,
-    )[-len(_E2M1_POSITIVE):]
 
 
 def nvfp4_e2m1_normalize(

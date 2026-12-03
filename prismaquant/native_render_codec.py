@@ -14,8 +14,12 @@ from typing import Callable, Mapping, Sequence
 
 import torch
 
-from . import nvfp4_activation_contract as _nvfp4_activation_contract
-from .format_registry import _mx_rounded_amax_power2
+from .format_grids import FP4_E2M1_MAX, FP8_E4M3_MAX, _E2M1_POSITIVE, _mx_rounded_amax_power2
+from .native_render_policies import (
+    NVFP4_SCALE_RULE_ENV, NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE, NVFP4_SCALE_RULE_JOINT_MSE,
+    NVFP4_SCALE_RULE_STATIC_6, UNCALIBRATED_INPUT_GLOBAL_SCALE, input_global_scale_from_max_abs,
+    resolve_input_global_scale_policy, resolve_input_global_scale_value, resolve_nvfp4_scale_rule,
+)
 from .fp8_dynamic import fp8_dynamic_weight_qdq
 from .mx_formats import e8m0_to_scale, mxfp8_e4m3_qdq
 from .native_render_levers import NativeRenderLevers
@@ -36,31 +40,7 @@ def __dir__():
     return sorted(globals().keys() | _CT_NAMES)
 
 
-NVFP4_MAX = _nvfp4_activation_contract.FP4_E2M1_MAX
-FP8_E4M3_MAX = _nvfp4_activation_contract.FP8_E4M3_MAX
-NVFP4_SCALE_RULE_ENV = "PRISMAQUANT_NVFP4_SCALE_RULE"
-NVFP4_SCALE_RULE_STATIC_6 = "static_6"
-NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE = "four_over_six_mse"
-NVFP4_SCALE_RULE_JOINT_MSE = "joint_mse"
-_NVFP4_SCALE_RULE_ALIASES = {
-    "": NVFP4_SCALE_RULE_STATIC_6,
-    "default": NVFP4_SCALE_RULE_STATIC_6,
-    "static": NVFP4_SCALE_RULE_STATIC_6,
-    "static_6": NVFP4_SCALE_RULE_STATIC_6,
-    "six": NVFP4_SCALE_RULE_STATIC_6,
-    "6": NVFP4_SCALE_RULE_STATIC_6,
-    "4/6": NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE,
-    "4over6": NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE,
-    "four_over_six": NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE,
-    "four_over_six_mse": NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE,
-    "mse": NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE,
-    "joint": NVFP4_SCALE_RULE_JOINT_MSE,
-    "joint_mse": NVFP4_SCALE_RULE_JOINT_MSE,
-    "joint_scale": NVFP4_SCALE_RULE_JOINT_MSE,
-    "joint_scale_opt": NVFP4_SCALE_RULE_JOINT_MSE,
-    "joint_scale_optimization": NVFP4_SCALE_RULE_JOINT_MSE,
-    "codebook_mse": NVFP4_SCALE_RULE_JOINT_MSE,
-}
+NVFP4_MAX = FP4_E2M1_MAX
 _DO_NO_HARM_STATS: Counter = Counter()
 
 
@@ -117,34 +97,9 @@ def _nvfp4_codebook(device, dtype=torch.float32) -> torch.Tensor:
     key = (str(device), dtype)
     cb = _NVFP4_CODEBOOK_CACHE.get(key)
     if cb is None:
-        cb = torch.tensor(_nvfp4_activation_contract._E2M1_POSITIVE, device=device, dtype=dtype)
+        cb = torch.tensor(_E2M1_POSITIVE, device=device, dtype=dtype)
         _NVFP4_CODEBOOK_CACHE[key] = cb
     return cb
-
-
-def resolve_nvfp4_scale_rule(raw: str) -> str:
-    """Canonicalize the NVFP4 block-scale rule.
-
-    ``static_6`` is the compressed-tensors/llm-compressor default: every
-    16-value block maps its maximum magnitude to FP4 code ±6.  FourOverSix
-    evaluates max-to-6 and max-to-4 and keeps the lower block-MSE scale while
-    preserving the same NVFP4 on-disk schema and vLLM runtime kernel.
-    ``joint_mse`` extends that packer-compatible candidate set to every
-    positive NVFP4 codebook level, making FourOverSix a strict subset.
-    """
-    key = str(raw).strip().lower().replace("-", "_")
-    try:
-        return _NVFP4_SCALE_RULE_ALIASES[key]
-    except KeyError as exc:
-        allowed = ", ".join(sorted({
-            NVFP4_SCALE_RULE_STATIC_6,
-            NVFP4_SCALE_RULE_FOUR_OVER_SIX_MSE,
-            NVFP4_SCALE_RULE_JOINT_MSE,
-        }))
-        raise ValueError(
-            f"unsupported {NVFP4_SCALE_RULE_ENV}={raw!r}; "
-            f"expected one of: {allowed}"
-        ) from exc
 
 
 def _decode_nvfp4_indices_with_eff_scale(
@@ -724,15 +679,15 @@ def pack_fp4_indices(fp4_indices: torch.Tensor, last_dim: int) -> torch.Tensor:
 
 
 DEFAULT_INPUT_GLOBAL_SCALE = (
-    _nvfp4_activation_contract.UNCALIBRATED_INPUT_GLOBAL_SCALE
+    UNCALIBRATED_INPUT_GLOBAL_SCALE
 )  # uncalibrated fallback; matches
 # compressed-tensors' 1.0 "no global scaling" fallback for uncalibrated or
 # degenerate nonpositive tensors.
 
 # Compatibility aliases retained for external callers/tests.  The versioned
 # activation-contract module is the sole owner of their values and policy.
-_FP4_E2M1_MAX = _nvfp4_activation_contract.FP4_E2M1_MAX
-_FP8_E4M3_MAX = _nvfp4_activation_contract.FP8_E4M3_MAX
+_FP4_E2M1_MAX = FP4_E2M1_MAX
+_FP8_E4M3_MAX = FP8_E4M3_MAX
 
 
 def nvfp4_input_global_scale_from_max_abs(
@@ -751,14 +706,14 @@ def nvfp4_input_global_scale_from_max_abs(
     renderer and the G its score records are priced at cannot come from two
     different resolutions (#227).
     """
-    return _nvfp4_activation_contract.input_global_scale_from_max_abs(
+    return input_global_scale_from_max_abs(
         max_abs,
         policy=(
-            _nvfp4_activation_contract.resolve_input_global_scale_policy(
+            resolve_input_global_scale_policy(
                 policy if policy is not None else levers.nvfp4_input_global_scale_policy)
         ),
         nonpositive_fallback=(
-            _nvfp4_activation_contract.UNCALIBRATED_INPUT_GLOBAL_SCALE
+            UNCALIBRATED_INPUT_GLOBAL_SCALE
         ),
     )
 
@@ -789,7 +744,7 @@ def resolve_nvfp4_input_global_scale(
     presence is also why this exporter claims no versioned fused contract.
     """
 
-    return _nvfp4_activation_contract.resolve_input_global_scale_value(
+    return resolve_input_global_scale_value(
         override,
         target=target,
         calibrated_scales=calibrated_scales,
@@ -1389,7 +1344,7 @@ def scale_sweep_nvfp4(
     # Target per-chunk intermediate budget: ~2 GB max on the biggest
     # tensor `d = [chunk, n_g, grid, gs, len(cb)]` (float32).
     n_g = cols // group_size
-    bytes_per_row = n_g * grid * group_size * (2 * len(_nvfp4_activation_contract._E2M1_POSITIVE) - 1) * 4
+    bytes_per_row = n_g * grid * group_size * (2 * len(_E2M1_POSITIVE) - 1) * 4
     chunk_target = max(1, (2 * 1024 * 1024 * 1024) // max(1, bytes_per_row))
     row_chunk = min(rows, int(chunk_target))
 
