@@ -3544,12 +3544,15 @@ pq_py_library(
     srcs = [
         "test_full_engine_resource_report_rs.py",
     ],
+    data = [
+        ":files/fixtures",
+        "test_full_engine_resource_report_rs.py",
+    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
         "//:prismaquant/resource_report_rs",
-        ":test_full_engine_resource_report_lib",
-        ":test_full_engine_resource_report_v3_lib",
+        ":full_engine_report_fixtures",
         "@pq_pip//pytest",
     ],
 )
@@ -5758,6 +5761,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -6642,6 +6646,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -8036,6 +8041,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -8915,6 +8921,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -9267,6 +9274,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -10927,6 +10935,21 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "full_engine_report_fixtures",
+    srcs = [
+        "full_engine_report_fixtures.py",
+    ],
+    data = [
+        ":files/fixtures",
+        "full_engine_report_fixtures.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_fair_pricing_cycle",
+    ],
 )
 
 pq_py_library(
@@ -20728,6 +20751,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -25346,6 +25370,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -26275,6 +26300,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -34211,6 +34237,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -40227,6 +40254,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "glm-dense-authentic-activation-quantizers.json",
         "golden_table.py",
         "graph_lane_fixtures.py",
@@ -40668,13 +40696,10 @@ pq_py_library(
     srcs = [
         "test_full_engine_resource_report.py",
     ],
-    data = [
-        ":files/fixtures",
-        "test_full_engine_resource_report.py",
-    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_fair_pricing_cycle",
+        ":full_engine_report_fixtures",
         "@pq_pip//pytest",
     ],
 )
@@ -42110,6 +42135,7 @@ pq_py_test(
         "fake_podman.py",
         "fleet_acceptance_matrix.json",
         "fleet_data_samples/sample_fleet_data.py",
+        "full_engine_report_fixtures.py",
         "g3job/__init__.py",
         "g3job/data-manifest.json",
         "glm-dense-authentic-activation-quantizers.json",

@@ -1591,6 +1591,7 @@
   },
   "prismaquant/full_engine_resource_report.py": {
    "importers": [
+    "//tests:full_engine_report_fixtures",
     "//tests:prismabuild_scan",
     "//tests:test_aura_checkpoint_resume_identity_lib",
     "//tests:test_bazel_build_files_lib",
