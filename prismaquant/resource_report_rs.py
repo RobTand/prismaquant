@@ -17,8 +17,8 @@ wrong kind for the mode or a reply with other fields raises.
 """
 from __future__ import annotations
 
+import ctypes
 import fcntl
-import hashlib
 import hmac
 import json
 import math
@@ -27,6 +27,8 @@ import re
 import stat
 import subprocess
 from typing import Any, Mapping
+
+from .digests import bytes_sha256hex
 
 ENV = "PQ_RESOURCE_REPORT_RS"
 PIN_ENV = "PQ_RESOURCE_REPORT_RS_SHA256"
@@ -41,8 +43,23 @@ _SHAPES = {"ok": ("read", {"outcome"}), "verdict": ("consume", _VERDICT_FIELDS),
            "refusal": ("read consume", {"outcome", "message"}), "defer": ("read consume", {"outcome", "why"})}
 
 
-def _fail(what: str) -> RuntimeError:
+def _unusable(what: str) -> RuntimeError:
     return RuntimeError(f"{ENV}: {what}")
+
+
+def _memfd() -> int:
+    """A sealable anonymous file; ``os.memfd_create`` is missing from some interpreter builds, libc has it."""
+    flags = 0x1 | 0x2  # MFD_CLOEXEC | MFD_ALLOW_SEALING
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create("pq-resource-report-rs", flags)
+    call = getattr(ctypes.CDLL(None, use_errno=True), "memfd_create", None)
+    if call is None:
+        raise _unusable("this platform has no memfd_create, so the verified bytes cannot be sealed")
+    call.argtypes, call.restype = [ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
+    fd = call(b"pq-resource-report-rs", flags)
+    if fd < 0:
+        raise _unusable(f"memfd_create failed: {os.strerror(ctypes.get_errno())}")
+    return fd
 
 
 def _engine() -> int | None:
@@ -51,17 +68,17 @@ def _engine() -> int | None:
         return None
     path, pin = os.environ[ENV], os.environ.get(PIN_ENV, "")
     if not path.strip() or path != path.strip() or not os.path.isabs(path):
-        raise _fail(f"expected an absolute path, got {path!r}")
+        raise _unusable(f"expected an absolute path, got {path!r}")
     if not re.fullmatch(r"[0-9a-f]{64}", pin):
-        raise _fail(f"{PIN_ENV} must pin the binary with 64 lowercase hex digits")
+        raise _unusable(f"{PIN_ENV} must pin the binary with 64 lowercase hex digits")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as exc:
-        raise _fail(f"cannot open {path}: {exc}") from exc
+        raise _unusable(f"cannot open {path}: {exc}") from exc
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise _fail(f"{path} is not a regular file")
+            raise _unusable(f"{path} is not a regular file")
         key = (path, pin, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         if key in _sealed:
             return _sealed[key]
@@ -69,9 +86,9 @@ def _engine() -> int | None:
             data = handle.read()
     finally:
         os.close(fd)
-    if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), pin):
-        raise _fail(f"{path} does not hash to {PIN_ENV}")
-    memfd = os.memfd_create("pq-resource-report-rs", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    if not hmac.compare_digest(bytes_sha256hex(data), pin):
+        raise _unusable(f"{path} does not hash to {PIN_ENV}")
+    memfd = _memfd()
     view = memoryview(data)
     while view:
         view = view[os.write(memfd, view):]
@@ -128,7 +145,7 @@ def _strict_object(pairs: list) -> dict:
 
 def _reply(mode: str, text: bytes) -> dict:
     def refuse(why: str) -> RuntimeError:
-        return _fail(f"{mode} reply {why}")
+        return _unusable(f"{mode} reply {why}")
 
     def no_constant(name: str):
         raise ValueError(name)
@@ -175,6 +192,6 @@ def decide(mode: str, raw: bytes, expected: Mapping | None = None) -> dict | Non
     done = subprocess.run([f"/proc/self/fd/{memfd}", mode], input=line + b"\n" + raw, capture_output=True,
                           check=False, pass_fds=(memfd,))
     if done.returncode != 0:
-        raise _fail(f"{mode} exited {done.returncode}: {done.stderr.decode(errors='replace')}")
+        raise _unusable(f"{mode} exited {done.returncode}: {done.stderr.decode(errors='replace')}")
     out = _reply(mode, done.stdout)
     return None if out["outcome"] == "defer" else out

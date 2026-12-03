@@ -215,7 +215,8 @@ def test_exotic_bytes_agree_or_defer(parity, edit):
 def test_invalid_admission_domain_states_refuse_in_member_order(parity, mode):
     doc = as_v2(closed_report(steps=CLOSED_STEPS))
     domains = doc["derived"]["admission"]["domains"]
-    doc["derived"]["admission"]["domains"] = {"timing_partition": "bogus", "worker_startup": "other", **domains}
+    bad = {"timing_partition": "bogus", "worker_startup": "other"}
+    doc["derived"]["admission"]["domains"] = {**bad, **{n: s for n, s in domains.items() if n not in bad}}
     outcome = parity("order", doc, mode)
     assert "timing_partition" in outcome[1]
     parity.settle()

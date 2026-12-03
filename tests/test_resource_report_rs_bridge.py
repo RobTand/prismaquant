@@ -102,7 +102,7 @@ def test_an_expected_identity_that_json_cannot_carry_exactly_stays_with_python(t
     deep = current = {}
     for _ in range(5000):
         current["k"] = current = {}
-    for value in ({"d": "😀"[0]}, {"cycle": cycle}, {"deep": deep}, {"t": (0,)}, {"f": float("nan")}, {1: 0}):
+    for value in ({"d": chr(0xD83D)}, {"cycle": cycle}, {"deep": deep}, {"t": (0,)}, {"f": float("nan")}, {1: 0}):
         assert bridge._expected_line(value) is None
         assert consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path, expected_run_identity=value)
     assert bridge._expected_line({"device_id": [0, {"k": None}], "u": "é"}) is not None
