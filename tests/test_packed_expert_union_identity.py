@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import pickle
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -447,18 +448,20 @@ def test_packed_retry_keeps_both_candidate_scores_for_one_weight(tmp_path):
     assert name in fill(base)
     path = weights / cache.weights[name, base]
     before = path.read_bytes()
-    # Adding a candidate to this weight must preserve a failed dense request.
-    dense_key = (DENSE_QNAME, DENSE_FMT)
-    cache.failed[dense_key] = "dense render pending"
+    # The missing dense score still owns its request slot.
+    dense = _dense_cache(weights)
+    cache.weights.update(dense.weights)
     cache.metadata["requested_entries"] += 1
+    assert not cache.failed
     assert not fill(t2)
     assert cache.metadata["requested_entries"] == 3
-    del cache.failed[dense_key]
+    del cache.weights[DENSE_QNAME, DENSE_FMT]
     cache.metadata["requested_entries"] -= 1
 
     t2_key = f"{name}|{t2}"
     scores = cache.metadata["render_scores"]
     t2_score = scores["records"].pop(t2_key)
+    assert t2_score["shard_sha256"] == sha256(before).hexdigest()
     scores["entries"] = 1
     # Repair T2 in its existing slot while retaining the score for T1.
     assert not fill(t2)
@@ -503,6 +506,7 @@ def test_packed_retry_repairs_a_reserved_score(tmp_path, dense_pending):
     assert cache.metadata["requested_entries"] == 1 + dense_pending
     shard = weights / cache.weights[qname, fmt]
     before = shard.read_bytes()
+    assert original[f"{qname}|{fmt}"]["shard_sha256"] == sha256(before).hexdigest()
 
     assert not fill_packed_expert_cache_entries(cache, model, rows, **kwargs)
     assert cache.metadata["requested_entries"] == 1 + dense_pending
@@ -528,11 +532,14 @@ def test_resident_dense_then_packed_retry_keeps_disk_scores(tmp_path, monkeypatc
     import json
 
     from prismaquant import production_weight_cache as pwc
+    from prismaquant.activation_operators import FP8_T2, candidate_format
     from prismaquant.perturbed_x_cache import calibration_data_hash
+    from test_packed_expert_cross_domain_gate import TinyPackedExperts
 
     class MixedLM(TinyLM):
         def __init__(self):
             super().__init__()
+            self.mlp.experts = TinyPackedExperts(intermediate_size=256)
             self.left = torch.nn.Linear(16, 64, bias=False)
             self.right = torch.nn.Linear(64, 16, bias=False)
 
@@ -547,14 +554,19 @@ def test_resident_dense_then_packed_retry_keeps_disk_scores(tmp_path, monkeypatc
     rows = torch.arange(32).reshape(2, 16)
     names = ("left", "right")
     packed_names = sorted(ASSIGNMENT)
-    formats = ("FP8_E4M3", "NVFP4")
+    shared_name = "mlp.experts.down_proj"
+    base = "TESSERA_E4M3_K1_R1024"
+    t2 = candidate_format(base, FP8_T2)
+    formats = ("FP8_E4M3", "NVFP4", base)
     assignment = dict.fromkeys(packed_names, formats[1]) | dict.fromkeys(names, formats[0])
+    assignment[shared_name] = base
     manifests = []
     for dense_name, packed_name in zip(names, packed_names, strict=True):
         bundle = tmp_path / dense_name
         weights = bundle / "weights"
         dense_kwargs = dict(qnames=names, formats=formats, render_qnames=[dense_name],
-                            render_assignment=assignment, cache_dir=weights, progress=False)
+                            render_assignment=assignment, cache_dir=weights, progress=False,
+                            levers={"gptq": True, "tessera_weights_only": True})
         packed_kwargs = dict(render_assignment=assignment, include_qnames=[packed_name],
                              profile=None, cache_dir=weights, progress=False)
         cache = pwc.fill_production_weight_cache(model, rows, **dense_kwargs)
@@ -562,6 +574,9 @@ def test_resident_dense_then_packed_retry_keeps_disk_scores(tmp_path, monkeypatc
         assert cache.failed == {} and set(cache.weights) == {dense_key}
         assert packed_name in fill_packed_expert_cache_entries(
             cache, model, rows, levers=cache.levers, **packed_kwargs)
+        if packed_name == shared_name:
+            t2_kwargs = dict(packed_kwargs, render_assignment={shared_name: t2})
+            assert not fill_packed_expert_cache_entries(cache, model, rows, levers=cache.levers, **t2_kwargs)
         sidecar = weights / "render_scores.json"
         original = json.loads(sidecar.read_text())["records"]
 
@@ -577,8 +592,14 @@ def test_resident_dense_then_packed_retry_keeps_disk_scores(tmp_path, monkeypatc
             patch.setattr(pwc, "_packed_expert_render_score_record", forbid)
             assert not fill_packed_expert_cache_entries(
                 retry, model, rows, levers=retry.levers, **packed_kwargs)
-        assert retry.metadata["requested_entries"] == 2
+            assignment_retry = deepcopy(retry)
+            if packed_name == shared_name:
+                assert not fill_packed_expert_cache_entries(retry, model, rows, levers=retry.levers, **t2_kwargs)
+                assert retry.weights == assignment_retry.weights
+                assert retry.metadata["requested_entries"] == 3
         assert retry.metadata["render_scores"]["records"] == original
+        retry = assignment_retry
+        assert retry.metadata["requested_entries"] == 2
         assert json.loads(sidecar.read_text())["records"] == original
         retry.metadata["calib_hash"] = calibration_data_hash(rows)
         manifests.append(_write_manifest(bundle, retry, weights, shard_id=dense_name, assignment=assignment))
@@ -588,3 +609,20 @@ def test_resident_dense_then_packed_retry_keeps_disk_scores(tmp_path, monkeypatc
     _, merged = union.verify_union_manifest(output / "union_manifest.json", assignment=assignment)
     assert set(merged.weights) == set(assignment.items())
     assert merged.metadata["requested_entries"] == 4
+
+
+@pytest.mark.parametrize("boundary", ["retry", "union"])
+def test_packed_score_refuses_replaced_shard(tmp_path, boundary):
+    weights = tmp_path / "weights"
+    cache = _packed_only_cache(weights)
+    _fill_packed(cache, weights)
+    key = ("mlp.experts.down_proj", "NVFP4")
+    shard = weights / cache.weights[key]
+    weight = torch.load(shard, weights_only=True)
+    torch.save(torch.zeros_like(weight), shard)
+
+    with pytest.raises(ValueError, match="render score.*shard SHA-256"):
+        if boundary == "retry":
+            _fill_packed(_packed_only_cache(weights), weights)
+        else:
+            _write_manifest(tmp_path, cache, weights, assignment=ASSIGNMENT)

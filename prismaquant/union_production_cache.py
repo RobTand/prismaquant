@@ -68,6 +68,7 @@ from prismaquant.production_weight_cache import (
     ACTIVATION_HOOK_SCOPE_SCHEMA,
     NVFP4_JOINT_GLOBAL_WITNESS_KEY,
     PACKED_ACTIVATION_HOOK_SCOPE_KEY,
+    PACKED_EXPERT_RENDER_SCORE_SCHEMA,
     NVFP4JointGlobalWitness,
     ProductionWeightCache,
     PublishedShard,
@@ -493,6 +494,7 @@ def _cache_metadata(cache: ProductionWeightCache) -> dict[str, object]:
 def _validate_render_scores(
     cache: ProductionWeightCache, metadata: Mapping[str, object], *, where: str,
     expected_scores=None,
+    backing_sha256: Mapping[tuple[str, str], str] | None = None,
 ) -> dict[str, object]:
     raw = metadata.get("render_scores")
     if not isinstance(raw, Mapping):
@@ -515,6 +517,12 @@ def _validate_render_scores(
                 or (record.get("qname"), record.get("format"), record.get("render_format"))
                 != (name, fmt, _render_base_format(resolved[1]))):
             raise ValueError(f"{where}: render score {key!r} body identity differs from its candidate or weight key")
+        if backing_sha256 is not None and ("shard_sha256" in record
+                or record.get("schema") == PACKED_EXPERT_RENDER_SCORE_SCHEMA):
+            digest = _require_sha256(record.get("shard_sha256"),
+                                     where=f"{where}: render score {key!r} shard SHA-256")
+            if digest != backing_sha256[resolved]:
+                raise ValueError(f"{where}: render score {key!r} shard SHA-256 differs")
         covered.add(resolved)
     if covered != cache.weights.keys():
         raise ValueError(f"{where}: render-score coverage differs from stored weights")
@@ -759,6 +767,7 @@ def _backing_records(
     if not resolved_root.is_dir() or cache_dir.is_symlink():
         raise ValueError(f"cache directory is missing or unsafe: {cache_dir}")
     records: list[dict[str, object]] = []
+    digests: dict[tuple[str, str], str] = {}
     seen_paths: dict[Path, tuple[str, str]] = {}
     for key, value in sorted(cache.weights.items()):
         if (
@@ -799,13 +808,16 @@ def _backing_records(
             )
         seen_paths[resolved] = key
         stat = resolved.stat()
+        digests[key] = _file_sha256(resolved)
         records.append({
             "qname": qname,
             "format": fmt,
             "path": relative.as_posix(),
             "size": int(stat.st_size),
-            "sha256": _file_sha256(resolved),
+            "sha256": digests[key],
         })
+    _validate_render_scores(cache, _cache_metadata(cache), where="ProductionWeightCache shard",
+                            backing_sha256=digests)
     return records
 
 

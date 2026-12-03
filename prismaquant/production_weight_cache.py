@@ -101,8 +101,10 @@ from prismaquant.cost_stage_checkpoint import (  # noqa: F401 -- identity helper
 from prismaquant.digests import (
     DIRECT_ASCII_INDENT2_LAX,
     DIRECT_UTF8_STRICT,
+    FILE_BLOCK_BYTES,
     bytes_sha256hex,
     canonical_json,
+    chunks_sha256hex,
     text_sha256hex,
 )
 from prismaquant.file_identity import file_stat_signature, _production_cache_files
@@ -376,6 +378,7 @@ class ProductionWeightCache:
     _file_load_max_bytes: int = 0
     _file_load_receipts: dict | None = None
     _expected_file_sha256: dict[tuple[str, str], str] | None = None
+    _packed_requested_candidates: set[str] | None = None
     # Key count at the last successful cache-filename injectivity check
     # (#2219); None until the first residency open. The class attribute backs
     # caches unpickled from older pickles that predate the field.
@@ -7251,7 +7254,7 @@ def _finalize_packed_expert_cache_metadata(
     score_records: Mapping[str, Mapping[str, object]],
     gate_records: Mapping[tuple[str, str], Mapping[str, object]],
     coverage: Mapping[str, Mapping[str, object]],
-    reserved_repairs: set[str],
+    requested_packed: set[str],
     retained_packed_scores: Mapping[str, Mapping[str, object]],
     cache_dir_path: Path | None,
 ) -> None:
@@ -7341,11 +7344,12 @@ def _finalize_packed_expert_cache_metadata(
             sorted(merged_coverage.items())
         )
 
-    repaired = len(reserved_repairs & merged_scores.keys())
-    pending = max(0, metadata.get("requested_entries", 0) - len(existing_scores))
-    dense_failures = sum(qname not in packed_scope_names for qname, _fmt in (cache.failed or {}))
-    metadata["requested_entries"] = len(merged_scores) + pending - min(
-        repaired, max(0, pending - dense_failures))
+    other_requests = max(len(existing_scores.keys() - requested_packed),
+                         metadata.get("requested_entries", 0) - len(requested_packed))
+    cache._packed_requested_candidates = {
+        key for key in requested_packed if not _is_orphan_packed_key(*key.rsplit("|", 1))
+    } | score_records.keys()
+    metadata["requested_entries"] = other_requests + len(cache._packed_requested_candidates)
     if cache_dir_path is not None:
         _write_render_score_sidecar(
             cache_dir_path / "render_scores.json", merged_scores,
@@ -7670,12 +7674,8 @@ def fill_packed_expert_cache_entries(
         # this stamp.
         _stamp_packed_hook_scope(cache, hook_qnames=eligible_experts_qnames)
 
-    # Render-identity bookkeeping for this append. Every packed key that ends
-    # up in ``cache.weights`` owes a render-score record and a render-gate
-    # record, and the counters are recomputed from the cache at the end of the
-    # call (``_finalize_packed_expert_cache_metadata``). Records already on the
-    # cache are honored as-is so a repeat call with an overlapping assignment
-    # neither re-renders nor re-scores.
+    # Keep one score per candidate and one gate record per stored weight.
+    # Verify retained disk scores before deciding which candidates need work.
     existing_score_records = _packed_expert_metadata_scope(
         cache.metadata or {}, "render_scores",
     ).get("records", {})
@@ -7687,24 +7687,57 @@ def fill_packed_expert_cache_entries(
         _packed_render_scores(_load_render_score_sidecar(cache_dir_path / "render_scores.json"))
         if cache_dir_path is not None and module_acts_override is None else {}
     )
-    reserved_repairs = set()
+    requested_packed = cache._packed_requested_candidates
+    if requested_packed is None:
+        packed_scores = _packed_render_scores(existing_score_records)
+        scored_weights = {(record["qname"], record["render_format"]) for record in packed_scores.values()}
+        # Older caches have no request list. Each unscored packed shard
+        # identifies its base candidate only.
+        requested_packed = packed_scores.keys() | {
+            _render_score_record_key(qname, fmt) for qname, fmt in cache.weights
+            if qname in all_packed_fullnames and (qname, fmt) not in scored_weights
+        }
+
+    def shard_content(path: Path, *, load=False, published=None):
+        with path.open("rb") as stream:
+            signature = file_stat_signature(os.fstat(stream.fileno()))
+            digest = chunks_sha256hex(iter(partial(stream.read, FILE_BLOCK_BYTES), b""))
+            tensor = None
+            if load:
+                stream.seek(0)
+                tensor = torch.load(stream, map_location="cpu", weights_only=True)
+            if (signature != file_stat_signature(path.stat())
+                    or published is not None and signature != published.stat):
+                raise ValueError(f"packed shard changed while recording its SHA-256: {path}")
+        return digest, tensor
+
     packed_score_records: dict[str, dict[str, object]] = {}
+    shard_digests: dict[Path, str] = {}
     for _q, _mod, _parent, _param, full, fmt in in_scope:
         render_fmt = canonical_cache_candidate(_render_base_format(fmt))
         weight_key = (full, render_fmt)
         score_key = _render_score_record_key(full, fmt)
-        if weight_key in cache.weights:
-            # A repair on an existing weight can satisfy a pending request.
-            if score_key not in existing_score_records:
-                reserved_repairs.add(score_key)
-        elif score_key in retained_packed_scores:
-            record = retained_packed_scores[score_key]
-            if ((record.get("qname"), record.get("format"), record.get("render_format"))
-                    != (full, _render_score_format(fmt), _render_base_format(render_fmt))):
-                raise RuntimeError(f"packed render score {score_key!r} body identity differs")
-            shard = cache_dir_path / cache_weight_filename(full, render_fmt)
-            if shard.is_file() and _stored_candidate_render_score_dtype(record) is not None:
-                packed_score_records[score_key] = record
+        stored = cache.weights.get(weight_key)
+        record = existing_score_records.get(score_key)
+        if record is None and not isinstance(stored, torch.Tensor):
+            record = retained_packed_scores.get(score_key)
+        if _stored_candidate_render_score_dtype(record) is None:
+            continue
+        if ((record.get("qname"), record.get("format"), record.get("render_format"))
+                != (full, _render_score_format(fmt), render_fmt)):
+            raise ValueError(f"packed render score {score_key!r} body identity differs")
+        if isinstance(stored, torch.Tensor):
+            packed_score_records[score_key] = record
+        elif cache_dir_path is not None or stored is not None:
+            shard = ((cache_dir_path or Path(cache.cache_dir or "."))
+                     / (stored or cache_weight_filename(full, render_fmt)))
+            if not shard.is_file() or "shard_sha256" not in record:
+                continue
+            if shard not in shard_digests:
+                shard_digests[shard], _ = shard_content(shard)
+            if record["shard_sha256"] != shard_digests[shard]:
+                raise ValueError(f"packed render score {score_key!r} shard SHA-256 differs")
+            packed_score_records[score_key] = record
 
     packed_gate_records: dict[tuple[str, str], dict[str, object]] = {}
     existing_coverage_records = _packed_expert_metadata_scope(
@@ -7714,7 +7747,7 @@ def fill_packed_expert_cache_entries(
     def _has_render_score(qname: str, fmt: str) -> bool:
         score_key = _render_score_record_key(qname, fmt)
         return _stored_candidate_render_score_dtype(
-            packed_score_records.get(score_key, existing_score_records.get(score_key, {}))
+            packed_score_records.get(score_key, {})
         ) is not None
 
     resolved_packed_levers = _resolve_production_render_levers(levers)
@@ -8042,15 +8075,12 @@ def fill_packed_expert_cache_entries(
                 weights[key] = fname
             if need_score:
                 stored_value = weights.get(key)
-                resumed_render = (
-                    stored_value
-                    if isinstance(stored_value, torch.Tensor)
-                    else torch.load(
-                        cache._path_for_value(stored_value),
-                        map_location="cpu",
-                        weights_only=True,
-                    )
-                )
+                digest = None
+                if isinstance(stored_value, torch.Tensor):
+                    resumed_render = stored_value
+                else:
+                    shard = (cache_dir_path or Path(cache.cache_dir or ".")) / stored_value
+                    digest, resumed_render = shard_content(shard, load=True)
                 packed_score_records[score_key] = (
                     _packed_expert_render_score_record(
                         qname=full,
@@ -8068,6 +8098,8 @@ def fill_packed_expert_cache_entries(
                         levers=render_options,
                     )
                 )
+                if digest is not None:
+                    packed_score_records[score_key]["shard_sha256"] = digest
                 del resumed_render
             packed_gate_records[gate_key] = _packed_expert_render_gate_record(
                 qname=full,
@@ -8307,7 +8339,7 @@ def fill_packed_expert_cache_entries(
             resumed=False,
             coverage_record=coverage_record,
         )
-        _store_rendered_weight_entry(
+        published = _store_rendered_weight_entry(
             weights=weights,
             cache_dir_path=cache_dir_path,
             qname=full,
@@ -8315,6 +8347,9 @@ def fill_packed_expert_cache_entries(
             tensor=rendered,
             weight_dtype=getattr(mod, pn).dtype,
         )
+        if published is not None:
+            digest, _ = shard_content(cache_dir_path / published.name, published=published)
+            packed_score_records[score_key]["shard_sha256"] = digest
         coverage[full] = coverage_record
         del rendered, packed_param, proj_split
         release_completed_module(idx, experts_qname)
@@ -8337,7 +8372,7 @@ def fill_packed_expert_cache_entries(
         score_records=packed_score_records,
         gate_records=packed_gate_records,
         coverage=coverage,
-        reserved_repairs=reserved_repairs,
+        requested_packed=requested_packed,
         retained_packed_scores=retained_packed_scores,
         cache_dir_path=cache_dir_path,
     )
