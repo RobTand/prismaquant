@@ -57,7 +57,7 @@ def test_unset_means_python_and_a_pinned_stub_runs_the_verified_bytes(tmp_path, 
     with pytest.raises(consumer.RuntimePriceError, match="STUB"):
         consumer.read_full_engine_resource_report(reference(tmp_path), root=tmp_path)
     original = path.read_bytes()
-    path.write_bytes(original.replace(b"STUB", b"EDIT"))  # changed after the pin was set: refused, never run
+    path.write_bytes(original + b"# edited\n")  # changed after the pin was set: refused, never run
     with pytest.raises(RuntimeError, match="does not hash"):
         bridge.decide("read", b"{}")
     path.write_bytes(original)

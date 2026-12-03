@@ -2,8 +2,8 @@
 
 ``PQ_RESOURCE_REPORT_RS`` names the ``pq-resource-report-rs`` binary
 (``rust/crates/pq-resource-report-rs``) by absolute path, and
-``PQ_RESOURCE_REPORT_RS_SHA256`` pins its bytes. Unset, Python decides everything and
-this module does nothing. Set, the configuration is checked first and every fault
+``PQ_RESOURCE_REPORT_RS_SHA256`` pins its bytes. Both unset, Python decides everything and
+this module does nothing; the pin alone raises. Set, the configuration is checked first and every fault
 raises: a blank value, a relative path, a symlink, a non-regular file, a missing or
 malformed pin, or bytes that do not hash to the pin. The bytes that hash correctly are
 copied into a sealed memfd and that copy is the program that runs, so the file cannot
@@ -26,6 +26,7 @@ import os
 import re
 import stat
 import subprocess
+import threading
 from typing import Any, Mapping
 
 from .digests import bytes_sha256hex
@@ -35,7 +36,10 @@ PIN_ENV = "PQ_RESOURCE_REPORT_RS_SHA256"
 
 _F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
 _SEALS = 0x1 | 0x2 | 0x4 | 0x8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+# Append-only: a cached descriptor is never closed while the process lives, because another
+# thread may be about to launch it. A changed binary adds one entry.
 _sealed: dict[tuple, int] = {}
+_lock = threading.Lock()
 
 _VERDICT_FIELDS = {"outcome", "schema", "fixture_provenance", "terms", "budget", "non_step", "obligation",
                    "open_domains", "unclassified", "disagreements", "blocking"}
@@ -62,9 +66,29 @@ def _memfd() -> int:
     return fd
 
 
+def _seal(fd: int, path: str, pin: str) -> int:
+    """The bytes behind ``fd``, if they hash to ``pin``, in a sealed memfd that nothing can change."""
+    with os.fdopen(os.dup(fd), "rb") as handle:
+        data = handle.read()
+    if not hmac.compare_digest(bytes_sha256hex(data), pin):
+        raise _unusable(f"{path} does not hash to {PIN_ENV}")
+    memfd = _memfd()
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(memfd, view):]
+        fcntl.fcntl(memfd, _F_ADD_SEALS, _SEALS)
+    except BaseException:
+        os.close(memfd)
+        raise
+    return memfd
+
+
 def _engine() -> int | None:
     """The sealed memfd that holds the verified engine, ``None`` when no engine is configured."""
     if ENV not in os.environ:
+        if PIN_ENV in os.environ:
+            raise _unusable(f"{PIN_ENV} is set but {ENV} names no binary")
         return None
     path, pin = os.environ[ENV], os.environ.get(PIN_ENV, "")
     if not path.strip() or path != path.strip() or not os.path.isabs(path):
@@ -80,23 +104,12 @@ def _engine() -> int | None:
         if not stat.S_ISREG(info.st_mode):
             raise _unusable(f"{path} is not a regular file")
         key = (path, pin, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-        if key in _sealed:
+        with _lock:
+            if key not in _sealed:
+                _sealed[key] = _seal(fd, path, pin)
             return _sealed[key]
-        with os.fdopen(os.dup(fd), "rb") as handle:
-            data = handle.read()
     finally:
         os.close(fd)
-    if not hmac.compare_digest(bytes_sha256hex(data), pin):
-        raise _unusable(f"{path} does not hash to {PIN_ENV}")
-    memfd = _memfd()
-    view = memoryview(data)
-    while view:
-        view = view[os.write(memfd, view):]
-    fcntl.fcntl(memfd, _F_ADD_SEALS, _SEALS)
-    for old in [k for k in _sealed if k[0] == path]:
-        os.close(_sealed.pop(old))
-    _sealed[key] = memfd
-    return memfd
 
 
 def _native(value: Any, ancestors: tuple = ()) -> bool:
@@ -151,9 +164,9 @@ def _reply(mode: str, text: bytes) -> dict:
         raise ValueError(name)
 
     try:
-        out = json.loads(text, object_pairs_hook=_strict_object, parse_constant=no_constant)
+        out = json.loads(text.decode("utf-8"), object_pairs_hook=_strict_object, parse_constant=no_constant)
     except (ValueError, UnicodeError) as exc:
-        raise refuse(f"is not strict JSON: {exc}") from exc
+        raise refuse(f"is not strict UTF-8 JSON: {exc}") from exc
     kind = out.get("outcome") if type(out) is dict else None
     if type(kind) is not str or kind not in _SHAPES:
         raise refuse(f"names no known outcome: {kind!r}")

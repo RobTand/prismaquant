@@ -17015,7 +17015,7 @@ text it would have to `repr`, floats it would have to `repr`, BOM or UTF-16 inpu
 lone surrogates, deep nesting, arithmetic overflow, a Python `TypeError` path).
 `prismaquant/resource_report_rs.py` is the only bridge: it runs the binary named
 by `PQ_RESOURCE_REPORT_RS` and pinned by `PQ_RESOURCE_REPORT_RS_SHA256` (both unset:
-Python decides everything, the shipped default). A set path is checked first and
+Python decides everything, the shipped default; the pin alone raises). A set path is checked first and
 fails closed: a blank or relative path, a symlink, a non-regular file, a missing or
 malformed pin, or bytes that do not hash to the pin raise before the input is
 considered, and the verified bytes run from a sealed memfd. The bridge falls back to
