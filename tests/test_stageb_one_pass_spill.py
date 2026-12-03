@@ -384,6 +384,33 @@ def test_published_spill_cost_preserves_provenance(campaign, monkeypatch, tmp_pa
     assert provenance["stage_b_resource_policy"] == arithmetic["stage_b_resource_policy"] == resources
 
 
+def test_batched_scalar_reads_preserve_published_row_bytes(campaign, monkeypatch):
+    from prismaquant import joint_aura
+    from prismaquant.joint_cost_quantum import publish_quantum_outputs
+
+    def publish_row():
+        layer = 1
+        _clear_output(campaign, layer)
+        payload, state = _quantum(campaign, monkeypatch, layer=layer)
+        assert payload is not None, _chain(state.error)
+        record = campaign.records[layer]
+        status = publish_quantum_outputs(
+            record, payload=payload, result={}, counters=state.counters_block,
+            units_total=sum(len(window["names"]) for window in state.resolved))
+        assert status["status"] == "complete"
+        directory = _checkpoint_dir(campaign, layer)
+        checkpoint = {path.relative_to(directory): path.read_bytes()
+                      for path in directory.rglob('*') if path.is_file()}
+        assert checkpoint
+        return Path(record["output_space"]["cost_payload"]).read_bytes(), checkpoint
+
+    with monkeypatch.context() as patch:
+        patch.setattr(joint_aura, '_materialize_scalars',
+                      lambda scalars, **_: {key: scalar.item() for key, scalar in scalars.items()})
+        legacy = publish_row()
+    assert publish_row() == legacy
+
+
 def test_stage_b_allocation_snapshot_record(campaign, monkeypatch, tmp_path):
     import ctypes
     import gzip
