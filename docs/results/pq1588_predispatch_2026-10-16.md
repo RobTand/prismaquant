@@ -108,3 +108,8 @@ The pin is `ea05d50e11a26230fc9134a9938462d3a9005857`.
 The contract SHA-256 is `649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67`.
 The exporter, wire recipes, and grammar record the `reader-pin-ea05d50e` byte state (`export.py` `17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318`, `wire_recipes.py` `7bfca65daec216c1a283151c87474eaf0edf9258ebe6b59f4a065c6a902dc6ba`, `grammar.py` `9f7b3d5be84802ce3f5ae3288b02a0e03ea230d40fa47946b136bf1b31e95606`).
 All 14 requested rows retain their cell state, unpriced flags, and hour estimates.
+
+## ShortConv pin refresh, 2026-12-03
+
+The producer and serving pin is `130ae7679d7f699a3898a2ec98ee16fb04a6db7f`.
+The packet uses the same v75 contract and audited `reader-pin-ea05d50e` source bytes.

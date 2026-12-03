@@ -437,7 +437,7 @@ TESSERA_DEV_PIN_ENV = "PRISMAQUANT_TESSERA_DEV_PIN"
 #: cell run_tables [[7]] (v71), moves activation_quantizers to v3 with sm_121
 #: and bare-metal ROCm gfx1151/gfx1201 row_terms_v1 vectors (v72-v75), and marks
 #: fused_module activation_contract shared (v74).
-TESSERA_DEV_PIN_COMMIT = "ea05d50e11a26230fc9134a9938462d3a9005857"
+TESSERA_DEV_PIN_COMMIT = "130ae7679d7f699a3898a2ec98ee16fb04a6db7f"
 
 #: sha256 of ``tessera/serving/runtime_contract.json`` at that commit -- the
 #: bytes a human read when the answer below was accepted.  Recorded, and
