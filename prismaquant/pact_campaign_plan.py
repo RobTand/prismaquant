@@ -101,14 +101,15 @@ _PERSISTENT_BUFFER_LEAVES = frozenset({
     "expert_bias", "e_score_correction_bias",
 })
 _QUANTIZATION_AUX_LEAVES = frozenset({
-    "weight_scale", "weight_scale_inv", "input_scale", "input_scale_inv",
-    "weight_global_scale", "input_global_scale", "activation_scale", "output_scale",
+    "weight_scale", "weight_scales", "weight_scale_inv",
+    "input_scale", "input_scales", "input_scale_inv",
+    "weight_global_scale", "input_global_scale",
+    "activation_scale", "activation_scales", "activation_scale_inv",
+    "output_scale", "output_scale_inv",
     "k_scale", "v_scale", "q_scale", "scale_inv",
     "weight_zero_point", "input_zero_point", "zero_point", "qzeros",
 })
-_QUANTIZATION_AUX_SUFFIXES = (
-    "_scale_inv", "_weight_scale", "_input_scale", "_global_scale", "_zero_point",
-)
+_QUANTIZATION_AUX_SUFFIXES = tuple(f"_{name}" for name in _QUANTIZATION_AUX_LEAVES)
 
 
 def _registered_model_buffers(model, config):
