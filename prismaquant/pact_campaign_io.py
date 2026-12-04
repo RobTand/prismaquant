@@ -7,7 +7,8 @@ import socket
 
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from .pact_v2_binder import PinnedFile
+from .pact_exact_v2 import Limits
+from .pact_v2_binder import PinnedFile, WorkloadCaps, WorkloadSpec
 
 
 # The Rust solver and residency mapping can open process descriptors (#5489).
@@ -63,6 +64,21 @@ def read_tensors(base, ref):
 
 def read_pin(root, record):
     return campaign_json(pinned_bytes(root, record))
+
+
+def campaign_case_inputs(spec, case, *, receipt, schedule, scope):
+    return dict(receipt=receipt, expected_scope=scope, schedule=schedule, mode=scope["execution_mode"],
+                goal=spec["goal"], limits=Limits(**spec["limits"]), backend=spec.get("backend", "python"),
+                workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
+                objective=case["objective"], max_loss_rel=case.get("max_loss_rel"))
+
+
+def source_model_accounting(plan):
+    fixed = plan.get("fixed_source_bytes")
+    return dict(total_unique_params=plan.get("total_unique_params"),
+                unquantizable_unique_params=plan.get("unquantizable_unique_params"),
+                fixed_source_bytes_total=sum(fixed.values()) if isinstance(fixed, dict) and all(
+                    type(n) is int and n >= 0 for n in fixed.values()) else None)
 
 
 def write(root, name, raw):
