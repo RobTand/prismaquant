@@ -95,6 +95,13 @@ def _point_stamp(document: dict, point: dict) -> dict:
         "point_id": point["point_id"], "assignment_sha256": point["assignment_sha256"]}
 
 
+def replay_proposal_bytes(document, point, frontier_sha256):
+    stamp = dict(_point_stamp(document, point), schema="prismaquant.prefill_frontier.replay.v1",
+                 frontier_sha256=frontier_sha256, selection_status=document["selection_status"],
+                 certifies_p95=document["certifies_p95"])
+    return proposal_bytes(point["assignment"], prefill_frontier_replay=stamp)
+
+
 def run_pareto_v2(sweep: PactV2Sweep, *, assignments_dir: Path) -> dict:
     """Publish a sidecar for each point of a complete search."""
     document = solve_and_publish_v2(**sweep.solve_inputs())
@@ -126,10 +133,7 @@ def replay_pareto_v2_frontier(sweep: PactV2Sweep, frontier: Path, output: Path, 
     point, = matches
     digest = frontier_sha256 if frontier_sha256 is not None else DIRECT_ASCII_STRICT.sha256(document)
     check = replay_pareto_v2(document, raw, digest, point_id=point["point_id"], **sweep.solve_inputs())
-    stamp = dict(_point_stamp(document, point), schema="prismaquant.prefill_frontier.replay.v1",
-                 frontier_sha256=check.frontier_sha256, selection_status=document["selection_status"],
-                 certifies_p95=document["certifies_p95"])
-    if not publish_new_bytes(output, proposal_bytes(point["assignment"], prefill_frontier_replay=stamp)):
+    if not publish_new_bytes(output, replay_proposal_bytes(document, point, check.frontier_sha256)):
         raise ValueError(f"replay refuses to overwrite {output}")
 
 
