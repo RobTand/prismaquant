@@ -14,9 +14,9 @@ for artifacts served the ordinary way, through
 
 Three subcommands, because KL needs two serves and PPL needs one:
 
-    dump  --base-url ... --artifact-dir ... --out arm.json
+    dump  --base-url ... --artifact-dir ... --serve-manifest ... --out arm.json
     kl    --teacher bf16.json --student quant.json --out gold_kl.json
-    ppl   --base-url ... --artifact-dir ... --out gold_ppl.json
+    ppl   --base-url ... --artifact-dir ... --serve-manifest ... --out gold_ppl.json
 
 `kl` and `ppl` write records `python -m prismaquant.shipcard_cli fill` accepts
 directly.
@@ -123,14 +123,13 @@ DEFAULT_MAX_TOKENS = 8192
 _canonical_sha256 = DIRECT_ASCII_STRICT.sha256
 
 
-def _load_serve_manifest_bytes(artifact_dir: Path) -> tuple[dict[str, Any], bytes]:
+def _load_serve_manifest_bytes(path: Path) -> tuple[dict[str, Any], bytes]:
     """Read `serve_manifest.json` ONCE and parse from those exact bytes."""
-    path = artifact_dir / "serve_manifest.json"
     if not path.is_file():
         raise SystemExit(
             f"REFUSING: no {path}. A gold number with no serve fingerprint "
             "cannot be compared to any other number (ARCHITECTURE.md 7.4); "
-            "run the serve through scripts/lib/serve_manifest.sh."
+            "pass the manifest from scripts/lib/serve_manifest.sh with --serve-manifest."
         )
     raw = path.read_bytes()
     try:
@@ -145,11 +144,6 @@ def _load_serve_manifest_bytes(artifact_dir: Path) -> tuple[dict[str, Any], byte
     if not isinstance(fingerprint, str) or len(fingerprint) != 64:
         raise SystemExit(f"REFUSING: {path} carries no serve fingerprint")
     return dict(manifest), raw
-
-
-def _load_serve_manifest(artifact_dir: Path) -> dict[str, Any]:
-    """The in-container fingerprint of the serve we are about to measure."""
-    return _load_serve_manifest_bytes(artifact_dir)[0]
 
 
 def _fetch_served_model_row(base_url: str, served_model_name: str) -> dict[str, Any]:
@@ -212,7 +206,7 @@ def _check_manifest_describes_this_serve(
         if not isinstance(ci, Mapping) or not ci.get("model_sha"):
             raise SystemExit(
                 "REFUSING: serve_manifest.json carries no checkpoint_identity; "
-                "write it with --artifact-dir via scripts/lib/serve_manifest.sh"
+                "write it with --source-checkpoint via scripts/lib/serve_manifest.sh"
             )
         for key in sorted(set(ci) | set(observed)):
             if ci.get(key) != observed.get(key):
@@ -445,8 +439,8 @@ def _cmd_dump(args: argparse.Namespace) -> int:
     if args.top_k <= 0:
         raise SystemExit("REFUSING: prompt logprob top-K must be positive")
     artifact_dir = Path(args.artifact_dir).resolve()
-    manifest_path = artifact_dir / "serve_manifest.json"
-    manifest, manifest_raw_before = _load_serve_manifest_bytes(artifact_dir)
+    manifest_path = args.serve_manifest or artifact_dir / "serve_manifest.json"
+    manifest, manifest_raw_before = _load_serve_manifest_bytes(manifest_path)
     ckpt_identity, ckpt_root_before = checkpoint_guard(artifact_dir)
     models_row_before = _check_manifest_describes_this_serve(
         manifest,
@@ -719,8 +713,8 @@ def _cmd_kl(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 def _cmd_ppl(args: argparse.Namespace) -> int:
     artifact_dir = Path(args.artifact_dir).resolve()
-    manifest_path = artifact_dir / "serve_manifest.json"
-    manifest, manifest_raw_before = _load_serve_manifest_bytes(artifact_dir)
+    manifest_path = args.serve_manifest or artifact_dir / "serve_manifest.json"
+    manifest, manifest_raw_before = _load_serve_manifest_bytes(manifest_path)
     ckpt_identity, ckpt_root_before = checkpoint_guard(artifact_dir)
     models_row_before = _check_manifest_describes_this_serve(
         manifest,
@@ -819,7 +813,9 @@ def main(argv: list[str] | None = None) -> int:
         target.add_argument("--model", required=True,
                             help="the --served-model-name of the live server")
         target.add_argument("--artifact-dir", required=True,
-                            help="local artifact dir holding serve_manifest.json")
+                            help="source checkpoint directory")
+        target.add_argument("--serve-manifest", type=Path,
+                            help="live serve manifest path, defaulting to serve_manifest.json in the artifact")
         target.add_argument("--corpus", required=True)
         target.add_argument("--tokenizer", default=None,
                             help="defaults to the artifact dir")

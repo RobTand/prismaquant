@@ -8,7 +8,7 @@ pytestmark = pytest.mark.usefixtures("synthetic_graph_lane")
 
 import prismaquant.release_receipts as ingest
 from prismaquant import shipcard
-from test_shipcard import _artifact, _native_record
+from test_shipcard import _artifact, _digests, _native_record
 from test_tessera_route_trace_gate import (
     _artifact as _trace_artifact, _trace_files, _fixture_traces, contract,
 )
@@ -31,6 +31,7 @@ def _save_record(card, records):
         "native_export.eager", shipcard.load_shipcard(card)["model_sha"],
         {"arm": "eager", "enforce_eager": True, "generated_chars": 128, "max_new_tokens": 16},
     )
+    record.update(_digests(card.parent))
     (records / "native_export.eager.json").write_text(json.dumps(record))
     return record
 

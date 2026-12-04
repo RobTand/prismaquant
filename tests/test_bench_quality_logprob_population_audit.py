@@ -177,7 +177,7 @@ def _validator_http(monkeypatch, populations, *, spec_on=False, usage=None):
         assert body["max_tokens"] == 40
         return Response({"choices": [{"text": "Bounded generation fixture. " * 4}]})
 
-    monkeypatch.setattr(validator.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(validator, "open_direct_loopback", urlopen)
     return validator, calls, echoes
 
 

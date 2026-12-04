@@ -131,6 +131,7 @@ import os
 from pathlib import Path
 from pytest import MonkeyPatch
 from tessera import image_metadata as image
+from prismaquant.shipcard import open_checkpoint_snapshot
 from prismaquant.tessera_route_receipt import (
     _check_runtime_image_declaration, check_scoped_route_receipt, TesseraRouteReceiptError)
 from test_tessera_scoped_route_receipt import fixture
@@ -153,9 +154,9 @@ assert declaration == before
 with MonkeyPatch.context() as patch:
     for structure in ('dense', 'routed_moe'):
         data = fixture(Path.cwd(), patch, structure=structure)
-        verdict = check_scoped_route_receipt(
-            data[0], data[1]["layer_config_json"], build=data[2],
-            read_artifact_file=lambda name: (data[3] / name).read_bytes())
+        with open_checkpoint_snapshot(data[3]) as snapshot:
+            verdict = check_scoped_route_receipt(
+                data[0], data[1]["layer_config_json"], build=data[2], checkpoint_snapshot=snapshot)
         assert verdict['n_records'] == 2
         assert verdict['served_routes'] and verdict['served_decoders']
 for updates, target, reason in (

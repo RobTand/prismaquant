@@ -467,13 +467,14 @@ def _cmd_fill_route_sweep(args: argparse.Namespace) -> int:
         RouteSweepNotVerified,
     )
 
-    def make(rows, *, card, config_json, model_sha):
+    def make(rows, *, card, checkpoint_snapshot):
         return make_route_sweep_record(
             tool=args.tool or "fill-route-sweep",
-            model_sha=model_sha,
+            model_sha=card.get("model_sha"),
             sweeps=rows,
             expected_ranks=args.expected_ranks,
-            config_json=config_json,
+            config_json=checkpoint_snapshot["read_artifact_file"]("config.json").decode("utf-8"),
+            checkpoint_snapshot=checkpoint_snapshot,
         )
 
     return fill_rank_slot(args, ROUTE_SWEEP_SLOT, "compressed-tensors",

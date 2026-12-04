@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import sys
 import types
 
@@ -146,3 +148,18 @@ def test_an_unquantized_checkpoint_keeps_its_legacy_behavior(tmp_path):
     change what a dense smoke does today, which is not this issue's bargain."""
     _write_config(tmp_path, None)
     assert require_native_lane_artifact(tmp_path) is None
+
+
+@pytest.mark.parametrize(("name", "reason"), [
+    ("config.json", "checkpoint entry must be a regular file or real directory"),
+    ("shipcard.json", "shipcard is not a regular file"),
+])
+def test_native_cli_refuses_fifo_before_preflight(tmp_path, name, reason):
+    os.mkfifo(tmp_path / name)
+    card = ["--shipcard", str(tmp_path / name)] if name == "shipcard.json" else []
+    result = subprocess.run([
+        sys.executable, "-m", "prismaquant.validate_native_export", "--model", str(tmp_path),
+        "--no-flashinfer-upgrade", *card,
+    ], capture_output=True, text=True, timeout=20, check=False)
+    assert result.returncode == 1
+    assert reason in result.stderr and name in result.stderr

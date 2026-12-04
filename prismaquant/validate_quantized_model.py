@@ -34,11 +34,10 @@ Checks, in order:
    5. **MTP acceptance** — if spec-decode is on, per-position
       acceptance > `MIN_MTP_ACCEPT_P0` at position 0.
 
-Use from CI or pre-ship hook:
+Use this command for a diagnostic report:
 
     python -m prismaquant.validate_quantized_model \\
-        --artifact /path/to/exported \\
-        --baseline rdtand/<previous-known-good>     # optional
+        --base-url http://127.0.0.1:8000 --model-name <name> \\
         --report /path/to/report.md
 
 Exit 0 = all checks passed. Exit 1 = at least one check failed
@@ -86,13 +85,15 @@ import math
 import os
 import sys
 import time
-import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field, asdict
+from functools import partial
+from pathlib import Path
 
 from prismaquant import digests
 
+from .loopback_http import open_direct_loopback
 from .shipcard_slots import (
     BOUNDARY_ENDPOINT,
     BOUNDARY_REQUEST_SCHEMA,
@@ -215,6 +216,7 @@ class ValidationReport:
     model_name: str
     thresholds: dict
     checks: list[CheckResult] = field(default_factory=list)
+    checkpoint_identity: dict[str, str] | None = None
 
     @property
     def passed(self) -> bool:
@@ -228,12 +230,12 @@ def _post_json(url: str, payload: dict, timeout: float = 300.0) -> dict:
     body = digests.INSERTION_ASCII_SPACED_LAX.text(payload).encode("utf-8")
     req = urllib.request.Request(
         url, data=body, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with open_direct_loopback(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 def _get_text(url: str, timeout: float = 30.0) -> str:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    with open_direct_loopback(url, timeout=timeout) as resp:
         return resp.read().decode("utf-8")
 
 
@@ -261,7 +263,7 @@ def _server_root(base_url: str) -> str:
 
 def _health_ok(base_url: str) -> bool:
     try:
-        with urllib.request.urlopen(
+        with open_direct_loopback(
             f"{_server_root(base_url)}/health", timeout=5.0
         ) as r:
             return r.status == 200
@@ -781,6 +783,7 @@ def run_validation(
     wait_seconds: float = 900.0,
     bos_token: str | None = None,
     add_special_tokens: bool = True,
+    verify_checkpoint=None,
 ) -> ValidationReport:
     # `base_url` is the SERVER root, not the OpenAI API root: this module
     # appends `/v1/completions` itself and reads `/health` and `/metrics` off
@@ -819,6 +822,8 @@ def run_validation(
         ))
         return rep
 
+    if verify_checkpoint is not None:
+        identity = verify_checkpoint(base_url=base_url, model_name=model_name)
     rep.checks.append(check_serve_ready(base_url))
     rep.checks.append(check_generation_sanity(base_url, model_name, min_gen_len))
     rep.checks.append(check_boundary_behavior(
@@ -835,6 +840,10 @@ def run_validation(
         add_special_tokens=add_special_tokens,
     ))
     rep.checks.append(check_mtp_acceptance(base_url, min_mtp_accept_p0))
+    if verify_checkpoint is not None:
+        if verify_checkpoint(base_url=base_url, model_name=model_name) != identity:
+            raise ValueError("live engine changed during ship validation")
+        rep.checkpoint_identity = identity
     return rep
 
 
@@ -846,10 +855,14 @@ def format_report_md(rep: ValidationReport) -> str:
         f"- **artifact:** `{rep.artifact}`",
         f"- **endpoint:** {rep.base_url}",
         f"- **thresholds:** {digests.INSERTION_ASCII_SPACED_LAX.text(rep.thresholds)}",
+    ]
+    if rep.checkpoint_identity is not None:
+        lines.append(f"- **checkpoint identity:** `{digests.DIRECT_ASCII_STRICT.text(rep.checkpoint_identity)}`")
+    lines.extend([
         "",
         "| Check | Status | Detail |",
         "|---|---|---|",
-    ]
+    ])
     for c in rep.checks:
         icon = "✅" if c.passed else "❌"
         lines.append(f"| {c.name} | {icon} | {c.detail} |")
@@ -868,12 +881,7 @@ def format_report_md(rep: ValidationReport) -> str:
 # Ship record (R13)
 # -----------------------------------------------------------------
 def _resolve_artifact_dir(args, card_model_dir: str | None) -> str | None:
-    """Which directory this verdict is about.
-
-    The validator drives an HTTP endpoint, so it cannot see what the server
-    loaded; the honest fallback order is explicit flag, then --model-name if it
-    happens to be a local path, then the directory the shipcard was opened on.
-    """
+    """Resolve the local artifact to check against the live engine's binding."""
     if args.artifact_dir:
         return args.artifact_dir
     if args.model_name and os.path.isdir(args.model_name):
@@ -881,27 +889,34 @@ def _resolve_artifact_dir(args, card_model_dir: str | None) -> str | None:
     return card_model_dir
 
 
-def _fill_shipcard(args, rep: "ValidationReport") -> None:
+def _fill_shipcard(args, rep: ValidationReport) -> bool:
     if not getattr(args, "shipcard", None):
-        return
+        return True
+    from .checkpoint_identity import parse_checkpoint_identity
     from .shipcard import (
-        compute_model_sha,
-        fill_if_requested,
+        fill_slot,
         git_provenance,
-        load_shipcard,
+        open_checkpoint_snapshot,
     )
-    from .shipcard_slots import make_record
+    from .shipcard_slots import _checkpoint_digest_problems, make_record
 
     try:
-        card = load_shipcard(args.shipcard)
-    except Exception as exc:
-        print(f"[shipcard] WARN {args.shipcard} unreadable: {exc!r}")
-        return
-    model_dir = _resolve_artifact_dir(args, card.get("model_dir"))
-    try:
-        model_sha = compute_model_sha(model_dir) if model_dir else None
-    except Exception:
-        model_sha = None
+        card = fill_slot(args.shipcard, "ship_gate", None)
+        if not rep.passed and rep.checkpoint_identity is None:
+            return True
+        model_dir = _resolve_artifact_dir(args, card.get("model_dir"))
+        identity = parse_checkpoint_identity(rep.checkpoint_identity)
+        if not model_dir or identity["model_sha"] != card.get("model_sha"):
+            raise ValueError("validation report checkpoint differs from the shipcard")
+        with open_checkpoint_snapshot(model_dir, verify_weight_content=True) as snapshot:
+            problems = _checkpoint_digest_problems(
+                "ship_gate", identity, snapshot, require_weight_binding=True,
+            ) + snapshot["check_unchanged"]()
+        if problems:
+            raise ValueError(problems[0])
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"[shipcard] REFUSED ship_gate: {exc}", file=sys.stderr)
+        return False
 
     ppl_check = next((c for c in rep.checks if c.name == "perplexity"), None)
     spec_detected = None
@@ -919,26 +934,32 @@ def _fill_shipcard(args, rep: "ValidationReport") -> None:
         slot="ship_gate",
         tool="validate_quantized_model.py",
         passed=bool(rep.passed),
-        model_sha=model_sha,
+        model_sha=identity["model_sha"],
         metrics=metrics,
         detail="; ".join(
             f"{c.name}={'pass' if c.passed else 'FAIL'}" for c in rep.checks),
         spec_decode_detected=spec_detected,
         git_commit=git_provenance().get("commit"),
         extra={
+            **identity,
             "base_url": rep.base_url,
             "served_model_name": rep.model_name,
             "thresholds": rep.thresholds,
             "model_sha_source": model_dir,
         },
     )
-    fill_if_requested(args.shipcard, "ship_gate", record)
+    try:
+        fill_slot(args.shipcard, "ship_gate", record)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"[shipcard] REFUSED ship_gate: {exc}", file=sys.stderr)
+        return False
+    return True
 
 
 # -----------------------------------------------------------------
 # CLI
 # -----------------------------------------------------------------
-def main() -> int:
+def main(argv=None, *, verify_checkpoint=None) -> int:
     ap = argparse.ArgumentParser(
                 description="Pre-ship quality validator for PrismaQuant artifacts. "
                     "Hits a running vLLM endpoint and runs serve / generation "
@@ -983,18 +1004,17 @@ def main() -> int:
     ap.add_argument("--report", default=None,
                     help="Optional path to write the markdown report")
     ap.add_argument("--shipcard", default=None,
-                    help="Path to the artifact's shipcard.json; this run's "
-                         "verdict is appended to the ship_gate slot "
-                         "(see python -m prismaquant.shipcard_cli).")
+                    help="Fill the artifact's ship_gate slot. Use "
+                         "python -m tools.serve_fingerprint validate.")
     ap.add_argument("--artifact-dir", default=None,
-                    help="Local directory of the artifact being served, used "
-                         "to stamp model_sha on the shipcard record. Defaults "
+                    help="Local artifact to check against the engine-load binding. Defaults "
                          "to --model-name when that is a directory, then to "
                          "the shipcard's own model_dir.")
-    args = ap.parse_args()
+    ap.add_argument("--serve-manifest", type=Path,
+                    help="Live server fingerprint outside the checkpoint directory. Required with --shipcard.")
+    args = ap.parse_args(argv)
 
-    rep = run_validation(
-        args.base_url, args.model_name,
+    options = dict(
         max_ppl=args.max_ppl,
         max_mean_nll=args.max_mean_nll,
         max_p99_nll=args.max_p99_nll,
@@ -1008,13 +1028,31 @@ def main() -> int:
         bos_token=args.bos_token,
         add_special_tokens=args.add_special_tokens,
     )
+    try:
+        if args.shipcard:
+            from .shipcard import fill_slot, open_checkpoint_snapshot
+
+            card = fill_slot(args.shipcard, "ship_gate", None)
+            if verify_checkpoint is None:
+                raise ValueError("--shipcard requires the live checkpoint verifier. See --help.")
+            model_dir = _resolve_artifact_dir(args, card.get("model_dir"))
+            if not model_dir or args.serve_manifest is None:
+                raise ValueError("--shipcard requires a local checkpoint and --serve-manifest")
+            manifest = json.loads(args.serve_manifest.read_bytes())
+            with open_checkpoint_snapshot(model_dir, verify_weight_content=True) as snapshot:
+                check = partial(verify_checkpoint, manifest, model_dir=model_dir, checkpoint_snapshot=snapshot)
+                rep = run_validation(args.base_url, args.model_name, **options, verify_checkpoint=check)
+        else:
+            rep = run_validation(args.base_url, args.model_name, **options)
+    except (OSError, ValueError) as exc:
+        print(f"[validate] REFUSED: {exc}", file=sys.stderr)
+        return 1
     md = format_report_md(rep)
     print(md)
     if args.report:
         with open(args.report, "w") as f:
             f.write(md)
-    _fill_shipcard(args, rep)
-    return 0 if rep.passed else 1
+    return 0 if _fill_shipcard(args, rep) and rep.passed else 1
 
 
 if __name__ == "__main__":

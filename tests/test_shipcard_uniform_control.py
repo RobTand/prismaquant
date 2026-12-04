@@ -152,7 +152,7 @@ def _no_current_scoped_table(monkeypatch):
     def _refuse_connection(*args, **kwargs):
         raise ConnectionRefusedError("fixture has no server")
 
-    monkeypatch.setattr(vqm.urllib.request, "urlopen", _refuse_connection)
+    monkeypatch.setattr(vqm, "open_direct_loopback", _refuse_connection)
     monkeypatch.setattr(receipt, "_current_scoped_contract", _absent)
     monkeypatch.setattr(trace_gate, "load_trace_contract", lambda: (
         {"sm_121": {"TESSERA_BF16_K1": "bf16_unquantized"}},
@@ -471,12 +471,14 @@ def _close_base_slots(model_dir, candidate_kl=_ALLOCATED_KL):
         manifest_sha=snap["manifest_sha256"],
     )
     slots["ship_gate"] = _ship_gate_record(sha, source=str(model_dir))
+    slots["ship_gate"].update(_snapshot_digests(snap))
     slots["native_export.graph"], _ = graph_fixture(model_dir, model_sha=sha)
     for slot in REQUIRED_SLOTS:
         if slot in {"ship_gate", "native_export.graph"}:
             continue
         if slot.startswith("native_export."):
             slots[slot] = _native_record(slot, sha)
+            slots[slot].update(_snapshot_digests(snap))
             continue
         is_gold = slot in GOLD_SLOTS
         slots[slot] = make_record(
@@ -492,6 +494,15 @@ def _close_base_slots(model_dir, candidate_kl=_ALLOCATED_KL):
     slots["gold.ppl"].update(_snapshot_digests(snap))
     write_shipcard(path, card)
     return path
+
+
+@pytest.mark.parametrize("slot", ["native_export.graph", "native_export.eager", "ship_gate"])
+def test_replay_missing_digest(tmp_path, slot):
+    model = _artifact(tmp_path)
+    card = load_shipcard(_close_base_slots(model))
+    assert verify(card, model_dir=model, required=[slot]) == []
+    del card["slots"][slot]["weight_content_sha256"]
+    assert any("weight_content_sha256" in p for p in verify(card, model_dir=model, required=[slot]))
 
 
 def _fill_control(path, model_dir, *, block, arm=None, key="kl_mean", binding=None):

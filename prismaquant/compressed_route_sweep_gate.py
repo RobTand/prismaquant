@@ -95,6 +95,8 @@ import json
 import re
 from typing import Any, Mapping, Sequence
 
+from .checkpoint_identity import parse_checkpoint_identity
+
 SWEEP_SCHEMA = "prismaquant.compressed_route_sweep/1"
 VERDICT_SCHEMA = "prismaquant.compressed_route_sweep_verdict/1"
 
@@ -658,9 +660,17 @@ def compare_route_sweeps(
             f"{len(sweeps)} sweep(s) for a world size of {expected_ranks}; a "
             "rank that reported nothing is not a rank that agreed"))
     per_rank = []
+    checkpoint_identity = None
     try:
         for label, text in sweeps:
             payload = _parse_rank(label, text)
+            try:
+                identity = parse_checkpoint_identity(payload.get("checkpoint_identity"))
+            except ValueError as exc:
+                return dict(base, status=REFUSED, detail=f"{label}: {exc}")
+            if checkpoint_identity is not None and identity != checkpoint_identity:
+                return dict(base, status=REFUSED, detail=f"{label}: ranks disagree on checkpoint_identity")
+            checkpoint_identity = identity
             for body in payload["ranks"]:
                 per_rank.append((label, _rank_body(label, body)))
     except RouteSweepNotVerified as exc:
@@ -693,6 +703,7 @@ def compare_route_sweeps(
     return dict(
         base,
         status=AGREE,
+        checkpoint_identity=checkpoint_identity,
         detail=(
             f"{sum(first['histogram'].values())} priced module(s) on "
             f"{expected_ranks} rank(s) served the contract they were priced "
