@@ -1,7 +1,6 @@
 """Check cache library ownership and the compressed-tensors lane declaration."""
 import ast
 import json
-from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -23,18 +22,6 @@ def test_single_source_library(src):
             if src in fields["srcs"]:
                 owners.append((fields["name"], fields["srcs"]))
     assert owners == [(src.removesuffix(".py"), [src])]
-
-
-def test_cycle_sizes():
-    members = json.loads((ROOT / "tools/ci/cycle_members.json").read_text())["members"]
-    sizes = Counter(row["target"] for row in members.values())
-    assert max(sizes.values(), default=0) <= 6
-    assert sum(sizes.values()) <= 12
-
-
-def test_caches_outside_cycles():
-    members = json.loads((ROOT / "tools/ci/cycle_members.json").read_text())["members"]
-    assert members.keys().isdisjoint(CACHES)
 
 
 @pytest.mark.parametrize(("src", "forbidden"), zip(CACHES, (

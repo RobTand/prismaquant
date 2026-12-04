@@ -893,11 +893,6 @@ def revision_plan(tmp_path, planning_history):
             Path(command[command.index('--output') + 1]).write_text('//tests:test_consumer\n')
         return SimpleNamespace(returncode=0)
 
-    table = root / selection.CYCLE_PATH
-    table.parent.mkdir(parents=True, exist_ok=True)
-    table.write_text(json.dumps({'members': {'prismaquant/core.py': {
-        'target': '//prismaquant:gen', 'whole': None,
-        'importers': ['//tests:test_consumer'] if new_test.is_file() else []}}}))
     found = selection.plan_revisions(root, tmp_path / 'private', base=base, head=head,
         mode='pr', java='java', jar=tmp_path / 'v42.jar', runner=planning_command)
     return found, tools, queries
@@ -908,8 +903,7 @@ def test_modified_only_diff_selects_the_head_reverse_closure_without_bazel_diff(
     assert not tools
     assert found['selection'] == 'impacted'
     assert found['architectures']['amd64']['population'] == ['//prismaquant:gen', '//tests:test_consumer']
-    assert found['rules'] == {'prismaquant/core.py': 'whole target (no test within two imports): 1 tests'}
-    assert found['shadow_v1'] == ['//tests:test_consumer']
+    assert found['closure'] == ['//tests:test_consumer']
     assert queries == [selection.MAIN_QUERY]
 
 
@@ -928,9 +922,6 @@ def test_tessera_pin_change_requires_v12_scope_proof_in_pr_plan(
         {'sourceFile': {'name': '//' + pin.replace('/', ':', 1)}},
         {'rule': {'name': consumer, 'ruleClass': 'py_test', 'ruleInput': ['//prismaquant:core.py']}},
     ]
-    table = root / selection.CYCLE_PATH
-    table.parent.mkdir(parents=True)
-    table.write_text('{"members": {}}')
 
     def plan(kind=None, tags=()):
         targets = rows + ([{'rule': {'name': lane, 'ruleClass': kind,
@@ -960,13 +951,12 @@ def test_direct_path_selects_the_added_test_file(revision_plan):
 
 
 @pytest.mark.parametrize('planning_history', ['added_test'], indirect=True)
-def test_direct_path_selects_generated_build_readers_and_uses_cycle_table(revision_plan):
+def test_direct_path_selects_generated_build_readers(revision_plan):
     found, tools, queries = revision_plan
     assert queries == [selection.MAIN_QUERY]
     assert not tools
     assert found['architectures']['amd64']['tests'] == [
         '//tests:test_consumer', '//tests:test_new', '//tests:test_package_build', '//tests:test_root_build']
-    assert found['rules'] == {'prismaquant/core.py': 'module-level, cycle member: 1 tests'}
 
 
 @pytest.mark.parametrize('planning_history', ['test_shards'], indirect=True)
@@ -1021,7 +1011,7 @@ def test_a_new_test_file_selects_the_whole_tree_readers_in_both_build_layouts(la
         rule('@@rules_python++pip+pq_pip_numpy//:pkg', 'py_library')]
     population = selection.query_population(rows, 'amd64')
     tests = set(population['tests'])
-    assert selection.direct_impact(population, {'tests/test_new.py'})[0] & tests == {
+    assert selection.direct_impact(population, {'tests/test_new.py'}) & tests == {
         '//tests:test_new', '//tests:test_reader', f'//tests:{closure}'}
     # A closure test keeps the whole closure of a product file in both layouts.
     assert f'//tests:{closure}' in selection.reverse_closure(population['consumers'], {'prismaquant/core.py'})
@@ -1050,7 +1040,7 @@ def test_direct_selection_takes_one_import_and_the_test_side_above_it():
         rule('//tests:test_launcher', 'py_test', '//:prismaquant/b', '//tests/unit:conftest'),
         rule('@@rules_python++pip+pq_pip_numpy//:pkg', 'py_library')]
     population = selection.query_population(rows, 'amd64')
-    tests = lambda path: sorted(selection.direct_impact(population, {path})[0] & set(population['tests']))
+    tests = lambda path: sorted(selection.direct_impact(population, {path}) & set(population['tests']))
     # One import from a (test_b is two away), the test-side helper above it, the whole-tree reader and its name.
     assert tests('prismaquant/a.py') == ['//tests:test_a', '//tests:test_a_names', '//tests:test_helped',
                                          '//tests:test_reader']
@@ -1058,38 +1048,6 @@ def test_direct_selection_takes_one_import_and_the_test_side_above_it():
     assert tests('prismaquant/b.py') == ['//tests:test_b']  # test_launcher starts b as a program
     assert tests('prismaquant/lonely.py') == ['//tests:test_c']  # no test imports it: its whole closure
     assert tests('tests/unit/conftest.py') == population['tests']  # a test-side file: its whole closure
-
-
-def test_a_cycle_member_selects_two_imports_from_its_own_table_unless_the_table_gives_a_reason():
-    def rule(label, kind, *inputs):
-        return {'rule': {'name': label, 'ruleClass': kind, 'ruleInput': list(inputs)}}
-    cycle = '//:prismaquant/cycle'
-    rows = [{'sourceFile': {'name': f'//:prismaquant/{name}.py'}} for name in 'mnoqw'] + [
-        rule(cycle, 'py_library', '//:prismaquant/m.py', '//:prismaquant/n.py', '//:prismaquant/q.py',
-             '//:prismaquant/w.py'),
-        rule('//:prismaquant/o', 'py_library', '//:prismaquant/o.py', cycle),
-        *[rule(f'//tests:test_{name}_lib', 'py_library', imported) for name, imported in (
-            ('m', cycle), ('n', cycle), ('w', cycle), ('o', '//:prismaquant/o'), ('runs', cycle), ('starts_o', cycle))],
-        *[rule(f'//tests:test_{name}', 'py_test', f'//tests:test_{name}_lib') for name in ('m', 'n', 'o', 'w', 'runs')],
-        rule('//tests:test_starts_o', 'py_test', '//tests:test_starts_o_lib', '//:prismaquant/o'),
-        rule('@@rules_python++pip+pq_pip_numpy//:pkg', 'py_library')]
-    population = selection.query_population(rows, 'amd64')
-    row = lambda whole, *importers: {'target': cycle, 'whole': whole, 'importers': list(importers)}
-    # test_runs launches m (the table names its py_test); test_starts_o launches o, which is not an import of o.
-    members = {'prismaquant/m.py': row(None, '//:prismaquant/o', '//tests:test_m_lib', '//tests:test_runs',
-                                       'prismaquant/n.py'),
-               'prismaquant/n.py': row(None, '//tests:test_n_lib'), 'prismaquant/q.py': row(None),
-               'prismaquant/w.py': row('package __init__', '//tests:test_w_lib')}
-    found = lambda path: [sorted(rules & set(population['tests'])) if isinstance(rules, set) else rules
-                          for rules in selection.direct_impact(population, {path}, members)]
-    # Two imports: test_n through n, test_o through o; the shadow (one import) holds test_m and test_runs.
-    assert found('prismaquant/m.py') == [
-        ['//tests:test_m', '//tests:test_n', '//tests:test_o', '//tests:test_runs'], ['//tests:test_m', '//tests:test_runs'],
-        {'prismaquant/m.py': 'module-level, cycle member: 4 tests'}]
-    target = ['//tests:test_m', '//tests:test_n', '//tests:test_runs', '//tests:test_starts_o', '//tests:test_w']
-    assert found('prismaquant/w.py') == [target, target, {'prismaquant/w.py': 'whole target (package __init__): 5 tests'}]
-    assert found('prismaquant/q.py') == [target, target,
-                                        {'prismaquant/q.py': 'whole target (no test within two imports): 5 tests'}]
 
 
 @pytest.mark.parametrize('fault', [None, 'leak', 'unscannable'])

@@ -636,8 +636,8 @@ def test_two_targets_with_one_name_refuse_generation():
 
 
 def write_current_build_outputs(root):
-    write(root, {'tools/bazel/BUILD.bazel': '# Handwritten.\n', build_files.CYCLE_FILE: '{}\n'})
-    git(root, 'add', 'tools/bazel/BUILD.bazel', build_files.CYCLE_FILE)
+    write(root, {'tools/bazel/BUILD.bazel': '# Handwritten.\n'})
+    git(root, 'add', 'tools/bazel/BUILD.bazel')
     assert build_files.main(['--root', str(root)]) == 0
     git(root, 'add', 'BUILD.bazel', 'tests/BUILD.bazel')
     assert build_files.main(['--check', '--root', str(root)]) == 0
@@ -646,12 +646,10 @@ def write_current_build_outputs(root):
 def test_check_names_each_stale_build_file_and_the_fix(tmp_path, monkeypatch):
     (tmp_path / 'tests').mkdir()
     (tmp_path / 'tests/BUILD.bazel').write_text('old\n')
-    monkeypatch.setattr(build_files, 'generate', lambda root, extra, graph: extra.update({build_files.CYCLE_FILE: '{}\n'})
-                        or {'tests': 'new\n', '': 'root\n'})
+    monkeypatch.setattr(build_files, 'generate', lambda root, graph: {'tests': 'new\n', '': 'root\n'})
     with pytest.raises(SystemExit) as stopped:
         build_files.main(['--check', '--root', str(tmp_path)])
     assert 'BUILD.bazel' in str(stopped.value) and 'tests/BUILD.bazel' in str(stopped.value)
-    assert build_files.CYCLE_FILE in str(stopped.value)
     assert 'tools/bazel/generate.sh' in str(stopped.value)
     assert (tmp_path / 'tests/BUILD.bazel').read_text() == 'old\n'
 
@@ -891,11 +889,9 @@ def test_non_spec_and_nested_profile_data_scan_all_fields(tmp_path, extra_path, 
 
 
 def test_serving_profile_build_dependencies():
-    members = json.loads((ROOT / 'tools/ci/cycle_members.json').read_text())['members']
     split_modules = ('prismaquant/allocator_candidates.py',
                      'prismaquant/export_native_compressed.py',
                      'prismaquant/serving_profiles.py')
-    assert members.keys().isdisjoint(split_modules)
     libraries = {}
     for node in ast.parse((ROOT / 'BUILD.bazel').read_text()).body:
         if isinstance(node, ast.Expr) and build_files.leaf(node.value.func) == 'pq_py_library':
