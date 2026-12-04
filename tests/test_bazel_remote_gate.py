@@ -348,6 +348,97 @@ def fallback_requests(count=3, *, mode='pr', selection='fallback'):
         shard_result(index)['partition_sha256'], selection=selection) for index in range(count)]
 
 
+class PollClient(BoundedFallbackClient):
+    def __init__(self, *scripts):
+        super().__init__()
+        self.scripts = [iter(script) for script in scripts]
+        self.polls = []
+
+    def call(self, method, body, **kwargs):
+        if method == 'GetInvocation' and body.get('include_artifacts'):
+            invocation = body['selector']['invocation_id']
+            self.polls.append(invocation)
+            reply = next(self.scripts[int(invocation.removeprefix('parent-'))])
+            if reply == 'error':
+                raise remote.RemoteError('BuildBuddy GetInvocation request failed')
+            if reply != 'complete':
+                return reply
+        return super().call(method, body, **kwargs)
+
+
+PARTIAL = {'invocation': [{'invocationId': 'parent-0', 'invocationStatus': 'PARTIAL_INVOCATION_STATUS'}]}
+RECOVERY = ['error'] * 3 + [PARTIAL] + ['error'] * 3 + ['complete']
+
+
+def test_plan_poll_recovers_after_each_clean_reply_within_deadline():
+    client, sleeps = PollClient(RECOVERY), []
+    record = remote.await_invocation(client, 'parent-0', 20, interval=3,
+                                     clock=lambda: sum(sleeps), sleep=sleeps.append)
+    assert (record['invocationId'], record['invocationStatus']) == ('parent-0', 'COMPLETE_INVOCATION_STATUS')
+    assert sleeps == [3] * 6 + [2]
+
+
+@pytest.mark.parametrize('deadline, waits', [(100, [15] * 3), (0, [])])
+def test_plan_poll_refuses_consecutive_request_failures(deadline, waits):
+    client, sleeps = PollClient(['error'] * 4), []
+    with pytest.raises(remote.RemoteError, match='GetInvocation request failed'):
+        remote.await_invocation(client, 'parent-0', deadline, clock=lambda: sum(sleeps), sleep=sleeps.append)
+    assert sleeps == waits
+    assert client.polls == ['parent-0'] * (1 + len(waits))
+
+
+def test_shard_poll_recovers_independently_while_sibling_finishes():
+    client, sleeps = PollClient(RECOVERY, ['error'] * 3 + ['complete']), []
+    records = remote.submit_shards(client, fallback_requests(2), HEAD, concurrency=2,
+                                   clock=lambda: sum(sleeps), sleep=sleeps.append)
+    assert records == [verified_shard(1), verified_shard(0)]
+    assert client.events == [('submit', 0), ('submit', 1), ('terminal', 1), ('evidence', 1),
+                             ('terminal', 0), ('evidence', 0)]
+    assert sleeps == [3] * 7
+
+
+def test_shard_poll_exhaustion_cancels_pending_runs_even_if_sibling_answers():
+    client, sleeps = PollClient(['error'] * 4, [{'invocation': []}] * 3), []
+    with pytest.raises(remote.RemoteError, match='GetInvocation request failed'):
+        remote.submit_shards(client, fallback_requests(), HEAD, concurrency=2,
+                             clock=lambda: sum(sleeps), sleep=sleeps.append)
+    assert client.polls == ['parent-0', 'parent-1'] * 3 + ['parent-0']
+    assert sleeps == [3] * 3
+    assert client.events == [('submit', 0), ('submit', 1), ('cancel-child', 0), ('cancel', 0),
+                             ('cancel-child', 1), ('cancel', 1)]
+
+
+def test_shard_poll_wait_stops_at_its_deadline():
+    client, sleeps = PollClient(['error'] * 2), []
+    def clock():
+        return 3479 + sum(sleeps) if client.polls else 0
+    with pytest.raises(remote.RemoteError, match='GetInvocation request failed'):
+        remote.submit_shards(client, fallback_requests(1), HEAD, clock=clock, sleep=sleeps.append)
+    assert sleeps == [1]
+    assert client.polls == ['parent-0'] * 2
+
+
+@pytest.mark.parametrize('shard', [False, True], ids=['plan', 'shard'])
+@pytest.mark.parametrize('reply, message', [
+    ({'invocation': [{'invocationId': 'parent-0', 'invocationStatus': 'DISCONNECTED_INVOCATION_STATUS'}]},
+     'disconnected'),
+    ({'invocation': [{'invocationId': 'other'}]}, 'wrong invocation ID'),
+    ({'invocation': [{}, {}]}, 'ambiguous'),
+    (PARTIAL, 'deadline'),
+])
+def test_poll_refuses_invalid_or_expired_evidence_immediately(shard, reply, message):
+    client, sleeps = PollClient([reply]), []
+    def clock():
+        return 58 * 60 if client.polls and message == 'deadline' else 0
+    with pytest.raises(remote.RemoteError, match=message):
+        if shard:
+            remote.submit_shards(client, fallback_requests(1), HEAD, clock=clock, sleep=sleeps.append)
+        else:
+            remote.await_invocation(client, 'parent-0', 58 * 60, clock=clock, sleep=sleeps.append)
+    assert client.polls == ['parent-0']
+    assert sleeps == []
+
+
 def test_fallback_may_admit_two_shards_and_checks_both_before_the_next_batch():
     client = BoundedFallbackClient()
     found = remote.submit_shards(client, fallback_requests(), HEAD,
