@@ -18199,12 +18199,30 @@ auxiliaries. Existing streaming readers authenticate each consumed shard once
 per selected invocation through a held read-only descriptor, including early
 nonbody state, FP8 scales and projected expert reads. Header-only inspection of
 an unconsumed shard does not hash its payload. The descriptor owner is shared
-by existing reader/prefetch threads and remains alive through their completion;
-source mutation or pathname replacement fails closed. Files must remain stable
-through these read leases; stat fences reject changes and never authorize a
-cached digest. The preparation receipt reports consumed-file authentication
-separately from the unchanged canonical identity. There is no persistent hash
-cache, new source residency mechanism, or relaxed partial-capture acceptance.
+by existing reader/prefetch threads and remains alive through their completion.
+PQ #2010 adds a content check to the ordinary sealed and recording owners.
+Before a tensor lease releases its reader, it checks the pathname and hashes
+the held mutable descriptor. The SHA-256 must equal the initial, recorded
+or adopted digest. A digest mismatch prevents the owner from issuing a
+receipt, even when all five stat fields match. JSON readers compare the
+digest of the bytes they parse. Header-only leases do not hash the payload.
+Each mutable tensor lease adds one full-file SHA-256 pass in bounded
+16 MiB blocks, including leases against a large mutable shard. The owner
+keeps the existing page-retention policy. For an original-material delivery
+the kernel seals the same bytes the owner verified. A descriptor with active
+Linux fs-verity also needs only one live digest check because the kernel
+prevents writes to that file and verifies reads. An adopted digest still
+needs a live comparison on first use. An ordinary read-only descriptor or
+read-only mount does not confer this exemption. Development mode can retain
+the stored digest as uncertified provenance. Its byte fence compares against
+the live digest from first use.
+
+The mutable check detects drift that persists into the exit check. The
+mutable lease relies on source stability for any rewrite that a writer
+restores before that check. For staged tensor extents, the descriptor check
+covers the declared source file. The staged reader retains its own extent
+integrity contract. The receipt's byte counts describe initial authentication
+and exclude the exit check.
 CPU regression and tamper/thread/descriptor tests qualify this ownership
 contract; native selected-row I/O, memory and timing still require a matched
 before/after run with the original complete GLM manifest and both profiler and
@@ -36117,14 +36135,12 @@ session and the fingerprints.
 **Quantum** (`--capture-chain quantum --capture-layer-range a:b`). The row
 builds its streamed model with a recording `CaptureSourceAuthentication`
 owner bound to the prep record's digest and its stat fingerprints
-(`authenticate_quantum_source`). Each file the quantum reads is hashed once,
-by its first payload read, through the held descriptor the tensors are then
-read through, and the digest is recorded; a census producer digest is
-compared there. Files it only inspects are not hashed. A quantum therefore
-hashes the head shards, its own layers' shards and the metadata files it
-reads, never the whole source. Shards the chain reads more than once are the
-head shards (every quantum) and a shard that straddles a range boundary (both
-neighbours); each such read is that quantum's one read, not a second pass.
+(`authenticate_quantum_source`). On first payload use the owner hashes the
+held descriptor and records the digest. It compares any census producer
+digest at that point. Mutable tensor leases check the digest again at exit
+(PQ #2010). Header-only inspection skips the payload hash. Each quantum
+authenticates the head shards and its own layers' shards. Both neighbours
+authenticate a shard that straddles their range boundary.
 `ChainQuantum` refuses to run if:
 
 - the prep's ranges do not tile the loaded source's layers;

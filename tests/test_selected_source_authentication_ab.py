@@ -89,7 +89,8 @@ def test_pair_real_owner_readers_full_identity_and_payload_parity(pair_source,tm
     full = [r for r in recorder.rows if r['arm']=='full' and r['name'].endswith('.safetensors')]
     selected = [r for r in recorder.rows if r['arm']=='selected' and r['name'].endswith('.safetensors')]
     assert sorted(r['name'] for r in full)==['head.safetensors','selected.safetensors','unused.safetensors']
-    assert sorted(r['name'] for r in selected)==['head.safetensors','selected.safetensors']
+    assert sorted(r['name'] for r in selected)==(
+        ['head.safetensors'] * 2 + ['selected.safetensors'] * 3)
     assert all(r['held_fd'] is not None for r in selected)
     rows = [json.loads(line) for line in (tmp_path/'source-events.jsonl').read_text().splitlines()]
     consumed=[r for r in rows if r['arm']=='selected' and r['operation'].startswith('payload_')]

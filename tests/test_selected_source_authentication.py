@@ -143,7 +143,7 @@ def test_selected_campaign_hashes_only_consumed_shards_and_preserves_identity(
     assert hashlib.sha256(Path(complete['path']).read_bytes()).hexdigest() == complete['sha256']
     assert Path(complete['path']).read_bytes() == manifest_before
     expected = sorted((name, (source/name).stat().st_size)
-        for name in ('head.safetensors', 'selected.safetensors'))
+        for name in ('head.safetensors', 'selected.safetensors') for _ in range(2))
     print({'hashed_shards': hashed, 'hashed_payload_bytes': sum(size for _,size in hashed),
            'required_payload_bytes': sum(size for _,size in expected)})
     assert sorted(hashed) == expected
@@ -224,11 +224,13 @@ def test_complete_source_finish_reuses_authenticated_shard_and_refuses_mutation(
         monkeypatch.setattr(cc, 'sha256', count)
         with owner.safe_open(safe_open, f.root/'selected.safetensors', framework='pt') as handle:
             handle.get_tensor('model.layers.0.a.weight')
+            assert hashed == ['selected.safetensors']
+        assert hashed == ['selected.safetensors'] * 2
         receipt = owner.authenticate_complete_source()
         assert sorted(row['name'] for row in receipt['verified_files']) == sorted(
             [*f.tensors, 'config.json', 'model.safetensors.index.json',
              'chat_template.jinja'])
-        assert hashed.count('selected.safetensors') == 1
+        assert hashed.count('selected.safetensors') == 2
         assert hashed.count('unused.safetensors') == 1
         assert receipt['metadata_only_shards'] == []
 
@@ -244,7 +246,7 @@ def test_complete_source_finish_reuses_authenticated_shard_and_refuses_mutation(
 def test_adopted_full_source_sha_reuses_bytes_but_rejects_same_size_mutation(
     complete_source, monkeypatch, tmp_path,
 ):
-    """A cached SHA is usable only for the exact held source object."""
+    """An adopted SHA supplies the expected digest for the mutable exit check."""
     from safetensors import safe_open
     from prismaquant import streamed_identity_cache
     from prismaquant import tessera_calibration_cache as cc
@@ -284,12 +286,13 @@ def test_adopted_full_source_sha_reuses_bytes_but_rejects_same_size_mutation(
         assert owner.adopt_streamed_identity_cache(cache) == len(shards)
         with owner.safe_open(safe_open, f.root/'selected.safetensors', framework='pt') as handle:
             handle.get_tensor('model.layers.0.a.weight')
+            assert hashed == []
         receipt = owner.authenticate_complete_source()
         assert receipt['payload_bytes_hashed'] == 0
         assert all(row['proof_source'] == 'verified_streamed_identity_cache'
                    for row in receipt['verified_files']
                    if row['name'].endswith('.safetensors'))
-        assert not any(name.endswith('.safetensors') for name in hashed)
+        assert hashed == ['selected.safetensors']
 
     owner = cc.authenticate_selected_capture_source(**f.kwargs)
     _mutate_preserving_mtime(f.root/'selected.safetensors')
@@ -447,7 +450,7 @@ def test_unconsumed_payload_is_not_hashed_but_later_consumption_is_refused(compl
         with pytest.raises(RuntimeError, match='content differs'):
             with owner.safe_open(safe_open, f.root/'unused.safetensors', framework='pt') as handle:
                 handle.get_slice('model.layers.1.a.weight')[:]
-        assert hashed == ['selected.safetensors', 'unused.safetensors']
+        assert hashed == ['selected.safetensors'] * 2 + ['unused.safetensors']
         assert owner.receipt()['payload_bytes_hashed'] == (f.root/'selected.safetensors').stat().st_size
 
 
@@ -478,7 +481,7 @@ def test_threaded_shared_shard_hashes_once_and_preserves_read_bytes(complete_sou
         for a, b in values:
             assert torch.equal(a, f.tensors['selected.safetensors']['model.layers.0.a.weight'])
             assert torch.equal(b, f.tensors['selected.safetensors']['model.layers.0.b.weight'])
-        assert len(hashed) == 1
+        assert hashed == [hashed[0]] * 9  # one initial hash and eight exit checks
         row = next(row for row in owner.receipt()['verified_files'] if row['name'].endswith('.safetensors'))
         assert row['payload_reads'] == 16
         fd = hashed[0][1]
@@ -626,7 +629,7 @@ def test_projected_tensor_and_scale_readers_share_source_authentication(complete
         assert ls._apply_fp8_dequant_inplace(out, scales, torch.device('cpu'),
             source_authentication=owner) == 1
         assert torch.equal(out['quantized'], torch.ones(4,4)*9)
-        assert hashed == ['selected.safetensors', 'unused.safetensors']
+        assert hashed == ['selected.safetensors'] * 3 + ['unused.safetensors'] * 2
 
 
 def test_metadata_read_lease_prevents_concurrent_close(complete_source, monkeypatch):

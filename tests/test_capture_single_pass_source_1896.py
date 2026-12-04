@@ -1,4 +1,4 @@
-"""A streamed capture reads its source once and its own output never (PQ #1896).
+"""A streamed capture authenticates its source and never rereads its own output.
 
 The streamed capture hashed every source file before its forward, then read
 the same bytes again for the tensors; a capture chain's prep did the same.
@@ -11,8 +11,8 @@ Automatic campaigns are separately refused by
 
 * the source is hashed by the read that consumes it, through the descriptor
   the tensors are read through, before the first tensor reaches the capture;
-* metadata-observable changes between the hash and a later read refuse;
-  same-signature mutation detection remains an unmet requirement (#2010);
+* changes to mutable source bytes fail at lease exit even when all stat
+  fields stay equal (#2010);
 * a census producer digest is compared at that first use and refuses before
   any tensor is read;
 * a chain prep hashes nothing, and its join refuses quanta that recorded
@@ -21,6 +21,7 @@ Automatic campaigns are separately refused by
   the seal holds it to the stat fingerprint taken then.
 """
 from collections import Counter
+import errno
 import hashlib
 import importlib
 import importlib.metadata
@@ -103,16 +104,31 @@ def _digest(path):
 
 # -- the source side ------------------------------------------------------------
 
-def test_the_read_that_consumes_a_file_hashes_it_through_its_own_descriptor(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('filesystem', 'verity', 'hash_count'), [
+    (b'btrfs', False, 2),
+    (b'fuse', True, 2),
+    (b'btrfs', True, 1),
+])
+def test_the_read_that_consumes_a_file_hashes_it_through_its_own_descriptor(
+        tmp_path, monkeypatch, filesystem, verity, hash_count):
     from safetensors import safe_open
     source, census = _source(tmp_path)
     shard = source / 'model-00001.safetensors'
     hashes = []
     original = cc.sha256
 
+    def measure(fd, request, _buffer):
+        assert os.path.samestat(os.fstat(fd), shard.stat())
+        assert request == 0xC0046686
+        if not verity:
+            raise OSError(errno.ENODATA, 'fs-verity is inactive')
+
     def spy(path, **kwargs):
         hashes.append((Path(path).name, kwargs.get('file_descriptor')))
         return original(path, **kwargs)
+
+    monkeypatch.setattr(cc.fcntl, 'ioctl', measure)
+    monkeypatch.setattr(cc, 'descriptor_mount', lambda fd: (None, filesystem))
     monkeypatch.setattr(cc, 'sha256', spy)
     with cc.record_capture_source(census, model=source) as owner:
         with owner.safe_open(safe_open, shard, framework='pt') as reader:
@@ -120,8 +136,9 @@ def test_the_read_that_consumes_a_file_hashes_it_through_its_own_descriptor(tmp_
             assert torch.equal(reader.get_tensor('w'),
                                torch.arange(64, dtype=torch.float32).reshape(8, 8))
             reader.get_tensor('w')
-        held = owner._files[shard.name]['fd']
-        assert hashes == [(shard.name, held)]  # once, through the held descriptor
+            held = owner._files[shard.name]['fd']
+            assert hashes == [(shard.name, held)]
+        assert hashes == [(shard.name, held)] * hash_count
         receipt = owner.receipt()
     assert receipt['schema'] == cc.RECORDING_RECEIPT_SCHEMA
     assert [(row['name'], row['sha256'], row['payload_reads'])
@@ -167,6 +184,41 @@ def test_a_change_after_the_last_read_refuses_at_the_read_lease_exit(tmp_path):
             assert file_stat_signature(shard.stat()) != file_stat_signature(before)
     with pytest.raises(RuntimeError, match='changed during consumption'):
         owner.close()
+
+
+@pytest.mark.parametrize('recording', [False, True], ids=['sealed', 'recording'])
+@pytest.mark.parametrize('dev_mode', ['0', '1'], ids=['certified', 'development'])
+def test_same_signature_payload_change_refuses_at_lease_exit(
+        tmp_path, monkeypatch, recording, dev_mode):
+    from safetensors import safe_open
+    source, census = _source(tmp_path)
+    shard = source / 'model-00001.safetensors'
+    expected = _digest(shard)
+    signature = cc.file_stat_signature
+    before = signature(shard.stat())
+    assert before[2] == 328
+
+    def same_shard_signature(stat):
+        actual = signature(stat)
+        return before if actual[:3] == before[:3] else actual
+
+    monkeypatch.setattr(cc, 'file_stat_signature', same_shard_signature)
+    monkeypatch.setenv('PRISMAQUANT_DEV_MODE', dev_mode)
+    stored_digest = '0' * 64 if dev_mode == '1' else expected
+    owner = (cc.record_capture_source(census, model=source) if recording else
+             cc.CaptureSourceAuthentication(source, {'source_files': {shard.name: stored_digest}},
+                                           {}, manifest_sha256=None))
+    with pytest.raises(RuntimeError, match='content changed during consumption'), owner:
+        with owner.safe_open(safe_open, shard, framework='pt') as reader:
+            assert torch.equal(reader.get_tensor('w'), torch.arange(64).float().reshape(8, 8))
+        with pytest.raises(RuntimeError, match='content changed during consumption'):
+            with owner.safe_open(safe_open, shard, framework='pt') as reader:
+                reader.get_tensor('w')
+                _mutate_preserving_mtime(shard)
+                assert cc.file_stat_signature(shard.stat()) == before
+                assert _digest(shard) != expected
+        with pytest.raises(RuntimeError, match='content changed during consumption'):
+            owner.receipt()
 
 
 def test_a_census_producer_digest_refuses_before_the_first_tensor(tmp_path):
@@ -850,13 +902,13 @@ def _run_in_bounded_capture_child(request, tmp_path):
 
 
 def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, device):
-    """The monolith hashes every file exactly once, each through the descriptor it reads.
+    """The monolith authenticates each file once through its held descriptor.
 
     The census pass runs first, unobserved. During the capture every whole-file
     hash of the source is recorded with the descriptor it read through, and
     every tensor payload read through the owner with its file. Each roster file
-    is hashed once; the files the forward reads are hashed by that read, and the
-    rest (the vision tower, the tokenizer assets) once at the seal.
+    is hashed once for initial authentication, plus one check at exit per
+    mutable tensor lease. Files with no tensor lease get one pass.
     """
     from prismaquant import tessera_campaign as campaign
     # Controlled legacy-mechanism fixture, not a qualified immutable provider.
@@ -878,8 +930,9 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
               '--streaming-cache-headroom-gb', '0']
     assert campaign.main([*common, '--cache-dir', str(tmp_path / 'census-cache'),
                           '--census-out', str(census)]) == 0
-    hashed, payload = [], []
+    hashed, payload, leases = [], [], []
     original_hash, original_payload = cc.sha256, cc._CaptureSourceSafeOpen._payload
+    original_exit = cc._CaptureSourceSafeOpen.__exit__
 
     def hash_spy(path, **kwargs):
         if Path(path).resolve().parent == source.resolve():
@@ -889,8 +942,15 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
     def payload_spy(self):
         payload.append(self.name)
         return original_payload(self)
+
+    def exit_spy(self, *args):
+        if self.authenticated and not self.closed:
+            leases.append(self.name)
+        return original_exit(self, *args)
+
     monkeypatch.setattr(cc, 'sha256', hash_spy)
     monkeypatch.setattr(cc._CaptureSourceSafeOpen, '_payload', payload_spy)
+    monkeypatch.setattr(cc._CaptureSourceSafeOpen, '__exit__', exit_spy)
     out, cache_dir = tmp_path / 'capture', tmp_path / 'capture-cache'
     argv = [*common, '--calibration-census', str(census), '--cache-dir', str(cache_dir),
             '--capture-calibration-out', str(out)]
@@ -898,7 +958,7 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
         argv += ['--streaming-capture-policy', policy]
     assert campaign.main(argv) == 0
     roster = {path.name for path in cc.capture_source_files(source)}
-    assert Counter(name for name, _fd in hashed) == Counter(roster)  # once each
+    assert Counter(name for name, _fd in hashed) == Counter(roster) + Counter(leases)
     assert all(through_descriptor for _name, through_descriptor in hashed)
     read = set(payload)
     assert {'model-head.safetensors', *(f'model-layer-{i:03d}.safetensors' for i in range(3))} <= read

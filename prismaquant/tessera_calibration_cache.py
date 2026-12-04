@@ -6,6 +6,7 @@ lives here. Readers verify inputs and prefetch their selected scope before use.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
@@ -14,6 +15,7 @@ from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 import stat
+import struct
 import threading
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -33,7 +35,7 @@ from .digests import (
     indent2_json_file_bytes,
 )
 from .exact_activation_contract import activation_cache_filename, normalize_verified_activation_load
-from .file_identity import file_stat_signature
+from .file_identity import descriptor_mount, file_stat_signature
 from .memory_management import reserve_allocation
 from .dev_mode import NOT_COMPUTED, dev_mode_enabled, dev_stamp, seal_check
 
@@ -55,6 +57,7 @@ RECORDING_RECEIPT_SCHEMA = 'prismaquant.capture_source_recording.v1'
 # No successful owner or reusable activation/weight enters this registry.
 _FAILED_ORIGINAL_COPY_OWNERS = set()
 _FAILED_ORIGINAL_COPY_LOCK = threading.Lock()
+_FS_IOC_MEASURE_VERITY = 0xC0046686
 
 
 #: The guarded source hash's read block is ``digests.SOURCE_HASH_BLOCK_BYTES``,
@@ -97,6 +100,17 @@ def sha256(path, *, resource_check=None, release_read_pages=False, file_descript
                 if resource_check is not None:
                     resource_check(f'after_capture_hash:{Path(path).name}')
         return file_digest_sha256hex(handle)
+
+
+def _descriptor_has_fsverity(fd):
+    # struct fsverity_digest takes a capacity, followed by space for SHA-512.
+    measurement = bytearray(struct.pack('=HH64x', 0, 64))
+    try:
+        fcntl.ioctl(fd, _FS_IOC_MEASURE_VERITY, measurement)
+        _, filesystem = descriptor_mount(fd)
+    except (OSError, ValueError):
+        return False
+    return filesystem in {b'btrfs', b'ext4', b'f2fs'}
 
 
 @contextmanager
@@ -392,11 +406,10 @@ class CaptureSourceAuthentication:
     """One complete capture's source descriptors, not a weight/digest cache.
 
     Header inspection may open an unconsumed shard without hashing its payload.
-    Certified tensor reads authenticate the held object once and retain the
-    original stat fences. Dev reads keep recorded source metadata without a
-    fresh source/proof hash, visibly uncertified; actual decoder and capture
-    payload structure, immutable original-material deliveries and resource
-    guards are unchanged. Construct through ``authenticate_selected_capture_source``.
+    Tensor reads authenticate the held object and verify its digest at lease
+    exit unless the kernel enforces immutable content. Development reads keep
+    stored provenance and use a live digest for the descriptor's byte fence.
+    Construct through ``authenticate_selected_capture_source``.
 
     **Explicit recording mode** (:meth:`recording`, PQ #1896) retains the
     descriptor/producer/stat contract; it does not qualify immutable source
@@ -851,7 +864,8 @@ class CaptureSourceAuthentication:
             if not stat.S_ISREG(before.st_mode):
                 raise RuntimeError('authenticated source must be a regular file')
             state = dict(fd=fd, before=before, sha256=None, sha256_source=None,
-                         payload_reads=0, lock=threading.Lock())
+                         payload_reads=0, lock=threading.Lock(),
+                         immutable=_descriptor_has_fsverity(fd))
             self._check_file(name, state)
             self._check_fingerprint(name, before)
             return state
@@ -880,6 +894,8 @@ class CaptureSourceAuthentication:
         if self._original is not None:
             state['buffer'].require_sealed()
             return
+        if state.get('content_changed'):
+            raise RuntimeError(f'authenticated source content changed during consumption: {name}')
         try:
             held = file_stat_signature(os.fstat(state['fd']))
         except OSError as exc:
@@ -896,13 +912,35 @@ class CaptureSourceAuthentication:
         seal_check('capture source pathname stat', expected, pathname, where=name,
             refusal=lambda: RuntimeError(f'authenticated source changed during consumption: {name}'))
 
+    def _check_lease_content(self, name, state, *, raw=None):
+        self._check_file(name, state)
+        if self._original is not None:
+            return
+        if raw is None:
+            if state['immutable'] and (state['sha256_source'] == 'fresh_descriptor_sha256'
+                                       or 'live_lease_sha256' in state
+                                       or state.get('lease_content_verified')):
+                return
+            digest = sha256(self.root/name, file_descriptor=state['fd'],
+                            resource_check=self.resource_check)
+            self._check_file(name, state)
+        else:
+            digest = bytes_sha256hex(raw)
+            if state['sha256_source'] == 'dev_recorded_metadata':
+                with state['lock']:
+                    state.setdefault('live_lease_sha256', digest)
+        if digest != state.get('live_lease_sha256', state['sha256']):
+            state['content_changed'] = True
+            self._check_file(name, state)
+        state['lease_content_verified'] = True
+
     def require_unchanged(self):
         with self._lock:
             self._require_open()
             for name, state in self._files.items():
                 self._check_file(name, state)
 
-    def _authenticate(self, name, state, *, unconsumed=False):
+    def _authenticate(self, name, state, *, unconsumed=False, tensor_lease=False):
         """Hash ``name`` once through its held descriptor; compare or record.
 
         A sealed owner compares with the sealed digest. A recording owner
@@ -913,27 +951,32 @@ class CaptureSourceAuthentication:
         """
         with state['lock']:
             self._check_file(name, state)
-            if state['sha256'] is None:
-                if not self.is_recording and dev_mode_enabled():
-                    expected = self._expected[name]
-                    seal_check('capture source digest', expected, NOT_COMPUTED, where=name)
-                    state['sha256'] = expected
-                    state['sha256_source'] = 'dev_recorded_metadata'
-                    return
-                release = (self.release_read_pages if not self.is_recording
-                           else unconsumed and self.release_read_pages)
-                digest = sha256(self.root/name, file_descriptor=state['fd'],
-                    resource_check=self.resource_check, release_read_pages=release)
-                self._check_file(name, state)
-                expected = self._expected.get(name)
-                if expected is not None:
-                    seal_check('capture producer source', expected, digest, where=name,
-                        refusal=lambda: RuntimeError(
-                            f'calibration source differs from census producer: {name}'
-                            if self.is_recording else
-                            f'calibration source content differs from sealed capture: {name}'))
-                state['sha256'] = digest
-                state['sha256_source'] = 'fresh_descriptor_sha256'
+            if state['sha256'] is None and not self.is_recording and dev_mode_enabled():
+                expected = self._expected[name]
+                seal_check('capture source digest', expected, NOT_COMPUTED, where=name)
+                state['sha256'] = expected
+                state['sha256_source'] = 'dev_recorded_metadata'
+            if state['sha256'] is not None:
+                if (tensor_lease and state['sha256_source'] == 'dev_recorded_metadata'
+                        and 'live_lease_sha256' not in state):
+                    state['live_lease_sha256'] = sha256(self.root/name,
+                        file_descriptor=state['fd'], resource_check=self.resource_check)
+                    self._check_file(name, state)
+                return
+            release = (self.release_read_pages if not self.is_recording
+                       else unconsumed and self.release_read_pages)
+            digest = sha256(self.root/name, file_descriptor=state['fd'],
+                resource_check=self.resource_check, release_read_pages=release)
+            self._check_file(name, state)
+            expected = self._expected.get(name)
+            if expected is not None:
+                seal_check('capture producer source', expected, digest, where=name,
+                    refusal=lambda: RuntimeError(
+                        f'calibration source differs from census producer: {name}'
+                        if self.is_recording else
+                        f'calibration source content differs from sealed capture: {name}'))
+            state['sha256'] = digest
+            state['sha256_source'] = 'fresh_descriptor_sha256'
 
     @property
     def adopted_identity_cache_sha256(self):
@@ -1168,6 +1211,7 @@ class CaptureSourceAuthentication:
                 if not chunk:
                     raise RuntimeError('source JSON ended before its declared size')
                 raw.extend(chunk)
+            self._check_lease_content(name, state, raw=raw)
             text = raw.decode('utf-8')
             result = _original_bootstrap_json(text) if self._original is not None else json.loads(text)
             self._check_file(name, state)
@@ -1254,7 +1298,7 @@ class CaptureSourceAuthentication:
         return dict(schema='prismaquant.selected_source_authentication.v1',
             capture_manifest_sha256=self.manifest_sha256,
             census_sha256=json.loads(self._identity_json)['census_sha256'],
-            authentication=('recorded source metadata; live payload not rehashed (D32)'
+            authentication=('recorded source provenance with live lease integrity (D32)'
                             if uncertified else
                             'cached full-file SHA256 bound to held source descriptors'
                             if adopted else
@@ -1429,7 +1473,10 @@ class _CaptureSourceSafeOpen:
             return
         try:
             self.context.__exit__(*args)
-            self.owner._check_file(self.name, self.state)
+            if self.authenticated:
+                self.owner._check_lease_content(self.name, self.state)
+            else:
+                self.owner._check_file(self.name, self.state)
         finally:
             self.closed = True
             if self.owner._original is not None:
@@ -1449,7 +1496,7 @@ class _CaptureSourceSafeOpen:
         self._require_entered()
         self.owner._check_file(self.name, self.state)
         if not self.authenticated:
-            self.owner._authenticate(self.name, self.state)
+            self.owner._authenticate(self.name, self.state, tensor_lease=True)
             self.authenticated = True
         with self.state['lock']:
             self.state['payload_reads'] += 1
@@ -2337,8 +2384,8 @@ def record_capture_source(census_path, *, model, binding_sha256=None, fingerprin
     This operation does not qualify immutable original-source delivery.
     Automatic campaigns separately require enforced source qualification.
     The streamed runner reads ``model`` through this owner, so every file the
-    capture consumes is hashed once, through the held descriptor its tensors
-    are read through, before its first tensor reaches the capture. The census
+    capture consumes is hashed through the held descriptor before its first
+    tensor. Mutable payload leases check that digest at exit. The census
     must name the same source: a capture that streams one checkpoint and
     seals another's digests would be a lie the manifest tells downstream.
     """
