@@ -946,11 +946,21 @@ def test_native_loader_scopes_unplanned_replica_on_failure(tmp_path, monkeypatch
     monkeypatch.setattr("prismaquant.pact_campaign_probe.require_spark_host", lambda: None)
     import os
     import prismaquant.pact_campaign_wire as producer
-    from prismaquant import streaming_model
+    from prismaquant import memory_management, streaming_model
     from prismaquant.pact_campaign_probe import native_teacher
 
-    save_file({"head":torch.ones(1)},tmp_path/"model.safetensors")
-    write(tmp_path, "config.json", codec.encoded(dict(model_type="lfm2_moe", architectures=["Lfm2MoeForCausalLM"])))
+    model = tmp_path / "model"
+    model.mkdir()
+    save_file({"head":torch.ones(1)}, model/"model.safetensors")
+    write(model, "config.json", codec.encoded(dict(model_type="lfm2_moe", architectures=["Lfm2MoeForCausalLM"])))
+    cgroup = tmp_path / "cgroup"
+    (cgroup / "job").mkdir(parents=True)
+    (cgroup / "job" / "memory.max").write_text(str(64 * 1024**3))
+    membership = tmp_path / "proc-cgroup"
+    membership.write_text("0::/job\n")
+    real_guard = memory_management.CaptureMemoryGuard
+    monkeypatch.setattr(memory_management, "CaptureMemoryGuard",
+                        lambda dev, *a, **kw: real_guard(dev, *a, cgroup_root=cgroup, membership=membership, **kw))
     monkeypatch.setenv("PRISMAQUANT_NGRAM_DIR", "/unplanned-replica")
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
     monkeypatch.setattr(producer, "campaign_source", lambda *args: {"files":{}})
@@ -958,10 +968,11 @@ def test_native_loader_scopes_unplanned_replica_on_failure(tmp_path, monkeypatch
         pass
     def observe(*args, **kwargs):
         assert "PRISMAQUANT_NGRAM_DIR" not in os.environ
+        assert callable(kwargs["resource_check"])
         raise LoadStopped
     monkeypatch.setattr(streaming_model, "load_resident_source_model", observe)
     with pytest.raises(LoadStopped):
-        native_teacher(dict(model=str(tmp_path),shared_files={}), {}, tmp_path, tmp_path, device="cpu")
+        native_teacher(dict(model=str(model),shared_files={}), {}, tmp_path, tmp_path / "out", device="cpu")
     assert os.environ["PRISMAQUANT_NGRAM_DIR"] == "/unplanned-replica"
 
 
