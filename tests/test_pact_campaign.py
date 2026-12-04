@@ -300,11 +300,23 @@ def test_tp2_menu_reads_the_pinned_contract():
     with pytest.raises(ValueError) as campaign:
         rank_shape(fmt,shape,2,"row","dense")
     assert str(campaign.value) == str(runtime.value)
+    bf16 = "TESSERA_BF16_K1_R1024@bf16_unquantized"
+    assert rank_shape(bf16, shape, 1, "column", "dense") == shape
     with pytest.raises(ValueError):
         rank_shape("TESSERA_BF16_K1_R1024",shape,2,"column","dense")
 
 
-def test_tp_plan_records_the_plugin_verdict_and_removes_the_refused_rung(tmp_path, monkeypatch):
+def test_measure_activation_k_explicit_bf16_and_unknown_operator():
+    from tools.pact_runtime_rank_frames import measure_activation_k
+
+    fmt = "TESSERA_BF16_K1_R1024"
+    assert measure_activation_k({fmt: "bf16_unquantized"})[fmt] == {"full_k": None, "sharded_k": None}
+    with pytest.raises(KeyError, match="unknown_operator"):
+        measure_activation_k({fmt: "unknown_operator"})
+
+
+@pytest.mark.parametrize("bf16", ["TESSERA_BF16_K1_R1024", "TESSERA_BF16_K1_R1024@bf16_unquantized"])
+def test_tp_plan_records_the_plugin_verdict_and_removes_the_refused_rung(tmp_path, monkeypatch, bf16):
     from prismaquant.pact_campaign_plan import build_campaign_plan
     from tessera.serving.scheme import require_full_activation_k
 
@@ -320,12 +332,13 @@ def test_tp_plan_records_the_plugin_verdict_and_removes_the_refused_rung(tmp_pat
     operator = "e4m3_per_row_unfloored_t2"
     t2 = base+"@"+operator
     spec = dict(model=str(model), lane="tessera", tensor_parallel=2, serving_profile="fixture",
-                fixed_resident_by_rank=write(tmp_path, "fixed.json", b"[0,0]"), candidate_formats={"dense":[base,t2]})
+                fixed_resident_by_rank=write(tmp_path, "fixed.json", b"[0,0]"), candidate_formats={"dense":[bf16,base,t2]})
     build_campaign_plan(spec, tmp_path, tmp_path/"plan")
     plan = campaign_json((tmp_path/"plan/plan_inputs.json").read_bytes())
     topology = campaign_json((tmp_path/"plan/topology.json").read_bytes())
     with pytest.raises(ValueError) as refused:
         require_full_activation_k(t2, operator, True)
+    assert plan["tp_activation_k"][bf16] == {"full_k": None, "sharded_k": None}
     assert plan["tp_activation_k"][t2] == {"full_k":None, "sharded_k":str(refused.value)}
     assert plan["rank_shapes"][name] == [2048,1024]
     assert topology["blocks"][0]["candidate_formats"] == [[base,base]]

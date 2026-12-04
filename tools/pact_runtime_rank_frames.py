@@ -65,14 +65,14 @@ def producer_rank_frames(plan, modules, checkpoint):
 
 
 def measure_activation_k(operators):
-    from tessera.serving.scheme import require_full_activation_k
+    from tessera.serving.scheme import BF16_ACTIVATION_CONTRACT, require_full_activation_k
 
     verdicts = {}
     for fmt, operator in operators.items():
         verdicts[fmt] = {}
         for label, sharded in (("full_k", False), ("sharded_k", True)):
             refusal = None
-            if operator is not None:
+            if operator not in (None, BF16_ACTIVATION_CONTRACT):
                 try:
                     require_full_activation_k(fmt, operator, sharded)
                 except ValueError as exc:

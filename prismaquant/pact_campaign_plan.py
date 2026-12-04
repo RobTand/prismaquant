@@ -29,10 +29,10 @@ def format_entry(fmt):
 
 
 def activation_k_verdicts(formats, campaign):
-    from .activation_operators import candidate_activation
     from .pact_campaign_io import runtime_command
+    operators = {fmt: format_entry(fmt).get("activation_contract") for fmt in formats}
     return runtime_command(["-m", "tools.pact_runtime_rank_frames", "activation-k"],
-                           dict(operators={fmt: candidate_activation(fmt) for fmt in formats}, campaign=campaign))
+                           dict(operators=operators, campaign=campaign))
 
 
 def rank_shape(fmt, shape, degree, axis, structure, *, verdicts=None):
