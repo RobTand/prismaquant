@@ -5,6 +5,7 @@ Schedule checks span the offered rungs; encoder checks use representative
 rungs, recipes and shapes. They do not measure quality or serving at every
 offered rung.
 """
+from prismaquant import tessera_formats, tessera_wire_plan
 from fractions import Fraction
 from functools import cache
 
@@ -357,7 +358,7 @@ def test_the_bf16_family_is_allocatable_and_not_merely_namable(monkeypatch):
     The family cleared every gate an accountant can see -- ``tessera_family``
     built it, ``enumerate_grid_space`` listed it, both footprints priced it --
     and the allocator still could not pick a single rung of it, because
-    ``tessera_render._grid_for`` held a SECOND base->grid map that had never
+    The old grid resolver held a SECOND base->grid map that had never
     heard of BF16.  It answered ``NotImplementedError`` ("a free base"), so
     ``tessera_rung_is_serialisable`` answered False, so ``_producer_eligible``
     answered False, so the menu dropped every BF16 rung in *both* modes and
@@ -373,7 +374,7 @@ def test_the_bf16_family_is_allocatable_and_not_merely_namable(monkeypatch):
     from prismaquant import format_registry as fr
     from prismaquant import tessera_menu as tm
     from prismaquant.tessera_footprint import tessera_exact_bits_for_shape
-    from prismaquant.tessera_render import tessera_rung_is_serialisable
+    from prismaquant.tessera_wire_plan import tessera_rung_is_serialisable
 
     name = "TESSERA_BF16_K1_R2048"
     fam = tessera_family("BF16")
@@ -439,7 +440,6 @@ def test_the_wire_commitment_is_asked_of_the_grid_not_of_every_rate(monkeypatch)
     import tessera.alphabet as alphabet
 
     from prismaquant import tessera_menu as tm
-    from prismaquant import tessera_render as tr
 
     monkeypatch.delenv(tm.MENU_MODE_ENV, raising=False)
 
@@ -456,18 +456,18 @@ def test_the_wire_commitment_is_asked_of_the_grid_not_of_every_rate(monkeypatch)
     # whichever helper happens to hold the memo today.
     for cached in ("family_grid_is_serialisable", "tessera_rung_is_serialisable",
                    "_grid_for"):
-        fn = getattr(tr, cached, None)
+        fn = getattr(tessera_wire_plan, cached, None)
         if fn is not None:
             fn.cache_clear()
-    tm.menu_families.cache_clear()
+    tessera_wire_plan.menu_families.cache_clear()
 
-    families = tm.menu_families()
+    families = tessera_wire_plan.menu_families()
     baseline = len(calls)
     # Once per *candidate* family -- the enumeration digests the arities it
     # then rejects too, and that bound is the search space, not the menu.
     from prismaquant.tessera_formats import _HARDWARE_BASES
 
-    ceiling = len(_HARDWARE_BASES) * tm._MAX_ARITY_SEARCH
+    ceiling = len(_HARDWARE_BASES) * tessera_formats._MAX_ARITY_SEARCH
     assert len(families) <= baseline <= ceiling, (
         f"{baseline} digests to enumerate {len(families)} families "
         f"from {ceiling} candidates"
@@ -497,10 +497,17 @@ def test_the_wire_commitment_is_asked_of_the_grid_not_of_every_rate(monkeypatch)
     assert baseline >= 1 and max(calls) >= 256
 
 
+def test_wire_plan_geometry_matches_encoder_defaults():
+    from tessera import export
+
+    assert (tessera_wire_plan.TESSERA_GROUP, tessera_wire_plan.TESSERA_HALF) == (
+        export.DEFAULT_GROUP, export.DEFAULT_HALF)
+
+
 def test_the_render_leg_and_the_accountants_read_one_grid():
     """Regression guard (passes on both sides): one grid per family, everywhere.
 
-    ``tessera_render._grid_for`` used to build its own
+    The old grid resolver used to build its own
     ``tuple_grid(SCALAR, arity)`` while the pricing built ``_build_grid``,
     which returns the scalar itself at arity 1.  The two agreed by luck --
     ``tuple_grid(g, 1) is g`` -- so the duplication cost nothing until a base
@@ -512,7 +519,7 @@ def test_the_render_leg_and_the_accountants_read_one_grid():
     for the pre-existing families is the object it always got.
     """
     from tessera.alphabet import tuple_grid
-    from prismaquant.tessera_render import _grid_for
+    from prismaquant.tessera_wire_plan import _grid_for
 
     checked = 0
     for fam in enumerate_grid_space():
@@ -777,11 +784,8 @@ def test_a_rung_that_renders_can_still_be_unwritable():
     from unittest import mock
 
     import tessera.alphabet as alphabet
-    from prismaquant.tessera_render import (
-        clear_serialisable_cache,
-        render_tessera_weight,
-        tessera_rung_is_serialisable,
-    )
+    from prismaquant.tessera_wire_plan import clear_serialisable_cache, tessera_rung_is_serialisable
+    from prismaquant.tessera_render import render_tessera_weight
 
     weight = _render_seam_weight("TESSERA_E4M3_K1_R1024")
     assert render_tessera_weight(weight, "TESSERA_E4M3_K1_R1024").shape == weight.shape
@@ -815,7 +819,6 @@ def _cell_context(family: str, structure: str):
     """
     import json
     from importlib.resources import as_file
-    from prismaquant import tessera_render as tr
     from prismaquant import tessera_runtime_contract as trc
     from prismaquant.lane_eligibility import ServingContext
 
@@ -859,7 +862,7 @@ def test_an_attested_lane_cannot_admit_an_unwritable_rung(monkeypatch):
     try:
         with monkeypatch.context() as writer:
             writer.setattr(alphabet, "SERIALISABLE_GRIDS", without)
-            tr.clear_serialisable_cache()
+            tessera_wire_plan.clear_serialisable_cache()
             # The runtime still attests this route; only the writer's
             # ability to serialize it changed. A False result cannot be
             # explained by absent cells, missing context, or a failed pin.
@@ -871,7 +874,7 @@ def test_an_attested_lane_cannot_admit_an_unwritable_rung(monkeypatch):
             assert tr.synthesize_tessera_spec(
                 control, serving_context=context).producer_eligible
     finally:
-        tr.clear_serialisable_cache()
+        tessera_wire_plan.clear_serialisable_cache()
 
 
 def test_tessera_rungs_are_producer_eligible_by_the_pin_and_only_by_it():
@@ -1004,7 +1007,7 @@ def _rungs_under(spec, wire):
 
 def _families_and_wires(grammar):
     """Every menu family crossed with the grammar wires and its own wires."""
-    from prismaquant.tessera_menu import menu_families
+    from prismaquant.tessera_wire_plan import menu_families
 
     families = list(menu_families())
     reps = []
@@ -1123,7 +1126,7 @@ def test_a_per_unit_wire_term_has_no_price_without_a_shape():
         recipe_from_wire_names, tessera_wire_recipe, wire_overhead_q256,
     )
 
-    from prismaquant.tessera_menu import menu_families
+    from prismaquant.tessera_wire_plan import menu_families
 
     per_unit = 0
     families = list(menu_families())
@@ -1188,7 +1191,7 @@ def test_a_window_recipe_widens_the_family_bounds():
     agrees with itself by construction.  One literal per body survives, as
     documentation of what the two rules produce.
     """
-    from prismaquant.tessera_menu import menu_families
+    from prismaquant.tessera_wire_plan import menu_families
 
     tcq = recipe_from_wire_names(2, "lut16")
     window = recipe_from_wire_names(1, "lut16", "window", 8)
@@ -1524,7 +1527,8 @@ def test_the_render_leg_and_the_exporter_are_one_rendering(label, name, recipe_a
     from tessera.unit_artifact import read_unit_artifact
 
     from prismaquant.tessera_formats import recipe_from_wire_names
-    from prismaquant.tessera_render import _grid_for, render_tessera_weight
+    from prismaquant.tessera_wire_plan import _grid_for
+    from prismaquant.tessera_render import render_tessera_weight
 
     family, rung = parse_tessera_format_name(name)
     recipe = None if recipe_args is None else recipe_from_wire_names(*recipe_args)
@@ -1561,11 +1565,10 @@ def test_the_render_leg_and_the_exporter_are_one_rendering(label, name, recipe_a
 
 def _rung_keyed_memos():
     from prismaquant import tessera_formats as tfm
-    from prismaquant import tessera_render as tr
 
     return {
-        "tessera_render.tessera_rung_is_serialisable":
-            tr.tessera_rung_is_serialisable,
+        "tessera_wire_plan.tessera_rung_is_serialisable":
+            tessera_wire_plan.tessera_rung_is_serialisable,
         "tessera_formats._recipe_for": tfm._recipe_for,
     }
 
@@ -1589,7 +1592,6 @@ def test_the_rung_key_space_is_the_grid_space_and_not_the_menu():
     admits.  The bound has to cover the wider set, so this pins the
     containment rather than either number.
     """
-    from prismaquant import tessera_menu as tm
     from prismaquant.tessera_formats import (
         grid_space_rung_keys, recipe_cache_bound,
     )
@@ -1605,10 +1607,10 @@ def test_the_rung_key_space_is_the_grid_space_and_not_the_menu():
     # And the menu's count does not cover it: strictly fewer families, so
     # strictly fewer rungs, so sizing either memo off the menu is undersized
     # by construction -- today by about 2x.
-    menu = {spec.name for spec in tm.menu_families()}
+    menu = {spec.name for spec in tessera_wire_plan.menu_families()}
     grid = {spec.name for spec in families}
     assert menu < grid, "the menu is meant to be a subset of the grid space"
-    assert grid_space_rung_keys() > tm.menu_rungs_per_shape()
+    assert grid_space_rung_keys() > tessera_wire_plan.menu_rungs_per_shape()
 
 
 def test_every_rung_keyed_memo_survives_one_pass_over_its_key_space():
@@ -1622,7 +1624,7 @@ def test_every_rung_keyed_memo_survives_one_pass_over_its_key_space():
     families = list(enumerate_grid_space())
     rungs = len(_grid_space_rung_names())
     floors = {
-        "tessera_render.tessera_rung_is_serialisable": rungs,
+        "tessera_wire_plan.tessera_rung_is_serialisable": rungs,
         # plus the one rung-independent (``rung=None``) entry per family.
         "tessera_formats._recipe_for": rungs + len(families),
     }
@@ -1645,17 +1647,16 @@ def test_a_second_pass_over_the_whole_key_space_recomputes_nothing():
     from functools import lru_cache
 
     from prismaquant import tessera_formats as tfm
-    from prismaquant import tessera_render as tr
 
     names = _grid_space_rung_names()
 
-    tr.clear_serialisable_cache()
+    tessera_wire_plan.clear_serialisable_cache()
     tfm.clear_recipe_cache()
     passes = []
     for _ in range(2):
         for name in names:
-            tr.tessera_rung_is_serialisable(name)
-        passes.append(tr.tessera_rung_is_serialisable.cache_info())
+            tessera_wire_plan.tessera_rung_is_serialisable(name)
+        passes.append(tessera_wire_plan.tessera_rung_is_serialisable.cache_info())
     cold, warm = passes
     assert cold.hits == 0 and cold.misses == len(names)
     assert warm.misses == cold.misses, (
@@ -1683,7 +1684,7 @@ def test_a_second_pass_over_the_whole_key_space_recomputes_nothing():
     # access evicts the entry the next access wants -- which is exactly the
     # "0 hits / 13 832 misses" the issue reported from a two-pass menu.
     undersized = lru_cache(maxsize=4096)(
-        tr.tessera_rung_is_serialisable.__wrapped__)
+        tessera_wire_plan.tessera_rung_is_serialisable.__wrapped__)
     for _ in range(2):
         for name in names:
             undersized(name)
@@ -1704,15 +1705,14 @@ def test_the_bound_moves_when_the_family_roster_moves(monkeypatch):
     admitting it is the growth that broke the old numbers.
     """
     from prismaquant import tessera_formats as tfm
-    from prismaquant import tessera_render as tr
 
     def _rebuild():
-        tr.clear_serialisable_cache()
+        tessera_wire_plan.clear_serialisable_cache()
         tfm.clear_recipe_cache()
 
     wide_keys = tfm.grid_space_rung_keys()
     wide_bound = tfm.recipe_cache_bound()
-    assert tr.tessera_rung_is_serialisable.cache_info().maxsize == wide_keys
+    assert tessera_wire_plan.tessera_rung_is_serialisable.cache_info().maxsize == wide_keys
     assert tfm._recipe_for.cache_info().maxsize == wide_bound
 
     narrower = {base: spec for base, spec in tfm._HARDWARE_BASES.items()
@@ -1723,7 +1723,7 @@ def test_the_bound_moves_when_the_family_roster_moves(monkeypatch):
         _rebuild()
         narrow_keys = tfm.grid_space_rung_keys()
         assert narrow_keys < wide_keys
-        assert tr.tessera_rung_is_serialisable.cache_info().maxsize == narrow_keys
+        assert tessera_wire_plan.tessera_rung_is_serialisable.cache_info().maxsize == narrow_keys
         assert tfm._recipe_for.cache_info().maxsize == tfm.recipe_cache_bound()
         assert tfm.recipe_cache_bound() < wide_bound
     finally:
@@ -1734,7 +1734,7 @@ def test_the_bound_moves_when_the_family_roster_moves(monkeypatch):
         _rebuild()
 
     assert tfm.grid_space_rung_keys() == wide_keys
-    assert tr.tessera_rung_is_serialisable.cache_info().maxsize == wide_keys
+    assert tessera_wire_plan.tessera_rung_is_serialisable.cache_info().maxsize == wide_keys
     assert tfm._recipe_for.cache_info().maxsize == wide_bound
 
 
@@ -1785,20 +1785,19 @@ def test_a_second_unit_asks_neither_rung_keyed_memo_again(monkeypatch):
     """
     from prismaquant import tessera_formats as tfm
     from prismaquant import tessera_menu as tm
-    from prismaquant import tessera_render as tr
 
     from tessera import layout
 
     monkeypatch.setattr(layout, "completion_capacity", cache(layout.completion_capacity))
-    tr.clear_serialisable_cache()
+    tessera_wire_plan.clear_serialisable_cache()
     tfm.clear_recipe_cache()
     tm.expand_tessera_menu((256, 256), mode=tm.MENU_RESEARCH, step_q256=1)
-    cold_names = tr.tessera_rung_is_serialisable.cache_info()
+    cold_names = tessera_wire_plan.tessera_rung_is_serialisable.cache_info()
     cold_recipes = tfm._recipe_for.cache_info()
     assert cold_names.misses > 0 and cold_recipes.misses > 0
 
     tm.expand_tessera_menu((512, 256), mode=tm.MENU_RESEARCH, step_q256=1)
-    warm_names = tr.tessera_rung_is_serialisable.cache_info()
+    warm_names = tessera_wire_plan.tessera_rung_is_serialisable.cache_info()
     warm_recipes = tfm._recipe_for.cache_info()
 
     assert warm_names.misses == cold_names.misses, (
@@ -1823,15 +1822,14 @@ def test_a_second_unit_asks_neither_rung_keyed_memo_again(monkeypatch):
 
 def _family_keyed_memos():
     from prismaquant import tessera_formats as tfm
-    from prismaquant import tessera_render as tr
 
     return {
         "tessera_formats._build_grid": tfm._build_grid,
         "tessera_formats._tcq_body_is_reachable": tfm._tcq_body_is_reachable,
         "tessera_formats.tessera_family": tfm.tessera_family,
-        "tessera_render._grid_for": tr._grid_for,
-        "tessera_render.family_grid_is_serialisable":
-            tr.family_grid_is_serialisable,
+        "tessera_wire_plan._grid_for": tessera_wire_plan._grid_for,
+        "tessera_wire_plan.family_grid_is_serialisable":
+            tessera_wire_plan.family_grid_is_serialisable,
     }
 
 
@@ -1845,23 +1843,21 @@ def _asked_family_pairs():
     restated here.
     """
     from prismaquant import tessera_formats as tfm
-    from prismaquant import tessera_menu as tm
 
     grid = {(base, arity)
             for base in (*tfm._HARDWARE_BASES, *tfm._MEASURED_FREE_BASES)
             for arity in tfm._GRID_SPACE_ARITIES}
     menu = {(base, arity)
             for base in tfm._HARDWARE_BASES
-            for arity in range(1, tm._MAX_ARITY_SEARCH + 1)}
+            for arity in range(1, tessera_formats._MAX_ARITY_SEARCH + 1)}
     return grid | menu
 
 
 def _buildable_families():
     """Every family either enumerator yields, deduplicated by (base, arity)."""
-    from prismaquant import tessera_menu as tm
 
     seen = {}
-    for spec in list(enumerate_grid_space()) + list(tm.menu_families()):
+    for spec in list(enumerate_grid_space()) + list(tessera_wire_plan.menu_families()):
         seen.setdefault((spec.base, spec.arity), spec)
     assert seen, "an empty family space would let every bound below pass"
     return list(seen.values())
@@ -1895,11 +1891,10 @@ def test_a_second_pass_over_the_family_space_recomputes_nothing():
     over-budget families, so neither stores the whole space.
     """
     from prismaquant import tessera_formats as tfm
-    from prismaquant import tessera_render as tr
 
     families = _buildable_families()
 
-    memos = (tfm.tessera_family, tfm._build_grid, tr.family_grid_is_serialisable)
+    memos = (tfm.tessera_family, tfm._build_grid, tessera_wire_plan.family_grid_is_serialisable)
     for memo in memos:
         memo.cache_clear()
     passes = []
@@ -1907,7 +1902,7 @@ def test_a_second_pass_over_the_family_space_recomputes_nothing():
         for spec in families:
             tfm.tessera_family(spec.base, spec.arity)
             tfm._build_grid(spec.base, spec.base_size, spec.arity)
-            tr.family_grid_is_serialisable(spec)
+            tessera_wire_plan.family_grid_is_serialisable(spec)
         passes.append({memo.__name__: memo.cache_info() for memo in memos})
     cold, warm = passes
     assert all(info.misses == len(families) for info in cold.values())

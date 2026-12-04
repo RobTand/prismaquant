@@ -886,7 +886,7 @@ def _capability_gate(
     measured refusal, and it is the one worth reporting as a serving gap.
     """
     from .lane_eligibility import PLATFORM_EXECUTES_UNSTATED
-    from .tessera_formats import pinned_platform_axis
+    from .tessera_runtime_contract import pinned_platform_axis
 
     if target_platform is None:
         return True, (

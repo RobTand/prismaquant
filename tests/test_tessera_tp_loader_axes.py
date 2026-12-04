@@ -23,6 +23,7 @@ from dataclasses import replace
 
 import pytest
 
+from prismaquant.tessera_wire_plan import menu_families
 import prismaquant.tessera_menu as tm
 import prismaquant.tessera_runtime_contract as trc
 
@@ -53,7 +54,7 @@ def _axis_contract(monkeypatch, axes):
 
 
 def _rungs(family, *, tp_degree, parallel_kind):
-    families = [spec for spec in tm.menu_families() if spec.name in {E2M1, FP8}]
+    families = [spec for spec in menu_families() if spec.name in {E2M1, FP8}]
     return [
         rung
         for rung in tm.expand_tessera_menu(

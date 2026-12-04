@@ -490,7 +490,7 @@ def _rungs_under(spec, wire):
 @pytest.fixture(scope="module")
 def family_wire_cases(wire_recipes):
     """Every menu family crossed with the grammar wires and its own wires."""
-    from prismaquant.tessera_menu import menu_families
+    from prismaquant.tessera_wire_plan import menu_families
 
     families = menu_families()
     reps = []

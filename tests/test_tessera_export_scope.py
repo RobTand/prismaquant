@@ -1,4 +1,5 @@
 """The real export endpoint binds selected units to their priced v5 scope."""
+from prismaquant import tessera_wire_plan
 from dataclasses import asdict, dataclass, replace
 from functools import cache
 import hashlib
@@ -303,7 +304,6 @@ def _run_head_policy(monkeypatch, capsys, *, body=FORMAT, head="BF16",
                      explicit_platform=True):
     """Execute the driver's real inline policy under CPU-only mocked formats."""
     from prismaquant import format_registry as fr
-    from prismaquant import tessera_render
     from prismaquant import model_profiles
     from prismaquant.model_profiles.qwen3 import Qwen3Profile
 
@@ -323,7 +323,7 @@ def _run_head_policy(monkeypatch, capsys, *, body=FORMAT, head="BF16",
     monkeypatch.setattr(fr, "get_format", get_format)
     monkeypatch.setattr(fr, "format_is_producer_eligible", lambda name, **kwargs:
                         name == "BF16" or bool(kwargs.get("context_by_unit")))
-    monkeypatch.setattr(tessera_render, "tessera_rung_is_serialisable", lambda _: serialisable)
+    monkeypatch.setattr(tessera_wire_plan, "tessera_rung_is_serialisable", lambda _: serialisable)
     args = ["fixture", "--target-profile", "tessera_research_sm121"]
     if scoped:
         args += ["--tessera-runtime-image", IMAGE,

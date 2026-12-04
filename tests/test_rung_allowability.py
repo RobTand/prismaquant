@@ -1,6 +1,7 @@
 """Synthetic D41 tables exercise admission mechanics, never measured qualification."""
 from __future__ import annotations
 
+from prismaquant import tessera_wire_plan
 import json
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def test_fixture_exclusions_join_existing_producer_admission(publication, rung, 
 
 
 def test_production_hook_refuses_without_table():
-    with pytest.raises(tessera_menu.TesseraMenuError, match="allowability.*required"):
+    with pytest.raises(tessera_wire_plan.TesseraMenuError, match="allowability.*required"):
         tessera_lane.rung_admission(f"{FAMILY}_R1024", require_allowability=True)
 
 
@@ -49,7 +50,7 @@ def test_production_candidate_builder_requires_table_even_in_research_menu(monke
     spec = registry.get_format(f"{FAMILY}_R1024")
     stats = {"unit": {"in_features": 256, "out_features": 256, "n_params": 65536}}
     costs = {"unit": {spec.name: {"predicted_dloss": 0.1}}}
-    with pytest.raises(tessera_menu.TesseraMenuError, match="allowability.*required"):
+    with pytest.raises(tessera_wire_plan.TesseraMenuError, match="allowability.*required"):
         candidates.build_candidates(stats, costs, [spec], target_profile="vllm_packed_moe").candidates
 
 

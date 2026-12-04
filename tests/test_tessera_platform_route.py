@@ -25,16 +25,15 @@ from __future__ import annotations
 
 import dataclasses
 import json
-
-import pytest
 from importlib.resources import as_file
 
+import pytest
+
 from prismaquant import lane_eligibility as lane
-from prismaquant import tessera_formats as tf
 from prismaquant import tessera_render as tr
-from prismaquant.tessera_formats import (
-    get_tessera_family, platform_backs, tessera_serving_route,
-)
+from prismaquant import tessera_wire_plan
+from prismaquant.tessera_formats import get_tessera_family, tessera_serving_route
+from prismaquant.tessera_runtime_contract import platform_backs
 
 FAMILIES = ("TESSERA_BF16_K1", "TESSERA_E2M1_K2", "TESSERA_E4M3_K1")
 
@@ -128,6 +127,11 @@ def test_an_undeclared_platform_is_unstated_and_fails_closed():
         ).platform_backed is False
 
 
+def test_target_platform_requires_an_explicit_table():
+    with pytest.raises(ValueError, match="requires an explicit eligibility table"):
+        tessera_serving_route("TESSERA_BF16_K1", target_platform="gfx1151")
+
+
 def test_an_absent_table_backs_nothing():
     absent = lane.EligibilityTable(
         present=False, runtime_version="", runtime_commit="",
@@ -171,7 +175,7 @@ def test_a_disagreeing_a_side_still_raises():
     from prismaquant import tessera_menu as tm
 
     route = tessera_serving_route("TESSERA_BF16_K1")
-    with pytest.raises(tm.TesseraMenuError):
+    with pytest.raises(tessera_wire_plan.TesseraMenuError):
         tm.check_tessera_activation_agreement(
             "TESSERA_BF16_K1_R1792", route, ["fp8_per_token_dynamic"])
 
