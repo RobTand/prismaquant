@@ -3412,6 +3412,11 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv and raw_argv[0] == "validate":
+        from prismaquant.validate_quantized_model import main as validate
+
+        return int(validate(raw_argv[1:], verify_checkpoint=verify_live_checkpoint_load))
     ap = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
