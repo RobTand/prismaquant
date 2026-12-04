@@ -1318,11 +1318,19 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     monkeypatch.setattr(selection, "build_validated_frontier_row", lambda *args, **kwargs: {
         "label": "pact", "bpp": 1., "kl": 0., "kl_stderr": 0., "kl_max": 0.,
         "kl_p95": 0., "kl_p99": 0., "ppl": 1., **({} if historical else {"quantizable_params": 64})})
-    monkeypatch.setattr(selection, "select_frontier", lambda argv: 0)
+    def publish_summary(argv):
+        row = {"label": "pact", "bpp": 1.0, "quantizable_bpp": 1.0}
+        (output / "selection.json").write_text(json.dumps({"selected": row, "practical_knee": row, "frontier": [row]}))
+        return 0
+
+    monkeypatch.setattr(selection, "select_frontier", publish_summary)
     selection.select(spec, tmp_path, output, replay_recipe=replay if historical else None)
     uniform, pact = json.loads((output / "validation.json").read_text())["results"]
     assert uniform["label"] == "control"
     assert uniform.get("quantizable_params") == pact.get("quantizable_params") == (None if historical else 64)
+    report = json.loads((output / "selection.json").read_text())
+    for point in (report["selected"], report["practical_knee"], *report["frontier"]):
+        assert point.get("quantizable_bpp") == (None if historical else 1.0)
 
 def test_routed_scale_refuses_another_campaign_reply(monkeypatch):
     import subprocess

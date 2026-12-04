@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import mean, stdev
 
 from .commingling_receipt import ComminglingScope
-from .digests import DIRECT_ASCII_STRICT as codec
+from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT as codec
 from .footprint import assignment_serialization_sha256
 from .pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE, admit_served_pact_v2_proposal, build_validated_frontier_row
 from .select_validated_frontier import main as select_frontier, parse_tail_eta
@@ -23,7 +23,7 @@ def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, w
 
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
-    from .pact_campaign_io import campaign_label, pin, read_pin, require, write
+    from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
 
     from .pact_campaign_io import recorded_wave2c, require_spark_host
     if spec.get("fill_control") is not None:
@@ -201,10 +201,17 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     with chdir(output):
         if select_frontier(flags):
             raise ValueError("frontier selection failed")
+    summary_path = output / "selection.json"
+    if historical:
+        summary = campaign_json(summary_path.read_bytes())
+        for point in (summary["selected"], summary["practical_knee"], *summary["frontier"]):
+            for key in ("bpp_scope", "quantizable_bpp", "whole_model_disk_bpp", "whole_model_disk_bpp_reason",
+                        "whole_model_resident_bpp", "whole_model_resident_bpp_reason"):
+                point.pop(key, None)
+        summary_path.write_text(DIRECT_ASCII_INDENT2_LAX.text(summary) + "\n")
 
     if closure := spec.get("fill_control"):
         from .pact_campaign_control import fill_control
-        from .pact_campaign_io import campaign_json
 
-        selected = campaign_json((output / "selection.json").read_bytes())["selected"]["label"]
+        selected = campaign_json(summary_path.read_bytes())["selected"]["label"]
         fill_control(closure, base, output, selected, arms)
