@@ -2770,8 +2770,12 @@ def preflight(model_path: str | Path, *, target=None,
             build["served_activation_policy"] = priced_inputs["served_activation_policy"]
             build["activation_scale_pricing_input_equality_verified"] = True
         if scope is not None:
-            build["tessera_serving_scope"] = read_layer_config_metadata(
-                assignment_path)["tessera_serving_scope"]
+            from .digests import canonical_json_sha256_normalized
+
+            serving_scope = read_layer_config_metadata(assignment_path)["tessera_serving_scope"]
+            build["tessera_serving_scope_sha256"] = canonical_json_sha256_normalized(
+                serving_scope, where="Tessera serving scope")
+            build["tessera_serving_target"] = serving_scope["target"]
             if composed_cache is not None:
                 build['cached_units'] = composed_cache['path']
                 build['cached_units_sha256'] = composed_cache['sha256']

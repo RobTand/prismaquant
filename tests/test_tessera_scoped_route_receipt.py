@@ -2,6 +2,7 @@
 from copy import deepcopy
 import hashlib
 import json
+import shutil
 
 import pytest
 
@@ -9,6 +10,7 @@ from prismaquant import lane_eligibility as lane
 from prismaquant import shipcard
 from prismaquant import tessera_route_receipt as receipt
 from prismaquant import tessera_shipcard
+from prismaquant.digests import canonical_json_bytes, canonical_json_sha256
 from tessera import image_metadata
 
 
@@ -24,6 +26,25 @@ def _text(value):
 
 def _sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _scope_fields(scope):
+    return {"tessera_serving_scope_sha256": canonical_json_sha256(scope, where="fixture scope"),
+            "tessera_serving_target": deepcopy(scope["target"])}
+
+
+def _evidence_path(root, digest):
+    return root / f"shipcard.route-census-{digest}.json"
+
+
+def _changed_census(data, record, census):
+    path = _evidence_path(data[3], record["census_evidence_sha256"])
+    evidence = json.loads(path.read_bytes())
+    evidence["census"] = census
+    raw = canonical_json_bytes(evidence, where="fixture evidence")
+    digest = hashlib.sha256(raw).hexdigest()
+    _evidence_path(data[3], digest).write_bytes(raw)
+    return {**record, "census_evidence_sha256": digest}
 
 
 def _launch(image):
@@ -56,6 +77,7 @@ def fixture(tmp_path, monkeypatch, *, structure="routed_moe"):
                                   "source_slice": {"expert": expert, "selector": "whole", "transpose": False},
                                   "expert": expert, "group": group, "role": name,
                                   "rows": rows, "cols": row["columns"], "q256": 1024,
+                                  "wire_bytes": 20608 if row["columns"] == 128 else 20736,
                                   "grid": "E4M3", "family": "TESSERA_FP8"})
         scheme = {"family": "TESSERA_FP8", "structure": structure, "grid": "E4M3",
                   "body": "WINDOW", "plane": "CHANNEL", "experts": 2, "groups": groups}
@@ -82,7 +104,7 @@ def fixture(tmp_path, monkeypatch, *, structure="routed_moe"):
         manifest["modules"][owner]["experts"] = 2
     binding = {"layer_config_json": _text(assignment), "config_json": _text(config),
                "manifest_json": _text(manifest)}
-    build = {"layer_config_sha": _sha(binding["layer_config_json"]), "tessera_serving_scope": scope}
+    build = {"layer_config_sha": _sha(binding["layer_config_json"]), **_scope_fields(scope)}
     model_dir = tmp_path / structure
     model_dir.mkdir()
     (model_dir / "config.json").write_text(binding["config_json"])
@@ -145,7 +167,229 @@ def make(data):
     census, binding, build, model_dir, _units = data
     return tessera_shipcard.make_route_census_record(tool="test", model_sha=shipcard.compute_model_sha(model_dir),
         route_records=census, priced_routes=[], substitute_decoders=[],
-        binding=binding, build=build, model_dir=model_dir)
+        layer_config_json=binding["layer_config_json"], build=build, model_dir=model_dir)
+
+
+def scoped_moe_fixture(tmp_path, monkeypatch):
+    from prismaquant.tessera_serving_scope import ServingTarget, scope_provenance
+
+    census, binding, build, root, _ = fixture(tmp_path, monkeypatch)
+    target = ServingTarget(platform="sm_121", runtime_image=IMAGE,
+                           execution_mode="eager", residency="resident")
+    names = [f"model.layers.{layer}.feed_forward.experts.{expert}.{proj}"
+             for layer in range(40) for expert in range(257)
+             for proj in ("gate_proj", "up_proj", "down_proj")]
+    assert len(names) == 30840
+    scope = scope_provenance(target, dict.fromkeys(names, target.context("routed_moe")))
+    config, manifest = json.loads(binding["config_json"]), json.loads(binding["manifest_json"])
+    group = config["quantization_config"]["config_groups"]["group_0"]
+    owners = [f"model.layers.{layer}.feed_forward.experts" for layer in range(40)]
+    group["targets"], group["scheme"]["experts"] = owners, 257
+    prototype = manifest["modules"][OWNER]
+    roles = [role for role in prototype["roles"] if role["expert"] == 0]
+    manifest["modules"] = {owner: {**prototype, "experts": 257, "roles": []} for owner in owners}
+    for owner in owners:
+        for expert in range(257):
+            for role in roles:
+                source = f"{owner}.{expert}.{role['role']}.weight"
+                manifest["modules"][owner]["roles"].append({
+                    **role, "tensor": source, "source_tensor": source, "expert": expert,
+                    "source_slice": {**role["source_slice"], "expert": expert},
+                })
+    for phase, records in census["records"].items():
+        observed = records.pop(OWNER + ".routed_experts")
+        census["records"][phase] = {owner + ".routed_experts": observed for owner in owners}
+        census["record_owner"][phase] = {owner + ".routed_experts": owner for owner in owners}
+    allocation = dict.fromkeys(names, {"data_type": "tessera", "tessera_format": FORMAT})
+    allocation["__prismaquant__"] = {"tessera_serving_scope": scope}
+    binding["layer_config_json"] = _text(allocation)
+    for doc, key, name in ((config, "config_json", "config.json"),
+                           (manifest, "manifest_json", "tessera_serving_manifest.json")):
+        binding[key] = _text(doc)
+        (root / name).write_text(binding[key])
+        census["checkpoint_sidecars"][name] = _sha(binding[key])
+    build.update(_scope_fields(scope), layer_config_sha=_sha(binding["layer_config_json"]),
+                 route_histogram={"schema": shipcard.ROUTE_HISTOGRAM_SCHEMA, "units_total": len(names),
+                                  "route_status_counts": {"backed_with_serve_flag": len(names)},
+                                  "activation_contracts": {}})
+    return (census, binding, build, root, names), owners, observed
+
+
+def _fill_scoped_card_slots(path, data, owners, observed):
+    from prismaquant import shipcard_slots as slots
+    from tests.graph_receipt_fixtures import graph_fixture
+
+    _, binding, build, root, _ = data
+    card = shipcard.load_shipcard(path)
+    sha = card["model_sha"]
+    commit = "a" * 40
+
+    def record(slot, metrics, **extra):
+        return slots.make_record(slot=slot, tool=extra.pop("tool", "fixture"), passed=True,
+                                 model_sha=sha, metrics=metrics, git_commit=commit, **extra)
+
+    candidate_snapshot = shipcard.snapshot_checkpoint_identity(root, card=card, require_serving_manifest=True)
+    control_root = root.with_name(root.name + "-control")
+    control_root.mkdir()
+    (control_root / "config.json").write_text(binding["config_json"])
+    (control_root / "model.safetensors").write_bytes(b"fixture-control-bytes")
+    manifest = json.loads(binding["manifest_json"])
+    control_roles = [
+        {key: role[key] for key in ("tensor", "rows", "cols", "wire_bytes")}
+        for module in manifest["modules"].values() for role in module["roles"]
+    ]
+    (control_root / "tessera_serving_manifest.json").write_text(json.dumps({
+        "modules": {"control": {"grid": "E4M3", "q256": 1024, "roles": control_roles}}
+    }, separators=(",", ":")))
+    control_card = shipcard.open_shipcard(control_root, lane="tessera")
+    control_snapshot = shipcard.snapshot_checkpoint_identity(
+        control_root, card=control_card, require_serving_manifest=True)
+    summary = candidate_snapshot["manifest_summary"]
+    control_block = {"schema": "tessera.uniform_control.v1",
+        "control": {"grid": "E4M3", "q256": 1024, "match": {
+            "candidate_bits": summary["total_bits"], "control_bits": summary["total_bits"],
+            "varying_params": summary["covered_source_params"], "max_relative_slack": [1, 1000]}},
+        "verdict": {"metric": "kl_vs_bf16", "measured": True, "candidate": 0.125,
+                    "control": 0.25, "candidate_over_control": 0.5, "beat_control": True}}
+    manifest_binding = slots.build_uniform_control_manifest_binding(
+        control_block, model_dir=root, control_model_dir=control_root,
+        candidate_summary=summary, control_summary=control_snapshot["manifest_summary"],
+        candidate_weight_content_sha256=candidate_snapshot["weight_content_sha256"],
+        control_weight_content_sha256=control_snapshot["weight_content_sha256"])
+
+    def serve_manifest(session):
+        manifest = {
+            "schema": "prismaquant.serve_manifest/1", "image": IMAGE, "gpu_name": "GB10",
+            "gpu_uuid": "gpu-0", "gpu_count": 1, "driver_version": "595.84",
+            "compute_capability": "12.1", "gpu_compute_capabilities": ["12.1"],
+            "package_versions": {"vllm": "0.19.0"}, "vllm_compilation_provenance": {"source": "pinned"},
+            "resident_extensions": ["tessera.so"], "residency_readable": True,
+            "normalized_performance_argv": ["vllm", "serve", "<arm>"],
+            "server_process_environment": {"values": {"OMP_NUM_THREADS": "1"}},
+            "listener_binding": {"base_url": "http://127.0.0.1:8000",
+                                 "launch_host": "127.0.0.1", "launch_port": 8000},
+            "serve_session_id": session,
+        }
+        manifest["native_extension_status"] = list(slots.expected_native_extension_status(
+            manifest["resident_extensions"]).values())
+        manifest["performance_stack_fingerprint"] = slots._performance_stack_fingerprint(manifest)
+        manifest["serve_fingerprint"] = slots._serve_manifest_fingerprint(manifest)
+        return manifest
+
+    candidate_serve = serve_manifest("candidate")
+    control_serve = serve_manifest("control")
+    gold = {"spec_decode_detected": False, "serve_fingerprint": candidate_serve["serve_fingerprint"],
+            "extra": slots._snapshot_digests(candidate_snapshot)}
+    metrics = {"kl_mean": 0.125, "n_positions": 64, "score_positions": "all",
+               "teacher_payload_sha256": "e" * 64, "corpus_sha256": "f" * 64,
+               "serve_manifest": candidate_serve,
+               "performance_stack_fingerprint": candidate_serve["performance_stack_fingerprint"]}
+    candidate = record("gold.kl", metrics, **gold)
+    control = {**candidate, **slots._snapshot_digests(control_snapshot),
+               "model_sha": control_snapshot["model_sha"], "serve_fingerprint": control_serve["serve_fingerprint"],
+               "metrics": {**metrics, "kl_mean": 0.25, "serve_manifest": control_serve}}
+    checks = {name: {"passed": True} for name in ("serve_ready", "generation_sanity", "mtp_acceptance")}
+    checks["perplexity"] = {"passed": True, "perplexity": 8.33, "mean_nll_per_tok": 2.12,
+                            "max_nll_per_tok": 4.5, "n_tokens": 64, "spec_decode_detected": False}
+    checks["boundary_behavior"] = {"passed": True, "endpoint": slots.BOUNDARY_ENDPOINT,
+                                  "request_schema": slots.BOUNDARY_REQUEST_SCHEMA,
+                                  "response_schema": slots.BOUNDARY_RESPONSE_SCHEMA,
+                                  "n_generations": 6, "n_defects": 0, "temperature": 1.0}
+    thresholds = {name: getattr(slots, f"DEFAULT_{name.upper()}") for name in (
+        "max_ppl", "max_mean_nll", "max_p99_nll", "min_gen_len", "min_mtp_accept_p0",
+        "max_boundary_defects", "boundary_temperature", "boundary_max_tokens", "boundary_reps")}
+    trace = {"schema": "tessera.route_trace/1", "identity_version": 1, "rank": 0, "world_size": 1,
+             "rank_source": "torch.distributed", "rank_conflict": None, "platform": "sm_121",
+             "entries": [{**observed, "shape": "M1:N128:K128", "launches": len(owners),
+                          "modules": len(owners), "module_names": sorted(owners), "unnamed_modules": 0,
+                          "dispatches_without_prefix": 0}]}
+    card["slots"].update({
+        "native_export.eager": record("native_export.eager", {
+            "arm": "eager", "enforce_eager": True, "generated_chars": 128, "max_new_tokens": 16}),
+        "native_export.graph": graph_fixture(root, model_sha=sha)[0],
+        "gold.kl": candidate,
+        "gold.ppl": record("gold.ppl", {"ppl": 8.33, "n_tokens_scored": 64}, **gold),
+        "ship_gate": record("ship_gate", checks, tool="validate_quantized_model.py", extra={
+            "base_url": "http://127.0.0.1:8000", "served_model_name": "fixture",
+            "model_sha_source": str(root), "thresholds": thresholds}),
+        "route.census": make(data),
+        "route.trace": tessera_shipcard.make_route_trace_record(
+            tool="fixture", model_sha=sha, traces=[("rank0", trace)], expected_ranks=1,
+            config_json=binding["config_json"], build=build),
+        "uniform_control": slots.make_uniform_control_record(
+            tool="fixture", model_sha=sha, control_arm=control, gold_metric_key="kl_mean",
+            control_block=control_block, manifest_binding=manifest_binding),
+    })
+    shipcard.write_shipcard(path, card)
+
+
+def test_09_open_scoped_moe(tmp_path, monkeypatch):
+    data, owners, observed = scoped_moe_fixture(tmp_path, monkeypatch)
+    _, _, build, root, names = data
+    path = root / "shipcard.json"
+    shipcard.open_shipcard(root, build=build, lane="tessera")
+    _fill_scoped_card_slots(path, data, owners, observed)
+    card = shipcard.load_shipcard(path)
+    assert len(card["slots"]) == 8 and all(card["slots"].values())
+    assert path.stat().st_size == 262144
+    assert shipcard.verify(card, model_dir=root) == []
+
+    record = card["slots"]["route.census"]
+    evidence = json.loads(_evidence_path(root, record["census_evidence_sha256"]).read_bytes())
+    allocation = json.loads(evidence["layer_config_json"])
+    context = allocation["__prismaquant__"]["tessera_serving_scope"]["by_unit"][names[0]]
+    context["runtime_image"] = context["runtime_image"][:-1] + "b"
+    evidence["layer_config_json"] = _text(allocation)
+    card["build"]["layer_config_sha"] = _sha(evidence["layer_config_json"])
+    changed = canonical_json_bytes(evidence, where="changed scope evidence")
+    digest = hashlib.sha256(changed).hexdigest()
+    _evidence_path(root, digest).write_bytes(changed)
+    record["census_evidence_sha256"] = digest
+    problems = shipcard.verify(card, model_dir=root, required=["route.census"])
+    assert any("serving scope differs" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("mutation,reason", [
+    ("census", "evidence digest differs"),
+    ("artifact", "artifact changed since"),
+])
+def test_compact_shipcard_rejects_changed_inputs(tmp_path, monkeypatch, mutation, reason):
+    data = fixture(tmp_path, monkeypatch)
+    _, _, build, root, _ = data
+    shipcard.open_shipcard(root, build=build, lane="tessera")
+    record = make(data)
+    shipcard.fill_slot(root / "shipcard.json", "route.census", record)
+    card = shipcard.load_shipcard(root / "shipcard.json")
+    assert not tessera_shipcard.verify_route_census_record("route.census", record, card=card, model_dir=root)
+    path = _evidence_path(root, record["census_evidence_sha256"])
+    if mutation == "census":
+        path.write_bytes(path.read_bytes().replace(b'"/model"', b'"/m0del"', 1))
+    else:
+        root = shutil.copytree(root, tmp_path / "different-checkpoint")
+        (root / "model.safetensors").write_bytes(b"changed-weight-bytes")
+        (root / "shipcard.json").unlink()
+        (root / shipcard.WEIGHT_CONTENT_MANIFEST_FILENAME).unlink()
+        shipcard.open_shipcard(root, build=build, lane="tessera")
+    assert any(reason in problem for problem in shipcard.verify(card, model_dir=root, required=["route.census"]))
+
+
+def test_external_card_preserves_canonical_census_evidence(tmp_path, monkeypatch):
+    data = fixture(tmp_path, monkeypatch)
+    census, _, build, root, _ = data
+    canonical = root / "shipcard.json"
+    external = tmp_path / "draft.json"
+    shipcard.open_shipcard(root, build=build, lane="tessera")
+    first = make(data)
+    shipcard.fill_slot(canonical, "route.census", first)
+    shipcard.open_shipcard(root, build=build, lane="tessera", shipcard_path=external)
+    census["checkpoint"] = "/other-mount/same-checkpoint"
+    second = make(data)
+    shipcard.fill_slot(external, "route.census", second)
+    assert first["census_evidence_sha256"] != second["census_evidence_sha256"]
+    assert first["model_sha"] == second["model_sha"]
+    for path, record in ((canonical, first), (external, second)):
+        assert not tessera_shipcard.verify_route_census_record(
+            "route.census", record, card=shipcard.load_shipcard(path), model_dir=root)
 
 
 def test_the_typed_launch_record_is_the_producers():
@@ -171,13 +415,12 @@ def test_raw_v2_positive_retains_runtime_phase_owner_and_exact_price(tmp_path, m
     data = fixture(tmp_path, monkeypatch, structure=structure)
     record = make(data)
     assert record["passed"] is True
-    assert record["route_census"] == data[0]
-    assert record["census_binding"] == data[1]
-    assert set(record["scoped_verdict"]["by_unit"]) == set(data[4])
-    assert record["scoped_verdict"]["target"] == data[2]["tessera_serving_scope"]["target"]
+    raw = _evidence_path(data[3], record["census_evidence_sha256"]).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == record["census_evidence_sha256"]
+    assert json.loads(raw) == {"census": data[0], "layer_config_json": data[1]["layer_config_json"]}
     if structure == "routed_moe":
         assert record["served_decoders"] == ["torch_materialize_stock"]
-        assert ":TRITON" in next(iter(record["route_census"]["records"]["decode"].values()))["symbol"]
+        assert ":TRITON" in next(iter(data[0]["records"]["decode"].values()))["symbol"]
     assert tessera_shipcard.verify_route_census_record("route.census", record,
         card={"build": data[2]}, model_dir=data[3]) == []
 
@@ -206,8 +449,7 @@ def test_installed_v12_scoped_census_fill_and_replay(tmp_path, monkeypatch):
     monkeypatch.setattr(receipt, "_current_scoped_contract", loader)
     record = make(data)
     assert record["passed"] is True
-    assert record["route_census"] == data[0]
-    assert record["scoped_verdict"]["target"] == data[2]["tessera_serving_scope"]["target"]
+    assert record["served_routes"] == ["TESSERA_FP8"]
     assert tessera_shipcard.verify_route_census_record(
         "route.census", record, card={"build": data[2]}, model_dir=data[3]) == []
 
@@ -223,7 +465,7 @@ def test_installed_v12_scoped_census_fill_and_replay(tmp_path, monkeypatch):
 def test_runtime_declaration_refuses_at_fill_and_publication(tmp_path, monkeypatch, operation, mutation):
     data = fixture(tmp_path, monkeypatch, structure="dense")
     record = make(data)
-    raw = data[0] if operation == "fill" else record["route_census"]
+    raw = data[0]
     declaration = raw["runtime_image_declaration"]
     launch = declaration["record"]
     other_image = IMAGE.replace("a" * 64, "b" * 64)
@@ -249,6 +491,7 @@ def test_runtime_declaration_refuses_at_fill_and_publication(tmp_path, monkeypat
         with pytest.raises(receipt.TesseraRouteReceiptError, match="image.declaration"):
             make(data)
     else:
+        record = _changed_census(data, record, raw)
         problems = tessera_shipcard.verify_route_census_record("route.census", record,
             card={"build": data[2]}, model_dir=data[3])
         assert problems and "image_declaration" in " ".join(problems)
@@ -312,14 +555,14 @@ def test_independent_build_and_artifact_anchors_reject_rewritten_binding(tmp_pat
     data = fixture(tmp_path, monkeypatch)
     census, binding, build, model_dir, units = data
     if mutation == "recipe": binding["layer_config_json"] += " "
-    elif mutation == "target": build["tessera_serving_scope"] = {"target": {}, "by_unit": {}}
+    elif mutation == "target": build["tessera_serving_target"] = {}
     elif mutation in {"structure", "price_rung"}:
         recipe = json.loads(binding["layer_config_json"])
         if mutation == "structure": recipe["__prismaquant__"]["tessera_serving_scope"]["by_unit"][units[0]]["structure"] = "dense"
         else: recipe[units[0]] = {"data_type": "tessera", "tessera_format": "TESSERA_E4M3_K1_R1025"}
         binding["layer_config_json"] = _text(recipe)
         build["layer_config_sha"] = _sha(binding["layer_config_json"])
-        build["tessera_serving_scope"] = recipe["__prismaquant__"]["tessera_serving_scope"]
+        build.update(_scope_fields(recipe["__prismaquant__"]["tessera_serving_scope"]))
     elif mutation == "projection":
         manifest = json.loads(binding["manifest_json"])
         manifest["modules"][OWNER]["roles"][0]["source_tensor"] = "forged.weight"
@@ -334,10 +577,15 @@ def test_independent_build_and_artifact_anchors_reject_rewritten_binding(tmp_pat
 def test_offline_replay_rejects_edited_scope_raw_record_and_stale_verdict(tmp_path, monkeypatch):
     data = fixture(tmp_path, monkeypatch)
     record = make(data)
-    record["route_census"]["runtime"]["image"] = "example/other@sha256:" + "b" * 64
-    record["scoped_verdict"]["target"]["runtime_image"] = record["route_census"]["runtime"]["image"]
-    assert tessera_shipcard.verify_route_census_record("route.census", record,
+    data[0]["runtime"]["image"] = "example/other@sha256:" + "b" * 64
+    changed = _changed_census(data, record, data[0])
+    problems = tessera_shipcard.verify_route_census_record("route.census", changed,
         card={"build": data[2]}, model_dir=data[3])
+    assert any("runtime image/execution disagrees" in problem for problem in problems)
+    record["scoped_verdict_sha256"] = "0" * 64
+    problems = tessera_shipcard.verify_route_census_record("route.census", record,
+        card={"build": data[2]}, model_dir=data[3])
+    assert any("verdict differs" in problem for problem in problems)
 
 
 def test_dense_undeclared_materialized_fallback_is_not_moe_permission(tmp_path, monkeypatch):
@@ -377,6 +625,13 @@ def test_scoped_card_cannot_replay_flat_legacy_receipt(tmp_path, monkeypatch):
         legacy = tessera_shipcard.make_route_census_record(tool="legacy", model_sha="fixture",
             priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
             substitute_decoders=["fallback"])
+        old_build = {"tessera_serving_scope": {}}
+        with pytest.raises(receipt.TesseraRouteReceiptError, match="embedded Tessera serving scope"):
+            tessera_shipcard.make_route_census_record(tool="legacy", model_sha="fixture", build=old_build,
+                priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
+                substitute_decoders=["fallback"])
+        assert "embedded Tessera serving scope" in tessera_shipcard.verify_route_census_record(
+            "route.census", legacy, card={"build": old_build})[0]
     assert tessera_shipcard.verify_route_census_record("route.census", legacy, card={"build": data[2]})
     # Filling that same flat list where the scoped table IS current refuses
     # by name, before any card sees it.
@@ -420,7 +675,7 @@ def test_cli_retains_full_v2_and_replays_against_card_and_model(tmp_path, monkey
     if missing_recipe:
         assert card["slots"]["route.census"] is None
     else:
-        assert card["slots"]["route.census"]["route_census"] == census
+        assert card["slots"]["route.census"]["census_evidence_sha256"]
         assert not [p for p in shipcard.verify(card, model_dir=model_dir) if p.startswith("route.census:")]
         card["build"]["layer_config_sha"] = "0" * 64
         assert any(p.startswith("route.census:") for p in shipcard.verify(card, model_dir=model_dir))
@@ -463,7 +718,7 @@ def test_compiled_scope_needs_single_attributable_moe_launch(tmp_path, monkeypat
     scope = recipe["__prismaquant__"]["tessera_serving_scope"]
     scope["target"]["execution_mode"] = "compiled"
     for context in scope["by_unit"].values(): context["execution_mode"] = "compiled"
-    build["tessera_serving_scope"] = scope
+    build.update(_scope_fields(scope))
     binding["layer_config_json"] = _text(recipe)
     build["layer_config_sha"] = _sha(binding["layer_config_json"])
     raw["runtime"]["execution_mode"], raw["compiled"] = "compiled", True
@@ -479,7 +734,8 @@ def test_compiled_scope_needs_single_attributable_moe_launch(tmp_path, monkeypat
     else:
         record = make(data)
         assert record["passed"] is True
-        assert record["scoped_verdict"]["target"]["execution_mode"] == "compiled"
+        assert not tessera_shipcard.verify_route_census_record(
+            "route.census", record, card={"build": build}, model_dir=data[3])
 
 
 @pytest.mark.parametrize("assigned_t2,served_t2", [(True, True), (True, False), (False, True)])
@@ -518,7 +774,8 @@ def test_census_binds_activation_while_wire_is_identical(tmp_path, monkeypatch, 
     if assigned_t2 == served_t2:
         record = make(data)
         assert record["passed"]
-        assert record["scoped_verdict"]["by_unit"][units[0]]["activation_contract"] == FP8_T2
+        assert not tessera_shipcard.verify_route_census_record(
+            "route.census", record, card={"build": build}, model_dir=model)
     else:
         with pytest.raises(receipt.TesseraRouteReceiptError, match="written activation_contract"):
             make(data)

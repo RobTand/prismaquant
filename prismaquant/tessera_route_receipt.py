@@ -1,8 +1,8 @@
 """The priced-vs-served route gate for the Tessera lane (#136, Tessera #126).
 
-Scoped census v2 retains the producer's complete observations and exact input
-texts. Its replay binds price projections to the independent card build and
-artifact sidecars, then compares each owner's actual launch to the current
+Scoped census v2 replays the producer's observations and exact allocation
+against the artifact's config and manifest. It binds price projections to the
+card build and compares each owner's actual launch to the current
 scoped cells (``SCOPED_LANE_SCHEMAS``) at the exact
 image/mode/residency. A decoder used as a dense fallback
 may be a legitimate routed-MoE launch only where that cell explicitly says so.
@@ -47,10 +47,9 @@ measured serve, not an argument.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
-from .digests import INSERTION_ASCII_SPACED_LAX, file_sha256hex, text_sha256hex
+from .digests import INSERTION_ASCII_SPACED_LAX, bytes_sha256hex, canonical_json_sha256_normalized, text_sha256hex
 
 
 class TesseraRouteReceiptError(ValueError):
@@ -226,10 +225,6 @@ def parse_census_json(text, *, where):
         raise TesseraRouteReceiptError(f"{where}: {exc}") from exc
 
 
-def _text_sha(text):
-    return text_sha256hex(text)
-
-
 def _current_scoped_contract():
     """Read the packaged contract through its existing dependency-free home."""
     from importlib.resources import as_file
@@ -312,7 +307,7 @@ def _priced_projection_population(binding, build, formats):
     from .lane_eligibility import ServingContext, resolve_payload_rung
     from .tessera_serving_scope import ServingTarget
     recipe = _object(parse_census_json(binding.get("layer_config_json"), where="layer_config_json"), "recipe")
-    _require(build.get("layer_config_sha") == _text_sha(binding["layer_config_json"]),
+    _require(build.get("layer_config_sha") == text_sha256hex(binding["layer_config_json"]),
              "exact recipe text differs from independent card.build.layer_config_sha")
     names = [strip_weight(name) for name in recipe if name != "__prismaquant__"]
     _require(len(names) == len(set(names)), "recipe has duplicate normalized price units")
@@ -320,8 +315,10 @@ def _priced_projection_population(binding, build, formats):
     selected = {name: fmt for name, fmt in assignment.items() if fmt.startswith("TESSERA_")}
     _require(bool(selected), "recipe has no Tessera-selected price units")
     scope = _object(layer_config_metadata(recipe).get("tessera_serving_scope"), "recipe serving scope")
-    _require(set(scope) == {"target", "by_unit"} and scope == build.get("tessera_serving_scope"),
-             "recipe serving scope differs from independent card.build.tessera_serving_scope")
+    _require(set(scope) == {"target", "by_unit"} and
+             canonical_json_sha256_normalized(scope, where="Tessera serving scope") ==
+             build.get("tessera_serving_scope_sha256") and scope["target"] == build.get("tessera_serving_target"),
+             "recipe serving scope differs from independent card.build scope digest or target")
     target = ServingTarget(**_object(scope["target"], "scope.target"))
     contexts = _object(scope["by_unit"], "scope.by_unit")
     config = _object(parse_census_json(binding.get("config_json"), where="config_json"), "config")
@@ -432,14 +429,7 @@ def _check_runtime_image_declaration(census, requested):
              "image_declaration_unsupported: carried declaration differs from supported owner replay")
 
 
-def _artifact_file_sha256(path):
-    try:
-        return file_sha256hex(path)
-    except Exception:
-        return None
-
-
-def check_scoped_route_receipt(census, binding, *, build, model_dir=None):
+def check_scoped_route_receipt(census, layer_config_json, *, build, read_artifact_file):
     """Replay v2 observations against current cells and independent artifact anchors.
 
     Nonidentity checkpoint/runtime mappings and packed source projections are
@@ -448,18 +438,14 @@ def check_scoped_route_receipt(census, binding, *, build, model_dir=None):
     from . import lane_eligibility as lane
     try:
         _object(census, "route census")
-        _object(binding, "census binding")
         _object(build, "card.build")
-        _require(model_dir is not None, "scoped replay requires independent artifact files (model_dir)")
         _require(census.get("schema") == SCOPED_CENSUS_SCHEMA, "unknown scoped census schema")
-        _require(set(binding) == {"layer_config_json", *_SIDECARS.values()}, "census binding fields differ from v2 contract")
-        seals = {name: _text_sha(binding[field]) for name, field in _SIDECARS.items()
-                 if isinstance(binding.get(field), str)}
-        _require(len(seals) == len(_SIDECARS) and census.get("checkpoint_sidecars") == seals,
-                 "census checkpoint sidecar seals differ from exact supplied file bytes")
-        if model_dir is not None:
-            _require(all(_artifact_file_sha256(Path(model_dir) / name) == sha for name, sha in seals.items()),
-                     "census sidecars differ from independently supplied artifact files")
+        artifact_bytes = {name: read_artifact_file(name) for name in _SIDECARS}
+        _require(census.get("checkpoint_sidecars") ==
+                 {name: bytes_sha256hex(raw) for name, raw in artifact_bytes.items()},
+                 "census checkpoint sidecar seals differ from independent artifact files")
+        binding = {field: artifact_bytes[name].decode("utf-8") for name, field in _SIDECARS.items()}
+        binding["layer_config_json"] = layer_config_json
         table, formats = _current_scoped_contract()
         _require(table.present and table.schema in lane.SCOPED_LANE_SCHEMAS,
                  f"scoped census needs a scoped eligibility table; got {table.schema!r}; "
