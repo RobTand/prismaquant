@@ -1395,6 +1395,14 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         assert plan["fixed_source_bytes"][packed_act_a] == 8
         assert plan["fixed_source_bytes"][packed_act_b] == 8
         assert plan["fixed_source_bytes"][out_global] == 4
+        from prismaquant import model_runtime
+
+        monkeypatch.setattr(model_runtime, "initialize_model_runtime",
+                            lambda: (_ for _ in ()).throw(ModuleNotFoundError("no triton")))
+        with pytest.raises(ModuleNotFoundError, match="no triton"):
+            build_campaign_plan(dict(model="model", lane="tessera", tensor_parallel=1,
+                                     candidate_formats={"dense": [BF + "_R1024"]}), tmp_path, tmp_path / "fail-plan")
+        assert not (tmp_path / "fail-plan" / "plan_inputs.json").exists()
         return
     if change == "plan_count":
         plan_pin = write(tmp_path, "legacy-plan.json", codec.encoded(plan | {"quantizable_params":399}))

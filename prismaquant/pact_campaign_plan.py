@@ -114,6 +114,9 @@ _QUANTIZATION_AUX_SUFFIXES = tuple(f"_{name}" for name in _QUANTIZATION_AUX_LEAV
 
 def _registered_model_buffers(model, config):
     """Discover persistent buffer names, parameter names, and embedding tie state on meta device."""
+    from .model_runtime import initialize_model_runtime
+
+    initialize_model_runtime()
     params: set[str] = set()
     buffers: set[str] = set()
     tied = bool(config.get("tie_word_embeddings"))
@@ -121,9 +124,6 @@ def _registered_model_buffers(model, config):
         import torch
         from transformers import AutoConfig, AutoModelForCausalLM
 
-        from .model_runtime import initialize_model_runtime
-
-        initialize_model_runtime()
         hf_config = AutoConfig.from_pretrained(model, local_files_only=True, trust_remote_code=False)
         with torch.device("meta"):
             meta_model = AutoModelForCausalLM.from_config(hf_config)
