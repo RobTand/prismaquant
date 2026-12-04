@@ -75,3 +75,38 @@ def test_ordinary_commit_and_queue_merge_count_as_one_pr(tmp_path, monkeypatch):
         pr(base, branch, growth.LIMIT)
         git('merge', '-q', '--no-ff', '-m', subject, side)
         assert growth.refusals(base) == [refusal('this PR', growth.LIMIT + 1)]
+
+
+def advance_main(path, lines, message='main moves'):
+    git('checkout', '-q', 'main')
+    if lines is None:
+        git('rm', '-q', path)
+    else:
+        Path(path).parent.mkdir(exist_ok=True)
+        Path(path).write_text('x = 1\n' * lines)
+        git('add', '-A')
+    git('commit', '-q', '-m', message)
+
+
+def test_lines_deleted_on_main_after_the_branch_point_are_not_the_prs(tmp_path, monkeypatch):
+    init_repo(tmp_path, monkeypatch)
+    advance_main('tests/old.py', 200)
+    branch = pr('main', 'branch', 170)
+    advance_main('tests/old.py', None)
+    assert growth.refusals('main', branch) == []
+
+
+def test_lines_added_on_main_after_the_branch_point_do_not_hide_the_pr(tmp_path, monkeypatch):
+    init_repo(tmp_path, monkeypatch)
+    branch = pr('main', 'branch', growth.LIMIT + 1)
+    advance_main('tests/main.py', 200)
+    assert growth.refusals('main', branch) == [refusal('this PR', growth.LIMIT + 1)]
+
+
+def test_only_the_prs_own_trailer_explains_its_growth_against_moved_main(tmp_path, monkeypatch):
+    init_repo(tmp_path, monkeypatch)
+    plain = pr('main', 'plain', growth.LIMIT + 1)
+    said = pr('main', 'said', growth.LIMIT + 1, 'said\n\nTest-lines: one fixture table per format')
+    advance_main('tests/main.py', 1, 'main says\n\nTest-lines: not this PR')
+    assert growth.refusals('main', plain) == [refusal('this PR', growth.LIMIT + 1)]
+    assert growth.refusals('main', said) == []
