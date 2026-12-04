@@ -197,10 +197,10 @@ each changed file:
   `py_test`;
 - the tests named `test_<stem>` or `test_<stem>_*` after a modified module.
 
-The Python generator refuses each import cycle that contains two or more
-modules. It lists the cycle and its members. Current checkouts have an empty
-`members` table in `tools/ci/cycle_members.json`. The selection planner can
-still read the table in earlier checkouts.
+Both generators refuse import cycles that contain two or more modules.
+They list the shortest closed import path and all members of each component.
+The selection planner reads the empty `members` table in
+`tools/ci/cycle_members.json`.
 
 The plan reads the diff first. For the direct path it queries `//...:all-targets union buildfiles(//...)`, which
 loads the main repository only; the bazel-diff path also queries `deps(//...)`, whose external repositories

@@ -2,10 +2,9 @@
 """Read PrismaQuant's dependency graph for Bazel from its own evidence (#3216).
 
 Gazelle can't express PrismaQuant's imports: test modules import other test
-modules (a py_test can't be a dependency), import cycles exist, conftests put
-directories such as tools/g3job on sys.path at run time, modules launch other
-modules by path or with `python -m`, and prismaquant/__init__.py exports names
-lazily. The merge gate's static selector already reads most of this, so the
+modules (a py_test can't be a dependency), conftests set sys.path at run time,
+modules launch other modules by path or with `python -m`, and the package
+exports names lazily. The merge gate's static selector already reads most of this, so the
 graph comes from the same evidence (tools/ci/gate_select.py,
 tools/ci/gate_paths.py), with the rules PrismaBuild's generator settled on
 (PB #2613) and the PrismaQuant cases above:
@@ -26,7 +25,7 @@ tools/ci/gate_paths.py), with the rules PrismaBuild's generator settled on
   path in the module count; the others are reported, not guessed.
 
 It writes:
-- one pq_py_library per module, or per import cycle, with the @pq_pip
+- one pq_py_library per module, with the @pq_pip
   packages that module imports (tools/bazel/pip_modules.json);
 - one pq_py_test per test file, depending on its module's library and every
   conftest above it;
@@ -1727,7 +1726,7 @@ def shortest_cycle(component, edges):
 
 
 def generate(root=ROOT, files=None, extra=None, *, graph=None):
-    """{package directory: BUILD.bazel text} for every generated package; with `extra`, also the cycle table."""
+    """Return BUILD text by package. With `extra`, emit the empty cycle manifest."""
     root = Path(root)
     if graph is None:
         graph = Graph(Evidence(root, repository_files(root) if files is None else files))
