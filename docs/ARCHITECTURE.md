@@ -1,5 +1,25 @@
 # PrismaQuant Architecture
 
+Re-stamped 2026-12-04 for PQ #5783. Source: `prismaquant/shipcard_slots.py`
+(`parse_uniform_control_block`, `uniform_control_detail`,
+`_verify_uniform_control_record`, `make_uniform_control_record`),
+`prismaquant/shipcard.py` (`uniform_control_summary`),
+`prismaquant/shipcard_cli.py` (`_cmd_fill_control`), and
+`prismaquant/tessera_plan_writer.py` (`uniform_control_block`,
+`uniform_activation_plan`, `--control-grid`, `--control-activation-contract`).
+`parse_uniform_control_block` is the single shared parser for both
+`tessera.uniform_control.v1` layouts (`control.match` from
+`tessera.control.control_block()` and top-level `match` from
+`python -m tessera.uniform_control verify --report`), failing closed on
+ambiguous hybrid blocks that carry both `control` and top-level `match`.
+`uniform_control_detail` synthesizes a measured detail string when
+`verdict.measured` is `True` and `verdict.detail` is absent, instead of
+stamping the unserved fallback, and losing-allocation diagnostics omit
+`None RNone` when `control` carries no `grid`/`q256`.
+`tessera_plan_writer` threads `--control-grid` into uniform control pricing and
+`--write-uniform-plan`, and validates/applies `--control-activation-contract`
+per Tessera control unit for mixed-family plans.
+
 Re-stamped 2026-12-02 for PQ #5643. Source: `rust/crates/pq-rate-surface-rs`, `prismaquant/tessera_rate_surface.py`
 (`_rs_call`, `_rs_predict`, `_rs_transfer_gate`, `_rs_scores`, `_greedy_allocate`, `allocation_regret`,
 `densify_rate_surface`, `stack_transfer_regret_gate`, `production_stack_transfer_regret_gate`).
@@ -30304,12 +30324,16 @@ commit and requires inspection before announcement. Publication output records
 Only an explicitly authorized real publish changes Hub settings; tests mock
 the Hub. Tests: `tests/test_publish_artifact.py`, `tests/test_publish_license.py`.
 
-**`uniform_control` (rate-axis artifacts only; PrismaQuant #121).** The
+**`uniform_control` (rate-axis artifacts only; PrismaQuant #121, #5783).** The
 shipcard of a Tessera artifact carries one more required slot: the verdict of
 its allocation against the byte-matched uniform control (`shipcard_slots`
-`_verify_uniform_control_record` and `make_uniform_control_record`;
-`shipcard.record_uniform_control_override`; CLI `fill-control` /
-`override-control`).
+`parse_uniform_control_block`, `uniform_control_detail`,
+`_verify_uniform_control_record`, and `make_uniform_control_record`;
+`shipcard.uniform_control_summary`, `shipcard.record_uniform_control_override`;
+CLI `fill-control` / `override-control`). Both `tessera.uniform_control.v1`
+layouts are accepted (`control.match` from `control_block()` and top-level
+`match` from `python -m tessera.uniform_control verify --report`), while a
+hybrid block carrying both `control` and top-level `match` fails closed.
 `verify` refuses a card whose allocation LOST to spending the same bytes
 uniformly, and refuses the substitutes for a loss -- a control that is not
 byte-matched (the match is replayed from integer bit counts, the carried flag
@@ -30320,10 +30344,11 @@ it, or a control that never SERVED. The override hatch re-types the basename
 at stamp time and binds to the card (`model_sha`, forgiven ratio) -- not to
 the directory, which the publisher's snapshot renames. `publish_artifact`
 prints the verdict on the same line as the bpp claim (principle 12: a size
-claim travels with its quality caveat). Known limit: `uniform_control_summary`
-prints producer-declared fields (`candidate_bpp`, `control_bpp`,
-`relative_slack_ppm`) beside the bpp rather than the replayed values; `verify`
-still refuses on the replay.
+claim travels with its quality caveat), synthesizing a measured detail string
+when `verdict.detail` is absent on a measured block. Known limit:
+`uniform_control_summary` prints producer-declared fields (`candidate_bpp`,
+`control_bpp`, `relative_slack_ppm`) beside the bpp rather than the replayed
+values; `verify` still refuses on the replay.
 
 **`build.route_histogram` (Tessera cards, PrismaQuant #1377; native compressed-tensors cards, #1387).** Principle 12's
 route histogram on the card. The allocator's `serving_lane_provenance`

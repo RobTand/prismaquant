@@ -1027,3 +1027,154 @@ def test_override_rechecks_current_measurement_after_confirmation(tmp_path, monk
     stored = load_shipcard(path)
     assert not uniform_control_summary(stored, model_dir=model_dir)["measured"]
     assert "uniform_control_override" not in stored
+
+
+def _verify_report_block(
+    *,
+    candidate=_ALLOCATED_KL,
+    control=_CONTROL_KL,
+    control_checkpoint="/tmp/uniform_e4m3_r1088",
+):
+    block = {
+        "schema": "tessera.uniform_control.v1",
+        "candidate_label": "allocated",
+        "candidate_checkpoint": "/tmp/candidate",
+        "match": copy.deepcopy(_CONTROL_BLOCK["control"]["match"]),
+        "verdict": {
+            "metric": "kl_vs_bf16",
+            "measured": True,
+            "candidate": candidate,
+            "control": control,
+            "candidate_over_control": candidate / control,
+            "candidate_over_control_status": "finite",
+            "beat_control": candidate < control,
+        },
+    }
+    if control_checkpoint is not None:
+        block["control_checkpoint"] = control_checkpoint
+    return block
+
+
+def _write_control_kl_record(path, control_dir, control_kl=_CONTROL_KL):
+    path.write_text(json.dumps({
+        "model": str(control_dir),
+        "kl_mean": control_kl,
+        "kl_confident_mean": control_kl * 0.95,
+        "n_positions": 4088, "n_samples": 8, "seqlen": 512,
+        "score_positions": "all",
+        "serve_fingerprint": _CONTROL_FINGERPRINT,
+        "git_commit": _FAKE_COMMIT,
+        "spec_decode_detected": False,
+    }))
+
+
+def test_verify_report_winning_block_fills_verifies_and_publishes(tmp_path, capsys):
+    model_dir = _artifact(tmp_path)
+    path = _close_base_slots(model_dir, candidate_kl=0.1500)
+    control_dir = _artifact(tmp_path, name="control")
+    block_path = tmp_path / "verify_report.json"
+    block_path.write_text(json.dumps(
+        _verify_report_block(candidate=0.1500, control_checkpoint=str(control_dir))))
+    record_path = tmp_path / "control_kl.json"
+    _write_control_kl_record(record_path, control_dir)
+
+    assert shipcard_cli([
+        "fill-control", str(path), "--control-block", str(block_path),
+        "--control-record", str(record_path), "--tool", "test",
+    ]) == 0
+    stdout = capsys.readouterr().out
+    card = load_shipcard(path)
+    record = card["slots"][UNIFORM_CONTROL_SLOT]
+    summary = uniform_control_summary(card, model_dir=model_dir)
+    assert record["detail"] == summary["detail"]
+    assert "BEAT" in summary["detail"] and "neither arm was served" not in summary["detail"]
+    assert summary["detail"] in stdout
+    assert summary["measured"] is True and summary["beat_control"] is True
+    assert summary["control"] == {
+        "grid": None,
+        "q256": None,
+        "candidate_bpp": _CONTROL_BLOCK["control"]["match"]["candidate_bpp"],
+        "control_bpp": _CONTROL_BLOCK["control"]["match"]["control_bpp"],
+        "relative_slack_ppm": _CONTROL_BLOCK["control"]["match"]["relative_slack_ppm"],
+        "byte_matched": True,
+    }
+    _fill_census(path, model_dir)
+    _fill_trace(path, model_dir)
+    assert _problems(model_dir, path) == []
+    assert shipcard_cli(["verify", str(path), "--model-dir", str(model_dir)]) == 0
+    assert _publish(model_dir) == 0
+
+
+@pytest.mark.parametrize("checkpoint", ["/tmp/uniform_e4m3_r1088", None])
+def test_verify_report_losing_block_refuses_cleanly_and_allows_override(
+    tmp_path, checkpoint,
+):
+    model_dir = _artifact(tmp_path)
+    path = _close_base_slots(model_dir, candidate_kl=_ALLOCATED_KL)
+    record = _fill_control(
+        path, model_dir,
+        block=_verify_report_block(control_checkpoint=checkpoint),
+    )
+    _fill_census(path, model_dir)
+    _fill_trace(path, model_dir)
+    assert "DID NOT BEAT" in record["detail"]
+    assert "neither arm was served" not in record["detail"]
+
+    problems = _problems(model_dir, path)
+    assert any("LOST to its byte-matched uniform control" in p for p in problems), problems
+    assert all("None RNone" not in p for p in problems), problems
+    if checkpoint is not None:
+        assert any(checkpoint in p for p in problems), problems
+    assert _publish(model_dir) == 1
+
+    assert shipcard_cli([
+        "override-control", str(path), "--reason", "accepted loss",
+        "--authorized-by", "reviewer", "--confirm-name", model_dir.name,
+    ]) == 0
+    assert _problems(model_dir, path) == []
+    assert _publish(model_dir) == 0
+
+
+def test_hybrid_uniform_control_block_fails_closed(tmp_path):
+    model_dir = _artifact(tmp_path)
+    path = _close_base_slots(model_dir, candidate_kl=0.1500)
+    control_dir = _artifact(tmp_path, name="control")
+    _fill_census(path, model_dir)
+    _fill_trace(path, model_dir)
+    hybrid = _block(candidate=0.1500)
+    hybrid["match"] = copy.deepcopy(hybrid["control"]["match"])
+
+    with pytest.raises(ValueError, match="ambiguous"):
+        make_uniform_control_record(
+            tool="test", model_sha=compute_model_sha(model_dir),
+            control_block=hybrid, control_arm=_control_arm(),
+            gold_metric_key="kl_mean", git_commit=_FAKE_COMMIT,
+        )
+
+    block_path = tmp_path / "hybrid.json"
+    block_path.write_text(json.dumps(hybrid))
+    record_path = tmp_path / "control_kl.json"
+    _write_control_kl_record(record_path, control_dir)
+    assert shipcard_cli([
+        "fill-control", str(path), "--control-block", str(block_path),
+        "--control-record", str(record_path), "--tool", "test",
+    ]) == 2
+    assert load_shipcard(path)["slots"].get(UNIFORM_CONTROL_SLOT) is None
+
+    # Even if hand-written onto a card, verify and summary must refuse, never collapse.
+    card = load_shipcard(path)
+    record = make_uniform_control_record(
+        tool="test", model_sha=compute_model_sha(model_dir),
+        control_block=_block(candidate=0.1500), control_arm=_control_arm(),
+        gold_metric_key="kl_mean", git_commit=_FAKE_COMMIT,
+    )
+    record["uniform_control"] = hybrid
+    card["slots"][UNIFORM_CONTROL_SLOT] = record
+    write_shipcard(path, card)
+
+    problems = _problems(model_dir, path)
+    assert any("ambiguous" in p for p in problems), problems
+    assert _publish(model_dir) == 1
+    summary = uniform_control_summary(load_shipcard(path), model_dir=model_dir)
+    assert summary["control"] is None and summary["measured"] is None
+    assert "ambiguous" in summary["detail"]

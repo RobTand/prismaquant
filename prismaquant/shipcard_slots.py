@@ -933,6 +933,127 @@ def _verify_uniform_control_override(
     return (not problems), problems
 
 
+def parse_uniform_control_block(
+    block: Any,
+) -> tuple[Mapping[str, Any], Any, str | None]:
+    """Extract ``(control, match, layout_error)`` from a uniform-control block.
+
+    Supports both ``tessera.uniform_control.v1`` producer layouts:
+    - ``tessera.control.control_block()``: ``control`` mapping with nested
+      ``match`` and no top-level ``match``.
+    - ``python -m tessera.uniform_control verify --report``: top-level
+      ``match`` and no ``control`` wrapper.
+
+    A hybrid block carrying both ``control`` and top-level ``match`` is
+    ambiguous and fails closed with a non-empty ``layout_error`` instead of
+    silently selecting one side.
+    """
+    if not isinstance(block, Mapping):
+        return {}, None, None
+    has_control = "control" in block
+    has_match = "match" in block
+    if has_control and has_match:
+        return (
+            {},
+            None,
+            "the control block carries both 'control' and top-level 'match' "
+            "(ambiguous uniform_control block layout)",
+        )
+    if has_control:
+        control = block.get("control")
+        if isinstance(control, Mapping):
+            return control, control.get("match"), None
+        return {}, None, None
+    if has_match:
+        return {}, block.get("match"), None
+    return {}, None, None
+
+
+def _uniform_control_grid_rung(control: Mapping[str, Any]) -> str | None:
+    grid = control.get("grid")
+    q256 = control.get("q256")
+    if (
+        isinstance(grid, str)
+        and grid.strip()
+        and isinstance(q256, int)
+        and not isinstance(q256, bool)
+    ):
+        return f"{grid.strip()} R{q256}"
+    return None
+
+
+def _uniform_control_checkpoint(block: Mapping[str, Any]) -> str | None:
+    checkpoint = block.get("control_checkpoint")
+    if isinstance(checkpoint, str) and checkpoint.strip():
+        return checkpoint.strip()
+    return None
+
+
+def uniform_control_detail(block: Any) -> str:
+    """Return the verdict's detail, synthesizing one for measured blocks lacking it."""
+    if not isinstance(block, Mapping):
+        return "the control was built and priced; neither arm was served"
+    verdict = block.get("verdict")
+    verdict = verdict if isinstance(verdict, Mapping) else {}
+    existing = verdict.get("detail")
+    if isinstance(existing, str) and existing.strip():
+        return existing
+    if verdict.get("measured") is not True:
+        return "the control was built and priced; neither arm was served"
+
+    control, match, layout_error = parse_uniform_control_block(block)
+    if layout_error is not None:
+        return f"INVALID: {layout_error}"
+
+    label = str(block.get("candidate_label") or "allocated").strip() or "allocated"
+    grid_rung = _uniform_control_grid_rung(control)
+    checkpoint = _uniform_control_checkpoint(block)
+    if grid_rung is not None:
+        target = f"the byte-matched uniform {grid_rung}"
+    elif checkpoint is not None:
+        target = f"the byte-matched uniform control ({checkpoint})"
+    else:
+        target = "the byte-matched uniform control"
+
+    candidate = _finite_float(verdict.get("candidate"))
+    control_kl = _finite_float(verdict.get("control"))
+    if candidate is None or control_kl is None:
+        return f"{label}: measured verdict against {target}"
+
+    ratio = _finite_float(verdict.get("candidate_over_control"))
+    if ratio is None and control_kl > 0:
+        ratio = candidate / control_kl
+    ratio_status = verdict.get("candidate_over_control_status")
+    if ratio is not None:
+        ratio_text = f"{ratio:.4g}x"
+    elif isinstance(ratio_status, str) and ratio_status.strip():
+        ratio_text = ratio_status.strip()
+    else:
+        ratio_text = "ratio unavailable"
+
+    beat = verdict.get("beat_control")
+    if beat is None:
+        beat = candidate < control_kl
+    outcome = "BEAT" if bool(beat) else "DID NOT BEAT"
+
+    slack_suffix = ""
+    if isinstance(match, Mapping):
+        slack_ppm = _finite_float(match.get("relative_slack_ppm"))
+        fatter = match.get("fatter_arm")
+        if slack_ppm is not None:
+            if fatter in ("control", "candidate"):
+                slack_suffix = f"; {slack_ppm:.1f} ppm ({fatter} arm fatter)"
+            elif fatter == "neither":
+                slack_suffix = f"; {slack_ppm:.1f} ppm (exact byte match)"
+            else:
+                slack_suffix = f"; {slack_ppm:.1f} ppm"
+
+    return (
+        f"{label} {candidate:.6g} against {target} {control_kl:.6g} "
+        f"({ratio_text}) — {outcome} control{slack_suffix}"
+    )
+
+
 def _verify_uniform_control_record(
     slot: str,
     record: Mapping[str, Any],
@@ -956,10 +1077,13 @@ def _verify_uniform_control_record(
             f"{_schema_names(schemas)}"
         ]
 
-    control = block.get("control")
-    control = control if isinstance(control, Mapping) else {}
-    byte_problems, byte_matched = _replay_byte_match(slot, control.get("match"))
-    problems.extend(byte_problems)
+    control, match, layout_error = parse_uniform_control_block(block)
+    if layout_error is not None:
+        problems.append(f"{slot}: {layout_error}")
+        byte_matched = False
+    else:
+        byte_problems, byte_matched = _replay_byte_match(slot, match)
+        problems.extend(byte_problems)
     dominated = control.get("dominated_by")
     if dominated is not None:
         problems.append(
@@ -1034,13 +1158,20 @@ def _verify_uniform_control_record(
     if beat:
         return problems
 
+    grid_rung = _uniform_control_grid_rung(control)
+    checkpoint = _uniform_control_checkpoint(block)
+    if grid_rung is not None:
+        where = f" on {grid_rung}"
+    elif checkpoint is not None:
+        where = f" against {checkpoint}"
+    else:
+        where = ""
     losing = (
         f"{slot}: the allocation LOST to its byte-matched uniform control — "
         f"{candidate:.6g} against {control_kl:.6g} KL-vs-BF16 at matched "
-        f"bytes ({ratio:.4g}x worse) on {control.get('grid')} "
-        f"R{control.get('q256')}. An allocation that cannot beat spending the "
-        "same bytes at one rung has not earned its allocation and does not "
-        "ship (prismaquant#117, tessera#1)."
+        f"bytes ({ratio:.4g}x worse){where}. An allocation that cannot beat "
+        "spending the same bytes at one rung has not earned its allocation "
+        "and does not ship (prismaquant#117, tessera#1)."
     )
     override = record.get("override")
     if override is None:
@@ -1093,13 +1224,13 @@ def make_uniform_control_record(
             f"control block schema {block.get('schema')!r} != "
             f"{_schema_names(schemas)}"
         )
-    verdict = block.get("verdict") or {}
+    _control, _match, layout_error = parse_uniform_control_block(block)
+    if layout_error is not None:
+        raise ValueError(layout_error)
+    verdict = block.get("verdict") if isinstance(block.get("verdict"), Mapping) else {}
     beat = bool(verdict.get("measured")) and bool(verdict.get("beat_control"))
     if detail is None:
-        detail = str(
-            verdict.get("detail")
-            or "the control was built and priced; neither arm was served"
-        )
+        detail = uniform_control_detail(block)
     return make_record(
         slot=UNIFORM_CONTROL_SLOT,
         tool=tool,

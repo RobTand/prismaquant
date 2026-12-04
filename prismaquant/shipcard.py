@@ -95,7 +95,9 @@ from .shipcard_slots import (
     UNIFORM_CONTROL_OVERRIDE_SCHEMA,
     UNIFORM_CONTROL_SLOT,
     lane_slot_verifiers,
+    parse_uniform_control_block,
     ship_slot_registry,
+    uniform_control_detail,
     verify_gold_record,
 )
 
@@ -2133,21 +2135,22 @@ def uniform_control_summary(
         return summary
     block = record.get("uniform_control")
     block = block if isinstance(block, Mapping) else {}
-    control = block.get("control")
-    control = control if isinstance(control, Mapping) else {}
-    match = control.get("match")
-    match = match if isinstance(match, Mapping) else {}
+    control, match, layout_error = parse_uniform_control_block(block)
+    summary["overridden"] = isinstance(record.get("override"), Mapping)
+    if layout_error is not None:
+        summary["detail"] = f"INVALID: {layout_error}"
+        return summary
+    match_map = match if isinstance(match, Mapping) else {}
     verdict = block.get("verdict")
     verdict = verdict if isinstance(verdict, Mapping) else {}
     summary["measured"] = bool(verdict.get("measured"))
-    summary["overridden"] = isinstance(record.get("override"), Mapping)
     summary["control"] = {
         "grid": control.get("grid"),
         "q256": control.get("q256"),
-        "candidate_bpp": match.get("candidate_bpp"),
-        "control_bpp": match.get("control_bpp"),
-        "relative_slack_ppm": match.get("relative_slack_ppm"),
-        "byte_matched": match.get("byte_matched"),
+        "candidate_bpp": match_map.get("candidate_bpp"),
+        "control_bpp": match_map.get("control_bpp"),
+        "relative_slack_ppm": match_map.get("relative_slack_ppm"),
+        "byte_matched": match_map.get("byte_matched"),
     }
     if not summary["measured"]:
         summary["detail"] = (
@@ -2157,7 +2160,7 @@ def uniform_control_summary(
         return summary
     summary["beat_control"] = verdict.get("beat_control")
     summary["candidate_over_control"] = verdict.get("candidate_over_control")
-    summary["detail"] = str(verdict.get("detail") or "")
+    summary["detail"] = uniform_control_detail(block)
     return summary
 
 

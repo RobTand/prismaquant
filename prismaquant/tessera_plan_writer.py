@@ -418,7 +418,10 @@ def charged_bits(family: str, rung: int, shape) -> Fraction:
     return Fraction(artifact_bpp(family, rung, shape=(rows, cols))) * rows * cols
 
 
-def uniform_control_block(plan: dict, shapes: dict, surface, *, rule: str = "nearest"):
+def uniform_control_block(
+    plan: dict, shapes: dict, surface, *, rule: str = "nearest",
+    grid: str | None = None,
+):
     """The byte-matched uniform arm this plan has to beat, as a record.
 
     An allocation over a rate axis is a *claim* -- that choosing rungs beats
@@ -431,7 +434,9 @@ def uniform_control_block(plan: dict, shapes: dict, surface, *, rule: str = "nea
     """
     try:
         units = surface.units_from_plan(plan, shapes)
-        control = surface.uniform_control(units, rule=rule, assert_match=False)
+        kwargs = {"grid": grid} if grid is not None else {}
+        control = surface.uniform_control(
+            units, rule=rule, assert_match=False, **kwargs)
     except surface.TesseraError as exc:
         return {"schema": "tessera.uniform_control.v1", "built": False,
                 "refusal": str(exc)}
@@ -441,7 +446,8 @@ def uniform_control_block(plan: dict, shapes: dict, surface, *, rule: str = "nea
 
 
 def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagreement: bool,
-          surface, control_rule: str = "nearest", with_control: bool = True,
+          surface, control_rule: str = "nearest", control_grid: str | None = None,
+          with_control: bool = True,
           model_config=None, glm_config=None, vision_names=frozenset()):
     meta = config.get("__prismaquant__")
     assignment = {k: v for k, v in config.items() if not k.startswith("__")}
@@ -651,7 +657,7 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
     }
     if with_control:
         provenance["uniform_control"] = uniform_control_block(
-            plan, shapes, surface, rule=control_rule)
+            plan, shapes, surface, rule=control_rule, grid=control_grid)
     # The menu's selection requirement (tessera#2): a plan at more than one
     # (grid, rung) embodies a rung selection the surrogate made, and it ships
     # only validated-surrogate-selected.  Stamped, never refused.
@@ -662,7 +668,8 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
 
 def plan_from_assignment(config: dict, shapes: dict, members: dict, layouts: dict, *,
                          model, cover: str, allow_disagreement: bool, surface,
-                         control_rule: str = "nearest", with_control: bool = True,
+                         control_rule: str = "nearest", control_grid: str | None = None,
+                         with_control: bool = True,
                          research_input=None, glm_config=None, selected=frozenset()):
     """The whole translation: router filter, absence check, plan, stack plan."""
     all_routers = {name for name in shapes if surface.MOE_ROUTER.fullmatch(name)}
@@ -691,6 +698,7 @@ def plan_from_assignment(config: dict, shapes: dict, members: dict, layouts: dic
     plan, provenance = build_serving_plan(allocation, shapes, cover=cover,
                              allow_disagreement=allow_disagreement,
                              surface=surface, control_rule=control_rule,
+                             control_grid=control_grid,
                              with_control=with_control, model_config=model_config,
                              glm_config=glm_config, vision_names=vision_names)
     # The logical plan is what every shape-keyed reader takes: expert
@@ -744,13 +752,27 @@ def plan_from_assignment(config: dict, shapes: dict, members: dict, layouts: dic
     return plan, provenance, logical_plan
 
 
-def uniform_activation_plan(logical_plan, control_plan):
-    """Apply the control's rates with each source unit's activation operator."""
+def uniform_activation_plan(logical_plan, control_plan, *, activation_contract=None):
+    """Apply the control's rates with an explicit or source activation operator."""
+    if activation_contract is not None and (
+        not isinstance(activation_contract, str) or not activation_contract.strip()
+    ):
+        raise PlanError("control activation_contract must be a non-empty string")
     result = dict(control_plan)
     for tensor, original in logical_plan.items():
         if not isinstance(original, dict):
             continue
         control = control_plan[tensor]
+        if activation_contract is not None:
+            try:
+                operator = grid_activation_contract(control["grid"], activation_contract)
+            except (KeyError, ValueError) as exc:
+                raise PlanError(
+                    f"{tensor}: uniform grid {control['grid']} cannot execute {activation_contract}"
+                ) from exc
+            result[tensor] = dict(control)
+            result[tensor]["activation_contract"] = operator
+            continue
         original_operator = grid_activation_contract(original["grid"], original.get("activation_contract"))
         try:
             grid_activation_contract(control["grid"], original_operator)
@@ -784,6 +806,12 @@ def main(argv=None):
     ap.add_argument("--control-rule", choices=("nearest", "no_larger"), default="nearest",
                     help="nearest: minimise |candidate - control| bytes (default).  no_larger: "
                          "the heaviest rung that does not outweigh the candidate")
+    ap.add_argument("--control-grid", default=None,
+                    help="the family grid to build the uniform control on (required when "
+                         "the candidate spans more than one Tessera family)")
+    ap.add_argument("--control-activation-contract", default=None,
+                    help="explicit activation_contract validated against --control-grid and "
+                         "applied to every Tessera unit in --write-uniform-plan")
     ap.add_argument("--no-uniform-control", action="store_true",
                     help="do not price the uniform control into the sidecar")
     ap.add_argument("--research-selected-moe-json", type=Path, default=None,
@@ -808,7 +836,8 @@ def main(argv=None):
     plan, provenance, logical_plan = plan_from_assignment(
         config, shapes, stack_members, layouts, model=args.model, cover=args.cover,
         allow_disagreement=args.allow_fused_disagreement, surface=surface,
-        control_rule=args.control_rule, with_control=not args.no_uniform_control,
+        control_rule=args.control_rule, control_grid=args.control_grid,
+        with_control=not args.no_uniform_control,
         research_input=research_input, glm_config=glm_config, selected=selected)
     setup = None
     if args.export_setup_json is not None:
@@ -874,9 +903,12 @@ def main(argv=None):
               f"control before this plan ships.")
     if args.write_uniform_plan is not None:
         units = surface.units_from_plan(logical_plan, shapes)
-        control = surface.uniform_control(units, rule=args.control_rule)
+        control_kwargs = {"grid": args.control_grid} if args.control_grid is not None else {}
+        control = surface.uniform_control(units, rule=args.control_rule, **control_kwargs)
         args.write_uniform_plan.parent.mkdir(parents=True, exist_ok=True)
-        control_plan = uniform_activation_plan(logical_plan, control.plan)
+        control_plan = uniform_activation_plan(
+            logical_plan, control.plan,
+            activation_contract=args.control_activation_contract)
         args.write_uniform_plan.write_bytes(
             indent2_json_file_bytes(stack_plan(control_plan, stack_members, layouts)))
         print(f"  -> {args.write_uniform_plan}  (uniform {control.grid} "

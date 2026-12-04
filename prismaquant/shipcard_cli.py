@@ -205,7 +205,13 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
     if producer_record:
         payload = dict(_strict_json_object(raw, where="control producer record"))
 
-    verdict = (block.get("verdict") or {}) if isinstance(block, dict) else {}
+    if not isinstance(block, dict):
+        print(
+            f"[shipcard] REFUSED: {args.control_block} is not a JSON object",
+            file=sys.stderr,
+        )
+        return 2
+    verdict = block.get("verdict") if isinstance(block.get("verdict"), dict) else {}
     if not verdict.get("measured") and not args.allow_unserved:
         print(
             f"[shipcard] REFUSED: {args.control_block} carries an UNSERVED "
@@ -248,15 +254,19 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
             "measured_model": payload.get("model"),
             "record_path": str(Path(args.control_record).resolve()),
         }
-    record = make_uniform_control_record(
-        tool=args.tool or f"uniform_control:{Path(args.control_block).name}",
-        model_sha=compute_model_sha(model_dir),
-        control_block=block,
-        control_arm=control_arm,
-        gold_metric_key=args.gold_metric_key,
-        git_commit=(payload.get("git_commit")
-                    or (payload.get("git") or {}).get("commit")),
-    )
+    try:
+        record = make_uniform_control_record(
+            tool=args.tool or f"uniform_control:{Path(args.control_block).name}",
+            model_sha=compute_model_sha(model_dir),
+            control_block=block,
+            control_arm=control_arm,
+            gold_metric_key=args.gold_metric_key,
+            git_commit=(payload.get("git_commit")
+                        or (payload.get("git") or {}).get("commit")),
+        )
+    except ValueError as exc:
+        print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
+        return 2
     ensure_optional_slot(args.shipcard, UNIFORM_CONTROL_SLOT)
     fill_slot(args.shipcard, UNIFORM_CONTROL_SLOT, record)
     summary = uniform_control_summary(
