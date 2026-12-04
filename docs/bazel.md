@@ -102,7 +102,7 @@ and git materialization outside the shared core. Its bitsets project that
 existing graph onto source files; they do not invent narrower import rules.
 The bridge prints the shortest path through conftests to the farthest hub.
 
-The baseline does not record `scc_max`: `build_files.py --check` refuses every multi-module SCC.
+The baseline does not record `scc_max`: `build_files.py --check` refuses every multi-module SCC, and the live check still refuses a head `scc_max` above the base.
 The baseline's `analyzer_sha256` must match `build_files.py`. A PR that changes the baseline,
 `build_files.py` or a graph_impact module also records `test_to_test_count` no higher than
 its base, measured by its analyzer.
