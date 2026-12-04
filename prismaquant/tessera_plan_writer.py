@@ -418,15 +418,16 @@ def charged_bits(family: str, rung: int, shape) -> Fraction:
     return Fraction(artifact_bpp(family, rung, shape=(rows, cols))) * rows * cols
 
 
-def wire_shapes(shapes: dict, surface, *, config=None) -> dict:
+def wire_shapes(shapes: dict, surface, *, config=None, tensors=None) -> dict:
     """Each tensor's encoded shape: the rows the exporter pads onto it included.
 
     The wire carries the padded rows (Tessera's ``source_padding_rows``, the
     rule its exporter applies), so pricing the source shape undercounts what
-    the manifest replay prices.
+    the manifest replay prices.  ``tensors`` limits the work to the priced ones.
     """
     out = dict(shapes)
-    for tensor, (rows, cols) in shapes.items():
+    for tensor in shapes if tensors is None else tensors:
+        rows, cols = shapes[tensor]
         fused = _fused_module(surface, tensor, config or {}, shapes.keys())
         module, members = fused if fused is not None else (tensor[: -len(".weight")], (tensor,))
         pad = surface.source_padding_rows(module, members, config or {}).get(tensor, 0)
@@ -448,7 +449,8 @@ def uniform_control_block(
     whose control cannot be byte-matched is still a plan; what it must never
     do is stay silent about it, so the reason lands in the block.
     """
-    wire = wire_shapes(shapes, surface, config=config)
+    wire = wire_shapes(shapes, surface, config=config,
+                       tensors=[t for t, e in plan.items() if isinstance(e, dict) and t in shapes])
     try:
         units = surface.units_from_plan(plan, wire)
         kwargs = {"grid": grid} if grid is not None else {}
@@ -621,7 +623,8 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
 
     # A unit is charged the wire it encodes (padded rows included) and its bpp
     # stays over its source parameters, exactly as the uniform control prices it.
-    wire = wire_shapes(shapes, surface, config=model_config)
+    wire = wire_shapes(shapes, surface, config=model_config,
+                       tensors=[q + ".weight" for q in chosen if q + ".weight" in shapes])
     total_params, total_charged = 0, Fraction(0)
     for qname, (grid, rung, family, operator) in sorted(chosen.items()):
         tensor = qname + ".weight"

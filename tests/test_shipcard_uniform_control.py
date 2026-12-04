@@ -53,6 +53,7 @@ from prismaquant.shipcard_slots import (
     _gunzip_manifest_bytes,
     _parse_serving_manifest_bytes,
     _performance_stack_fingerprint,
+    _snapshot_digests,
     _serve_manifest_fingerprint,
     make_gold_record,
     make_record,
@@ -488,6 +489,7 @@ def _close_base_slots(model_dir, candidate_kl=_ALLOCATED_KL):
             serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
             git_commit=(_FAKE_COMMIT if is_gold else None),
         )
+    slots["gold.ppl"].update(_snapshot_digests(snap))
     write_shipcard(path, card)
     return path
 
