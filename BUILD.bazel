@@ -5218,6 +5218,7 @@ pq_py_library(
         ":prismaquant/export_output_safety",
         ":prismaquant/lane_declarations",
         ":prismaquant/layer_config",
+        ":prismaquant/mount_facts",
         ":prismaquant/serving_profile_data",
         ":prismaquant/shipcard_evidence",
         ":prismaquant/shipcard_rs",
