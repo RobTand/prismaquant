@@ -14,6 +14,8 @@ from pathlib import Path
 
 from prismaquant import format_registry as fr
 from prismaquant.layer_config import (
+    BODY_ASSIGNMENT_BPP_SCOPE,
+    HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE,
     LAYER_CONFIG_META_KEY,
     PACT_V2_RECEIPT_PIN,
     PACT_V2_SERVED_VALIDATION_SCHEMA,
@@ -584,6 +586,7 @@ def measured_rows(
             "path": str(path),
             "kl": kl_f,
             "bpp": bpp_f,
+            **({"bpp_scope": row["bpp_scope"]} if "bpp_scope" in row else {}),
             "format_counts": dict(row.get("format_counts", {}) or {}),
             "changed_vs_base": int(row.get("changed_vs_base", 0) or 0),
             "assignment_hash": row.get("assignment_hash"),
@@ -1420,12 +1423,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             layer_config[LAYER_CONFIG_META_KEY] = layer_config_metadata(layer_config) | {"uniform_control": uniform_control_status}
         else:
             carried["uniform_control"] = uniform_control_status
-    if not served and (carried or selected_budget is not None):
+    selected_scope = selected.get("bpp_scope")
+    if selected_scope is not None and selected_scope not in (
+        BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE,
+    ):
+        raise ValueError("measured bpp scope is unknown")
+    if not served and population is not None:
+        population_scope = (HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE if population["head"]["params"]
+                            else BODY_ASSIGNMENT_BPP_SCOPE)
+        if selected_scope is not None and selected_scope != population_scope:
+            raise ValueError("measured bpp scope differs from the selected quantizable population")
+        selected_scope = population_scope
+    if not served and (carried or selected_budget is not None or selected_scope is not None):
         carried["selected_by"] = f"validated_frontier:{args.mode}"
         carried["selected_label"] = selected.get("label")
         carried["selected_achieved_bits"] = selected.get("bpp")
-        if population is not None:
-            carried["selected_achieved_bits_scope"] = "body_assignment_tensor_payload"
+        if selected_scope is not None:
+            carried["selected_achieved_bits_scope"] = selected_scope
         if selected_budget is not None:
             carried["whole_artifact_budget"] = dict(selected_budget)
         layer_config[LAYER_CONFIG_META_KEY] = carried

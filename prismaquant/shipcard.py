@@ -2395,6 +2395,16 @@ def _validate_build_bpp(build: Mapping[str, Any]) -> None:
     if not isinstance(claim, Mapping):
         raise ValueError("build.achieved_bpp must be a mapping")
     _claimed_bpp(claim.get("value"), where="build.achieved_bpp.value")
+    from .layer_config import BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE
+
+    scope = claim.get("scope")
+    population = build.get("quantizable_population")
+    if scope in (BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE) and population is not None:
+        head = population.get("head") if isinstance(population, Mapping) else None
+        params = head.get("params") if isinstance(head, Mapping) else None
+        if type(params) is not int or params < 0 or bool(params) != (scope == HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE):
+            raise ValueError("build.achieved_bpp.scope differs from the quantizable population")
+
 
 
 def _resolved_build(
@@ -2402,7 +2412,6 @@ def _resolved_build(
 ) -> tuple[dict[str, Any], str | None]:
     """Return the build block with its recipe claims and lane."""
     build_payload = dict(build or {})
-    _validate_build_bpp(build_payload)
     from .layer_config import prefill_frontier_replay_claim, read_layer_config_metadata
 
     # Validate a supplied marker before adding claims; do not silently repair
@@ -2419,6 +2428,7 @@ def _resolved_build(
                 if key in build_payload and build_payload[key] != value:
                     raise ValueError(f"prefill frontier replay build.{key} differs from recipe")
             build_payload.update(claim)
+    _validate_build_bpp(build_payload)
     return build_payload, artifact_lane({"lane": lane, "build": build_payload}, model_dir=root)
 
 

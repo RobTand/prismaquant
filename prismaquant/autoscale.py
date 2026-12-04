@@ -238,7 +238,8 @@ def streamed_calibration_resources(model_path, *, unit_shapes, counts,
             raise ValueError('selected tensor snapshots require unscaled floating source weights')
     body, fixed, pack, concat = {}, 0, {}, {}
     covered_layers = set()
-    raw_body, body_shards, max_element_bytes = {}, {}, 4
+    raw_body, body_shards, terminal_shards, max_element_bytes = {}, {}, set(), 4
+    terminal_key = profile.live_output_head_name() + ".weight"
     packed_regex = profile.per_expert_moe_regex()
     packed_pattern = (re.compile(packed_regex.removeprefix('re:')) if packed_regex else None)
     def resident_element_bytes(name):
@@ -275,6 +276,8 @@ def streamed_calibration_resources(model_path, *, unit_shapes, counts,
             size = stored*4
         if not name.startswith(live_prefix):
             fixed += size
+            if name == terminal_key:
+                terminal_shards.add(shard_of[key])
             continue
         index = name[len(live_prefix):].split('.', 1)[0]
         if not index.isdigit() or not 0 <= int(index) < layers:
@@ -378,6 +381,7 @@ def streamed_calibration_resources(model_path, *, unit_shapes, counts,
             released=capture_policy == 'shared-inputs-bounded-v1')}
            if source_recording else {}),
         live_layer_prefix=live_prefix,
+        terminal_source_shards=sorted(terminal_shards),
         transient_status='conservative physical allocator bound for direct final-slab packer')
     if capture_policy != 'shared-inputs-bounded-v1':
         return result
@@ -536,7 +540,8 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
            if source_snapshot_policy == 'selected-tensors-v1' else {}),
         **({'source_scope': source_scope} if source_scope is not None else {}))
     prefix = source['live_layer_prefix']
-    layers = sorted({str(int(name[len(prefix):].split('.', 1)[0])) for name in unit_shapes}, key=int)
+    body_units = [name for name in unit_shapes if name.startswith(prefix)]
+    layers = {str(int(name[len(prefix):].split('.', 1)[0])) for name in body_units}
     weights = sum(source['unit_source_weight_bytes'].values())
     widest_elements = max(math.prod(shape) for shape in unit_shapes.values())
     widest_weight = widest_elements*4
@@ -562,7 +567,9 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
     # any allocation here, and is not charged.
     from .digests import SOURCE_HASH_BLOCK_BYTES
     source_hash_window = 2*SOURCE_HASH_BLOCK_BYTES
-    source_shards = sorted({shard for k in layers for shard in source['body_source_shards'][k]})
+    source_shards = {shard for k in layers for shard in source['body_source_shards'][k]}
+    if len(body_units) != len(unit_shapes):
+        source_shards.update(source['terminal_source_shards'])
     common = dict(selected_source_weight_bytes=weights,
                   declared_headroom_bytes=terms['declared_headroom_bytes'])
     preparation = dict(common, nonbody_source_bytes=terms['nonbody_source_bytes'],

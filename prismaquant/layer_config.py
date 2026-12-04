@@ -29,6 +29,8 @@ def strip_weight(name: str) -> str:
 # debt D4: the allocator resolved `vllm_packed_moe` while export re-resolved
 # `gguf` from the spec, silently coercing 226 Hy3 FP8 Linears to BF16).
 LAYER_CONFIG_META_KEY = "__prismaquant__"
+BODY_ASSIGNMENT_BPP_SCOPE = "body_assignment_tensor_payload"
+HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE = "body_and_head_assignment_tensor_payload"
 PACT_V2_ASSIGNMENT_SCHEMA = "prismaquant.pact_v2_assignment.v1"
 PACT_V2_SERVED_VALIDATION_SCHEMA = "prismaquant.pact_v2_served_validation.v1"
 SERVED_VALIDATION_KEY = "pact_v2_served_validation"

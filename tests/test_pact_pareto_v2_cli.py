@@ -235,7 +235,7 @@ def test_selection_refuses_proposals_at_each_entry(tmp_path, mark):
 def select_measured_row(root, row):
     kl = validator._kl_repeat_summary([.1], ucb_z=0, kl_per_sample_repeats=[[.1]], nll_per_sample_repeats=[[1.]])
     entries = row["assignment_entries"]
-    bpp = dict(bpp=4, quantizable_entries=entries, excluded_entries=0, quantizable_params=entries * CELLS)
+    bpp = dict(bpp=4, scope="body_assignment_tensor_payload", quantizable_entries=entries, excluded_entries=0, quantizable_params=entries * CELLS)
     measured = validator._measured_assignment_row(
         row, kl, bpp, kl_scope="full_sequence", mode="hooks", replay_runs=[{"repeat": 0}],
         read_gb_per_token={"value": None, "source": None, "reason": "fixture has no model"},

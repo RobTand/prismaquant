@@ -438,13 +438,27 @@ PY
 # via the existing RTN math at export time.
 : "${VISUAL_FORMAT:=BF16}"
 : "${MTP_FORMAT:=BF16}"
+# An explicit prepriced input is immutable caller data, not a cache to rebuild.
+# Validate before probe/GPU work and keep the allocator's original input path.
+PREPRICED_COST_REPORT=""
+if [[ -n "${COST_PATH_OVERRIDE:-}" ]]; then
+  PREPRICED_COST_REPORT="${WORK_DIR}/artifacts/prepriced_cost_input.json"
+  if ! python3 -m prismaquant.prepriced_cost \
+      --path "$COST_PATH_OVERRIDE" --cost-mode "$COST_MODE" \
+      --model "$MODEL_PATH" --report "$PREPRICED_COST_REPORT"; then
+    exit 2
+  fi
+fi
+
 if ! FORMAT_POLICY_TEXT="$(
   PQ_ALLOW_PINNED="$ALLOW_PINNED" \
   PQ_EXPORT_CONTAINER="$EXPORT_CONTAINER" \
   PQ_BODY_FORMATS="$FORMATS" \
-  PQ_COST_PATH_OVERRIDE="${COST_PATH_OVERRIDE:-}" \
+  PQ_PREPRICED_COST_REPORT="$PREPRICED_COST_REPORT" \
   python3 - --target-profile "${TARGET_PROFILE_RESOLVED:-}" "${TESSERA_SCOPE_ARGS[@]}" <<'PY'
 import argparse
+import json
+from pathlib import Path
 import os
 import sys
 
@@ -480,7 +494,7 @@ for raw in os.environ["PQ_BODY_FORMATS"].split(","):
         # This is a token, never a shape-free FormatSpec. Its cost columns and
         # per-unit admission are resolved by the allocator. The separate cost
         # override stage-graph repair is tracked in PrismaQuant #184.
-        if not os.environ.get("PQ_COST_PATH_OVERRIDE"):
+        if not os.environ["PQ_PREPRICED_COST_REPORT"]:
             print("[pipeline] ERROR: TESSERA menu token requires COST_PATH_OVERRIDE", file=sys.stderr)
             raise SystemExit(2)
         if value not in seen:
@@ -516,7 +530,11 @@ if container == "compressed-tensors" and getattr(serving_profile.export_lane, "i
 elif container == "tessera" and target is not None:
     from prismaquant.tessera_menu import tessera_output_head_formats
 
-    head_formats = tessera_output_head_formats(os.environ["MODEL_PATH"], profile, target.context("dense"))
+    report = os.environ["PQ_PREPRICED_COST_REPORT"]
+    tp_degree = json.loads(Path(report).read_text())["tp_degree"] if report else 1
+    head_formats = tessera_output_head_formats(
+        os.environ["MODEL_PATH"], profile, target.context("dense"), tensor_parallel=tp_degree,
+    )
 print(",".join(formats))
 print(",".join(sorted(head_formats)))
 print(target.platform if target is not None else "-")
@@ -831,18 +849,8 @@ case "$COST_MODE" in
     ;;
 esac
 
-# An explicit prepriced input is immutable caller data, not a cache to rebuild.
-# Validate before probe/GPU work and keep the allocator's original input path.
-PREPRICED_COST_REPORT=""
-if [[ -n "${COST_PATH_OVERRIDE:-}" ]]; then
-  PREPRICED_COST_REPORT="${WORK_DIR}/artifacts/prepriced_cost_input.json"
-  if ! python3 -m prismaquant.prepriced_cost \
-      --path "$COST_PATH_OVERRIDE" --cost-mode "$COST_MODE" \
-      --model "$MODEL_PATH" --report "$PREPRICED_COST_REPORT"; then
-    exit 2
-  fi
-  COST_PATH="$COST_PATH_OVERRIDE"
-fi
+[[ -z "$PREPRICED_COST_REPORT" ]] || COST_PATH="$COST_PATH_OVERRIDE"
+
 
 case "${HADAMARD_DUQUANT:-}" in
   0|false|False|FALSE|no|No|NO|"") ;;

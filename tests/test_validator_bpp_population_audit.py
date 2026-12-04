@@ -99,13 +99,13 @@ def test_all_explicitly_exempt_scopes_keep_zero_body_bpp(known_fixed_stats):
 
     details = _assignment_bpp_details(stats, assignment, _specs(), profile=_Profile())
 
-    assert details == {"bpp": 0.0, "quantizable_entries": 0,
+    assert details == {"bpp": 0.0, "quantizable_entries": 0, "scope": "body_assignment_tensor_payload",
                        "excluded_entries": len(stats), "quantizable_params": 0}
 
 
 def test_empty_assignment_has_no_required_body_population():
     assert _assignment_bpp_details({}, {}, _specs(), profile=_Profile()) == {
-        "bpp": 0.0, "quantizable_entries": 0,
+        "bpp": 0.0, "quantizable_entries": 0, "scope": "body_assignment_tensor_payload",
         "excluded_entries": 0, "quantizable_params": 0,
     }
 

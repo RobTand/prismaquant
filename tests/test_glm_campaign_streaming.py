@@ -623,3 +623,37 @@ def test_streamed_glm_calibration_collects_the_admitted_terminal_head(
         head = torch.load(root / entries["lm_head"]["path"], weights_only=True)
         assert head["inputs"].shape == (7, 256) and torch.count_nonzero(head["inputs"]) > 0
         assert head["hessian"].shape == (256, 256) and head["hessian"].trace() > 0
+    import math
+    import pickle
+
+    selection = tmp_path / "head-selection.json"
+    selection.write_text(json.dumps(dict(
+        schema=campaign_selection.UNITS_SCHEMA, model=str(source), layer_stride=1,
+        groups=[dict(key="u:lm_head", members=["lm_head"])],
+    )))
+    manifest = root / "capture_manifest.json"
+    from prismaquant import tessera_calibration_cache as capture
+
+    for policy in ("whole-layer-v1", "selected-tensors-v1") if admit_head else ("whole-layer-v1",):
+        out = tmp_path / f"{policy}.pkl"
+        argv = [*common, "--out", str(out), "--cache-dir", str(tmp_path / policy),
+                "--units", str(selection), "--calibration-census", str(census),
+                "--calibration-cache", str(manifest), "--calibration-cache-sha256", capture.sha256(manifest),
+                "--source-snapshot-policy", policy, "--max-rounds", "1"]
+        if not admit_head:
+            with pytest.raises(RuntimeError, match=r"lm_head"):
+                campaign.main(argv)
+            assert not out.exists()
+            continue
+        assert campaign.main(argv) == 0
+        costs = pickle.loads(out.read_bytes())
+        assert set(costs["costs"]) == {"lm_head"}
+        head_cost = costs["costs"]["lm_head"]["TESSERA_E4M3_K1_R1024"]
+        assert 0 < head_cost["output_mse"] < math.inf
+        assert head_cost["output_mse_measured"] is True
+        preparation = costs["provenance"]["selected_source_preparation"]
+        assert preparation["layers"] == [] and preparation["terminal_units"] == ["lm_head"]
+        assert preparation["resident_bytes"] == config.text_config.vocab_size * 256 * 2
+        assert preparation["resources"]["phases"]["source_preparation"]["source_window_bytes"] == 0
+        if policy == "selected-tensors-v1":
+            assert preparation["source_tensor_keys"] == ["lm_head.weight"]

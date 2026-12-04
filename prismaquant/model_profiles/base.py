@@ -1410,15 +1410,16 @@ class ModelProfile(ABC):
     def live_output_head_name(self) -> str:
         return self.lm_head_name()
 
-    def compressed_tensors_output_head_reachable(self) -> bool:
-        """Stock vLLM v0.28 constructors with a quantization-aware, untied head."""
-        return (self.structure_spec() is not None and "compressed-tensors" in self.supported_export_lanes()
-                and self.vllm_architecture_class() in {
-                    "Qwen3ForCausalLM", "Qwen3MoeForCausalLM",
-                    "Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration",
-                    "Qwen3_5MoeForCausalLM", "Qwen3_5MoeForConditionalGeneration",
-                    "Gemma4ForConditionalGeneration", "LagunaForCausalLM", "MiniMaxM2ForCausalLM",
-                })
+    compressed_tensors_head_architectures: frozenset[str] = frozenset()
+
+    def compressed_tensors_output_head_reachable(self, config: dict) -> bool:
+        """Check the checkpoint against the stock vLLM v0.28 head constructors."""
+        architectures = config.get("architectures")
+        return (isinstance(architectures, list) and len(architectures) == 1
+                and isinstance(architectures[0], str)
+                and architectures[0] in self.compressed_tensors_head_architectures
+                and self.structure_spec() is not None
+                and "compressed-tensors" in self.supported_export_lanes())
 
     def embedding_name(self) -> str:
         """Qualified LIVE name of the input embedding table.

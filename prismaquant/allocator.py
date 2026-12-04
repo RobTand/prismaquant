@@ -2403,7 +2403,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     from .output_head import native_output_head_formats
 
     head_formats = frozenset()
-    tp_degree = 1
+    tp_degree = args.pact_tensor_parallel or 1
     if export_container == "tessera" and tessera_serving_target is not None:
         tp_degree = args.pact_tensor_parallel or lane.allocation_price_tp_degree(cost_data)
         head_formats = lane.allocation_head_formats(
@@ -2718,7 +2718,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         context_by_unit=tessera_context_by_unit,
         rung_allowability=rung_allowability,
         allowability_m=args.pact_regime,
-        allowability_tensor_parallel=args.pact_tensor_parallel or 1,
+        allowability_tensor_parallel=tp_degree,
         defer_menu_reduction=(
             frozenset(stats) if cost_baseline_assignment is not None
             else packed_members_deferred | fused_members_deferred
@@ -2773,7 +2773,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             context_by_unit=tessera_context_by_unit,
             rung_allowability=rung_allowability,
             allowability_m=args.pact_regime,
-            allowability_tensor_parallel=args.pact_tensor_parallel or 1,
+            allowability_tensor_parallel=tp_degree,
         )
         mtp_candidates = mtp_build.candidates
         costs.update(mtp_build.cost_rows)
@@ -3491,7 +3491,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         final_scope_stats = assignment_space.scope_stats()
         final_scopes = _final_allowability_scopes(
             assignment_expanded, tessera_context_by_unit, final_scope_stats, rung_allowability,
-            m=args.pact_regime, tensor_parallel=args.pact_tensor_parallel or 1,
+            m=args.pact_regime, tensor_parallel=tp_degree,
             research_specs=format_specs if load_serving_profile(target_profile).emulation_only else None)
         require_assignment_rung_allowability(assignment_expanded, target_profile=target_profile,
             context_by_unit=tessera_context_by_unit, rung_allowability=rung_allowability,

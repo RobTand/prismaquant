@@ -197,6 +197,7 @@ def restamp_unit_topology(payload: Mapping, profile, *, input_sha256: str | None
 
 
 def serving_scope_tp_degree(scope: Mapping) -> int:
+    """Resolve the serving world. Legacy scopes without a degree mean TP1."""
     tp_degree = scope.get("tp_degree", 1)
     if type(tp_degree) is not int or tp_degree < 1:
         raise ValueError("Tessera serving scope requires a positive integer TP degree")

@@ -235,7 +235,8 @@ def test_both_clis_keep_receipt_and_export_standing(tmp_path, served, monkeypatc
     ({"tessera_hessian": {"supplied": 0}}, "tessera_hessian.supplied must be a boolean"),
     ({"tessera_hessian": {"supplied": True}}, "tessera_hessian requires a bound fit capture"),
     ({"tessera_hessian": {"supplied": False, "unknown": 1}}, "tessera_hessian contains unknown fields"),
-    ({"tessera_serving_scope": {"target": TARGET, "by_unit": {}}}, "tessera_serving_scope omits a selected unit"),
+    ({"tessera_serving_scope": {"target": TARGET, "by_unit": {}, "tp_degree": 2}},
+     "tessera_serving_scope omits a selected unit"),
     ({"tessera_serving_scope": {"target": TARGET, "by_unit": {}, "tp_degree": 4}},
      "tessera_serving_scope TP degree differs from the served rank count"),
 ])
@@ -245,6 +246,25 @@ def test_receipt_pin_does_not_replace_export_schema_checks(tmp_path, served, sup
     with pytest.raises(ValueError, match=error):
         promotion.admit_served_pact_v2_proposal(**args, **supplied)
     assert not args["output"].exists()
+
+
+@pytest.mark.parametrize("tp_degree", [None, 1, 2])
+def test_export_scope_rank_count_matches_served_world(tmp_path, served, tp_degree):
+    proposal, receipt, frontier = served
+    scope = {"target": TARGET, "by_unit": {
+        name: ServingTarget(**TARGET).context("dense").as_dict() for name in ASSIGNMENT
+    }}
+    if tp_degree is not None:
+        scope["tp_degree"] = tp_degree
+    receipt["export_metadata_sha256"] = _sha(_canonical({"tessera_serving_scope": scope}))
+    args = _write_inputs(tmp_path, proposal, receipt, frontier)
+    if tp_degree == 2:
+        output = promotion.admit_served_pact_v2_proposal(**args, tessera_serving_scope=scope)
+        assert json.loads(output.read_bytes())[META]["tessera_serving_scope"] == scope
+    else:
+        with pytest.raises(ValueError, match="TP degree differs from the served rank count"):
+            promotion.admit_served_pact_v2_proposal(**args, tessera_serving_scope=scope)
+        assert not args["output"].exists()
 
 
 def test_export_metadata_must_be_pinned_and_explicit(tmp_path, served):

@@ -185,10 +185,15 @@ def test_profile_names_are_unique():
     assert len(names) == len(set(names)), names
 
 
-def test_stock_output_head_constructor_admission(profile):
-    assert profile.compressed_tensors_output_head_reachable() == (profile.name in {
-        "qwen3", "qwen3_5", "qwen3_5_dense", "gemma4", "laguna", "minimax_m2",
-    })
+@pytest.mark.parametrize("cls_name,cfg", CONFIG_CASES, ids=CONFIG_IDS)
+def test_stock_output_head_constructor_admission(cls_name, cfg):
+    cls = next(c for c in PROFILE_CLASSES if c.__name__ == cls_name)
+    profile = _instantiate(cls)
+    model_type, architectures = cfg
+    expected = profile.name in {"qwen3", "qwen3_5", "qwen3_5_dense", "gemma4", "laguna", "minimax_m2"}
+    assert profile.compressed_tensors_output_head_reachable(
+        {"architectures": architectures, "model_type": model_type}
+    ) == (expected and architectures != ["Gemma4UnifiedForConditionalGeneration"])
 
 
 def test_registry_order_is_stable():

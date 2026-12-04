@@ -84,7 +84,8 @@ def independent_output_head(model_path, profile):
 
 
 def native_output_head_formats(model_path, profile) -> frozenset[str]:
-    if independent_output_head(model_path, profile) and profile.compressed_tensors_output_head_reachable():
+    head = independent_output_head(model_path, profile)
+    if head is not None and profile.compressed_tensors_output_head_reachable(head[0]):
         return frozenset(("BF16", "FP8_E4M3"))
     return frozenset()
 

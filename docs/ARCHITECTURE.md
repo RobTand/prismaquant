@@ -25201,17 +25201,24 @@ runtime. A nested MTP head is a separate tensor. Untied heads have no default
 profile pin. Tied heads stay at source precision until tessera#2434.
 
 On compressed-tensors, the native FP8 head candidate requires an explicit
-untied declaration and a stock vLLM constructor that supplies the head's
-quantization config. LFM2-MoE always ties its head. DeepSeek V4 and V4.1
+untied declaration and one checkpoint architecture that the profile has
+verified to supply the head's quantization config in stock vLLM. LFM2-MoE always ties its head. DeepSeek V4 and V4.1
 omit the head's quantization config. On Tessera, the pinned producer checks
 the complete tensor inventory. The menu checks the global vocabulary for
 padding and checks the row shard at the assignment's TP degree against the
-pinned runtime contract. The format must match a qualified cell.
+pinned runtime contract. The format must match a qualified cell. The pipeline
+and allocator use the tensor parallel degree from the prepriced cost table.
+A serving scope without a degree means TP1.
 
 Streamed calibration collects a terminal head after the decoder layers.
+Selected pricing copies the terminal head from the resident source or reads
+its single authenticated tensor in a sparse snapshot.
 The allocator requires probe and cost rows for every admitted head. An admitted head enters
 the selectable bpp numerator and denominator once, even when it selects BF16.
 A tied head or a head the lane refuses stays in the fixed source footprint.
+KL validation, frontier selection, and shipcards record
+`body_and_head_assignment_tensor_payload` when the denominator includes the head.
+They record `body_assignment_tensor_payload` for body-only measurements.
 Production cache builds and KL validation use the same admission policy.
 The non-head profile pin lift remains available for scoped campaigns.
 

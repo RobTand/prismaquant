@@ -2745,12 +2745,12 @@ def _streamed_source_weights(runner, *, profile, dense_targets, expert_targets, 
     for name in expert_targets:
         shape, dtype, _nbytes = specs[name]
         weights[name] = torch.empty(shape, dtype=dtype, device='meta')
-    record = dict(schema="prismaquant.selected_source_weights.v1",
-        units=sorted(weights), layers=[] if preparation is None else preparation['layers'],
+    record = dict(schema="prismaquant.selected_source_weights.v1", layers=[],
+        **({'source_snapshot_policy': 'selected-tensors-v1', 'source_tensor_keys': [],
+            'nonbody_materialized': False} if snapshot_only else {}))
+    record.update(preparation or {})
+    record.update(units=sorted(weights),
         resident_bytes=required, source_forward_count=0, packed_parent_storage_retained=False,
-        **({'source_snapshot_policy': 'selected-tensors-v1',
-            'source_tensor_keys': [] if preparation is None else preparation['source_tensor_keys'],
-            'nonbody_materialized': False} if snapshot_only else {}),
         streamed_source_policy=STREAMED_SOURCE_POLICY,
         streamed_source_units=sorted(expert_targets))
     return weights, record

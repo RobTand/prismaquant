@@ -24,6 +24,7 @@ from .base import ModelProfile
 class Gemma4Profile(ModelProfile):
 
     # Detection priority (lower = consulted first): disjoint from the Qwen family.
+    compressed_tensors_head_architectures = frozenset(("Gemma4ForConditionalGeneration",))
     priority = 140
 
     @classmethod

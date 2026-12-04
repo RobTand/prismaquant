@@ -34,17 +34,22 @@ def test_deepseek_names_only_the_root_head():
     assert not is_lm_head_name("mtp.2.markov_head.head.weight", profile)
 
 
-@pytest.mark.parametrize("model_type,architecture,tied,admitted", [
-    ("qwen3", "Qwen3ForCausalLM", False, True),
-    ("qwen3", "Qwen3ForCausalLM", None, False),
-    ("qwen3", "Qwen3ForCausalLM", True, False),
-    ("lfm2_moe", "Lfm2MoeForCausalLM", False, False),
+@pytest.mark.parametrize("model_type,architectures,tied,admitted", [
+    ("qwen3", ["Qwen3ForCausalLM"], False, True),
+    ("qwen3", ["Qwen3MoeForCausalLM"], False, True),
+    ("qwen3", ["DFlashDraftModel"], False, False),
+    ("qwen3", ["Qwen3ForCausalLM", "DFlashDraftModel"], False, False),
+    ("qwen3", None, False, False),
+    ("qwen3", ["Qwen3ForCausalLM"], None, False),
+    ("qwen3", ["Qwen3ForCausalLM"], True, False),
+    ("lfm2_moe", ["Lfm2MoeForCausalLM"], False, False),
 ])
-def test_native_head_admission_checks_the_checkpoint(tmp_path, model_type, architecture, tied, admitted):
+def test_native_head_admission_checks_the_checkpoint(tmp_path, model_type, architectures, tied, admitted):
     from prismaquant.output_head import independent_output_head
 
     (tmp_path / "config.json").write_text(json.dumps({
-        "model_type": model_type, "architectures": [architecture],
+        "model_type": model_type,
+        **({"architectures": architectures} if architectures is not None else {}),
         **({"tie_word_embeddings": tied} if tied is not None else {}),
     }))
     save_file({"lm_head.weight": torch.zeros((64, 32), dtype=torch.bfloat16)},

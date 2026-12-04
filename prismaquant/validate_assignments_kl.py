@@ -43,6 +43,8 @@ from prismaquant.calibration_data import (
 )
 from prismaquant.gpu_guard import require_cuda_hot_path
 from prismaquant.layer_config import (
+    BODY_ASSIGNMENT_BPP_SCOPE,
+    HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE,
     assignment_standing,
     assignment_standing_fields,
     canonicalize_format,
@@ -105,16 +107,19 @@ def load_assignment_json(path: str | Path, base: Mapping[str, str] | None = None
     return _assignment_from_json(_load_json(path), path, base)
 
 
+_VALIDATION_SERVING_FIELDS = ("export_container", "tessera_serving_scope")
+
+
 def _assignment_from_json(payload, path, base=None) -> dict[str, str]:
     if not isinstance(payload, Mapping):
         raise ValueError(f"unsupported assignment JSON shape: {path}")
     raw = payload.get("assignment")
     if not isinstance(raw, Mapping):
         raw = payload
-    standing = assignment_standing_fields(payload) if raw is payload else {}
+    metadata = set(assignment_standing_fields(payload)).union(_VALIDATION_SERVING_FIELDS) if raw is payload else ()
     merged = {str(k): canonicalize_format(v) for k, v in (base or {}).items()}
     merged.update((str(k), canonicalize_format(v)) for k, v in raw.items()
-                  if not is_layer_config_meta_key(k) and k not in standing)
+                  if not is_layer_config_meta_key(k) and k not in metadata)
     return merged
 
 
@@ -126,6 +131,17 @@ def _resolved_quantizable_population(payload, assignment, *, where):
     ):
         raise ValueError(f"{where}: quantizable population does not match the resolved assignment")
     return population
+
+
+def _validation_serving_metadata(payload, *, where):
+    reserved = layer_config_metadata(payload)
+    resolved = {}
+    for key in _VALIDATION_SERVING_FIELDS:
+        if key in payload and key in reserved and payload[key] != reserved[key]:
+            raise ValueError(f"{where}: {key} conflicts between top-level and reserved metadata")
+        if key in payload or key in reserved:
+            resolved[key] = reserved.get(key, payload.get(key))
+    return resolved
 
 
 def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *, base_metadata=None):
@@ -149,9 +165,9 @@ def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *
         row["artifact_byte_scope"] = "selection_upper_bound_tensor_payload_plus_operator_non_tensor_reserve"
     if population is not None:
         row["quantizable_population"] = resolved["quantizable_population"] = population
-    metadata = layer_config_metadata(payload) or payload
+    metadata = _validation_serving_metadata(payload, where=where)
     base_metadata = base_metadata or {}
-    for key in ("export_container", "tessera_serving_scope"):
+    for key in _VALIDATION_SERVING_FIELDS:
         if key in base_metadata and key in metadata and metadata[key] != base_metadata[key]:
             raise ValueError(f"{where}: {key} conflicts with the base assignment")
         if key in metadata or key in base_metadata:
@@ -176,7 +192,7 @@ def _validation_assignments(base_path, candidates):
     payload = _load_json(base_path)
     base = _assignment_from_json(payload, base_path)
     standing = list(assignment_standing(payload))
-    metadata = layer_config_metadata(payload) or payload
+    metadata = _validation_serving_metadata(payload, where=f"base assignment ({base_path})")
     return base, [_resolved_assignment_row(label, str(path), base, standing, base_metadata=metadata)
                   for label, path in map(_parse_labeled_path, candidates)]
 
@@ -186,6 +202,7 @@ def _measured_assignment_row(row, kl_summary, bpp_details, *, read_gb_per_token,
     return {
         **row, **kl_summary,
         "bpp": float(bpp_details["bpp"]),
+        "bpp_scope": bpp_details["scope"],
         "bpp_quantizable_entries": int(bpp_details["quantizable_entries"]),
         "bpp_excluded_entries": int(bpp_details["excluded_entries"]),
         "bpp_quantizable_params": int(bpp_details["quantizable_params"]),
@@ -220,7 +237,7 @@ def _assignment_bpp_details(
     profile=None,
     head_formats: frozenset[str] | None = None,
     where: str = "assignment bpp",
-) -> dict[str, float | int]:
+) -> dict[str, float | int | str]:
     from .output_head import is_lm_head_name
 
     def excluded(name, fmt):
@@ -238,15 +255,21 @@ def _assignment_bpp_details(
             f"tensor(s), sample={missing[:8]}. Rebuild the probe stats to cover "
             "the full mutable assignment before reporting bpp.")
     total_params = sum(int(stats[name].get("n_params", 0) or 0) for name in names)
+    scope = HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE if any(
+        is_lm_head_name(name, profile) and int(stats[name].get("n_params", 0) or 0) > 0
+        for name in names
+    ) else BODY_ASSIGNMENT_BPP_SCOPE
     if total_params <= 0:
         return {
             "bpp": 0.0,
+            "scope": BODY_ASSIGNMENT_BPP_SCOPE,
             "quantizable_entries": 0,
             "excluded_entries": sum(1 for name in assignment if name in stats),
             "quantizable_params": 0,
         }
     filtered_assignment = {name: assignment[name] for name in names}
     return {
+        "scope": scope,
         "bpp": assignment_bit_total(
             stats,
             filtered_assignment,

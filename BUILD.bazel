@@ -3168,6 +3168,7 @@ pq_py_library(
         ":prismaquant/shipcard",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_production_cache",
+        ":prismaquant/tessera_serving_scope",
     ],
 )
 

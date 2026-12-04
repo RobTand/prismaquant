@@ -203,9 +203,8 @@ def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, ass
         scope = _check.mapping(export["tessera_serving_scope"], where="tessera_serving_scope")
         _check.require(set(scope) - {"tp_degree"} == {"target", "by_unit"},
                        "invalid tessera_serving_scope fields")
-        if "tp_degree" in scope:
-            _check.require(serving_scope_tp_degree(scope) == len(receipt.live_resident_bytes),
-                           "tessera_serving_scope TP degree differs from the served rank count")
+        _check.require(serving_scope_tp_degree(scope) == len(receipt.live_resident_bytes),
+                       "tessera_serving_scope TP degree differs from the served rank count")
         try:
             target = ServingTarget(**_check.mapping(scope["target"], where="tessera_serving_scope.target"))
         except TypeError as exc:

@@ -219,6 +219,8 @@ def test_recorded_head_accounting_bytes():
         case: validator._assignment_bpp_details(stats, assignment, SPECS, profile=profile)
         for case, assignment in assignments.items()
     }
+    for details in legacy.values():
+        details.pop("scope")
     assert _digest(legacy) == "3e799a9fba95ce86383f214ace521f67ac6d2d3a810e109d6a80f4df65299a95"
     native = {
         case: sorted(_bf16_passthrough_for_assignment(None, profile, metadata))
@@ -264,7 +266,7 @@ def test_selectable_head_population_follows_the_allocation(
         def pinned_names(self):
             return ("model.norm",)
 
-        def compressed_tensors_output_head_reachable(self):
+        def compressed_tensors_output_head_reachable(self, config):
             return reachable
 
     profile = Profile()

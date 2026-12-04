@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from prismaquant import format_registry as fr
 from prismaquant.validate_assignments_kl import (
     _assignment_bpp_details,
@@ -118,9 +122,9 @@ def test_selectable_bf16_head_counts_once_in_validator_bpp():
     fixed = _assignment_bpp_details(stats, assignment, specs, profile=profile, head_formats=frozenset())
 
     assert admitted == {"bpp": 16.0, "quantizable_entries": 2, "quantizable_params": 2 * params,
-                        "excluded_entries": 0}
+                        "excluded_entries": 0, "scope": "body_and_head_assignment_tensor_payload"}
     assert fixed == {"bpp": 16.0, "quantizable_entries": 1, "quantizable_params": params,
-                     "excluded_entries": 1}
+                     "excluded_entries": 1, "scope": "body_assignment_tensor_payload"}
 
 
 def test_kl_repeat_summary_reports_stderr_and_ucb():
@@ -237,3 +241,30 @@ def test_kl_body_overlay_keeps_the_base_head_lane(tmp_path):
         overlay.write_text(json.dumps({"assignment": {body: "BF16"}, key: conflicting}))
         with pytest.raises(ValueError, match=f"{key} conflicts with the base"):
             kl._validation_assignments(base, [str(overlay)])
+
+
+@pytest.mark.parametrize("key,base_value,other_value", [
+    ("export_container", "tessera", "compressed-tensors"),
+    ("tessera_serving_scope", {"tp_degree": 2}, {"tp_degree": 1}),
+])
+def test_overlay_resolves_both_serving_metadata_locations(tmp_path, key, base_value, other_value):
+    from prismaquant.validate_assignments_kl import _validation_assignments
+
+    base, overlay = tmp_path / "base.json", tmp_path / "overlay.json"
+    base.write_text(json.dumps({"body": "BF16", "__prismaquant__": {key: base_value}}))
+    for top, reserved, error in (
+        (base_value, {"unrelated": 1}, None),
+        (base_value, {key: base_value}, None),
+        (other_value, {"unrelated": 1}, "conflicts with the base assignment"),
+        (base_value, {key: other_value}, "conflicts between top-level and reserved"),
+    ):
+        overlay.write_text(json.dumps({
+            "assignment": {"body": "FP8_E4M3"}, key: top, "__prismaquant__": reserved,
+        }))
+        if error:
+            with pytest.raises(ValueError, match=f"{key} {error}"):
+                _validation_assignments(base, [str(overlay)])
+        else:
+            _, [(assignment, row)] = _validation_assignments(base, [str(overlay)])
+            assert assignment == {"body": "FP8_E4M3"}
+            assert row["resolved_assignment_payload"][key] == base_value
