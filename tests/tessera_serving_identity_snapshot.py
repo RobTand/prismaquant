@@ -31,6 +31,7 @@ PQ #3677 re-takes the snapshot in Flux at 8bf496ab/v68, with 18 cells and TP1 fo
 PQ #3720 re-takes the snapshot at e89757b9/v69. Whole TP1 routed E2M1 R896 now admits.
 PQ #5602 re-takes the snapshot in Flux at ea05d50e/v75 (v70-v75: IMG-N E4M3 class launches, E2M1 allowable_rungs/run_tables, v3 activation quantizers, shared fused activation_contract).
 At 130ae767 the snapshot differs only in the recorded commit.
+At 304bcd597/v78 (PQ #5602 Order 7), the snapshot updates the commit, contract digest, and adds the two Order 6C routed FP8 T=2 native extensions (tessera_regdirect_routed, tessera_two_term_fp8_quant); the 18 cells and unit routes are unchanged.
 This is an admission snapshot, never compiled/model/performance qualification.
 
 Run as ``python -m tests.tessera_serving_identity_snapshot`` to print it.

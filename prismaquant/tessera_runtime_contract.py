@@ -438,14 +438,19 @@ TESSERA_DEV_PIN_ENV = "PRISMAQUANT_TESSERA_DEV_PIN"
 #: cell run_tables [[7]] (v71), moves activation_quantizers to v3 with sm_121
 #: and bare-metal ROCm gfx1151/gfx1201 row_terms_v1 vectors (v72-v75), and marks
 #: fused_module activation_contract shared (v74).
-TESSERA_DEV_PIN_COMMIT = "130ae7679d7f699a3898a2ec98ee16fb04a6db7f"
+#: Re-pinned 2026-12-04 to 304bcd5973 (contract v78, #5602 Order 7): adds
+#: Order 6C routed FP8 T=2 native extensions (tessera_regdirect_routed,
+#: tessera_two_term_fp8_quant; v76), below-sm_89 FP16 E4M3 Triton stamps (v77),
+#: and per-(platform, family) arithmetic_identities + non-sm_121 cell
+#: silicon_receipt enforcement (v78, #1841).
+TESSERA_DEV_PIN_COMMIT = "304bcd597387a3c7f34f31c0901b9bb20d2ffea6"
 
 #: sha256 of ``tessera/serving/runtime_contract.json`` at that commit -- the
 #: bytes a human read when the answer below was accepted.  Recorded, and
 #: compared into provenance against the bytes this run read, so prose-only
 #: drift is visible; it is not the refusal.
 TESSERA_DEV_PIN_CONTRACT_SHA256 = (
-    "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
+    "dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa"
 )
 
 #: Reviewed admission values, separate from the installed runtime's identity.
@@ -960,6 +965,8 @@ def contract_answer(contract: "TesseraContract") -> dict:
             + ([{"run_tables": [list(t) for t in cell.run_tables],
                  "covered_rungs_q256": sorted(cell.covered_rungs_q256)}]
                if cell.run_tables is not None else [])
+            + ([{"arithmetic_identity": cell.arithmetic_identity}]
+               if cell.arithmetic_identity else [])
             for cell in contract.cells
         ),
     }

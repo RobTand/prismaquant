@@ -113,3 +113,10 @@ All 14 requested rows retain their cell state, unpriced flags, and hour estimate
 
 The producer and serving pin is `130ae7679d7f699a3898a2ec98ee16fb04a6db7f`.
 The packet uses the same v75 contract and audited `reader-pin-ea05d50e` source bytes.
+
+## Contract v78 refresh, 2026-12-04
+
+The producer and serving pin is `304bcd597387a3c7f34f31c0901b9bb20d2ffea6` (PQ #5602 Order 7).
+The contract SHA-256 is `dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa`.
+The exporter, wire recipes, and grammar record the `reader-pin-304bcd59` byte state (`export.py` `17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318`, `wire_recipes.py` `a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d`, `grammar.py` `9f7b3d5be84802ce3f5ae3288b02a0e03ea230d40fa47946b136bf1b31e95606`).
+All 14 requested rows retain their cell state, unpriced flags, and hour estimates.

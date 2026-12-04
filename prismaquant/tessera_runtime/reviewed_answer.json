@@ -24,6 +24,40 @@
   },
   "native_extensions": [
     {
+      "module_name_prefix": "tessera_regdirect_routed",
+      "filename_glob": "tessera_regdirect_routed*.so",
+      "match": "basename_fnmatch",
+      "routes": [
+        "TESSERA_FP8"
+      ],
+      "when_unavailable": {
+        "resident": {
+          "status": "refused",
+          "decoder": null
+        },
+        "streamed": {
+          "status": "refused",
+          "decoder": null
+        }
+      },
+      "lane": {
+        "decoder": "native_routed_regdirect_e4m3_t2",
+        "requires": {
+          "column_rates": [
+            2,
+            3,
+            4,
+            5
+          ],
+          "window_bits": [
+            14
+          ],
+          "body": "window",
+          "plane": "channel"
+        }
+      }
+    },
+    {
       "module_name_prefix": "tessera_routed_fused_e2m1",
       "filename_glob": "tessera_routed_fused_e2m1*.so",
       "match": "basename_fnmatch",
@@ -251,6 +285,28 @@
             8
           ]
         }
+      }
+    },
+    {
+      "module_name_prefix": "tessera_two_term_fp8_quant",
+      "filename_glob": "tessera_two_term_fp8_quant*.so",
+      "match": "basename_fnmatch",
+      "routes": [
+        "TESSERA_FP8"
+      ],
+      "when_unavailable": {
+        "resident": {
+          "status": "refused",
+          "decoder": null
+        },
+        "streamed": {
+          "status": "refused",
+          "decoder": null
+        }
+      },
+      "lane": {
+        "decoder": "native_routed_regdirect_e4m3_t2",
+        "requires": null
       }
     },
     {
