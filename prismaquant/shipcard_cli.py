@@ -33,12 +33,14 @@ from prismaquant.shipcard import (
     fill_slot,
     fill_uniform_control_slot,
     load_shipcard,
+    open_checkpoint_snapshot,
     record_uniform_control_override,
     required_slots,
     reattest_weight_stats,
     snapshot_checkpoint_identity,
     uniform_control_summary,
     verify,
+    verify_with_resolved_slots,
     update_shipcard,
     verify_gold_producer_record,
 )
@@ -103,10 +105,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     # break verification and a stale path embedded before publication cannot
     # suppress the on-disk identity check.
     model_dir = args.model_dir or str(Path(args.shipcard).resolve().parent)
-    blocking_slots = required_slots(card, model_dir=model_dir)
     claimed_slots = tuple(args.require_slot or ())
-    slots_required = tuple(dict.fromkeys(blocking_slots + claimed_slots))
-    problems = verify(card, model_dir=model_dir, required=slots_required)
+    problems, slots_required = verify_with_resolved_slots(
+        card, model_dir=model_dir, extra_required=claimed_slots
+    )
     if not problems:
         print(f"[shipcard] OK — {len(slots_required)}/{len(slots_required)} "
               f"slots filled and matching for {card.get('model_dir')}")
@@ -280,6 +282,7 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
         return 2
 
     manifest_binding = None
+    sidecar_out: dict[str, object] = {}
     if require_manifests:
         try:
             manifest_binding = build_uniform_control_manifest_binding(
@@ -290,10 +293,16 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
                 control_summary=ctrl_snap["manifest_summary"],
                 candidate_weight_content_sha256=cand_snap["weight_content_sha256"],
                 control_weight_content_sha256=ctrl_snap["weight_content_sha256"],
+                sidecar_out=sidecar_out,
             )
         except ValueError as exc:
             print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
             return 2
+    sidecar_bytes = (
+        bytes(sidecar_out["bytes"])
+        if isinstance(sidecar_out.get("bytes"), (bytes, bytearray))
+        else None
+    )
 
     receipt_model_sha, receipt_weight_sha, receipt_manifest_sha, bind_err = (
         extract_receipt_checkpoint_binding(payload)
@@ -412,19 +421,37 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
             raise ValueError(
                 "card carries no gold.kl record; fill gold.kl before fill-control"
             )
-        kwargs = {
-            "tool": args.tool or f"uniform_control:{Path(args.control_block).name}",
-            "model_sha": cand_snap["model_sha"],
-            "control_block": block,
-            "control_arm": control_arm,
-            "gold_metric_key": args.gold_metric_key,
-            "git_commit": (payload.get("git_commit")
-                           or (payload.get("git") or {}).get("commit")),
-            "manifest_binding": manifest_binding,
-        }
-        if isinstance(live_gold, dict):
-            kwargs["gold_record"] = live_gold
-        return make_uniform_control_record(**kwargs)
+        with open_checkpoint_snapshot(
+            model_dir,
+            card=live_card,
+            require_serving_manifest=require_manifests,
+        ) as live_snap:
+            if (
+                live_snap["model_sha"] != cand_snap["model_sha"]
+                or live_snap["weight_content_sha256"] != cand_snap["weight_content_sha256"]
+                or live_snap["manifest_sha256"] != cand_snap["manifest_sha256"]
+            ):
+                raise ValueError("candidate checkpoint changed before fill-control commit")
+            kwargs = {
+                "tool": args.tool or f"uniform_control:{Path(args.control_block).name}",
+                "model_sha": live_snap["model_sha"],
+                "control_block": block,
+                "control_arm": control_arm,
+                "gold_metric_key": args.gold_metric_key,
+                "git_commit": (payload.get("git_commit")
+                               or (payload.get("git") or {}).get("commit")),
+                "manifest_binding": manifest_binding,
+                "sidecar_bytes": sidecar_bytes,
+                "model_dir": model_dir,
+                "checkpoint_snapshot": live_snap,
+            }
+            if isinstance(live_gold, dict):
+                kwargs["gold_record"] = live_gold
+            record = make_uniform_control_record(**kwargs)
+            drift = live_snap["check_unchanged"]()
+            if drift:
+                raise ValueError(drift[0])
+            return record, sidecar_bytes
 
     try:
         updated_card, record = fill_uniform_control_slot(

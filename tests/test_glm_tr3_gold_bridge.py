@@ -33,6 +33,27 @@ def _open_card(model):
     return model / shipcard.SHIPCARD_FILENAME
 
 
+def _signed_serve_manifest(*, image="img@sha256:" + "b" * 64, **extra):
+    manifest = {
+        "schema": "prismaquant.serve_manifest/1",
+        "image": image,
+        "gpu_name": "NVIDIA GB10",
+        "gpu_uuid": "GPU-fixture",
+        "gpu_count": 1,
+        "driver_version": "580.00",
+        "compute_capability": [12, 1],
+        "gpu_compute_capabilities": [[12, 1]],
+        "package_versions": {"vllm": "0.28.0"},
+        "resident_extensions": [],
+        "residency_readable": True,
+        "normalized_performance_argv": ["vllm", "serve", "<arm-model>"],
+        **extra,
+    }
+    manifest["performance_stack_fingerprint"] = shipcard_slots._performance_stack_fingerprint(manifest)
+    manifest["serve_fingerprint"] = shipcard_slots._serve_manifest_fingerprint(manifest)
+    return manifest
+
+
 def _completed_result():
     fidelity = tr3_kl_fidelity(vocab_size=served.VOCAB_SIZE, n_windows=served.WINDOW_COUNT,
                               seqlen=served.CONTEXT_LENGTH)
@@ -45,8 +66,7 @@ def _completed_result():
             "runtime_binding": {"teacher_sha256": "a" * 64,
                                 "producer_identity": {"gold_source": {"tools": {
                                     "git_commit": "b" * 40, "git_dirty": False}}}},
-            "serve_manifest": {"schema": "prismaquant.serve_manifest/1",
-                               "serve_fingerprint": "c" * 64},
+            "serve_manifest": _signed_serve_manifest(),
             "summary": {"mean": 0.125, "windows": [
                 {"window_id": f"final-{index:04d}", "positions": served.CONTEXT_LENGTH - 1}
                 for index in range(served.WINDOW_COUNT)]}}

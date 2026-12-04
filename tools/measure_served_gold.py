@@ -84,6 +84,10 @@ try:  # package mode (`python -m tools.measure_served_gold`)
         checkpoint_guard,
         checkpoint_identity,
         gold_producer_identity,
+        listener_origin_matches,
+        models_endpoint_binding_identity,
+        stable_served_model_projection,
+        verify_live_listener_session,
     )
     from .spec_decode_guard import spec_decode_from_metrics
 except ImportError:  # script mode
@@ -91,6 +95,10 @@ except ImportError:  # script mode
         checkpoint_guard,
         checkpoint_identity,
         gold_producer_identity,
+        listener_origin_matches,
+        models_endpoint_binding_identity,
+        stable_served_model_projection,
+        verify_live_listener_session,
     )
     from spec_decode_guard import spec_decode_from_metrics  # type: ignore
 
@@ -115,8 +123,8 @@ DEFAULT_MAX_TOKENS = 8192
 _canonical_sha256 = DIRECT_ASCII_STRICT.sha256
 
 
-def _load_serve_manifest(artifact_dir: Path) -> dict[str, Any]:
-    """The in-container fingerprint of the serve we are about to measure."""
+def _load_serve_manifest_bytes(artifact_dir: Path) -> tuple[dict[str, Any], bytes]:
+    """Read `serve_manifest.json` ONCE and parse from those exact bytes."""
     path = artifact_dir / "serve_manifest.json"
     if not path.is_file():
         raise SystemExit(
@@ -124,7 +132,11 @@ def _load_serve_manifest(artifact_dir: Path) -> dict[str, Any]:
             "cannot be compared to any other number (ARCHITECTURE.md 7.4); "
             "run the serve through scripts/lib/serve_manifest.sh."
         )
-    manifest = json.loads(path.read_text(encoding="utf-8"))
+    raw = path.read_bytes()
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"REFUSING: {path} is not valid JSON: {exc}") from exc
     if not isinstance(manifest, Mapping):
         raise SystemExit(f"REFUSING: {path} is not a JSON object")
     if manifest.get("schema") != SERVE_MANIFEST_SCHEMA:
@@ -132,15 +144,12 @@ def _load_serve_manifest(artifact_dir: Path) -> dict[str, Any]:
     fingerprint = manifest.get("serve_fingerprint")
     if not isinstance(fingerprint, str) or len(fingerprint) != 64:
         raise SystemExit(f"REFUSING: {path} carries no serve fingerprint")
-    return dict(manifest)
+    return dict(manifest), raw
 
 
-def _base_url_port(base_url: str) -> int | None:
-    parsed = urlsplit(base_url)
-    try:
-        return parsed.port or (443 if parsed.scheme == "https" else (80 if parsed.scheme == "http" else None))
-    except ValueError:
-        return None
+def _load_serve_manifest(artifact_dir: Path) -> dict[str, Any]:
+    """The in-container fingerprint of the serve we are about to measure."""
+    return _load_serve_manifest_bytes(artifact_dir)[0]
 
 
 def _fetch_served_model_row(base_url: str, served_model_name: str) -> dict[str, Any]:
@@ -169,7 +178,7 @@ def _check_manifest_describes_this_serve(
     artifact_dir: Path | None = None,
     ckpt_identity: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """A stale manifest is worse than none: it attests the wrong stack or session."""
+    """Fail closed unless `serve_manifest.json` cryptographically binds this live server."""
     if manifest.get("served_model_name") != served_model_name:
         raise SystemExit(
             f"REFUSING: serve_manifest.json describes served model "
@@ -182,19 +191,29 @@ def _check_manifest_describes_this_serve(
             "/v1/completions logprobs would be the DRAFT model's"
         )
     listener = manifest.get("listener_binding")
-    if listener is not None:
-        if not isinstance(listener, Mapping):
-            raise SystemExit("REFUSING: serve_manifest.json has malformed listener_binding")
-        expected_port = listener.get("launch_port")
-        actual_port = _base_url_port(base_url)
-        if type(expected_port) is not int or actual_port != expected_port:
-            raise SystemExit(
-                f"REFUSING: {base_url} port {actual_port!r} does not match "
-                f"serve_manifest.json listener_binding port {expected_port!r}"
-            )
+    if not isinstance(listener, Mapping):
+        raise SystemExit(
+            "REFUSING: serve_manifest.json carries no listener_binding; "
+            "write it with --base-url via scripts/lib/serve_manifest.sh"
+        )
+    if not listener_origin_matches(base_url, listener):
+        raise SystemExit(
+            f"REFUSING: {base_url} origin does not match "
+            "serve_manifest.json listener_binding"
+        )
+    session_err = verify_live_listener_session(manifest, base_url=base_url)
+    if session_err is not None:
+        raise SystemExit(f"REFUSING: {session_err}")
+
     if artifact_dir is not None:
         observed = ckpt_identity if ckpt_identity is not None else checkpoint_identity(artifact_dir)
         ci = manifest.get("checkpoint_identity")
+        ab = manifest.get("artifact_binding")
+        if ci is None and ab is None:
+            raise SystemExit(
+                "REFUSING: serve_manifest.json carries neither checkpoint_identity "
+                "nor artifact_binding; write it with --artifact-dir via scripts/lib/serve_manifest.sh"
+            )
         if ci is not None:
             if not isinstance(ci, Mapping):
                 raise SystemExit("REFUSING: serve_manifest.json has malformed checkpoint_identity")
@@ -205,7 +224,6 @@ def _check_manifest_describes_this_serve(
                             f"REFUSING: serve_manifest.json checkpoint_identity.{key} "
                             "does not match artifact_dir"
                         )
-        ab = manifest.get("artifact_binding")
         if ab is not None:
             if not isinstance(ab, Mapping):
                 raise SystemExit("REFUSING: serve_manifest.json has malformed artifact_binding")
@@ -214,47 +232,36 @@ def _check_manifest_describes_this_serve(
                     "REFUSING: serve_manifest.json artifact_binding.model_sha "
                     "does not match artifact_dir"
                 )
-        manifest_model = manifest.get("model")
-        if (
-            ci is None
-            and ab is None
-            and isinstance(manifest_model, str)
-            and manifest_model.strip()
-            and Path(manifest_model).exists()
-            and Path(manifest_model).resolve() != artifact_dir.resolve()
-        ):
-            raise SystemExit(
-                f"REFUSING: serve_manifest.json model {manifest_model!r} "
-                f"does not match artifact_dir {str(artifact_dir)!r}"
-            )
     row = _fetch_served_model_row(base_url, served_model_name)
+    stable_row = stable_served_model_projection(row)
     models_binding = manifest.get("models_endpoint_binding")
-    if models_binding is not None:
-        bound_model = (
-            models_binding.get("model")
-            if isinstance(models_binding, Mapping)
-            else None
+    if not isinstance(models_binding, Mapping):
+        raise SystemExit(
+            "REFUSING: serve_manifest.json carries no models_endpoint_binding; "
+            "write it with --base-url via scripts/lib/serve_manifest.sh"
         )
-        if not isinstance(bound_model, Mapping):
-            raise SystemExit("REFUSING: serve_manifest.json has malformed models_endpoint_binding")
-        for key in ("id", "root", "owned_by", "max_model_len", "created"):
-            expected_val = bound_model.get(key)
-            if expected_val is not None and row.get(key) != expected_val:
-                raise SystemExit(
-                    f"REFUSING: live /v1/models {key}={row.get(key)!r} != "
-                    f"serve_manifest.json models_endpoint_binding {expected_val!r}"
-                )
+    try:
+        canonical_binding = models_endpoint_binding_identity(models_binding)
+    except ValueError as exc:
+        raise SystemExit(f"REFUSING: serve_manifest.json models_endpoint_binding: {exc}") from exc
+    bound_model = canonical_binding["model"]
+    for key in ("id", "object", "owned_by", "root", "max_model_len"):
+        if stable_row.get(key) != bound_model.get(key):
+            raise SystemExit(
+                f"REFUSING: live /v1/models {key}={stable_row.get(key)!r} != "
+                f"serve_manifest.json models_endpoint_binding {bound_model.get(key)!r}"
+            )
     session_row = manifest.get("models_endpoint_session")
     if session_row is not None:
         if not isinstance(session_row, Mapping):
             raise SystemExit("REFUSING: serve_manifest.json has malformed models_endpoint_session")
-        for key in ("id", "root", "created"):
-            if session_row.get(key) is None or row.get(key) != session_row.get(key):
+        for key in ("id", "root", "owned_by"):
+            if session_row.get(key) is None or stable_row.get(key) != session_row.get(key):
                 raise SystemExit(
-                    f"REFUSING: live /v1/models {key}={row.get(key)!r} != "
+                    f"REFUSING: live /v1/models {key}={stable_row.get(key)!r} != "
                     f"serve_manifest.json models_endpoint_session {session_row.get(key)!r}"
                 )
-    return row
+    return stable_row
 
 
 def _refuse_spec_decode(base_url: str) -> bool:
@@ -451,8 +458,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         raise SystemExit("REFUSING: prompt logprob top-K must be positive")
     artifact_dir = Path(args.artifact_dir).resolve()
     manifest_path = artifact_dir / "serve_manifest.json"
-    manifest = _load_serve_manifest(artifact_dir)
-    manifest_raw_before = manifest_path.read_bytes()
+    manifest, manifest_raw_before = _load_serve_manifest_bytes(artifact_dir)
     ckpt_identity, ckpt_root_before = checkpoint_guard(artifact_dir)
     models_row_before = _check_manifest_describes_this_serve(
         manifest,
@@ -484,9 +490,14 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         })
         positions.extend(_scored_prompt_rows(response, window))
 
-    models_row_after = _fetch_served_model_row(args.base_url, args.model)
+    models_row_after = stable_served_model_projection(
+        _fetch_served_model_row(args.base_url, args.model)
+    )
     if models_row_after != models_row_before:
         raise SystemExit("REFUSING: live /v1/models session changed during scoring")
+    session_err_after = verify_live_listener_session(manifest, base_url=args.base_url)
+    if session_err_after is not None:
+        raise SystemExit(f"REFUSING: {session_err_after}")
     if checkpoint_guard(artifact_dir) != (ckpt_identity, ckpt_root_before):
         raise SystemExit("REFUSING: artifact checkpoint changed during scoring")
     if not manifest_path.is_file() or manifest_path.read_bytes() != manifest_raw_before:
@@ -688,6 +699,14 @@ def _cmd_kl(args: argparse.Namespace) -> int:
         "confident_top1_probability": CONFIDENT_TOP1_PROBABILITY,
         "spec_decode_detected": student_payload["spec_decode_detected"],
         "serve_fingerprint": student_payload["serve_fingerprint"],
+        "performance_stack_fingerprint": (
+            student_payload.get("performance_stack_fingerprint")
+            or (
+                student_manifest.get("performance_stack_fingerprint")
+                if isinstance(student_manifest, Mapping)
+                else None
+            )
+        ),
         "serve_manifest": student_payload["serve_manifest"],
         "git_commit": identity["git_commit"],
         "gold_producer_identity": identity,
@@ -723,8 +742,7 @@ def _cmd_kl(args: argparse.Namespace) -> int:
 def _cmd_ppl(args: argparse.Namespace) -> int:
     artifact_dir = Path(args.artifact_dir).resolve()
     manifest_path = artifact_dir / "serve_manifest.json"
-    manifest = _load_serve_manifest(artifact_dir)
-    manifest_raw_before = manifest_path.read_bytes()
+    manifest, manifest_raw_before = _load_serve_manifest_bytes(artifact_dir)
     ckpt_identity, ckpt_root_before = checkpoint_guard(artifact_dir)
     models_row_before = _check_manifest_describes_this_serve(
         manifest,
@@ -764,9 +782,14 @@ def _cmd_ppl(args: argparse.Namespace) -> int:
     if not nlls:
         raise SystemExit("REFUSING: no scored tokens")
 
-    models_row_after = _fetch_served_model_row(args.base_url, args.model)
+    models_row_after = stable_served_model_projection(
+        _fetch_served_model_row(args.base_url, args.model)
+    )
     if models_row_after != models_row_before:
         raise SystemExit("REFUSING: live /v1/models session changed during scoring")
+    session_err_after = verify_live_listener_session(manifest, base_url=args.base_url)
+    if session_err_after is not None:
+        raise SystemExit(f"REFUSING: {session_err_after}")
     if checkpoint_guard(artifact_dir) != (ckpt_identity, ckpt_root_before):
         raise SystemExit("REFUSING: artifact checkpoint changed during scoring")
     if not manifest_path.is_file() or manifest_path.read_bytes() != manifest_raw_before:
@@ -790,6 +813,7 @@ def _cmd_ppl(args: argparse.Namespace) -> int:
         "quantization": manifest.get("quantization"),
         "spec_decode_detected": spec,
         "serve_fingerprint": manifest["serve_fingerprint"],
+        "performance_stack_fingerprint": manifest.get("performance_stack_fingerprint"),
         "serve_session_id": manifest.get("serve_session_id"),
         "models_endpoint_row": models_row_before,
         "serve_manifest": manifest,

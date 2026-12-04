@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from prismaquant import shipcard, shipcard_slots
-from prismaquant.shipcard import load_shipcard, open_shipcard, verify
+from prismaquant.shipcard import load_shipcard, open_shipcard, snapshot_checkpoint_identity, verify
 from prismaquant.shipcard_slots import make_gold_record, ship_slot
 
 
@@ -24,13 +24,28 @@ def artifact(tmp_path):
 ])
 def test_direct_gold_fill_and_publication_replay_the_measurement(artifact, slot, metrics):
     card = open_shipcard(artifact)
-    payload = {"model": str(artifact), "spec_decode_detected": False,
+    snap = snapshot_checkpoint_identity(artifact, card=card)
+    payload = {"model": str(artifact), "model_sha": snap["model_sha"],
+               "weight_content_sha256": snap["weight_content_sha256"],
+               "spec_decode_detected": False,
                "serve_fingerprint": "f" * 64, "git_commit": "a" * 40, **metrics}
     draft = make_gold_record(payload, slot=slot, model_sha=card["model_sha"],
-                             record_path=artifact / "measurement.json", model_dir=artifact)
+                             record_path=artifact / "measurement.json", model_dir=artifact,
+                             checkpoint_snapshot=snap)
     assert draft.structurally_valid and not draft.problems
     card["slots"][slot] = draft.record
     assert verify(card, model_dir=artifact, required=[slot]) == []
+    # Path-only receipt (no model_sha/weight_content_sha256) refuses at make_gold_record (Finding 1).
+    path_only = {k: v for k, v in payload.items() if k not in {"model_sha", "weight_content_sha256"}}
+    with pytest.raises(ValueError, match="path-only gold receipt"):
+        make_gold_record(path_only, slot=slot, model_sha=card["model_sha"],
+                         record_path=artifact / "old.json", model_dir=artifact,
+                         checkpoint_snapshot=snap)
+    # Stripped or mismatched weight_content_sha256 refuses inside _gold_replay.
+    stripped = copy.deepcopy(draft.record)
+    stripped["metrics"].pop("weight_content_sha256")
+    card["slots"][slot] = stripped
+    assert any("weight_content_sha256" in p for p in verify(card, model_dir=artifact, required=[slot]))
     damaged = copy.deepcopy(draft.record)
     damaged["metrics"][next(iter(metrics))] = float("nan")
     card["slots"][slot] = damaged
@@ -53,10 +68,19 @@ def test_configured_gate_fills_gold_without_the_cli(artifact, monkeypatch):
     record = _replay_slot({"id": "gold.kl"}, {"artifact": str(artifact)}, output, produced=True)
     assert record["passed"] is True
     assert record["metrics"]["kl_mean"] == 0.1
+    # Path-only receipt refused by ship_gates._replay_slot too (Finding 1).
+    old_payload = {k: v for k, v in _gold_payload(artifact).items() if k not in {"model_sha", "weight_content_sha256"}}
+    old_output = artifact.parent / "old_gold.json"
+    old_output.write_text(json.dumps(old_payload))
+    with pytest.raises(ValueError, match="path-only gold receipt"):
+        _replay_slot({"id": "gold.kl"}, {"artifact": str(artifact)}, old_output, produced=True)
 
 
 def _gold_payload(artifact, **overrides):
-    payload = {"model": str(artifact), "spec_decode_detected": False,
+    snap = snapshot_checkpoint_identity(artifact)
+    payload = {"model": str(artifact), "model_sha": snap["model_sha"],
+               "weight_content_sha256": snap["weight_content_sha256"],
+               "spec_decode_detected": False,
                "serve_fingerprint": "f" * 64, "git_commit": "a" * 40,
                "kl_mean": 0.1, "n_positions": 16, "score_positions": "all"}
     payload.update(overrides)

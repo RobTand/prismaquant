@@ -12,7 +12,12 @@ pub const MANIFEST_SCHEMA: &str = "prismaquant.weight_content_manifest/1";
 const SHIPCARD: &str = "shipcard.json";
 const QUANT: &str = "quant_config.json";
 const SIDECAR: &str = "weight_content_manifest.json";
-const ALWAYS_EXCLUDED: [&str; 3] = [SHIPCARD, QUANT, "serve_manifest.json"];
+const ALWAYS_EXCLUDED: [&str; 4] = [
+    SHIPCARD,
+    QUANT,
+    "serve_manifest.json",
+    "uniform_control_manifest.json.gz",
+];
 const README: &str = "README.md";
 const FIGURES: [&str; 2] = ["allocation-map.png", "byte-budget.png"];
 

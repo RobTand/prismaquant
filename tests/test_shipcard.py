@@ -792,11 +792,16 @@ def test_cli_verify_exit_codes(tmp_path, capsys):
 
 
 def test_cli_fill_from_a_gold_result_json(tmp_path, capsys):
+    from prismaquant.shipcard import snapshot_checkpoint_identity
+
     model_dir = _artifact(tmp_path)
     path = _open_card(tmp_path, model_dir)
+    snap = snapshot_checkpoint_identity(model_dir)
     result = tmp_path / "kl_student.json"
     result.write_text(json.dumps({
         "model": str(model_dir),
+        "model_sha": snap["model_sha"],
+        "weight_content_sha256": snap["weight_content_sha256"],
         "kl_confident_mean": 0.0143,
         "kl_mean": 0.0201,
         "n_samples": 8,

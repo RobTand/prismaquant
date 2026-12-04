@@ -21,8 +21,49 @@ def environment(tmp_path, monkeypatch):
     artifact.mkdir()
     (artifact / "config.json").write_text('{"vocab_size":2}')
     (artifact / "tokenizer.json").write_text('{"audit_tokenizer_double":true}')
-    manifest = dict(copy.deepcopy(BASE_MANIFEST), schema=gold.SERVE_MANIFEST_SCHEMA,
-                    served_model_name="tiny", speculative_config=None)
+    ckpt_id = gold.checkpoint_identity(artifact)
+    model_row = {
+        "id": "tiny", "object": "model", "created": 1700000001,
+        "root": str(artifact), "owned_by": "vllm", "max_model_len": 4096,
+    }
+    models_identity = {
+        "response_object": "list",
+        "model_count": 1,
+        "model": {
+            "id": "tiny", "object": "model", "owned_by": "vllm",
+            "root": str(artifact), "max_model_len": 4096,
+        },
+    }
+    listener = {
+        "schema": "prismaquant.server_listener_binding/1",
+        "base_url": "http://audit.invalid",
+        "launch_host": "0.0.0.0",
+        "launch_port": 80,
+        "listeners": [{"address": "0.0.0.0", "port": 80}],
+    }
+    host_id = {"hostname": "audit-host", "boot_id": "audit-boot-id"}
+    manifest = dict(
+        copy.deepcopy(BASE_MANIFEST),
+        schema=gold.SERVE_MANIFEST_SCHEMA,
+        served_model_name="tiny",
+        speculative_config=None,
+        host_identity=host_id,
+        gpu_uuid=None,
+        processes=[],
+        listener_binding=listener,
+        checkpoint_identity=ckpt_id,
+        models_endpoint_binding={
+            "schema": "prismaquant.server_models_endpoint_binding/1",
+            "canonical_identity_sha256": gold._canonical_sha256(models_identity),
+            **models_identity,
+        },
+    )
+    manifest["serve_session_id"] = gold._canonical_sha256({
+        "host_identity": host_id,
+        "gpu_uuid": None,
+        "process_identity_sha256": [],
+        "listener": listener,
+    })
     signed = _result(0.0, manifest=manifest)["serve_manifest"]
     (artifact / "serve_manifest.json").write_text(json.dumps(signed))
     corpus = tmp_path / "corpus.txt"
@@ -33,7 +74,7 @@ def environment(tmp_path, monkeypatch):
 
     def get(url, **kwargs):
         assert url == "http://audit.invalid/v1/models"
-        return SimpleNamespace(json=lambda: {"data": [{"id": "tiny"}]})
+        return SimpleNamespace(json=lambda: {"data": [dict(model_row)]})
 
     def urlopen(url, **kwargs):
         assert url == "http://audit.invalid/metrics"

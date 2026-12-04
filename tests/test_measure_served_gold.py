@@ -251,33 +251,171 @@ def test_kl_propagates_student_checkpoint_identity_and_manifest_sha(tmp_path, mo
 
 
 def test_serve_manifest_binding_and_mid_run_session_or_weight_drift_refuse(tmp_path, monkeypatch):
+    from tools import serve_fingerprint as sf
+
     art = tmp_path / "ckpt_live"
     art.mkdir()
     (art / "config.json").write_text('{"model_type":"qwen3"}')
     (art / "model.safetensors").write_bytes(b"weights-A")
     cid = gold.checkpoint_identity(art)
-    row = {"id": "qwen", "object": "model", "created": 1700000001, "root": str(art), "owned_by": "vllm"}
-    raw_models = json.dumps({"object": "list", "data": [row]}).encode()
-    from tools.serve_fingerprint import _models_endpoint_session_from_bytes, models_endpoint_binding_from_bytes
-    base_manifest = {
-        "schema": gold.SERVE_MANIFEST_SCHEMA, "serve_fingerprint": "a" * 64, "served_model_name": "qwen",
-        "speculative_config": None, "listener_binding": {"launch_port": 8000},
-        "models_endpoint_binding": models_endpoint_binding_from_bytes(
-            raw_models, request_url="http://127.0.0.1:8000/v1/models", expected_served_model="qwen"),
-        "models_endpoint_session": _models_endpoint_session_from_bytes(
-            raw_models, expected_served_model="qwen"),
-        "checkpoint_identity": cid, "model": str(art),
+    row_v1 = {
+        "id": "qwen", "object": "model", "created": 1700000001,
+        "root": str(art), "owned_by": "vllm", "parent": None, "max_model_len": 4096,
+        "permission": [{"id": "modelperm-aaa", "object": "model_permission"}],
     }
-    monkeypatch.setattr(gold, "_fetch_served_model_row", lambda base_url, name: row)
-    assert gold._check_manifest_describes_this_serve(base_manifest, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art) == row
-    # Port mismatch, /v1/models swap, and equal-length weight tamper all refuse.
-    with pytest.raises(SystemExit, match="port"):
-        gold._check_manifest_describes_this_serve(base_manifest, base_url="http://127.0.0.1:9000", served_model_name="qwen", artifact_dir=art)
-    swapped_row = {**row, "created": 1700000099}
-    monkeypatch.setattr(gold, "_fetch_served_model_row", lambda base_url, name: swapped_row)
+    raw_models = json.dumps({"object": "list", "data": [row_v1]}).encode()
+    listener = {
+        "schema": "prismaquant.server_listener_binding/1",
+        "base_url": "http://127.0.0.1:8000",
+        "launch_host": "0.0.0.0",
+        "launch_port": 8000,
+        "listeners": [{"address": "0.0.0.0", "port": 8000}],
+    }
+    host_id = {"hostname": "spark-1", "boot_id": "boot-fixture"}
+    base_manifest = {
+        "schema": gold.SERVE_MANIFEST_SCHEMA,
+        "serve_fingerprint": "a" * 64,
+        "served_model_name": "qwen",
+        "speculative_config": None,
+        "host_identity": host_id,
+        "gpu_uuid": "GPU-1",
+        "processes": [],
+        "listener_binding": listener,
+        "models_endpoint_binding": sf.models_endpoint_binding_from_bytes(
+            raw_models, request_url="http://127.0.0.1:8000/v1/models", expected_served_model="qwen"),
+        "models_endpoint_session": sf._models_endpoint_session_from_bytes(
+            raw_models, expected_served_model="qwen"),
+        "checkpoint_identity": cid,
+        "model": str(art),
+    }
+    base_manifest["serve_session_id"] = sf.serve_session_fingerprint(base_manifest)
+    expected_stable = sf.stable_served_model_projection(row_v1)
+
+    monkeypatch.setattr(gold, "_fetch_served_model_row", lambda base_url, name: row_v1)
+    assert gold._check_manifest_describes_this_serve(
+        base_manifest, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art
+    ) == expected_stable
+    # Wildcard 0.0.0.0 listener accepts loopback localhost alias too.
+    assert gold._check_manifest_describes_this_serve(
+        base_manifest, base_url="http://localhost:8000", served_model_name="qwen", artifact_dir=art
+    ) == expected_stable
+
+    # Stock vLLM 0.28 changes `created` AND `permission[0].id` on every GET /v1/models (Finding 5).
+    row_v2 = {
+        **row_v1,
+        "created": 1700000099,
+        "permission": [{"id": "modelperm-zzz", "object": "model_permission"}],
+    }
+    monkeypatch.setattr(gold, "_fetch_served_model_row", lambda base_url, name: row_v2)
+    assert gold._check_manifest_describes_this_serve(
+        base_manifest, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art
+    ) == expected_stable
+
+    # Real model drift (changed `root`) still refuses!
+    swapped_root = {**row_v1, "root": "/other/model"}
+    monkeypatch.setattr(gold, "_fetch_served_model_row", lambda base_url, name: swapped_root)
     with pytest.raises(SystemExit, match="/v1/models"):
-        gold._check_manifest_describes_this_serve(base_manifest, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art)
-    monkeypatch.setattr(gold, "_fetch_served_model_row", lambda base_url, name: row)
-    (art / "model.safetensors").write_bytes(b"weights-B")  # equal length!
+        gold._check_manifest_describes_this_serve(
+            base_manifest, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art
+        )
+
+    # Full origin checks: wrong port, wrong host, wrong scheme all refuse (Finding 3).
+    monkeypatch.setattr(gold, "_fetch_served_model_row", lambda base_url, name: row_v1)
+    for bad_url in ("http://127.0.0.1:9000", "http://10.0.0.99:8000", "https://127.0.0.1:8000"):
+        with pytest.raises(SystemExit, match="listener_binding"):
+            gold._check_manifest_describes_this_serve(
+                base_manifest, base_url=bad_url, served_model_name="qwen", artifact_dir=art
+            )
+
+    # Missing required bindings fail closed (Finding 3).
+    for missing_key in ("listener_binding", "serve_session_id", "models_endpoint_binding", "checkpoint_identity"):
+        stripped = {k: v for k, v in base_manifest.items() if k != missing_key}
+        with pytest.raises(SystemExit):
+            gold._check_manifest_describes_this_serve(
+                stripped, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art
+            )
+
+    # Equal-length weight tamper refuses.
+    (art / "model.safetensors").write_bytes(b"weights-B")
     with pytest.raises(SystemExit, match="checkpoint_identity"):
-        gold._check_manifest_describes_this_serve(base_manifest, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art)
+        gold._check_manifest_describes_this_serve(
+            base_manifest, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art
+        )
+
+
+def test_staged_checkpoint_view_defeats_swap_restore_and_resolves_hub_symlinks(tmp_path):
+    from tools import serve_fingerprint as sf
+
+    # Hub-style symlink layout (blobs/<sha> <- snapshots/rev/model.safetensors) (Finding 2 / P2 #3).
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    (blobs / "cfg_blob").write_text('{"model_type":"qwen3"}')
+    (blobs / "wt_blob_a").write_bytes(b"weights-alpha")
+    (blobs / "wt_blob_b").write_bytes(b"weights-bravo")
+    snap_dir = tmp_path / "snapshots" / "rev1"
+    snap_dir.mkdir(parents=True)
+    (snap_dir / "config.json").symlink_to(blobs / "cfg_blob")
+    (snap_dir / "model.safetensors").symlink_to(blobs / "wt_blob_a")
+
+    with sf.staged_checkpoint_view(snap_dir) as (staged_path, ckpt_id, verify_unchanged):
+        staged = Path(staged_path)
+        assert not (staged / "model.safetensors").is_symlink()
+        assert (staged / "model.safetensors").read_bytes() == b"weights-alpha"
+        assert len(ckpt_id["model_sha"]) == 64 and len(ckpt_id["weight_content_sha256"]) == 64
+        # Swap-and-restore on source directory does NOT change what staged_path serves!
+        (snap_dir / "model.safetensors").unlink()
+        (snap_dir / "model.safetensors").symlink_to(blobs / "wt_blob_b")
+        assert (staged / "model.safetensors").read_bytes() == b"weights-alpha"
+        with pytest.raises(RuntimeError, match="changed while scoring"):
+            verify_unchanged()
+        # Restore source back to original symlink -> staged view still held alpha all along!
+        (snap_dir / "model.safetensors").unlink()
+        (snap_dir / "model.safetensors").symlink_to(blobs / "wt_blob_a")
+        verify_unchanged()
+        # In-place mutation of staged view is detected immediately.
+        (staged / "model.safetensors").write_bytes(b"weights-charl")
+        with pytest.raises(RuntimeError, match="staged checkpoint"):
+            verify_unchanged()
+    assert not Path(staged_path).exists()
+
+
+def test_collect_manifest_artifact_dir_binds_non_cb_and_checks_launch_model(tmp_path, monkeypatch):
+    from tools import serve_fingerprint as sf
+
+    art = tmp_path / "tessera_ckpt"
+    other = tmp_path / "other_ckpt"
+    for d, payload in ((art, b"wt-a"), (other, b"wt-b")):
+        d.mkdir()
+        (d / "config.json").write_text('{"model_type":"qwen3"}')
+        (d / "model.safetensors").write_bytes(payload)
+    monkeypatch.setattr(sf, "residency_scan", lambda pids: ([], list(pids), []))
+    monkeypatch.setattr(sf, "host_identity", lambda: {"hostname": "h", "boot_id": "b"})
+    monkeypatch.setattr(sf, "process_identities", lambda pids, boot_id=None: [
+        {"pid": p, "identity_sha256": "1" * 64} for p in pids
+    ])
+    monkeypatch.setattr(sf, "server_environment_snapshot", lambda pids, names=None: {"values": {}})
+    monkeypatch.setattr(sf, "process_tcp_listeners", lambda pids: {"listeners": []})
+    monkeypatch.setattr(sf, "gpu_identity", lambda: {"gpu_name": "GB10", "gpu_uuid": "G1", "driver_version": "580", "compute_capability": [12, 1], "gpu_compute_capabilities": [[12, 1]], "gpu_count": 1})
+    monkeypatch.setattr(sf, "package_versions", lambda: {"vllm": "0.28.0"})
+
+    manifest = sf.collect_manifest(
+        pids=[12345],
+        launch_argv=["vllm", "serve", str(art), "--served-model-name", "qwen"],
+        image="spark-vllm@sha256:" + "a" * 64,
+        artifact_dir=art,
+    )
+    assert "artifact_binding" not in manifest
+    assert manifest["checkpoint_identity"] == sf.checkpoint_identity(art)
+
+    # Mismatched launch_model vs --artifact-dir refuses even without quant_config.json (Finding 2/3).
+    with pytest.raises(ValueError, match="does not resolve to the artifact in the serve argv"):
+        sf.collect_manifest(
+            pids=[12345],
+            launch_argv=["vllm", "serve", str(other), "--served-model-name", "qwen"],
+            image="spark-vllm@sha256:" + "a" * 64,
+            artifact_dir=art,
+        )
+
+    # serve_manifest.sh passes both --base-url and --artifact-dir (Finding 3).
+    sh_text = (Path(__file__).resolve().parents[1] / "scripts" / "lib" / "serve_manifest.sh").read_text()
+    assert "--base-url" in sh_text and "--artifact-dir" in sh_text

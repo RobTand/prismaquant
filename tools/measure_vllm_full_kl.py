@@ -32,6 +32,7 @@ from tools.serve_fingerprint import (
     checkpoint_identity,
     gold_producer_identity,
     self_manifest,
+    staged_checkpoint_view,
 )
 from tools.spec_decode_guard import refuse_if_spec_decode
 
@@ -214,10 +215,14 @@ def _load_llm(args, *, max_model_len: int) -> "LLM":
     # peer argv these very kwargs imply rather than one retyped elsewhere.
     global _ENGINE_KWARGS
     _ENGINE_KWARGS = dict(kwargs)
+    load_kwargs = dict(kwargs)
+    staged_model = getattr(args, "_staged_model_path", None)
+    if staged_model is not None:
+        load_kwargs["model"] = staged_model
     # Environment/bootstrap above must precede the first vLLM import.
     from vllm import LLM
 
-    llm = LLM(**kwargs)
+    llm = LLM(**load_kwargs)
     global _SPEC_DECODE_DETECTED
     _SPEC_DECODE_DETECTED = refuse_if_spec_decode(
         llm=llm,
@@ -621,25 +626,32 @@ def _student_all_positions(args, payload, teacher_evidence=None) -> int:
         f"seqlen={int(payload['seqlen'])} top_k={top_k}",
         flush=True,
     )
-    ckpt_before, ckpt_root_before = checkpoint_guard(args.model)
-    llm = _load_llm(args, max_model_len=int(payload["seqlen"]) + 16)
-    s_ids, s_lps = _measure_prompt_topk(llm, prompts, top_k=top_k)
+    import copy
 
-    n, pm1, k = t_ids.shape
-    torch = _this.torch
-    kl_pos = torch.zeros((n, pm1), dtype=torch.float64)
-    t_top1 = torch.zeros((n, pm1), dtype=torch.float64)
-    for i in range(n):
-        for j in range(pm1):
-            kl, top1 = _position_kl(
-                t_ids[i, j], t_lps[i, j], s_ids[i, j], s_lps[i, j],
-            )
-            kl_pos[i, j] = kl
-            t_top1[i, j] = top1
-    if not torch.isfinite(kl_pos).all() or not torch.isfinite(t_top1).all():
-        raise RuntimeError("non-finite all-position KL output")
-    if checkpoint_guard(args.model) != (ckpt_before, ckpt_root_before):
-        raise RuntimeError("candidate checkpoint changed while scoring")
+    with staged_checkpoint_view(args.model) as (staged_model, ckpt_before, verify_ckpt):
+        load_args = copy.copy(args)
+        load_args._staged_model_path = staged_model
+        llm = _load_llm(
+            load_args,
+            max_model_len=int(payload["seqlen"]) + 16,
+        )
+        s_ids, s_lps = _measure_prompt_topk(llm, prompts, top_k=top_k)
+
+        n, pm1, k = t_ids.shape
+        torch = _this.torch
+        kl_pos = torch.zeros((n, pm1), dtype=torch.float64)
+        t_top1 = torch.zeros((n, pm1), dtype=torch.float64)
+        for i in range(n):
+            for j in range(pm1):
+                kl, top1 = _position_kl(
+                    t_ids[i, j], t_lps[i, j], s_ids[i, j], s_lps[i, j],
+                )
+                kl_pos[i, j] = kl
+                t_top1[i, j] = top1
+        if not torch.isfinite(kl_pos).all() or not torch.isfinite(t_top1).all():
+            raise RuntimeError("non-finite all-position KL output")
+        verify_ckpt()
+        provenance = _provenance(args)
     confident = t_top1 > 0.5
     flat = kl_pos.flatten()
     result = {
@@ -671,7 +683,7 @@ def _student_all_positions(args, payload, teacher_evidence=None) -> int:
         ),
         "elapsed_s": time.monotonic() - started,
         **({"teacher_evidence": teacher_evidence} if teacher_evidence is not None else {}),
-        **_provenance(args),
+        **provenance,
     }
     result_text = _strict_json_text(result)
     Path(args.output).write_text(result_text)
@@ -764,16 +776,23 @@ def _student(args) -> int:
         f"seqlen={int(payload['seqlen'])} vocab={vocab_size}",
         flush=True,
     )
-    ckpt_before, ckpt_root_before = checkpoint_guard(args.model)
-    llm = _load_llm(args, max_model_len=int(payload["seqlen"]) + 16)
-    student = _measure_logprobs(llm, prompts, vocab_size=vocab_size)
-    from prismaquant.kl_fisher import forward_kl_per_token
+    import copy
 
-    per_sample = forward_kl_per_token(student, teacher)
-    if not torch.isfinite(per_sample).all():
-        raise RuntimeError(f"non-finite KL values: {per_sample.tolist()}")
-    if checkpoint_guard(args.model) != (ckpt_before, ckpt_root_before):
-        raise RuntimeError("candidate checkpoint changed while scoring")
+    with staged_checkpoint_view(args.model) as (staged_model, ckpt_before, verify_ckpt):
+        load_args = copy.copy(args)
+        load_args._staged_model_path = staged_model
+        llm = _load_llm(
+            load_args,
+            max_model_len=int(payload["seqlen"]) + 16,
+        )
+        student = _measure_logprobs(llm, prompts, vocab_size=vocab_size)
+        from prismaquant.kl_fisher import forward_kl_per_token
+
+        per_sample = forward_kl_per_token(student, teacher)
+        if not torch.isfinite(per_sample).all():
+            raise RuntimeError(f"non-finite KL values: {per_sample.tolist()}")
+        verify_ckpt()
+        provenance = _provenance(args)
     result = {
         "mode": "student",
         "model": args.model,
@@ -799,7 +818,7 @@ def _student(args) -> int:
         **({"score_positions": "final", "n_positions": len(prompts),
             **({"teacher_evidence": teacher_evidence} if teacher_evidence is not None else {})}
            if final_companion else {}),
-        **_provenance(args),
+        **provenance,
     }
     result_text = _strict_json_text(result)
     Path(args.output).write_text(result_text)

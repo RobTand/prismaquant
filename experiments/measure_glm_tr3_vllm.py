@@ -50,7 +50,12 @@ from experiments.build_glm_tr3_teacher import producer_identity
 from tools.full_kl_teacher_payload import atomic_json_write, canonical_sha256, tokenizer_identity
 from tools.gold_engine_options import add_gold_engine_arguments, gold_engine_kwargs
 from tools.gold_measurement_fidelity import tr3_kl_fidelity
-from tools.serve_fingerprint import checkpoint_guard, checkpoint_identity, self_manifest
+from tools.serve_fingerprint import (
+    checkpoint_guard,
+    checkpoint_identity,
+    self_manifest,
+    staged_checkpoint_view,
+)
 from tools.spec_decode_guard import refuse_if_spec_decode
 
 
@@ -790,12 +795,6 @@ def measure(args):
     if teacher2 is not None and token_identity != teacher2["tokenizer_identity"]:
         raise ValueError("candidate tokenizer files differ from teacher2")
     candidate_identity = cached_checkpoint_identity(model, args.candidate_digest_cache)
-    gold_ckpt_before = None
-    gold_root_before = None
-    if gold_output is not None:
-        from prismaquant.shipcard import compute_model_sha
-        gold_model_sha = compute_model_sha(model)
-        gold_ckpt_before, gold_root_before = checkpoint_guard(model)
     producer = producer_identity()
     topology = gold_engine_kwargs(args)
     compilation = declared_compilation(args)
@@ -813,189 +812,192 @@ def measure(args):
                      if not args.qualify_hook and not in_process else None)
     qualification_record = None
     from vllm import LLM, SamplingParams
-    llm = LLM(**kwargs)
-    installed = False
-    try:
-        spec_decode_detected = refuse_if_spec_decode(llm=llm, context="TR3 full-vocabulary")
-        if spec_decode_detected is not False:
-            raise ValueError("speculative decoding must be observed disabled")
-        observed_configuration = observed_engine_configuration(
-            llm, expected_kv_cache_dtype=args.expected_kv_cache_dtype,
-            requested_kv_cache_dtype=args.kv_cache_dtype, compilation=compilation)
-        worker_runtime = llm.apply_model(partial(install_capture, tile_rows=args.tile_rows,
-                                                logits_layout=args.logits_layout))
-        installed = True
-        worker_runtime.sort(key=lambda row: row["rank"])
-        if ([row["rank"] for row in worker_runtime] != list(range(topology["tensor_parallel_size"]))
-                or any(row["world_size"] != topology["tensor_parallel_size"] for row in worker_runtime)):
-            raise ValueError("native hook installation lacks complete TP rank evidence")
-        worker_kwargs = {"expected_kv_cache_dtype": args.expected_kv_cache_dtype,
-                         "logits_layout": args.logits_layout}
-        if compilation is not None:
-            # Sent only when compiled, so an eager run's RPC is the one it always was.
-            worker_kwargs["compilation"] = compilation
-        worker_configuration = llm.collective_rpc(observed_worker_configuration, kwargs=worker_kwargs)
-        worker_configuration.sort(key=lambda row: row["rank"])
-        if [row["rank"] for row in worker_configuration] != list(range(topology["tensor_parallel_size"])):
-            raise ValueError("native configuration observation lacks every TP worker")
-        runtime_binding = {"worker_runtime": worker_runtime, "engine_kwargs": kwargs,
-                           "observed_engine_configuration": observed_configuration,
-                           "observed_worker_configuration": worker_configuration,
-                           "serve_image": args.serve_image, "producer_identity": producer,
-                           "candidate_identity": candidate_identity,
-                           "teacher_sha256": args.teacher_sha256, "panel_sha256": PANEL_SHA256,
-                           "logits_layout": args.logits_layout}
+    with staged_checkpoint_view(model) as (staged_model, staged_ckpt_id, verify_staged_ckpt):
+        gold_model_sha = None
         if gold_output is not None:
-            runtime_binding["shipcard_model_sha"] = gold_model_sha
-        diagnostics_before = llm.apply_model(partial(route_diagnostics, require_exl3=args.require_exl3_diag))
-        runtime_binding["require_exl3_diag"] = args.require_exl3_diag
-        if teacher2 is not None:
-            # Added only with a second teacher, so single-teacher bindings (and the
-            # qualification records compared against them) are unchanged.
-            runtime_binding["teacher2_sha256"] = t2_sha
-        if compilation is not None:
-            # Added only when compiled, for the same reason: an eager binding (and
-            # every eager qualification) is unchanged, and an absent key reads as
-            # eager. A qualification from the other mode differs here and refuses.
-            runtime_binding["execution_mode"] = "compiled"
-        observation = write_runtime_observation(args.output, runtime_binding)
-        print(f"[tr3-full-kl] initialized runtime observation {observation}", flush=True)
-        if qualification is not None:
-            require_native_qualification(qualification, runtime_binding)
-        vectors, vectors2, alignment, rank_calls = [], [], [], []
-        count = 1 if args.qualify_hook else len(inputs)
-
-        def recheck_identities():
-            if cached_checkpoint_identity(model, args.candidate_digest_cache) != candidate_identity:
-                raise ValueError("candidate checkpoint changed while scoring")
-            if (tokenizer_identity(model) != token_identity or producer_identity() != producer
-                    or bound_json(args.teacher, args.teacher_sha256) != teacher):
-                raise ValueError("teacher/tokenizer/producer changed while scoring")
-            if teacher2 is not None and bound_json(t2_path, t2_sha) != teacher2:
-                raise ValueError("teacher2 changed while scoring")
+            from prismaquant.shipcard import compute_model_sha
+            gold_model_sha = compute_model_sha(model)
+            if staged_ckpt_id.get("model_sha") and staged_ckpt_id["model_sha"] != gold_model_sha:
+                raise ValueError("shipcard artifact identity changed before engine load")
+        llm = LLM(**{**kwargs, "model": staged_model})
+        installed = False
+        try:
+            spec_decode_detected = refuse_if_spec_decode(llm=llm, context="TR3 full-vocabulary")
+            if spec_decode_detected is not False:
+                raise ValueError("speculative decoding must be observed disabled")
+            observed_configuration = observed_engine_configuration(
+                llm, expected_kv_cache_dtype=args.expected_kv_cache_dtype,
+                requested_kv_cache_dtype=args.kv_cache_dtype, compilation=compilation)
+            worker_runtime = llm.apply_model(partial(install_capture, tile_rows=args.tile_rows,
+                                                    logits_layout=args.logits_layout))
+            installed = True
+            worker_runtime.sort(key=lambda row: row["rank"])
+            if ([row["rank"] for row in worker_runtime] != list(range(topology["tensor_parallel_size"]))
+                    or any(row["world_size"] != topology["tensor_parallel_size"] for row in worker_runtime)):
+                raise ValueError("native hook installation lacks complete TP rank evidence")
+            worker_kwargs = {"expected_kv_cache_dtype": args.expected_kv_cache_dtype,
+                             "logits_layout": args.logits_layout}
+            if compilation is not None:
+                # Sent only when compiled, so an eager run's RPC is the one it always was.
+                worker_kwargs["compilation"] = compilation
+            worker_configuration = llm.collective_rpc(observed_worker_configuration, kwargs=worker_kwargs)
+            worker_configuration.sort(key=lambda row: row["rank"])
+            if [row["rank"] for row in worker_configuration] != list(range(topology["tensor_parallel_size"])):
+                raise ValueError("native configuration observation lacks every TP worker")
+            runtime_binding = {"worker_runtime": worker_runtime, "engine_kwargs": kwargs,
+                               "observed_engine_configuration": observed_configuration,
+                               "observed_worker_configuration": worker_configuration,
+                               "serve_image": args.serve_image, "producer_identity": producer,
+                               "candidate_identity": candidate_identity,
+                               "teacher_sha256": args.teacher_sha256, "panel_sha256": PANEL_SHA256,
+                               "logits_layout": args.logits_layout}
             if gold_output is not None:
+                runtime_binding["shipcard_model_sha"] = gold_model_sha
+            diagnostics_before = llm.apply_model(partial(route_diagnostics, require_exl3=args.require_exl3_diag))
+            runtime_binding["require_exl3_diag"] = args.require_exl3_diag
+            if teacher2 is not None:
+                # Added only with a second teacher, so single-teacher bindings (and the
+                # qualification records compared against them) are unchanged.
+                runtime_binding["teacher2_sha256"] = t2_sha
+            if compilation is not None:
+                # Added only when compiled, for the same reason: an eager binding (and
+                # every eager qualification) is unchanged, and an absent key reads as
+                # eager. A qualification from the other mode differs here and refuses.
+                runtime_binding["execution_mode"] = "compiled"
+            observation = write_runtime_observation(args.output, runtime_binding)
+            print(f"[tr3-full-kl] initialized runtime observation {observation}", flush=True)
+            if qualification is not None:
+                require_native_qualification(qualification, runtime_binding)
+            vectors, vectors2, alignment, rank_calls = [], [], [], []
+            count = 1 if args.qualify_hook else len(inputs)
+
+            def recheck_identities():
+                if cached_checkpoint_identity(model, args.candidate_digest_cache) != candidate_identity:
+                    raise ValueError("candidate checkpoint changed while scoring")
+                if (tokenizer_identity(model) != token_identity or producer_identity() != producer
+                        or bound_json(args.teacher, args.teacher_sha256) != teacher):
+                    raise ValueError("teacher/tokenizer/producer changed while scoring")
+                if teacher2 is not None and bound_json(t2_path, t2_sha) != teacher2:
+                    raise ValueError("teacher2 changed while scoring")
                 try:
-                    gold_guard_now = checkpoint_guard(model)
-                except (OSError, ValueError) as exc:
+                    verify_staged_ckpt()
+                except (OSError, RuntimeError, ValueError) as exc:
                     raise ValueError(
                         f"shipcard artifact identity changed while scoring: {exc}"
                     ) from exc
-                if compute_model_sha(model) != gold_model_sha or gold_guard_now != (
-                    gold_ckpt_before,
-                    gold_root_before,
-                ):
+                if gold_output is not None and compute_model_sha(model) != gold_model_sha:
                     raise ValueError("shipcard artifact identity changed while scoring")
-            if refuse_if_spec_decode(llm=llm, context="TR3 full-vocabulary") is not False:
-                raise ValueError("speculative decoding changed while scoring")
-            load_panel(args.panel, arrays_root=args.arrays_root)
-            after = llm.apply_model(partial(route_diagnostics, require_exl3=args.require_exl3_diag))
-            if args.require_exl3_diag:
-                verify_exl3_route_delta(diagnostics_before, after,
-                                       world_size=topology["tensor_parallel_size"])
-            if observed_engine_configuration(
-                    llm, expected_kv_cache_dtype=args.expected_kv_cache_dtype,
-                    requested_kv_cache_dtype=args.kv_cache_dtype,
-                    compilation=compilation) != observed_configuration:
-                raise ValueError("native engine configuration changed during scoring")
-            return after
+                if refuse_if_spec_decode(llm=llm, context="TR3 full-vocabulary") is not False:
+                    raise ValueError("speculative decoding changed while scoring")
+                load_panel(args.panel, arrays_root=args.arrays_root)
+                after = llm.apply_model(partial(route_diagnostics, require_exl3=args.require_exl3_diag))
+                if args.require_exl3_diag:
+                    verify_exl3_route_delta(diagnostics_before, after,
+                                           world_size=topology["tensor_parallel_size"])
+                if observed_engine_configuration(
+                        llm, expected_kv_cache_dtype=args.expected_kv_cache_dtype,
+                        requested_kv_cache_dtype=args.kv_cache_dtype,
+                        compilation=compilation) != observed_configuration:
+                    raise ValueError("native engine configuration changed during scoring")
+                return after
 
-        def build_result(schema, scored, diagnostics_after):
-            manifest_kwargs = {"image": args.serve_image,
-                               "extra": {"measurement_tool": "experimental_glm_tr3_full_vocabulary",
-                                         "runtime_binding": runtime_binding}}
+            def build_result(schema, scored, diagnostics_after):
+                manifest_kwargs = {"image": args.serve_image,
+                                   "extra": {"measurement_tool": "experimental_glm_tr3_full_vocabulary",
+                                             "runtime_binding": runtime_binding}}
+                if gold_output is not None:
+                    manifest_kwargs["require_engine_descendant"] = True
+                manifest = self_manifest(**manifest_kwargs)
+                fidelity = tr3_kl_fidelity(vocab_size=VOCAB_SIZE, n_windows=scored,
+                                          seqlen=CONTEXT_LENGTH)
+                calibration = {"schema": "prismaquant.glm_tr3_gold_calibration.v1",
+                               "panel_sha256": PANEL_SHA256,
+                               "teacher_sha256": args.teacher_sha256,
+                               "dataset_revision": panel["dataset_revision"],
+                               "reference_model": panel["reference_model"],
+                               "reference_revision": panel["reference_revision"],
+                               "tokenizer_sha256": panel["tokenizer_sha256"],
+                               "windows": [{key: window[key] for key in
+                                            ("window_id", "document_id", "domain", "tokens_sha256",
+                                             "attention_mask_sha256", "prediction_positions")}
+                                           for window in panel["windows"][:scored]],
+                               "measurement_fidelity": fidelity}
+                result = {"schema": schema, "execution_mode": runtime_binding.get("execution_mode", "eager"),
+                        "passed": True, "runtime_binding": runtime_binding, "serve_manifest": manifest,
+                        "measurement_fidelity": fidelity, "calibration_contract": calibration,
+                        "calibration_contract_sha256": canonical_sha256(calibration),
+                        "estimator": "KL(reference||candidate), raw logits normalized and summed in FP64 over full vocabulary",
+                        "per_position_kl": vectors[:scored], "prompt_alignment": alignment[:scored],
+                        "rank_calls": rank_calls[:scored],
+                        "route_diagnostics": {"before": diagnostics_before, "after": diagnostics_after},
+                        "teacher_source_execution": teacher["source_execution"],
+                        "summary": summarize_panel({"windows": panel["windows"][:scored]}, vectors[:scored])}
+                if teacher2 is not None:
+                    # Same schema as the first teacher's block, keyed by the teacher2 sha.
+                    result["second_teacher_full_vocabulary_kl"] = {t2_sha: {
+                        "estimator": result["estimator"],
+                        "per_position_kl": vectors2[:scored],
+                        "teacher_source_execution": teacher2["source_execution"],
+                        "summary": summarize_panel({"windows": panel["windows"][:scored]},
+                                                   vectors2[:scored])}}
+                return result
+
+            for index in range(count):
+                window, row = panel["windows"][index], teacher["windows"][index]
+                tokens = inputs[index][0].tolist()
+                second = ({} if teacher2 is None else
+                          {"descriptor2": teacher2["windows"][index],
+                           "teacher2_root": str(Path(t2_path).resolve().parent)})
+                armed = llm.apply_model(partial(arm_capture, index=index, window_id=window["window_id"],
+                                               descriptor=row, teacher_root=str(Path(args.teacher).resolve().parent),
+                                               target_ids=tokens[1:], **second))
+                if sum(r["teacher_resident"] for r in armed) != 1:
+                    raise ValueError("resident teacher must have exactly one TP owner")
+                outputs = llm.generate([{"prompt_token_ids": tokens}],
+                                       SamplingParams(max_tokens=1, temperature=1., top_p=1., seed=42,
+                                                      prompt_logprobs=1, detokenize=False, ignore_eos=True),
+                                       use_tqdm=False)
+                reports = llm.apply_model(partial(finish_capture, window_id=window["window_id"]))
+                if len(outputs) != 1:
+                    raise ValueError("native hook requires one outstanding request")
+                vectors.append(collect_tp_result(reports, window_id=window["window_id"],
+                                                world_size=topology["tensor_parallel_size"],
+                                                rows=CONTEXT_LENGTH - 1, vocab_size=VOCAB_SIZE,
+                                                logits_layout=args.logits_layout))
+                if teacher2 is not None:
+                    vectors2.append(collect_tp_result2(reports, rows=CONTEXT_LENGTH - 1))
+                alignment.append(verify_prompt_alignment(outputs[0], tokens, reports))
+                rank_calls.append([{k: r[k] for k in ("rank", "world_size", "window_id", "calls", "logits_layout")} for r in reports])
+                print(f"[tr3-full-kl] measured {window['window_id']}", flush=True)
+                if in_process and index == 0:
+                    # The same record --qualify-hook writes, gated by the same
+                    # replay check a separate full-panel process would apply.
+                    # Window 0 is not re-armed: the capture hook's strict window
+                    # order refuses it, and this vector is the one qualified.
+                    record = build_result(QUALIFICATION_SCHEMA, 1, recheck_identities())
+                    atomic_json_write(record, args.qualify_then_score)
+                    digest = hashlib.sha256(Path(args.qualify_then_score).read_bytes()).hexdigest()
+                    require_native_qualification(bound_json(args.qualify_then_score, digest), runtime_binding)
+                    qualification_record = {"mode": "in_process", "path": str(args.qualify_then_score),
+                                            "sha256": digest, "window_reused": True}
+                    print(f"[tr3-full-kl] qualified in process {digest}", flush=True)
+            diagnostics_after = recheck_identities()
+            result = build_result(QUALIFICATION_SCHEMA if args.qualify_hook else BATCH_KL_SCHEMA,
+                                  count, diagnostics_after)
+            if qualification_record is not None:
+                result["qualification"] = qualification_record
+            atomic_json_write(result, args.output)
             if gold_output is not None:
-                manifest_kwargs["require_engine_descendant"] = True
-            manifest = self_manifest(**manifest_kwargs)
-            fidelity = tr3_kl_fidelity(vocab_size=VOCAB_SIZE, n_windows=scored,
-                                      seqlen=CONTEXT_LENGTH)
-            calibration = {"schema": "prismaquant.glm_tr3_gold_calibration.v1",
-                           "panel_sha256": PANEL_SHA256,
-                           "teacher_sha256": args.teacher_sha256,
-                           "dataset_revision": panel["dataset_revision"],
-                           "reference_model": panel["reference_model"],
-                           "reference_revision": panel["reference_revision"],
-                           "tokenizer_sha256": panel["tokenizer_sha256"],
-                           "windows": [{key: window[key] for key in
-                                        ("window_id", "document_id", "domain", "tokens_sha256",
-                                         "attention_mask_sha256", "prediction_positions")}
-                                       for window in panel["windows"][:scored]],
-                           "measurement_fidelity": fidelity}
-            result = {"schema": schema, "execution_mode": runtime_binding.get("execution_mode", "eager"),
-                    "passed": True, "runtime_binding": runtime_binding, "serve_manifest": manifest,
-                    "measurement_fidelity": fidelity, "calibration_contract": calibration,
-                    "calibration_contract_sha256": canonical_sha256(calibration),
-                    "estimator": "KL(reference||candidate), raw logits normalized and summed in FP64 over full vocabulary",
-                    "per_position_kl": vectors[:scored], "prompt_alignment": alignment[:scored],
-                    "rank_calls": rank_calls[:scored],
-                    "route_diagnostics": {"before": diagnostics_before, "after": diagnostics_after},
-                    "teacher_source_execution": teacher["source_execution"],
-                    "summary": summarize_panel({"windows": panel["windows"][:scored]}, vectors[:scored])}
-            if teacher2 is not None:
-                # Same schema as the first teacher's block, keyed by the teacher2 sha.
-                result["second_teacher_full_vocabulary_kl"] = {t2_sha: {
-                    "estimator": result["estimator"],
-                    "per_position_kl": vectors2[:scored],
-                    "teacher_source_execution": teacher2["source_execution"],
-                    "summary": summarize_panel({"windows": panel["windows"][:scored]},
-                                               vectors2[:scored])}}
+                atomic_json_write(_tr3_gold_record(
+                    result, model_sha=gold_model_sha, model=model,
+                    spec_decode_detected=spec_decode_detected,
+                    weight_content_sha256=staged_ckpt_id.get("weight_content_sha256"),
+                    tessera_serving_manifest_sha256=staged_ckpt_id.get("tessera_serving_manifest_sha256"),
+                ), gold_output)
             return result
-
-        for index in range(count):
-            window, row = panel["windows"][index], teacher["windows"][index]
-            tokens = inputs[index][0].tolist()
-            second = ({} if teacher2 is None else
-                      {"descriptor2": teacher2["windows"][index],
-                       "teacher2_root": str(Path(t2_path).resolve().parent)})
-            armed = llm.apply_model(partial(arm_capture, index=index, window_id=window["window_id"],
-                                           descriptor=row, teacher_root=str(Path(args.teacher).resolve().parent),
-                                           target_ids=tokens[1:], **second))
-            if sum(r["teacher_resident"] for r in armed) != 1:
-                raise ValueError("resident teacher must have exactly one TP owner")
-            outputs = llm.generate([{"prompt_token_ids": tokens}],
-                                   SamplingParams(max_tokens=1, temperature=1., top_p=1., seed=42,
-                                                  prompt_logprobs=1, detokenize=False, ignore_eos=True),
-                                   use_tqdm=False)
-            reports = llm.apply_model(partial(finish_capture, window_id=window["window_id"]))
-            if len(outputs) != 1:
-                raise ValueError("native hook requires one outstanding request")
-            vectors.append(collect_tp_result(reports, window_id=window["window_id"],
-                                            world_size=topology["tensor_parallel_size"],
-                                            rows=CONTEXT_LENGTH - 1, vocab_size=VOCAB_SIZE,
-                                            logits_layout=args.logits_layout))
-            if teacher2 is not None:
-                vectors2.append(collect_tp_result2(reports, rows=CONTEXT_LENGTH - 1))
-            alignment.append(verify_prompt_alignment(outputs[0], tokens, reports))
-            rank_calls.append([{k: r[k] for k in ("rank", "world_size", "window_id", "calls", "logits_layout")} for r in reports])
-            print(f"[tr3-full-kl] measured {window['window_id']}", flush=True)
-            if in_process and index == 0:
-                # The same record --qualify-hook writes, gated by the same
-                # replay check a separate full-panel process would apply.
-                # Window 0 is not re-armed: the capture hook's strict window
-                # order refuses it, and this vector is the one qualified.
-                record = build_result(QUALIFICATION_SCHEMA, 1, recheck_identities())
-                atomic_json_write(record, args.qualify_then_score)
-                digest = hashlib.sha256(Path(args.qualify_then_score).read_bytes()).hexdigest()
-                require_native_qualification(bound_json(args.qualify_then_score, digest), runtime_binding)
-                qualification_record = {"mode": "in_process", "path": str(args.qualify_then_score),
-                                        "sha256": digest, "window_reused": True}
-                print(f"[tr3-full-kl] qualified in process {digest}", flush=True)
-        diagnostics_after = recheck_identities()
-        result = build_result(QUALIFICATION_SCHEMA if args.qualify_hook else BATCH_KL_SCHEMA,
-                              count, diagnostics_after)
-        if qualification_record is not None:
-            result["qualification"] = qualification_record
-        atomic_json_write(result, args.output)
-        if gold_output is not None:
-            atomic_json_write(_tr3_gold_record(
-                result, model_sha=gold_model_sha, model=model,
-                spec_decode_detected=spec_decode_detected,
-                weight_content_sha256=(gold_ckpt_before or {}).get("weight_content_sha256"),
-                tessera_serving_manifest_sha256=(gold_ckpt_before or {}).get("tessera_serving_manifest_sha256"),
-            ), gold_output)
-        return result
-    finally:
-        if installed:
-            llm.apply_model(remove_capture)
+        finally:
+            if installed:
+                llm.apply_model(remove_capture)
 
 
 def _open_pair_input(path, flags):
