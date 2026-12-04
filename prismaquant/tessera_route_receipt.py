@@ -326,11 +326,16 @@ def _priced_projection_population(binding, build, formats):
     target = ServingTarget(**_object(scope["target"], "scope.target"))
     contexts = _object(scope["by_unit"], "scope.by_unit")
     config = _object(parse_census_json(binding.get("config_json"), where="config_json"), "config")
-    head_units = ()
+    head_unit = GLM5_NEXT_CHECKPOINT_HEAD
     if is_glm5_next(config.get("model_type"), config.get("architectures")):
-        head_units = tuple(name for name in (GLM5_NEXT_CHECKPOINT_HEAD, GLM5_NEXT_SERVING_HEAD)
-                           if name in assignment)
-        _require(len(head_units) <= 1, f"ambiguous output head aliases in recipe: {head_units}")
+        head_aliases = {GLM5_NEXT_CHECKPOINT_HEAD, GLM5_NEXT_SERVING_HEAD}
+        head_units = head_aliases & assignment.keys()
+        _require(len(head_units) <= 1, f"ambiguous output head aliases in recipe: {sorted(head_units)}")
+        priced_head_units = head_aliases & selected.keys()
+        context_head_units = {name for name in contexts if strip_weight(name) in head_aliases}
+        _require(len(head_units | context_head_units) <= 1 and priced_head_units <= context_head_units,
+                 "output head price and context aliases disagree or are ambiguous")
+        head_unit = next(iter(head_units), head_unit)
     manifest = _object(parse_census_json(binding.get("manifest_json"), where="manifest_json"), "manifest")
     _require("export_partition" not in manifest, "partition sidecars are not an assembled artifact")
     quant = _object(config.get("quantization_config"), "quantization_config")
@@ -373,8 +378,8 @@ def _priced_projection_population(binding, build, formats):
                          role.get("source_slice") == {"expert": role["expert"], "selector": "whole", "transpose": False},
                          f"{owner}: packed/aggregate source projection is unsupported")
             unit = strip_weight(source)
-            if unit == GLM5_NEXT_CHECKPOINT_HEAD and head_units:
-                unit = head_units[0]
+            if unit == GLM5_NEXT_CHECKPOINT_HEAD:
+                unit = head_unit
             _require(unit in selected and unit not in by_unit, f"{owner}: unpriced or duplicate source projection {unit}")
             context = ServingContext(**_object(contexts.get(unit), f"scope.by_unit.{unit}"))
             family, _k, rate = resolve_payload_rung(selected[unit], formats)

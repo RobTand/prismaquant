@@ -492,6 +492,11 @@ def validate_pq1588_predispatch_packet(payload, path: str | None = None):
 
 LAYER_CONFIG_META_KEY = "__prismaquant__"
 RECIPE_SERVING_FIELDS = frozenset(("export_container", "tessera_serving_scope", "tp_degree"))
+RECIPE_LANE_METADATA_FIELDS = frozenset((
+    "serving_lane_provenance", "serve_constraints", "measured_runtime_search",
+    "target_profile", "target_profile_requested", "target_profile_default",
+    "pact_v2_served_validation",
+))
 
 
 def validate_layer_config_payload(payload, path: str | None = None):

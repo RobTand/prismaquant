@@ -157,7 +157,13 @@ def test_pinned_body_export_enforces_tp_ceiling(pinned_body, tp):
         assert report["by_unit"][DENSE]["route_status"] == "backed_with_serve_flag"
 
 
-def test_pareto_nested_serving_metadata_refused_at_intake(pinned_body):
+@pytest.mark.parametrize("nested", [
+    {"export_container": "compressed_tensors", "tp_degree": 4},
+    {"serving_lane_provenance": {
+        "schema": "prismaquant.serving_lane_provenance.v1", "target_profile": "other-profile",
+    }},
+])
+def test_pareto_nested_serving_metadata_refused_at_intake(pinned_body, nested):
     from prismaquant.build_production_cache import _cache_recipe_intake
     from prismaquant.tessera_serving_scope import recipe_serving_metadata, scope_provenance
 
@@ -166,11 +172,12 @@ def test_pareto_nested_serving_metadata_refused_at_intake(pinned_body):
     payload = {"schema": "prismaquant.allocator.pareto_assignment.v2", "assignment": {DENSE: FORMAT},
                "export_container": "tessera", "tessera_serving_scope": scope}
     path.write_text(json.dumps(payload))
+    assert recipe_serving_metadata(payload)["tessera_serving_scope"] == scope
     assert export.require_assignment_scope(path.parent, path, target=target)["tp_degree"] == 2
     for mode in ("assignment", "format-menu"):
         assert _cache_recipe_intake(path, mode)[1]["tessera_serving_scope"] == scope
 
-    payload["assignment"]["__prismaquant__"] = {"export_container": "compressed_tensors", "tp_degree": 4}
+    payload["assignment"]["__prismaquant__"] = nested
     path.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="unsupported TP degree.*assignment"):
         recipe_serving_metadata(payload)

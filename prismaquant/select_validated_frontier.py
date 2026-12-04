@@ -635,19 +635,21 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
     receipt, verified_standing = _checked_frontier_source(source)
     if pin is None:
         _refuse_proposal(row)
+        resolved = row.get("resolved_assignment_payload")
         if "resolved_assignment_payload" in row or "resolved_assignment_payload_sha256" in row:
             _resolved_measured_assignment(row)
         elif receipt is not None:
             raise ValueError("PACT v2 frontier row requires a receipt and assignment SHA-256")
-        else:
-            message = "legacy measured row cannot authenticate its Tessera serving scope; remeasure"
-            for payload in _accounting_payloads(row, source):
-                try:
-                    metadata = recipe_serving_metadata(payload)
-                except ValueError as exc:
-                    raise ValueError(f"{message}: {exc}") from exc
-                if "tessera_serving_scope" in metadata:
-                    raise ValueError(message)
+        message = "measured row cannot authenticate its Tessera serving scope; remeasure"
+        try:
+            bound = recipe_serving_metadata(resolved) if resolved is not None else {}
+            declared = recipe_serving_metadata(source if isinstance(source, Mapping) else {}, base=bound)
+            if resolved is None:
+                declared = recipe_serving_metadata(row, base=declared)
+        except ValueError as exc:
+            raise ValueError(f"{message}: {exc}") from exc
+        if declared.get("tessera_serving_scope") != bound.get("tessera_serving_scope"):
+            raise ValueError(message)
         return row
     if verified_standing is None:
         raise ValueError(_PROPOSAL_REFUSAL)

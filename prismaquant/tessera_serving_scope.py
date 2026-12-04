@@ -24,8 +24,9 @@ from dataclasses import asdict, dataclass, replace
 import re
 from typing import Mapping
 
+from .lane_declarations import layer_config_meta_prefixes
 from .lane_eligibility import ServingContext, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE
-from .schemas import LAYER_CONFIG_META_KEY, RECIPE_SERVING_FIELDS
+from .schemas import LAYER_CONFIG_META_KEY, RECIPE_LANE_METADATA_FIELDS, RECIPE_SERVING_FIELDS
 
 #: Row key of a structure stamped from the profile grammar, never by a producer.
 UNIT_STRUCTURE_KEY = "unit_structure"
@@ -236,8 +237,13 @@ def recipe_serving_metadata(payload: Mapping, *, base: Mapping | None = None, wh
     for parent in ("assignment", "provenance", "meta", LAYER_CONFIG_META_KEY):
         block = reserved.get(LAYER_CONFIG_META_KEY) if parent == LAYER_CONFIG_META_KEY else payload.get(parent)
         while isinstance(block, Mapping):
-            if RECIPE_SERVING_FIELDS & block.keys():
-                raise ValueError(f"{where}: unsupported TP degree, scope or export container in {parent}")
+            fields = RECIPE_SERVING_FIELDS & block.keys()
+            if parent == "assignment":
+                fields |= RECIPE_LANE_METADATA_FIELDS & block.keys()
+                prefixes = layer_config_meta_prefixes()
+                fields.update(key for key in block if isinstance(key, str) and key.startswith(prefixes))
+            if fields:
+                raise ValueError(f"{where}: unsupported TP degree or serving metadata in {parent}: {sorted(fields)}")
             block = block.get(LAYER_CONFIG_META_KEY)
     metadata = (payload, reserved, base or {})
     degree = reconcile_explicit_tp(*metadata)

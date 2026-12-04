@@ -826,6 +826,50 @@ def test_unbound_legacy_tp_cannot_set_the_kl_baseline(tmp_path, measured_head_ro
     assert all(not path.exists() for path in (recipe, picked, summary))
 
 
+@pytest.mark.parametrize("binding", ["main-writer", "no-tp", "wrong-tp", "tp2"])
+def test_resolved_source_tp_must_be_bound_before_kl_baseline(tmp_path, measured_head_row, binding):
+    source = tmp_path / "historic-layer-config.json"
+    assignment = {"old": "BF16"}
+    scope = measured_head_row["resolved_assignment_payload"]["tessera_serving_scope"]
+    population = {"body": {"params": 256}, "head": {"mode": "fixed"}}
+    digest = assignment_serialization_sha256(assignment)
+    source.write_text(json.dumps(assignment | {"__prismaquant__": {
+        "quantizable_population": population, "assignment_sha256": digest,
+        "tessera_serving_scope": scope, "export_container": "tessera",
+    }}))
+    # The main validator signed this payload without the source scope or bpp scope.
+    resolved = {"schema": "prismaquant.validated_resolved_assignment.v1", "source_path": str(source),
+                "assignment": assignment, "assignment_sha256": digest, "quantizable_population": population}
+    if binding != "main-writer":
+        bound_scope = {k: v for k, v in scope.items() if k != "tp_degree"}
+        if binding != "no-tp":
+            bound_scope["tp_degree"] = 2 if binding == "tp2" else 1
+        resolved.update(tessera_serving_scope=bound_scope, export_container="tessera")
+    historic = dict(label="main-writer-unbound-tp2", path=str(source), assignment_sha256=digest,
+                    resolved_assignment_payload=resolved,
+                    resolved_assignment_payload_sha256=_canonical_payload_sha256(resolved),
+                    quantizable_population=population, bpp=16, bpp_quantizable_params=256,
+                    kl_mean=.001, decode_tok_per_j=1, decode_workload="B1")
+    valid = measured_head_row | dict(label="bound", decode_tok_per_j=2, decode_workload="B1")
+    rows = [historic, valid]
+    validation, recipe, pick, summary = (tmp_path / n for n in ("kl", "recipe", "pick", "summary"))
+    validation.write_text(json.dumps({"results": rows}))
+    args = _selector_args(validation, recipe, pick, summary, "--max-kl-delta", ".01",
+                          "--decode-workload", "B1", mode="best-tok-per-j")
+    if binding == "tp2":
+        assert main(args) == 0
+        selected = json.loads(pick.read_bytes())["selected"]
+        assert selected["label"] == "bound"
+        assert selected["decode_selection"]["best_kl_label"] == historic["label"]
+    else:
+        for rank in (measured_rows, measured_frontier, select_frontier_point):
+            with pytest.raises(ValueError, match="authenticate.*scope; remeasure"):
+                rank(rows)
+        with pytest.raises(ValueError, match="authenticate.*scope; remeasure"):
+            main(args)
+        assert all(not path.exists() for path in (recipe, pick, summary))
+
+
 def test_ordinary_kl_cannot_claim_pact_bpp_scope(measured_head_row):
     from prismaquant.pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE
 

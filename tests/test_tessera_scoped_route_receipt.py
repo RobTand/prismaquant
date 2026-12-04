@@ -172,7 +172,7 @@ def make(data):
         layer_config_json=binding["layer_config_json"], build=build, model_dir=model_dir)
 
 
-@pytest.mark.parametrize("alias", ["lm_head", "language_model.lm_head", "both"])
+@pytest.mark.parametrize("alias", ["lm_head", "language_model.lm_head", "both", "dual-context", "wrong-context"])
 def test_glm_checkpoint_head_resolves_unique_price_key(tmp_path, monkeypatch, alias):
     owner = "language_model.lm_head"
     data = fixture(tmp_path, monkeypatch, structure="dense", owner=owner)
@@ -197,11 +197,28 @@ def test_glm_checkpoint_head_resolves_unique_price_key(tmp_path, monkeypatch, al
     if alias == "both":
         with pytest.raises(receipt.TesseraRouteReceiptError, match="ambiguous output head aliases"):
             make(data)
-    else:
-        record = make(data)
-        assert record["passed"] and record["served_routes"] == ["TESSERA_FP8"]
-        assert tessera_shipcard.verify_route_census_record(
-            "route.census", record, card={"build": build}, model_dir=root) == []
+        return
+    record = make(data)
+    assert record["passed"] and record["served_routes"] == ["TESSERA_FP8"]
+    assert tessera_shipcard.verify_route_census_record(
+        "route.census", record, card={"build": build}, model_dir=root) == []
+    if alias in ("dual-context", "wrong-context"):
+        contexts = scope["by_unit"]
+        contexts["lm_head"] = contexts[owner] | {"residency": "streamed"}
+        if alias == "wrong-context":
+            contexts.pop(owner)
+        binding["layer_config_json"] = _text(recipe)
+        build.update(layer_config_sha=_sha(binding["layer_config_json"]), **_scope_fields(scope))
+        raw = canonical_json_bytes(
+            {"census": census, "layer_config_json": binding["layer_config_json"]}, where="fixture evidence")
+        digest = hashlib.sha256(raw).hexdigest()
+        _evidence_path(root, digest).write_bytes(raw)
+        problems = tessera_shipcard.verify_route_census_record(
+            "route.census", record | {"census_evidence_sha256": digest},
+            card={"build": build}, model_dir=root)
+        with pytest.raises(receipt.TesseraRouteReceiptError, match="output head.*context"):
+            make(data)
+        assert any("output head" in problem and "context" in problem for problem in problems)
 
 
 def scoped_moe_fixture(tmp_path, monkeypatch):

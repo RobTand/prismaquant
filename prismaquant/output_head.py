@@ -48,12 +48,16 @@ def checkpoint_config(model_path) -> dict:
         return {}
 
 
-def is_lm_head_name(name: object, profile) -> bool:
+def output_head_aliases(profile) -> frozenset[str]:
     names = getattr(profile, "output_head_names", None)
     if names is not None:
-        return str(name).removesuffix(".weight") in names()
+        return names()
     source_name = getattr(profile, "lm_head_name", lambda: "lm_head")()
-    return str(name).removesuffix(".weight") in (source_name, "lm_head")
+    return frozenset((source_name, "lm_head"))
+
+
+def is_lm_head_name(name: object, profile) -> bool:
+    return str(name).removesuffix(".weight") in output_head_aliases(profile)
 
 
 def source_head_shards(model_path, profile) -> dict[str, list[str]]:

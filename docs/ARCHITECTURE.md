@@ -25220,7 +25220,10 @@ profile pin. Tied heads stay at source precision until tessera#2434.
 
 On compressed-tensors, the native FP8 head candidate requires an explicit
 untied declaration and one checkpoint architecture that the profile has
-verified to supply the head's quantization config in stock vLLM. LFM2-MoE always ties its head. DeepSeek V4 and V4.1
+verified to supply the head's quantization config in stock vLLM. A single
+recipe alias selects the checkpoint weight and scale and the same serving target.
+The exporter refuses duplicate aliases and uses `ignore` for a head kept at source precision.
+LFM2-MoE always ties its head. DeepSeek V4 and V4.1
 omit the head's quantization config. On Tessera, the pinned producer checks
 the complete tensor inventory. The menu checks the global vocabulary for
 padding and checks the row shard at the assignment's TP degree against the
@@ -25229,18 +25232,20 @@ vocabulary-parallel row count for the checkpoint head, including when the
 recipe names a serving alias. The format must match a qualified cell.
 One recipe reader reconciles the container, TP degree, and Tessera scope in
 top-level and reserved metadata. It refuses serving fields inside the
-assignment of a Pareto v2 envelope, including in its reserved metadata.
+assignment of a Pareto v2 envelope. This includes lane provenance in reserved metadata.
 Allocator, cache, KL, frontier, and export use these checks.
 Prepriced cost intake applies the same conflict rules to cost provenance.
 Direct allocation uses one TP degree for body and MTP. Frontier publication
-validates the final recipe before it writes files. Before ranking, the
-frontier requires remeasurement for legacy rows with an unbound scope or TP
-degree in the row or source. It derives the exact body or head-inclusive
+validates the final recipe before it writes files. Before ranking or choosing a
+KL baseline, the frontier requires remeasurement if the measurement payload omits
+or conflicts with the source recipe's Tessera serving scope or explicit TP degree.
+It derives the exact body or head-inclusive
 parameter count from the bound population and bpp scope when the count is
 absent. Only verified PACT receipts and verified campaign controls can use
 the PACT bpp scope. Export and shipcard route census check each selected
 unit against the pinned family TP limit. Route census fill and replay match
-the GLM checkpoint head to its unique recipe alias and refuse dual aliases.
+the GLM checkpoint head to one recipe alias. The head price and its serving
+context must use the same alias that the profile declares.
 Multi-rank receipts must cover each rank in both phases.
 
 Streamed calibration collects a terminal head after the decoder layers.

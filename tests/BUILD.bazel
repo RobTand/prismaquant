@@ -2297,6 +2297,7 @@ pq_py_library(
         "//:prismaquant/allocator",
         "//:prismaquant/export_native_compressed",
         "//:prismaquant/format_registry",
+        "//:prismaquant/gpu_guard",
         "//:prismaquant/layer_streaming",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/gemma4",
@@ -2314,6 +2315,7 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 

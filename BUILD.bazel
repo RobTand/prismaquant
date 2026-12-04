@@ -17708,6 +17708,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
+        ":prismaquant/lane_declarations",
         ":prismaquant/lane_eligibility",
         ":prismaquant/schemas",
     ],

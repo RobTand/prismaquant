@@ -68,6 +68,65 @@ from prismaquant import format_registry as fr
 from prismaquant.layer_streaming import _dequant_fp8_block_weight
 
 
+@pytest.mark.parametrize("head,fmt,ignore", [
+    ("lm_head", "FP8_E4M3", []),
+    ("language_model.lm_head", "FP8_E4M3", []),
+    ("language_model.lm_head.weight", "FP8_E4M3", []),
+    ("language_model.lm_head", "BF16", []),
+    ("language_model.lm_head", "FP8_E4M3", ["--ignore", "lm_head"]),
+])
+def test_untied_gemma4_head_export(tmp_path, monkeypatch, head, fmt, ignore):
+    import re
+
+    from safetensors.torch import load_file, save_file
+    from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+
+    from prismaquant import gpu_guard
+
+    src = tmp_path / "src"
+    src.mkdir()
+    cfg = Gemma4TextConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                           num_attention_heads=2, num_key_value_heads=1, head_dim=16, global_head_dim=16,
+                           hidden_size_per_layer_input=0, layer_types=["full_attention"],
+                           tie_word_embeddings=False)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(1)
+        model = Gemma4ForCausalLM(cfg)
+    tensors = {
+        ("model.language_model." + k.removeprefix("model.") if k.startswith("model.") else k):
+        v.detach().to(torch.bfloat16).contiguous().clone()
+        for k, v in model.state_dict().items()
+    }
+    tensors["lm_head.weight"] = torch.ones(64, 32, dtype=torch.bfloat16)
+    save_file(tensors, src / "model.safetensors")
+    (src / "config.json").write_text(json.dumps({
+        "model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
+        "tie_word_embeddings": False, "text_config": cfg.to_dict(),
+    }))
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(json.dumps({head: fmt, "model.layers.0.self_attn.o_proj": "FP8_E4M3"}))
+    out = tmp_path / "export"
+    monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
+    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out), *ignore])
+    written = {k: v for shard in out.glob("*.safetensors") for k, v in load_file(shard).items()}
+    quant = json.loads((out / "config.json").read_text())["quantization_config"]
+    targets = [t for group in quant["config_groups"].values() for t in group["targets"]]
+    for ignored in quant["ignore"]:
+        assert all(ignored != t and not (t.startswith("re:") and re.fullmatch(t[3:], ignored))
+                   for t in targets)
+    has_fp8_head = fmt == "FP8_E4M3" and not ignore
+    assert ("re:^language_model[.]lm_head$" in targets) is has_fp8_head
+    assert ("language_model.lm_head" in quant["ignore"]) is not has_fp8_head
+    assert ("lm_head.weight_scale" in written) is has_fp8_head
+    if has_fp8_head:
+        assert written["lm_head.weight"].dtype == torch.float8_e4m3fn
+        scale = written["lm_head.weight_scale"]
+        assert scale.shape == (64, 1) and scale.dtype == torch.float32
+        torch.testing.assert_close(written["lm_head.weight"].float() * scale, tensors["lm_head.weight"].float())
+    else:
+        torch.testing.assert_close(written["lm_head.weight"], tensors["lm_head.weight"])
+
+
 @pytest.fixture(autouse=True)
 def _isolate_export_inputs():
     saved = (_test_exporter._RENDER_LEVERS, _test_exporter._CACHED_ACTIVATIONS,
