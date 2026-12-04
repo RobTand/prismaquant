@@ -139,7 +139,18 @@ def assemble_stage2(spec, base, output):
     for key in ("fit_ids","gate_ids","routing_traces"):
         if key in spec:
             copy(key,spec[key])
-    require(evidence["fit_ids"]["sha256"] != evidence["gate_ids"]["sha256"], "fit and gate draws coincide")
+    from safetensors.torch import load_file
+    from .tensor_digests import token_ids_int32_sha256
+
+    populations = {}
+    for split in ("fit", "gate"):
+        ids = load_file(output/evidence[split+"_ids"]["path"])["input_ids"]
+        require(ids.ndim == 2 and ids.numel() and not ids.is_floating_point() and not ids.is_complex()
+                and ids.min().item() >= 0 and ids.max().item() < 2**31, "invalid token window")
+        populations[split] = ids
+    window_ids = {s:{token_ids_int32_sha256([row]) for row in ids} for s,ids in populations.items()}
+    require(window_ids["fit"].isdisjoint(window_ids["gate"]), "fit and gate token windows overlap")
+    coordinates, synchronous = {}, {}
     ranks = range(plan["tensor_parallel"])
     binaries = {str(r): {} for r in ranks}
     censuses = defaultdict(list)
@@ -148,6 +159,12 @@ def assemble_stage2(spec, base, output):
     for arm, records in spec["arms"].items():
         campaign_label(arm)
         copy(f"manifest/{arm}",records["manifest"])
+        if len(ranks) > 1:
+            producer = campaign_json(copy(f"export/{arm}",records["export_binding"]))
+            require(producer["manifest_sha256"] == records["manifest"]["sha256"]
+                    and producer["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                    and producer["source_files_sha256"] == spec["source_files"]["sha256"]
+                    and len(producer["rank_frames"]) == len(ranks), "different producer rank manifest")
         rank_trials = []
         arm_inputs = None
         arm_launches = None
@@ -155,10 +172,16 @@ def assemble_stage2(spec, base, output):
             suffix = f"/rank-{r}" if len(ranks)>1 else ""
             census = campaign_json(copy(f"census/{arm}{suffix}",records["census"][r]))
             trials = campaign_json(copy(f"trials/{arm}{suffix}",records["trials"][r]))
+            require(trials["census_sha256"] == records["census"][r]["sha256"], "trial census differs")
+            if len(ranks) > 1:
+                expected = {m:sum(f["bytes"] for f in table.values()) for m,table in producer["rank_frames"][r].items()}
+                require(census["export_binding_sha256"] == records["export_binding"]["sha256"]
+                        and census["rank_wire_bytes"] == expected, "rank wire differs from producer manifest")
             inputs = census["measurement"]
             layout = census["placement"]["layout"]
             split = "gate" if layout == "alternating" else "fit"
             require(inputs["split"] == split and inputs["ids_sha256"] == evidence[split+"_ids"]["sha256"]
+                    and inputs["source_files_sha256"] == spec["source_files"]["sha256"]
                     and inputs["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
                     and inputs["routing_sha256"] == (evidence["routing_traces"]["sha256"] if "routing_traces" in evidence else None),
                     "different arm calibration or topology")
@@ -171,6 +194,14 @@ def assemble_stage2(spec, base, output):
             require(prime > 0 and trials["prime_cycles"] == prime and trials["measurement"] == inputs, "different trial calibration or stream prime")
             shapes = {k:dict(M=len(c["windows"])*c["context_length"],batch_size=len(c["windows"]),context_length=c["context_length"])
                       for k,c in inputs["phases"].items()}
+            require(coordinates.setdefault(split, inputs["phases"]) == inputs["phases"], "ordered phase coordinates differ")
+            for coords in inputs["phases"].values():
+                windows, length = coords["windows"], coords["context_length"]
+                ids = populations[split]
+                require(windows and all(type(i) is int and 0 <= i < len(ids) for i in windows)
+                        and type(length) is int and 0 < length <= ids.shape[1], "invalid phase coordinates")
+                window_ids[split].update(token_ids_int32_sha256([ids[i,:length]]) for i in windows)
+            require(window_ids["fit"].isdisjoint(window_ids["gate"]), "fit and gate measured token windows overlap")
             require(phase_shapes in (None,shapes), "phase coordinates differ")
             phases,phase_shapes = tuple(shapes),shapes
             censuses[r].append(census)
@@ -192,6 +223,8 @@ def assemble_stage2(spec, base, output):
         for phase in phases:
             rows = [v for v in combined if v["phase"]==phase]
             require([v["rep"] for v in rows]==list(range(inputs["reps"])) and len(rows)>=8,"incomplete paired trials")
+            synchronous.setdefault(arm,{})[phase] = {
+                name:mean(draw[side]["isolated"][name] for draw in rows for side in ("A","B")) for name in rows[0]["order"]}
             pairs,whole = defaultdict(list),[]
             for row in rows:
                 trace = row["order"]
@@ -212,6 +245,7 @@ def assemble_stage2(spec, base, output):
             checkpoints[phase,families][layout].append((whole,list(pairs),Counter(op["family"] for op in by_name.values())))
     require(order and set(blocks) <= set(order), "missing block trace")
     solver_order = [n for n in order if n in blocks]
+    evidence["synchronous_isolated"] = write(output,"isolated.json",codec.encoded(synchronous))
     evidence["trace"] = write(output,"trace.json",codec.encoded(dict(edges=[[f"{l}->{r}",l,r] for l,r in zip(solver_order,solver_order[1:])])))
     evidence["protocol"] = write(output,"protocol.json",codec.encoded(dict(census_isolated_stream_prime_cycles=prime,
                         trial_isolated_stream_prime_cycles=prime,arms=spec["arms"],native_extensions=binaries)))
@@ -223,8 +257,6 @@ def assemble_stage2(spec, base, output):
     histogram = {}
     require(bool(plan["stacks"]) == ("routing_traces" in evidence), "routing evidence differs from topology")
     if plan["stacks"]:
-        from safetensors.torch import load_file
-
         histogram = fit_histogram(plan, load_file(output/evidence["routing_traces"]["path"]),
                                   load_file(output/evidence["fit_ids"]["path"])["input_ids"])
     files = read_pin(base, spec["source_files"])

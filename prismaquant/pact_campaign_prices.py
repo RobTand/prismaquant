@@ -114,6 +114,8 @@ def price(spec, base, output):
     rank_wire = defaultdict(dict)
     phases = tuple(receipt.scope.phases)
     wire, members, geometry, structures, proofs, qualified, endpoints = {}, {}, {}, {}, {}, {}, {}
+    synchronous = evidence("synchronous_isolated") if "synchronous_isolated" in ev else None
+    require(synchronous is not None or degree == 1 and not planned, "missing synchronous isolated draws")
     times = defaultdict(list)
     for (arm, rank), census_key in sorted(wanted.items()):
         census = evidence(census_key)
@@ -181,10 +183,11 @@ def price(spec, base, output):
                     and rank_wire[label].setdefault(rank, local_bytes) == local_bytes, "rank-local wire differs")
             proofs.setdefault(label, {}).update(container_bytes=frame, projections=dict(projected))
             for phase in phases:
-                if census["placement"]["layout"] != "alternating":
-                    value = Fraction(str(census["isolated"][phase][module]["mean_ms"]))
+                if rank == 0 and census["placement"]["layout"] != "alternating":
+                    ms = synchronous[arm][phase][module] if synchronous is not None else census["isolated"][phase][module]["mean_ms"]
+                    value = Fraction(str(ms))
                     require(value > 0, f"invalid isolated time {phase}/{key}")
-                    times[phase, key].append(value)
+                    times[phase, label].append(value)
             arm_formats[module] = fmt
         require(set(arm_formats) == set(order), f"incomplete arm {arm}")
         owners = [(k, m) for k, op in census["operators"].items() for m in op["modules"]]
@@ -224,12 +227,7 @@ def price(spec, base, output):
         topology = replace(planned, blocks=ordered, edges=topology.edges, fixed_resident=live_fixed)
         wire.update({(m, pinned[m]): n for m, n in fixed_frames.items()})
     # The schedule charges each synchronous operator once, at its slowest rank.
-    isolated = {}
-    for (phase, key), observations in times.items():
-        rank = receipt.scope.operators[key].rank
-        label = key.removeprefix(f"rank{rank}/")
-        average = sum(observations) / len(observations)
-        isolated[phase, label] = max(average, isolated.get((phase, label), 0))
+    isolated = {k:sum(values) / len(values) for k,values in times.items()}
     priced = build_physical_schedule(topology, receipt, losses, wire,
         {k: str(v) for k, v in isolated.items()}, byte_scope="tsrfuse1_quantizable_container_bytes",
         expected_scope_digest=receipt.scope_digest)

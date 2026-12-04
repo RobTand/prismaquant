@@ -1,5 +1,5 @@
 """Promote served arms and select a measured PACT frontier."""
-from collections import Counter, defaultdict
+from collections import Counter
 from contextlib import chdir
 from math import exp, isclose, sqrt
 from statistics import mean, stdev
@@ -11,7 +11,7 @@ from .pact_v2_promotion import admit_served_pact_v2_proposal, build_validated_fr
 from .select_validated_frontier import main as select_frontier
 
 
-def select(spec, base, output, *, frontier_base=None):
+def select(spec, base, output, *, frontier_base=None, recorded_selection=None):
     from .kl_measurement import summarize_per_sequence_kl
     from .pact_campaign_io import campaign_label, pin, read_pin, require, write
 
@@ -36,6 +36,7 @@ def select(spec, base, output, *, frontier_base=None):
     roles = {unit: op.structure for op in scope.operators.values() for module in op.modules
              if module in priced["members"] for unit in priced["members"][module]}
     rows, arms = {}, {}
+    comparisons = set()
     promoted = 0
     for ref in spec["arms"]:
         arm = read_pin(base, ref)
@@ -105,11 +106,10 @@ def select(spec, base, output, *, frontier_base=None):
                 require(arm.get("tessera_serving_scope"), f"{name}: missing serving scope")
         if arm["kind"] == "uniform":
             assignment = read_pin(arm_dir, arm["assignment"])
-            by_structure = defaultdict(set)
             require(assignment.keys() == roles.keys(), f"{name}: control population differs")
-            for unit, fmt in assignment.items():
-                by_structure[roles[unit]].add(fmt)
-            require(all(len(formats) == 1 for formats in by_structure.values()), f"{name}: mixed control")
+            if len(set(assignment.values())) != 1:
+                require(recorded_selection is not None, f"{name}: mixed reference requires served PACT promotion")
+                comparisons.add(name)
             digest = assignment_serialization_sha256(assignment)
             require(artifact["assignment_sha256"] == codec.sha256(assignment),
                     f"{name}: control export differs")
@@ -140,12 +140,15 @@ def select(spec, base, output, *, frontier_base=None):
     write(output, "validation.json", codec.encoded({"results": list(rows.values())}))
     flags = ["--validation-json", "validation.json", "--mode", spec["mode"], "--tail-veto", "kl_max",
              "--output-layer-config", "selected_layer_config.json", "--output-assignment", "selected_assignment.json",
-             "--output-summary", "selection.json"]
+             "--output-summary", "selection.json", "--tail-eta", str(spec.get("tail_eta", "auto"))]
     if ack := spec.get("acknowledge_outstanding_uniform_control"):
         flags += ["--acknowledge-outstanding-uniform-control", ack]
     with chdir(output):
-        if select_frontier(flags):
+        if select_frontier(flags, comparison_only=comparisons):
             raise ValueError("frontier selection failed")
+    if recorded_selection is not None:
+        from .digests import file_sha256hex
+        require(file_sha256hex(output/"selection.json") == recorded_selection, "recorded selection differs")
     if closure := spec.get("fill_control"):
         from .pact_campaign_control import fill_control
         from .pact_campaign_io import campaign_json

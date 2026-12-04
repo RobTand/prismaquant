@@ -8,8 +8,8 @@ import os
 
 from .pact_campaign_plan import deployed
 from .pact_campaign_io import qualified_image
-from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from .pact_campaign_io import measured_environment, campaign_label, pin, campaign_json, read_pin, require, write
+from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, write
 from .pact_campaign_live import worker
 
 
@@ -57,7 +57,8 @@ def measure_arm(stage, spec, base, output):
     manifest_ref = None
     if is_teacher:
         from tessera.checkpoint_identity import source_identity
-        from .pact_campaign_offload import bind_source, bind_teacher_view
+        from .pact_campaign_io import bind_source
+        from .pact_campaign_offload import bind_teacher_view
         source = source_identity(Path(plan["model"]), workers=1)
         bind_source(plan, source, read_pin(base, spec["source_files"]))
         if plan["shared_files"]:
@@ -86,6 +87,8 @@ def measure_arm(stage, spec, base, output):
                       if r["expert"] == first and r["group"] == "w13"]
         else:
             roster = list(zip(roles, members, strict=True))
+        local_roles = [plan["rank_shapes"].get(n, (r["rows"], r["cols"])) for n,r in zip(members,roles,strict=True)]
+        info["local_role_rows"] = [rows for rows,_ in local_roles]
         geometry = [plan["rank_shapes"].get(n, (r["rows"], r["cols"])) for r, n in roster]
         columns, = {cols for _, cols in geometry}
         info["local_shape"] = sum(rows for rows, _ in geometry), columns
@@ -184,19 +187,18 @@ def measure_arm(stage, spec, base, output):
                 roles = info["source_roles"]
                 operators[labels[r][m]] = dict(rank=r, modules=[m], structure="routed_moe" if "source_layout" in info else "dense",
                     family=info["format"].split("_R")[0], activation_contract=info["contract"], quantizer=info["contract"],
-                    role_order=info["member_order"], role_rows=[p["rows"] for p in roles], columns=info["cols"],
+                    role_order=info["member_order"], role_rows=info["local_role_rows"], columns=info["local_shape"][1],
                     reference_rungs=[p["q256"] for p in roles], alias=m,
                     launches={ph:[rr[m]["symbol"],rr[m]["decoder"]] for ph,rr in records[r].items()})
             census = dict(**inventories[r], native_extensions=extensions[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
                 isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],
                 wire_container_bytes=wire, isolated=times[r], launch_records=records[r], runtime=runtime)
             if degree > 1:
-                frames = spec["rank_frames"][str(r)]
-                require(frames.keys() == wire.keys(), "incomplete rank frame roster")
-                for ref in frames.values():
-                    require(file_sha256hex(pin(base,ref).path) == ref["sha256"], "rank frame digest differs")
-                census["rank_wire_bytes"] = {m:pin(base,ref).path.stat().st_size for m,ref in frames.items()}
-            write(output,f"census-rank-{r}.json",codec.encoded(census))
-            write(output,f"trials-rank-{r}.json",codec.encoded(dict(measurement=measurement,prime_cycles=spec["isolated_stream_prime_cycles"],rows=trials[r])))
+                frames = binding["rank_frames"][r]
+                require(frames.keys() == wire.keys(), "incomplete producer rank frame roster")
+                census["export_binding_sha256"] = spec["export_binding"]["sha256"]
+                census["rank_wire_bytes"] = {m:sum(f["bytes"] for f in table.values()) for m,table in frames.items()}
+            census_ref = write(output,f"census-rank-{r}.json",codec.encoded(census))
+            write(output,f"trials-rank-{r}.json",codec.encoded(dict(census_sha256=census_ref["sha256"],measurement=measurement,prime_cycles=spec["isolated_stream_prime_cycles"],rows=trials[r])))
     finally:
         call("close")

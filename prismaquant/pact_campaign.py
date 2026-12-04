@@ -77,7 +77,7 @@ def replay_campaign(spec, base, output, workers):
     report(spec["report"] | {"prices": generated("prices/prices.json"), "solved": solved},
            output, output / "report", spec_base=base)
     select(spec["select"] | {"scope": spec["scope"], "frontier_summary": solved, "prices": generated("prices/prices.json")},
-           base, output / "select", frontier_base=output)
+           base, output / "select", frontier_base=output, recorded_selection=spec.get("expected_outputs", {}).get("select/selection.json"))
     for path, digest in spec.get("expected_outputs", {}).items():
         require(file_sha256hex(output / path) == digest, f"recorded result differs at {path}")
 

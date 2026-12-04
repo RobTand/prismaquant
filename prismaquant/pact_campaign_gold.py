@@ -5,7 +5,7 @@ from pathlib import Path
 from statistics import mean, stdev
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_io import campaign_label, pin, read_pin, require, write
+from .pact_campaign_io import campaign_label, pin, pinned_snapshot, read_pin, require, write
 
 
 def score_window(probe, tokens, destination, teacher):
@@ -17,9 +17,8 @@ def score_window(probe, tokens, destination, teacher):
     require(hidden.ndim == 2 and len(hidden) == len(tokens) > 1, "invalid served hidden states")
     mapped, losses, divergence = None, [], []
     if teacher and probe.rank == 0:
-        path = Path(teacher["path"])
-        require(file_sha256hex(path) == teacher["sha256"], "teacher window digest differs")
-        mapped = np.load(path, mmap_mode="r", allow_pickle=False)
+        with pinned_snapshot(teacher["path"], teacher["sha256"]) as path:
+            mapped = np.load(path, mmap_mode="r", allow_pickle=False)
     with torch.inference_mode():
         for first in range(0, len(tokens)-1, 16):
             end = min(len(tokens)-1, first+16)

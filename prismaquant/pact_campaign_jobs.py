@@ -79,7 +79,13 @@ def jobs(spec, base, output, published):
     def add(name, inputs, ranks):
         require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
         job = write(output, f"{name}.json", codec.encoded(job_pins(common | inputs, base)))
-        rows.append(dict(name=name, spec=job, image=image, hosts=1, tensor_parallel=ranks,
+        mounts = []
+        if stage in ("stage2", "stage4") and plan["shared_files"]:
+            checkpoint = Path(inputs["checkpoint"])
+            require(checkpoint.is_absolute(), "serve mount target must be absolute")
+            mounts = [dict(type="bind", source=v["source"], destination=str(checkpoint/k), options=["bind", "ro"])
+                      for k,v in plan["shared_files"]["files"].items()]
+        rows.append(dict(name=name, spec=job, image=image, hosts=1, tensor_parallel=ranks, mounts=mounts,
             argv=["python", "-m", "prismaquant.pact_campaign", stage, str(published / job["path"]), str(root / name)]))
     if stage == "capture-routes":
         add("capture-routes", {}, 1)

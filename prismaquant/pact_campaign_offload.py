@@ -1,14 +1,14 @@
 """Compose regular-file checkpoint views for a body export and shared BF16 shards."""
 from collections import defaultdict
 from pathlib import Path
+import os
 import stat
 
+from .digests import DIRECT_ASCII_STRICT as codec, file_range_sha256hex, file_sha256hex
+from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, write
+from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 
 INDEX = "model.safetensors.index.json"
-
-from .digests import DIRECT_ASCII_STRICT as codec, file_range_sha256hex, file_sha256hex
-from .pact_campaign_io import campaign_json, pin, read_pin, require, write
-from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 
 
 def shared_files(spec, base, expected):
@@ -52,6 +52,7 @@ def verify_shared_source(model, src, shared):
 
 def bind_shared_view(shared, checkpoint, active):
     for filename, ref in shared["files"].items():
+        require(os.statvfs(checkpoint / filename).f_flag & os.ST_RDONLY, f"shared shard requires a read-only mount: {filename}")
         require(file_sha256hex(checkpoint / filename) == ref["sha256"], f"changed served BF16 rows in {filename}")
     for key, filename in shared["weight_map"].items():
         require(active[key] == filename and (checkpoint / filename).samefile(shared["files"][filename]["source"]),
@@ -101,11 +102,6 @@ def passthrough_identity(root, mapping, keys):
         row = header[0][key]
         records[key] = [row["dtype"], row["shape"], file_range_sha256hex(path, start, end-start)]
     return records
-
-
-def bind_source(plan, source, expected_files):
-    require(source["files"] == expected_files and source["config_sha256"] == plan["config_sha256"]
-            and source["auxiliary_sha256"].get(INDEX) == plan["index_sha256"], "original body source identity differs")
 
 
 def bind_export(checkpoint, plan, binding):
@@ -161,7 +157,7 @@ def body_source(spec, base, output):
     for path in model.iterdir():
         if path.suffix in (".json", ".txt", ".jinja", ".model") and path.name != "model.safetensors.index.json":
             mounts[path.name] = str(path)
-    write(output, "mounts.json", codec.encoded(mounts))
+    write(output, "mounts.json", codec.encoded({k:dict(source=v, read_only=True) for k,v in mounts.items()}))
     write(output, "shared_proof.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
           source_files=spec["source_files"]["sha256"], body_index_sha256=index["sha256"], tensors=mapping,
           files={n: original["files"][n] if n in mounts else file_sha256hex(output/n) for n in set(mapping.values())},
@@ -196,7 +192,7 @@ def arm_view(spec, base, output):
     index = dict(metadata=dict(total_size=body_bytes + shared["payload_bytes"]),
                  weight_map=mapping)
     write(output, "model.safetensors.index.json", codec.encoded(index))
-    write(output, "mounts.json", codec.encoded(mounts))
+    write(output, "mounts.json", codec.encoded({k:dict(source=v, read_only=True) for k,v in mounts.items()}))
 
 
 def export_arm(spec, base, output):
@@ -274,7 +270,13 @@ def export_arm(spec, base, output):
     exported = source_identity(checkpoint, workers=1)
     require(passthrough_identity(checkpoint, exported["tensors"], passthrough) == passthrough,
             "export changed a passthrough tensor")
+    rank_frames = []
+    if plan["tensor_parallel"] > 1:
+        from .pact_campaign_plan import deployed
+        from .pact_campaign_wire import producer_rank_frames
+        modules, _ = deployed(plan, topology, campaign_json((checkpoint/"tessera_serving_manifest.json").read_bytes()))
+        rank_frames = producer_rank_frames(plan, modules, checkpoint)
     write(output, "export_binding.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
-          source_files_sha256=table["source_files"]["sha256"], manifest_sha256=file_sha256hex(checkpoint/"tessera_serving_manifest.json"),
+          source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, manifest_sha256=file_sha256hex(checkpoint/"tessera_serving_manifest.json"),
           **{k:exported[k] for k in ("config_sha256", "files", "tensors")})))
     write(output,"source_digest_receipt.json",codec.encoded(source_cache.receipt()))

@@ -1,4 +1,5 @@
 """Read pinned campaign inputs and write staged outputs."""
+from contextlib import contextmanager
 from pathlib import Path
 import re
 
@@ -89,3 +90,23 @@ def catalog_record(catalog, fmt, unit):
 
     # Recorded Wave 2C units share weight wires across activation contracts.
     return catalog[fmt if fmt in catalog else weight_format(fmt)][unit]
+
+
+@contextmanager
+def pinned_snapshot(source, sha256):
+    """Copy into private scratch so a pathname reader consumes exactly the verified bytes."""
+    from shutil import copyfileobj
+    from tempfile import TemporaryDirectory
+    from .digests import file_sha256hex
+
+    with TemporaryDirectory(prefix="pact-read-") as directory:
+        path = Path(directory) / "snapshot"
+        with open(source, "rb") as src, path.open("xb") as dst:
+            copyfileobj(src, dst, length=1 << 20)
+        require(file_sha256hex(path) == sha256, f"snapshot digest differs for {source}")
+        yield path
+
+
+def bind_source(plan, source, expected_files):
+    require(source["files"] == expected_files and source["config_sha256"] == plan["config_sha256"]
+            and source["auxiliary_sha256"].get("model.safetensors.index.json") == plan["index_sha256"], "original body source identity differs")

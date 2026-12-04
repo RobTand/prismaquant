@@ -1,12 +1,12 @@
 """Price one block of the resident teacher against the exact Tessera wire it exports."""
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_io import measured_environment, pin, read_pin, require, write
+from .pact_campaign_io import measured_environment, pin, pinned_snapshot, read_pin, require, write
 
 
 @contextmanager
@@ -56,7 +56,7 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
     from .kl_fisher import fisher_probe_scalar
     from .perturbed_x_cache import _activation_qdq
 
-    totals, seen = {}, Counter()
+    totals, seen = {}, {}
     captured = []
     require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
 
@@ -72,7 +72,7 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
             require(len(names) == len(set(names)) and dense.keys() <= set(names), "incomplete or repeated dense taps")
             if not captured:
                 continue  # This token window did not route to this expert shard.
-            seen.update(names)
+            active = {}
             for probe in range(probes):
                 scalar = fisher_probe_scalar(logits, seed=seed + probe, token_scope="all", distribution="rademacher",
                                              global_row_offset=sequence, token_count_override=fit_ids.numel())
@@ -84,6 +84,7 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
                     rows = x.reshape(-1, x.shape[-1]).float()
                     for name, w, g in zip(group, weights, grad.split([w.shape[0] for w in weights], -1), strict=True):
                         g = g.detach().reshape(-1, w.shape[0]).float()
+                        active[name] = g.any() | active.get(name, False)
                         gw = g.T @ rows
                         for fmt in formats:
                             rendered = renders[name, fmt]
@@ -93,8 +94,13 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
                             z = (gw * dw).sum() + (ga * rendered.float()).sum()
                             key = name, fmt
                             totals[key] = totals.get(key, 0) + z.double().square() / (2 * probes)
+            for name, present in active.items():
+                seen[name] = seen.get(name, 0) + present.long()
+    seen = {name:count.item() for name,count in seen.items()}
     missing = set(renders) - totals.keys()
     require(not missing, f"priced owners received no gradient: {sorted(missing)[:3]}")
+    inactive = [n for n, count in seen.items() if not count]
+    require(not inactive, f"priced owners have no nonzero cotangent: {inactive[:3]}")
     result = {key: value.item() for key, value in totals.items()}
     from math import isfinite
     require(all(isfinite(v) for v in result.values()), "nonfinite B2")
@@ -223,6 +229,7 @@ def stage1(spec, base, output):
     weights, dense, groups = {}, {}, defaultdict(dict)
     packed = None
     trace = {}
+    member_set = set(members)
     for name in members:
         if name in desc:
             unit = desc[name]
@@ -231,7 +238,7 @@ def stage1(spec, base, output):
             roles = profile.packed_expert_projection_names(parent)
             expert = unit["expert"]
             names = tuple(f"{block['module']}.{expert}.{r}" for r in roles)
-            require(set(names) <= set(members), "expert shard splits a native projection")
+            require(set(names) <= member_set, "expert shard splits a native projection")
             groups[parent][expert] = names
             weights[name] = getattr(module, parent)[expert].chunk(len(roles), 0)[names.index(name)]
             packed = module, groups
@@ -242,9 +249,8 @@ def stage1(spec, base, output):
     fixed = block["module"] in plan["fixed_members"]
     if packed and not fixed:
         route_path = pin(base, trace_ref).path
-        require(file_sha256hex(route_path) == trace_ref["sha256"], "routing trace digest differs")
         prefix = f"fit.layers.{block['layer_index']}."
-        with safe_open(route_path, framework="pt", device="cpu") as f:
+        with pinned_snapshot(route_path, trace_ref["sha256"]) as path, safe_open(path, framework="pt", device="cpu") as f:
             trace = {k: f.get_tensor(prefix + k).cuda() for k in ("topk_ids", "topk_weights") if prefix + k in f.keys()}
         require(trace["topk_ids"].shape[:2] == fit.shape, "routing trace shape differs")
     def routes(i):

@@ -75,7 +75,7 @@ def test_offload_split_source_and_arm_view(tmp_path):
     arm_view(dict(**spec, body=str(body), shared_proof=dict(path=str(body/"shared_proof.json"), sha256=file_sha256hex(body/"shared_proof.json")), body_index=dict(path=idx, sha256=file_sha256hex(body / idx))), tmp_path, view)
     assert campaign_json((view / idx).read_bytes()) == dict(metadata=dict(total_size=28),
         weight_map=dict(weight="mixed.safetensors",ngram="rows.safetensors"))
-    assert Path(campaign_json((view / "mounts.json").read_bytes())[shard.name]).samefile(shard)
+    assert Path(campaign_json((view / "mounts.json").read_bytes())[shard.name]["source"]).samefile(shard)
     # The serving head has the same shape and byte count after substitution.
     save_file(dict(weight=x.flip(0)), body/"mixed.safetensors")
     with pytest.raises(ValueError, match="body|passthrough"):
@@ -87,7 +87,10 @@ def test_offload_split_source_and_arm_view(tmp_path):
         body_source(spec, tmp_path, body)
 
 
-def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path):
+@pytest.mark.parametrize("change", ["none", "rank", "arm", "overlap", "coordinates", "crossed", "wire"])
+def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, change):
+    from safetensors.torch import save
+    from copy import deepcopy
     from prismaquant.pact_campaign_receipt import assemble_stage2
     from tests.pact_v2_fixtures import BF, op_row, receipt_fixture
 
@@ -98,10 +101,17 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path):
     scope = receipt_fixture(tmp_path, ranks=2)["scope"] | {"fixed_launches": {"decode": []}}
     topo = put("topology.json",dict(blocks=[dict(module=n) for n in order]))
     plan = put("plan.json",dict(tensor_parallel=2,topology_sha256=topo["sha256"],stacks={}))
-    fit, gate = put("fit", [17]), put("gate", [23])
+    def tokens(name, rows):
+        return write(tmp_path, name, save({"input_ids": torch.tensor(rows)}))
+    fit = tokens("fit", [[17], [18]])
+    gate = tokens("gate", [[18], [17]] if change == "overlap" else [[23], [24]])
+    source_files = put("files", {"model.safetensors":"1"*64})
     manifest = put("manifest", {"modules":{}})
     refs = dict(manifest=manifest, census=[], trials=[])
-    inputs = dict(split="fit", ids_sha256=fit["sha256"],routing_sha256=None,
+    frames = [{n:{n+".wire_bytes":dict(bytes=40+r+i)} for i,n in enumerate(order)} for r in range(2)]
+    refs["export_binding"] = put("export", dict(manifest_sha256=manifest["sha256"],
+        source_files_sha256=source_files["sha256"], plan_inputs_sha256=plan["sha256"], rank_frames=frames))
+    inputs = dict(source_files_sha256=source_files["sha256"], split="fit", ids_sha256=fit["sha256"],routing_sha256=None,
         plan_inputs_sha256=plan["sha256"],phases={"decode":dict(windows=[0],context_length=1)},reps=8)
     for rank in range(2):
         ops,backings={},[]
@@ -115,7 +125,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path):
             tessera_commit=scope["tessera_commit"],contract_sha256=scope["contract_sha256"],decode_once="0",execution_mode="eager"),
             placement=dict(layout="uniform"),isolated_stream_prime_cycles=2000,measurement=inputs,
             checkpoint_manifest_sha256=manifest["sha256"],resident_cuda_bytes=229+2*rank,
-            backings=backings,operators=ops,fixed_modules=["norm"])
+            backings=backings,operators=ops,fixed_modules=["norm"], export_binding_sha256=refs["export_binding"]["sha256"],
+            rank_wire_bytes={n:40+i+(1-rank if change=="wire" else rank) for i,n in enumerate(order)})
         refs["census"].append(put(f"c{rank}",census))
         samples = []
         for i in range(8):
@@ -126,12 +137,40 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path):
                 sample[side] = dict(left=dict(qkv=x),right=dict(out=.875),isolated=dict(qkv=x,out=1.),
                                     joined=dict(out=x+1.5+rank/8+delta),whole=x+1.75+rank/4+delta)
             samples.append(sample)
-        refs["trials"].append(put(f"t{rank}",dict(prime_cycles=2000,measurement=inputs,rows=samples)))
+        if change == "crossed":
+            for i, sample in enumerate(samples):
+                for side in ("A", "B"):
+                    sample[side]["isolated"]["qkv"] = 9 if i % 2 == rank else 1
+        refs["trials"].append(put(f"t{rank}",dict(census_sha256=refs["census"][-1]["sha256"], prime_cycles=2000,measurement=inputs,rows=samples)))
     spec = dict(plan_inputs=plan, topology=topo,fit_ids=fit,gate_ids=gate,
-                source_files=put("files", {"model.safetensors":"1"*64}), scope={"checkpoint_kind":"operator_fixture"},arms=dict(uniform=refs))
+                source_files=source_files, scope={"checkpoint_kind":"operator_fixture"},arms=dict(uniform=refs))
     out = tmp_path/"result"
+    if change == "rank":
+        refs["trials"][0] = refs["trials"][1]
+    if change in ("arm", "coordinates"):
+        other = deepcopy(refs)
+        for r in range(2):
+            census = campaign_json((tmp_path/f"c{r}").read_bytes())
+            census["arm"] = "second"
+            if change == "coordinates":
+                census["measurement"]["phases"]["decode"]["windows"] = [1]
+            ref = other["census"][r] = put(f"d{r}", census)
+            if change == "coordinates":
+                trial = campaign_json((tmp_path/f"t{r}").read_bytes())
+                other["trials"][r] = put(f"u{r}", trial | dict(census_sha256=ref["sha256"], measurement=census["measurement"]))
+        spec["arms"]["second"] = other
+    if change in ("rank", "arm", "overlap", "coordinates", "wire"):
+        message = {"rank":"trial census", "arm":"trial census", "overlap":"overlap", "coordinates":"coordinates", "wire":"rank wire"}[change]
+        with pytest.raises(ValueError, match=message):
+            assemble_stage2(spec,tmp_path,out)
+        return
     assemble_stage2(spec,tmp_path,out)
     receipt = campaign_json((out/"commingling_penalties.json").read_bytes())
+    if change == "crossed":
+        binding = receipt["evidence"]["synchronous_isolated"]
+        times = campaign_json((out/binding["path"]).read_bytes())
+        assert times["uniform"]["decode"]["qkv"] == 9
+        return
     assert [row["price"]["admitted_ticks"] for row in receipt["boundary_rows"]] == [750_000]
     assert [row["price"]["admitted_ticks"] for row in receipt["checkpoint_rows"]] == [250_000]
     assert sorted((b["rank"],b["byte_count"]) for b in receipt["resident_inventory"]) == [
@@ -228,7 +267,7 @@ def test_native_expert_routes_and_weights_retain_the_input_split():
         "7/0": 1, "7/1": 1, "7/2": 2, "7/3": 0}
 
 
-def test_teacher_mount_and_split_tensor_contents(tmp_path):
+def test_teacher_mount_and_split_tensor_contents(tmp_path, monkeypatch):
     import os
     from prismaquant.pact_campaign_offload import bind_teacher_view
     src, shared, active = [tmp_path/k for k in ("src", "shared", "active")]
@@ -250,6 +289,8 @@ def test_teacher_mount_and_split_tensor_contents(tmp_path):
     plan = dict(model=str(src),shared_files=dict(weight_map=dict(table=shard.name),
                 files={shard.name:dict(source=str(shard),sha256=file_sha256hex(shard))}))
     hashes = {"mixed.safetensors": file_sha256hex(src/"mixed.safetensors")}
+    # File identity is exercised here. The writable-mount refusal has its own test.
+    monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_flag=os.ST_RDONLY))
     bind_teacher_view(plan,active,hashes)
     save_file(dict(body=body.flip(0)),active/"body.safetensors")
     with pytest.raises(ValueError,match="teacher body differs"):
@@ -359,3 +400,56 @@ def test_deployed_qkvz_keeps_physical_wires_and_prices_the_two_checkpoint_projec
     roles[1]["row_offset"] = 0
     with pytest.raises(ValueError, match="invalid exported dense slices"):
         deployed(plan, topology, manifest)
+
+
+def test_zero_cotangent_and_exact_render_have_different_evidence():
+    class Teacher(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Linear(3, 3, bias=False)
+            self.proj.weight = torch.nn.Parameter(torch.eye(3), requires_grad=False)
+            self.factor = 1.
+
+        def forward(self, input_ids, use_cache):
+            x = torch.nn.functional.one_hot(input_ids, 3).float()
+            return SimpleNamespace(logits=self.factor * self.proj(x))
+
+    model = Teacher()
+    fmt = "TESSERA_BF16_K1_R1024"
+    args = (model, torch.tensor([[0,1],[2,1]]), {"ple":model.proj}, None, None,
+            {("ple",fmt):model.proj.weight}, [fmt], {}, 2, 5774)
+    assert measure_b2(*args)[0] == {("ple",fmt):0.}
+    model.factor = 0.
+    with pytest.raises(ValueError, match="nonzero cotangent"):
+        measure_b2(*args)
+
+
+def test_serving_refuses_writable_shared_shard(tmp_path):
+    import os
+    from prismaquant.pact_campaign_offload import bind_shared_view
+    original = tmp_path/"original"
+    original.write_bytes(b"rows")
+    os.link(original, tmp_path/"shard")
+    shared = dict(files={"shard":dict(sha256=file_sha256hex(original), source=str(original))}, weight_map={"table":"shard"})
+    with pytest.raises(ValueError, match="read-only"):
+        bind_shared_view(shared, tmp_path, shared["weight_map"])
+
+
+def test_teacher_logits_consume_authenticated_snapshot(tmp_path, monkeypatch):
+    import numpy as np
+    from prismaquant.pact_campaign_gold import score_window
+
+    hidden = torch.tensor([[3., 1.], [4., 2.], [0., 1.]])
+    path = tmp_path/"gold.npy"
+    original = hidden[:-1].double().log_softmax(-1).numpy()
+    np.save(path, original)
+    pin = dict(path=str(path), sha256=file_sha256hex(path))
+    def switch(reader):
+        def read(*args, **kwargs):
+            np.save(path, original[:, ::-1])
+            return reader(*args, **kwargs)
+        return read
+    monkeypatch.setattr(np, "load", switch(np.load))
+    model = SimpleNamespace(compute_logits=lambda x:x)
+    result = score_window(SimpleNamespace(rank=0, hidden=hidden, model=model), [0,1,0], None, pin)
+    assert result["kl"] == pytest.approx(0., abs=1e-14)
