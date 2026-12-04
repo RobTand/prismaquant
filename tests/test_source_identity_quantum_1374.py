@@ -139,10 +139,11 @@ def test_file_backed_table_requires_a_staged_source_identity(checkpoint, tmp_pat
             cs_identity.build_streamed_model_identity(runner, str(root))
     _identity_quantum(root, directory / "source-digest-cache.json")
     _payload_hashes(monkeypatch, refuse=True)
-    assert cs_identity.build_streamed_model_identity(runner, str(root)) == expected
+    cache = tmp_path / "resume.json"
+    assert cs_identity.build_streamed_model_identity(runner, str(root), identity_cache_path=cache) == expected
     next(iter(shards.values())).write_bytes(b"changed")
     with pytest.raises(RuntimeError, match="would hash"):
-        cs_identity.build_streamed_model_identity(runner, str(root))
+        cs_identity.build_streamed_model_identity(runner, str(root), identity_cache_path=cache)
 
 
 def test_a_changed_shard_is_not_admitted_from_the_digest_cache(
