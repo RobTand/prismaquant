@@ -94,6 +94,11 @@ def test_prepriced_reconciles_explicit_tp_before_issuing_receipt(tmp_path, bf16_
     del payload["provenance"]["tessera_serving_scope"]["tp_degree"]
     _write(tmp_path, payload)
     assert _validate(bf16_source, path)["tp_degree"] == 2
+    payload["provenance"]["export_container"] = "compressed-tensors"
+    _write(tmp_path, payload)
+    with pytest.raises(ValueError, match="export_container conflicts with tessera_serving_scope"):
+        _validate(bf16_source, path)
+    del payload["provenance"]["export_container"]
     payload["tp_degree"] = 2
     _write(tmp_path, payload)
     with pytest.raises(ValueError, match="unsupported.*TP degree"):

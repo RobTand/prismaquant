@@ -2437,7 +2437,7 @@ def _resolved_build(
             population = metadata["quantizable_population"]
             if build_payload.setdefault("quantizable_population", population) != population:
                 raise ValueError("build quantizable population differs from the recipe")
-    if claim:
+        if claim:
             for key, value in claim.items():
                 if key in build_payload and build_payload[key] != value:
                     raise ValueError(f"prefill frontier replay build.{key} differs from recipe")

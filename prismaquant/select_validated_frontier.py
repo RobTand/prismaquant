@@ -134,19 +134,6 @@ def _destination_metadata_for_assignment(
     payload = _load_json(path)
     receipt, _ = _checked_frontier_source(payload)
     metadata = layer_config_metadata(payload)
-    try:
-        destination_serving = recipe_serving_metadata(payload, base=serving, where="destination")
-    except ValueError as exc:
-        raise ValueError(f"destination serving metadata conflicts with the selected assignment: {exc}") from exc
-    if scope := destination_serving.get("tessera_serving_scope"):
-        measured = serving.get("tessera_serving_scope")
-        if measured is None:
-            raise ValueError("destination carries an unmeasured Tessera serving scope; remeasure")
-        if scope.get("tp_degree", 1) != measured.get("tp_degree", 1):
-            raise ValueError("destination TP conflicts with the measured assignment")
-    metadata.update({key: destination_serving[key] for key in destination_serving
-                     if key in payload or key in metadata})
-    metadata.pop("tp_degree", None)
     if served and metadata and receipt is None:
         raise ValueError("use a new output layer config to preserve destination metadata")
     if not served and receipt is not None:
@@ -155,7 +142,7 @@ def _destination_metadata_for_assignment(
 
     lane_prefixes = layer_config_meta_prefixes()
     coupled = sorted(
-        key for key in metadata
+        key for key in metadata.keys() | (payload.keys() & RECIPE_SERVING_FIELDS)
         if key.startswith(lane_prefixes) or key in {
             "population", "serving_lane_provenance", "serve_constraints",
             "measured_runtime_search", SERVED_VALIDATION_KEY,
@@ -182,14 +169,26 @@ def _destination_metadata_for_assignment(
             # different claim than the allocator made. The old claim describes
             # another assignment, so drop it and stamp nothing.
             metadata.pop("serving_lane_provenance", None)
-        return metadata
-    if changed:
+    elif changed:
         raise ValueError(
             "destination assignment-coupled metadata cannot describe the selected "
             f"assignment: {', '.join(coupled)}; publish a recipe from the allocator "
             "for this exact assignment with its verified wire, scale and serving "
             "provenance before frontier selection"
         )
+    try:
+        destination_serving = recipe_serving_metadata(payload, base=serving, where="destination")
+    except ValueError as exc:
+        raise ValueError(f"destination serving metadata conflicts with the selected assignment: {exc}") from exc
+    if scope := destination_serving.get("tessera_serving_scope"):
+        measured = serving.get("tessera_serving_scope")
+        if measured is None:
+            raise ValueError("destination carries an unmeasured Tessera serving scope; remeasure")
+        if scope.get("tp_degree", 1) != measured.get("tp_degree", 1):
+            raise ValueError("destination TP conflicts with the measured assignment")
+    metadata.update({key: destination_serving[key] for key in destination_serving
+                     if key in payload or key in metadata})
+    metadata.pop("tp_degree", None)
     return metadata
 
 

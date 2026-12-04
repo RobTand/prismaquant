@@ -143,6 +143,14 @@ def render_format_menu_packed_experts(
     return merged
 
 
+def _cache_recipe_intake(path, render_scope):
+    payload = json.loads(Path(path).read_bytes()) if path else {}
+    meta = recipe_serving_metadata(payload, where=str(path))
+    entries = (canonicalize_assignment(layer_config_entries(payload, where=str(path)))
+               if path and render_scope == "assignment" else None)
+    return entries, meta
+
+
 def _cache_head_formats(model_path, profile, meta, assignment, *, formats=()):
     from prismaquant import format_registry as fr
 
@@ -214,7 +222,7 @@ def _load_cache_calibration(tokenizer, args) -> torch.Tensor:
     )
 
 
-def _run_streaming(args, formats, levers, dtype, render_assignment, serving_metadata) -> int:
+def _run_streaming(args, formats, levers, dtype) -> int:
     """Streaming per-layer render path for models too large to load whole.
 
     No whole-model from_pretrained and no calibration forward: dense + packed
@@ -257,6 +265,7 @@ def _run_streaming(args, formats, levers, dtype, render_assignment, serving_meta
         )
         return 2
 
+    render_assignment, serving_metadata = _cache_recipe_intake(layer_config, args.render_scope)
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     device = require_cuda_hot_path("build_production_cache")
@@ -594,10 +603,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.error("--layer-range requires --streaming and 0 <= a < b, written as a:b")
 
     layer_config = args.render_layer_config
-    recipe = json.loads(Path(layer_config).read_bytes()) if layer_config else {}
-    serving_metadata = recipe_serving_metadata(recipe, where=str(layer_config))
-    render_assignment = (canonicalize_assignment(layer_config_entries(recipe, where=str(layer_config)))
-                         if layer_config and args.render_scope == "assignment" else None)
+    if not args.streaming:
+        render_assignment, serving_metadata = _cache_recipe_intake(layer_config, args.render_scope)
 
     # Opt-in deterministic CUDA path. The default lever ablations on small
     # models show ~2-4% per-Linear weight variance across re-runs of the
@@ -643,7 +650,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.model = str(resolve_source_checkpoint_path(args.model))
 
     if args.streaming:
-        return _run_streaming(args, formats, levers, dtype, render_assignment, serving_metadata)
+        return _run_streaming(args, formats, levers, dtype)
 
     source_digest_cache = None
     if args.cache_dir:

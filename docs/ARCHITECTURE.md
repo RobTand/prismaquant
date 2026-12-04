@@ -25225,13 +25225,15 @@ padding and checks the row shard at the assignment's TP degree against the
 pinned runtime contract. Candidate and final allowability use the producer's
 vocabulary-parallel row count for the checkpoint head, including when the
 recipe names a serving alias. The format must match a qualified cell.
-Prepriced intake, direct allocation, and KL overlays check explicit TP
-declarations before they apply the TP1 default. Direct allocation uses one TP
-degree for body and MTP. Stage 4 promotion receipts, fixed MTP reselection, and
-frontier output preserve the measured serving degree. Frontier publication
-refuses conflicting TP declarations in the destination before it writes files.
-Shipcard route census fill and replay require the recipe's TP degree to match
-the observed world. Multi-rank receipts must cover each rank in both phases.
+One recipe reader reconciles the container, TP degree, and Tessera scope in
+top-level and reserved metadata. It also reads the allocator's Pareto v2
+envelope. Allocator, cache, KL, frontier, and export use these checks.
+Prepriced cost intake applies the same conflict rules to cost provenance.
+Direct allocation uses one TP degree for body and MTP. Frontier publication
+validates the final recipe before it writes files. Legacy scoped measurements
+require remeasurement if they lack a hash-bound scope. Shipcard route census
+fill and replay check each priced unit against the pinned family TP limit.
+Multi-rank receipts must cover each rank in both phases.
 
 Streamed calibration collects a terminal head after the decoder layers.
 Selected pricing copies the terminal head from the resident source or reads
@@ -25242,18 +25244,21 @@ A tied head or a head the lane refuses stays in the fixed source footprint.
 KL validation, frontier selection, and shipcards record
 `body_and_head_assignment_tensor_payload` when the denominator includes the head.
 They record `body_assignment_tensor_payload` for body-only measurements.
-Frontier selection uses the recorded parameter count to resolve a missing scope.
-It requires remeasurement when the count cannot identify the population.
+Frontier selection uses the KL result or verified PACT receipt for the
+denominator. It checks counted KL claims against the measured population when
+present. It requires remeasurement when the count cannot identify the scope.
 Comparison rows must have the same scope and parameter count. The selector
 also accepts legacy comparisons in which all counts are absent.
 PACT promotion receipts and uniform controls carry their verified container payload denominator.
 The digest-pinned Wave 2C replay verifies each arm's count against Stage 2 pricing
 and preserves the historical selection bytes.
-Shipcards check measured counts against the body or body-plus-head population.
+Shipcards require positive integer denominators. They check measured counts
+against the body or body-plus-head population when the card carries it.
 The cache builder checks each requested Tessera head candidate against its
 recorded per-unit context in both render modes. KL validation and export check
-the assigned head context. Cache and KL intake refuse a Tessera serving scope
-paired with an explicit container other than Tessera.
+the assigned head context. Tessera export resolves head aliases to the
+checkpoint tensor for planning. It verifies an explicit BF16 head against the
+source header and leaves it out of the quantized plan.
 The non-head profile pin lift remains available for scoped campaigns.
 
 `allocator_solver.py`. Multi-choice knapsack DP over average-bits-per-parameter bins,

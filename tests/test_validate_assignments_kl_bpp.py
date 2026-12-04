@@ -122,7 +122,8 @@ def test_selectable_bf16_head_counts_once_in_validator_bpp():
     fixed = _assignment_bpp_details(stats, assignment, specs, profile=profile, head_formats=frozenset())
 
     assert admitted == {"bpp": 16.0, "quantizable_entries": 2, "quantizable_params": 2 * params,
-                        "excluded_entries": 0, "scope": "body_and_head_assignment_tensor_payload"}
+                        "head_params": params, "excluded_entries": 0,
+                        "scope": "body_and_head_assignment_tensor_payload"}
     assert fixed == {"bpp": 16.0, "quantizable_entries": 1, "quantizable_params": params,
                      "excluded_entries": 1, "scope": "body_assignment_tensor_payload"}
 

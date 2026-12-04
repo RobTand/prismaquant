@@ -318,8 +318,7 @@ def _priced_projection_population(binding, build, formats):
     _require(bool(selected), "recipe has no Tessera-selected price units")
     metadata = recipe_serving_metadata(recipe)
     scope = _object(metadata.get("tessera_serving_scope"), "recipe serving scope")
-    _require(set(scope) - {"tp_degree"} == {"target", "by_unit"} and
-             canonical_json_sha256_normalized(scope, where="Tessera serving scope") ==
+    _require(canonical_json_sha256_normalized(scope, where="Tessera serving scope") ==
              build.get("tessera_serving_scope_sha256") and scope["target"] == build.get("tessera_serving_target"),
              "recipe serving scope differs from independent card.build scope digest or target")
     tp_degree = serving_scope_tp_degree(scope)
@@ -468,6 +467,7 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, read_artifac
     """
     from . import lane_eligibility as lane
     from .tessera_menu import tessera_tp_world_attested
+    from .tessera_runtime_contract import installed_runtime_snapshot
     try:
         _object(census, "route census")
         _object(build, "card.build")
@@ -504,9 +504,14 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, read_artifac
         _require(set(records) == set(owner_maps) == set(CENSUS_PHASE_REGIMES) and
                  set(table.regimes) == set(CENSUS_PHASE_REGIMES.values()), "census must cover exactly both driven phases/all regimes")
         rank_records = _census_rank_observations(census, tp_degree, target, records)
+        runtime = installed_runtime_snapshot() if tp_degree > 1 else None
+        family_admission = {
+            family: tessera_tp_world_attested(family, tp_degree, runtime=runtime)
+            for family in {row["payload_family"] for row in units.values()}
+        }
         routes = {}
         for unit, row in units.items():
-            legal, reason = tessera_tp_world_attested(row["payload_family"], tp_degree)
+            legal, reason = family_admission[row["payload_family"]]
             _require(legal, f"{unit}: {reason}")
             facts = lane.unit_structural_facts(unit, row["format"], is_routed_moe=row["context"]["structure"] == "routed_moe",
                 role_split=False, in_features=row["columns"], out_features=row["rows"], published_formats=formats)

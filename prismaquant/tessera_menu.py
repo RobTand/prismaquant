@@ -458,7 +458,7 @@ def tessera_tp_axis_legal(
 
 
 def tessera_tp_world_attested(
-    family: "str | TesseraFamily", tp_degree: int,
+    family: "str | TesseraFamily", tp_degree: int, *, runtime=None,
 ) -> tuple[bool, str]:
     """Does the pinned contract attest this family at this world size?
 
@@ -481,7 +481,7 @@ def tessera_tp_world_attested(
         # whenever no contract is pinned -- including on the research menu,
         # whose entire purpose is to price rungs nothing attests.
         return True, ""
-    return _tp_world(spec, tp, _tensor_parallel_facts())
+    return _tp_world(spec, tp, _tensor_parallel_facts(runtime))
 
 
 def _tp_world(spec: TesseraFamily, tp: int,

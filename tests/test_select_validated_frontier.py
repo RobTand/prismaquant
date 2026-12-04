@@ -784,6 +784,8 @@ def test_mutable_source_cannot_supply_an_unmeasured_denominator(tmp_path):
         dict(label="known", path=str(source), bpp=4.2, kl=.01, bpp_scope=BODY_BPP, bpp_quantizable_params=512),
         dict(label="unknown", path=str(source), bpp=4.1, kl=.02, bpp_scope=BODY_BPP),
     ]
+    for row in rows:
+        row["assignment_sha256"] = assignment_serialization_sha256({"body": "BF16"})
     for count in ({}, {"quantizable_params": 512, "bpp_quantizable_params": 512}):
         source.write_text(json.dumps({"assignment": {"body": "BF16"}, **count}))
         with pytest.raises(ValueError, match="common bpp measurement population"):

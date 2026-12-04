@@ -1344,7 +1344,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
     from the absence of another key.
     """
     from .lane_eligibility import (
-        SCOPED_LANE_SCHEMAS, QUALIFICATION_DEVICE_QUALIFIED, ROUTE_STATUS_BACKED,
+        QUALIFICATION_DEVICE_QUALIFIED, ROUTE_STATUS_BACKED,
         ROUTE_STATUS_BACKED_WITH_SERVE_FLAG, cell_matches_serving_context,
         load_eligibility_table, load_published_formats, resolve_unit_route,
         unit_structural_facts,
@@ -1367,9 +1367,8 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
     try:
         payload = json.loads(Path(assignment_path).read_bytes())
         meta = layer_config_metadata(payload) | recipe_serving_metadata(payload, where=str(assignment_path))
-        if target is None and table.schema not in SCOPED_LANE_SCHEMAS:
-            return None
-        target = require_serving_target(target, table=table)
+        if target is None:
+            return require_serving_target(target, table=table)
         assignment = canonicalize_assignment(layer_config_entries(payload, where=str(assignment_path)))
         scope = meta.get("tessera_serving_scope")
         if not isinstance(scope, Mapping):
@@ -1379,6 +1378,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
             raise TesseraExportLaneError(
                 "export target disagrees with the allocation target: "
                 f"export={target.as_dict()}, allocation={scope['target']}")
+        target = require_serving_target(target, table=table)
         tp_degree = serving_scope_tp_degree(scope)
         by_unit = scope["by_unit"]
         population = meta.get(POPULATION_KEY)
@@ -1925,8 +1925,7 @@ def require_priced_export_inputs(
       row's answer, not its name's (#221).
     """
     from .footprint import _read_safetensors_header
-    from .layer_config import (canonicalize_assignment, layer_config_metadata,
-                               validate_layer_config_payload)
+    from .layer_config import canonicalize_assignment, layer_config_entries, layer_config_metadata
     from .nvfp4_activation_contract import (
         is_routed_expert_projection_name, routed_expert_scale_group,
     )
@@ -1944,8 +1943,7 @@ def require_priced_export_inputs(
         carried_units, expand_stack_decision_assignment,
     )
     config = json.loads(Path(assignment_path).read_text())
-    validate_layer_config_payload(config, str(assignment_path))
-    assignment = canonicalize_assignment(config)
+    assignment = canonicalize_assignment(layer_config_entries(config, where=str(assignment_path)))
     # The names the allocation stamped, before any stack expansion: a
     # per-unit seal map (#1270) is keyed by the cost table's own names.
     stamped_names = {name for name, fmt in assignment.items()
