@@ -914,8 +914,9 @@ def main(argv=None):
     uniform_control = None
     uniform_plan_stacked = None
     if args.write_uniform_plan is not None:
-        units = surface.units_from_plan(
-            logical_plan, wire_shapes(shapes, surface, config=source_config))
+        units = surface.units_from_plan(logical_plan, wire_shapes(
+            shapes, surface, config=source_config,
+            tensors=[t for t, e in logical_plan.items() if isinstance(e, dict) and t in shapes]))
         control_kwargs = {"grid": args.control_grid} if args.control_grid is not None else {}
         uniform_control = surface.uniform_control(
             units, rule=args.control_rule, **control_kwargs)

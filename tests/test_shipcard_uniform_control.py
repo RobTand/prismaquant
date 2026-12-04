@@ -1743,3 +1743,25 @@ def test_round7_snapshot_drift_covers_every_accepted_identity_input(tmp_path, na
         assert snap["check_unchanged"]() == []
         target.write_text('{"revision": 2}')
         assert any(name in problem for problem in snap["check_unchanged"]())
+
+
+def test_round7_a_file_that_changes_between_scope_reads_refuses(tmp_path, monkeypatch):
+    """Round 7 review 1: the first observation stands; two scopes that saw different bytes refuse."""
+    import prismaquant.shipcard as sc
+
+    (tmp_path / "config.json").write_text("{}")
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.write_text('{"version": 1}')
+    original, reads = sc._reference_model_sha, []
+
+    def read_then_edit(*args, **kwargs):
+        digest = original(*args, **kwargs)
+        reads.append(digest)
+        if len(reads) == 1:
+            tokenizer.write_text('{"version": 2, "longer": true}')
+        return digest
+
+    monkeypatch.setattr(sc, "_reference_model_sha", read_then_edit)
+    with pytest.raises(ValueError, match="tokenizer.json changed between identity scope reads"):
+        with open_checkpoint_snapshot(tmp_path, compute_legacy_scopes=True):
+            pass

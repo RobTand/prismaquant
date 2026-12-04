@@ -480,9 +480,14 @@ def _walk_dir_fd_auxiliary(
                 parent_fd, name, where=str(root), allow_symlinks=allow_symlinks
             )
         auxiliary[rel] = {"bytes": int(size_b), "sha256": digest_hex}
-        if signatures is not None:
-            signatures[rel] = sig
+        _keep_first_signature(signatures, rel, sig)
     return auxiliary
+
+
+def _keep_first_signature(signatures, rel, sig) -> None:
+    """Record a file's first observation; two identity scopes that saw it differ refuse."""
+    if signatures is not None and signatures.setdefault(rel, sig) != sig:
+        raise ValueError(f"{rel} changed between identity scope reads")
 
 
 def _identity_file_signatures(dir_fd: int, root: Path, excluded: set[str], *,
@@ -605,8 +610,8 @@ def _reference_model_sha(
         frozen_files=frozen_files,
         allow_symlinks=allow_symlinks,
     )
-    if signatures is not None and quant_read is not None and quant_read[1] is not None:
-        signatures["quant_config.json"] = quant_read[1]
+    if quant_read is not None and quant_read[1] is not None:
+        _keep_first_signature(signatures, "quant_config.json", quant_read[1])
     raw_quant_cfg: dict[str, Any] | None = None
     canonical_quant_cfg: dict[str, Any] | None = None
     if quant_read is not None:
@@ -671,8 +676,7 @@ def _reference_model_sha(
                     dir_fd, name, where=str(root), allow_symlinks=allow_symlinks
                 )
                 codebooks[name] = {"bytes": cb_size, "sha256": cb_sha}
-                if signatures is not None:
-                    signatures[name] = cb_sig
+                _keep_first_signature(signatures, name, cb_sig)
     else:
         codebooks = {
             p.name: {

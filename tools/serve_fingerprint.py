@@ -1832,7 +1832,6 @@ def artifact_binding(
     documentation_names = {
         "README.md",
         "shipcard.json",
-        "uniform_control_manifest.json.gz",
         *CARD_FIGURE_FILENAMES,
     }
     observed: dict[str, int] = {}
@@ -2437,11 +2436,13 @@ def _same_host(a: str, b: str) -> bool:
 
 def _reaches(url_host: str, address: str) -> bool:
     """Whether a socket bound to ``address`` accepts a connection to ``url_host``."""
+    # An IPv6 wildcard reaches IPv4 only when its IPV6_V6ONLY is 0, which
+    # /proc/net/tcp6 does not show; an IPv4 destination needs an IPv4 socket.
     bound = _norm_host(address)
-    if bound in {"::", "*"}:
+    if bound == "*":
         return True
-    if bound == "0.0.0.0":
-        return url_host == "localhost" or ":" not in url_host
+    if bound in {"::", "0.0.0.0"}:
+        return url_host == "localhost" or (":" in url_host) == (bound == "::")
     return _same_host(url_host, bound)
 
 

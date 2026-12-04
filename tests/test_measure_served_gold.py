@@ -506,3 +506,35 @@ def test_listener_origin_names_the_attested_address_family():
                 "listeners": [{"port": 8123, "address": "0.0.0.0", "family": "ipv4"}]}
     assert sf.listener_origin_matches("http://127.0.0.1:8123", wildcard)
     assert not sf.listener_origin_matches("http://[::1]:8123", wildcard)
+
+
+def test_an_ipv6_wildcard_is_no_evidence_of_an_ipv4_listener():
+    """Round 7 review 2: /proc/net/tcp6 hides IPV6_V6ONLY, so `::` attests IPv6 only."""
+    from tools import serve_fingerprint as sf
+
+    ipv6_any = {"launch_host": "::", "launch_port": 8123,
+                "listeners": [{"port": 8123, "address": "::", "family": "ipv6"}]}
+    assert not sf.listener_origin_matches("http://127.0.0.1:8123", ipv6_any)
+    assert sf.listener_origin_matches("http://[::1]:8123", ipv6_any)
+    both = {**ipv6_any, "listeners": [*ipv6_any["listeners"],
+                                      {"port": 8123, "address": "127.0.0.1", "family": "ipv4"}]}
+    assert not sf.listener_origin_matches("http://127.0.0.1:8123", both)  # --host :: names IPv6
+    assert sf.listener_origin_matches("http://127.0.0.1:8123", {**both, "launch_host": "127.0.0.1"})
+
+
+def test_a_former_sidecar_name_is_an_ordinary_uninventoried_file(tmp_path):
+    """Round 7 review 3: an unlisted former sidecar name is not documentation."""
+    from tools import serve_fingerprint as sf
+
+    ledger = {"schema": "prismaquant.cb_export_artifact_inventory.v1",
+              "scope": "all_regular_files_recursive", "file_bytes": {}, "export_directory_bytes": 0}
+    config = tmp_path / "quant_config.json"
+    for _ in range(8):  # the inventory names its own size
+        config.write_text(json.dumps({"provenance": {"artifact_inventory": ledger}}))
+        if config.stat().st_size == ledger["export_directory_bytes"]:
+            break
+        ledger["file_bytes"][config.name] = ledger["export_directory_bytes"] = config.stat().st_size
+    assert sf.artifact_binding(tmp_path)["artifact_bytes"] == config.stat().st_size
+    (tmp_path / ("uniform_control" + "_manifest.json.gz")).write_bytes(b"ordinary extra file")
+    with pytest.raises(ValueError, match="differ from finalized inventory"):
+        sf.artifact_binding(tmp_path)
