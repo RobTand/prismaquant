@@ -1099,14 +1099,15 @@ supplies `--graph-json` and `--uncertain`. Set `PQ_GRAPH_RS_BIN` to the binary
 path to select Rust in `tools/bazel/generate.sh`. The CI gate uses the Python
 generator. See the [parity and benchmark report](measurements/2026-12-02-pq-graph-rs-benchmark.md).
 
-As of: 2026-12-03, gate test-growth check, PQ #3944 and #5710.
+As of: 2026-12-04, gate test-growth check, PQ #3944, #5710 and #5833.
 Source: `tools/ci/test_growth.py` and `tools/ci/static_checks.sh`, based on main
-`f14ef7f34`. The gate's Graph impact job and the pre-queue command refuse a PR that
+`3e6fd0881`. The gate's Graph impact job and the pre-queue command refuse a PR that
 adds more than 250 net lines to `tests/*.py` unless one of its commits has a
 `Test-lines: <reason>` trailer. A queue draft has one or more commits on its
 first-parent path. Each has two parents and the subject "Merge of PR N" or
 "Merge of #N". The gate checks each draft PR separately. It checks any other
-range as one PR.
+range as one PR, counted from its merge-base with the base, so lines that `main`
+added or deleted after the branch point are not the PR's.
 250 is the PQ+T lead's number: 17 of 250 merges of 30 days were above it and held
 77 % of the net test growth.
 
@@ -1183,6 +1184,18 @@ text only, no issue lookup) and `gate` on each draft.
 Each draft checks up to 8 PRs on the newest main, in `queue` label order; a failed batch is split. A PR with the label `priority` (a lead puts it, on the global lead's ruling) goes next after the running draft (#4276).
 Bazel and hosted gate jobs run only on authenticated Mergify drafts or `gate-canary` PRs.
 Graph impact runs on every PR. The post-merge CPU suite remains on Python 3.12.
+
+As of: 2026-12-04, prequeue test selection, PQ #5821. Source: `tools/ci/prequeue.py`, `.mergify.yml`.
+Queue admission requires a successful `prequeue` commit status on the original
+PR head. `tools/ci/prequeue.py` fetches `origin/main` and runs the Remote Bazel
+planner on that head and its merge base with `origin/main`. It refuses any other
+`--base`, because a later ancestor would select fewer tests. It runs the planned
+amd64 targets uncached on BuildBuddy and runs the full amd64 hosted exception
+assignment. It records both verdicts in a receipt with the base and head SHAs,
+and the status description names the tested `base..head` range. `prequeue` is
+BuildBuddy evidence that the PR author runs. The batch draft's own `gate`
+result remains the merge verdict.
+See [the CI gate contract](ci_gate.md#test-selection-before-queue-admission).
 
 As of: 2026-12-02, closed-PR gate cancellation, PQ #5559. Source: `.github/workflows/cancel-closed-gate.yml`, `.github/workflows/gate.yml`.
 When a same-repository PR or Mergify draft closes, `cancel-closed-gate.yml`
