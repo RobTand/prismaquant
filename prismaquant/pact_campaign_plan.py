@@ -86,7 +86,7 @@ def build_campaign_plan(spec, base, output):
     model = base / spec["model"]
     config_bytes = (model / "config.json").read_bytes()
     config = campaign_json(config_bytes)
-    index = model / "model.safetensors.index.json"
+    source_index = model / "model.safetensors.index.json"
     profile = detect_profile(str(model), config=config)
     structure = profile.structure_spec()
     if structure is None or not structure.pact.declared:
@@ -229,7 +229,7 @@ def build_campaign_plan(spec, base, output):
                                          fixed_resident=resident, fixed_wire_manifest=manifest, fixed_wire=spec.get("fixed_wire", 0))
     roster = write(output, "topology.json", codec.encoded(asdict(topology)))
     write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=roster["sha256"],
-        config_sha256=bytes_sha256hex(config_bytes), index_sha256=file_sha256hex(index) if index.exists() else None,
+        config_sha256=bytes_sha256hex(config_bytes), index_sha256=file_sha256hex(source_index) if source_index.exists() else None,
         producer_modules=producer_modules, runtime_modules={module: profile.to_vllm_internal_name(module) for module in groups},
         lane=lane.id, architectures=config["architectures"], engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
