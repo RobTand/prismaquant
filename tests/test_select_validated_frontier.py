@@ -1192,6 +1192,15 @@ def test_tail_veto_cli_explicit_eta_beats_auto(tmp_path):
 # ---- the derived slack (--tail-eta auto) --------------------------------
 
 
+@pytest.mark.parametrize("value", [True, False, -0.01, "nan", "inf", "-inf", "1e999"])
+def test_invalid_tail_eta_refused_before_selection(value):
+    with pytest.raises(ValueError, match="tail.eta"):
+        _frontier_from_rows([], tail_eta=value)
+    with pytest.raises(SystemExit) as err:
+        main(_selector_args("unread.json", "unused", "unused", "unused", f"--tail-eta={value}"))
+    assert err.value.code == 2
+
+
 def test_tail_eta_auto_is_the_between_repeat_relative_stderr():
     repeats = [1.0, 1.1, 0.9, 1.0]
     eta, source = tail_eta_auto({"kl_max_repeats": repeats}, "kl_max")

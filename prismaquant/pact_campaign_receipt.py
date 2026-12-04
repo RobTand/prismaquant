@@ -124,6 +124,28 @@ def fit_histogram(plan, trace, fit):
     return histogram
 
 
+def check_source_spans(populations, spans):
+    if not spans:
+        return
+    require(spans.keys() == populations.keys(), "missing source token spans on one split")
+    by_document = defaultdict(list)
+    for split, rows in spans.items():
+        count, width = populations[split].shape
+        require(isinstance(rows, list) and len(rows) == count, "source token span population differs")
+        for row in rows:
+            corpus, document, start, end = (row[k] for k in ("corpus", "document", "start", "end"))
+            require(all(isinstance(k, str) and k for k in (corpus, document))
+                    and type(start) is int and type(end) is int and start >= 0 and end-start == width,
+                    "invalid source token span")
+            by_document[corpus, document].append((start, end, split))
+    for intervals in by_document.values():
+        ends = {"fit": 0, "gate": 0}
+        for start, end, split in sorted(intervals):
+            other = "gate" if split == "fit" else "fit"
+            require(start >= ends[other], "fit and gate source token spans overlap")
+            ends[split] = max(ends[split], end)
+
+
 def assemble_stage2(spec, base, output):
     evidence = {}
     def copy(key, ref):
@@ -139,15 +161,27 @@ def assemble_stage2(spec, base, output):
     for key in ("fit_ids","gate_ids","routing_traces"):
         if key in spec:
             copy(key,spec[key])
-    from safetensors.torch import load_file
+    from safetensors import safe_open
     from .tensor_digests import token_ids_int32_sha256
 
-    populations = {}
+    populations, spans = {}, {}
+    if "source_token_spans" in spec:
+        contract = campaign_json(copy("source_token_spans", spec["source_token_spans"]))
+        require(contract.keys() == {"fit", "gate"}, "missing source token spans on one split")
+        for split, record in contract.items():
+            require(record["ids_sha256"] == evidence[split+"_ids"]["sha256"], "source token spans bind different IDs")
+            spans[split] = record["rows"]
     for split in ("fit", "gate"):
-        ids = load_file(output/evidence[split+"_ids"]["path"])["input_ids"]
+        with safe_open(output/evidence[split+"_ids"]["path"], framework="pt", device="cpu") as reader:
+            ids = reader.get_tensor("input_ids")
+            metadata = reader.metadata() or {}
+            if "source_token_spans" in metadata:
+                rows = campaign_json(metadata["source_token_spans"])
+                require(spans.setdefault(split, rows) == rows, "source token spans differ from contract")
         require(ids.ndim == 2 and ids.numel() and not ids.is_floating_point() and not ids.is_complex()
                 and ids.min().item() >= 0 and ids.max().item() < 2**31, "invalid token window")
         populations[split] = ids
+    check_source_spans(populations, spans)
     window_ids = {s:{token_ids_int32_sha256([row]) for row in ids} for s,ids in populations.items()}
     require(window_ids["fit"].isdisjoint(window_ids["gate"]), "fit and gate token windows overlap")
     coordinates, synchronous = {}, {}
@@ -176,8 +210,11 @@ def assemble_stage2(spec, base, output):
             if len(ranks) > 1:
                 expected = {m:sum(f["bytes"] for f in table.values()) for m,table in producer["rank_frames"][r].items()}
                 require(census["export_binding_sha256"] == records["export_binding"]["sha256"]
+                        and census["rank_frames_sha256"] == codec.sha256(producer["rank_frames"][r])
                         and census["rank_wire_bytes"] == expected, "rank wire differs from producer manifest")
             inputs = census["measurement"]
+            require(inputs.get("source_token_spans_sha256") == evidence.get("source_token_spans", {}).get("sha256"),
+                    "different or missing source token spans contract")
             layout = census["placement"]["layout"]
             split = "gate" if layout == "alternating" else "fit"
             require(inputs["split"] == split and inputs["ids_sha256"] == evidence[split+"_ids"]["sha256"]

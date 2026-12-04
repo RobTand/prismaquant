@@ -79,12 +79,12 @@ def measure_arm(stage, spec, base, output):
         require(binding["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
                 and binding["source_files_sha256"] == spec["source_files"]["sha256"]
                 and binding["manifest_sha256"] == spec["manifest_sha256"], "different body export binding")
-        bind_export(checkpoint, plan, binding)
         manifest_path = checkpoint / "tessera_serving_manifest.json"
         snapshot.watch(manifest_path)
         manifest_ref = dict(path=manifest_path.name, sha256=spec["manifest_sha256"])
         manifest = read_pin(checkpoint, manifest_ref)
         modules, assignment = deployed(plan, topo, manifest)
+        rank_frames = bind_export(checkpoint, plan, binding, modules=modules)
         require(assignment == read_pin(base, spec["assignment"]), "deployed assignment differs")
     for name, info in modules.items():
         info["fixed"] = name in topo["fixed_wire_manifest"]
@@ -123,6 +123,8 @@ def measure_arm(stage, spec, base, output):
         ids = read_tensors(base, ids_ref)["input_ids"]
         measurement = dict(source_files_sha256=spec["source_files"]["sha256"], split=split, ids_sha256=ids_ref["sha256"], routing_sha256=spec.get("routing_traces",{}).get("sha256"),
             plan_inputs_sha256=spec["plan_inputs"]["sha256"], phases=spec["phases"], reps=spec["reps"])
+        if "source_token_spans" in spec:
+            measurement["source_token_spans_sha256"] = spec["source_token_spans"]["sha256"]
         if "environment" in spec:
             measurement["environment"] = spec["environment"]
         traces = read_tensors(base, spec["routing_traces"]) if plan["stacks"] else {}
@@ -193,7 +195,8 @@ def measure_arm(stage, spec, base, output):
                 isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],
                 wire_container_bytes=wire, isolated=times[r], launch_records=records[r], runtime=runtime)
             if degree > 1:
-                frames = binding["rank_frames"][r]
+                frames = rank_frames[r]
+                census["rank_frames_sha256"] = codec.sha256(frames)
                 require(frames.keys() == wire.keys(), "incomplete producer rank frame roster")
                 census["export_binding_sha256"] = spec["export_binding"]["sha256"]
                 census["rank_wire_bytes"] = {m:sum(f["bytes"] for f in table.values()) for m,table in frames.items()}

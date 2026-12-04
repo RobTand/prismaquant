@@ -93,14 +93,14 @@ def catalog_record(catalog, fmt, unit):
 
 
 @contextmanager
-def pinned_snapshot(source, sha256, label):
+def pinned_snapshot(source, sha256, label, directory):
     """Copy into private scratch so a pathname reader consumes exactly the verified bytes."""
     from shutil import copyfileobj
     from tempfile import TemporaryDirectory
     from .digests import file_sha256hex
 
-    with TemporaryDirectory(prefix="pact-read-") as directory:
-        path = Path(directory) / "snapshot"
+    with TemporaryDirectory(prefix="pact-read-", dir=directory) as private:
+        path = Path(private) / "snapshot"
         with open(source, "rb") as src, path.open("xb") as dst:
             copyfileobj(src, dst, length=1 << 20)
         require(file_sha256hex(path) == sha256, f"{label} digest differs for {source}")

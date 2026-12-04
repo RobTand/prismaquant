@@ -75,7 +75,7 @@ def wire_shard(spec, base, output, *, device="cuda"):
             require(not part.padding_rows, f"{owner} needs padded source wires")
             partitions[part.tensor].append(part)
         if len(parts) > len(keys):
-            from tessera.cached_unit import dense_role_input_identity, dense_role_name
+            from tessera.cached_unit import dense_role_input_identity, dense_role_name, encoding_input_identity
             from tessera.export_serving import read_input_scales, validate_nvfp4_dense_input_scales
 
             for fmt in formats:
@@ -107,9 +107,11 @@ def wire_shard(spec, base, output, *, device="cuda"):
                 sliced = part is not None and part.source_rows != weight.shape[0]
                 role_weight = weight.narrow(0, part.row_offset, part.source_rows) if sliced else weight
                 wire_name = dense_role_name(part, weight.shape[0]) if sliced else tensor
-                identity = cached_input_identity(None, role_weight, tensor, routed, grid, rate, activation=activation)
                 if sliced:
-                    identity = dense_role_input_identity(identity, part, weight.shape[0], input_global_scale=scales.get(fmt))
+                    inputs = encoding_input_identity(role_weight, part.tensor, grid, rate, activation=activation)
+                    identity = dense_role_input_identity(inputs, part, weight.shape[0], input_global_scale=scales.get(fmt))
+                else:
+                    identity = cached_input_identity(None, role_weight, tensor, routed, grid, rate, activation=activation)
                 wire = encode_linear_planes(role_weight.float(), grid=grid, q256=rate, name=wire_name,
                     body=recipe.body, span=recipe.span, scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
                     window_seed=recipe.window_seed, window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma,

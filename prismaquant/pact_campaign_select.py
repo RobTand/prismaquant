@@ -8,13 +8,14 @@ from .commingling_receipt import ComminglingScope
 from .digests import DIRECT_ASCII_STRICT as codec
 from .footprint import assignment_serialization_sha256
 from .pact_v2_promotion import admit_served_pact_v2_proposal, build_validated_frontier_row
-from .select_validated_frontier import main as select_frontier
+from .select_validated_frontier import main as select_frontier, parse_tail_eta
 
 
 def select(spec, base, output, *, frontier_base=None, recorded_selection=None):
     from .kl_measurement import summarize_per_sequence_kl
     from .pact_campaign_io import campaign_label, pin, read_pin, require, write
 
+    tail_eta = parse_tail_eta(spec.get("tail_eta", "auto"))
     solved = read_pin(frontier_base or base, spec["frontier_summary"])
     stage3 = pin(frontier_base or base, spec["frontier_summary"]).path.parent
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
@@ -139,7 +140,7 @@ def select(spec, base, output, *, frontier_base=None, recorded_selection=None):
     write(output, "validation.json", codec.encoded({"results": list(rows.values())}))
     flags = ["--validation-json", "validation.json", "--mode", spec["mode"], "--tail-veto", "kl_max",
              "--output-layer-config", "selected_layer_config.json", "--output-assignment", "selected_assignment.json",
-             "--output-summary", "selection.json", "--tail-eta", str(spec.get("tail_eta", "auto"))]
+             "--output-summary", "selection.json", "--tail-eta", str(tail_eta)]
     if ack := spec.get("acknowledge_outstanding_uniform_control"):
         flags += ["--acknowledge-outstanding-uniform-control", ack]
     with chdir(output):

@@ -103,7 +103,8 @@ def test_offload_split_source_and_arm_view(tmp_path):
         body_source(spec, tmp_path, body)
 
 
-@pytest.mark.parametrize("change", ["none", "rank", "arm", "overlap", "coordinates", "crossed", "wire"])
+@pytest.mark.parametrize("change", ["none", "rank", "arm", "overlap", "coordinates", "crossed", "wire",
+                                    "span_overlap", "span_touch", "span_missing"])
 def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, change):
     from safetensors.torch import save
     from copy import deepcopy
@@ -118,7 +119,19 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     topo = put("topology.json",dict(blocks=[dict(module=n) for n in order]))
     plan = put("plan.json",dict(tensor_parallel=2,topology_sha256=topo["sha256"],stacks={}))
     def tokens(name, rows):
-        return write(tmp_path, name, save({"input_ids": torch.tensor(rows)}))
+        metadata = {}
+        if change.startswith("span_"):
+            if name == "fit":
+                rows = [[17, 18, 19, 20], [25, 26, 27, 28]]
+                start = 0
+            else:
+                rows = [[18, 19], [30, 31]]
+                start = 4 if change == "span_touch" else 1
+            if name == "fit" or change != "span_missing":
+                spans = [dict(corpus="books", document=str(i), start=start, end=start + len(row))
+                         for i, row in enumerate(rows)]
+                metadata["source_token_spans"] = codec.encoded(spans).decode()
+        return write(tmp_path, name, save({"input_ids": torch.tensor(rows)}, metadata=metadata))
     fit = tokens("fit", [[17], [18]])
     gate = tokens("gate", [[18], [17]] if change == "overlap" else [[23], [24]])
     source_files = put("files", {"model.safetensors":"1"*64})
@@ -141,7 +154,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
             tessera_commit=scope["tessera_commit"],contract_sha256=scope["contract_sha256"],decode_once="0",execution_mode="eager"),
             placement=dict(layout="uniform"),isolated_stream_prime_cycles=2000,measurement=inputs,
             checkpoint_manifest_sha256=manifest["sha256"],resident_cuda_bytes=229+2*rank,
-            backings=backings,operators=ops,fixed_modules=["norm"], export_binding_sha256=refs["export_binding"]["sha256"],
+            backings=backings,operators=ops,fixed_modules=["norm"], rank_frames_sha256=codec.sha256(frames[rank]), export_binding_sha256=refs["export_binding"]["sha256"],
             rank_wire_bytes={n:40+i+(1-rank if change=="wire" else rank) for i,n in enumerate(order)})
         refs["census"].append(put(f"c{rank}",census))
         samples = []
@@ -175,8 +188,9 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                 trial = campaign_json((tmp_path/f"t{r}").read_bytes())
                 other["trials"][r] = put(f"u{r}", trial | dict(census_sha256=ref["sha256"], measurement=census["measurement"]))
         spec["arms"]["second"] = other
-    if change in ("rank", "arm", "overlap", "coordinates", "wire"):
-        message = {"rank":"trial census", "arm":"trial census", "overlap":"overlap", "coordinates":"coordinates", "wire":"rank wire"}[change]
+    if change in ("rank", "arm", "overlap", "coordinates", "wire", "span_overlap", "span_missing"):
+        message = {"rank":"trial census", "arm":"trial census", "overlap":"overlap", "coordinates":"coordinates", "wire":"rank wire",
+                   "span_overlap":"source token spans overlap","span_missing":"missing source token spans"}[change]
         with pytest.raises(ValueError, match=message):
             assemble_stage2(spec,tmp_path,out)
         return
@@ -389,11 +403,11 @@ def test_heldout_window_reads_full_teacher_vocabulary(tmp_path):
     teacher = score_window(probe([0.25, 0.25, 0.5]), tokens, path, None)
     assert teacher["token"] == 2 and teacher["nll"] == pytest.approx(log(4))
     ref = dict(path=str(path), sha256=file_sha256hex(path))
-    arm = score_window(probe([0.125, 0.125, 0.75]), tokens, None, ref)
+    arm = score_window(probe([0.125, 0.125, 0.75]), tokens, tmp_path/"arm.npy", ref)
     assert arm["nll"] == pytest.approx(log(8))
     assert arm["kl"] == pytest.approx(0.5 * log(2) + 0.5 * log(2 / 3))
     with pytest.raises(ValueError, match="teacher window digest"):
-        score_window(probe([0.125, 0.125, 0.75]), tokens, None, dict(ref, sha256="0"*64))
+        score_window(probe([0.125, 0.125, 0.75]), tokens, tmp_path/"arm.npy", dict(ref, sha256="0"*64))
 
 
 def test_deployed_qkvz_keeps_physical_wires_and_prices_the_two_checkpoint_projections():
@@ -462,12 +476,13 @@ def test_teacher_logits_consume_authenticated_snapshot(tmp_path, monkeypatch):
     pin = dict(path=str(path), sha256=file_sha256hex(path))
     def switch(reader):
         def read(*args, **kwargs):
+            assert Path(args[0]).parent.parent == tmp_path
             np.save(path, original[:, ::-1])
             return reader(*args, **kwargs)
         return read
     monkeypatch.setattr(np, "load", switch(np.load))
     model = SimpleNamespace(compute_logits=lambda x:x)
-    result = score_window(SimpleNamespace(rank=0, hidden=hidden, model=model), [0,1,0], None, pin)
+    result = score_window(SimpleNamespace(rank=0, hidden=hidden, model=model), [0,1,0], tmp_path/"arm.npy", pin)
     assert result["kl"] == pytest.approx(0., abs=1e-14)
 
 
@@ -529,7 +544,48 @@ def test_served_index_pins_metadata_and_tensor_mapping(tmp_path):
     cfg = write(tmp_path,"config.json",b"{}")
     binding = dict(tensors=mapping, files={file.name:file_sha256hex(file)}, config_sha256=cfg["sha256"],
                    index_sha256=file_sha256hex(index))
-    bind_export(tmp_path, {"shared_files":{}}, binding)
+    bind_export(tmp_path, {"shared_files":{}, "tensor_parallel":1}, binding)
     index.write_bytes(codec.encoded({"weight_map":mapping, "metadata":{"total_size":17}}))
     with pytest.raises(ValueError, match="served body"):
-        bind_export(tmp_path, {"shared_files":{}}, binding)
+        bind_export(tmp_path, {"shared_files":{}, "tensor_parallel":1}, binding)
+
+
+@pytest.mark.parametrize("eta", [True, False, -1, "inf", "nan", float("1e999")])
+def test_campaign_rejects_invalid_eta_before_reading_inputs(tmp_path, eta):
+    from prismaquant.pact_campaign_select import select
+    with pytest.raises(ValueError, match="tail.eta"):
+        select({"tail_eta":eta}, tmp_path, tmp_path)
+
+
+def test_rank_frames_bind_the_mounted_wire_and_role_order(tmp_path):
+    from copy import deepcopy
+    from tessera.export import encode_linear_planes
+    from tessera.fused_frame import pack_fused
+    from prismaquant.digests import bytes_sha256hex
+    from prismaquant.pact_campaign_wire import producer_rank_frames
+    from prismaquant.pact_campaign_offload import bind_export
+    from prismaquant.tessera_formats import get_tessera_family
+
+    module = "linear"
+    key = module + ".wire_bytes"
+    roles, wires = [], []
+    grid = get_tessera_family("TESSERA_E4M3_K1").payload_grid()
+    weights = torch.randn((2, 32, 256), generator=torch.Generator().manual_seed(5774))
+    for role, weight in zip(("q", "k"), weights, strict=True):
+        blob = encode_linear_planes(weight, grid=grid, q256=1024, name=role, scale_refit=1)[0].blob
+        roles.append(dict(tensor=role, role=role, rows=32, cols=256, cached_blob_sha256=bytes_sha256hex(blob)))
+        wires.append((role, 32, blob))
+    file = tmp_path/"model.safetensors"
+    save_file({key:torch.frombuffer(bytearray(pack_fused(wires)),dtype=torch.uint8)}, file)
+    config = write(tmp_path, "config.json", b"{}")
+    plan = dict(shared_files={}, tensor_parallel=2, rank_shapes={"q":[16,256], "k":[16,256]})
+    modules = {module:dict(source_roles=roles, member_order=["q","k"], source_module=module, roles=roles)}
+    frames = producer_rank_frames(plan, modules, tmp_path)
+    binding = dict(tensors={key:file.name}, index_sha256=None, config_sha256=config["sha256"],
+                   files={file.name:file_sha256hex(file)}, rank_frames=frames)
+    assert frames[0][module][key]["sha256"] != frames[1][module][key]["sha256"]
+    assert bind_export(tmp_path, plan, binding, modules=modules) == frames
+    forged = deepcopy(binding)
+    forged["rank_frames"][0][module][key]["roles"].reverse()
+    with pytest.raises(ValueError, match="served rank frames"):
+        bind_export(tmp_path, plan, forged, modules=modules)

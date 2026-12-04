@@ -89,7 +89,7 @@ def composed_index(body, mapping, shared):
     return dict(metadata=dict(total_size=payload+shared["payload_bytes"]), weight_map=mapping | shared["weight_map"])
 
 
-def bind_export(checkpoint, plan, binding, *, composed=True):
+def bind_export(checkpoint, plan, binding, *, composed=True, modules=None):
     """Check the files that the loader will open against the completed export."""
     from tessera.checkpoint_identity import source_inventory
 
@@ -104,6 +104,11 @@ def bind_export(checkpoint, plan, binding, *, composed=True):
             "served body or configuration differs from export")
     if shared:
         bind_shared_view(shared, checkpoint, mapping)
+    if composed and plan["tensor_parallel"] > 1:
+        from .pact_campaign_wire import producer_rank_frames
+        observed = producer_rank_frames(plan, modules, checkpoint)
+        require(observed == binding["rank_frames"], "served rank frames or roles differ from producer")
+        return observed
 
 
 def body_source(spec, base, output):

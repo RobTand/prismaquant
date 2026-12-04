@@ -250,7 +250,7 @@ def stage1(spec, base, output):
     if packed and not fixed:
         route_path = pin(base, trace_ref).path
         prefix = f"fit.layers.{block['layer_index']}."
-        with pinned_snapshot(route_path, trace_ref["sha256"], "routing trace") as path, safe_open(path, framework="pt", device="cpu") as f:
+        with pinned_snapshot(route_path, trace_ref["sha256"], "routing trace", output) as path, safe_open(path, framework="pt", device="cpu") as f:
             trace = {k: f.get_tensor(prefix + k).cuda() for k in ("topk_ids", "topk_weights") if prefix + k in f.keys()}
         require(trace["topk_ids"].shape[:2] == fit.shape, "routing trace shape differs")
     def routes(i):

@@ -133,7 +133,7 @@ def price(spec, base, output):
             require(census["export_binding_sha256"] == ev[f"export/{arm}"].sha256
                     and producer["manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                     and producer["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
-                    and frames.keys() == modules.keys()
+                    and census["rank_frames_sha256"] == codec.sha256(frames) and frames.keys() == modules.keys()
                     and census["rank_wire_bytes"] == {m:sum(f["bytes"] for f in by_key.values())
                                                        for m,by_key in frames.items()}, "different producer rank frames")
         arm_formats = {}
