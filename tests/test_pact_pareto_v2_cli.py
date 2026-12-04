@@ -89,6 +89,20 @@ def test_publishes_exact_points_and_residency_crossover(menu, objective, spec, c
     assert not expected
 
 
+def test_cli_replays_the_latency_selection_by_default(menu):
+    inputs, argv = cli_inputs(menu, goal="frontier")
+    output = menu.root / "latency.json"
+    argv += ["--pact-max-loss-rel", "1/200"]
+    assert pact_v2_cli.main(["--output", str(output), *argv]) == 0
+    raw = output.read_bytes()
+    doc = solve_and_publish_v2(**inputs, max_loss_rel="1/200")
+    assert raw == DIRECT_ASCII_STRICT.encoded(doc)
+    point = next(p for p in doc["points"] if p["point_id"] == doc["selected_point_id"])
+    proposal = menu.root / "proposal.json"
+    assert pact_v2_cli.replay_main(["--frontier", str(output), "--layer-config", str(proposal), *argv]) == 0
+    assert load_assignment(proposal) == point["assignment"]
+
+
 def test_cli_replays_any_published_point_and_refuses_tampering(menu, capsys):
     doc, path, _, argv = run_cli(menu, goal="frontier", limits=Limits(max_dominance_checks=5000))
     first, point, *_ = doc["points"]

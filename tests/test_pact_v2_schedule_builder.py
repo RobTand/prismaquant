@@ -10,10 +10,12 @@ from random import Random
 
 import pytest
 
+from prismaquant.activation_operators import NVFP4_T2, candidate_format
 from prismaquant.commingling_receipt import ComminglingScope, load_commingling_penalties
 from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from prismaquant.pact_v2_binder import (
-    OperatorUse, PhysicalSchedule, PinnedFile, WorkloadCaps, decode_workload, replay_pareto_v2, solve_and_publish_v2,
+    OperatorUse, PhysicalSchedule, PinnedFile, WorkloadCaps, WorkloadSpec, decode_workload, replay_pareto_v2,
+    solve_and_publish_v2,
 )
 from prismaquant.pact_v2_schedule_builder import (
     BlockTopology, EdgeTopology, ModelTopology, assemble_commingling_receipt, build_physical_schedule,
@@ -121,6 +123,81 @@ def open_receipt(root, args):
     source.path.write_bytes(built.raw_bytes)
     receipt = load_commingling_penalties(source.path, expected_sha256=source.sha256, expected_scope=args["scope"])
     return source, receipt
+
+
+def decode_batch_solve_inputs(root):
+    raw = receipt_fixture(root)
+    scope = raw["scope"]
+    scope["phases"] = {f"B{batch}": dict(M=batch, batch_size=batch, context_length=2048) for batch in (1, 4, 8)}
+    scope["fixed_launches"] = {phase: [] for phase in scope["phases"]}
+    fast = candidate_format(B, NVFP4_T2)
+    options = (("bf16", A), ("native", fast))
+    isolated = {}
+    for (tag, fmt), family, times in zip(options, (BF, FP4), (("1.3", "2.6", "5.2"), (1, 2, 4)), strict=True):
+        key = f"{tag}/proj"
+        op = op_row(family, "proj", ("proj",), (1024 if fmt == A else 896,))
+        if fmt == fast:
+            op["activation_contract"] = NVFP4_T2
+        op["launches"] = {phase: [f"{tag}/kernel", f"{phase}/decoder"] for phase in scope["phases"]}
+        scope["operators"][key] = op
+        raw["checkpoint_rows"].extend(dict(phase=phase, active_set=[family], observation=observation(0))
+                                      for phase in scope["phases"])
+        isolated.update(((phase, key), ms) for phase, ms in zip(scope["phases"], times, strict=True))
+    raw.pop("schema")
+    raw.pop("fused_models")
+    raw["ticks_per_ms"] = 100
+    source, receipt = open_receipt(root, raw)
+    topology = ModelTopology((BlockTopology(0, "proj", "proj", ("weight",), "input", "proj"),), ())
+    built = build_physical_schedule(topology, receipt, {"weight": {A: 199, fast: 200}},
+                                    {("proj", A): 20, ("proj", fast): 12}, isolated,
+                                    resident_bytes={("proj", A): (40,), ("proj", fast): (24,)},
+                                    candidate_formats=options, byte_scope="fixture frame bytes")
+    return dict(receipt=source, expected_scope=scope,
+                schedule=write_physical_schedule(built, root / "schedule.json"),
+                workload=WorkloadSpec("step", 4, ((1, 2), (4, 3), (8, 1)), decode_only=True),
+                caps=WorkloadCaps(20, (40,), None, 6), objective="workload_ms")
+
+
+def test_decode_batch_weights_select_and_replay_the_native_lane(tmp_path):
+    inputs = decode_batch_solve_inputs(tmp_path)
+    pure = solve_and_publish_v2(**inputs)
+    assert pure["workload"]["decode_only"] is True
+    (slow,) = pure["points"]
+    assert slow["assignment"] == {"weight": A} and slow["loss"] == 199
+    assert Fraction(slow["workload_ticks"], pure["ticks_per_ms"]) == Fraction("3.9")
+
+    policy = dict(goal="frontier", max_loss_rel="1/199")
+    selected = solve_and_publish_v2(**inputs, **policy)
+    fast = next(p for p in selected["points"] if p["point_id"] == selected["selected_point_id"])
+    assert fast["assignment"] == {"weight": candidate_format(B, NVFP4_T2)}
+    assert [Fraction(t, selected["ticks_per_ms"]) for t in fast["phase_ticks"]] == [1, 2, 4]
+    assert Fraction(fast["workload_ticks"], selected["ticks_per_ms"]) == 3
+    assert selected["latency_selection"] == dict(
+        rule="min_workload_ticks_within_relative_loss", max_loss_rel="1/199", selected_point_id=fast["point_id"],
+        pure_loss_point_id=slow["point_id"], delta_loss=1, delta_wire_bytes=-8, delta_workload_ticks=-360,
+    )
+    assert solve_and_publish_v2(**inputs, goal="frontier", max_loss_rel="0.005")["selected_point_id"] == slow["point_id"]
+    raw = DIRECT_ASCII_STRICT.encoded(selected)
+    digest = bytes_sha256hex(raw)
+    check = replay_pareto_v2(selected, raw, digest, point_id=fast["point_id"], **inputs, **policy)
+    assert (check.frontier_sha256, check.assignment_sha256) == (digest, fast["assignment_sha256"])
+    with pytest.raises(ValueError, match="frontier replay differs"):
+        replay_pareto_v2(selected, raw, digest, point_id=fast["point_id"], **inputs, goal="frontier", max_loss_rel=0)
+
+
+@pytest.mark.parametrize(("invalid_ms", "reason"), [(None, "missing isolated"), (0, "positive active phase")])
+def test_latency_selection_refuses_unpriced_decode_batch(tmp_path, invalid_ms, reason):
+    inputs = decode_batch_solve_inputs(tmp_path)
+    schedule = inputs["schedule"].read_json()
+    timing = schedule["blocks"][0][1]["phase_ms"]
+    if invalid_ms is None:
+        del timing["B8"]
+    else:
+        timing["B8"] = invalid_ms
+    result = solve_and_publish_v2(**(inputs | {"schedule": pin(tmp_path, "invalid", schedule)}),
+                                  goal="frontier", max_loss_rel="1/199")
+    assert (result["status"], result["selected_point_id"], result["points"]) == ("coverage_error", None, [])
+    assert reason in result["first_refusal"]
 
 
 @pytest.mark.parametrize("hybrid,ranks", [(False, 1), (False, 2), (True, 1), (True, 2)])
@@ -374,6 +451,7 @@ def test_builder_refuses_unpriced_or_ambiguous_inputs(tmp_path):
         (dict(wire_bytes=wire | {("fixed.head", A): 100}), "outside quantizable topology"),
         (dict(isolated_phase_ms={k: v for k, v in times.items() if k != (D, "a/out")}), "missing isolated phase timing"),
         (dict(isolated_phase_ms=times | {(D, "a/out"): -1}), "negative loss or timing"),
+        (dict(isolated_phase_ms=times | {(D, "a/out"): 0}), "isolated decode timing must be positive"),
         (dict(isolated_phase_ms=times | {(D, "a/out"): "Infinity"}), "finite price"),
         (dict(candidate_formats=[("missing", A), CANDIDATES[1]]), "missing operator"),
         (dict(resident_bytes={k: (0,) for k in cells}), "differ from census"),

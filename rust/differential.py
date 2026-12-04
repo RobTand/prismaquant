@@ -17,6 +17,7 @@ from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from tests import test_pact_exact_v2 as cases
 from tests.pact_v2_fixtures import build_menu_case, historical_frontier_inputs
 from tests.test_pact_pareto_v2_cli import cli_inputs
+from tests.test_pact_v2_schedule_builder import decode_batch_solve_inputs
 
 SUITES = ["tests/test_pact_exact_v2.py", "tests/test_pact_pareto_v2_cli.py",
           "tests/test_pact_v2_binder.py", "tests/test_pact_v2_promotion.py"]
@@ -101,6 +102,13 @@ def main():
                                 "--layer-config", str(replay), "--", *argv]) == 0
         recovered = json.loads(replay.read_bytes())
         assert {k: recovered[k] for k in points[-1]["assignment"]} == points[-1]["assignment"]
+    with TemporaryDirectory() as tmp:
+        inputs = decode_batch_solve_inputs(Path(tmp)) | {"goal": "frontier", "max_loss_rel": "1/199"}
+        python = binder.solve_and_publish_v2(**inputs)
+        native = binder.solve_and_publish_v2(**inputs, backend="rust")
+        assert native["independent_python_verified"] is True
+        for key in ("points", "selected_point_id", "latency_selection"):
+            assert codec.encoded(native[key]) == codec.encoded(python[key])
     for seed in range(96):
         problem = fuzz(560900 + seed)
     pair = cases.plan([cases.option("x", str(i), loss=i, wire=i, resident=(i,), ticks=(i,)) for i in (0, 1)])

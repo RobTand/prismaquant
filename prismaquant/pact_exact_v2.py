@@ -251,6 +251,27 @@ class SolveResult:
     solver_binary_sha256: str | None = None
 
 
+def select_latency_aware_frontier_point(
+    skyline: SolveResult, *, max_loss_rel: Number,
+) -> tuple[int, int]:
+    """Return indices for the fastest point within the loss budget and the pure-loss optimum.
+
+    The input must be a completed exact frontier under the original caps.
+    The relative budget uses the magnitude of the optimum loss, including for signed loss.
+    """
+    (ticks,), scale = exact_column((max_loss_rel,))
+    if ticks < 0:
+        raise ValueError("max_loss_rel must be nonnegative")
+    if not skyline.complete or not skyline.points:
+        raise ValueError("latency-aware selection requires a complete, feasible skyline")
+    points = skyline.points
+    optimum = min(range(len(points)), key=lambda i: (points[i].totals.vector, points[i].assignment))
+    base = points[optimum].totals.loss
+    eligible = (i for i, point in enumerate(points) if (point.totals.loss - base) * scale <= abs(base) * ticks)
+    selected = min(eligible, key=lambda i: (points[i].totals.workload_ticks, points[i].totals.vector, points[i].assignment))
+    return selected, optimum
+
+
 def _check_ids(plan, ids):
     _require_coverage(isinstance(ids, frozenset) and ids <= plan.first_use.keys(), f"unpriced identity in {ids!r}")
 

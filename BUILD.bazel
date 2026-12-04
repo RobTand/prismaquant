@@ -13741,6 +13741,7 @@ pq_py_library(
         "//tests:pact_v2_fixtures",
         "//tests:test_pact_exact_v2_lib",
         "//tests:test_pact_pareto_v2_cli_lib",
+        "//tests:test_pact_v2_schedule_builder_lib",
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/pact_exact_v2",
