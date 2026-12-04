@@ -39,7 +39,7 @@ from prismaquant.shipcard import (
     load_shipcard,
     route_census_evidence_name,
 )
-from prismaquant.shipcard_slots import ShipSlot, make_record
+from prismaquant.shipcard_slots import make_record, replay_with_checkpoint_snapshot
 
 #: The priced-vs-served route census verdict (PrismaQuant #136).  Tessera's
 #: plugin stamps which decoder ran on every route record, and a serve whose
@@ -178,6 +178,7 @@ def parse_route_records_for_card(
                                where="route.census route_records")
 
 
+@replay_with_checkpoint_snapshot
 def verify_route_census_record(
     slot: str,
     record: Mapping[str, Any],
@@ -281,12 +282,6 @@ def verify_route_census_record(
                 f"{record.get(carried_key)!r} disagrees with the replay "
                 f"{verdict[key]!r}")
     return problems
-
-
-# Census replay reads the independent artifact through the open snapshot.
-ROUTE_CENSUS_REPLAY = ShipSlot(
-    ROUTE_CENSUS_SLOT, verify_route_census_record, owns_pass=True, accepts_snapshot=True,
-)
 
 
 # ---------------------------------------------------------------------------

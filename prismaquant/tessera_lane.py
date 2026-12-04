@@ -1121,7 +1121,7 @@ def shipcard_slot_verifiers() -> dict:
     from . import tessera_shipcard as receipts
 
     return {
-        receipts.ROUTE_CENSUS_SLOT: receipts.ROUTE_CENSUS_REPLAY,
+        receipts.ROUTE_CENSUS_SLOT: receipts.verify_route_census_record,
         receipts.ROUTE_TRACE_SLOT: receipts.verify_route_trace_record,
     }
 
