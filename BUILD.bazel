@@ -12841,6 +12841,7 @@ pq_py_library(
         ":prismaquant/checkpoint_identity",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/file_identity",
+        ":prismaquant/io_buffers",
         ":prismaquant/loopback_http",
         ":prismaquant/mount_facts",
         ":prismaquant/shipcard",
