@@ -661,9 +661,15 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
         argv += ["--userns=keep-id", "--user=1000:1000"]
     else:
         argv += ["--user=0:0"]
-    argv += ["--mount", f"type=bind,src={cwd},dst=/workspace,readonly"]
+    workspace = dict(source=cwd, target="/workspace", readonly=True)
+    if "checkout_mount" in spec:
+        source = admission["source"]
+        if (source["checkout"] != cwd or spec["checkout_mount"] != dict(workspace, commit=source["commit"])
+                or spec.get("env", {}).get("PYTHONPATH") != workspace["target"]):
+            raise RuntimeError("checkout mount or PYTHONPATH differs from the admitted source")
+        workspace = spec["checkout_mount"]
     staged_env, staged_mounts = staged_input_environment(spec, environ)
-    for mount in [*spec["container"].get("mounts", []), *staged_mounts]:
+    for mount in [workspace, *spec["container"].get("mounts", []), *staged_mounts]:
         value = f"type=bind,src={mount['source']},dst={mount['target']}"
         if mount.get("readonly", False):
             value += ",readonly"

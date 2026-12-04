@@ -1,0 +1,237 @@
+"""Measure one local vLLM tensor-parallel worker. Storage keys never leave the process."""
+from collections import Counter
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+from prismaquant.pact_campaign_io import require, runtime_reply
+
+
+class PrefixComplete(Exception):
+    """Stop after the measured left operator of one physical boundary."""
+
+
+class LiveProbe:
+    def __init__(self, model, names, manifests, expected_rank_count, scratch, position_channels):
+        import torch
+        from tessera.serving import telemetry
+        from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+
+        self.rank = get_tensor_model_parallel_rank()
+        self.position_channels = position_channels
+        require(get_tensor_model_parallel_world_size() == expected_rank_count, "unexpected TP world size")
+        self.model, self.stack = model, ExitStack()
+        self.variable = {name for name, info in manifests.items() if not info["fixed"]}
+        self.prefixes, self.live, self.inputs = {}, {}, {}
+        self.handles, self.outputs = {}, {}
+        self.counts = Counter()
+        self.mode = None
+        self.torch = torch
+        named = dict(model.named_modules())
+        for name, runtime in names.items():
+            candidates = (runtime + ".routed_experts", runtime) if "source_layout" in manifests[name] else (runtime,)
+            module = next((named[k] for k in candidates if k in named and
+                           callable(getattr(getattr(named[k], "quant_method", None), "resident_tensors", None))), None)
+            require(module is not None and id(module) not in self.prefixes, f"missing or repeated CUDA owner {runtime}")
+            self.prefixes[id(module)], self.live[name] = name, module
+        try:
+            for name, module in self.live.items():
+                method = module.quant_method
+                self.stack.enter_context(patch.object(method, "apply", self.wrap(name, module, method.apply)))
+            original_forward = model.forward
+            def forward(*args, **kwargs):
+                try:
+                    result = original_forward(*args, **kwargs)
+                except PrefixComplete:
+                    require(self.stop_after is not None, "unexpected prefix cut")
+                    return self.full_output
+                if self.mode == "capture":
+                    self.full_output = result
+                return result
+
+            self.stack.enter_context(patch.object(model, "forward", forward))
+            self.stack.enter_context(model.register_forward_pre_hook(self.before))
+            self.stack.enter_context(model.register_forward_hook(self.after, with_kwargs=True))
+            tracer = telemetry.start_route_trace(str(Path(scratch) / f"route-rank-{self.rank}.json"))
+            self.stack.callback(telemetry.stop_route_trace)
+            original = tracer.count
+            def count(layer, record):
+                original(layer, record)
+                if self.mode:
+                    name = self.prefixes.get(id(layer))
+                    if not name or record["state"] != "served" or record["reason"] is not None:
+                        self.unmatched += 1
+                        return
+                    self.counts[name] += 1
+                    self.records[name] = dict(record)
+            self.stack.enter_context(patch.object(tracer, "count", count))
+        except BaseException:
+            self.stack.close()
+            raise
+
+    def event(self):
+        event = self.torch.cuda.Event(enable_timing=True)
+        event.record()
+        return event
+
+    def wrap(self, name, owner, original):
+        from inspect import signature
+        parameters = signature(original)
+        def run(layer, x, *args, **kwargs):
+            if not self.mode:
+                return original(layer, x, *args, **kwargs)
+            require(layer is owner and name not in self.handles, f"duplicate native invocation at {name}")
+            operands = (layer, x, *args)
+            if name in self.routes or self.mode == "capture":
+                call = parameters.bind(*operands, **kwargs)
+                if name in self.routes:
+                    for key, wanted in zip(("topk_ids", "topk_weights"), self.routes[name], strict=True):
+                        actual = call.arguments[key]
+                        require(wanted.shape == actual.shape, "route shape differs")
+                        call.arguments[key] = wanted.to(actual)
+                if self.mode == "capture":
+                    def capture(value):
+                        return value.detach().clone() if self.torch.is_tensor(value) else value
+                    self.inputs[name] = (original, tuple(map(capture, call.args)),
+                                         {k:capture(v) for k,v in call.kwargs.items()})
+                operands, kwargs = call.args, call.kwargs
+            start = self.event() if self.mode in ("joined", "left") else None
+            out = original(*operands, **kwargs)
+            self.handles[name] = (start, self.event()) if start is not None else None
+            if self.mode == "capture":
+                self.outputs[name] = out.detach().clone()
+            if name == self.stop_after:
+                raise PrefixComplete
+            return out
+        return run
+
+    def begin(self, mode, prompts, routes, stop_after=None):
+        self.mode, self.prompts, self.stop_after = mode, prompts, stop_after
+        self.routes = {k: tuple(self.torch.as_tensor(x, device="cuda") for x in v) for k,v in routes.items()}
+        if mode == "capture":
+            self.inputs.clear()
+            self.outputs.clear()
+        self.handles, self.records = {}, {}
+        self.counts.clear()
+        self.unmatched = 0
+        self.hidden = None
+
+    def before(self, model, args):
+        if self.mode:
+            self.start = self.event()
+
+    def after(self, model, args, kwargs, hidden):
+        if not self.mode:
+            return
+        self.end = self.event()
+        ids = kwargs.get("input_ids", args[0] if args else None)
+        pos = kwargs.get("positions", args[1] if len(args) > 1 else None)
+        positions = [i for seq in self.prompts for i in range(len(seq))]
+        expected = positions if self.position_channels == 1 else [positions] * self.position_channels
+        require(self.hidden is None and ids.flatten().tolist() == [i for seq in self.prompts for i in seq]
+                and pos.tolist() == expected,
+                "vLLM split or changed the requested forward")
+        self.hidden = hidden.detach() if self.mode == "logits" else True
+
+    def finish(self):
+        self.mode = None
+        self.torch.cuda.synchronize()
+        expected = list(self.live)
+        if self.stop_after is not None:
+            captured = list(self.inputs)
+            expected = captured[:captured.index(self.stop_after)+1]
+            require(list(self.handles) == expected, "cut prefix differs from the captured order")
+        require(self.hidden is not None and self.unmatched == 0 and self.counts == Counter(dict.fromkeys(expected, 1)),
+                "native dispatch census differs from the measured forward")
+        order = [k for k in self.handles if k in self.variable]
+        timed = [k for k in order if self.handles[k] is not None]
+        isolated = {k: self.handles[k][0].elapsed_time(self.handles[k][1]) for k in timed}
+        joined = {r: self.handles[l][0].elapsed_time(self.handles[r][1]) for l,r in zip(timed, timed[1:])}
+        return dict(rank=self.rank, whole=self.start.elapsed_time(self.end), order=order, elapsed=isolated, joined=joined, records=self.records)
+
+    def isolate(self, order, cycles):
+        self.torch.cuda.synchronize()
+        events = {}
+        for name in order:
+            method, args, kwargs = self.inputs[name]
+            self.torch.cuda._sleep(cycles)
+            start = self.event()
+            out = method(*args, **kwargs)
+            events[name] = start, self.event()
+            require(self.torch.equal(out, self.outputs[name]), f"isolated output differs at {name}")
+        self.torch.cuda.synchronize()
+        return {name: a.elapsed_time(b) for name,(a,b) in events.items()}
+
+    def extensions(self):
+        """Hash each mapped Tessera kernel from the worker that issued its launch."""
+        from fnmatch import fnmatchcase
+        from prismaquant.digests import file_digest_sha256hex
+        import os
+        from prismaquant.tessera_runtime_contract import packaged_contract_payload
+
+        patterns = [row["filename_glob"] for row in packaged_contract_payload()["native_extensions"]]
+        found = {}
+        for line in Path("/proc/self/maps").read_text().splitlines():
+            fields = line.split(None, 5)
+            if len(fields) != 6 or "x" not in fields[1]:
+                continue
+            path = Path(fields[5].removesuffix(" (deleted)"))
+            if not any(fnmatchcase(path.name, pattern) for pattern in patterns):
+                continue
+            require(fields[5] == str(path), f"mapped Tessera extension was deleted: {path}")
+            with path.open("rb") as handle:
+                st = os.fstat(handle.fileno())
+                device = tuple(int(n, 16) for n in fields[3].split(":"))
+                require((os.major(st.st_dev), os.minor(st.st_dev)) == device and st.st_ino == int(fields[4]),
+                        f"mapped Tessera extension changed: {path}")
+                digest = file_digest_sha256hex(handle)
+            require(found.setdefault(path.name, digest) == digest, "different builds of one mapped extension")
+        require(found, "no mapped Tessera kernel")
+        return found
+
+    def inventory(self, labels):
+        by_storage = {}
+        fixed = set()
+        stock = "stock" if self.rank == 0 else f"rank{self.rank}/stock"
+        def add(op, name, tensor, value):
+            if value.is_cuda and (size := value.untyped_storage().nbytes()):
+                key = (value.device, value.untyped_storage().data_ptr())
+                row = by_storage.setdefault(key, dict(rank=self.rank, backing=f"storage-{len(by_storage)}",
+                                                        byte_count=size, owners=[]))
+                row["owners"].append(dict(operator=op,module=name,tensor=tensor))
+                if op == stock:
+                    fixed.add(name)
+        for name, mod in self.live.items():
+            for tensor, value in mod.quant_method.resident_tensors(mod):
+                add(labels[name], name, tensor.removeprefix("tessera_native.") if tensor.startswith("tessera_native.decoded.") else tensor, value)
+        for native, mod in self.model.named_modules():
+            name = self.prefixes.get(id(mod), native or "<root>")
+            op = labels.get(name, stock)
+            for kind, items in (("parameter", mod.named_parameters),("buffer", mod.named_buffers)):
+                for tensor, value in items(recurse=False, remove_duplicate=False):
+                    add(op,name,f"{kind}.{tensor}",value)
+        return dict(rank=self.rank, backings=list(by_storage.values()), fixed_modules=sorted(fixed),
+                    resident_cuda_bytes=sum(row["byte_count"] for row in by_storage.values()))
+
+
+def worker(model, request):
+    from vllm.distributed import get_tensor_model_parallel_rank
+    return runtime_reply(dict(request, rank=get_tensor_model_parallel_rank()),
+                         lambda: worker_action(model, request["action"], request["args"]))
+
+
+def worker_action(model, action, args):
+    if action == "open":
+        model._prismaquant_pact_probe = LiveProbe(model, **args)
+        return model._prismaquant_pact_probe.rank
+    probe = model._prismaquant_pact_probe
+    if action == "close":
+        probe.stack.close()
+        del model._prismaquant_pact_probe
+    elif action == "inventory":
+        return probe.inventory(args["labels"][probe.rank])
+    elif action == "logits":
+        from prismaquant.pact_campaign_gold import score_window
+        return score_window(probe, **args)
+    else:
+        return getattr(probe, action)(**args)

@@ -39,6 +39,7 @@
       "members": ["feed_forward.w1", "feed_forward.w3"]
     }
   ],
+  "pact": {"dense_layer_end": 2},
   "packed_experts": {
     "param_names": ["gate_up_proj", "down_proj"],
     "module_class_names": ["Lfm2MoeExperts"],
