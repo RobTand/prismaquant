@@ -45,7 +45,9 @@ to the base slots), pre-hashing `config.json` and the serving manifest into
 scope hashes (auxiliary files such as `tokenizer.json`, `quant_config.json`,
 `.pqcb` codebooks, and `README.md`/card figures for the legacy scopes), and
 re-checking directory, config, manifest, weight, and auxiliary-file
-stability at close. Passing gold fills (`make_gold_record`, `shipcard_cli fill`,
+stability at close. Each directory scan opens a new file description relative
+to the held directory. This lets Btrfs report files added after the first scan.
+Passing gold fills (`make_gold_record`, `shipcard_cli fill`,
 `ship_gates._replay_slot`) refuse path-only receipts lacking producer-bound
 cryptographic identity (`model_sha`, `weight_content_sha256`, and
 `tessera_serving_manifest_sha256` when present); `make_gold_record` requires

@@ -302,6 +302,15 @@ def _require_not_shipcard_stage(path: Path, root: Path) -> None:
         )
 
 
+def _list_checkpoint_directory(dir_fd: int) -> list[str]:
+    # Btrfs limits directory iteration to the entries visible on the first scan.
+    scan_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        return os.listdir(scan_fd)
+    finally:
+        os.close(scan_fd)
+
+
 def _require_no_shipcard_stages(
     root: Path,
     *,
@@ -314,7 +323,7 @@ def _require_no_shipcard_stages(
                 _require_not_shipcard_stage(root / rel, root)
         return
     if dir_fd is not None:
-        for name in sorted(os.listdir(dir_fd)):
+        for name in sorted(_list_checkpoint_directory(dir_fd)):
             if isinstance(name, str) and _is_shipcard_stage_name(name):
                 _require_not_shipcard_stage(root / name, root)
         return
@@ -396,7 +405,7 @@ def _top_file_sizes(
         }
     if dir_fd is not None:
         out: dict[str, int] = {}
-        for name in sorted(os.listdir(dir_fd)):
+        for name in sorted(_list_checkpoint_directory(dir_fd)):
             if not isinstance(name, str) or not name.endswith(suffix):
                 continue
             st = os.stat(name, dir_fd=dir_fd, follow_symlinks=allow_symlinks)
@@ -448,7 +457,7 @@ def _aux_entries(dir_fd: int, root: Path, excluded: set[str], *,
         | getattr(os, "O_DIRECTORY", 0)
         | (0 if allow_symlinks else getattr(os, "O_NOFOLLOW", 0))
     )
-    for name in sorted(os.listdir(dir_fd)):
+    for name in sorted(_list_checkpoint_directory(dir_fd)):
         if not isinstance(name, str) or name in {".", ".."}:
             continue
         if not prefix and _is_shipcard_stage_name(name):
@@ -505,7 +514,7 @@ def _identity_file_signatures(dir_fd: int, root: Path, excluded: set[str], *,
     """Stat every file an identity scope with ``excluded`` hashes, without hashing it."""
     sigs = {rel: stat_signature(st) for _fd, _name, rel, st in _aux_entries(
         dir_fd, root, excluded, allow_symlinks=allow_symlinks)}
-    for name in os.listdir(dir_fd):
+    for name in _list_checkpoint_directory(dir_fd):
         if isinstance(name, str) and (name.endswith(".pqcb") or name == "quant_config.json"):
             sigs[name] = stat_signature(os.stat(name, dir_fd=dir_fd, follow_symlinks=allow_symlinks))
     return sigs
@@ -681,7 +690,7 @@ def _reference_model_sha(
         }
     elif dir_fd is not None:
         codebooks = {}
-        for name in sorted(os.listdir(dir_fd)):
+        for name in sorted(_list_checkpoint_directory(dir_fd)):
             if isinstance(name, str) and name.endswith(".pqcb"):
                 cb_size, cb_sha, cb_sig = _hash_regular_in_dir_fd(
                     dir_fd, name, where=str(root), allow_symlinks=allow_symlinks
@@ -759,7 +768,7 @@ def _weight_filenames_in_dir_fd(
     if frozen_files is not None:
         entries = sorted(rel for rel in frozen_files if "/" not in rel)
     else:
-        entries = sorted(name for name in os.listdir(directory_fd) if isinstance(name, str))
+        entries = sorted(name for name in _list_checkpoint_directory(directory_fd) if isinstance(name, str))
     safetensors = [name for name in entries if name.endswith(".safetensors")]
     if safetensors:
         return "safetensors", safetensors
@@ -1570,7 +1579,7 @@ def _open_artifact_directory(root: Path) -> tuple[int, dict[str, int]]:
 
 def _current_safetensors_names(directory_fd: int) -> list[str]:
     return sorted(
-        name for name in os.listdir(directory_fd)
+        name for name in _list_checkpoint_directory(directory_fd)
         if isinstance(name, str) and name.endswith(".safetensors")
     )
 

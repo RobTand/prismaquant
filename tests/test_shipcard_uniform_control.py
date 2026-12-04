@@ -1697,15 +1697,21 @@ def test_round6_arm_manifests_require_residency_and_every_pinned_extension_row()
             {**_CAND_SM, "native_extension_status": rows})
 
 
-def test_round6_snapshot_tracks_auxiliary_files_with_one_stat_per_shard(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stale_cursor", [False, True])
+def test_round6_snapshot_tracks_auxiliary_files_with_one_stat_per_shard(tmp_path, monkeypatch, stale_cursor):
     """Items 11 and 13."""
     import prismaquant.shipcard as sc
 
     model_dir, path = _built(tmp_path, candidate=0.1500)
     card = load_shipcard(path)
     (model_dir / "tokenizer.json").write_text('{"v": 1}')
-    with open_checkpoint_snapshot(model_dir, card=card) as snap:
+    with open_checkpoint_snapshot(model_dir, card=card) as snap, monkeypatch.context() as listing:
         assert snap["check_unchanged"]() == []
+        if stale_cursor:
+            retained = snap["dir_fd"]
+            listdir = os.listdir
+            old_names = listdir(retained)
+            listing.setattr(os, "listdir", lambda fd: old_names if fd == retained else listdir(fd))
         (model_dir / "tokenizer.json").write_text('{"v": 2}')
         (model_dir / "added.txt").write_text("x")
         drift = snap["check_unchanged"]()
