@@ -25778,6 +25778,125 @@ A decoded-copy census adds its measured backings to the option's declared non-de
 A whole-option resident price from the tuple pruner already includes those backings.
 The binder counts them once across all phases and blocks.
 
+**PACT v2 campaigns (#5774).** Run
+`python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
+to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.
+The generated solver and measurement jobs set Flux placement to `aarch64` (sparky or sparklina).
+PrismaQuant #5489 tracks a kernel hazard on dl380g10 in the Rust solver and residency mapping.
+The restricted CLI and Python entry points require a Spark host. Container jobs bind the host hostname file read-only so a private UTS hostname can identify the allocation. Selection with shipcard closure and direct checkpoint weight attestation also require a Spark. Generated jobs invoke the image's `python3` interpreter.
+Generate container rows from a clean, detached checkout with `python3 -B -m prismaquant.pact_campaign jobs`.
+Each row declares that checkout and its commit, a read-only mount at `/workspace`, and `PYTHONPATH=/workspace`.
+The container launcher checks the mount against the source admitted by Flux before it starts the job.
+Stage 3 solves the caps in order in one process. The campaign invokes the mounted
+`tools.pact_runtime_*` commands for vLLM measurements, rank-local wire cuts, routed
+scale reductions and launch checks. Each adapter returns the SHA-256 of its complete request.
+The campaign verifies that digest before using a reply. A TP plan records Tessera's
+`require_full_activation_k` verdict for each format with full and sharded K.
+The driver prices the observed trace, solves and replays each cap, checks its wire
+and resident totals, admits the served proposals at 0 B per-rank tolerance, and
+runs the validated-frontier selector. The historical report retains the filenames
+and digests of its original producers. New campaigns can omit `recorded_producer`.
+Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
+Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.
+Calibration can supply source token spans in the `source_token_spans` JSON metadata of both pinned ID tensors or in one pinned `source_token_spans` file. The file maps each split to its `ids_sha256` and `rows`. Each row names its `corpus`, `document`, inclusive token `start` and exclusive `end`. Stage 2 rejects fit/gate overlap within a document and incomplete or conflicting coordinates.
+Body preparation authenticates the source config, index and shards. The exporter checks the complete mounted body and the dtype, shape and SHA-256 of each passthrough tensor. Stage 2 and Stage 4 use the safetensors loader and compare its full file inventory with the authenticated inventory. Native capture verifies the read-only checkpoint and row replica before loading the teacher. Prepared export bodies and served checkpoints have read-only file mounts. Stage 4 requires the plan that Stage 2 measured. It binds the teacher-logit index to the scope, runs the selected workload on its gate batch and context coordinates, and checks each rank's dispatch. Stage 5 checks every quantized role, including fixed frames, and every gate phase, rank and operator before accepting a flat control. Each served arm publishes a byte-exact copy of its manifest beside its measurement. Shipcard closure compares both checkpoint weight-content digests with the served arms. Static activation costs carry the scale input digest and the operative dense or routed group scale. Both serving stages read the physical scale tensors and apply the runtime group reduction. They verify those scales and every body shard before vLLM loads the model. Shared rows have read-only mounts at both the replica and checkpoint paths.
+
+Stage 1 pins its teacher plan in each B2 file. It uses the producer's checkpoint donor names for activation scales.
+For a static A4 candidate, Stage 1 binds the registered vLLM quantizer before reading fit tokens. Each static B2 file records the operator build and the launcher's image content digest. Pricing requires 64 lowercase hexadecimal digits for that SHA-256 and checks the operator and dequantization kernel against the producer contract. All static shards must use the same binding. Only a candidate with a static activation contract uses the calibration maximum. Pricing and Stage 4 compare the dense or routed operative scales.
+Native loading uses the plan's row replica only during construction. Wire production and arm export check source mounts before reading weights.
+Each new promotion receipt binds the measured workload coordinates and launches by phase, rank and operator.
+Stage 5 reconstructs this evidence from the frontier, served manifest and Stage 2 protocol before admission.
+Only the archived Wave 2C recipe, including its input and output pins, can replay earlier receipts.
+
+The LFM2 MoE profile declares the first routed layer at checkpoint index 2.
+The Wave 2C checkpoint has 24 layers and 32 top-4 experts in each routed layer.
+The recorded block objective supplies no layer-band width or TP cut.
+Fresh export plans retain the recorded file encoding. Tessera passes unselected
+routers through at source precision. Eligible pinned projections, including
+the LFM convolution inputs and outputs, have explicit checkpoint-name entries.
+
+Run `plan configs/pact/qwen4-35b-a3b.json OUT` with the same module to enumerate
+checkpoint tensors, profile fusion groups, producer-ordered expert leaves, and
+per-block candidate formats. The plan lists checkpoint-name `PASSTHROUGH`
+entries. `export-plan` expands an assignment into a producer plan.
+Stage 2 supplies physical execution order and unique resident storage by rank.
+The exact solver uses a block and its measured adjacent edges as its unit of
+optimization. This objective needs no layer-band width. TP1 has an identity
+split. TP above one needs a serving profile that declares placement. The
+driver checks the rank-local shapes against the pinned runtime contract.
+The initial source-byte estimate includes immutable checkpoint tensors. A live
+census accounts for the actual stock buffers and deduplicates tied storage.
+The physical schedule counts Tessera frames, including fixed owners. Fixed
+frames follow the same profile fusion order and rank-local legality checks.
+The deployment report adds the shared BF16 table's payload bytes separately.
+Disk offload contributes only live row buffers to GPU residency. The table stays
+outside quantizable bpp. `body-source` prepares the mixed shard once. `arm-view`
+composes the body export index with the shared BF16 shard index. Its OCI file
+mounts present flat, read-only regular files to the native loader. Pin the view's
+`mounts.json` as `checkpoint_mounts` in the export or serve job. Each OCI
+descriptor binds the index, configuration and every shard at its checkpoint name.
+For a quantized body, `arm-view` reads the exporter's pinned `export_binding`.
+This also covers a single exported shard without an index.
+
+A uniform Stage 2 measurement writes `execution_order.json` with its manifest digest and each rank's census and trial pins.
+Pass this file as `execution_order`, with `plan_inputs` and `topology`, to plan mixed placements. Each derived placement carries the execution-order pin into its Stage 2 census and trials. Stage 2 compares the observed order with the bootstrap trace.
+The planner checks each phase and draw against the same physical order. A uniform single-choice bootstrap needs only the topology.
+Whole-forward draws use two model-boundary CUDA events. Joined and left draws also time each operator.
+For text inputs, each configured M-RoPE position channel restarts at zero for each request.
+
+For Stage 2, `placements` expands each arm's cyclic `pattern` of menu indices
+or format tags in runs of `run_length` adjacent blocks. The block menu supplies
+the exact dense or routed format. Pass the emitted assignments to `export-arm`,
+which calls Tessera with `--cached-units`, the fit Hessian and the scored wires.
+For a row-sliced owner, the producer records a cache unit for each attested
+source range. Each slice uses its parent's Hessian and the runtime scale.
+Stage 1 reconstructs each native projection in row order for B2. Prices bind
+the ordered slice digests for fixed and variable frames. Stage 4 checks the physical frame. The exporter
+requires Tessera's per-slice cached-unit API for this path.
+The `jobs` command emits a `wire-shard` job per block or contiguous expert
+shard in the qualified serving image. It checks the construction census for
+each dense owner. The same image runs each cached arm export. After these jobs finish, it emits a
+Stage 1 job per shard in the native capture image,
+and one single-host Stage 2 or Stage 4 job per arm.
+For Qwen4 the environment record binds a capture image for the native HF
+forward and a serving image for the qualified vLLM cells. Job generation
+requires both immutable image digests. Each job checks its launch digest.
+The capture job also checks the pinned Transformers, Torch and FLA versions.
+Qwen4 uses the verified `qwen4-5774-capture` image by its registry digest.
+The qualified vLLM serving digest comes from the Tessera construction census.
+The Qwen4 plan accepts a SHA-256-pinned `environment` file with these digests
+when they become available. `join-stage2` assembles their
+rank-local censuses and matched A/A trials into the commingling receipt.
+`capture-routes` records the native teacher's top-k indices and weights for
+each routed layer on the fit and gate IDs. Pin its `routes.json` as `route_capture`
+alongside `routing_traces`. Stage 1, Stage 2 and the Stage 2 join check the plan,
+topology, source files, capture image and both token populations before consuming
+the trace. Campaigns without a declared capture environment supply `capture_image`.
+Stage 1 checks native routing
+against the fit trace. Stage 2 replays the appropriate split and derives the
+fit histogram from the pinned route IDs. It checks expected scope fields
+against the census. Each worker hashes its mapped Tessera extensions. Stage 4
+checks their digests against the Stage 2 binaries for its rank. Qwen4 binds the text-only Triton MoE and lazy safetensors
+options used in the BF16 smoke to the plan and serving receipts. Its research
+menu requests the routed FP8 T2 R1024 and FP4 T2 R896 rungs in the #2405 qualification plan.
+The slowest rank sets the cost of each synchronous span. Each Stage 1 worker
+reads the exact producer wire, checks its digest and native source weight,
+and requires census-attested partitions for every dense owner. Stage 1 uses the
+Wave 2C BF16 weight-delta cast before FP32 accumulation. It requests the cotangent of each tapped
+projection output. This includes frozen projections of integer-indexed rows.
+A missing gradient refuses the shard. `join-stage1` checks the published shard
+and wire digests before it emits the shared catalog. Stage 2 measures the
+configured prompt shapes with matched CUDA event draws on each rank. Each
+edge subtracts the cut left prefix and primed isolated right operator from their
+joined span. The span includes intervening stock work, as in the Wave 2C receipt.
+The whole forward and the isolated sweep have separate draws. Stage 4
+measures full-vocabulary forward KL against the BF16 teacher on the held-out
+windows and compares unique live storage with the selected point on each rank.
+The live path checks each arm's shared-file mounts, the priced role digests,
+the native launch
+geometry and the qualified cells for the exact serving image. Promotion
+binds the target and per-unit serving contexts to the validated proposal.
+
 **PACT v2 physical schedule builder (PQ #5576).** `prismaquant/pact_v2_schedule_builder.py` prices multi-layer dense and hybrid MoE traces from measured inputs.
 `BlockTopology` records the layer, group, module, members in role order, input alias, operator suffix, and optional shared-input readers and sites.
 `EdgeTopology` records the edge class, adjacent block indices, and multiplicity. `ModelTopology` holds the ordered trace and its fixed charges.

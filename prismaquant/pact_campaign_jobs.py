@@ -1,0 +1,257 @@
+"""Write measurement job inputs without opening a CUDA device or starting vLLM."""
+from itertools import groupby
+from pathlib import Path
+import re
+
+from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_campaign_plan import producer_blocks
+from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_layout, qualified_image, wire_roles
+from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
+
+
+def execution_order(spec, base, roster):
+    ref = spec["execution_order"]
+    proof = read_pin(base, ref)
+    root = pin(base, ref).path.parent
+    plan = read_pin(base, spec["plan_inputs"])
+    ranks = proof["ranks"]
+    require(plan["topology_sha256"] == spec["topology"]["sha256"] and len(ranks) == plan["tensor_parallel"] > 0,
+            "execution order has different topology or rank count")
+    order = None
+    measurement = None
+    for rank, files in enumerate(ranks):
+        census = read_pin(root, files["census"])
+        trials = read_pin(root, files["trials"])
+        inputs = census["measurement"]
+        require(census["rank"] == rank and census["placement"]["layout"] == "uniform"
+                and census["checkpoint_manifest_sha256"] == proof["manifest_sha256"]
+                and trials["census_sha256"] == files["census"]["sha256"]
+                and trials["measurement"] == inputs and inputs["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                and inputs["split"] == "fit" and measurement in (None, inputs), "different execution order census")
+        measurement = inputs
+        draws = trials["rows"]
+        expected = [(p, i) for p in inputs["phases"] for i in range(inputs["reps"])]
+        require(draws and sorted((r["phase"], r["rep"]) for r in draws) == sorted(expected),
+                "incomplete execution order trials")
+        for row in draws:
+            trace = row["order"]
+            require(order in (None, trace) and len(trace) == len(roster) and set(trace) == roster,
+                    "execution order differs across draws or from topology")
+            order = trace
+    return order
+
+
+def plan_placements(spec, base, output):
+    """Expand cyclic runs of menu choices into complete Stage 2 assignments."""
+    topology = read_pin(base, spec["topology"])
+    blocks = topology["blocks"]
+    if "execution_order" in spec:
+        by_name = {b["module"]: b for b in blocks}
+        blocks = [by_name[m] for m in execution_order(spec, base, by_name.keys())]
+    arms = {}
+    for name, policy in spec["arms"].items():
+        campaign_label(name)
+        pattern = policy["pattern"]
+        width = policy["run_length"]
+        require(pattern and type(width) is int and width > 0, "empty placement or invalid run length")
+        layout = policy["layout"]
+        require(layout in ("uniform", "blocked", "alternating"), "unknown placement")
+        require("execution_order" in spec or layout == "uniform" and len(set(pattern)) == 1,
+                "mixed placement layout needs the measured execution order")
+        assignment, families = {}, []
+        for i, block in enumerate(blocks):
+            choice = pattern[(i // width) % len(pattern)]
+            menu = block["candidate_formats"]
+            if type(choice) is int:
+                require(0 <= choice < len(menu), f"placement menu index outside {block['module']}")
+                fmt = menu[choice][1]
+            else:
+                fmt = dict(menu)[choice]
+            assignment.update(dict.fromkeys(block["members"], fmt))
+            families.append(fmt.split("_R")[0])
+        require(placement_layout(families) == layout, f"{name}: layout differs from the selected families")
+        arms[name] = dict(placement=dict(layout=layout),
+                          assignment=write(output, f"{name}.json", codec.encoded(assignment)))
+        if "execution_order" in spec:
+            arms[name]["placement"]["execution_order"] = job_pins(spec["execution_order"], base)
+    require(arms, "empty placement set")
+    write(output, "placements.json", codec.encoded(arms))
+
+
+def job_pins(value, base, *, directories=None):
+    if isinstance(value, list):
+        return [job_pins(item, base, directories=directories) for item in value]
+    if isinstance(value, dict):
+        if "path" in value and "sha256" in value:
+            path = pin(base, value).path.resolve()
+            if directories is not None:
+                directories.add(path.parent)
+            return dict(value, path=str(path))
+        return {key: job_pins(item, base, directories=directories) for key, item in value.items()}
+    return value
+
+
+def jobs(spec, base, output, published):
+    stage = spec["stage"]
+    root = Path(spec["work_dir"])
+    require(root.is_absolute(), "work_dir must be absolute")
+    def job_row(name, job, **resources):
+        return dict(name=name, spec=job, hosts=1, **SPARK_PLACEMENT, **resources,
+                    argv=["python3", "-m", "prismaquant.pact_campaign", stage, str(published/job["path"]), str(root/name)])
+    if stage in ("solve", "select"):
+        job = write(output, f"{stage}.json", codec.encoded(job_pins(spec["measurement"], base)))
+        write(output, "jobs.json", codec.encoded([job_row(stage, job, gpus=0)]))
+        return
+    from .flux_jobs import _source_identity
+    source = _source_identity(Path(__file__).resolve().parents[1])
+    checkout = dict(source=source["checkout"], target="/workspace", readonly=True, commit=source["commit"])
+    plan = read_pin(base, spec["plan_inputs"])
+    topology = read_pin(base, spec["topology"])
+    require(plan["topology_sha256"] == spec["topology"]["sha256"], "job topology differs")
+    environment = plan.get("environment")
+    if environment is not None:
+        # One sealed environment record binds both lanes before the first measurement.
+        pins = read_pin(base, spec["environment"]) if "environment" in spec else environment
+        for lane in ("capture", "serving"):
+            expected = environment[lane]
+            require(expected.get("image") in (None, pins[lane]["image"])
+                    and expected.get("packages", {}) == pins[lane].get("packages", {}), "different campaign environment")
+            require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[lane]["image"] or ""),
+                    f"missing {lane} image digest")
+        qualified_image(plan, pins["serving"]["image"])
+        image = pins["capture" if stage in ("stage1", "capture-routes") else "serving"]["image"]
+        require(spec.get("image", image) == image, "job override differs from campaign image")
+    else:
+        image = spec["image"]
+        require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image), "pin the measurement image by digest")
+    common = {k: dict(spec[k], path=str(pin(base, spec[k]).path.resolve())) for k in ("plan_inputs", "topology")}
+    require(not common.keys() & spec["measurement"].keys(), "measurement overrides topology pins")
+    common.update(spec["measurement"], image=image)
+    if environment is not None:
+        common["environment"] = pins
+    rows = []
+    def add(name, inputs, ranks):
+        require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
+        directories = {published.resolve()}
+        payload = job_pins(common | inputs, base, directories=directories)
+        job = write(output, f"{name}.json", codec.encoded(payload))
+        mounts = {}
+        def mount(source, target, readonly=True):
+            mounts[str(target)] = dict(source=str(source), target=str(target), readonly=readonly)
+        if stage in ("wire-shard", "stage1", "capture-routes") or (stage == "stage4" and payload.get("kind") == "teacher"):
+            source = Path(plan["model"]).resolve(strict=True)
+            mount(source, source)
+        if stage in ("stage1", "capture-routes", "stage2", "stage4") and plan["shared_files"]:
+            replica, = {Path(row["source"]).parent for row in plan["shared_files"]["files"].values()}
+            mount(replica, replica)
+        if stage in ("export-arm", "stage2", "stage4") and plan["shared_files"]:
+            view = payload["checkpoint_mounts"]
+            target = Path(payload["body_source" if stage == "export-arm" else "checkpoint"])
+            require(target.is_absolute(), "checkpoint mount target must be absolute")
+            source_dir = pin(base,view).path.parent
+            table = read_pin(base,view)
+            require("model.safetensors.index.json" in table and "config.json" in table, "incomplete checkpoint mounts")
+            for filename, entry in table.items():
+                require(Path(filename).name == filename and entry["read_only"] is True, "invalid checkpoint mount")
+                source = (source_dir/entry["source"]).resolve(strict=True)
+                mount(source, target/filename)
+        elif stage in ("export-arm", "stage2", "stage4") and not mounts:
+            target = Path(plan["model"] if stage == "export-arm" else payload["checkpoint"]).resolve(strict=True)
+            mount(target, target)
+        mount("/etc/hostname", SPARK_HOST_FILE)
+        for path in sorted(directories):
+            if str(path) not in mounts and path != root:
+                mount(path, path)
+        writable = {root}
+        if "source_digest_cache" in payload:
+            writable.add(Path(payload["source_digest_cache"]))
+        for path in sorted(writable):
+            require(path.is_absolute() and str(path) not in mounts
+                    and not Path(checkout["source"]).is_relative_to(path.resolve())
+                    and not path.resolve().is_relative_to(checkout["source"]),
+                    "writable campaign directory overlaps an input or checkout")
+            path.mkdir(parents=True, exist_ok=True)
+            mount(path, path, readonly=False)
+        launch = dict(container=dict(image=image, mounts=list(mounts.values())), checkout_mount=checkout,
+                      env=dict(PYTHONPATH=checkout["target"], PACT_IMAGE_DIGEST=image.split("@")[1]))
+        row = job_row(name, job, image=image, tensor_parallel=ranks)
+        row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", codec.text(launch), "--", *row["argv"]]
+        rows.append(row)
+    if stage == "capture-routes":
+        add("capture-routes", {}, 1)
+    elif stage in ("stage1", "wire-shard"):
+        width = spec["experts_per_shard"]
+        require(type(width) is int and width >= 1, "invalid experts_per_shard")
+        for b in producer_blocks(plan, topology):
+            members = b["members"]
+            sizes = [len(list(items)) for _, items in groupby(members, lambda n: plan["expert_units"][n]["expert"])
+                     ] if b["module"] in plan["stacks"] else [len(members)]
+            start = 0
+            for offset in range(0, len(sizes), width):
+                end = start + sum(sizes[offset:offset+width])
+                suffix = f"{campaign_label(b['module'])}-{start}-{end}"
+                shard = dict(block=b["module"], start=start, end=end)
+                if stage == "stage1":
+                    directory = root / f"wire-{suffix}"
+                    binding = campaign_json((directory / "wire-shard.pin.json").read_bytes())
+                    recording = read_pin(directory, binding)
+                    require(recording["inputs"]["block"] == b["module"] and recording["inputs"]["start"] == start
+                            and recording["inputs"]["end"] == end, "wire shard has different bounds")
+                    shard["wire_shard"] = dict(binding, path=str(directory / binding["path"]))
+                prefix = "wire" if stage == "wire-shard" else "b2"
+                add(f"{prefix}-{suffix}", shard, 1)
+                start = end
+    elif stage in ("export-arm", "stage2", "stage4"):
+        for name, arm in spec["arms"].items():
+            add(f"{stage}-{campaign_label(name)}", dict(arm=name, **arm), plan["tensor_parallel"])
+    else:
+        raise ValueError(f"unknown measurement stage {stage}")
+    require(rows, "empty measurement job set")
+    write(output, "jobs.json", codec.encoded(rows))
+
+
+def join_stage1(spec, base, output):
+    from .digests import file_sha256hex
+
+    topology = read_pin(base, spec["topology"])
+    plan = read_pin(base, spec["plan_inputs"])
+    require(plan["topology_sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
+    blocks = producer_blocks(plan, topology)
+    catalog, sensitivity = {}, []
+    units = {unit: {f for _, f in b["candidate_formats"]}
+             for b in blocks for unit in b["members"]}
+    seen = set()
+    draw = None
+    for ref in spec["shards"]:
+        shard = read_pin(base, ref)
+        root = pin(base, ref).path.resolve().parent
+        inputs = shard["inputs"]
+        require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
+        identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces",
+                                            "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
+        require(draw in (None, identity), "shards used different calibration or source")
+        draw = identity
+        table = read_pin(root, shard["cache"])["catalog"]
+        block, = [b for b in blocks if b["module"] == shard["block"]]
+        roster = set(block["members"][shard["start"]:shard["end"]])
+        require(roster and roster.isdisjoint(seen), "wrong B2 shard roster")
+        seen.update(roster)
+        for fmt, group in table.items():
+            require(group.keys() == roster and all(fmt in units[n] for n in group), "wrong wire shard roster")
+            for n, record in group.items():
+                for role in wire_roles(record):
+                    path = root / role["file"]
+                    require(file_sha256hex(path) == role["blob_sha256"] == role["source_wire_sha256"]
+                            and path.stat().st_size == role["blob_bytes"], "corrupt Stage 1 wire")
+                    role["rel_path"] = str(path)
+                catalog.setdefault(fmt, {})[n] = record
+        if shard["block"] not in plan["fixed_members"]:
+            cost = read_pin(root, shard["sensitivity"])
+            require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and roster == cost["per_unit"].keys(),
+                    "wrong B2 sensitivity plan or roster")
+            sensitivity.append(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path)))
+
+    require(seen == units.keys() and all(all(n in catalog[f] for f in fmts) for n, fmts in units.items()),
+            "incomplete Stage 1 measurements")
+    write(output, "catalog.json", codec.encoded(dict(catalog=catalog, source_files=inputs["source_files"], hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"))))
+    write(output, "sensitivity.json", codec.encoded(sensitivity))
