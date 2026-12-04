@@ -14,20 +14,13 @@ class Qwen4ExpProfile(ModelProfile):
     @classmethod
     def matches(cls, model_type: str, architectures: list[str]) -> bool:
         return cls.claims_by_name(
-            model_type, architectures,
+            (model_type or "").lower(), architectures,
             frozenset(("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text")),
             ("Qwen4Exp", "Qwen4Moe"),
         )
 
     def vllm_architecture_class(self) -> str | None:
-        """None — no vLLM class exists for ``Qwen4Exp*``.
-
-        Returning a name here would make `base.py`'s auto-derivation import a
-        class that does not exist and, worse, would encode an unattested claim
-        about vLLM's fused/packed mapping. The fused-sibling groups and packed
-        expert layout are declared manually in the spec instead, read from HF
-        modelling code.
-        """
+        """The Qwen4 family has no qualified serving class in this profile."""
         return None
 
     # ------------------------------------------------------------

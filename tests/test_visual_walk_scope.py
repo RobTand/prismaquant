@@ -15,6 +15,7 @@ CASES = [
     ('qwen3_5_moe', 'Qwen3_5MoeForConditionalGeneration', 'model.visual.blocks', _MERGERS),
     ('qwen3_5', 'Qwen3_5ForConditionalGeneration', 'model.visual.blocks', _MERGERS),
     ('qwen4_exp', 'Qwen4ExpForConditionalGeneration', 'model.visual.blocks', _MERGERS),
+    ('qwen4_moe', 'Qwen4MoeForConditionalGeneration', 'model.visual.blocks', _MERGERS),
     ('gemma4', 'Gemma4ForConditionalGeneration',
      'model.vision_tower.vision_model.encoder.layers',
      ('model.vision_tower.vision_model.side_projection', 'model.embed_vision.projection')),

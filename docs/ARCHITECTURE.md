@@ -32257,6 +32257,8 @@ The Qwen4 family profile also matches `qwen4_moe`, `qwen4_moe_text`, and `Qwen4M
 Both checkpoints use four residual streams and routed experts from layer zero.
 The PACT spec records these two values. Calibration band width and serving TP splits require separate inputs.
 The PLE n-gram embedding stays at source precision outside quantizable bpp.
+Transformers defines `Qwen4MoeTextExperts` and `Qwen4MoeTextTopKRouter` in its
+[Qwen4 MoE decoder](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L663-L722).
 
 The two 2026-08-26 additions are **enablement scaffolds, not export-ready lanes**. Neither has
 a vLLM class importable from the pinned serving stacks, so both return `vllm_architecture_class
