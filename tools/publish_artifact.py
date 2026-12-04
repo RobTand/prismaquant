@@ -728,7 +728,6 @@ def _freeze_artifact(
     entries: list[_FrozenEntry] = []
     directory_records: list[tuple[int, tuple[int, int, int, int, int, int], str]] = []
     directory_fds: list[int] = []
-    retained_file_fds: list[int] = []
 
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
     file_flags = os.O_RDONLY | os.O_CLOEXEC
@@ -821,9 +820,8 @@ def _freeze_artifact(
                 if scanned.content is not None:
                     _write_snapshot_bytes(destination, scanned.content)
                 else:
-                    os.symlink(f"/proc/self/fd/{fd}", destination)
-                    retained_file_fds.append(fd)
                     fd = -1
+                    os.symlink(f"/proc/self/fd/{entry.fd}", destination)
             finally:
                 if fd >= 0:
                     os.close(fd)
@@ -884,14 +882,10 @@ def _freeze_artifact(
             manifest_sha256=manifest_sha,
             total_bytes=sum(entry.size for entry in entries),
         )
-        retained_file_fds.clear()  # ownership transferred to entries/snapshot
         return snapshot
     except Exception:
         for entry in entries:
             entry.close()
-        for fd in retained_file_fds:
-            with contextlib.suppress(OSError):
-                os.close(fd)
         shutil.rmtree(snapshot_root, ignore_errors=True)
         raise
     finally:
