@@ -109,8 +109,89 @@ def read_tensors(base, ref):
     return load(raw)
 
 
-def stage1(spec, base, output):
+def native_teacher(plan, spec, base, output, *, device="cuda"):
     import os
+    import torch
+    from .memory_management import CaptureMemoryGuard
+    from .model_profiles import detect_profile
+    from .streaming_model import load_resident_source_model
+    from .pact_campaign_io import campaign_json
+
+    source = Path(plan["model"])
+    config = campaign_json((source / "config.json").read_bytes())
+    profile = detect_profile(str(source), config=config)
+    source_files = read_pin(base, spec["source_files"])
+    from tessera.serving_parts import source_identity
+    from tessera.source_digest_cache import SourceDigestCache
+    cache_path = Path(spec["source_digest_cache"])
+    cache_path.mkdir(exist_ok=True, parents=True)
+    source_cache = SourceDigestCache(cache_path, source=source)
+    require(source_identity(source, workers=1, digest_cache=source_cache)["files"] == source_files, "teacher checkpoint files differ")
+    write(output, "source_digest_receipt.json", codec.encoded(source_cache.receipt()))
+    if shared := plan["shared_files"]:
+        require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
+                "offloaded teacher requires a native-only profile with file-backed row loading")
+        directories = {str(Path(row["source"]).parent) for row in shared["files"].values()}
+        directory, = directories
+        os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
+    target = torch.device(device)
+    model = load_resident_source_model(str(source), device=target, dtype=torch.bfloat16,
+        offload_folder=str(output / "source"), resource_check=CaptureMemoryGuard(target).check,
+        attn_implementation="eager").eval().requires_grad_(False)
+    if shared:
+        from .row_embedding import RowEmbedding
+        table, = [m for name,m in model.named_modules() if name.endswith(profile.file_backed_embedding)]
+        require(isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
+                and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
+                "native teacher did not load the pinned file-backed table")
+    return model, profile, source_files
+
+
+def capture_routes(model, stacks, splits):
+    """Capture the indices and weights received by the native eager experts."""
+    import torch
+    packed = {}
+    with ExitStack() as handles, torch.no_grad():
+        received = {}
+        def tap(layer, _module, args):
+            _, ids, weights = args
+            require(layer not in received and ids.shape == weights.shape, "duplicate or incomplete expert draw")
+            received[layer] = (ids.detach().cpu(), weights.detach().cpu())
+        for layer, module in stacks.items():
+            handles.enter_context(module.register_forward_pre_hook(partial(tap, layer)))
+        for split, windows in splits.items():
+            draws = defaultdict(list)
+            for tokens in windows:
+                received.clear()
+                model(input_ids=tokens.unsqueeze(0), use_cache=False)
+                require(received.keys() == stacks.keys(), "native forward missed a routed stack")
+                for layer, (ids, weights) in received.items():
+                    require(ids.ndim == 2 and ids.shape[0] == tokens.numel(), "invalid native route shape")
+                    for key, value in (("topk_ids", ids), ("topk_weights", weights)):
+                        draws[f"{split}.layers.{layer}.{key}"].append(value)
+            packed.update({key: torch.stack(rows) for key, rows in draws.items()})
+    return packed
+
+
+def route_capture_job(spec, base, output):
+    from safetensors.torch import save_file
+
+    plan = read_pin(base, spec["plan_inputs"])
+    measured_environment(plan, spec, "capture")
+    topo = read_pin(base, spec["topology"])
+    require(plan["topology_sha256"] == spec["topology"]["sha256"], "different route topology")
+    model, profile, _ = native_teacher(plan, spec, base, output)
+    modules = {profile.live_to_recipe_name(n): m for n, m in model.named_modules()}
+    stacks = {b["layer_index"]: modules[b["module"]] for b in topo["blocks"] if b["module"] in plan["stacks"]}
+    require(len(stacks) == len(plan["stacks"]) > 0, "route capture needs one expert stack per routed layer")
+    splits = {k: read_tensors(base, spec[k+"_ids"])["input_ids"].long().cuda() for k in ("fit", "gate")}
+    path = output / "routing_traces.safetensors"
+    save_file(capture_routes(model, stacks, splits), path)
+    write(output, "routes.json", codec.encoded(dict(inputs=spec, routing_traces={
+        "path": path.name, "sha256": file_sha256hex(path), "byte_count": path.stat().st_size})))
+
+
+def stage1(spec, base, output):
     import torch
     from safetensors import safe_open
     from tessera.export import ActivationSource
@@ -121,10 +202,6 @@ def stage1(spec, base, output):
     from tessera.unit_artifact import read_unit_artifact
 
     from .activation_operators import weight_format
-    from .memory_management import CaptureMemoryGuard
-    from .model_profiles import detect_profile
-    from .streaming_model import load_resident_source_model
-    from .pact_campaign_io import campaign_json
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
@@ -135,9 +212,6 @@ def stage1(spec, base, output):
     formats = [fmt for _, fmt in block["candidate_formats"]]
     members = block["members"][spec["start"]:spec["end"]]
     require(0 <= spec["start"] < spec["end"] <= len(block["members"]), "invalid Stage 1 shard bounds")
-    source = Path(plan["model"])
-    config = campaign_json((source / "config.json").read_bytes())
-    profile = detect_profile(str(source), config=config)
     fit = read_tensors(base, spec["fit_ids"])["input_ids"].long().cuda()
     from .activation_operators import grid_activation_contract, requires_input_global_scale
     static = any(requires_input_global_scale(grid_activation_contract(plan["format_entries"][fmt]["grid"],
@@ -161,31 +235,9 @@ def stage1(spec, base, output):
     calibration = read_pin(base, spec["calibration"])
     require(calibration["fit_ids_sha256"] == spec["fit_ids"]["sha256"] and calibration["fit_tokens"] == fit.numel(),
             "Hessian and B2 draws differ")
-    source_files = read_pin(base, spec["source_files"])
-    from tessera.serving_parts import source_identity
-    from tessera.source_digest_cache import SourceDigestCache
-    cache_path = Path(spec["source_digest_cache"])
-    cache_path.mkdir(exist_ok=True, parents=True)
-    source_cache = SourceDigestCache(cache_path, source=source)
-    require(source_identity(source, workers=1, digest_cache=source_cache)["files"] == source_files, "teacher checkpoint files differ")
-    write(output, "source_digest_receipt.json", codec.encoded(source_cache.receipt()))
-    if shared := plan["shared_files"]:
-        require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
-                "offloaded teacher requires a native-only profile with file-backed row loading")
-        directories = {str(Path(row["source"]).parent) for row in shared["files"].values()}
-        directory, = directories
-        os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
-    target = torch.device("cuda")
-    model = load_resident_source_model(str(source), device=target, dtype=torch.bfloat16,
-        offload_folder=str(output / "source"), resource_check=CaptureMemoryGuard(target).check,
-        attn_implementation="eager").eval().requires_grad_(False)
-    if shared:
-        from .row_embedding import RowEmbedding
-        table, = [m for name,m in model.named_modules() if name.endswith(profile.file_backed_embedding)]
-        require(isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
-                and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
-                "native teacher did not load the pinned file-backed table")
+    model, profile, source_files = native_teacher(plan, spec, base, output)
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
+    target = fit.device
     desc = plan["expert_units"]
     weights, dense, groups = {}, {}, defaultdict(dict)
     packed = None

@@ -63,7 +63,7 @@ def jobs(spec, base, output, published):
                     and expected.get("packages", {}) == pins[lane].get("packages", {}), "different campaign environment")
             require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[lane]["image"] or ""),
                     f"missing {lane} image digest")
-        image = pins["capture" if stage == "stage1" else "serving"]["image"]
+        image = pins["capture" if stage in ("stage1", "capture-routes") else "serving"]["image"]
         require(spec.get("image", image) == image, "job override differs from campaign image")
     else:
         image = spec["image"]
@@ -77,7 +77,9 @@ def jobs(spec, base, output, published):
         job = write(output, f"{name}.json", codec.encoded(job_pins(common | inputs, base)))
         rows.append(dict(name=name, spec=job, image=image, hosts=1, tensor_parallel=ranks,
             argv=["python", "-m", "prismaquant.pact_campaign", stage, str(published / job["path"]), str(root / name)]))
-    if stage == "stage1":
+    if stage == "capture-routes":
+        add("capture-routes", {}, 1)
+    elif stage == "stage1":
         width = spec["experts_per_shard"]
         require(type(width) is int and width >= 1, "invalid experts_per_shard")
         for b in producer_blocks(plan, topology):

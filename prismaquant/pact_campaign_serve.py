@@ -50,6 +50,18 @@ def measure_arm(stage, spec, base, output):
         manifest = read_pin(checkpoint, manifest_ref)
         modules, assignment = deployed(plan, topo, manifest)
         require(assignment == read_pin(base, spec["assignment"]), "deployed assignment differs")
+    for name, info in modules.items():
+        roles = info["roles"]
+        members = info["member_order"]
+        if "source_layout" in info:
+            first = roles[0]["expert"]
+            roster = [(r, n) for r, n in zip(roles, members, strict=True)
+                      if r["expert"] == first and r["group"] == "w13"]
+        else:
+            roster = list(zip(roles, members, strict=True))
+        geometry = [plan["rank_shapes"].get(n, (r["rows"], r["cols"])) for r, n in roster]
+        columns, = {cols for _, cols in geometry}
+        info["local_shape"] = sum(rows for rows, _ in geometry), columns
     names = {name: plan["runtime_modules"][name] for name in modules}
     llm = LLM(**serving_options(plan,spec))
     degree = plan["tensor_parallel"]
@@ -63,7 +75,15 @@ def measure_arm(stage, spec, base, output):
         call("begin", mode=mode, prompts=prompts, routes=routes)
         generations = llm.generate([dict(prompt_token_ids=p) for p in prompts],
             SamplingParams(temperature=0, max_tokens=1, logprobs=1, detokenize=False, ignore_eos=True), use_tqdm=False)
-        return call("finish"), generations
+        from tessera.serving.scheme import parse_eager_shape
+        rows = call("finish")
+        for row in rows:
+            for name, record in row["records"].items():
+                info = modules[name]
+                require(parse_eager_shape(record["shape"]) == (sum(map(len, prompts)), *info["local_shape"])
+                        and record["contract"] == info["contract"] and record["policy"] == info["family"] + ":resident",
+                        f"wrong native launch geometry or contract for {name}")
+        return rows, generations
     try:
         if stage == "stage4":
             from .pact_campaign_gold import served_arm

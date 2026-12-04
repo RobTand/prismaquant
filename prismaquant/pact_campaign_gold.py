@@ -89,18 +89,29 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     ids = read_tensors(base, spec["gate_ids"])["input_ids"].tolist()
     gate = spec["gate_ids"]["sha256"]
     require(len(ids) >= 2 and all(len(row) > 1 for row in ids), "need at least two gate windows")
+    receipt_pin = spec["receipt"]
+    stage2 = read_pin(base, receipt_pin)
+    require(ComminglingScope.parse(stage2["scope"]).digest() == scope.digest()
+            and gate == stage2["evidence"]["gate_ids"]["sha256"], "gate windows differ from Stage 2 evidence")
     if teacher:
         from tessera.serving_parts import source_identity
-        source = source_identity(Path(spec["checkpoint"]))["files"]
+        from .pact_campaign_offload import bind_teacher_view
+        checkpoint = Path(spec["checkpoint"])
+        source = source_identity(Path(plan["model"]) if plan["shared_files"] else checkpoint)["files"]
+        if plan["shared_files"]:
+            bind_teacher_view(plan, checkpoint, source)
         require((next(iter(source.values())) if len(source) == 1 else codec.sha256(source)) == scope.checkpoint_sha256,
                 "teacher differs from Stage 2 source")
     else:
+        priced = read_pin(base,spec["prices"])
+        require(priced["scope_digest"] == scope.digest(), "different price scope")
         gold = read_pin(base,spec["teacher_logits"])
         gold_dir = pin(base,spec["teacher_logits"]).path.parent
         require(gold["gate_ids_sha256"] == gate and gold["model_sha256"] == scope.checkpoint_sha256
                 and len(gold["windows"]) == len(ids), "wrong held-out teacher")
     windows, losses, kl = [], [], []
     native = 0
+    platforms = set()
     for i,tokens in enumerate(ids):
         rows,generations = forward([tokens], mode="logits", routes={})
         for r,row in enumerate(rows):
@@ -109,6 +120,12 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                 phases = [p for p,coords in scope.phases.items() if coords.M == len(tokens)]
                 require(phases and all(op.launches[p] == (record["symbol"],record["decoder"]) for p in phases),
                         "served launch differs from Stage 2")
+                for phase in phases:
+                    check = priced["cell_launch_agreement"][labels[r][name]][phase]
+                    require(check["agreement"]["agrees"] is True and not check["problems"]
+                            and record["platform"] == check["platform"] and record["contract"] == op.activation_contract,
+                            f"unqualified Stage 4 launch at {name}/{phase}")
+                    platforms.add(record["platform"])
             native += len(row["records"])
         path = output / f"window-{i}.npy"
         ref = None if teacher else dict(gold["windows"][i],path=str(pin(gold_dir,gold["windows"][i]).path))
@@ -133,8 +150,6 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         return
     metrics.update(kl_per_sample=kl,kl_tail_domain="sequence",kl_mean=mean(kl),kl_stderr=stdev(kl)/sqrt(len(kl)),
                    **{k:v for k,v in summarize_per_sequence_kl(kl).items() if k in ("kl_p95","kl_p99","kl_max")})
-    priced = read_pin(base,spec["prices"])
-    require(priced["scope_digest"] == scope.digest(), "different price scope")
     rows = call("inventory",labels=labels)
     resident = [row["resident_cuda_bytes"] for row in rows]
     containers = {n:v["container_bytes"] for n,v in modules.items()}
@@ -161,9 +176,17 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             native_dispatches=native,fallback_dispatches=0,verdict="pass")
         proposal = read_pin(base,spec["proposal"])
         require(proposal["__prismaquant__"]["prefill_frontier_replay"]["point_id"] == point["point_id"], "different replay")
+        from .tessera_serving_scope import ServingTarget, scope_provenance
+        platform, = platforms
+        target = ServingTarget(platform, spec["image"], runtime["execution_mode"], "resident")
+        contexts = {unit: target.context("routed_moe" if "source_layout" in info else "dense")
+                    for info in modules.values() for unit in info["member_order"] if unit in assignment}
+        arm["tessera_serving_scope"] = scope_provenance(target, contexts)
+        export_metadata = dict(tessera_serving_scope=arm["tessera_serving_scope"])
         if hessian := read_pin(checkpoint,manifest_ref).get("tessera_hessian"):
             arm["hessian"] = hessian
-            receipt["export_metadata_sha256"] = codec.sha256(dict(tessera_hessian=hessian))
+            export_metadata["tessera_hessian"] = hessian
+        receipt["export_metadata_sha256"] = codec.sha256(export_metadata)
         arm.update(replay=dict(case=spec["case"],point_id=point["point_id"]),
                    promotion_receipt=write(output,"served_validation.json",codec.encoded(receipt)))
     else:

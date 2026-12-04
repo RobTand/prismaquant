@@ -47,6 +47,40 @@ def verify_shared_source(model, src, shared):
             require(digests[0] == digests[1], f"shared BF16 values differ for {key}")
 
 
+def bind_teacher_view(plan, checkpoint, file_hashes):
+    """Bind the vLLM BF16 teacher's body and row files to the authenticated source."""
+    source = Path(plan["model"])
+    shared = plan["shared_files"]
+    require(file_sha256hex(source / "config.json") == file_sha256hex(checkpoint / "config.json"),
+            "BF16 teacher configuration differs")
+    index = "model.safetensors.index.json"
+    original = campaign_json((source / index).read_bytes())["weight_map"]
+    active = campaign_json((checkpoint / index).read_bytes())["weight_map"]
+    require(original.keys() == active.keys(), "BF16 teacher population differs")
+    for filename, ref in shared["files"].items():
+        require(file_sha256hex(checkpoint / filename) == ref["sha256"], f"changed BF16 teacher rows in {filename}")
+    for key, filename in shared["weight_map"].items():
+        require(active[key] == filename and (checkpoint / filename).samefile(shared["files"][filename]["source"]),
+                f"BF16 teacher did not mount the shared rows for {key}")
+    # Unchanged body files bind by their whole-file digest. The split shard binds by tensor.
+    verified = {}
+    headers = {}
+    for key in original.keys() - shared["weight_map"].keys():
+        pair = source / original[key], checkpoint / active[key]
+        if pair not in verified:
+            verified[pair] = pair[0].samefile(pair[1]) or file_sha256hex(pair[1]) == file_hashes[original[key]]
+        if verified[pair]:
+            continue
+        spans = []
+        for path in pair:
+            if path not in headers:
+                headers[path] = read_safetensors_header(str(path))
+            spans.append(tensor_span(*headers[path], str(path), key))
+        require(all(headers[pair[0]][0][key][k] == headers[pair[1]][0][key][k] for k in ("dtype", "shape"))
+                and len({file_range_sha256hex(path, start, end-start) for path, start, end in spans}) == 1,
+                f"BF16 teacher body differs for {key}")
+
+
 def body_source(spec, base, output):
     """Create the body-only source once. The OCI mounts supply the unmodified shards."""
     from safetensors import safe_open

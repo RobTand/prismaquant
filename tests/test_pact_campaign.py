@@ -187,3 +187,54 @@ def test_placement_and_job_specs_run_outside_spec_directory(tmp_path):
         assert job["fit_ids"]["path"] == str(tmp_path/"fit")
         actual.append((job["block"], job["start"], job["end"]))
     assert actual == [(dense,0,1), ("moe",0,1), ("moe",1,2)]
+
+
+def test_native_expert_routes_and_weights_retain_the_input_split():
+    from prismaquant.pact_campaign_probe import capture_routes
+
+    class Experts(torch.nn.Module):
+        def forward(self, x, ids, weights):
+            return x
+
+    class Teacher(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = Experts()
+
+        def forward(self, input_ids, use_cache):
+            ids = input_ids.flatten().unsqueeze(1)
+            return self.experts(ids, ids % 3, ids.float() / 8)
+
+    model = Teacher()
+    traces = capture_routes(model, {7: model.experts},
+                            {"fit": torch.tensor([[2, 3], [4, 5]]), "gate": torch.tensor([[1, 6]])})
+    assert traces["fit.layers.7.topk_ids"].tolist() == [[[2], [0]], [[1], [2]]]
+    assert traces["gate.layers.7.topk_weights"].tolist() == [[[.125], [.75]]]
+
+
+def test_teacher_mount_and_split_tensor_contents(tmp_path):
+    import os
+    from prismaquant.pact_campaign_offload import bind_teacher_view
+    src, shared, active = [tmp_path/k for k in ("src", "shared", "active")]
+    for path in (src, shared, active):
+        path.mkdir()
+    config = b'{"model_type":"fixture"}'
+    for path in (src, active):
+        (path/"config.json").write_bytes(config)
+    table = torch.arange(8, dtype=torch.bfloat16).reshape(4,2)
+    body = torch.tensor([8,4], dtype=torch.bfloat16)
+    save_file(dict(table=table, body=body), src/"mixed.safetensors")
+    shard = shared/"rows.safetensors"
+    save_file(dict(table=table), shard)
+    os.link(shard, active/shard.name)
+    save_file(dict(body=body), active/"body.safetensors")
+    for path, mapping in ((src, dict.fromkeys(("body","table"),"mixed.safetensors")),
+                          (active, dict(body="body.safetensors",table=shard.name))):
+        write(path, "model.safetensors.index.json", codec.encoded(dict(weight_map=mapping)))
+    plan = dict(model=str(src),shared_files=dict(weight_map=dict(table=shard.name),
+                files={shard.name:dict(source=str(shard),sha256=file_sha256hex(shard))}))
+    hashes = {"mixed.safetensors": file_sha256hex(src/"mixed.safetensors")}
+    bind_teacher_view(plan,active,hashes)
+    save_file(dict(body=body.flip(0)),active/"body.safetensors")
+    with pytest.raises(ValueError,match="teacher body differs"):
+        bind_teacher_view(plan,active,hashes)

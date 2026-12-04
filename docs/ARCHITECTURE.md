@@ -25689,6 +25689,9 @@ The capture job also checks the pinned Transformers, Torch and FLA versions.
 The Qwen4 plan accepts a SHA-256-pinned `environment` file with these digests
 when they become available. `join-stage2` assembles their
 rank-local censuses and matched A/A trials into the commingling receipt.
+`capture-routes` records the native teacher's top-k indices and weights for
+each routed layer on the fit and gate IDs. Stage 1 checks native routing
+against the fit trace. Stage 2 replays the appropriate split.
 The slowest rank sets the cost of each synchronous span. Each Stage 1 worker
 reads fit Hessians from the bounded Tessera calibration
 capture, encodes its wires, and requests the cotangent of each tapped
@@ -25698,6 +25701,9 @@ and wire digests before it emits the shared catalog. Stage 2 measures the
 configured prompt shapes with matched CUDA event draws on each rank. Stage 4
 measures full-vocabulary forward KL against the BF16 teacher on the held-out
 windows and compares unique live storage with the selected point on each rank.
+The live path checks the teacher's shared-file mounts, the native launch
+geometry and the qualified cells for the exact serving image. Promotion
+binds the target and per-unit serving contexts to the validated proposal.
 
 **PACT v2 physical schedule builder (PQ #5576).** `prismaquant/pact_v2_schedule_builder.py` prices multi-layer dense and hybrid MoE traces from measured inputs.
 `BlockTopology` records the layer, group, module, members in role order, input alias, operator suffix, and optional shared-input readers and sites.

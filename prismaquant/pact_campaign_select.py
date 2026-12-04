@@ -84,6 +84,25 @@ def select(spec, base, output, *, frontier_base=None):
                 f"{name}: quantizable bits-per-parameter basis differs")
         row = {"label": name, "bpp": artifact["payload_bpp"], "kl": metrics["kl_mean"],
                **{key: metrics[key] for key in ("kl_stderr", "kl_max", "kl_p95", "kl_p99", "ppl")}}
+        if "plan_inputs" in priced["inputs"]:
+            measured = read_pin(arm_dir, arm["assignment"])
+            require(measured.keys() == roles.keys() and artifact["assignment_sha256"] == codec.sha256(measured),
+                    f"{name}: served assignment differs")
+            candidates = {m: measured[units[0]] for m, units in priced["members"].items()}
+            for key, op in scope.operators.items():
+                if op.family == "stock":
+                    continue
+                module, = op.modules
+                if module in fixed or candidates[module] == op.candidate(op.reference_rungs[0]):
+                    checks = priced["cell_launch_agreement"][key]
+                    require(all(checks[p]["agreement"]["agrees"] is True and not checks[p]["problems"] for p in scope.phases),
+                            f"{name}: missing qualified cell for {key}")
+            if arm["kind"] == "uniform":
+                require(any(e["format_by_block"] == candidates and e["wire_bytes"] == artifact["wire_bytes"]
+                            and e["resident_by_rank"] == resident for e in priced["uniform_endpoints"].values()),
+                        f"{name}: control differs from measured uniform endpoint")
+            else:
+                require(arm.get("tessera_serving_scope"), f"{name}: missing serving scope")
         if arm["kind"] == "uniform":
             assignment = read_pin(arm_dir, arm["assignment"])
             by_structure = defaultdict(set)

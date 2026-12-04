@@ -29,7 +29,7 @@ def cost_table(spec, base, receipt):
     return costs
 
 
-def launch_agreement(contract, scope, op, phase, fmt, record, image):
+def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured=False):
     from tessera.serving import scheme
     from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung, cell_executes, cell_matches_runtime
 
@@ -52,7 +52,22 @@ def launch_agreement(contract, scope, op, phase, fmt, record, image):
                and cell_covers_rung(c, rung, definition)
                and ("@" not in fmt or c.get("activation_contract") == op.activation_contract)
                and pair in cell_executes(c, q256=rung, entry=definition)]
-    return dict(current_dispatcher_supported=True, strict_qualified_cell_match=bool(matched), cell_ids=matched)
+    result = dict(current_dispatcher_supported=True, strict_qualified_cell_match=bool(matched), cell_ids=matched)
+    if measured:
+        from tessera.serving.census import cell_launch_agreement
+
+        name, = op.modules
+        cells = [c for c in contract["lane_eligibility"]["cells"]
+                 if c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"]
+        agreement, problems = cell_launch_agreement(
+            {phase: {name: record}}, cells=cells, formats=contract["formats"], phase_regimes={phase: regime},
+            platform=record["platform"], rungs_by_module={name: rung}, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+            structure=op.structure, runtime_image=image, execution_mode=scope.execution_mode,
+            activation_contract=op.activation_contract,
+            symbol_alias=scheme.moe_census_symbol_base if op.structure == "routed_moe" else None)
+        result.update(agreement=agreement, problems=problems, platform=record["platform"], raw_launch=pair,
+                      match_mode="literal_image_and_routed_alias" if op.structure == "routed_moe" else "literal_image_and_launch")
+    return result
 
 
 def price(spec, base, output):
@@ -119,6 +134,15 @@ def price(spec, base, output):
             label = f"{fmt}/{module}"
             require(op.rank == rank and key == (f"rank{rank}/{label}" if rank else label) and operator["role_order"] == list(op.role_order), f"wrong operator {key}")
             info = modules[module]
+            for phase in phases:
+                rec = census["launch_records"][phase][module]
+                pair = rec["symbol"], rec["decoder"]
+                require(pair == op.launches[phase] and rec["state"] == "served" and rec["reason"] is None,
+                        f"unserved launch {phase}/{key}")
+                existing = qualified.setdefault(key, {})
+                if planned or phase not in existing:
+                    match = launch_agreement(contract, receipt.scope, op, phase, fmt, rec, spec["image"], measured=bool(planned))
+                    require(existing.setdefault(phase, match) == match, f"cell qualification differs for {key}/{phase}")
             if module in pinned:
                 frame = info["container_bytes"]
                 require(fmt == pinned[module] and frame > 0 and census["wire_container_bytes"][module] == frame
@@ -149,12 +173,6 @@ def price(spec, base, output):
                     and rank_wire[label].setdefault(rank, local_bytes) == local_bytes, "rank-local wire differs")
             proofs[label] = dict(container_bytes=frame, projections=dict(projected))
             for phase in phases:
-                rec = census["launch_records"][phase][module]
-                pair = rec["symbol"], rec["decoder"]
-                require(pair == op.launches[phase] and rec["state"] == "served" and rec["reason"] is None,
-                        f"unserved launch {phase}/{key}")
-                if phase not in qualified.setdefault(key, {}):
-                    qualified[key][phase] = launch_agreement(contract, receipt.scope, op, phase, fmt, rec, spec["image"])
                 if census["placement"]["layout"] != "alternating":
                     value = Fraction(str(census["isolated"][phase][module]["mean_ms"]))
                     require(value > 0, f"invalid isolated time {phase}/{key}")
