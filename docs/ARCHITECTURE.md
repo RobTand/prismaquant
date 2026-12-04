@@ -15695,7 +15695,7 @@ replayed by `shipcard._verify_route_trace_record`).
   `scheme.family`, structure and activation contract. The contract is what the
   packaged contract's `lane_eligibility.platforms[<platform>].executes` says
   for the payload family whose `formats[].grid` equals the scheme's grid. The
-  platform is `card.build.tessera_serving_scope.target.platform`, or
+  platform is `card.build.tessera_serving_target.platform`, or
   `--platform`; when both are given they must agree.
 
 Agreement fills the slot. A difference exits 1 and names each contract with
@@ -30385,13 +30385,20 @@ the lane plugin registers; the lane spec's `route.census` gate names this
 slot).
 For a scoped artifact, `fill-route-census --census <raw-v2.json>
 --layer-config <allocation.json> --model-dir <artifact>` retains the complete
-producer census as `route_census`, exact UTF-8 allocation/config/manifest
-texts as `census_binding`, and the derived `scoped_verdict`. The allocation's
-SHA256 and `__prismaquant__.tessera_serving_scope` must independently match
-`card.build.layer_config_sha` and `card.build.tessera_serving_scope`; audit
-paths are not identity. The raw producer's `checkpoint_sidecars` hashes must
-match the retained texts and the actual artifact files, so host/container
-checkpoint path aliases are valid but an artifact-free replay is not.
+producer census and exact UTF-8 allocation text in
+`shipcard.route-census-<sha256>.json`. The slot binds that file and the
+replayed verdict by SHA-256. It reads the config and serving manifest from
+the artifact and checks their bytes against the producer's
+`checkpoint_sidecars` seals. The allocation text and its canonical serving
+scope must match `card.build.layer_config_sha` and
+`card.build.tessera_serving_scope_sha256` respectively. The scope target
+must also match `card.build.tessera_serving_target`.
+The writer publishes the evidence file before the slot references it.
+The `shipcard.route-census-` prefix is reserved for this evidence.
+`model_sha` excludes these top-level files so a fill preserves checkpoint
+identity. Verification checks the referenced file's digest and replays its
+observations against the checkpoint. A fill never deletes earlier evidence
+because a different card can still refer to it.
 
 The raw census must also carry `runtime_image_declaration` from Tessera's
 post-#132 launcher protocol. Its schema, source and environment-variable names

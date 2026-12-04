@@ -196,6 +196,7 @@ def __dir__() -> list[str]:
 #: Slots whose number is invalid if it was produced against a spec-decode serve.
 
 SHIPCARD_FILENAME = "shipcard.json"
+ROUTE_CENSUS_EVIDENCE_PREFIX = "shipcard.route-census-"
 
 
 SHIPCARD_RESERVED_BYTES = 256 * 1024
@@ -287,7 +288,8 @@ def _require_no_shipcard_stages(root: Path) -> None:
 def _auxiliary_files(root: Path, excluded: set[str]):
     for path in sorted(root.rglob("*")):
         _require_not_shipcard_stage(path, root)
-        if (path.is_file() and path.name not in excluded
+        if (not (path.parent == root and path.name.startswith(ROUTE_CENSUS_EVIDENCE_PREFIX))
+                and path.is_file() and path.name not in excluded
                 and path.suffix not in {".safetensors", ".pqcb"}):
             yield path
 

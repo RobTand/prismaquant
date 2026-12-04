@@ -190,6 +190,7 @@ pub fn model_shas(
 
     let auxiliary = |e: &&Entry| {
         !e.dir
+            && !(e.top && e.name.starts_with("shipcard.route-census-"))
             && !ALWAYS_EXCLUDED.contains(&e.name.as_str())
             && !matches!(suffix(&e.name), ".safetensors" | ".pqcb")
     };

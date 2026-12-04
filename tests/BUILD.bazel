@@ -13854,6 +13854,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/digests",
         "//:prismaquant/footprint",
         "//:prismaquant/layer_config",
         "//:prismaquant/pact_v2_promotion",
@@ -29830,7 +29831,6 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -29876,10 +29876,14 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_operators",
+        "//:prismaquant/digests",
         "//:prismaquant/format_registry_cycle",
         "//:prismaquant/lane_eligibility",
+        "//:prismaquant/lane_shipcard",
         "//:prismaquant/shipcard_cli",
         "//:prismaquant/tessera_route_receipt",
+        "//:prismaquant/tessera_serving_scope",
+        ":test_shipcard_uniform_control_lib",
         "@pq_pip//pytest",
         "@pq_pip//tessera_quant",
     ],
@@ -37861,6 +37865,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_operators",
+        "//:prismaquant/digests",
         "//:prismaquant/format_registry_cycle",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/lane_shipcard",
@@ -45290,7 +45295,6 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
