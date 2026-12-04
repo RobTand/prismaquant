@@ -103,12 +103,13 @@ def plan(spec, base, output):
               **dict.fromkeys(surface.packed_expert_stacks(packed), spec.get("packed_source_layout"))}
     requests = {k: dict(entries[menus["routed_moe"][0]], source_layout=layout) for k, layout in stacks.items()}
     projected = surface.project_expert_plan({**routed, **packed}, config, requests)["stacks"]
-    layouts = {}
+    layouts, expert_units = {}, {}
     for stack, record in projected.items():
         group = profile.live_to_recipe_name(stack)
         layouts[group] = {"source": stack, "source_layout": record["source_layout"]}
         for unit in record["units"]:
             name = profile.live_to_recipe_name(unit["tensor"].removesuffix(".weight"))
+            expert_units[name] = unit
             source_shapes[name] = unit["rows"], unit["cols"]
             groups[group][name] = prod(source_shapes[name])
 
@@ -169,10 +170,10 @@ def plan(spec, base, output):
                                          fixed_resident=resident, fixed_wire_manifest=manifest, fixed_wire=spec.get("fixed_wire", 0))
     roster = write(output, "topology.json", codec.encoded(asdict(topology)))
     write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=roster["sha256"],
-        runtime_modules={module: profile.to_vllm_internal_name(module) for module in groups},
+        runtime_modules={module: profile.to_vllm_internal_name(module) for module in (*groups, *manifest)},
         lane=lane.id, model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         shared_files=shared, format_entries=entries, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
-        source_keys=source_keys, stacks=layouts, quantizable_params=sum(sum(group.values()) for group in groups.values()))))
+        source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=sum(sum(group.values()) for group in groups.values()))))
 
 
 def export_plan(spec, base, output):

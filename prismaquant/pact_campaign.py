@@ -84,7 +84,7 @@ def replay(spec, base, output, workers):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("plan", "export-plan", "body-source", "arm-view", "price", "report", "solve", "select", "replay"))
+    parser.add_argument("stage", choices=("jobs", "join-stage1", "stage1", "stage2", "stage4", "plan", "export-plan", "body-source", "arm-view", "price", "report", "solve", "select", "replay"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, default=1)
@@ -97,7 +97,19 @@ def main(argv=None):
         with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp:
             staged = Path(tmp) / "result"
             staged.mkdir()
-            if args.stage == "replay":
+            if args.stage == "jobs":
+                from .pact_campaign_jobs import jobs
+                jobs(spec, base, staged)
+            elif args.stage == "join-stage1":
+                from .pact_campaign_jobs import join_stage1
+                join_stage1(spec, base, staged)
+            elif args.stage in ("stage2", "stage4"):
+                from .pact_campaign_serve import measure
+                measure(args.stage, spec, base, staged)
+            elif args.stage == "stage1":
+                from .pact_campaign_probe import stage1
+                stage1(spec, base, staged)
+            elif args.stage == "replay":
                 replay(spec, base, staged, args.workers)
             elif args.stage == "solve":
                 solve(spec, base, staged, args.workers)

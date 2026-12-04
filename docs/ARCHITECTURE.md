@@ -25671,6 +25671,16 @@ outside quantizable bpp. `body-source` prepares the mixed shard once. `arm-view`
 composes the body export index with the shared BF16 shard index. Its OCI file
 mounts present flat, read-only regular files to the native loader.
 
+The `jobs` command emits one Stage 1 job per block or contiguous expert shard,
+and one single-host Stage 2 or Stage 4 job per arm. Each Stage 1 worker captures
+fit Hessians, encodes its wires, and requests the cotangent of each tapped
+projection output. This includes frozen projections of integer-indexed rows.
+A missing gradient refuses the shard. `join-stage1` checks the published shard
+and wire digests before it emits the shared catalog. Stage 2 measures the
+configured prompt shapes with matched CUDA event draws on each rank. Stage 4
+measures full-vocabulary forward KL against the BF16 teacher on the held-out
+windows and compares unique live storage with the selected point on each rank.
+
 **PACT v2 physical schedule builder (PQ #5576).** `prismaquant/pact_v2_schedule_builder.py` prices multi-layer dense and hybrid MoE traces from measured inputs.
 `BlockTopology` records the layer, group, module, members in role order, input alias, operator suffix, and optional shared-input readers and sites.
 `EdgeTopology` records the edge class, adjacent block indices, and multiplicity. `ModelTopology` holds the ordered trace and its fixed charges.

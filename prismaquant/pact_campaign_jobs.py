@@ -1,0 +1,83 @@
+"""Write measurement job inputs without opening a CUDA device or starting vLLM."""
+from itertools import groupby
+from pathlib import Path
+
+from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_campaign_io import label, pin, read_pin, require, write
+
+
+def jobs(spec, base, output):
+    stage = spec["stage"]
+    plan = read_pin(base, spec["plan_inputs"])
+    topology = read_pin(base, spec["topology"])
+    require(plan["topology_sha256"] == spec["topology"]["sha256"], "job topology differs")
+    root = Path(spec["work_dir"])
+    require(root.is_absolute(), "work_dir must be absolute")
+    image = spec["image"]
+    import re
+    require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image), "pin the measurement image by digest")
+    common = {k: dict(spec[k], path=str(pin(base, spec[k]).path.resolve())) for k in ("plan_inputs", "topology")}
+    common.update(spec["measurement"], image=image)
+    rows = []
+    def add(name, inputs, ranks):
+        job = write(output, f"{name}.json", codec.encoded(common | inputs))
+        rows.append(dict(name=name, spec=job, image=image, hosts=1, tensor_parallel=ranks,
+            argv=["python", "-m", "prismaquant.pact_campaign", stage, job["path"], str(root / name)]))
+    if stage == "stage1":
+        width = spec["experts_per_shard"]
+        require(type(width) is int and width >= 1, "invalid experts_per_shard")
+        for b in topology["blocks"]:
+            members = b["members"]
+            sizes = [len(list(items)) for _, items in groupby(members, lambda n: plan["expert_units"][n]["expert"])
+                     ] if b["module"] in plan["stacks"] else [len(members)]
+            start = 0
+            for offset in range(0, len(sizes), width):
+                end = start + sum(sizes[offset:offset+width])
+                add(f"b2-{label(b['module'])}-{start}-{end}", dict(block=b["module"], start=start, end=end), 1)
+                start = end
+    elif stage in ("stage2", "stage4"):
+        for name, arm in spec["arms"].items():
+            add(f"{stage}-{label(name)}", dict(arm=name, **arm), plan["tensor_parallel"])
+    else:
+        raise ValueError(f"unknown measurement stage {stage}")
+    require(rows, "empty measurement job set")
+    write(output, "jobs.json", codec.encoded(rows))
+
+
+def join_stage1(spec, base, output):
+    from .activation_operators import weight_format
+    from .digests import file_sha256hex
+
+    topology = read_pin(base, spec["topology"])
+    catalog, sensitivity = {}, []
+    units = {unit: {weight_format(f) for _, f in b["candidate_formats"]}
+             for b in topology["blocks"] for unit in b["members"]}
+    seen = set()
+    draw = None
+    for ref in spec["shards"]:
+        shard = read_pin(base, ref)
+        root = pin(base, ref).path.resolve().parent
+        inputs = shard["inputs"]
+        require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
+        identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "routing_traces",
+                                            "activation_maxima", "source_files", "k_probes", "seed_base")]
+        require(draw in (None, identity), "shards used different calibration or source")
+        draw = identity
+        table = read_pin(root, shard["cache"])["catalog"]
+        cost = read_pin(root, shard["sensitivity"])
+        block, = [b for b in topology["blocks"] if b["module"] == shard["block"]]
+        roster = set(block["members"][shard["start"]:shard["end"]])
+        require(roster and roster == cost["per_unit"].keys() and roster.isdisjoint(seen), "wrong B2 shard roster")
+        seen.update(roster)
+        for fmt, group in table.items():
+            require(group.keys() == roster and all(fmt in units[n] for n in group), "wrong wire shard roster")
+            for n, record in group.items():
+                path = root / record["file"]
+                require(file_sha256hex(path) == record["blob_sha256"] == record["source_wire_sha256"]
+                        and path.stat().st_size == record["blob_bytes"], "corrupt Stage 1 wire")
+                catalog.setdefault(fmt, {})[n] = dict(record, rel_path=str(path))
+        sensitivity.append(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path)))
+    require(seen == units.keys() and all(all(n in catalog[f] for f in fmts) for n, fmts in units.items()),
+            "incomplete Stage 1 measurements")
+    write(output, "catalog.json", codec.encoded(dict(catalog=catalog)))
+    write(output, "sensitivity.json", codec.encoded(sensitivity))
