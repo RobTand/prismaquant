@@ -33,12 +33,25 @@ def _decode_mount_path(path: bytes) -> str:
     return os.fsdecode(_MOUNT_ESCAPE.sub(lambda match: bytes([int(match[1], 8)]), path))
 
 
+def _statx_mount_raw(fd: int, mask: int) -> bytes:
+    """Read Linux struct statx for an open descriptor with AT_EMPTY_PATH."""
+    import ctypes
+
+    call = getattr(ctypes.CDLL(None, use_errno=True), "statx", None)
+    if call is None:
+        raise OSError(errno.ENOSYS, "libc does not provide statx")
+    call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+    buf = ctypes.create_string_buffer(256)
+    if call(fd, b"", 0x1000, mask, buf) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return buf.raw
+
+
 def descriptor_mount_id(fd: int) -> int:
     """Return the Linux mount ID of an open descriptor via statx."""
-    from .file_identity import descriptor_statx
-
     statx_mnt_id = 0x1000
-    raw = descriptor_statx(fd, statx_mnt_id)
+    raw = _statx_mount_raw(fd, statx_mnt_id)
     if not int.from_bytes(raw[:4], sys.byteorder) & statx_mnt_id:
         raise ValueError("statx did not return a mount ID")
     return int.from_bytes(raw[144:152], sys.byteorder)

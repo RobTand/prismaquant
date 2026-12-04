@@ -396,9 +396,8 @@ def test_hidden_checkpoint_files_bind_load_snapshot_and_rust_identity(tmp_path, 
         shipcard._require_protected_path_chain(tmp_path)
     except ValueError:
         with tempfile.TemporaryDirectory(prefix="pq-lv-", dir="/tmp") as directory:
-            view_dir = Path(directory)
-            view_dir.chmod(0o700)
-            monkeypatch.setenv("PQ_LOAD_VIEW_DIR", str(view_dir))
+            os.chmod(directory, 0o700)
+            monkeypatch.setenv("PQ_LOAD_VIEW_DIR", directory)
             return _run_hidden_checkpoint_files_parity(tmp_path, engine)
     _run_hidden_checkpoint_files_parity(tmp_path, engine)
 

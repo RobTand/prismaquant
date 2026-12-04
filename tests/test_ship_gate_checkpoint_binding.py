@@ -17,7 +17,7 @@ from urllib.error import HTTPError
 
 import pytest
 
-from prismaquant import file_identity, mount_facts, serve_checkpoint, shipcard, validate_quantized_model as vqm
+from prismaquant import mount_facts, serve_checkpoint, shipcard, validate_quantized_model as vqm
 from tools import serve_fingerprint
 from tools.serve_fingerprint import verify_live_listener_session
 
@@ -909,7 +909,7 @@ def test_direct_load_requires_a_verified_immutable_mount(
             return SimpleNamespace(f_flag=os.ST_RDONLY)
         return original_fstatvfs(fd)
 
-    monkeypatch.setattr(file_identity, "descriptor_statx", mount_statx)
+    monkeypatch.setattr(mount_facts, "_statx_mount_raw", mount_statx)
     monkeypatch.setattr(os, "fstatvfs", statvfs)
     staging = tmp_path / "staging"
     staging.mkdir(mode=0o700)

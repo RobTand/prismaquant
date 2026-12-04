@@ -5191,7 +5191,6 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/file_identity",
         "//:prismaquant/mount_facts",
         "//:prismaquant/serve_checkpoint",
         "//:prismaquant/shipcard",

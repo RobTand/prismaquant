@@ -14640,10 +14640,6 @@ pq_py_library(
     srcs = [
         "prismaquant/mount_facts.py",
     ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/file_identity",
-    ],
 )
 
 pq_py_library(
