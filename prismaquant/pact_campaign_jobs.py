@@ -88,10 +88,10 @@ def jobs(spec, base, output, published):
             source_dir = pin(base,view).path.parent
             table = read_pin(base,view)
             require("model.safetensors.index.json" in table and "config.json" in table, "incomplete checkpoint mounts")
-            for name, entry in table.items():
-                require(Path(name).name == name and entry["read_only"] is True, "invalid checkpoint mount")
+            for filename, entry in table.items():
+                require(Path(filename).name == filename and entry["read_only"] is True, "invalid checkpoint mount")
                 source = (source_dir/entry["source"]).resolve(strict=True)
-                mounts.append(dict(type="bind", source=str(source), destination=str(target/name), options=["bind","ro"]))
+                mounts.append(dict(type="bind", source=str(source), destination=str(target/filename), options=["bind","ro"]))
         rows.append(dict(name=name, spec=job, image=image, hosts=1, tensor_parallel=ranks, mounts=mounts,
             argv=["python", "-m", "prismaquant.pact_campaign", stage, str(published / job["path"]), str(root / name)]))
     if stage == "capture-routes":

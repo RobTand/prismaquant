@@ -88,6 +88,7 @@ def test_offload_split_source_and_arm_view(tmp_path):
         measurement={"checkpoint_mounts":mount_pin}, image="fixture@sha256:"+"0"*64,
         arms={"baseline":{"checkpoint":"/checkpoint"}}),tmp_path,tmp_path/"jobs",tmp_path/"jobs")
     job, = campaign_json((tmp_path/"jobs/jobs.json").read_bytes())
+    assert job["name"] == "stage2-baseline" and job["argv"][-1] == str(tmp_path/"work/stage2-baseline")
     assert {(m["source"], m["destination"],tuple(m["options"])) for m in job["mounts"]} == {
         (str(path),"/checkpoint/"+name,("bind","ro")) for name,path in (
             (idx,view/idx),("config.json",body/"config.json"),("mixed.safetensors",body/"mixed.safetensors"),(shard.name,shard))}
