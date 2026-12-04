@@ -747,7 +747,7 @@ class _StockAllocationLane:
                           "table can be admitted")
 
     @staticmethod
-    def allocation_menu(fmt_names, priced_formats, *, context_by_unit):
+    def allocation_menu(fmt_names, priced_formats, *, context_by_unit, is_producer_eligible):
         from types import SimpleNamespace
 
         return SimpleNamespace(formats=fmt_names, widths={}, refusal_cause="")
@@ -2563,7 +2563,8 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     # narrowing, and refuses a token that expands to nothing.
     menu = lane.allocation_menu(
         fmt_names, cost_data.get("formats", ()),
-        context_by_unit=tessera_context_by_unit)
+        context_by_unit=tessera_context_by_unit,
+        is_producer_eligible=fr.format_is_producer_eligible)
     fmt_names = menu.formats
     tessera_menu_widths = menu.widths
     if rung_allowability is not None:

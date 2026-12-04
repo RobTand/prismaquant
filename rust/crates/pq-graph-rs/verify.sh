@@ -6,7 +6,12 @@ set -euo pipefail
 repo=$(realpath "${1:?Repository path required}")
 base=${2:?Base SHA required}
 out=$(realpath "${3:?Receipt directory required}")
-head=${4:?Pushed head SHA required}
+head=${4:?Head SHA required}
+mode=${5:-}
+if [[ -n $mode && $mode != --skip-pytest ]]; then
+    printf 'Unknown verification mode %s\n' "$mode" >&2
+    exit 2
+fi
 scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/pq-graph-${FLUX_JOB_ID}.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 
@@ -37,9 +42,11 @@ uv venv --python "$(command -v python3)" "$scratch/venv"
 uv pip install --python "$scratch/venv/bin/python" pytest==9.1.1 pyyaml==6.0.3
 export PATH="$scratch/venv/bin:$PATH"
 cd "$scratch/head"
-python -m pytest -q -p no:cacheprovider tests/test_bazel_build_files.py \
-    tests/test_graph_impact.py tests/test_graph_impact_policy.py \
-    tests/test_graph_impact_pq_history.py | tee "$out/pytest.log"
+if [[ $mode != --skip-pytest ]]; then
+    python -m pytest -q -p no:cacheprovider tests/test_bazel_build_files.py \
+        tests/test_graph_impact.py tests/test_graph_impact_policy.py \
+        tests/test_graph_impact_pq_history.py | tee "$out/pytest.log"
+fi
 export GRAPH_IMPACT_CACHE="$scratch/source-cache"
 bash rust/crates/pq-graph-rs/verify-fixtures.sh "$rust" "$out/fixtures" "$scratch/fixtures"
 
@@ -63,12 +70,25 @@ for snapshot in base head; do
     cd "$scratch/$snapshot"
     receipt="$out/$snapshot"
     mkdir "$receipt"
-    timing python.check "${python[@]}" --check
-    timing rust.check "$rust" --check
     timing python.graph "${python[@]}" --uncertain --graph-json "$receipt/python.graph.json" > "$receipt/python.uncertain"
     timing rust.graph "$rust" --uncertain --graph-json "$receipt/rust.graph.json" > "$receipt/rust.uncertain"
     cmp "$receipt/python.graph.json" "$receipt/rust.graph.json"
     cmp "$receipt/python.uncertain" "$receipt/rust.uncertain"
+
+    if [[ $snapshot == base ]] && python3 -B -c \
+        'import json, sys; sys.exit(not json.load(open(sys.argv[1]))["cycles"])' "$receipt/python.graph.json"; then
+        timing python.check "${python[@]}" --check
+        status python.cycle python3 -B "$scratch/head/tools/bazel/build_files.py" --root "$PWD" --check
+        status rust.cycle "$rust" --check
+        for suffix in exit stdout stderr; do
+            cmp "$receipt/python.cycle.$suffix" "$receipt/rust.cycle.$suffix"
+        done
+        test "$(cat "$receipt/rust.cycle.exit")" = 1
+        cat "$receipt/rust.cycle.stderr"
+        continue
+    fi
+    timing python.check "${python[@]}" --check
+    timing rust.check "$rust" --check
 
     sha256sum "${outputs[@]}" > "$receipt/committed.sha256"
     for engine in python rust; do

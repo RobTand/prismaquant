@@ -11,6 +11,7 @@ from prismaquant import shipcard
 from prismaquant import tessera_route_receipt as receipt
 from prismaquant import tessera_shipcard
 from prismaquant.digests import canonical_json_bytes, canonical_json_sha256
+from prismaquant.shipcard_slots import make_record
 from tessera import image_metadata
 
 
@@ -165,7 +166,8 @@ def fixture(tmp_path, monkeypatch, *, structure="routed_moe"):
 
 def make(data):
     census, binding, build, model_dir, _units = data
-    return tessera_shipcard.make_route_census_record(tool="test", model_sha=shipcard.compute_model_sha(model_dir),
+    return tessera_shipcard.make_route_census_record(
+        make_record=make_record, tool="test", model_sha=shipcard.compute_model_sha(model_dir),
         route_records=census, priced_routes=[], substitute_decoders=[],
         layer_config_json=binding["layer_config_json"], build=build, model_dir=model_dir)
 
@@ -314,7 +316,7 @@ def _fill_scoped_card_slots(path, data, owners, observed):
             "model_sha_source": str(root), "thresholds": thresholds}),
         "route.census": make(data),
         "route.trace": tessera_shipcard.make_route_trace_record(
-            tool="fixture", model_sha=sha, traces=[("rank0", trace)], expected_ranks=1,
+            make_record=slots.make_record, tool="fixture", model_sha=sha, traces=[("rank0", trace)], expected_ranks=1,
             config_json=binding["config_json"], build=build),
         "uniform_control": slots.make_uniform_control_record(
             tool="fixture", model_sha=sha, control_arm=control, gold_metric_key="kl_mean",
@@ -606,7 +608,8 @@ def test_scoped_shipcard_refuses_a_legacy_flat_census_without_changes(tmp_path, 
     before = deepcopy((records, binding, build))
     files = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     with pytest.raises(receipt.TesseraRouteReceiptError) as error:
-        tessera_shipcard.make_route_census_record(tool="test", model_sha="fixture",
+        tessera_shipcard.make_route_census_record(
+            make_record=make_record, tool="test", model_sha="fixture",
             route_records=records, build=build, model_dir=model_dir)
     assert str(error.value) == "scoped artifact cannot fill route.census from an unbound legacy flat list"
     assert (records, binding, build) == before
@@ -622,12 +625,14 @@ def test_scoped_card_cannot_replay_flat_legacy_receipt(tmp_path, monkeypatch):
         def absent():
             raise ModuleNotFoundError("No module named 'tessera'", name="tessera")
         historical.setattr(receipt, "_current_scoped_contract", absent)
-        legacy = tessera_shipcard.make_route_census_record(tool="legacy", model_sha="fixture",
+        legacy = tessera_shipcard.make_route_census_record(
+            make_record=make_record, tool="legacy", model_sha="fixture",
             priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
             substitute_decoders=["fallback"])
         old_build = {"tessera_serving_scope": {}}
         with pytest.raises(receipt.TesseraRouteReceiptError, match="embedded Tessera serving scope"):
-            tessera_shipcard.make_route_census_record(tool="legacy", model_sha="fixture", build=old_build,
+            tessera_shipcard.make_route_census_record(
+                make_record=make_record, tool="legacy", model_sha="fixture", build=old_build,
                 priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
                 substitute_decoders=["fallback"])
         assert "embedded Tessera serving scope" in tessera_shipcard.verify_route_census_record(
@@ -636,7 +641,8 @@ def test_scoped_card_cannot_replay_flat_legacy_receipt(tmp_path, monkeypatch):
     # Filling that same flat list where the scoped table IS current refuses
     # by name, before any card sees it.
     with pytest.raises(receipt.TesseraRouteReceiptError, match="cannot attest an unbound legacy flat census"):
-        tessera_shipcard.make_route_census_record(tool="legacy", model_sha="fixture",
+        tessera_shipcard.make_route_census_record(
+            make_record=make_record, tool="legacy", model_sha="fixture",
             priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
             substitute_decoders=["fallback"])
 

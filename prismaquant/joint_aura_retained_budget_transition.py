@@ -75,6 +75,7 @@ from .joint_aura_transition_base import (
     _committed_package,
     _require,
     actual_execution,
+    load_source_rewrites,
 )
 
 VERSION = "meta_skeleton_render_proof_retained_budget_v1"
@@ -119,116 +120,19 @@ _CONTRACT = {
 }
 _BUDGET_KEYS = tuple(tuple(path) for path in _CONTRACT["admitted_budget_keys"])
 _RECORD_KEYS = tuple(tuple(path) for path in _CONTRACT["admitted_record_keys"])
-# The three files that did not exist in the sealed package. Reconstruction
-# omits them; all three must be present, and nothing else new may be.
+# Reconstruction omits only the files added to the sealed package.
 _NEW_FILES = frozenset({"joint_aura_run_transition.py", "joint_aura_transitions.py",
-                        "joint_aura_retained_budget_transition.py"})
+                        "joint_aura_run_transition_rewrites.json",
+                        "joint_aura_retained_budget_transition.py",
+                        "joint_aura_retained_budget_transition_rewrites.json"})
 # Exact old/new snippets, this module's own and not a reference to the sibling
 # transition's: an edit there must never move this proof. Reverse these, omit
 # the new files, and the entire old package must hash to the contract's
 # source_sha256. Regenerate with tools/generate_transition_rewrites.py.
-# BEGIN GENERATED REWRITES
-_SOURCE_REWRITES = {'aura_cost.py': [('        from prismaquant.joint_aura_source_transition import '
-                   'require_verified_transition\n',
-                   '        from prismaquant.joint_aura_transitions import '
-                   'require_verified_transition\n'),
-                  ('\n    def _source_gradient(target, gradient):\n',
-                   '\n'
-                   '    def _require_installed_render_sources(layer):\n'
-                   '        # Prepare compared each render with the installed source tensor. The\n'
-                   "        # installed dtype is the loader's decision (``_read_layer_to_device``\n"
-                   '        # casts to its dtype policy, ``_fast_install`` keeps the loaded '
-                   'dtype),\n'
-                   '        # not a fact the meta skeleton carries, so the dtype/byte half of the\n'
-                   '        # prepared proof is checked here on the tensor the layer actually\n'
-                   '        # holds, before any of its renders is consumed.\n'
-                   '        if prepared_render_identities is None:\n'
-                   '            return\n'
-                   '        for name in names_by_layer.get(layer, ()):\n'
-                   '            renders = joint_cache_renders.get(name)\n'
-                   '            if not renders:\n'
-                   '                continue\n'
-                   '            source = linears[name].weight\n'
-                   '            if source.is_meta:\n'
-                   "                raise RuntimeError(f'installed source is still a meta "
-                   "parameter for {name}')\n"
-                   '            for fmt, value in renders.items():\n'
-                   "                if (value['shape'] != list(source.shape)\n"
-                   "                        or value['dtype'] != str(source.dtype)\n"
-                   "                        or value['logical_bytes'] != source.numel() * "
-                   'source.element_size()):\n'
-                   '                    raise RuntimeError(\n'
-                   "                        f'prepared render tensor proof differs from the "
-                   "installed source for {name}@{fmt}')\n"
-                   '\n'
-                   '    def _source_gradient(target, gradient):\n'),
-                  ('        # outside the cotangent/projection hot path; no tensor copy is '
-                   'retained.\n'
-                   '        if prepared_render_identities is not None:\n',
-                   '        # outside the cotangent/projection hot path; no tensor copy is '
-                   'retained.\n'
-                   "        # Before install, a streamed decoder Linear is the meta skeleton's\n"
-                   "        # parameter: its shape is the checkpoint's, its dtype is torch's\n"
-                   '        # default (``build_streaming_skeleton`` passes no dtype), so only the\n'
-                   '        # shape is compared here. Prepare verified every render against the\n'
-                   '        # INSTALLED tensor (``verify_anchor_render``); the run repeats that\n'
-                   "        # comparison per layer, at install, before the layer's first render "
-                   'is\n'
-                   '        # consumed (``_require_installed_render_sources``).\n'
-                   '        if prepared_render_identities is not None:\n'),
-                  ("                        or value['dtype'] != str(source.dtype)\n"
-                   "                        or value['logical_bytes'] != source.numel() * "
-                   'source.element_size()\n',
-                   "                        or not isinstance(value['dtype'], str)\n"
-                   "                        or type(value['logical_bytes']) is not int\n"),
-                  ('        _refresh_packed_layer_views(layer)\n'
-                   '        # Forward boundary capture leaves the final lookahead window hot.\n',
-                   '        _refresh_packed_layer_views(layer)\n'
-                   '        _require_installed_render_sources(layer)\n'
-                   '        # Forward boundary capture leaves the final lookahead window hot.\n')],
- 'tessera_joint_aura.py': [('        from .joint_aura_source_transition import load_transition\n',
-                            '        from .joint_aura_transitions import load_transition\n'),
-                           ('                          else '
-                            'source_transition.measurement_source_sha256)\n'
-                            '        # THE DEVICE ENVELOPE IS APPLIED HERE, after the refusals '
-                            'that need no\n',
-                            '                          else '
-                            'source_transition.measurement_source_sha256)\n'
-                            '        # THE PLAN DIGEST THE PREPARED RECORD MUST CARRY. Normally '
-                            'the running\n'
-                            "        # plan's: a prepared record made against another plan is a "
-                            'stale record.\n'
-                            '        # An admitted transition may state another one, and exactly '
-                            'one kind\n'
-                            '        # does -- the retained-budget transition, whose own proof '
-                            'holds the two\n'
-                            '        # plans byte-identical outside the budget keys its contract '
-                            'enumerates,\n'
-                            '        # which is what makes every other prepared field the checks '
-                            'below\n'
-                            '        # re-derive from the plan still the same field. The '
-                            'dispatcher answers\n'
-                            '        # per capability type from a literal table, so a transition '
-                            'that was\n'
-                            '        # never taught this refuses rather than silently reusing the '
-                            "run's.\n"
-                            '        prepared_plan_sha256 = plan_sha256\n'
-                            '        if source_transition is not None:\n'
-                            '            from .joint_aura_transitions import '
-                            'transition_prepared_plan_sha256\n'
-                            '            prepared_plan_sha256 = transition_prepared_plan_sha256(\n'
-                            '                source_transition, plan_sha256=plan_sha256)\n'
-                            '        # THE DEVICE ENVELOPE IS APPLIED HERE, after the refusals '
-                            'that need no\n'),
-                           ('            _preflight_run_prepared(prepared, '
-                            'plan_sha256=plan_sha256,\n',
-                            '            _preflight_run_prepared(prepared, '
-                            'plan_sha256=prepared_plan_sha256,\n'),
-                           ('            for key, value in (("plan_sha256", plan_sha256), '
-                            '("implementation_sha256", implementation),\n',
-                            '            for key, value in (("plan_sha256", prepared_plan_sha256), '
-                            '("implementation_sha256", implementation),\n')]}
-# END GENERATED REWRITES
+_SOURCE_REWRITES = load_source_rewrites(
+    Path(__file__).with_name("joint_aura_retained_budget_transition_rewrites.json"),
+    "e4da14ea7b093ce90cff51c9d8097e6e3a27ec8a43e83b5da24aaecd35e0d595",
+)
 _RECEIPT_FIELDS = {"schema", "version", "execution", "original", "inputs", "plan_difference"}
 _INPUT_LABELS = ("prepared_plan", "run_plan", "prepared", "campaign_identity")
 

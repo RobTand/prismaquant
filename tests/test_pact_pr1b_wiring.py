@@ -118,6 +118,7 @@ def test_explicit_menu_and_per_unit_admission_bind_the_resolved_price():
     assert resolver.resolve(K, target).reason == "rung_not_admitted"
     assert resolver.resolve(Q, _pr1b_fmt(1024, T8)).reason == "rung_not_admitted"
     assert lane.allocation_menu(["BF16", "TESSERA"], list(costs[Q]), context_by_unit=contexts,
+                                is_producer_eligible=fr.format_is_producer_eligible,
                                 quality_resolver=resolver).formats == ["BF16", target]
     # Three measured anchors lie outside the explicit single-format menu.
     price = resolver.resolve(Q, target)

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, hash_map::Entry};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::checkout::{Checkout, Output, Staged};
 use crate::graph::{Graph, git, optional, package, read};
-use crate::{Map, basename};
+use crate::{Map, Set, basename};
 
 pub const CYCLES: &str = "tools/ci/cycle_members.json";
 const INPUTS: &str = "tools/bazel/test_inputs.bzl";
@@ -150,9 +150,6 @@ struct Owner {
 impl Owner {
     fn label(&self, home: &str) -> String {
         label(self.package, &self.name, home)
-    }
-    fn absolute(&self) -> String {
-        format!("//{}:{}", self.package, self.name)
     }
 }
 
@@ -393,115 +390,85 @@ fn build(package: &str, mut targets: Vec<Target>) -> Result<String> {
     Ok(output)
 }
 
-fn describe_cycle(
-    graph: &Graph,
-    owner: &[Option<&Owner>],
-    libraries: &[(Owner, &[usize])],
-    readers: &[BTreeSet<String>],
-) -> Result<String> {
-    #[derive(Serialize)]
-    struct Member {
-        importers: Vec<String>,
-        target: String,
-        whole: Option<String>,
-    }
-    #[derive(Serialize)]
-    struct Record<'a> {
-        members: BTreeMap<&'a str, Member>,
-        schema: &'static str,
-    }
-    let mut imports = vec![Bits::new(); graph.paths.len()];
-    for &source in &graph.modules {
-        for id in graph.edges[source].ones().chain(graph.data[source].ones()) {
-            if id != source {
-                imports[id].grow_and_insert(source);
+fn shortest_cycle(graph: &Graph, component: &[usize]) -> Vec<usize> {
+    let members: Set<_> = component.iter().copied().collect();
+    let mut shortest = Vec::new();
+    for &start in component {
+        let mut previous = Map::default();
+        previous.insert(start, None);
+        let mut pending = VecDeque::from([(start, 1)]);
+        while let Some((node, length)) = pending.pop_front() {
+            if !shortest.is_empty() && length + 1 >= shortest.len() {
+                break;
+            }
+            if graph.edges[node].contains(start) {
+                shortest = vec![start];
+                let mut current = Some(node);
+                while let Some(id) = current {
+                    shortest.push(id);
+                    current = previous[&id];
+                }
+                shortest.reverse();
+                break;
+            }
+            for child in graph.edges[node].ones().filter(|id| members.contains(id)) {
+                if let Entry::Vacant(entry) = previous.entry(child) {
+                    entry.insert(Some(node));
+                    pending.push_back((child, length + 1));
+                }
             }
         }
-    }
-    let mut members = BTreeMap::new();
-    for (home, component) in libraries
-        .iter()
-        .filter(|(home, comp)| home.package != "tests" && comp.len() > 1)
-    {
-        for &id in *component {
-            let path = graph.paths[id].as_str();
-            let mut importers: Vec<_> = readers[id].iter().cloned().collect();
-            for source in imports[id].ones() {
-                let target = owner[source].expect("each module has a library");
-                importers.push(if std::ptr::eq(home, target) {
-                    graph.paths[source].clone()
-                } else {
-                    target.absolute()
-                });
-            }
-            importers.sort_unstable();
-            let whole = if path.ends_with("__init__.py") {
-                Some("package __init__".into())
-            } else if let Some(reasons) = graph.uncertain.get(&id) {
-                Some(format!(
-                    "uncertain: {}",
-                    reasons.iter().copied().collect::<Vec<_>>().join("; ")
-                ))
-            } else {
-                graph.whole[id].clone()
-            };
-            members.insert(
-                path,
-                Member {
-                    importers,
-                    target: home.absolute(),
-                    whole,
-                },
-            );
+        if shortest.len() == 3 {
+            break;
         }
     }
-    json(&Record {
-        members,
-        schema: "prismaquant.cycle_members.v1",
-    })
+    shortest
 }
 
 pub fn outputs(root: &Path, graph: &Graph) -> Result<BTreeMap<&'static str, String>> {
-    let libraries: Vec<_> = graph
+    let paths = |ids: &[usize], sep| {
+        ids.iter()
+            .map(|&id| graph.paths[id].as_str())
+            .collect::<Vec<_>>()
+            .join(sep)
+    };
+    let cycles: Vec<_> = graph
         .components
         .iter()
+        .filter(|component| component.len() > 1)
         .map(|component| {
-            let first = &graph.paths[component[0]];
-            let home = package(first);
-            if component
-                .iter()
-                .any(|&id| package(&graph.paths[id]) != home)
-            {
-                bail!(
-                    "an import cycle crosses Bazel packages, which no target can hold: {}",
-                    component
-                        .iter()
-                        .map(|&id| graph.paths[id].as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            }
-            let mut name = stem(relative(first, home)).to_owned();
-            if crate::graph::is_test(first) {
+            format!(
+                "import cycle: {}\nmembers: {}",
+                paths(&shortest_cycle(graph, component), " -> "),
+                paths(component, ", ")
+            )
+        })
+        .collect();
+    if !cycles.is_empty() {
+        bail!("{}", cycles.join("\n"));
+    }
+    let libraries: Vec<_> = graph
+        .modules
+        .iter()
+        .map(|&id| {
+            let path = &graph.paths[id];
+            let home = package(path);
+            let mut name = stem(relative(path, home)).to_owned();
+            if crate::graph::is_test(path) {
                 name.push_str("_lib");
             }
-            if component.len() > 1 {
-                name.push_str("_cycle");
-            }
-            Ok((
+            (
                 Owner {
                     package: home,
                     name,
                 },
-                component.as_slice(),
-            ))
+                id,
+            )
         })
-        .collect::<Result<_>>()?;
+        .collect();
     let mut owners = vec![None; graph.paths.len()];
-    for (owner, component) in &libraries {
-        for &id in *component {
-            owners[id] = Some(owner);
-        }
+    for (owner, id) in &libraries {
+        owners[*id] = Some(owner);
     }
     let durations = Durations::read(root, graph)?;
     let table = optional(root, INPUTS)?;
@@ -520,30 +487,28 @@ pub fn outputs(root: &Path, graph: &Graph) -> Result<BTreeMap<&'static str, Stri
     }
     let listed = listed_modules(&table, graph)?;
     let mut packages = BTreeMap::from([("", Vec::new()), ("tests", Vec::new())]);
-    for (owner, component) in &libraries {
+    for (owner, id) in &libraries {
+        let id = *id;
         let home = owner.package;
-        let mut data = Bits::new();
-        let mut deps = BTreeSet::new();
-        for &id in *component {
-            data.union_with(&graph.data[id]);
-            deps.extend(graph.wheels[id].iter().map(|wheel| pip_label(wheel)));
-            deps.extend(graph.edges[id].ones().map(|child| {
-                owners[child]
-                    .expect("each module has a library")
-                    .label(home)
-            }));
-        }
+        let mut deps: BTreeSet<_> = graph.wheels[id]
+            .iter()
+            .map(|wheel| pip_label(wheel))
+            .collect();
+        deps.extend(graph.edges[id].ones().map(|child| {
+            owners[child]
+                .expect("each module has a library")
+                .label(home)
+        }));
         deps.remove(&owner.label(home));
         let mut target = Target::new(owner.name.clone(), "pq_py_library");
+        target.list("srcs", [relative(&graph.paths[id], home)]);
         target.list(
-            "srcs",
-            component.iter().map(|&id| relative(&graph.paths[id], home)),
+            "data",
+            trees.labels(graph, graph.data[id].clone(), home, None),
         );
-        target.list("data", trees.labels(graph, data, home, None));
         target.list("deps", deps);
         packages.get_mut(home).unwrap().push(target);
     }
-    let mut readers = vec![BTreeSet::new(); graph.paths.len()];
     for test in &graph.tests {
         let path = &graph.paths[test.id];
         let owner = owners[test.id].expect("each test has a library");
@@ -557,9 +522,6 @@ pub fn outputs(root: &Path, graph: &Graph) -> Result<BTreeMap<&'static str, Stri
             .chain(test.launched.ones())
             .chain(listed.into_iter().flat_map(Bits::ones));
         let mut deps = BTreeSet::new();
-        for id in extras.clone().chain(test.own_data.ones()) {
-            readers[id].insert(target_label.clone());
-        }
         deps.extend(
             extras
                 .chain(test.conftests.iter().copied())
@@ -611,7 +573,7 @@ pub fn outputs(root: &Path, graph: &Graph) -> Result<BTreeMap<&'static str, Stri
         ),
         (
             CYCLES,
-            describe_cycle(graph, &owners, &libraries, &readers)?,
+            json(&serde_json::json!({"members": {}, "schema": "prismaquant.cycle_members.v1"}))?,
         ),
     ]))
 }
@@ -922,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_one_cycle_importer_entry_per_source_file() -> Result<()> {
+    fn refuses_cycles_before_writing_outputs() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         for (path, source) in [
@@ -946,17 +908,20 @@ mod tests {
         git(root, &["init", "-q"])?;
         git(root, &["add", "."])?;
         let graph = Graph::read(root)?;
-        let outputs = outputs(root, &graph)?;
-        let cycle: serde_json::Value = serde_json::from_str(&outputs[CYCLES])?;
         assert_eq!(
-            cycle["members"]["prismaquant/a.py"]["importers"],
-            serde_json::json!([
-                "//:prismaquant/c_cycle",
-                "//:prismaquant/c_cycle",
-                "//tests:test_basic_lib",
-                "prismaquant/b.py"
-            ])
+            outputs(root, &graph).unwrap_err().to_string(),
+            concat!(
+                "import cycle: prismaquant/a.py -> prismaquant/b.py -> prismaquant/a.py\n",
+                "members: prismaquant/a.py, prismaquant/b.py\n",
+                "import cycle: prismaquant/c.py -> prismaquant/d.py -> prismaquant/c.py\n",
+                "members: prismaquant/c.py, prismaquant/d.py"
+            )
         );
+        fs::write(root.join("prismaquant/b.py"), "")?;
+        fs::write(root.join("prismaquant/d.py"), "")?;
+        let outputs = outputs(root, &Graph::read(root)?)?;
+        let cycle: serde_json::Value = serde_json::from_str(&outputs[CYCLES])?;
+        assert_eq!(cycle["members"], serde_json::json!({}));
         assert!(outputs["tests/BUILD.bazel"].contains("    shard_count = 3,"));
         write_generated(root, &outputs, false)?;
         git(root, &["add", "."])?;

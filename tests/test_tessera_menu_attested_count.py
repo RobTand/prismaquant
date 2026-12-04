@@ -16,7 +16,8 @@ def _admits_only_r1024(monkeypatch):
 
 def test_explicit_unattested_rung_is_partitioned_out(monkeypatch):
     _admits_only_r1024(monkeypatch)
-    admitted, refused = tessera_lane.partition_attested([ATTESTED, UNATTESTED, "NVFP4"])
+    admitted, refused = tessera_lane.partition_attested(
+        [ATTESTED, UNATTESTED, "NVFP4"], is_producer_eligible=fr.format_is_producer_eligible)
     assert admitted == [ATTESTED]
     assert refused == [UNATTESTED]
 
@@ -24,7 +25,7 @@ def test_explicit_unattested_rung_is_partitioned_out(monkeypatch):
 def test_explicit_menu_report_counts_the_predicate_not_the_caller(monkeypatch):
     _admits_only_r1024(monkeypatch)
     kept = [ATTESTED, UNATTESTED]
-    admitted, refused = tessera_lane.partition_attested(kept)
+    admitted, refused = tessera_lane.partition_attested(kept, is_producer_eligible=fr.format_is_producer_eligible)
     widths, line = menu.menu_width_report(kept, admitted, [], refused, menu.MENU_ATTESTED)
     assert widths["attested_rungs"] == 1
     assert widths["explicit_unattested_rungs"] == 1
@@ -36,7 +37,7 @@ def test_explicit_menu_report_counts_the_predicate_not_the_caller(monkeypatch):
 def test_all_explicit_rungs_unattested_reads_zero_not_all(monkeypatch):
     monkeypatch.setattr(fr, "format_is_producer_eligible", lambda name, **_kw: False)
     kept = [ATTESTED, UNATTESTED, "TESSERA_BF16_K1_R896"]
-    admitted, refused = tessera_lane.partition_attested(kept)
+    admitted, refused = tessera_lane.partition_attested(kept, is_producer_eligible=fr.format_is_producer_eligible)
     widths, line = menu.menu_width_report(kept, admitted, [], refused, menu.MENU_ATTESTED)
     assert widths["attested_rungs"] == 0 and refused == kept
     assert line.startswith("[alloc] Tessera menu: 0 of 3 priced rungs are attested")
@@ -46,7 +47,7 @@ def test_all_explicit_rungs_unattested_reads_zero_not_all(monkeypatch):
 def test_research_mode_is_labelled_admitted_not_attested(monkeypatch):
     monkeypatch.setattr(fr, "format_is_producer_eligible", lambda name, **_kw: True)
     kept = [ATTESTED, UNATTESTED]
-    admitted, refused = tessera_lane.partition_attested(kept)
+    admitted, refused = tessera_lane.partition_attested(kept, is_producer_eligible=fr.format_is_producer_eligible)
     widths, line = menu.menu_width_report(kept, admitted, [], refused, menu.MENU_RESEARCH)
     assert widths["attested_rungs"] == 0
     assert widths["research_admitted_rungs"] == 2
@@ -134,7 +135,7 @@ def test_contract_attested_rung_names_are_read_from_the_packaged_contract(monkey
 def test_report_without_a_diagnosis_is_byte_identical(monkeypatch):
     _admits_only_r1024(monkeypatch)
     kept = [ATTESTED, UNATTESTED]
-    admitted, refused = tessera_lane.partition_attested(kept)
+    admitted, refused = tessera_lane.partition_attested(kept, is_producer_eligible=fr.format_is_producer_eligible)
     plain = menu.menu_width_report(kept, admitted, [], refused, menu.MENU_ATTESTED)
     explicit = menu.menu_width_report(kept, admitted, [], refused, menu.MENU_ATTESTED,
                                       diagnosis=None)

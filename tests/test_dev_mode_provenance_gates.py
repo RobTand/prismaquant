@@ -71,6 +71,7 @@ def sealed(tmp_path, monkeypatch):
     (package / "dependency.py").write_bytes(b"unchanged\n")
     (package / "joint_aura_run_transition.py").write_bytes(b"verifier\n")
     (package / "joint_aura_transitions.py").write_bytes(b"dispatcher\n")
+    (package / "joint_aura_run_transition_rewrites.json").write_bytes(b"{}\n")
     old = tmp_path / "original"
     old.mkdir()
     (old / "aura_cost.py").write_bytes(b"old-math\nold-glue\n")
