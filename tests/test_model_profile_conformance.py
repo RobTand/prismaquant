@@ -477,12 +477,16 @@ def _source_text(path: pathlib.Path) -> str:
 
 
 @functools.lru_cache(maxsize=None)
+def _parsed_ast(path: pathlib.Path) -> ast.AST:
+    return ast.parse(_source_text(path))
+
+
+@functools.lru_cache(maxsize=None)
 def _string_constants(path: pathlib.Path) -> frozenset[str]:
     """String literals in a module — how a JSON key is named by a parser
     (`payload.get("naming")`, a MATCH_KEYS frozenset, ...)."""
-    tree = ast.parse(_source_text(path))
     return frozenset(
-        node.value for node in ast.walk(tree)
+        node.value for node in ast.walk(_parsed_ast(path))
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     )
 
@@ -492,14 +496,27 @@ def _attribute_names(path: pathlib.Path) -> frozenset[str]:
     """Attribute names read in a module. `from_dict` builds its dataclass
     with keyword arguments, which are NOT attribute nodes, so a parser does
     not count itself as a reader of the fields it fills."""
-    tree = ast.parse(_source_text(path))
     return frozenset(
-        node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+        node.attr for node in ast.walk(_parsed_ast(path))
+        if isinstance(node, ast.Attribute)
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _referenced_names(path: pathlib.Path) -> frozenset[str]:
+    """Identifier and imported symbol names referenced in a module."""
+    names: set[str] = set()
+    for node in ast.walk(_parsed_ast(path)):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.alias):
+            names.add(node.name.rsplit(".", 1)[-1])
+    return frozenset(names)
+
+
+@functools.lru_cache(maxsize=None)
 def _imports_module(path: pathlib.Path, target: str) -> bool:
-    for node in ast.walk(ast.parse(_source_text(path))):
+    for node in ast.walk(_parsed_ast(path)):
         if isinstance(node, ast.ImportFrom) and node.module:
             if node.module.split(".")[-1] == target:
                 return True
@@ -591,6 +608,56 @@ def _serving_spec_dataclasses():
     ]
 
 
+_SERVING_ROOT_DATACLASSES = frozenset({"ServingProfile", "ServingProfileMetadata"})
+
+# Parent fields/accessors through which an external consumer can reach each
+# nested serving spec dataclass. Scoping by owning parser and parent accessor
+# keeps unrelated attributes (e.g. `BlockTopology.module` in a module that only
+# reads `tensor_parallel`) from counting as readers of `RuntimePackageSpec.module`.
+_SERVING_NESTED_ACCESSORS: dict[str, frozenset[str]] = {
+    "ExportLaneSpec": frozenset({"export_lane"}),
+    "NameCondition": frozenset({"when"}),
+    "RuntimePackageSpec": frozenset({"runtime_packages", "runtime_package"}),
+    "RuntimeShapeValidatorRule": frozenset({"runtime_shape_validators"}),
+    "ServingFormatRule": frozenset({"format_rules"}),
+    "ServingLaneSpec": frozenset({"serving_lanes"}),
+    "ShapeRule": frozenset({"shape_rules"}),
+    "TensorParallelRule": frozenset({"rules"}),
+    "TensorParallelSpec": frozenset({"tensor_parallel"}),
+}
+
+_SERVING_SPEC_OWNERS: dict[str, str] = {
+    cls.__name__: cls.__module__.rsplit(".", 1)[-1]
+    for cls in _serving_spec_dataclasses()
+}
+
+
+@functools.lru_cache(maxsize=None)
+def _serving_field_reader_modules(cls_name: str) -> tuple[pathlib.Path, ...]:
+    """Modules that can reach `cls_name`: owning/re-exporting parsers plus
+    consumers that import one of those parsers and touch a nested spec's
+    parent accessor (or reference the dataclass directly)."""
+    owner_stem = _SERVING_SPEC_OWNERS[cls_name]
+    parsers = tuple(
+        parser for parser in SERVING_PARSERS
+        if parser.stem == owner_stem or _imports_module(parser, owner_stem)
+    )
+    accessors = _SERVING_NESTED_ACCESSORS.get(cls_name)
+    consumers = []
+    for path in _package_sources():
+        if path in parsers:
+            continue
+        if not any(_imports_module(path, parser.stem) for parser in parsers):
+            continue
+        if accessors is not None and not (
+            (accessors & _attribute_names(path))
+            or cls_name in _referenced_names(path)
+        ):
+            continue
+        consumers.append(path)
+    return parsers + tuple(consumers)
+
+
 STRUCTURE_SPEC_FIELDS = [
     f.name for f in dataclasses.fields(STRUCT.ModelStructureSpec)]
 SERVING_SPEC_FIELDS = [
@@ -655,7 +722,7 @@ def test_every_structure_spec_field_has_a_reader(field_name):
     "cls_name,field_name", SERVING_SPEC_FIELDS, ids=SERVING_SPEC_FIELD_IDS)
 def test_every_serving_spec_field_has_a_reader(cls_name, field_name):
     readers = [
-        p.name for p in _serving_reader_modules()
+        p.name for p in _serving_field_reader_modules(cls_name)
         if field_name in _attribute_names(p)
     ]
     if field_name in SERVING_FIELD_NO_READER_XFAIL:
@@ -668,6 +735,28 @@ def test_every_serving_spec_field_has_a_reader(cls_name, field_name):
         "and has no reader in either serving parser or their consumers. Wire a reader, drop the field, or "
         "ratchet it in SERVING_FIELD_NO_READER_XFAIL with a date and a "
         "reason.")
+
+
+def test_serving_field_reader_scope_excludes_unrelated_consumers():
+    """Reader scoping keeps `serving_profile_data`-only consumers from falsely
+    matching `serving_profiles`-only nested dataclasses while keeping real
+    consumers in scope."""
+    assert set(_SERVING_SPEC_OWNERS) == (
+        _SERVING_ROOT_DATACLASSES | set(_SERVING_NESTED_ACCESSORS)
+    )
+    runtime_pkg_readers = {
+        p.name for p in _serving_field_reader_modules("RuntimePackageSpec")
+    }
+    assert "serving_profiles.py" in runtime_pkg_readers
+    assert "validate_native_export.py" in runtime_pkg_readers
+    assert "pact_campaign_plan.py" not in runtime_pkg_readers
+
+    tp_readers = {
+        p.name for p in _serving_field_reader_modules("TensorParallelSpec")
+    }
+    assert "serving_profile_data.py" in tp_readers
+    assert "serving_profiles.py" in tp_readers
+    assert "pact_campaign_plan.py" in tp_readers
 
 
 def test_doc_only_convention_holds():
