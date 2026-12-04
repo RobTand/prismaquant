@@ -26,13 +26,20 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from prismaquant.digests import (
+    bytes_sha256hex,
+    canonical_json_bytes,
+    canonical_json_sha256_normalized,
+    is_sha256hex,
+)
 from prismaquant.shipcard import (
     compute_model_sha,
     fill_rank_slot,
     fill_slot,
     load_shipcard,
+    route_census_evidence_name,
 )
-from prismaquant.shipcard_slots import make_record
+from prismaquant.shipcard_slots import make_record, replay_with_checkpoint_snapshot
 
 #: The priced-vs-served route census verdict (PrismaQuant #136).  Tessera's
 #: plugin stamps which decoder ran on every route record, and a serve whose
@@ -44,6 +51,8 @@ from prismaquant.shipcard_slots import make_record
 #: carried boolean.
 ROUTE_CENSUS_SLOT = "route.census"
 
+
+_EMBEDDED_SCOPE_REFUSAL = "embedded Tessera serving scope requires a new scoped shipcard"
 #: Principle 14's serve-side leg (RobTand/prismaquant#575): the activation
 #: contracts a live serve dispatched, read from every rank's
 #: ``TESSERA_ROUTE_TRACE`` file, against the contracts the artifact's own
@@ -67,7 +76,7 @@ def make_route_census_record(
     substitute_decoders: Sequence[str] = (),
     serve_fingerprint: str | None = None,
     git_commit: str | None = None,
-    binding: Mapping[str, str] | None = None,
+    layer_config_json: str | None = None,
     build: Mapping[str, Any] | None = None,
     model_dir: str | os.PathLike | None = None,
 ) -> dict[str, Any]:
@@ -83,18 +92,39 @@ def make_route_census_record(
         current_table_refuses_flat_census,
     )
 
+    if "tessera_serving_scope" in (build or {}):
+        raise TesseraRouteReceiptError(_EMBEDDED_SCOPE_REFUSAL)
     if isinstance(route_records, Mapping):
-        from copy import deepcopy
-        verdict = check_scoped_route_receipt(route_records, binding, build=build, model_dir=model_dir)
+        from .cost_stage_checkpoint import publish_new_bytes
+
+        if model_dir is None:
+            raise TesseraRouteReceiptError("scoped replay requires independent artifact files (model_dir)")
+        root = Path(model_dir).resolve()
+        verdict = check_scoped_route_receipt(
+            route_records, layer_config_json, build=build,
+            read_artifact_file=lambda name: (root / name).read_bytes(),
+        )
         if priced_routes and sorted(set(priced_routes)) != verdict["served_routes"]:
             raise TesseraRouteReceiptError("caller priced routes differ from independently bound price projections")
+        try:
+            raw = canonical_json_bytes(
+                {"census": route_records, "layer_config_json": layer_config_json}, where="route census evidence")
+            digest = bytes_sha256hex(raw)
+            path = root / route_census_evidence_name(digest)
+            if not publish_new_bytes(path, raw, nofollow=True) and (
+                path.is_symlink() or not path.is_file() or path.read_bytes() != raw
+            ):
+                raise ValueError(f"{path}: existing route census evidence differs")
+        except (ValueError, OSError) as exc:
+            raise TesseraRouteReceiptError(f"cannot store route census evidence: {exc}") from exc
         return make_record(slot=ROUTE_CENSUS_SLOT, tool=tool, passed=True, model_sha=model_sha,
             metrics={"n_records": verdict["n_records"], "n_served_routes": len(verdict["served_routes"])},
             detail=verdict["detail"], serve_fingerprint=serve_fingerprint, git_commit=git_commit,
-            extra={"route_census": deepcopy(route_records), "census_binding": deepcopy(binding),
-                   "scoped_verdict": verdict, "served_routes": verdict["served_routes"],
+            extra={"census_evidence_sha256": digest,
+                   "scoped_verdict_sha256": canonical_json_sha256_normalized(verdict, where="scoped verdict"),
+                   "served_routes": verdict["served_routes"],
                    "served_decoders": verdict["served_decoders"]})
-    if binding is not None or (build or {}).get("tessera_serving_scope") is not None:
+    if layer_config_json is not None or "tessera_serving_scope_sha256" in (build or {}):
         raise TesseraRouteReceiptError("scoped artifact cannot fill route.census from an unbound legacy flat list")
     # The rule `verify` replays, applied here first (#214): a producer that
     # says passed=True where the verifier on the same box then refuses is two
@@ -148,36 +178,54 @@ def parse_route_records_for_card(
                                where="route.census route_records")
 
 
+@replay_with_checkpoint_snapshot
 def verify_route_census_record(
     slot: str,
     record: Mapping[str, Any],
     *,
     card: Mapping[str, Any] | None = None,
     model_dir: str | os.PathLike | None = None,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Replay the priced-vs-served comparison from the carried values."""
     from prismaquant.tessera_route_receipt import (
         TesseraRouteReceiptError,
         check_route_receipt,
         check_scoped_route_receipt,
+        parse_census_json,
     )
 
     problems: list[str] = []
     build = (card or {}).get("build") or {}
-    if "route_census" in record or "census_binding" in record or "scoped_verdict" in record:
+    if "tessera_serving_scope" in build:
+        return [f"{slot}: {_EMBEDDED_SCOPE_REFUSAL}"]
+    if "census_evidence_sha256" in record or "tessera_serving_scope_sha256" in build:
+        digest = record.get("census_evidence_sha256")
+        if model_dir is None or not is_sha256hex(digest):
+            return [f"{slot}: scoped census requires an artifact and a valid evidence digest"]
+        read_artifact_file = (checkpoint_snapshot["read_artifact_file"] if checkpoint_snapshot is not None
+                              else lambda name: (Path(model_dir) / name).read_bytes())
         try:
-            replay = check_scoped_route_receipt(record.get("route_census"), record.get("census_binding"),
-                                               build=build, model_dir=model_dir)
-        except TesseraRouteReceiptError as exc:
+            raw = read_artifact_file(route_census_evidence_name(digest))
+            if bytes_sha256hex(raw) != digest:
+                raise TesseraRouteReceiptError("route census evidence digest differs")
+            evidence = parse_census_json(raw.decode("utf-8"), where="route census evidence")
+            if not isinstance(evidence, dict) or set(evidence) != {"census", "layer_config_json"}:
+                raise TesseraRouteReceiptError("invalid route census evidence fields")
+            replay = check_scoped_route_receipt(
+                evidence["census"], evidence["layer_config_json"], build=build,
+                read_artifact_file=read_artifact_file,
+            )
+        except (ValueError, OSError) as exc:
             return [f"{slot}: scoped census REFUSED: {exc}"]
-        if record.get("passed") is not True or record.get("scoped_verdict") != replay:
+        if record.get("passed") is not True or record.get("scoped_verdict_sha256") != (
+            canonical_json_sha256_normalized(replay, where="scoped verdict")
+        ):
             problems.append(f"{slot}: carried scoped verdict differs from current-contract replay")
         for key in ("served_routes", "served_decoders"):
             if record.get(key) != replay[key]:
                 problems.append(f"{slot}: carried {key} differs from scoped replay")
         return problems
-    if build.get("tessera_serving_scope") is not None:
-        return [f"{slot}: scoped artifact carries an unbound legacy census; retain the producer's v2 receipt"]
     # The same rule fill applies (`make_route_census_record`, #214), from its
     # one home; live since the pin moved to a table of the scoped schema (v8,
     # first packaged at b8b1cb38), dead before it when the pinned table was
@@ -377,15 +425,17 @@ def _cmd_fill_route_census(args: argparse.Namespace) -> int:
               f"{args.census}: {exc}", file=sys.stderr)
         return 2
     card = load_shipcard(args.shipcard)
+    if ROUTE_CENSUS_SLOT not in (card.get("slots") or {}):
+        print(f"[shipcard] REFUSED: {args.shipcard} has no {ROUTE_CENSUS_SLOT} slot. "
+              "Open a Tessera lane card first.", file=sys.stderr)
+        return 2
     scoped = isinstance(records, dict)
-    binding = None
+    layer_config_json = None
     if scoped:
         try:
             if not args.layer_config:
                 raise TesseraRouteReceiptError("v2 census requires --layer-config exact allocation input")
-            binding = {"layer_config_json": Path(args.layer_config).read_bytes().decode("utf-8"),
-                       "config_json": (Path(model_dir) / "config.json").read_bytes().decode("utf-8"),
-                       "manifest_json": (Path(model_dir) / "tessera_serving_manifest.json").read_bytes().decode("utf-8")}
+            layer_config_json = Path(args.layer_config).read_bytes().decode("utf-8")
         except (OSError, ValueError) as exc:
             print(f"[shipcard] REFUSED: cannot bind scoped census: {exc}", file=sys.stderr)
             return 2
@@ -416,23 +466,13 @@ def _cmd_fill_route_census(args: argparse.Namespace) -> int:
             priced_routes=list(args.priced_route),
             route_records=records,
             substitute_decoders=substitutes,
-            binding=binding,
+            layer_config_json=layer_config_json,
             build=card.get("build"),
             model_dir=model_dir,
         )
     except TesseraRouteReceiptError as exc:
         print(f"[shipcard] REFUSED: {args.census} cannot be a census "
               f"receipt: {exc}", file=sys.stderr)
-        return 2
-    # Lane-scoped, not optional: the slot exists on cards the lane opened
-    # (`lane_shipcard open --lane tessera`).  Filling a card that never
-    # opened it is a refusal, not an auto-added key -- a slot the card does
-    # not owe is a slot the receipt does not belong on.
-    if ROUTE_CENSUS_SLOT not in (card.get("slots") or {}):
-        print(f"[shipcard] REFUSED: {args.shipcard} has no "
-              f"{ROUTE_CENSUS_SLOT} slot; open a Tessera lane card first "
-              f"(python -m prismaquant.lane_shipcard open --lane tessera "
-              f"--artifact {model_dir})", file=sys.stderr)
         return 2
     fill_slot(args.shipcard, ROUTE_CENSUS_SLOT, record)
     print(f"[shipcard] filled {ROUTE_CENSUS_SLOT} from {args.census} "
@@ -586,7 +626,7 @@ def register_cli(sub: argparse._SubParsersAction) -> None:
     p_trace.add_argument(
         "--platform", default=None,
         help="serving platform to price on (default: the card's "
-             "tessera_serving_scope target; both, when present, must agree)")
+             "tessera_serving_target; both, when present, must agree)")
     p_trace.add_argument("--model-dir", default=None)
     p_trace.add_argument("--tool", default=None)
     p_trace.set_defaults(func=_cmd_fill_route_trace)

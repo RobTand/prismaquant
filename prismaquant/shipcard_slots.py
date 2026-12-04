@@ -3484,6 +3484,12 @@ CORE_LANE_SLOTS = {
 }
 
 
+def replay_with_checkpoint_snapshot(policy):
+    """Opt a lane replay in to the open checkpoint snapshot."""
+    policy.accepts_snapshot = True
+    return policy
+
+
 def ship_slot_registry():
     from .lane_spec import lane_hooks
     found = {**_BASE_SLOTS, **CORE_LANE_SLOTS}
@@ -3494,7 +3500,8 @@ def ship_slot_registry():
                 raise KeyError(f"shipcard slot {name!r} has two replays, from "
                                f"{owners[name]!r} and lane {lane!r}; one slot has one verifier")
             owners[name] = lane
-            found[name] = ShipSlot(name, replay, owns_pass=True)
+            found[name] = ShipSlot(name, replay, owns_pass=True,
+                                   accepts_snapshot=getattr(replay, "accepts_snapshot", False))
     return found
 
 

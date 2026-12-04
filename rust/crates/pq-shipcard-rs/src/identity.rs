@@ -57,6 +57,20 @@ fn hex64(v: Option<&J>) -> bool {
         .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
+fn is_route_census_evidence(name: &str) -> bool {
+    let Some((digest, suffix)) = name
+        .strip_prefix("shipcard.route-census-")
+        .and_then(|rest| rest.split_once(".json"))
+    else {
+        return false;
+    };
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && (suffix.is_empty() || suffix.starts_with(".tmp"))
+}
+
 /// `shipcard._validate_weight_content_manifest`: `true` when the reference accepts.
 fn manifest_valid(manifest: &J, weights: &BTreeMap<String, u64>) -> bool {
     let (J::Obj(_), Some(J::Obj(files))) = (manifest, manifest.get("files")) else {
@@ -190,6 +204,7 @@ pub fn model_shas(
 
     let auxiliary = |e: &&Entry| {
         !e.dir
+            && !(e.top && is_route_census_evidence(&e.name))
             && !ALWAYS_EXCLUDED.contains(&e.name.as_str())
             && !matches!(suffix(&e.name), ".safetensors" | ".pqcb")
     };

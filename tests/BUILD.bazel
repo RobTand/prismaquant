@@ -13857,6 +13857,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/digests",
         "//:prismaquant/footprint",
         "//:prismaquant/layer_config",
         "//:prismaquant/pact_v2_promotion",
@@ -29879,10 +29880,13 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_operators",
+        "//:prismaquant/digests",
         "//:prismaquant/format_registry_cycle",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/shipcard_cli",
         "//:prismaquant/tessera_route_receipt",
+        "//:prismaquant/tessera_serving_scope",
+        ":graph_receipt_fixtures",
         "@pq_pip//pytest",
         "@pq_pip//tessera_quant",
     ],
@@ -37864,6 +37868,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_operators",
+        "//:prismaquant/digests",
         "//:prismaquant/format_registry_cycle",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/lane_shipcard",

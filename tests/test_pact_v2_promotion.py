@@ -220,7 +220,10 @@ def test_both_clis_keep_receipt_and_export_standing(tmp_path, served, monkeypatc
     assert set(preflight["selected_serving_scope"]["by_unit"]) == selected
     for route in preflight["selected_serving_scope"]["by_unit"].values():
         assert {item["cell_id"] for item in route["regime_routes"]} == {"dense_decode", "dense_batch"}
-    assert preflight["build"]["tessera_serving_scope"] == supplied["tessera_serving_scope"]
+    from prismaquant.digests import canonical_json_sha256
+    scope = supplied["tessera_serving_scope"]
+    assert preflight["build"]["tessera_serving_scope_sha256"] == canonical_json_sha256(scope, where="scope")
+    assert preflight["build"]["tessera_serving_target"] == scope["target"]
     meta["tessera_hessian"]["fit_tokens"] = 2048
     config.write_bytes(_canonical(assigned | {META: meta}))
     with pytest.raises(ValueError, match="export_metadata_sha256 mismatch"):
