@@ -68,7 +68,7 @@ def campaign_checkout(tmp_path, monkeypatch):
     return checkout, git("rev-parse", "HEAD")
 
 
-def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout, monkeypatch):
+def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     src, shared, body, view = [tmp_path / k for k in ("src", "shared", "body", "view")]
     for d in (src, shared, body, view):
         d.mkdir()
@@ -113,9 +113,8 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout, monkeypa
         assert mounts["/checkpoint/"+name] == (str(path), True)
     assert mounts[str(shared)] == (str(shared), True)
     assert mounts["/run/prismaquant/flux-hostname"] == ("/etc/hostname", True)
-    env = {lane: dict(image=lane + "@sha256:" + "d"*64) for lane in ("capture", "serving")}
-    monkeypatch.setattr("prismaquant.pact_campaign_jobs.qualified_image", lambda *args: None)
-    hplan = write(tmp_path, "capture-plan.json", codec.encoded(plan | dict(environment=env, topology_sha256=topo["sha256"])))
+    env = dict(capture=dict(image="capture@sha256:"+"d"*64), serving=dict(image=None))
+    hplan = write(tmp_path, "capture-plan.json", codec.encoded(plan | dict(environment=env, architectures=[], topology_sha256=topo["sha256"])))
     digest_cache, work = tmp_path/"digests", tmp_path/"work"
     jobs(dict(stage="capture-hessians", plan_inputs=hplan, topology=topo, work_dir=str(work),
               measurement=dict(source_digest_cache=str(digest_cache))), tmp_path, tmp_path/"hj", tmp_path/"hj")
@@ -125,6 +124,10 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout, monkeypa
     mounts = {m["target"]: (m["source"], m["readonly"]) for m in launch["mounts"]}
     for path in (src, shared, digest_cache, work):
         assert mounts[str(path)] == (str(path), path in (src, shared))
+    env["serving"]["image"] = "foreign@sha256:" + "c"*64
+    pins = write(tmp_path, "pins.json", codec.encoded(env))
+    with pytest.raises(ValueError, match="serving image differs from the construction census"):
+        jobs(dict(stage="stage2", plan_inputs=hplan, topology=topo, work_dir=str(work), environment=pins), tmp_path, work, work)
     # The serving head has the same shape and byte count after substitution.
     save_file(dict(weight=x.flip(0)), body/"mixed.safetensors")
     with pytest.raises(ValueError, match="body|passthrough"):

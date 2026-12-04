@@ -1,8 +1,11 @@
 """The campaign's published fit reference is an input to both Tessera consumers."""
 from functools import partial
 from importlib.metadata import version
+from pathlib import Path
+from types import SimpleNamespace
 import os
 
+from safetensors import safe_open
 import pytest
 import torch
 from safetensors.torch import save
@@ -62,28 +65,31 @@ def fit_fixture(tmp_path, monkeypatch, case, width):
     config = write(source, "config.json", codec.encoded(dict(model_type="qwen3_5_moe",
                                                              architectures=["Qwen3_5MoeForConditionalGeneration"])))
     weights = write(source, "model.safetensors", save(teacher.state_dict()))
-    cg = tmp_path / "cgroup"
-    job = cg / "job"
-    job.mkdir(parents=True)
-    (job / "memory.max").write_text(str(64 << 30))
-    (job / "memory.current").write_text("65536")
-    (job / "memory.stat").write_text("anon 65536\nfile 0\nshmem 0\nfile_dirty 0\nfile_writeback 0\n")
-    membership = tmp_path / "proc-cgroup"
-    membership.write_text("0::/job\n")
-    monkeypatch.setattr(memory_management, "CaptureMemoryGuard",
-                        partial(memory_management.CaptureMemoryGuard, cgroup_root=cg, membership=membership))
-    monkeypatch.setattr(memory_management, "_host_memory_info", lambda: (64 << 30, 64 << 30))
+    from tests.native_source_contract_fixtures import producer_cpu_guard
+    guard = producer_cpu_guard(tmp_path, monkeypatch)
+    teacher.reservations = []
+    check = guard._check
+    def admit(label, **kwargs):
+        if label == "before fit Hessian pass":
+            teacher.reservations.append(kwargs["reserve_bytes"])
+        return check(label, **kwargs)
+    monkeypatch.setattr(guard, "_check", admit)
+    monkeypatch.setattr(memory_management, "CaptureMemoryGuard", lambda _: guard)
+    monkeypatch.setattr(stage, "require_spark_host", lambda: None)
     monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
     monkeypatch.setattr("prismaquant.pact_campaign_probe.require_spark_host", lambda: None)
     def mounted(paths):
         assert all(p.is_file() for p in paths)
     monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", mounted)
-    monkeypatch.setattr("prismaquant.streaming_model.load_resident_source_model", lambda *a, **kw: teacher)
+    def load_teacher(path, *, source_authentication, **kwargs):
+        with source_authentication.safe_open(safe_open, source / weights["path"], framework="pt") as reader:
+            teacher.load_state_dict({key: reader.get_tensor(key) for key in reader.keys()})
+        return teacher
+    monkeypatch.setattr("prismaquant.streaming_model.load_resident_source_model", load_teacher)
     monkeypatch.setattr(stage, "capture_hessians", partial(stage.capture_hessians, device="cpu"))
 
     fit = torch.tensor([[0, 2, 1], [3, 0, 1]])
-    if case == "zero":
-        fit *= 2
+    fit *= 2 if case == "zero" else 1
     def put(name, data):
         return write(tmp_path, name, codec.encoded(data))
     ids = write(tmp_path, "fit.safetensors", save(dict(input_ids=fit)))
@@ -138,6 +144,7 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
     teacher, fit, calibration = fit_fixture(tmp_path, monkeypatch, "", width)
     out = tmp_path / "out"
     pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
+    assert teacher.reservations == ([216, 184, 88] if width == 1 else [344, 88])
     assert teacher.calls == len(fit) * (3 if width == 1 else 2)
     receipt = campaign_json((out / "hessians.json").read_bytes())
     pin = campaign_json((out / "hessian_capture.pin.json").read_bytes())
@@ -175,7 +182,7 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
             entry = load(out / manifest["entries"][name]["path"], weights_only=True)
             assert torch.equal(entry["inputs"], rows[name][:2]) and entry["max_abs"] == rows[name].abs().max()
         priced = dict(schema="tessera.priced_export_inputs.v2", input_global_scales={},
-                      hessian_capture_sha256=hessian_capture_sha256(expected, dict(calibration, hessian_role="fit")),
+                      hessian_capture_sha256=hessian_capture_sha256(expected, dict(calibration, hessian_role="fit", seqlen=3)),
                       hessian_reference_binding=hessian_reference_binding(receipt["capture_manifest"]["sha256"],
                                                                           receipt["census"]["sha256"]))
         build = write(tmp_path, "build.json", codec.encoded(dict(priced_inputs=priced)))
@@ -183,20 +190,46 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
     finally:
         activation.hessians.close()
 
+    from prismaquant import pact_campaign_wire as wire
+    monkeypatch.setattr(wire, "require_spark_host", lambda: None)
+    spec = receipt["inputs"] | dict(block="lm_head", start=0, end=1, hessian_reference=dict(pin, path=str(ref)))
+    altered = write(tmp_path, "reshaped", save(dict(input_ids=fit.reshape(3, 2))))
+    foreign = write(tmp_path, "foreign", codec.encoded({"model.safetensors": "9"*64}))
+    for change, message in ((dict(fit_ids=altered), "calibration"), (dict(source_files=foreign), "checkpoint"),
+                            (dict(routing_traces=dict(spec["routing_traces"], sha256="0"*64)), "calibration")):
+        with pytest.raises(ValueError, match=message):
+            wire.wire_shard(spec | change, tmp_path, tmp_path, device="cpu")
+
 
 @pytest.mark.parametrize("case,reason", [("missing", "missing Hessian"), ("mismatch", "differs from fit"),
     ("zero", "no fit rows"), ("routes", "routes differ"), ("weights", "weights differ"), ("source", "source changed"),
-    ("publish", "publish fault")])
+    ("disk", "insufficient disk"), ("corrupt", "differs from census producer"), ("publish", "publish fault")])
 def test_refused_fit_leaves_no_output(tmp_path, monkeypatch, capsys, case, reason):
     teacher, _, _ = fit_fixture(tmp_path, monkeypatch, case, 1)
     if case == "source":
         teacher.register_forward_hook(lambda *_: (tmp_path / "model/config.json").write_bytes(b"{}"))
+    out = tmp_path / "out"
+    if case == "disk":
+        monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=0))
+    if case == "corrupt":
+        (tmp_path / "model/model.safetensors").write_bytes(save({k: v+1 for k, v in teacher.state_dict().items()}))
     if case == "publish":
-        def fail_publish(path, descriptor):
-            assert path.parent == tmp_path / "out"
-            raise ValueError("publish fault")
-        monkeypatch.setattr(stage.cache, "write_hessian_reference", fail_publish)
-    with pytest.raises(SystemExit) as err:
-        pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(tmp_path / "out")])
-    assert err.value.code == 2 and reason in capsys.readouterr().err
-    assert not (tmp_path / "out").exists()
+        rename, opened = Path.rename, stage.cache.open_hessian_reference
+        def before_rename(src, dst):
+            if dst == out:
+                for name in ("inputs", "census.json", "capture_manifest.json", "hessians.json",
+                             "hessian_capture.references.json", "hessian_capture.pin.json"):
+                    assert (src / name).exists()
+            return rename(src, dst)
+        def post_publish(path):
+            if path.parent == out:
+                raise ValueError("publish fault")
+            return opened(path)
+        monkeypatch.setattr(Path, "rename", before_rename)
+        monkeypatch.setattr(stage.cache, "open_hessian_reference", post_publish)
+    with pytest.raises((SystemExit, RuntimeError)) as err:
+        pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
+    assert reason in str(err.value) + capsys.readouterr().err
+    assert not out.exists()
+    if case in ("corrupt", "disk"):
+        assert teacher.calls == 0

@@ -102,7 +102,7 @@ def main(argv=None):
             staged.mkdir()
             if args.stage == "capture-hessians":
                 from .pact_campaign_hessian import capture_hessians
-                finalize = capture_hessians(spec, base, staged)
+                capture_hessians(spec, base, staged, final_output=output.resolve())
             elif args.stage == "placements":
                 from .pact_campaign_jobs import plan_placements
                 plan_placements(spec, base, staged)
@@ -151,7 +151,9 @@ def main(argv=None):
             staged.rename(output)
             if args.stage == "capture-hessians":
                 try:
-                    finalize(output)
+                    from .tessera_calibration_cache import open_hessian_reference
+                    with open_hessian_reference(output.resolve() / "hessian_capture.references.json"):
+                        pass
                 except BaseException:
                     output.rename(staged)
                     raise

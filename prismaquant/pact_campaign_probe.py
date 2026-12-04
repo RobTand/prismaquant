@@ -5,8 +5,8 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_io import measured_environment, pin, pinned_snapshot, read_pin, require, write, require_spark_host
+from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_campaign_io import read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, write, require_spark_host
 
 
 def block_projections(plan, block, members, modules, profile):
@@ -137,15 +137,7 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
     return result, dict(seen)
 
 
-def read_tensors(base, ref):
-    from safetensors.torch import load
-
-    raw = pin(base, ref).path.read_bytes()
-    require(bytes_sha256hex(raw) == ref["sha256"], "calibration tensor SHA-256 differs")
-    return load(raw)
-
-
-def native_teacher(plan, spec, base, output, *, device="cuda"):
+def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None):
     require_spark_host()
     import os
     import torch
@@ -158,10 +150,13 @@ def native_teacher(plan, spec, base, output, *, device="cuda"):
     from .pact_campaign_io import loader_inventory, readonly_files
     from .pact_campaign_offload import bind_shared_view
     loader_inventory(source, readonly=True)
-    config = campaign_json((source / "config.json").read_bytes())
+    config_path = source / "config.json"
+    config = (source_authentication.read_json(config_path) if source_authentication is not None
+              else campaign_json(config_path.read_bytes()))
     profile = detect_profile(str(source), config=config)
     from .pact_campaign_wire import campaign_source
-    source_files = campaign_source(plan, spec, base, output)["files"]
+    source_files = (read_pin(base, spec["source_files"]) if source_authentication is not None
+                    else campaign_source(plan, spec, base, output)["files"])
     if shared := plan["shared_files"]:
         require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
                 "offloaded teacher requires a native-only profile with file-backed row loading")
@@ -181,7 +176,9 @@ def native_teacher(plan, spec, base, output, *, device="cuda"):
         if shared:
             os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
         model = load_resident_source_model(str(source), device=target, dtype=torch.bfloat16,
-            offload_folder=str(output / "source"), resource_check=CaptureMemoryGuard(target).check,
+            offload_folder=str(output / "source"), resource_check=resource_check or CaptureMemoryGuard(target).check,
+            source_authentication=source_authentication,
+            replica_binding=shared["row_binding"] if shared and source_authentication is not None else None,
             attn_implementation="eager").eval().requires_grad_(False)
     if shared:
         from .row_embedding import RowEmbedding

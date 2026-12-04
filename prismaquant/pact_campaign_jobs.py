@@ -93,7 +93,8 @@ def job_pins(value, base, *, directories=None):
 
 def jobs(spec, base, output, published):
     stage = spec["stage"]
-    capture = stage in ("stage1", "capture-routes", "capture-hessians")
+    capture_only = stage in ("capture-routes", "capture-hessians")
+    capture = capture_only or stage == "stage1"
     root = Path(spec["work_dir"])
     require(root.is_absolute(), "work_dir must be absolute")
     def job_row(name, job, **resources):
@@ -111,15 +112,15 @@ def jobs(spec, base, output, published):
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "job topology differs")
     environment = plan.get("environment")
     if environment is not None:
-        # One sealed environment record binds both lanes before the first measurement.
         pins = read_pin(base, spec["environment"]) if "environment" in spec else environment
-        for lane in ("capture", "serving"):
+        for lane in (("capture",) if capture_only else ("capture", "serving")):
             expected = environment[lane]
             require(expected.get("image") in (None, pins[lane]["image"])
                     and expected.get("packages", {}) == pins[lane].get("packages", {}), "different campaign environment")
             require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[lane]["image"] or ""),
                     f"missing {lane} image digest")
-        qualified_image(plan, pins["serving"]["image"])
+        if not capture_only:
+            qualified_image(plan, pins["serving"]["image"])
         image = pins["capture" if capture else "serving"]["image"]
         require(spec.get("image", image) == image, "job override differs from campaign image")
     else:
