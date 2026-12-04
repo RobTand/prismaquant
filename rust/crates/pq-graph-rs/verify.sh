@@ -8,7 +8,7 @@ base=${2:?Base SHA required}
 out=$(realpath "${3:?Receipt directory required}")
 head=${4:?Head SHA required}
 mode=${5:-}
-if [[ -n $mode && $mode != --parity-only ]]; then
+if [[ -n $mode && $mode != --skip-pytest ]]; then
     printf 'Unknown verification mode %s\n' "$mode" >&2
     exit 2
 fi
@@ -32,9 +32,7 @@ for snapshot in base head; do
 done
 manifest="$scratch/head/rust/crates/pq-graph-rs/Cargo.toml"
 cargo fmt --check --manifest-path "$manifest"
-if [[ $mode != --parity-only ]]; then
-    cargo test --release --offline --locked --manifest-path "$manifest" | tee "$out/cargo-test.log"
-fi
+cargo test --release --offline --locked --manifest-path "$manifest" | tee "$out/cargo-test.log"
 cargo clippy --offline --locked --all-targets --manifest-path "$manifest" -- -D warnings 2>&1 | tee "$out/clippy.log"
 cargo build --release --offline --locked --manifest-path "$manifest"
 rust="$CARGO_TARGET_DIR/release/pq-graph-rs"
@@ -44,7 +42,7 @@ uv venv --python "$(command -v python3)" "$scratch/venv"
 uv pip install --python "$scratch/venv/bin/python" pytest==9.1.1 pyyaml==6.0.3
 export PATH="$scratch/venv/bin:$PATH"
 cd "$scratch/head"
-if [[ $mode != --parity-only ]]; then
+if [[ $mode != --skip-pytest ]]; then
     python -m pytest -q -p no:cacheprovider tests/test_bazel_build_files.py \
         tests/test_graph_impact.py tests/test_graph_impact_policy.py \
         tests/test_graph_impact_pq_history.py | tee "$out/pytest.log"
