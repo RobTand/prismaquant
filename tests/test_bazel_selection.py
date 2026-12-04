@@ -30,7 +30,7 @@ def decision(changed, *, impacted=frozenset(), used=frozenset(), deleted=frozens
 @pytest.mark.parametrize('path', [
     '.github/workflows/gate.yml', '.github/workflows/bazel-hosted.yml', '.bazelrc', '.bazelversion', '.bazelignore',
     'MODULE.bazel', 'MODULE.bazel.lock', 'tools/example/defs.bzl', 'tools/bazel/runtime.py',
-    'tools/ci/bazel_selection.py', 'tools/ci/bazel_gate.py', 'tools/ci/remote_gate.py',
+    'tools/ci/bazel_selection.py', 'tools/ci/bazel_gate.py', 'tools/ci/remote_gate.py', '.mergify.yml',
 ])
 def test_gate_and_bazel_inputs_select_everything(path):
     found = decision({path})
@@ -50,7 +50,6 @@ def test_artifact_boundary_changes_force_full_coverage_even_with_narrow_graph_ev
 
 @pytest.mark.parametrize('path', [
     'README.md', 'docs/bazel.md', '.github/workflows/ci.yml', '.github/scripts/check.py',
-    '.mergify.yml',
 ])
 def test_unread_other_workflows_and_docs_select_no_tests(path):
     found = decision({path})
