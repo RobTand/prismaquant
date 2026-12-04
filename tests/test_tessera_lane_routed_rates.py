@@ -1,4 +1,5 @@
 """Check the pinned fused lanes and the v44 and v45 routed predicates."""
+from prismaquant import tessera_wire_plan
 import dataclasses
 import json
 from types import SimpleNamespace
@@ -6,7 +7,6 @@ from types import SimpleNamespace
 import pytest
 
 from prismaquant import lane_eligibility as lane
-from prismaquant import tessera_render as render
 from prismaquant import tessera_runtime_contract as contract
 
 FIELD = "column_rates_routed_moe"
@@ -62,14 +62,14 @@ def _v44(payload):
 def _plan_at_rate(monkeypatch, rate):
     """The real planned facts (structure plumbing included) with the rate set
     the render would plan pinned to ``{rate}``."""
-    real = render.planned_wire_facts
+    real = tessera_wire_plan.planned_wire_facts
 
     def planned(family, rung, **kw):
         facts = dict(real(family, rung, **kw))
         facts["rates"] = (rate,)
         return facts
 
-    monkeypatch.setattr(render, "planned_wire_facts", planned)
+    monkeypatch.setattr(tessera_wire_plan, "planned_wire_facts", planned)
 
 
 def _fused_only_cell_and_lanes(payload):
@@ -147,12 +147,12 @@ def test_a_unit_with_no_structure_fact_is_refused_by_name(payload, monkeypatch):
 
 
 def test_planned_wire_facts_states_structure_only_when_told():
-    assert "structure" not in render.planned_wire_facts(E4M3, E4M3_RATE)
+    assert "structure" not in tessera_wire_plan.planned_wire_facts(E4M3, E4M3_RATE)
     for structure in ("dense", "routed_moe"):
-        assert render.planned_wire_facts(
+        assert tessera_wire_plan.planned_wire_facts(
             E4M3, E4M3_RATE, structure=structure)["structure"] == structure
     with pytest.raises(ValueError, match="structure"):
-        render.planned_wire_facts(E4M3, E4M3_RATE, structure="sparse")
+        tessera_wire_plan.planned_wire_facts(E4M3, E4M3_RATE, structure="sparse")
 
 
 def test_a_v44_shaped_table_still_reads_and_decides_as_v44_did(payload):

@@ -33,18 +33,16 @@ from functools import lru_cache
 
 import torch
 from tessera import export as _tessera_export
-from tessera.manifest import RotationState
 
+from .tessera_menu import snapshot_rung_admission
+from .tessera_wire_plan import (
+    TESSERA_GROUP, TESSERA_HALF, TESSERA_PLANNED_DIAGONALS,
+    TESSERA_PLANNED_RELEASE_OVERRIDES, TESSERA_PLANNED_ROTATION,
+    _grid_for, _render_wire_recipe,
+)
 from .tessera_formats import (
     TesseraFamily,
-    family_cache_bound,
-    family_rate_cap,
-    get_tessera_family,
-    grid_space_rung_keys,
-    lazily_sized_cache,
     parse_tessera_format_name,
-    scale_plane_name,
-    tessera_served_wire_recipe,
 )
 
 if TYPE_CHECKING:
@@ -52,12 +50,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "TESSERA_CONV_MEMORY",
-    "TESSERA_GROUP",
-    "TESSERA_HALF",
-    "TESSERA_PLANNED_DIAGONALS",
-    "TESSERA_PLANNED_RELEASE_OVERRIDES",
-    "TESSERA_PLANNED_ROTATION",
-    "planned_wire_facts",
     "render_tessera_weight",
     "tessera_attesting_cells",
     "tessera_lane_admission",
@@ -74,28 +66,6 @@ __all__ = [
 #: the exporter's code is a rendering confound waiting for the code to change.
 TESSERA_CONV_MEMORY = _tessera_export.DEFAULT_CODE.memory
 
-#: Segment-2b scale geometry.  These are the values ``artifact_bpp`` already
-#: prices (``SCALE_PLANE_BITS_Q256``); rendering on different ones would make
-#: the surrogate and the accountant disagree about the same artifact.  Also
-#: the exporter's (``tessera.export.DEFAULT_GROUP``/``DEFAULT_HALF``).
-TESSERA_GROUP = _tessera_export.DEFAULT_GROUP
-TESSERA_HALF = _tessera_export.DEFAULT_HALF
-
-#: The DECORATION this producer's plan commits to -- the three encode
-#: settings a wire recipe does not carry and a lane predicate reads
-#: (``native_extensions[].lane.requires``: ``rotation``, ``diagonals``,
-#: ``release_overrides``).  Stated ONCE here, read by both
-#: :func:`_encode_planned_unit` (what the render encodes) and
-#: :func:`planned_wire_facts` (what the lane gate is told the render will
-#: encode), so the plan the gate admits is the plan the encoder writes.
-#: Changing one of these changes which lanes read the bytes; the gate reads
-#: the change on the same commit and nothing here has to be re-taught.
-TESSERA_PLANNED_ROTATION = RotationState.NONE
-TESSERA_PLANNED_DIAGONALS = False
-#: A count, as the loader reads it (``release_index.numel()``): a plan with no
-#: RELEASE plane carries zero overrides.
-TESSERA_PLANNED_RELEASE_OVERRIDES = 0
-
 #: The shape at which a per-unit recipe's ``weight_bits`` label is quoted.
 #: A label, not a price: the exact size of such a rung is
 #: ``FormatSpec.bits_for_shape(shape)``, and this constant exists only so the
@@ -108,8 +78,9 @@ _LABEL_SHAPE = (2048, 4096)
 def tessera_serving_contract_path():
     """The contract Tessera's own serving plugin PACKAGES, as a real path.
 
-    Delegates to ``tessera_runtime_contract.contract_path``, the one resolver
-    both producer readers share -- see that function for why
+    Delegates through ``tessera_runtime_contract.contract_path`` to
+    ``tessera_contract_resource.contract_resource_path``, the one resolver producer
+    readers share -- see that function for why
     ``importlib.resources`` is the policy (the actually-importable package's
     table, identically from a wheel, an editable install or a checkout) and
     why the anchor import registers nothing and needs no GPU.  The JSON is
@@ -150,7 +121,7 @@ def tessera_attesting_cells(
     (``lane_eligibility.cell_evidence_admits``), and since contract v20 the
     lane it launches through must be able to read THIS producer's plan at the
     rung (``lane_eligibility.cell_lane_admits`` over
-    :func:`planned_wire_facts`).  ``ignore_evidence=True`` matches WITHOUT
+    :func:`tessera_wire_plan.planned_wire_facts`).  ``ignore_evidence=True`` matches WITHOUT
     either filter and exists for exactly one caller: the admission, which
     asks a second time so its refusal can name the cell and the reason
     rather than reporting the absence the filter produced.
@@ -182,33 +153,6 @@ def tessera_attesting_cells(
         ignore_evidence=ignore_evidence)
 
 
-def snapshot_rung_admission(name: str, snapshot, *, serving_context=None):
-    """One native-rung verdict over ``snapshot``, a captured runtime contract.
-
-    Cells are selected first and the exact serving pin is then required of
-    THESE captured bytes, so a caller that already holds a snapshot (the menu)
-    and :func:`tessera_lane_admission` decide on one read.
-    """
-    from .lane_eligibility import NativeRungVerdict
-    from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
-
-    verdict = snapshot.native_rung_verdict(name, serving_context=serving_context)
-    if not verdict.admitted:
-        return verdict
-    try:
-        snapshot.require_exact_pin()
-    except TesseraServingRuntimePinError:
-        cell = verdict.cells[0]
-        return NativeRungVerdict(
-            "pin", f"the packaged Tessera contract attests {len(verdict.cells)} native "
-            f"cell(s) for {cell.family} R{verdict.rate_q256} "
-            f"(qualification=device_qualified, evidence grades {verdict.evidence_grades}), "
-            "but the installed Tessera is not "
-            "the pinned commit/contract digest, so no rung is producer-eligible",
-            cells=verdict.cells, rate_q256=verdict.rate_q256)
-    return verdict
-
-
 def tessera_lane_admission(
     name: str, *, serving_context: ServingContext | None = None,
 ):
@@ -222,125 +166,6 @@ def tessera_lane_admission(
 
     return snapshot_rung_admission(
         name, installed_runtime_snapshot(), serving_context=serving_context)
-
-
-@lazily_sized_cache(family_cache_bound)
-def _grid_for(family: TesseraFamily):
-    """The grid this family renders through -- **the family's own**.
-
-    Deliberately not a second base->grid map.  This function held one until
-    2026-09-02, listing ``E2M1`` and ``E4M3``, while ``tessera_formats`` held
-    the map the pricing, the footprint and the menu read.  When ``BF16`` was
-    admitted to that map the family became namable, priceable and enumerable
-    and *silently unallocatable*: the copy here still called it a free base,
-    so ``tessera_rung_is_serialisable`` answered False, so
-    ``_producer_eligible`` answered False, so the menu dropped every rung of
-    it in **both** modes.  Nothing raised, and the family looked finished
-    from every side an accountant can see.  One map, read here.
-
-    The refusal that remains is a fact about the grid rather than a fact
-    about this module's knowledge: a free/Lloyd-Max base is measurable but
-    not serialisable -- its values are fitted to the tensor and no identifier
-    reproduces them, so it needs a VALUES plane first.  ``_HARDWARE_BASES``
-    is the single statement of which bases are not that.
-
-    Sized by ``tessera_formats.family_cache_bound``: keyed per family, asked
-    per family.
-    """
-    from .tessera_formats import _HARDWARE_BASES
-
-    if family.base not in _HARDWARE_BASES:
-        raise NotImplementedError(
-            f"{family.name}: only hardware base grids render today "
-            f"({sorted(_HARDWARE_BASES)}). A free/Lloyd-Max base is measurable "
-            "but not serialisable -- its values are fitted to the tensor and "
-            "no identifier reproduces them, so it needs a VALUES plane first."
-        )
-    return family.payload_grid()
-
-
-@lazily_sized_cache(family_cache_bound)
-def family_grid_is_serialisable(family: TesseraFamily) -> bool:
-    """Is this family's grid a permanent wire commitment?
-
-    A property of the **grid**, so it is asked once per family and never once
-    per rate.  It was asked per rung until 2026-09-02, behind an ``lru_cache``
-    sized 64 against menus of thousands of names -- so the cache thrashed and
-    every rung re-hashed the whole grid.  That cost nothing while the widest
-    grid held 256 values and became the dominant cost of a menu the moment the
-    16-bit family was admitted at 65536: one 2048x1024 unit's *attested* menu
-    went from 0.19 s to 52 s, and a profile put 234 of 234.5 s in
-    ``grid_digest`` -- computing 6916 times, at 34 ms each, an answer that
-    cannot vary with the rate.  ``route_admission`` budgets 0.072 ms for this
-    leg; asking the grid rather than the rung is what keeps that true.
-
-    Sized by ``tessera_formats.family_cache_bound``: keyed per family, asked
-    per family.  The ``maxsize=64`` that thrashed per rung is now this space,
-    and moves with the roster instead of the key.
-    """
-    from tessera.alphabet import SERIALISABLE_GRIDS, grid_digest
-
-    try:
-        grid = _grid_for(family)
-    except NotImplementedError:
-        return False           # a free base: no identifier reproduces its values
-    return grid_digest(grid) in SERIALISABLE_GRIDS
-
-
-def clear_serialisable_cache() -> None:
-    """Forget which grids are wire commitments.
-
-    ``SERIALISABLE_GRIDS`` is a permanent registry, so memoising against it is
-    safe in production and only a test ever moves it.  When one does, it has to
-    clear **both** levels: the answer is cached per family as well as per rung
-    since 2026-09-02, and a test that clears only the rung cache reads the
-    family's stale verdict and passes for the wrong reason -- which is what
-    ``test_a_rung_that_renders_can_still_be_unwritable`` did the moment the
-    per-family memo landed under it.  One function, so that a third level, if
-    it ever appears, is cleared by everyone who already calls this.
-    """
-
-    tessera_rung_is_serialisable.cache_clear()
-    family_grid_is_serialisable.cache_clear()
-
-
-@lazily_sized_cache(grid_space_rung_keys)
-def tessera_rung_is_serialisable(name: str) -> bool:
-    """Can the *wire* carry this rung's bytes at all?
-
-    Distinct from "does a runtime serve it".  ``_grid_for`` admits any
-    *hardware* base, while the reader resolves a grid by digest against
-    ``SERIALISABLE_GRIDS``, which is a permanent wire commitment.  A rung that
-    renders and is not committed dies in ``alphabet_plane()`` at export time --
-    after the allocation and the whole production cache have been built -- so
-    the menu must be able to ask up front rather than discover it in a
-    traceback.
-
-    Sized by :func:`~prismaquant.tessera_formats.grid_space_rung_keys`, the
-    space this memo's key ranges over: the argument is a full format name, and
-    ``parse_tessera_format_name`` admits a name from any family
-    ``enumerate_grid_space`` can build, which is the same set the sentence
-    above states -- 14,988 rung keys over twelve families, not the 6,916 of the
-    four the menu admits.  It held ``maxsize=4096`` until 2026-09-03 and
-    measured **0 hits against 6,916 misses on every pass** over one shape's
-    research menu: the memo was smaller than the pass, so it evicted its own
-    early entries before the pass reached the end and the next pass repeated
-    all of it (RobTand/prismaquant#134, RobTand/tessera#46).  The reuse it
-    exists for is per *unit* rather than per pass -- the answer is
-    shape-independent, and a 122B MoE asks the same 6,916 names of it once per
-    Linear -- so a memo that cannot survive one pass returns none of it.
-
-    ``E4M3`` used to be that gap and no longer is: it was writable all along
-    and merely missing from the registry, which tessera `a4de134` fixed after
-    checking that its values are reader-reconstructible from the byte pattern
-    exactly as E2M1's are.  The two sets coincide today, and this predicate
-    still has to exist: it is what keeps them from silently diverging when a
-    fourth grid renders.
-    """
-    parsed = parse_tessera_format_name(name)
-    if parsed is None:
-        return False
-    return family_grid_is_serialisable(parsed[0])
 
 
 def _producer_eligible(
@@ -367,6 +192,8 @@ def _producer_eligible(
     they stay separate here even though both currently answer the same way.
     """
     from .tessera_menu import menu_mode, route_admission
+
+    from .tessera_wire_plan import tessera_rung_is_serialisable
 
     if not tessera_rung_is_serialisable(name):
         return False
@@ -404,89 +231,6 @@ def _plan(family: TesseraFamily, body_rate_q256: int, n_columns: int, recipe):
         grid, body_rate_q256, n_columns, body, source_sigma
     )
     return grid, rates, forests, channel_sigma
-
-
-def _render_wire_recipe(
-        family, rung, *, recipe=None, structure=None, refuse_unattested=True):
-    """One recipe for a render, its plan-time facts and its shape price.
-
-    Explicit recipes describe existing or experimental bytes and remain
-    authoritative. Otherwise the existing producer resolver owns the served
-    wire and its refusal; an absent structure retains its research default.
-    Only a descriptive spec query resolves an unattested wire without raising,
-    so it can report producer_eligible=False. Planning and rendering retain
-    the strict default.
-    """
-    if structure is not None:
-        from .lane_eligibility import STRUCTURES
-
-        if not isinstance(structure, str) or structure not in STRUCTURES:
-            raise ValueError(f"structure {structure!r} is not one of {sorted(STRUCTURES)}")
-    return (tessera_served_wire_recipe(
-                family, rung, structure=structure,
-                refuse_unattested=refuse_unattested)
-            if recipe is None else recipe)
-
-
-def planned_wire_facts(family, rung: int, *, recipe=None, structure=None) -> dict:
-    """The wire this producer WILL encode for ``family`` at ``rung``, as lane facts.
-
-    The byte-side vocabulary of ``tessera.serving.scheme.wire_facts_of_parsed``
-    -- ``rates``, ``window_bits``, ``body``, ``plane``, ``release_overrides``,
-    ``diagonals``, ``rotation``, ``start_state``, ``grid_arity`` -- read at
-    PLAN time, before any tensor exists, from the same three sources the
-    render encodes from: the family's grid, the wire recipe
-    (``tessera_served_wire_recipe``, the producer's structure-aware resolver)
-    and the decoration
-    constants above.  ``lane_eligibility.cell_lane_admits`` hands this dict
-    to ``tessera.metadata.decide_lane_requirements``, so a lane's
-    published predicate is decided over what this producer plans rather than
-    over the attested stamp the contract's cells were derived from; the test
-    that pins this function against ``wire_facts_of_parsed`` on a real
-    encode is what keeps "planned" and "encoded" one set of facts.
-
-    The rate axis is the plan-time fact the kernel's column-width table
-    cares about and the column count is not (``tessera.grammar.rate_set``):
-    a root that is not an integer schedules the two rates bracketing it at
-    every width, so the SET is known before the shape is.  ``start_state`` is
-    ``False`` unconditionally: a plain ``EncodedUnit`` carries none, and this
-    producer never writes the sliced-shard form that does.
-
-    ``structure`` (``dense`` | ``routed_moe``) is the decision unit's own
-    structure, handed in by the caller from the serving profile / decision
-    unit and NEVER inferred from bytes or shapes.  When given it is stated as
-    the ``structure`` fact, which Tessera's structure-scoped requirements
-    (``column_rates_routed_moe``, v45) read.  When absent the key is omitted,
-    so the decision core refuses such a requirement by name: absent evidence
-    is not a pass.
-    """
-    from tessera.grammar import rate_set
-    from tessera.manifest import BodyKind, ScalePlaneKind
-
-    spec = get_tessera_family(family)
-    wire = _render_wire_recipe(spec, rung, recipe=recipe, structure=structure)
-    root = spec.root_rate(int(rung), recipe=wire)
-    facts = {
-        "rates": rate_set(root, cap=family_rate_cap(spec, wire)),
-        "window_bits": int(wire.window_bits),
-        "body": BodyKind(wire.body).name,
-        "plane": ScalePlaneKind(wire.scale_plane).name,
-        "release_overrides": TESSERA_PLANNED_RELEASE_OVERRIDES,
-        "diagonals": TESSERA_PLANNED_DIAGONALS,
-        "rotation": TESSERA_PLANNED_ROTATION.name,
-        "start_state": False,
-        "grid_arity": int(spec.arity),
-    }
-    if structure is not None:
-        from .lane_eligibility import STRUCTURES
-
-        if structure not in STRUCTURES:
-            raise ValueError(
-                f"planned_wire_facts: structure {structure!r} is not one of "
-                f"{sorted(STRUCTURES)}; the unit's structure is stated by its "
-                "serving profile, never guessed")
-        facts["structure"] = structure
-    return facts
 
 
 def render_tessera_weight(
@@ -547,10 +291,10 @@ def _encode_planned_unit(
 
     Factored out of the render so the encode can be examined as a unit -- in
     particular so ``wire_facts_of_parsed`` can be read off it and compared
-    with :func:`planned_wire_facts`, which is how the plan-time facts the
+    with :func:`tessera_wire_plan.planned_wire_facts`, which is how the plan-time facts the
     lane gate decides on are pinned to the bytes the render encodes.  The
-    decoration (rotation, diagonals, release overrides) is the module's
-    ``TESSERA_PLANNED_*`` constants, read here and by the facts, never
+    decoration (rotation, diagonals, release overrides) is
+    ``tessera_wire_plan.TESSERA_PLANNED_*``, read here and by the facts, never
     restated.
     """
     from tessera.encode import encode_unit

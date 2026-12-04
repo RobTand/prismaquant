@@ -91,7 +91,6 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from functools import lru_cache
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
@@ -112,14 +111,15 @@ from .tessera_formats import (
     TesseraFormatError,
     family_q256_bounds,
     get_tessera_family,
-    lazily_sized_cache,
     parse_tessera_format_name,
     scale_plane_name,
-    tessera_family,
     tessera_serving_route,
     tessera_served_wire_recipe,
     tessera_wire_recipe,
     Q256_UNIT,
+)
+from .tessera_wire_plan import (
+    GEOMETRY_CACHE_SHAPES, TesseraMenuError, menu_families, menu_scaled_cache,
 )
 from .tessera_menu_modes import (
     MENU_ATTESTED,
@@ -141,29 +141,17 @@ __all__ = [
     "PARALLEL_ROW",
     "MenuRung",
     "RouteAdmission",
-    "TesseraMenuError",
     "check_tessera_activation_agreement",
     "expand_tessera_menu",
-    "MENU_CACHE_SHAPES_ENV",
-    "DEFAULT_MENU_CACHE_SHAPES",
-    "menu_rungs_per_shape",
-    "menu_cache_shapes",
-    "menu_cache_bound",
-    "menu_scaled_cache",
-    "GEOMETRY_CACHE_SHAPES",
-    "menu_families",
     "menu_mode",
     "fused_module_licence",
     "route_admission",
+    "snapshot_rung_admission",
     "shard_shape",
     "tessera_shape_legal",
     "tessera_shard_granularity",
     "tessera_tp_legal",
 ]
-
-
-class TesseraMenuError(ValueError):
-    """A Tessera menu request is malformed."""
 
 
 #: The token a FORMATS menu carries.  It is NOT a format name: a format name
@@ -215,23 +203,6 @@ _CUT_AXIS = {PARALLEL_COLUMN: "row", PARALLEL_ROW: "column"}
 def tp_cut_axis(parallel_kind: str) -> "str | None":
     """Which axis a cut of this kind shards, or ``None`` when it shards none."""
     return _CUT_AXIS.get(str(parallel_kind))
-
-#: Nothing here enumerates grids or arities. The base set is
-#: ``tessera_formats._HARDWARE_BASES`` -- the grids that materialise into a
-#: stock format at load, which is the same table
-#: ``TesseraFamily.terminal_format`` and ``tessera_serving_route`` read for the
-#: activation contract, so a family cannot appear on the menu without a route
-#: or carry a route the menu does not know about. A new hardware grid (the
-#: BF16/W16A16 family under construction on the Tessera side) joins the menu by
-#: landing in that table and nowhere else.
-#:
-#: Arity is bounded by the encoder's own anchor budget rather than by a tuple:
-#: a family costs ``2**(arity*log2(base_size))`` anchors scored per trellis
-#: step, ``tessera_family`` refuses at or above ``ANCHOR_BUDGET_BITS``, and
-#: that refusal is the filter (see :func:`menu_families`). The ceiling below is
-#: only a loop bound; the refusal is what decides.
-_MAX_ARITY_SEARCH = 8
-
 
 # ---------------------------------------------------------------------------
 # Gate 3: the one attestation read
@@ -624,6 +595,33 @@ def _rate_is_readable(rung: int, span: "tuple[int, int] | None") -> bool:
     return span is not None and span[0] <= int(rung) <= span[1]
 
 
+def snapshot_rung_admission(name: str, snapshot, *, serving_context=None):
+    """One native-rung verdict over ``snapshot``, a captured runtime contract.
+
+    Cells are selected first and the exact serving pin is then required of
+    THESE captured bytes, so a caller that already holds a snapshot (the menu)
+    and :func:`tessera_lane_admission` decide on one read.
+    """
+    from .lane_eligibility import NativeRungVerdict
+    from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
+
+    verdict = snapshot.native_rung_verdict(name, serving_context=serving_context)
+    if not verdict.admitted:
+        return verdict
+    try:
+        snapshot.require_exact_pin()
+    except TesseraServingRuntimePinError:
+        cell = verdict.cells[0]
+        return NativeRungVerdict(
+            "pin", f"the packaged Tessera contract attests {len(verdict.cells)} native "
+            f"cell(s) for {cell.family} R{verdict.rate_q256} "
+            f"(qualification=device_qualified, evidence grades {verdict.evidence_grades}), "
+            "but the installed Tessera is not "
+            "the pinned commit/contract digest, so no rung is producer-eligible",
+            cells=verdict.cells, rate_q256=verdict.rate_q256)
+    return verdict
+
+
 def _admission_runtime():
     from .tessera_runtime_contract import installed_runtime_snapshot
 
@@ -657,9 +655,7 @@ def _route_admission(
     """
     from .activation_operators import candidate_activation
     from .lane_eligibility import LaneEligibilityError, candidate_serving_context
-    from .tessera_render import (
-        snapshot_rung_admission, tessera_rung_is_serialisable,
-    )
+    from .tessera_wire_plan import tessera_rung_is_serialisable
 
     parsed = parse_tessera_format_name(name)
     if parsed is None:
@@ -860,158 +856,6 @@ def tessera_resolved_serving_lane(
 
 
 # ---------------------------------------------------------------------------
-# The menu cache bound
-# ---------------------------------------------------------------------------
-#
-# Two memos below price one rung on one shape: ``_shard_geometry`` here and
-# ``tessera_footprint._exact_bits_for_shape``.  Both are keyed by
-# ``(family, rung, rows, cols)``, so their size is a product of two factors,
-# and both factors are named rather than picked -- see
-# :func:`menu_rungs_per_shape` and :func:`menu_cache_shapes`.  The bound they
-# multiply out to used to be the literal 4096, which was comfortably more than
-# a menu at three families and *less than one shape's menu* at four: a single
-# pass over one shape then evicted its own entries and the next pass recomputed
-# every one of them (tessera#46).
-
-MENU_CACHE_SHAPES_ENV = "PRISMAQUANT_TESSERA_MENU_CACHE_SHAPES"
-
-#: Distinct 2-D Linear shapes in GLM-5.3-Flash, the largest model this menu is
-#: asked about -- **counted, not assumed**.  Reading the safetensors headers of
-#: ``/mnt/shared/models/GLM-5.3-Flash-BF16`` (120 shards) finds 37,861 two-
-#: dimensional ``*.weight`` tensors outside the embedding and exactly 25
-#: distinct ``(rows, cols)`` among them, the widest being ``(154880, 4096)``
-#: and the most common ``(2048, 4096)`` at 24,854 tensors.  That ratio is the
-#: whole reason these memos exist: a pass walks *units*, and units repeat
-#: shapes roughly 1500:1, so a cache that holds every distinct shape of a model
-#: of this class prices each one once.  Recount it on another model with::
-#:
-#:     for each shard: read the safetensors header, count distinct
-#:     tuple(v["shape"]) over 2-D "*.weight" entries
-DEFAULT_MENU_CACHE_SHAPES = 25
-
-
-def menu_rungs_per_shape() -> int:
-    """The widest menu one shape can produce.  Computed, never guessed.
-
-    :func:`expand_tessera_menu` walks every ``q256`` in each family's
-    ``mathematical_q256_bounds`` at ``step_q256=1`` and prices each one at the
-    shape it was handed, so this sum *is* the number of entries one pass over
-    one shape fills -- 6916 today, against 3055 before the 16-bit family was
-    admitted.  It is the floor under :func:`menu_cache_bound`: a memo smaller
-    than this evicts a shape's own entries while that shape is still being
-    priced, which is exactly the failure tessera#46 reports.
-
-    Asked of :func:`menu_families` rather than listed, so admitting a family
-    moves this number and the bound with it.  Deliberately **not** memoised on
-    its own: it is a sum over four specs, and a second memo over a memo that a
-    test can clear (``menu_families.cache_clear``) is a staleness class bought
-    for nothing.
-    """
-    total = 0
-    for spec in menu_families():
-        lo, hi = spec.mathematical_q256_bounds
-        total += int(hi) - int(lo) + 1
-    return total
-
-
-def menu_cache_shapes() -> int:
-    """How many distinct Linear shapes one pass keeps live.  Configured.
-
-    This is the memory decision, and it is the only one here: every other term
-    in the bound is computed.  The default is
-    :data:`DEFAULT_MENU_CACHE_SHAPES` -- a count taken off a real 122B MoE, not
-    a round number -- and ``PRISMAQUANT_TESSERA_MENU_CACHE_SHAPES`` moves it for
-    a model with a wider shape roster or a box with less memory to spend.  What
-    it may **not** do is drop below one shape.  One shape is not a taste, it is
-    the requirement -- a memo that cannot hold the menu it is being asked to
-    build evicts its own entries, which is tessera#46 -- so a setting under it
-    is refused rather than clamped, and the refusal names the reason.
-    """
-    import os
-
-    raw = os.environ.get(MENU_CACHE_SHAPES_ENV, "")
-    if not raw.strip():
-        return DEFAULT_MENU_CACHE_SHAPES
-    try:
-        shapes = int(raw)
-    except ValueError:
-        raise TesseraMenuError(
-            f"{MENU_CACHE_SHAPES_ENV}={raw!r} is not an integer number of shapes"
-        ) from None
-    if shapes < 1:
-        raise TesseraMenuError(
-            f"{MENU_CACHE_SHAPES_ENV}={raw!r}: a menu memo holds whole shapes, "
-            f"so it must retain at least one"
-        )
-    return shapes
-
-
-#: Shapes the **geometry** memo retains -- one, and the reason is its entry,
-#: not its taste.  ``_ShardGeometry.rates`` is Tessera's whole Bresenham column
-#: schedule, one integer per column, so an entry costs O(cols) rather than the
-#: flat ~350 B a byte total costs: ``tracemalloc`` over a saturating pass
-#: measures **8,735 B an entry at 1024 columns and 131,615 B at 16,384**, i.e.
-#: 58 MiB and 868 MiB for a single shape's 6916 rungs.  Retaining 25 shapes
-#: there would commit 1.4 GiB on GLM's narrowest expert and 21 GiB on its
-#: widest -- a memory decision nobody would make deliberately, so it is
-#: declined deliberately instead.  One shape is the whole requirement anyway:
-#: it is exactly what makes a shape unable to evict itself, and this memo fills
-#: on the TP>1 path alone (at tp=1 ``tessera_shape_legal`` answers without it,
-#: measured: 0 fills in a 6764-rung research pass).
-GEOMETRY_CACHE_SHAPES = 1
-
-
-def menu_cache_bound(shapes: "int | None" = None) -> int:
-    """Entries a per-(rung, shape) menu memo may hold.
-
-    ``menu_rungs_per_shape() * shapes`` -- the widest menu one shape can
-    produce, times the number of shapes that memo keeps live.  The first factor
-    is computed and the second is stated; neither is a round number chosen to
-    be safe, and the product is 172,900 today against the 4096 that could not
-    hold one shape.
-
-    ``shapes`` defaults to :func:`menu_cache_shapes`.  It is a parameter
-    because the two memos this sizes do **not** cost the same per entry, and
-    averaging them would hide a factor of 25 to 375 depending on the column
-    count: see :data:`GEOMETRY_CACHE_SHAPES`.
-
-    The memory the default commits is measured, not estimated.  ``tracemalloc``
-    around a saturating pass, differenced against the same pass with the memo
-    cleared, puts ``_exact_bits_for_shape`` at **351 B an entry** -- and at 351
-    B at every shape measured, ``(256,256)``, ``(2048,1024)`` and
-    ``(4096,16384)``, because the entry is a ``Fraction`` and a tuple key and
-    neither grows with the tensor.  So one retained shape is **2.32 MiB** and
-    the default 25 shapes is **57.9 MiB**, for the whole distinct-shape roster
-    of a 122B MoE.  ``_shard_geometry`` is the other case and is sized apart.
-    """
-    per_shape = menu_cache_shapes() if shapes is None else int(shapes)
-    return menu_rungs_per_shape() * per_shape
-
-
-def menu_scaled_cache(fn=None, *, shapes: "int | None" = None):
-    """Memoise a per-(rung, shape) function at :func:`menu_cache_bound`.
-
-    ``lru_cache`` fixes its size when the decorator runs, and this bound cannot
-    be known then: it asks :func:`menu_families`, which builds every family and
-    asks Tessera which grids serialise.  So the memo is built on the first call
-    and the wrapper forwards ``cache_info`` / ``cache_clear`` -- which is what
-    lets a test read the bound off the live memo instead of restating it.
-
-    ``shapes`` overrides the shape retention for one memo whose entries are not
-    the flat ones the default was measured on.
-
-    The mechanism itself lives in ``tessera_formats.lazily_sized_cache``, which
-    is the leaf module and where the *other* two lazily sized memos are
-    (prismaquant#134): this function is the *bound*, which is the part only the
-    menu knows.  Two spellings of one wrapper is how two memos drift apart.
-    """
-    def decorate(target):
-        return lazily_sized_cache(lambda: menu_cache_bound(shapes))(target)
-
-    return decorate if fn is None else decorate(fn)
-
-
-# ---------------------------------------------------------------------------
 # Gate 2: shape, and the TP shard of it
 # ---------------------------------------------------------------------------
 
@@ -1066,7 +910,7 @@ def _shard_geometry(
     """
     from tessera.manifest import BodyKind, ScalePlaneKind
 
-    from .tessera_render import TESSERA_GROUP, TESSERA_HALF
+    from .tessera_wire_plan import TESSERA_GROUP, TESSERA_HALF
 
     if not isinstance(family_name, str):
         raise TesseraMenuError(
@@ -1358,7 +1202,7 @@ def tessera_shape_legal(
     except Exception as exc:  # tessera.grammar's GrammarError, by any name
         return False, f"schedule: {exc}"
 
-    from .tessera_render import TESSERA_GROUP, TESSERA_HALF
+    from .tessera_wire_plan import TESSERA_GROUP, TESSERA_HALF
 
     plane = scale_plane_name(recipe.scale_plane)
     positions = rows * cols
@@ -1427,40 +1271,6 @@ class MenuRung:
         if self.admission.serving_context is not None:
             payload["serving_context"] = self.admission.serving_context.as_dict()
         return payload
-
-
-@lru_cache(maxsize=1)
-def menu_families() -> tuple[TesseraFamily, ...]:
-    """The families a production menu enumerates, asked rather than listed.
-
-    ``tessera_family`` refuses a family whose **body** the encoder cannot
-    afford, so the refusal is the filter.  The wall is the TCQ body's, not the
-    grid's: a coset step scores ``2^payload_bits`` anchors, so E4M3 at arity 2
-    is refused at 65536 of them -- while BF16, whose grid is twice as wide
-    again, is admitted, because every rung of it is the WINDOW body, which
-    scores ``2^window_bits`` states and has no forest at all.  A family whose
-    grid is not in Tessera's ``SERIALISABLE_GRIDS`` is dropped for the same
-    reason ``tessera_rung_is_serialisable`` exists: it renders and cannot be
-    written.
-    """
-    from .tessera_formats import _HARDWARE_BASES
-    from .tessera_render import family_grid_is_serialisable
-
-    out: list[TesseraFamily] = []
-    for base in sorted(_HARDWARE_BASES):
-        for arity in range(1, _MAX_ARITY_SEARCH + 1):
-            try:
-                spec = tessera_family(base, arity)
-            except TesseraFormatError:
-                continue  # the encoder refuses this family's cost
-            try:
-                writable = family_grid_is_serialisable(spec)
-            except Exception:
-                continue
-            if writable:
-                out.append(spec)
-    out.sort(key=lambda f: (f.base, f.arity))
-    return tuple(out)
 
 
 def expand_tessera_menu(

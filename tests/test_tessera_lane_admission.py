@@ -1,6 +1,7 @@
 """Test Tessera admission against the installed runtime's contract."""
 from __future__ import annotations
 
+from prismaquant import tessera_menu, tessera_wire_plan
 import json
 from dataclasses import replace
 
@@ -430,7 +431,7 @@ def test_the_rungs_a_cell_names_are_the_whole_admitted_set(tmp_path, released_pi
         "TESSERA_E2M1_K2_R896", table=table, formats=formats,
         serving_context=context)
     from prismaquant.tessera_runtime_contract import read_runtime_snapshot
-    verdict = tr.snapshot_rung_admission(
+    verdict = tessera_menu.snapshot_rung_admission(
         "TESSERA_E2M1_K2_R896", read_runtime_snapshot(tmp_path / "narrow.json"),
         serving_context=context)
     admitted, reason = verdict.admitted, verdict.reason
@@ -565,7 +566,7 @@ def test_a_priced_a_side_the_cells_do_not_execute_is_refused():
     wire = tessera_wire_recipe("TESSERA_E2M1_K2", 896)
     route = tessera_serving_route("TESSERA_E2M1_K2", wire, 896)
     assert (route.act_bits, route.act_group_size) == (4, 16)
-    with pytest.raises(tm.TesseraMenuError, match="not what the attesting cells execute"):
+    with pytest.raises(tessera_wire_plan.TesseraMenuError, match="not what the attesting cells execute"):
         tm.check_tessera_activation_agreement(
             "TESSERA_E2M1_K2_R896", route, ["fp8_per_token_dynamic"])
 
@@ -579,7 +580,7 @@ def test_cells_disagreeing_about_the_a_side_are_refused():
 
     wire = tessera_wire_recipe("TESSERA_E2M1_K2", 896)
     route = tessera_serving_route("TESSERA_E2M1_K2", wire, 896)
-    with pytest.raises(tm.TesseraMenuError, match="disagree about the executed A side"):
+    with pytest.raises(tessera_wire_plan.TesseraMenuError, match="disagree about the executed A side"):
         tm.check_tessera_activation_agreement(
             "TESSERA_E2M1_K2_R896", route,
             ["e2m1_group16_ue4m3_static", "fp8_per_token_dynamic"])
@@ -594,7 +595,7 @@ def test_an_unknown_cell_vocabulary_is_refused_not_guessed():
 
     wire = tessera_wire_recipe("TESSERA_E2M1_K2", 896)
     route = tessera_serving_route("TESSERA_E2M1_K2", wire, 896)
-    with pytest.raises(tm.TesseraMenuError, match="not a published vocabulary"):
+    with pytest.raises(tessera_wire_plan.TesseraMenuError, match="not a published vocabulary"):
         tm.check_tessera_activation_agreement(
             "TESSERA_E2M1_K2_R896", route, ["w99a99-future-static"])
 
@@ -621,7 +622,7 @@ def test_route_admission_refuses_a_drifted_a_side(tmp_path, monkeypatch, package
     scope = _serving_context(contract)
     name = "TESSERA_E2M1_K2_R896"
     assert not tm.route_admission(name, serving_context=scope).attested
-    with pytest.raises(tm.TesseraMenuError, match="conflicts with the serving context activation_contract"):
+    with pytest.raises(tessera_wire_plan.TesseraMenuError, match="conflicts with the serving context activation_contract"):
         tm.route_admission(name, serving_context=replace(scope, activation_contract="fp8_per_token_dynamic"))
 
 
