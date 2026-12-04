@@ -711,6 +711,115 @@ class Facts:
         self.child_pytest = child_pytest
 
 
+def profile_module(ref):
+    return ref.split(':', 1)[0] if ':' in ref else ref.rsplit('.', 1)[0]
+
+
+def profile_loader_call(fn):
+    """Match the split and the import at the start of a profile loader."""
+    body = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
+    if len(body) < 2 or not fn.args.args:
+        return None
+    param = fn.args.args[0].arg
+    split, load = body[:2]
+    colon, dot = f"{param}.split(':', 1)", f"{param}.rsplit('.', 1)"
+    if isinstance(split, ast.If):
+        if ast.unparse(split.test) != f"':' in {param}":
+            return None
+        branches = [(split.body, (colon,)), (split.orelse, (dot,))]
+    else:
+        branches = [([split], (colon, dot))]
+    for branch, allowed in branches:
+        match branch:
+            case [ast.Assign(targets=[ast.Tuple(elts=[ast.Name(id='module_name'), ast.Name(id=attr)])], value=value)]:
+                if attr == 'module_name' or ast.unparse(value) not in allowed:
+                    return None
+            case _:
+                return None
+    if isinstance(load, ast.Try):
+        load = load.body[0]
+    if isinstance(load, (ast.Assign, ast.Return)):
+        call = load.value
+        match call:
+            case ast.Call(func=ast.Name(id='getattr'), args=[first, ast.Name()], keywords=[]):
+                call = first
+        match call:
+            case ast.Call(args=[ast.Name(id='module_name')], keywords=[]):
+                return call
+    return None
+
+
+def serving_profile_modules(tree, unnamed, bindings):
+    """Return static validators if the two profile loaders explain every computed import."""
+    loaders = {'_declared_format_source', '_load_runtime_validator'}
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in loaders]
+    if {fn.name for fn in functions} != loaders or len(functions) != 2:
+        return None
+    calls = {profile_loader_call(fn) for fn in functions}
+    if None in calls or {call.args[0] for call in calls} != set(unnamed):
+        return None
+    for call in walk(tree).of(ast.Call):
+        meanings = bindings.meanings(call.func)
+        if call in calls:
+            if meanings != {'importlib.import_module'}:
+                return None
+        elif meanings & {'importlib.import_module', '__import__', 'builtins.__import__'}:
+            # The general loader scan can have no operand for a **kwargs call.
+            return None
+
+    table = '_LEGACY_RUNTIME_VALIDATORS'
+    uses = {node for node in walk(tree).of(ast.Name) if node.id == table}
+    for attr in walk(tree).of(ast.Attribute):
+        if attr.attr == 'get' and isinstance(attr.ctx, ast.Load):
+            uses.discard(attr.value)
+    modules = set()
+    for stmt in tree.body:
+        match stmt:
+            case (ast.Assign(targets=[ast.Name(id=name) as target])
+                  | ast.AnnAssign(target=ast.Name(id=name) as target)) if name == table:
+                if not isinstance(stmt.value, ast.Dict):
+                    return None
+                uses.discard(target)
+                for key, value in zip(stmt.value.keys, stmt.value.values):
+                    if not all(isinstance(n, ast.Constant) and isinstance(n.value, str) for n in (key, value)):
+                        return None
+                    modules.add(profile_module(value.value))
+    return None if uses else sorted(modules)
+
+
+def serving_profile_spec_modules(text):
+    """Fall back to all dotted names if the spec has an unknown shape."""
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return DATA_MODULE_NAME.findall(text)
+    if not isinstance(payload, dict):
+        return DATA_MODULE_NAME.findall(text)
+    refs = []
+    for section, fields in (
+            ('export_lane', ('codec_formats_from',)), ('format_rules', ('allow_formats_from', 'deny_formats_from')),
+            ('shape_rules', ('formats_from',)), ('serving_lanes', ('formats_from',)),
+            ('runtime_shape_validators', ('callable', 'callable_path'))):
+        rows = payload.get(section)
+        if rows is None:
+            continue
+        if section == 'export_lane':
+            rows = [rows]
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return DATA_MODULE_NAME.findall(text)
+        for row in rows:
+            for field in fields:
+                value = row.get(field)
+                if value is None:
+                    continue
+                if section == 'runtime_shape_validators':
+                    value = [value]
+                if not isinstance(value, list) or not all(isinstance(ref, str) for ref in value):
+                    return DATA_MODULE_NAME.findall(text)
+                refs.extend(value)
+    return [profile_module(ref) for ref in refs]
+
+
 def source_facts(path, source, paths):
     tree = parse(source)
     if tree is None:
@@ -732,6 +841,7 @@ def source_facts(path, source, paths):
     snippets = (snippet for node in strings if 'import ' in node.value for snippet in parse_snippets(node.value))
     names, loaders, references, launched_modules = set(), set(), set(), set()
     dynamic, child_pytest, lane_plugins = False, False, False
+    profile_modules = None
     for each in chain((tree,), snippets):
         names |= statement_imports(each, path)
         found, loaded, unnamed = loader_evidence(each, path, paths, bindings if each is tree else None)
@@ -739,6 +849,8 @@ def source_facts(path, source, paths):
         loaders |= loaded
         if each is tree:
             dynamic = bool(unnamed)
+            if dynamic and path == 'prismaquant/serving_profiles.py':
+                profile_modules = serving_profile_modules(tree, unnamed, bindings)
             lane_plugins = (path == 'prismaquant/lane_spec.py' and dynamic
                             and all(paths.dotted(node) == 'spec.plugin' for node in unnamed))
         references |= paths.references(each, path, child_nodes=walk(each).children.__getitem__)
@@ -748,6 +860,8 @@ def source_facts(path, source, paths):
     return {
         'facts': [*map(sorted, (names, loaders, references, siblings, launched, launched_modules)), child_pytest],
         'dynamic': dynamic, 'lane_plugins': lane_plugins, 'uncertain_launch': uncertain, 'built_names': sorted(built_names),
+        'serving_profile_loaders': profile_modules is not None,
+        'serving_profile_static_modules': profile_modules or [],
         'sys_paths': [[sorted(values), opaque] for values, opaque in sys_paths],
         'named_paths': sorted({name for node in strings if '.py' in node.value and id(node) not in text
                                for name in EMBEDDED_PY_PATH.findall(node.value)}),
@@ -1002,7 +1116,11 @@ class Evidence:
             if DYNAMIC_IMPORT_NOT_FOLLOWED in self.uncertain.get(path, ()):
                 # A module that imports a name it computes may take it from the
                 # data it reads: lane_spec imports each lane_specs/*.json plugin.
-                modules |= self.data_named_modules(data, lane_plugins=self.syntax[path]['lane_plugins'])
+                syntax = self.syntax[path]
+                for name in syntax['serving_profile_static_modules']:
+                    modules |= self.imported(name)
+                modules |= self.data_named_modules(data, lane_plugins=syntax['lane_plugins'],
+                                                   serving_profile_loaders=syntax['serving_profile_loaders'])
         modules.discard(path)
         return modules, data
 
@@ -1017,7 +1135,7 @@ class Evidence:
         return set().union(*(self.files_by_directory.get(reference.rstrip('/'), ())
                              for reference in references if reference not in self.file_set))
 
-    def data_named_modules(self, data, test_side=False, *, lane_plugins=False):
+    def data_named_modules(self, data, test_side=False, *, lane_plugins=False, serving_profile_loaders=False):
         """Repository modules named in structured data files: by a dotted string,
         or, for a test's own data, by a .py path."""
         found = set()
@@ -1026,6 +1144,9 @@ class Evidence:
                 text = (self.root / file).read_text(errors='replace')
                 if lane_plugins and PurePosixPath(file).parent == PurePosixPath('prismaquant/lane_specs') and file.endswith('.json'):
                     names = [str(json.loads(text).get('plugin') or '').strip()]
+                elif (serving_profile_loaders and file.endswith('.json')
+                      and PurePosixPath(file).parent == PurePosixPath('prismaquant/serving_profile_specs')):
+                    names = serving_profile_spec_modules(text)
                 else:
                     names = DATA_MODULE_NAME.findall(text)
                 for name in names:
