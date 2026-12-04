@@ -6,6 +6,7 @@ from .pact_campaign_io import read_pin, require, write, require_spark_host
 
 
 def served_weight_digest(checkpoint):
+    require_spark_host()
     from .digests import canonical_json_sha256
     from .shipcard import build_weight_content_manifest
 

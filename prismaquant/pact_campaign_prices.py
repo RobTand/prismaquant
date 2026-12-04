@@ -73,7 +73,6 @@ def bind_static_costs(info, units, costs, scale_ref):
 
 def cost_table(spec, base, receipt, *, replay_recipe=None):
     from .joint_served_activation import static_activation_contract_for
-    from .native_execution_contract import require_registered_reference
     from .pact_campaign_io import recorded_wave2c
     historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
         k: replay_recipe[k] for k in ("scope", "receipt")})
@@ -93,8 +92,8 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
         if not historical:
             formats = {fmt for choices in doc["per_unit"].values() for fmt in choices}
             if any(static_activation_contract_for(fmt) for fmt in formats):
-                registered = doc.get("served_quantizer")
-                require_registered_reference(registered)
+                from .nvfp4_activation_contract import ServedQuantizerIdentity
+                registered = ServedQuantizerIdentity.from_registered_record(doc.get("served_quantizer"))
                 require(quantizer in (None, registered), "B2 shards used different served quantizers")
                 quantizer = registered
         for unit, formats in doc["per_unit"].items():

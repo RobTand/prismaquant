@@ -691,7 +691,7 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path):
         assert row["placement"] == "aarch64"
         assert row["flux_submit_args"] == ["--requires=aarch64"]
         assert row["allowed_hosts"] == ["sparky","sparklina"] and "#5489" in row["placement_reason"]
-        assert row["argv"][3:5] == [stage,str(out/f"{stage}.json")]
+        assert row["argv"][:5] == ["python3", "-m", "prismaquant.pact_campaign", stage, str(out/f"{stage}.json")]
         if stage in ("solve", "select"):
             assert row["gpus"] == 0
 
@@ -965,6 +965,11 @@ def test_static_cost_shards_require_one_registered_build(tmp_path):
                           ("other_image", registered | {"image_content_sha256":"e"*64})):
         with pytest.raises(ValueError, match="registered served quantizer|different served quantizers"):
             cost_table({"sensitivity":inputs + [shard(label, static, record)]}, tmp_path, receipt)
+    for label, record in (("missing_kernel", {k:v for k,v in registered.items() if k != "dequant_kernel"}),
+                          ("other_kernel", registered | {"dequant_kernel":"a different kernel"})):
+        with pytest.raises(ValueError, match="kernel"):
+            cost_table({"sensitivity":[shard(label, static, record)]}, tmp_path, receipt)
+
 
 
 def test_export_binding_covers_every_body_shard(tmp_path):
@@ -1043,7 +1048,7 @@ def test_restricted_entry_points_require_spark_even_with_private_uts(tmp_path, m
     import os
     from prismaquant import pact_campaign_io as io
     from prismaquant.pact_campaign import solve_campaign
-    from prismaquant.pact_campaign_control import fill_control
+    from prismaquant.pact_campaign_control import fill_control, served_weight_digest
     from prismaquant.pact_campaign_select import select
     host_file = tmp_path/"host"
     monkeypatch.setattr(io, "SPARK_HOST_FILE", host_file)
@@ -1057,7 +1062,7 @@ def test_restricted_entry_points_require_spark_even_with_private_uts(tmp_path, m
             continue
         for function, args in ((solve_campaign, ({},tmp_path,tmp_path,1)),
                                (select, ({"fill_control":{}},tmp_path,tmp_path)),
-                               (fill_control, ({},tmp_path,tmp_path,"selected",{}))):
+                               (fill_control, ({},tmp_path,tmp_path,"selected",{})), (served_weight_digest, (tmp_path,))):
             with pytest.raises(ValueError, match="#5489"):
                 function(*args)
 

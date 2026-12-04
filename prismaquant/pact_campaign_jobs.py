@@ -95,7 +95,7 @@ def jobs(spec, base, output, published):
     def job_row(name, job, mounts=(), **resources):
         host_mount = dict(type="bind", source="/etc/hostname", destination=str(SPARK_HOST_FILE), options=["bind","ro"])
         return dict(name=name, spec=job, hosts=1, mounts=[*mounts, host_mount], **SPARK_PLACEMENT, **resources,
-                    argv=["python", "-m", "prismaquant.pact_campaign", stage, str(published/job["path"]), str(root/name)])
+                    argv=["python3", "-m", "prismaquant.pact_campaign", stage, str(published/job["path"]), str(root/name)])
     if stage in ("solve", "select"):
         job = write(output, f"{stage}.json", codec.encoded(job_pins(spec["measurement"], base)))
         write(output, "jobs.json", codec.encoded([job_row(stage, job, gpus=0)]))

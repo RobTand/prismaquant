@@ -1894,6 +1894,22 @@ class ServedQuantizerIdentity:
     dequant_kernel: str | None = None
     schema: str = SERVED_QUANTIZER_IDENTITY_SCHEMA
 
+    @classmethod
+    def from_registered_record(cls, record) -> ServedQuantizerIdentity:
+        """Read a newly priced row with the same build checks used at operator binding."""
+        context = "registered served quantizer record"
+        if not isinstance(record, dict) or record.get("backend") != SERVED_QUANTIZER_BACKEND_REGISTERED_OP:
+            raise ValueError(f"{context} requires the registered operator")
+        try:
+            identity = cls(**record)
+            _validate_served_quantizer_identity(identity, context=context)
+        except (TypeError, ServedQuantizerUnboundError) as exc:
+            raise ValueError(str(exc)) from exc
+        if record != identity.as_record() or not all(isinstance(v, str) or k == "torch_git" and v is None
+                                                     for k, v in record.items()):
+            raise ValueError(f"incomplete or invalid {context}")
+        return identity
+
     def as_record(self) -> dict:
         """The serialisable form a receipt and a row identity both carry."""
         return {

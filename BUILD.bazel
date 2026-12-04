@@ -7909,7 +7909,7 @@ pq_py_library(
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
         ":prismaquant/joint_served_activation",
-        ":prismaquant/native_execution_contract",
+        ":prismaquant/nvfp4_activation_contract",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_v2_schedule_builder",
