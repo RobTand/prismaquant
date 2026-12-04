@@ -487,3 +487,18 @@ def test_packed_cotangent_is_checked_after_splitting():
     with pytest.raises(ValueError, match="nonzero cotangent.*up"):
         measure_b2(model, torch.tensor([[0,1]]), {}, (model.experts, {"gate_up":{0:("gate","up")}}),
                    lambda _: (ids,weights), {(n,fmt):torch.eye(3) for n in ("gate","up")}, [fmt], {}, 2, 5774)
+
+
+def test_selector_reopening_comparison_row_refuses_before_publication(tmp_path):
+    from prismaquant.select_validated_frontier import main
+    source = tmp_path/"reference.json"
+    source.write_text('{"q":"TESSERA_E4M3_K1_R1088","moe":"TESSERA_E4M3_K1_R896"}')
+    from prismaquant.footprint import assignment_serialization_sha256
+    digest = assignment_serialization_sha256(campaign_json(source.read_bytes()))
+    validation=write(tmp_path,"validation",codec.encoded({"results":[dict(label="reference",path=str(source),
+        assignment_sha256=digest,bpp=4.0,kl=.1,comparison_only=True)]}))
+    with pytest.raises(ValueError, match="mixed reference"):
+        main(["--validation-json",str(tmp_path/validation["path"]),"--mode","best-kl",
+              "--output-layer-config",str(tmp_path/"selected"),"--output-assignment",str(tmp_path/"assignment"),
+              "--output-summary",str(tmp_path/"summary")])
+    assert not (tmp_path/"selected").exists()

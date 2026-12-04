@@ -1104,7 +1104,7 @@ def _select_measured_frontier(
     return frontier[idx], frontier
 
 
-def main(argv: Sequence[str] | None = None, *, comparison_only=()) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Select a measured-kneedle assignment from validate_assignments_kl output",
     )
@@ -1303,7 +1303,7 @@ def main(argv: Sequence[str] | None = None, *, comparison_only=()) -> int:
                 "eta": float(eta_value),
                 "source": eta_source,
             })
-    if selected.get("label") in comparison_only:
+    if any(isinstance(row, Mapping) and row.get("comparison_only") and row.get("path") == selected["path"] for row in results):
         raise ValueError("mixed reference requires served PACT promotion")
     resolved_payload = selected.get("resolved_assignment_payload")
     served = PACT_V2_RECEIPT_PIN in selected

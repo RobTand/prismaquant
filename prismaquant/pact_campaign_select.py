@@ -36,7 +36,6 @@ def select(spec, base, output, *, frontier_base=None, recorded_selection=None):
     roles = {unit: op.structure for op in scope.operators.values() for module in op.modules
              if module in priced["members"] for unit in priced["members"][module]}
     rows, arms = {}, {}
-    comparisons = set()
     promoted = 0
     for ref in spec["arms"]:
         arm = read_pin(base, ref)
@@ -109,7 +108,7 @@ def select(spec, base, output, *, frontier_base=None, recorded_selection=None):
             require(assignment.keys() == roles.keys(), f"{name}: control population differs")
             if len(set(assignment.values())) != 1:
                 require(recorded_selection is not None, f"{name}: mixed reference requires served PACT promotion")
-                comparisons.add(name)
+                row["comparison_only"] = True
             digest = assignment_serialization_sha256(assignment)
             require(artifact["assignment_sha256"] == codec.sha256(assignment),
                     f"{name}: control export differs")
@@ -144,7 +143,7 @@ def select(spec, base, output, *, frontier_base=None, recorded_selection=None):
     if ack := spec.get("acknowledge_outstanding_uniform_control"):
         flags += ["--acknowledge-outstanding-uniform-control", ack]
     with chdir(output):
-        if select_frontier(flags, comparison_only=comparisons):
+        if select_frontier(flags):
             raise ValueError("frontier selection failed")
     if recorded_selection is not None:
         from .digests import file_sha256hex
