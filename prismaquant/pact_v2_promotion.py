@@ -145,6 +145,7 @@ class PactV2ServedValidation:
     fallback_dispatches: int
     verdict: str
     export_metadata_sha256: str | None = None
+    workload_dispatch_sha256: str | None = None
     itl_p50_ms: float | None = None
     itl_p95_ms: float | None = None
     decode_tok_s: float | None = None
@@ -162,7 +163,7 @@ class PactV2ServedValidation:
     @classmethod
     def parse(cls, raw: bytes) -> PactV2ServedValidation:
         document = _check.mapping(_validation_json(raw), where="receipt")
-        keys = _REQUIRED_RECEIPT_FIELDS | (document.keys() & (_OPTIONAL_METRICS | {"export_metadata_sha256"}))
+        keys = _REQUIRED_RECEIPT_FIELDS | (document.keys() & (_OPTIONAL_METRICS | _OPTIONAL_DIGEST_FIELDS))
         values = dict(_check.exact_mapping(document, keys=keys, where="receipt"))
         for name, allowed in (
             ("schema", (PACT_V2_SERVED_VALIDATION_SCHEMA,)), ("verdict", ("pass",)),
@@ -171,8 +172,8 @@ class PactV2ServedValidation:
             _check.require(values[name] in allowed, f"invalid {name}")
         for name in _DIGEST_FIELDS:
             _check.sha256(values[name], where=name)
-        if "export_metadata_sha256" in values:
-            _check.sha256(values["export_metadata_sha256"], where="export_metadata_sha256")
+        for name in _OPTIONAL_DIGEST_FIELDS & values.keys():
+            _check.sha256(values[name], where=name)
         _receipt_count(values["eval_window_count"], "eval_window_count", minimum=2)
         _receipt_count(values["native_dispatches"], "native_dispatches", minimum=1)
         _check.require(type(values["fallback_dispatches"]) is int and values["fallback_dispatches"] == 0,
@@ -201,7 +202,8 @@ class PactV2ServedValidation:
         return {name: getattr(self, name) for name in _SUMMARY_FIELDS} | self._optional_metrics() | {"receipt_sha256": receipt_sha256}
 
 
-_REQUIRED_RECEIPT_FIELDS = frozenset(field.name for field in fields(PactV2ServedValidation)) - _OPTIONAL_METRICS - {"export_metadata_sha256"}
+_OPTIONAL_DIGEST_FIELDS = frozenset({"export_metadata_sha256", "workload_dispatch_sha256"})
+_REQUIRED_RECEIPT_FIELDS = frozenset(field.name for field in fields(PactV2ServedValidation)) - _OPTIONAL_METRICS - _OPTIONAL_DIGEST_FIELDS
 _SUMMARY_FIELDS = _REQUIRED_RECEIPT_FIELDS - {
     "proposal_config_sha256", "serve_mode", "tessera_e4m3_decode_once", "eval_window_count",
     "solver_resident_by_rank", "resident_cap_bytes", "verdict",

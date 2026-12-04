@@ -8248,6 +8248,51 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_pact_campaign_lib",
+    srcs = [
+        "test_pact_campaign.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/commingling_receipt",
+        "//:prismaquant/container_runtime_identity",
+        "//:prismaquant/digests",
+        "//:prismaquant/footprint",
+        "//:prismaquant/kl_fisher",
+        "//:prismaquant/memory_management",
+        "//:prismaquant/nvfp4_activation_contract",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_control",
+        "//:prismaquant/pact_campaign_gold",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_jobs",
+        "//:prismaquant/pact_campaign_offload",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_prices",
+        "//:prismaquant/pact_campaign_probe",
+        "//:prismaquant/pact_campaign_receipt",
+        "//:prismaquant/pact_campaign_select",
+        "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/select_validated_frontier",
+        "//:prismaquant/streaming_model",
+        "//:prismaquant/tessera_formats",
+        "//:tools/__init__",
+        "//:tools/pact_runtime_live",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        ":pact_v2_fixtures",
+        ":priced_model_screen",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_packed_expert_eval_activation_quant",
     path = "tests/test_packed_expert_eval_activation_quant.py",
@@ -11870,6 +11915,20 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/tessera_calibration_forward",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_student_t_lib",
+    srcs = [
+        "test_student_t.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/student_t",
+        "//:tools/__init__",
+        "//:tools/full_kl_teacher_payload",
+        "@pq_pip//pytest",
     ],
 )
 
@@ -19221,6 +19280,22 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
+)
+
+pq_py_test(
+    name = "test_pact_campaign",
+    path = "tests/test_pact_campaign.py",
+    library = ":test_pact_campaign_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
@@ -39957,6 +40032,20 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_student_t",
+    path = "tests/test_student_t.py",
+    library = ":test_student_t_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_validation_cache_source_binding_audit_lib",
     srcs = [
@@ -41249,6 +41338,11 @@ pq_py_test(
         "//:tools/measure_wire_rehash_readers",
         "//:tools/nvfp4_served_qdq_bench",
         "//:tools/operating_point",
+        "//:tools/pact_runtime_live",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
         "//:tools/paired_trade_report_proof",
         "//:tools/pilot_existing_t4",
         "//:tools/pq_admitted_profile",
