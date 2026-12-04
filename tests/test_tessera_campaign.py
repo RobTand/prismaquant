@@ -1070,7 +1070,7 @@ def test_the_priced_static_scales_follow_the_selected_rows():
     the allocator stamps: the value each W4A4 unit was priced under, no
     default for a row that carried none, nothing for non-Tessera units."""
     from prismaquant.tessera_export_lane import PRICED_STATIC_SCALES_SCHEMA
-    from prismaquant.tessera_menu import priced_static_scales
+    from prismaquant.joint_served_activation import priced_static_scales
 
     costs = {
         "m.0.up": {"TESSERA_E2M1_K2_R896": {"input_global_scale": 71.68},

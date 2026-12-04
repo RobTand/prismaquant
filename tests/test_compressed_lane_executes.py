@@ -36,7 +36,7 @@ import pytest
 
 
 def _lane_executes():
-    from prismaquant.lane_spec import load_lane_spec
+    from prismaquant.lane_declarations import load_lane_spec
 
     spec = load_lane_spec("compressed_tensors")
     assert spec.served_activation_quantization is not None

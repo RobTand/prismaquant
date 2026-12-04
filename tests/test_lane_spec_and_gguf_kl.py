@@ -17,13 +17,10 @@ from prismaquant.gguf_kl_evaluator import (
     measure_assignment_kl,
     parse_llama_perplexity_kl,
 )
-from prismaquant.lane_spec import (
-    all_lane_specs,
-    lane_gate_report,
-    lane_spec_for_container,
-    lane_spec_names,
-    load_lane_spec,
+from prismaquant.lane_declarations import (
+    all_lane_specs, lane_spec_for_container, lane_spec_names, load_lane_spec,
 )
+from prismaquant.lane_spec import lane_gate_report
 
 # --------------------------------------------------------------------------
 # Canned harness output — the CURRENT llama.cpp spelling ("Mean    KLD:") ...

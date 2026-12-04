@@ -32,7 +32,7 @@ from importlib.resources import as_file
 
 from prismaquant import tessera_export_lane as tel
 from prismaquant import tessera_render as tr
-from prismaquant.lane_spec import load_lane_spec
+from prismaquant.lane_declarations import load_lane_spec
 
 
 def _packaged() -> dict:
@@ -122,7 +122,7 @@ def test_the_gate_refuses_a_lane_spec_that_drifts(monkeypatch, drift):
     """
     import dataclasses
 
-    from prismaquant import lane_spec as ls
+    from prismaquant import lane_declarations as ls
 
     real = load_lane_spec("tessera")
     moved = {k: dict(v) for k, v in
@@ -144,7 +144,7 @@ def test_the_undrifted_spec_passes_through_the_same_call(monkeypatch):
     """The control: the injection seam itself does not cause the refusal."""
     import dataclasses
 
-    from prismaquant import lane_spec as ls
+    from prismaquant import lane_declarations as ls
 
     real = load_lane_spec("tessera")
     monkeypatch.setattr(ls, "load_lane_spec", lambda lane_id: real)

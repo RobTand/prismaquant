@@ -16,15 +16,15 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant import lane_spec
-from prismaquant.lane_spec import LaneFormatFamily, LaneSpec
+from prismaquant import lane_declarations, lane_spec
+from prismaquant.lane_declarations import LaneFormatFamily, LaneSpec
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def _minimal_lane(**extra) -> dict:
     return {
-        "schema": lane_spec.SCHEMA,
+        "schema": lane_declarations.SCHEMA,
         "id": "fourth",
         "export_container": "fourth",
         "runtime": "vllm",
@@ -38,7 +38,7 @@ def _minimal_lane(**extra) -> dict:
 def test_glm_ownership_requires_one_declared_lane(monkeypatch):
     from prismaquant import glm_fused_ownership as ownership
 
-    tessera = lane_spec.load_lane_spec("tessera")
+    tessera = lane_declarations.load_lane_spec("tessera")
     other = LaneSpec.from_dict(_minimal_lane(plugin=tessera.plugin))
     for specs, error in [((), "No declared lane"), ((tessera, other), "all provide")]:
         monkeypatch.setattr(ownership, "declared_lane_specs", lambda: specs)
@@ -70,7 +70,7 @@ def test_glm_ownership_names_invalid_provider_declarations(monkeypatch, tmp_path
 
 
 def test_tessera_lane_declares_its_family_and_plugin():
-    spec = lane_spec.load_lane_spec("tessera")
+    spec = lane_declarations.load_lane_spec("tessera")
     assert spec.plugin == "prismaquant.tessera_lane"
     (family,) = spec.format_families
     assert (family.id, family.lane, family.name_prefix) == ("tessera", "tessera", "TESSERA_")
@@ -80,7 +80,7 @@ def test_tessera_lane_declares_its_family_and_plugin():
 
 def test_stock_lanes_declare_no_family():
     for lane in ("compressed_tensors", "gguf"):
-        assert lane_spec.load_lane_spec(lane).format_families == ()
+        assert lane_declarations.load_lane_spec(lane).format_families == ()
 
 
 def test_family_claims_by_prefix_after_canonical_case():
@@ -117,23 +117,23 @@ def test_overlapping_family_prefixes_are_refused(monkeypatch):
         LaneSpec.from_dict({**_minimal_lane(plugin="y", format_families=[
             {"id": "b", "name_prefix": "FOURTH_X_"}]), "id": "fifth"}),
     )
-    monkeypatch.setattr(lane_spec, "declared_lane_specs", lambda: specs)
-    lane_spec.format_families.cache_clear()
+    monkeypatch.setattr(lane_declarations, "declared_lane_specs", lambda: specs)
+    lane_declarations.format_families.cache_clear()
     try:
         with pytest.raises(ValueError, match="one name must have one owner"):
-            lane_spec.format_families()
+            lane_declarations.format_families()
     finally:
-        lane_spec.format_families.cache_clear()
+        lane_declarations.format_families.cache_clear()
 
 
 def test_a_family_whose_plugin_lacks_a_hook_refuses():
-    family = lane_spec.format_family_by_id("tessera")
+    family = lane_declarations.format_family_by_id("tessera")
     with pytest.raises(LookupError, match="no 'no_such_hook' hook"):
         lane_spec.family_hook(family, "no_such_hook")
 
 
 def test_every_family_hook_core_calls_exists_on_the_tessera_plugin():
-    family = lane_spec.format_family_by_id("tessera")
+    family = lane_declarations.format_family_by_id("tessera")
     for hook in ("synthesize_format", "format_admitted_in_contexts",
                  "render_production", "resolved_serving_lane",
                  "require_canonical_subfamily", "format_subfamily"):
@@ -188,5 +188,5 @@ def test_layer_config_meta_prefixes_come_from_the_lanes():
 def test_lane_specs_parse_through_the_declared_registry():
     raw = {p.stem: json.loads(p.read_text()) for p in
            (ROOT / "prismaquant" / "lane_specs").glob("*.json")}
-    ids = {spec.id for spec in lane_spec.declared_lane_specs()}
+    ids = {spec.id for spec in lane_declarations.declared_lane_specs()}
     assert ids == {payload["id"] for payload in raw.values()}

@@ -41,99 +41,21 @@ reader should be able to follow is: gate declared here -> slot opened by
 from __future__ import annotations
 
 import json
-from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .lane_declarations import (
-    SCHEMA, LaneFormatFamily, LaneGate, LaneProducerTool, LaneSpec, declared_lane_specs,
-    sole_lane_provider,
+    LaneFormatFamily, LaneSpec, all_lane_specs, declared_lane_specs, format_family_for_name,
+    lane_spec_for_container, lane_spec_names, lane_specs_in, load_lane_spec, sole_lane_provider,
 )
 
-_SPEC_DIR = Path(__file__).resolve().parent / "lane_specs"
-
-
-def lane_spec_names() -> tuple[str, ...]:
-    return tuple(sorted(p.stem for p in _SPEC_DIR.glob("*.json")))
-
-
-@lru_cache(maxsize=None)
-def load_lane_spec(lane_id: str) -> LaneSpec:
-    path = _SPEC_DIR / f"{lane_id}.json"
-    if not path.is_file():
-        raise KeyError(
-            f"unknown lane {lane_id!r}; known lanes: {lane_spec_names()}")
-    return LaneSpec.from_dict(json.loads(path.read_text(encoding="utf-8")))
-
-
-def lane_spec_for_container(export_container: str) -> LaneSpec:
-    """The lane declaration for an `EXPORT_CONTAINER` value."""
-    want = str(export_container).strip()
-    for name in lane_spec_names():
-        spec = load_lane_spec(name)
-        if spec.export_container == want:
-            return spec
-    raise KeyError(
-        f"no lane spec declares export_container={want!r}; "
-        f"known: {[load_lane_spec(n).export_container for n in lane_spec_names()]}"
-    )
-
-
-def all_lane_specs() -> tuple[LaneSpec, ...]:
-    return tuple(load_lane_spec(name) for name in lane_spec_names())
-
-
-# --------------------------------------------------------------------------
-# Lane plugins and format families (decoupling step 6, PQ #1550).
-#
-# Core reaches a lane's code through ONE seam: the lane spec names a plugin
-# module, and core looks hooks up on it by name. Core never imports a lane
-# module, so a fourth lane is a data file plus a plugin module.
-#
-# The registry below reads the spec files itself rather than through
-# ``load_lane_spec``: it is consulted on the render hot path and cached for
-# the process, and a test that substitutes ``load_lane_spec`` for one lane
-# must not leave a process-wide family table built from its substitute.
-# --------------------------------------------------------------------------
-
-
-@lru_cache(maxsize=None)
-def format_families() -> tuple[LaneFormatFamily, ...]:
-    """Every format family a lane declares, in lane-id order."""
-    families = tuple(f for spec in declared_lane_specs()
-                     for f in spec.format_families)
-    seen: dict[str, str] = {}
-    for family in families:
-        for prefix, owner in seen.items():
-            if (family.name_prefix.startswith(prefix)
-                    or prefix.startswith(family.name_prefix)):
-                raise ValueError(
-                    f"format family {family.id!r} (prefix "
-                    f"{family.name_prefix!r}) overlaps {owner!r} (prefix "
-                    f"{prefix!r}); one name must have one owner")
-        seen[family.name_prefix] = family.id
-    return families
-
-
-def format_family_for_name(name: object) -> LaneFormatFamily | None:
-    """The lane format family that claims ``name``, without importing it."""
-    for family in format_families():
-        if family.claims(name):
-            return family
-    return None
-
-
-def format_family_by_id(family_id: str) -> LaneFormatFamily:
-    for family in format_families():
-        if family.id == family_id:
-            return family
-    raise KeyError(f"no lane declares format family {family_id!r}")
+_PLUGIN_SPEC_DIR = Path(__file__).with_name("lane_specs")
 
 
 def lane_plugin(lane_id: str):
     """The lane's plugin module, imported on first use, or ``None``."""
-    for spec in declared_lane_specs():
+    for spec in lane_specs_in(_PLUGIN_SPEC_DIR):
         if spec.id == lane_id:
             return None if spec.plugin is None else import_module(spec.plugin)
     raise KeyError(f"unknown lane {lane_id!r}; known lanes: {lane_spec_names()}")
@@ -170,7 +92,7 @@ def lane_hooks(name: str) -> tuple[tuple[str, Any], ...]:
     pay.
     """
     found = []
-    for spec in declared_lane_specs():
+    for spec in lane_specs_in(_PLUGIN_SPEC_DIR):
         if spec.plugin is None:
             continue
         hook = getattr(import_module(spec.plugin), name, None)
@@ -198,12 +120,6 @@ def single_lane_plugin(name: str):
     """
     found = sole_lane_provider(name, lane_hooks(name))
     return lane_plugin(found[0]) if found else None
-
-
-def rate_axis_lanes() -> tuple[LaneSpec, ...]:
-    """Every lane that declares a rate-axis format family."""
-    return tuple(spec for spec in declared_lane_specs()
-                 if any(family.rate_axis for family in spec.format_families))
 
 
 def layer_config_meta_prefixes() -> tuple[str, ...]:

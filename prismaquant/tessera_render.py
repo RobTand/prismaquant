@@ -640,12 +640,19 @@ def tessera_quantize_dequantize(name: str, recipe=None):
     return _qdq
 
 
+def input_scale_module(tensor, *, architecture=None, config=None, tensor_names=None):
+    """Return the dense module whose input scale the pinned exporter writes."""
+    from tessera.metadata import fused_module
+
+    fused = fused_module(tensor, architecture, config=config, tensor_names=tensor_names)
+    return fused[0] if fused else tensor.removesuffix(".weight")
+
+
 def _lane_family():
     """The ``tessera`` format family as ``lane_specs/tessera.json`` declares it."""
-    from .lane_spec import format_family_by_id
-    from .tessera_lane import FAMILY_ID
+    from .lane_declarations import format_family_by_id
 
-    return format_family_by_id(FAMILY_ID)
+    return format_family_by_id("tessera")
 
 
 def _identity_activation(x: torch.Tensor) -> torch.Tensor:
@@ -682,9 +689,8 @@ def synthesize_tessera_spec(
     era when a TCQ rung over a block plane was thought to have a flat rate,
     which is the belief that priced the forest at zero (#126).
     """
-    from . import format_registry as fr
+    from .stock_formats import FormatSpec, act_bits_quantize_input, get_stock_format
     from .tessera_footprint import TesseraShapeRate
-    from .tessera_lane import input_scale_module
     from .tessera_formats import (
         artifact_bpp, route_static_activation_contract, scale_plane_name,
         tessera_serving_route,
@@ -771,7 +777,7 @@ def synthesize_tessera_spec(
         activation_qdq = _identity_activation
         static_activation_contract = None
     else:
-        source = fr.get_format(route.activation_source_format)
+        source = get_stock_format(route.activation_source_format)
         activation_qdq = source.activation_quantize_dequantize
         # WHICH static contract the A side executes is not asked here: it is
         # ``tessera_formats.route_static_activation_contract``'s one derivation
@@ -816,7 +822,7 @@ def synthesize_tessera_spec(
             "sym": True,
             "group_size": int(scale_fields["group_size"]),
         }
-        if fr.act_bits_quantize_input(route.act_bits):
+        if act_bits_quantize_input(route.act_bits):
             cfg.update(
                 act_bits=int(route.act_bits),
                 act_data_type=str(route.act_dtype_name),
@@ -826,7 +832,7 @@ def synthesize_tessera_spec(
             )
         return cfg
 
-    return fr.FormatSpec(
+    return FormatSpec(
         name=name,
         autoround_config=_tessera_autoround_config,
         # ``weight_bits`` is the integer field the accountant reads; Tessera's

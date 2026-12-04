@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 SCHEMA = "prismaquant.lane_spec.v1"
+_SPEC_DIR = Path(__file__).with_name("lane_specs")
 
 
 @dataclass(frozen=True)
@@ -508,11 +509,15 @@ def _opt_str(value: object) -> str | None:
 
 
 @lru_cache(maxsize=None)
-def declared_lane_specs() -> tuple[LaneSpec, ...]:
+def lane_specs_in(directory: Path) -> tuple[LaneSpec, ...]:
     """Return the validated installed lane declarations in filename order."""
     return tuple(
         LaneSpec.from_dict(json.loads(path.read_text(encoding="utf-8")))
-        for path in sorted(Path(__file__).with_name("lane_specs").glob("*.json")))
+        for path in sorted(directory.glob("*.json")))
+
+
+def declared_lane_specs() -> tuple[LaneSpec, ...]:
+    return lane_specs_in(_SPEC_DIR)
 
 
 def sole_lane_provider(name, found):
@@ -521,3 +526,72 @@ def sole_lane_provider(name, found):
             f"lanes {[lane for lane, _ in found]} all provide {name!r}; the "
             "caller asks a question with one answer per process")
     return found[0] if found else None
+
+
+def lane_spec_names() -> tuple[str, ...]:
+    return tuple(sorted(p.stem for p in _SPEC_DIR.glob("*.json")))
+
+
+@lru_cache(maxsize=None)
+def load_lane_spec(lane_id: str) -> LaneSpec:
+    path = _SPEC_DIR / f"{lane_id}.json"
+    if not path.is_file():
+        raise KeyError(
+            f"unknown lane {lane_id!r}; known lanes: {lane_spec_names()}")
+    return LaneSpec.from_dict(json.loads(path.read_text(encoding="utf-8")))
+
+
+def lane_spec_for_container(export_container: str) -> LaneSpec:
+    """The lane declaration for an `EXPORT_CONTAINER` value."""
+    want = str(export_container).strip()
+    for name in lane_spec_names():
+        spec = load_lane_spec(name)
+        if spec.export_container == want:
+            return spec
+    raise KeyError(
+        f"no lane spec declares export_container={want!r}; "
+        f"known: {[load_lane_spec(n).export_container for n in lane_spec_names()]}"
+    )
+
+
+def all_lane_specs() -> tuple[LaneSpec, ...]:
+    return tuple(load_lane_spec(name) for name in lane_spec_names())
+
+
+@lru_cache(maxsize=None)
+def format_families() -> tuple[LaneFormatFamily, ...]:
+    """Every format family a lane declares, in lane-id order."""
+    families = tuple(f for spec in declared_lane_specs()
+                     for f in spec.format_families)
+    seen: dict[str, str] = {}
+    for family in families:
+        for prefix, owner in seen.items():
+            if (family.name_prefix.startswith(prefix)
+                    or prefix.startswith(family.name_prefix)):
+                raise ValueError(
+                    f"format family {family.id!r} (prefix "
+                    f"{family.name_prefix!r}) overlaps {owner!r} (prefix "
+                    f"{prefix!r}); one name must have one owner")
+        seen[family.name_prefix] = family.id
+    return families
+
+
+def format_family_for_name(name: object) -> LaneFormatFamily | None:
+    """The lane format family that claims ``name``, without importing it."""
+    for family in format_families():
+        if family.claims(name):
+            return family
+    return None
+
+
+def format_family_by_id(family_id: str) -> LaneFormatFamily:
+    for family in format_families():
+        if family.id == family_id:
+            return family
+    raise KeyError(f"no lane declares format family {family_id!r}")
+
+
+def rate_axis_lanes() -> tuple[LaneSpec, ...]:
+    """Every lane that declares a rate-axis format family."""
+    return tuple(spec for spec in declared_lane_specs()
+                 if any(family.rate_axis for family in spec.format_families))

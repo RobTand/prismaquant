@@ -37,7 +37,7 @@ def is_tessera_format_name(name: object) -> bool:
     For lane modules that need the question by name. Core asks
     ``format_registry.format_family_of`` instead.
     """
-    from .lane_spec import format_family_for_name
+    from .lane_declarations import format_family_for_name
 
     family = format_family_for_name(name)
     return family is not None and family.id == FAMILY_ID
@@ -280,14 +280,6 @@ def allocation_serving_target(args, *, target_platform):
     return serving_target_from_args(args, target_platform=target_platform)
 
 
-def input_scale_module(tensor, *, architecture=None, config=None, tensor_names=None):
-    """Return the dense module whose input scale the pinned exporter writes."""
-    from tessera.metadata import fused_module
-
-    fused = fused_module(tensor, architecture, config=config, tensor_names=tensor_names)
-    return fused[0] if fused else tensor.removesuffix(".weight")
-
-
 def allocation_contexts(serving_target, stats, profile):
     """Resolve each unit's serving context under ``serving_target``, or ``None``.
 
@@ -311,6 +303,8 @@ def allocation_contexts(serving_target, stats, profile):
         row["_tessera_tensor_name"] = tensor
         row["_tessera_wire_structure"] = contexts[name].structure
         if contexts[name].structure == "dense":
+            from .tessera_render import input_scale_module
+
             row["_tessera_scale_module"] = input_scale_module(
                 tensor, architecture=architecture, config=getattr(profile, "_declared_config", None),
                 tensor_names=source_names)
@@ -412,37 +406,9 @@ def allocation_runtime_identity() -> dict:
 
 
 def allocation_shape_price_scope(serving_target, *, tensor_parallel):
-    """What a PACT shape-time table must equal, and what admits its launches.
+    from .shape_runtime_prices import pinned_shape_price_scope
 
-    Returns ``(ShapeTableScope, eligibility table, published formats)``. The
-    scope is the TRACKED serving pin, after the exact pin has checked one
-    captured installed contract (``RuntimeContractSnapshot.require_exact_pin``),
-    plus the serving target the flags name and the world size the caller
-    declares; the eligibility table and the format rows are read from those
-    same captured bytes, so the facts priced are the facts the pin verified.
-    The table's ``tessera_commit`` is the commit the serve installs, so it is
-    compared with the pin's ``serving_commit``.
-    """
-    from .shape_runtime_prices import ShapeTableScope
-    from .tessera_runtime_contract import installed_runtime_snapshot
-
-    if serving_target is None:
-        raise LookupError("a shape-time table is admitted only under an explicit serving "
-                          "target: pass --tessera-platform, --tessera-runtime-image, "
-                          "--tessera-execution-mode and --tessera-residency")
-    try:
-        snapshot = installed_runtime_snapshot()
-    except (ImportError, OSError) as exc:
-        raise LookupError("no installed Tessera runtime contract can admit a shape-time "
-                          f"table: {exc}") from exc
-    pin = snapshot.require_exact_pin()
-    eligibility, published = snapshot.eligibility, snapshot.published_formats
-    scope = ShapeTableScope(
-        contract_sha256=pin.contract_sha256, tessera_commit=pin.serving_commit,
-        runtime_image_digest=serving_target.runtime_image,
-        tensor_parallel=int(tensor_parallel), platform=serving_target.platform,
-        residency=serving_target.residency, execution_mode=serving_target.execution_mode)
-    return scope, eligibility, published
+    return pinned_shape_price_scope(serving_target, tensor_parallel=tensor_parallel)
 
 
 class AllocationMenu:
@@ -582,13 +548,113 @@ def prepare_quality_resolver(*, fit_scope, costs, stats, context_by_unit, rung_a
     return _AllocationQualityResolver(prices, ucb_z, compose_tuples)
 
 
+def expand_menu_tokens(names, priced_formats=()) -> list[str]:
+    """Replace the ``TESSERA`` menu token with the rungs this run priced.
+
+    ``FORMATS=NVFP4,FP8_DYNAMIC,TESSERA`` is how a launcher asks for "the
+    stock two, plus Tessera". The token cannot expand to a static list: a
+    family's realisable rungs depend on the unit's column count, and a single
+    0.6B Linear carries thousands of them across the four families, so the menu
+    is a per-unit object and not a comma-separated string. What it expands to
+    instead is the set of Tessera columns the run's own cost table holds --
+    every rung an anchor campaign priced, and nothing else.
+
+    That is the honest expansion in both directions. Wider is impossible: a
+    rung with no cost row is dropped by ``build_candidates`` regardless.
+    Narrower would be a heuristic choosing the DP's candidate set, which
+    principle 1 vetoes.
+
+    One filter survives that veto, and it is principle 9's, not an exception:
+    **the token expands only to rungs the pinned runtime attests**. A cost
+    table is priced under whatever menu mode the campaign ran (``research``
+    prices the whole realisable axis on purpose), and the attested set is a
+    property of the *runtime*, not of the campaign. So a research-priced table
+    read back on the default path holds thousands of columns the pinned
+    contract does not publish. Expanding to them would only have
+    ``require_producer_formats`` refuse the entire run -- the whole menu, not
+    the unbacked part of it -- and the DP would never see the rungs that ARE
+    backed. The filter is the same predicate that guard refuses on, so the
+    token cannot expand to something the guard then rejects: one rule, two
+    uses, no second copy of the legality decision. An explicitly named
+    reader-only rung still refuses, exactly as before; only the token narrows,
+    and it reports what it narrowed so the run says out loud which axis it is
+    allocating over.
+
+    Order is preserved and duplicates removed, so a menu with no token is
+    returned unchanged (modulo de-duplication) and no caller needs to know
+    whether Tessera is in play.
+    """
+    return expand_menu_tokens_report(names, priced_formats)[0]
+
+
+def expand_menu_tokens_report(names, priced_formats=(), *, context_by_unit=None) -> tuple[list[str], list[str]]:
+    """``(menu, dropped)`` -- the expansion, and the priced-but-unattested rungs.
+
+    Split out so the caller can *print* the narrowing rather than discover it
+    as a smaller menu. ``dropped`` is empty whenever the token is absent.
+    With explicit contexts the shared menu is their admitted union; unit-level
+    candidate admission, not this union, decides which unit may use each rung.
+    """
+    from . import format_registry as fr
+    from .tessera_menu import MENU_TOKEN
+
+    if context_by_unit is not None:
+        context_by_unit = {context.key(): context for context in context_by_unit.values()
+                           if context is not None}
+    priced_all = [
+        str(name) for name in priced_formats
+        if isinstance(name, str) and name.startswith("TESSERA_")
+    ]
+    dropped: list[str] = []
+    priced: list[str] = []
+    for name in priced_all:
+        eligible = fr.format_is_producer_eligible(name, **(
+            {"context_by_unit": context_by_unit} if context_by_unit is not None else {}))
+        (priced if eligible else dropped).append(name)
+    out: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        expansion = priced if str(name) == MENU_TOKEN else [str(name)]
+        for item in expansion:
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+    return out, ([] if not any(str(n) == MENU_TOKEN for n in names) else dropped)
+
+
+def partition_attested(names, *, context_by_unit=None) -> tuple[list[str], list[str]]:
+    """``(admitted, refused)`` over the Tessera names actually on a menu.
+
+    The menu token narrows itself through ``format_is_producer_eligible``
+    (above). An explicitly named rung is kept on the menu on purpose so the
+    eligibility gate refuses it out loud -- but counting it as attested before
+    that gate runs was a producer-side claim with no contract read behind it
+    (#278): the allocator printed "3 of 3 priced rungs are attested" one line
+    before refusing all three. Same predicate, third use; nothing here reads
+    the contract a second way.
+    """
+    from . import format_registry as fr
+
+    if context_by_unit is not None:
+        context_by_unit = {context.key(): context for context in context_by_unit.values()
+                           if context is not None}
+    admitted: list[str] = []
+    refused: list[str] = []
+    for name in names:
+        name = str(name)
+        if not name.startswith("TESSERA_"):
+            continue
+        eligible = fr.format_is_producer_eligible(name, **(
+            {"context_by_unit": context_by_unit} if context_by_unit is not None else {}))
+        (admitted if eligible else refused).append(name)
+    return admitted, refused
+
+
 def allocation_menu(fmt_names, priced_formats, *, context_by_unit, quality_resolver=None) -> AllocationMenu:
     """Expand the menu token from priced columns or the union of the scoped menus."""
     from .tessera_menu import (
-        expand_menu_tokens_report,
         menu_mode,
         menu_width_report,
-        partition_attested,
         tessera_refusal_cause,
         unattested_diagnosis,
     )
@@ -708,7 +774,8 @@ def allocation_layer_config_meta(*, menu_report, menu_report_agg, menu_widths,
     aggregated super items, again after aggregation). Absent keys mean no
     Tessera rung was on the menu, so a stock run's metadata is unchanged.
     """
-    from .tessera_menu import priced_static_scales, project_hessian_identity
+    from .joint_served_activation import priced_static_scales
+    from .tessera_menu import project_hessian_identity
 
     return {
         **({"tessera_menu": _menu_block(menu_report, menu_report_agg, menu_widths)}

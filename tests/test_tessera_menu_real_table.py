@@ -72,6 +72,7 @@ import pickle
 import pytest
 
 from prismaquant import format_registry as fr
+from prismaquant import tessera_lane
 from prismaquant import tessera_menu as tm
 from prismaquant import tessera_runtime_contract as trc
 
@@ -199,12 +200,12 @@ def test_the_expansion_reads_the_guards_own_predicate(installed_contract, priced
     # asked the same one, and context-free both refuse everything (the
     # expansion narrows to nothing, which the allocator reports by name).
     scope = {"unit": _dense_context()}
-    menu, dropped = tm.expand_menu_tokens_report([tm.MENU_TOKEN], priced, context_by_unit=scope)
+    menu, dropped = tessera_lane.expand_menu_tokens_report([tm.MENU_TOKEN], priced, context_by_unit=scope)
     assert menu and dropped, (menu[:3], len(dropped))
     assert len(menu) + len(dropped) == len(priced)
     # The expansion is never wider than what the guard accepts.
     fr.require_producer_formats(menu, where="the expanded token", context_by_unit=scope)
-    unscoped, all_dropped = tm.expand_menu_tokens_report([tm.MENU_TOKEN], priced)
+    unscoped, all_dropped = tessera_lane.expand_menu_tokens_report([tm.MENU_TOKEN], priced)
     assert unscoped == [] and len(all_dropped) == len(priced)
 
 
@@ -218,7 +219,7 @@ def test_the_expansion_narrows_with_the_predicate_it_shares(
     attested, only that the token's answer is the guard's answer.
     """
     monkeypatch.setattr(fr, "format_is_producer_eligible", lambda name, **scope: False)
-    menu, dropped = tm.expand_menu_tokens_report(
+    menu, dropped = tessera_lane.expand_menu_tokens_report(
         ["NVFP4", tm.MENU_TOKEN], priced, context_by_unit={"unit": _dense_context()})
     assert menu == ["NVFP4"], menu
     assert len(dropped) == len(priced)

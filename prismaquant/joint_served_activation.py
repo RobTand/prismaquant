@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import ChainMap
+from collections.abc import Mapping
 import copy
 import json
 import pickle
@@ -49,6 +50,33 @@ def policy_formats(policy):
     return tuple(formats)
 
 
+def _static_activation_contract_for(fmt):
+    from .lane_declarations import format_family_for_name
+    from .stock_formats import (
+        FORMAT_ALIASES, REGISTRY, _refuse_unknown_format,
+        canonical_stock_format_name, get_stock_format,
+    )
+
+    resolved = canonical_stock_format_name(fmt)
+    if resolved in REGISTRY or resolved in FORMAT_ALIASES:
+        return get_stock_format(resolved).static_activation_contract
+    base, sep, operator = resolved.partition("@")
+    upper_base = base.upper()
+    family = format_family_for_name(upper_base)
+    canonical = f"{upper_base}{sep}{operator}" if family is not None else resolved
+    if family is not None:
+        if family.id != "tessera":
+            raise KeyError(
+                f"Unsupported format family {family.id!r} for served activation contract: {fmt!r}"
+            )
+        from .tessera_render import synthesize_tessera_spec
+
+        spec = synthesize_tessera_spec(canonical)
+        if spec is not None:
+            return spec.static_activation_contract
+    _refuse_unknown_format(fmt, canonical)
+
+
 def derive_policy(original_prepared, *, formats=None, read_bound=None):
     """Derive the existing runtime's scale reduction from authenticated full draw.
 
@@ -76,11 +104,10 @@ def derive_policy(original_prepared, *, formats=None, read_bound=None):
     if formats is None:
         scope = {"schema": SCHEMA, "format": FORMAT}
     else:
-        from .format_registry import get_format
         formats = list(formats)
         _require(formats and formats == sorted(set(formats)), "policy formats must be a sorted unique list")
         for fmt in formats:
-            _require(get_format(fmt).static_activation_contract is not None,
+            _require(_static_activation_contract_for(fmt) is not None,
                      f"policy may only price A4 formats; {fmt} is not A4")
         scope = {"schema": SCHEMA_V2, "formats": formats}
     # Only newly added routed A4 candidates change pricing semantics. Existing
@@ -286,6 +313,109 @@ def require_priced_activation(bound, policy, name, fmt, qualification_activation
     return group[1]["input_global_scale"]
 
 
+PRICED_STATIC_SCALES_SCHEMA = "prismaquant.tessera_activation_static_scales.v1"
+
+
+def priced_static_scales(assignment: "Mapping[str, str]",
+                         costs: "Mapping", *, policy, served_activation_policy=None) -> dict:
+    """The static A-side scale VALUE each selected Tessera unit was priced under.
+
+    ``{"schema": PRICED_STATIC_SCALES_SCHEMA, "units": {unit: scale},
+    "input_global_scale_policy": policy}`` for every unit the assignment gives
+    a Tessera format whose cost row carries ``input_global_scale`` (the
+    campaign stamps it on every row whose route executes the static NVFP4
+    contract, measured and interpolated alike).
+    Empty ``units`` when no selected row carries one -- still a claim, and a
+    different one from the block being absent.
+
+    ``policy`` is the FORMULA those values came out of, and it is an argument
+    rather than a live resolution on purpose: the value is a function of the
+    policy (``6/amax`` under ``legacy_6_over_calibration_amax.v1``, ``448*6/
+    amax`` under ``full_e4m3_range_448x6_over_calibration_amax.v1``), so an
+    allocator that read its own environment could stamp one label on the other
+    policy's numbers.  The caller passes the cost table's own
+    ``provenance.activation_static_scales.policy`` -- what actually priced the
+    rows -- and a table that carries none is refused rather than defaulted
+    (RobTand/prismaquant#624).
+
+    The allocator stamps this beside ``tessera_hessian`` in the layer_config
+    metadata; the export gate (``tessera_export_lane.
+    require_priced_export_inputs``) reads the file the exporter is handed
+    and refuses a W4A4 unit whose served scalar is not the value here
+    (RobTand/prismaquant#204).  Until then the gate checked only that the
+    unit's key existed in the file, so a file carrying 1.0 and one carrying
+    10000.0 at the same key were both "the priced scales".
+
+    A selected W4A4 unit whose row carries no scale is deliberately left
+    out rather than given a default: the gate refuses it by name as unbound,
+    which is the honest answer for a row that never said what priced it.
+    """
+    from .tessera_formats import parse_tessera_format_name
+    from .nvfp4_activation_contract import (
+        resolve_input_global_scale_policy, routed_static_scale_grouping,
+    )
+
+    from .activation_operators import candidate_activation, requires_input_global_scale
+
+    units: dict[str, float] = {}
+    for name, fmt in sorted((assignment or {}).items()):
+        fmt = str(fmt)
+        if parse_tessera_format_name(fmt) is None:
+            continue
+        operator = candidate_activation(fmt)
+        if operator is not None and not requires_input_global_scale(operator):
+            continue
+        rows = (costs or {}).get(name)
+        row = rows.get(fmt) if isinstance(rows, Mapping) else None
+        scale = row.get("input_global_scale") if isinstance(row, Mapping) \
+            else None
+        if isinstance(scale, bool) or not isinstance(scale, (int, float)):
+            continue
+        units[name] = float(scale)
+    block = {"schema": PRICED_STATIC_SCALES_SCHEMA, "units": units}
+    # Named only when there IS a priced scalar to name a formula for.  A
+    # selection that priced none (every route dynamic, or a static row that
+    # never said what priced it) has no policy to declare, and the export gate
+    # refuses that unit as unbound before it ever asks for one.
+    if units:
+        if policy is None:
+            raise ValueError(
+                "the cost table carries no activation_static_scales.policy, "
+                "so the input_global_scale formula its rows were priced under "
+                "is unknown; the export gate would then stamp an unbound "
+                "policy onto the ship record. Re-run the campaign, whose "
+                "provenance names it (RobTand/prismaquant#624).")
+        block["input_global_scale_policy"] = (
+            resolve_input_global_scale_policy(policy))
+    # A selection with per-expert routed static scales declares the grouping
+    # they were priced under -- per_unit.v1, the only one the campaign prices --
+    # so the export gate reads an answer rather than an absence (#624).  Derived
+    # from the units the rows priced, not from a caller argument.
+    grouping = routed_static_scale_grouping(units)
+    if served_activation_policy is not None:
+        served = verify_policy(served_activation_policy)
+        affected = []
+        for name, fmt in assignment.items():
+            group = policy_group(served, name, fmt)
+            if group is None:
+                continue
+            row = costs[name][fmt]
+            operator = row['joint_operator_identity']
+            qualified = operator.get('served_activation_policy', {}).get('qualification_activation')
+            if not isinstance(qualified, Mapping):
+                raise ValueError(f'{name}: executed-group price lacks its original qualification activation')
+            scale = require_priced_activation(served_activation_policy, served, name, fmt, qualified, operator)
+            if units.get(name) != scale:
+                raise ValueError(f'{name}: priced static scale differs from executed-group operator')
+            affected.append(name)
+        if affected:
+            grouping = copy.deepcopy(served['executed_grouping'])
+            block['served_activation_policy'] = dict(served_activation_policy)
+    if grouping is not None:
+        block["activation_scale_grouping"] = grouping
+    return block
+
+
 def bind_joint_served_quantizer(formats_by_qname, *, context="joint Stage B activation pricing"):
     """Require the actual served static-A4 operator before activation pricing.
 
@@ -297,12 +427,11 @@ def bind_joint_served_quantizer(formats_by_qname, *, context="joint Stage B acti
     Stage A campaign seam (``tessera_cell_measurement._bind_served_quantizer``,
     RobTand/prismaquant#1481), naming its own ``context``.
     """
-    from . import format_registry as fr
     from .nvfp4_activation_contract import _served_nvfp4_act_qdq_enabled, bind_served_quantizer_identity
 
     served_override = _served_nvfp4_act_qdq_enabled()
     for fmt in sorted({fmt for formats in formats_by_qname.values() for fmt in formats}):
-        contract = fr.get_format(fmt).static_activation_contract
+        contract = _static_activation_contract_for(fmt)
         if contract is not None and (contract.measured_as_served or served_override):
             identity = bind_served_quantizer_identity(require=True, context=context)
             if contract.served_quantizer is not None and contract.served_quantizer != identity:

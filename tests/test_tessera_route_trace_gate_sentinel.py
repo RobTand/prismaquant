@@ -38,7 +38,7 @@ import pathlib
 from functools import cache
 
 from prismaquant import tessera_route_trace_gate as gate
-from prismaquant.lane_spec import load_lane_spec
+from prismaquant.lane_declarations import load_lane_spec
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "tessera_route_trace_1620"

@@ -32,7 +32,7 @@ import pytest
 from prismaquant import lane_eligibility as lane
 from prismaquant import tessera_route_trace_gate as gate
 from prismaquant import tessera_serving_runtime_pin as pin_module
-from prismaquant.lane_spec import load_lane_spec
+from prismaquant.lane_declarations import load_lane_spec
 
 from tests import tessera_serving_identity_snapshot as snapshot_module
 

@@ -619,7 +619,7 @@ def _stack_cost_rows(
         # No ``wire_bytes`` and no ``input_global_scale`` scalar on a stack
         # row, deliberately.  Both are per-expert facts: a sample has neither a
         # stack wire nor one A-side scale, and the per-member values are on the
-        # row above.  ``tessera_menu.priced_static_scales`` will therefore find
+        # row above.  ``joint_served_activation.priced_static_scales`` will therefore find
         # no scale for a selected W4A4 stack and the export lane will refuse it
         # by name -- which is the correct refusal until the driver calibrates
         # a scale for every expert, sampled or not (reported, not papered over).

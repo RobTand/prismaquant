@@ -24,7 +24,7 @@ import pytest
 
 from prismaquant.model_profiles import detect_profile  # noqa: F401  (API shape)
 from prismaquant.model_profiles import registry as _registry
-from prismaquant.lane_spec import (
+from prismaquant.lane_declarations import (
     all_lane_specs,
     lane_spec_for_container,
 )

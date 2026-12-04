@@ -151,7 +151,7 @@ def lane_scoped_slots() -> tuple[str, ...]:
     replay, which is the "written into the receipt and replayed by nothing"
     shape (RobTand/prismaquant#162).
     """
-    from prismaquant.lane_spec import all_lane_specs
+    from prismaquant.lane_declarations import all_lane_specs
 
     base = set(_base_slots())
     seen: list[str] = []
@@ -1420,7 +1420,7 @@ def _now() -> str:
 
 def artifact_lane(card: Mapping[str, Any], *, model_dir=None) -> str | None:
     """Resolve one lane from independently retained card, build and config facts."""
-    from .lane_spec import all_lane_specs, lane_spec_for_container, load_lane_spec
+    from .lane_declarations import all_lane_specs, lane_spec_for_container, load_lane_spec
 
     facts = [("card.lane", card.get("lane"))]
     build = card.get("build")
@@ -1483,7 +1483,7 @@ def lane_gate_slots(lane: str | None) -> tuple[str, ...]:
     """
     if not lane:
         return ()
-    from prismaquant.lane_spec import lane_spec_for_container, load_lane_spec
+    from prismaquant.lane_declarations import lane_spec_for_container, load_lane_spec
 
     # The card names the EXPORT_CONTAINER (`compressed-tensors`, hyphen); the
     # spec FILE is named for the lane id (`compressed_tensors`, underscore).
@@ -2061,11 +2061,11 @@ def _is_rate_axis_artifact(
     Which containers have a rate axis is lane data: a lane whose spec
     declares a rate-axis format family, matched by its ``export_container``
     or by the ``quantization_config.quant_method`` its checkpoints declare
-    (``lane_spec.rate_axis_lanes``).  Today that is the Tessera lane.  A
+    (``lane_declarations.rate_axis_lanes``).  Today that is the Tessera lane.  A
     future container with a continuous rung axis declares its family in its
     lane spec; nothing here changes (decoupling step 6, PQ #1553).
     """
-    from prismaquant.lane_spec import rate_axis_lanes
+    from prismaquant.lane_declarations import rate_axis_lanes
 
     lanes = rate_axis_lanes()
     methods = {method for spec in lanes for method in spec.quant_methods}
@@ -2393,7 +2393,7 @@ def _lane_owes_route_histogram(lane: Any) -> bool:
     name = str(lane or "").strip().lower()
     if not name:
         return False
-    from prismaquant.lane_spec import lane_spec_for_container, load_lane_spec
+    from prismaquant.lane_declarations import lane_spec_for_container, load_lane_spec
 
     try:
         spec = lane_spec_for_container(name)
