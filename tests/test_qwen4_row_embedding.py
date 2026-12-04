@@ -39,7 +39,7 @@ def test_requested_rows_cross_shards_and_restore_order(tmp_path, monkeypatch):
 def test_replica_binding_rejects_wrong_bytes_and_stale_files(tmp_path):
     import json
 
-    from prismaquant.ngram_source import open_replica, verify
+    from prismaquant.ngram_source import open_replica, verify_replica
 
     source, target = tmp_path / "source", tmp_path / "replica"
     source.mkdir()
@@ -53,9 +53,9 @@ def test_replica_binding_rejects_wrong_bytes_and_stale_files(tmp_path):
     rows = target / "rows.safetensors"
     save_file({key: values + 1}, rows)
     with pytest.raises(ValueError, match="bytes differ"):
-        verify(source, target)
+        verify_replica(source, target)
     save_file({key: values}, rows)
-    receipt = verify(source, target)
+    receipt = verify_replica(source, target)
     (target / "row-binding.json").write_text(json.dumps(receipt))
     assert open_replica(source, target) == ({key: "rows.safetensors"}, receipt)
     save_file({key: values + 1}, rows)

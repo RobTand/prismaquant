@@ -1,9 +1,9 @@
 """Bind a row-only safetensors replica to its original checkpoint on the staging host."""
 from contextlib import ExitStack
-import hashlib
 import json
 from pathlib import Path
 
+from .digests import DIRECT_ASCII_SPACED_STRICT, IncrementalSha256, is_sha256hex
 from .file_identity import file_stat_signature
 from .source_read_plan import read_safetensors_header, tensor_span
 
@@ -16,26 +16,26 @@ def _shards(root, index):
     return files
 
 
-def _snapshot(root, files):
+def _file_generations(root, files):
     # NFS clients share inode, size and timestamps with the server, but assign their own device ID.
     return {name: list(file_stat_signature((root / name).stat())[1:]) for name in set(files.values())}
 
 
-def _layout(checkpoint, directory):
+def _ngram_layout(checkpoint, directory):
     source = _shards(checkpoint, "model.safetensors.index.json")
     replica = _shards(directory, "ngram.index.json")
     if source.keys() != replica.keys():
         raise ValueError("n-gram replica tensor names differ from the checkpoint")
-    identity = {str(i): {"map": files, "stat": _snapshot(root, files)}
+    identity = {str(i): {"map": files, "stat": _file_generations(root, files)}
                 for i, (root, files) in enumerate(((checkpoint, source), (directory, replica)))}
-    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    digest = DIRECT_ASCII_SPACED_STRICT.sha256(identity)
     return source, replica, digest
 
 
-def verify(checkpoint, directory):
+def verify_replica(checkpoint, directory):
     """Compare every tensor once before publishing the read-only NFS export."""
-    source, replica, layout = _layout(checkpoint, directory)
-    content = hashlib.sha256()
+    source, replica, layout = _ngram_layout(checkpoint, directory)
+    content = IncrementalSha256()
     with ExitStack() as stack:
         opened = {}
         for key in sorted(source):
@@ -59,15 +59,15 @@ def verify(checkpoint, directory):
                     raise ValueError(f"n-gram replica bytes differ for {key}")
                 content.update(data)
                 size -= count
-    if _layout(checkpoint, directory)[2] != layout:
+    if _ngram_layout(checkpoint, directory)[2] != layout:
         raise ValueError("n-gram files changed during verification")
     return {"layout_sha256": layout, "content_sha256": content.hexdigest()}
 
 
 def open_replica(checkpoint, directory):
-    _, files, layout = _layout(checkpoint, directory)
+    _, files, layout = _ngram_layout(checkpoint, directory)
     receipt = json.loads((directory / "row-binding.json").read_bytes())
-    if layout != receipt["layout_sha256"] or len(bytes.fromhex(receipt["content_sha256"])) != 32:
+    if layout != receipt["layout_sha256"] or not is_sha256hex(receipt["content_sha256"]):
         raise ValueError("n-gram binding differs from the checkpoint or replica; verify the staged files again")
     return files, receipt
 
@@ -79,4 +79,4 @@ if __name__ == "__main__":
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
-    print(json.dumps(verify(args.checkpoint, args.directory)))
+    print(json.dumps(verify_replica(args.checkpoint, args.directory)))
