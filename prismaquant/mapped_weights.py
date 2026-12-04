@@ -8,6 +8,7 @@ import os
 import torch
 
 from .contract_checks import strict_json_loads
+from .digests import SOURCE_SLICE_BLOCK_BYTES, bytes_sha256hex, chunks_sha256hex
 from .io_buffers import MemoryViewReader, private_file_view
 from .safetensors_header import read_descriptor_header
 
@@ -90,8 +91,8 @@ class _ShardSlice:
 class DescriptorShardReader:
     """PyTorch safetensors on a borrowed FD with owned or private mapped storage."""
 
-    def __init__(self, fd, framework, device="cpu", *, own_cpu_bytes=False,
-                 verify_bytes: Callable[[str, bytearray], None] | None = None,
+    def __init__(self, fd, framework, device="cpu", *, own_cpu_bytes=True,
+                 verify_bytes: Callable[[str, str, int], None] | None = None,
                  consume_header: Callable[[bytes, bytes], None] | None = None):
         if framework not in ("pt", "pytorch"):
             raise ValueError("capture source requires a PyTorch safetensors reader")
@@ -156,18 +157,7 @@ class DescriptorShardReader:
             if dtype is None:
                 raise ValueError(f"PyTorch cannot decode {code} with shape {shape}")
         if self._own_cpu_bytes:
-            raw = bytearray(end - start)
-            with memoryview(raw) as view:
-                done = 0
-                while done < len(raw):
-                    moved = os.preadv(self._fd, [view[done:done + 16 * 1024**2]], start + done)
-                    if moved <= 0:
-                        raise OSError("source shard ended before the tensor's bytes")
-                    done += moved
-            if self._verify_bytes is not None:
-                self._verify_bytes(name, raw)
-            tensor = (torch.frombuffer(raw, dtype=torch.uint8).view(dtype).reshape(shape)
-                      if raw else torch.empty(shape, dtype=dtype))
+            tensor = self._read_owned(name, index, start, end, dtype, shape)
         elif start == end:
             tensor = torch.empty(shape, dtype=dtype)
         else:
@@ -176,8 +166,83 @@ class DescriptorShardReader:
                 self._mapping = private_file_view(self._fd, self._size)
             tensor = torch.frombuffer(self._mapping, dtype=torch.uint8, offset=start, count=end - start)
             tensor = tensor.view(dtype).reshape(shape)
-        if index is not Ellipsis:
+        if not self._own_cpu_bytes and index is not Ellipsis:
             tensor = tensor[index]
-            if self._own_cpu_bytes and tensor.untyped_storage().nbytes() > tensor.numel() * tensor.element_size():
-                tensor = tensor.clone()
         return tensor if self._device == "cpu" else tensor.to(self._device)
+
+    def _fill_tensor_bytes(self, view, offset):
+        while view:
+            moved = os.preadv(self._fd, [view[:16 * 1024**2]], offset)
+            if moved <= 0:
+                raise OSError("source shard ended before the tensor's bytes")
+            view = view[moved:]
+            offset += moved
+
+    def _read_owned(self, name, index, start, end, dtype, shape):
+        if index is Ellipsis:
+            raw = bytearray(end - start)
+            self._fill_tensor_bytes(memoryview(raw), start)
+            if self._verify_bytes is not None:
+                self._verify_bytes(name, bytes_sha256hex(raw), len(raw))
+        else:
+            raw, shape = self._read_owned_slice(name, index, start, end, dtype.itemsize, shape)
+        return (torch.frombuffer(raw, dtype=torch.uint8).view(dtype).reshape(shape)
+                if raw else torch.empty(shape, dtype=dtype))
+
+    def _read_owned_slice(self, name, index, start, end, width, shape):
+        layout = torch.empty(shape, dtype=torch.uint8, device="meta")
+        selected = layout[index]
+        if selected._base is not None and selected.is_contiguous():
+            begin = selected.storage_offset() * width
+            raw = bytearray(selected.numel() * width)
+            if self._verify_bytes is None:
+                self._fill_tensor_bytes(memoryview(raw), start + begin)
+                return raw, selected.shape
+
+            def copy_chunk(chunk, offset):
+                first = max(begin, offset)
+                last = min(begin + len(raw), offset + len(chunk))
+                if first < last:
+                    memoryview(raw)[first - begin:last - begin] = chunk[first - offset:last - offset]
+        else:
+            import numpy as np
+
+            if selected._base is not None:
+                positions = np.full(selected.shape, selected.storage_offset(), dtype=np.int64)
+                for axis, (size, stride) in enumerate(zip(selected.shape, selected.stride(), strict=True)):
+                    positions += (np.arange(size) * stride).reshape(
+                        (1,) * axis + (size,) + (1,) * (selected.ndim - axis - 1))
+            else:
+                positions = torch.zeros(selected.shape, dtype=torch.long)
+                for axis, (size, stride) in enumerate(zip(shape, layout.stride(), strict=True)):
+                    coordinates = torch.arange(size).view(
+                        (1,) * axis + (size,) + (1,) * (len(shape) - axis - 1))
+                    positions += coordinates.expand(shape)[index] * stride
+                positions = positions.numpy()
+            positions = positions.ravel()
+            order = positions.argsort()
+            positions = positions[order]
+            raw = bytearray(len(positions) * width)
+            output = np.frombuffer(raw, dtype=np.uint8).reshape(-1, width)
+
+            def copy_chunk(chunk, offset):
+                begin = offset // width
+                lo, hi = positions.searchsorted((begin, begin + len(chunk) // width))
+                block = np.frombuffer(chunk, dtype=np.uint8).reshape(-1, width)
+                output[order[lo:hi]] = block[positions[lo:hi] - begin]
+
+        scratch = memoryview(bytearray(min(end - start, (SOURCE_SLICE_BLOCK_BYTES // width) * width)))
+
+        def selected_blocks():
+            for offset in range(0, end - start, len(scratch) or 1):
+                chunk = scratch[:end - start - offset]
+                self._fill_tensor_bytes(chunk, start + offset)
+                copy_chunk(chunk, offset)
+                yield chunk
+
+        if self._verify_bytes is not None:
+            self._verify_bytes(name, chunks_sha256hex(selected_blocks()), end - start)
+        else:
+            for _ in selected_blocks():
+                pass
+        return raw, selected.shape

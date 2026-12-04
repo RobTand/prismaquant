@@ -94,7 +94,7 @@ def test_256_live_mapping_aliases_retain_no_descriptors(decoder):
                 if decoder == "torch-zip":
                     alias = load_mapped_weights(raw)["w"][1:]
                 else:
-                    with DescriptorShardReader(held.fileno(), "pt") as reader:
+                    with DescriptorShardReader(held.fileno(), "pt", own_cpu_bytes=False) as reader:
                         alias = reader.get_slice("w")[1:]
                 assert alias.tolist() == [22, 33]
                 alias[0] = index

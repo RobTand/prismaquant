@@ -228,12 +228,15 @@ class StagedShardReader:
         self._shape: tuple[int, int] | None = None
         self._bound: list[tuple] = []
         self._extent_indexes = {}
+        self._extent_headers = {}
         self._expected_source_sha256 = None
         self._verified_extent = None
+        self._verified_header = None
 
-    def bind_capture_source(self, expected_sha256, verified_extent):
+    def bind_capture_source(self, expected_sha256, verified_extent, verified_header):
         self._expected_source_sha256 = expected_sha256
         self._verified_extent = verified_extent
+        self._verified_header = verified_header
 
     def _require_owner(self, operation: str) -> None:
         if os.getpid() != self._owner_pid:
@@ -348,14 +351,20 @@ class StagedShardReader:
             self._base = 8 + header_bytes
             body = self._range_for(8, self._base)
             blob = self._read_staged_span(body, 8, self._base)
+            if self._verified_header is not None:
+                self._verified_header(prefix, blob)
             self._header = json.loads(blob)
             if type(self._header) is not dict:
                 raise ValueError('staged header is not an object')
             if first is body:
-                self._verify_staged_span(first, (0, self._base), prefix + blob)
+                parts = [(first, (0, self._base), prefix + blob)]
             else:
-                self._verify_staged_span(first, (0, 8), prefix)
-                self._verify_staged_span(body, (8, self._base), blob)
+                parts = [(first, (0, 8), prefix), (body, (8, self._base), blob)]
+            for row, bounds, raw in parts:
+                if row[:2] == bounds:
+                    self._verify_staged_span(row, bounds, raw)
+                else:
+                    self._extent_headers[row[0]] = (bounds, raw)
         except (OSError, ValueError, UnicodeError, json.JSONDecodeError) as error:
             self._header = None
             if self._resolver is not None:
@@ -435,6 +444,7 @@ class StagedShardReader:
         if row in self._bound:
             self._bound.remove(row)
         self._extent_indexes.pop(row[0], None)
+        self._extent_headers.pop(row[0], None)
         window = row[5]
         # The window owns the descriptor: close through it, then release its
         # exact ref now rather than lending it to a later tensor. A release
@@ -454,6 +464,11 @@ class StagedShardReader:
         if span is None:
             raise refuse_pool_bulk_read(self._declared, "span-not-bound")
         start, end, dtype, shape = span
+        row = self._range_for(start, end) if end > start else None
+        for header_row in self._bound:
+            deferred = self._extent_headers.get(header_row[0])
+            if deferred is not None and header_row is not row:
+                self._verify_staged_span(header_row, *deferred)
         if end == start:
             # No bytes to serve: an empty tensor is built locally rather
             # than read from any tier, pool included.
@@ -461,7 +476,6 @@ class StagedShardReader:
             if self._device is not None:
                 tensor = tensor.to(self._device)
             return tensor
-        row = self._range_for(start, end)
         try:
             raw = self._read_staged_span(row, start, end)
             self._verify_staged_span(row, (start, end), raw)
@@ -497,6 +511,7 @@ class StagedShardReader:
             require_staged_span_digest(raw, self._extent_indexes[start].get(bounds))
         else:
             self._extent_indexes[start] = self._index_staged_extent(row, bounds, raw)
+            self._extent_headers.pop(start, None)
             count = entry['bytes']
         if self._verified_extent is not None:
             self._verified_extent(entry['source_sha256'], count)
@@ -505,15 +520,20 @@ class StagedShardReader:
         from .staged_whole_file import index_verified_staged_extent
 
         extent_start, extent_end, fd, _, entry, _ = row
-        spans = {bounds}
+        available = {bounds: raw}
+        header = self._extent_headers.get(extent_start)
+        if header is not None:
+            available[header[0]] = header[1]
+        spans = set(available)
         for header_row in self._header.values():
             span = _checked_shard_span(header_row, self._base, self._declared_size)
             if span is not None and extent_start <= span[0] < span[1] <= extent_end:
                 spans.add(span[:2])
 
         def read(start, end):
-            if bounds[0] <= start < end <= bounds[1]:
-                return memoryview(raw)[start - bounds[0]:end - bounds[0]]
+            for (first, last), data in available.items():
+                if first <= start < end <= last:
+                    return memoryview(data)[start - first:end - first]
             return self._read_staged_span(row, start, end)
 
         digests = index_verified_staged_extent(read, extent_start, extent_end, spans, entry['sha256'])

@@ -234,6 +234,9 @@ def test_slice_lifetime_and_finite_peak_reservations(material):
                 slab = reader.get_slice('w')
                 assert slab.get_shape() == [4, 8]
                 alias = slab[1:]
+            receipt = owner.receipt()
+            assert receipt['payload_bytes_verified'] == 0
+            assert receipt['verified_files'][0]['bytes_verified'] == 0
             with pytest.raises(RuntimeError, match='outside its read lease'):
                 slab[0]
         assert owner.material_live_bytes > 0

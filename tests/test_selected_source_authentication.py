@@ -238,7 +238,8 @@ def test_complete_source_finish_reuses_authenticated_shard_and_refuses_mutation(
         with pytest.raises(RuntimeError, match='changed during consumption|content differs'):
             owner.authenticate_complete_source()
     finally:
-        owner.close()
+        with pytest.raises(RuntimeError, match='changed during consumption|content differs'):
+            owner.close()
 
 
 def test_legacy_adopted_source_proof_hashes_once_on_use(
@@ -738,11 +739,33 @@ def test_underlying_context_failure_releases_read_lease(complete_source, failure
             pass
     assert calls == ['enter', 'exit']
     assert owner._readers == 0
-    if failure == 'exit':
-        with pytest.raises(RuntimeError, match='context exit failure'):
-            owner.close()
-    else:
+    with pytest.raises(RuntimeError, match=f'context {failure} failure'):
         owner.close()
+
+
+@pytest.mark.parametrize('failure', ['body', 'completion'])
+def test_owner_keeps_the_first_failure(complete_source, failure):
+    from safetensors import safe_open
+    from prismaquant import tessera_calibration_cache as cc
+
+    f = complete_source
+    owner = cc.authenticate_selected_capture_source(**f.kwargs)
+    first = RuntimeError('first source failure')
+
+    def refuse(_label):
+        raise first
+
+    with pytest.raises(RuntimeError) as caught:
+        if failure == 'body':
+            with owner.safe_open(safe_open, f.root/'selected.safetensors', framework='pt'):
+                raise first
+        else:
+            owner.resource_check = refuse
+            owner.authenticate_complete_source()
+    assert caught.value is first
+    for operation in (owner.receipt, owner.require_unchanged, owner.close, owner.close):
+        with pytest.raises(RuntimeError, match='first source failure'):
+            operation()
 
 
 def test_legitimate_hf_style_source_symlink_preserves_authentication(complete_source, tmp_path):

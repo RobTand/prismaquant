@@ -22082,10 +22082,13 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/mapped_weights",
         "//:prismaquant/streamed_identity_cache",
         "//:prismaquant/streamed_model_identity",
+        "//:prismaquant/tessera_calibration_cache",
         ":test_selected_source_authentication_lib",
         "@pq_pip//pytest",
+        "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
 )

@@ -22,7 +22,7 @@ from test_selected_source_authentication import selected_source_fixture
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 
 
-def _write_proof(source, out):
+def _write_proof(source, out, *, config=None):
     """A real ``streamed_model.identity_cache.v1`` proof of ``source``.
 
     Built by the production builder, so the row validates it exactly as it
@@ -33,7 +33,7 @@ def _write_proof(source, out):
 
     weight_map = json.loads((source / 'model.safetensors.index.json').read_text())['weight_map']
     runner = SimpleNamespace(
-        model=SimpleNamespace(config=SimpleNamespace(to_dict=lambda: {})),
+        model=SimpleNamespace(config=SimpleNamespace(to_dict=lambda: config or {})),
         context=SimpleNamespace(weight_ckpt={}, weight_shard={
             name: str(source / shard) for name, shard in weight_map.items()}))
     build_streamed_model_identity(runner, str(source), identity_cache_path=out)
@@ -74,6 +74,66 @@ def test_a_pinned_proof_checks_bytes_read_from_the_shard(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match='content changed during consumption'):
         campaign.main(_proof_argv(argv, proof, digest))
     assert state['hashed'] == []
+
+
+@pytest.mark.parametrize('variant', ['custom', 'extra-tensor', 'missing-tensor', 'header', 'rebuilt'])
+def test_pinned_index_matches_the_roster_and_checks_header_metadata(tmp_path, monkeypatch, variant):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from prismaquant.mapped_weights import DescriptorShardReader
+    from prismaquant import tessera_calibration_cache as cc
+
+    root = tmp_path / 'model'
+    root.mkdir()
+    path = root / 'model.safetensors'
+    expected = torch.arange(64).float().reshape(8, 8)
+    save_file({'w': expected}, path)
+    (root / 'model.safetensors.index.json').write_text(
+        json.dumps({'weight_map': {'w': path.name}}))
+    proof, pin = _write_proof(root, tmp_path / 'proof.json')
+    source = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()}
+    owner = cc.CaptureSourceAuthentication(
+        root, {'source_files': source, 'census_sha256': '0' * 64}, {}, manifest_sha256=None)
+
+    if variant == 'rebuilt':
+        proof, pin = _write_proof(root, proof, config={'model_type': 'changed'})
+        assert json.loads(proof.read_bytes())['shard_tensor_digests'] == {}
+    elif variant in ('extra-tensor', 'missing-tensor'):
+        data = json.loads(proof.read_bytes())
+        tensors = data['shard_tensor_digests'][str(path)]['tensor_sha256']
+        if variant == 'extra-tensor':
+            tensors['absent'] = tensors['w']
+        else:
+            del tensors['w']
+        proof.write_text(json.dumps(data))
+        pin = hashlib.sha256(proof.read_bytes()).hexdigest()
+    assert owner.adopt_streamed_identity_cache(proof, expected_sha256=pin) == 1
+
+    if variant == 'header':
+        before = os.pread
+
+        def read(fd, count, offset):
+            data = before(fd, count, offset)
+            if offset == 8:
+                return data.replace(b'"w"', b'"v"')
+            return data
+
+        monkeypatch.setattr(os, 'pread', read)
+        with pytest.raises(RuntimeError, match='content changed during consumption'):
+            with owner.safe_open(safe_open, path, framework='pt') as reader:
+                reader.keys()
+        with pytest.raises(RuntimeError, match='content changed during consumption'):
+            owner.close()
+        return
+
+    def custom(fd, **kwargs):
+        return DescriptorShardReader(fd, **kwargs)
+
+    with owner:
+        with owner.safe_open(custom if variant == 'custom' else safe_open, path, framework='pt') as reader:
+            result = reader.get_tensor('w')
+        assert torch.equal(result, expected)
+        assert owner.receipt()['payload_bytes_hashed'] == (0 if variant == 'custom' else 328)
 
 
 def _restamp(path):

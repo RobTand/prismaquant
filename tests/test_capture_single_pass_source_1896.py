@@ -11,8 +11,7 @@ Automatic campaigns are separately refused by
 
 * the source is hashed by the read that consumes it, through the descriptor
   the tensors are read through, before the first tensor reaches the capture;
-* changes to mutable source bytes fail at lease exit even when all stat
-  fields stay equal (#2010);
+* mutable source reads refuse changed bytes before decode (#2010);
 * a census producer digest is compared at that first use and refuses before
   any tensor is read;
 * a chain prep hashes nothing, and its join refuses quanta that recorded
@@ -224,6 +223,43 @@ def test_same_signature_payload_bytes_are_refused_before_decode(
     with pytest.raises(RuntimeError, match='content changed during consumption'):
         owner.close()
     assert _digest(shard) == expected
+
+
+@pytest.mark.parametrize('recording', [False, True], ids=['sealed', 'recording'])
+@pytest.mark.parametrize(('operation', 'args'), [
+    ('get_tensor', ('w',)), ('keys', ()), ('metadata', ()), ('get_slice', ('w',)),
+])
+def test_changed_disk_bytes_refuse_with_a_fixed_stat_observation(
+        tmp_path, monkeypatch, recording, operation, args):
+    from safetensors import safe_open
+
+    source, census = _source(tmp_path)
+    shard = source / 'model-00001.safetensors'
+    expected_sha256 = _digest(shard)
+    owner = (cc.record_capture_source(census, model=source) if recording else
+             cc.CaptureSourceAuthentication(
+                 source, {'source_files': {shard.name: expected_sha256}},
+                 {}, manifest_sha256=None))
+    with owner.safe_open(safe_open, shard, framework='pt') as reader:
+        assert reader.get_tensor('w')[7, 7].item() == 63.0
+    before = shard.stat()
+    signature = cc.file_stat_signature
+    monkeypatch.setattr(cc, 'file_stat_signature',
+                        lambda observed: signature(before if os.path.samestat(observed, before) else observed))
+    with shard.open('r+b') as handle:
+        if operation == 'get_tensor':
+            handle.seek(-4, os.SEEK_END)
+            handle.write(bytes(4))
+        else:
+            raw = handle.read(72)
+            handle.seek(0)
+            handle.write(raw.replace(b'"w"', b'"z"'))
+    assert shard.stat().st_size == 328 and _digest(shard) != expected_sha256
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
+        with owner.safe_open(safe_open, shard, framework='pt') as reader:
+            getattr(reader, operation)(*args)
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
+        owner.close()
 
 
 def test_returned_cpu_storage_outlives_the_source(tmp_path):
@@ -959,9 +995,9 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
             hashed.append((Path(path).name, kwargs.get('file_descriptor') is not None))
         return original_hash(path, **kwargs)
 
-    def payload_spy(self):
+    def payload_spy(self, **kwargs):
         payload.append(self.name)
-        return original_payload(self)
+        return original_payload(self, **kwargs)
 
     monkeypatch.setattr(cc, 'sha256', hash_spy)
     monkeypatch.setattr(cc._CaptureSourceSafeOpen, '_payload', payload_spy)

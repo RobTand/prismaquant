@@ -18203,29 +18203,38 @@ by existing reader/prefetch threads and remains alive through their completion.
 PQ #2010 binds each mutable safetensors read to the verified source bytes.
 The initial SHA-256 pass also indexes the header and each tensor span. The
 reader checks the header used to decode the shard and copies each requested
-tensor into owned memory. It checks the digest of those bytes before it
-returns a tensor. The tensor can outlive the source owner. The exit fence
+tensor into owned memory. It checks the tensor digest before it returns the
+result. A slice read hashes the tensor in bounded blocks and retains the
+selected bytes. The tensor can outlive the source owner. The exit fence
 checks descriptor and pathname identity. Kernel-sealed original material and
 live-verified fs-verity descriptors can use private file mappings.
 
-The streamed identity cache can carry the header and tensor digests beside
-the model identity. The declared SHA-256 of the proof file binds this index
-for #1497 adoption. A legacy proof without the index needs one live pass
-before the first mutable tensor read. Development mode can retain recorded
-provenance and build the tensor index from the first live pass.
+The streamed identity cache records indexes from the same pass as each
+whole-file hash. A rebuild omits indexes for reused file digests. The
+declared SHA-256 of the proof file binds the index for #1497 adoption.
+The tensor roster must match the checkpoint index for each shard. If a
+usable index is absent, the first mutable tensor read makes one live pass.
+Metadata calls verify any known header digest before they return.
 
 The strict SSD reader binds each extent to the source digest and verifies
-the staged descriptor's bytes. A shared extent gets one bounded indexing
-pass when the reader binds it. The reader checks subsequent tensor bytes
-against that index. This path reads zero pool payload bytes. A recording
-owner without a source digest requires a verified whole-file staged extent.
+the staged descriptor's bytes. Metadata calls read the header bytes. The first
+tensor read verifies and indexes shared extents, including deferred header
+bytes. The reader checks subsequent tensor reads against that index. A
+recording owner without a source digest requires a whole-file staged extent.
+Complete source authentication verifies a whole staged extent for each
+untouched shard or refuses. It reads zero pool payload bytes.
 Custom readers on mutable descriptors use a guarded exit digest.
 
 JSON readers verify the bytes they parse. Receipts refuse while readers are
-active or after a verification or cleanup failure. Each file row reports
-`bytes_hashed` for initial whole-file passes and `bytes_verified` for
-subsequent cryptographic checks. `payload_bytes_hashed` and
-`payload_bytes_verified` sum the corresponding counts for safetensors shards.
+active or after a lease or source authentication fails. The selected-source
+and recording schemas put initial pool hash bytes in `bytes_hashed`. They
+put header checks, tensor checks, custom exit hashes, and staged extent
+verification in `bytes_verified`. The first staged extent index counts the
+full extent once, including any bytes used for the tensor. Later reads count
+the bytes they check again. The original-material schema charges the
+whole-file delivery hash to `bytes_hashed`. Its retained kernel-sealed
+bytes require no read-time checks, so `bytes_verified` is zero.
+The `payload_bytes_*` totals sum the applicable safetensors file rows.
 
 CPU Flux job `f6RdR8ZkxPq` ran four leases on a cold 64 MiB Btrfs shard
 with `lease_probe.py`. Each lease requested a 4 MiB tensor. The review

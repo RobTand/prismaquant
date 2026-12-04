@@ -256,7 +256,7 @@ def test_keys_metadata_and_slices_come_from_the_declared_file(tmp_path, monkeypa
     path, tensors = shard
     root = _stage_root(tmp_path)
     staged = _stage_whole(root, path)
-    _bind(monkeypatch, _write_map(
+    resolver = _bind(monkeypatch, _write_map(
         tmp_path, root, path, path.stat().st_size, staged))
     with safe_open(str(path), framework='pt') as reference:
         with layer_streaming._source_safe_open(str(path), framework='pt') as reader:
@@ -266,6 +266,8 @@ def test_keys_metadata_and_slices_come_from_the_declared_file(tmp_path, monkeypa
                 got, want = reader.get_slice(name), reference.get_slice(name)
                 assert list(got.get_shape()) == list(want.get_shape())
                 assert got.get_dtype() == residency_shard_reader._SAFETENSORS_DTYPES[want.get_dtype()]
+    assert resolver.report()['bytes_from_stage'] == min(start for start, _ in _header(path).values())
+    assert resolver.report()['bytes_from_pool'] == 0
 
 
 def test_a_staged_read_reports_range_hits_and_stage_bytes(tmp_path, monkeypatch, shard):
@@ -490,7 +492,7 @@ def test_one_process_wide_pool_carries_every_readers_chunks(tmp_path, monkeypatc
     assert 0 < len(workers) <= 4
 
 
-def test_descriptor_tensor_views_share_private_bytes_and_outlive_reader(tmp_path):
+def test_descriptor_reads_own_independent_bytes_that_outlive_the_reader(tmp_path):
     path = tmp_path / 'shard'
     tensors = {'weight': torch.arange(12).reshape(3, 4), 'empty': torch.empty(0)}
     save_file(tensors, path, metadata={'author': 'fixture'})
@@ -503,7 +505,10 @@ def test_descriptor_tensor_views_share_private_bytes_and_outlive_reader(tmp_path
         weight = reader.get_tensor('weight')
         weight[1, 0] = -7
         alias = slab[1:, :2]
-    assert alias.tolist() == [[-7, 5], [8, 9]]
+        advanced = slab[[2, 0], [3, 1]]
+    assert weight[1, 0].item() == -7
+    assert alias.tolist() == [[4, 5], [8, 9]]
+    assert advanced.tolist() == [11, 1]
     with safe_open(path, framework='pt') as original:
         assert torch.equal(original.get_tensor('weight'), tensors['weight'])
 
@@ -552,9 +557,9 @@ def test_timed_staged_head_read_excludes_device_transfer(tmp_path, shard, monkey
         torch.device("cpu"), torch.float32,
         observe_source_read=lambda: ledger.measure("source-read")) == 1
     assert torch.equal(model.weight, expected)
-    # One staged extent index read and one owned tensor read precede transfer.
-    assert now == 19.0
-    assert sum(r["end_unix"] - r["start_unix"] for r in ledger.snapshot()["intervals"]) == 4
+    # The extent hash uses the owned tensor bytes from the single tensor read.
+    assert now == 17.0
+    assert sum(r["end_unix"] - r["start_unix"] for r in ledger.snapshot()["intervals"]) == 2
 
 
 def test_capture_checks_owned_stage_bytes_and_reads_no_pool_payload(

@@ -463,6 +463,7 @@ FILE_BLOCK_BYTES = 8 << 20
 #: (``autoscale.selected_anchor_resources``, RobTand/prismaquant#1491), so the
 #: two read the same number from here.
 SOURCE_HASH_BLOCK_BYTES = 16 * 1024**2
+SOURCE_SLICE_BLOCK_BYTES = 4 * 1024**2
 
 
 def length_framed_bytes_sha256(frames: Iterable[bytes], *, prefix: bytes) -> str:
