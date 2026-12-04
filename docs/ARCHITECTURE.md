@@ -31242,13 +31242,16 @@ serve command uses `gridbook:0.8.6-clean-dde15e0` and runs
 
 To fill `ship_gate`, start vLLM through `python -m prismaquant.serve_checkpoint
 <artifact> --served-model-name <name>`. The launcher hardlinks the checkpoint
-files into a private directory on the same filesystem. Set `PQ_LOAD_VIEW_DIR`
-to select the parent directory for the load view. A read-only mount root can
-serve as the load view. The launcher hashes the load files, checks any weight
-manifest against the shard bytes, and keeps the view until vLLM exits. It
-refuses environment variables and flags that can select external model,
-tokenizer, configuration, or weight sources. Native export smokes and route
-sweeps use the same verified load view. After the server is ready,
+files into a private `view` directory under a private guard on the same
+filesystem. Set `PQ_LOAD_VIEW_DIR` to select the parent. The path must use
+real directories with trusted owners. A writable ancestor needs the sticky bit
+and a trusted owner for its child. A read-only mount root with a protected path
+can serve as the view. The launcher hashes the load files, checks the weight
+manifest against the shard bytes, and keeps the view until vLLM exits. It checks
+the checkpoint configuration and accepts an explicit list of vLLM options.
+Native export uses one verified view for preflight and both smoke arms. Each
+arm checks the engine's resolved model, tokenizer, configuration path, and
+speculative model before generation or route observation. After the server is ready,
 write the live fingerprint with `tools/serve_fingerprint.py write` and
 `--base-url`. Write the fingerprint outside the checkpoint directory.
 Run `python -m prismaquant.serve_checkpoint validate` in the server's PID namespace with
@@ -31257,8 +31260,12 @@ Run `python -m prismaquant.serve_checkpoint validate` in the server's PID namesp
 The validator checks the live listener and the model endpoint before and
 after the quality checks. The `/v1/models` root must be absolute and match the
 verified load view's device and inode. The validator hashes the local
-checkpoint files and checks the view's file stats against the launch binding.
-It also checks each serving process for prohibited environment overrides.
+checkpoint files and checks that the live view's device, inode, size, and
+modification time for each file match the checkpoint and the launch binding.
+A change in file change time alone triggers a content check. This permits a
+second verified view to add or remove hardlinks. The validator compares the
+current vLLM process set with the manifest, checks the live `vllm serve` command
+against the launch binding, and checks the environment of each serving process.
 If the fingerprint contains a checkpoint identity, it must match the launch
 identity. The load stats permit shipcard and census evidence updates. The
 report retains the launch identity, and the fill checks it against the card

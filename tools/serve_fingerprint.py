@@ -762,7 +762,7 @@ def _read_cmdline(pid: str | int) -> list[str]:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except Exception:
         return []
-    return [part for part in raw.decode("utf-8", "replace").split("\0") if part]
+    return [os.fsdecode(part) for part in raw.removesuffix(b"\0").split(b"\0")] if raw else []
 
 
 def _read_process_name(pid: str | int) -> str:
@@ -1127,21 +1127,26 @@ def _looks_like_vllm_process(pid: int, pattern: str = "vllm") -> bool:
     return False
 
 
+def vllm_serve_argv(argv: Sequence[str]) -> list[str] | None:
+    """Read the serve command from a native or Python console-script argv."""
+    if argv and Path(argv[0]).name.startswith("python"):
+        argv = argv[1:]
+    if len(argv) >= 3 and Path(argv[0]).name == "vllm" and argv[1] == "serve":
+        return ["vllm", *argv[1:]]
+    return None
+
+
 def find_server_pids(pattern: str = "vllm") -> list[int]:
-    """Every readable process whose argv looks like the vLLM server or engine.
+    """Discover vLLM processes and every descendant of each serve command.
 
     Both matter: on vLLM v1 the API front-end and the EngineCore worker are
     different processes, and it is the *engine* that has the kernels resident.
     """
-    pids: list[int] = []
-    try:
-        entries = sorted(int(p) for p in os.listdir("/proc") if p.isdigit())
-    except Exception:
-        return []
-    for pid in entries:
-        if _looks_like_vllm_process(pid, pattern):
-            pids.append(pid)
-    return pids
+    pids = {pid for pid in _proc_pids() if _looks_like_vllm_process(pid, pattern)}
+    for pid in tuple(pids):
+        if vllm_serve_argv(_read_cmdline(pid)) is not None:
+            pids.update(descendant_process_pids(pid))
+    return sorted(pids)
 
 
 def find_in_process_server_pids(root_pid: int | None = None) -> list[int]:

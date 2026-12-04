@@ -1,5 +1,6 @@
 """Native smoke observations never construct original equality-measurement evidence."""
 import copy
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 import shutil
@@ -53,6 +54,17 @@ def native_graph(tmp_path, monkeypatch):
         def __init__(self, **kwargs):
             calls.append(copy.deepcopy(kwargs))
             config.model_config.model = kwargs["model"]
+            config.model_config.tokenizer = kwargs["model"]
+            config.model_config.hf_config_path = None
+            spec = kwargs["speculative_config"]
+            if spec is not None:
+                draft = spec.get("model")
+                config.speculative_config = types.SimpleNamespace(
+                    **spec, target_model_config=config.model_config,
+                    draft_model_config=types.SimpleNamespace(model=draft, tokenizer=kwargs["model"]) if draft else None,
+                )
+            else:
+                config.speculative_config = None
             if "compilation_config" in kwargs:
                 kwargs["compilation_config"]["mutated_by_engine"] = True
 
@@ -107,6 +119,58 @@ def test_native_draft_uses_the_target_view(native_graph, explicit):
     assert spec.get("model") == (str(model) if explicit else None)
 
 
+def test_native_uses_embedded_mtp(native_graph):
+    native, args, model, _, _, calls = native_graph
+    spec = {"method": "qwen3_5_mtp", "num_speculative_tokens": 1}
+    result = native._run_arm(args, model, spec, enforce_eager=True)
+    assert result["passed"], result
+    assert calls[0]["speculative_config"] == spec
+
+
+@pytest.mark.parametrize("field", ["model", "tokenizer", "hf_config_path", "speculative_config", "draft", "missing"])
+def test_eager_refuses_unbound_engine_before_generation_and_route_sweep(native_graph, monkeypatch, field):
+    native, args, model, config, _, _ = native_graph
+    args.route_sweep_out = model.parent / "sweep.json"
+    foreign = model.parent / "other"
+    foreign.mkdir()
+    engine = sys.modules["vllm"].LLM
+    start = engine.__init__
+
+    def load(self, **kwargs):
+        start(self, **kwargs)
+        if field == "missing":
+            self.llm_engine = types.SimpleNamespace()
+        elif field == "speculative_config":
+            config.speculative_config = types.SimpleNamespace(model=str(foreign))
+        elif field == "draft":
+            config.speculative_config.draft_model_config.model = str(foreign)
+        else:
+            setattr(config.model_config, field, str(foreign))
+
+    monkeypatch.setattr(engine, "__init__", load)
+    monkeypatch.setattr(engine, "generate", lambda *args: pytest.fail("unbound generation"))
+    monkeypatch.setattr(engine, "apply_model", lambda *args: pytest.fail("unbound route sweep"))
+    spec = {"model": str(model), "num_speculative_tokens": 1} if field == "draft" else None
+    failed = native._run_arm(args, model, spec, enforce_eager=True)
+    assert not failed["passed"] and "resolved vLLM" in failed["detail"]
+    assert native._record_arm(args, model, spec, failed)
+    assert load_shipcard(args.shipcard)["slots"]["native_export.eager"]["passed"] is False
+    assert not args.route_sweep_out.exists()
+
+
+@pytest.mark.parametrize(("name", "config", "reason"), [
+    ("adapter_config.json", {}, "adapter_config.json"),
+    ("config.json", {"base_model_name_or_path": "fixture"}, "base_model_name_or_path"),
+    ("tokenizer_config.json", {"auto_map": {"AutoTokenizer": ["remote/repo--tokenizer.Test", None]}}, "auto_map"),
+])
+def test_native_refuses_checkpoint_config_redirects_before_engine_load(native_graph, name, config, reason):
+    native, args, model, _, _, calls = native_graph
+    (model / name).write_text(json.dumps(config))
+    failed = native._run_arm(args, model, None, enforce_eager=True)
+    assert not failed["passed"] and not calls
+    assert reason in failed["detail"]
+
+
 def test_native_refuses_an_in_place_view_write(native_graph, monkeypatch):
     native, args, model, _, _, _ = native_graph
     engine = sys.modules["vllm"].LLM
@@ -128,7 +192,7 @@ def test_native_refuses_an_in_place_view_write(native_graph, monkeypatch):
     monkeypatch.setattr(engine, "generate", write_weight)
     result = native._run_arm(args, model, None, enforce_eager=True)
     assert not result["passed"] and "checkpoint_identity" not in result
-    assert "weight container" in result["detail"]
+    assert "load files changed" in result["detail"]
 
 
 @pytest.mark.parametrize("eager", [True, False])
@@ -308,7 +372,7 @@ def test_smoke_refuses_checkpoint_drift_during_generation(native_graph, monkeypa
     monkeypatch.setattr(engine, "generate", replace_weights)
     result = native._run_arm(args, model, None, enforce_eager=eager)
     assert not result["passed"]
-    assert "weight container" in result["detail"] and "changed during snapshot" in result["detail"]
+    assert "load files changed during snapshot" in result["detail"]
     assert "checkpoint_identity" not in result
 
 
@@ -337,7 +401,7 @@ def test_sweep_write_checks_the_engine_load_snapshot(native_graph, monkeypatch, 
     assert collected and result["passed"] is (not drift)
     if drift:
         assert not path.exists()
-        assert "weight container" in result["detail"]
+        assert "load files changed" in result["detail"]
     else:
         assert json.loads(path.read_bytes())["checkpoint_identity"] == result["checkpoint_identity"]
 

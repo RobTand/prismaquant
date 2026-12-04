@@ -1,6 +1,7 @@
 """Checkpoint identity and environment checks shared by engine loads."""
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 
 from .digests import is_sha256hex
@@ -19,6 +20,35 @@ def check_load_environment(environment):
     for name in FORBIDDEN_LOAD_ENV_VARS:
         if environment.get(name):
             raise ValueError(f"checkpoint load override is forbidden: {name}")
+
+
+def check_checkpoint_load_config(snapshot):
+    files = snapshot["load_signatures"]
+    if "adapter_config.json" in files:
+        raise ValueError("checkpoint load override is forbidden: adapter_config.json")
+
+    def external_class(value):
+        if isinstance(value, (list, dict)):
+            return any(external_class(item) for item in (value.values() if isinstance(value, dict) else value))
+        return isinstance(value, str) and "--" in value
+
+    def check(value):
+        if isinstance(value, list):
+            for item in value:
+                check(item)
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if (key in {"base_model_name_or_path", "hf_config_path", "model_weights",
+                            "speculative_config", "speculators_config"} and item is not None
+                        or key == "auto_map" and external_class(item)):
+                    raise ValueError(f"checkpoint load override is forbidden: {key}")
+                check(item)
+
+    if snapshot["config_bytes"] is not None:
+        check(json.loads(snapshot["config_bytes"]))
+    for name in ("tokenizer_config.json", "processor_config.json", "preprocessor_config.json"):
+        if name in files:
+            check(json.loads(snapshot["read_artifact_file"](name, max_bytes=16 * 1024 * 1024)))
 
 
 def parse_checkpoint_identity(identity: object) -> dict[str, str]:

@@ -17,6 +17,7 @@ on Blackwell. Pass `--no-flashinfer-upgrade` to skip.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 import subprocess
@@ -181,7 +182,7 @@ def _resolve_validation_target_profile(
 
 
 def summarize_quantization_config(cfg_path: Path) -> None:
-    cfg = json.load(open(cfg_path))
+    cfg = json.loads(cfg_path.read_bytes())
     qc = cfg.get("quantization_config", {})
     print(f"[validate] quant_method: {qc.get('quant_method', '<missing>')}")
     print(f"[validate] format:       {qc.get('format', '<missing>')}")
@@ -358,21 +359,13 @@ def _graph_rank_observation(model, *, model_dir: str) -> dict:
             "model_config_sha256": file_sha256hex(Path(model_dir) / "config.json")}
 
 
-def _graph_serve_scope(llm, model_dir: Path, supplied: dict, *, image: str,
+def _graph_serve_scope(llm, config, model_dir: Path, supplied: dict, *, image: str,
                        source_sha256: str, config_sha256: str) -> tuple[dict, dict, list]:
     """Observe the actual loaded engine, separately from its supplied config."""
     import re
     from collections.abc import Mapping
     from functools import partial
-    from .digests import canonical_json_bytes, file_sha256hex
-
-    config = getattr(getattr(llm, "llm_engine", None), "vllm_config", None)
-    model = getattr(config, "model_config", None)
-    loaded = getattr(model, "model", None)
-    if not isinstance(loaded, str) or Path(loaded) != model_dir:
-        raise ValueError("the observed loaded model differs from the requested artifact")
-    if file_sha256hex(model_dir / "config.json") != config_sha256:
-        raise ValueError("the artifact config.json bytes changed during load")
+    from .digests import canonical_json_bytes
     if not isinstance(image, str) or re.fullmatch(r".+@sha256:[0-9a-f]{64}", image) is None:
         raise ValueError("the graph smoke has no observed content-addressed image")
     if not isinstance(source_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", source_sha256) is None:
@@ -428,7 +421,7 @@ def _graph_serve_scope(llm, model_dir: Path, supplied: dict, *, image: str,
 
 
 def _run_arm(args, model_dir: Path, spec: dict | None, *,
-             enforce_eager: bool) -> dict:
+             enforce_eager: bool, view=None) -> dict:
     """One load+generate smoke. Returns a shipcard-shaped verdict block."""
     arm = "eager" if enforce_eager else "graph"
     print(f"[validate] starting vLLM ({arm} arm) ...", flush=True)
@@ -448,7 +441,9 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
         check_load_environment(os.environ)
         for name in FORBIDDEN_LOAD_ENV_VARS:
             os.environ.pop(name, None)
-        with open_verified_load_view(model_dir, require_weight_manifest=not enforce_eager) as view:
+        context = (nullcontext(view) if view is not None else
+                   open_verified_load_view(model_dir, require_weight_manifest=not enforce_eager))
+        with context as view:
             require_native_lane_artifact(view.path)
             engine_spec = _bind_speculative_model(spec, model_dir, view.path)
             identity = checkpoint_identity_from_snapshot(view.snapshot)
@@ -494,6 +489,48 @@ def _bind_speculative_model(spec, model_dir, view_path):
     return spec
 
 
+def _verify_loaded_engine_binding(llm, view, spec):
+    engine = getattr(llm, "llm_engine", None)
+    config = getattr(engine, "vllm_config", None)
+    if config is None or not hasattr(config, "speculative_config"):
+        raise ValueError("missing resolved vLLM engine configuration")
+
+    def check_path(value, label):
+        if not isinstance(value, str) or Path(value) != view.path:
+            raise ValueError(f"resolved vLLM {label} differs from the verified load view")
+
+    def check_model(model, label):
+        check_path(getattr(model, "model", None), label)
+        for name in ("tokenizer", "hf_config_path", "model_weights"):
+            value = getattr(model, name, None)
+            if value is not None and (name != "model_weights" or value != ""):
+                check_path(value, f"{label} {name}")
+
+    check_model(getattr(config, "model_config", None), "model")
+    if hasattr(engine, "model_config"):
+        check_model(engine.model_config, "engine model")
+    resolved = config.speculative_config
+    if (resolved is None) != (spec is None):
+        raise ValueError("resolved vLLM speculative configuration differs from the request")
+    if resolved is not None:
+        target = getattr(resolved, "target_model_config", None)
+        if target is not None:
+            check_model(target, "speculative target model")
+        model = getattr(resolved, "model", None)
+        draft = getattr(resolved, "draft_model_config", None)
+        if model is not None:
+            check_path(model, "speculative model")
+        if draft is not None:
+            check_model(draft, "speculative draft model")
+        if model is None and draft is None and not (
+            _speculative_config_uses_embedded_mtp(spec)
+            and _speculative_config_uses_embedded_mtp({"method": getattr(resolved, "method", None)})
+        ):
+            raise ValueError("missing resolved vLLM speculative model or embedded MTP")
+    view.check_unchanged()
+    return config
+
+
 def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, enforce_eager, arm, sweep_path):
     import copy
 
@@ -537,12 +574,13 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, enforce_ea
             max_model_len=args.max_model_len,
             max_num_seqs=getattr(args, "max_num_seqs", 1),
             tensor_parallel_size=getattr(args, "tensor_parallel_size", 1),
-            speculative_config=spec,
+            speculative_config=copy.deepcopy(spec),
             **({"compilation_config": copy.deepcopy(compilation)} if not enforce_eager else {}),
         )
+        config = _verify_loaded_engine_binding(llm, view, spec)
         if not enforce_eager:
             scope, resolved, ranks = _graph_serve_scope(
-                llm, view.path, compilation, image=image,
+                llm, config, view.path, compilation, image=image,
                 source_sha256=source_sha256, config_sha256=config_sha256)
             graph_metrics["serve_scope"] = scope
             graph_metrics["graph_smoke_observation"] = {"resolved": resolved, "ranks": ranks,
@@ -715,11 +753,20 @@ def main():
         for enforce_eager in arms:
             fill_slot(args.shipcard, "native_export.eager" if enforce_eager else "native_export.graph", None)
 
+    from .shipcard import open_verified_load_view
+
     model_dir = Path(args.model)
-    target_profile = _resolve_validation_target_profile(
-        model_dir,
-        args.target_profile,
-    )
+    try:
+        with open_verified_load_view(model_dir, require_weight_manifest=not all(arms)) as view:
+            return _validate_view(args, model_dir, arms, view)
+    except (OSError, ValueError) as exc:
+        print(f"[validate] REFUSED: {exc}", file=sys.stderr)
+        return 1
+
+
+def _validate_view(args, model_dir, arms, view):
+    require_native_lane_artifact(view.path)
+    target_profile = _resolve_validation_target_profile(view.path, args.target_profile)
     print(f"[validate] target profile: {target_profile}", flush=True)
 
     if not args.no_flashinfer_upgrade:
@@ -728,11 +775,7 @@ def main():
             version = args.flashinfer_version
         maybe_upgrade_flashinfer(version, package_names=package_names, env=env)
 
-    summarize_quantization_config(model_dir / "config.json")
-
-    # The lane check runs before any vLLM import: a foreign-lane artifact
-    # must refuse here, not inside the loader.
-    require_native_lane_artifact(model_dir)
+    summarize_quantization_config(view.path / "config.json")
 
     os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     spec = None
@@ -742,7 +785,7 @@ def main():
 
     verdicts = []
     for enforce_eager in arms:
-        verdict = _run_arm(args, model_dir, spec, enforce_eager=enforce_eager)
+        verdict = _run_arm(args, model_dir, spec, enforce_eager=enforce_eager, view=view)
         if not _record_arm(args, model_dir, spec, verdict):
             verdict["passed"] = False
         verdicts.append(verdict)

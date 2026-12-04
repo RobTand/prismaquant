@@ -135,6 +135,15 @@ pub fn model_shas(
 ) -> R<Vec<String>> {
     let (root, opened) = fsx::open_root(root_path)?;
     let tree = fsx::walk(&root)?;
+    if let Some(e) = tree.iter().find(|e| {
+        !e.top
+            && !e.dir
+            && [".safetensors", ".pqcb", ".gguf"]
+                .iter()
+                .any(|ext| e.name.ends_with(ext))
+    }) {
+        return decline(format!("nested weight container is unsupported: {}", e.rel));
+    }
     let top: Vec<&Entry> = tree.iter().filter(|e| e.top).collect();
     for e in &top {
         match is_stage(&e.name) {
@@ -322,6 +331,30 @@ pub fn weight_manifest(root_path: &str, threads: usize) -> R<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_weight_files_decline_identity() {
+        let root = std::env::temp_dir().join(format!("pq-shipcard-rs-nested-{}", std::process::id()));
+        std::fs::create_dir(&root).expect("create private test path");
+        let nested = root.join("subdir");
+        std::fs::create_dir(&nested).expect("mkdir");
+        let scopes = [Scope { native: false, readme: false, figures: false }];
+        let mut results = Vec::new();
+        for suffix in ["safetensors", "pqcb", "gguf"] {
+            let name = format!("weights.{suffix}");
+            let path = nested.join(&name);
+            std::fs::write(&path, b"fixture").expect("write nested file");
+            let before = model_shas(root.to_str().expect("utf-8"), &scopes, 1, 0);
+            std::fs::rename(path, root.join(&name)).expect("move file to root");
+            let after = model_shas(root.to_str().expect("utf-8"), &scopes, 1, 0);
+            results.push((name, before, after));
+        }
+        std::fs::remove_dir_all(&root).expect("cleanup");
+        for (name, nested, top) in results {
+            assert_eq!(nested.unwrap_err().0, format!("nested weight container is unsupported: subdir/{name}"));
+            assert_eq!(top.expect("top-level file is supported").len(), 1);
+        }
+    }
 
     #[test]
     fn suffix_matches_pathlib() {

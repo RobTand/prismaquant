@@ -481,6 +481,34 @@ def test_cli_retains_full_v2_and_replays_against_card_and_model(tmp_path, monkey
         assert any(p.startswith("route.census:") for p in shipcard.verify(card, model_dir=model_dir))
 
 
+@pytest.mark.parametrize("defect", ["weight digest", "symlink"])
+def test_scoped_census_fill_reads_weights_and_requires_real_root(tmp_path, monkeypatch, capsys, defect):
+    from prismaquant.shipcard_cli import main
+
+    census, binding, build, root, _ = fixture(tmp_path, monkeypatch)
+    card = shipcard.open_shipcard(root, build=build, lane="tessera")
+    card_path = root / "shipcard.json"
+    census_path, recipe_path = tmp_path / "census.json", tmp_path / "layer_config.json"
+    census_path.write_text(_text(census))
+    recipe_path.write_text(binding["layer_config_json"])
+    model_dir = root
+    if defect == "weight digest":
+        path = root / shipcard.WEIGHT_CONTENT_MANIFEST_FILENAME
+        manifest = json.loads(path.read_bytes())
+        manifest["files"]["model.safetensors"]["sha256"] = "f" * 64
+        path.write_text(_text(manifest))
+        assert card["weight_stat_attestation"] == shipcard.weight_stat_attestation(root)
+        reason = "weight content differs from the immutable export manifest"
+    else:
+        model_dir = tmp_path / "alias"
+        model_dir.symlink_to(root, target_is_directory=True)
+        reason = "artifact root must be a real directory"
+    assert main(["fill-route-census", str(card_path), "--census", str(census_path),
+                 "--layer-config", str(recipe_path), "--model-dir", str(model_dir)]) == 2
+    assert reason in capsys.readouterr().err
+    assert shipcard.load_shipcard(card_path)["slots"]["route.census"] is None
+
+
 def test_duplicate_json_keys_do_not_replace_price_units():
     with pytest.raises(receipt.TesseraRouteReceiptError, match="duplicate"):
         receipt.parse_census_json('{"unit": "BF16", "unit": "BF16"}', where="fixture")

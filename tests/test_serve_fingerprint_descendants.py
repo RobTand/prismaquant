@@ -26,6 +26,17 @@ def test_server_discovery_uses_process_identity_not_payload_substrings(monkeypat
     assert serve_fingerprint._looks_like_vllm_process(123) is expected
 
 
+def test_server_discovery_keeps_descendants_with_generic_process_titles(monkeypatch):
+    parent = {27: 1, 28: 27, 29: 28, 30: 1}
+    argv = {27: ["/venv/bin/python3", "/venv/bin/vllm", "serve", "/fixture"],
+            28: ["/venv/bin/python3", "-c", "worker"], 29: ["helper"], 30: ["helper"]}
+    monkeypatch.setattr(serve_fingerprint, "_proc_pids", lambda **_: sorted(parent))
+    monkeypatch.setattr(serve_fingerprint, "_read_process_ppid", lambda pid, **_: parent[pid])
+    monkeypatch.setattr(serve_fingerprint, "_read_cmdline", argv.__getitem__)
+    monkeypatch.setattr(serve_fingerprint, "_read_process_name", lambda pid: Path(argv[pid][0]).name)
+    assert serve_fingerprint.find_server_pids() == [27, 28, 29]
+
+
 def test_stable_fingerprint_excludes_phase_but_binds_runtime_stack_fields():
     pre = {
         "attestation_phase": "pre",

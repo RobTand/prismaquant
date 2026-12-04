@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import sys
 import types
 
@@ -146,3 +148,13 @@ def test_an_unquantized_checkpoint_keeps_its_legacy_behavior(tmp_path):
     change what a dense smoke does today, which is not this issue's bargain."""
     _write_config(tmp_path, None)
     assert require_native_lane_artifact(tmp_path) is None
+
+
+def test_native_cli_refuses_fifo_config_before_preflight(tmp_path):
+    os.mkfifo(tmp_path / "config.json")
+    result = subprocess.run([
+        sys.executable, "-m", "prismaquant.validate_native_export", "--model", str(tmp_path),
+        "--no-flashinfer-upgrade",
+    ], capture_output=True, text=True, timeout=20, check=False)
+    assert result.returncode == 1
+    assert "regular file or real directory: config.json" in result.stderr

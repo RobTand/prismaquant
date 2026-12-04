@@ -1,8 +1,12 @@
 """The ship gate binds quality results to the live server and its weights."""
 import json
 import os
+import selectors
 import signal
 import stat
+import subprocess
+import sys
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +18,7 @@ from tools import serve_fingerprint
 
 @pytest.fixture
 def served_checkpoint(tmp_path, monkeypatch):
-    base_url = "http://fixture.invalid:8000"
+    base_url = "http://127.0.0.1:8000"
     answer = "The fixture generates a complete sentence."
     response = {"choices": [{"text": answer, "message": {"content": f"Reasoning</think>{answer}"},
                              "logprobs": {"token_logprobs": [None, -2.12, -2.12]}}]}
@@ -32,14 +36,19 @@ def served_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(shipcard, "git_provenance", lambda: {"commit": "a" * 40})
     view_context = shipcard.open_verified_load_view(first)
     view = view_context.__enter__()
-    binding = json.dumps(serve_checkpoint.checkpoint_load_binding(view))
+    binding = serve_checkpoint.checkpoint_load_binding(view, ["--served-model-name", "any"])
 
     def process_environment(pid):
         assert pid == 27
-        return {serve_checkpoint.CHECKPOINT_LOAD_ENV: binding}
+        return {serve_checkpoint.CHECKPOINT_LOAD_ENV: json.dumps(binding)}
 
     monkeypatch.setattr(serve_fingerprint, "_read_process_environment", process_environment)
     monkeypatch.setattr(serve_fingerprint, "verify_live_listener_session", lambda *a, **kw: None)
+    monkeypatch.setattr(serve_fingerprint, "find_server_pids", lambda: [27])
+    monkeypatch.setattr(serve_fingerprint, "descendant_process_pids", lambda _: [])
+    monkeypatch.setattr(serve_fingerprint, "_read_cmdline", lambda pid: (
+        ["/venv/bin/python3", "/venv/bin/vllm", *binding["vllm_argv"][1:]] if pid == 27 else ["VLLM::EngineCore"]
+    ))
     models = serve_fingerprint.models_endpoint_binding_from_bytes(
         json.dumps({"object": "list", "data": [{
             "id": "any", "object": "model", "owned_by": "vllm", "root": str(view.path),
@@ -48,11 +57,14 @@ def served_checkpoint(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(serve_fingerprint, "query_models_endpoint_binding", lambda *a, **kw: models)
     manifest = {"schema": serve_fingerprint.MANIFEST_SCHEMA, "served_model_name": "any",
-                "processes": [{"pid": 27}], "models_endpoint_binding": models}
+                "processes": [{"pid": 27}], "models_endpoint_binding": models,
+                "listener_binding": {"listeners": [{"port": 8000, "address": "0.0.0.0", "pids": [27]}]}}
 
     manifest_path = tmp_path / "serve.json"
     manifest_path.write_text(json.dumps(manifest))
-    def validate(root):
+    def validate(root, *, check_view=False):
+        if check_view:
+            view.check_unchanged()
         return serve_checkpoint.main([
             "validate", "--base-url", base_url, "--model-name", "any",
             "--artifact-dir", str(root), "--shipcard", str(root / "shipcard.json"),
@@ -60,7 +72,7 @@ def served_checkpoint(tmp_path, monkeypatch):
         ])
 
     try:
-        yield first, second, validate, manifest_path, json.loads(binding)
+        yield first, second, validate, manifest_path, binding
     finally:
         # The drift tests can invalidate the fixture's view before teardown.
         view_context.__exit__(GeneratorExit, GeneratorExit(), None)
@@ -110,7 +122,7 @@ def test_failed_validation_revokes_previous_ship_gate(served_checkpoint, monkeyp
             json.dumps({"object": "list", "data": [{
                 "id": "any", "object": "model", "owned_by": "vllm", "root": str(second),
                 "max_model_len": 2048, "created": 1,
-            }]}).encode(), request_url="http://fixture.invalid:8000/v1/models", expected_served_model="any",
+            }]}).encode(), request_url=manifest["models_endpoint_binding"]["request_url"], expected_served_model="any",
         )
         if failure == "missing root":
             del models["model"]["root"]
@@ -160,12 +172,15 @@ def test_launcher_refuses_load_overrides(tmp_path, override):
 @pytest.mark.parametrize("override", [
     "--tokenizer=local", "--revision=local", "--config-format=hf",
     "--download-dir=local", "--enable_lora", "--model-loader-extra-config.x=1",
-    "--lora-modules+=fixture", "--spec-model=fixture", "-sc={}",
+    "--lora-modules+=fixture", "--spec-model=fixture", "-sc={}", "--model-impl=fixture",
+    "--override-generation-config={}", "--chat-template=fixture", "--quantization-param-path=fixture",
+    "@args.txt", "--unknown", "extra-positional", "--enforce-eag", "--runner=fixture",
 ])
-def test_launcher_refuses_additional_load_overrides(tmp_path, override):
+def test_launcher_refuses_additional_load_overrides(tmp_path, override, capsys):
     with pytest.raises(SystemExit) as exc:
         serve_checkpoint.main([str(tmp_path / "missing"), override])
     assert exc.value.code == 2
+    assert "allowlisted flags" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name", [
@@ -186,6 +201,7 @@ def test_live_binding_refuses_one_process_with_load_override(served_checkpoint, 
     manifest = json.loads(manifest_path.read_bytes())
     manifest["processes"].append({"pid": 28})
     manifest_path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(serve_fingerprint, "find_server_pids", lambda: [27, 28])
 
     def environment(pid):
         values = {serve_checkpoint.CHECKPOINT_LOAD_ENV: json.dumps(binding)}
@@ -196,6 +212,56 @@ def test_live_binding_refuses_one_process_with_load_override(served_checkpoint, 
     monkeypatch.setattr(serve_fingerprint, "_read_process_environment", environment)
     assert validate(first) == 1
     assert shipcard.load_shipcard(first / "shipcard.json")["slots"]["ship_gate"] is None
+
+
+@pytest.mark.parametrize("change", ["flag", "model", "new worker", "replaced worker"])
+def test_live_binding_refuses_changed_launch_or_process_membership(served_checkpoint, monkeypatch, capsys, change):
+    first, second, validate, manifest_path, binding = served_checkpoint
+    assert validate(first) == 0
+    if change in {"flag", "model"}:
+        argv = binding["vllm_argv"].copy()
+        if change == "flag":
+            argv.append("--model-impl=fixture")
+        else:
+            argv[2] = str(second)
+        monkeypatch.setattr(serve_fingerprint, "_read_cmdline", lambda _: argv)
+        reason = "serve argv differs"
+    else:
+        if change == "replaced worker":
+            manifest = json.loads(manifest_path.read_bytes())
+            manifest["processes"].append({"pid": 28})
+            manifest_path.write_text(json.dumps(manifest))
+        monkeypatch.setattr(serve_fingerprint, "find_server_pids", lambda: [27, 29])
+        reason = "serving process set differs"
+    assert validate(first) == 1
+    assert reason in capsys.readouterr().err
+    assert shipcard.load_shipcard(first / "shipcard.json")["slots"]["ship_gate"] is None
+
+
+def test_live_binding_and_first_view_survive_second_view(served_checkpoint):
+    first, _, validate, _, binding = served_checkpoint
+    shard = first / "model.safetensors"
+    before = shard.stat()
+    with shipcard.open_verified_load_view(first) as other:
+        assert other.path != Path(binding["load_view_root"])
+        assert shard.stat().st_nlink == before.st_nlink + 1
+    after = shard.stat()
+    assert after.st_nlink == before.st_nlink
+    assert after.st_ctime_ns != before.st_ctime_ns
+    assert after.st_mtime_ns == before.st_mtime_ns
+    assert validate(first, check_view=True) == 0
+
+
+def test_original_mtime_does_not_hide_changed_load_bytes(served_checkpoint):
+    first, _, validate, _, _ = served_checkpoint
+    shard = first / "model.safetensors"
+    old = shard.stat()
+    shard.write_bytes(b"ZZZZ")
+    os.utime(shard, ns=(old.st_atime_ns, old.st_mtime_ns))
+    assert shard.stat().st_mtime_ns == old.st_mtime_ns
+    with pytest.raises(ValueError, match="weight content differs"):
+        validate(first, check_view=True)
+    assert validate(first) == 1
 
 
 def bad_weight_manifest(root):
@@ -290,6 +356,7 @@ def test_launcher_uses_private_view_and_cleans_up(tmp_path, monkeypatch, signum)
             assert "VLLM_MODEL_REDIRECT_PATH" not in env
             binding = json.loads(env[serve_checkpoint.CHECKPOINT_LOAD_ENV])
             assert binding["load_view_root"] == str(self.path)
+            assert binding["vllm_argv"] == argv
             info = self.path.stat()
             assert binding["load_view_dir_identity"] == {"device": info.st_dev, "inode": info.st_ino}
 
@@ -316,7 +383,115 @@ def test_launcher_uses_private_view_and_cleans_up(tmp_path, monkeypatch, signum)
     monkeypatch.setattr(serve_checkpoint.subprocess, "Popen", Process)
     assert serve_checkpoint.main([str(root), *flags]) == (128 + signum if signum else 0)
     assert signals == ([(Process.pid, signum)] if signum else [])
-    assert len(view_paths) == 1 and not view_paths[0].exists()
+    assert len(view_paths) == 1 and not view_paths[0].parent.exists()
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o755, 0o1777, 0o770, 0o775, 0o777])
+def test_load_view_requires_protected_ancestors(tmp_path, monkeypatch, mode):
+    root, outer = tmp_path / "checkpoint", tmp_path / "outer"
+    root.mkdir()
+    (root / "model.safetensors").write_bytes(b"fixture")
+    outer.mkdir()
+    parent = outer / "views"
+    parent.mkdir(mode=0o700)
+    outer.chmod(mode)
+    monkeypatch.setenv("PQ_LOAD_VIEW_DIR", str(parent))
+    if mode & 0o022 and not mode & stat.S_ISVTX:
+        with pytest.raises(ValueError, match="unsafe rename.*PQ_LOAD_VIEW_DIR"):
+            with shipcard.open_verified_load_view(root):
+                pytest.fail("view under unsafe ancestor")
+    else:
+        # Exercise a sticky directory as the immediate parent of a private guard.
+        monkeypatch.setenv("PQ_LOAD_VIEW_DIR", str(outer))
+        with shipcard.open_verified_load_view(root) as view:
+            assert view.path.parent.parent == outer
+            assert stat.S_IMODE(view.path.parent.stat().st_mode) == 0o700
+            assert stat.S_IMODE(view.path.stat().st_mode) == 0o700
+            assert os.path.samefile(view.path / "model.safetensors", root / "model.safetensors")
+            assert shipcard.load_view_stat_sha256(view.path, view.snapshot["root_identity"]) == view.stat_sha256
+
+
+def test_live_view_rechecks_ancestor_mode(served_checkpoint, capsys):
+    first, _, validate, _, _ = served_checkpoint
+    assert validate(first) == 0
+    first.parent.chmod(0o777)
+    try:
+        assert validate(first) == 1
+        assert "unsafe rename" in capsys.readouterr().err
+    finally:
+        first.parent.chmod(0o700)
+
+
+def test_load_view_refuses_cross_device_parent(tmp_path, monkeypatch):
+    root, parent = tmp_path / "checkpoint", tmp_path / "views"
+    root.mkdir()
+    parent.mkdir()
+    (root / "model.safetensors").write_bytes(b"fixture")
+    monkeypatch.setenv("PQ_LOAD_VIEW_DIR", str(parent))
+    real_lstat = Path.lstat
+
+    def lstat(path):
+        info = real_lstat(path)
+        return SimpleNamespace(st_dev=info.st_dev + 1, st_uid=info.st_uid, st_mode=info.st_mode) if path == parent else info
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    with pytest.raises(ValueError, match="same device"):
+        with shipcard.open_verified_load_view(root):
+            pytest.fail("cross-device load view")
+    assert not list(parent.iterdir())
+
+
+def test_read_only_mount_is_its_own_load_view(tmp_path, monkeypatch):
+    root = tmp_path / "mount"
+    root.mkdir(mode=0o755)
+    (root / "model.safetensors").write_bytes(b"fixture")
+    monkeypatch.setattr(os.path, "ismount", lambda path: path == root)
+    monkeypatch.setattr(os, "fstatvfs", lambda fd: SimpleNamespace(f_flag=os.ST_RDONLY))
+    with shipcard.open_verified_load_view(root) as view:
+        assert view.path == root
+        assert shipcard.load_view_stat_sha256(root, view.snapshot["root_identity"]) == view.stat_sha256
+    tmp_path.chmod(0o777)
+    try:
+        with pytest.raises(ValueError, match="unsafe rename"):
+            with shipcard.open_verified_load_view(root):
+                pytest.fail("read-only mount under unsafe ancestor")
+    finally:
+        tmp_path.chmod(0o700)
+
+
+def test_launcher_forwards_sigterm_to_real_child_and_removes_view(tmp_path):
+    root = tmp_path / "checkpoint"
+    root.mkdir()
+    (root / "model.safetensors").write_bytes(b"fixture")
+    entry = tmp_path / "vllm"
+    entry.write_text(f"#!{sys.executable}\nimport json, os, signal, sys\n"
+                     "print(json.dumps([os.getpid(), sys.argv[2]]), flush=True)\nsignal.pause()\n")
+    entry.chmod(0o700)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "PQ_LOAD_VIEW_DIR": str(tmp_path)}
+    with subprocess.Popen([sys.executable, "-m", "prismaquant.serve_checkpoint", str(root)],
+                          env=env, stdout=subprocess.PIPE, text=True) as launch:
+        child = None
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(launch.stdout, selectors.EVENT_READ)
+                assert ready.select(timeout=20), "child did not publish the view path"
+            child, path = json.loads(launch.stdout.readline())
+            guard = Path(path).parent
+            assert guard.is_dir()
+            assert (Path(path) / "model.safetensors").read_bytes() == b"fixture"
+            launch.terminate()
+            assert launch.wait(timeout=20) == 128 + signal.SIGTERM
+            assert not guard.exists()
+        finally:
+            if launch.poll() is None:
+                launch.terminate()
+                if child is not None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(child, signal.SIGKILL)
+                try:
+                    launch.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    launch.kill()
 
 
 def test_live_binding_refuses_in_place_view_mutation(served_checkpoint, capsys):

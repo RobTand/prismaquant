@@ -386,6 +386,34 @@ needs_engine = pytest.mark.skipif(not os.environ.get(shipcard_rs.ENGINE), reason
 
 
 @needs_engine
+@pytest.mark.parametrize("ext", ["safetensors", "pqcb", "gguf"])
+def test_python_and_rust_refuse_nested_weight_containers(tmp_path, monkeypatch, ext):
+    engine = os.environ[shipcard_rs.ENGINE]
+    monkeypatch.delenv(shipcard_rs.ENGINE)
+    monkeypatch.delenv(shipcard_rs.PIN)
+    (tmp_path / "model.safetensors").write_bytes(b"fixture weights")
+    nested = tmp_path / "subdir"
+    nested.mkdir()
+    path = nested / f"weights.{ext}"
+    path.write_bytes(b"nested fixture")
+    request = json.dumps({"op": "identity", "root": str(tmp_path), "threads": 1,
+                          "int_max_str_digits": 0, "scopes": [[False] * 3]}).encode()
+
+    def rust_identity():
+        result = subprocess.run([engine], input=request, capture_output=True, check=True, timeout=20)
+        return json.loads(result.stdout)
+
+    with pytest.raises(ValueError, match="nested weight container"):
+        shipcard.compute_model_sha(tmp_path)
+    with pytest.raises(ValueError, match="nested weight container"):
+        with shipcard.open_checkpoint_snapshot(tmp_path, verify_weight_content=True):
+            pytest.fail("snapshot admitted a nested weight file")
+    assert rust_identity() == {"status": "declined", "reason": f"nested weight container is unsupported: subdir/{path.name}"}
+    path.rename(tmp_path / path.name)
+    assert rust_identity() == {"status": "ok", "result": [shipcard.compute_model_sha(tmp_path)]}
+
+
+@needs_engine
 def test_engine_matches_interpreter_digit_limit_and_symlinked_roots(tmp_path, monkeypatch):
     pinned = {n: os.environ[n] for n in (shipcard_rs.ENGINE, shipcard_rs.PIN)}
     real = tmp_path / "real"

@@ -88,6 +88,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, Callable, Iterable, Mapping
 
 from .source_read_plan import safetensors_prefix_length
+from .checkpoint_identity import check_checkpoint_load_config
 from .digests import IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex
 from . import shipcard_rs
 from .shipcard_evidence import is_route_census_evidence_file, route_census_evidence_name
@@ -497,9 +498,13 @@ def _load_entries(dir_fd: int):
         yield parent, name, rel, st
 
 
-def _load_signatures(dir_fd: int):
-    return {rel: stat_signature(st) for _, _, rel, st in _load_entries(dir_fd)
+def _load_signatures(dir_fd: int, *, include_ctime: bool = False):
+    return {rel: stat_signature(st)[:5 if include_ctime else 4] for _, _, rel, st in _load_entries(dir_fd)
             if stat.S_ISREG(st.st_mode)}
+
+
+def _load_file_identities(signatures):
+    return {rel: sig[:4] for rel, sig in signatures.items()}
 
 
 def _walk_dir_fd_auxiliary(
@@ -562,6 +567,8 @@ def _identity_excluded(legacy_readme_hashed: bool, legacy_figures_hashed: bool) 
 def _auxiliary_files(root: Path, excluded: set[str]):
     for path in sorted(root.rglob("*")):
         _require_not_shipcard_stage(path, root)
+        if path.parent != root and path.name.endswith(_WEIGHT_SUFFIXES) and path.is_file():
+            raise ValueError(f"nested weight container is unsupported: {path.relative_to(root)}")
         if (not (path.parent == root and is_route_census_evidence_file(path.name))
                 and path.is_file() and path.name not in excluded and not path.name.startswith(".shipcard.")
                 and path.suffix not in {".safetensors", ".pqcb"}):
@@ -952,7 +959,7 @@ def open_checkpoint_snapshot(
     try:
         if verify_weight_content and (frozen_files is not None or allow_symlinks):
             raise ValueError("direct weight verification requires a real checkpoint directory")
-        load_files = _load_signatures(directory_fd) if verify_weight_content else None
+        load_files = _load_signatures(directory_fd, include_ctime=True) if verify_weight_content else None
         cfg_entry = _read_top_file_bytes(
             opened_root,
             "config.json",
@@ -1091,7 +1098,8 @@ def open_checkpoint_snapshot(
                 return []
             return [f"{root}: {filename} appeared during snapshot"]
 
-        def check_unchanged() -> list[str]:
+        def check_unchanged(*, recheck_ctime: bool = True) -> list[str]:
+            nonlocal load_files
             drift: list[str] = []
             try:
                 current_root = (
@@ -1106,6 +1114,21 @@ def open_checkpoint_snapshot(
                     or int(current_root.st_ino) != root_identity["inode"]
                 ):
                     drift.append(f"checkpoint directory changed during snapshot: {root}")
+            if load_files is not None and identity_error is None:
+                current = _load_signatures(directory_fd, include_ctime=True)
+                if current != load_files and not drift:
+                    if recheck_ctime and _load_file_identities(current) == _load_file_identities(load_files):
+                        # Hardlink changes also update ctime. Check bytes when ctime alone differs.
+                        with open_checkpoint_snapshot(root, require_weight_manifest=require_weight_manifest,
+                                                      verify_weight_content=True) as fresh:
+                            if (fresh["root_identity"] == root_identity
+                                    and fresh["load_signatures"] == _load_file_identities(load_files)
+                                    and fresh["load_content_sha256"] == load_content_sha256
+                                    and not fresh["check_unchanged"](recheck_ctime=False)):
+                                load_files = current
+                                return []
+                    drift.append(f"{root}: load files changed during snapshot")
+                return drift
             drift.extend(
                 _check_single_file_unchanged(
                     "config.json", config_bytes is not None, config_stat
@@ -1160,13 +1183,12 @@ def open_checkpoint_snapshot(
                                 drift.append(
                                     f"{root}: weight container {wname!r} changed during snapshot"
                                 )
-            if load_files is not None and _load_signatures(directory_fd) != load_files:
-                drift.append(f"{root}: load files changed during snapshot")
             return drift
 
-        def read_artifact_file(name: str) -> bytes:
+        def read_artifact_file(name: str, *, max_bytes: int | None = None) -> bytes:
             read = _read_top_file_bytes(
-                root, name, dir_fd=directory_fd, frozen_files=frozen_files, allow_symlinks=allow_symlinks,
+                root, name, dir_fd=directory_fd, frozen_files=frozen_files,
+                allow_symlinks=allow_symlinks, max_bytes=max_bytes,
             )
             if read is None:
                 raise FileNotFoundError(root / name)
@@ -1185,11 +1207,11 @@ def open_checkpoint_snapshot(
             "dir_fd": directory_fd,
             "identity_error": identity_error,
             "load_content_sha256": load_content_sha256,
-            "load_signatures": load_files,
+            "load_signatures": _load_file_identities(load_files) if load_files is not None else None,
             "check_unchanged": check_unchanged,
             "load_stat_sha256": lambda: _load_stat_sha256(
                 root_identity,
-                load_files if load_files is not None else [identity_signatures, weight_stats, manifest_stat],
+                _load_file_identities(load_files) if load_files is not None else [identity_signatures, weight_stats, manifest_stat],
                 check_unchanged,
             ),
         }
@@ -1217,16 +1239,50 @@ def _check_load_directory(path: Path, identity):
         raise ValueError(f"checkpoint directory changed during snapshot: {path}")
 
 
-def load_view_stat_sha256(path: Path, identity) -> str:
+_LOAD_VIEW_LOCATION = "use a private 0700 PQ_LOAD_VIEW_DIR on the same device"
+
+
+def _require_protected_path_chain(path: Path, *, as_parent: bool = False) -> os.stat_result:
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"load view requires an absolute path through real directories: {path}")
+    trusted = {0, os.geteuid()}
+    sticky_parent = False
+    for component in (*reversed(path.parents), path):
+        info = component.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"load view path must use real directories at {component}. {_LOAD_VIEW_LOCATION}")
+        writable = bool(info.st_mode & 0o022)
+        if (sticky_parent and info.st_uid not in trusted) or (
+            (component != path or as_parent)
+            and (info.st_uid not in trusted or (writable and not info.st_mode & stat.S_ISVTX))
+        ):
+            raise ValueError(f"load view path permits an unsafe rename at {component}. {_LOAD_VIEW_LOCATION}")
+        sticky_parent = writable
+    return info
+
+
+def _is_read_only_mount(path: Path, fd: int) -> bool:
+    return os.path.ismount(path) and bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY)
+
+
+def _require_load_view_root(path: Path, fd: int, identity) -> None:
+    info = _require_protected_path_chain(path)
+    _check_load_directory(path, identity)
+    if not (info.st_uid == os.geteuid() and not info.st_mode & 0o077) and not _is_read_only_mount(path, fd):
+        raise ValueError(f"load view directory must be private or a read-only mount. {_LOAD_VIEW_LOCATION}")
+
+
+def load_view_stat_sha256(path: Path, identity, *, expected_files=None) -> str:
     """Verify the live directory identity and return its current file stat digest."""
-    if not path.is_absolute() or any(parent.is_symlink() for parent in path.parents):
-        raise ValueError(f"load view must have an absolute path through real directories: {path}")
     fd, opened = _open_artifact_directory(path)
     try:
         if opened != identity:
             raise ValueError(f"load view directory identity differs: {path}")
+        _require_load_view_root(path, fd, identity)
         signatures = _load_signatures(fd)
-        _check_load_directory(path, identity)
+        _require_load_view_root(path, fd, identity)
+        if expected_files is not None and signatures != expected_files:
+            raise ValueError("live load view file stats differ from the checkpoint")
         return _load_signatures_sha256(identity, signatures)
     finally:
         os.close(fd)
@@ -1236,6 +1292,7 @@ def load_view_stat_sha256(path: Path, identity) -> str:
 class VerifiedLoadView:
     path: Path
     snapshot: Mapping[str, Any]
+    stat_sha256: str
     source_stat_sha256: str
     check_unchanged: Callable[[], None]
 
@@ -1246,15 +1303,18 @@ def open_verified_load_view(model_dir: str | os.PathLike, *, require_weight_mani
     source = Path(model_dir).absolute()
     source_fd, source_identity = _open_artifact_directory(source)
     try:
-        root = source.parent.resolve(strict=True) / source.name
+        root = source
         _check_load_directory(root, source_identity)
         with ExitStack() as stack:
             path = root
-            if not (os.path.ismount(root) and os.fstatvfs(source_fd).f_flag & os.ST_RDONLY):
-                parent = Path(os.environ.get("PQ_LOAD_VIEW_DIR") or root.parent).resolve(strict=True)
-                if parent.is_relative_to(root) or parent.stat().st_dev != source_identity["device"]:
-                    raise ValueError("load view parent must be outside the checkpoint on the same device")
-                path = Path(stack.enter_context(TemporaryDirectory(prefix=".pq-load-view-", dir=parent)))
+            if not _is_read_only_mount(root, source_fd):
+                parent = Path(os.environ.get("PQ_LOAD_VIEW_DIR") or root.parent).absolute()
+                parent_stat = _require_protected_path_chain(parent, as_parent=True)
+                if parent.is_relative_to(root) or parent_stat.st_dev != source_identity["device"]:
+                    raise ValueError(f"load view parent must be outside the checkpoint. {_LOAD_VIEW_LOCATION}")
+                guard = Path(stack.enter_context(TemporaryDirectory(prefix=".pq-load-view-", dir=parent)))
+                path = guard / "view"
+                path.mkdir(mode=0o700)
                 dest_fd, _ = _open_artifact_directory(path)
                 try:
                     for parent_fd, name, rel, st in _load_entries(source_fd):
@@ -1265,21 +1325,27 @@ def open_verified_load_view(model_dir: str | os.PathLike, *, require_weight_mani
                                     follow_symlinks=False)
                 finally:
                     os.close(dest_fd)
+            _require_protected_path_chain(path)
 
             snapshot = stack.enter_context(open_checkpoint_snapshot(
                 path, require_weight_manifest=require_weight_manifest, verify_weight_content=True,
             ))
+            check_checkpoint_load_config(snapshot)
             source_files = snapshot["load_signatures"]
             source_stat_sha256 = _load_signatures_sha256(source_identity, source_files)
+            view_id = snapshot["root_identity"]
+            view_fd = snapshot["dir_fd"]
+            stat_sha256 = snapshot["load_stat_sha256"]()
 
             def check_unchanged():
+                _require_load_view_root(path, view_fd, view_id)
                 snapshot["load_stat_sha256"]()
                 _check_load_directory(source, source_identity)
                 if _load_signatures(source_fd) != source_files:
                     raise ValueError(f"{root}: load files changed during snapshot")
 
             check_unchanged()
-            yield VerifiedLoadView(path, snapshot, source_stat_sha256, check_unchanged)
+            yield VerifiedLoadView(path, snapshot, stat_sha256, source_stat_sha256, check_unchanged)
             check_unchanged()
     finally:
         os.close(source_fd)

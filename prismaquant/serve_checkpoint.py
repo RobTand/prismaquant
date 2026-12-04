@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -17,33 +18,57 @@ from .checkpoint_identity import (
 from .shipcard import load_view_stat_sha256, open_verified_load_view
 
 CHECKPOINT_LOAD_ENV = "PQ_CHECKPOINT_LOAD"
-FORBIDDEN_LOAD_FLAGS = (
-    "--model", "--config", "--config-format", "--hf-config-path", "--hf-overrides",
-    "--load-format", "--revision", "--code-revision", "--tokenizer", "--tokenizer-revision",
-    "--tokenizer-mode", "--download-dir", "--model-loader-extra-config", "--lora-modules",
-    "--enable-lora", "--qlora-adapter-name-or-path", "--override-neuron-config",
-    "--model-weights", "--generation-config", "--weight-transfer-config",
-    "--speculative-config", "--spec-model", "--spec-method", "--spec-tokens", "-sc",
-)
+_SERVE_VALUE_FLAGS = frozenset("""
+    --served-model-name --host --port --max-model-len --max-num-seqs --max-num-batched-tokens
+    --gpu-memory-utilization --swap-space --cpu-offload-gb --tensor-parallel-size -tp
+    --pipeline-parallel-size -pp --data-parallel-size -dp --dtype --kv-cache-dtype
+    --quantization -q --compilation-config --uvicorn-log-level --seed --distributed-executor-backend
+    --attention-backend --block-size --api-key --max-logprobs --limit-mm-per-prompt
+""".split())
+ALLOWED_SERVE_FLAGS = _SERVE_VALUE_FLAGS | frozenset("""
+    --enforce-eager --trust-remote-code --enable-expert-parallel --disable-log-requests
+    --disable-log-stats --enable-prefix-caching --no-enable-prefix-caching
+    --enable-chunked-prefill --no-enable-chunked-prefill --language-model-only
+""".split())
 
 
-def checkpoint_load_binding(view):
+def _check_serve_flags(args):
+    tokens = iter(args)
+    seen = set()
+    for token in tokens:
+        flag, equals, value = token.partition("=")
+        if flag not in ALLOWED_SERVE_FLAGS or flag in seen:
+            raise ValueError("serve options must use unique allowlisted flags and one value per flag")
+        seen.add(flag)
+        if flag in _SERVE_VALUE_FLAGS:
+            value = value if equals else next(tokens, "")
+            if (not value or value.startswith("@") or (not equals and value.startswith("-")
+                                                       and re.fullmatch(r"-\d+(?:\.\d+)?", value) is None)):
+                raise ValueError(f"invalid value for serve option {flag}")
+        elif equals:
+            raise ValueError(f"serve option {flag} takes no value")
+
+
+def checkpoint_load_binding(view, vllm_args):
     snapshot = view.snapshot
+    view.check_unchanged()
     return {
         "checkpoint_identity": checkpoint_identity_from_snapshot(snapshot),
-        "stat_sha256": snapshot["load_stat_sha256"](),
+        "stat_sha256": view.stat_sha256,
         "load_view_root": str(view.path),
         "load_view_dir_identity": snapshot["root_identity"],
         "source_stat_sha256": view.source_stat_sha256,
         "load_content_sha256": snapshot["load_content_sha256"],
+        "vllm_argv": ["vllm", "serve", str(view.path), *vllm_args],
     }
 
 
 def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, checkpoint_snapshot):
     """Read the pre-load binding from the processes that serve this endpoint."""
     from tools.serve_fingerprint import (
-        MANIFEST_SCHEMA, models_endpoint_binding_identity, query_models_endpoint_binding,
-        server_environment_snapshot, verify_live_listener_session,
+        MANIFEST_SCHEMA, _read_cmdline, descendant_process_pids, find_server_pids, listener_binding,
+        models_endpoint_binding_identity, query_models_endpoint_binding, server_environment_snapshot,
+        verify_live_listener_session, vllm_serve_argv,
     )
 
     if not isinstance(manifest, Mapping) or manifest.get("schema") != MANIFEST_SCHEMA:
@@ -53,7 +78,9 @@ def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, ch
     session_error = verify_live_listener_session(manifest, base_url=base_url)
     if session_error is not None:
         raise ValueError(session_error)
-    pids = [row["pid"] for row in manifest["processes"]]
+    pids = find_server_pids()
+    if pids != sorted(row["pid"] for row in manifest["processes"]):
+        raise ValueError("live vLLM serving process set differs from the serve manifest")
     env = server_environment_snapshot(pids, names=(CHECKPOINT_LOAD_ENV, *FORBIDDEN_LOAD_ENV_VARS))
     for process in env["processes"]:
         check_load_environment(process["values"])
@@ -69,8 +96,21 @@ def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, ch
             or binding.get("source_stat_sha256") != checkpoint_snapshot["load_stat_sha256"]()):
         raise ValueError("live engine-load checkpoint identity or file stats differ from the artifact")
     view_root = Path(binding["load_view_root"])
+    argv = binding.get("vllm_argv")
+    if (not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv)
+            or argv[:3] != ["vllm", "serve", str(view_root)]):
+        raise ValueError("engine-load binding has no verified vLLM serve argv")
+    _check_serve_flags(argv[3:])
+    commands = {pid: command for pid in pids if (command := vllm_serve_argv(_read_cmdline(pid))) is not None}
+    if list(commands.values()) != [argv]:
+        raise ValueError("live vLLM serve argv differs from the engine-load binding")
+    api_pid = next(iter(commands))
+    listener = listener_binding(argv, manifest["listener_binding"], base_url=base_url)
+    owners = {pid for row in listener["listeners"] for pid in row.get("pids", ())}
+    if not owners or not owners <= {api_pid, *descendant_process_pids(api_pid)}:
+        raise ValueError("live vLLM serve command differs from the listener process tree")
     view_identity = binding.get("load_view_dir_identity")
-    view_stats = load_view_stat_sha256(view_root, view_identity)
+    view_stats = load_view_stat_sha256(view_root, view_identity, expected_files=checkpoint_snapshot["load_signatures"])
     if view_stats != binding.get("stat_sha256"):
         raise ValueError("live load view file stats differ from the engine-load binding")
     if "checkpoint_identity" in manifest and manifest["checkpoint_identity"] != identity:
@@ -106,11 +146,10 @@ def _serve(model, vllm_args, env):
     handlers = {sig: signal.signal(sig, forward) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         with open_verified_load_view(model) as view:
-            env[CHECKPOINT_LOAD_ENV] = json.dumps(checkpoint_load_binding(view))
+            binding = checkpoint_load_binding(view, vllm_args)
+            env[CHECKPOINT_LOAD_ENV] = json.dumps(binding)
             starting = True
-            process = subprocess.Popen(
-                ["vllm", "serve", str(view.path), *vllm_args], env=env, start_new_session=True,
-            )
+            process = subprocess.Popen(binding["vllm_argv"], env=env, start_new_session=True)
             starting = False
             with process:
                 if pending is not None:
@@ -132,16 +171,9 @@ def main(argv=None):
     parser.add_argument("model", type=Path)
     parser.add_argument("vllm_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
-    for arg in args.vllm_args:
-        flag = arg.partition("=")[0]
-        option = flag.partition(".")[0].removesuffix("+").replace("_", "-")
-        if option in FORBIDDEN_LOAD_FLAGS or (
-            option.startswith("--") and len(option) > 2
-            and any(override.startswith(option) for override in FORBIDDEN_LOAD_FLAGS)
-        ):
-            parser.error(f"checkpoint load override is forbidden: {flag}")
     env = dict(os.environ)
     try:
+        _check_serve_flags(args.vllm_args)
         check_load_environment(env)
         for name in FORBIDDEN_LOAD_ENV_VARS:
             env.pop(name, None)

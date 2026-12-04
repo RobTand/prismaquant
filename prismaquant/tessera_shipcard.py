@@ -464,7 +464,8 @@ def _cmd_fill_route_census(args: argparse.Namespace, *, shipcard, make_record) -
               "nothing.", file=sys.stderr)
         return 2
     try:
-        checkpoint = shipcard.open_checkpoint_snapshot(Path(model_dir).resolve(), card=card) if scoped else nullcontext()
+        checkpoint = (shipcard.open_checkpoint_snapshot(Path(model_dir), verify_weight_content=True)
+                      if scoped else nullcontext())
         with checkpoint as snapshot:
             record = make_route_census_record(
                 make_record=make_record,
