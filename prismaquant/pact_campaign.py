@@ -157,7 +157,7 @@ def main(argv=None):
                 except BaseException:
                     output.rename(staged)
                     raise
-    except (KeyError, TypeError, ValueError, OSError) as exc:
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
         parser.exit(2, f"{parser.prog}: {exc}\n")
 
 

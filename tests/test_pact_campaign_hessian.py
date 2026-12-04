@@ -67,11 +67,11 @@ def fit_fixture(tmp_path, monkeypatch, case, width):
     weights = write(source, "model.safetensors", save(teacher.state_dict()))
     from tests.native_source_contract_fixtures import producer_cpu_guard
     guard = producer_cpu_guard(tmp_path, monkeypatch)
-    teacher.reservations = []
+    teacher.reservations = {"before fit Hessian pass": [], "before fit Hessian writes": []}
     check = guard._check
     def admit(label, **kwargs):
-        if label == "before fit Hessian pass":
-            teacher.reservations.append(kwargs["reserve_bytes"])
+        if label in teacher.reservations:
+            teacher.reservations[label].append(kwargs["reserve_bytes"])
         return check(label, **kwargs)
     monkeypatch.setattr(guard, "_check", admit)
     monkeypatch.setattr(memory_management, "CaptureMemoryGuard", lambda _: guard)
@@ -144,8 +144,8 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
     teacher, fit, calibration = fit_fixture(tmp_path, monkeypatch, "", width)
     out = tmp_path / "out"
     pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
-    assert teacher.reservations == ([216, 184, 88] if width == 1 else [344, 88])
-    assert teacher.calls == len(fit) * (3 if width == 1 else 2)
+    assert teacher.reservations["before fit Hessian pass"] == ([240, 208, 112] if width == 1 else [368, 112])
+    assert teacher.reservations["before fit Hessian writes"] == [36] * 10 and teacher.calls == len(fit) * (3 if width == 1 else 2)
     receipt = campaign_json((out / "hessians.json").read_bytes())
     pin = campaign_json((out / "hessian_capture.pin.json").read_bytes())
     assert pin == receipt["hessian_reference"]
@@ -227,9 +227,9 @@ def test_refused_fit_leaves_no_output(tmp_path, monkeypatch, capsys, case, reaso
             return opened(path)
         monkeypatch.setattr(Path, "rename", before_rename)
         monkeypatch.setattr(stage.cache, "open_hessian_reference", post_publish)
-    with pytest.raises((SystemExit, RuntimeError)) as err:
+    with pytest.raises(SystemExit) as err:
         pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
-    assert reason in str(err.value) + capsys.readouterr().err
+    assert err.value.code == 2 and reason in capsys.readouterr().err
     assert not out.exists()
     if case in ("corrupt", "disk"):
         assert teacher.calls == 0

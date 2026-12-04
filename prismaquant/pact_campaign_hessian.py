@@ -106,8 +106,13 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard):
     widths.update((siblings, getattr(module, parent).shape[-1]) for module, stack in packed.items()
                   for parent, experts in stack.items() for siblings in experts.values())
     widest = max(widths.values())
+    config = getattr(model, "config", None)
+    text_config = getattr(config, "text_config", config)
+    vocab = getattr(text_config, "vocab_size", 0) or getattr(getattr(model, "lm_head", None), "out_features", 0)
+    forward_workspace = 4 * fit.shape[1] * max(int(vocab), widest)
     retained = sum(4 * cols * (cols + max_rows) for cols in widths.values())
-    guard.check("before fit Hessian pass", reserve_bytes=retained + 4 * widest * (2 * widest + fit.shape[1]))
+    guard.check("before fit Hessian pass",
+                reserve_bytes=retained + 4 * widest * (2 * widest + fit.shape[1]) + forward_workspace)
 
     def observe(names, x, weights, out):
         require(all(x.shape[-1] == w.shape[1] for w in weights), f"capture input width differs for {names}")
@@ -219,9 +224,11 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
         for offset in range(0, len(layers), width):
             lease.require_unchanged()
             grams = _fit_chunk(model, fit, layers[offset:offset+width], traces, max_rows, guard)
-            guard.check("before fit Hessian writes")
             while grams:
                 names, gram = grams.popitem()
+                cols = gram.hessian.shape[0]
+                write_scratch = 4 * cols * (cols + min(gram.count, max_rows)) + cols * cols
+                guard.check("before fit Hessian writes", reserve_bytes=write_scratch)
                 size = _write_fit_group(output, names, gram, keys, entries, counts, maxima, identities)
                 del gram
                 max_file = max(max_file, size)

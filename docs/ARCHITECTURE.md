@@ -25873,9 +25873,9 @@ alongside `routing_traces`. Stage 1, Stage 2 and the Stage 2 join check the plan
 topology, source files, capture image and both token populations before consuming
 the trace. Campaigns without a declared capture environment supply `capture_image`.
 Stage 0 `capture-hessians` runs one resident teacher in the capture image.
-The source recorder hashes the checkpoint shards through the descriptors used by the resident loader.
+The source recorder hashes the checkpoint shards through the descriptors used by the resident loader; `AutoConfig` bootstrap and `RowEmbedding` lookups rely on `ST_RDONLY` container mounts and stat fences while #2010 remains open (`tessera_campaign.py` keeps its automatic-capture refusal intact).
 The stage checks the pinned row replica through the final pass. It checks every routed stack against the fit indices and weights on each pass.
-Before the first pass, the stage checks free disk space for all entries. Each pass reserves memory for its shared inputs and work buffers.
+Before the first pass, the stage checks free disk space for all entries. Each pass reserves memory for its shared inputs, work buffers, forward logits, and per-group write scratch.
 It accumulates unnormalized float32 input Gram matrices for the plan's dense and expert projections.
 `layers_per_pass` defaults to two. Each entry stores the first `max_act_rows` input rows (default one).
 Pin the resulting `hessian_capture.references.json` using `hessian_capture.pin.json` for `wire-shard` and `export-arm`.
