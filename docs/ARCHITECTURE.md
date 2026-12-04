@@ -25686,6 +25686,8 @@ For Qwen4 the environment record binds a capture image for the native HF
 forward and a serving image for the qualified vLLM cells. Job generation
 requires both immutable image digests. Each job checks its launch digest.
 The capture job also checks the pinned Transformers, Torch and FLA versions.
+Qwen4 uses the verified `qwen4-5774-capture` image by its registry digest.
+The qualified vLLM serving digest comes from the Tessera construction census.
 The Qwen4 plan accepts a SHA-256-pinned `environment` file with these digests
 when they become available. `join-stage2` assembles their
 rank-local censuses and matched A/A trials into the commingling receipt.

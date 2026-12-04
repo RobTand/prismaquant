@@ -238,3 +238,24 @@ def test_teacher_mount_and_split_tensor_contents(tmp_path):
     save_file(dict(body=body.flip(0)),active/"body.safetensors")
     with pytest.raises(ValueError,match="teacher body differs"):
         bind_teacher_view(plan,active,hashes)
+
+
+def test_live_cell_requires_the_literal_qualified_image():
+    from tessera.serving.contract import cached_serving_contract
+    from prismaquant.pact_campaign_prices import launch_agreement
+
+    phase = "decode"
+    launch = ("tessera::fused_window_dense", "native_fused_window_dense_bf16")
+    record = dict(symbol=launch[0], decoder=launch[1], kind="dense", policy="TESSERA_BF16:resident",
+                  shape="M1:N14336:K2048", platform="sm_121", contract="bf16_unquantized", state="served", reason=None)
+    op = SimpleNamespace(modules=("gate",), family="TESSERA_BF16_K1", structure="dense",
+                         reference_rungs=(1024,), launches={phase:launch}, activation_contract=record["contract"])
+    scope = SimpleNamespace(phases={phase:SimpleNamespace(M=1)}, execution_mode="eager")
+    contract = cached_serving_contract()
+    image = "localhost/prismaquant/spark-vllm-nccl230@sha256:"
+    def observed(digest):
+        return launch_agreement(contract, scope, op, phase, "TESSERA_BF16_K1_R1024", record,
+                                image+digest, measured=True)
+    qualified = observed("5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a")
+    assert qualified["agreement"]["agrees"] is True and qualified["raw_launch"] == launch
+    assert observed("0"*64)["agreement"]["agrees"] is None
