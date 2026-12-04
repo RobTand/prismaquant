@@ -128,6 +128,11 @@ def test_an_undeclared_platform_is_unstated_and_fails_closed():
         ).platform_backed is False
 
 
+def test_target_platform_requires_an_explicit_table():
+    with pytest.raises(ValueError, match="requires an explicit eligibility table"):
+        tessera_serving_route("TESSERA_BF16_K1", target_platform="gfx1151")
+
+
 def test_an_absent_table_backs_nothing():
     absent = lane.EligibilityTable(
         present=False, runtime_version="", runtime_commit="",
