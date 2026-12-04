@@ -34,24 +34,8 @@ class Qwen4ExpProfile(ModelProfile):
     # MTP
     # ------------------------------------------------------------
     def has_mtp(self) -> bool:
-        """False for now — transformers ships no MTP module for this arch.
-
-        The checkpoint *does* carry a full sidecar under ``mtp.`` (see
-        `mtp_source_prefix`), but `Qwen4ExpForCausalLM` drops it on load
-        (``_keys_to_ignore_on_load_unexpected = [r"^mtp.*", r"^model.visual.*"]``,
-        modeling_qwen4_exp.py:1535) and no reference forward exists in HF or
-        vLLM. Qwen3.5's `build_mtp_module()` could be written because its MTP
-        block is an ordinary decoder layer assembled from HF primitives; a
-        qwen4_exp replica would have to re-implement the hyper-connection
-        decoder, the QSA indexer and the fused-expert MoE block from scratch —
-        that is a reimplementation, not scaffolding, and it would be unattested.
-
-        TODO(qwen4_exp-mtp): flip to True and implement `build_mtp_module()`
-        once a reference MTP forward exists (HF module or vLLM class). The
-        sidecar's inventory is recorded in the recon memo; the generic,
-        index-driven `read_mtp_source_state_dict()` inherited from base already
-        works against the ``mtp.`` prefix.
-        """
+        """Both checkpoints carry separate MTP weights. The native HF causal
+        models load the text decoder. A probe must construct the draft block separately."""
         return False
 
     def mtp_source_prefix(self) -> str | None:
