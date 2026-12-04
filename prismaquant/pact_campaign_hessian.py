@@ -15,7 +15,10 @@ from tessera.hessian_capture import LOAD_SCHEMA, MAX_METADATA_BYTES
 from tessera.tensor_digest import tensor_identity
 
 from . import tessera_calibration_cache as cache
-from .activation_cache_io import SerializedEntryDigest, release_activation_cache_file_pages, write_activation_cache_entry
+from .activation_cache_io import (
+    SerializedEntryDigest, bounded_cpu_float32_isfinite, release_activation_cache_file_pages,
+    write_activation_cache_entry,
+)
 from .digests import DIRECT_ASCII_STRICT as codec, indent2_json_file_bytes
 from .dev_mode import CERTIFIED_VALUE, DEV_MODE_ENV
 from .file_identity import file_stat_signature
@@ -26,6 +29,8 @@ from .pact_campaign_probe import block_projections, native_teacher, projection_t
 from .source_read_plan import read_artifact_header
 from .streaming_initialization import _prefix_layer_index
 from .staged_tier_policy import policy_is_active
+
+FINITE_SCRATCH_BYTES = 1 << 20
 
 
 def _capture_roster(plan, topology, profile, modules):
@@ -136,11 +141,14 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard):
 
 
 def _write_fit_group(output, names, gram, keys, entries, counts, maxima, identities):
-    hessian = gram.hessian.cpu()
+    hessian = gram.hessian.detach().cpu().contiguous()
     gram.hessian = None
-    inputs = torch.cat(gram.prefix)
+    inputs = torch.cat(gram.prefix).detach().contiguous()
+    gram.prefix = None
     maximum = gram.maximum.item()
-    require(isfinite(maximum) and torch.isfinite(hessian).all() and torch.isfinite(inputs).all(),
+    require(isfinite(maximum)
+            and bounded_cpu_float32_isfinite(hessian, max_scratch_bytes=FINITE_SCRATCH_BYTES)
+            and bounded_cpu_float32_isfinite(inputs, max_scratch_bytes=FINITE_SCRATCH_BYTES),
             f"nonfinite fit capture for {names}")
     identity = tensor_identity(hessian)
     max_file = 0
@@ -227,8 +235,8 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
             while grams:
                 names, gram = grams.popitem()
                 cols = gram.hessian.shape[0]
-                # CPU copy/prefix cat + isfinite float32 abs()/bool masks (or tensor_identity byte copy).
-                write_scratch = 9 * cols * (cols + min(gram.count, max_rows))
+                # CPU copy/prefix cat plus bounded aminmax finite-check scratch.
+                write_scratch = 4 * cols * (cols + min(gram.count, max_rows)) + FINITE_SCRATCH_BYTES
                 guard.check("before fit Hessian writes", reserve_bytes=write_scratch)
                 size = _write_fit_group(output, names, gram, keys, entries, counts, maxima, identities)
                 del gram
