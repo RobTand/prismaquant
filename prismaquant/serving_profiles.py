@@ -386,10 +386,11 @@ class ExportLaneSpec:
     attribute is an *iterable of format names the exporter itself
     declares it can emit* (a dict's keys or a set both count).  Nothing is
     duplicated here: the vLLM lane points at
-    ``export_native_compressed.EXPORTABLE_FORMATS`` (that exporter's own
-    declaration — its ``FORMAT_SCHEME`` metadata table, CLAUDE.md gate
-    #9's "correctly represented in compressed-tensors metadata", already
-    unioned with its container passthroughs), and the GGUF lane points at
+    ``native_render_codec.EXPORTABLE_FORMATS`` (the codec table the
+    compressed-tensors exporter emits from — its ``FORMAT_SCHEME`` metadata
+    table, CLAUDE.md gate #9's "correctly represented in compressed-tensors
+    metadata", already unioned with its container passthroughs), and the GGUF
+    lane points at
     ``gguf_formats.GGUF_BLOCK_BYTES`` (the ggml type table
     ``export_gguf``/``export_gguf_direct`` gate on directly).
 

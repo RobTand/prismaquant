@@ -19,6 +19,7 @@ validator is the surface under test and it is reachable without one.
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -27,8 +28,7 @@ from prismaquant import format_registry as fr
 from prismaquant import nvfp4_activation_contract as owner
 from prismaquant import production_weight_cache as pwc
 from prismaquant.native_render_levers import NativeRenderLevers
-from prismaquant.production_weight_cache import (
-    _render_score_record,
+from prismaquant.perturbed_x_cache import (
     _check_resumed_render_score_policies,
     production_cache_priced_input_global_scales,
 )
@@ -166,8 +166,8 @@ def test_the_writer_stamps_the_arithmetic_the_contract_actually_priced_with(monk
 
 def _registry_with(monkeypatch, contract):
     monkeypatch.setattr(fr, "canonical_format_name", lambda name: name)
-    monkeypatch.setattr(fr, "get_format", lambda name: object())
-    monkeypatch.setattr(pwc, "_static_activation_contract_of", lambda spec: contract)
+    spec = SimpleNamespace(static_activation_contract=contract)
+    monkeypatch.setattr(fr, "get_format", lambda name: spec)
 
 
 @pytest.fixture(autouse=True)
