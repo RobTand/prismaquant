@@ -157,7 +157,9 @@ def arm_view(spec, base, output):
 
 def export_arm(spec, base, output):
     """Adopt the exact scored wires in a normal Tessera checkpoint export."""
+    import errno
     import os
+    from shutil import copyfile
     import subprocess
     import sys
     from tempfile import TemporaryDirectory
@@ -196,7 +198,12 @@ def export_arm(spec, base, output):
             row = table["catalog"][weight_format(fmt)][name]
             path = Path(row["rel_path"])
             target = f"unit-{len(units)}.tessera"
-            os.link(path,directory / target)
+            try:
+                os.link(path, directory / target)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                copyfile(path, directory / target)
             identity = row["identity"]
             require(identity["unit"] not in units, "repeated producer unit")
             units[identity["unit"]] = dict(file=target,blob_sha256=row["blob_sha256"],blob_bytes=row["blob_bytes"],identity=identity)

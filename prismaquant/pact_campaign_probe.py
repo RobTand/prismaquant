@@ -255,15 +255,16 @@ def stage1(spec, base, output):
     cost_ref = {}
     if not fixed:
         result, seen = measure_b2(model, fit, dense, packed, routes,
-        {(n,f): renders[n,weight_format(f)] for n in members for f in formats},
-        formats, maxima, spec["k_probes"], spec["seed_base"])
+            {(n,f): renders[n,weight_format(f)] for n in members for f in formats},
+            formats, maxima, spec["k_probes"], spec["seed_base"])
         for (name, fmt), value in result.items():
             cells[name][fmt]["b2"] = value
         cost = dict(per_unit=cells, sequences_with_gradient=seen, total_seqs=len(fit), seq_len=fit.shape[1],
             k_probes=spec["k_probes"], seed_base=spec["seed_base"], fit_ids_sha256=spec["fit_ids"]["sha256"],
             weights_sha256=next(iter(source_files.values())) if len(source_files)==1 else codec.sha256(source_files),
             routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope="all", temperature=1.0,
-            probe_distribution="rademacher", components=["W","A","WA"])
+            probe_distribution="rademacher", components=["W","A","WA"],
+            weight_delta_contract="source_dtype_render_and_delta_with_fp32_accumulation")
         cost_ref["sensitivity"] = write(output,"sensitivity.json",codec.encoded(cost))
     manifest = dict(block=block["module"], start=spec["start"], end=spec["end"], inputs=spec,
         hessian_sha256=spec["hessian_reference"]["sha256"],

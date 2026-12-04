@@ -308,3 +308,23 @@ def test_fresh_lfm_wave2c_export_plans(tmp_path):
         pin = write(tmp_path, expected+'.json',codec.encoded(assignment))
         export_plan(dict(plan_inputs=ref('plan_inputs.json'),topology=ref('topology.json'),assignment=pin),tmp_path,tmp_path/expected)
         assert file_sha256hex(tmp_path / expected / 'plan.json') == expected
+
+
+def test_heldout_window_reads_full_teacher_vocabulary(tmp_path):
+    from math import log
+    from prismaquant.pact_campaign_gold import score_window
+
+    def probe(probabilities):
+        logits = torch.tensor(probabilities, dtype=torch.float64).log().expand(3, -1)
+        return SimpleNamespace(rank=0, hidden=logits, model=SimpleNamespace(compute_logits=lambda x: x))
+
+    tokens = [0, 1, 0]
+    path = tmp_path / "teacher.npy"
+    teacher = score_window(probe([0.25, 0.25, 0.5]), tokens, path, None)
+    assert teacher["token"] == 2 and teacher["nll"] == pytest.approx(log(4))
+    ref = dict(path=str(path), sha256=file_sha256hex(path))
+    arm = score_window(probe([0.125, 0.125, 0.75]), tokens, None, ref)
+    assert arm["nll"] == pytest.approx(log(8))
+    assert arm["kl"] == pytest.approx(0.5 * log(2) + 0.5 * log(2 / 3))
+    with pytest.raises(ValueError, match="teacher window digest"):
+        score_window(probe([0.125, 0.125, 0.75]), tokens, None, dict(ref, sha256="0"*64))

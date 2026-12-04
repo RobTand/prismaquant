@@ -25711,12 +25711,14 @@ options used in the BF16 smoke to the plan and serving receipts. Its research
 menu requests the routed FP8 T2 R1024 and FP4 T2 R896 rungs in the #2405 qualification plan.
 The slowest rank sets the cost of each synchronous span. Each Stage 1 worker
 reads the exact producer wire, checks its digest and native source weight,
-and requests the cotangent of each tapped
+and requires census-attested partitions for every dense owner. Stage 1 uses the
+Wave 2C BF16 weight-delta cast before FP32 accumulation. It requests the cotangent of each tapped
 projection output. This includes frozen projections of integer-indexed rows.
 A missing gradient refuses the shard. `join-stage1` checks the published shard
 and wire digests before it emits the shared catalog. Stage 2 measures the
 configured prompt shapes with matched CUDA event draws on each rank. Each
-edge uses an independent left-prefix cut and a primed right-operator draw.
+edge subtracts the cut left prefix and primed isolated right operator from their
+joined span. The span includes intervening stock work, as in the Wave 2C receipt.
 The whole forward and the isolated sweep have separate draws. Stage 4
 measures full-vocabulary forward KL against the BF16 teacher on the held-out
 windows and compares unique live storage with the selected point on each rank.
