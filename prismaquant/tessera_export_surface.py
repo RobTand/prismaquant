@@ -16,8 +16,7 @@ def tessera_surface() -> SimpleNamespace:
         from tessera.export_serving import (
             MOE_ROUTER, MOE_SOURCE_UNPACKED, body_layer, expert_stacks,
             fused_module, packed_expert_stacks,
-            project_expert_plan, quantizable)
-        from tessera.serving.dense_ownership import source_padding_rows
+            project_expert_plan, quantizable, source_padding_rows)
         from tessera.serving_parts import (
             SOURCE_ROSTER_FIELDS, source_roster_identity)
         from tessera.serving_plan import (
