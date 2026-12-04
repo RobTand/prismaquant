@@ -216,7 +216,7 @@ def scoped_moe_fixture(tmp_path, monkeypatch):
 
 def test_09_open_scoped_moe(tmp_path, monkeypatch):
     data, _, _ = scoped_moe_fixture(tmp_path, monkeypatch)
-    _, _, build, root, _ = data
+    _, _, build, root, names = data
     path = root / "shipcard.json"
     shipcard.open_shipcard(root, build=build, lane="tessera")
     shipcard.fill_slot(path, "route.census", make(data))
@@ -224,34 +224,36 @@ def test_09_open_scoped_moe(tmp_path, monkeypatch):
     assert path.stat().st_size == 262144
     assert shipcard.verify(card, model_dir=root, required=["route.census"]) == []
 
+    record = card["slots"]["route.census"]
+    evidence = json.loads(_evidence_path(root, record["census_evidence_sha256"]).read_bytes())
+    allocation = json.loads(evidence["layer_config_json"])
+    context = allocation["__prismaquant__"]["tessera_serving_scope"]["by_unit"][names[0]]
+    context["runtime_image"] = context["runtime_image"][:-1] + "b"
+    evidence["layer_config_json"] = _text(allocation)
+    card["build"]["layer_config_sha"] = _sha(evidence["layer_config_json"])
+    changed = canonical_json_bytes(evidence, where="changed scope evidence")
+    digest = hashlib.sha256(changed).hexdigest()
+    _evidence_path(root, digest).write_bytes(changed)
+    record["census_evidence_sha256"] = digest
+    problems = shipcard.verify(card, model_dir=root, required=["route.census"])
+    assert any("serving scope differs" in problem for problem in problems)
+
 
 @pytest.mark.parametrize("mutation,reason", [
-    ("scope", "serving scope differs"),
     ("census", "evidence digest differs"),
     ("artifact", "artifact changed since"),
 ])
 def test_compact_shipcard_rejects_changed_inputs(tmp_path, monkeypatch, mutation, reason):
     data = fixture(tmp_path, monkeypatch)
-    _, _, build, root, units = data
+    _, _, build, root, _ = data
     shipcard.open_shipcard(root, build=build, lane="tessera")
     record = make(data)
     shipcard.fill_slot(root / "shipcard.json", "route.census", record)
     card = shipcard.load_shipcard(root / "shipcard.json")
     assert not tessera_shipcard.verify_route_census_record("route.census", record, card=card, model_dir=root)
     path = _evidence_path(root, record["census_evidence_sha256"])
-    raw = path.read_bytes()
-    if mutation == "scope":
-        evidence = json.loads(raw)
-        allocation = json.loads(evidence["layer_config_json"])
-        allocation["__prismaquant__"]["tessera_serving_scope"]["by_unit"][units[0]]["structure"] = "dense"
-        evidence["layer_config_json"] = _text(allocation)
-        card["build"]["layer_config_sha"] = _sha(evidence["layer_config_json"])
-        changed = canonical_json_bytes(evidence, where="changed scope evidence")
-        digest = hashlib.sha256(changed).hexdigest()
-        _evidence_path(root, digest).write_bytes(changed)
-        card["slots"]["route.census"]["census_evidence_sha256"] = digest
-    elif mutation == "census":
-        path.write_bytes(raw.replace(b'"/model"', b'"/m0del"', 1))
+    if mutation == "census":
+        path.write_bytes(path.read_bytes().replace(b'"/model"', b'"/m0del"', 1))
     else:
         root = shutil.copytree(root, tmp_path / "different-checkpoint")
         (root / "model.safetensors").write_bytes(b"changed-weight-bytes")
