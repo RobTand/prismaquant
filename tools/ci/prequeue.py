@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Run PrismaQuant's merge gate selection before queue admission."""
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+if __package__ in ('', None):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX
+from tools.ci import bazel_gate, bazel_selection, bbrun
+
+REPO = 'RobTand/prismaquant'
+URL = 'https://github.com/' + REPO
+PROGRAM = 'tools/ci/prequeue.py'
+ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+          subprocess.SubprocessError)
+
+
+def worktree_git(*args):
+    return subprocess.check_output(['git', *args], text=True).strip()
+
+
+def write_prequeue_json(path, value):
+    path.write_text(DIRECT_ASCII_INDENT2_LAX.text(value) + '\n')
+
+
+def worker(operation, first, second):
+    upload = Path(os.environ['BUILDBUDDY_ARTIFACTS_DIRECTORY'])
+    if operation == 'bep':
+        run = bazel_gate.bep_run(Path(first).read_text(), returncode=int(second))
+        write_prequeue_json(upload / 'bazel-result.json', {**run, 'head': worktree_git('rev-parse', 'HEAD')})
+        return
+    with tempfile.TemporaryDirectory(prefix='pq-prequeue-plan-') as directory:
+        root, private = Path.cwd(), Path(directory)
+        document = bazel_selection.plan_revisions(root, private, base=first, head=second, mode='pr')
+        # The batch gate always runs the amd64 hosted assignment from the full plan.
+        full = private / 'full.json'
+        subprocess.run([sys.executable, '-B', 'tools/ci/gate_select.py', '--mode', 'full',
+                        '--base', first, '--head', second, '--output', str(full)], check=True)
+        hosted = bazel_gate.hosted_assignment(json.loads(full.read_text()), 'amd64',
+                                              bazel_gate.NONHERMETIC.read_text())
+        document['hosted_plan'] = hosted
+        write_prequeue_json(upload / 'prequeue-plan.json', document)
+
+
+def plan_jobs(plan, base, head):
+    if (plan['schema'] != 'prismaquant.bazel-shards.v1'
+            or (plan['mode'], plan['base'], plan['head']) != ('pr', base, head)
+            or plan['selection'] not in ('impacted', 'irrelevant', 'fallback')
+            or set(plan['architectures']) != {'amd64'}):
+        raise bbrun.RemoteError('Invalid prequeue plan source or schema')
+    row = plan['architectures']['amd64']
+    population, tests, shards = [row[key] for key in ('population', 'tests', 'shards')]
+    if (len(set(population)) != len(population) or len(set(tests)) != len(tests)
+            or not set(tests) <= set(population)
+            or any(not re.fullmatch(r'//[^:\s]*:[^:\s]+', label) for label in population)):
+        raise bbrun.RemoteError('Invalid prequeue build or test population')
+    if population or shards or plan['selection'] != 'irrelevant':
+        bazel_gate.check_partition(population, shards)
+    hosted = plan['hosted_plan']
+    files = [row['path'] for row in hosted['selected']]
+    if (hosted['schema'] != 'prismaquant.gate_plan.v1'
+            or (hosted['mode'], hosted['base_sha'], hosted['head_sha']) != ('full', base, head)
+            or not files or len(set(files)) != len(files)
+            or not set(plan['hosted']) <= {'//' + path[:-3].replace('/', ':', 1) for path in files}):
+        raise bbrun.RemoteError('Invalid hosted exception assignment')
+    jobs = []
+    for index, targets in enumerate(shards, start=1):
+        selected = sorted(set(tests).intersection(targets))
+        mode = 'test' if selected else 'build'
+        command = ['bazel', mode, '--config=remote', '--config=ci', '--jobs=16', '--keep_going',
+                   '--noremote_accept_cached', '--build_metadata=COMMIT_SHA=' + head]
+        if selected:
+            command += ['--nocache_test_results', '--flaky_test_attempts=1']
+        jobs.append((f'shard-{index}', mode, command + targets, 'bazel-result.json', selected))
+    # Pass the gate's exact assignment to the hosted worker, including any deselections.
+    jobs.append(('hosted', 'step', ['bash', 'tools/ci/prequeue_hosted.sh', head, json.dumps(hosted)],
+                 'hosted-result.json', sorted(files)))
+    print(f"{plan['selection']} ({', '.join(plan['reason'])}): {len(population)} targets, "
+          f"{len(tests)} amd64 Bazel tests, {len(files)} hosted files", flush=True)
+    return jobs
+
+
+def prequeue_result_passed(receipt, mode, selected, base, head):
+    if mode == 'step':
+        return (receipt.get('schema') == 'prismaquant.gate_result.v1'
+                and (receipt['mode'], receipt['base_sha'], receipt['head_sha']) == ('full', base, head)
+                and receipt['verdict'] == 'pass' and type(receipt['pytest_exit_code']) is int and receipt['pytest_exit_code'] == 0
+                and sorted(receipt['files']) == selected)
+    return (receipt['head'] == head and receipt['invocation']
+            and type(receipt['returncode']) is int and receipt['returncode'] == 0
+            and not receipt['cached_labels']
+            and receipt['statuses'] == dict.fromkeys(selected, 'PASSED')
+            and set(receipt['executed_by_label']) == set(selected)
+            and all(type(count) is int and count > 0 for count in receipt['executed_by_label'].values()))
+
+
+class Remote:
+    def __init__(self, head, branch, output):
+        self.head, self.branch, self.output = head, branch, output
+        self.client = None
+
+    def start(self, mode, command):
+        if self.client is None:
+            self.client = bbrun.connect()
+        options = ['--full-history'] if mode == 'step' else ['--bazel-receipt', PROGRAM]
+        args = bbrun.parse_args([mode, '--repo', URL, '--commit', self.head, '--branch', self.branch,
+                                 '--timeout', '55', '--detach', *options, '--', *command])
+        return bbrun.submit_run(self.client, args)
+
+    def finish(self, name, invocation, filename):
+        record = bbrun.wait(self.client, invocation, time.monotonic() + 60 * 60)
+        if record is None:
+            raise bbrun.RemoteError(f'BuildBuddy run {invocation} did not finish')
+        code = bbrun.report(self.client, invocation, record, self.output / (name + '.log'),
+                           deadline=time.monotonic() + 120, print_log=False)
+        detail = bbrun.status(self.client, invocation, artifacts=True)
+        if detail.get('commitSha') != self.head:
+            raise bbrun.RemoteError(f'BuildBuddy run {invocation} has the wrong source head')
+        evidence = [item['uri'] for item in detail['artifacts'] if item['name'] == filename]
+        if len(evidence) != 1:
+            raise bbrun.RemoteError(f'BuildBuddy run {invocation} did not publish {filename}')
+        raw = bbrun.fetch_file(self.client, evidence[0])
+        (self.output / filename.replace('.json', f'.{name}.json')).write_bytes(raw)
+        return code, json.loads(raw)
+
+
+def prequeue(base, head, output, remote, post):
+    receipt = {'schema': 'prismaquant.prequeue.v1', 'base': base, 'head': head,
+               'state': 'failure', 'runs': {}}
+    runs = receipt['runs']
+    try:
+        runs['plan'] = {'invocation': remote.start('step', ['python3', '-B', PROGRAM, 'plan', base, head])}
+        code, plan = remote.finish('plan', runs['plan']['invocation'], 'prequeue-plan.json')
+        runs['plan']['exit_code'] = code
+        if code:
+            raise bbrun.RemoteError('Prequeue planning failed')
+        jobs = plan_jobs(plan, base, head)
+        receipt.update(selection=plan['selection'], reason=plan['reason'],
+                       population=plan['architectures']['amd64']['population'])
+        for pair in itertools.batched(jobs, 2):
+            for name, mode, command, filename, selected in pair:
+                recorded = runs[name] = {'selected': selected, 'passed': False}
+                try:
+                    recorded['invocation'] = remote.start(mode, command)
+                except ERRORS as error:
+                    recorded['error'] = str(error)
+            for name, mode, command, filename, selected in pair:
+                recorded = runs[name]
+                if 'invocation' not in recorded:
+                    continue
+                try:
+                    code, evidence = remote.finish(name, recorded['invocation'], filename)
+                    recorded.update(exit_code=code, evidence=evidence,
+                                    passed=code == 0 and bool(prequeue_result_passed(evidence, mode, selected, base, head)))
+                    if mode != 'step':
+                        executed = len(evidence['executed_by_label'])
+                        print(f'{name}: Executed {executed} out of {len(selected)} tests', flush=True)
+                except ERRORS as error:
+                    recorded['error'] = str(error)
+        if all(runs[name]['passed'] for name, *_ in jobs):
+            receipt['state'] = 'success'
+    except ERRORS as error:
+        receipt['error'] = str(error)
+    path = output / 'receipt.json'
+    write_prequeue_json(path, receipt)
+    print(f'Prequeue receipt: {path}', flush=True)
+    post(head, receipt['state'], runs.get('plan', {}).get('invocation'))
+    return int(receipt['state'] != 'success')
+
+
+def publish_status(head, state, invocation, *, dry_run):
+    if dry_run:
+        print(f'Dry run: prequeue = {state} on {head}', flush=True)
+        return
+    command = ['gh', 'api', '--method', 'POST', f'repos/{REPO}/statuses/{head}',
+               '-f', 'context=prequeue', '-f', 'state=' + state,
+               '-f', 'description=PrismaQuant merge gate selection']
+    if invocation:
+        command += ['-f', 'target_url=https://app.buildbuddy.io/invocation/' + invocation]
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) == 3 and argv[0] in ('bep', 'plan'):
+        worker(*argv)
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--base', required=True)
+    parser.add_argument('--head', required=True)
+    parser.add_argument('--branch', help='Remote ref containing the head SHA. Default: current branch.')
+    parser.add_argument('--output', type=Path, help='New directory for the receipt and logs.')
+    parser.add_argument('--dry-run', action='store_true', help='Run all tests and print the status without posting it.')
+    args = parser.parse_args(argv)
+    try:
+        if (any(not re.fullmatch('[0-9a-f]{40}', sha) for sha in (args.base, args.head))
+                or worktree_git('rev-parse', 'HEAD') != args.head or worktree_git('merge-base', args.base, args.head) != args.base
+                or worktree_git('status', '--porcelain', '--untracked-files=no')):
+            parser.error('Use a clean checkout of --head and its full --base merge-base SHA')
+        branch = args.branch or worktree_git('symbolic-ref', '--short', 'HEAD')
+        if args.output is None:
+            parent = Path(worktree_git('rev-parse', '--git-path', 'prequeue/' + args.head))
+            parent.mkdir(parents=True, exist_ok=True)
+            output = Path(tempfile.mkdtemp(dir=parent))
+        else:
+            output = args.output.resolve()
+            output.mkdir(parents=True)
+        return prequeue(args.base, args.head, output, Remote(args.head, branch, output),
+                        lambda head, state, invocation: publish_status(
+                            head, state, invocation, dry_run=args.dry_run))
+    except ERRORS as error:
+        print(f'Prequeue failed: {error}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

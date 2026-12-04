@@ -26,6 +26,7 @@ from tools.ci.bazel_artifacts import child_environment
 from prismaquant.digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
 
 GATE_INPUTS = {
+    '.mergify.yml',
     '.github/workflows/gate.yml', '.github/workflows/bazel-hosted.yml', '.bazelrc', '.bazelversion', '.bazelignore',
     'MODULE.bazel', 'MODULE.bazel.lock', 'tools/ci/bazel_selection.py',
     'tools/ci/bazel_gate.py', 'tools/ci/remote_gate.py',
@@ -54,7 +55,7 @@ class SelectionError(RuntimeError):
 
 def fallback_files(paths):
     return sorted(path for path in paths if path in GATE_INPUTS
-                  or path.startswith('tools/bazel/')
+                  or path.startswith(('tools/bazel/', 'tools/ci/prequeue', 'tools/ci/bbrun'))
                   or path.endswith('.bzl'))
 
 

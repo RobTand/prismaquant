@@ -6232,6 +6232,22 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "tools/ci/bbrun",
+    srcs = [
+        "tools/ci/bbrun.py",
+    ],
+    data = [
+        "tools/ci/bbrun.py",
+        "tools/ci/check_no_secret_leak.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/joint_aura_source_transition",
     srcs = [
         "prismaquant/joint_aura_source_transition.py",
@@ -11461,6 +11477,26 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "tools/ci/prequeue",
+    srcs = [
+        "tools/ci/prequeue.py",
+    ],
+    data = [
+        "tools/ci/gate_select.py",
+        "tools/ci/prequeue.py",
+        "tools/ci/prequeue_hosted.sh",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":tools/__init__",
+        ":tools/ci/bazel_gate",
+        ":tools/ci/bazel_selection",
+        ":tools/ci/bbrun",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/vendored/transformers_deepseek_v4/configuration_deepseek_v4",
     srcs = [
         "prismaquant/vendored/transformers_deepseek_v4/configuration_deepseek_v4.py",
@@ -13400,6 +13436,7 @@ pq_py_library(
         ".bazelversion",
         ".github/workflows/bazel-hosted.yml",
         ".github/workflows/gate.yml",
+        ".mergify.yml",
         "//tests:BUILD.bazel",
         "//tools/bazel:build_files.py",
         "BUILD.bazel",

@@ -1185,6 +1185,14 @@ Each draft checks up to 8 PRs on the newest main, in `queue` label order; a fail
 Bazel and hosted gate jobs run only on authenticated Mergify drafts or `gate-canary` PRs.
 Graph impact runs on every PR. The post-merge CPU suite remains on Python 3.12.
 
+As of: 2026-12-04, prequeue test selection, PQ #5821.
+Queue admission requires a successful `prequeue` commit status on the original
+PR head. `tools/ci/prequeue.py` runs the Remote Bazel planner on that head and
+its merge base. It runs the planned amd64 targets uncached on BuildBuddy and
+runs the full amd64 hosted exception assignment. It records both verdicts in a
+receipt with the head SHA. The batch draft still requires its own `gate` result.
+See [the CI gate contract](ci_gate.md#test-selection-before-queue-admission).
+
 As of: 2026-12-02, closed-PR gate cancellation, PQ #5559. Source: `.github/workflows/cancel-closed-gate.yml`, `.github/workflows/gate.yml`.
 When a same-repository PR or Mergify draft closes, `cancel-closed-gate.yml`
 cancels its active Merge gate runs (#5559). The Merge gate cleanup step

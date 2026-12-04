@@ -31,6 +31,7 @@ queue_rules:
       - base = main
       - -draft
       - label = queue
+      - check-success = prequeue
       # A PR names its issue; Mergify cannot check that the issue exists or is open.
       - body ~= (?im)^\s*(closes|fixes|resolves|refs|part of)\s+#[0-9]+
       - or:
