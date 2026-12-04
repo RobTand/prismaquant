@@ -100,6 +100,15 @@ _PERSISTENT_BUFFER_LEAVES = frozenset({
     "num_batches_tracked", "running_mean", "running_var",
     "expert_bias", "e_score_correction_bias",
 })
+_QUANTIZATION_AUX_LEAVES = frozenset({
+    "weight_scale", "weight_scale_inv", "input_scale", "input_scale_inv",
+    "weight_global_scale", "input_global_scale", "activation_scale", "output_scale",
+    "k_scale", "v_scale", "q_scale", "scale_inv",
+    "weight_zero_point", "input_zero_point", "zero_point", "qzeros",
+})
+_QUANTIZATION_AUX_SUFFIXES = (
+    "_scale_inv", "_weight_scale", "_input_scale", "_global_scale", "_zero_point",
+)
 
 
 def _registered_model_buffers(model, config):
@@ -143,7 +152,11 @@ def _unique_checkpoint_parameter_count(model, config, header, *, quantized_sourc
                 continue
             leaf = k.rsplit(".", 1)[-1]
             if (leaf in _PERSISTENT_BUFFER_LEAVES
-                    or leaf.endswith("_inv_freq") or leaf.endswith("_original_inv_freq")):
+                    or leaf.endswith("_inv_freq") or leaf.endswith("_original_inv_freq")
+                    or (k not in quantized_set and (
+                        leaf in _QUANTIZATION_AUX_LEAVES
+                        or leaf.endswith(_QUANTIZATION_AUX_SUFFIXES)
+                    ))):
                 continue
         if tied and (k == "lm_head.weight" or k.endswith(".lm_head.weight")) and tuple(row["shape"]) in embed_shapes:
             continue

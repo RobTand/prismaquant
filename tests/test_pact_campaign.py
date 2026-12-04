@@ -1363,10 +1363,14 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
     buffer = "model.rotary_emb.inv_freq"
     lfm_bias = "model.layers.0.feed_forward.expert_bias"
     int_buf = "model.layers.0.ple.ngram_heads_offsets"
+    scale_inv = "model.layers.0.self_attn.o_proj.weight_scale_inv"
+    emb_scale = "model.embed_tokens.weight_scale"
     if change == "buffer":
         tensors[buffer] = torch.arange(10, dtype=torch.float32)
         tensors[lfm_bias] = torch.zeros(32, dtype=torch.float32)
         tensors[int_buf] = torch.arange(16, dtype=torch.int64)
+        tensors[scale_inv] = torch.ones(1, 1, dtype=torch.float32)
+        tensors[emb_scale] = torch.ones(1, dtype=torch.bfloat16)
         tensors["lm_head.weight"] = torch.zeros(20, 20, dtype=torch.bfloat16)
     save_file(tensors, model / "model.safetensors")
     model_plan = tmp_path / "model-plan"
@@ -1380,6 +1384,8 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         assert plan["fixed_source_bytes"][buffer] == 40
         assert plan["fixed_source_bytes"][lfm_bias] == 128
         assert plan["fixed_source_bytes"][int_buf] == 128
+        assert plan["fixed_source_bytes"][scale_inv] == 4
+        assert plan["fixed_source_bytes"][emb_scale] == 2
         return
     if change == "plan_count":
         plan_pin = write(tmp_path, "legacy-plan.json", codec.encoded(plan | {"quantizable_params":399}))
