@@ -69,6 +69,10 @@
   },
   "fused_groups": [
     {
+      "target": "ple.kv_proj",
+      "members": ["ple.key_proj", "ple.value_proj"]
+    },
+    {
       "target": "self_attn.qkv_proj",
       "members": ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]
     },

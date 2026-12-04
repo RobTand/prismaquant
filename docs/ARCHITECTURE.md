@@ -32256,7 +32256,12 @@ uninitialised expert memory. `require_lane_supported(profile, EXPORT_CONTAINER)`
 The Qwen4 family profile also matches `qwen4_moe`, `qwen4_moe_text`, and `Qwen4Moe*`.
 Both checkpoints use four residual streams and routed experts from layer zero.
 The PACT spec records these two values. Calibration band width and serving TP splits require separate inputs.
-The PLE n-gram embedding stays at source precision outside quantizable bpp.
+In Qwen4-35B-A3B the PLE group `ple.kv_proj` has 8,192 key rows followed by 2,048 value rows.
+vLLM replicates this projection across ranks. The PLE embedding stays outside quantizable bpp.
+The QSA indexer stays outside the QKV format group. In the reference runtime its BF16 projection
+can fuse into BF16 QKV. Quantized QKV with a BF16 indexer uses a separate indexer projection.
+[PLE weight mapping](https://github.com/vllm-project/vllm/blob/dae9b505/vllm/models/qwen4_exp/nvidia/model.py#L165-L177)
+and [QSA construction](https://github.com/vllm-project/vllm/blob/dae9b505/vllm/models/qwen4_exp/nvidia/qsa.py#L919-L932).
 Transformers defines `Qwen4MoeTextExperts` and `Qwen4MoeTextTopKRouter` in its
 [Qwen4 MoE decoder](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L663-L722).
 

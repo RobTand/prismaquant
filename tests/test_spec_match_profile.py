@@ -341,3 +341,13 @@ def test_qwen4_routed_scope_and_walk(model_type, family):
 def test_invalid_pact_dimensions(scope):
     with pytest.raises(ValueError, match=next(iter(scope))):
         PactScopeSpec.from_dict(scope)
+
+def test_qwen4_ple_fusion_and_separate_indexer():
+    p = _registry.profile_from_config({"model_type": "qwen4_moe"})
+    prefix = "model.layers.1.ple."
+    assert tuple(p.fused_sibling_group(prefix + leaf) for leaf in ("key_proj", "value_proj")) == (
+        prefix + "kv_proj", prefix + "kv_proj")
+    assert p.fused_sibling_leaf_mapping()["kv_proj"] == ("key_proj", "value_proj")
+    indexer = "model.layers.3.self_attn.indexer.index_qk_proj"
+    assert p.is_pinned_name(indexer)
+    assert p.fused_sibling_group(indexer) is None
