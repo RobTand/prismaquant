@@ -10,7 +10,7 @@ from .pact_campaign_io import runtime_command, SPARK_STAGES, campaign_label, pin
 from .pact_campaign_select import select
 from .pact_campaign_plan import export_plan, build_campaign_plan
 from .pact_campaign_offload import arm_view, body_source
-from .pact_campaign_report import report_campaign
+from .pact_campaign_report import compare_variant_frontiers, report_campaign
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import WorkloadCaps, WorkloadSpec, replay_pareto_v2, solve_and_publish_v2
@@ -22,7 +22,7 @@ def solve_case(item, *, root, inputs):
     name, case = item
     name = campaign_label(name)
     original = dict(**inputs, workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
-                    objective=case["objective"])
+                    objective=case["objective"], max_loss_rel=case.get("max_loss_rel"))
     doc = solve_and_publish_v2(**original)
     if not doc["complete"]:
         raise ValueError(f"{name}: {doc['status']} {doc['first_refusal']}")
@@ -86,7 +86,7 @@ def replay_campaign(spec, base, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("wire-shard", "capture-routes", "placements", "jobs", "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan", "export-plan", "export-arm", "body-source", "arm-view", "price", "report", "solve", "select", "replay"))
+    parser.add_argument("stage", choices=("wire-shard", "capture-routes", "placements", "jobs", "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan", "export-plan", "export-arm", "body-source", "arm-view", "price", "report", "solve", "select", "replay", "compare-variants"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args(argv)
@@ -127,6 +127,9 @@ def main(argv=None):
                 solve_campaign(spec, base, staged)
             elif args.stage == "report":
                 report_campaign(spec, base, staged)
+            elif args.stage == "compare-variants":
+                comparison = compare_variant_frontiers(spec["variants"], base)
+                write(staged, "variant_frontier_comparison.json", codec.encoded(comparison))
             elif args.stage == "price":
                 price(spec, base, staged)
             elif args.stage == "export-arm":

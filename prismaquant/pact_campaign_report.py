@@ -1,13 +1,51 @@
 """Write the campaign frontier with per-point wire and resident proofs."""
+from fractions import Fraction
 from pathlib import Path
 
-from .pact_campaign_io import catalog_record, role_digest, wire_roles
+from .contract_checks import Contract
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from .pact_campaign_io import campaign_label, pin, read_pin, require, write
+from .pact_campaign_io import (
+    campaign_label, catalog_record, pin, read_pin, require, role_digest, source_model_accounting, wire_roles, write,
+)
+from .pact_v2_promotion import frontier_observations, whole_model_bpp
 
 
 def file_ref(path):
     return dict(path=str(path.resolve()), byte_count=path.stat().st_size, sha256=file_sha256hex(path))
+
+
+def _curve_order(row, size):
+    return row[size], row["loss_ticks"], row["workload_ticks"], row["point_id"]
+
+
+def _pareto_curve(rows, loss_scale):
+    wire = "wire_bytes"
+    resident = "total_resident_bytes"
+    for basis, size in (("wire", wire), ("resident", resident)):
+        previous = None
+        for row in sorted(rows, key=lambda r: _curve_order(r, size)):
+            delta = row[size] - previous[size] if previous is not None else 0
+            row.setdefault("marginal_loss_per_gb", {})[basis] = (
+                (previous["loss_ticks"] - row["loss_ticks"]) * 10**9 / (delta * loss_scale) if delta else None)
+            previous = row
+    return sorted(rows, key=lambda row: _curve_order(row, resident))
+
+
+def _stage3_curve_point(point, proof, frontier, accounting):
+    fixed = accounting["fixed_source_bytes_total"]
+    wire = proof["wire_bytes"]
+    resident = sum(proof["resident_by_rank"])
+    counts = dict(total_unique_params=accounting["total_unique_params"],
+                  total_disk_bytes=None if fixed is None else wire + fixed, total_resident_bytes=resident)
+    frontier_observations({k: v for k, v in counts.items() if v is not None}
+                          | {"wire_bytes": wire, "quantizable_params": accounting["quantizable_params"]},
+                          resident_by_rank=proof["resident_by_rank"])
+    return dict(point_id=point["point_id"], wire_bytes=wire, wire_gb=wire / 10**9, resident_gb=resident / 10**9,
+                disk_gb=None if counts["total_disk_bytes"] is None else counts["total_disk_bytes"] / 10**9,
+                resident_by_rank=proof["resident_by_rank"], payload_bpp=proof["payload_bpp"],
+                loss_ticks=point["loss"], surrogate_loss=point["loss"] / frontier["loss_scale"],
+                workload_ticks=point["workload_ticks"], workload_latency_ms=point["workload_ticks"] / frontier["ticks_per_ms"],
+                **counts, **whole_model_bpp(counts))
 
 
 def report_campaign(spec, base, output, *, spec_base=None):
@@ -18,6 +56,10 @@ def report_campaign(spec, base, output, *, spec_base=None):
     track = Path(campaign_label(spec["track"]))
     inputs = priced["inputs"]
     inputs_dir = Path(priced["input_directory"])
+    history = spec.get("recorded_producer")
+    if not history:
+        plan = read_pin(inputs_dir, inputs["plan_inputs"]) if "plan_inputs" in inputs else {}
+        accounting = source_model_accounting(plan) | {"quantizable_params": priced["quantizable_params"]}
     receipt = read_pin(inputs_dir, inputs["receipt"])
     receipt_dir = pin(inputs_dir, inputs["receipt"]).path.parent
     catalogue = read_pin(inputs_dir, inputs["catalog"])["catalog"]
@@ -43,9 +85,11 @@ def report_campaign(spec, base, output, *, spec_base=None):
         campaign_label(name)
         frontier = read_pin(solved_dir, case["frontier"])
         front = publish(solved_dir, case["frontier"], Path(name) / "frontier.json")
-        require(frontier["schedule_sha256"] == schedule["sha256"] and frontier["scope_digest"] == priced["scope_digest"],
+        require(frontier["schedule_sha256"] == schedule["sha256"] and frontier["scope_digest"] == priced["scope_digest"]
+                and frontier["receipt_sha256"] == inputs["receipt"]["sha256"],
                 f"{name}: different solve scope")
         points = {}
+        curve = []
         for point in frontier["points"]:
             point_id = campaign_label(point["point_id"])
             sub = Path(name) / point_id
@@ -88,10 +132,16 @@ def report_campaign(spec, base, output, *, spec_base=None):
                 proof["shared_bf16_bytes"] = priced["shared_bf16_bytes"]
                 proof["wire_bytes_including_shared_bf16"] = point["wire_bytes"] + priced["shared_bf16_bytes"]
             points[point_id] = write(output, track / sub / "replay.json", codec.encoded(proof))
+            if not history:
+                curve.append(_stage3_curve_point(point, proof, frontier, accounting))
         cases[name] = dict(status=frontier["status"], first_refusal=frontier["first_refusal"], frontier=front, points=points)
+        if not history:
+            cases[name].update({k: frontier[k] for k in ("goal", "complete", "objective", "workload", "caps", "time_claim",
+                                                       "loss_scale", "ticks_per_ms")})
+            cases[name]["pareto_curve"] = _pareto_curve(curve, frontier["loss_scale"])
 
     provenance = inputs
-    if history := spec.get("recorded_producer"):
+    if history:
         # Keep the original producer references when replaying its file format.
         spec_base = spec_base or base
         provenance = {k: file_ref(spec_base / path) for k, path in history["files"].items()}
@@ -119,6 +169,79 @@ def report_campaign(spec, base, output, *, spec_base=None):
         provenance["arm_inputs"] = {arm: [evidence[key], evidence["manifest/"+arm]] for key in evidence
                                     if key.startswith("census/") for arm in [key.removeprefix("census/")]}
     result = {k: priced[k] for k in ("quantizable_params", "uniform_endpoints", "cell_launch_agreement")}
+    anchors = {}
+    if not history:
+        result.update(allowed_formats=priced.get("allowed_formats"), **accounting)
+        anchors["prices_sha256"] = spec["prices"]["sha256"]
     write(output, "stage3_frontier_summary.json", codec.encoded(dict(schema=spec["summary_schema"], inputs=provenance,
-        scope_digest=priced["scope_digest"], decode_once=priced["decode_once"],
+        scope_digest=priced["scope_digest"], decode_once=priced["decode_once"], **anchors,
         tracks={str(track): dict(**result, cases=cases, schedule=schedule)})))
+
+
+def _shared_catalog_pins(doc):
+    inputs = doc["inputs"]
+    check = Contract()
+    sensitivity = sorted({check.sha256(r["sha256"], where="sensitivity") for r in inputs["sensitivity"]})
+    require(sensitivity, "missing sensitivity pins")
+    return dict(scope_digest=check.sha256(doc["scope_digest"], where="scope_digest"), sensitivity=sensitivity,
+                **{k: check.sha256(inputs[k]["sha256"], where=k) for k in ("receipt", "catalog")})
+
+
+def _matched_resident_budgets(source, target):
+    def loss(point, case):
+        return Fraction(point["loss_ticks"], case["loss_scale"])
+
+    def latency(point, case):
+        return Fraction(point["workload_ticks"], case["ticks_per_ms"])
+
+    incoming = iter(target["pareto_curve"])
+    candidate = next(incoming, None)
+    best = None
+    rows = []
+    for point in source["pareto_curve"]:
+        budget = point["total_resident_bytes"]
+        while candidate is not None and candidate["total_resident_bytes"] <= budget:
+            rank = (candidate["loss_ticks"], candidate["workload_ticks"], candidate["point_id"])
+            if best is None or rank < best[0]:
+                best = rank, candidate
+            candidate = next(incoming, None)
+        match = best[1] if best is not None else None
+        rows.append(dict(point_id=point["point_id"], resident_budget_bytes=budget,
+                         matched_point_id=match["point_id"] if match is not None else None,
+                         delta_surrogate_loss=str(loss(match, target) - loss(point, source)) if match is not None else None,
+                         delta_workload_latency_ms=str(latency(match, target) - latency(point, source)) if match is not None else None))
+    return rows
+
+
+def compare_variant_frontiers(variant_reports, base):
+    """Read pinned Stage 3 reports and return curves and exact target-minus-source deltas."""
+    require(len(variant_reports) >= 2, "comparison requires at least two variants")
+    shared = cases_by_name = None
+    variants = {}
+    for name, refs in sorted(variant_reports.items()):
+        campaign_label(name)
+        prices = read_pin(base, refs["prices"])
+        report = read_pin(base, refs["summary"])
+        provenance = _shared_catalog_pins(prices)
+        require(report.get("prices_sha256") == refs["prices"]["sha256"] and _shared_catalog_pins(report) == provenance,
+                f"{name}: report and prices provenance differ")
+        require(shared is None or shared == provenance, f"{name}: Stage 0-2 provenance differs")
+        shared = provenance
+        track, = report["tracks"].values()
+        require(track["allowed_formats"] == prices.get("allowed_formats"), f"{name}: allowed_formats differ")
+        cases = {}
+        for case_name, case in track["cases"].items():
+            require(case["goal"] == "frontier" and case["complete"], f"{name}/{case_name}: requires a complete frontier")
+            cases[case_name] = {k: case[k] for k in ("objective", "workload", "caps", "time_claim", "loss_scale",
+                                                    "ticks_per_ms", "pareto_curve")}
+        contracts = {k: {f: case[f] for f in ("objective", "workload", "caps", "time_claim")} for k, case in cases.items()}
+        require(contracts and (cases_by_name is None or cases_by_name == contracts), f"{name}: solve cases differ")
+        cases_by_name = contracts
+        variants[name] = dict(prices_sha256=refs["prices"]["sha256"], summary_sha256=refs["summary"]["sha256"],
+                              allowed_formats=track["allowed_formats"], cases=cases)
+    budgets = {source: {target: {case: _matched_resident_budgets(variants[source]["cases"][case], data)
+                                 for case, data in variants[target]["cases"].items()}
+                        for target in variants if target != source}
+               for source in variants}
+    return dict(schema="prismaquant.pact_campaign.variant_frontier_comparison.v1", stage0_2=shared,
+                variants=variants, matched_resident_budgets=budgets)

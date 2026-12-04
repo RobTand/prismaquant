@@ -59,6 +59,12 @@ def read_pin(root, record):
     return campaign_json(pinned_bytes(root, record))
 
 
+def source_model_accounting(plan):
+    fixed = plan.get("fixed_source_bytes")
+    return dict(total_unique_params=plan.get("total_unique_params"),
+                fixed_source_bytes_total=None if fixed is None else sum(fixed.values()))
+
+
 def write(root, name, raw):
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)

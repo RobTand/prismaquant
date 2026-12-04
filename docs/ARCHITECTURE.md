@@ -25817,6 +25817,36 @@ The driver prices the observed trace, solves and replays each cap, checks its wi
 and resident totals, admits the served proposals at 0 B per-rank tolerance, and
 runs the validated-frontier selector. The historical report retains the filenames
 and digests of its original producers. New campaigns can omit `recorded_producer`.
+
+**Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
+format names for the edition. Use the same scope, receipt, catalog and B2 pins
+for each edition. Stage 3 keeps only the specified choices in each block menu
+and rejects unknown names and empty menus. The verified uniform endpoints
+remain available as controls. Each edition uses the same fixed frames and census.
+
+Set the solve goal to `frontier` and set the wire, resident, placement and latency
+caps to null for the full Pareto frontier. A physical cap can limit the search.
+For a weighted decode workload, use `workload_ms` with `decode_only: true`
+and `[M, count]` phases. A case can set `max_loss_rel` to select a latency
+proposal within a relative loss tolerance. The report still includes every Pareto point.
+
+Each fresh `stage3_frontier_summary.json` lists a `pareto_curve` per case.
+`payload_bpp` uses only quantizable parameters. Whole-model disk bytes
+include wire frames and the unchanged source tensor payload. Whole-model
+resident bytes sum the rank-local tensor census. Whole-model bpp uses the
+unique parameter count from the pinned plan. Missing counts give null bpp and
+a reason. The report divides the loss and workload ticks by their exact scales.
+`marginal_loss_per_gb` gives the B2 loss reduction per additional decimal GB,
+in wire and resident byte order. The first point and equal byte steps give null.
+
+Run `python -m prismaquant.pact_campaign compare-variants SPEC OUT`. Give
+`SPEC` a `variants` map from edition names to pinned `prices` and `summary`
+files. The comparison checks the report's price pin, shared Stage 0–2 pins and
+solve case settings. `variant_frontier_comparison.json` lists the complete
+curves and compares each point with the lowest-loss point in each other
+edition within its resident byte budget. Ties favor lower workload latency,
+then point ID. The exact deltas are target minus source, as rational strings.
+
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.
 Calibration can supply source token spans in the `source_token_spans` JSON metadata of both pinned ID tensors or in one pinned `source_token_spans` file. The file maps each split to its `ids_sha256` and `rows`. Each row names its `corpus`, `document`, inclusive token `start` and exclusive `end`. Stage 2 rejects fit/gate overlap within a document and incomplete or conflicting coordinates.

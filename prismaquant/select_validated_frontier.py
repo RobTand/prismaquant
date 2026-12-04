@@ -34,6 +34,7 @@ from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, DIRECT_UTF8_STRICT, text_sha256hex
 from .pact_v2_promotion import (
     ACCOUNTING_FIELDS, DECODE_METRICS, canonical_decode_workload, frontier_observations, validated_pact_v2_receipt,
+    whole_model_bpp,
 )
 
 _PROPOSAL_REFUSAL = "proposal-only PACT frontiers require served validation before selection"
@@ -610,15 +611,7 @@ def _report_observations(row: Mapping, source, bpp: float) -> dict:
                 if values.setdefault(key, value) != value:
                     raise ValueError(f"conflicting {key} in model accounting")
     observations = frontier_observations(values, resident_by_rank=values.get("resident_by_rank"))
-    report = {"quantizable_bpp": bpp, **observations}
-    for basis in ("disk", "resident"):
-        key = f"whole_model_{basis}_bpp"
-        count_key = f"total_{basis}_bytes"
-        missing = [k for k in ("total_unique_params", count_key) if k not in observations]
-        report[key] = None if missing else 8 * observations[count_key] / observations["total_unique_params"]
-        if missing:
-            report[f"{key}_reason"] = "missing " + ", ".join(missing)
-    return report
+    return {"quantizable_bpp": bpp, **observations, **whole_model_bpp(observations)}
 
 
 def measured_rows(

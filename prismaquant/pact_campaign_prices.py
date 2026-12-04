@@ -6,7 +6,7 @@ from math import isfinite, prod
 
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_io import catalog_record, pin, read_pin, require, role_digest, wire_roles, write
+from .pact_campaign_io import catalog_record, pin, read_pin, require, role_digest, source_model_accounting, wire_roles, write
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
 
@@ -55,6 +55,21 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
             require(not costs[unit].keys() & formats.keys(), f"duplicate B2 prices for {unit}")
             costs[unit].update(formats)
     return costs
+
+
+def subset_priced_schedule(schedule, allowed):
+    require(isinstance(allowed, list) and allowed and all(isinstance(fmt, str) for fmt in allowed),
+            "allowed_formats requires a non-empty list of strings")
+    allowed_set = set(allowed)
+    require(len(allowed_set) == len(allowed), "allowed_formats requires unique strings")
+    menus = schedule["blocks"]
+    universe = {fmt for menu in menus for option in menu for fmt in option["assignment"].values()}
+    unknown = allowed_set - universe
+    require(not unknown, f"unknown allowed_formats: {sorted(unknown)}")
+    blocks = [[option for option in menu if allowed_set.issuperset(option["assignment"].values())] for menu in menus]
+    for menu, subset in zip(menus, blocks, strict=True):
+        require(subset, f"no allowed candidate for block {sorted(menu[0]['assignment'])}")
+    return schedule | {"blocks": blocks}
 
 
 def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, replay_recipe=None):
@@ -236,7 +251,13 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     priced = build_physical_schedule(topology, receipt, losses, wire,
         {k: str(v) for k, v in isolated.items()}, byte_scope="tsrfuse1_quantizable_container_bytes",
         expected_scope_digest=receipt.scope_digest)
-    schedule = write(output, "schedule.json", priced.raw_bytes)
+    accounting = {}
+    raw_schedule = priced.raw_bytes
+    if "allowed_formats" in spec:
+        raw_schedule = codec.encoded(subset_priced_schedule(priced.schedule, spec["allowed_formats"]))
+        accounting = source_model_accounting(inputs) | {"allowed_formats": spec["allowed_formats"]}
+    schedule = write(output, "schedule.json", raw_schedule)
     write(output, "prices.json", codec.encoded(dict(schedule=schedule, scope_digest=receipt.scope_digest,
         inputs=spec, input_directory=str(base), fixed_frames=fixed_frames, shared_bf16_bytes=shared, quantizable_params=sum(prod(s) for s in geometry.values()), uniform_endpoints=endpoints,
-        cell_launch_agreement=qualified, frames=proofs, rank_wire_bytes=rank_wire, members=members, stock=fixed_owners, decode_once=scope["tessera_e4m3_decode_once"])))
+        cell_launch_agreement=qualified, frames=proofs, rank_wire_bytes=rank_wire, members=members,
+        stock=fixed_owners, decode_once=scope["tessera_e4m3_decode_once"], **accounting)))

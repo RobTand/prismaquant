@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
 from itertools import chain, product
+from math import ceil
 from pathlib import Path
 
 from .commingling_receipt import (
@@ -202,10 +203,28 @@ class PhysicalSchedule:
 
 @dataclass(frozen=True)
 class WorkloadCaps:
-    wire: int
-    resident: RankBytes | None
-    placement: RankBytes | None
-    latency_ms: Number
+    wire: int | None = None
+    resident: RankBytes | None = None
+    placement: RankBytes | None = None
+    latency_ms: Number | None = None
+
+
+def _bind_resource_caps(plan, caps, cap_ticks):
+    # Upper bounds from the priced plan keep null caps nonbinding on either solver backend.
+    wire = caps.wire
+    if wire is None:
+        wire = plan.fixed_wire + sum(max(o.wire for o in menu) for menu in plan.blocks)
+        wire += sum(n for n, _ in plan.first_use.values())
+    if caps.latency_ms is None:
+        edges = sum(max(e.ticks.values(), default=0) * e.multiplicity * plan.phase_weights[e.phase]
+                    for e in plan.edges)
+        blocks = sum(max(o.block_ticks[p] for o in menu) * weight
+                     for menu in plan.blocks for p, weight in enumerate(plan.phase_weights))
+        checkpoints = max(sum(t * w for t, w in zip(row, plan.phase_weights))
+                          for row in plan.checkpoint_ticks.values())
+        cap_ticks = ceil(edges + blocks + checkpoints)
+    return Caps(wire, None if caps.resident is None else tuple(caps.resident),
+                None if caps.placement is None else tuple(caps.placement), cap_ticks)
 
 
 def _active_labels(receipt, workload):
@@ -454,7 +473,7 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
     coverage.require(all(schedule.blocks), "empty block menu")
     coverage.require(all(p in o.phase_ms for o in options for p in labels), "missing isolated phase price")
     losses, loss_scale = exact_column(o.loss for o in options)
-    times, scale = exact_column(chain((caps.latency_ms, Fraction(1, receipt.ticks_per_ms)),
+    times, scale = exact_column(chain((0 if caps.latency_ms is None else caps.latency_ms, Fraction(1, receipt.ticks_per_ms)),
                                       (o.phase_ms[p] for o in options for p in labels)), weights=weights)
     cap_ticks, receipt_tick = times[:2]
     coverage.require(all(t >= 0 for t in times[2:]), "negative isolated duration")
@@ -523,8 +542,7 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
                               {frozenset(("family", None, f) for f in s): tuple(checkpoint[p, s] * receipt_tick for p in labels)
                                for s in active_sets}, schedule.fixed_wire, fixed_resident, schedule.placement,
                               weights, receipt.scope_digest, schedule.tuple_extensions)
-    scaled_caps = Caps(caps.wire, None if caps.resident is None else tuple(caps.resident),
-                       None if caps.placement is None else tuple(caps.placement), cap_ticks)
+    scaled_caps = _bind_resource_caps(plan, caps, cap_ticks)
     return _Binding(PactV2Problem(plan, scaled_caps, loss_scale, scale), labels, components)
 
 
@@ -608,7 +626,8 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         mode=prices.scope.execution_mode, scope_digest=prices.scope_digest, receipt_sha256=receipt.sha256,
         schedule_sha256=schedule.sha256, workload=workload_spec, workload_sha256=DIRECT_ASCII_STRICT.sha256(workload_spec),
         workload_file_sha256=workload.sha256 if isinstance(workload, PinnedFile) else None,
-        byte_scope=bound.byte_scope, caps=asdict(replace(caps, latency_ms=str(Fraction(caps.latency_ms)))),
+        byte_scope=bound.byte_scope, caps=asdict(replace(caps, latency_ms=None if caps.latency_ms is None
+                                                       else str(Fraction(caps.latency_ms)))),
         phase_labels=binding.phases if binding else (), loss_scale=binding.problem.loss_scale if binding else None,
         ticks_per_ms=binding.problem.ticks_per_ms if binding else None,
         points=points, selected_point_id=selected_point_id,

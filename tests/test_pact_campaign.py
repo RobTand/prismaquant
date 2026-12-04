@@ -1265,3 +1265,123 @@ def test_routed_scale_refuses_another_campaign_reply(monkeypatch):
     assert read(2) == {"layers.2.w13":2., "layers.2.w2":8.}
     with pytest.raises(ValueError, match="different runtime request"):
         read(5)
+
+
+def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    from prismaquant import pact_campaign
+    from prismaquant.commingling_receipt import ComminglingScope
+    from prismaquant.pact_campaign_io import read_pin
+    from prismaquant.pact_campaign_prices import subset_priced_schedule
+    from prismaquant.pact_campaign_report import compare_variant_frontiers, report_campaign
+    from prismaquant.pact_v2_binder import BlockOption, OperatorUse
+    from tests.pact_v2_fixtures import BF, D, FP4, FP8, P, census_row, one_block, op_row, price, receipt_fixture
+
+    monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+    receipt = receipt_fixture(tmp_path)
+    scope = receipt["scope"]
+    scope["phases"] = scope["phases"] | {P: scope["phases"][P] | {"batch_size": scope["phases"][P]["M"]}}
+    scope["tessera_e4m3_decode_once"] = "0"
+    menu, records, catalog, b2, frames = [], [], {}, {}, {}
+    for family, rung, wire, resident, loss, times in (
+        (FP4, 896, 100, 60, 3, (1, 4)), (FP8, 1088, 200, 110, 4, ("1/2", 2)), (BF, 1024, 400, 150, 1, (2, 5)),
+    ):
+        fmt = f"{family}_R{rung}"
+        key = f"{fmt}/x"
+        op = op_row(family, "x", ("x",), (rung,))
+        scope["operators"][key] = op
+        records.append(census_row(0, fmt, resident, [(key, "x", "weight")]))
+        for phase in scope["phases"]:
+            receipt["checkpoint_rows"].append(dict(phase=phase, active_set=[family], price=price(0)))
+        menu.append(BlockOption({"x": fmt}, loss, wire, dict(zip((D, P), times)), (OperatorUse(key, "x", ("x",)),),
+                                None, (0,), (0,)))
+        catalog[fmt] = {"x": {"blob_sha256": "a" * 64}}
+        b2[fmt] = {"wire_sha256": "b" * 64}
+        frames[key] = dict(container_bytes=wire, projections={})
+
+    scope_digest = ComminglingScope.parse(scope).digest()
+    receipt["inventory_basis"] = "resident_tensors"
+    receipt["evidence"]["resident_tensors"] = write(tmp_path, "census.json", codec.encoded(dict(
+        scope_sha256=scope_digest, modules={k: ["x"] for k in scope["operators"]},
+        backings=[{k: v for k, v in row.items() if k != "evidence"} for row in records])))
+    receipt["resident_inventory"] = [dict(row, evidence="resident_tensors") for row in records]
+    schedule = asdict(one_block(tmp_path, receipt, menu[0], blocks=(tuple(menu),)).schedule)
+    shared = {k: write(tmp_path, f"{k}.json", codec.encoded(data)) for k, data in
+              dict(receipt=receipt, scope=scope, catalog={"catalog": catalog}).items()}
+    shared["sensitivity"] = [write(tmp_path, "b2.json", codec.encoded({"per_unit": {"x": b2}}))]
+    full = list(catalog)
+    universal = full[1:]
+    variants = {}
+    for name, allowed in (("blackwell", full), ("universal", universal)):
+        output = tmp_path / name
+        plan = dict(fixed_source_bytes={"stock": 180}, total_unique_params=800)
+        plan_pin = write(output, "plan.json", codec.encoded(plan))
+        priced_schedule = subset_priced_schedule(schedule, allowed)
+        schedule_pin = write(output, "schedule.json", codec.encoded(priced_schedule))
+        inputs = shared | {"plan_inputs": plan_pin | {"path": str(output / plan_pin["path"])}, "allowed_formats": allowed}
+        prices = dict(scope_digest=scope_digest, inputs=inputs, input_directory=str(tmp_path), schedule=schedule_pin,
+                      stock=[], fixed_frames={}, shared_bf16_bytes=0, quantizable_params=400, uniform_endpoints={},
+                      members={"x": ["x"]}, frames=frames, cell_launch_agreement={}, decode_once="0", allowed_formats=allowed)
+        price_pin = write(output, "prices.json", codec.encoded(prices))
+        case = dict(workload=dict(unit="step", denominator=3, phases=[[1, 1], [2048, 2]], decode_only=True),
+                    caps=dict(wire=None, resident=None, placement=None, latency_ms=None),
+                    objective="workload_ms", max_loss_rel=2)
+        pact_campaign.solve_campaign(shared | dict(schedule=schedule_pin, cases={"decode": case}, goal="frontier", limits={}),
+                                     tmp_path, output, schedule_base=output)
+        solved = output / "stage3_frontier_summary.json"
+        raw_solved = file_sha256hex(solved)
+        frontier = campaign_json((output / "decode/frontier.json").read_bytes())
+        expected = [(100, 3, 3), (200, 4, 1.5), (400, 1, 4)] if name == "blackwell" else [(200, 4, 1.5), (400, 1, 4)]
+        assert sorted((p["wire_bytes"], p["loss"] / frontier["loss_scale"], p["workload_ticks"] / frontier["ticks_per_ms"])
+                      for p in frontier["points"]) == expected
+        selected = next(p for p in frontier["points"] if p["point_id"] == frontier["selected_point_id"])
+        assert selected["assignment"] == {"x": (full[0] if name == "blackwell" else full[-1])}
+        report_spec = dict(prices=price_pin, solved=dict(path=solved.name, sha256=raw_solved), track=name, summary_schema="test")
+        report_campaign(report_spec, output, output / "report")
+        files = {"prices": output / "prices.json", "summary": output / "report/stage3_frontier_summary.json"}
+        variants[name] = {k: dict(path=str(p), sha256=file_sha256hex(p)) for k, p in files.items()}
+
+    comparison = compare_variant_frontiers(variants, tmp_path)
+    comparison_spec = tmp_path / "variants.json"
+    comparison_spec.write_bytes(codec.encoded({"variants": variants}))
+    pact_campaign.main(["compare-variants", str(comparison_spec), str(tmp_path / "comparison")])
+    assert (tmp_path / "comparison/variant_frontier_comparison.json").read_bytes() == codec.encoded(comparison)
+    curve = comparison["variants"]["universal"]["cases"]["decode"]["pareto_curve"]
+    assert [(p["payload_bpp"], p["whole_model_disk_bpp"], p["whole_model_resident_bpp"]) for p in curve] == [
+        (4, 3.8, 1.1), (8, 5.8, 1.5)]
+    assert [p["marginal_loss_per_gb"] for p in curve] == [
+        {"wire": None, "resident": None}, {"wire": 15_000_000, "resident": 75_000_000}]
+    matched, _ = comparison["matched_resident_budgets"]["universal"]["blackwell"]["decode"]
+    assert matched["resident_budget_bytes"] == 110
+    assert (matched["delta_surrogate_loss"], matched["delta_workload_latency_ms"]) == ("-1", "3/2")
+    assert comparison["matched_resident_budgets"]["blackwell"]["universal"]["decode"][0]["matched_point_id"] is None
+
+    prices = read_pin(tmp_path, variants["universal"]["prices"])
+    report = read_pin(tmp_path, variants["universal"]["summary"])
+    for key in ("scope_digest", "receipt", "catalog", "sensitivity"):
+        changed = {**shared, key: [{"sha256": "c" * 64}] if key == "sensitivity" else {"sha256": "c" * 64}}
+        diff = ({"scope_digest": "c" * 64} if key == "scope_digest" else
+                {"inputs": prices["inputs"] | {key: changed[key]}})
+        price_pin = write(tmp_path, f"foreign-{key}.json", codec.encoded(prices | diff))
+        summary_pin = write(tmp_path, f"report-{key}.json", codec.encoded(report | diff | {"prices_sha256": price_pin["sha256"]}))
+        with pytest.raises(ValueError, match="Stage 0-2 provenance differs"):
+            compare_variant_frontiers(variants | {"universal": {"prices": price_pin, "summary": summary_pin}}, tmp_path)
+
+    for value, message in (([], "non-empty"), ([full[0], full[0]], "unique"), (["typo"], "unknown")):
+        with pytest.raises(ValueError, match=message):
+            subset_priced_schedule(schedule, value)
+    with pytest.raises(ValueError, match="no allowed candidate"):
+        subset_priced_schedule(schedule | {"blocks": [schedule["blocks"][0], [schedule["blocks"][0][0]]]}, universal)
+
+
+def test_stage3_bpp_requires_pinned_model_counts():
+    from prismaquant.pact_campaign_report import _stage3_curve_point
+
+    row = _stage3_curve_point(
+        dict(point_id="x", loss=2, workload_ticks=3), dict(wire_bytes=50, resident_by_rank=[50], payload_bpp=4),
+        dict(loss_scale=2, ticks_per_ms=4), dict(total_unique_params=None, fixed_source_bytes_total=None, quantizable_params=100))
+    assert row["workload_latency_ms"] == .75
+    assert row["whole_model_disk_bpp"] is row["whole_model_resident_bpp"] is None
+    assert row["whole_model_disk_bpp_reason"] == "missing total_unique_params, total_disk_bytes"
+    assert row["whole_model_resident_bpp_reason"] == "missing total_unique_params"
