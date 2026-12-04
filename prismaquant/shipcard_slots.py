@@ -17,6 +17,8 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import zlib
 
+from .shipcard_evidence import CHECKPOINT_SNAPSHOT_ATTR
+
 BOUNDARY_ENDPOINT = "/v1/chat/completions"
 BOUNDARY_REQUEST_SCHEMA = "prismaquant.boundary_chat_request/1"
 BOUNDARY_RESPONSE_SCHEMA = "prismaquant.boundary_chat_response/1"
@@ -3495,7 +3497,7 @@ def ship_slot_registry():
                                f"{owners[name]!r} and lane {lane!r}; one slot has one verifier")
             owners[name] = lane
             found[name] = ShipSlot(name, replay, owns_pass=True,
-                                   accepts_snapshot=getattr(replay, "accepts_snapshot", False))
+                                   accepts_snapshot=getattr(replay, CHECKPOINT_SNAPSHOT_ATTR, False))
     return found
 
 

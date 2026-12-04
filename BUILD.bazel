@@ -9384,6 +9384,7 @@ pq_py_library(
         ":prismaquant/lane_declarations",
         ":prismaquant/lane_spec",
         ":prismaquant/schemas",
+        ":prismaquant/shipcard_evidence",
     ],
 )
 

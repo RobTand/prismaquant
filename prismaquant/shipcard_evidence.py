@@ -2,6 +2,7 @@
 import re
 
 
+CHECKPOINT_SNAPSHOT_ATTR = "accepts_snapshot"
 ROUTE_CENSUS_EVIDENCE_PREFIX = "shipcard.route-census-"
 _ROUTE_CENSUS_FILE = re.compile(r"shipcard\.route-census-[0-9a-f]{64}\.json(?:\.tmp[^/]*)?")
 
@@ -16,5 +17,5 @@ def is_route_census_evidence_file(relative: str) -> bool:
 
 def replay_with_checkpoint_snapshot(policy):
     """Opt a lane replay in to the open checkpoint snapshot."""
-    policy.accepts_snapshot = True
+    setattr(policy, CHECKPOINT_SNAPSHOT_ATTR, True)
     return policy
