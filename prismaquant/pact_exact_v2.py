@@ -501,31 +501,66 @@ def _reachable_checkpoints(plan, budget):
 
 
 class _Projection:
-    """Mixed-radix digits follow logical name order. A common suffix adds the same integer."""
+    """Run-collapsed mixed-radix digits follow logical name order. A common suffix adds the same integer."""
     def __init__(self, plan):
-        formats = defaultdict(set)
-        for menu in plan.blocks:
-            for option in menu:
-                for name, fmt in option.assignment:
-                    formats[name].add(fmt)
-        self.digits = []
-        self.prices = {}
-        stride = 1
-        for name in sorted(formats, reverse=True):
-            choices = sorted(formats[name])
-            self.digits.append((name, choices))
-            self.prices.update(((name, fmt), i * stride) for i, fmt in enumerate(choices))
-            stride *= len(choices)
+        units = [
+            (name, block_idx, pos)
+            for block_idx, menu in enumerate(plan.blocks)
+            for pos, (name, _) in enumerate(menu[0].assignment)
+        ]
+        units.sort()
+        spans = []
+        start, total = 0, len(units)
+        while start < total:
+            block_idx = units[start][1]
+            p_start = units[start][2]
+            end = start + 1
+            while end < total and units[end][1] == block_idx:
+                end += 1
+            spans.append((block_idx, p_start, units[end - 1][2] + 1))
+            start = end
 
-    def encode(self, assignment):
-        return sum(self.prices[pair] for pair in assignment)
+        codes = [[0] * len(menu) for menu in plan.blocks]
+        runs = []
+        stride = 1
+        for block_idx, p_start, p_end in reversed(spans):
+            menu = plan.blocks[block_idx]
+            whole = p_start == 0 and p_end == len(menu[0].assignment)
+            slices = [o.assignment if whole else o.assignment[p_start:p_end] for o in menu]
+            order = sorted(range(len(menu)), key=slices.__getitem__)
+            choices = []
+            ranks = [0] * len(menu)
+            for opt_idx in order:
+                value = slices[opt_idx]
+                if not choices or value != choices[-1]:
+                    choices.append(value)
+                ranks[opt_idx] = len(choices) - 1
+            choices = tuple(choices)
+            radix = len(choices)
+            runs.append(choices)
+            if radix > 1:
+                block_codes = codes[block_idx]
+                for opt_idx, rank in enumerate(ranks):
+                    if rank:
+                        block_codes[opt_idx] += rank * stride
+                stride *= radix
+        self.runs = tuple(runs)
+        self.option_codes = tuple(map(tuple, codes))
 
     def decode(self, code):
-        assigned = []
-        for name, choices in self.digits:
-            code, digit = divmod(code, len(choices))
-            assigned.append((name, choices[digit]))
-        return tuple(reversed(assigned))
+        if code < 0:
+            raise ValueError(f"negative assignment code {code}")
+        parts = []
+        for choices in self.runs:
+            radix = len(choices)
+            if radix == 1:
+                parts.append(choices[0])
+            else:
+                code, digit = divmod(code, radix)
+                parts.append(choices[digit])
+        if code:
+            raise ValueError(f"invalid assignment code remainder {code}")
+        return tuple(pair for part in reversed(parts) for pair in part)
 
 
 def _minima(vectors):
@@ -604,12 +639,12 @@ class _Fold:
             self.phase_offset = _add_columns(self.phase_offset, phase_floor)
             self.offset = _add_columns(self.offset, (*floor[:2], _weighted(plan, phase_floor), *floor[2:]))
             options = []
-            for o, price in zip(menu, prices):
+            for o, price, code in zip(menu, prices, self.projection.option_codes[i]):
                 phases = _subtract_columns(o.block_ticks, phase_floor)
                 loss, wire, *resident = _subtract_columns(price, floor)
                 options.append(_Option(o, (loss, wire, _weighted(plan, phases), *resident), phases,
                                        o.needs - self.local, o.scratch_peak + o.activation_peak,
-                                       tuple(o.exit[p] for p in read_exits[i + 1]), self.projection.encode(o.assignment)))
+                                       tuple(o.exit[p] for p in read_exits[i + 1]), code))
             self.menus.append(options)
 
     def edge_delta(self, i, exits, option=None):
