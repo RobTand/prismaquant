@@ -41,9 +41,9 @@ one stat per shard that `assert_weight_stat_attestation` takes to derive
 `weight_content_sha256`, deriving blocking `required_slots` inside the open
 snapshot (an error resolving them is a verification problem, never a fallback
 to the base slots), pre-hashing `config.json` and the serving manifest into
-`model_sha`, recording the stat signature of every auxiliary file the current
-scope hashes (such as `tokenizer.json`) and every `.pqcb` codebook (not yet
-`quant_config.json` or legacy-scope files: #5810), and
+`model_sha`, recording the stat signature of every file each accepted identity
+scope hashes (auxiliary files such as `tokenizer.json`, `quant_config.json`,
+`.pqcb` codebooks, and `README.md`/card figures for the legacy scopes), and
 re-checking directory, config, manifest, weight, and auxiliary-file
 stability at close. Passing gold fills (`make_gold_record`, `shipcard_cli fill`,
 `ship_gates._replay_slot`) refuse path-only receipts lacking producer-bound

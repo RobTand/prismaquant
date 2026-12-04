@@ -487,11 +487,11 @@ def _walk_dir_fd_auxiliary(
 
 def _identity_file_signatures(dir_fd: int, root: Path, excluded: set[str], *,
                               allow_symlinks: bool = False) -> dict[str, tuple[int, ...]]:
-    """Stat every file the current identity scope hashes, without hashing it."""
+    """Stat every file an identity scope with ``excluded`` hashes, without hashing it."""
     sigs = {rel: stat_signature(st) for _fd, _name, rel, st in _aux_entries(
         dir_fd, root, excluded, allow_symlinks=allow_symlinks)}
     for name in os.listdir(dir_fd):
-        if isinstance(name, str) and name.endswith(".pqcb"):
+        if isinstance(name, str) and (name.endswith(".pqcb") or name == "quant_config.json"):
             sigs[name] = stat_signature(os.stat(name, dir_fd=dir_fd, follow_symlinks=allow_symlinks))
     return sigs
 
@@ -605,6 +605,8 @@ def _reference_model_sha(
         frozen_files=frozen_files,
         allow_symlinks=allow_symlinks,
     )
+    if signatures is not None and quant_read is not None and quant_read[1] is not None:
+        signatures["quant_config.json"] = quant_read[1]
     raw_quant_cfg: dict[str, Any] | None = None
     canonical_quant_cfg: dict[str, Any] | None = None
     if quant_read is not None:
@@ -994,7 +996,7 @@ def open_checkpoint_snapshot(
                     allow_symlinks=allow_symlinks,
                     prehashed_auxiliary=prehashed or None,
                     absent_auxiliary=frozenset(absent_set),
-                    signatures=identity_signatures if index == 0 else None,
+                    signatures=identity_signatures,
                 )
                 for index, scope in enumerate(scopes)
             )
@@ -1058,8 +1060,10 @@ def open_checkpoint_snapshot(
             )
             if frozen_files is None and identity_error is None:
                 try:
+                    # Every accepted scope's inputs: a legacy scope also hashes README/figures.
                     current = _identity_file_signatures(
-                        directory_fd, opened_root, _identity_excluded(False, False),
+                        directory_fd, opened_root,
+                        _identity_excluded(compute_legacy_scopes, compute_legacy_scopes),
                         allow_symlinks=allow_symlinks)
                 except (OSError, ValueError) as exc:
                     current = {"": (exc,)}

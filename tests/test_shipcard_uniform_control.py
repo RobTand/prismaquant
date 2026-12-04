@@ -1731,3 +1731,15 @@ def test_round7_default_gold_fill_reads_an_external_cards_declared_root(tmp_path
     _write_kl_json(receipt, root, 0.02, **_snap_id(snapshot_checkpoint_identity(root)))
     assert shipcard_cli(["fill", str(card), "--slot", "gold.kl", "--record", str(receipt)]) == 0
     assert load_shipcard(card)["slots"]["gold.kl"]["passed"] is True
+
+
+@pytest.mark.parametrize("name,legacy", [("quant_config.json", False), ("README.md", True)])
+def test_round7_snapshot_drift_covers_every_accepted_identity_input(tmp_path, name, legacy):
+    """#5810 / Round 7 G2: an input of any identity the snapshot accepts is re-checked."""
+    (tmp_path / "config.json").write_text("{}")
+    target = tmp_path / name
+    target.write_text('{"revision": 1}')
+    with open_checkpoint_snapshot(tmp_path, compute_legacy_scopes=legacy) as snap:
+        assert snap["check_unchanged"]() == []
+        target.write_text('{"revision": 2}')
+        assert any(name in problem for problem in snap["check_unchanged"]())
