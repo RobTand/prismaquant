@@ -265,7 +265,7 @@ def route_capture_job(spec, base, output):
     from prismaquant.digests import file_sha256hex
 
     plan = read_pin(base, spec["plan_inputs"])
-    measured_environment(plan, spec, "capture")
+    measured_environment(plan, spec, "capture", capture_only=True)
     topo = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different route topology")
     require(spec["image"].endswith("@"+os.environ["PACT_IMAGE_DIGEST"]), "different route capture image")
