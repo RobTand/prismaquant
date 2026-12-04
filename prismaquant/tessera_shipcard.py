@@ -9,8 +9,7 @@ core:
 - ``shipcard_cli_commands`` adds ``fill-route-census`` and
   ``fill-route-trace`` to ``python -m prismaquant.shipcard_cli``.
 
-``shipcard`` and ``shipcard_cli`` import no lane module. The code moved here
-unchanged from those two modules. Each replay takes
+Each replay takes
 ``(slot, record, *, card, model_dir)`` and owns its slot's whole verdict, so
 ``verify`` routes these slots past its generic ``passed`` check.
 

@@ -64,9 +64,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:] = [entry for entry in sys.path if Path(entry).resolve() != ROOT]
 sys.path.append(str(ROOT))
 from prismaquant.digests import bytes_sha256hex, length_framed_bytes_sha256, text_sha256hex  # noqa: E402
-# Bazel packages that hold modules. Every other file belongs to the root
-# package: an import cycle joins prismaquant/ and tools/ (tools/serve_fingerprint.py),
-# and no target can span packages. tools/bazel is written by hand.
+# Tests have their own Bazel package. Other generated libraries use the root package.
 PACKAGES = ('tests',)
 HANDWRITTEN = ('tools/bazel/',)
 IMPORT_LINE = re.compile(r'^\s*(import\s+[A-Za-z_][\w.]*|from\s+[A-Za-z_.][\w.]*\s+import\s+[\w*(])')

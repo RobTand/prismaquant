@@ -9,10 +9,9 @@ gate. ``_preflight_run_prepared`` binds the complete producer package by hash,
 so the fixed package cannot admit the sealed prepare on its own. This module
 admits it, closed:
 
-* ``_SOURCE_REWRITES`` carries the exact old->new source snippets, not
-  patterns. ``source_proof`` reverses them, omits this module and its version
-  dispatcher, and requires the reconstructed package to hash to the prepared
-  ``implementation_sha256``. One byte anywhere else refuses.
+* ``source_proof`` reverses the exact source snippets in the pinned JSON. It
+  omits this module, the dispatcher and the rewrite JSON, then requires
+  the reconstructed package to match the prepared ``implementation_sha256``.
 * The receipt binds the plan, the prepared record, its production cache and
   the campaign identity by digest, and the actual new package by its complete
   content hash. It binds bytes, not a Git commit: the execution system seals a distinct

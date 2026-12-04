@@ -2,7 +2,7 @@
 
 Every other Tessera menu test in this tree exercises a *part* of this path
 against a list somebody typed, and that is how the 2026-09-02 hole survived:
-``expand_menu_tokens_report`` widened the ``TESSERA`` token to every priced column and
+``expand_menu_tokens`` widened the ``TESSERA`` token to every priced column and
 ``require_producer_formats`` then refused the **whole** menu, so on the default
 (attested) path PrismaQuant could not allocate a Tessera artifact at all.  The
 unit tests were green throughout, because each one asked one function about one
