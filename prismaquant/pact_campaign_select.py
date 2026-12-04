@@ -196,7 +196,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     if ack := spec.get("acknowledge_outstanding_uniform_control"):
         flags += ["--acknowledge-outstanding-uniform-control", ack]
     with chdir(output):
-        if select_frontier(flags):
+        if select_frontier(flags, _recorded_wave2c=historical):
             raise ValueError("frontier selection failed")
 
     if closure := spec.get("fill_control"):

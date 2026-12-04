@@ -1234,7 +1234,7 @@ def _select_measured_frontier(
     return frontier[idx], frontier
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, _recorded_wave2c: bool = False) -> int:
     parser = argparse.ArgumentParser(
         description="Select a measured-kneedle assignment from validate_assignments_kl output",
     )
@@ -1362,6 +1362,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     source_cache: dict[str, object] = {}
     vetoed_rows: list[dict] = []
     diagnostic_rows = measured_rows(results, metric=args.metric, _source_cache=source_cache, _verify_identity=True)
+    if _recorded_wave2c:
+        # The pinned Wave 2C selection predates model accounting and decode observations.
+        added_fields = {*ACCOUNTING_FIELDS, *DECODE_METRICS, "decode_workload", "quantizable_bpp", *whole_model_bpp({})}
+        diagnostic_rows = [{k: v for k, v in row.items() if k not in added_fields} for row in diagnostic_rows]
     selected, frontier = _select_measured_frontier(
         diagnostic_rows,
         mode=args.mode,
