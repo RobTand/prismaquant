@@ -7,10 +7,10 @@ def test_merge_queue_requires_prequeue():
     assert '      - check-success = prequeue\n' in admission
 
 
-def test_status_follows_complete_uncached_gate_evidence(tmp_path):
+def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
     import json
 
-    from tools.ci import bbrun, prequeue
+    from tools.ci import bazel_gate, bbrun, prequeue
 
     base, head = 'b' * 40, 'a' * 40
     first, second = '//tests:test_a', '//tests:test_b'
@@ -71,6 +71,28 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path):
                 return 1, evidence
             return 0, evidence
 
+    # The gate's test flags are what a test shard adds to a build-only shard.
+    make_private = bazel_gate.tempfile.mkdtemp
+    monkeypatch.setattr(bazel_gate.tempfile, 'mkdtemp', lambda prefix: make_private(prefix=prefix, dir=tmp_path))
+
+    def shard_command(tests):
+        class Stop(Exception):
+            pass
+
+        def stop(command, **_):
+            raise Stop(command)
+        manifest = {'mode': 'pr', 'base': base, 'head': head, 'branch': 'b', 'architecture': 'amd64', 'index': 0,
+                    'targets': [first], 'tests': tests, 'require_execution': False}
+        try:
+            bazel_gate.execute_shard(manifest, root=tmp_path, runner=stop)
+        except Stop as stopped:
+            return stopped.args[0]
+        raise AssertionError('the gate did not run its command')
+
+    gate_test_flags = {flag for flag in set(shard_command([first])) - set(shard_command([]))
+                       if flag.startswith('--') and str(tmp_path) not in flag} - {'--notest_keep_going'}  # not per-shard paths
+    assert gate_test_flags
+
     for case in ('pass', 'failed', 'cached', 'missing', 'wrong-head', 'hosted', 'build', 'timeout', 'interrupt'):
         output = tmp_path / case
         output.mkdir()
@@ -97,7 +119,9 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path):
         assert executor.cancelled == (['2'] if case == 'timeout' else [])
         _, test, build, exception = executor.commands
         assert test[0] == 'test' and test[1][-2:] == [first, second]
-        assert {'--noremote_accept_cached', '--nocache_test_results'} <= set(test[1])
+        # The shard writes the remote action-cache entry that the queue gate reads: same test flags as the gate.
+        assert {'--noremote_accept_cached', *gate_test_flags} <= set(test[1])
+        assert '--nocache_test_results' not in test[1]
         assert build[0] == 'build' and build[1][-1] == library
         assert json.loads(exception[1][-1]) == assignment
 
