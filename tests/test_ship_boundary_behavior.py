@@ -33,7 +33,7 @@ _REFUSED_URL = "http://127.0.0.1:1"
 def producer_check_names() -> frozenset[str]:
     """Get the ledger names from the producer with a refused connection."""
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(vqm.urllib.request, "urlopen", Mock(side_effect=ConnectionRefusedError))
+        patch.setattr(vqm, "open_direct_loopback", Mock(side_effect=ConnectionRefusedError))
         return frozenset({
             vqm.check_serve_ready(_REFUSED_URL).name,
             vqm.check_generation_sanity(_REFUSED_URL, "probe", vqm.DEFAULT_MIN_GEN_LEN).name,
@@ -436,10 +436,11 @@ def _full_card(tmp_path, producer_check_names, **record_kwargs):
                 serve_fingerprint=_FAKE_FINGERPRINT,
                 git_commit=_FAKE_COMMIT)
     from prismaquant.shipcard import snapshot_checkpoint_identity
-    from prismaquant.shipcard_slots import GOLD_SLOTS, _snapshot_digests
+    from prismaquant.shipcard_slots import _snapshot_digests
 
-    for slot in GOLD_SLOTS:
-        slots[slot].update(_snapshot_digests(snapshot_checkpoint_identity(model_dir, card=card)))
+    digests = _snapshot_digests(snapshot_checkpoint_identity(model_dir, card=card))
+    for record in slots.values():
+        record.update(digests)
     write_shipcard(path, card)
     return path, model_dir
 

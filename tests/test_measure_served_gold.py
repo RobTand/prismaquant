@@ -168,7 +168,7 @@ def test_a_missing_serve_manifest_is_refused_not_warned(tmp_path):
     artifact = tmp_path / "exported"
     artifact.mkdir()
     with pytest.raises(SystemExit, match="no .*serve_manifest.json"):
-        gold._load_serve_manifest(artifact)
+        gold._load_serve_manifest_bytes(artifact / "serve_manifest.json")
 
 
 def test_a_manifest_without_a_fingerprint_is_refused(tmp_path):
@@ -177,7 +177,36 @@ def test_a_manifest_without_a_fingerprint_is_refused(tmp_path):
     (artifact / "serve_manifest.json").write_text(
         json.dumps({"schema": gold.SERVE_MANIFEST_SCHEMA}))
     with pytest.raises(SystemExit, match="carries no serve fingerprint"):
-        gold._load_serve_manifest(artifact)
+        gold._load_serve_manifest_bytes(artifact / "serve_manifest.json")
+
+
+@pytest.mark.parametrize("command", ["dump", "ppl"])
+def test_gold_command_reads_an_external_manifest(tmp_path, monkeypatch, command):
+    artifact = tmp_path / "checkpoint"
+    artifact.mkdir()
+    (artifact / "config.json").write_text('{"vocab_size": 2}')
+    (artifact / "model.safetensors").write_bytes(b"weights")
+    corpus = tmp_path / "corpus"
+    corpus.write_text("test corpus")
+    manifest = tmp_path / "serve_manifest.json"
+    manifest.write_text(json.dumps({"schema": gold.SERVE_MANIFEST_SCHEMA, "serve_fingerprint": "1" * 64}))
+    out = tmp_path / "gold.json"
+    row = {"id": "test", "object": "model", "owned_by": "vllm", "root": str(artifact),
+           "parent": None, "max_model_len": 8}
+    monkeypatch.setattr(gold, "_check_manifest_describes_this_serve", lambda *a, **kw: row)
+    monkeypatch.setattr(gold, "_fetch_served_model_row", lambda *_: row)
+    monkeypatch.setattr(gold, "verify_live_listener_session", lambda *a, **kw: None)
+    monkeypatch.setattr(gold, "spec_decode_from_metrics", lambda _: False)
+    monkeypatch.setattr(gold, "_producer_identity", lambda: {"git_commit": "a" * 40})
+    monkeypatch.setattr(gold, "_tokenize", lambda *_: [0, 1])
+    monkeypatch.setattr(gold, "_post_completion", lambda *_: {
+        "choices": [{"prompt_logprobs": [None, {"1": -0.5}]}],
+    })
+    more = ["--top-k", "1"] if command == "dump" else []
+    assert gold.main([command, "--model", "test", "--artifact-dir", str(artifact),
+                      "--serve-manifest", str(manifest), "--corpus", str(corpus), "--out", str(out), *more]) == 0
+    assert json.loads(out.read_bytes())["serve_fingerprint"] == "1" * 64
+    assert not (artifact / manifest.name).exists()
 
 
 def test_a_stale_manifest_is_refused(tmp_path, monkeypatch):
@@ -457,6 +486,7 @@ def test_collect_manifest_artifact_dir_binds_non_cb_and_checks_launch_model(tmp_
         pids=[12345],
         launch_argv=["vllm", "serve", str(art), "--served-model-name", "qwen"],
         image="spark-vllm@sha256:" + "a" * 64,
+        source="in_process",
         artifact_dir=art,
     )
     assert "artifact_binding" not in manifest
@@ -468,13 +498,9 @@ def test_collect_manifest_artifact_dir_binds_non_cb_and_checks_launch_model(tmp_
             pids=[12345],
             launch_argv=["vllm", "serve", str(other), "--served-model-name", "qwen"],
             image="spark-vllm@sha256:" + "a" * 64,
+            source="in_process",
             artifact_dir=art,
         )
-
-    # serve_manifest.sh passes both --base-url and --artifact-dir (Finding 3).
-    sh_text = (Path(__file__).resolve().parents[1] / "scripts" / "lib" / "serve_manifest.sh").read_text()
-    assert "--base-url" in sh_text and "--artifact-dir" in sh_text
-
 
 def test_staging_never_links_or_touches_the_source_shards(tmp_path):
     """Round 6 item 6: a stat-keyed digest cache over the source survives staging."""

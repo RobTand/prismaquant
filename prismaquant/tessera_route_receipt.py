@@ -49,6 +49,9 @@ from __future__ import annotations
 import json
 import re
 from typing import Any, Mapping, Sequence
+from .checkpoint_identity import (
+    CHECKPOINT_IDENTITY_FIELDS, checkpoint_identity_from_snapshot, parse_checkpoint_identity,
+)
 from .digests import INSERTION_ASCII_SPACED_LAX, bytes_sha256hex, canonical_json_sha256_normalized, text_sha256hex
 
 
@@ -475,7 +478,7 @@ def _check_runtime_image_declaration(census, requested):
              "image_declaration_unsupported: carried declaration differs from supported owner replay")
 
 
-def check_scoped_route_receipt(census, layer_config_json, *, build, read_artifact_file):
+def check_scoped_route_receipt(census, layer_config_json, *, build, checkpoint_snapshot):
     """Replay v2 observations against current cells and independent artifact anchors.
 
     Nonidentity checkpoint/runtime mappings and packed source projections are
@@ -487,6 +490,11 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, read_artifac
         _object(census, "route census")
         _object(build, "card.build")
         _require(census.get("schema") == SCOPED_CENSUS_SCHEMA, "unknown scoped census schema")
+        identity = parse_checkpoint_identity(census.get("checkpoint_identity"))
+        expected = checkpoint_identity_from_snapshot(checkpoint_snapshot)
+        changed = [field for field in CHECKPOINT_IDENTITY_FIELDS if identity.get(field) != expected.get(field)]
+        _require(not changed, f"census checkpoint_identity differs from the artifact in {', '.join(changed)}")
+        read_artifact_file = checkpoint_snapshot["read_artifact_file"]
         artifact_bytes = {name: read_artifact_file(name) for name in _SIDECARS}
         _require(census.get("checkpoint_sidecars") ==
                  {name: bytes_sha256hex(raw) for name, raw in artifact_bytes.items()},
@@ -590,6 +598,7 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, read_artifac
             _require(seen == set(owners) and (rank != 0 or owner_maps[phase] == replay_owners),
                      f"rank {rank} {phase}: incomplete owner bijection or forged recorded owner map")
         return {"schema": "prismaquant.tessera-scoped-census.v1", "passed": True,
+                "checkpoint_identity": identity,
                 "target": target.as_dict(), "by_unit": units, "owners": owners,
                 "served_routes": sorted(served_routes), "served_decoders": sorted(decoders),
                 "n_records": n_records, "contract": table.provenance(),

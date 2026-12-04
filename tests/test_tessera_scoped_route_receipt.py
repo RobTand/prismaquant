@@ -10,28 +10,15 @@ from prismaquant import lane_eligibility as lane
 from prismaquant import shipcard
 from prismaquant import tessera_route_receipt as receipt
 from prismaquant import tessera_shipcard
-from prismaquant.digests import canonical_json_bytes, canonical_json_sha256
+from prismaquant.digests import canonical_json_bytes
 from prismaquant.shipcard_slots import make_record
 from tessera import image_metadata
 
 
-IMAGE = "example/runtime@sha256:" + "a" * 64
-FORMAT = "TESSERA_E4M3_K1_R1024"
-FAMILY = "TESSERA_E4M3_K1"
-OWNER = "model.layers.0.feed_forward.experts"
-
-
-def _text(value):
-    return json.dumps(value, indent=2) + "\n"
-
-
-def _sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-def _scope_fields(scope):
-    return {"tessera_serving_scope_sha256": canonical_json_sha256(scope, where="fixture scope"),
-            "tessera_serving_target": deepcopy(scope["target"])}
+from tests.scoped_census_fixtures import (
+    FAMILY, FORMAT, IMAGE, OWNER, _fill_scoped_card_slots, _launch, _scope_fields,
+    _sha, _text, checkpoint_identity, fixture, make,
+)
 
 
 def _evidence_path(root, digest):
@@ -48,128 +35,13 @@ def _changed_census(data, record, census):
     return {**record, "census_evidence_sha256": digest}
 
 
-def _launch(image):
-    """The launcher record Tessera's resolver emits for ``image`` pinned and
-    present, typed here; test_the_typed_launch_record_is_the_producers checks it."""
-    return {"schema": "tessera.runtime_image/1", "requested": image,
-            "requested_tag": None, "pinned": image, "required": image,
-            "gated": True, "present": True, "repo_digests": [image],
-            "resolved_digest": image.rsplit("@", 1)[1], "resolved_reference": image,
-            "local_id": "fixture", "refused": False, "reason": "pinned", "fix": None}
-
-
-def fixture(tmp_path, monkeypatch, *, structure="routed_moe", owner=None):
-    owner = owner or (OWNER if structure == "routed_moe" else "model.layers.0.self_attn.o_proj")
-    target = {"platform": "sm_121", "runtime_image": IMAGE,
-              "execution_mode": "eager", "residency": "resident"}
-    context = {**target, "structure": structure}
-    roles = []
-    groups = {"w13": {"rows": 128, "columns": 128, "q256": 1024,
-                      "roles": [["gate_proj", 64], ["up_proj", 64]], "wire_stride": 4096},
-              "w2": {"rows": 128, "columns": 64, "q256": 1024,
-                     "roles": [["down_proj", 128]], "wire_stride": 4096}}
-    if structure == "routed_moe":
-        for expert in range(2):
-            for group, row in groups.items():
-                for name, rows in row["roles"]:
-                    source = f"{owner}.{expert}.{name}.weight"
-                    roles.append({"tensor": source, "source_tensor": source,
-                                  "source_layout": "unpacked_per_expert",
-                                  "source_slice": {"expert": expert, "selector": "whole", "transpose": False},
-                                  "expert": expert, "group": group, "role": name,
-                                  "rows": rows, "cols": row["columns"], "q256": 1024,
-                                  "wire_bytes": 20608 if row["columns"] == 128 else 20736,
-                                  "grid": "E4M3", "family": "TESSERA_FP8"})
-        scheme = {"family": "TESSERA_FP8", "structure": structure, "grid": "E4M3",
-                  "body": "WINDOW", "plane": "CHANNEL", "experts": 2, "groups": groups}
-        symbol, decoder, kind = "vllm.fused_moe.modular_kernel:TRITON", "torch_materialize_stock", "moe"
-    else:
-        roles = [{"tensor": owner + ".weight", "role": "o_proj", "rows": 128,
-                  "cols": 128, "q256": 1024, "grid": "E4M3", "family": "TESSERA_FP8"}]
-        scheme = {"family": "TESSERA_FP8", "structure": "dense", "grid": "E4M3",
-                  "body": "WINDOW", "plane": "CHANNEL", "q256": 1024,
-                  "rows": 128, "columns": 128, "roles": [["o_proj", 128]], "wire_bytes": 8192}
-        symbol, decoder, kind = "torch._scaled_mm", "torch_window", "dense"
-    units = [role["tensor"].removesuffix(".weight") for role in roles]
-    scope = {"target": target, "by_unit": {unit: context for unit in units}}
-    scope["by_unit"]["model.embed_tokens"] = {**target, "structure": "dense"}
-    assignment = {unit: {"data_type": "tessera", "tessera_format": FORMAT} for unit in units}
-    assignment["model.embed_tokens"] = "BF16"
-    assignment["__prismaquant__"] = {"tessera_serving_scope": scope}
-    config = {"architectures": ["Lfm2MoeForCausalLM"], "model_type": "lfm2_moe",
-              "quantization_config": {"quant_method": "tessera", "config_groups": {
-                  "group_0": {"format": "TESSERA", "targets": [owner], "scheme": scheme}}}}
-    manifest = {"modules": {owner: {"structure": structure, "family": "TESSERA_FP8",
-                                   "grid": "E4M3", "q256": 1024, "roles": roles}}}
-    if structure == "routed_moe":
-        manifest["modules"][owner]["experts"] = 2
-    binding = {"layer_config_json": _text(assignment), "config_json": _text(config),
-               "manifest_json": _text(manifest)}
-    build = {"layer_config_sha": _sha(binding["layer_config_json"]), **_scope_fields(scope)}
-    model_dir = tmp_path / structure
-    model_dir.mkdir()
-    (model_dir / "config.json").write_text(binding["config_json"])
-    (model_dir / "tessera_serving_manifest.json").write_text(binding["manifest_json"])
-    (model_dir / "model.safetensors").write_bytes(b"fixture-weight-bytes")
-    module = owner + ".routed_experts" if kind == "moe" else owner
-    census = {"schema": "tessera.serving.route_census/2", "checkpoint": "/model",
-              "runtime": {"image": IMAGE, "execution_mode": "eager"}, "compiled": False,
-              "env": {"TESSERA_SERVE_MODE": "resident"}, "device": {"capability": [12, 1]},
-              "verdict": "served", "problems": [], "declared_name_mapping": None,
-              "declared_names_mapped_to_module_space": False,
-              "checkpoint_sidecars": {"config.json": _sha(binding["config_json"]),
-                                      "tessera_serving_manifest.json": _sha(binding["manifest_json"])},
-              "records": {}, "record_owner": {}}
-    census["runtime_image_declaration"] = image_metadata.declared_reference(
-        IMAGE, env={image_metadata.CENSUS_IMAGE_ENV: IMAGE,
-                    image_metadata.CENSUS_DECLARATION_ENV: json.dumps(_launch(IMAGE))})
-    for phase, m in (("decode", 1), ("prefill", 64)):
-        census["records"][phase] = {module: {"kind": kind, "policy": "TESSERA_FP8:resident",
-                                            "symbol": symbol, "decoder": decoder,
-                                            "contract": "fp8_per_token_dynamic", "state": "served",
-                                            "shape": f"M{m}:N128:K128"}}
-        census["record_owner"][phase] = {module: owner}
-    formats = {FAMILY: {"family": FAMILY, "kind": "tessera_wire", "grid": "E4M3",
-                        "activation_contract": "fp8_per_token_dynamic",
-                        "name_pattern": "TESSERA_E4M3_K1_R{k}", "reader_rate_range_q256": [256, 2048],
-                        "residency_modes": ["resident", "streamed"]}}
-    cells = [{"id": f"{structure}_{regime}", "platform": "sm_121", "family": FAMILY,
-              "structure": structure, "regime": regime, "rungs_q256": [1024],
-              "activation_contract": "fp8_per_token_dynamic", "route_status": "backed_with_serve_flag",
-              "qualification": "device_qualified", "requires_plugin": "tessera", "predicates": [],
-              "requires_serve_flags": ["TESSERA_SERVE_MODE=resident"],
-              "executes": [{"symbol": symbol.split(":", 1)[0], "decoder": decoder}],
-              "runtime": {"image": IMAGE, "execution_modes": ["eager"],
-                          "vllm": "0.0.0+fixture", "torch": "0.0.0+fixture"},
-              # Minimal v10 evidence for this synthetic binding fixture.
-              # The installed-v12 regression below restores the real loader.
-              "evidence": {"grade": "route_only", "kl": [],
-                           "smoke": {"status": "not_recorded", "receipt": None,
-                                     "attribution": "unattributed",
-                                     "control": None, "record": None},
-                           "artifact": None}}
-             for regime in ("decode", "batch")]
-    # This synthetic fixture deliberately stays v10; scoped membership
-    # must preserve it while admitting the independently installed v12 table.
-    block = {"schema": lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V10,
-             "platforms": {"sm_121": {"backend": "cuda", "compute_capability": [12, 1],
-                                      "serve_image": IMAGE,
-                                      "executes": {FAMILY: "fp8_per_token_dynamic"}}},
-             "structures": [structure], "regimes": ["decode", "batch"], "cells": cells}
-    # No extension launch in this fixture (torch / vLLM symbols only), so no
-    # lane row is needed for the reader to bind launches to.
-    table = lane._parse_table(block, list(formats.values()), "fixture", "fixture", "fixture",
-                              native_extensions=[])
-    monkeypatch.setattr(receipt, "_current_scoped_contract", lambda: (table, formats), raising=False)
-    return census, binding, build, model_dir, units
-
-
-def make(data):
-    census, binding, build, model_dir, _units = data
-    return tessera_shipcard.make_route_census_record(
-        make_record=make_record, tool="test", model_sha=shipcard.compute_model_sha(model_dir),
-        route_records=census, priced_routes=[], substitute_decoders=[],
-        layer_config_json=binding["layer_config_json"], build=build, model_dir=model_dir)
+def _replay_census(slot, record, *, card=None, model_dir=None):
+    if model_dir is None:
+        return tessera_shipcard.verify_route_census_record(slot, record, card=card)
+    with shipcard.open_checkpoint_snapshot(model_dir) as snapshot:
+        return tessera_shipcard.verify_route_census_record(
+            slot, record, card=card, model_dir=model_dir, checkpoint_snapshot=snapshot,
+        )
 
 
 @pytest.mark.parametrize("alias", ["lm_head", "language_model.lm_head", "both", "dual-context", "wrong-context"])
@@ -186,6 +58,7 @@ def test_glm_checkpoint_head_resolves_unique_price_key(tmp_path, monkeypatch, al
         binding[key] = _text(payload)
         (root / filename).write_text(binding[key])
         census["checkpoint_sidecars"][filename] = _sha(binding[key])
+    census["checkpoint_identity"] = checkpoint_identity(root)
     scope = recipe["__prismaquant__"]["tessera_serving_scope"]
     if alias == "lm_head":
         recipe[alias] = recipe.pop(owner)
@@ -200,7 +73,7 @@ def test_glm_checkpoint_head_resolves_unique_price_key(tmp_path, monkeypatch, al
         return
     record = make(data)
     assert record["passed"] and record["served_routes"] == ["TESSERA_FP8"]
-    assert tessera_shipcard.verify_route_census_record(
+    assert _replay_census(
         "route.census", record, card={"build": build}, model_dir=root) == []
     if alias in ("dual-context", "wrong-context"):
         contexts = scope["by_unit"]
@@ -213,7 +86,7 @@ def test_glm_checkpoint_head_resolves_unique_price_key(tmp_path, monkeypatch, al
             {"census": census, "layer_config_json": binding["layer_config_json"]}, where="fixture evidence")
         digest = hashlib.sha256(raw).hexdigest()
         _evidence_path(root, digest).write_bytes(raw)
-        problems = tessera_shipcard.verify_route_census_record(
+        problems = _replay_census(
             "route.census", record | {"census_evidence_sha256": digest},
             card={"build": build}, model_dir=root)
         with pytest.raises(receipt.TesseraRouteReceiptError, match="output head.*context"):
@@ -236,6 +109,7 @@ def test_glm_head_price_requires_head_owner(tmp_path, monkeypatch, operation):
         text = _text(payload)
         (root / filename).write_text(text)
         census["checkpoint_sidecars"][filename] = _sha(text)
+    census["checkpoint_identity"] = checkpoint_identity(root)
     scope = recipe["__prismaquant__"]["tessera_serving_scope"]
     recipe[head] = recipe.pop(owner)
     scope["by_unit"][head] = scope["by_unit"].pop(owner)
@@ -249,7 +123,7 @@ def test_glm_head_price_requires_head_owner(tmp_path, monkeypatch, operation):
             {"census": census, "layer_config_json": binding["layer_config_json"]}, where="fixture evidence")
         digest = hashlib.sha256(raw).hexdigest()
         _evidence_path(root, digest).write_bytes(raw)
-        problems = tessera_shipcard.verify_route_census_record(
+        problems = _replay_census(
             "route.census", {"passed": True, "census_evidence_sha256": digest},
             card={"build": build}, model_dir=root)
         assert any("output head owner" in problem for problem in problems)
@@ -297,115 +171,8 @@ def scoped_moe_fixture(tmp_path, monkeypatch):
                  route_histogram={"schema": shipcard.ROUTE_HISTOGRAM_SCHEMA, "units_total": len(names),
                                   "route_status_counts": {"backed_with_serve_flag": len(names)},
                                   "activation_contracts": {}})
+    census["checkpoint_identity"] = checkpoint_identity(root)
     return (census, binding, build, root, names), owners, observed
-
-
-def _fill_scoped_card_slots(path, data, owners, observed):
-    from prismaquant import shipcard_slots as slots
-    from tests.graph_receipt_fixtures import graph_fixture
-
-    _, binding, build, root, _ = data
-    card = shipcard.load_shipcard(path)
-    sha = card["model_sha"]
-    commit = "a" * 40
-
-    def record(slot, metrics, **extra):
-        return slots.make_record(slot=slot, tool=extra.pop("tool", "fixture"), passed=True,
-                                 model_sha=sha, metrics=metrics, git_commit=commit, **extra)
-
-    candidate_snapshot = shipcard.snapshot_checkpoint_identity(root, card=card, require_serving_manifest=True)
-    control_root = root.with_name(root.name + "-control")
-    control_root.mkdir()
-    (control_root / "config.json").write_text(binding["config_json"])
-    (control_root / "model.safetensors").write_bytes(b"fixture-control-bytes")
-    manifest = json.loads(binding["manifest_json"])
-    control_roles = [
-        {key: role[key] for key in ("tensor", "rows", "cols", "wire_bytes")}
-        for module in manifest["modules"].values() for role in module["roles"]
-    ]
-    (control_root / "tessera_serving_manifest.json").write_text(json.dumps({
-        "modules": {"control": {"grid": "E4M3", "q256": 1024, "roles": control_roles}}
-    }, separators=(",", ":")))
-    control_card = shipcard.open_shipcard(control_root, lane="tessera")
-    control_snapshot = shipcard.snapshot_checkpoint_identity(
-        control_root, card=control_card, require_serving_manifest=True)
-    summary = candidate_snapshot["manifest_summary"]
-    control_block = {"schema": "tessera.uniform_control.v1",
-        "control": {"grid": "E4M3", "q256": 1024, "match": {
-            "candidate_bits": summary["total_bits"], "control_bits": summary["total_bits"],
-            "varying_params": summary["covered_source_params"], "max_relative_slack": [1, 1000]}},
-        "verdict": {"metric": "kl_vs_bf16", "measured": True, "candidate": 0.125,
-                    "control": 0.25, "candidate_over_control": 0.5, "beat_control": True}}
-    manifest_binding = slots.build_uniform_control_manifest_binding(
-        control_block, model_dir=root, control_model_dir=control_root,
-        candidate_summary=summary, control_summary=control_snapshot["manifest_summary"],
-        candidate_weight_content_sha256=candidate_snapshot["weight_content_sha256"],
-        control_weight_content_sha256=control_snapshot["weight_content_sha256"])
-
-    def serve_manifest(session):
-        manifest = {
-            "schema": "prismaquant.serve_manifest/1", "image": IMAGE, "gpu_name": "GB10",
-            "gpu_uuid": "gpu-0", "gpu_count": 1, "driver_version": "595.84",
-            "compute_capability": "12.1", "gpu_compute_capabilities": ["12.1"],
-            "package_versions": {"vllm": "0.19.0"}, "vllm_compilation_provenance": {"source": "pinned"},
-            "resident_extensions": ["tessera.so"], "residency_readable": True,
-            "normalized_performance_argv": ["vllm", "serve", "<arm>"],
-            "server_process_environment": {"values": {"OMP_NUM_THREADS": "1"}},
-            "listener_binding": {"base_url": "http://127.0.0.1:8000",
-                                 "launch_host": "127.0.0.1", "launch_port": 8000},
-            "serve_session_id": session,
-        }
-        manifest["native_extension_status"] = list(slots.expected_native_extension_status(
-            manifest["resident_extensions"]).values())
-        manifest["performance_stack_fingerprint"] = slots._performance_stack_fingerprint(manifest)
-        manifest["serve_fingerprint"] = slots._serve_manifest_fingerprint(manifest)
-        return manifest
-
-    candidate_serve = serve_manifest("candidate")
-    control_serve = serve_manifest("control")
-    gold = {"spec_decode_detected": False, "serve_fingerprint": candidate_serve["serve_fingerprint"],
-            "extra": slots._snapshot_digests(candidate_snapshot)}
-    metrics = {"kl_mean": 0.125, "n_positions": 64, "score_positions": "all",
-               "teacher_payload_sha256": "e" * 64, "corpus_sha256": "f" * 64,
-               "serve_manifest": candidate_serve,
-               "performance_stack_fingerprint": candidate_serve["performance_stack_fingerprint"]}
-    candidate = record("gold.kl", metrics, **gold)
-    control = {**candidate, **slots._snapshot_digests(control_snapshot),
-               "model_sha": control_snapshot["model_sha"], "serve_fingerprint": control_serve["serve_fingerprint"],
-               "metrics": {**metrics, "kl_mean": 0.25, "serve_manifest": control_serve}}
-    checks = {name: {"passed": True} for name in ("serve_ready", "generation_sanity", "mtp_acceptance")}
-    checks["perplexity"] = {"passed": True, "perplexity": 8.33, "mean_nll_per_tok": 2.12,
-                            "max_nll_per_tok": 4.5, "n_tokens": 64, "spec_decode_detected": False}
-    checks["boundary_behavior"] = {"passed": True, "endpoint": slots.BOUNDARY_ENDPOINT,
-                                  "request_schema": slots.BOUNDARY_REQUEST_SCHEMA,
-                                  "response_schema": slots.BOUNDARY_RESPONSE_SCHEMA,
-                                  "n_generations": 6, "n_defects": 0, "temperature": 1.0}
-    thresholds = {name: getattr(slots, f"DEFAULT_{name.upper()}") for name in (
-        "max_ppl", "max_mean_nll", "max_p99_nll", "min_gen_len", "min_mtp_accept_p0",
-        "max_boundary_defects", "boundary_temperature", "boundary_max_tokens", "boundary_reps")}
-    trace = {"schema": "tessera.route_trace/1", "identity_version": 1, "rank": 0, "world_size": 1,
-             "rank_source": "torch.distributed", "rank_conflict": None, "platform": "sm_121",
-             "entries": [{**observed, "shape": "M1:N128:K128", "launches": len(owners),
-                          "modules": len(owners), "module_names": sorted(owners), "unnamed_modules": 0,
-                          "dispatches_without_prefix": 0}]}
-    card["slots"].update({
-        "native_export.eager": record("native_export.eager", {
-            "arm": "eager", "enforce_eager": True, "generated_chars": 128, "max_new_tokens": 16}),
-        "native_export.graph": graph_fixture(root, model_sha=sha)[0],
-        "gold.kl": candidate,
-        "gold.ppl": record("gold.ppl", {"ppl": 8.33, "n_tokens_scored": 64}, **gold),
-        "ship_gate": record("ship_gate", checks, tool="validate_quantized_model.py", extra={
-            "base_url": "http://127.0.0.1:8000", "served_model_name": "fixture",
-            "model_sha_source": str(root), "thresholds": thresholds}),
-        "route.census": make(data),
-        "route.trace": tessera_shipcard.make_route_trace_record(
-            make_record=slots.make_record, tool="fixture", model_sha=sha, traces=[("rank0", trace)], expected_ranks=1,
-            config_json=binding["config_json"], build=build),
-        "uniform_control": slots.make_uniform_control_record(
-            tool="fixture", model_sha=sha, control_arm=control, gold_metric_key="kl_mean",
-            control_block=control_block, manifest_binding=manifest_binding),
-    })
-    shipcard.write_shipcard(path, card)
 
 
 def test_09_open_scoped_moe(tmp_path, monkeypatch):
@@ -445,7 +212,7 @@ def test_compact_shipcard_rejects_changed_inputs(tmp_path, monkeypatch, mutation
     record = make(data)
     shipcard.fill_slot(root / "shipcard.json", "route.census", record)
     card = shipcard.load_shipcard(root / "shipcard.json")
-    assert not tessera_shipcard.verify_route_census_record("route.census", record, card=card, model_dir=root)
+    assert not _replay_census("route.census", record, card=card, model_dir=root)
     path = _evidence_path(root, record["census_evidence_sha256"])
     if mutation == "census":
         path.write_bytes(path.read_bytes().replace(b'"/model"', b'"/m0del"', 1))
@@ -456,6 +223,38 @@ def test_compact_shipcard_rejects_changed_inputs(tmp_path, monkeypatch, mutation
         (root / shipcard.WEIGHT_CONTENT_MANIFEST_FILENAME).unlink()
         shipcard.open_shipcard(root, build=build, lane="tessera")
     assert any(reason in problem for problem in shipcard.verify(card, model_dir=root, required=["route.census"]))
+
+
+def test_one_observation_two_weight_sets(tmp_path, monkeypatch):
+    data = fixture(tmp_path, monkeypatch)
+    census, binding, build, root, _ = data
+    first = shipcard.open_shipcard(root, build=build, lane="tessera")
+    record = make(data)
+    assert _replay_census(
+        "route.census", record, card=first, model_dir=root) == []
+    second = tmp_path / "different"
+    second.mkdir()
+    for name in ("config.json", "tessera_serving_manifest.json"):
+        shutil.copyfile(root / name, second / name)
+    (second / "model.safetensors").write_bytes(b"different checkpoint weights")
+    another = shipcard.open_shipcard(second, build=build, lane="tessera")
+    with pytest.raises(receipt.TesseraRouteReceiptError, match="weight_content_sha256"):
+        make((census, binding, build, second, data[-1]))
+    assert another["slots"]["route.census"] is None
+
+
+@pytest.mark.parametrize("field", ["model_sha", "weight_content_sha256", "tessera_serving_manifest_sha256"])
+def test_scoped_census_requires_each_digest(tmp_path, monkeypatch, field):
+    data = fixture(tmp_path, monkeypatch)
+    record = make(data)
+    census, _, build, root, _ = data
+    del census["checkpoint_identity"][field]
+    with pytest.raises(receipt.TesseraRouteReceiptError, match=field):
+        make(data)
+    altered = _changed_census(data, record, census)
+    problems = _replay_census(
+        "route.census", altered, card={"build": build}, model_dir=root)
+    assert any(field in problem for problem in problems)
 
 
 def test_external_card_preserves_canonical_census_evidence(tmp_path, monkeypatch):
@@ -473,7 +272,7 @@ def test_external_card_preserves_canonical_census_evidence(tmp_path, monkeypatch
     assert first["census_evidence_sha256"] != second["census_evidence_sha256"]
     assert first["model_sha"] == second["model_sha"]
     for path, record in ((canonical, first), (external, second)):
-        assert not tessera_shipcard.verify_route_census_record(
+        assert not _replay_census(
             "route.census", record, card=shipcard.load_shipcard(path), model_dir=root)
 
 
@@ -506,7 +305,7 @@ def test_raw_v2_positive_retains_runtime_phase_owner_and_exact_price(tmp_path, m
     if structure == "routed_moe":
         assert record["served_decoders"] == ["torch_materialize_stock"]
         assert ":TRITON" in next(iter(data[0]["records"]["decode"].values()))["symbol"]
-    assert tessera_shipcard.verify_route_census_record("route.census", record,
+    assert _replay_census("route.census", record,
         card={"build": data[2]}, model_dir=data[3]) == []
 
 
@@ -518,14 +317,13 @@ def test_installed_v12_scoped_census_fill_and_replay(tmp_path, monkeypatch, owne
     assert table.schema == lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V12
     cell = next(c for c in table.cells
                 if c.id == "tessera_e4m3_k1_dense_sm121_decode")
-    monkeypatch.setitem(globals(), "IMAGE", cell.runtime_image)
-    data = fixture(tmp_path, monkeypatch, structure="dense", owner=owner)
+    data = fixture(tmp_path, monkeypatch, structure="dense", owner=owner, image=cell.runtime_image)
     # A valid census must name this installed cell's published launches,
     # not the synthetic v10 fixture's torch_window stand-in.
     for phase, regime in (("decode", "decode"), ("prefill", "batch")):
         published = next(c for c in table.cells
                          if c.family == FAMILY and c.structure == "dense"
-                         and c.regime == regime and c.runtime_image == IMAGE
+                         and c.regime == regime and c.runtime_image == cell.runtime_image
                          and 1024 in c.rungs_q256)
         symbol, decoder = published.executes[0]
         for observation in data[0]["records"][phase].values():
@@ -542,13 +340,13 @@ def _check_census_tp_world(data):
     census, binding, build, root, _ = data
     recipe = json.loads(binding["layer_config_json"])
     scope = recipe["__prismaquant__"]["tessera_serving_scope"]
-    check = tessera_shipcard.verify_route_census_record
+    image = scope["target"]["runtime_image"]
 
     def world(size):
         return census | {
             "topology": {"observed_world_size": size, "requested_tensor_parallel_size": size},
             "ranks": [rank_census_record(rank=rank, world_size=size, node="fixture",
-                        platform_token="sm_121", runtime_image=IMAGE, histogram={}, records=census["records"])
+                        platform_token="sm_121", runtime_image=image, histogram={}, records=census["records"])
                       for rank in range(size)],
         }
 
@@ -562,13 +360,13 @@ def _check_census_tp_world(data):
         valid = world(tp)
         record = make((valid, *data[1:]))
         assert record["passed"] and record["served_routes"] == ["TESSERA_FP8"]
-        assert check("route.census", record, card={"build": build}, model_dir=root) == []
+        assert _replay_census("route.census", record, card={"build": build}, model_dir=root) == []
     for bad in (world(1), world(4), census, valid | {"ranks": valid["ranks"][:-1]},
                 valid | {"ranks": valid["ranks"][:-1] + valid["ranks"][:1]}):
         with pytest.raises(receipt.TesseraRouteReceiptError, match="census TP"):
             make((bad, *data[1:]))
         changed = _changed_census(data, record, bad)
-        assert any("census TP" in problem for problem in check(
+        assert any("census TP" in problem for problem in _replay_census(
             "route.census", changed, card={"build": build}, model_dir=root))
 
     bind(4)
@@ -578,7 +376,7 @@ def _check_census_tp_world(data):
                                where="TP4 receipt")
     digest = hashlib.sha256(raw).hexdigest()
     _evidence_path(root, digest).write_bytes(raw)
-    problems = check("route.census", record | {"census_evidence_sha256": digest},
+    problems = _replay_census("route.census", record | {"census_evidence_sha256": digest},
                      card={"build": build}, model_dir=root)
     assert any("tp4_unattested" in problem for problem in problems), problems
 
@@ -620,7 +418,7 @@ def test_runtime_declaration_refuses_at_fill_and_publication(tmp_path, monkeypat
             make(data)
     else:
         record = _changed_census(data, record, raw)
-        problems = tessera_shipcard.verify_route_census_record("route.census", record,
+        problems = _replay_census("route.census", record,
             card={"build": data[2]}, model_dir=data[3])
         assert problems and "image_declaration" in " ".join(problems)
     if mutation == "missing" and operation == "replay":
@@ -636,7 +434,7 @@ def test_runtime_declaration_replay_uses_carried_evidence_and_manifest_identity(
     monkeypatch.setenv(image_metadata.CENSUS_DECLARATION_ENV, "not-json")
     record = make(data)
     assert record["passed"] is True
-    assert tessera_shipcard.verify_route_census_record("route.census", record,
+    assert _replay_census("route.census", record,
         card={"build": data[2]}, model_dir=data[3]) == []
 
 
@@ -707,11 +505,11 @@ def test_offline_replay_rejects_edited_scope_raw_record_and_stale_verdict(tmp_pa
     record = make(data)
     data[0]["runtime"]["image"] = "example/other@sha256:" + "b" * 64
     changed = _changed_census(data, record, data[0])
-    problems = tessera_shipcard.verify_route_census_record("route.census", changed,
+    problems = _replay_census("route.census", changed,
         card={"build": data[2]}, model_dir=data[3])
     assert any("runtime image/execution disagrees" in problem for problem in problems)
     record["scoped_verdict_sha256"] = "0" * 64
-    problems = tessera_shipcard.verify_route_census_record("route.census", record,
+    problems = _replay_census("route.census", record,
         card={"build": data[2]}, model_dir=data[3])
     assert any("verdict differs" in problem for problem in problems)
 
@@ -734,8 +532,7 @@ def test_scoped_shipcard_refuses_a_legacy_flat_census_without_changes(tmp_path, 
     before = deepcopy((records, binding, build))
     files = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     with pytest.raises(receipt.TesseraRouteReceiptError) as error:
-        tessera_shipcard.make_route_census_record(
-            make_record=make_record, tool="test", model_sha="fixture",
+        tessera_shipcard.make_route_census_record(make_record=make_record, tool="test", model_sha="fixture",
             route_records=records, build=build, model_dir=model_dir)
     assert str(error.value) == "scoped artifact cannot fill route.census from an unbound legacy flat list"
     assert (records, binding, build) == before
@@ -751,24 +548,21 @@ def test_scoped_card_cannot_replay_flat_legacy_receipt(tmp_path, monkeypatch):
         def absent():
             raise ModuleNotFoundError("No module named 'tessera'", name="tessera")
         historical.setattr(receipt, "_current_scoped_contract", absent)
-        legacy = tessera_shipcard.make_route_census_record(
-            make_record=make_record, tool="legacy", model_sha="fixture",
+        legacy = tessera_shipcard.make_route_census_record(make_record=make_record, tool="legacy", model_sha="fixture",
             priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
             substitute_decoders=["fallback"])
         old_build = {"tessera_serving_scope": {}}
         with pytest.raises(receipt.TesseraRouteReceiptError, match="embedded Tessera serving scope"):
-            tessera_shipcard.make_route_census_record(
-                make_record=make_record, tool="legacy", model_sha="fixture", build=old_build,
+            tessera_shipcard.make_route_census_record(make_record=make_record, tool="legacy", model_sha="fixture", build=old_build,
                 priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
                 substitute_decoders=["fallback"])
-        assert "embedded Tessera serving scope" in tessera_shipcard.verify_route_census_record(
+        assert "embedded Tessera serving scope" in _replay_census(
             "route.census", legacy, card={"build": old_build})[0]
-    assert tessera_shipcard.verify_route_census_record("route.census", legacy, card={"build": data[2]})
+    assert _replay_census("route.census", legacy, card={"build": data[2]})
     # Filling that same flat list where the scoped table IS current refuses
     # by name, before any card sees it.
     with pytest.raises(receipt.TesseraRouteReceiptError, match="cannot attest an unbound legacy flat census"):
-        tessera_shipcard.make_route_census_record(
-            make_record=make_record, tool="legacy", model_sha="fixture",
+        tessera_shipcard.make_route_census_record(make_record=make_record, tool="legacy", model_sha="fixture",
             priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
             substitute_decoders=["fallback"])
 
@@ -776,7 +570,9 @@ def test_scoped_card_cannot_replay_flat_legacy_receipt(tmp_path, monkeypatch):
 def test_scoped_verification_requires_independent_artifact_files(tmp_path, monkeypatch):
     data = fixture(tmp_path, monkeypatch)
     record = make(data)
-    assert tessera_shipcard.verify_route_census_record("route.census", record, card={"build": data[2]})
+    assert tessera_shipcard.verify_route_census_record(
+        "route.census", record, card={"build": data[2]}, model_dir=data[3],
+    ) == ["route.census: scoped census requires an open checkpoint snapshot and a valid evidence digest"]
 
 
 def test_missing_packaged_contract_is_typed_refusal(tmp_path, monkeypatch):
@@ -811,6 +607,37 @@ def test_cli_retains_full_v2_and_replays_against_card_and_model(tmp_path, monkey
         assert not [p for p in shipcard.verify(card, model_dir=model_dir) if p.startswith("route.census:")]
         card["build"]["layer_config_sha"] = "0" * 64
         assert any(p.startswith("route.census:") for p in shipcard.verify(card, model_dir=model_dir))
+
+
+@pytest.mark.parametrize("defect", ["weight digest", "symlink", "default symlink"])
+def test_scoped_census_fill_reads_weights_and_requires_real_root(tmp_path, monkeypatch, capsys, defect):
+    from prismaquant.shipcard_cli import main
+
+    census, binding, build, root, _ = fixture(tmp_path, monkeypatch)
+    card = shipcard.open_shipcard(root, build=build, lane="tessera")
+    card_path = root / "shipcard.json"
+    census_path, recipe_path = tmp_path / "census.json", tmp_path / "layer_config.json"
+    census_path.write_text(_text(census))
+    recipe_path.write_text(binding["layer_config_json"])
+    model_dir = root
+    if defect == "weight digest":
+        path = root / shipcard.WEIGHT_CONTENT_MANIFEST_FILENAME
+        manifest = json.loads(path.read_bytes())
+        manifest["files"]["model.safetensors"]["sha256"] = "f" * 64
+        path.write_text(_text(manifest))
+        assert card["weight_stat_attestation"] == shipcard.weight_stat_attestation(root)
+        reason = "weight content differs from the immutable export manifest"
+    else:
+        model_dir = tmp_path / "alias"
+        model_dir.symlink_to(root, target_is_directory=True)
+        reason = "artifact root must be a real directory"
+    if defect == "default symlink":
+        card_path = model_dir / card_path.name
+    options = [] if defect == "default symlink" else ["--model-dir", str(model_dir)]
+    assert main(["fill-route-census", str(card_path), "--census", str(census_path),
+                 "--layer-config", str(recipe_path), *options]) == 2
+    assert reason in capsys.readouterr().err
+    assert shipcard.load_shipcard(card_path)["slots"]["route.census"] is None
 
 
 def test_duplicate_json_keys_do_not_replace_price_units():
@@ -866,7 +693,7 @@ def test_compiled_scope_needs_single_attributable_moe_launch(tmp_path, monkeypat
     else:
         record = make(data)
         assert record["passed"] is True
-        assert not tessera_shipcard.verify_route_census_record(
+        assert not _replay_census(
             "route.census", record, card={"build": build}, model_dir=data[3])
 
 
@@ -899,6 +726,7 @@ def test_census_binds_activation_while_wire_is_identical(tmp_path, monkeypatch, 
             census["checkpoint_sidecars"][path] = _sha(binding[key])
         for rows in census["records"].values():
             next(iter(rows.values()))["contract"] = FP8_T2
+        census["checkpoint_identity"] = checkpoint_identity(model)
         table, formats = receipt._current_scoped_contract()
         scoped = replace(table, cells=tuple(replace(cell, activation_contract=FP8_T2) for cell in table.cells))
         monkeypatch.setattr(receipt, "_current_scoped_contract", lambda: (scoped, formats))
@@ -906,7 +734,7 @@ def test_census_binds_activation_while_wire_is_identical(tmp_path, monkeypatch, 
     if assigned_t2 == served_t2:
         record = make(data)
         assert record["passed"]
-        assert not tessera_shipcard.verify_route_census_record(
+        assert not _replay_census(
             "route.census", record, card={"build": build}, model_dir=model)
     else:
         with pytest.raises(receipt.TesseraRouteReceiptError, match="written activation_contract"):

@@ -4,7 +4,7 @@ Re-stamped 2026-12-04 for PQ #5783. Source: `prismaquant/shipcard_slots.py`
 (`parse_uniform_control_block`, `build_uniform_control_manifest_binding`,
 `compute_kl_ratio`, `replay_uniform_control_for_override`,
 `uniform_control_detail`, `infer_gold_tool`, `read_serving_manifest_from_dir_fd`,
-`read_control_manifest_sidecar_from_dir_fd`, `_verify_uniform_control_record`,
+`_verify_uniform_control_record`,
 `make_uniform_control_record`, `make_gold_record`), `prismaquant/shipcard.py`
 (`open_checkpoint_snapshot`, `snapshot_checkpoint_identity`,
 `fill_uniform_control_slot`, `verify_gold_producer_record`,
@@ -81,10 +81,14 @@ grid, rung, covered logical data shapes, and dominance
 `_finite_float`. `uniform_control_detail` always synthesizes authoritative
 measured detail from KLs and integer bit counts, never returning unchecked
 producer `verdict.detail`. `scripts/lib/serve_manifest.sh` passes `--base-url`
-and `--artifact-dir`; `serve_fingerprint.collect_manifest` verifies
-`launch_model` resolves to `--artifact-dir` on all checkpoint types (running CB
-`artifact_binding` only when `quant_config.json` is present) and always stamps
-`checkpoint_identity`; `measure_served_gold` reads `serve_manifest.json` once,
+and `--source-checkpoint`. The collector checks the source against the live load
+view and writes a new manifest outside the source. It discovers server processes
+through verified procfs descriptors. It selects the launch command from the
+process identity records and reads each environment through the same verified
+PID descriptor. The validator checks the procfs `self` link and opens its
+numeric target for local mount, namespace, root, and TCP reads.
+`--artifact-dir` still names
+the directory in the serve command. `measure_served_gold` reads `serve_manifest.json` once,
 fails closed when `listener_binding`, `serve_session_id`,
 `models_endpoint_binding`, or `checkpoint_identity` is missing (a
 `model_sha`-only `artifact_binding` never stands in), compares every digest
@@ -99,9 +103,8 @@ reads) before and after scoring. **The live session check runs only in the
 server's boot and PID namespace**: a different boot ID or PID namespace, an
 unreadable `/proc/net/tcp`, or a listener binding with no socket inode is a
 refusal, never a pass. `serve_manifest.sh` writes the manifest inside the
-serving container, so `measure_served_gold dump`/`ppl` run there too
-(`docker exec <name> python3 /repo/tools/measure_served_gold.py ...`); a host
-run refuses and names this requirement. `kl_ab` imports the module only for
+serving container. Run `measure_served_gold dump` or `ppl` in the same container
+and pass the external manifest path with `--serve-manifest`. `kl_ab` imports the module only for
 offline receipt replay. In-process scorers (`measure_vllm_full_kl`,
 `measure_vllm_wikitext_ppl`, `experiments/measure_glm_tr3_vllm.py`) wrap engine
 load and scoring in `staged_checkpoint_view` (reflink, else a full copy; never
@@ -30300,7 +30303,7 @@ and its metadata. Use `--score-positions all`; a final-position screen cannot cl
 | `task_suite` | `python -m prismaquant.task_suite --config FILE --output JSON` | Current HF-loadable artifact, tokenizer, tasks, sampling and explicit criteria |
 | `native_export.eager` | Lane eager producer; native compressed-tensors uses `validate_native_export --shipcard` | Actual eager generation record |
 | `native_export.graph` | Original equality producer record via `release_receipts --records-dir`; native load/generate smoke remains diagnostic | Producer-bound equality receipt, actual artifact/config identity, and observed serve scope |
-| `ship_gate` | `validate_quantized_model --base-url URL --model-name NAME --artifact-dir DIR --shipcard CARD` | Numeric and boundary ledger from the bound live endpoint |
+| `ship_gate` | `python -m tools.serve_fingerprint validate --base-url URL --model-name NAME --artifact-dir DIR --shipcard CARD --serve-manifest FILE` | Numeric and boundary ledger from the bound live endpoint |
 | `gold.kl` | Runner-owned `measure_vllm_full_kl` student entry point | Stored teacher, metadata, all-position protocol and observed no-spec execution |
 | `gold.ppl` | Runner-owned `measure_vllm_wikitext_ppl` | Generic token payload and independent file hash |
 | `route.sweep`, when declared | `validate_native_export --route-sweep-out`, then `shipcard_cli fill-route-sweep` | Actual served sweep per configured rank |
@@ -30671,6 +30674,13 @@ resolved implies, read from the scheme object's own attributes. Only cards
 stamped `lane: compressed-tensors` owe it, which is every card this exporter
 opens from 2026-09-17 on.
 
+The eager and graph smokes capture the checkpoint identity before vLLM loads
+and check for file changes after generation. The eager smoke also checks
+after it collects rank sweeps. Each sweep file contains the producer's
+`checkpoint_identity`. The rank files must agree with each other and with the
+open snapshot. Native replay checks the same digests from both smoke arms.
+The graph arm still requires its independent equality producer evidence.
+
 **`route.census` (Tessera-lane cards; PrismaQuant #136).** The shipcard of a
 Tessera-lane card carries the lane's required `route.census` slot: the receipt
 that the routes the serve actually emitted -- each stamped by the plugin with
@@ -30694,12 +30704,39 @@ The `shipcard.route-census-` prefix is reserved for this evidence.
 `model_sha` excludes these top-level files so a fill preserves checkpoint
 identity. Serve fingerprinting accepts retained census files outside the
 finalized inventory only when their SHA-256 matches their filenames.
-Verification checks the referenced file's digest and replays its
-observations against the checkpoint metadata. Engine-load weight identity is
-tracked in #5807. A fill preserves earlier evidence for other cards. The
-publisher includes only the census named by the canonical card and refuses
-an incomplete census stage. Frozen replay reads the census and checkpoint
-metadata through the held snapshot.
+Verification checks the evidence file digest and replays the observations
+against the open checkpoint snapshot. The producer must capture
+`checkpoint_identity` immediately before vLLM loads and check that the
+checkpoint is unchanged after collection. The fill and frozen publication
+replay refuse a scoped census with missing or different `checkpoint_identity`
+digests (#5807). The fill reads and hashes the shards through an open checkpoint
+snapshot. It refuses a symlink at the checkpoint root or a weight manifest
+that differs from the shard bytes. The pinned Tessera commit `304bcd59` omits this field in
+`tools/tessera_route_census.py`. A real census can close `route.census` after
+the producer change in RobTand/tessera#2440 and a PrismaQuant pin update.
+Open the shipcard before the census run so both snapshots include its weight
+content manifest. RobTand/prismaquant#5826 tracks engine-load binding for
+the separate `route.trace` slot.
+A fill preserves earlier evidence for other cards. The publisher includes
+only the census named by the canonical card and refuses an incomplete census
+stage.
+
+`tessera.serving.route_census/2` uses the same top-level `checkpoint_identity`
+object as the serve fingerprint. Every value is a lowercase 64-digit SHA-256.
+
+- `model_sha` is the current `open_checkpoint_snapshot` model fingerprint.
+  Use that API with the current identity scope to retain the exact auxiliary
+  file rules and JSON encoding.
+- `weight_content_sha256` is the SHA-256 of canonical UTF-8 JSON for
+  `{"schema":"prismaquant.weight_content_manifest/1","algorithm":"sha256","files":{...}}`.
+  Keys in `files` are the top-level safetensors shard names. Each row has the
+  full file length in integer bytes and the SHA-256 of all its bytes in
+  `bytes` and `sha256`. Sort object keys, omit JSON whitespace, and use
+  UTF-8 without ASCII escapes or a final newline. Verify any precomputed
+  manifest against the files.
+- `tessera_serving_manifest_sha256` is the SHA-256 of the raw bytes of
+  `tessera_serving_manifest.json`. Include this field when the file exists.
+  Scoped census requires the file and its digest.
 
 The raw census must also carry `runtime_image_declaration` from Tessera's
 post-#132 launcher protocol. Its schema, source and environment-variable names
@@ -30714,23 +30751,12 @@ or contradictory declarations refuse; a missing declaration is named
 This checks the launcher's declaration, not an unforgeable image attestation,
 and imports no serving execution implementation.
 
-**Reachable at the current pin, by the pin rather than by a flag.** The scoped
-path takes the packaged contract's lane table through
-`lane_eligibility.load_eligibility_table` and refuses anything that is not the
-schema `LANE_ELIGIBILITY_SCHEMA_TESSERA` names, and it refuses any census whose
-schema is not `tessera.serving.route_census/2`. Under
-`TESSERA_DEV_PIN_COMMIT = 1221d2a` the packaged table was
-`tessera.lane-eligibility.v4` and the producer's `tools/tessera_route_census.py`
-emitted `route_census/1`, so no scoped receipt could be filled or replayed and
-`route.census` on a scoped card stayed `UNFILLED` by the pin. At the pin this
-document is stamped for (`79ddd4c60`, contract v31) the packaged table is
-`tessera.lane-eligibility.v10` -- the schema the constant names -- and the
-producer at that commit emits `route_census/2`, so both refusals lift and the
-comparison below is the live gate on a scoped card. What has NOT changed: no
-scoped receipt from a real serve has been replayed yet (nothing has been
-served on this side), so the scoped comparison is exercised only against
-tables constructed in `tests/test_tessera_scoped_route_receipt.py`, and the
-coverage-strictness caveat below is still uncalibrated.
+The scoped path loads the packaged lane table through
+`lane_eligibility.load_eligibility_table`. It requires the table schema named
+by `LANE_ELIGIBILITY_SCHEMA_TESSERA` and the `tessera.serving.route_census/2`
+census schema. Tessera `79ddd4c60` supplied those schemas in contract v31.
+`tests/test_tessera_scoped_route_receipt.py` exercises the current comparison
+with fixtures.
 
 Coverage is the exact set of Tessera-selected allocation units (not BF16
 passthrough context keys). Their source tensors join explicit manifest
@@ -31390,29 +31416,89 @@ completions is corrected too, and an unreadable `/metrics` raises `SpecDecodeUnd
 the perplexity check fails with `spec_decode_detected: None`. Regression tests drive the `/v1`
 spelling specifically; every pre-existing test passed the bare root, which is exactly why the
 gap survived. The lane spec's `ship_gate` runner now spells the server root explicitly, and its
-serve command names `gridbook:0.8.6-clean-dde15e0` — `vllm-fresh-b12x:latest` does not exist on
-this box (see §"serving image reality") — with `vllm serve` given explicitly, since the image
-ENTRYPOINT is `nvidia_entrypoint.sh` and passes argv through. The `gold.ppl` runner pointed at
+serve command uses `gridbook:0.8.6-clean-dde15e0` and runs
+`python3 -m prismaquant.serve_checkpoint`. The image entry point
+`nvidia_entrypoint.sh` passes this command through. The `gold.ppl` runner pointed at
 `tools/measure_wikitext_ppl.py`, which has never existed; the file is
 `tools/measure_vllm_wikitext_ppl.py`.
 
-`--shipcard` (`:594`) appends this run's whole verdict block (per-check pass/fail, metrics,
-thresholds, `base_url`, served model name, detected spec-decode state) to the `ship_gate` slot;
-`--artifact-dir` (`:598`) names the local directory the `model_sha` is computed from, since the
-validator drives an HTTP endpoint and cannot otherwise know what the server loaded
-(`_fill_shipcard` `:516`, `_resolve_artifact_dir` `:502`). The DSv4 CB eager serve driver passes
-the fixed default thresholds explicitly, supplies its generated nonce as `--model-name`, and
-replays only `ship_gate` plus the current-session bindings before server teardown. This makes the
-numeric run part of the manual eager release operation without merging its evidence semantics
-into `native_export.eager`.
+To fill `ship_gate`, start vLLM through `python -m prismaquant.serve_checkpoint
+<artifact> --served-model-name <name>`. The launcher gives each load file a
+separate inode in a private directory. It uses a copy-on-write reflink where
+supported and copies the bytes otherwise. The files have mode `0400` and the
+directories have mode `0500` during the load. Set `PQ_LOAD_VIEW_DIR` to select
+a parent outside the checkpoint, on any filesystem. The launcher checks the
+parent and its ancestors for device and inode matches in the checkpoint tree.
+The path must use real directories with trusted owners. A writable ancestor
+needs the sticky bit and a trusted owner for its child. The launcher matches
+the open directory's `statx` mount ID to a row in the verified procfs mount
+table. It parses bytes from the verified descriptor and decodes the kernel's
+path escapes. Direct load requires `squashfs`, `erofs`,
+`iso9660`, or `cramfs`, with read-only mount and superblock flags and no nested
+mounts. The launcher checks the root and its entries before and after load. When a
+read-only mount needs a private view, the default parent is the system
+temporary directory. The launcher checks the source for incomplete
+shipcard publication before staging. Ordinary `.shipcard.*` files remain
+part of the checkpoint.
 
-Honest limit of the `ship_gate` binding replay (#156): an offline `verify` has no live
-session to compare against, so it refuses a record that names no server, no served model,
-and no artifact path — but a well-formed binding to the WRONG server still passes here.
-The `model_sha` match refuses a receipt measured against a different artifact's bytes;
-binding a receipt to the live session it was measured in needs a nonce check before
-teardown (the retired CB eager driver did exactly that). That check does not exist on
-this lane: recorded as the open half of #156, not as a refusal.
+The launcher hashes the load files in the view and checks any weight
+manifest against the shard bytes. It keeps the view until vLLM exits.
+It refuses alternate configuration files, adapter configurations, and
+external config redirects. It accepts only the `mp` and `uni` distributed
+executor backends and passes `mp` when the command omits the option.
+Native export clears the requested shipcard slots before it opens a load
+view. It shares the view across preflight and both smoke arms. Each arm
+uses `uni` for TP1 and `mp` for TP greater than one. It refuses distributed
+environment overrides and checks the resolved worker topology before
+generation. It also checks the resolved model, required tokenizer,
+configuration path, and speculative settings. It accepts the MTP aliases
+that vLLM 0.26 resolves to `mtp` and checks the requested token count.
+Native export writes the slot records after the shared view passes its
+final integrity check. Shipcard reads check for a regular file
+before reading, so a FIFO cannot block the graph smoke or slot updates.
+After the server is ready, call `write_serve_manifest NAME MODEL OUT` in
+`scripts/lib/serve_manifest.sh`. Use a new output path outside the checkpoint.
+The writer checks the output directory and its ancestors against all source
+directory identities before it creates output directories. It publishes the
+manifest with a no-replace rename through the verified directory descriptor.
+For direct invocation, pass `--source-checkpoint`, `--out`, and `--base-url` to
+the `serve-fingerprint write` tool. The source path and the live load view can
+refer to different directories.
+Run `python -m tools.serve_fingerprint validate` inside the serving container with
+`--shipcard`, `--serve-manifest`, `--base-url`, and `--model-name`. Use
+`--artifact-dir` to give the source checkpoint path inside the container.
+The validator checks the live listener and the model endpoint before and
+after the quality checks. The `/v1/models` root must be absolute and match the
+verified load view's device and inode. The validator compares the local
+checkpoint's content digest and file stats with the launch binding. It
+hashes the live view and compares its content with the checkpoint. It also
+checks the live view against its launch-time directory and file stamps.
+Fingerprint and validation requests connect directly to loopback and
+refuse HTTP redirects. The validator reads both IPv4 and IPv6 TCP tables.
+It refuses a missing, unreadable, or incomplete table. It discovers the listener owners
+and their descendants in the current PID namespace. Procfs must expose its full
+process tree. The validator accepts an absent `hidepid`, `hidepid=0`, or
+`hidepid=off`, and requires `subset` to be absent. The manifest must match the
+listener owners and the complete process set. The validator checks the
+filesystem type and mount ID of each descriptor it opens to read mountinfo.
+It checks the admitted procfs mount ID before it reads either TCP table,
+ancestry, process descriptors, the command line, or the environment. It also
+checks the namespace directory before it reads namespace links. An unreadable
+entry for a live PID invalidates the census.
+Before and after the load view check, the validator checks each serving process's
+mount namespace and filesystem root. The root device, inode, and mount ID must
+match the validator's root. The validator checks the live `vllm serve` command
+and each process's environment.
+If the fingerprint contains a checkpoint identity, it must match the launch
+identity. The load stats permit shipcard and census evidence updates. The
+report retains the launch identity, and the fill checks it against the card
+and local files. A validation attempt clears the previous `ship_gate` slot
+before it checks the server. A failed attempt can record a failure only if
+the checkpoint binding is still valid.
+
+The compressed-tensors lane starts the launcher from its read-only `/repo`
+mount. The pinned Tessera launcher needs the update tracked in
+RobTand/tessera#2440 before it can supply this binding inside its container.
 
 `verify` replays that filing on every lane (#156): the slot closed on a bare `passed` flag
 while the producer filed a threshold contract, a check ledger, token evidence and an endpoint
@@ -31424,11 +31510,8 @@ scored-token count and a known non-spec-decode state, the boundary evidence repl
 (positive sampled-generation count, zero defects against the zero bound, sampling
 temperature > 0 — a temp-0 "sampled" check is the old argmax-blind gate wearing the new
 name), and the endpoint binding present and
-shaped (`base_url`, `served_model_name`, `model_sha_source`). The binding half is
-presence-and-shape by construction: an offline `verify` has no live session to compare
-against, so a well-formed binding to the wrong server still passes here — catching that needs
-the nonce-bound live-session check, which was the retired CB eager driver's pattern, not this
-gate's.
+shaped (`base_url`, `served_model_name`, `model_sha_source`). Offline replay
+checks the report's engine-load digests against the open checkpoint snapshot.
 
 ### 7.3 The gold lane (manual)
 
@@ -32004,9 +32087,9 @@ evidence either way and should be quoted as a range.
 
 **Mechanized (R15).** The rule is no longer prose an author has to remember.
 
-* **`serve_manifest.json`, written server-side.** Each `scripts/serve_*.sh`, once READY, calls
-  `write_serve_manifest` (`scripts/lib/serve_manifest.sh`), which `docker exec`s
-  `tools/serve_fingerprint.py write` **inside the container**: launch argv, image tag,
+* **`serve_manifest.json`, written server-side.** After READY, `write_serve_manifest`
+  (`scripts/lib/serve_manifest.sh`) runs `tools/serve_fingerprint.py write` inside
+  the serving container. The manifest records the launch argv, image tag,
   `vllm`/`torch`/driver versions (`importlib.metadata` + NVML only — the writer never imports
   torch or touches CUDA, so it cannot add a context to a 121 GiB pool), GPU name,
   `enforce_eager`, `--quantization`, `PRISMAQUANT_*` env, and the resident-extension basenames

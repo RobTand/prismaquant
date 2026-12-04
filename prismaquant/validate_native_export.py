@@ -17,6 +17,7 @@ on Blackwell. Pass `--no-flashinfer-upgrade` to skip.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 import subprocess
@@ -181,7 +182,7 @@ def _resolve_validation_target_profile(
 
 
 def summarize_quantization_config(cfg_path: Path) -> None:
-    cfg = json.load(open(cfg_path))
+    cfg = json.loads(cfg_path.read_bytes())
     qc = cfg.get("quantization_config", {})
     print(f"[validate] quant_method: {qc.get('quant_method', '<missing>')}")
     print(f"[validate] format:       {qc.get('format', '<missing>')}")
@@ -193,9 +194,29 @@ def summarize_quantization_config(cfg_path: Path) -> None:
     print(f"[validate]   ignore: {len(qc.get('ignore', []))} entries")
 
 
+# vLLM 0.26 normalizes MTPModelTypes to "mtp" in SpeculativeConfig.
+_MTP_METHOD_ALIASES = frozenset("""
+    deepseek_mtp mimo_mtp mimo_v2_mtp glm4_moe_mtp glm4_moe_lite_mtp glm_ocr_mtp ernie_mtp
+    nemotron_h_mtp exaone_moe_mtp exaone4_5_mtp qwen3_next_mtp qwen3_5_mtp longcat_flash_mtp
+    minimax_m3_mtp bailing_hybrid_mtp mtp pangu_ultra_moe_mtp step3p5_mtp hy_v3_mtp gemma4_mtp inkling_mtp
+""".split())
+_NATIVE_SPECULATIVE_METHODS = _MTP_METHOD_ALIASES | frozenset("""
+    ngram [ngram] ngram_gpu medusa mlp_speculator draft_model suffix custom_class
+    eagle eagle3 extract_hidden_states dflash dspark
+""".split())
+_NATIVE_DISTRIBUTED_ENV = (
+    "RAY_ADDRESS", "RAY_HEAD_IP", "RAY_PLACEMENT_GROUP", "RAY_PLACEMENT_GROUP_ID",
+    "VLLM_RAY_BUNDLE_INDICES", "VLLM_RAY_DP_PLACEMENT_NODE_IPS",
+    "VLLM_DP_SIZE", "VLLM_DP_RANK", "VLLM_DP_RANK_LOCAL", "VLLM_DP_MASTER_IP", "VLLM_DP_MASTER_PORT",
+)
+
+
+def _canonical_native_speculative_method(method):
+    return "mtp" if isinstance(method, str) and method in _MTP_METHOD_ALIASES else method
+
+
 def _speculative_config_uses_embedded_mtp(spec: dict) -> bool:
-    method = str(spec.get("method") or "").lower()
-    return method == "mtp" or method.endswith("_mtp")
+    return _canonical_native_speculative_method(spec.get("method")) == "mtp"
 
 
 def _install_route_sweep_hooks(llm, sweep_path: Path | None):
@@ -217,7 +238,8 @@ def _install_route_sweep_hooks(llm, sweep_path: Path | None):
 
 
 def _write_route_sweep(llm, sweep_path: Path | None, hooks, *, model_dir: Path,
-                       spec, enforce_eager: bool, args, prompt_ran: bool):
+                       spec, enforce_eager: bool, args, prompt_ran: bool,
+                       checkpoint_identity, check_load_unchanged):
     """Write this arm's served-route sweep beside the smoke's verdict.
 
     The sweep is taken from THE SAME loaded engine that just generated, so the
@@ -240,6 +262,8 @@ def _write_route_sweep(llm, sweep_path: Path | None, hooks, *, model_dir: Path,
         "hooks_attached": hooks,
     }
     record = sweep_via_apply_model(llm, load=load, prompt_ran=prompt_ran)
+    check_load_unchanged()
+    record["checkpoint_identity"] = checkpoint_identity
     sweep_path.parent.mkdir(parents=True, exist_ok=True)
     write_sweep(str(sweep_path), record)
     print(f"[validate] route sweep written: {sweep_path}", flush=True)
@@ -355,21 +379,13 @@ def _graph_rank_observation(model, *, model_dir: str) -> dict:
             "model_config_sha256": file_sha256hex(Path(model_dir) / "config.json")}
 
 
-def _graph_serve_scope(llm, model_dir: Path, supplied: dict, *, image: str,
+def _graph_serve_scope(llm, config, model_dir: Path, supplied: dict, *, image: str,
                        source_sha256: str, config_sha256: str) -> tuple[dict, dict, list]:
     """Observe the actual loaded engine, separately from its supplied config."""
     import re
     from collections.abc import Mapping
     from functools import partial
-    from .digests import canonical_json_bytes, file_sha256hex
-
-    config = getattr(getattr(llm, "llm_engine", None), "vllm_config", None)
-    model = getattr(config, "model_config", None)
-    loaded = getattr(model, "model", None)
-    if not isinstance(loaded, str) or Path(loaded).resolve() != model_dir.resolve():
-        raise ValueError("the observed loaded model differs from the requested artifact")
-    if file_sha256hex(model_dir / "config.json") != config_sha256:
-        raise ValueError("the artifact config.json bytes changed during load")
+    from .digests import canonical_json_bytes
     if not isinstance(image, str) or re.fullmatch(r".+@sha256:[0-9a-f]{64}", image) is None:
         raise ValueError("the graph smoke has no observed content-addressed image")
     if not isinstance(source_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", source_sha256) is None:
@@ -425,7 +441,7 @@ def _graph_serve_scope(llm, model_dir: Path, supplied: dict, *, image: str,
 
 
 def _run_arm(args, model_dir: Path, spec: dict | None, *,
-             enforce_eager: bool) -> dict:
+             enforce_eager: bool, view=None) -> dict:
     """One load+generate smoke. Returns a shipcard-shaped verdict block."""
     arm = "eager" if enforce_eager else "graph"
     print(f"[validate] starting vLLM ({arm} arm) ...", flush=True)
@@ -436,11 +452,146 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
         # archived Gridbook probe learned to do and it keeps the sweep's
         # objects the same objects the generate ran on.
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    llm = None
-    try:
-        import copy
-        from .digests import bytes_sha256hex, canonical_json, file_sha256hex
+    from .checkpoint_identity import (
+        FORBIDDEN_LOAD_ENV_VARS, check_load_environment, checkpoint_identity_from_snapshot,
+    )
+    from .shipcard import open_verified_load_view
 
+    try:
+        check_load_environment(os.environ)
+        backend = "uni" if getattr(args, "tensor_parallel_size", 1) == 1 else "mp"
+        for name in _NATIVE_DISTRIBUTED_ENV:
+            if os.environ.get(name):
+                raise ValueError(f"native smoke refuses a distributed executor override: {name}")
+        if os.environ.get("VLLM_DISTRIBUTED_EXECUTOR_BACKEND", backend) not in ("", backend):
+            raise ValueError("native smoke refuses a distributed executor override: VLLM_DISTRIBUTED_EXECUTOR_BACKEND")
+        for name in FORBIDDEN_LOAD_ENV_VARS:
+            os.environ.pop(name, None)
+        context = (nullcontext(view) if view is not None else
+                   open_verified_load_view(model_dir, require_weight_manifest=not enforce_eager))
+        with context as view:
+            require_native_lane_artifact(view.path)
+            engine_spec = _bind_speculative_model(spec, model_dir, view.path)
+            identity = checkpoint_identity_from_snapshot(view.snapshot)
+            try:
+                verdict = _observe_arm(args, model_dir, view, engine_spec, identity,
+                                       backend=backend, enforce_eager=enforce_eager, arm=arm, sweep_path=sweep_path)
+            except Exception as exc:
+                view.check_unchanged()
+                verdict = _failed_arm(arm, enforce_eager, exc)
+                verdict["checkpoint_identity"] = identity
+        return verdict
+    except Exception as exc:
+        return _failed_arm(arm, enforce_eager, exc)
+
+
+def _failed_arm(arm, enforce_eager, exc):
+    print(f"[validate] {arm} arm FAILED: {exc!r}", flush=True)
+    return {
+        "passed": False,
+        "detail": f"{arm}: {type(exc).__name__}: {exc}",
+        "metrics": {"arm": arm, "enforce_eager": enforce_eager},
+    }
+
+
+def _bind_speculative_model(spec, model_dir, view_path):
+    if spec is None:
+        return None
+    overrides = {"target_model_config", "draft_model_config", "draft_load_config",
+                 "subfolder", "revision", "code_revision", "custom_method", "speculator_options"}
+    if not isinstance(spec, dict):
+        raise ValueError("speculative config must be a JSON object")
+    normalized = {key.replace("-", "_"): value for key, value in spec.items()}
+    if len(normalized) != len(spec) or overrides.intersection(normalized):
+        raise ValueError("speculative config contains an unsupported load override")
+    spec = normalized
+    draft = spec.get("model")
+    if draft is not None:
+        if not isinstance(draft, str) or Path(draft).absolute() != model_dir.absolute():
+            raise ValueError("speculative model must use the verified target checkpoint")
+        spec["model"] = str(view_path)
+    elif "model" not in spec and not _speculative_config_uses_embedded_mtp(spec):
+        spec["model"] = str(view_path)
+    return spec
+
+
+def _verify_loaded_engine_binding(llm, view, spec, backend, tensor_parallel_size):
+    engine = getattr(llm, "llm_engine", None)
+    config = getattr(engine, "vllm_config", None)
+    if config is None or not hasattr(config, "speculative_config"):
+        raise ValueError("missing resolved vLLM engine configuration")
+    parallel = getattr(config, "parallel_config", None)
+    topology = {
+        "distributed_executor_backend": backend, "placement_group": None,
+        "nnodes": 1, "node_rank": 0, "data_parallel_size": 1, "data_parallel_rank": 0,
+        "pipeline_parallel_size": 1, "tensor_parallel_size": tensor_parallel_size,
+        "world_size": tensor_parallel_size, "local_world_size": tensor_parallel_size,
+    }
+    for name, expected in topology.items():
+        if getattr(parallel, name, None) != expected:
+            raise ValueError(f"resolved vLLM {name} differs from the local worker topology")
+
+    def check_path(value, label):
+        if not isinstance(value, str) or Path(value) != view.path:
+            raise ValueError(f"resolved vLLM {label} differs from the verified load view")
+
+    def check_model(model, label):
+        check_path(getattr(model, "model", None), label)
+        tokenizer = getattr(model, "tokenizer", None)
+        check_path(tokenizer, f"{label} tokenizer")
+        try:
+            info = Path(tokenizer).stat()
+        except OSError as exc:
+            raise ValueError(f"resolved vLLM {label} tokenizer differs from the verified load view") from exc
+        if view.snapshot["root_identity"] != {"device": info.st_dev, "inode": info.st_ino}:
+            raise ValueError(f"resolved vLLM {label} tokenizer differs from the verified load view")
+        for name in ("hf_config_path", "model_weights"):
+            value = getattr(model, name, None)
+            if value is not None and (name != "model_weights" or value != ""):
+                check_path(value, f"{label} {name}")
+
+    check_model(getattr(config, "model_config", None), "model")
+    if hasattr(engine, "model_config"):
+        check_model(engine.model_config, "engine model")
+    resolved = config.speculative_config
+    if (resolved is None) != (spec is None):
+        raise ValueError("resolved vLLM speculative configuration differs from the request")
+    if resolved is not None:
+        method = getattr(resolved, "method", None)
+        if (not isinstance(method, str) or method not in _NATIVE_SPECULATIVE_METHODS
+                or ("method" in spec and _canonical_native_speculative_method(method)
+                    != _canonical_native_speculative_method(spec["method"]))):
+            raise ValueError("resolved vLLM speculative method differs from the request")
+        if "num_speculative_tokens" in spec:
+            requested = spec["num_speculative_tokens"]
+            if type(requested) is not int or getattr(resolved, "num_speculative_tokens", None) != requested:
+                raise ValueError("resolved vLLM speculative num_speculative_tokens differs from the request")
+        target = getattr(resolved, "target_model_config", None)
+        if target is not None:
+            check_model(target, "speculative target model")
+        model = getattr(resolved, "model", None)
+        draft = getattr(resolved, "draft_model_config", None)
+        if model is not None:
+            check_path(model, "speculative model")
+        if draft is not None:
+            check_model(draft, "speculative draft model")
+        if model is None and draft is None and not (
+            _speculative_config_uses_embedded_mtp(spec)
+            and _canonical_native_speculative_method(method) == "mtp"
+        ):
+            raise ValueError("missing resolved vLLM speculative model or embedded MTP")
+    view.check_unchanged()
+    return config
+
+
+def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, enforce_eager, arm, sweep_path):
+    import copy
+
+    from .digests import bytes_sha256hex, canonical_json
+
+    llm = None
+    model_sha = checkpoint_identity["model_sha"]
+    try:
         graph_metrics = {}
         compilation = None
         if not enforce_eager:
@@ -460,39 +611,36 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
                 raise ValueError("compilation_config must be an explicit JSON object")
             image = _graph_image()
             source_sha256 = _graph_tessera_source_sha256()
-            config_sha256 = file_sha256hex(model_dir / "config.json")
-            from .shipcard import (
-                assert_weight_stat_attestation, compute_model_sha, load_shipcard,
-                weight_stat_attestation,
-            )
+            from .shipcard import load_shipcard
 
-            identity = load_shipcard(model_dir / "shipcard.json")
-            assert_weight_stat_attestation(identity, model_dir)
-            model_sha_before = compute_model_sha(model_dir)
-            if identity.get("model_sha") != model_sha_before:
+            config_sha256 = bytes_sha256hex(view.snapshot["config_bytes"])
+            card_path = getattr(args, "shipcard", None) or model_dir / "shipcard.json"
+            if load_shipcard(card_path).get("model_sha") != model_sha:
                 raise ValueError("artifact identity differs from its shipcard before the graph smoke")
-            identity = {"weight_stat_attestation": weight_stat_attestation(model_dir)}
         from vllm import LLM, SamplingParams
 
+        tensor_parallel_size = getattr(args, "tensor_parallel_size", 1)
         llm = LLM(
-            model=str(model_dir),
+            model=str(view.path),
             quantization=NATIVE_QUANTIZATION,
             trust_remote_code=True,
             enforce_eager=enforce_eager,
             gpu_memory_utilization=args.gpu_memory_utilization,
             max_model_len=args.max_model_len,
             max_num_seqs=getattr(args, "max_num_seqs", 1),
-            tensor_parallel_size=getattr(args, "tensor_parallel_size", 1),
-            speculative_config=spec,
+            tensor_parallel_size=tensor_parallel_size,
+            distributed_executor_backend=backend,
+            speculative_config=copy.deepcopy(spec),
             **({"compilation_config": copy.deepcopy(compilation)} if not enforce_eager else {}),
         )
+        config = _verify_loaded_engine_binding(llm, view, spec, backend, tensor_parallel_size)
         if not enforce_eager:
             scope, resolved, ranks = _graph_serve_scope(
-                llm, model_dir, compilation, image=image,
+                llm, config, view.path, compilation, image=image,
                 source_sha256=source_sha256, config_sha256=config_sha256)
             graph_metrics["serve_scope"] = scope
             graph_metrics["graph_smoke_observation"] = {"resolved": resolved, "ranks": ranks,
-                                                       "model_sha_before": model_sha_before}
+                                                       "model_sha_before": model_sha}
         hooks = _install_route_sweep_hooks(llm, sweep_path)
         sp = SamplingParams(temperature=0.0, max_tokens=args.max_new_tokens)
         out = llm.generate([args.prompt], sp)
@@ -504,18 +652,17 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
             print(f"  prompt: {o.prompt!r}", flush=True)
             print(f"  output: {text!r}", flush=True)
         produced = sum(len(t) for t in texts)
+        view.check_unchanged()
         if not enforce_eager:
-            assert_weight_stat_attestation(identity, model_dir)
-            model_sha_after = compute_model_sha(model_dir)
-            if model_sha_after != model_sha_before or file_sha256hex(model_dir / "config.json") != config_sha256:
-                raise ValueError("artifact/config identity changed during the graph smoke")
             graph_metrics["graph_smoke_observation"].update(
-                model_sha_after=model_sha_after,
+                model_sha_after=model_sha,
                 generation={"prompt": args.prompt, "outputs": texts})
         sweep_written = _write_route_sweep(
             llm, sweep_path, hooks,
             model_dir=model_dir, spec=spec, enforce_eager=enforce_eager,
-            args=args, prompt_ran=produced > 0)
+            args=args, prompt_ran=produced > 0,
+            checkpoint_identity=checkpoint_identity,
+            check_load_unchanged=view.check_unchanged)
         metrics = {"arm": arm, "generated_chars": produced,
                    "enforce_eager": enforce_eager,
                    "max_new_tokens": args.max_new_tokens}
@@ -527,13 +674,7 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
             "detail": (f"{arm}: generated {produced} chars"
                        if produced else f"{arm}: generated NOTHING"),
             "metrics": metrics,
-        }
-    except Exception as exc:
-        print(f"[validate] {arm} arm FAILED: {exc!r}", flush=True)
-        return {
-            "passed": False,
-            "detail": f"{arm}: {type(exc).__name__}: {exc}",
-            "metrics": {"arm": arm, "enforce_eager": enforce_eager},
+            "checkpoint_identity": checkpoint_identity,
         }
     finally:
         # --both-arms holds two engines in one process otherwise; on a
@@ -553,31 +694,41 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
                 pass
 
 
-def _record_arm(args, model_dir: Path, spec: dict | None, verdict: dict) -> None:
+def _record_arm(args, model_dir: Path, spec: dict | None, verdict: dict) -> bool:
     """Close the matching `native_export.*` shipcard slot."""
     if not args.shipcard:
-        return
-    from .shipcard import compute_model_sha, fill_if_requested, git_provenance
+        return True
+    from .checkpoint_identity import parse_checkpoint_identity
+    from .shipcard import fill_slot, git_provenance
     from .shipcard_slots import make_record
 
     arm = verdict["metrics"]["arm"]
+    slot = f"native_export.{arm}"
     try:
-        model_sha = compute_model_sha(model_dir)
-    except Exception:
-        model_sha = None
-    record = make_record(
-        slot=f"native_export.{arm}",
-        tool="validate_native_export.py",
-        passed=bool(verdict["passed"]),
-        model_sha=model_sha,
-        metrics=verdict["metrics"],
-        detail=verdict["detail"],
-        spec_decode_detected=(verdict["metrics"]["serve_scope"]["speculative_tokens"] > 0
-                              if arm == "graph" and "serve_scope" in verdict["metrics"]
-                              else spec is not None),
-        git_commit=git_provenance().get("commit"),
-    )
-    fill_if_requested(args.shipcard, f"native_export.{arm}", record)
+        identity = parse_checkpoint_identity(verdict.get("checkpoint_identity"))
+        record = make_record(
+            slot=slot,
+            tool="validate_native_export.py",
+            passed=bool(verdict["passed"]),
+            model_sha=identity["model_sha"],
+            metrics=verdict["metrics"],
+            detail=verdict["detail"],
+            spec_decode_detected=(verdict["metrics"]["serve_scope"]["speculative_tokens"] > 0
+                                  if arm == "graph" and "serve_scope" in verdict["metrics"]
+                                  else spec is not None),
+            git_commit=git_provenance().get("commit"),
+            extra=identity,
+        )
+        fill_slot(args.shipcard, slot, record)
+    except (OSError, ValueError, KeyError) as exc:
+        verdict["detail"] += f". Shipcard write failed for {slot}: {exc}"
+        try:
+            fill_slot(args.shipcard, slot, None)
+        except (OSError, ValueError, KeyError) as clear_exc:
+            verdict["detail"] += f". Shipcard clear failed: {clear_exc}"
+        return False
+    print(f"[shipcard] filled {slot} in {args.shipcard}", flush=True)
+    return True
 
 
 def main():
@@ -651,11 +802,30 @@ def main():
         except (TypeError, ValueError) as exc:
             ap.error(f"invalid --compilation-config: {exc}")
 
+    arms = [True, False] if args.both_arms else [not args.no_enforce_eager]
+    from .shipcard import fill_slot, open_verified_load_view
+
     model_dir = Path(args.model)
-    target_profile = _resolve_validation_target_profile(
-        model_dir,
-        args.target_profile,
-    )
+    try:
+        if args.shipcard:
+            for enforce_eager in arms:
+                fill_slot(args.shipcard, "native_export.eager" if enforce_eager else "native_export.graph", None)
+        with open_verified_load_view(model_dir, require_weight_manifest=not all(arms)) as view:
+            spec, verdicts = _validate_view(args, model_dir, arms, view)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"[validate] REFUSED: {exc}", file=sys.stderr)
+        return 1
+
+    for verdict in verdicts:
+        if not _record_arm(args, model_dir, spec, verdict):
+            verdict["passed"] = False
+        print(f"[validate] {'PASS' if verdict['passed'] else 'FAIL'} {verdict['detail']}", flush=True)
+    return 0 if all(verdict["passed"] for verdict in verdicts) else 1
+
+
+def _validate_view(args, model_dir, arms, view):
+    require_native_lane_artifact(view.path)
+    target_profile = _resolve_validation_target_profile(view.path, args.target_profile)
     print(f"[validate] target profile: {target_profile}", flush=True)
 
     if not args.no_flashinfer_upgrade:
@@ -664,40 +834,16 @@ def main():
             version = args.flashinfer_version
         maybe_upgrade_flashinfer(version, package_names=package_names, env=env)
 
-    summarize_quantization_config(model_dir / "config.json")
-
-    # The lane check runs before any vLLM import: a foreign-lane artifact
-    # must refuse here, not inside the loader.
-    require_native_lane_artifact(model_dir)
+    summarize_quantization_config(view.path / "config.json")
 
     os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     spec = None
     if args.speculative_config:
         spec = json.loads(args.speculative_config)
-        # If caller omitted "model", default to the same checkpoint for
-        # draft-model style configs. MTP-family methods are the exception:
-        # their extra heads travel with the target checkpoint, and vLLM expects
-        # model to be absent/null so it can take the embedded-MTP path.
-        if "model" not in spec and not _speculative_config_uses_embedded_mtp(spec):
-            spec["model"] = str(model_dir)
         print(f"[validate] speculative config: {spec}", flush=True)
 
-    if args.both_arms:
-        arms = [True, False]
-    else:
-        arms = [not args.no_enforce_eager]
-
-    verdicts = []
-    for enforce_eager in arms:
-        verdict = _run_arm(args, model_dir, spec, enforce_eager=enforce_eager)
-        _record_arm(args, model_dir, spec, verdict)
-        verdicts.append(verdict)
-
-    failed = [v for v in verdicts if not v["passed"]]
-    for verdict in verdicts:
-        print(f"[validate] {'PASS' if verdict['passed'] else 'FAIL'} "
-              f"{verdict['detail']}", flush=True)
-    return 1 if failed else 0
+    return spec, [_run_arm(args, model_dir, spec, enforce_eager=enforce_eager, view=view)
+                  for enforce_eager in arms]
 
 
 if __name__ == "__main__":
