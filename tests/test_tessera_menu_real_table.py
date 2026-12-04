@@ -2,7 +2,7 @@
 
 Every other Tessera menu test in this tree exercises a *part* of this path
 against a list somebody typed, and that is how the 2026-09-02 hole survived:
-``expand_menu_tokens`` widened the ``TESSERA`` token to every priced column and
+``expand_menu_tokens_report`` widened the ``TESSERA`` token to every priced column and
 ``require_producer_formats`` then refused the **whole** menu, so on the default
 (attested) path PrismaQuant could not allocate a Tessera artifact at all.  The
 unit tests were green throughout, because each one asked one function about one
@@ -119,7 +119,7 @@ def installed_contract_data():
     ``tessera_menu.tessera_runtime_contract`` is documented as the one place
     this module reads a serving contract, so substituting it is substituting
     the whole attestation and nothing else: ``route_admission``,
-    ``_producer_eligible``, ``expand_menu_tokens`` and the guard all run
+    ``format_is_producer_eligible``, ``expand_menu_tokens_report`` and the guard all run
     exactly as production runs them. ``read_tessera_contract`` verifies the
     declared bytes and shares the development reader's parsed-snapshot cache.
     """
@@ -201,12 +201,15 @@ def test_the_expansion_reads_the_guards_own_predicate(installed_contract, priced
     # asked the same one, and context-free both refuse everything (the
     # expansion narrows to nothing, which the allocator reports by name).
     scope = {"unit": _dense_context()}
-    menu, dropped = tessera_lane.expand_menu_tokens_report([tm.MENU_TOKEN], priced, context_by_unit=scope)
+    menu, dropped = tessera_lane.expand_menu_tokens_report(
+        [tm.MENU_TOKEN], priced, context_by_unit=scope,
+        is_producer_eligible=fr.format_is_producer_eligible)
     assert menu and dropped, (menu[:3], len(dropped))
     assert len(menu) + len(dropped) == len(priced)
     # The expansion is never wider than what the guard accepts.
     fr.require_producer_formats(menu, where="the expanded token", context_by_unit=scope)
-    unscoped, all_dropped = tessera_lane.expand_menu_tokens_report([tm.MENU_TOKEN], priced)
+    unscoped, all_dropped = tessera_lane.expand_menu_tokens_report(
+        [tm.MENU_TOKEN], priced, is_producer_eligible=fr.format_is_producer_eligible)
     assert unscoped == [] and len(all_dropped) == len(priced)
 
 
@@ -221,7 +224,8 @@ def test_the_expansion_narrows_with_the_predicate_it_shares(
     """
     monkeypatch.setattr(fr, "format_is_producer_eligible", lambda name, **scope: False)
     menu, dropped = tessera_lane.expand_menu_tokens_report(
-        ["NVFP4", tm.MENU_TOKEN], priced, context_by_unit={"unit": _dense_context()})
+        ["NVFP4", tm.MENU_TOKEN], priced, context_by_unit={"unit": _dense_context()},
+        is_producer_eligible=fr.format_is_producer_eligible)
     assert menu == ["NVFP4"], menu
     assert len(dropped) == len(priced)
 

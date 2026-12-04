@@ -3484,12 +3484,6 @@ CORE_LANE_SLOTS = {
 }
 
 
-def replay_with_checkpoint_snapshot(policy):
-    """Opt a lane replay in to the open checkpoint snapshot."""
-    policy.accepts_snapshot = True
-    return policy
-
-
 def ship_slot_registry():
     from .lane_spec import lane_hooks
     found = {**_BASE_SLOTS, **CORE_LANE_SLOTS}

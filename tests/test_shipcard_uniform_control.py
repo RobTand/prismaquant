@@ -525,6 +525,7 @@ def _fill_census(path, model_dir):
     from prismaquant.tessera_runtime_contract import TESSERA_DEV_PIN_ANSWER
 
     record = make_route_census_record(
+        make_record=make_record,
         tool="test",
         model_sha=compute_model_sha(model_dir),
         priced_routes=["TESSERA_NVFP4"],
@@ -562,6 +563,7 @@ def _fill_trace(path, model_dir):
             "launches": 1, "modules": 1, "module_names": [target],
             "unnamed_modules": 0, "dispatches_without_prefix": 0}]}
     record = make_route_trace_record(
+        make_record=make_record,
         tool="test", model_sha=compute_model_sha(model_dir),
         traces=[("rank0", trace)], expected_ranks=1,
         config_json=(model_dir / "config.json").read_bytes().decode("utf-8"),

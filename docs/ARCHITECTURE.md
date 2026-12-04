@@ -32933,6 +32933,7 @@ Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_g
   `allocation_layer_config_meta`, `allocation_selection_meta`), and its
   selection side outputs (`allocation_selection_request_path`,
   `write_allocation_selection_request`, `allocation_expert_projection`).
+  The allocator passes the registry predicate as `is_producer_eligible`.
   `allocator._StockAllocationLane` holds the stock answer to each and is the
   protocol's written statement; `tests/test_lane_allocation_protocol.py`
   holds the Tessera plugin to all of it. Importing the allocator imports no
@@ -32940,8 +32941,10 @@ Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_g
 - **Ship-record slots (PQ #1553).** A lane that declares an evidence slot in
   its `gates[]` registers the slot's replay on its plugin
   (`shipcard_slot_verifiers`, returning `{slot: replay}`) and the commands
-  that fill it (`shipcard_cli_commands`, which adds subparsers to
-  `python -m prismaquant.shipcard_cli`). `shipcard.lane_slot_verifiers()`
+  that fill it (`shipcard_cli_commands`). The CLI passes its subparsers and
+  the core card operations to that hook. The CLI and release receipt reader
+  also pass `shipcard_slots.make_record` to the Tessera record builders.
+  `shipcard_slots.lane_slot_verifiers()`
   merges core's own `shipcard_slots.CORE_LANE_SLOTS` (the replays of a data-only lane's
   slots, today `route.sweep`) with every plugin's, and refuses a slot two
   owners claim. A plugin replay takes `(slot, record, *, card, model_dir)`

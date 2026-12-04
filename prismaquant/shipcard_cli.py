@@ -57,6 +57,7 @@ from prismaquant.shipcard_slots import (
     extract_receipt_checkpoint_binding,
     infer_gold_tool,
     make_gold_record,
+    make_record,
     make_route_sweep_record,
     make_uniform_control_record,
     parse_uniform_control_block,
@@ -665,10 +666,11 @@ def main(argv: list[str] | None = None) -> int:
     # (decoupling step 6, PQ #1553): `fill-route-census` and
     # `fill-route-trace` come from the Tessera lane, which is why this module
     # names neither.
+    from prismaquant import shipcard
     from prismaquant.lane_spec import lane_hooks
 
     for _lane, register in lane_hooks("shipcard_cli_commands"):
-        register(sub)
+        register(sub, shipcard=shipcard, make_record=make_record)
 
     p_sweep = sub.add_parser(
         "fill-route-sweep",
