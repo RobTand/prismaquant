@@ -2,7 +2,8 @@
 """Refuse a PR that adds more than LIMIT net lines to tests/*.py unless one of its commits says why.
 
 Run test_growth.py BASE [HEAD]. Each first-parent commit in a queue draft is a two-parent merge
-titled "Merge of PR N" or "Merge of #N". Count each draft PR alone. Count any other range as one PR.
+titled "Merge of PR N" or "Merge of #N". Count each draft PR alone. Count any other range as one
+PR, from its merge-base with BASE, so a change on BASE after the branch point is not its own.
 Use the commit trailer "Test-lines: <why the tests must grow>".
 LIMIT: the PQ+T lead's number (2026-11-17). Over the 250 merges of 2026-10-18..11-17, 17 were above it and held
 77 % of the net test growth.
@@ -32,7 +33,7 @@ def refusals(base, head='HEAD'):
                        and re.fullmatch(r'Merge of (?:PR |#)\d+', row[2]) for row in records):
         prs = [((f'{sha}^1', sha), f'{sha}^1..{sha}^2', subject) for sha, _, subject in records]
     else:
-        prs = [((base, head), span, 'this PR')]
+        prs = [((git_output('merge-base', base, head).strip(), head), span, 'this PR')]
     return [f'{name} adds {lines} net lines to tests/*.py (limit {LIMIT}); add a "Test-lines: <reason>" trailer'
             for change, commits, name in prs if (lines := net_test_lines(*change)) > LIMIT
             and not re.search(r'(?m)^Test-lines: \S', git_output('log', '--format=%B', commits))]
