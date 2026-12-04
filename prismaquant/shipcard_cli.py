@@ -24,6 +24,7 @@ import json
 import sys
 from pathlib import Path
 
+from prismaquant import shipcard
 from prismaquant.shipcard import (
     _slot_artifact_dir,
     _strict_json_object,
@@ -666,7 +667,6 @@ def main(argv: list[str] | None = None) -> int:
     # (decoupling step 6, PQ #1553): `fill-route-census` and
     # `fill-route-trace` come from the Tessera lane, which is why this module
     # names neither.
-    from prismaquant import shipcard
     from prismaquant.lane_spec import lane_hooks
 
     for _lane, register in lane_hooks("shipcard_cli_commands"):
