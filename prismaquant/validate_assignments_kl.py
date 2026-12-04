@@ -149,6 +149,10 @@ def _resolved_assignment_row(label, path: str, base_assignment, base_standing):
         row["artifact_byte_scope"] = "selection_upper_bound_tensor_payload_plus_operator_non_tensor_reserve"
     if population is not None:
         row["quantizable_population"] = resolved["quantizable_population"] = population
+    metadata = layer_config_metadata(payload) or payload
+    for key in ("export_container", "tessera_serving_scope"):
+        if key in metadata:
+            row[key] = metadata[key]
     standing = [*base_standing, *assignment_standing(payload)]
     if standing:
         resolved["source_standing"] = standing
@@ -210,12 +214,19 @@ def _assignment_bpp_details(
     specs_by_name: Mapping[str, fr.FormatSpec],
     *,
     profile=None,
+    head_formats: frozenset[str] | None = None,
     where: str = "assignment bpp",
 ) -> dict[str, float | int]:
-    names = [
-        name for name, fmt in assignment.items()
-        if not _profile_excludes_bpp_name(str(name), str(fmt), profile)
-    ]
+    from .output_head import is_lm_head_name
+
+    def excluded(name, fmt):
+        if head_formats is not None and is_lm_head_name(name, profile):
+            if fmt != "BF16" and fmt not in head_formats:
+                raise ValueError(f"{where}: {name} has no output head route for {fmt}")
+            return not head_formats
+        return _profile_excludes_bpp_name(str(name), str(fmt), profile)
+
+    names = [name for name, fmt in assignment.items() if not excluded(name, fmt)]
     missing = [name for name in names if name not in stats]
     if missing:
         raise ValueError(
@@ -241,7 +252,7 @@ def _assignment_bpp_details(
         "quantizable_entries": len(names),
         "excluded_entries": sum(
             1 for name, fmt in assignment.items()
-            if name in stats and _profile_excludes_bpp_name(str(name), str(fmt), profile)
+            if name in stats and name not in filtered_assignment
         ),
         "quantizable_params": total_params,
     }
@@ -1274,11 +1285,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.model,
         entrypoint="validate-kl",
     )
-    for assignment, row in assignments:
-        _assignment_bpp_details(
-            stats, assignment, specs_by_name, profile=profile,
+    def assignment_bpp(assignment, row, head_formats):
+        return _assignment_bpp_details(
+            stats, assignment, specs_by_name, profile=profile, head_formats=head_formats,
             where=f"assignment {row['label']!r} ({row['path']})",
         )
+
+    bpp_by_row = {}
+    for assignment, row in assignments:
+        head_formats = fr.output_head_formats(
+            args.model, profile, export_container=row.get("export_container"),
+            tessera_scope=row.get("tessera_serving_scope"),
+        )
+        bpp_by_row[row["label"], row["path"]] = assignment_bpp(assignment, row, head_formats)
     staged, cleanup = stage_multimodal(args.model)
     if args.work_dir:
         work_root = Path(args.work_dir)
@@ -1370,6 +1389,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     model.to(device)
             if not args.device_map and device.type != "cuda":
                 model.to(device)
+        from .output_head import output_head_shares_storage
+
+        if output_head_shares_storage(model):
+            bpp_by_row = {(row["label"], row["path"]): assignment_bpp(assignment, row, frozenset())
+                          for assignment, row in assignments}
         model.eval()
         model_device = next(model.parameters()).device
         materialization_mode = args.assignment_materialization
@@ -1700,13 +1724,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 nll_per_sample_repeats=nll_per_sample_repeats,
             )
             kl = float(kl_summary["kl_mean"])
-            bpp_details = _assignment_bpp_details(
-                stats,
-                assignment,
-                specs_by_name,
-                profile=profile,
-                where=f"assignment {label!r} ({path})",
-            )
+            bpp_details = bpp_by_row[row["label"], row["path"]]
             result = _measured_assignment_row(
                 row, kl_summary, bpp_details, kl_scope=args.kl_scope, mode=materialization_mode, replay_runs=replay_runs,
                 read_gb_per_token=read_traffic.assignment_read_traffic_claim(

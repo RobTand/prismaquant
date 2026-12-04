@@ -13,7 +13,7 @@ def test_uniform_report_charges_actual_covered_payload_shapes(format_name):
     graph = build_model_graph(_ToyModel(), profile)
     result = build_uniform_assignment(
         graph, format_name, profile=profile, target_profile="research",
-        source_kinds=_bf16_sources(graph),
+        source_kinds=_bf16_sources(graph), head_formats=frozenset(),
     )
     assert result.assignment
     assert len(set(result.assignment.values())) == 1
@@ -54,11 +54,11 @@ def test_fp8_payload_rate_depends_on_covered_input_width(width):
     graph = build_model_graph(_small_model(width), profile)
     result = build_uniform_assignment(
         graph, "FP8_DYNAMIC", profile=profile, target_profile="research",
-        source_kinds=_bf16_sources(graph),
+        source_kinds=_bf16_sources(graph), head_formats=frozenset(),
     )
     assert result.assignment == {"proj": formats.get_format("FP8_DYNAMIC").name}
     assert sum(result.params_by_format.values()) == 8 * width
-    # Eight weight rows each carry one FP32 scale; the pinned head is omitted.
+    # Eight weight rows each carry one FP32 scale; the lane-refused head is omitted.
     assert result.payload_bytes == 8 * width + 8 * 4
     assert result.achieved_bits == pytest.approx(8 + 32 / width)
 
@@ -68,7 +68,7 @@ def test_mixed_fallback_payload_omits_structurally_excluded_members():
     graph = build_model_graph(_ToyModel(), profile)
     result = build_uniform_assignment(
         graph, "MXFP8_E4M3", profile=profile, target_profile="research",
-        source_kinds=_bf16_sources(graph),
+        source_kinds=_bf16_sources(graph), head_formats=frozenset(),
     )
     assert set(result.assignment.values()) == {"MXFP8_E4M3", "BF16"}
     assert len(result.demoted_units) == 1
@@ -98,7 +98,7 @@ def test_empty_assignment_has_no_payload_or_covered_parameters():
     graph = build_model_graph(model, profile)
     result = build_uniform_assignment(
         graph, "FP8_DYNAMIC", profile=profile, target_profile="research",
-        source_kinds=_bf16_sources(graph),
+        source_kinds=_bf16_sources(graph), head_formats=frozenset(),
     )
     assert result.assignment == {}
     assert result.params_by_format == {}
@@ -112,7 +112,6 @@ def test_real_cli_writes_shape_aware_payload_rate_to_both_metadata_outputs(
 
     from prismaquant.layer_config import canonicalize_assignment
     from prismaquant.model_profiles import registry
-    from prismaquant import tied_embeddings
     from tools import make_uniform_assignment as uniform
 
     profile = _ToyProfile()
@@ -122,8 +121,6 @@ def test_real_cli_writes_shape_aware_payload_rate_to_both_metadata_outputs(
     monkeypatch.setattr(uniform, "_meta_skeleton", lambda path: model)
     monkeypatch.setattr(uniform, "_scan_source_dtype_manifest",
                         lambda path, selected_profile: _bf16_sources(graph))
-    monkeypatch.setattr(tied_embeddings, "lm_head_is_tied_alias",
-                        lambda path, *, profile: False)
     output = tmp_path / "layer_config.json"
     report_path = tmp_path / "report.json"
     assert uniform.main([

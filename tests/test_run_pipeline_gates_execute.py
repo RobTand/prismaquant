@@ -207,62 +207,37 @@ def _v2_env(**overrides) -> dict:
 # --------------------------------------------------------------------------
 
 
-def test_lm_head_policy_resolver_failure_fires(scratch):
-    """The resolver's own failure arm, exercised through the real heredoc."""
+def test_format_policy_resolver_failure_fires(scratch):
     block = extract_block(
-        "if ! LM_HEAD_POLICY_TEXT=",
-        "failed to resolve fixed/unpinned lm_head policy.",
+        "if ! FORMAT_POLICY_TEXT=",
+        "failed to resolve the format menu.",
     )
-
-    # `detect_profile` refuses a path that does not exist, so the negative
-    # control needs a real directory. Its config matches no registered
-    # profile, which is the DefaultProfile fallback this gate expects.
-    model_dir = scratch / "lm-head-policy-model"
-    model_dir.mkdir(parents=True, exist_ok=True)
+    model_dir = scratch / "format-policy-model"
+    model_dir.mkdir()
     (model_dir / "config.json").write_text(
-        '{"model_type": "not_a_registered_arch", "architectures": []}'
+        '{"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]}'
     )
 
-    def status(lm_head_format: str, model_path: str | None = None) -> int:
+    def status(formats, model_path=model_dir):
         return run_block(
             block,
-            {
-                "MODEL_PATH": model_path or str(model_dir),
-                "ALLOW_PINNED": "",
-                "LM_HEAD_FORMAT": lm_head_format,
-                "FORMATS": "NVFP4,FP8_DYNAMIC,BF16",
-            },
+            {"MODEL_PATH": str(model_path), "ALLOW_PINNED": "", "FORMATS": formats,
+             "EXPORT_CONTAINER": "compressed-tensors", "TARGET_PROFILE_RESOLVED": "vllm_packed_moe"},
+            preamble="TESSERA_SCOPE_ARGS=()",
         )
 
+    assert status("NVFP4,FP8_DYNAMIC,BF16") == PASSED
     assert status("NOT_A_REAL_FORMAT") == FIRED
-    assert status("") == FIRED
-    assert status("BF16") == PASSED
-    assert status("NVFP4") == PASSED
-
-    # A typo'd MODEL_PATH must now reach this gate rather than sailing through
-    # profile detection on default structure assumptions.
-    assert status("BF16", model_path="/nonexistent/model/path") == FIRED
+    assert status("BF16", model_path=scratch / "missing") == FIRED
 
 
-def test_lm_head_policy_incomplete_result_fires():
-    """The ``< 5`` arity check on the resolver's parsed output.
-
-    The array is fabricated in the preamble, so this covers the predicate,
-    not the ``mapfile`` that feeds it.
-    """
+def test_format_policy_incomplete_result_fires():
     block = extract_block(
-        "if (( ${#LM_HEAD_POLICY_LINES[@]} < 5 )); then",
-        "lm_head policy resolver returned an incomplete result.",
+        "if (( ${#FORMAT_POLICY_LINES[@]} < 3 )); then",
+        "format resolver returned an incomplete result.",
     )
-
-    def status(count: int) -> int:
-        items = " ".join(f"line{i}" for i in range(count))
-        return run_block(block, {}, preamble=f"LM_HEAD_POLICY_LINES=({items})")
-
-    assert status(0) == FIRED
-    assert status(4) == FIRED
-    assert status(5) == PASSED
-    assert status(6) == PASSED
+    assert run_block(block, {}, preamble="FORMAT_POLICY_LINES=(BF16 '')") == FIRED
+    assert run_block(block, {}, preamble="FORMAT_POLICY_LINES=(BF16 '' '-')") == PASSED
 
 
 # --------------------------------------------------------------------------

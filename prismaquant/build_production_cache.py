@@ -141,6 +141,17 @@ def render_format_menu_packed_experts(
     return merged
 
 
+def _cache_head_formats(model_path, profile, layer_config):
+    from prismaquant import format_registry as fr
+    from prismaquant.layer_config import read_layer_config_metadata
+
+    meta = read_layer_config_metadata(layer_config) if layer_config else {}
+    return fr.output_head_formats(
+        model_path, profile, export_container=meta.get("export_container"),
+        tessera_scope=meta.get("tessera_serving_scope"),
+    )
+
+
 def validate_render_assignment_cache_coverage(cache, render_assignment) -> None:
     """Fail if a production render assignment has any uncached non-BF16 entry.
 
@@ -318,6 +329,7 @@ def _run_streaming(args, formats, levers, dtype) -> int:
         device=device,
         dtype=dtype,
         skip_tokens=skip_tokens,
+        head_formats=_cache_head_formats(args.model, profile, layer_config),
         expert_render_mode=args.expert_render_mode,
         expert_module_token_budget=args.expert_token_budget,
         col_weights=col_weights,
@@ -532,8 +544,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         nargs="*",
         default=None,
         help="Substrings on qname components that should be EXCLUDED from "
-        "the cache fill. Default: the active model profile's pinned_names "
-        "(typically lm_head/head). Pass --skip-qnames with no values to "
+        "the cache fill. Default: the active model profile's pinned_names. "
+        "Pass --skip-qnames with no values to "
         "disable this skip.",
     )
     p.add_argument(
@@ -741,8 +753,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         render_assignment = None
+        layer_config = args.render_layer_config
         if args.render_scope == "assignment":
-            layer_config = args.render_layer_config
             if not layer_config:
                 print(
                     "[build-prod-cache] FAIL: --render-scope=assignment "
@@ -776,6 +788,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             recache_profile=profile,
             col_weights=col_weights,
             source_binding=source_binding,
+            head_formats=_cache_head_formats(args.model, profile, layer_config),
         )
         # R14: stamp the calibration identity onto the cache so every artifact
         # derived from it can be checked

@@ -93,7 +93,7 @@ python3() {{
         "SELECTION_MODE": "surrogate",
         "FORMATS": "BF16", "COST_FORMATS": "BF16",
         "TARGET_BITS": "16", "TARGET_PROFILE_DEFAULT": "research",
-        "LM_HEAD_FORMAT_CANONICAL": "BF16", "MTP_FORMAT": "BF16",
+        "EXPORT_CONTAINER": "compressed-tensors", "MTP_FORMAT": "BF16",
         "VISUAL_FORMAT": "BF16", "TEST_TRACE": str(trace),
         "CUDA_VISIBLE_DEVICES": "",
     })

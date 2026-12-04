@@ -996,19 +996,11 @@ def _bf16_passthrough_for_assignment(
     profile,
     allocator_meta: Mapping[str, object] | None,
 ) -> set[str]:
-    """Resolve profile pins without undoing an explicit head assignment.
-
-    Old layer configs carry no head metadata and retain the historical profile
-    pin. New allocator configs stamp ``lm_head_mode``: ``fixed`` means the
-    measured ``lm_head_format`` is auxiliary to body bpp, while ``dp`` means
-    ``--allow-pinned lm_head`` selected it. In either case the assignment — not
-    the exporter's default pin — is authoritative for that one head. An
-    explicit ``--ignore`` remains the highest-precedence operator override.
-    """
+    """Read remaining profile pins and historical assignment metadata."""
     if explicit_ignore is not None:
         return {str(name) for name in explicit_ignore}
 
-    from .fixed_head import remaining_profile_pins
+    from .fixed_head import is_lm_head_name, remaining_profile_pins
 
     meta = dict(allocator_meta or {})
     mode = str(meta.get("lm_head_mode") or "")
@@ -1016,10 +1008,8 @@ def _bf16_passthrough_for_assignment(
     lift_head = mode == "dp" or (
         mode == "fixed" and _native_render_codec.canonical_export_format(fmt) != "BF16"
     )
-    return set(remaining_profile_pins(
-        profile,
-        fixed_lm_head_quantized=lift_head,
-    ))
+    return {name for name in remaining_profile_pins(profile)
+            if not (lift_head and is_lm_head_name(name, profile))}
 
 
 def _bf16_upgrade_audit(
@@ -4730,14 +4720,7 @@ def _main_impl(argv: Sequence[str] | None = None):
                     help="Accelerate disk-offload folder (defaults to "
                          "sibling of output).")
     ap.add_argument("--ignore", nargs="*", default=None,
-                    help="Module qnames to keep at bf16 even if the "
-                         "allocator assigned another format. Default: the "
-                         "active model profile's pinned_names (typically "
-                         "lm_head/head for current vLLM serving targets), "
-                         "except when allocator metadata explicitly stamps "
-                         "a fixed or DP-unpinned lm_head assignment. "
-                         "Pass --ignore with no values to disable profile "
-                         "pinning for a runtime that supports quantized heads.")
+                    help="Module qnames to keep at source precision. Defaults to profile pins.")
     ap.add_argument("--activation-cache-dir", default=None,
                     help="Probe's activation cache directory. When "
                          "supplied, per-Linear input_global_scale is "
@@ -5092,6 +5075,14 @@ def _main_impl(argv: Sequence[str] | None = None):
         profile,
         _allocator_meta,
     )
+    from .output_head import is_lm_head_name, native_output_head_formats
+
+    head = {name: fmt for name, fmt in assignment.items()
+            if fmt != "BF16" and name not in bf16_passthrough and is_lm_head_name(name, profile)}
+    if head:
+        allowed_head_formats = native_output_head_formats(args.model, profile)
+        if len(head) != 1 or any(fmt not in allowed_head_formats for fmt in head.values()):
+            raise ValueError(f"output head has no compressed-tensors serving route: {head}")
     config_assignment, config_bf16_passthrough, fp8_source_overrides = (
         _fp8_source_config_overlay(
             args.model,

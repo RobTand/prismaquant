@@ -379,7 +379,7 @@ class ModelProfile(ABC):
         spec = self.structure_spec()
         if spec is not None:
             return tuple(spec.pinned_names)
-        return ("lm_head",)
+        return ()
     # ------------------------------------------------------------
     # PACT measurement scope (issue 2427)
     # ------------------------------------------------------------
@@ -1398,6 +1398,22 @@ class ModelProfile(ABC):
             return spec.lm_head_name
         return "lm_head"
 
+    def output_head_names(self) -> frozenset[str]:
+        """Exact checkpoint, live, recipe and serving names of the output head."""
+        source = self.lm_head_name()
+        live = self.live_output_head_name()
+        recipe = self.live_to_recipe_name(live)
+        spec = self.structure_spec()
+        runtime = spec.rewrite_recipe_to_vllm(recipe) if spec is not None else recipe
+        return frozenset((source, live, recipe, runtime))
+
+    def live_output_head_name(self) -> str:
+        return self.lm_head_name()
+
+    def compressed_tensors_output_head_reachable(self) -> bool:
+        """Whether stock vLLM offers the output head to compressed-tensors."""
+        return self.structure_spec() is not None and "compressed-tensors" in self.supported_export_lanes()
+
     def embedding_name(self) -> str:
         """Qualified LIVE name of the input embedding table.
 
@@ -1703,7 +1719,7 @@ class ModelProfile(ABC):
            live under ``probe_grouped_module_class_names`` and are decided
            like any other Linear; the mechanism stays for the next class
            no accumulator covers.)
-        2. **pin** — ``pinned_names()`` (``lm_head`` and friends).
+        2. **pin** — the profile's ``pinned_names()``.
         3. **exclude** — the MTP sidecar (``mtp_source_prefix()``), read only
            under spec decode; dispositioned by the MTP lane.
         4. **exclude** — the visual/audio tower (``visual_layer_prefix()``),

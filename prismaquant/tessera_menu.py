@@ -622,6 +622,58 @@ def snapshot_rung_admission(name: str, snapshot, *, serving_context=None):
     return verdict
 
 
+def tessera_output_head_formats(model_path, profile, context, *,
+                                tensor_parallel=1) -> frozenset[str]:
+    """Intersect the pinned producer's head surface with native dense cells."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from .tessera_runtime_contract import installed_runtime_snapshot
+    from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
+
+    from .output_head import independent_output_head
+
+    source = independent_output_head(model_path, profile) if context is not None else None
+    if source is None:
+        return frozenset()
+    config, shards = source
+    try:
+        snapshot = installed_runtime_snapshot()
+        snapshot.require_exact_pin()
+        from tessera import export_serving as producer
+        from tessera.serving.head_geometry import require_head_geometry
+        from tessera.vocab_geometry import vocab_parallel_rows
+
+        # At this pin the producer owns a GLM-only source classifier. Its
+        # plan reader narrows the serving geometry to FP8 in the main loop.
+        rows, cols = producer._glm_head_shape(Path(model_path), shards, config)
+        owner = producer._glm_head_owner(config)
+    except (AttributeError, ImportError, KeyError, OSError, SystemExit,
+            TesseraServingRuntimePinError, ValueError):
+        return frozenset()
+
+    layer = SimpleNamespace(org_vocab_size=rows, num_embeddings=rows,
+                            num_embeddings_padded=vocab_parallel_rows(rows, tensor_parallel))
+    admitted = set()
+    for name in contract_attested_rung_names(snapshot):
+        parsed = parse_tessera_format_name(name)
+        if parsed is None:
+            continue
+        family, rung = parsed
+        grid = producer.grid_for(f"{family.base}x{family.arity}" if family.arity > 1 else family.base)
+        serving_family = producer.family_for(grid)
+        try:
+            require_head_geometry({"family": serving_family, "rows": rows}, owner, layer)
+            require_head_geometry({"family": serving_family, "rows": rows}, owner, layer,
+                                  families=(producer.FP8,))
+        except ValueError:
+            continue
+        if (snapshot_rung_admission(name, snapshot, serving_context=context).admitted
+                and tessera_shape_legal(family, rung, (rows, cols), structure=context.structure)[0]):
+            admitted.add(name)
+    return frozenset(admitted | {"BF16"}) if admitted else frozenset()
+
+
 def _admission_runtime():
     from .tessera_runtime_contract import installed_runtime_snapshot
 
@@ -1369,7 +1421,7 @@ def expand_tessera_menu(
     return out
 
 
-def contract_attested_rung_names() -> tuple[str, ...]:
+def contract_attested_rung_names(snapshot=None) -> tuple[str, ...]:
     """Every rung name the pinned contract attests, in its own spelling.
 
     DERIVED, never typed (principle 14): each published format row carries the
@@ -1390,7 +1442,7 @@ def contract_attested_rung_names() -> tuple[str, ...]:
     """
     from .tessera_runtime_contract import installed_runtime_snapshot
 
-    formats = installed_runtime_snapshot().published_formats
+    formats = (snapshot or installed_runtime_snapshot()).published_formats
     names: list[str] = []
     for entry in (formats or {}).values():
         pattern = str(entry.get("name_pattern", ""))

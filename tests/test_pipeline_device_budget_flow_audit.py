@@ -74,7 +74,7 @@ def run_driver(tmp_path, driver_script, driver_inputs):
         "TARGET_DISK_GB": repr((fp8_bytes + 10_000) / fixture.fp.GB),
         "ARTIFACT_OVERHEAD_RESERVE_BYTES": str(fixture._OVERHEAD_RESERVE),
         "PARETO_TARGETS": "4.6,8.2", "VISUAL_FORMAT": "BF16", "MTP_FORMAT": "BF16",
-        "LM_HEAD_FORMAT_CANONICAL": "BF16", "TEST_TRACE": str(trace),
+        "EXPORT_CONTAINER": "compressed-tensors", "TEST_TRACE": str(trace),
         "SERVE_KV_BYTES": "1000", "SERVE_PEAK_SCRATCH_BYTES": "2000",
         "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
         "NUMEXPR_NUM_THREADS": "1", "CUDA_VISIBLE_DEVICES": "",

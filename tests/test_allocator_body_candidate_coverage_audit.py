@@ -81,14 +81,14 @@ def test_real_main_refuses_a_body_unit_dropped_by_profile_filter(tmp_path):
 
 
 @pytest.mark.parametrize("scope", [
-    "complete_body", "pinned_head", "uniform_visual", "fixed_mtp", "unpriced_mtp",
+    "complete_body", "lane_refused_head", "uniform_visual", "fixed_mtp", "unpriced_mtp",
 ])
 def test_real_main_preserves_explicit_fixed_and_exempt_scopes(tmp_path, scope):
     probe, payload, probe_path, cost_path, output, argv = _inputs(tmp_path)
     body_names = set(probe["stats"])
     body_params = sum(row["n_params"] for row in probe["stats"].values())
     extra_name = {
-        "pinned_head": "lm_head",
+        "lane_refused_head": "lm_head",
         "uniform_visual": "model.visual.blocks.0.attn.qkv",
         "fixed_mtp": "mtp.layers.0.proj",
         "unpriced_mtp": "mtp.layers.0.proj",

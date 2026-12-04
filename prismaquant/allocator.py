@@ -108,7 +108,6 @@ from .digests import (
     file_digest_sha256hex,
 )
 from .fixed_head import (
-    allow_pinned_lifts_lm_head,
     is_lm_head_name,
     parse_allow_pinned,
 )
@@ -1344,41 +1343,6 @@ def incomplete_fused_group_dp_exclusions(
     return sorted(incomplete_members - set(allocation_excluded))
 
 
-def tied_lm_head_dp_exclusions(
-    stats: dict,
-    costs: dict,
-    model_profile,
-    model_path: str | None,
-    allocation_excluded=(),
-) -> list[str]:
-    """Linears to exclude from DP because they are a tied LM head.
-
-    When the checkpoint declares `tie_word_embeddings` and ships no head
-    tensor, `lm_head.weight` IS the input embedding — one storage, one set
-    of source bytes. Quantizing it would quantize every token embedding
-    (which the pipeline prices in the non-quantizable floor and no probe /
-    cost measurement observes), and there is no `lm_head.weight` in the
-    source manifest to move out of that floor. So the tie makes the head
-    structurally passthrough-only, independent of the serving profile's
-    pins: this exclusion deliberately ignores `--allow-pinned lm_head`,
-    which exists to trade an *independent* head's bytes for quality.
-
-    Post-fix probes emit no tied-head row at all (the shard schedule skips
-    it); this also covers probes built before that fix.
-    """
-    if not model_path:
-        return []
-    from .tied_embeddings import lm_head_is_tied_alias
-
-    if not lm_head_is_tied_alias(model_path, profile=model_profile):
-        return []
-    excluded = {
-        name for name in (set(stats) | set(costs))
-        if is_lm_head_name(name, model_profile)
-    }
-    return sorted(excluded - set(allocation_excluded))
-
-
 def validate_final_serving_promotion_noop(
     before: dict[str, str],
     after: dict[str, str],
@@ -1563,11 +1527,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                          "search ceiling, full ratchet trace) beside "
                          "--pareto-csv. Needs the source model path (probe "
                          "meta.model / --model-override) to size the "
-                         "non-quantizable floor (lm_head/embed/norms). A "
-                         "measured fixed head (--lm-head-format FP8_E4M3) "
-                         "lowers the floor without putting head parameters "
-                         "into reported body bpp; --allow-pinned lm_head is "
-                         "the separate research/DP path.")
+                         "non-quantizable source floor.")
     ap.add_argument(
         "--artifact-overhead-reserve-bytes",
         type=int,
@@ -1622,23 +1582,9 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     ap.add_argument("--formats", default="",
                     help="Comma-separated format names to consider; empty=all")
     ap.add_argument("--allow-pinned", default="",
-                    help="Comma-separated qname substrings to UN-pin (e.g. "
-                         "'lm_head') so the allocator chooses their format by "
-                         "budget-value instead of force-excluding them as BF16. "
-                         "Requires the cost file to carry candidates for them "
-                         "(aura_cost --include-lm-head) + the probe their "
-                         "n_params. Empty = current behavior (backwards-compat). "
-                         "Shipping a quantized pinned name also needs cache "
-                         "render + export packing + vLLM serving support "
-                         "(lm_head: yes, native lane; embed_tokens: NO "
-                         "sanctioned lane since 2026-09-02 -- the only route "
-                         "was the Gridbook lane's quantized_embedding "
-                         "declaration and it retired with that lane, "
-                         "archive/gridbook_lane_2026-09-02/. The native "
-                         "compressed-tensors embedding path accepts "
-                         "weight-only INT and RAISES for FP8/NVFP4, so a "
-                         "stock config_groups entry does not mis-serve, it "
-                         "refuses to load).")
+                    help="Comma-separated substrings of non-head profile pins to lift")
+    ap.add_argument("--export-container", choices=("compressed-tensors", "tessera", "gguf"),
+                    help="Artifact container. An explicit Tessera serving scope selects Tessera by default.")
     ap.add_argument("--pareto-targets",
                     default="4.5,4.6,4.7,4.75,4.85,5.0,5.25,5.5,6.0,7.0,8.25",
                     help="Comma-separated budgets to sweep for Pareto curve")
@@ -1788,21 +1734,6 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                     help="Optional JSON list of served acceptance points "
                          "({measured_acceptance, rung_name|bits}) for the MTP "
                          "selector's acceptance fit.")
-    ap.add_argument(
-        "--lm-head-format",
-        choices=_format_cli_choices(),
-        default="BF16",
-        help=(
-            "Fixed auxiliary format for the language-model output head. "
-            "BF16 preserves the historical profile pin. A non-BF16 value "
-            "removes only lm_head from the DP, records its exact serialized "
-            "payload inside whole-artifact accounting, and excludes its "
-            "parameters from reported body bpp. Use --allow-pinned lm_head "
-            "instead for the independent research path where the DP chooses "
-            "the head format; a non-BF16 fixed value and that research "
-            "override are mutually exclusive."
-        ),
-    )
     ap.add_argument("--bit-attribution-json", default=None,
                     help="Optional path: write a read-only 'where did the "
                          "budget go' report bucketing the final body "
@@ -2462,63 +2393,41 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             raise ValueError(f"named GLM vision allocation needs probe and price rows for {sorted(missing)}")
         costs = {name: rows for name, rows in costs.items()
                  if name in named_vision or not _is_visual_linear(name, model_profile)}
-    lm_head_format_canonical = fr.get_format(args.lm_head_format).name
-    lm_head_dp_unpinned = allow_pinned_lifts_lm_head(
-        model_profile, allow_pinned
-    )
-    if lm_head_dp_unpinned and lm_head_format_canonical != "BF16":
-        raise SystemExit(
-            "[alloc] ERROR: --lm-head-format fixes lm_head outside the body "
-            "DP, while --allow-pinned lm_head asks the DP to choose it. "
-            "These modes are mutually exclusive. Drop --allow-pinned for "
-            f"the fixed {lm_head_format_canonical} production recipe, or "
-            "leave --lm-head-format=BF16 for the research/DP path."
+    requested_formats = [s.strip() for s in args.formats.split(",") if s.strip()] or cost_data["formats"]
+    export_container = args.export_container
+    if export_container is None and (
+        tessera_serving_target is not None or any(fmt == "TESSERA" or fmt.startswith("TESSERA_")
+                                                 for fmt in requested_formats)
+    ):
+        export_container = "tessera"
+    head_names = {
+        name for name in stats.keys() | costs.keys()
+        if is_lm_head_name(name, model_profile)
+    }
+    from .output_head import native_output_head_formats
+
+    head_formats = frozenset()
+    if head_names and export_container == "tessera" and tessera_serving_target is not None:
+        head_formats = lane.allocation_head_formats(
+            probe_model_path, model_profile, tessera_serving_target.context("dense"),
+            tensor_parallel=args.pact_tensor_parallel or 1,
         )
-    fixed_lm_head_quantized = (
-        not lm_head_dp_unpinned and lm_head_format_canonical != "BF16"
-    )
-    allocation_excluded = []
-    for name in sorted(set(stats) | set(costs)):
-        if model_profile.is_pinned_name(name):
-            if fixed_lm_head_quantized and is_lm_head_name(
-                name, model_profile
-            ):
-                # Retain the row until the fixed-auxiliary pass below. It is
-                # removed before the body DP and priced exactly there.
-                continue
-            if any(tok in name for tok in allow_pinned):
-                continue  # opt-in: let the allocator choose this name's format
-            allocation_excluded.append(name)
-    tied_head_added = tied_lm_head_dp_exclusions(
-        stats, costs, model_profile, probe_model_path, allocation_excluded)
-    allocation_excluded.extend(tied_head_added)
-    fixed_tied_heads = [
-        name for name in tied_head_added
-        if fixed_lm_head_quantized and is_lm_head_name(name, model_profile)
+    elif head_names and export_container in (None, "compressed-tensors"):
+        lane_profile = load_serving_profile(target_profile)
+        if (getattr(lane_profile.export_lane, "id", None) == "compressed_tensors"
+                and _allowed_format(target_profile, model_profile.lm_head_name(), "FP8_E4M3")):
+            head_formats = native_output_head_formats(probe_model_path, model_profile)
+    allocation_excluded = [
+        name for name in stats.keys() | costs.keys()
+        if (name in head_names and not head_formats)
+        or (name not in head_names and model_profile.is_pinned_name(name)
+            and not any(token in name for token in allow_pinned))
     ]
-    if fixed_tied_heads:
-        raise SystemExit(
-            "[alloc] ERROR: a fixed quantized lm_head cannot share storage "
-            "with the non-quantizable input embedding; quantizing it would "
-            f"also quantize the embedding ({fixed_tied_heads}). Keep "
-            "--lm-head-format=BF16 for tied embeddings."
-        )
-    if tied_head_added:
-        print(
-            "[alloc] tied LM head (shares storage with the non-quantizable "
-            f"input embedding) excluded from DP budget: {tied_head_added} "
-            "— not overridable by --allow-pinned", flush=True)
+    selectable_heads = head_names if head_formats else set()
+    if len(selectable_heads) > 1:
+        raise ValueError(f"multiple allocation rows name the same output head: {sorted(selectable_heads)}")
     if allow_pinned:
-        print(f"[alloc] --allow-pinned active for {allow_pinned}: these "
-              "profile-pinned names enter the DP budget (allocator chooses "
-              "their format by cost-per-byte)", flush=True)
-    if fixed_lm_head_quantized:
-        print(
-            f"[alloc] --lm-head-format={lm_head_format_canonical}: lm_head "
-            "is a fixed auxiliary assignment (outside body bpp/DP, inside "
-            "exact artifact bytes)",
-            flush=True,
-        )
+        print(f"[alloc] --allow-pinned active for {allow_pinned}", flush=True)
     # vLLM fused-load invariant: a fused-sibling group missing a member (e.g.
     # Gemma4 k_eq_v full-attention layers synthesize v=k and ship no v_proj /
     # v_scale) cannot be partially quantized — the present members must ship
@@ -2539,7 +2448,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         stats = {name: value for name, value in stats.items() if name not in excluded}
         costs = {name: value for name, value in costs.items() if name not in excluded}
         print(
-            "[alloc] profile-pinned names excluded from DP budget: "
+            "[alloc] fixed names excluded from DP budget: "
             f"{len(allocation_excluded)} Linears "
             f"(sample: {allocation_excluded[:8]})",
             flush=True,
@@ -2554,15 +2463,11 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                 row["_allowability_structure"] = lane.allocation_unit_structure(
                     name, model_profile, stats=row)
 
-    if args.formats:
-        fmt_names = [s.strip() for s in args.formats.split(",") if s.strip()]
-    else:
-        fmt_names = cost_data["formats"]
     # A lane's menu TOKEN (``TESSERA``) is not a format: the lane expands it to
     # the rungs this run priced that its pinned runtime attests, prints the
     # narrowing, and refuses a token that expands to nothing.
     menu = lane.allocation_menu(
-        fmt_names, cost_data.get("formats", ()),
+        requested_formats, cost_data.get("formats", ()),
         context_by_unit=tessera_context_by_unit,
         is_producer_eligible=fr.format_is_producer_eligible)
     fmt_names = menu.formats
@@ -2669,10 +2574,6 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                 or _shape_from_stats(source_row) != _shape_from_stats(stats[name])):
             raise ValueError(f"{name}: named vision price needs the exact BF16 source shape")
     rank_specs = {s.name: s for s in specs_sorted}
-    rank_specs.setdefault(
-        lm_head_format_canonical,
-        fr.get_format(lm_head_format_canonical),
-    )
     rank_specs.setdefault(mtp_format_canonical, fr.get_format(mtp_format_canonical))
     rank_specs.setdefault(visual_format_canonical, fr.get_format(visual_format_canonical))
     rank_specs_sorted, _rank_serialized_rates = _sort_specs_by_serialized_rate(
@@ -2749,24 +2650,8 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     # different scales. See activation_fair_pricing for the functional form,
     # the fail-closed policy, and the PRISMAQUANT_ACTIVATION_FAIR_PRICING
     # kill switch (this call raises AssertionError on a mixed scale).
-    activation_pricing_stats = (
-        {
-            name: entry for name, entry in stats.items()
-            if not is_lm_head_name(name, model_profile)
-        }
-        if fixed_lm_head_quantized else stats
-    )
-    activation_pricing_costs = (
-        {
-            name: entry for name, entry in costs.items()
-            if not is_lm_head_name(name, model_profile)
-        }
-        if fixed_lm_head_quantized else costs
-    )
     activation_pricing = calibrate_activation_fair_pricing(
-        activation_pricing_stats,
-        activation_pricing_costs,
-        specs_sorted,
+        stats, costs, specs_sorted,
     )
     if activation_pricing.enabled:
         print(
@@ -2815,6 +2700,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     )
     body_build = build_candidates(
         stats, costs, specs_sorted, calibrated_gains,
+        formats_by_unit=dict.fromkeys(selectable_heads, head_formats),
         pricing_policy=pricing_policy, census_loo=census_loo,
         census_loo_groups=census_loo_groups,
         source_manifest=source_manifest,
@@ -2847,111 +2733,6 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     fixed_format_assignment: dict[str, str] = {}
     fixed_stats: dict[str, dict] = {}
     fixed_chosen_candidates: dict[str, Candidate] = {}
-    fixed_lm_head_names: set[str] = set()
-    fixed_lm_head_cost_pricing = (
-        "direct_terminal_measurement_no_body_activation_transfer"
-        if fixed_lm_head_quantized else None
-    )
-
-    if fixed_lm_head_quantized:
-        head_probe_names = sorted(
-            name for name in stats
-            if is_lm_head_name(name, model_profile)
-        )
-        if not head_probe_names:
-            raise SystemExit(
-                f"[alloc] --lm-head-format={lm_head_format_canonical} was "
-                "requested, but the probe has no lm_head row. Re-run the "
-                "probe with --include-lm-head."
-            )
-        head_names_without_costs = [
-            name for name in head_probe_names if name not in costs
-        ]
-        if head_names_without_costs:
-            raise SystemExit(
-                f"[alloc] --lm-head-format={lm_head_format_canonical} was "
-                f"requested, but the cost pickle lacks {len(head_names_without_costs)} "
-                f"lm_head row(s): {head_names_without_costs[:8]}. Re-run "
-                "cost measurement with --include-lm-head."
-            )
-        head_stats = {name: stats[name] for name in head_probe_names}
-        head_costs = {name: costs[name] for name in head_probe_names}
-        head_build = build_candidates(
-            head_stats,
-            head_costs,
-            [fr.get_format(lm_head_format_canonical)],
-            calibrated_gains,
-            pricing_policy=pricing_policy, census_loo=census_loo,
-            source_manifest=source_manifest,
-            target_profile=target_profile,
-            mask_records=candidate_mask_records,
-            # The fixed head is selected from direct terminal-head evidence.
-            # The body family transfer fits a measured/output-space scale for
-            # ordinary internal Linears and must not multiply that terminal
-            # measurement a second time.  Passing None preserves the row's
-            # own predicted_dloss/cost_source precedence while making the
-            # absence of body activation transfer explicit.
-            activation_pricing=None,
-            context_by_unit=tessera_context_by_unit,
-            rung_allowability=rung_allowability,
-            allowability_m=args.pact_regime,
-            allowability_tensor_parallel=args.pact_tensor_parallel or 1,
-        )
-        head_candidates = head_build.candidates
-        costs.update(head_build.cost_rows)
-        materialized_cost_rows.update(head_build.cost_rows)
-        missing_head_candidates = [
-            name for name in head_probe_names
-            if _find_candidate_for_format(
-                head_candidates,
-                name,
-                lm_head_format_canonical,
-            ) is None
-        ]
-        if missing_head_candidates:
-            raise SystemExit(
-                f"[alloc] --lm-head-format={lm_head_format_canonical} "
-                "requires a measured, serveable candidate for every head, "
-                f"but {len(missing_head_candidates)} are missing: "
-                f"{missing_head_candidates[:8]}. Rebuild the head cost for "
-                "this format and verify the target serving profile supports "
-                "quantized lm_head."
-            )
-        fixed_lm_head_names = set(head_probe_names)
-        fixed_format_assignment.update({
-            name: lm_head_format_canonical for name in head_probe_names
-        })
-        fixed_stats.update(head_stats)
-        fixed_chosen_candidates.update({
-            name: candidate
-            for name in head_probe_names
-            if (
-                candidate := _find_candidate_for_format(
-                    head_candidates,
-                    name,
-                    lm_head_format_canonical,
-                )
-            ) is not None
-        })
-        stats = {
-            name: value for name, value in stats.items()
-            if name not in fixed_lm_head_names
-        }
-        costs = {
-            name: value for name, value in costs.items()
-            if name not in fixed_lm_head_names
-        }
-        candidates = {
-            name: value for name, value in candidates.items()
-            if name not in fixed_lm_head_names
-        }
-        print(
-            f"[alloc] --lm-head-format={lm_head_format_canonical}: fixed "
-            f"{len(fixed_lm_head_names)} lm_head Linear(s) before DP as "
-            "auxiliary to body bpp/\u0394loss accounting",
-            flush=True,
-        )
-
     mtp_names_without_costs = sorted(
         n for n in stats if _is_mtp_linear(n) and n not in costs
     )
@@ -3272,19 +3053,11 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             "cost_baseline_assignment_sha256": DIRECT_UTF8_STRICT.sha256(cost_baseline_assignment)}
            if cost_baseline_assignment is not None else {}),
         "fixed_format_assignment": {
-            "lm_head_format": lm_head_format_canonical,
-            "lm_head_mode": (
-                "dp" if lm_head_dp_unpinned
-                else "fixed" if fixed_lm_head_quantized
-                else "profile_pinned_bf16"
-            ),
-            "lm_head_cost_pricing": fixed_lm_head_cost_pricing,
             "mtp_format": mtp_format_canonical,
             "visual_format": visual_format_canonical,
             "linears": len(fixed_format_assignment),
             "linears_by_kind": dict(Counter(
-                "lm_head" if name in fixed_lm_head_names
-                else "mtp" if _is_mtp_linear(name)
+                "mtp" if _is_mtp_linear(name)
                 else "visual" if _is_visual_linear(name, model_profile)
                 else "other"
                 for name in fixed_format_assignment
@@ -3668,16 +3441,16 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     def solver_assignment_for_accounting(complete):
         return {name: fmt for name, fmt in complete.items()
                 if ((name in named_vision or not _is_visual_linear(name, model_profile))
-                    and not _is_mtp_linear(name) and name not in fixed_lm_head_names)}
+                    and not _is_mtp_linear(name))}
 
     def _quantizable_population_metadata(complete):
-        if not lm_head_dp_unpinned:
+        if not selectable_heads:
             return {}
         body, head = {}, {}
         for name, fmt in solver_assignment_for_accounting(complete).items():
             if is_lm_head_name(name, model_profile):
                 head[name] = fmt
-            elif not model_profile.is_pinned_name(name):
+            else:
                 body[name] = fmt
 
         def payload_counts(assignment):
@@ -3694,7 +3467,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             "assignment_sha256": assignment_serialization_sha256(complete),
             "quantizable_population": {
                 "body": body_counts,
-                "head": {**head_counts, "mode": "dp", "formats": head},
+                "head": {**head_counts, "mode": "selectable", "formats": head},
                 "selectable": selectable,
             },
         }
@@ -3793,24 +3566,6 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             print(
                 f"[alloc] --mtp-format={mtp_format_canonical}: assigned "
                 f"{mtp_count} MTP Linears uniformly",
-                flush=True,
-            )
-
-        if fixed_lm_head_names:
-            head_fmts = {
-                assignment_expanded[name]
-                for name in fixed_lm_head_names
-                if name in assignment_expanded
-            }
-            if head_fmts != {lm_head_format_canonical}:
-                raise AssertionError(
-                    "lm_head assignment drifted after fixed-format accounting: "
-                    f"expected {[lm_head_format_canonical]}, got "
-                    f"{sorted(head_fmts)}"
-                )
-            print(
-                f"[alloc] --lm-head-format={lm_head_format_canonical}: assigned "
-                f"{len(fixed_lm_head_names)} lm_head Linear(s) uniformly",
                 flush=True,
             )
 
@@ -3951,20 +3706,14 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             **(lane.allocation_scope_meta(
                     tessera_serving_target, tessera_context_by_unit)
                if tessera_serving_target is not None else {}),
+            **({"export_container": export_container} if export_container is not None else {}),
             "target_profile_requested": args.target_profile,
             "target_profile_default": str(args.target_profile_default or "research"),
-            "lm_head_format": lm_head_format_canonical,
-            "lm_head_mode": (
-                "dp" if lm_head_dp_unpinned
-                else "fixed" if fixed_lm_head_quantized
-                else "profile_pinned_bf16"
-            ),
-            "lm_head_cost_pricing": fixed_lm_head_cost_pricing,
             "target_bits": float(args.target_bits),
             "achieved_bits": final_solver_achieved,
             "achieved_bits_scope": (
                 "solver_assignment_tensor_payload_including_dp_head"
-                if lm_head_dp_unpinned else
+                if selectable_heads else
                 "body_assignment_tensor_payload_including_deduplicated_cb_sidecars"
             ),
             "body_assignment_payload_bits_total": (
@@ -4820,7 +4569,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         seen_payloads: set[str] = set()
         for idx, record in enumerate(pareto_seed_records):
             assignment = (
-                _stamped_assignment(record["assignment"]) if lm_head_dp_unpinned
+                _stamped_assignment(record["assignment"]) if selectable_heads
                 else record["assignment"]
             )
             digest_src = DIRECT_ASCII_LAX.text(assignment)
@@ -4878,6 +4627,9 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                     "whole_artifact_upper_bound_bytes"
                 ),
                 "target_profile": target_profile,
+                **({"export_container": export_container} if export_container is not None else {}),
+                **(lane.allocation_scope_meta(tessera_serving_target, tessera_context_by_unit)
+                   if tessera_serving_target is not None else {}),
                 "assignment": dict(sorted(assignment.items())),
                 **_quantizable_population_metadata(assignment),
                 **({
@@ -5280,13 +5032,6 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             "ratchet_objective": _RATCHET_OBJECTIVE,
             "feasible": bool(sel["feasible"]),
             "below_floor": bool(sel["below_floor"]),
-            "lm_head_unpinned": bool(lm_head_dp_unpinned),
-            "lm_head_format": lm_head_format_canonical,
-            "lm_head_mode": (
-                "dp" if lm_head_dp_unpinned
-                else "fixed" if fixed_lm_head_quantized
-                else "profile_pinned_bf16"
-            ),
             # Present only when the swept grid failed and rungs below it were
             # probed; ``menu_floor_target_bits`` is what "the cheapest
             # allocation" is measured against from here on.
@@ -5337,9 +5082,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             raise SystemExit(
                 f"[alloc] --target-disk-gb={args.target_disk_gb:.3f} is below the "
                 f"floor: the cheapest allocation is {cheapest_gb:.3f}GB. Raise the "
-                "budget, fix lm_head to a smaller measured format "
-                "(--lm-head-format FP8_E4M3), unpin it for a research DP "
-                "(--allow-pinned lm_head), or widen the format menu. "
+                "budget or widen the format menu. "
                 f"Selection written to {sel_path}." + floor_caveat)
 
         # Among allocations whose conservative selection upper bound fits the

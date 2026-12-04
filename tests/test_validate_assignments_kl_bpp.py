@@ -10,7 +10,7 @@ from prismaquant.validate_assignments_kl import (
 
 class _Profile:
     def is_pinned_name(self, qname: str) -> bool:
-        return qname == "lm_head"
+        return qname == "model.layers.0.mlp.router"
 
     def source_passthrough_prefixes(self) -> tuple[str, ...]:
         return ("mtp.", "model.visual.")
@@ -29,13 +29,13 @@ def test_assignment_bpp_excludes_pinned_and_auxiliary_entries():
         "model.layers.0.mlp.down_proj": _stats(),
         "mtp.layers.0.mlp.down_proj": _stats(),
         "model.visual.blocks.0.mlp.fc1": _stats(),
-        "lm_head": _stats(),
+        "model.layers.0.mlp.router": _stats(),
     }
     assignment = {
         "model.layers.0.mlp.down_proj": "NVFP4",
         "mtp.layers.0.mlp.down_proj": "BF16",
         "model.visual.blocks.0.mlp.fc1": "BF16",
-        "lm_head": "BF16",
+        "model.layers.0.mlp.router": "BF16",
     }
     specs = {name: fr.get_format(name) for name in ("NVFP4", "BF16")}
 
@@ -99,10 +99,28 @@ def test_bpp_exclusion_is_profile_driven_not_bf16_default():
     assert not _profile_excludes_bpp_name(
         "model.layers.0.mlp.down_proj", "NVFP4", profile,
     )
-    assert _profile_excludes_bpp_name("lm_head", "BF16", profile)
+    assert _profile_excludes_bpp_name("model.layers.0.mlp.router", "BF16", profile)
     assert _profile_excludes_bpp_name(
         "model.visual.blocks.0.mlp.fc1", "NVFP4", profile,
     )
+
+
+def test_selectable_bf16_head_counts_once_in_validator_bpp():
+    profile = _Profile()
+    specs = {"BF16": fr.get_format("BF16")}
+    assignment = {"model.layers.0.mlp.down_proj": "BF16", "lm_head": "BF16"}
+    stats = {name: _stats() for name in assignment}
+    params = stats["lm_head"]["n_params"]
+
+    admitted = _assignment_bpp_details(
+        stats, assignment, specs, profile=profile, head_formats=frozenset(("FP8_E4M3", "BF16")),
+    )
+    fixed = _assignment_bpp_details(stats, assignment, specs, profile=profile, head_formats=frozenset())
+
+    assert admitted == {"bpp": 16.0, "quantizable_entries": 2, "quantizable_params": 2 * params,
+                        "excluded_entries": 0}
+    assert fixed == {"bpp": 16.0, "quantizable_entries": 1, "quantizable_params": params,
+                     "excluded_entries": 1}
 
 
 def test_kl_repeat_summary_reports_stderr_and_ucb():

@@ -251,20 +251,27 @@ def test_recorded_head_accounting_bytes():
     assert _digest(refusal) == "90c9483ea449c24af13f850d0576646d321d5850e3e4810a3a51fbfc00970200"
 
 
-@pytest.mark.parametrize("head_format,head_bytes,artifact_bytes", [
-    ("NVFP4", 296, 1792), ("BF16", 1024, 2520),
-])
+@pytest.mark.parametrize("head_format,head_bytes,artifact_bytes,tied,reachable", [
+    ("FP8_E4M3", 640, 2136, False, True),
+    ("BF16", 1024, 2520, False, True),
+    (None, 0, 2520, True, True),
+    (None, 0, 2520, False, False),
+], ids=["fp8", "bf16", "tied", "lane-refused"])
 def test_selectable_head_population_follows_the_allocation(
-    tmp_path, monkeypatch, head_format, head_bytes, artifact_bytes,
+    tmp_path, monkeypatch, head_format, head_bytes, artifact_bytes, tied, reachable,
 ):
     class Profile(TrialProfile):
         def pinned_names(self):
-            return (*super().pinned_names(), "model.norm")
+            return ("model.norm",)
+
+        def compressed_tensors_output_head_reachable(self):
+            return reachable
 
     profile = Profile()
     monkeypatch.setattr(model_profiles, "detect_profile", lambda _: profile)
     model = tmp_path / "model"
     model.mkdir()
+    (model / "config.json").write_text(json.dumps({"tie_word_embeddings": tied}))
     stats = FIXTURE["stats"]
     save_file({
         name + ".weight": torch.zeros(
@@ -283,15 +290,17 @@ def test_selectable_head_population_follows_the_allocation(
         "costs": {name: {fmt: {
             "weight_mse": 0.001, "output_mse": 0.001, "output_mse_measured": True,
             "predicted_dloss": 0.001,
-        } for fmt in ("NVFP4", "BF16")} for name in (HEAD, BODY)},
-        "meta": {"formats": ["NVFP4", "BF16"]},
+        } for fmt in ("NVFP4", "FP8_E4M3", "BF16")} for name in (HEAD, BODY)},
+        "meta": {"formats": ["NVFP4", "FP8_E4M3", "BF16"]},
     }))
 
     def solve(stats, candidates, target_bits, format_specs, format_rank, bit_precision, **kw):
-        assignment = {BODY: "NVFP4", HEAD: head_format}
+        assignment = {BODY: "NVFP4"}
+        if head_format is not None:
+            assignment[HEAD] = head_format
         bits = sum(8 * next(c.memory_bytes for c in candidates[name] if c.fmt == fmt)
                    for name, fmt in assignment.items())
-        return assignment, bits / 768
+        return assignment, bits / (768 if head_format is not None else 256)
 
     monkeypatch.setattr(allocator, "solve_with_promotion", solve)
     monkeypatch.setattr(allocator, "_select_mtp", lambda *a, **kw: (
@@ -305,21 +314,27 @@ def test_selectable_head_population_follows_the_allocation(
         "allocator", "--probe", str(probe), "--costs", str(costs),
         "--layer-config", str(config_path), "--pareto-csv", str(tmp_path / "pareto.csv"),
         "--pareto-output-dir", str(pareto), "--allow-default-profile",
-        "--allow-pinned", HEAD, "--formats", "NVFP4,BF16", "--pareto-targets", "16,17",
+        "--target-profile", "vllm_packed_moe", "--formats", "NVFP4,FP8_E4M3,BF16", "--pareto-targets", "16,17",
         "--target-disk-gb", "0.00001", "--artifact-overhead-reserve-bytes", "10",
         "--mtp-joint-cost", "trial", "--mtp-byte-budget", "320",
     ])
     allocator.main()
     selection = json.loads((tmp_path / "selection.json").read_text())
-    assert selection["predicted_floor_gb"] * footprint.GB == pytest.approx(1344)
+    floor_bytes = 1344 if head_format is not None else 2368
+    assert selection["predicted_floor_gb"] * footprint.GB == pytest.approx(floor_bytes)
     config = json.loads(config_path.read_text())
     meta = config[LAYER_CONFIG_META_KEY]
     assert meta["whole_artifact_budget"]["selection_tensor_payload_bytes"] == artifact_bytes
+    if head_format is None:
+        assert HEAD not in config
+        assert meta["body_assignment_quantizable_params"] == 256
+        assert meta["body_assignment_payload_bits_total"] == 152 * 8
+        return
     population = meta.get("quantizable_population")
     assert population is not None, "The recipe must disclose the quantizable population."
     assert population["body"] == {"params": 256, "tensor_payload_bytes": 152, "bpp": 4.75}
     assert population["head"] == {
-        "mode": "dp", "params": 512, "tensor_payload_bytes": head_bytes,
+        "mode": "selectable", "params": 512, "tensor_payload_bytes": head_bytes,
         "formats": {HEAD: head_format},
     }
     assert population["selectable"] == {
@@ -337,7 +352,7 @@ def test_selectable_head_population_follows_the_allocation(
     assert disclose is not None
     assert disclose(candidate, assignment, where="trial validation") == population
     with pytest.raises(ValueError, match="population"):
-        disclose(candidate, {**assignment, HEAD: "FP8_E4M3"}, where="trial validation")
+        disclose(candidate, {**assignment, HEAD: "NVFP4"}, where="trial validation")
 
     tensor = BODY + ".weight"
     plan, provenance = tessera_plan_writer.build_serving_plan(

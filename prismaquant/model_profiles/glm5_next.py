@@ -356,6 +356,9 @@ class Glm5NextProfile(ModelProfile):
             raise ValueError(f"{name}: the router weight does not match its dense input contract")
         return True
 
+    def output_head_names(self) -> frozenset[str]:
+        return super().output_head_names() | {self.to_vllm_internal_name(self.lm_head_name())}
+
     def to_vllm_internal_name(self, checkpoint_name: str) -> str:
         # Attested from the pinned serving image
         # vllm-glm5next:pr53906-933876c, models/glm5next/nvidia/model.py

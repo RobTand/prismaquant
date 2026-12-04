@@ -173,3 +173,40 @@ def test_real_plan_writer_publishes_the_same_metadata_setup(tmp_path):
     assert setup["source_tensors"] == owners
     assert setup["construction_census"]["status"] == "not_run"
     assert setup["partition_count"] == 3
+
+
+@pytest.mark.parametrize("head_format,entry", [
+    ("BF16", "BF16"),
+    ("TESSERA_E4M3_K1_R1024", {"grid": "E4M3", "q256": 1024}),
+])
+def test_glm_plan_retains_an_admitted_output_head(tmp_path, head_format, entry):
+    model = tmp_path / "model"
+    model.mkdir()
+    body = "model.language_model.layers.0.mlp.down_proj"
+    (model / "config.json").write_text(json.dumps({
+        "model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"],
+        "num_hidden_layers": 1, "num_nextn_predict_layers": 0,
+        "hidden_size": 256, "vocab_size": 64, "tie_word_embeddings": False,
+    }))
+    save_file({
+        body + ".weight": torch.zeros((256, 256), dtype=torch.bfloat16),
+        "lm_head.weight": torch.zeros((64, 256), dtype=torch.bfloat16),
+    }, model / "model.safetensors")
+    assignment = tmp_path / "assignment.json"
+    assignment.write_text(json.dumps({
+        body: "BF16", "lm_head": head_format,
+        "__prismaquant__": {"tessera_export_assignment": {"output_head_names": ["lm_head"]}},
+    }))
+    plan, setup = tmp_path / "plan.json", tmp_path / "setup.json"
+    assert tessera_plan_writer.main([
+        str(assignment), str(model), str(plan), "--no-uniform-control",
+        "--export-setup-json", str(setup),
+    ]) == 0
+    choice = json.loads(plan.read_text())["lm_head.weight"]
+    if isinstance(entry, dict):
+        assert {key: choice[key] for key in entry} == entry
+    else:
+        assert choice == entry
+    units = {unit["tensor"]: unit for unit in json.loads(setup.read_text())["units"]}
+    assert units["lm_head.weight"]["shape"] == [64, 256]
+    assert units["lm_head.weight"]["recipe_unit"] == "lm_head"

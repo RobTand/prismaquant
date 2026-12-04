@@ -48,7 +48,7 @@ def _admission(artifact: Path, stage: str = "probe"):
 
 
 def _document(**settings):
-    return pipeline.stage_settings_document({"ACT_ROW_SELECTION": "rule", **settings})
+    return pipeline.stage_settings_document({"ACT_ROW_SELECTION": "rule", "OUTPUT_HEAD_FORMATS": "", **settings})
 
 
 def _full_settings():
@@ -377,6 +377,7 @@ def test_legacy_flat_manifest_still_guards_its_stage(tmp_path):
     (tmp_path / "probe.pkl.settings.json").write_text(json.dumps({
         "MODEL_PATH": "m", "DATASET": "d", "NSAMPLES": "8", "SEQLEN": "512",
         "ACT_ROW_SELECTION": "rule",
+        "OUTPUT_HEAD_FORMATS": "",
     }))
     same = _document(MODEL_PATH="m", DATASET="d", NSAMPLES="8", SEQLEN="512")
     assert pipeline.check_stage_settings(artifact, "probe", same)[0] == 0
@@ -422,8 +423,7 @@ def test_unsupplied_declared_key_is_a_hard_stop(tmp_path):
 def test_late_override_resolves_a_missing_key(tmp_path):
     doc = _document(MODEL_PATH="m", DATASET="d", NSAMPLES="8", SEQLEN="512",
                     FORMATS="NVFP4", TARGET_BITS="4.75",
-                    LM_HEAD_FORMAT="BF16", LM_HEAD_RENDER_ACTIVE="0",
-                    LM_HEAD_DP_UNPINNED="0",
+                    OUTPUT_HEAD_FORMATS="",
                     PRISMAQUANT_NVFP4_SCALE_RULE="", PRISMAQUANT_GPTQ_DAMP_SWEEP="0",
                     PRISMAQUANT_GPTQ_DAMP="", PRISMAQUANT_ACT_CLIP_QUANTILE="0.999",
                     PRODUCTION_CACHE_LEVERS="gptq", PRODUCTION_CACHE_DISABLE_LEVERS="",

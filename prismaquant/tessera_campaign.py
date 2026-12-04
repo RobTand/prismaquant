@@ -1523,7 +1523,7 @@ def expand_menus_for_targets(weights, targets, *, mode, tp_degree,
                              parallel_kind,
                              context_by_unit: "Mapping[str, ServingContext] | None" = None,
                              family_restriction=None, structure_by_unit=None,
-                             profile=None,
+                             profile=None, head_formats=frozenset(),
                              ) -> dict[str, list]:
     """One Tessera menu per distinct shape and explicit serving context.
 
@@ -1574,6 +1574,12 @@ def expand_menus_for_targets(weights, targets, *, mode, tp_degree,
                 **({"require_unquantized_activations": True} if unquantized else {}),
             )
         menus[name] = by_shape_and_context[key]
+    if head_formats:
+        from .output_head import is_lm_head_name
+
+        for name in targets:
+            if is_lm_head_name(name, profile):
+                menus[name] = [rung for rung in menus[name] if rung.format_name in head_formats]
     return menus
 
 
@@ -1979,15 +1985,15 @@ class CampaignRoster:
 
 
 def campaign_roster(linear_names, profile, *, allow_pinned=None,
-                    pinned_roster_only: bool = False) -> CampaignRoster:
+                    pinned_roster_only: bool = False, head_admitted: bool = False) -> CampaignRoster:
     """The campaign's non-expert roster from its dense owner names (PQ #1843).
 
-    Without ``allow_pinned`` this is the roster the campaign always built:
-    every Linear except the head, the embeddings, the profile's pins and its
+    Without ``allow_pinned`` this is the ordinary campaign roster.
+    Exclude the embeddings, the profile's pins and its
     ``probe_linear_exclude_extra`` matches. ``allow_pinned`` lifts a Linear
     the profile keeps out by either rule when its name contains one of the
     tokens, with the allocator's grammar and ``token in qname`` semantics
-    (``fixed_head.parse_allow_pinned`` / ``allow_pinned_lifts_name``), so a
+    (``fixed_head.parse_allow_pinned``), so a
     census and the allocation that consumes it read one spelling. Both rules
     must yield to an explicit token: GLM keeps attention out by pin and by
     exclude-extra alike, because its construction runtime builds attention
@@ -1998,29 +2004,21 @@ def campaign_roster(linear_names, profile, *, allow_pinned=None,
     attention). A token that lifts nothing refuses, so a misspelled token
     cannot shrink the roster silently.
 
-    An explicit head token uses the existing fixed-head alias policy to lift
-    that one unit (PQ #1949). This declares a research census/capture roster,
-    not a head serving route or a joint-cost measurement. Default head
-    exclusion, profile pins and independent export admission remain unchanged.
+    A scoped producer and runtime admission controls the output head.
     """
-    from .fixed_head import (
-        allow_pinned_lifts_lm_head, is_lm_head_name, parse_allow_pinned,
-    )
+    from .fixed_head import is_lm_head_name, parse_allow_pinned
 
     tokens = parse_allow_pinned(allow_pinned)
     if pinned_roster_only and not tokens:
         raise ValueError("--pinned-roster-only requires --allow-pinned")
     extra = profile.probe_linear_exclude_extra()
-    head_tokens = tuple(token for token in tokens
-                        if allow_pinned_lifts_lm_head(profile, (token,)))
     dense, pinned, lifted, used = [], [], [], set()
     for name in linear_names:
-        if head_tokens and is_lm_head_name(name, profile):
-            used.update(head_tokens)
-            lifted.append(name)
-            dense.append(name)
+        if is_lm_head_name(name, profile):
+            if head_admitted and not pinned_roster_only:
+                dense.append(name)
             continue
-        if name.endswith("lm_head") or "embed" in name:
+        if "embed" in name:
             continue
         if profile.is_pinned_name(name) or (extra and re.search(extra, name)):
             hits = [token for token in tokens if token in name]
@@ -3167,7 +3165,7 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
                               tokens, corpus_text, census, context_by_unit,
                               attention_implementation, capture_runtime,
                               structure_by_unit=None, pinned_roster=None,
-                              capture_guard=None):
+                              capture_guard=None, head_formats=frozenset()):
     """Wire canonical collection to the existing resident layer traversal.
 
     A capture reads its source once (PQ #1896): the runner reads through the
@@ -3205,7 +3203,7 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
     menus = expand_menus_for_targets(weights, targets, mode=mode, tp_degree=request.tp_degree,
         parallel_kind=PARALLEL_NONE, context_by_unit=context_by_unit,
         family_restriction=request.family_restriction,
-        structure_by_unit=structure_by_unit, profile=profile)
+        structure_by_unit=structure_by_unit, profile=profile, head_formats=head_formats)
     report_empty_menus(menus, mode=mode)
     projection = None
     if population.declared:
@@ -3509,6 +3507,7 @@ class ResolvedCampaignScope:
     structure_by_unit: dict | None
     encode_structure: dict | None
     acquisition: dict | None
+    head_formats: frozenset[str] = frozenset()
 
 
 def resolve_campaign_scope(request: CampaignScopeRequest, model, profile, *,
@@ -3526,10 +3525,19 @@ def resolve_campaign_scope(request: CampaignScopeRequest, model, profile, *,
                                    omitted_outside_layer_stride={})
                   if request.pinned_roster_only else
                   _require_campaign_population(model, profile, request.layer_stride))
+    from .output_head import output_head_shares_storage
+    from .tessera_menu import tessera_output_head_formats
+
+    head_formats = (tessera_output_head_formats(
+        request.model, profile, serving_target.context("dense"),
+        tensor_parallel=request.tp_degree,
+    ) if serving_target is not None and not request.pinned_roster_only
+         and not output_head_shares_storage(model) else frozenset())
     # Names only: no module is retained after source teardown.
     roster = campaign_roster(
         profile.campaign_dense_owner_names(model),
-        profile, allow_pinned=request.allow_pinned, pinned_roster_only=request.pinned_roster_only)
+        profile, allow_pinned=request.allow_pinned, pinned_roster_only=request.pinned_roster_only,
+        head_admitted=bool(head_formats))
     all_dense = list(roster.dense)
     pinned = list(roster.pinned)
     pinned_roster = pinned_roster_block(request, roster)
@@ -3715,7 +3723,7 @@ def resolve_campaign_scope(request: CampaignScopeRequest, model, profile, *,
         context_by_unit=context_by_unit,
         structure_by_unit=structure_by_unit,
         encode_structure=encode_structure,
-        acquisition=acquisition,
+        acquisition=acquisition, head_formats=head_formats,
     )
 
 
@@ -3778,7 +3786,7 @@ def resolve_campaign_menu(weights, scope: ResolvedCampaignScope, profile, *,
             context_by_unit=context_by_unit,
             family_restriction=family_restriction,
             structure_by_unit=structure_by_unit,
-            profile=profile,
+            profile=profile, head_formats=scope.head_formats,
         )
     # PrismaQuant #291 (filed here first as #288). A narrowing menu mode --
     # ``attested`` without a dev pin, ``readable`` against a contract that
@@ -4262,7 +4270,7 @@ def _main(argv, *, source_scope, waits) -> int:
                 scope_groups=scope.scope_groups, tokens=tokens, corpus_text=corpus_text, census=census,
                 context_by_unit=scope.context_by_unit, attention_implementation=attention_implementation,
                 capture_runtime=capture_runtime, structure_by_unit=scope.structure_by_unit,
-                pinned_roster=scope.pinned_roster, capture_guard=capture_guard)
+                pinned_roster=scope.pinned_roster, capture_guard=capture_guard, head_formats=scope.head_formats)
         finally:
             runner.shutdown()
     if selected_source:

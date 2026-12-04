@@ -160,6 +160,7 @@ def export_setup(model_path: str | Path, plan: Mapping[str, Any]) -> dict:
     from .export_partition import whole_layer_partitions
     from .model_profiles import detect_profile
     from .name_projection import NameProjection
+    from .output_head import is_lm_head_name
     from .tessera_export_surface import tessera_surface
     from tessera import serving_parts
     from tessera.grammar import require_column_groups
@@ -178,7 +179,8 @@ def export_setup(model_path: str | Path, plan: Mapping[str, Any]) -> dict:
     surface.validate_serving_plan(dict(plan))
     entries = {name: value for name, value in plan.items() if name != "schema"}
     glm = architectures == ["Glm5NextForConditionalGeneration"]
-    selected = {name for name, value in entries.items() if isinstance(value, dict)} if glm else set()
+    selected = {name for name, value in entries.items()
+                if is_lm_head_name(name, profile) or (glm and isinstance(value, dict))}
     _shards, dense, packed, routed = surface.quantizable(source, selected=selected)
     stacks = surface.expert_stacks(routed)
     packed_stacks = surface.packed_expert_stacks(packed)
@@ -1430,6 +1432,14 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
         formats = load_published_formats(contract_path=path)
         routes = {}
         admitted_research: dict[str, dict] = {}
+        from .output_head import is_lm_head_name
+        from .tessera_menu import tessera_output_head_formats
+
+        head = {name: fmt for name, fmt in assignment.items() if is_lm_head_name(name, profile)}
+        if head:
+            formats_for_head = tessera_output_head_formats(model_path, profile, target.context("dense"))
+            if len(head) != 1 or any(fmt not in formats_for_head for fmt in head.values()):
+                raise TesseraExportLaneError(f"output head refused by pinned producer or serving contract: {head}")
         for name, fmt in sorted(selected.items()):
             geometry = attested.get(name)
             if geometry is None:
@@ -2420,7 +2430,7 @@ def _require_routed_scale_grouping_declaration(grouping, *, routed_units,
 
 
 def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
-                           profile, model_path=None) -> dict:
+                           profile, model_path=None, admitted_head: bool = False) -> dict:
     """A producer-facing source-unit view of a verified allocation.
 
     The allocator's decision keys and file stay intact. This derived input
@@ -2442,6 +2452,7 @@ def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
         canonicalize_assignment, canonicalize_format, layer_config_metadata, strip_weight,
     )
     from .name_projection import DECLARED_OUT_OF_GRAPH, NameProjection
+    from .output_head import is_lm_head_name
     from .tessera_expert_projection import (
         POPULATION_KEY, PROJECTION_KEY, ExpertProjectionError,
         carried_units, expand_stack_decision_assignment,
@@ -2487,6 +2498,7 @@ def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
     vision_names = _selected_glm_vision(profile, names)
     projected: dict = {}
     outside_graph: list[str] = []
+    head_names: list[str] = []
     for name in names:
         entry = entries[owners.get(name, name)]
         fmt = canonicalize_format(entry)
@@ -2496,13 +2508,16 @@ def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
                 raise TesseraExportLaneError("BF16 requires bf16_unquantized activation_contract")
             entry = "BF16"
         selected_vision = name in vision_names and fmt.startswith("TESSERA_")
+        selected_head = admitted_head and is_lm_head_name(name, profile)
+        if selected_head:
+            head_names.append(name)
         if (entry == "BF16" and source_names is not None
                 and name + ".weight" not in source_names and name not in source_names):
             raise TesseraExportLaneError(
                 f"{name}: explicitly assigned BF16 source unit does not exist")
         if (name_projection.checkpoint_to_live(name + ".weight").outcome
                 == DECLARED_OUT_OF_GRAPH and
-                not selected_vision and
+                not selected_vision and not selected_head and
                 (mtp_scope is None or mtp_scope.live_name(name + '.weight') is None)):
             if entry != "BF16":
                 raise TesseraExportLaneError(
@@ -2512,7 +2527,7 @@ def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
             outside_graph.append(name)
             continue
         if (entry != "BF16" and not name.startswith(body_root)
-                and not selected_vision
+                and not selected_vision and not selected_head
                 and (mtp_scope is None or mtp_scope.live_name(name + '.weight') is None)):
             raise TesseraExportLaneError(
                 f"{name}: low-bit source unit is not owned by the profile's decoder "
@@ -2534,6 +2549,7 @@ def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
             "source_sha256": expected_sha256,
             "member_owners": dict(sorted(owners.items())),
             "source_precision_outside_graph": outside_graph,
+            **({"output_head_names": head_names} if head_names else {}),
             **({"visual_source_precision": visual_source_precision} if visual_source_precision else {}),
         },
     }
@@ -2817,7 +2833,7 @@ def preflight(model_path: str | Path, *, target=None,
             from .model_profiles import detect_profile
             build.update(_write_plan_assignment(
                 assignment_path, expected_sha256=assignment_sha,
-                profile=detect_profile(str(model_path)), model_path=model_path))
+                profile=detect_profile(str(model_path)), model_path=model_path, admitted_head=True))
         if file_sha256(assignment_path) != assignment_sha:
             raise TesseraExportLaneError(
                 "allocation changed during scoped preflight; no build anchor was produced")

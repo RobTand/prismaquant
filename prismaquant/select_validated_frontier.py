@@ -1413,7 +1413,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     } if population is not None else {}
     if population_metadata:
         carried.update(population_metadata)
-        carried["lm_head_mode"] = population["head"]["mode"]
+        if population["head"]["mode"] == "dp":
+            carried["lm_head_mode"] = "dp"
     if uniform_control_status is not None:
         if served:
             layer_config[LAYER_CONFIG_META_KEY] = layer_config_metadata(layer_config) | {"uniform_control": uniform_control_status}

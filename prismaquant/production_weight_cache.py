@@ -5734,6 +5734,7 @@ def fill_production_weight_cache(
     recache_profile=None,
     col_weights: Mapping[str, torch.Tensor] | None = None,
     source_binding: Mapping[str, object] | None = None,
+    head_formats: frozenset[str] | None = None,
 ) -> ProductionWeightCache:
     """End-to-end fill: collect activations, render production δw per
     (qname, fmt), return a `ProductionWeightCache`.
@@ -5818,7 +5819,6 @@ def fill_production_weight_cache(
             if fmt_canon == "BF16":
                 continue
             render_formats_by_qname[q] = (fmt_canon,)
-        qname_set = set(render_formats_by_qname)
         render_scope = "assignment"
     else:
         non_bf16_formats = tuple(
@@ -5829,10 +5829,14 @@ def fill_production_weight_cache(
             for q in eligible_qnames
             if render_scope_qnames is None or q in render_scope_qnames
         }
-        qname_set = {
-            q for q, fmts in render_formats_by_qname.items() if fmts
-        }
         render_scope = "format-menu"
+
+    from .output_head import filter_output_head_render_menu
+
+    render_formats_by_qname = filter_output_head_render_menu(
+        render_formats_by_qname, model, recache_profile, head_formats,
+        strict=render_assignment is not None)
+    qname_set = {name for name, fmts in render_formats_by_qname.items() if fmts}
 
     cache_dir_path: Path | None = None
     directory_identity: dict[str, object] = {}

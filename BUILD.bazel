@@ -70,7 +70,8 @@ pq_py_library(
         "prismaquant/tied_embeddings.py",
     ],
     deps = [
-        "@pq_pip//safetensors",
+        ":prismaquant/__init__",
+        ":prismaquant/output_head",
     ],
 )
 
@@ -98,6 +99,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/joint_catalog_schema",
         ":prismaquant/lane_eligibility",
+        ":prismaquant/output_head",
         ":prismaquant/serving_profile_data",
         ":prismaquant/stock_formats",
         ":prismaquant/tessera_calibration_cache",
@@ -1223,6 +1225,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/lane_declarations",
         ":prismaquant/lane_spec",
+        ":prismaquant/output_head",
         ":prismaquant/stock_formats",
     ],
 )
@@ -5316,6 +5319,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
         ":prismaquant/nvfp4_activation_contract",
+        ":prismaquant/output_head",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/production_weight_cache",
         ":prismaquant/qnames",
@@ -6495,6 +6499,10 @@ pq_py_library(
     srcs = [
         "prismaquant/fixed_head.py",
     ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/output_head",
+    ],
 )
 
 pq_py_library(
@@ -7532,6 +7540,7 @@ pq_py_library(
         ":prismaquant/calibration_data",
         ":prismaquant/format_registry",
         ":prismaquant/gpu_guard",
+        ":prismaquant/layer_config",
         ":prismaquant/layer_streaming",
         ":prismaquant/memory_management",
         ":prismaquant/model_profiles/__init__",
@@ -7673,6 +7682,16 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/tools/dsv4_ldlq_cost_campaign",
         ":prismaquant/__init__",
         ":tools/__init__",
+        "@pq_pip//safetensors",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/output_head",
+    srcs = [
+        "prismaquant/output_head.py",
+    ],
+    deps = [
         "@pq_pip//safetensors",
     ],
 )
@@ -8201,6 +8220,7 @@ pq_py_library(
         ":prismaquant/native_render_codec",
         ":prismaquant/native_render_levers",
         ":prismaquant/nvfp4_activation_contract",
+        ":prismaquant/output_head",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/probe_inventory",
         ":prismaquant/render_cache_paths",
@@ -9862,12 +9882,12 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
+        ":prismaquant/output_head",
         ":prismaquant/schemas",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/serving_profiles",
         ":prismaquant/source_format_contracts",
         ":prismaquant/streaming_model",
-        ":prismaquant/tied_embeddings",
         "@pq_pip//accelerate",
         "@pq_pip//transformers",
     ],
@@ -10111,6 +10131,7 @@ pq_py_library(
         ":prismaquant/native_render_codec",
         ":prismaquant/native_render_levers",
         ":prismaquant/nvfp4_activation_contract",
+        ":prismaquant/output_head",
         ":prismaquant/probe_inventory",
         ":prismaquant/production_weight_cache",
         ":prismaquant/qnames",
@@ -10763,6 +10784,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/name_projection",
         ":prismaquant/nvfp4_activation_contract",
+        ":prismaquant/output_head",
         ":prismaquant/serving_profiles",
         ":prismaquant/shipcard",
         ":prismaquant/source_prefetch",
@@ -11069,6 +11091,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/output_head",
         ":prismaquant/source_read_plan",
     ],
 )
@@ -12314,6 +12337,7 @@ pq_py_library(
         ":prismaquant/model_profiles/default",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/native_row_admission",
+        ":prismaquant/output_head",
         ":prismaquant/pact_baseline",
         ":prismaquant/pact_hull",
         ":prismaquant/priced_cell",
@@ -12327,7 +12351,6 @@ pq_py_library(
         ":prismaquant/serving_profiles",
         ":prismaquant/shape_runtime_prices",
         ":prismaquant/source_format_contracts",
-        ":prismaquant/tied_embeddings",
         ":prismaquant/visual_linears",
     ],
 )
@@ -14068,6 +14091,7 @@ pq_py_library(
         ":prismaquant/name_projection",
         ":prismaquant/native_render_codec",
         ":prismaquant/native_render_levers",
+        ":prismaquant/output_head",
         ":prismaquant/probe_inventory",
         ":prismaquant/production_weight_cache",
         ":prismaquant/render_cache_paths",
@@ -16134,6 +16158,7 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
+        ":prismaquant/output_head",
         ":prismaquant/per_row_pricing",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/priced_cell",

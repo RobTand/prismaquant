@@ -271,6 +271,21 @@ def allocation_arguments(parser) -> None:
     allocation_allowability_arguments(parser)
 
 
+def allocation_head_formats(model_path, profile, context, *, tensor_parallel=1):
+    from .tessera_menu import tessera_output_head_formats
+
+    return tessera_output_head_formats(model_path, profile, context, tensor_parallel=tensor_parallel)
+
+
+def assignment_output_head_formats(model_path, profile, scope):
+    from .tessera_serving_scope import ServingTarget
+
+    if scope is None:
+        return frozenset()
+    target = ServingTarget(**scope["target"])
+    return allocation_head_formats(model_path, profile, target.context("dense"))
+
+
 def allocation_serving_target(args, *, target_platform):
     """The explicit serving target the flags name, or ``None`` for none."""
     from .tessera_serving_scope import serving_target_from_args
