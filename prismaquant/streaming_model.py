@@ -1796,9 +1796,12 @@ def _build_streaming_context(model_path: str, *,
             **({'profile': original_profile, 'config': original_config} if original_material else {}))
         fp4_source = declared_fp4_expert_dtype(model_path, **({'config': original_config} if original_material else {}))
     profile = original_profile if original_material else _profile
-    row_files = profile.bind_row_embeddings(
-        model, weight_shard, weight_ckpt, device, dtype, source_authentication=source_authentication
-    ) if not source_snapshot_only else frozenset()
+    row_files = frozenset()
+    if profile.file_backed_embedding and not source_snapshot_only:
+        from .row_embedding import bind_row_embeddings
+        row_files = bind_row_embeddings(
+            model_path, profile, model, weight_shard, weight_ckpt, device, dtype,
+            source_authentication=source_authentication)
     expert_packer = _build_expert_packer(model, weight_ckpt)
     concat_merger = _build_concat_merger(model, weight_ckpt)
     resident_demand = None

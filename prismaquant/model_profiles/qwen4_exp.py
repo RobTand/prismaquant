@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import os
-from pathlib import Path
 import re
 
 from torch import nn
@@ -15,7 +13,7 @@ from .qwen3_5 import Qwen3_5Profile
 class Qwen4ExpProfile(ModelProfile):
     priority = 200
     trust_remote_code = False
-    file_backed_embeddings = True
+    file_backed_embedding = ".ple.ple_embedding.ngram_embedding"
 
     @property
     def name(self) -> str:
@@ -44,39 +42,9 @@ class Qwen4ExpProfile(ModelProfile):
     def extra_layer_kwargs(self, *, input_ids=None):
         return {"ple_input_ids": input_ids}
 
-    def bind_row_embeddings(self, model, weight_shard, weight_ckpt, device, dtype, *, source_authentication):
-        from ..row_embedding import RowEmbedding
-        from ..staged_tier_policy import policy_is_active
-
-        tables = [(name, module) for name, module in model.named_modules()
-                  if name.endswith(".ple.ple_embedding.ngram_embedding") and isinstance(module, nn.Embedding)]
-        if not tables:
-            return frozenset()
-        if source_authentication is not None or policy_is_active():
-            raise ValueError("Qwen4 embedding row reads require a file-backed checkpoint outside a sealed source window")
-        directory = os.environ.get("PRISMAQUANT_NGRAM_DIR")
-        if directory:
-            from ..ngram_source import open_replica
-            directory = Path(directory)
-            external, binding = open_replica(self._declared_model_path, directory)
-            model._prismaquant_ngram_source = {**binding, "directory": str(directory)}
+    def embedding_shards(self):
         count = _read_config_value(self._declared_config, "split_ngram_parts")
-        excluded = set()
-        for table, embedding in tables:
-            names = [table + ".weight"] if table + ".weight" in weight_shard else [
-                f"{table}.shard_{i}.weight" for i in range(count or 0)]
-            if set(names) != {key for key in weight_shard if key.startswith(table + ".")}:
-                raise ValueError(f"incomplete or extra embedding shards for {table}")
-            parts = []
-            for key in names:
-                name = weight_ckpt.pop(key)
-                path = weight_shard.pop(key)
-                excluded.add(path)
-                if directory:
-                    path = directory / external[name]
-                parts.append((path, name))
-            model.set_submodule(table, RowEmbedding(embedding.weight.shape, parts, device=device, dtype=dtype))
-        return frozenset(excluded)
+        return tuple(f"shard_{i}.weight" for i in range(count or 0))
 
     def to_vllm_internal_name(self, checkpoint_name):
         name = super().to_vllm_internal_name(checkpoint_name)

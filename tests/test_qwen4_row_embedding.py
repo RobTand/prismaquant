@@ -34,3 +34,46 @@ def test_requested_rows_cross_shards_and_restore_order(tmp_path, monkeypatch):
     save_file({"shard_0": table[:2] + 1}, z)
     with pytest.raises(RuntimeError, match="shard changed"):
         embedding(torch.tensor([0]))
+
+
+def test_replica_binding_rejects_wrong_bytes_and_stale_files(tmp_path):
+    import json
+
+    from prismaquant.ngram_source import open_replica, verify
+
+    source, target = tmp_path / "source", tmp_path / "replica"
+    source.mkdir()
+    target.mkdir()
+    key = "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    values = torch.arange(8.).view(4, 2)
+    for root, index, filename in ((source, "model.safetensors.index.json", "mixed.safetensors"),
+                                  (target, "ngram.index.json", "rows.safetensors")):
+        (root / index).write_text(json.dumps({"weight_map": {key: filename}}))
+    save_file({key: values, "conv": torch.ones(2)}, source / "mixed.safetensors")
+    rows = target / "rows.safetensors"
+    save_file({key: values + 1}, rows)
+    with pytest.raises(ValueError, match="bytes differ"):
+        verify(source, target)
+    save_file({key: values}, rows)
+    receipt = verify(source, target)
+    (target / "row-binding.json").write_text(json.dumps(receipt))
+    assert open_replica(source, target) == ({key: "rows.safetensors"}, receipt)
+    save_file({key: values + 1}, rows)
+    with pytest.raises(ValueError, match="binding differs"):
+        open_replica(source, target)
+
+
+def test_tokenizer_uses_the_native_compat_files(tmp_path):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+
+    from prismaquant.calibration_data import load_calibration_tokenizer
+    from prismaquant.model_profiles.registry import profile_from_config
+
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"<unk>": 0, "Paris": 1}, unk_token="<unk>")), unk_token="<unk>")
+    tokenizer.save_pretrained(tmp_path / "tokenizer-compat")
+    profile = profile_from_config({"model_type": "qwen4_moe"})
+    assert not profile.trust_remote_code
+    assert load_calibration_tokenizer(tmp_path, profile).encode("Paris") == [1]

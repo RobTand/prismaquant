@@ -2873,7 +2873,7 @@ def load_text_model_under_work_root(
 
     source_root = resolve_source_checkpoint_path(model_path)
     profile = detect_profile(str(source_root))
-    if profile.file_backed_embeddings or source_model_decode_contract(source_root) is not None:
+    if profile.file_backed_embedding or source_model_decode_contract(source_root) is not None:
         from prismaquant.memory_management import CaptureMemoryGuard
         from prismaquant.streaming_model import load_resident_source_model
 

@@ -106,7 +106,7 @@ class ModelProfile(ABC):
     priority: int = 0
 
     trust_remote_code = True
-    file_backed_embeddings = False
+    file_backed_embedding = None
 
     def __init__(self) -> None:
         # Lazy-compiled derivations from the vLLM class. Computed on
@@ -1572,10 +1572,6 @@ class ModelProfile(ABC):
         norm + lm_head. DSv4 calls `base_model.hc_head(hidden)`.
         Default: passthrough."""
         return hidden
-
-    def bind_row_embeddings(self, model, weight_shard, weight_ckpt, device, dtype, *, source_authentication):
-        """Bind file-backed lookup tables and return files excluded from whole-file read-ahead."""
-        return frozenset()
 
     def extra_layer_kwargs(self, *, input_ids=None) -> dict:
         """Extra kwargs to pass to `layer(...)` during phase-1/3.

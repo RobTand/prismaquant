@@ -3,6 +3,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from contextlib import ExitStack
 import os
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -69,3 +70,36 @@ class RowEmbedding(nn.Module):
                 if file_stat_signature(os.fstat(fd)) != signature:
                     raise RuntimeError(f"embedding shard changed during lookup: {path}")
         return rows.to(ids.device, self.weight.dtype)[inverse.to(ids.device)]
+
+
+def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, device, dtype, *, source_authentication):
+    from .staged_tier_policy import policy_is_active
+
+    tables = [(name, module) for name, module in model.named_modules()
+              if name.endswith(profile.file_backed_embedding) and isinstance(module, nn.Embedding)]
+    if not tables:
+        return frozenset()
+    if source_authentication is not None or policy_is_active():
+        raise ValueError("Qwen4 embedding row reads require a file-backed checkpoint outside a sealed source window")
+    directory = os.environ.get("PRISMAQUANT_NGRAM_DIR")
+    if directory:
+        from .ngram_source import open_replica
+        directory = Path(directory)
+        external, binding = open_replica(Path(checkpoint), directory)
+        model._prismaquant_ngram_source = {**binding, "directory": str(directory)}
+    excluded = set()
+    for table, embedding in tables:
+        names = [table + ".weight"] if table + ".weight" in weight_shard else [
+            f"{table}.{suffix}" for suffix in profile.embedding_shards()]
+        if set(names) != {key for key in weight_shard if key.startswith(table + ".")}:
+            raise ValueError(f"incomplete or extra embedding shards for {table}")
+        parts = []
+        for key in names:
+            name = weight_ckpt.pop(key)
+            path = weight_shard.pop(key)
+            excluded.add(path)
+            if directory:
+                path = directory / external[name]
+            parts.append((path, name))
+        model.set_submodule(table, RowEmbedding(embedding.weight.shape, parts, device=device, dtype=dtype))
+    return frozenset(excluded)
