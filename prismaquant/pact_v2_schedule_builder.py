@@ -254,15 +254,17 @@ class _MeasuredOptions:
     def isolated_times(self, keys, sites):
         times = {}
         rank = self.scope.operators[keys[0]].rank
-        for phase in self.scope.phases:
+        for phase, coordinates in self.scope.phases.items():
             readers = keys
             if sites.get(phase):
                 local = [labels for _, labels, _ in sites[phase] if labels and
                          _price_entry(self.scope.operators, labels[0], "site reader").rank == rank]
                 check.require(len(local) == 1, f"{phase}: expected one shared-input site on rank {rank}")
                 readers = local[0]
-            ms = sum((_price(_price_entry(self.times, (phase, k), "isolated phase timing")) for k in readers), Fraction())
-            times[phase] = _schedule_number(ms)
+            timings = [_price(_price_entry(self.times, (phase, k), "isolated phase timing")) for k in readers]
+            check.require(not coordinates.single_token_decode or all(timings),
+                          f"{phase}: isolated decode timing must be positive for every reader")
+            times[phase] = _schedule_number(sum(timings, Fraction()))
         return times
 
     def option(self, block, tag, fmt):

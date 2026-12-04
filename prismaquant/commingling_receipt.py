@@ -200,6 +200,10 @@ class Phase:
     batch_size: int | None
     context_length: int | None
 
+    @property
+    def single_token_decode(self) -> bool:
+        return self.M == self.batch_size
+
 
 @dataclass(frozen=True)
 class OperatorScope:
