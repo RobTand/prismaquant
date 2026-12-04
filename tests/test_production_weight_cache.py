@@ -581,7 +581,6 @@ def test_render_score_clips_nvfp4_but_not_dynamic_mxfp8(monkeypatch):
 def test_production_cache_unifies_activation_max_abs_for_profile_fused_siblings(
     monkeypatch,
 ):
-    import prismaquant.export_native_compressed as enc
     import prismaquant.production_weight_cache as pwc
 
     class FusedActivationTiny(nn.Module):
@@ -606,8 +605,8 @@ def test_production_cache_unifies_activation_max_abs_for_profile_fused_siblings(
         return weight.detach().to(torch.float32)
 
     monkeypatch.setattr(
-        enc,
-        "_compute_nvfp4_joint_global",
+        _native_render_codec,
+        "compute_nvfp4_joint_global",
         lambda *_args, **_kwargs: {},
     )
     monkeypatch.setattr(pwc, "render_production_weight", fake_render_production_weight)
@@ -1014,7 +1013,6 @@ def test_fill_production_cache_assignment_scope_only_renders_selected_formats(
 
 
 def test_production_cache_records_render_scores(monkeypatch, tmp_path):
-    import prismaquant.export_native_compressed as enc
     import prismaquant.production_weight_cache as pwc
 
     model = _TinyChain()
@@ -1027,8 +1025,8 @@ def test_production_cache_records_render_scores(monkeypatch, tmp_path):
         real_atomic_write(path, payload)
 
     monkeypatch.setattr(
-        enc,
-        "_compute_nvfp4_joint_global",
+        _native_render_codec,
+        "compute_nvfp4_joint_global",
         lambda *_args, **_kwargs: {},
     )
     monkeypatch.setattr(

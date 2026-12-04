@@ -29179,7 +29179,7 @@ Activation-aware passes compose inside `quantize_2d`: `gptq`, `scale_sweep`,
 (`NativeRenderLevers.resolve`). The legacy activation policy uses `6/max_abs`.
 The full E4M3 policy uses `448·6/max_abs` (`native_render_policies.input_global_scale_from_max_abs`).
 
-**Export refuses what it cannot emit** (#27, `29f3cff`). `EXPORTABLE_FORMATS` is
+**Export refuses what it cannot emit** (#27, `29f3cff`). In `native_render_codec.py`, `EXPORTABLE_FORMATS` is
 *derived* from `FORMAT_SCHEME` plus the container passthrough, never hand-listed, and the vLLM
 lane spec reads its menu from that constant. A format with no emit path used to be rewritten
 to BF16 behind a `print` — a Linear allocated at ~4.25 bpp shipped at 16, blowing the byte
@@ -29289,8 +29289,8 @@ the shipping recipe, because the production-cache pack returns first. Setting
 `build_quantization_config` `:7589-8005` emits explicit per-name targets grouped by format,
 remapped to vLLM-internal names via `profile.to_vllm_internal_name`; the catch-all default
 group is the format with the most non-BF16 members (`:7951`). Schemes are hand-authored
-constants — `NVFP4_SCHEME` `:7247`, `MXFP8_SCHEME` `:7264`, `MXFP4_SCHEME` `:7282`,
-`FP8_SOURCE_SCHEME` `:7305`, `FP8_E4M3_SCHEME` `:7325`.
+constants in `native_render_codec.py` — `NVFP4_SCHEME`, `MXFP8_SCHEME`, `MXFP4_SCHEME`,
+`FP8_SOURCE_SCHEME`, `FP8_E4M3_SCHEME`.
 
 BF16 plus `bf16_passthrough` plus `extra_ignore` go to `ignore` (`:7614-7636`); BF16 **packed**
 experts additionally need a per-layer regex over every (expert, projection) because vLLM
@@ -29688,16 +29688,16 @@ still use `--require-slot mtp.dspark` as an explicit target-only demand. The att
 requires a clean exact
 PrismaQuant commit, so a dirty development tree cannot produce the release claim.
 
-`_bf16_upgrade_audit` `:1965-2087` (emitted `:8622`) classifies each BF16 Linear as
+`_bf16_upgrade_audit` (`export_native_compressed.py:1025`) classifies each BF16 Linear as
 passthrough/immutable, runtime-coerced, or a genuine budget choice — a manifest, not a policy;
 serving-unit coercions are reported as such (`serving_group` key), because a whole FusedMoE
 shipping unquantized is a different and louder fact than one Linear whose own shape was illegal.
-`_coerce_runtime_legal_assignment` `:1452-1756` is the defensive legality re-check for stale or
+`_coerce_runtime_legal_assignment` (`export_native_compressed.py:488`) is the defensive legality re-check for stale or
 hand-written recipes; it resolves whole serving-atomic components (§6.4).
-`_unify_input_global_scales_across_fused_siblings` `:4624-4685` +
-`_compute_nvfp4_joint_global` `:4688-4734` force one global scale per fused group (vLLM warns
-and degrades otherwise). `_production_cache_fingerprint` `:1125-1182` /
-`_production_cache_expected_keys` `:1088-1122` gate cache↔assignment coverage.
+`_unify_input_global_scales_across_fused_siblings` (`export_native_compressed.py:1898`) +
+`native_render_codec.compute_nvfp4_joint_global` force one global scale per fused group (vLLM warns
+and degrades otherwise). `_production_cache_fingerprint` (`export_native_compressed.py:283`) /
+`_production_cache_expected_keys` (`export_native_compressed.py:246`) gate cache↔assignment coverage.
 
 ### 6.4 Hard serving invariants
 
@@ -29718,7 +29718,7 @@ silently corrupts.
 | Passthrough integrity (BF16/FP8_SOURCE only if the source already is) | `allocator_candidates.py:24-27`, `:112-120`; export judges it against the *same* `_scan_source_dtype_manifest` vocabulary (§6.3) | synthesising BF16 from a dequantised FP8 source burns 8 bpp for nothing |
 | A candidate's exact per-unit payload never exceeds its known source-format payload | `_source_bpp_applicability` compares integer byte counts. Scaled owners come from `SOURCE_PASSTHROUGH_CONTRACTS` and use producer payload calculations (`footprint.py:92-96`). Plain tensors use their safetensors dtype width (`source_dtype_payload.py:7`). The allocator records every elimination under `format_applicability.json:source_bpp_legality`. | without the gate, a quality-favoured rung can spend more bytes than the representation it replaces while still appearing in a compression frontier; an unknown source owner could hide the same error behind a guessed bpp |
 | Every format in the assignment must have an emit path | `_coerce_runtime_legal_assignment` checks `EXPORTABLE_FORMATS`; the serving profile's `export_lane.codec_formats_from` bounds the allocator's menu by that same constant (`serving_profiles.py:252-330`) | a format with no `config_groups` scheme used to be silently rewritten to BF16 at 16 bpp, blowing the selected byte budget (#27) |
-| Registry ↔ served metadata agree on bits/group | **not enforced** — `format_registry.FormatSpec` and `export_native_compressed.FORMAT_SCHEME` are independent sources of truth with no reconciling test | a divergence mis-prices bpp or mis-declares the served scheme; §12 D17 |
+| Registry ↔ served metadata agree on bits/group | **not enforced** — `format_registry.FormatSpec` and `native_render_codec.FORMAT_SCHEME` are independent sources of truth with no reconciling test | a divergence mis-prices bpp or mis-declares the served scheme; §12 D17 |
 
 > **Archived 2026-09-25 (#1304).** The codebook modules this section and its subsections names are in `archive/gridbook_lane_2026-09-02/`, and `NVFP4_CB_K*` / `FP8_CB_K*` names refuse with `RetiredFormatError`. The text records the design as it shipped; nothing here is live.
 
@@ -32805,7 +32805,9 @@ Pure metadata callers read lane JSON through `lane_declarations`.
 The Tessera lane expands priced menu tokens. `joint_served_activation` verifies
 the selected static scales. The pin reader and wire planner supply lane eligibility.
 The runtime contract adds admission data. Footprint, menu, and render consume these libraries in that order.
-The remaining import cycles contain six, five, and three modules (#5773).
+The allocator cycle shrank from five modules to three (#5794). The three remaining cycles contain six, three, and three modules.
+`perturbed_x_cache` and `production_weight_cache` each have a single-source Bazel library.
+Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_global`.
 
 - **Declared as data** (`lane_specs/<lane>.json`): `plugin`, the dotted
   module that holds the lane's hooks; `format_families`, each with an `id`, a
@@ -33792,7 +33794,7 @@ unplumbed).
 | ~~D14~~ | **CLOSED 2026-08-01.** Runtime documentation now lives with the sole canonical Gridbook package. PrismaQuant documents only its producer/export contract and points to the pinned package's machine-readable runtime contract; the former in-tree README was deleted with the vendored runtime. | external Gridbook `README.md`; `prismaquant/gridbook_runtime/gridbook_runtime_pin.json` | ~~MED~~ | closed |
 | ~~D15~~ | **CLOSED 2026-07-30 (wave 4, R28/R3).** The approved option was taken — **flip the defaults to the shipped values**, not defend the conservative one: `CB_SCALE_CODING=two_tier` (layout-v2 shipped in the Hy3 295B and Laguna-S-2.1 artifacts, and `STANDARDS.md` calls it the production fp4 scale coding with v1 legacy read-compat only — the old "serve gates pending, do NOT ship" comment predated its own ship; the knob is inert on fp8-CB-only menus, which is why two 27B/35B drivers set `v1` without contradicting it) and `CB_EXPERT_EMPIRICAL=0` (every shipped MoE CB driver sets it). Both are pinned by `tests/test_architecture_doc.py::test_cb_defaults_match_the_shipped_drivers`, which asserts the shell default against the drivers themselves so the two cannot drift apart again. No shipped run changes: every driver sets both explicitly. | `run-pipeline.sh`; `tests/test_architecture_doc.py` | ~~MED~~ | closed |
 | D16 | **RESOLVED 2026-07-30 (R25) — as *unreachable*, not unmeasured, and the A/B was never needed.** The register asked for a gold-lane A/B on a 27B-class artifact; reading the emit-loop dispatch order answered it for free: the production-cache pack fires first and `continue`s, so with `PRODUCTION_CACHE=1` (the shipping default) **no dense NVFP4 Linear ever reached the branch** — confirmed by `grep -c "block-output-match"` → 0 on two real production export logs. Two further findings made keeping it indefensible: had it run, `_finalize_compute_only` would have re-derived per-group scales **outside** `_export_match_render_scale_rule`, discarding the render's `joint_mse` scales (the −6.6% KL defect M19 fixed everywhere else); and its `{0.95, 1.0, 1.05}` per-tensor gain re-search is subsumed by JSO, wrapped in `except Exception → WARN` so failure was invisible. Walled with `_finalize_compute_only` and the three export branches; `main()` now hard-`SystemExit`s if the flag is set truthy (§3.5). **Lesson: before funding a measurement, check the code under test executes on the recipe you ship.** | `archive/block_output_match_2026-07-30/README.md`; `export_native_compressed.py::_refuse_archived_block_output_match` | ~~MED~~ closed | — |
-| D17 | **Registry and export metadata are unreconciled sources of truth** for bits/group per format — `FormatSpec` vs the `*_SCHEME` constants, with no test comparing them (§6.4, last row). | `format_registry.FormatSpec` and `export_native_compressed.FORMAT_SCHEME` | MED | Add a parametrized test asserting scheme ↔ spec agreement per production format. |
+| D17 | **Registry and export metadata are unreconciled sources of truth** for bits/group per format — `FormatSpec` vs the `*_SCHEME` constants, with no test comparing them (§6.4, last row). | `format_registry.FormatSpec` and `native_render_codec.FORMAT_SCHEME` | MED | Add a parametrized test asserting scheme ↔ spec agreement per production format. |
 | D18 | **PARTIALLY FIXED 2026-08-01.** The Gridbook-documentation half is closed: Gridbook owns and publishes its runtime flags, and PrismaQuant no longer mirrors that external catalog. The only remaining debt is producer-local cleanup: the dead `PRISMAQUANT_L2_CUDA_GRAPHS` and `PRISMAQUANT_DO_NO_HARM_MIN_GAIN` tokens remain in the historical/dead section even though the former's sole code occurrence is a comment at `perturbed_x_cache.py:1226` and the latter has no code occurrence. The live producer analogue remains `PRISMAQUANT_RENDER_GATE_MIN_GAIN`. | `docs/design/runtime_flags.md`; external pinned Gridbook runtime contract | LOW | Delete the two dead PrismaQuant entries once no reader is chasing them. |
 | D19 | **FIXED 2026-07-30.** The count was low: **14** launchers under `examples/launchers/`, not 8, invoke `python -m prismaquant.<module>` for a module that no longer exists (`iterate_block_clado`, `measure_block_clado`, `block_clado`, `validate_block_clado`, `measure_output_fisher`, `dense_cone`, `polish_from_assignment`, `coord_descent_polish`, `measure_adjoint_l3`, `adjoint_l3_frontier`). Walled at `archive/launchers_2026-07-30/` with a banner README enumerating each file and its dead invocation, per the dated-wall convention of §11. | `archive/launchers_2026-07-30/README.md`; `examples/launchers/README.md` | — | Done. |
 | D20 | **RESOLVED 2026-07-30.** Two archive walls had no banner README (`archive/prismaclip_2026-05-14/`, `archive/reap_2026-05-15/`) — the latter walls off live-adjacent code (`expert_prune.py`, `allocator_prune.py`, `observers/`, 5 tests) and encodes a policy the code still enforces. Two more walls violated the dated-directory convention. Banners written; `archive/entmoot/` → `archive/entmoot_2026-05-03/` (date from `193f313`) and `archive/minimax_m2p7/` → `archive/minimax_m2p7_2026-04-24/` (date from its own banner). Neither renamed wall is cited by a `run-pipeline.sh` `exit 2` message. | `ls archive/*/README.md` | — | Done. Follow-up: a test asserting every `archive/*/` carries a `README.md`. |

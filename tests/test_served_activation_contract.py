@@ -416,10 +416,8 @@ def test_resume_refuses_a_retained_cost_priced_under_another_policy(
         monkeypatch, policy_case):
     """The retained-score half: reusing the weights can be legitimate, reusing
     their activation-aware cost under another policy is not."""
-    from prismaquant.production_weight_cache import (
-        _check_resumed_render_score_policies as check,
-        _render_score_record_key,
-    )
+    from prismaquant.perturbed_x_cache import _check_resumed_render_score_policies as check
+    from prismaquant.production_weight_cache import _render_score_record_key
 
     amax, x, w = policy_case
     monkeypatch.setenv(POLICY_ENV, "0")
@@ -474,11 +472,8 @@ def test_the_cache_the_scorer_and_the_hook_use_one_effective_g(
     """Fused siblings share ONE unified maximum, hence ONE static G -- and the
     record, the cache's priced-scale provenance and the hook must all be that
     same G under the policy in force."""
-    from prismaquant.production_weight_cache import (
-        ProductionWeightCache,
-        _render_score_record_key,
-        production_cache_priced_input_global_scales,
-    )
+    from prismaquant.perturbed_x_cache import production_cache_priced_input_global_scales
+    from prismaquant.production_weight_cache import ProductionWeightCache, _render_score_record_key
 
     amax, x, w = policy_case
     siblings = [

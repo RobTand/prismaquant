@@ -43,12 +43,12 @@ class _TinyTwoLinear(nn.Module):
 
 
 def _fake_render_env(monkeypatch):
-    import prismaquant.export_native_compressed as enc
+    from prismaquant import native_render_codec
     import prismaquant.production_weight_cache as pwc
 
     monkeypatch.setattr(
-        enc,
-        "_compute_nvfp4_joint_global",
+        native_render_codec,
+        "compute_nvfp4_joint_global",
         lambda *_args, **_kwargs: {},
     )
     monkeypatch.setattr(

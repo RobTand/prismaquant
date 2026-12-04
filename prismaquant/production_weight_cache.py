@@ -86,6 +86,7 @@ import torch
 import torch.nn as nn
 
 import prismaquant.native_render_codec as _native_render_codec
+from .perturbed_x_cache import _check_resumed_render_score_policies
 from .mapped_weights import load_mapped_weights
 from . import name_projection
 from .native_render_levers import NativeRenderLevers
@@ -2917,213 +2918,6 @@ def _write_nvfp4_joint_global_witness_sidecar(
         )
 
 
-def _render_score_record_priced_scale(
-    record: Mapping[str, object],
-    *,
-    key: str,
-    where: str,
-) -> tuple[str, float, float, str | None, object] | None:
-    """``(qname, priced_G, max_abs, priced_policy)`` for a served-contract row.
-
-    ``None`` for a row that carries no static G -- one scored under a dynamic
-    quantizer (FP8/MX), or scored without activations.  Nothing about those
-    rows depends on the input-global-scale policy, so nothing about them is
-    invalidated by a change to it.
-
-    A row that carries a G but no maximum to have derived it from is neither:
-    it is an inconsistent record, and it fails closed here rather than being
-    admitted as "nothing to check".
-    """
-    priced = record.get("input_global_scale")
-    if priced is None:
-        return None
-    qname = str(record.get("qname") or key)
-    max_abs = record.get("activation_max_abs")
-    try:
-        priced_value = float(priced)  # type: ignore[arg-type]
-        max_abs_value = float(max_abs)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        raise RuntimeError(
-            f"{where}: render score {key!r} records "
-            f"input_global_scale={priced!r} with activation_max_abs="
-            f"{max_abs!r}; refusing to reuse a cost whose static scale cannot "
-            "be checked against the current policy"
-        ) from None
-    if (
-        not math.isfinite(priced_value) or priced_value <= 0.0
-        or not math.isfinite(max_abs_value) or max_abs_value <= 0.0
-    ):
-        raise RuntimeError(
-            f"{where}: render score {key!r} records a non-positive static "
-            f"activation scale (input_global_scale={priced!r}, "
-            f"activation_max_abs={max_abs!r}); refusing to reuse it"
-        )
-    policy = record.get("input_global_scale_policy")
-    return (
-        qname,
-        priced_value,
-        max_abs_value,
-        None if policy is None else str(policy),
-        record.get("served_quantizer"),
-    )
-
-
-def _render_score_read_contract(record: Mapping[str, object]):
-    """The contract a retained render score was priced through, or ``None``.
-
-    A row's arithmetic is the CONTRACT's -- an explicit binding on the contract
-    beats the process's -- so a reader that compared every retained cost against
-    the process binding alone would refuse a row that was correctly stamped for
-    a contract-bound build.  The record names its format, and the registry is
-    the one owner of which contract that format carries, so the read resolves
-    the same object the write priced through rather than a second expectation.
-
-    ``None`` covers a legacy static-G record with no format name or a resolved
-    format with no static contract. A named format that cannot resolve, or a
-    contract that cannot be read, refuses rather than falling back to the
-    process binding.
-    """
-    fmt = record.get("format")
-    if not isinstance(fmt, str) or not fmt:
-        # The one narrowed legacy case, and it is a property of the record's
-        # shape rather than of a failed lookup: ``_render_score_record`` has
-        # always stamped ``format``, so a static-G record without one was not
-        # written by this writer.  It carries no format to resolve, so the
-        # caller's process binding is the only expectation available.
-        return None
-    try:
-        from prismaquant import format_registry as fr
-
-        spec = fr.get_format(fr.canonical_format_name(fmt))
-    except Exception as exc:
-        # FAIL CLOSED.  A format this tree cannot resolve -- a missing package,
-        # a corrupt registry row, a name whose render lane is gone -- is not
-        # evidence that the row was priced under the process's arithmetic.
-        # Reinterpreting a static-G cost under the global binding is exactly how
-        # a model-priced cost would be admitted as registered-operator pricing.
-        raise RuntimeError(
-            f"render score record names format {fmt!r}, which this tree cannot "
-            f"resolve ({type(exc).__name__}: {exc}); a static-G cost cannot be "
-            "checked against the arithmetic that priced it, so it is refused "
-            "rather than reinterpreted under another binding"
-        ) from exc
-    try:
-        return _static_activation_contract_of(spec)
-    except Exception as exc:
-        raise RuntimeError(
-            f"render score record names format {fmt!r} whose activation "
-            f"contract cannot be read ({type(exc).__name__}: {exc}); refusing "
-            "to reinterpret a static-G cost under another binding"
-        ) from exc
-
-
-def _check_resumed_render_score_policies(
-    records: Mapping[str, Mapping[str, object]],
-    *,
-    policy: str,
-    where: str,
-) -> int:
-    """Refuse retained activation-aware costs priced under another policy.
-
-    The resume loop admits a shard as rendered by file presence and keeps its
-    existing score by ``qname|FMT`` key, so without this a cache filled under
-    ``PRISMAQUANT_NVFP4_INPUT_GSCALE_FP8_RANGE=0`` (G = 6/amax) silently
-    contributes its old costs to a run that quantizes activations at
-    ``448*6/amax`` -- the same weights, the same maximum, a different served
-    A-side, and therefore a different cost (#227).
-
-    The check is the recorded G against the G this policy derives from the
-    SAME recorded maximum, so it holds for records written before the policy
-    stamp existed as well as after; the stamp only lets the refusal name the
-    two policies.  Returns how many rows carried a static G.
-    """
-    from prismaquant.nvfp4_activation_contract import (
-        input_global_scale_from_max_abs,
-        require_matching_input_global_scale,
-        require_matching_served_quantizer,
-    )
-
-    checked = 0
-    for key in sorted(records):
-        record = records[key]
-        if not isinstance(record, Mapping):
-            continue
-        priced = _render_score_record_priced_scale(
-            record, key=key, where=where)
-        if priced is None:
-            continue
-        qname, priced_value, max_abs_value, priced_policy, priced_quantizer = priced
-        checked += 1
-        # The second axis of the same question: the cost must have been priced
-        # by the arithmetic this run is bound to.  Weight-only and dynamically
-        # scored rows never reach here (``priced is None`` above), which is what
-        # keeps their caches reusable.
-        require_matching_served_quantizer(
-            priced_quantizer, qname=qname, consumer=where,
-            contract=_render_score_read_contract(record))
-        require_matching_input_global_scale(
-            priced_value,
-            input_global_scale_from_max_abs(max_abs_value, policy=policy),
-            qname=qname,
-            consumer=where,
-            priced_policy=priced_policy,
-            applied_policy=policy,
-        )
-    return checked
-
-
-def production_cache_priced_input_global_scales(
-    cache, *, where: str = "ProductionWeightCache",
-) -> dict[str, float]:
-    """The static G each unit's retained render score was priced at.
-
-    The measurement side of #227: an assignment-KL hook derives its own G from
-    the cache's calibrated maximum and the CURRENT policy, and must compare it
-    against the G the cost it is measuring against was priced at.  Read from
-    the cache's own ``render_scores`` provenance, never from the environment.
-
-    Rows without a static G (dynamic quantizers) contribute nothing.  Two rows
-    for one unit disagreeing is the very defect this guards -- G is a function
-    of the unit's maximum and one policy -- so it refuses by name rather than
-    picking one.
-    """
-    metadata = cache.metadata if isinstance(
-        getattr(cache, "metadata", None), Mapping) else {}
-    section = metadata.get("render_scores")
-    records = section.get("records") if isinstance(section, Mapping) else None
-    if not isinstance(records, Mapping):
-        return {}
-    priced_scales: dict[str, float] = {}
-    from prismaquant.nvfp4_activation_contract import (
-        require_matching_served_quantizer,
-    )
-    for key in sorted(records):
-        record = records[key]
-        if not isinstance(record, Mapping):
-            continue
-        priced = _render_score_record_priced_scale(
-            record, key=str(key), where=where)
-        if priced is None:
-            continue
-        qname, priced_value, _max_abs, _policy, priced_quantizer = priced
-        # The measurement side of the same refusal: a KL hook about to measure
-        # against these costs reads them through here, so the arithmetic check
-        # belongs on this path too, not only on resume.
-        require_matching_served_quantizer(
-            priced_quantizer, qname=qname, consumer=where,
-            contract=_render_score_read_contract(record))
-        previous = priced_scales.get(qname)
-        if previous is not None and previous != priced_value:
-            raise RuntimeError(
-                f"{where}: {qname!r} has render scores priced at two static "
-                f"activation scales ({previous!r} and {priced_value!r}); the "
-                "cache mixes input-global-scale policies and cannot be "
-                "measured against"
-            )
-        priced_scales[qname] = priced_value
-    return priced_scales
-
-
 def _load_activation_max_abs_sidecar(path: Path) -> dict[str, float]:
     try:
         raw = json.loads(path.read_text())
@@ -3806,7 +3600,7 @@ def render_production_weight(
 
     ``joint_global_real`` is the max-across-fused-siblings NVFP4 global
     used to keep q/k/v (or gate/up) per-tensor scales unified — same as
-    the export's ``_compute_nvfp4_joint_global``.  When ``None`` the
+    the codec's ``compute_nvfp4_joint_global``.  When ``None`` the
     per-Linear computed value is used (legacy behavior, only correct for
     isolated Linears with no fused siblings).
 
@@ -6352,8 +6146,8 @@ def fill_production_weight_cache(
             qname_to_module[qname] = mod
 
     # HIGH-1: compute joint NVFP4 fused-sibling globals so q/k/v share a
-    # per-tensor scale (and gate/up likewise), matching the export's
-    # `_compute_nvfp4_joint_global` behavior.  Without this each sibling
+    # per-tensor scale (and gate/up likewise), matching
+    # `native_render_codec.compute_nvfp4_joint_global` behavior.  Without this each sibling
     # gets its own scale and vLLM's loader either rejects the artifact or
     # silently runs with degraded accuracy.
     joint_globals: dict[str, torch.Tensor] = {}
@@ -6362,14 +6156,12 @@ def fill_production_weight_cache(
         for missing in missing_formats_by_qname.values()
     )
     if needs_nvfp4_render:
-        from prismaquant.export_native_compressed import (
-            _compute_nvfp4_joint_global,
-        )
         synthetic_assignment = {q: "NVFP4" for q in qname_to_module}
-        joint_globals = _compute_nvfp4_joint_global(
+        joint_globals = _native_render_codec.compute_nvfp4_joint_global(
             model,
             synthetic_assignment,
             profile=model_profile,
+            group_key=fused_sibling_group_key,
             levers=render_options,
         )
         if progress:
@@ -7465,14 +7257,12 @@ def fill_packed_expert_cache_entries(
         packed_experts_param_names as _packed_experts_param_names,
     )
     from prismaquant.routed_experts import (
+        _split_packed_expert_tensor,
         derive_per_expert_activations,
         packed_experts_parent_module,
     )
     from prismaquant.native_render_codec import (
         compute_nvfp4_global_real,
-    )
-    from prismaquant.export_native_compressed import (
-        _split_packed_expert_tensor,
     )
     # Device probe: the streamed export materializes ONLY the current
     # decoder layer (+ head) — on a multimodal-forced skeleton

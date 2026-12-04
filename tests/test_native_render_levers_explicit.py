@@ -26,7 +26,7 @@ CODEC_MODULES = (
 #: cache fills (the fused-sibling joint global and the render-score records).
 RECIPE_HELPERS = {
     ROOT / "prismaquant/export_native_compressed.py": {
-        "_compute_nvfp4_joint_global", "_compute_layer_joint_nvfp4",
+        "_compute_layer_joint_nvfp4",
     },
     ROOT / "prismaquant/production_weight_cache.py": {
         "_render_score_record", "_packed_expert_render_score_record",
@@ -128,7 +128,7 @@ def test_every_live_call_site_names_the_recipe():
                     trees[relative] = tree
     names = required - defined_elsewhere
     assert {"quantize_2d", "quantize_dequantize_nvfp4", "gptq_fields",
-            "_compute_nvfp4_joint_global"} <= names
+            "compute_nvfp4_joint_global"} <= names
 
     offenders = []
     for relative, tree in trees.items():

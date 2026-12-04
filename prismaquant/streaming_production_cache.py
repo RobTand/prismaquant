@@ -137,8 +137,9 @@ def _render_dense_layer(
     ``_store_rendered_weight_entry``, each stored fused NVFP4 entry witnessing
     its joint global, and the shard it was published as, on ``cache``.
     """
+    from prismaquant.name_projection import fused_sibling_group_key
     from prismaquant.decision_units import fused_group_key
-    from prismaquant.export_native_compressed import _compute_nvfp4_joint_global
+    from prismaquant.native_render_codec import compute_nvfp4_joint_global
     from prismaquant.production_weight_cache import (
         _render_levers_input_global_scale_policy,
     )
@@ -185,10 +186,11 @@ def _render_dense_layer(
     # under this same global.
     joint_globals: dict[str, torch.Tensor] = {}
     if needs_nvfp4:
-        joint_globals = _compute_nvfp4_joint_global(
+        joint_globals = compute_nvfp4_joint_global(
             model,
             {q: "NVFP4" for q in joint_scope},
             profile=profile,
+            group_key=fused_sibling_group_key,
             levers=render_options,
         )
 
