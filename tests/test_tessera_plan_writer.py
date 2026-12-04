@@ -671,23 +671,20 @@ def test_mixed_family_control_grid_activation_and_routed_stack(tmp_path, monkeyp
     from prismaquant.activation_operators import FP8_T2, NVFP4_T2
 
     surface = _stack_surface()
-
-    def _units(plan, shapes):
-        return [SimpleNamespace(tensor=t, grid=v["grid"] if isinstance(v, dict) else "BF16",
-                                q256=v["q256"] if isinstance(v, dict) else None,
-                                is_tessera=isinstance(v, dict))
-                for t in sorted(plan) for v in (plan[t],)]
+    surface.units_from_plan = lambda plan, shapes: [
+        SimpleNamespace(tensor=t, grid=v["grid"] if isinstance(v, dict) else "BF16",
+                        q256=v["q256"] if isinstance(v, dict) else None, is_tessera=isinstance(v, dict))
+        for t, v in sorted(plan.items())]
 
     def _ctrl(units, rule="nearest", assert_match=False, grid=None):
         grids = sorted({u.grid for u in units if u.is_tessera})
         if grid is None and len(grids) != 1:
             raise surface.TesseraError(f"spans {len(grids)} grids ({', '.join(grids)})")
         chosen = grid or grids[0]
-        return SimpleNamespace(grid=chosen, q256=1088,
-                               plan={u.tensor: ({"grid": chosen, "q256": 1088} if u.is_tessera else "BF16")
-                                     for u in units})
+        return SimpleNamespace(grid=chosen, q256=1088, plan={
+            u.tensor: ({"grid": chosen, "q256": 1088} if u.is_tessera else "BF16") for u in units})
 
-    surface.units_from_plan, surface.uniform_control = _units, _ctrl
+    surface.uniform_control = _ctrl
     monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
     model_dir = tmp_path / "model"
     model_dir.mkdir()
@@ -696,36 +693,28 @@ def test_mixed_family_control_grid_activation_and_routed_stack(tmp_path, monkeyp
     e2m1 = {"tessera_format": "TESSERA_E2M1_K2_R896", "activation_contract": NVFP4_T2}
     assignment = tmp_path / "layer_config.json"
     assignment.write_text(json.dumps({
-        **{name.removesuffix(".weight"): e4m3 for name in QKV},
-        **{name.removesuffix(".weight"): e2m1 for name in GATE_UP},
-        **{f"{STACK}.expert_0.{role}": e2m1 for role in ("w1", "w3", "w2")},
-        "model.layers.0.mlp.down_proj": "BF16",
-    }))
+        **{n.removesuffix(".weight"): e4m3 for n in QKV},
+        **{n.removesuffix(".weight"): e2m1 for n in GATE_UP},
+        **{f"{STACK}.expert_0.{r}": e2m1 for r in ("w1", "w3", "w2")},
+        "model.layers.0.mlp.down_proj": "BF16"}))
 
     out_plain = tmp_path / "plain.json"
     assert writer.main([str(assignment), str(model_dir), str(out_plain)]) == 0
     assert json.loads(out_plain.with_suffix(".json.provenance.json").read_text())["uniform_control"]["built"] is False
-
-    # Upfront --control-activation-contract refusal writes NO files (with or without --write-uniform-plan).
     for idx, extra in enumerate((
         ["--control-grid", "E4M3", "--control-activation-contract", NVFP4_T2],
-        ["--control-grid", "E4M3", "--control-activation-contract", NVFP4_T2,
-         "--write-uniform-plan", str(tmp_path / "bad_u.json")],
+        ["--control-grid", "E4M3", "--control-activation-contract", NVFP4_T2, "--write-uniform-plan", str(tmp_path / "u.json")],
         ["--control-activation-contract", FP8_T2],
     )):
         bad_out = tmp_path / f"bad_{idx}.json"
-        with pytest.raises(writer.PlanError):
-            writer.main([str(assignment), str(model_dir), str(bad_out), *extra])
-        assert not bad_out.exists() and not bad_out.with_suffix(".json.provenance.json").exists()
-        assert not (tmp_path / "bad_u.json").exists()
+        pytest.raises(writer.PlanError, writer.main, [str(assignment), str(model_dir), str(bad_out), *extra])
+        assert not bad_out.exists() and not bad_out.with_suffix(".json.provenance.json").exists() and not (tmp_path / "u.json").exists()
 
     out_mixed, uniform_out = tmp_path / "mixed.json", tmp_path / "uniform.json"
     assert writer.main([str(assignment), str(model_dir), str(out_mixed), "--control-grid", "E4M3",
                         "--control-activation-contract", FP8_T2, "--write-uniform-plan", str(uniform_out)]) == 0
     sidecar = json.loads(out_mixed.with_suffix(".json.provenance.json").read_text())
+    uniform_plan, expected = json.loads(uniform_out.read_text()), {"grid": "E4M3", "q256": 1088, "activation_contract": FP8_T2}
     assert sidecar["uniform_control"]["built"] is True and sidecar["uniform_control"]["control"]["grid"] == "E4M3"
-    uniform_plan = json.loads(uniform_out.read_text())
-    expected = {"grid": "E4M3", "q256": 1088, "activation_contract": FP8_T2}
-    assert all(uniform_plan[t] == expected for t in (*QKV, *GATE_UP))
-    assert uniform_plan[STACK] == {**expected, "source_layout": "unpacked_per_expert"}
+    assert all(uniform_plan[t] == expected for t in (*QKV, *GATE_UP)) and uniform_plan[STACK] == {**expected, "source_layout": "unpacked_per_expert"}
     assert uniform_plan["model.layers.0.mlp.down_proj.weight"] == "BF16"

@@ -228,3 +228,14 @@ def test_the_tool_is_a_registered_gold_producer():
     root = Path(__file__).resolve().parents[1]
     for name in files:
         assert (root / name).is_file(), name
+
+
+def test_kl_propagates_student_checkpoint_identity_and_manifest_sha(tmp_path, monkeypatch):
+    art = tmp_path / "ckpt"
+    art.mkdir()
+    (art / "config.json").write_text('{"model_type":"qwen3"}')
+    (art / "model.safetensors").write_bytes(b"weights")
+    (art / "tessera_serving_manifest.json").write_text(json.dumps({"modules": {"m": {"roles": [{"tensor": "m.w", "rows": 64, "cols": 64, "grid": "E4M3", "q256": 1024, "wire_bytes": 2048}]}}, "totals": {"quantized_params": 4096}}))
+    cid = gold.checkpoint_identity(art)
+    rec = _run_kl(tmp_path, _dump(tmp_path, "t.json"), _dump(tmp_path, "s.json", **cid), monkeypatch)
+    assert len(cid["model_sha"]) == 64 and rec["model_sha"] == cid["model_sha"] and rec["tessera_serving_manifest_sha256"] == cid["tessera_serving_manifest_sha256"]

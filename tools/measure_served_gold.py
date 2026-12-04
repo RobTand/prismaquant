@@ -79,10 +79,10 @@ activate_prismaquant_source()
 from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex, file_sha256hex, text_sha256hex
 
 try:  # package mode (`python -m tools.measure_served_gold`)
-    from .serve_fingerprint import gold_producer_identity
+    from .serve_fingerprint import checkpoint_identity, gold_producer_identity
     from .spec_decode_guard import spec_decode_from_metrics
 except ImportError:  # script mode
-    from serve_fingerprint import gold_producer_identity  # type: ignore
+    from serve_fingerprint import checkpoint_identity, gold_producer_identity  # type: ignore
     from spec_decode_guard import spec_decode_from_metrics  # type: ignore
 
 MEASUREMENT_TOOL = "measure_served_gold"
@@ -355,6 +355,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
     )
     spec = _refuse_spec_decode(args.base_url)
     identity = _producer_identity()
+    ckpt_identity = checkpoint_identity(artifact_dir)
 
     corpus = Path(args.corpus).resolve()
     tokenizer_dir = Path(args.tokenizer or artifact_dir).resolve()
@@ -380,6 +381,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         "schema": SERVED_DUMP_SCHEMA,
         "model": args.model,
         "artifact_dir": str(artifact_dir),
+        **ckpt_identity,
         "prompt_top_k": args.top_k,
         "seqlen": args.seqlen,
         "n_samples": len(windows),
@@ -500,9 +502,21 @@ def _cmd_kl(args: argparse.Namespace) -> int:
             confident_kl.append(divergence)
             agree_confident += int(matched)
     identity = _producer_identity()
+    student_ckpt_fields: dict[str, str] = {}
+    student_sha = student_payload.get("model_sha")
+    if not isinstance(student_sha, str):
+        ab = (student_payload.get("serve_manifest") or {}).get("artifact_binding")
+        if isinstance(ab, Mapping) and isinstance(ab.get("model_sha"), str):
+            student_sha = ab["model_sha"]
+    if isinstance(student_sha, str) and len(student_sha) == 64:
+        student_ckpt_fields["model_sha"] = student_sha
+    student_manifest_sha = student_payload.get("tessera_serving_manifest_sha256")
+    if isinstance(student_manifest_sha, str) and len(student_manifest_sha) == 64:
+        student_ckpt_fields["tessera_serving_manifest_sha256"] = student_manifest_sha
     record = {
         "schema": SERVED_KL_SCHEMA,
         "model": student_payload["artifact_dir"],
+        **student_ckpt_fields,
         "mode": "student",
         "score_positions": "all",
         # The served quantization is whatever the serve was launched with, as
@@ -571,6 +585,7 @@ def _cmd_ppl(args: argparse.Namespace) -> int:
     )
     spec = _refuse_spec_decode(args.base_url)
     identity = _producer_identity()
+    ckpt_identity = checkpoint_identity(artifact_dir)
 
     corpus = Path(args.corpus).resolve()
     tokenizer_dir = Path(args.tokenizer or artifact_dir).resolve()
@@ -604,6 +619,7 @@ def _cmd_ppl(args: argparse.Namespace) -> int:
     record = {
         "schema": SERVED_PPL_SCHEMA,
         "model": str(artifact_dir),
+        **ckpt_identity,
         "split": args.split,
         "n_tokens_requested": args.max_tokens,
         "n_tokens_scored": len(nlls),

@@ -1848,6 +1848,21 @@ def artifact_binding(
     }
 
 
+def checkpoint_identity(artifact_dir: str | os.PathLike) -> dict[str, str]:
+    """Bind ``model_sha`` (and ``tessera_serving_manifest_sha256`` if present) from one snapshot."""
+    root = Path(artifact_dir)
+    if not root.is_dir():
+        return {}
+    from prismaquant.shipcard import snapshot_checkpoint_identity
+
+    snap = snapshot_checkpoint_identity(root.resolve(), require_serving_manifest=False)
+    out = {"model_sha": snap["model_sha"]}
+    manifest = snap["manifest_summary"]
+    if manifest is not None:
+        out["tessera_serving_manifest_sha256"] = manifest["manifest_sha256"]
+    return out
+
+
 def gpu_identity() -> dict[str, Any]:
     """Stable GPU UUID, name, driver, and SM without a CUDA context."""
     try:

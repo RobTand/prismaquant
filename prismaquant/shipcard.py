@@ -92,11 +92,15 @@ from .shipcard_slots import (
     GOLD_SLOTS,
     OPTIONAL_SLOTS,
     REQUIRED_SLOTS,
+    TESSERA_SERVING_MANIFEST_FILENAME,
     UNIFORM_CONTROL_OVERRIDE_SCHEMA,
     UNIFORM_CONTROL_SLOT,
+    gold_arm_kls,
     lane_slot_verifiers,
     parse_uniform_control_block,
+    read_serving_manifest_from_dir_fd,
     ship_slot_registry,
+    stat_signature,
     uniform_control_detail,
     verify_gold_record,
 )
@@ -344,7 +348,15 @@ def _model_shas(model_dir, scopes) -> list[str]:
         root=model_dir, scopes=[[bool(flag) for flag in s] for s in scopes])
 
 
-def _reference_model_sha(model_dir, legacy_native_scope, legacy_readme_hashed, legacy_figures_hashed) -> str:
+def _reference_model_sha(
+    model_dir,
+    legacy_native_scope,
+    legacy_readme_hashed,
+    legacy_figures_hashed,
+    *,
+    prehashed_auxiliary: Mapping[str, tuple[int, str]] | None = None,
+    absent_auxiliary: frozenset[str] = frozenset(),
+) -> str:
     from .digests import bytes_sha256hex, text_sha256hex
 
     root = Path(model_dir)
@@ -451,16 +463,106 @@ def _reference_model_sha(model_dir, legacy_native_scope, legacy_readme_hashed, l
             excluded.add("README.md")
         if not legacy_figures_hashed:
             excluded.update(CARD_FIGURE_FILENAMES)
-        auxiliary = {
-            path.relative_to(root).as_posix(): {
-                "bytes": int(path.stat().st_size),
-                "sha256": file_sha256hex(path),
-            }
-            for path in _auxiliary_files(root, excluded)
-        }
+        auxiliary: dict[str, dict[str, Any]] = {}
+        for path in _auxiliary_files(root, excluded):
+            rel = path.relative_to(root).as_posix()
+            if rel in absent_auxiliary:
+                raise ValueError(f"{rel} appeared during checkpoint snapshot")
+            if prehashed_auxiliary and rel in prehashed_auxiliary:
+                size_b, digest_hex = prehashed_auxiliary[rel]
+                auxiliary[rel] = {"bytes": int(size_b), "sha256": digest_hex}
+            else:
+                auxiliary[rel] = {
+                    "bytes": int(path.stat().st_size),
+                    "sha256": file_sha256hex(path),
+                }
+        if prehashed_auxiliary:
+            missing_pre = [name for name in prehashed_auxiliary if name not in auxiliary]
+            if missing_pre:
+                raise ValueError(
+                    f"prehashed checkpoint files disappeared during snapshot: {missing_pre}"
+                )
         if auxiliary:
             payload["auxiliary_files"] = auxiliary
     return text_sha256hex(_canonical_json(payload))
+
+
+def snapshot_checkpoint_identity(
+    model_dir: str | os.PathLike,
+    *,
+    require_serving_manifest: bool = False,
+) -> dict[str, Any]:
+    """Bind ``model_sha`` and ``tessera_serving_manifest.json`` from one open directory."""
+    root = Path(model_dir)
+    directory_fd, root_identity = _open_artifact_directory(root)
+    try:
+        manifest_summary = read_serving_manifest_from_dir_fd(
+            directory_fd,
+            where=str(root),
+            missing_ok=not require_serving_manifest,
+        )
+        proc_dir = Path(f"/proc/self/fd/{directory_fd}")
+        snapshot_root = proc_dir if proc_dir.is_dir() else root
+        if manifest_summary is not None:
+            prehashed: dict[str, tuple[int, str]] | None = {
+                TESSERA_SERVING_MANIFEST_FILENAME: (
+                    manifest_summary["manifest_bytes"],
+                    manifest_summary["manifest_sha256"],
+                )
+            }
+            absent: frozenset[str] = frozenset()
+        else:
+            prehashed = None
+            absent = frozenset({TESSERA_SERVING_MANIFEST_FILENAME})
+        model_sha = _reference_model_sha(
+            snapshot_root,
+            False,
+            False,
+            False,
+            prehashed_auxiliary=prehashed,
+            absent_auxiliary=absent,
+        )
+        current_root = root.lstat()
+        if (
+            not stat.S_ISDIR(current_root.st_mode)
+            or int(current_root.st_dev) != root_identity["device"]
+            or int(current_root.st_ino) != root_identity["inode"]
+        ):
+            raise ValueError(f"checkpoint directory changed during snapshot: {root}")
+        if manifest_summary is not None:
+            try:
+                cur = os.stat(
+                    TESSERA_SERVING_MANIFEST_FILENAME,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+            except OSError as exc:
+                raise ValueError(
+                    f"{root}: {TESSERA_SERVING_MANIFEST_FILENAME} disappeared during snapshot: {exc}"
+                ) from exc
+            if not stat.S_ISREG(cur.st_mode) or stat_signature(cur) != manifest_summary["manifest_stat"]:
+                raise ValueError(
+                    f"{root}: {TESSERA_SERVING_MANIFEST_FILENAME} changed during snapshot"
+                )
+        else:
+            try:
+                os.stat(
+                    TESSERA_SERVING_MANIFEST_FILENAME,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError(
+                    f"{root}: {TESSERA_SERVING_MANIFEST_FILENAME} appeared during snapshot"
+                )
+        return {
+            "model_sha": model_sha,
+            "manifest_summary": manifest_summary,
+        }
+    finally:
+        os.close(directory_fd)
 
 
 def accepted_model_shas(model_dir: str | os.PathLike) -> tuple[str, ...]:
@@ -1935,91 +2037,157 @@ def verify(
     """Return the list of reasons this artifact is not shippable (empty = OK)."""
     problems: list[str] = []
     expected_sha = card.get("model_sha")
-    try:
-        artifact_lane(card, model_dir=model_dir)
-    except (KeyError, ValueError, OSError) as exc:
-        problems.append(f"artifact lane is not resolvable: {exc}")
-
+    verify_dir_fd: int | None = None
+    verify_root_id: dict[str, int] | None = None
+    verify_manifest_sig: tuple[int, int, int, int, int] | None = None
+    verify_manifest_present = False
     if model_dir is not None:
+        root_path = Path(model_dir)
         try:
-            assert_weight_stat_attestation(card, model_dir,
-                                           observed_weight_content=observed_weight_content)
-            accepted = accepted_model_shas(model_dir)
-            on_disk = accepted[0]
-            if expected_sha and on_disk != expected_sha:
-                # A card written under a superseded scope still describes its
-                # artifact faithfully under the identity it was computed with.
-                # Accept that identity rather than declaring every published
-                # artifact changed -- but only as a fallback, so a
-                # current-scope card is never checked the weak way (no legacy
-                # scope can produce a current-scope sha).
-                if expected_sha in accepted[1:]:
-                    on_disk = expected_sha
-        except Exception as exc:
-            problems.append(
-                "artifact changed since the shipcard was opened or its "
-                f"model_sha is not computable: {exc!r}"
-            )
-            on_disk = None
-        if on_disk is not None and expected_sha and on_disk != expected_sha:
-            problems.append(
-                f"artifact changed since the shipcard was opened: "
-                f"on-disk model_sha {on_disk[:12]} != shipcard "
-                f"{str(expected_sha)[:12]} — re-run the serve lane")
-            expected_sha = on_disk
+            st_before = root_path.lstat()
+        except OSError:
+            st_before = None
+        if st_before is not None and stat.S_ISDIR(st_before.st_mode):
+            try:
+                verify_dir_fd, verify_root_id = _open_artifact_directory(root_path)
+                try:
+                    m_st = os.stat(
+                        TESSERA_SERVING_MANIFEST_FILENAME,
+                        dir_fd=verify_dir_fd,
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError:
+                    verify_manifest_present = False
+                else:
+                    verify_manifest_present = True
+                    if stat.S_ISREG(m_st.st_mode):
+                        verify_manifest_sig = stat_signature(m_st)
+            except (OSError, ValueError):
+                if verify_dir_fd is not None:
+                    os.close(verify_dir_fd)
+                    verify_dir_fd = None
 
-    slots = card.get("slots") or {}
-    # The published bpp is a load-bearing public claim: every matched-bpp
-    # comparison against this artifact inherits it. A card whose claim
-    # contradicts the bytes its own recipe declares has shipped twice (see
-    # allocator_achieved_bpp), so refuse here rather than at card-writing time
-    # — an export that already cost GPU hours should fail at PUBLICATION, the
-    # blocking point, not lose its artifact to a gate. A card written before
-    # this check existed carries no verdict and is left alone.
-    achieved = ((card.get("build") or {}).get("achieved_bpp") or {})
-    cross = achieved.get("cross_check") if isinstance(achieved, Mapping) else None
-    if isinstance(cross, Mapping) and cross.get("verdict") == "DISAGREE":
-        problems.append(
-            "build.achieved_bpp contradicts the recipe's own serialized "
-            f"bytes: {cross.get('detail')}"
-        )
-    # The exporter stamps ten build-lane keys; the cross-check above read one.
-    # The rest of the forensic block is replayed here (#158).
-    problems.extend(_verify_build_block(card))
-    problems.extend(_verify_route_histogram(card, model_dir=model_dir))
-    problems.extend(_verify_research_route_override(card))
-
-    if required is None:
+    try:
         try:
-            required = required_slots(card, model_dir=model_dir)
-        except (KeyError, ValueError, OSError):
-            required = REQUIRED_SLOTS
-    registry = ship_slot_registry()
-    for slot in required:
-        record = slots.get(slot)
-        if not record:
-            problems.append(f"{slot}: UNFILLED")
-            continue
-        if not isinstance(record, dict):
-            problems.append(f"{slot}: malformed record ({type(record).__name__})")
-            continue
-        if record.get("slot") != slot:
+            artifact_lane(card, model_dir=model_dir)
+        except (KeyError, ValueError, OSError) as exc:
+            problems.append(f"artifact lane is not resolvable: {exc}")
+
+        if model_dir is not None:
+            try:
+                assert_weight_stat_attestation(card, model_dir,
+                                               observed_weight_content=observed_weight_content)
+                accepted = accepted_model_shas(model_dir)
+                on_disk = accepted[0]
+                if expected_sha and on_disk != expected_sha:
+                    # A card written under a superseded scope still describes its
+                    # artifact faithfully under the identity it was computed with.
+                    # Accept that identity rather than declaring every published
+                    # artifact changed -- but only as a fallback, so a
+                    # current-scope card is never checked the weak way (no legacy
+                    # scope can produce a current-scope sha).
+                    if expected_sha in accepted[1:]:
+                        on_disk = expected_sha
+            except Exception as exc:
+                problems.append(
+                    "artifact changed since the shipcard was opened or its "
+                    f"model_sha is not computable: {exc!r}"
+                )
+                on_disk = None
+            if on_disk is not None and expected_sha and on_disk != expected_sha:
+                problems.append(
+                    f"artifact changed since the shipcard was opened: "
+                    f"on-disk model_sha {on_disk[:12]} != shipcard "
+                    f"{str(expected_sha)[:12]} — re-run the serve lane")
+                expected_sha = on_disk
+
+        slots = card.get("slots") or {}
+        # The published bpp is a load-bearing public claim: every matched-bpp
+        # comparison against this artifact inherits it. A card whose claim
+        # contradicts the bytes its own recipe declares has shipped twice (see
+        # allocator_achieved_bpp), so refuse here rather than at card-writing time
+        # — an export that already cost GPU hours should fail at PUBLICATION, the
+        # blocking point, not lose its artifact to a gate. A card written before
+        # this check existed carries no verdict and is left alone.
+        achieved = ((card.get("build") or {}).get("achieved_bpp") or {})
+        cross = achieved.get("cross_check") if isinstance(achieved, Mapping) else None
+        if isinstance(cross, Mapping) and cross.get("verdict") == "DISAGREE":
             problems.append(
-                f"{slot}: record declares slot {record.get('slot')!r}"
+                "build.achieved_bpp contradicts the recipe's own serialized "
+                f"bytes: {cross.get('detail')}"
             )
-        got = record.get("model_sha")
-        if not got:
-            problems.append(f"{slot}: record carries no model_sha")
-        elif expected_sha and got != expected_sha:
-            problems.append(
-                f"{slot}: record model_sha {str(got)[:12]} != artifact "
-                f"{str(expected_sha)[:12]} (record belongs to another build)")
-        adapter = registry.get(slot)
-        if adapter is None:
-            problems.append(f"{slot}: no registered replay")
-        else:
-            problems.extend(adapter.replay(record, card=card, model_dir=model_dir))
-    return problems
+        # The exporter stamps ten build-lane keys; the cross-check above read one.
+        # The rest of the forensic block is replayed here (#158).
+        problems.extend(_verify_build_block(card))
+        problems.extend(_verify_route_histogram(card, model_dir=model_dir))
+        problems.extend(_verify_research_route_override(card))
+
+        if required is None:
+            try:
+                required = required_slots(card, model_dir=model_dir)
+            except (KeyError, ValueError, OSError):
+                required = REQUIRED_SLOTS
+        registry = ship_slot_registry()
+        for slot in required:
+            record = slots.get(slot)
+            if not record:
+                problems.append(f"{slot}: UNFILLED")
+                continue
+            if not isinstance(record, dict):
+                problems.append(f"{slot}: malformed record ({type(record).__name__})")
+                continue
+            if record.get("slot") != slot:
+                problems.append(
+                    f"{slot}: record declares slot {record.get('slot')!r}"
+                )
+            got = record.get("model_sha")
+            if not got:
+                problems.append(f"{slot}: record carries no model_sha")
+            elif expected_sha and got != expected_sha:
+                problems.append(
+                    f"{slot}: record model_sha {str(got)[:12]} != artifact "
+                    f"{str(expected_sha)[:12]} (record belongs to another build)")
+            adapter = registry.get(slot)
+            if adapter is None:
+                problems.append(f"{slot}: no registered replay")
+            else:
+                problems.extend(adapter.replay(record, card=card, model_dir=model_dir))
+
+        if verify_dir_fd is not None and verify_root_id is not None and model_dir is not None:
+            try:
+                after_root = Path(model_dir).lstat()
+            except OSError as exc:
+                problems.append(f"artifact directory disappeared during verify: {exc}")
+            else:
+                if (
+                    not stat.S_ISDIR(after_root.st_mode)
+                    or int(after_root.st_dev) != verify_root_id["device"]
+                    or int(after_root.st_ino) != verify_root_id["inode"]
+                ):
+                    problems.append(f"artifact directory changed during verify: {model_dir}")
+            try:
+                after_m = os.stat(
+                    TESSERA_SERVING_MANIFEST_FILENAME,
+                    dir_fd=verify_dir_fd,
+                    follow_symlinks=False,
+                )
+            except FileNotFoundError:
+                if verify_manifest_present:
+                    problems.append(
+                        f"{TESSERA_SERVING_MANIFEST_FILENAME} disappeared during verify"
+                    )
+            else:
+                if not verify_manifest_present or (
+                    verify_manifest_sig is not None
+                    and (not stat.S_ISREG(after_m.st_mode) or stat_signature(after_m) != verify_manifest_sig)
+                ):
+                    problems.append(
+                        f"{TESSERA_SERVING_MANIFEST_FILENAME} changed during verify"
+                    )
+        return problems
+    finally:
+        if verify_dir_fd is not None:
+            os.close(verify_dir_fd)
 
 
 def verify_gold_producer_record(
@@ -2160,8 +2328,24 @@ def uniform_control_summary(
             "served"
         )
         return summary
-    summary["beat_control"] = verdict.get("beat_control")
-    summary["candidate_over_control"] = verdict.get("candidate_over_control")
+    gold_value, arm_value = gold_arm_kls(record, card)
+    if (
+        gold_value is not None
+        and gold_value >= 0
+        and arm_value is not None
+        and arm_value > 0
+    ):
+        try:
+            gold_ratio = gold_value / arm_value
+        except OverflowError:
+            gold_ratio = math.inf
+        summary["beat_control"] = gold_value < arm_value
+        summary["candidate_over_control"] = (
+            gold_ratio if math.isfinite(gold_ratio) else verdict.get("candidate_over_control")
+        )
+    else:
+        summary["beat_control"] = verdict.get("beat_control")
+        summary["candidate_over_control"] = verdict.get("candidate_over_control")
     summary["detail"] = uniform_control_detail(block)
     return summary
 
@@ -2193,13 +2377,27 @@ def record_uniform_control_override(
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"override {name} must be a non-empty string")
     verdict = ((record.get("uniform_control") or {}).get("verdict") or {})
+    gold_value, arm_value = gold_arm_kls(record, card)
+    forgiven_ratio = verdict.get("candidate_over_control")
+    if (
+        gold_value is not None
+        and gold_value >= 0
+        and arm_value is not None
+        and arm_value > 0
+    ):
+        try:
+            computed = gold_value / arm_value
+        except OverflowError:
+            computed = math.inf
+        if math.isfinite(computed):
+            forgiven_ratio = computed
     override = {
         "schema": UNIFORM_CONTROL_OVERRIDE_SCHEMA,
         "reason": reason,
         "authorized_by": authorized_by,
         "confirmed_artifact_name": confirmed_artifact_name,
         "model_sha": card.get("model_sha"),
-        "candidate_over_control": verdict.get("candidate_over_control"),
+        "candidate_over_control": forgiven_ratio,
         "stamped_at": _now(),
     }
     record = dict(record)

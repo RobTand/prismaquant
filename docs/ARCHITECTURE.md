@@ -4,29 +4,52 @@ Re-stamped 2026-12-04 for PQ #5783. Source: `prismaquant/shipcard_slots.py`
 (`parse_uniform_control_block`, `build_uniform_control_manifest_binding`,
 `uniform_control_detail`, `infer_gold_tool`, `_verify_uniform_control_record`,
 `make_uniform_control_record`), `prismaquant/shipcard.py`
-(`uniform_control_summary`), `prismaquant/shipcard_cli.py` (`_cmd_fill_control`),
-`prismaquant/tessera_lane.py` (`uniform_control_dominance`),
-`prismaquant/tessera_shipcard.py` (`check_uniform_control_dominance`), and
-`prismaquant/tessera_plan_writer.py` (`uniform_control_block`,
-`uniform_activation_plan`, `--control-grid`, `--control-activation-contract`).
+(`snapshot_checkpoint_identity`, `uniform_control_summary`,
+`record_uniform_control_override`, `verify`), `prismaquant/shipcard_cli.py`
+(`_cmd_fill`, `_cmd_fill_control`), `tools/serve_fingerprint.py`
+(`checkpoint_identity`), `tools/measure_served_gold.py`,
+`tools/measure_vllm_full_kl.py`, `prismaquant/tessera_lane.py`
+(`uniform_control_dominance`), `prismaquant/tessera_shipcard.py`
+(`check_uniform_control_dominance`), and `prismaquant/tessera_plan_writer.py`
+(`uniform_control_block`, `uniform_activation_plan`, `--control-grid`,
+`--control-activation-contract`).
 `parse_uniform_control_block` is the single shared parser for both
 `tessera.uniform_control.v1` layouts (`control.match` from
 `tessera.control.control_block()` and top-level `match` from
 `python -m tessera.uniform_control verify --report`), failing closed on
-hybrid blocks carrying both `control` and top-level `match` and on non-object
-`control`/`match` fields. For `verify --report` blocks, `fill-control` binds
-both checkpoints' `tessera_serving_manifest.json` files (SHA-256, exact wire
-bits, quantized params, shape multiset, single-rung control uniformity, and
-higher-rung dominance via the `uniform_control_dominance` lane hook) into
-`manifest_binding` (`prismaquant.uniform_control_manifest_binding/1`), which
-`verify` replays against the on-disk candidate manifest across directory
-renames and against installed-`tessera` dominance. `_replay_byte_match` accepts
-exact zero-slack tolerance `[0, den]`, cross-checks `fatter_arm` and
-`relative_slack_ppm`, and validates finite `candidate_over_control_status`.
-`infer_gold_tool` resolves `serve_manifest.extra.producer_identity.measurement_tool`
-for both `fill` and `fill-control` when `--tool` is omitted.
-`uniform_control_detail` derives slack ppm/`fatter_arm` from integer bits,
-guards overflow formatting, and synthesizes a measured detail string when
+hybrid/conflicting layouts (`control` with top-level `match` or checkpoint
+fields) and on non-object `control`, `control.match`, or top-level `match`
+fields. For **both** producer layouts when `verdict.measured` is true,
+`fill-control` takes one `O_DIRECTORY | O_NOFOLLOW` snapshot per checkpoint
+(`snapshot_checkpoint_identity`, reading `tessera_serving_manifest.json` once
+with `O_NOFOLLOW | O_NONBLOCK`, validating per-role encoded shapes and slice
+coverage, and pre-hashing those exact manifest bytes into `model_sha`),
+authenticates raw measurement receipts (`model_sha`,
+`tessera_serving_manifest_sha256`, or resolved `model` path when no
+cryptographic `model_sha` is present), and writes `manifest_binding`
+(`prismaquant.uniform_control_manifest_binding/1`, with explicit
+`control_dominated_by: null`, encoded-role `control_shape_multiset`, and
+required `uniform_control_dominance` replay). `verify` replays
+`manifest_binding` for both layouts against the on-disk candidate manifest
+across directory renames, authenticates `control_manifest_sha256` against
+`control_arm`'s bound `tessera_serving_manifest_sha256` (and checks candidate
+`gold.kl` when present), requires installed-`tessera` dominance replay
+(`require_available=True`), and computes `beat_control`, quotient ratio, and
+override eligibility from the two authoritative gold KLs (preventing `1e-9`
+rounding reversals). `CARRIED_METRIC_KEYS` preserves `measurement_fidelity`,
+`corpus_sha256`, and `tessera_serving_manifest_sha256`; `measure_served_gold`
+and `measure_vllm_full_kl` stamp `model_sha` and
+`tessera_serving_manifest_sha256` on local checkpoints. `_replay_byte_match`
+accepts exact zero-slack `[0, den]`, cross-checks `fatter_arm`,
+`relative_slack_ppm`, and non-null `candidate_bpp`/`control_bpp`, and guards
+big-int overflow; `_verify_uniform_control_record` and
+`make_uniform_control_record` validate `candidate_over_control_status` and
+reject malformed measured evidence before writing. `infer_gold_tool` resolves
+`serve_manifest.extra.producer_identity.measurement_tool`,
+`serve_manifest.extra.measurement_tool`, and
+`gold_producer_identity.measurement_tool` when `--tool` is omitted.
+`uniform_control_detail` derives slack ppm/`fatter_arm` from integer bits using
+exact fixed-point formatting and synthesizes a measured detail string when
 `verdict.detail` is absent. `tessera_plan_writer` threads `--control-grid` into
 uniform control pricing and `--write-uniform-plan`, and validates
 `--control-activation-contract` up front before writing any output files.

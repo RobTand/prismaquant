@@ -35,6 +35,7 @@ from prismaquant.shipcard import (
     record_uniform_control_override,
     required_slots,
     reattest_weight_stats,
+    snapshot_checkpoint_identity,
     uniform_control_summary,
     verify,
     update_shipcard,
@@ -49,8 +50,8 @@ from prismaquant.shipcard_slots import (
     UNIFORM_CONTROL_METRIC_KEYS,
     UNIFORM_CONTROL_SLOT,
     build_uniform_control_manifest_binding,
+    extract_receipt_checkpoint_binding,
     infer_gold_tool,
-    is_verify_report_block,
     make_gold_record,
     make_route_sweep_record,
     make_uniform_control_record,
@@ -142,7 +143,32 @@ def _cmd_fill(args: argparse.Namespace) -> int:
               "directory — the record JSON has no local 'model' path; pass "
               "--model-dir", file=sys.stderr)
         return 2
-    model_sha = compute_model_sha(model_dir)
+    try:
+        cand_snap = snapshot_checkpoint_identity(model_dir, require_serving_manifest=False)
+    except (OSError, ValueError) as exc:
+        print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
+        return 2
+    model_sha = cand_snap["model_sha"]
+    rec_model_sha, rec_manifest_sha, rec_bind_err = extract_receipt_checkpoint_binding(payload)
+    if rec_bind_err is not None:
+        print(f"[shipcard] REFUSED: {rec_bind_err}", file=sys.stderr)
+        return 2
+    if rec_model_sha is not None and rec_model_sha != model_sha:
+        print(
+            f"[shipcard] REFUSED: record model_sha {rec_model_sha[:12]} != "
+            f"target artifact {model_sha[:12]}",
+            file=sys.stderr,
+        )
+        return 2
+    if rec_manifest_sha is not None and cand_snap["manifest_summary"] is not None:
+        if rec_manifest_sha != cand_snap["manifest_summary"]["manifest_sha256"]:
+            print(
+                f"[shipcard] REFUSED: record tessera_serving_manifest_sha256 "
+                f"{rec_manifest_sha[:12]} != target manifest "
+                f"{cand_snap['manifest_summary']['manifest_sha256'][:12]}",
+                file=sys.stderr,
+            )
+            return 2
 
     try:
         draft = make_gold_record(
@@ -242,17 +268,56 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
               "--control-model-dir", file=sys.stderr)
         return 2
 
+    has_control_layout = "control" in block or "match" in block
+    require_manifests = has_control_layout and verdict.get("measured") is True
+    try:
+        cand_snap = snapshot_checkpoint_identity(
+            model_dir, require_serving_manifest=require_manifests
+        )
+        ctrl_snap = snapshot_checkpoint_identity(
+            control_model_dir, require_serving_manifest=require_manifests
+        )
+    except (OSError, ValueError) as exc:
+        print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
+        return 2
+
     manifest_binding = None
-    if is_verify_report_block(block):
+    if require_manifests:
         try:
             manifest_binding = build_uniform_control_manifest_binding(
                 block,
                 model_dir=model_dir,
                 control_model_dir=control_model_dir,
+                candidate_summary=cand_snap["manifest_summary"],
+                control_summary=ctrl_snap["manifest_summary"],
             )
         except ValueError as exc:
             print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
             return 2
+
+    receipt_model_sha, receipt_manifest_sha, bind_err = extract_receipt_checkpoint_binding(payload)
+    if bind_err is not None:
+        print(f"[shipcard] REFUSED: control record: {bind_err}", file=sys.stderr)
+        return 2
+    if receipt_model_sha is not None and receipt_model_sha != ctrl_snap["model_sha"]:
+        print(
+            f"[shipcard] REFUSED: control record model_sha {receipt_model_sha[:12]} != "
+            f"control checkpoint {ctrl_snap['model_sha'][:12]}",
+            file=sys.stderr,
+        )
+        return 2
+    if (
+        receipt_manifest_sha is not None
+        and ctrl_snap["manifest_summary"] is not None
+        and receipt_manifest_sha != ctrl_snap["manifest_summary"]["manifest_sha256"]
+    ):
+        print(
+            f"[shipcard] REFUSED: control record tessera_serving_manifest_sha256 "
+            f"{receipt_manifest_sha[:12]} != control manifest "
+            f"{ctrl_snap['manifest_summary']['manifest_sha256'][:12]}",
+            file=sys.stderr,
+        )
+        return 2
 
     if producer_record:
         problems = verify_gold_producer_record(
@@ -263,23 +328,40 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
             return 2
         control_arm = payload
     else:
+        if receipt_model_sha is None:
+            measured_path = payload.get("model")
+            if (
+                not isinstance(measured_path, str)
+                or not measured_path.strip()
+                or Path(measured_path).resolve() != Path(control_model_dir).resolve()
+            ):
+                print(
+                    f"[shipcard] REFUSED: control record 'model' {measured_path!r} "
+                    f"does not match control checkpoint {str(control_model_dir)!r} "
+                    "and carries no matching cryptographic model_sha",
+                    file=sys.stderr,
+                )
+                return 2
+        carried_metrics = {k: payload[k] for k in CARRIED_METRIC_KEYS if k in payload}
+        if receipt_manifest_sha is not None:
+            carried_metrics.setdefault("tessera_serving_manifest_sha256", receipt_manifest_sha)
         control_arm = {
             "tool": infer_gold_tool(
                 payload, tool=args.tool, record_path=args.control_record
             ),
-            "model_sha": compute_model_sha(control_model_dir),
+            "model_sha": ctrl_snap["model_sha"],
             "git_commit": (payload.get("git_commit")
                            or (payload.get("git") or {}).get("commit")),
             "serve_fingerprint": payload.get("serve_fingerprint"),
             "spec_decode_detected": payload.get("spec_decode_detected"),
-            "metrics": {k: payload[k] for k in CARRIED_METRIC_KEYS if k in payload},
+            "metrics": carried_metrics,
             "measured_model": payload.get("model"),
             "record_path": str(Path(args.control_record).resolve()),
         }
     try:
         record = make_uniform_control_record(
             tool=args.tool or f"uniform_control:{Path(args.control_block).name}",
-            model_sha=compute_model_sha(model_dir),
+            model_sha=cand_snap["model_sha"],
             control_block=block,
             control_arm=control_arm,
             gold_metric_key=args.gold_metric_key,

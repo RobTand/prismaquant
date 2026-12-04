@@ -27,7 +27,7 @@ from tools.gold_engine_options import (
     validate_gold_engine_arguments,
 )
 from tools.gold_measurement_fidelity import full_kl_fidelity
-from tools.serve_fingerprint import gold_producer_identity, self_manifest
+from tools.serve_fingerprint import checkpoint_identity, gold_producer_identity, self_manifest
 from tools.spec_decode_guard import refuse_if_spec_decode
 
 
@@ -623,6 +623,7 @@ def _student_all_positions(args, payload, teacher_evidence=None) -> int:
         "score_positions": "all",
         "prompt_top_k": top_k,
         "model": args.model,
+        **checkpoint_identity(args.model),
         "teacher_model": payload.get("model"),
         "teacher_payload": str(args.teacher_payload),
         "teacher_payload_sha256": args.teacher_payload_sha256,
@@ -748,6 +749,7 @@ def _student(args) -> int:
     result = {
         "mode": "student",
         "model": args.model,
+        **checkpoint_identity(args.model),
         "teacher_model": payload.get("model"),
         "teacher_payload": str(args.teacher_payload),
         "teacher_payload_sha256": teacher_payload_sha256,
