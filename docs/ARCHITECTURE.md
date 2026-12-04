@@ -25684,7 +25684,11 @@ The deployment report adds the shared BF16 table's payload bytes separately.
 Disk offload contributes only live row buffers to GPU residency. The table stays
 outside quantizable bpp. `body-source` prepares the mixed shard once. `arm-view`
 composes the body export index with the shared BF16 shard index. Its OCI file
-mounts present flat, read-only regular files to the native loader.
+mounts present flat, read-only regular files to the native loader. Pin the view's
+`mounts.json` as `checkpoint_mounts` in the export or serve job. Each OCI
+descriptor binds the index, configuration and every shard at its checkpoint name.
+For a quantized body, `arm-view` reads the exporter's pinned `export_binding`.
+This also covers a single exported shard without an index.
 
 For Stage 2, `placements` expands each arm's cyclic `pattern` of menu indices
 or format tags in runs of `run_length` adjacent blocks. The block menu supplies

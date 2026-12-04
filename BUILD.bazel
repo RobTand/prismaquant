@@ -17447,7 +17447,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
-        ":prismaquant/allocator_candidates_cycle",
         ":prismaquant/digests",
         ":prismaquant/format_registry_cycle",
         ":prismaquant/kl_fisher",
@@ -17457,6 +17456,7 @@ pq_py_library(
         ":prismaquant/nvfp4_activation_contract",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_wire",
+        ":prismaquant/perturbed_x_cache",
         ":prismaquant/row_embedding",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/streaming_model",

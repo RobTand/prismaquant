@@ -70,6 +70,8 @@ def test_offload_split_source_and_arm_view(tmp_path):
     spec = dict(plan_inputs=write(tmp_path, "plan.json", codec.encoded(plan)), source_files=write(
         tmp_path, "source-files.json", codec.encoded({"mixed.safetensors":file_sha256hex(src/"mixed.safetensors")})))
     body_source(spec, tmp_path, body)
+    import os
+    os.link(src/"config.json",body/"config.json")
     idx = "model.safetensors.index.json"
     body_index = campaign_json((body / idx).read_bytes())
     assert body_index == dict(metadata=dict(total_size=4), weight_map=dict(weight="mixed.safetensors"))
@@ -77,6 +79,18 @@ def test_offload_split_source_and_arm_view(tmp_path):
     assert campaign_json((view / idx).read_bytes()) == dict(metadata=dict(total_size=28),
         weight_map=dict(weight="mixed.safetensors",ngram="rows.safetensors"))
     assert Path(campaign_json((view / "mounts.json").read_bytes())[shard.name]["source"]).samefile(shard)
+    from prismaquant.pact_campaign_jobs import jobs
+    topo = write(tmp_path, "topology.json", codec.encoded({"blocks":[]}))
+    job_plan = write(tmp_path, "job-plan.json", codec.encoded(plan | dict(tensor_parallel=1,topology_sha256=topo["sha256"])))
+    mount_file = view/"mounts.json"
+    mount_pin = dict(path=str(mount_file), sha256=file_sha256hex(mount_file))
+    jobs(dict(stage="stage2", plan_inputs=job_plan, topology=topo, work_dir=str(tmp_path/"work"),
+        measurement={"checkpoint_mounts":mount_pin}, image="fixture@sha256:"+"0"*64,
+        arms={"baseline":{"checkpoint":"/checkpoint"}}),tmp_path,tmp_path/"jobs",tmp_path/"jobs")
+    job, = campaign_json((tmp_path/"jobs/jobs.json").read_bytes())
+    assert {(m["source"], m["destination"],tuple(m["options"])) for m in job["mounts"]} == {
+        (str(path),"/checkpoint/"+name,("bind","ro")) for name,path in (
+            (idx,view/idx),("config.json",body/"config.json"),("mixed.safetensors",body/"mixed.safetensors"),(shard.name,shard))}
     # The serving head has the same shape and byte count after substitution.
     save_file(dict(weight=x.flip(0)), body/"mixed.safetensors")
     with pytest.raises(ValueError, match="body|passthrough"):

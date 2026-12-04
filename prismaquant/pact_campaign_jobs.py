@@ -81,11 +81,17 @@ def jobs(spec, base, output, published):
         payload = job_pins(common | inputs, base)
         job = write(output, f"{name}.json", codec.encoded(payload))
         mounts = []
-        if stage in ("stage2", "stage4") and plan["shared_files"]:
-            checkpoint = Path(payload["checkpoint"])
-            require(checkpoint.is_absolute(), "serve mount target must be absolute")
-            mounts = [dict(type="bind", source=v["source"], destination=str(checkpoint/k), options=["bind", "ro"])
-                      for k,v in plan["shared_files"]["files"].items()]
+        if stage in ("export-arm", "stage2", "stage4") and plan["shared_files"]:
+            view = payload["checkpoint_mounts"]
+            target = Path(payload["body_source" if stage == "export-arm" else "checkpoint"])
+            require(target.is_absolute(), "checkpoint mount target must be absolute")
+            source_dir = pin(base,view).path.parent
+            table = read_pin(base,view)
+            require("model.safetensors.index.json" in table and "config.json" in table, "incomplete checkpoint mounts")
+            for name, entry in table.items():
+                require(Path(name).name == name and entry["read_only"] is True, "invalid checkpoint mount")
+                source = (source_dir/entry["source"]).resolve(strict=True)
+                mounts.append(dict(type="bind", source=str(source), destination=str(target/name), options=["bind","ro"]))
         rows.append(dict(name=name, spec=job, image=image, hosts=1, tensor_parallel=ranks, mounts=mounts,
             argv=["python", "-m", "prismaquant.pact_campaign", stage, str(published / job["path"]), str(root / name)]))
     if stage == "capture-routes":

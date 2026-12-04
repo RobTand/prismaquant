@@ -376,6 +376,7 @@
     "//:prismaquant/mtp_production_cache",
     "//:prismaquant/native_moe_panel",
     "//:prismaquant/native_operator_panel",
+    "//:prismaquant/pact_campaign_probe",
     "//:prismaquant/pact_quality_resolver",
     "//:prismaquant/per_row_pricing",
     "//:prismaquant/perturbed_x_cache",
