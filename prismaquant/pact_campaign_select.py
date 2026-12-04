@@ -1,0 +1,207 @@
+"""Promote served arms and select a measured PACT frontier."""
+from collections import Counter
+from contextlib import chdir
+from math import exp, isclose, sqrt
+from pathlib import Path
+from statistics import mean, stdev
+
+from .commingling_receipt import ComminglingScope
+from .digests import DIRECT_ASCII_STRICT as codec
+from .footprint import assignment_serialization_sha256
+from .pact_v2_promotion import admit_served_pact_v2_proposal, build_validated_frontier_row
+from .select_validated_frontier import main as select_frontier, parse_tail_eta
+
+
+def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, window_count):
+    from .pact_campaign_io import require
+    coverage = artifact.get("workload_dispatch")
+    require(coverage == dict(gate_ids_sha256=gate, manifest_sha256=artifact["manifest"]["sha256"], phases=expected)
+            and served.get("workload_dispatch_sha256") == codec.sha256(coverage)
+            and served["native_dispatches"] == (len(expected) + window_count) * sum(map(len, rank_operators)),
+            "incomplete or different served workload coverage")
+
+
+def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
+    from .kl_measurement import summarize_per_sequence_kl
+    from .pact_campaign_io import campaign_label, pin, read_pin, require, write
+
+    from .pact_campaign_io import recorded_wave2c, require_spark_host
+    if spec.get("fill_control") is not None:
+        require_spark_host()
+    historical = recorded_wave2c(replay_recipe) and {k:v for k,v in spec.items() if k not in ("prices", "frontier_summary")} == (
+        replay_recipe["select"] | {"scope":replay_recipe["scope"]})
+    tail_eta = parse_tail_eta(spec.get("tail_eta", "auto"))
+    solved = read_pin(frontier_base or base, spec["frontier_summary"])
+    stage3 = pin(frontier_base or base, spec["frontier_summary"]).path.parent
+    scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
+    priced = read_pin(frontier_base or base, spec["prices"])
+    require(priced["scope_digest"] == scope.digest()
+            and priced["schedule"]["sha256"] == solved["inputs"]["schedule"]["sha256"], "different price schedule")
+    receipt_ref = priced["inputs"]["receipt"]
+    price_root = Path(priced["input_directory"])
+    receipt_root = pin(price_root, receipt_ref).path.parent
+    evidence = read_pin(price_root, receipt_ref)["evidence"]
+    teacher = read_pin(base, spec["teacher"])
+    teacher_sha = teacher["metrics"]["teacher_logits_sha256"]
+    gate = teacher["metrics"]["gate_ids_sha256"]
+    require(teacher["kind"] == "teacher" and teacher["verdict"] == "pass"
+            and teacher["teacher_logits"]["sha256"] == teacher_sha
+            and teacher["model_sha256"] == scope.checkpoint_sha256
+            and teacher["stage2_scope_digest"] == scope.digest(), "teacher or Stage 2 scope differs")
+    require(teacher["runtime"]["tp"] == scope.tensor_parallel
+            and teacher["runtime"]["image_digest"] == scope.runtime_image_digest
+            and teacher["runtime"]["execution_mode"] == scope.execution_mode
+            and teacher["runtime"]["tessera_commit"] == scope.tessera_commit
+            and teacher["runtime"]["decode_once"] == scope.tessera_e4m3_decode_once, "teacher runtime differs")
+    roles = {unit: op.structure for op in scope.operators.values() for module in op.modules
+             if module in priced["members"] for unit in priced["members"][module]}
+    rows, arms = {}, {}
+    promoted = 0
+    for ref in spec["arms"]:
+        arm = read_pin(base, ref)
+        arm_dir = pin(base, ref).path.parent
+        name = campaign_label(arm["arm_name"])
+        require(name not in rows and arm["verdict"] == "pass", f"duplicate or failed arm {name}")
+        arms[name] = arm
+        metrics = arm["metrics"]
+        require(arm["stage2_scope_digest"] == scope.digest()
+                and arm["runtime"]["contract_sha256"] == scope.contract_sha256
+                and all(arm["runtime"][key] == teacher["runtime"][key] for key in
+                        ("tp", "image_digest", "execution_mode", "tessera_commit", "decode_once"))
+                and metrics["gate_ids_sha256"] == gate and metrics["teacher_logits_sha256"] == teacher_sha
+                and metrics["kl_tail_domain"] == "sequence" and metrics["kl_max"] == max(metrics["kl_per_sample"])
+                and len(metrics["kl_per_sample"]) == metrics["eval_window_count"] == teacher["metrics"]["eval_window_count"]
+                and arm["native_dispatches"] > 0 and arm["fallback_dispatches"] == 0,
+                f"{name}: runtime, dispatch or held-out sequence KL differs")
+        samples = metrics["kl_per_sample"]
+        tails = summarize_per_sequence_kl(samples)
+        derived = dict(kl_mean=mean(samples), kl_stderr=stdev(samples) / sqrt(len(samples)),
+                       ppl=exp(mean(metrics["nll_per_sample"])), **{k: tails[k] for k in ("kl_p95", "kl_p99", "kl_max")})
+        require(len(samples) == len(metrics["nll_per_sample"]) and all(s >= 0 for s in samples)
+                and all(isclose(metrics[k], v, rel_tol=1e-12, abs_tol=1e-12) for k,v in derived.items()),
+                f"{name}: inconsistent held-out sequence metrics")
+        census = read_pin(arm_dir, arm["resident"])
+        unique = set()
+        totals = Counter()
+        for backing in census["backings"]:
+            key = backing["rank"], backing["backing"]
+            require(key not in unique and 0 <= key[0] < scope.tensor_parallel and backing["byte_count"] > 0,
+                    f"{name}: invalid resident backing {key}")
+            unique.add(key)
+            totals[key[0]] += backing["byte_count"]
+        resident = [totals[rank] for rank in range(scope.tensor_parallel)]
+        artifact = arm["artifact"]
+        require(arm["resident_bytes"] == census["resident_bytes"] == sum(resident) and all(resident)
+                and arm["resident_delta_bytes"] == census["resident_delta_bytes"] == 0
+                and arm["unmatched_or_missing_native_dispatches"] == 0
+                and artifact["exported_wire_sha256"] == codec.sha256(artifact["wire_digests"])
+                and artifact["wire_bytes"] == sum(artifact["container_bytes"].values()),
+                f"{name}: resident or wire evidence differs")
+        fixed = priced["fixed_frames"]
+        require(artifact["quantizable_params"] == priced["quantizable_params"]
+                and all(artifact["container_bytes"].get(m) == size for m, size in fixed.items())
+                and artifact["payload_bpp"] == 8 * (artifact["wire_bytes"] - sum(fixed.values())) / priced["quantizable_params"],
+                f"{name}: quantizable bits-per-parameter basis differs")
+        row = {"label": name, "bpp": artifact["payload_bpp"], "kl": metrics["kl_mean"],
+               **{key: metrics[key] for key in ("kl_stderr", "kl_max", "kl_p95", "kl_p99", "ppl")}}
+        if "plan_inputs" in priced["inputs"]:
+            measured = read_pin(arm_dir, arm["assignment"])
+            require(measured.keys() == roles.keys() and artifact["assignment_sha256"] == codec.sha256(measured),
+                    f"{name}: served assignment differs")
+            candidates = {m: measured[units[0]] for m, units in priced["members"].items()}
+            for key, op in scope.operators.items():
+                if op.family == "stock":
+                    continue
+                module, = op.modules
+                if module in fixed or candidates[module] == op.candidate(op.reference_rungs[0]):
+                    checks = priced["cell_launch_agreement"][key]
+                    require(all(checks[p]["agreement"]["agrees"] is True and not checks[p]["problems"] for p in scope.phases),
+                            f"{name}: missing qualified cell for {key}")
+            if arm["kind"] == "uniform":
+                require(any(e["format_by_block"] == candidates and e["wire_bytes"] == artifact["wire_bytes"]
+                            and e["resident_by_rank"] == resident for e in priced["uniform_endpoints"].values()),
+                        f"{name}: control differs from measured uniform endpoint")
+            else:
+                require(arm.get("tessera_serving_scope"), f"{name}: missing serving scope")
+        require(arm["kind"] in ("pact", "uniform"), f"{name}: unknown arm kind")
+        served = arm
+        if arm["kind"] == "pact":
+            replay = arm["replay"]
+            case = solved["cases"][replay["case"]]
+            proposal = case["points"][replay["point_id"]]["proposal"]
+            receipt = arm["promotion_receipt"]
+            served = read_pin(arm_dir, receipt)
+            require(served["live_resident_bytes"] == resident and served["native_dispatches"] == arm["native_dispatches"]
+                    and served["scope_digest"] == scope.digest() and served["assignment_sha256"] == artifact["assignment_sha256"],
+                    f"{name}: receipt differs from the served arm")
+        if not historical:
+            from .pact_campaign_gold import dispatch_labels, workload_evidence, workload_phases
+            from .pact_campaign_plan import deployed
+            require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
+            inputs = priced["inputs"]
+            plan = read_pin(price_root, inputs["plan_inputs"])
+            require(inputs["plan_inputs"]["sha256"] == scope.profile_sha256
+                    and plan["topology_sha256"] == inputs["topology"]["sha256"]
+                    and evidence["protocol"]["sha256"] == scope.protocol_sha256
+                    and evidence["gate_ids"]["sha256"] == gate, f"{name}: workload inputs differ from scope")
+            protocol = read_pin(receipt_root, evidence["protocol"])
+            manifest_path = artifact["manifest"]["path"]
+            require(Path(manifest_path).name == manifest_path, f"{name}: manifest must be beside the served arm")
+            manifest = read_pin(arm_dir, artifact["manifest"])
+            modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest)
+            require(codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
+            labels = dispatch_labels({m: info["format"] for m, info in modules.items()}, scope.tensor_parallel)
+            phases = tuple(scope.phases)
+            if arm["kind"] == "pact":
+                frontier = read_pin(stage3, case["frontier"])
+                require(frontier["receipt_sha256"] == receipt_ref["sha256"], f"{name}: different workload receipt")
+                phases = workload_phases(frontier, scope)
+            expected = workload_evidence(phases, protocol["gate_phases"], scope, labels, priced["cell_launch_agreement"])
+            verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples))
+        if arm["kind"] == "uniform":
+            assignment = read_pin(arm_dir, arm["assignment"])
+            require(assignment.keys() == roles.keys(), f"{name}: control population differs")
+            from .pact_campaign_plan import manifest_format
+            if historical:
+                ref = artifact["manifest"]
+                evidence_ref = next((v for k,v in evidence.items() if k.startswith("manifest/") and v["sha256"] == ref["sha256"]), None)
+                manifest = read_pin(receipt_root, evidence_ref) if evidence_ref else read_pin(arm_dir, ref)
+            uniform = {manifest_format(info)[0] for info in manifest["modules"].values()}
+            require(set(assignment.values()) <= uniform, f"{name}: control differs from served formats")
+            if len(uniform) != 1:
+                require(historical, f"{name}: mixed reference requires served PACT promotion")
+                row["comparison_only"] = True
+            digest = assignment_serialization_sha256(assignment)
+            require(artifact["assignment_sha256"] == codec.sha256(assignment),
+                    f"{name}: control export differs")
+            rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest}
+            continue
+        path = output / name / "admitted.json"
+        path.parent.mkdir(parents=True)
+        admit_served_pact_v2_proposal(pin(stage3, proposal).path, pin(arm_dir, receipt).path, path,
+            proposal_config_sha256=proposal["sha256"], served_validation_receipt_sha256=receipt["sha256"],
+            frontier=pin(stage3, case["frontier"]).path, frontier_sha256=case["frontier"]["sha256"],
+            expected_teacher_sha256=teacher_sha, expected_runtime_contract_sha256=scope.contract_sha256,
+            expected_exported_wire_sha256=artifact["exported_wire_sha256"], max_resident_delta_bytes=0,
+            tessera_hessian=arm.get("hessian"), tessera_serving_scope=arm.get("tessera_serving_scope"))
+        admitted = build_validated_frontier_row(path, label=name, expected_receipt_sha256=receipt["sha256"])
+        require(all(admitted[key] == value for key, value in row.items()), f"{name}: served metrics differ")
+        rows[name] = admitted | {"path": str(path.relative_to(output))}
+        promoted += 1
+    require(0 < promoted < len(rows), "supply a served PACT point and a measured control")
+    write(output, "validation.json", codec.encoded({"results": list(rows.values())}))
+    flags = ["--validation-json", "validation.json", "--mode", spec["mode"], "--tail-veto", "kl_max",
+             "--output-layer-config", "selected_layer_config.json", "--output-assignment", "selected_assignment.json",
+             "--output-summary", "selection.json", "--tail-eta", str(tail_eta)]
+    if ack := spec.get("acknowledge_outstanding_uniform_control"):
+        flags += ["--acknowledge-outstanding-uniform-control", ack]
+    with chdir(output):
+        if select_frontier(flags):
+            raise ValueError("frontier selection failed")
+
+    if closure := spec.get("fill_control"):
+        from .pact_campaign_control import fill_control
+        from .pact_campaign_io import campaign_json
+
+        selected = campaign_json((output / "selection.json").read_bytes())["selected"]["label"]
+        fill_control(closure, base, output, selected, arms)

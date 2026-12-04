@@ -542,6 +542,44 @@ def test_tp_site_expansion_binds_repeated_rank0_reader_labels_by_occurrence(tmp_
     assert rank_readers == [["a/shared", "a/shared"], ["1/a/m1", "1/a/m2"]]
 
 
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_large_stock_passthrough_and_fixed_frame_share_storage(tmp_path, ranks):
+    observations, tables = case(tmp_path, ranks=ranks)
+    ngram_bytes = 40_960_917_504
+    scope = observations["scope"]
+    backings = [{k: v for k, v in row.items() if k != "evidence"}
+                for row in observations["resident_inventory"]]
+    for rank in range(ranks):
+        operator = f"stock-{rank}"
+        scope["operators"][operator] = op_row("stock", "ngram", ("embed",), (1024,), rank=rank)
+        owner = dict(operator=operator, module="ngram", tensor="weight")
+        backings.append(dict(rank=rank, backing="ngram", byte_count=ngram_bytes // ranks, owners=[owner]))
+        # The fixed adapter and each selected block also own this same seven-byte backing.
+        next(b for b in backings if b["rank"] == rank and b["backing"] == "common")["owners"].append(
+            owner | {"tensor": "shared"})
+    census = pin(tmp_path, "large_census", dict(scope_sha256=ComminglingScope.parse(scope).digest(),
+        modules={k: op["modules"] for k, op in scope["operators"].items()}, backings=backings))
+    observations["evidence"]["resident_tensors"] = dict(path=census.path.name, sha256=census.sha256,
+                                                         byte_count=census.path.stat().st_size)
+    observations["resident_inventory"] = [row | {"evidence": "resident_tensors"} for row in backings]
+    source, receipt = open_receipt(tmp_path, observations)
+    topology = replace(tables.pop("topology"), fixed_resident=(13 + ngram_bytes // ranks,) * ranks,
+                       fixed_wire_manifest={"adapter": A})
+    built = build_physical_schedule(topology, receipt, **tables)
+    assert built.schedule["fixed_wire"] == 5
+    assert ["stock-0", "ngram"] in built.schedule["fixed_owners"]
+    args = dict(schedule=write_physical_schedule(built, tmp_path / "schedule.json"), receipt=source,
+                expected_scope=scope, workload=decode_workload(), caps=WorkloadCaps(61, None, None, 10),
+                objective="decode_ms")
+    doc = solve_and_publish_v2(**args)
+    point, = doc["points"]
+    assert point["wire_bytes"] == 61
+    assert point["resident_by_rank"] == [n + ngram_bytes // ranks for n in [97, 101][:ranks]]
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    replay = replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=point["point_id"], **args)
+    assert replay.assignment_sha256 == point["assignment_sha256"]
+
+
 def test_fixed_manifest_multi_rung_full_census_solves_replays_and_refuses_tampered_owners(tmp_path):
     observations, tables = hybrid_case(tmp_path)
     scope = observations["scope"]

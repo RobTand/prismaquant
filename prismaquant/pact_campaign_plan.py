@@ -1,0 +1,325 @@
+"""Plan PACT research menus from checkpoint headers, the profile and the Tessera producer."""
+from collections import defaultdict
+from dataclasses import asdict
+from fnmatch import fnmatchcase
+from functools import lru_cache
+from itertools import groupby
+from math import prod
+
+from .source_read_plan import read_artifact_header
+from .lane_declarations import load_lane_spec
+from .model_profiles import detect_profile
+from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
+from .tessera_export_surface import tessera_surface
+from .tessera_plan_writer import parse_entry
+
+from .pact_campaign_io import campaign_json, read_pin, require, role_digest, write
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes
+
+
+def format_entry(fmt):
+    kind, choice = parse_entry("campaign menu", fmt)
+    if kind != "tessera":
+        raise ValueError(f"unsupported Tessera choice {fmt}")
+    grid, rung, _, activation = choice
+    result = {"grid": grid, "q256": rung}
+    if activation is not None:
+        result["activation_contract"] = activation
+    return result
+
+
+@lru_cache(maxsize=4096)
+def rank_shape(fmt, shape, degree, axis, structure):
+    from tessera.serving.scheme import require_full_activation_k
+
+    from .activation_operators import candidate_activation
+    from .tessera_formats import parse_tessera_format_name
+    from .tessera_menu import shard_shape, tessera_tp_legal
+
+    family, rung = parse_tessera_format_name(fmt)
+    legal, reason = tessera_tp_legal(family, rung, shape, tp_degree=degree, parallel_kind=axis,
+                                     structure=structure, require_attested_world=True)
+    if not legal:
+        raise ValueError(reason)
+    if operator := candidate_activation(fmt):
+        require_full_activation_k(fmt, operator, degree > 1 and axis == "row")
+    return shard_shape(shape, degree, axis)
+
+
+def producer_blocks(plan, topology):
+    """Fixed Tessera frames need the same cached wires as solver-selected frames."""
+    return [*topology["blocks"], *(
+        {"module": name, "members": members, "candidate_formats": [(fmt, fmt)]}
+        for name, members in plan["fixed_members"].items()
+        for fmt in [topology["fixed_wire_manifest"][name]])]
+
+
+def shared_files(spec, base, expected):
+    """Bind dedicated shards to the checkpoint's exact BF16 names and shapes."""
+    from pathlib import Path
+    import stat
+    from .source_read_plan import read_tensor_header
+
+    index = read_pin(base, spec["index"])["weight_map"]
+    hashes = read_pin(base, spec["sha256sums"])
+    root = (base / spec["sha256sums"]["path"]).resolve().parent
+    require(index.keys() == expected.keys() and set(index.values()) == hashes.keys(),
+            "shared-file index differs from fixed BF16 tensors")
+    by_file = defaultdict(set)
+    for tensor, name in index.items():
+        require(Path(name).name == name and name.endswith(".safetensors"), f"invalid shared shard {name}")
+        by_file[name].add(tensor)
+    mounts = {}
+    for name, tensors in by_file.items():
+        path = root / name
+        require(stat.S_ISREG(path.lstat().st_mode), f"expected a regular shared shard at {path}")
+        header = read_tensor_header(path)
+        require(header.keys() == tensors and all(header[k]["dtype"] == "BF16" and
+                header[k]["shape"] == expected[k]["shape"] for k in tensors), f"wrong shared shard roster at {path}")
+        mounts[name] = dict(source=str(path), sha256=hashes[name])
+    return index, mounts
+
+
+def build_campaign_plan(spec, base, output):
+    degree = spec["tensor_parallel"]
+    require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
+    model = base / spec["model"]
+    config_bytes = (model / "config.json").read_bytes()
+    config = campaign_json(config_bytes)
+    source_index = model / "model.safetensors.index.json"
+    profile = detect_profile(str(model), config=config)
+    structure = profile.structure_spec()
+    if structure is None or not structure.pact.declared:
+        raise ValueError(f"{profile.name} has no declared PACT scope")
+    lane = load_lane_spec(spec["lane"])
+    if lane.export_container != "tessera":
+        raise ValueError(f"unsupported PACT campaign lane {lane.id}")
+    placement = None
+    if degree > 1:
+        from .serving_profile_data import load_serving_profile_metadata
+
+        placement = load_serving_profile_metadata(spec["serving_profile"]).tensor_parallel
+        require(placement.world_size == degree, "serving profile and campaign world sizes differ")
+    surface = tessera_surface()
+    _, dense, packed, routed = surface.quantizable(model)
+    header = read_artifact_header(model)
+    sizes = {k: row["data_offsets"][1] - row["data_offsets"][0] for k, row in header.items()}
+    fixed = {}
+    for pattern in spec.get("fixed_bf16", ()):
+        matches = [k for k in dense if fnmatchcase(k, pattern)]
+        if not matches or fixed.keys() & set(matches):
+            raise ValueError(f"empty or overlapping fixed BF16 group {pattern}")
+        for k in matches:
+            if header[k]["dtype"] != "BF16" or sizes[k] != 2 * prod(dense[k]):
+                raise ValueError(f"expected a two-byte source tensor at {k}")
+            fixed[k] = sizes[k]
+    shared = {}
+    if offload := spec.get("disk_offload"):
+        index, files = shared_files(offload, base, {k: header[k] for k in fixed})
+        shared = dict(weight_map=index, files=files, payload_bytes=sum(fixed[k] for k in index))
+        if "row_binding" in offload:
+            shared["row_binding"] = read_pin(base, offload["row_binding"])
+    manifest = spec.get("fixed_wire_manifest", {})
+    menus = spec["candidate_formats"]
+    entries = {fmt: format_entry(fmt) for formats in menus.values() for fmt in formats}
+    groups = defaultdict(dict)
+    producer_modules = {}
+    passthrough = {}
+    source_keys = {}
+    source_shapes = {}
+    for tensor, shape in dense.items():
+        name = tensor.removesuffix(".weight")
+        recipe = profile.live_to_recipe_name(name)
+        # Unselected routers stay BF16 in the producer even without a plan entry.
+        if surface.MOE_ROUTER.fullmatch(tensor):
+            continue
+        if tensor in fixed or profile.is_pinned_name(recipe):
+            passthrough[tensor] = "PASSTHROUGH"
+            continue
+        group = structure.fused_group_for(recipe) or recipe
+        # Retain the checkpoint namespace when the profile maps it to a native fused owner.
+        layer_prefix = profile.body_layer_prefix() + "."
+        _, suffix = group.removeprefix(layer_prefix).split(".", 1)
+        _, member = recipe.removeprefix(layer_prefix).split(".", 1)
+        require(name.endswith(member), f"cannot map checkpoint owner for {name}")
+        producer = name.removesuffix(member) + suffix
+        require(producer_modules.setdefault(group, producer) == producer, "ambiguous checkpoint fusion")
+        groups[group][recipe] = prod(shape)
+        source_keys[recipe] = tensor
+        source_shapes[recipe] = tuple(shape)
+    stacks = {**dict.fromkeys(surface.expert_stacks(routed), surface.MOE_SOURCE_UNPACKED),
+              **dict.fromkeys(surface.packed_expert_stacks(packed), spec.get("packed_source_layout"))}
+    requests = {k: dict(entries[menus["routed_moe"][0]], source_layout=layout) for k, layout in stacks.items()}
+    projected = surface.project_expert_plan({**routed, **packed}, config, requests)["stacks"]
+    layouts, expert_units = {}, {}
+    for stack, record in projected.items():
+        group = profile.live_to_recipe_name(stack)
+        layouts[group] = {"source": stack, "source_layout": record["source_layout"],
+                          "layer": int(group.removeprefix(profile.body_layer_prefix()+".").split(".", 1)[0]),
+                          "experts": len({u["expert"] for u in record["units"]})}
+        for unit in record["units"]:
+            name = profile.live_to_recipe_name(unit["tensor"].removesuffix(".weight"))
+            expert_units[name] = unit
+            source_shapes[name] = unit["rows"], unit["cols"]
+            groups[group][name] = prod(source_shapes[name])
+
+    if layouts and structure.pact.dense_layer_end is not None:
+        require(min(s["layer"] for s in layouts.values()) == structure.pact.dense_layer_end,
+                "first routed checkpoint layer differs from the profile")
+
+    fixed_entries, fixed_members = {}, {}
+    require(manifest.keys() <= groups.keys(), "fixed frame absent from the checkpoint")
+    rank_shapes = {}
+    fused = {g.target_suffix: g.member_suffixes for g in structure.fused_groups}
+    layers = defaultdict(list)
+    for group, weights in groups.items():
+        rel = group.removeprefix(profile.body_layer_prefix() + ".")
+        layer, role = rel.split(".", 1)
+        members = tuple(weights)
+        if role in fused:
+            members = tuple(group.removesuffix(role) + suffix for suffix in fused[role])
+            if set(members) != weights.keys():
+                raise ValueError(f"incomplete fused group {group}")
+        category = "routed_moe" if group in layouts else "dense"
+        formats = menus.get(role, menus[category])
+        if group in manifest:
+            require(manifest[group] in entries, f"unknown fixed format for {group}")
+            formats = [manifest[group]]
+        if placement:
+            local = {}
+            for unit in members:
+                axis = placement.kind_for(unit)
+                if splits := structure.pact.tp_splits_for_role(unit.rsplit(".", 1)[-1]):
+                    require(splits == (degree if axis == "row" else 1), f"PACT/serving K split differs for {unit}")
+                allowed = {}
+                for fmt in formats:
+                    try:
+                        allowed[fmt] = rank_shape(fmt, source_shapes[unit], degree, axis, category)
+                    except ValueError:
+                        continue
+                formats = [fmt for fmt in formats if fmt in allowed]
+                require(formats, f"no contract-supported TP{degree} candidate for {group}/{unit}")
+                shape, = set(allowed.values())
+                local[unit] = shape
+            rank_shapes.update(local)
+        if group in manifest:
+            fixed_members[group] = list(members)
+            entry = entries[manifest[group]]
+            if group in layouts:
+                stack = layouts[group]
+                fixed_entries[stack["source"]] = dict(entry, source_layout=stack["source_layout"])
+            else:
+                fixed_entries.update({source_keys[unit]: entry for unit in members})
+            continue
+        candidates = tuple((fmt, fmt) for fmt in formats)
+        require(candidates and len(candidates) == len(set(candidates)), f"empty or duplicate menu for {group}")
+        block = BlockTopology(int(layer), role, group, members, group, group, candidate_formats=candidates)
+        layers[int(layer)].append(block)
+    count = profile.pact_layer_count(config)
+    fixed_layers = {int(m.removeprefix(profile.body_layer_prefix()+".").split(".", 1)[0]) for m in manifest}
+    if set(layers) | fixed_layers != set(range(count)):
+        raise ValueError("the block roster differs from the source layer count")
+    ordered = [sorted(layers[i], key=lambda b: b.module) for i in range(count)]
+    quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
+    fixed_source = {k: size for k, size in sizes.items() if k not in quantized_sources}
+    # Headers give a source estimate. Pricing replaces it with unique live storage on each rank.
+    resident = (sum(fixed_source.values()) - shared.get("payload_bytes", 0),) if degree == 1 else tuple(read_pin(base, spec["fixed_resident_by_rank"]))
+    require(len(resident) == degree and all(type(n) is int and n >= 0 for n in resident), "invalid rank placement")
+    topology = build_sequential_topology(ordered, lambda a, b: f"{a.group_name}->{b.group_name}",
+                                         fixed_resident=resident, fixed_wire_manifest=manifest, fixed_wire=spec.get("fixed_wire", 0))
+    roster = write(output, "topology.json", codec.encoded(asdict(topology)))
+    write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=roster["sha256"],
+        config_sha256=bytes_sha256hex(config_bytes), index_sha256=file_sha256hex(source_index) if source_index.exists() else None,
+        producer_modules=producer_modules, runtime_modules={module: profile.to_vllm_internal_name(module) for module in groups},
+        lane=lane.id, architectures=config["architectures"], engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
+        shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
+        source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest))))
+
+
+def export_plan(spec, base, output):
+    """Expand one solver assignment to the complete producer plan in checkpoint names."""
+    inputs = read_pin(base, spec["plan_inputs"])
+    topology = read_pin(base, spec["topology"])
+    require(inputs["topology_sha256"] == spec["topology"]["sha256"], "different export topology")
+    assignment = read_pin(base, spec["assignment"])
+    entries = dict(inputs["passthrough"], **inputs["fixed_entries"])
+    expected = {unit for block in topology["blocks"] for unit in block["members"]}
+    require(assignment.keys() == expected, "export assignment differs from planned members")
+    for block in topology["blocks"]:
+        fmts = {assignment[unit] for unit in block["members"]}
+        require(len(fmts) == 1 and fmts <= {fmt for _, fmt in block["candidate_formats"]},
+                f"export assignment outside menu for {block['module']}")
+        entry = inputs["format_entries"][fmts.pop()]
+        if stack := inputs["stacks"].get(block["module"]):
+            entries[stack["source"]] = dict(entry, source_layout=stack["source_layout"])
+        else:
+            entries.update({inputs["source_keys"][unit]: entry for unit in block["members"]})
+    tessera_surface().validate_serving_plan(entries)
+    write(output, "plan.json", indent2_json_file_bytes(entries))
+    if shared := inputs["shared_files"]:
+        write(output, "body-plan.json", indent2_json_file_bytes({k: v for k, v in entries.items() if k not in shared["weight_map"]}))
+
+
+def local_geometry(info, rank_shapes):
+    roles = info["source_roles"]
+    shapes = [rank_shapes.get(n,(r["rows"],r["cols"])) for n,r in zip(info["member_order"],roles,strict=True)]
+    launch = shapes
+    if "source_layout" in info:
+        launch = [s for r,s in zip(roles,shapes,strict=True) if r["expert"] == roles[0]["expert"] and r["group"] == "w13"]
+    columns, = {cols for _,cols in launch}
+    return [rows for rows,_ in shapes], (sum(rows for rows,_ in launch), columns)
+
+
+def manifest_format(info):
+    from .activation_operators import candidate_format
+    from tessera.serving import scheme
+    from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
+
+    contract = info.get("activation_contract") or scheme.ROUTES[info["family"]]["activation_contract"]
+    family = PAYLOAD_FAMILY_BY_ROUTE[info["family"]]
+    fmt, = {candidate_format(f"{family}_R{r['q256']}", contract) for r in info["roles"]}
+    return fmt, contract
+
+
+def deployed(plan, topo, manifest):
+    """Bind producer module and role names to profile units in producer order."""
+
+    expected = {b["module"]: b["members"] for b in topo["blocks"]}
+    by_roster = {tuple(members):m for m,members in (expected | plan["fixed_members"]).items()}
+    source_keys = {v: k for k,v in plan["source_keys"].items()}
+    source_keys.update({v["tensor"]: k for k,v in plan["expert_units"].items()})
+    modules, assignment = {}, {}
+    for native, info in manifest["modules"].items():
+        roles = [source_keys[r["tensor"]] for r in info["roles"]]
+        grouped = list(dict.fromkeys(roles))
+        module = by_roster[tuple(grouped)]
+        require(module not in modules, "ambiguous producer module")
+        fmt, contract = manifest_format(info)
+        source_roles = []
+        for tensor, parts in groupby(info["roles"], key=lambda r: r["tensor"]):
+            parts = list(parts)
+            first = parts[0]
+            if len(parts) == 1:
+                if "source_layout" not in info:
+                    require(first.get("row_offset", 0) == 0 and first.get("padding_rows", 0) == 0
+                            and first.get("source_rows", first["rows"]) == first["rows"],
+                            f"incomplete exported dense slice for {tensor}")
+                source_roles.append(first)
+                continue
+            total = 0
+            for part in parts:
+                require(part["row_offset"] == total and part["padding_rows"] == 0 and part["cols"] == first["cols"]
+                        and part["q256"] == first["q256"] and part["source_rows"] == first["source_rows"],
+                        f"invalid exported dense slices for {tensor}")
+                total += part["rows"]
+            require(total == first["source_rows"], f"incomplete exported dense slices for {tensor}")
+            source_roles.append(dict(first, rows=total, cached_blob_sha256=role_digest([r["cached_blob_sha256"] for r in parts])))
+        require(len(source_roles) == len(grouped), f"interleaved source rows at {module}")
+        modules[module] = info | dict(source_module=native, member_order=grouped, source_roles=source_roles,
+                                      format=fmt, contract=contract)
+        if module in expected:
+            assignment.update(dict.fromkeys(grouped, fmt))
+        else:
+            require(fmt == topo["fixed_wire_manifest"][module], f"wrong fixed format for {module}")
+    require(modules.keys() == expected.keys() | topo["fixed_wire_manifest"].keys(), "incomplete export roster")
+    return modules, assignment
