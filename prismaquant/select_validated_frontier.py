@@ -1539,8 +1539,9 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
                 "eta": float(eta_value),
                 "source": eta_source,
             })
-    if any(isinstance(row, Mapping) and row.get("comparison_only") and row.get("path") == selected["path"] for row in results):
-        raise ValueError(_MIXED_REFERENCE_REFUSAL)
+    if _recorded_wave2c and any(isinstance(row, Mapping) and row.get("comparison_only")
+                                and row.get("path") == selected["path"] for row in results):
+        raise ValueError("comparison-only control cannot be selected")
     resolved_payload = selected.get("resolved_assignment_payload")
     served = PACT_V2_RECEIPT_PIN in selected
     selected_payload = dict(resolved_payload) if isinstance(resolved_payload, Mapping) else source_cache[selected["path"]]

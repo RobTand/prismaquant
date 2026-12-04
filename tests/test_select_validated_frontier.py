@@ -1856,3 +1856,43 @@ def test_selector_refuses_non_list_results_without_overwriting_outputs(tmp_path)
     with pytest.raises(ValueError, match=r"^--validation-json must contain a results list$"):
         main(["--validation-json", str(validation), "--output-layer-config", str(paths[0]), "--output-assignment", str(paths[1]), "--output-summary", str(paths[2])])
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_comparison_only_row_sharing_override_path_does_not_block_eligible_winner(tmp_path):
+    override = tmp_path / "override.json"
+    override.write_text("{}")
+    rows = []
+    for label, fmt, bpp, kl, cmp_only in (
+        ("reference", "BF16", 16.0, 0.001, True),
+        ("candidate", "FP8_E4M3", 8.0, 0.009, False),
+    ):
+        assignment = {"model.layers.0.self_attn.o_proj": fmt}
+        digest = assignment_serialization_sha256(assignment)
+        resolved = {
+            "schema": RESOLVED_ASSIGNMENT_SCHEMA,
+            "source_path": str(override),
+            "assignment": assignment,
+            "assignment_sha256": digest,
+        }
+        row = {
+            "label": label, "path": str(override), "bpp_scope": BODY_BPP, "bpp": bpp,
+            "kl_mean": kl, "assignment_sha256": digest,
+            "resolved_assignment_payload": resolved,
+            "resolved_assignment_payload_sha256": _canonical_payload_sha256(resolved),
+        }
+        if cmp_only:
+            row["comparison_only"] = True
+        rows.append(row)
+    validation = tmp_path / "validation.json"
+    validation.write_text(json.dumps({"results": rows}))
+    recipe, picked, summary = (tmp_path / name for name in ("recipe.json", "assignment.json", "summary.json"))
+    assert main(_selector_args(validation, recipe, picked, summary)) == 0
+    published = json.loads(summary.read_text())
+    assert published["selected"]["label"] == "candidate"
+    assert [row["label"] for row in published["frontier"]] == ["candidate"]
+    assert [row["label"] for row in published["comparison_only_rows"]] == ["reference"]
+    assert json.loads(picked.read_text())["assignment"] == {"model.layers.0.self_attn.o_proj": "FP8_E4M3"}
+    wave2c_out = [tmp_path / name for name in ("w_recipe.json", "w_assignment.json", "w_summary.json")]
+    with pytest.raises(ValueError, match="comparison-only control cannot be selected"):
+        main(_selector_args(validation, *wave2c_out), _recorded_wave2c=True)
+    assert not any(path.exists() for path in wave2c_out)
