@@ -91,6 +91,7 @@ from typing import Any, Callable, Iterable, Mapping
 from .source_read_plan import safetensors_prefix_length
 from .checkpoint_identity import check_checkpoint_load_config
 from .digests import IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex
+from .mount_facts import MOUNTINFO_PATH, find_mount
 from . import shipcard_rs
 from .shipcard_evidence import is_route_census_evidence_file, route_census_evidence_name
 from .shipcard_slots import (
@@ -1246,23 +1247,11 @@ def _require_protected_path_chain(path: Path, *, as_parent: bool = False) -> os.
     return info
 
 
-_MOUNTINFO_ESCAPES = {b"040": b" ", b"011": b"\t", b"012": b"\n", b"134": b"\\"}
-
-
-def _is_mountpoint(path: Path, *, mountinfo_path: Path = Path("/proc/self/mountinfo")) -> bool:
+def _is_mountpoint(path: Path, *, mountinfo_path: Path = MOUNTINFO_PATH) -> bool:
     if os.path.ismount(path):
         return True
-    target = os.fsencode(path.absolute())
-    try:
-        for line in mountinfo_path.read_bytes().splitlines():
-            fields = line.split()
-            if len(fields) >= 10 and re.sub(
-                rb"\\(040|011|012|134)", lambda match: _MOUNTINFO_ESCAPES[match[1]], fields[4]
-            ) == target:
-                return True
-    except OSError:
-        pass
-    return False
+    mount = find_mount(path, table=mountinfo_path)
+    return mount is not None and mount.point == os.path.abspath(path)
 
 
 def _is_read_only_mount(path: Path, fd: int) -> bool:

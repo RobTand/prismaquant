@@ -10,6 +10,7 @@ from typing import Mapping
 
 
 _MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
+MOUNTINFO_PATH = Path("/proc/self/mountinfo")
 
 
 @dataclass(frozen=True)
@@ -19,7 +20,7 @@ class MountFacts:
     options: Mapping[str, str]
 
 
-def find_mount(path: str | Path, *, table: str | Path = "/proc/self/mountinfo") -> MountFacts | None:
+def find_mount(path: str | Path, *, table: str | Path = MOUNTINFO_PATH) -> MountFacts | None:
     target = os.path.abspath(path)
     try:
         rows = Path(table).read_text().splitlines()
