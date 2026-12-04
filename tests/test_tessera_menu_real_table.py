@@ -186,15 +186,7 @@ def _assignment(config) -> dict[str, str]:
 
 @campaign_table
 def test_the_expansion_reads_the_guards_own_predicate(installed_contract, priced):
-    """Lesson 1 of issue #19, pinned behaviourally rather than by reading code.
-
-    The bug's shape was two functions that each looked right and disagreed
-    about which set they described.  The repair was to make the token's
-    expansion call the predicate the guard refuses on, so this asserts exactly
-    that coupling: move the predicate and the expansion moves with it.  A
-    second copy of the legality decision -- the thing that caused this -- would
-    leave the expansion unchanged here.
-    """
+    """The real table expands only to rungs the guard admits."""
     assert len(priced) > 100, f"expected the campaign's dense table, got {priced[:5]}"
 
     # The scoped table answers only at a scope; the token and the guard are
@@ -217,11 +209,7 @@ def test_the_expansion_reads_the_guards_own_predicate(installed_contract, priced
 def test_the_expansion_narrows_with_the_predicate_it_shares(
     monkeypatch, installed_contract, priced,
 ):
-    """Refuse everything at the predicate and the token must expand to nothing.
-
-    This is the coupling test proper: it does not assert *which* rungs are
-    attested, only that the token's answer is the guard's answer.
-    """
+    """Expansion keeps explicit formats when its supplied predicate refuses every rung."""
     monkeypatch.setattr(fr, "format_is_producer_eligible", lambda name, **scope: False)
     menu, dropped = tessera_lane.expand_menu_tokens_report(
         ["NVFP4", tm.MENU_TOKEN], priced, context_by_unit={"unit": _dense_context()},
