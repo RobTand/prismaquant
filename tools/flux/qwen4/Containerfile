@@ -1,0 +1,46 @@
+FROM 192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:9034d06dee1e809df19df88bfaa1ade5442bde01dbeb87907aa10e7fc9aae52d AS capture
+LABEL org.opencontainers.image.base.digest=sha256:9034d06dee1e809df19df88bfaa1ade5442bde01dbeb87907aa10e7fc9aae52d
+RUN TMPDIR=/workspace uv pip install --no-cache --no-deps --only-binary :all: \
+    'fla-core==0.6.1' 'accelerate==1.15.0' 'datasets==5.1.0' \
+    'multiprocess==0.70.19' 'pandas==3.1.2' 'pyarrow==26.0.1' \
+    'python-dateutil==4.0.0' 'tzdata==2026.6' 'xxhash==4.0.2'
+
+FROM localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a
+ARG VLLM_COMMIT=dae9b505a388eb8ba63e7304ce0dc82ba9e1ed14
+ARG TRANSFORMERS_COMMIT=e5f7ee364564d7ab48ae13507bbbb7bd4326fbda
+ARG TESSERA_COMMIT=130ae7679d7f699a3898a2ec98ee16fb04a6db7f
+ARG TESSERA_CONTRACT_SHA256=649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67
+ARG BUILD_JOBS=5
+LABEL org.opencontainers.image.base.digest=sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a \
+    io.prismaquant.vllm.commit=$VLLM_COMMIT \
+    io.prismaquant.transformers.commit=$TRANSFORMERS_COMMIT \
+    io.prismaquant.tessera.commit=$TESSERA_COMMIT
+ENV MAX_JOBS=$BUILD_JOBS CMAKE_BUILD_PARALLEL_LEVEL=$BUILD_JOBS CARGO_BUILD_JOBS=$BUILD_JOBS \
+    MAKEFLAGS=-j${BUILD_JOBS} NINJAFLAGS=-j${BUILD_JOBS} NVCC_THREADS=1 \
+    OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCH_CUDA_ARCH_LIST=12.1a
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates libdw-dev libnuma-dev \
+    libprotobuf-dev protobuf-compiler pkg-config && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    uv pip install --no-cache --extra-index-url https://download.pytorch.org/whl/cu130 \
+        'torch==2.14.0+cu130' 'torchvision==0.29.1+cu130' 'torchaudio==2.11.0+cu130'; \
+    printf '%s\n' 'torch==2.14.0+cu130' 'torchvision==0.29.1+cu130' 'torchaudio==2.11.0+cu130' \
+        'nvidia-nccl-cu13==2.30.7' 'fastapi[standard]>=0.115.0,<0.137.0' \
+        "transformers @ git+https://github.com/huggingface/transformers.git@${TRANSFORMERS_COMMIT}" > /workspace/qwen4-runtime-overrides.txt; \
+    ln -sf /usr/lib/aarch64-linux-gnu/libnccl.so.2 /usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib/libnccl.so.2
+RUN set -eux; \
+    git init -q /build-vllm; \
+    cd /build-vllm; \
+    git remote add origin https://github.com/vllm-project/vllm.git; \
+    git fetch -q --depth=1 origin "$VLLM_COMMIT"; \
+    git checkout -q --detach FETCH_HEAD; \
+    test "$(git rev-parse HEAD)" = "$VLLM_COMMIT"; \
+    git submodule update --init --recursive --depth=1; \
+    uv pip install --no-cache --extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match --prerelease allow --override /workspace/qwen4-runtime-overrides.txt \
+        -r requirements/build/cuda.txt -r requirements/cuda.txt \
+        "transformers @ git+https://github.com/huggingface/transformers.git@${TRANSFORMERS_COMMIT}"; \
+    uv build --no-cache --no-build-isolation --wheel --out-dir /build-wheel . -v; \
+    git diff --exit-code; \
+    uv pip install --no-deps --no-cache /build-wheel/*.whl; \
+    rm -rf /build-vllm /build-wheel
+RUN uv pip install --no-cache --no-deps "tessera-quant @ git+https://github.com/RobTand/tessera.git@${TESSERA_COMMIT}" \
+    && echo "$TESSERA_CONTRACT_SHA256  /usr/local/lib/python3.12/dist-packages/tessera/serving/runtime_contract.json" | sha256sum -c -
