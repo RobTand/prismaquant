@@ -2,6 +2,7 @@
 from collections import Counter
 from contextlib import chdir
 from math import exp, isclose, sqrt
+from pathlib import Path
 from statistics import mean, stdev
 
 from .commingling_receipt import ComminglingScope
@@ -23,7 +24,7 @@ def select(spec, base, output, *, frontier_base=None, recorded_selection=None):
     require(priced["scope_digest"] == scope.digest()
             and priced["schedule"]["sha256"] == solved["inputs"]["schedule"]["sha256"], "different price schedule")
     receipt_ref = priced["inputs"]["receipt"]
-    price_root = pin(frontier_base or base, spec["prices"]).path.parent
+    price_root = Path(priced["input_directory"])
     receipt_root = pin(price_root, receipt_ref).path.parent
     evidence = read_pin(price_root, receipt_ref)["evidence"]
     teacher = read_pin(base, spec["teacher"])

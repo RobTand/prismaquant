@@ -625,8 +625,9 @@ def test_held_out_layout_comes_from_assignment(tmp_path):
 
 def test_stage4_plan_precedes_model_load(tmp_path):
     from prismaquant.pact_campaign_gold import stage4_scope
-    from tests.pact_v2_fixtures import receipt_fixture
+    from tests.pact_v2_fixtures import BF, op_row, receipt_fixture
     scope = receipt_fixture(tmp_path)["scope"]
+    scope["operators"] = {"q":op_row(BF,"q",["q"],[1024])}
     spec = dict(scope=write(tmp_path, "measured.json", codec.encoded(scope)),plan_inputs={"sha256":"f"*64})
     with pytest.raises(ValueError, match="plan differs"):
         stage4_scope(spec,tmp_path)

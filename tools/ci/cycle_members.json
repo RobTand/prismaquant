@@ -927,6 +927,7 @@
     "//:prismaquant/day0_model_intake",
     "//:prismaquant/export_structure",
     "//:prismaquant/lane_shipcard",
+    "//:prismaquant/pact_campaign_control",
     "//:prismaquant/prepriced_cost",
     "//:prismaquant/release_receipts",
     "//:prismaquant/ship_gates",
