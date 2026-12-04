@@ -1,0 +1,302 @@
+"""Compose regular-file checkpoint views for a body export and shared BF16 shards."""
+from collections import defaultdict
+from pathlib import Path
+import os
+import stat
+
+from .digests import DIRECT_ASCII_STRICT as codec, file_range_sha256hex, file_sha256hex
+from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, write, require_spark_host
+from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
+
+from .pact_campaign_io import INDEX, loader_inventory, readonly_files
+
+
+def verify_shared_source(model, src, shared):
+    """Prove whole-file identity or compare the tensor byte ranges of split shards."""
+    for filename, ref in shared["files"].items():
+        path = Path(ref["source"])
+        require(file_sha256hex(path) == ref["sha256"], f"shared shard digest differs at {path}")
+        keys = [k for k, f in shared["weight_map"].items() if f == filename]
+        original = {model / src[k] for k in keys}
+        if len(original) == 1 and next(iter(original)).name == filename:
+            require(file_sha256hex(next(iter(original))) == ref["sha256"], f"source shard differs at {filename}")
+            continue
+        headers = {p: read_safetensors_header(str(p)) for p in {*original, path}}
+        for key in keys:
+            spans = [tensor_span(*headers[p], str(p), key) for p in (model / src[key], path)]
+            digests = [file_range_sha256hex(p, start, end - start) for p, start, end in spans]
+            require(digests[0] == digests[1], f"shared BF16 values differ for {key}")
+
+
+def bind_shared_view(shared, checkpoint, active):
+    for filename, ref in shared["files"].items():
+        readonly_files([checkpoint/filename])
+        require(file_sha256hex(checkpoint / filename) == ref["sha256"], f"changed served BF16 rows in {filename}")
+    for key, filename in shared["weight_map"].items():
+        require(active[key] == filename and (checkpoint / filename).samefile(shared["files"][filename]["source"]),
+                f"checkpoint did not mount the shared rows for {key}")
+
+
+def bind_teacher_view(plan, checkpoint, file_hashes):
+    """Bind the vLLM BF16 teacher's body and row files to the authenticated source."""
+    source = Path(plan["model"])
+    shared = plan["shared_files"]
+    require(file_sha256hex(source / "config.json") == file_sha256hex(checkpoint / "config.json"),
+            "BF16 teacher configuration differs")
+    index = "model.safetensors.index.json"
+    original = campaign_json((source / index).read_bytes())["weight_map"]
+    active = campaign_json((checkpoint / index).read_bytes())["weight_map"]
+    require(original.keys() == active.keys(), "BF16 teacher population differs")
+    bind_shared_view(shared, checkpoint, active)
+    # Unchanged body files bind by their whole-file digest. The split shard binds by tensor.
+    verified = {}
+    headers = {}
+    for key in original.keys() - shared["weight_map"].keys():
+        pair = source / original[key], checkpoint / active[key]
+        if pair not in verified:
+            verified[pair] = pair[0].samefile(pair[1]) or file_sha256hex(pair[1]) == file_hashes[original[key]]
+        if verified[pair]:
+            continue
+        spans = []
+        for path in pair:
+            if path not in headers:
+                headers[path] = read_safetensors_header(str(path))
+            spans.append(tensor_span(*headers[path], str(path), key))
+        require(all(headers[pair[0]][0][key][k] == headers[pair[1]][0][key][k] for k in ("dtype", "shape"))
+                and len({file_range_sha256hex(path, start, end-start) for path, start, end in spans}) == 1,
+                f"BF16 teacher body differs for {key}")
+
+
+def passthrough_identity(root, mapping, keys):
+    headers = {}
+    records = {}
+    for key in sorted(keys):
+        require(key in mapping and Path(mapping[key]).name == mapping[key], f"missing passthrough {key}")
+        path = root / mapping[key]
+        if path not in headers:
+            headers[path] = read_safetensors_header(str(path))
+        header = headers[path]
+        _, start, end = tensor_span(*header, str(path), key)
+        row = header[0][key]
+        records[key] = [row["dtype"], row["shape"], file_range_sha256hex(path, start, end-start)]
+    return records
+
+
+def composed_index(body, mapping, shared):
+    payload = sum(end-start for name in set(mapping.values())
+                  for row in read_tensor_header(body/name).values() for start,end in [row["data_offsets"]])
+    return dict(metadata=dict(total_size=payload+shared["payload_bytes"]), weight_map=mapping | shared["weight_map"])
+
+
+def read_rank_frame_receipt(plan, modules, checkpoint, campaign):
+    from .pact_campaign_io import runtime_command
+
+    return runtime_command(["-m", "tools.pact_runtime_rank_frames"],
+                           dict(plan=plan, modules=modules, checkpoint=str(checkpoint), campaign=campaign))
+
+
+def bind_export(checkpoint, plan, binding, *, composed=True, modules=None, campaign=None):
+    """Check the files that the loader will open against the completed export."""
+    mapping = loader_inventory(checkpoint)
+    index = checkpoint/INDEX
+    shared = plan["shared_files"] if composed else {}
+    expected_index = binding["index_sha256" if composed else "body_index_sha256"]
+    require(binding["files"].keys() == set(binding["tensors"].values())
+            and binding["files"].keys().isdisjoint(shared.get("files", {}))
+            and binding["tensors"].keys().isdisjoint(shared.get("weight_map", {}))
+            and mapping == binding["tensors"] | shared.get("weight_map", {})
+            and (file_sha256hex(index) if index.exists() else None) == expected_index
+            and file_sha256hex(checkpoint/"config.json") == binding["config_sha256"]
+            and all(file_sha256hex(checkpoint/name) == sha for name,sha in binding["files"].items()),
+            "served body or configuration differs from export")
+    if shared:
+        bind_shared_view(shared, checkpoint, mapping)
+    if composed and plan["tensor_parallel"] > 1:
+        require(campaign is not None, "missing rank-frame campaign inputs")
+        observed = read_rank_frame_receipt(plan, modules, checkpoint, campaign)
+        require(observed == binding["rank_frames"], "served rank frames or roles differ from producer")
+        return observed
+
+
+def body_source(spec, base, output):
+    """Create the body-only source once. The OCI mounts supply the unmodified shards."""
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    plan = read_pin(base, spec["plan_inputs"])
+    model = Path(plan["model"])
+    shared = plan["shared_files"]
+    skip = set(shared["weight_map"])
+    from tessera.checkpoint_identity import SourceSnapshot, source_identity
+    from tessera.source_digest_cache import SourceDigestCache
+    snapshot = SourceSnapshot(model, SourceDigestCache.fingerprint)
+    original = source_identity(model, workers=1, snapshot=snapshot)
+    bind_source(plan, original, read_pin(base, spec["source_files"]))
+    src = original["tensors"]
+    require(skip and skip <= src.keys(), "offloaded tensors differ from source")
+    verify_shared_source(model, src, shared)
+    by_file = defaultdict(set)
+    for tensor, name in src.items():
+        require(Path(name).name == name, "source shard name must be flat")
+        by_file[name].add(tensor)
+    mapping, mounts = {}, {}
+    total = 0
+    for name, tensors in by_file.items():
+        keep = tensors - skip
+        if not keep:
+            continue
+        path = model / name
+        header = read_tensor_header(path)
+        require(header.keys() == tensors, f"source roster differs at {name}")
+        total += sum(header[k]["data_offsets"][1] - header[k]["data_offsets"][0] for k in keep)
+        if keep != tensors:
+            mounts[name] = name
+            with safe_open(path, framework="pt", device="cpu") as handle:
+                save_file({k: handle.get_tensor(k) for k in sorted(keep)}, output / name)
+        else:
+            mounts[name] = str(path)
+        mapping.update(dict.fromkeys(keep, name))
+    index = write(output, INDEX, codec.encoded(dict(metadata=dict(total_size=total), weight_map=mapping)))
+    for path in model.iterdir():
+        if path.suffix in (".json", ".txt", ".jinja", ".model") and path.name != "model.safetensors.index.json":
+            mounts[path.name] = str(path)
+    mounts[INDEX] = INDEX
+    write(output, "mounts.json", codec.encoded({k:dict(source=v, read_only=True) for k,v in mounts.items()}))
+    write(output, "shared_proof.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
+          source_files=spec["source_files"]["sha256"], body_index_sha256=index["sha256"], tensors=mapping,
+          files={n: file_sha256hex(output/n) if mounts[n] == n else original["files"][n] for n in set(mapping.values())},
+          passthrough=passthrough_identity(model, src, plan["fixed_source_bytes"].keys() - skip),
+          authenticated_shared_files={k:r["sha256"] for k,r in shared["files"].items()})))
+
+    snapshot.require_unchanged()
+
+
+def arm_view(spec, base, output):
+    """Add shared shard mounts to an exported body without copying a tensor per arm."""
+    plan = read_pin(base, spec["plan_inputs"])
+    shared = plan["shared_files"]
+    proof = read_pin(base,spec["shared_proof"])
+    require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+            and proof["authenticated_shared_files"] == {k:r["sha256"] for k,r in shared["files"].items()},
+            "shared shards do not match the authenticated body-source preparation")
+    body = (base / spec["body"]).resolve()
+    if "export_binding" in spec:
+        binding = read_pin(base, spec["export_binding"])
+        require(binding["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                and binding["source_files_sha256"] == proof["source_files"], "different body export")
+        bind_export(body, plan, binding, composed=False)
+        mapping = binding["tensors"]
+    else:
+        require(spec["body_index"]["sha256"] == proof["body_index_sha256"], "teacher body index differs")
+        mapping = read_pin(body, spec["body_index"])["weight_map"]
+    require(passthrough_identity(body, mapping, proof["passthrough"]) == proof["passthrough"], "body passthrough differs")
+    require(mapping.keys().isdisjoint(shared["weight_map"]), "body export contains offloaded tensors")
+    mounts = {p.name: str(p) for p in body.iterdir() if p.name not in (INDEX,"mounts.json","shared_proof.json") and p.is_file()}
+    require(all(Path(n).name == n and n in mounts for n in mapping.values()), "incomplete body export")
+    require(set(mounts).isdisjoint(shared["files"]), "shared shard collides with a body file")
+    for name, ref in shared["files"].items():
+        path = Path(ref["source"])
+        require(stat.S_ISREG(path.lstat().st_mode) and file_sha256hex(path) == ref["sha256"],
+                f"shared shard digest differs at {path}")
+        mounts[name] = str(path)
+    write(output, INDEX, codec.encoded(composed_index(body, mapping, shared)))
+    mounts[INDEX] = INDEX
+    write(output, "mounts.json", codec.encoded({k:dict(source=v, read_only=True) for k,v in mounts.items()}))
+
+
+def export_arm(spec, base, output):
+    """Adopt the exact scored wires in a normal Tessera checkpoint export."""
+    require_spark_host()
+    import errno
+    import os
+    from shutil import copyfile
+    import subprocess
+    import sys
+    from tempfile import TemporaryDirectory
+    from tessera.cached_unit import CACHE_SCHEMA
+    from tessera.checkpoint_identity import SourceSnapshot, source_identity
+    from tessera.source_digest_cache import SourceDigestCache
+    from .pact_campaign_io import wire_roles
+    from .tessera_reuse_authority import AUTHORITY_PATH
+    from .pact_campaign_io import measured_environment
+    from .pact_campaign_io import qualified_image
+
+    plan = read_pin(base,spec["plan_inputs"])
+    measured_environment(plan, spec, "serving")
+    if plan.get("environment"):
+        qualified_image(plan, spec["image"])
+    table = read_pin(base,spec["catalog"])
+    require(table["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different shared wire catalog")
+    require(table["source_files"]["sha256"] == spec["source_files"]["sha256"], "different catalog source")
+    assignment = read_pin(base,spec["assignment"])
+    topology = read_pin(base,spec["topology"])
+    for module, members in plan["fixed_members"].items():
+        assignment.update(dict.fromkeys(members, topology["fixed_wire_manifest"][module]))
+    hessian = pin(base,spec["hessian_reference"])
+    require(hessian.sha256 == table["hessian_reference"]["sha256"] == file_sha256hex(hessian.path), "different fit capture")
+    source = Path(spec["body_source"] if plan["shared_files"] else plan["model"])
+    plan_path = output / ("body-plan.json" if plan["shared_files"] else "plan.json")
+    cache_path = Path(spec["source_digest_cache"])
+    cache_path.mkdir(exist_ok=True, parents=True)
+    source_cache = SourceDigestCache(cache_path,source=source)
+    snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
+    loader_inventory(source, snapshot=snapshot, readonly=True)
+    source_id = source_identity(source,workers=1,digest_cache=source_cache,snapshot=snapshot)
+    if plan["shared_files"]:
+        proof = read_pin(base, spec["shared_proof"])
+        require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                and proof["source_files"] == table["source_files"]["sha256"]
+                and source_id["config_sha256"] == plan["config_sha256"]
+                and source_id["auxiliary_sha256"][INDEX] == proof["body_index_sha256"]
+                and (source_id["tensors"], source_id["files"]) == (proof["tensors"], proof["files"]),
+                "export body differs from authenticated source")
+        passthrough = proof["passthrough"]
+    else:
+        bind_source(plan, source_id, read_pin(base, spec["source_files"]))
+        passthrough = passthrough_identity(source, source_id["tensors"], plan["fixed_source_bytes"])
+    with TemporaryDirectory(dir=output,prefix=".cache-") as tmp:
+        directory = Path(tmp)
+        units = {}
+        for name,fmt in assignment.items():
+            for row in wire_roles(table["catalog"][fmt][name]):
+                path = Path(row["rel_path"])
+                target = f"unit-{len(units)}.tessera"
+                try:
+                    os.link(path, directory / target)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    copyfile(path, directory / target)
+                identity = row["identity"]
+                require(identity["unit"] not in units, "repeated producer unit")
+                units[identity["unit"]] = dict(file=target,blob_sha256=row["blob_sha256"],blob_bytes=row["blob_bytes"],identity=identity)
+        manifest = write(directory,"manifest.json",codec.encoded(dict(schema=CACHE_SCHEMA,source=source_id,units=units)))
+        cmd = [sys.executable,"-m","tessera.export_serving",str(source),str(output/"checkpoint"),"--plan-json",str(plan_path),
+               "--device","cpu","--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian.path),
+               "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path),"--cached-intake-threads","1"]
+        if ref := table["input_scales"]:
+            scales = pin(base,ref)
+            require(file_sha256hex(scales.path) == scales.sha256,"export input scales differ")
+            cmd.extend(("--input-scales",str(scales.path)))
+        subprocess.run(cmd,check=True)
+    checkpoint = output / "checkpoint"
+    configs = [campaign_json((p/"config.json").read_bytes()) for p in (source, checkpoint)]
+    for config in configs:
+        config.pop("quantization_config", None)
+    require(configs[0] == configs[1], "export changed the source configuration")
+    snapshot.require_unchanged()
+    exported = source_identity(checkpoint, workers=1)
+    index_sha = (codec.sha256(composed_index(checkpoint, exported["tensors"], plan["shared_files"]))
+                 if plan["shared_files"] else exported["auxiliary_sha256"].get(INDEX))
+    require(passthrough_identity(checkpoint, exported["tensors"], passthrough) == passthrough,
+            "export changed a passthrough tensor")
+    rank_frames = []
+    if plan["tensor_parallel"] > 1:
+        from .pact_campaign_plan import deployed
+        modules, _ = deployed(plan, topology, campaign_json((checkpoint/"tessera_serving_manifest.json").read_bytes()))
+        rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
+    write(output, "export_binding.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
+          source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, index_sha256=index_sha, body_index_sha256=exported["auxiliary_sha256"].get(INDEX),
+          manifest_sha256=file_sha256hex(checkpoint/"tessera_serving_manifest.json"),
+          **{k:exported[k] for k in ("config_sha256", "files", "tensors")})))
+    write(output,"source_digest_receipt.json",codec.encoded(source_cache.receipt()))

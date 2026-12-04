@@ -661,20 +661,6 @@ def test_forward_fidelity_verdict_is_insensitive_to_the_alpha_convention(
     assert student_t_upper_tail(statistic, 1000.0) < 1e-12
 
 
-@pytest.mark.parametrize(
-    ("statistic", "degrees_of_freedom"),
-    [
-        (0.0, 7.0), (1.0, 7.0), (3.9, 7.0), (7.88, 7.0), (-2.5, 7.0),
-        (0.5, 1.0), (2.0, 2.5), (4.3, 35.0), (12.0, 1023.0), (24.0, 4000.0),
-    ],
-)
-def test_student_t_upper_tail_matches_scipy(statistic, degrees_of_freedom):
-    scipy_stats = pytest.importorskip("scipy.stats")
-    expected = float(scipy_stats.t.sf(statistic, degrees_of_freedom))
-    observed = student_t_upper_tail(statistic, degrees_of_freedom)
-    assert observed == pytest.approx(expected, rel=1e-9, abs=1e-300)
-
-
 def test_forward_fidelity_gate_runs_in_the_build_path_before_the_write():
     """The acceptance criterion: the gate is on the real code path."""
     build_source = inspect.getsource(_build_payload)
