@@ -1,15 +1,13 @@
 """Close the selected checkpoint's optional byte-matched uniform control."""
 from fractions import Fraction
-from pathlib import Path
 
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_io import read_json, read_pin, require, write
+from .pact_campaign_io import read_pin, require, write
 
 
 def fill_control(spec, base, output, selected, arms):
     from tessera.uniform_control import main as verify_bytes
 
-    from .shipcard import load_shipcard, verify
     from .shipcard_cli import main as shipcard
 
     candidate = arms[selected]
@@ -39,18 +37,15 @@ def fill_control(spec, base, output, selected, arms):
             "--candidate-kl", str(candidate["metrics"]["kl_mean"]), "--control-kl", str(control["metrics"]["kl_mean"]),
             "--metric", "kl_vs_bf16", "--candidate-label", selected, "--report", str(measured_path)]
     require(verify_bytes(args) == 0, "exported candidate and control failed the byte match")
-    measured = read_json(measured_path.read_bytes())
-    block = dict(planned, candidate_label=selected, control=dict(rule, match=measured["match"]), verdict=measured["verdict"])
-    write(output, "control-block.json", codec.encoded(block))
     card = read_pin(base, spec["shipcard"])
     write(output, "shipcard.json", codec.encoded(card))
     gold = read_pin(base, spec["control_record"])
     gold_path = output / "control-gold.json"
     write(output, gold_path.name, codec.encoded(gold))
     card_path = output / "shipcard.json"
-    require(shipcard(["fill-control", str(card_path), "--control-block", str(output / "control-block.json"),
+    require(shipcard(["fill-control", str(card_path), "--control-block", str(measured_path),
                       "--control-record", str(gold_path), "--control-model-dir", str(paths[1]),
                       "--model-dir", str(paths[0]), "--tool", card["slots"]["gold.kl"]["tool"]]) == 0,
             "shipcard refused the control gold record")
-    problems = verify(load_shipcard(card_path), model_dir=paths[0], required=("gold.kl", "uniform_control"))
-    require(not problems, f"control closure failed: {problems}")
+    require(shipcard(["verify", str(card_path), "--model-dir", str(paths[0])]) == 0,
+            "shipcard verification failed after fill-control")

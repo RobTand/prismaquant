@@ -564,7 +564,7 @@ def test_large_stock_passthrough_and_fixed_frame_share_storage(tmp_path, ranks):
     observations["resident_inventory"] = [row | {"evidence": "resident_tensors"} for row in backings]
     source, receipt = open_receipt(tmp_path, observations)
     topology = replace(tables.pop("topology"), fixed_resident=(13 + ngram_bytes // ranks,) * ranks,
-                       fixed_wire_manifest={"ngram": "PASSTHROUGH", "adapter": A})
+                       fixed_wire_manifest={"adapter": A})
     built = build_physical_schedule(topology, receipt, **tables)
     assert built.schedule["fixed_wire"] == 5
     assert ["stock-0", "ngram"] in built.schedule["fixed_owners"]
@@ -578,29 +578,6 @@ def test_large_stock_passthrough_and_fixed_frame_share_storage(tmp_path, ranks):
     raw = DIRECT_ASCII_STRICT.encoded(doc)
     replay = replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=point["point_id"], **args)
     assert replay.assignment_sha256 == point["assignment_sha256"]
-    missing = replace(topology, fixed_wire_manifest={"absent": "PASSTHROUGH", "adapter": A})
-    with pytest.raises(ValueError, match="stock census owner for absent"):
-        build_physical_schedule(missing, receipt, **tables)
-
-
-def test_disk_offload_charges_verbatim_wire_and_only_live_row_buffers(tmp_path):
-    observations, tables = case(tmp_path)
-    source, receipt = open_receipt(tmp_path, observations)
-    size = 40_960_917_504
-    topo = replace(tables.pop("topology"), fixed_wire=size + 5, disk_offload_bytes={"embedding": size},
-                   fixed_wire_manifest={"embedding": "PASSTHROUGH", "adapter": A})
-    built = build_physical_schedule(topo, receipt, **tables)
-    assert built.uniform_reference_stats[B]["wire_bytes"] == size + 53
-    assert built.uniform_reference_stats[B]["resident_by_rank"] == [85]
-    args = dict(schedule=write_physical_schedule(built, tmp_path / "physical.json"), receipt=source,
-                expected_scope=observations["scope"], workload=decode_workload(),
-                caps=WorkloadCaps(size + 61, [97], None, 10), objective="decode_ms")
-    doc = solve_and_publish_v2(**args)
-    point, = doc["points"]
-    assert point["wire_bytes"] == size + 61 and point["resident_by_rank"] == [97]
-    raw = DIRECT_ASCII_STRICT.encoded(doc)
-    assert replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=point["point_id"],
-                            **args).assignment_sha256 == point["assignment_sha256"]
 
 
 def test_fixed_manifest_multi_rung_full_census_solves_replays_and_refuses_tampered_owners(tmp_path):

@@ -1,4 +1,8 @@
 {
+  "expected_outputs": {
+    "report/stage3_frontier_summary.json": "f5342ace80adcc8b38e08e5321500f1d01d7eff88d103629d20641c37e74ef18",
+    "select/selection.json": "574a87537d43d1baf3e12f88d80c4dc97b9e2482912f34ffbef04a77a1c33d11"
+  },
   "scope": {
     "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage2/0-r1088-m1024/expected_scope.json",
     "sha256": "d0d7b1f119a446951e39dd9ace05a3ea50cd07312a22539e3a06806f6e172406"

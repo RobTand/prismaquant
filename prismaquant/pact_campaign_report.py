@@ -34,6 +34,10 @@ def report(spec, base, output, *, spec_base=None):
     schedule = publish(price_dir, priced["schedule"], "schedule.json")
     require(schedule["sha256"] == solved["inputs"]["schedule"]["sha256"]
             and inputs["receipt"]["sha256"] == solved["inputs"]["receipt"]["sha256"], "solve and price inputs differ")
+    owner_index = {}
+    for key, op in receipt["scope"]["operators"].items():
+        for module in op["modules"]:
+            owner_index.setdefault((key.removeprefix(f"rank{op['rank']}/"), module), []).append((key, module))
     cases = {}
     for name, case in solved["cases"].items():
         label(name)
@@ -55,7 +59,7 @@ def report(spec, base, output, *, spec_base=None):
             for module, members in priced["members"].items():
                 fmt, = {mapping[u] for u in members}
                 key = f"{fmt}/{module}"
-                owners.add((key, module))
+                owners.update(owner_index[key, module])
                 frame = priced["frames"][key]
                 containers[module] = frame["container_bytes"]
                 if frame["projections"]:
@@ -74,6 +78,9 @@ def report(spec, base, output, *, spec_base=None):
                 routed_container_bytes_by_projection=projections,
                 cached_blob_sha256={u: catalogue[weight_format(fmt)][u]["blob_sha256"] for u, fmt in mapping.items()},
                 source_wire_sha256={u: combined[u][fmt]["wire_sha256"] for u, fmt in mapping.items()})
+            if priced["shared_bf16_bytes"]:
+                proof["shared_bf16_bytes"] = priced["shared_bf16_bytes"]
+                proof["wire_bytes_including_shared_bf16"] = point["wire_bytes"] + priced["shared_bf16_bytes"]
             points[point_id] = write(output, track / sub / "replay.json", codec.encoded(proof))
         cases[name] = dict(status=frontier["status"], first_refusal=frontier["first_refusal"], frontier=front, points=points)
 

@@ -60,8 +60,9 @@ def price(spec, base, output):
     scope = read_pin(base, spec["scope"])
     receipt = load_commingling_penalties(source.path, expected_sha256=source.sha256, expected_scope=scope,
                                          evidence_root=source.path.parent)
-    require(scope["tensor_parallel"] == 1 and scope["tessera_serve_mode"] == "resident"
-            and receipt.inventory_basis == "resident_tensors", "prices require a full resident TP1 census")
+    degree = receipt.scope.tensor_parallel
+    require(scope["tessera_serve_mode"] == "resident"
+            and receipt.inventory_basis == "resident_tensors", "prices require a full rank-local resident census")
     ev = receipt.evidence
     def evidence(key):
         ref = ev[key]
@@ -85,14 +86,21 @@ def price(spec, base, output):
     planned = ModelTopology.from_json(read_pin(base, spec["topology"])) if "topology" in spec else None
     pinned = {m: fmt for m, fmt in planned.fixed_wire_manifest.items() if fmt != "PASSTHROUGH"} if planned else {}
     fixed_frames = {}
-    disk = dict(planned.disk_offload_bytes) if planned else {}
-    names = {k.removeprefix("census/") for k in ev if k.startswith("census/")}
-    require(names == {k.removeprefix("manifest/") for k in ev if k.startswith("manifest/")}, "unpaired arm evidence")
+    inputs = read_pin(base, spec["plan_inputs"]) if planned else {}
+    if planned:
+        require(inputs["topology_sha256"] == spec["topology"]["sha256"] and inputs["tensor_parallel"] == degree,
+                "price inputs differ from topology or tensor parallel degree")
+    shared = inputs.get("shared_files", {}).get("payload_bytes", 0)
+    names = {k.removeprefix("manifest/") for k in ev if k.startswith("manifest/")}
+    wanted = {(arm, rank): f"census/{arm}" + (f"/rank-{rank}" if degree > 1 else "")
+              for arm in names for rank in range(degree)}
+    require(set(wanted.values()) == {k for k in ev if k.startswith("census/")}, "unpaired rank census evidence")
+    rank_wire = defaultdict(dict)
     phases = tuple(receipt.scope.phases)
     wire, members, geometry, structures, proofs, qualified, endpoints = {}, {}, {}, {}, {}, {}, {}
     times = defaultdict(list)
-    for arm in sorted(names):
-        census = evidence(f"census/{arm}")
+    for (arm, rank), census_key in sorted(wanted.items()):
+        census = evidence(census_key)
         manifest = evidence(f"manifest/{arm}")
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
@@ -102,7 +110,8 @@ def price(spec, base, output):
             op = receipt.scope.operators[key]
             module, = op.modules
             fmt = op.candidate(op.reference_rungs[0])
-            require(key == f"{fmt}/{module}" and operator["role_order"] == list(op.role_order), f"wrong operator {key}")
+            label = f"{fmt}/{module}"
+            require(op.rank == rank and key == (f"rank{rank}/{label}" if rank else label) and operator["role_order"] == list(op.role_order), f"wrong operator {key}")
             info = manifest["modules"][module]
             if module in pinned:
                 frame = info["container_bytes"]
@@ -127,7 +136,10 @@ def price(spec, base, output):
             frame = info["container_bytes"]
             require(frame > 0 and frame == census["wire_container_bytes"][module] == wire.setdefault((module, fmt), frame)
                     and (not projected or sum(projected.values()) == frame), f"wire frame differs for {key}")
-            proofs[key] = dict(container_bytes=frame, projections=dict(projected))
+            local_bytes = frame if degree == 1 else census["rank_wire_bytes"][module]
+            require(type(local_bytes) is int and local_bytes > 0
+                    and rank_wire[label].setdefault(rank, local_bytes) == local_bytes, "rank-local wire differs")
+            proofs[label] = dict(container_bytes=frame, projections=dict(projected))
             for phase in phases:
                 rec = census["launch_records"][phase][module]
                 pair = rec["symbol"], rec["decoder"]
@@ -142,13 +154,16 @@ def price(spec, base, output):
             arm_formats[module] = fmt
         require(set(arm_formats) == set(order), f"incomplete arm {arm}")
         owners = [(k, m) for k, op in census["operators"].items() for m in op["modules"]]
-        owners += [("stock", m) for m in census["fixed_modules"]]
+        owners += [(("stock" if not rank else f"rank{rank}/stock"), m) for m in census["fixed_modules"]]
         live = receipt.resident_bytes_by_rank(phase=phases[0], selected=owners)
         total = sum(fixed_frames.values()) + sum(wire[module, fmt] for module, fmt in arm_formats.items())
-        require(total == manifest["totals"]["on_disk_bytes"] and live == (census["resident_cuda_bytes"],),
+        require(total == manifest["totals"]["on_disk_bytes"] and live[rank] == census["resident_cuda_bytes"],
                 f"wire or resident totals differ for {arm}")
         if census["placement"]["layout"] == "uniform":
-            endpoints[arm] = dict(format_by_block=arm_formats, wire_bytes=total + sum(disk.values()), resident_by_rank=live)
+            endpoint = endpoints.setdefault(arm, dict(format_by_block=arm_formats, wire_bytes=total,
+                                                      resident_by_rank=[0] * degree))
+            require(endpoint["format_by_block"] == arm_formats, "rank assignments differ")
+            endpoint["resident_by_rank"][rank] = live[rank]
 
     require(costs.keys() == geometry.keys(), "B2 and producer unit rosters differ")
     stock = [(key, module) for key, op in receipt.scope.operators.items() if op.family == "stock" for module in op.modules]
@@ -179,5 +194,5 @@ def price(spec, base, output):
         expected_scope_digest=receipt.scope_digest)
     schedule = write(output, "schedule.json", priced.raw_bytes)
     write(output, "prices.json", codec.encoded(dict(schedule=schedule, scope_digest=receipt.scope_digest,
-        inputs=spec, input_directory=str(base), fixed_frames=fixed_frames | disk, quantizable_params=sum(prod(s) for s in geometry.values()), uniform_endpoints=endpoints,
-        cell_launch_agreement=qualified, frames=proofs, members=members, stock=fixed_owners, decode_once=scope["tessera_e4m3_decode_once"])))
+        inputs=spec, input_directory=str(base), fixed_frames=fixed_frames, shared_bf16_bytes=shared, quantizable_params=sum(prod(s) for s in geometry.values()), uniform_endpoints=endpoints,
+        cell_launch_agreement=qualified, frames=proofs, rank_wire_bytes=rank_wire, members=members, stock=fixed_owners, decode_once=scope["tessera_e4m3_decode_once"])))

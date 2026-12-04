@@ -8,7 +8,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .pact_campaign_io import label, pin, read_json, read_pin, write
+from .pact_campaign_io import label, pin, read_json, read_pin, require, write
 from .pact_campaign_select import select
 from .pact_campaign_plan import export_plan, plan
 from .pact_campaign_offload import arm_view, body_source
@@ -76,8 +76,10 @@ def replay(spec, base, output, workers):
     solved = generated("solve/stage3_frontier_summary.json")
     report(spec["report"] | {"prices": generated("prices/prices.json"), "solved": solved},
            output, output / "report", spec_base=base)
-    select(spec["select"] | {"scope": spec["scope"], "frontier_summary": solved},
+    select(spec["select"] | {"scope": spec["scope"], "frontier_summary": solved, "prices": generated("prices/prices.json")},
            base, output / "select", frontier_base=output)
+    for path, digest in spec.get("expected_outputs", {}).items():
+        require(file_sha256hex(output / path) == digest, f"recorded result differs at {path}")
 
 
 def main(argv=None):

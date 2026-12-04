@@ -25665,8 +25665,12 @@ entries. `export-plan` expands an assignment into a producer plan.
 Stage 2 supplies physical execution order and unique resident storage by rank.
 The initial source-byte estimate includes immutable checkpoint tensors. A live
 census accounts for the actual stock buffers and deduplicates tied storage.
-A disk-offloaded BF16 table has fixed wire bytes. It contributes only its live
-buffers to CUDA residency. Both quantities stay outside quantizable bpp.
+The physical schedule counts Tessera frames, including any fixed Tessera owners.
+The deployment report adds the shared BF16 table's payload bytes separately.
+Disk offload contributes only live row buffers to GPU residency. The table stays
+outside quantizable bpp. `body-source` prepares the mixed shard once. `arm-view`
+composes the body export index with the shared BF16 shard index. Its OCI file
+mounts present flat, read-only regular files to the native loader.
 
 **PACT v2 physical schedule builder (PQ #5576).** `prismaquant/pact_v2_schedule_builder.py` prices multi-layer dense and hybrid MoE traces from measured inputs.
 `BlockTopology` records the layer, group, module, members in role order, input alias, operator suffix, and optional shared-input readers and sites.

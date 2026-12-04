@@ -3,7 +3,6 @@ from collections import Counter, defaultdict
 from contextlib import chdir
 from math import exp, isclose, sqrt
 from statistics import mean, stdev
-from pathlib import Path
 
 from .commingling_receipt import ComminglingScope
 from .digests import DIRECT_ASCII_STRICT as codec
@@ -19,6 +18,9 @@ def select(spec, base, output, *, frontier_base=None):
     solved = read_pin(frontier_base or base, spec["frontier_summary"])
     stage3 = pin(frontier_base or base, spec["frontier_summary"]).path.parent
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
+    priced = read_pin(frontier_base or base, spec["prices"])
+    require(priced["scope_digest"] == scope.digest()
+            and priced["schedule"]["sha256"] == solved["inputs"]["schedule"]["sha256"], "different price schedule")
     teacher = read_pin(base, spec["teacher"])
     teacher_sha = teacher["metrics"]["teacher_logits_sha256"]
     gate = teacher["metrics"]["gate_ids_sha256"]
@@ -31,7 +33,8 @@ def select(spec, base, output, *, frontier_base=None):
             and teacher["runtime"]["execution_mode"] == scope.execution_mode
             and teacher["runtime"]["tessera_commit"] == scope.tessera_commit
             and teacher["runtime"]["decode_once"] == scope.tessera_e4m3_decode_once, "teacher runtime differs")
-    roles = {unit: op.structure for op in scope.operators.values() if op.family != "stock" for unit in op.role_order}
+    roles = {unit: op.structure for op in scope.operators.values() for module in op.modules
+             if module in priced["members"] for unit in priced["members"][module]}
     rows, arms = {}, {}
     promoted = 0
     for ref in spec["arms"]:
@@ -74,6 +77,11 @@ def select(spec, base, output, *, frontier_base=None):
                 and artifact["exported_wire_sha256"] == codec.sha256(artifact["wire_digests"])
                 and artifact["wire_bytes"] == sum(artifact["container_bytes"].values()),
                 f"{name}: resident or wire evidence differs")
+        fixed = priced["fixed_frames"]
+        require(artifact["quantizable_params"] == priced["quantizable_params"]
+                and all(artifact["container_bytes"].get(m) == size for m, size in fixed.items())
+                and artifact["payload_bpp"] == 8 * (artifact["wire_bytes"] - sum(fixed.values())) / priced["quantizable_params"],
+                f"{name}: quantizable bits-per-parameter basis differs")
         row = {"label": name, "bpp": artifact["payload_bpp"], "kl": metrics["kl_mean"],
                **{key: metrics[key] for key in ("kl_stderr", "kl_max", "kl_p95", "kl_p99", "ppl")}}
         if arm["kind"] == "uniform":
@@ -84,8 +92,7 @@ def select(spec, base, output, *, frontier_base=None):
                 by_structure[roles[unit]].add(fmt)
             require(all(len(formats) == 1 for formats in by_structure.values()), f"{name}: mixed control")
             digest = assignment_serialization_sha256(assignment)
-            require(artifact["assignment_sha256"] == codec.sha256(assignment)
-                    and row["bpp"] == 8 * artifact["wire_bytes"] / artifact["quantizable_params"],
+            require(artifact["assignment_sha256"] == codec.sha256(assignment),
                     f"{name}: control export differs")
             rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest}
             continue

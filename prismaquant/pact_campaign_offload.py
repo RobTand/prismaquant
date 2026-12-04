@@ -3,9 +3,9 @@ from collections import defaultdict
 from pathlib import Path
 import stat
 
-from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, file_range_sha256hex, file_sha256hex
 from .pact_campaign_io import read_json, read_pin, require, write
-from .source_read_plan import read_tensor_header
+from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 
 
 def shared_files(spec, base, expected):
@@ -30,6 +30,23 @@ def shared_files(spec, base, expected):
     return index, mounts
 
 
+def verify_shared_source(model, src, shared):
+    """Prove whole-file identity or compare the tensor byte ranges of split shards."""
+    for filename, ref in shared["files"].items():
+        path = Path(ref["source"])
+        require(file_sha256hex(path) == ref["sha256"], f"shared shard digest differs at {path}")
+        keys = [k for k, f in shared["weight_map"].items() if f == filename]
+        original = {model / src[k] for k in keys}
+        if len(original) == 1 and next(iter(original)).name == filename:
+            require(file_sha256hex(next(iter(original))) == ref["sha256"], f"source shard differs at {filename}")
+            continue
+        headers = {p: read_safetensors_header(str(p)) for p in {*original, path}}
+        for key in keys:
+            spans = [tensor_span(*headers[p], str(p), key) for p in (model / src[key], path)]
+            digests = [file_range_sha256hex(p, start, end - start) for p, start, end in spans]
+            require(digests[0] == digests[1], f"shared BF16 values differ for {key}")
+
+
 def body_source(spec, base, output):
     """Create the body-only source once. The OCI mounts supply the unmodified shards."""
     from safetensors import safe_open
@@ -41,6 +58,7 @@ def body_source(spec, base, output):
     skip = set(shared["weight_map"])
     src = read_json((model / "model.safetensors.index.json").read_bytes())["weight_map"]
     require(skip and skip <= src.keys(), "offloaded tensors differ from source")
+    verify_shared_source(model, src, shared)
     by_file = defaultdict(set)
     for tensor, name in src.items():
         require(Path(name).name == name, "source shard name must be flat")
@@ -85,7 +103,9 @@ def arm_view(spec, base, output):
                 f"shared shard digest differs at {path}")
         mounts[name] = str(path)
     mapping.update(shared["weight_map"])
-    index = dict(metadata=dict(total_size=sum(Path(mounts[n]).stat().st_size for n in set(mapping.values()))),
+    body_bytes = sum(end - start for name in set(body_index["weight_map"].values())
+                     for row in read_tensor_header(body / name).values() for start, end in [row["data_offsets"]])
+    index = dict(metadata=dict(total_size=body_bytes + shared["payload_bytes"]),
                  weight_map=mapping)
     write(output, "model.safetensors.index.json", codec.encoded(index))
     write(output, "mounts.json", codec.encoded(mounts))

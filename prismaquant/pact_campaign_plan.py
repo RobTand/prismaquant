@@ -76,19 +76,13 @@ def plan(spec, base, output):
             if header[k]["dtype"] != "BF16" or sizes[k] != 2 * prod(dense[k]):
                 raise ValueError(f"expected a two-byte source tensor at {k}")
             fixed[k] = sizes[k]
-    manifest = {profile.to_vllm_internal_name(profile.live_to_recipe_name(k.removesuffix(".weight"))):
-                "PASSTHROUGH" for k in fixed}
-    disk = {}
     shared = {}
     if offload := spec.get("disk_offload"):
         from .pact_campaign_offload import shared_files
 
         index, files = shared_files(offload, base, {k: header[k] for k in fixed})
-        shared = dict(weight_map=index, files=files)
-        disk = {profile.to_vllm_internal_name(profile.live_to_recipe_name(k.removesuffix(".weight"))): size
-                for k, size in fixed.items()}
-    require(not manifest.keys() & spec.get("fixed_wire_manifest", {}).keys(), "fixed frame overlaps BF16 passthrough")
-    manifest.update(spec.get("fixed_wire_manifest", {}))
+        shared = dict(weight_map=index, files=files, payload_bytes=sum(fixed.values()))
+    manifest = spec.get("fixed_wire_manifest", {})
     menus = spec["candidate_formats"]
     entries = {fmt: format_entry(fmt) for formats in menus.values() for fmt in formats}
     groups = defaultdict(dict)
@@ -155,7 +149,8 @@ def plan(spec, base, output):
                         continue
                 formats = [fmt for fmt in formats if fmt in allowed]
                 require(formats, f"no contract-supported TP{degree} candidate for {group}/{unit}")
-                local[unit] = allowed[formats[0]]
+                shape, = set(allowed.values())
+                local[unit] = shape
             rank_shapes.update(local)
         candidates = tuple((fmt, fmt) for fmt in formats)
         require(candidates and len(candidates) == len(set(candidates)), f"empty or duplicate menu for {group}")
@@ -166,17 +161,17 @@ def plan(spec, base, output):
         raise ValueError("the block roster differs from the source layer count")
     ordered = [sorted(layers[i], key=lambda b: b.module) for i in range(count)]
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
-    fixed = {k: size for k, size in sizes.items() if k not in quantized_sources}
+    fixed_source = {k: size for k, size in sizes.items() if k not in quantized_sources}
     # Headers give a source estimate. Pricing replaces it with unique live storage on each rank.
-    resident = (sum(fixed.values()) - sum(disk.values()),) if degree == 1 else tuple(read_pin(base, spec["fixed_resident_by_rank"]))
+    resident = (sum(fixed_source.values()) - shared.get("payload_bytes", 0),) if degree == 1 else tuple(read_pin(base, spec["fixed_resident_by_rank"]))
     require(len(resident) == degree and all(type(n) is int and n >= 0 for n in resident), "invalid rank placement")
     topology = build_sequential_topology(ordered, lambda a, b: f"{a.group_name}->{b.group_name}",
-                                         fixed_resident=resident, fixed_wire_manifest=manifest, fixed_wire=spec.get("fixed_wire", 0) + sum(disk.values()),
-                                         disk_offload_bytes=disk)
-    write(output, "topology.json", codec.encoded(asdict(topology)))
-    write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact),
+                                         fixed_resident=resident, fixed_wire_manifest=manifest, fixed_wire=spec.get("fixed_wire", 0))
+    roster = write(output, "topology.json", codec.encoded(asdict(topology)))
+    write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=roster["sha256"],
+        runtime_modules={module: profile.to_vllm_internal_name(module) for module in groups},
         lane=lane.id, model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
-        shared_files=shared, format_entries=entries, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed,
+        shared_files=shared, format_entries=entries, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, stacks=layouts, quantizable_params=sum(sum(group.values()) for group in groups.values()))))
 
 
@@ -184,6 +179,7 @@ def export_plan(spec, base, output):
     """Expand one solver assignment to the complete producer plan in checkpoint names."""
     inputs = read_pin(base, spec["plan_inputs"])
     topology = read_pin(base, spec["topology"])
+    require(inputs["topology_sha256"] == spec["topology"]["sha256"], "different export topology")
     assignment = read_pin(base, spec["assignment"])
     entries = dict(inputs["passthrough"], **inputs["fixed_entries"])
     expected = {unit for block in topology["blocks"] for unit in block["members"]}
