@@ -298,8 +298,7 @@ def bind_joint_served_quantizer(formats_by_qname, *, context="joint Stage B acti
     RobTand/prismaquant#1481), naming its own ``context``.
     """
     from . import format_registry as fr
-    from .nvfp4_activation_contract import bind_served_quantizer_identity
-    from .perturbed_x_cache import _served_nvfp4_act_qdq_enabled
+    from .nvfp4_activation_contract import _served_nvfp4_act_qdq_enabled, bind_served_quantizer_identity
 
     served_override = _served_nvfp4_act_qdq_enabled()
     for fmt in sorted({fmt for formats in formats_by_qname.values() for fmt in formats}):

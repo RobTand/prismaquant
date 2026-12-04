@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
+from .allocator_contracts import _shape_from_stats
 from .digests import DIRECT_ASCII_SPACED_STRICT
 from .joint_aura_rows import JointCellCoordinateError, validate_joint_aura_entry
 from .lane_eligibility import _allowable_rung_tables
@@ -1310,3 +1311,18 @@ def load_rung_allowability(root: str | Path, *, format_entry: Mapping,
                            str(path), table, producer, rule,
                            frozenset(row["rung"] for row in table["rungs"]),
                            index_source_path=str(index_path))
+
+
+def unit_allowability_scope(fmt, unit, stats, serving_context, rung_allowability, *,
+                            m=None, tensor_parallel=1, research_spec=None):
+    """Use the shared owner for body, auxiliary and final scope."""
+    owner = owner_for_format(rung_allowability, fmt)
+    if owner is None:
+        return None
+    structure = (stats.get("_allowability_structure", stats.get("unit_structure")) if serving_context is None
+                 else serving_context.structure)
+    # A research candidate carries the same wire for admission, rendering and byte pricing.
+    wire = research_spec.bits_for_shape_fn.recipe if owner.scoped and research_spec is not None else None
+    return owner.scope_for_unit(fmt, unit=unit, shape=_shape_from_stats(stats),
+        structure=structure, m=m, tensor_parallel=tensor_parallel,
+        routing=stats.get("routing"), wire=wire)

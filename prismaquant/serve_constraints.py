@@ -484,7 +484,7 @@ class ServeFeasibility:
 def lane_key_for(lane: Any, arena_m: int | None) -> str:
     """Which dispatch-table ``lane`` column a unit's route reads.
 
-    ``lane`` is a ``serving_profiles.ResolvedServingLane`` or ``None``.
+    ``lane`` is a ``serving_profile_data.ResolvedServingLane`` or ``None``.
 
     A route without declared fused backing uses the fallback row. A backed
     route uses the fused row only inside its declared M range. Missing arena

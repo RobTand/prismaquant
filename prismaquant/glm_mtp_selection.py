@@ -319,7 +319,7 @@ def add_mtp_scope_arguments(parser) -> None:
 
 def _mtp_allowability_scope(unit, rung, measured, stats, context, owners, *, m, tensor_parallel):
     """Derive scope from validated source operators through the shared owner."""
-    from .allocator_candidates import unit_allowability_scope
+    from .rung_allowability import unit_allowability_scope
     row = measured.get(rung)
     if row is not None:
         shape = row["joint_operator_identity"]["source_weight"]["shape"]

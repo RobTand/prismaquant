@@ -34,6 +34,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
 import math
+import os
 from pathlib import Path
 import re
 import struct
@@ -125,6 +126,23 @@ ACTIVATION_SCALE_GROUPING_EXECUTED = "executed_group.v1"
 ROUTED_EXECUTED_SCALE_GROUPING_SCHEMA = (
     "prismaquant.routed_executed_scale_grouping.v1"
 )
+
+
+def _served_nvfp4_act_qdq_enabled() -> bool:
+    """Opt-in serve-faithful NVFP4 activation emulation (default OFF).
+
+    When on, activation quantization in the emulation hooks for a spec whose
+    served contract is static-scale (``FormatSpec.static_activation_contract``,
+    i.e. stock NVFP4) models the SERVED two-level semantics (static
+    input_global_scale + FP8 snap of the per-16-group block scale, via the
+    contract's own oracle) instead of the dynamic exact-fp32-scale RTN.
+    Closes the M18-residual/C1 measurement gap the 2026-07-02 audit flagged;
+    default-off pending a served correlation study (the dynamic path is the
+    long-standing screen baseline).  A spec whose contract says
+    ``measured_as_served`` (a Tessera W4A4 rung) does not consult this lever:
+    the served oracle is its only measurement."""
+    return os.environ.get(
+        "PRISMAQUANT_NVFP4_ACT_EMULATE_SERVED_SCALES", "0") == "1"
 
 
 def is_routed_expert_projection_name(name: str) -> bool:

@@ -268,7 +268,7 @@ def retain_production_wire(weight, rendered, blob, *, qname, fmt, activation_sou
 
 
 def compare_assignments(payload, candidates, assignments):
-    from prismaquant.joint_aura import assignment_probe_summary, paired_assignment_difference
+    from prismaquant.joint_aura_rows import assignment_probe_summary, paired_assignment_difference
 
     costs = payload["costs"]
     choices = {key: {name: costs[name][fmt] for name, fmt in assignment.items()}

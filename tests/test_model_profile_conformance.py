@@ -47,7 +47,7 @@ import struct
 import pytest
 
 import prismaquant
-from prismaquant import serving_profiles as SPROF
+from prismaquant import serving_profile_data, serving_profiles as SPROF
 from prismaquant.model_profiles import registry as _registry
 from prismaquant.model_profiles import structure as STRUCT
 from prismaquant.model_profiles import validate as V
@@ -366,7 +366,7 @@ _PACKAGE_ROOT = pathlib.Path(prismaquant.__file__).resolve().parent
 STRUCTURE_SPEC_DIR = _PACKAGE_ROOT / "model_profiles" / "specs"
 STRUCTURE_PARSER = _PACKAGE_ROOT / "model_profiles" / "structure/__init__.py"
 SERVING_SPEC_DIR = _PACKAGE_ROOT / "serving_profile_specs"
-SERVING_PARSER = _PACKAGE_ROOT / "serving_profiles.py"
+SERVING_PARSERS = (_PACKAGE_ROOT / "serving_profiles.py", _PACKAGE_ROOT / "serving_profile_data.py")
 
 # Which nested JSON values carry *schema* keys (so the walker descends into
 # them) versus *data* keys (so it stops). The line is drawn where the
@@ -575,24 +575,19 @@ def _structure_field_readers(field_name: str) -> list[str]:
 
 @functools.lru_cache(maxsize=None)
 def _serving_reader_modules() -> tuple[pathlib.Path, ...]:
-    """serving_profiles.py plus every module that imports it. Unlike the
-    structure side, the parser module IS a legitimate reader here: it also
-    implements the rule evaluation that consumes these fields."""
-    return (SERVING_PARSER,) + tuple(
-        p for p in _package_sources()
-        if p != SERVING_PARSER and _imports_module(p, "serving_profiles")
+    """Both serving parsers evaluate rules. Include their consumers as readers."""
+    return SERVING_PARSERS + tuple(
+        p for p in _package_sources() if p not in SERVING_PARSERS
+        and any(_imports_module(p, parser.stem) for parser in SERVING_PARSERS)
     )
 
 
 def _serving_spec_dataclasses():
-    """Every spec dataclass in serving_profiles.py — identified by having a
-    `from_dict`, so a new one is picked up without editing this test."""
+    """Find each spec dataclass in the module that defines it."""
     return [
-        obj for _, obj in sorted(vars(SPROF).items())
-        if isinstance(obj, type)
-        and dataclasses.is_dataclass(obj)
-        and getattr(obj, "__module__", "") == SPROF.__name__
-        and hasattr(obj, "from_dict")
+        obj for module in (SPROF, serving_profile_data) for _, obj in sorted(vars(module).items())
+        if isinstance(obj, type) and dataclasses.is_dataclass(obj)
+        and obj.__module__ == module.__name__ and hasattr(obj, "from_dict")
     ]
 
 
@@ -631,8 +626,8 @@ def test_every_serving_spec_key_is_parsed(key_path):
     ]
     assert named_by, (
         f"serving_profile_specs/{{{','.join(SERVING_SPEC_KEYS[key_path])}}} "
-        f"declares {key_path!r}, but neither {SERVING_PARSER.name} nor any "
-        "module importing it ever names it — the key is silently dropped "
+        f"declares {key_path!r}, but neither serving parser nor any "
+        "module importing either parser ever names it — the key is silently dropped "
         "at load. Parse it, delete it, or add it to SERVING_DOC_ONLY_KEYS "
         "with a reason.")
 
@@ -670,8 +665,7 @@ def test_every_serving_spec_field_has_a_reader(cls_name, field_name):
         pytest.xfail(f"{cls_name}.{field_name} has no reader yet")
     assert readers, (
         f"{cls_name}.{field_name} is parsed out of serving_profile_specs "
-        "and then read by nobody: no method of serving_profiles.py and no "
-        "module importing it touches it. Wire a reader, drop the field, or "
+        "and has no reader in either serving parser or their consumers. Wire a reader, drop the field, or "
         "ratchet it in SERVING_FIELD_NO_READER_XFAIL with a date and a "
         "reason.")
 
@@ -681,7 +675,7 @@ def test_doc_only_convention_holds():
     that started naming a `_`-prefixed key would make an unreviewed note
     load-bearing — and would make every other note look load-bearing."""
     for parser, keys in ((STRUCTURE_PARSER, STRUCTURE_SPEC_KEYS),
-                         (SERVING_PARSER, SERVING_SPEC_KEYS)):
+                         *((p, SERVING_SPEC_KEYS) for p in SERVING_PARSERS)):
         parsed_prose = sorted(
             leaf for leaf in {_leaf(k) for k in keys}
             if leaf.startswith(DOC_ONLY_KEY_PREFIX)

@@ -78,7 +78,7 @@ SCHEMA = "prismaquant.serve_dispatch_table.v1"
 PHASES = ("prefill", "decode")
 
 #: The concrete serving route a row prices. Mirrors
-#: ``serving_profiles.ResolvedServingLane``: a rung either rides the
+#: ``serving_profile_data.ResolvedServingLane``: a rung either rides the
 #: consumer's fused mid-M kernel or it takes the fallback expand+GEMM route,
 #: and which one is a property of the pinned serving release (P5b), not of
 #: the format name.

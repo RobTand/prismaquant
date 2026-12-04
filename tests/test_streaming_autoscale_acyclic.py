@@ -13,8 +13,8 @@ def test_streaming_libraries_are_singletons():
     cyclic = [name for name in names if name in cyclic_names]
     assert not cyclic, f"Streaming libraries in import cycles: {', '.join(cyclic)}"
     sizes = Counter(entry["target"] for entry in members.values())
-    assert max(sizes.values(), default=1) <= 42
-    assert len(sizes) <= 2
+    assert max(sizes.values(), default=1) <= 21
+    assert sum(sizes.values()) <= 29
     libraries = {}
     for rule in ast.parse((root / "BUILD.bazel").read_text()).body:
         match rule:

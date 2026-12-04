@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from prismaquant.allocator_contracts import FormatApplicability
+
 from _rung_publication import BUILD, FAMILY, _formats, _load, publication
 from prismaquant import rung_allowability, tessera_lane, tessera_menu
 
@@ -43,7 +45,7 @@ def test_production_candidate_builder_requires_table_even_in_research_menu(monke
     from prismaquant import allocator_candidates as candidates, format_registry as registry
     monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "research")
     monkeypatch.setattr(candidates, "check_stats_format_applicability",
-                        lambda *a, **k: candidates.FormatApplicability(True))
+                        lambda *a, **k: FormatApplicability(True))
     spec = registry.get_format(f"{FAMILY}_R1024")
     stats = {"unit": {"in_features": 256, "out_features": 256, "n_params": 65536}}
     costs = {"unit": {spec.name: {"predicted_dloss": 0.1}}}

@@ -20002,7 +20002,7 @@ supports paired UCB against an explicit caller-owned starting assignment
 (`--cost-baseline-assignment` on the allocator CLI). It requires validated
 common-probe joint AURA rows, retains every complete combination until its
 paired delta is priced, and refuses missing baseline, probe, source or currency
-evidence by name. `joint_aura.paired_assignment_difference` owns the hedge and
+evidence by name. `joint_aura_rows.paired_assignment_difference` owns the hedge and
 named subgroup statistics. Signed candidate-minus-baseline samples are not
 clipped, re-normalized, gained or activation-scaled; only the final candidate
 total is clamped nonnegative. Decision-unit UCBs sum conservatively across
@@ -26156,7 +26156,7 @@ silent one, and the packed-expert case was worse still: a hand-rolled 2-tuple
 shape priced a 128-expert row as one expert (a **128×** underprice, reported as
 "0 unit(s) skipped"), while the guard meant to catch it read a stats key
 nothing writes. Both are fixed — the seam now uses
-`allocator_solver._shape_from_stats` and
+`allocator_contracts._shape_from_stats` and
 `allocator_candidates._stats_indicates_packed_expert`, and refuses a packed row
 with a counted reason — but the fix is inside `build_trellis_menu`, which is
 research-reachable and cannot reach an artifact.
@@ -26841,7 +26841,7 @@ column — their realisable set is unchanged at any TP degree; row-parallel ones
 128-column one with a **far** smaller realisable set: 3060 → **17** rungs on
 `[3072, 1024]` (3060 at TP≤4). Packed experts are whole units under expert
 parallelism. The degree and the kind come from the serving profile's
-`tensor_parallel` block (`serving_profiles.TensorParallelSpec`, enumerated regex
+`tensor_parallel` block (`serving_profile_data.TensorParallelSpec`, enumerated regex
 rules — no name heuristics), the granularity from **one** function,
 `tessera_menu.tessera_shard_granularity`, which asks
 `tessera.layout.shard_granularity` (since Tessera `f3e7d0a`) by handing it the
@@ -31835,6 +31835,9 @@ flowchart TD
 | Registry | Where | Holds |
 |---|---|---|
 | Model structure | `model_profiles/<arch>.py` (`ModelProfile` subclass) + `model_profiles/specs/<name>.json` (`structure.ModelStructureSpec`, schema `prismaquant.model_structure.v1`) | detection (`match`, `priority`), naming across five name spaces, routed-expert packed/unpacked layout and format groups, `concat_merges` (N→1 source concatenations, below), pinned/passthrough names, staging, shard regexes, probe skips, `default_serving_profile`, `supported_lanes`/`preferred_lane` |
+| Allocation contracts | `allocator_contracts.py` | Shares tensor shapes, format applicability, and the tensor-parallel refusal reason with lane selection. |
+| Activation and pricing | `nvfp4_activation_contract.py`, `rung_allowability.py`, `joint_aura_rows.py` | Own the served NVFP4 activation switch, per-unit allowability scope, and scalar assignment summaries, respectively. |
+| Serving metadata | `serving_profile_data.py` | Reads profile JSON and resolves inherited tensor-parallel rules for lane selection and shipcards. |
 | Serving constraints | `serving_profiles.py` + `serving_profile_specs/<id>.json` (schema `prismaquant.serving_profile.v1`) | per-format allow/deny rules with name conditions, shape rules, runtime shape validators, runtime package requirements; `extends` composition (`serving_profiles.py:557-609`) |
 | Pipeline contract | `pipeline.py` | almost nothing — `target_profile` as a kwarg (`:644`), run metadata (`:688`), CLI passthrough (`:1115`, `:1151`), one `model.structure_graph` stage spec (`:877-884`). Zero architecture names, which is correct: the contract layer should not know models (§3.6) |
 
