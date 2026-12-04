@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import ast
 from glob import glob
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -606,29 +608,26 @@ def test_generated_packages_hold_libraries_tests_and_shards(tmp_path):
 def test_an_import_cycle_across_packages_refuses_generation(tmp_path):
     sources = dict(SMALL, **{'prismaquant/core.py': 'import tests.helper\n',
                              'tests/helper.py': 'from prismaquant import core\n'})
-    with pytest.raises(build_files.GenerationError, match='crosses Bazel packages'):
+    with pytest.raises(build_files.GenerationError) as error:
         build_files.generate(tmp_path, write(tmp_path, sources))
+    assert str(error.value) == (
+        'import cycle: prismaquant/core.py -> tests/helper.py -> prismaquant/core.py\n'
+        'members: prismaquant/core.py, tests/helper.py'
+    )
 
 
-def test_the_cycle_table_names_each_members_importers_and_why_a_member_selects_its_target(tmp_path):
-    sources = dict(SMALL, **{'prismaquant/a.py': 'from prismaquant import b, c\ndef later():\n    register_late()\n',
-                             'prismaquant/b.py': 'from prismaquant import a\nfor kind in (1,):\n    REGISTRY.register(kind)\n',
-                             'prismaquant/c.py': 'from prismaquant import a, d\nimport os\nos.environ.setdefault("K", "v")\n'
-                                                 "if __name__ == '__main__':\n    main()\n",
-                             'prismaquant/d.py': 'from prismaquant import a\nif True:\n    import prismaquant.c\n',
-                             'tests/test_a.py': 'from prismaquant import a\n',
-                             'tests/test_names.py': ("import importlib\nNAMES = ('prismaquant.b',)\n"
-                                                     'MODULES = [importlib.import_module(name) for name in NAMES]\n')})
-    extra = {}
-    build_files.generate(tmp_path, write(tmp_path, sources), extra=extra)
-    assert json.loads(extra[build_files.CYCLE_FILE])['members'] == {
-        'prismaquant/a.py': {'target': '//:prismaquant/a_cycle', 'whole': None,
-                             'importers': ['//tests:test_a_lib', 'prismaquant/b.py', 'prismaquant/c.py', 'prismaquant/d.py']},
-        'prismaquant/b.py': {'target': '//:prismaquant/a_cycle', 'whole': 'a call statement at import; a register call at import',
-                             'importers': ['//tests:test_names', 'prismaquant/a.py']},
-        'prismaquant/c.py': {'target': '//:prismaquant/a_cycle', 'whole': 'a call statement at import',
-                             'importers': ['prismaquant/a.py', 'prismaquant/d.py']},
-        'prismaquant/d.py': {'target': '//:prismaquant/a_cycle', 'whole': None, 'importers': ['prismaquant/c.py']}}
+def test_an_import_cycle_in_one_package_refuses_generation(tmp_path):
+    sources = dict(SMALL, **{
+        'prismaquant/a.py': 'from prismaquant import b\n',
+        'prismaquant/b.py': 'def run():\n    from prismaquant import c\n',
+        'prismaquant/c.py': 'from prismaquant import a, b\n',
+    })
+    with pytest.raises(build_files.GenerationError) as error:
+        build_files.generate(tmp_path, write(tmp_path, sources))
+    assert str(error.value) == (
+        'import cycle: prismaquant/b.py -> prismaquant/c.py -> prismaquant/b.py\n'
+        'members: prismaquant/a.py, prismaquant/b.py, prismaquant/c.py'
+    )
 
 
 def test_two_targets_with_one_name_refuse_generation():
@@ -805,6 +804,27 @@ def profile_deps(tmp_path, spec, names, source=PROFILE_LOADER, extra_files=()):
     files.update({loader: source, 'prismaquant/serving_profile_specs/test.json': spec})
     files.update(extra_files)
     return evidence(tmp_path, files).of(loader)[0]
+
+
+def test_rust_profile_pin_matches_the_python_proof(tmp_path):
+    loader = 'prismaquant/serving_profiles.py'
+    source = (ROOT / 'prismaquant/serving_profiles.py').read_bytes()
+    scan = (ROOT / 'rust/crates/pq-graph-rs/src/scan.rs').read_text()
+    pin = re.search(r'SERVING_PROFILE_SOURCE_SHA256: &str =\s*"([0-9a-f]{64})";', scan)
+    assert pin is not None
+    assert pin[1] == hashlib.sha256(source).hexdigest(), 'Rust serving profile source pin is stale'
+    proof = evidence(tmp_path, {loader: source.decode()}).syntax[loader]
+    assert proof['serving_profile_loaders']
+    graph = (ROOT / 'rust/crates/pq-graph-rs/src/graph.rs').read_text()
+    modules = re.search(r'SERVING_PROFILE_STATIC_MODULES: &\[&str\] = &\[([^]]*)\];', graph)
+    assert modules is not None
+    assert set(re.findall(r'"([^"]+)"', modules[1])) == set(proof['serving_profile_static_modules'])
+
+    fields = re.search(r'let fields: [^=]+ = &\[(.*?)\];', graph, re.S)
+    assert fields is not None
+    rust_fields = ast.literal_eval('[' + fields[1].replace('&[', '[') + ']')
+    python_fields = [(section, list(keys)) for section, _, keys in build_files.SERVING_PROFILE_SPEC_FIELDS]
+    assert rust_fields == python_fields, 'Rust serving profile fields differ from Python'
 
 
 def test_profile_imports_declared_formats_and_validators(tmp_path):

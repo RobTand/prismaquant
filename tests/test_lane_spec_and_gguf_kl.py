@@ -202,7 +202,7 @@ def test_gate_report_reads_shipcard_fill():
 
 
 def test_compressed_serve_command_launches_checkpoint_binding():
-    spec = load_lane_spec("compressed-tensors")
+    spec = lane_spec_for_container("compressed-tensors")
     cmd = spec.render_serve_command(
         NAME="fixture", MODEL="/dqruns/model", SERVED_NAME="alias", MAXLEN="2048", UTIL="0.5",
     )

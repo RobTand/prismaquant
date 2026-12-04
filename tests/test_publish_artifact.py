@@ -1149,6 +1149,7 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
         manifest_binding=binding,
     )
     card["slots"][ROUTE_CENSUS_SLOT] = make_route_census_record(
+        make_record=make_record,
         tool="test",
         model_sha=card["model_sha"],
         priced_routes=["TESSERA_NVFP4"],
@@ -1168,6 +1169,7 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
         }],
     }
     card["slots"][ROUTE_TRACE_SLOT] = make_route_trace_record(
+        make_record=make_record,
         tool="test", model_sha=card["model_sha"],
         traces=[("rank0", trace)], expected_ranks=1,
         config_json=(model_dir / "config.json").read_text(),

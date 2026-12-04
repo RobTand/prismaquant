@@ -27,6 +27,8 @@ import json
 
 import pytest
 
+from prismaquant.shipcard_slots import make_record
+
 NATIVE = "native_test_decoder"
 
 
@@ -217,12 +219,32 @@ def _passing_census_record(model_dir):
     from prismaquant.tessera_shipcard import make_route_census_record
 
     return make_route_census_record(
+        make_record=make_record,
         tool="test",
         model_sha=compute_model_sha(model_dir),
         priced_routes=["TESSERA_NVFP4"],
         route_records=_native_records("TESSERA_NVFP4"),
         substitute_decoders=_substitutes(),
     )
+
+
+def test_a_census_record_requires_one_registered_slot_owner(tmp_path, monkeypatch):
+    from prismaquant import lane_spec
+
+    _no_runtime_installed(monkeypatch)
+    model_dir = _tessera_card(tmp_path)
+    assert _passing_census_record(model_dir)["passed"] is True
+    lane_hooks = lane_spec.lane_hooks
+
+    def duplicate_hooks(name):
+        hooks = lane_hooks(name)
+        if name == "shipcard_slot_verifiers":
+            return (*hooks, ("second", lambda: {"route.census": lambda *a, **kw: []}))
+        return hooks
+
+    monkeypatch.setattr(lane_spec, "lane_hooks", duplicate_hooks)
+    with pytest.raises(KeyError, match="route.census.*two replays"):
+        _passing_census_record(model_dir)
 
 
 def test_a_tessera_artifact_owes_a_route_census_receipt(tmp_path):
@@ -303,6 +325,7 @@ def test_a_passed_flag_on_substitute_records_does_not_verify(tmp_path, monkeypat
     model_dir = _tessera_card(tmp_path)
     substitutes = _substitutes()
     record = make_route_census_record(
+        make_record=make_record,
         tool="test",
         model_sha=compute_model_sha(model_dir),
         priced_routes=["TESSERA_NVFP4"],
@@ -399,6 +422,7 @@ def test_fill_applies_the_same_flat_census_rule_as_verify(tmp_path, monkeypatch)
 
     with pytest.raises(receipt.TesseraRouteReceiptError) as refused:
         make_route_census_record(
+            make_record=make_record,
             tool="test", model_sha=compute_model_sha(model_dir),
             priced_routes=["TESSERA_NVFP4"],
             route_records=_native_records("TESSERA_NVFP4"),
@@ -418,6 +442,7 @@ def test_fill_applies_the_same_flat_census_rule_as_verify(tmp_path, monkeypatch)
     # The one world the flat rows are still fillable in: no runtime installed.
     _no_runtime_installed(monkeypatch)
     record = make_route_census_record(
+        make_record=make_record,
         tool="test", model_sha=compute_model_sha(model_dir),
         priced_routes=["TESSERA_NVFP4"],
         route_records=_native_records("TESSERA_NVFP4"),

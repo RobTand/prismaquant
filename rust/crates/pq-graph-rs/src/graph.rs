@@ -9,6 +9,7 @@ use fixedbitset::FixedBitSet as Bits;
 use rayon::prelude::*;
 use regex::Regex;
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::checkout::{Checkout, decode, text};
 use crate::paths::{REPOSITORY, normalize};
@@ -26,9 +27,54 @@ const SYS_PATH: &str = "sys.path entry not followed";
 const DYNAMIC: &str = "dynamic import not followed";
 const SYNTAX: &str = "not parseable as Python";
 const PIP_MODULES: &str = "tools/bazel/pip_modules.json";
+const SERVING_PROFILE_STATIC_MODULES: &[&str] = &["prismaquant.runtime_shape_validators"];
 static DATA_MODULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"["']([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)(?::[\w.]+)?["']"#).unwrap()
 });
+
+fn serving_profile_spec_modules(payload: &Value) -> Option<Vec<&str>> {
+    let fields: &[(&str, &[&str])] = &[
+        ("export_lane", &["codec_formats_from"]),
+        ("format_rules", &["allow_formats_from", "deny_formats_from"]),
+        ("shape_rules", &["formats_from"]),
+        ("serving_lanes", &["formats_from"]),
+        ("runtime_shape_validators", &["callable", "callable_path"]),
+    ];
+    let payload = payload.as_object()?;
+    let mut modules = Vec::new();
+    for (section, keys) in fields {
+        let Some(value) = payload.get(*section).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let rows = if *section == "export_lane" {
+            std::slice::from_ref(value)
+        } else {
+            value.as_array()?
+        };
+        for row in rows {
+            let row = row.as_object()?;
+            for key in *keys {
+                let Some(value) = row.get(*key).filter(|value| !value.is_null()) else {
+                    continue;
+                };
+                let refs = if *section == "runtime_shape_validators" {
+                    std::slice::from_ref(value)
+                } else {
+                    value.as_array()?
+                };
+                for value in refs {
+                    let name = value.as_str()?;
+                    let module = name
+                        .split_once(':')
+                        .or_else(|| name.rsplit_once('.'))
+                        .map_or(name, |(module, _)| module);
+                    modules.push(module);
+                }
+            }
+        }
+    }
+    Some(modules)
+}
 
 pub fn git(root: &Path, args: &[&str]) -> Result<String> {
     let result = Command::new("git").args(args).current_dir(root).output()?;
@@ -479,8 +525,13 @@ impl<'a> Evidence<'a> {
         (exact, matched)
     }
 
-    fn data_modules(&self, data: &Bits, test_side: bool, lane_plugins: bool) -> Result<Bits> {
+    fn data_modules(&self, data: &Bits, test_side: bool, proof: Option<&Facts>) -> Result<Bits> {
+        let lane_plugins = proof.is_some_and(|fact| fact.lane_plugins);
+        let serving_profiles = proof.is_some_and(|fact| fact.serving_profile_loaders);
         let mut found = Bits::new();
+        if serving_profiles {
+            found.union_with(&self.imports(SERVING_PROFILE_STATIC_MODULES.iter().copied()));
+        }
         for file in self.catalog.labels(data) {
             if ![".json", ".toml", ".yaml", ".yml"]
                 .iter()
@@ -491,11 +542,18 @@ impl<'a> Evidence<'a> {
             let Some(text) = self.root.optional(file)? else {
                 continue;
             };
+            let profile = (serving_profiles
+                && dirname(file) == "prismaquant/serving_profile_specs"
+                && file.ends_with(".json"))
+            .then(|| serde_json::from_str::<Value>(&text).ok())
+            .flatten();
             if lane_plugins && dirname(file) == "prismaquant/lane_specs" && file.ends_with(".json")
             {
                 let record: serde_json::Value = serde_json::from_str(&text)?;
                 let plugin = record["plugin"].as_str().unwrap_or("").trim();
                 found.union_with(&self.imports([plugin]));
+            } else if let Some(modules) = profile.as_ref().and_then(serving_profile_spec_modules) {
+                found.union_with(&self.imports(modules));
             } else {
                 found.union_with(
                     &self.imports(
@@ -690,7 +748,6 @@ pub struct Graph {
     pub components: Vec<Vec<usize>>,
     pub tests: Vec<Test>,
     pub uncertain: BTreeMap<usize, BTreeSet<&'static str>>,
-    pub whole: Vec<Option<String>>,
     sys_paths: BTreeSet<String>,
     reach: Vec<Bits>,
 }
@@ -792,11 +849,7 @@ impl Graph {
                     .get(&id)
                     .is_some_and(|reasons| reasons.contains(DYNAMIC))
                 {
-                    imports.union_with(&evidence.data_modules(
-                        &data[id],
-                        false,
-                        fact.lane_plugins,
-                    )?);
+                    imports.union_with(&evidence.data_modules(&data[id], false, Some(fact))?);
                 }
                 let (exact, matched) = evidence.referenced(
                     fact.references
@@ -856,7 +909,7 @@ impl Graph {
                     {
                         let (exact, _) =
                             evidence.referenced(fact.references.iter().map(String::as_str), false);
-                        deps.union_with(&evidence.data_modules(&exact, true, false)?);
+                        deps.union_with(&evidence.data_modules(&exact, true, None)?);
                         if fact.child_pytest {
                             deps.union_with(&bits(
                                 exact.ones().filter(|&id| is_test(&catalog.paths[id])),
@@ -917,10 +970,6 @@ impl Graph {
             uncertain,
             sys_paths,
             reach,
-            whole: facts
-                .into_iter()
-                .map(|fact| fact.and_then(|f| f.whole))
-                .collect(),
         })
     }
 

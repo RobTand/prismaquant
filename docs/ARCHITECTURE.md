@@ -1092,8 +1092,9 @@ longer conflict in tests/BUILD.bazel. Details: docs/bazel.md, "Selection".
 As of: 2026-12-02, opt-in Bazel generator, PQ #5610.
 Source: `rust/crates/pq-graph-rs` and `tools/bazel/generate.sh`.
 `rust/crates/pq-graph-rs` reads the Git index and parses Python files with Ruff
-and Rayon. It resolves the source facts against the repository, groups import
-cycles, and emits the BUILD files and cycle-member manifest. The same graph
+and Rayon. It resolves the source facts against the repository and refuses
+multi-module import cycles. It emits the BUILD files and an empty cycle-member
+manifest. The same graph
 supplies `--graph-json` and `--uncertain`. Set `PQ_GRAPH_RS_BIN` to the binary
 path to select Rust in `tools/bazel/generate.sh`. The CI gate uses the Python
 generator. See the [parity and benchmark report](measurements/2026-12-02-pq-graph-rs-benchmark.md).
@@ -1109,16 +1110,11 @@ range as one PR.
 250 is the PQ+T lead's number: 17 of 250 merges of 30 days were above it and held
 77 % of the net test growth.
 
-As of: 2026-11-18, gate cycle-member selection, PQ #3996 and #4350.
-Source: `tools/ci/bazel_selection.py` and `tools/bazel/build_files.py`, based on
-main `5c26b675`. For a modified member of an
-import-cycle target, the direct rule reads `tools/ci/cycle_members.json` (generated, held by `--check`): the
-member's importers and readers and theirs, by module, not the importers of the
-whole target. A package `__init__.py`, a module that the generator lists as
-uncertain and a module that runs a call statement or a `register` call at import
-keep the whole target (14 of the 143 members of the largest cycle). The gate summary prints each member's rule and test count; the manifest
-field `shadow_v1` holds the selection with one step. Details: docs/bazel.md,
-"Selection".
+As of: 2026-12-04, singleton Bazel libraries, PQ #5814.
+Source: `tools/bazel/build_files.py` and `rust/crates/pq-graph-rs`.
+Each module has its own library. The generators refuse multi-module import
+cycles and list the shortest closed import path and each component's members.
+The gate still reads `tools/ci/cycle_members.json`, which has an empty members table.
 
 As of: 2026-11-17, gate direct selection, PQ #3940.
 Source: `tools/ci/bazel_selection.py`, based on main `a8cf69c5`. A modified-only PR
@@ -28209,9 +28205,9 @@ The fallback is deliberately *after* the profile lookup, so a profile that one d
 declares a real Tessera lane overrides it like any other format.
 
 **Wiring.** `FORMATS` accepts the token `TESSERA`;
-`tessera_lane.expand_menu_tokens` replaces it with exactly the Tessera columns the
-run's own cost table holds — the widest menu the DP could honestly consider, and a
-set that needs no second copy of the campaign's legality decisions. `run-pipeline.sh`
+`tessera_lane.expand_menu_tokens_report` expands it to the priced Tessera rungs
+that the format registry admits. It reports the priced rungs that it dropped.
+`run-pipeline.sh`
 refuses the token with a pointer to the campaign command until that stage is wired
 into the orchestrator, rather than emitting a cost table with no Tessera column and
 an allocation that silently contains none.
@@ -32956,6 +32952,7 @@ Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_g
   `allocation_layer_config_meta`, `allocation_selection_meta`), and its
   selection side outputs (`allocation_selection_request_path`,
   `write_allocation_selection_request`, `allocation_expert_projection`).
+  The allocator passes the registry predicate as `is_producer_eligible`.
   `allocator._StockAllocationLane` holds the stock answer to each and is the
   protocol's written statement; `tests/test_lane_allocation_protocol.py`
   holds the Tessera plugin to all of it. Importing the allocator imports no
@@ -32963,8 +32960,10 @@ Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_g
 - **Ship-record slots (PQ #1553).** A lane that declares an evidence slot in
   its `gates[]` registers the slot's replay on its plugin
   (`shipcard_slot_verifiers`, returning `{slot: replay}`) and the commands
-  that fill it (`shipcard_cli_commands`, which adds subparsers to
-  `python -m prismaquant.shipcard_cli`). `shipcard.lane_slot_verifiers()`
+  that fill it (`shipcard_cli_commands`). The CLI passes its subparsers and
+  the core card operations to that hook. The CLI and release receipt reader
+  also pass `shipcard_slots.make_record` to the Tessera record builders.
+  `shipcard_slots.lane_slot_verifiers()`
   merges core's own `shipcard_slots.CORE_LANE_SLOTS` (the replays of a data-only lane's
   slots, today `route.sweep`) with every plugin's, and refuses a slot two
   owners claim. A plugin replay takes `(slot, record, *, card, model_dir)`

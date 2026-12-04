@@ -108,6 +108,17 @@ def test_bound_refuses_a_misshapen_record(record):
         base._bound(record, "probe")
 
 
+def test_source_rewrite_loader_refuses_changed_json_bytes(tmp_path):
+    path = tmp_path / "rewrites.json"
+    raw = b'{"a.py":[["old","new"]]}'
+    path.write_bytes(raw)
+    pin = hashlib.sha256(raw).hexdigest()
+    assert base.load_source_rewrites(path, pin) == {"a.py": [["old", "new"]]}
+    path.write_bytes(raw.replace(b"new", b"New"))
+    with pytest.raises(ValueError, match=r"source rewrite data bytes changed: rewrites\.json"):
+        base.load_source_rewrites(path, pin)
+
+
 def test_bound_refuses_changed_bytes(tmp_path):
     path = tmp_path / "artifact.bin"
     path.write_bytes(b"changed")

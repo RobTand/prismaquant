@@ -11,6 +11,7 @@ from prismaquant import shipcard
 from prismaquant import tessera_route_receipt as receipt
 from prismaquant import tessera_shipcard
 from prismaquant.digests import canonical_json_bytes
+from prismaquant.shipcard_slots import make_record
 from tessera import image_metadata
 
 
@@ -32,6 +33,15 @@ def _changed_census(data, record, census):
     digest = hashlib.sha256(raw).hexdigest()
     _evidence_path(data[3], digest).write_bytes(raw)
     return {**record, "census_evidence_sha256": digest}
+
+
+def _replay_census(slot, record, *, card=None, model_dir=None):
+    if model_dir is None:
+        return tessera_shipcard.verify_route_census_record(slot, record, card=card)
+    with shipcard.open_checkpoint_snapshot(model_dir) as snapshot:
+        return tessera_shipcard.verify_route_census_record(
+            slot, record, card=card, model_dir=model_dir, checkpoint_snapshot=snapshot,
+        )
 
 
 def scoped_moe_fixture(tmp_path, monkeypatch):
@@ -117,7 +127,7 @@ def test_compact_shipcard_rejects_changed_inputs(tmp_path, monkeypatch, mutation
     record = make(data)
     shipcard.fill_slot(root / "shipcard.json", "route.census", record)
     card = shipcard.load_shipcard(root / "shipcard.json")
-    assert not tessera_shipcard.verify_route_census_record("route.census", record, card=card, model_dir=root)
+    assert not _replay_census("route.census", record, card=card, model_dir=root)
     path = _evidence_path(root, record["census_evidence_sha256"])
     if mutation == "census":
         path.write_bytes(path.read_bytes().replace(b'"/model"', b'"/m0del"', 1))
@@ -135,7 +145,7 @@ def test_one_observation_two_weight_sets(tmp_path, monkeypatch):
     census, binding, build, root, _ = data
     first = shipcard.open_shipcard(root, build=build, lane="tessera")
     record = make(data)
-    assert tessera_shipcard.verify_route_census_record(
+    assert _replay_census(
         "route.census", record, card=first, model_dir=root) == []
     second = tmp_path / "different"
     second.mkdir()
@@ -157,7 +167,7 @@ def test_scoped_census_requires_each_digest(tmp_path, monkeypatch, field):
     with pytest.raises(receipt.TesseraRouteReceiptError, match=field):
         make(data)
     altered = _changed_census(data, record, census)
-    problems = tessera_shipcard.verify_route_census_record(
+    problems = _replay_census(
         "route.census", altered, card={"build": build}, model_dir=root)
     assert any(field in problem for problem in problems)
 
@@ -177,7 +187,7 @@ def test_external_card_preserves_canonical_census_evidence(tmp_path, monkeypatch
     assert first["census_evidence_sha256"] != second["census_evidence_sha256"]
     assert first["model_sha"] == second["model_sha"]
     for path, record in ((canonical, first), (external, second)):
-        assert not tessera_shipcard.verify_route_census_record(
+        assert not _replay_census(
             "route.census", record, card=shipcard.load_shipcard(path), model_dir=root)
 
 
@@ -210,7 +220,7 @@ def test_raw_v2_positive_retains_runtime_phase_owner_and_exact_price(tmp_path, m
     if structure == "routed_moe":
         assert record["served_decoders"] == ["torch_materialize_stock"]
         assert ":TRITON" in next(iter(data[0]["records"]["decode"].values()))["symbol"]
-    assert tessera_shipcard.verify_route_census_record("route.census", record,
+    assert _replay_census("route.census", record,
         card={"build": data[2]}, model_dir=data[3]) == []
 
 
@@ -238,7 +248,7 @@ def test_installed_v12_scoped_census_fill_and_replay(tmp_path, monkeypatch):
     record = make(data)
     assert record["passed"] is True
     assert record["served_routes"] == ["TESSERA_FP8"]
-    assert tessera_shipcard.verify_route_census_record(
+    assert _replay_census(
         "route.census", record, card={"build": data[2]}, model_dir=data[3]) == []
 
 
@@ -280,7 +290,7 @@ def test_runtime_declaration_refuses_at_fill_and_publication(tmp_path, monkeypat
             make(data)
     else:
         record = _changed_census(data, record, raw)
-        problems = tessera_shipcard.verify_route_census_record("route.census", record,
+        problems = _replay_census("route.census", record,
             card={"build": data[2]}, model_dir=data[3])
         assert problems and "image_declaration" in " ".join(problems)
     if mutation == "missing" and operation == "replay":
@@ -296,7 +306,7 @@ def test_runtime_declaration_replay_uses_carried_evidence_and_manifest_identity(
     monkeypatch.setenv(image_metadata.CENSUS_DECLARATION_ENV, "not-json")
     record = make(data)
     assert record["passed"] is True
-    assert tessera_shipcard.verify_route_census_record("route.census", record,
+    assert _replay_census("route.census", record,
         card={"build": data[2]}, model_dir=data[3]) == []
 
 
@@ -367,11 +377,11 @@ def test_offline_replay_rejects_edited_scope_raw_record_and_stale_verdict(tmp_pa
     record = make(data)
     data[0]["runtime"]["image"] = "example/other@sha256:" + "b" * 64
     changed = _changed_census(data, record, data[0])
-    problems = tessera_shipcard.verify_route_census_record("route.census", changed,
+    problems = _replay_census("route.census", changed,
         card={"build": data[2]}, model_dir=data[3])
     assert any("runtime image/execution disagrees" in problem for problem in problems)
     record["scoped_verdict_sha256"] = "0" * 64
-    problems = tessera_shipcard.verify_route_census_record("route.census", record,
+    problems = _replay_census("route.census", record,
         card={"build": data[2]}, model_dir=data[3])
     assert any("verdict differs" in problem for problem in problems)
 
@@ -394,7 +404,7 @@ def test_scoped_shipcard_refuses_a_legacy_flat_census_without_changes(tmp_path, 
     before = deepcopy((records, binding, build))
     files = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     with pytest.raises(receipt.TesseraRouteReceiptError) as error:
-        tessera_shipcard.make_route_census_record(tool="test", model_sha="fixture",
+        tessera_shipcard.make_route_census_record(make_record=make_record, tool="test", model_sha="fixture",
             route_records=records, build=build, model_dir=model_dir)
     assert str(error.value) == "scoped artifact cannot fill route.census from an unbound legacy flat list"
     assert (records, binding, build) == before
@@ -410,21 +420,21 @@ def test_scoped_card_cannot_replay_flat_legacy_receipt(tmp_path, monkeypatch):
         def absent():
             raise ModuleNotFoundError("No module named 'tessera'", name="tessera")
         historical.setattr(receipt, "_current_scoped_contract", absent)
-        legacy = tessera_shipcard.make_route_census_record(tool="legacy", model_sha="fixture",
+        legacy = tessera_shipcard.make_route_census_record(make_record=make_record, tool="legacy", model_sha="fixture",
             priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
             substitute_decoders=["fallback"])
         old_build = {"tessera_serving_scope": {}}
         with pytest.raises(receipt.TesseraRouteReceiptError, match="embedded Tessera serving scope"):
-            tessera_shipcard.make_route_census_record(tool="legacy", model_sha="fixture", build=old_build,
+            tessera_shipcard.make_route_census_record(make_record=make_record, tool="legacy", model_sha="fixture", build=old_build,
                 priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
                 substitute_decoders=["fallback"])
-        assert "embedded Tessera serving scope" in tessera_shipcard.verify_route_census_record(
+        assert "embedded Tessera serving scope" in _replay_census(
             "route.census", legacy, card={"build": old_build})[0]
-    assert tessera_shipcard.verify_route_census_record("route.census", legacy, card={"build": data[2]})
+    assert _replay_census("route.census", legacy, card={"build": data[2]})
     # Filling that same flat list where the scoped table IS current refuses
     # by name, before any card sees it.
     with pytest.raises(receipt.TesseraRouteReceiptError, match="cannot attest an unbound legacy flat census"):
-        tessera_shipcard.make_route_census_record(tool="legacy", model_sha="fixture",
+        tessera_shipcard.make_route_census_record(make_record=make_record, tool="legacy", model_sha="fixture",
             priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
             substitute_decoders=["fallback"])
 
@@ -432,7 +442,9 @@ def test_scoped_card_cannot_replay_flat_legacy_receipt(tmp_path, monkeypatch):
 def test_scoped_verification_requires_independent_artifact_files(tmp_path, monkeypatch):
     data = fixture(tmp_path, monkeypatch)
     record = make(data)
-    assert tessera_shipcard.verify_route_census_record("route.census", record, card={"build": data[2]})
+    assert tessera_shipcard.verify_route_census_record(
+        "route.census", record, card={"build": data[2]}, model_dir=data[3],
+    ) == ["route.census: scoped census requires an open checkpoint snapshot and a valid evidence digest"]
 
 
 def test_missing_packaged_contract_is_typed_refusal(tmp_path, monkeypatch):
@@ -522,7 +534,7 @@ def test_compiled_scope_needs_single_attributable_moe_launch(tmp_path, monkeypat
     else:
         record = make(data)
         assert record["passed"] is True
-        assert not tessera_shipcard.verify_route_census_record(
+        assert not _replay_census(
             "route.census", record, card={"build": build}, model_dir=data[3])
 
 
@@ -563,7 +575,7 @@ def test_census_binds_activation_while_wire_is_identical(tmp_path, monkeypatch, 
     if assigned_t2 == served_t2:
         record = make(data)
         assert record["passed"]
-        assert not tessera_shipcard.verify_route_census_record(
+        assert not _replay_census(
             "route.census", record, card={"build": build}, model_dir=model)
     else:
         with pytest.raises(receipt.TesseraRouteReceiptError, match="written activation_contract"):

@@ -6,10 +6,10 @@ use regex::Regex;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::visitor::source_order::{self as visit, SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{AnyNodeRef as Node, Expr, ExprCall, ExprContext, Operator, Stmt};
-use ruff_python_codegen::{Generator, Mode as CodegenMode};
-use ruff_source_file::{LineEnding, LineIndex};
+use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextSize};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::paths::{
     REPOSITORY, References, dotted, fstring_literals, leaf, literal, name, resolve,
@@ -59,6 +59,8 @@ struct Nodes<'a> {
     too_deep: bool,
 }
 
+const SERVING_PROFILE_SOURCE_SHA256: &str =
+    "85721954115f61aa3b5be1a729e2bc7d4c7ea2b9e82046295782558791456616";
 const MAX_DEPTH: usize = 128;
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -819,6 +821,7 @@ pub struct Facts {
     pub child_pytest: bool,
     pub dynamic: bool,
     pub lane_plugins: bool,
+    pub serving_profile_loaders: bool,
     pub uncertain_launch: bool,
     pub built_names: Set<String>,
     pub sys_paths: Vec<(Set<String>, bool)>,
@@ -828,7 +831,6 @@ pub struct Facts {
     pub redirects: Set<String>,
     pub lazy: Vec<(String, String)>,
     pub lazy_followed: bool,
-    pub whole: Option<String>,
 }
 
 fn lazy_exports(body: &[Stmt]) -> Option<(&str, Vec<(String, String)>)> {
@@ -862,101 +864,6 @@ fn lazy_exports(body: &[Stmt]) -> Option<(&str, Vec<(String, String)>)> {
         }
     }
     None
-}
-
-fn whole_target(body: &[Stmt], source: &str) -> Option<String> {
-    struct ImportTime<'a> {
-        source: &'a str,
-        statement: bool,
-        register: bool,
-    }
-    fn register(expr: &Expr) -> bool {
-        let func = expr.as_call_expr().map_or(expr, |call| &call.func);
-        leaf(func).contains("register")
-    }
-    fn main_guard(expr: &Expr, source: &str) -> bool {
-        const MAIN: &str = "__main__";
-        if Generator::new(&Default::default(), LineEnding::Lf)
-            .with_mode(CodegenMode::AstUnparse)
-            .expr(expr)
-            .contains(MAIN)
-        {
-            return true;
-        }
-        let condition = nodes(expr);
-        strings(&condition, source).any(|(_, literal)| literal.contains(MAIN))
-            || condition.iter().any(|node| {
-                let Node::ExprBytesLiteral(bytes) = node else {
-                    return false;
-                };
-                bytes
-                    .value
-                    .bytes()
-                    .collect::<Vec<_>>()
-                    .windows(MAIN.len())
-                    .any(|part| part == MAIN.as_bytes())
-            })
-    }
-    impl<'a> SourceOrderVisitor<'a> for ImportTime<'_> {
-        fn visit_stmt(&mut self, stmt: &'a Stmt) {
-            match stmt {
-                Stmt::FunctionDef(f) => {
-                    for decorator in &f.decorator_list {
-                        self.register |= register(&decorator.expression);
-                        self.visit_expr(&decorator.expression);
-                    }
-                    for param in f.parameters.posonlyargs.iter().chain(&f.parameters.args) {
-                        if let Some(default) = &param.default {
-                            self.visit_expr(default);
-                        }
-                    }
-                }
-                Stmt::ClassDef(c) => {
-                    self.register |= c.decorator_list.iter().any(|d| register(&d.expression));
-                    visit::walk_stmt(self, stmt);
-                }
-                Stmt::If(n) => {
-                    if main_guard(&n.test, self.source) {
-                        return;
-                    }
-                    self.visit_expr(&n.test);
-                    self.visit_body(&n.body);
-                    for clause in &n.elif_else_clauses {
-                        if let Some(test) = &clause.test {
-                            if main_guard(test, self.source) {
-                                break;
-                            }
-                            self.visit_expr(test);
-                        }
-                        self.visit_body(&clause.body);
-                    }
-                }
-                Stmt::Expr(n) => {
-                    self.statement |= matches!(&*n.value, Expr::Call(_));
-                    self.visit_expr(&n.value);
-                }
-                _ => visit::walk_stmt(self, stmt),
-            }
-        }
-        fn visit_expr(&mut self, expr: &'a Expr) {
-            if !matches!(expr, Expr::Lambda(_)) {
-                self.register |= matches!(expr, Expr::Call(_)) && register(expr);
-                visit::walk_expr(self, expr);
-            }
-        }
-    }
-    let mut scanner = ImportTime {
-        source,
-        statement: false,
-        register: false,
-    };
-    scanner.visit_body(body);
-    match (scanner.statement, scanner.register) {
-        (true, true) => Some("a call statement at import; a register call at import".into()),
-        (true, false) => Some("a call statement at import".into()),
-        (false, true) => Some("a register call at import".into()),
-        (false, false) => None,
-    }
 }
 
 fn dedent(text: &str) -> String {
@@ -1168,6 +1075,10 @@ pub fn scan(path: &str, source: &str) -> Option<Facts> {
     }
     let dynamic = absorb(path, body, &all, &bindings, &calls, &strings, &mut facts);
     facts.dynamic = !dynamic.is_empty();
+    // The Python call-chain check in #5800 proves the fields for this entire source.
+    // Other source versions must use the general scan until their call chain is proved.
+    facts.serving_profile_loaders = path == "prismaquant/serving_profiles.py"
+        && format!("{:x}", Sha256::digest(source.as_bytes())) == SERVING_PROFILE_SOURCE_SHA256;
     facts.lane_plugins = path == "prismaquant/lane_spec.py"
         && facts.dynamic
         && dynamic.iter().all(|value| dotted(value) == "spec.plugin");
@@ -1251,7 +1162,6 @@ pub fn scan(path: &str, source: &str) -> Option<Facts> {
             facts.test_names.insert(value.into_owned());
         }
     }
-    facts.whole = whole_target(body, source);
     Some(facts)
 }
 
@@ -1295,16 +1205,6 @@ split = t"other/{value}" t"missing.json"
     }
 
     #[test]
-    fn v2_main_guard_folds_adjacent_bytes() {
-        let facts = scan(
-            "tools/plugins.py",
-            "if __name__ == b\"__ma\" b\"in__\":\n    register_private()\n",
-        )
-        .unwrap();
-        assert_eq!(facts.whole, None);
-    }
-
-    #[test]
     fn v2_debug_format_spec_contributes_a_directory_prefix() {
         let facts = scan(
             "tests/test_driver.py",
@@ -1333,19 +1233,6 @@ split = t"other/{value}" t"missing.json"
     }
 
     #[test]
-    fn recheck_main_guard_folds_adjacent_string_literals() {
-        let facts = scan(
-            "tools/plugins.py",
-            r#"
-if __name__ == "__ma" "in__":
-    register_private()
-"#,
-        )
-        .unwrap();
-        assert_eq!(facts.whole, None);
-    }
-
-    #[test]
     fn recheck_debug_fstring_contributes_a_directory_prefix() {
         let facts = scan(
             "tests/test_driver.py",
@@ -1353,32 +1240,6 @@ if __name__ == "__ma" "in__":
         )
         .unwrap();
         assert!(facts.references.contains("numerator/**"));
-    }
-
-    #[test]
-    fn review_main_guard_uses_the_condition_ast() {
-        let facts = scan(
-            "tools/plugins.py",
-            "
-if (
-    enabled  # __main__
-):
-    register_plugin()
-if __name__ == '\\x5f_main__':
-    register_private()
-",
-        )
-        .unwrap();
-        assert_eq!(
-            facts.whole.as_deref(),
-            Some("a call statement at import; a register call at import")
-        );
-        let main = scan(
-            "tools/cli.py",
-            "if __name__ == '\\x5f_main__':\n    register_private()",
-        )
-        .unwrap();
-        assert_eq!(main.whole, None);
     }
 
     #[test]

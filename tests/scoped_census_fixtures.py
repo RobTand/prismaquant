@@ -6,6 +6,7 @@ import json
 from prismaquant import lane_eligibility as lane, shipcard, tessera_shipcard
 from prismaquant import tessera_route_receipt as receipt
 from prismaquant.digests import canonical_json_sha256
+from prismaquant.shipcard_slots import make_record
 from tessera import image_metadata
 
 
@@ -156,9 +157,12 @@ def checkpoint_identity(model_dir):
 
 def make(data):
     census, binding, build, model_dir, _units = data
-    return tessera_shipcard.make_route_census_record(tool="test", model_sha=shipcard.compute_model_sha(model_dir),
-        route_records=census, priced_routes=[], substitute_decoders=[],
-        layer_config_json=binding["layer_config_json"], build=build, model_dir=model_dir)
+    with shipcard.open_checkpoint_snapshot(model_dir) as snapshot:
+        return tessera_shipcard.make_route_census_record(
+            make_record=make_record, tool="test", route_records=census,
+            layer_config_json=binding["layer_config_json"], build=build, model_dir=model_dir,
+            checkpoint_snapshot=snapshot,
+        )
 
 
 def _fill_scoped_card_slots(path, data, owners, observed, *, route_census=None):
@@ -262,7 +266,7 @@ def _fill_scoped_card_slots(path, data, owners, observed, *, route_census=None):
             "model_sha_source": str(root), "thresholds": thresholds}),
         "route.census": make(data) if route_census is None else route_census,
         "route.trace": tessera_shipcard.make_route_trace_record(
-            tool="fixture", model_sha=sha, traces=[("rank0", trace)], expected_ranks=1,
+            make_record=slots.make_record, tool="fixture", model_sha=sha, traces=[("rank0", trace)], expected_ranks=1,
             config_json=binding["config_json"], build=build),
         "uniform_control": slots.make_uniform_control_record(
             tool="fixture", model_sha=sha, control_arm=control, gold_metric_key="kl_mean",

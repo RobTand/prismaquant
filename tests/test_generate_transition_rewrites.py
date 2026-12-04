@@ -47,9 +47,7 @@ def test_the_generated_table_reconstructs_the_sealed_package(trees, tmp_path):
                              *trees["argv"], "--new-file", "new.py"], cwd=tmp_path, check=True,
                             capture_output=True, text=True)
     assert {"stdout": result.stdout, "stderr": result.stderr} == FROZEN["transition_rewrites_cli"]
-    namespace = {}
-    exec(result.stdout, namespace)  # noqa: S102
-    rewrites = namespace["_SOURCE_REWRITES"]
+    rewrites = json.loads(result.stdout)
     assert set(rewrites) == {"a.py"}
     assert {name: _restore(text, rewrites.get(name, ()))
             for name, text in trees["executing"].items() if name != "new.py"} == trees["sealed"]

@@ -49,6 +49,7 @@ def sealed(tmp_path, monkeypatch, old_source):
     (package / "dependency.py").write_bytes(b"unchanged\n")
     (package / "joint_aura_run_transition.py").write_bytes(b"verifier\n")
     (package / "joint_aura_transitions.py").write_bytes(b"dispatcher\n")
+    (package / "joint_aura_run_transition_rewrites.json").write_bytes(b"{}\n")
     monkeypatch.setattr(transition, "_SOURCE_REWRITES", {
         "aura_cost.py": [("old-math", "new-math"), ("old-glue", "new-glue")],
         "tessera_joint_aura.py": [("old-import", "new-import")]})

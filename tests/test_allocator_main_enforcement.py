@@ -108,3 +108,25 @@ def test_main_refuses_a_retired_codebook_rung_before_allocation(
     with pytest.raises(SystemExit, match="FP8_CB_K29.*gridbook_lane_2026-09-02"):
         alloc.main()
     assert not (tmp_path / "layer_config.json").exists()
+
+
+def test_main_expands_the_tessera_menu_with_the_registry_predicate(tmp_path, monkeypatch):
+    probe, costs = _write_fixture(tmp_path)
+    rung = "TESSERA_E4M3_K1_R1024"
+    payload = pickle.loads(costs.read_bytes())
+    payload["formats"] = [rung]
+    costs.write_bytes(pickle.dumps(payload))
+    checked = []
+
+    def refuse(name, **scope):
+        checked.append(name)
+        return False
+
+    monkeypatch.setattr(alloc.fr, "format_is_producer_eligible", refuse)
+    with pytest.raises(SystemExit, match="TESSERA menu token expands to nothing"):
+        alloc.main([
+            "--probe", str(probe), "--costs", str(costs), "--formats", "TESSERA",
+            "--layer-config", str(tmp_path / "layer.json"),
+            "--pareto-csv", str(tmp_path / "pareto.csv"),
+        ])
+    assert checked == [rung]

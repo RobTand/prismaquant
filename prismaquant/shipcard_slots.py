@@ -20,6 +20,7 @@ import zlib
 from .checkpoint_identity import (
     CHECKPOINT_IDENTITY_FIELDS, parse_checkpoint_identity, snapshot_content_digests as _snapshot_digests,
 )
+from .shipcard_evidence import CHECKPOINT_SNAPSHOT_ATTR
 
 BOUNDARY_ENDPOINT = "/v1/chat/completions"
 BOUNDARY_REQUEST_SCHEMA = "prismaquant.boundary_chat_request/1"
@@ -3510,12 +3511,6 @@ CORE_LANE_SLOTS = {
 }
 
 
-def replay_with_checkpoint_snapshot(policy):
-    """Opt a lane replay in to the open checkpoint snapshot."""
-    policy.accepts_snapshot = True
-    return policy
-
-
 def ship_slot_registry():
     from .lane_spec import lane_hooks
     found = {**_BASE_SLOTS, **CORE_LANE_SLOTS}
@@ -3527,7 +3522,7 @@ def ship_slot_registry():
                                f"{owners[name]!r} and lane {lane!r}; one slot has one verifier")
             owners[name] = lane
             found[name] = ShipSlot(name, replay, owns_pass=True,
-                                   accepts_snapshot=getattr(replay, "accepts_snapshot", False))
+                                   accepts_snapshot=getattr(replay, CHECKPOINT_SNAPSHOT_ATTR, False))
     return found
 
 

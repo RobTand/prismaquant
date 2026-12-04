@@ -12,11 +12,12 @@ its ``__file__``-derived root still bind exactly as before.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 import subprocess
 
-from .digests import file_sha256hex
+from .digests import bytes_sha256hex, file_sha256hex
 
 
 _COMMIT = r"[0-9a-f]{40}|[0-9a-f]{64}"
@@ -26,6 +27,13 @@ _BYTES = ("producer_source_sha256", "reconstructed_source_sha256", "transition_m
 def _require(ok, message):
     if not ok:
         raise ValueError(f"joint source transition: {message}")
+
+
+def load_source_rewrites(path, sha256):
+    """Read the pinned old and new source strings as data."""
+    raw = path.read_bytes()
+    _require(bytes_sha256hex(raw) == sha256, f"source rewrite data bytes changed: {path.name}")
+    return json.loads(raw)
 
 
 #: Each verified transition type, mapped by its own module to that module's verifier.
