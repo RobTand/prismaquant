@@ -4,10 +4,9 @@ from dataclasses import replace
 from fractions import Fraction
 from math import isfinite, prod
 
-from .activation_operators import weight_format
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_io import pin, read_pin, require, write
+from .pact_campaign_io import catalog_record, pin, read_pin, require, role_digest, wire_roles, write
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
 
@@ -154,19 +153,19 @@ def price(spec, base, output):
                 local = frame if degree == 1 else census["rank_wire_bytes"][module]
                 require(local > 0 and rank_wire[label].setdefault(rank, local) == local, "fixed local wire differs")
                 continue
-            roles = info["roles"]
+            roles = info["source_roles"] if planned else info["roles"]
             units = tuple(info["member_order"]) if planned else tuple(r["tensor"].removesuffix(".weight") for r in roles)
             require(units == op.role_order and members.setdefault(module, units) == units, f"role order differs at {module}")
             structures[module] = op.structure
             projected = defaultdict(int)
             for unit, role in zip(units, roles, strict=True):
                 entry = costs[unit][fmt]
-                cached = catalog[weight_format(fmt)][unit]
+                cached = wire_roles(catalog_record(catalog, fmt, unit))
                 shape = role["rows"], role["cols"]
                 require(list(shape) == entry["shape"] and geometry.setdefault(unit, shape) == shape
                         and role["q256"] in op.reference_rungs and isfinite(entry["b2"]) and entry["b2"] >= 0
-                        and entry["wire_sha256"] == cached["source_wire_sha256"]
-                        and role["cached_blob_sha256"] == cached["blob_sha256"], f"cost or wire differs for {unit}/{fmt}")
+                        and entry["wire_sha256"] == role_digest([r["source_wire_sha256"] for r in cached])
+                        and role["cached_blob_sha256"] == role_digest([r["blob_sha256"] for r in cached]), f"cost or wire differs for {unit}/{fmt}")
                 if op.structure == "routed_moe":
                     projected[role["role"]] += role["blob_bytes"]
             frame = info["container_bytes"]

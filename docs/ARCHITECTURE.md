@@ -25686,7 +25686,11 @@ For Stage 2, `placements` expands each arm's cyclic `pattern` of menu indices
 or format tags in runs of `run_length` adjacent blocks. The block menu supplies
 the exact dense or routed format. Pass the emitted assignments to `export-arm`,
 which calls Tessera with `--cached-units`, the fit Hessian and the scored wires.
-A producer that cannot adopt a row-sliced dense unit refuses the export.
+For a row-sliced owner, the producer records a cache unit for each attested
+source range. Each slice uses its parent's Hessian and the runtime scale.
+Stage 1 reconstructs each native projection in row order for B2. Prices bind
+the ordered slice digests and Stage 4 checks the physical frame. The exporter
+requires Tessera's per-slice cached-unit API for this path.
 The `jobs` command emits a `wire-shard` job per block or contiguous expert
 shard in the qualified serving image. It checks the construction census for
 each dense owner. The same image runs each cached arm export. After these jobs finish, it emits a

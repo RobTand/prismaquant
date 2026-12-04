@@ -1,7 +1,7 @@
 """Write the campaign frontier with per-point wire and resident proofs."""
 from pathlib import Path
 
-from .activation_operators import weight_format
+from .pact_campaign_io import catalog_record, role_digest, wire_roles
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_campaign_io import campaign_label, pin, read_pin, require, write
 
@@ -76,7 +76,7 @@ def report(spec, base, output, *, spec_base=None):
                 payload_bpp=8 * (point["wire_bytes"] - sum(priced["fixed_frames"].values())) / priced["quantizable_params"], manifest_wire_delta_bytes=0,
                 census_resident_delta_bytes=[0] * len(live), resident_by_rank=live, container_bytes=containers,
                 routed_container_bytes_by_projection=projections,
-                cached_blob_sha256={u: catalogue[weight_format(fmt)][u]["blob_sha256"] for u, fmt in mapping.items()},
+                cached_blob_sha256={u: role_digest([r["blob_sha256"] for r in wire_roles(catalog_record(catalogue, fmt, u))]) for u, fmt in mapping.items()},
                 source_wire_sha256={u: combined[u][fmt]["wire_sha256"] for u, fmt in mapping.items()})
             if len(live) > 1:
                 frame_tags = {m: mapping[members[0]] for m,members in priced["members"].items()}

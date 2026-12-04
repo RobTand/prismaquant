@@ -3,6 +3,7 @@ from collections import defaultdict
 from dataclasses import asdict
 from fnmatch import fnmatchcase
 from functools import lru_cache
+from itertools import groupby
 from math import prod
 
 from .source_read_plan import read_artifact_header
@@ -12,7 +13,7 @@ from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
 from .tessera_export_surface import tessera_surface
 from .tessera_plan_writer import parse_entry
 
-from .pact_campaign_io import campaign_json, read_pin, require, write
+from .pact_campaign_io import campaign_json, read_pin, require, role_digest, write
 from .digests import DIRECT_ASCII_STRICT as codec, indent2_json_file_bytes
 
 
@@ -251,7 +252,24 @@ def deployed(plan, topo, manifest):
         contract = info.get("activation_contract") or scheme.ROUTES[info["family"]]["activation_contract"]
         family = PAYLOAD_FAMILY_BY_ROUTE[info["family"]]
         fmt, = {candidate_format(f"{family}_R{r['q256']}", contract) for r in info["roles"]}
-        modules[module] = info | dict(source_module=native, member_order=grouped, format=fmt, contract=contract)
+        source_roles = []
+        for tensor, parts in groupby(info["roles"], key=lambda r: r["tensor"]):
+            parts = list(parts)
+            first = parts[0]
+            if len(parts) == 1:
+                source_roles.append(first)
+                continue
+            total = 0
+            for part in parts:
+                require(part["row_offset"] == total and part["padding_rows"] == 0 and part["cols"] == first["cols"]
+                        and part["q256"] == first["q256"] and part["source_rows"] == first["source_rows"],
+                        f"invalid exported dense slices for {tensor}")
+                total += part["rows"]
+            require(total == first["source_rows"], f"incomplete exported dense slices for {tensor}")
+            source_roles.append(dict(first, rows=total, cached_blob_sha256=role_digest([r["cached_blob_sha256"] for r in parts])))
+        require(len(source_roles) == len(grouped), f"interleaved source rows at {module}")
+        modules[module] = info | dict(source_module=native, member_order=grouped, source_roles=source_roles,
+                                      format=fmt, contract=contract)
         if module in expected:
             assignment.update(dict.fromkeys(grouped, fmt))
         else:

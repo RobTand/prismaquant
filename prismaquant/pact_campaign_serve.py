@@ -67,7 +67,7 @@ def measure_arm(stage, spec, base, output):
         require(assignment == read_pin(base, spec["assignment"]), "deployed assignment differs")
     for name, info in modules.items():
         info["fixed"] = name in topo["fixed_wire_manifest"]
-        roles = info["roles"]
+        roles = info["source_roles"]
         members = info["member_order"]
         if "source_layout" in info:
             first = roles[0]["expert"]
@@ -170,7 +170,7 @@ def measure_arm(stage, spec, base, output):
         for r in ranks:
             operators = {}
             for m,info in modules.items():
-                roles = info["roles"]
+                roles = info["source_roles"]
                 operators[labels[r][m]] = dict(rank=r, modules=[m], structure="routed_moe" if "source_layout" in info else "dense",
                     family=info["format"].split("_R")[0], activation_contract=info["contract"], quantizer=info["contract"],
                     role_order=info["member_order"], role_rows=[p["rows"] for p in roles], columns=info["cols"],

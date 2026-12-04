@@ -166,7 +166,7 @@ def export_arm(spec, base, output):
     from tessera.cached_unit import CACHE_SCHEMA
     from tessera.serving_parts import source_identity
     from tessera.source_digest_cache import SourceDigestCache
-    from .activation_operators import weight_format
+    from .pact_campaign_io import wire_roles
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import measured_environment
     from .pact_campaign_io import qualified_image
@@ -195,18 +195,18 @@ def export_arm(spec, base, output):
         directory = Path(tmp)
         units = {}
         for name,fmt in assignment.items():
-            row = table["catalog"][weight_format(fmt)][name]
-            path = Path(row["rel_path"])
-            target = f"unit-{len(units)}.tessera"
-            try:
-                os.link(path, directory / target)
-            except OSError as exc:
-                if exc.errno != errno.EXDEV:
-                    raise
-                copyfile(path, directory / target)
-            identity = row["identity"]
-            require(identity["unit"] not in units, "repeated producer unit")
-            units[identity["unit"]] = dict(file=target,blob_sha256=row["blob_sha256"],blob_bytes=row["blob_bytes"],identity=identity)
+            for row in wire_roles(table["catalog"][fmt][name]):
+                path = Path(row["rel_path"])
+                target = f"unit-{len(units)}.tessera"
+                try:
+                    os.link(path, directory / target)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    copyfile(path, directory / target)
+                identity = row["identity"]
+                require(identity["unit"] not in units, "repeated producer unit")
+                units[identity["unit"]] = dict(file=target,blob_sha256=row["blob_sha256"],blob_bytes=row["blob_bytes"],identity=identity)
         manifest = write(directory,"manifest.json",codec.encoded(dict(schema=CACHE_SCHEMA,source=source_id,units=units)))
         cmd = [sys.executable,"-m","tessera.export_serving",str(source),str(output/"checkpoint"),"--plan-json",str(plan_path),
                "--device","cpu","--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian.path),

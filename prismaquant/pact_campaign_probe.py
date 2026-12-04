@@ -188,7 +188,6 @@ def route_capture_job(spec, base, output):
 def stage1(spec, base, output):
     import torch
     from safetensors import safe_open
-    from .activation_operators import weight_format
     from .pact_campaign_wire import scored_wires, shard_roster
 
     plan = read_pin(base, spec["plan_inputs"])
@@ -255,7 +254,7 @@ def stage1(spec, base, output):
     cost_ref = {}
     if not fixed:
         result, seen = measure_b2(model, fit, dense, packed, routes,
-            {(n,f): renders[n,weight_format(f)] for n in members for f in formats},
+            renders,
             formats, maxima, spec["k_probes"], spec["seed_base"])
         for (name, fmt), value in result.items():
             cells[name][fmt]["b2"] = value

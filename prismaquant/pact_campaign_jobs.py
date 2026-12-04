@@ -5,7 +5,7 @@ import re
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_plan import producer_blocks
-from .pact_campaign_io import qualified_image
+from .pact_campaign_io import qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
 
 
@@ -115,7 +115,6 @@ def jobs(spec, base, output, published):
 
 
 def join_stage1(spec, base, output):
-    from .activation_operators import weight_format
     from .digests import file_sha256hex
 
     topology = read_pin(base, spec["topology"])
@@ -123,7 +122,7 @@ def join_stage1(spec, base, output):
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
     blocks = producer_blocks(plan, topology)
     catalog, sensitivity = {}, []
-    units = {unit: {weight_format(f) for _, f in b["candidate_formats"]}
+    units = {unit: {f for _, f in b["candidate_formats"]}
              for b in blocks for unit in b["members"]}
     seen = set()
     draw = None
@@ -144,10 +143,12 @@ def join_stage1(spec, base, output):
         for fmt, group in table.items():
             require(group.keys() == roster and all(fmt in units[n] for n in group), "wrong wire shard roster")
             for n, record in group.items():
-                path = root / record["file"]
-                require(file_sha256hex(path) == record["blob_sha256"] == record["source_wire_sha256"]
-                        and path.stat().st_size == record["blob_bytes"], "corrupt Stage 1 wire")
-                catalog.setdefault(fmt, {})[n] = dict(record, rel_path=str(path))
+                for role in wire_roles(record):
+                    path = root / role["file"]
+                    require(file_sha256hex(path) == role["blob_sha256"] == role["source_wire_sha256"]
+                            and path.stat().st_size == role["blob_bytes"], "corrupt Stage 1 wire")
+                    role["rel_path"] = str(path)
+                catalog.setdefault(fmt, {})[n] = record
         if shard["block"] not in plan["fixed_members"]:
             cost = read_pin(root, shard["sensitivity"])
             require(roster == cost["per_unit"].keys(), "wrong B2 sensitivity roster")

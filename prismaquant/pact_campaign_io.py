@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 
 from .contract_checks import strict_json_loads
-from .digests import bytes_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_v2_binder import PinnedFile
 
 
@@ -73,3 +73,18 @@ def qualified_image(plan, image):
     require(any(c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"
                 and c["runtime"]["image"] == image for c in contract["lane_eligibility"]["cells"]),
             "serving image has no qualified Tessera cell")
+
+def wire_roles(record):
+    """A checkpoint tensor has one wire record or an ordered list of sliced records."""
+    return record if isinstance(record, list) else [record]
+
+
+def role_digest(digests):
+    return digests[0] if len(digests) == 1 else codec.sha256(digests)
+
+
+def catalog_record(catalog, fmt, unit):
+    from .activation_operators import weight_format
+
+    # Recorded Wave 2C units share weight wires across activation contracts.
+    return catalog[fmt if fmt in catalog else weight_format(fmt)][unit]
