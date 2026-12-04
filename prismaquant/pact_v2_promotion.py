@@ -35,6 +35,9 @@ _DIGEST_FIELDS = (
 )
 _TAIL_FIELDS = frozenset({"kl_p95", "kl_p99", "kl_max"})
 _METRICS = {"bpp": "payload_bpp", "kl": "full_vocab_kl_mean", "kl_stderr": "full_vocab_kl_stderr", "ppl": "ppl"}
+DECODE_METRICS = ("itl_p50_ms", "itl_p95_ms", "decode_tok_s", "decode_tok_per_j")
+WHOLE_MODEL_COUNTS = ("total_unique_params", "total_disk_bytes", "total_resident_bytes")
+_OPTIONAL_METRICS = frozenset(DECODE_METRICS + WHOLE_MODEL_COUNTS)
 _check = Contract(prefix="PACT v2 served validation: ")
 
 
@@ -64,6 +67,14 @@ def _validation_rank_bytes(value, where: str) -> tuple[int, ...]:
     return tuple(_receipt_count(n, f"{where}[{rank}]") for rank, n in enumerate(value))
 
 
+def frontier_observations(payload: Mapping) -> dict[str, int | float]:
+    """Validate the optional, explicitly scoped serving metrics and model counts."""
+    observed = {name: _receipt_metric(payload[name], name, positive=True) for name in DECODE_METRICS if name in payload}
+    if "itl_p50_ms" in observed and "itl_p95_ms" in observed:
+        _check.require(observed["itl_p50_ms"] <= observed["itl_p95_ms"], "requires itl_p50_ms <= itl_p95_ms")
+    return observed | {name: _receipt_count(payload[name], name, minimum=1) for name in WHOLE_MODEL_COUNTS if name in payload}
+
+
 @dataclass(frozen=True)
 class PactV2ServedValidation:
     schema: str
@@ -90,11 +101,18 @@ class PactV2ServedValidation:
     fallback_dispatches: int
     verdict: str
     export_metadata_sha256: str | None = None
+    itl_p50_ms: float | None = None
+    itl_p95_ms: float | None = None
+    decode_tok_s: float | None = None
+    decode_tok_per_j: float | None = None
+    total_unique_params: int | None = None
+    total_disk_bytes: int | None = None
+    total_resident_bytes: int | None = None
 
     @classmethod
     def parse(cls, raw: bytes) -> PactV2ServedValidation:
         document = _check.mapping(_validation_json(raw), where="receipt")
-        keys = _RECEIPT_FIELDS if "export_metadata_sha256" in document else _RECEIPT_FIELDS - {"export_metadata_sha256"}
+        keys = _REQUIRED_RECEIPT_FIELDS | (document.keys() & (_OPTIONAL_METRICS | {"export_metadata_sha256"}))
         values = dict(_check.exact_mapping(document, keys=keys, where="receipt"))
         for name, allowed in (
             ("schema", (PACT_V2_SERVED_VALIDATION_SCHEMA,)), ("verdict", ("pass",)),
@@ -111,6 +129,7 @@ class PactV2ServedValidation:
                        "fallback_dispatches must be zero")
         for field in _METRICS.values():
             values[field] = _receipt_metric(values[field], field, positive=field in ("payload_bpp", "ppl"))
+        values.update(frontier_observations(document))
         tail = _check.exact_mapping(values["kl_tail"], keys=_TAIL_FIELDS, where="kl_tail")
         tail = {name: _receipt_metric(tail[name], name) for name in tail}
         _check.require(tail["kl_p95"] <= tail["kl_p99"] <= tail["kl_max"], "kl_tail requires kl_p95 <= kl_p99 <= kl_max")
@@ -122,17 +141,20 @@ class PactV2ServedValidation:
                                f"{name} has a different rank count")
         return cls(**values)
 
-    def frontier_metrics(self) -> dict[str, float]:
-        return {name: getattr(self, field) for name, field in _METRICS.items()} | dict(self.kl_tail)
+    def _optional_metrics(self) -> dict[str, int | float]:
+        return {name: value for name in _OPTIONAL_METRICS if (value := getattr(self, name)) is not None}
+
+    def frontier_metrics(self) -> dict[str, int | float]:
+        return {name: getattr(self, field) for name, field in _METRICS.items()} | dict(self.kl_tail) | self._optional_metrics()
 
     def _summary(self, receipt_sha256: str) -> dict:
-        return {name: getattr(self, name) for name in _SUMMARY_FIELDS} | {"receipt_sha256": receipt_sha256}
+        return {name: getattr(self, name) for name in _SUMMARY_FIELDS} | self._optional_metrics() | {"receipt_sha256": receipt_sha256}
 
 
-_RECEIPT_FIELDS = frozenset(field.name for field in fields(PactV2ServedValidation))
-_SUMMARY_FIELDS = _RECEIPT_FIELDS - {
+_REQUIRED_RECEIPT_FIELDS = frozenset(field.name for field in fields(PactV2ServedValidation)) - _OPTIONAL_METRICS - {"export_metadata_sha256"}
+_SUMMARY_FIELDS = _REQUIRED_RECEIPT_FIELDS - {
     "proposal_config_sha256", "serve_mode", "tessera_e4m3_decode_once", "eval_window_count",
-    "solver_resident_by_rank", "resident_cap_bytes", "verdict", "export_metadata_sha256",
+    "solver_resident_by_rank", "resident_cap_bytes", "verdict",
 }
 
 

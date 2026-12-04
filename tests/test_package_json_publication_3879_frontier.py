@@ -157,6 +157,22 @@ RICH_SUMMARY = (
     b'edle",\n  "validation_json": "validation.json",\n  "vetoed_rows": []\n}'
     b'\n'
 )
+
+
+def _with_model_bpp(snapshot):
+    for indent in (b"    ", b"      "):
+        field = b"\n" + indent
+        snapshot = snapshot.replace(field + b'"surrogate_basis":',
+                                    field + b'"quantizable_bpp": 16.0,' + field + b'"surrogate_basis":')
+        for last in (b'"surrogate_loss": null', b'"tolerance": 5e-05'):
+            snapshot = snapshot.replace(field + last + b"\n", field + last + b","
+                + field + b'"whole_model_disk_bpp": null,'
+                + field + b'"whole_model_disk_bpp_reason": "missing total_unique_params, total_disk_bytes",'
+                + field + b'"whole_model_resident_bpp": null,'
+                + field + b'"whole_model_resident_bpp_reason": "missing total_unique_params, total_resident_bytes"\n')
+    return snapshot
+
+
 STDOUT = (
     b'[frontier-select] selected fixture-\xe2\x98\x83 bpp=16.000000 KL=0.01 mode=best-kl\n'
     b'[frontier-select] surrogate-vs-KL fidelity: unavailable (need >=3 measured points carrying'
@@ -224,18 +240,19 @@ def test_frontier_publication_profile_calls(
     files = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
     expected_files = {"layer.json": LAYER}
     if message is None:
-        expected_files.update({"assignment.json": assignment_bytes, "summary.json": summary_bytes})
+        expected_files.update({"assignment.json": _with_model_bpp(assignment_bytes),
+                               "summary.json": _with_model_bpp(summary_bytes)})
     assert files == expected_files
     assert captured.out == (STDOUT if message is None else b"")
     assert captured.err == b""
     assert status == (0 if message is None else None)
     assert terminal == (None if message is None else (TypeError, message, None))
 
-    expected_assignment = json.loads(EMPTY_ASSIGNMENT)
+    expected_assignment = json.loads(_with_model_bpp(EMPTY_ASSIGNMENT))
     expected_assignment["selected"]["mse"] = mse
     expected_values = [json.loads(LAYER), expected_assignment]
     if message is None:
-        expected_summary = json.loads(EMPTY_SUMMARY)
+        expected_summary = json.loads(_with_model_bpp(EMPTY_SUMMARY))
         for row in (expected_summary["selected"], expected_summary["practical_knee"],
                     *expected_summary["frontier"]):
             row["mse"] = mse

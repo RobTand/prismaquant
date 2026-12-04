@@ -32,9 +32,10 @@ from prismaquant.footprint import (
 )
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, DIRECT_UTF8_STRICT, text_sha256hex
-from .pact_v2_promotion import validated_pact_v2_receipt
+from .pact_v2_promotion import DECODE_METRICS, WHOLE_MODEL_COUNTS, frontier_observations, validated_pact_v2_receipt
 
 _PROPOSAL_REFUSAL = "proposal-only PACT frontiers require served validation before selection"
+_DECODE_MODES = ("latency-constrained", "best-tok-per-j")
 
 
 def _load_json(path: str | Path):
@@ -554,6 +555,24 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
             "assignment_sha256": receipt.assignment_sha256, **receipt.frontier_metrics()}
 
 
+def _report_observations(row: Mapping, source, bpp: float) -> dict:
+    values = {k: row[k] for k in (*DECODE_METRICS, *WHOLE_MODEL_COUNTS) if row.get(k) is not None}
+    if PACT_V2_RECEIPT_PIN not in row and isinstance(source, Mapping):
+        for key, value in frontier_observations({k: source[k] for k in WHOLE_MODEL_COUNTS if source.get(k) is not None}).items():
+            if values.setdefault(key, value) != value:
+                raise ValueError(f"{key} differs between the validation row and assignment artifact")
+    observations = frontier_observations(values)
+    report = {"quantizable_bpp": bpp, **observations}
+    for basis in ("disk", "resident"):
+        key = f"whole_model_{basis}_bpp"
+        count_key = f"total_{basis}_bytes"
+        missing = [k for k in ("total_unique_params", count_key) if k not in observations]
+        report[key] = None if missing else 8 * observations[count_key] / observations["total_unique_params"]
+        if missing:
+            report[f"{key}_reason"] = "missing " + ", ".join(missing)
+    return report
+
+
 def measured_rows(
     results: Sequence[Mapping],
     *,
@@ -584,6 +603,7 @@ def measured_rows(
             "path": str(path),
             "kl": kl_f,
             "bpp": bpp_f,
+            **_report_observations(row, source, bpp_f),
             "format_counts": dict(row.get("format_counts", {}) or {}),
             "changed_vs_base": int(row.get("changed_vs_base", 0) or 0),
             "assignment_hash": row.get("assignment_hash"),
@@ -628,6 +648,7 @@ def _frontier_from_rows(
     tail_veto: str | None = None,
     tail_eta: float | str = 0.0,
     vetoed: list | None = None,
+    tail_admitted: list | None = None,
 ) -> list[dict]:
     """Return the eta-dominance lower envelope of measured rows.
 
@@ -666,7 +687,8 @@ def _frontier_from_rows(
     incumbent_tail: float | None = None
     incumbent_row: Mapping | None = None
     for row in rows:
-        if not (row["kl"] < best_kl - floor):
+        improves_kl = row["kl"] < best_kl - floor
+        if not improves_kl and tail_admitted is None:
             continue
         if column is not None:
             value = _tail_value(row, column)
@@ -697,10 +719,14 @@ def _frontier_from_rows(
                         "veto_eta_source": eta_source,
                     })
                 continue
-            incumbent_tail = value
-            incumbent_row = row
-        frontier.append(row)
-        best_kl = row["kl"]
+            if improves_kl:
+                incumbent_tail = value
+                incumbent_row = row
+        if tail_admitted is not None:
+            tail_admitted.append(row)
+        if improves_kl:
+            frontier.append(row)
+            best_kl = row["kl"]
     return frontier
 
 
@@ -1016,6 +1042,42 @@ def _budget_fitting_rows(rows: Sequence[dict], budget_bytes: int | None) -> list
     return fitting
 
 
+def _select_decode_point(rows, *, mode, max_itl_p50_ms, max_kl_delta):
+    key = "itl_p50_ms" if mode == "latency-constrained" else "decode_tok_per_j"
+    if mode == "latency-constrained" and max_itl_p50_ms is None:
+        raise ValueError("latency-constrained requires --max-itl-p50-ms")
+    if mode == "best-tok-per-j" and max_kl_delta is None:
+        raise ValueError("best-tok-per-j requires --max-kl-delta")
+    if max_itl_p50_ms is not None and not (math.isfinite(max_itl_p50_ms) and max_itl_p50_ms > 0):
+        raise ValueError("--max-itl-p50-ms must be positive and finite")
+    if max_kl_delta is not None and not (math.isfinite(max_kl_delta) and max_kl_delta >= 0):
+        raise ValueError("--max-kl-delta must be nonnegative and finite")
+
+    def quality(row):
+        return row["kl"], row["bpp"], row["label"], row["path"]
+
+    baseline = min(rows, key=quality)
+    eligible = [row for row in rows if max_kl_delta is None or row["kl"] <= baseline["kl"] + max_kl_delta]
+    required = {key, "itl_p50_ms"} if max_itl_p50_ms is not None else {key}
+    for row in eligible:
+        missing = required - row.keys()
+        if missing:
+            raise ValueError(f"{mode} requires measured {', '.join(sorted(missing))} for {row['label']}")
+    if max_itl_p50_ms is not None:
+        eligible = [row for row in eligible if row["itl_p50_ms"] <= max_itl_p50_ms]
+    if not eligible:
+        raise ValueError("no measured allocation fits the decode selection bounds")
+    if mode == "best-tok-per-j":
+        selected = min(eligible, key=lambda row: (-row[key], *quality(row)))
+    else:
+        selected = min(eligible, key=lambda row: (row["kl"], row[key], *quality(row)[1:]))
+    return dict(selected, decode_selection=dict(
+        rule=mode, max_itl_p50_ms=max_itl_p50_ms, max_kl_delta=max_kl_delta,
+        best_kl=baseline["kl"], best_kl_label=baseline["label"], best_kl_assignment_sha256=baseline["assignment_sha256"],
+        delta_kl=selected["kl"] - baseline["kl"], eligible_count=len(eligible),
+    ))
+
+
 def select_frontier_point(
     results: Sequence[Mapping],
     *,
@@ -1031,6 +1093,8 @@ def select_frontier_point(
     tail_eta: float | str = 0.0,
     vetoed: list | None = None,
     budget_bytes: int | None = None,
+    max_itl_p50_ms: float | None = None,
+    max_kl_delta: float | None = None,
     _source_cache: dict[str, object] | None = None,
 ) -> tuple[dict, list[dict]]:
     rows = measured_rows(results, metric=metric, _source_cache=_source_cache)
@@ -1038,6 +1102,7 @@ def select_frontier_point(
         rows, mode=mode, kl_noise_floor=kl_noise_floor, practical_rel_eps=practical_rel_eps,
         practical_abs_eps=practical_abs_eps, knee_tolerance_bpp=knee_tolerance_bpp, unstable_policy=unstable_policy,
         sat_z=sat_z, tail_veto=tail_veto, tail_eta=tail_eta, vetoed=vetoed, budget_bytes=budget_bytes,
+        max_itl_p50_ms=max_itl_p50_ms, max_kl_delta=max_kl_delta,
     )
 
 
@@ -1045,7 +1110,11 @@ def _select_measured_frontier(
     rows: Sequence[dict], *, mode: str, kl_noise_floor: float, practical_rel_eps: float, practical_abs_eps: float,
     knee_tolerance_bpp: float, unstable_policy: str, sat_z: float, tail_veto: str | None,
     tail_eta: float | str, vetoed: list | None, budget_bytes: int | None,
+    max_itl_p50_ms: float | None, max_kl_delta: float | None,
 ) -> tuple[dict, list[dict]]:
+    tail_admitted = [] if mode in _DECODE_MODES else None
+    if tail_admitted is None and (max_itl_p50_ms is not None or max_kl_delta is not None):
+        raise ValueError("decode selection bounds require latency-constrained or best-tok-per-j mode")
     if mode == "budget" and rows:
         rows = _budget_fitting_rows(rows, budget_bytes)
     frontier = _frontier_from_rows(
@@ -1054,9 +1123,12 @@ def _select_measured_frontier(
         tail_veto=tail_veto,
         tail_eta=tail_eta,
         vetoed=vetoed,
+        tail_admitted=tail_admitted,
     )
     if not frontier:
         raise ValueError("no finite measured KL/bpp points found")
+    if tail_admitted is not None:
+        return _select_decode_point(tail_admitted, mode=mode, max_itl_p50_ms=max_itl_p50_ms, max_kl_delta=max_kl_delta), frontier
     if mode in {"budget", "best-kl"}:
         idx = min(range(len(frontier)), key=lambda i: (frontier[i]["kl"], frontier[i]["bpp"]))
     elif mode == "saturation":
@@ -1112,7 +1184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--mode",
         choices=("kneedle", "best-kl", "lowest-bpp", "practical-knee",
-                 "saturation", "budget"),
+                 "saturation", "budget", *_DECODE_MODES),
         default="kneedle",
         help="Frontier pick. 'budget' = min measured KL among the rows whose "
              "tensor payload plus operator-supplied non-tensor reserve fits "
@@ -1132,6 +1204,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Metric used for frontier construction. 'ucb' uses kl_ucb when present.",
     )
     parser.add_argument("--kl-noise-floor", type=float, default=0.0)
+    parser.add_argument("--max-itl-p50-ms", type=float, help="Measured p50 ITL cap. Required for latency-constrained.")
+    parser.add_argument("--max-kl-delta", type=float,
+                        help="Absolute increase allowed over the best admitted KL score. Required for best-tok-per-j.")
     parser.add_argument(
         "--tail-veto",
         choices=TAIL_VETO_CHOICES,
@@ -1249,6 +1324,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         tail_eta=tail_eta_arg,
         vetoed=vetoed_rows,
         budget_bytes=requested_budget_bytes,
+        max_itl_p50_ms=args.max_itl_p50_ms,
+        max_kl_delta=args.max_kl_delta,
     )
     saturation = None
     if args.mode == "saturation":

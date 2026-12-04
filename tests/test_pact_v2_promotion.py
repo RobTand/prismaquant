@@ -147,6 +147,34 @@ def _selection_args(tmp_path, *rows):
             "--output-summary", str(tmp_path / "summary.json")]
 
 
+def test_decode_and_whole_model_reporting_use_the_pinned_served_receipt(tmp_path, served):
+    proposal, receipt, frontier = served
+    observations = dict(itl_p50_ms=21.0, itl_p95_ms=25.0, decode_tok_s=381.0, decode_tok_per_j=13.25,
+                        total_unique_params=400, total_disk_bytes=280, total_resident_bytes=330)
+    args = _write_inputs(tmp_path, proposal, receipt | observations, frontier)
+    promotion.admit_served_pact_v2_proposal(**args)
+    row = _frontier_row(args)
+    forged = row | dict(itl_p50_ms=1.0, decode_tok_per_j=1000.0, total_unique_params=1)
+    cli = _selection_args(tmp_path, forged) + ["--mode", "best-tok-per-j", "--max-kl-delta", "0"]
+    assert selector.main(cli) == 0
+    for name in ("assignment.json", "summary.json"):
+        selected = json.loads((tmp_path / name).read_bytes())["selected"]
+        assert observations.items() <= selected.items()
+        assert selected["quantizable_bpp"] == selected["bpp"] == 4.25
+        assert selected["whole_model_disk_bpp"] == 5.6
+        assert selected["whole_model_resident_bpp"] == 6.6
+
+    with pytest.raises(ValueError, match=REFUSAL):
+        selector.select_frontier_point([row | {"path": str(args["proposal_config"])}],
+                                       mode="best-tok-per-j", max_kl_delta=0)
+    payload = json.loads(args["output"].read_bytes())
+    payload[META][BLOCK]["decode_tok_per_j"] = 1000
+    args["output"].write_bytes(_canonical(payload))
+    with pytest.raises(ValueError, match=REFUSAL) as failure:
+        selector.select_frontier_point([row], mode="best-tok-per-j", max_kl_delta=0)
+    assert "admitted metadata differs" in str(failure.value.__cause__)
+
+
 def _preflight_fixture(tmp_path, monkeypatch, names):
     contract = tmp_path / "runtime_contract.json"
     family = "TESSERA_E4M3_K1"

@@ -17,7 +17,8 @@ from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
 from .fused_tuple_pruner import EnumeratedTupleCandidate
 from .pact_exact_v2 import (
     Assignment, Caps, CoverageError, EdgeFactor, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
-    PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, solve_pact_v2,
+    PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, select_latency_aware_frontier_point,
+    solve_pact_v2,
 )
 from .pact_quality_resolver import QualityGap, QualityResolver, QualityScopeKey
 from .activation_operators import candidate_activation, resolve_activation_contract
@@ -432,7 +433,7 @@ class _Binding:
     block_components: Mapping[Assignment, dict]
 
 
-def _bind_problem(receipt, schedule, workload, caps):
+def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=False):
     coverage.require(receipt.scope_digest == schedule.scope_digest, "schedule scope digest differs from receipt")
     coverage.string(schedule.byte_scope, where="byte_scope")
     labels = _active_labels(receipt, workload)
@@ -452,6 +453,8 @@ def _bind_problem(receipt, schedule, workload, caps):
                                       (o.phase_ms[p] for o in options for p in labels)), weights=weights)
     cap_ticks, receipt_tick = times[:2]
     coverage.require(all(t >= 0 for t in times[2:]), "negative isolated duration")
+    if require_positive_times:
+        coverage.require(all(t > 0 for t in times[2:]), "latency-aware selection requires positive active phase timings")
     loss, ticks = iter(losses), iter(times[2:])
     blocks = tuple(tuple(_bind_option(receipt, labels, o, models, model_ticks, rank_owners, inventory,
                                       next(loss), tuple(next(ticks) for _ in labels)) for o in menu)
@@ -553,12 +556,19 @@ def _published_point(point, binding, fixed_launches):
 
 def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
                     caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
-                    backend="python") -> tuple[dict, _Binding | None, SolveResult]:
+                    backend="python", max_loss_rel: Number | None = None) -> tuple[dict, _Binding | None, SolveResult]:
     """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
     if objective not in ("decode_ms", "prefill_ms", "workload_ms") or goal not in ("optimum", "frontier"):
         raise ValueError(f"unsupported PACT objective or goal: {objective}/{goal}")
     if backend not in ("python", "rust"):
         raise ValueError(f"unknown PACT solver backend {backend!r}")
+    selection = {}
+    if max_loss_rel is not None:
+        (ticks,), scale = exact_column((max_loss_rel,))
+        if goal != "frontier" or ticks < 0:
+            raise ValueError("max_loss_rel requires goal='frontier' and a nonnegative tolerance")
+        max_loss_rel = Fraction(ticks, scale)
+        selection = dict(rule="min_workload_ticks_within_relative_loss", max_loss_rel=str(max_loss_rel))
     prices = load_commingling_penalties(receipt.path, expected_sha256=receipt.sha256, expected_scope=expected_scope)
     if mode is not None and mode != prices.scope.execution_mode:
         raise ValueError(f"unattested execution mode {mode!r}")
@@ -569,11 +579,18 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         raise ValueError(f"{objective} requires one phase with unit weight")
     binding = None
     try:
-        binding = _bind_problem(prices, bound, spec, caps)
+        binding = _bind_problem(prices, bound, spec, caps, require_positive_times=bool(selection))
         result = solve_pact_v2(binding.problem, goal=goal, limits=limits, backend=backend)
     except CoverageError as exc:
         result = SolveResult("coverage_error", False, (), 0, 0, bound.tuple_extensions, 0, str(exc), 0, 0)
     points = [_published_point(point, binding, bound.fixed_launches) for point in result.points]
+    selected_point_id = points[0]["point_id"] if points and goal == "optimum" else None
+    if points and selection:
+        pick, optimum = select_latency_aware_frontier_point(result, max_loss_rel=max_loss_rel)
+        selected, baseline = points[pick], points[optimum]
+        selected_point_id = selected["point_id"]
+        selection.update(selected_point_id=selected_point_id, pure_loss_point_id=baseline["point_id"],
+                         **{f"delta_{k}": selected[k] - baseline[k] for k in ("loss", "workload_ticks", "wire_bytes")})
     workload_spec = asdict(spec)
     document = canonical_json(dict(
         schema=SCHEMA, objective=objective, goal=goal, status=result.status, complete=result.complete,
@@ -585,7 +602,8 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         byte_scope=bound.byte_scope, caps=asdict(replace(caps, latency_ms=str(Fraction(caps.latency_ms)))),
         phase_labels=binding.phases if binding else (), loss_scale=binding.problem.loss_scale if binding else None,
         ticks_per_ms=binding.problem.ticks_per_ms if binding else None,
-        points=points, selected_point_id=points[0]["point_id"] if points and goal == "optimum" else None,
+        points=points, selected_point_id=selected_point_id,
+        **({"latency_selection": selection} if selection else {}),
         solver_backend=backend, solver_binary_sha256=result.solver_binary_sha256,
         limits=asdict(limits), counters={k: v for k, v in vars(result).items()
                                        if k not in ("points", "status", "complete", "first_refusal", "solver_binary_sha256")},

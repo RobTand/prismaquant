@@ -161,6 +161,45 @@ def _budget_rows(*points):
     ]
 
 
+def test_decode_modes_keep_fast_rows_outside_the_kl_envelope():
+    rows = [dict(label="slow", path="slow.json", bpp=4, kl=.03, kl_max=.1, itl_p50_ms=27, decode_tok_per_j=6),
+            dict(label="fast", path="fast.json", bpp=5, kl=.031, kl_max=.09, itl_p50_ms=21, decode_tok_per_j=13),
+            dict(label="bad-tail", path="tail.json", bpp=6, kl=.031, kl_max=.2, itl_p50_ms=10, decode_tok_per_j=20),
+            dict(label="bad-kl", path="kl.json", bpp=7, kl=.15, kl_max=.08, itl_p50_ms=10, decode_tok_per_j=25)]
+    assert select_frontier_point(rows, mode="best-kl")[0]["label"] == "slow"
+    for mode in ("latency-constrained", "best-tok-per-j"):
+        vetoed = []
+        selected, frontier = select_frontier_point(rows, mode=mode, max_itl_p50_ms=23, max_kl_delta=.002,
+                                                   tail_veto="kl_max", vetoed=vetoed)
+        assert selected["label"] == "fast"
+        assert [r["label"] for r in frontier] == ["slow"]
+        assert [(r["label"], r["veto_reason"]) for r in vetoed] == [("bad-tail", "tail_regression")]
+        decision = selected["decode_selection"]
+        assert decision["best_kl_label"] == "slow" and decision["delta_kl"] == pytest.approx(.001)
+        assert decision["eligible_count"] == 1
+    with pytest.raises(ValueError, match="no measured allocation fits"):
+        select_frontier_point(rows[:2], mode="latency-constrained", max_itl_p50_ms=23, max_kl_delta=0)
+
+
+@pytest.mark.parametrize(("timing", "reason"), [(None, "requires measured itl_p50_ms"), (0, "must be finite and positive"),
+                                               (float("inf"), "must be finite and positive")])
+def test_latency_cap_refuses_missing_or_invalid_metrics(timing, reason):
+    row = dict(path="allocation.json", bpp=4, kl=.1, itl_p50_ms=timing)
+    with pytest.raises(ValueError, match=reason):
+        select_frontier_point([row], mode="latency-constrained", max_itl_p50_ms=23)
+
+
+def test_whole_model_bpp_requires_explicit_totals(tmp_path):
+    artifact = tmp_path / "artifact.json"
+    artifact.write_text(json.dumps({"total_unique_params": 400, "total_disk_bytes": 280}))
+    measured, = measured_rows([dict(path=str(artifact), bpp=4.25, kl=.03, whole_artifact_upper_bound_bytes=900)])
+    assert measured["bpp"] == measured["quantizable_bpp"] == 4.25
+    assert measured["whole_model_disk_bpp"] == 5.6
+    assert measured["artifact_bytes"] == 900
+    assert measured["whole_model_resident_bpp"] is None
+    assert measured["whole_model_resident_bpp_reason"] == "missing total_resident_bytes"
+
+
 def test_budget_filters_bytes_before_kl_envelope():
     rows = _budget_rows((4, 1, 101), (5, 2, 100))
 
