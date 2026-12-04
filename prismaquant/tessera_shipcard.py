@@ -33,11 +33,11 @@ from prismaquant.digests import (
     is_sha256hex,
 )
 from prismaquant.shipcard import (
-    ROUTE_CENSUS_EVIDENCE_PREFIX,
     compute_model_sha,
     fill_rank_slot,
     fill_slot,
     load_shipcard,
+    route_census_evidence_name,
 )
 from prismaquant.shipcard_slots import make_record
 
@@ -52,10 +52,7 @@ from prismaquant.shipcard_slots import make_record
 ROUTE_CENSUS_SLOT = "route.census"
 
 
-def _census_evidence_path(digest: str) -> str:
-    return f"{ROUTE_CENSUS_EVIDENCE_PREFIX}{digest}.json"
-
-
+_EMBEDDED_SCOPE_REFUSAL = "embedded Tessera serving scope requires a new scoped shipcard"
 #: Principle 14's serve-side leg (RobTand/prismaquant#575): the activation
 #: contracts a live serve dispatched, read from every rank's
 #: ``TESSERA_ROUTE_TRACE`` file, against the contracts the artifact's own
@@ -95,6 +92,8 @@ def make_route_census_record(
         current_table_refuses_flat_census,
     )
 
+    if "tessera_serving_scope" in (build or {}):
+        raise TesseraRouteReceiptError(_EMBEDDED_SCOPE_REFUSAL)
     if isinstance(route_records, Mapping):
         from .cost_stage_checkpoint import publish_new_bytes
 
@@ -111,7 +110,7 @@ def make_route_census_record(
             raw = canonical_json_bytes(
                 {"census": route_records, "layer_config_json": layer_config_json}, where="route census evidence")
             digest = bytes_sha256hex(raw)
-            path = root / _census_evidence_path(digest)
+            path = root / route_census_evidence_name(digest)
             if not publish_new_bytes(path, raw, nofollow=True) and (
                 path.is_symlink() or not path.is_file() or path.read_bytes() != raw
             ):
@@ -196,13 +195,15 @@ def verify_route_census_record(
 
     problems: list[str] = []
     build = (card or {}).get("build") or {}
+    if "tessera_serving_scope" in build:
+        return [f"{slot}: {_EMBEDDED_SCOPE_REFUSAL}"]
     if "census_evidence_sha256" in record or "tessera_serving_scope_sha256" in build:
         digest = record.get("census_evidence_sha256")
         if model_dir is None or not is_sha256hex(digest):
             return [f"{slot}: scoped census requires an artifact and a valid evidence digest"]
         root = Path(model_dir)
         try:
-            raw = (root / _census_evidence_path(digest)).read_bytes()
+            raw = (root / route_census_evidence_name(digest)).read_bytes()
             if bytes_sha256hex(raw) != digest:
                 raise TesseraRouteReceiptError("route census evidence digest differs")
             evidence = parse_census_json(raw.decode("utf-8"), where="route census evidence")

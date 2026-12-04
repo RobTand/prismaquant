@@ -29883,6 +29883,7 @@ pq_py_library(
         "//:prismaquant/shipcard_cli",
         "//:prismaquant/tessera_route_receipt",
         "//:prismaquant/tessera_serving_scope",
+        ":graph_receipt_fixtures",
         "@pq_pip//pytest",
         "@pq_pip//tessera_quant",
     ],

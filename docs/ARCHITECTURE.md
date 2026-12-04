@@ -30397,8 +30397,10 @@ The writer publishes the evidence file before the slot references it.
 The `shipcard.route-census-` prefix is reserved for this evidence.
 `model_sha` excludes these top-level files so a fill preserves checkpoint
 identity. Verification checks the referenced file's digest and replays its
-observations against the checkpoint. A fill never deletes earlier evidence
-because a different card can still refer to it.
+observations against the checkpoint metadata. Engine-load weight identity is
+tracked in #5807. A fill preserves earlier evidence for other cards. The
+publisher includes only the census named by the canonical card and refuses
+an incomplete census stage.
 
 The raw census must also carry `runtime_image_declaration` from Tessera's
 post-#132 launcher protocol. Its schema, source and environment-variable names

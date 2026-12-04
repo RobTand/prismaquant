@@ -1794,7 +1794,10 @@ def artifact_binding(
             raise ValueError(
                 "--artifact-dir does not resolve to the artifact in the serve argv"
             )
-    from prismaquant.shipcard import CARD_FIGURE_FILENAMES, compute_model_sha
+    from prismaquant.shipcard import (
+        CARD_FIGURE_FILENAMES, SHIPCARD_FILENAME, card_route_census_evidence, compute_model_sha,
+        is_route_census_evidence_file, load_shipcard,
+    )
 
     quant_path = resolved_root / "quant_config.json"
     payload = json.loads(quant_path.read_text(encoding="utf-8"))
@@ -1831,6 +1834,12 @@ def artifact_binding(
             if rel in documentation_names and rel not in file_bytes:
                 continue
             observed[rel] = int(path.stat().st_size)
+    unlisted = observed.keys() - file_bytes.keys()
+    card_path = resolved_root / SHIPCARD_FILENAME
+    if any(is_route_census_evidence_file(name) for name in unlisted) and card_path.is_file():
+        census_name = card_route_census_evidence(load_shipcard(card_path))
+        if census_name in unlisted:
+            del observed[census_name]
     if observed != file_bytes or sum(observed.values()) != inventory.get(
         "export_directory_bytes"
     ):

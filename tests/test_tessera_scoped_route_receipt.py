@@ -214,15 +214,72 @@ def scoped_moe_fixture(tmp_path, monkeypatch):
     return (census, binding, build, root, names), owners, observed
 
 
+def _fill_scoped_card_slots(path, data, owners, observed):
+    from prismaquant import shipcard_slots as slots
+    from tests.graph_receipt_fixtures import graph_fixture
+
+    _, binding, build, root, _ = data
+    card = shipcard.load_shipcard(path)
+    sha = card["model_sha"]
+    commit = "a" * 40
+
+    def record(slot, metrics, **extra):
+        return slots.make_record(slot=slot, tool=extra.pop("tool", "fixture"), passed=True,
+                                 model_sha=sha, metrics=metrics, git_commit=commit, **extra)
+
+    gold = {"spec_decode_detected": False, "serve_fingerprint": "b" * 64}
+    candidate = record("gold.kl", {"kl_mean": 0.125, "n_positions": 64, "score_positions": "all"}, **gold)
+    control = {**candidate, "model_sha": "c" * 64, "serve_fingerprint": "d" * 64,
+               "metrics": {**candidate["metrics"], "kl_mean": 0.25}}
+    checks = {name: {"passed": True} for name in ("serve_ready", "generation_sanity", "mtp_acceptance")}
+    checks["perplexity"] = {"passed": True, "perplexity": 8.33, "mean_nll_per_tok": 2.12,
+                            "max_nll_per_tok": 4.5, "n_tokens": 64, "spec_decode_detected": False}
+    checks["boundary_behavior"] = {"passed": True, "endpoint": slots.BOUNDARY_ENDPOINT,
+                                  "request_schema": slots.BOUNDARY_REQUEST_SCHEMA,
+                                  "response_schema": slots.BOUNDARY_RESPONSE_SCHEMA,
+                                  "n_generations": 6, "n_defects": 0, "temperature": 1.0}
+    thresholds = {name: getattr(slots, f"DEFAULT_{name.upper()}") for name in (
+        "max_ppl", "max_mean_nll", "max_p99_nll", "min_gen_len", "min_mtp_accept_p0",
+        "max_boundary_defects", "boundary_temperature", "boundary_max_tokens", "boundary_reps")}
+    trace = {"schema": "tessera.route_trace/1", "identity_version": 1, "rank": 0, "world_size": 1,
+             "rank_source": "torch.distributed", "rank_conflict": None, "platform": "sm_121",
+             "entries": [{**observed, "shape": "M1:N128:K128", "launches": len(owners),
+                          "modules": len(owners), "module_names": sorted(owners), "unnamed_modules": 0,
+                          "dispatches_without_prefix": 0}]}
+    card["slots"].update({
+        "native_export.eager": record("native_export.eager", {
+            "arm": "eager", "enforce_eager": True, "generated_chars": 128, "max_new_tokens": 16}),
+        "native_export.graph": graph_fixture(root, model_sha=sha)[0],
+        "gold.kl": candidate,
+        "gold.ppl": record("gold.ppl", {"ppl": 8.33, "n_tokens_scored": 64}, **gold),
+        "ship_gate": record("ship_gate", checks, tool="validate_quantized_model.py", extra={
+            "base_url": "http://127.0.0.1:8000", "served_model_name": "fixture",
+            "model_sha_source": str(root), "thresholds": thresholds}),
+        "route.census": make(data),
+        "route.trace": tessera_shipcard.make_route_trace_record(
+            tool="fixture", model_sha=sha, traces=[("rank0", trace)], expected_ranks=1,
+            config_json=binding["config_json"], build=build),
+        "uniform_control": slots.make_uniform_control_record(
+            tool="fixture", model_sha=sha, control_arm=control, gold_metric_key="kl_mean",
+            control_block={"schema": "tessera.uniform_control.v1",
+                "control": {"match": {"candidate_bits": 4096, "control_bits": 4096,
+                                      "varying_params": 1024, "max_relative_slack": [1, 1000]}},
+                "verdict": {"metric": "kl_vs_bf16", "measured": True, "candidate": 0.125,
+                            "control": 0.25, "candidate_over_control": 0.5, "beat_control": True}}),
+    })
+    shipcard.write_shipcard(path, card)
+
+
 def test_09_open_scoped_moe(tmp_path, monkeypatch):
-    data, _, _ = scoped_moe_fixture(tmp_path, monkeypatch)
+    data, owners, observed = scoped_moe_fixture(tmp_path, monkeypatch)
     _, _, build, root, names = data
     path = root / "shipcard.json"
     shipcard.open_shipcard(root, build=build, lane="tessera")
-    shipcard.fill_slot(path, "route.census", make(data))
+    _fill_scoped_card_slots(path, data, owners, observed)
     card = shipcard.load_shipcard(path)
+    assert len(card["slots"]) == 8 and all(card["slots"].values())
     assert path.stat().st_size == 262144
-    assert shipcard.verify(card, model_dir=root, required=["route.census"]) == []
+    assert shipcard.verify(card, model_dir=root) == []
 
     record = card["slots"]["route.census"]
     evidence = json.loads(_evidence_path(root, record["census_evidence_sha256"]).read_bytes())
@@ -515,6 +572,13 @@ def test_scoped_card_cannot_replay_flat_legacy_receipt(tmp_path, monkeypatch):
         legacy = tessera_shipcard.make_route_census_record(tool="legacy", model_sha="fixture",
             priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
             substitute_decoders=["fallback"])
+        old_build = {"tessera_serving_scope": {}}
+        with pytest.raises(receipt.TesseraRouteReceiptError, match="embedded Tessera serving scope"):
+            tessera_shipcard.make_route_census_record(tool="legacy", model_sha="fixture", build=old_build,
+                priced_routes=["TESSERA_FP8"], route_records=[{"route": "TESSERA_FP8", "decoder": "native"}],
+                substitute_decoders=["fallback"])
+        assert "embedded Tessera serving scope" in tessera_shipcard.verify_route_census_record(
+            "route.census", legacy, card={"build": old_build})[0]
     assert tessera_shipcard.verify_route_census_record("route.census", legacy, card={"build": data[2]})
     # Filling that same flat list where the scoped table IS current refuses
     # by name, before any card sees it.

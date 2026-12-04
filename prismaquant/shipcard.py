@@ -197,6 +197,24 @@ def __dir__() -> list[str]:
 
 SHIPCARD_FILENAME = "shipcard.json"
 ROUTE_CENSUS_EVIDENCE_PREFIX = "shipcard.route-census-"
+_ROUTE_CENSUS_FILE = re.compile(r"shipcard\.route-census-[0-9a-f]{64}\.json(?:\.tmp[^/]*)?")
+
+
+def route_census_evidence_name(digest: str) -> str:
+    return f"{ROUTE_CENSUS_EVIDENCE_PREFIX}{digest}.json"
+
+
+def card_route_census_evidence(card: Mapping[str, Any]) -> str | None:
+    from .digests import is_sha256hex
+
+    slots = card.get("slots")
+    record = slots.get("route.census") if isinstance(slots, Mapping) else None
+    digest = record.get("census_evidence_sha256") if isinstance(record, Mapping) else None
+    return route_census_evidence_name(digest) if is_sha256hex(digest) else None
+
+
+def is_route_census_evidence_file(relative: str) -> bool:
+    return _ROUTE_CENSUS_FILE.fullmatch(relative) is not None
 
 
 SHIPCARD_RESERVED_BYTES = 256 * 1024
@@ -288,7 +306,7 @@ def _require_no_shipcard_stages(root: Path) -> None:
 def _auxiliary_files(root: Path, excluded: set[str]):
     for path in sorted(root.rglob("*")):
         _require_not_shipcard_stage(path, root)
-        if (not (path.parent == root and path.name.startswith(ROUTE_CENSUS_EVIDENCE_PREFIX))
+        if (not (path.parent == root and is_route_census_evidence_file(path.name))
                 and path.is_file() and path.name not in excluded
                 and path.suffix not in {".safetensors", ".pqcb"}):
             yield path
