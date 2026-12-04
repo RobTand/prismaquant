@@ -699,8 +699,10 @@ def _probe_forward(ctx: StreamingContext, *, calib: torch.Tensor, scope: str,
             tracker.remove_hooks()
         # Profile-driven hidden-state collapse: DSv4 folds its multi-stream
         # hidden back to `[B, T, H]` before the final norm.
-        final = _get_final_norm(base_model)(
-            base_profile.collapse_hidden_after_layers(hidden, base_model))
+        final = base_profile.collapse_hidden_after_layers(hidden, base_model)
+        norm = _get_final_norm(base_model)
+        if norm is not None:
+            final = norm(final)
     for name, entry in stats.items():
         entry["n_tokens_seen"] = int(act_rows.offsets.get(
             entry.get("_packed_experts_module", name), 0))
@@ -726,7 +728,7 @@ def _probe_forward(ctx: StreamingContext, *, calib: torch.Tensor, scope: str,
                "router_active_counts": tracker.active_counts,
                "expert_route_stats": tracker.route_stats,
                "expert_info": {k: v for k, v in expert_info.items() if k in stats}}
-    return stats, routing, embeds_cpu, final.detach().cpu()
+    return stats, routing, embeds_cpu, base_profile.mtp_body_hidden(hidden, final).detach().cpu()
 
 
 def _probe_mtp(ctx: StreamingContext, *, calib: torch.Tensor,
@@ -750,13 +752,13 @@ def _probe_mtp(ctx: StreamingContext, *, calib: torch.Tensor,
     if not _load_mtp_source_for_probe(mtp_profile, inner_mtp, model_path):
         print("[incremental/mtp] no MTP weights in source", flush=True)
         return {}, {}
-    tracked = [n for n, m in mtp_wrapper.named_modules()
-               if isinstance(m, nn.Linear) and not re.search(r"mlp\.gate$", n)]
-    expert_info = {k: v for k, v in discover_moe_structure(
-        mtp_wrapper, profile=mtp_profile).items() if k in tracked}
-    stats = {n: _linear_row(mtp_wrapper.get_submodule(n), expert_info.get(n)) for n in tracked}
-    hooks = [mtp_wrapper.get_submodule(n).register_forward_hook(_input_hook(act_rows, n))
-             for n in tracked]
+    units = probe_inventory.build_probe_inventory(
+        mtp_wrapper, mtp_profile, linear_exclude=r"mlp\.gate$").priced_units
+    expert_info = discover_moe_structure(mtp_wrapper, profile=mtp_profile)
+    stats = {name: row for unit in units for name, row in
+             _probe_unit_rows(mtp_wrapper, mtp_profile, unit, expert_info).items()}
+    hooks = [mtp_wrapper.get_submodule(unit.module_name).register_forward_hook(
+        _input_hook(act_rows, unit.module_name)) for unit in units]
     try:
         with torch.no_grad():
             for i in range(calib.size(0)):
@@ -778,10 +780,10 @@ def _probe_mtp(ctx: StreamingContext, *, calib: torch.Tensor,
             handle.remove()
     act_rows.flush()
     for name, entry in stats.items():
-        entry["n_tokens_seen"] = int(act_rows.offsets.get(name, 0))
-    print(f"[incremental/mtp] {len(tracked)} MTP Linears", flush=True)
+        entry["n_tokens_seen"] = int(act_rows.offsets.get(entry.get("_packed_experts_module", name), 0))
+    print(f"[incremental/mtp] {len(stats)} MTP rows", flush=True)
     del mtp_wrapper, inner_mtp
-    return stats, expert_info
+    return stats, {name: info for name, info in expert_info.items() if name in stats}
 
 
 # ---------------------------------------------------------------------------
@@ -852,8 +854,8 @@ def main():
     device = torch.device(args.device)
 
     staged = stage_text_only(args.model)
-    from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained(staged, trust_remote_code=True)
+    from .calibration_data import load_calibration_tokenizer
+    tokenizer = load_calibration_tokenizer(staged, _detect_profile_for_shards(args.model))
     ctx = _build_streaming_context(
         args.model, device=device, dtype=dtype,
         offload_folder=str(work_dir / "streaming_offload"), layers_per_shard=1,
@@ -895,6 +897,7 @@ def main():
         raise SystemExit(f"[incremental] FATAL: probe has no rows for body layers {missing}")
     calib_hash = calibration_data_hash(calib)
     meta = {
+        **({"ngram_source": ctx.model._prismaquant_ngram_source} if hasattr(ctx.model, "_prismaquant_ngram_source") else {}),
         "model": args.model, "dataset": args.dataset, "nsamples": int(calib.size(0)),
         "seqlen": int(args.seqlen), "calib_hash": calib_hash, "calib_hashes": [calib_hash],
         "dtype": args.dtype, "device_map": "streaming-layerwise",

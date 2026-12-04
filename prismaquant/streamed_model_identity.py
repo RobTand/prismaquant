@@ -835,6 +835,12 @@ def build_streamed_model_identity(
         if any(value is not None for value in (identity_cache_path, identity_cache_bytes, digest_cache_path)):
             raise RuntimeError('original model identity accepts no legacy stat identity/cache inputs')
         return _original_streamed_identity(runner, str(source_model), config_dict, mapping, owner)
+    row_files = getattr(runner.context, "row_files", ())
+    allow_stat_drift = dev_mode_enabled() and not row_files
+    if row_files:
+        binding = getattr(runner.model, "_prismaquant_ngram_source", {})
+        digest_cache_path = digest_cache_path or Path(binding.get("directory", source_model)) / "source-digest-cache.json"
+        refuse_uncovered = refuse_uncovered or "stage the source digest cache before pricing a file-backed embedding"
     runner_shard_paths = {
         Path(path).resolve()
         for path in runner.context.weight_shard.values()
@@ -872,7 +878,7 @@ def build_streamed_model_identity(
         )
         reusable = None not in reuse
         dev = dev_mode_enabled()
-        metadata_reusable = (dev and isinstance(stored, list)
+        metadata_reusable = (allow_stat_drift and isinstance(stored, list)
             and len(stored) == len(fingerprints)
             and all(_well_formed_fingerprint(row) for row in stored)
             and {row['path'] for row in stored} == {row['path'] for row in cached_identity['shards']}
@@ -923,7 +929,7 @@ def build_streamed_model_identity(
                 if prior_fp is None or prior_shard is None:
                     continue
                 reuse = stat_fingerprint_reuse(fingerprint, prior_fp)
-                if reuse is None and not (dev_mode_enabled() and _well_formed_fingerprint(prior_fp)):
+                if reuse is None and not (allow_stat_drift and _well_formed_fingerprint(prior_fp)):
                     mutated_paths.append(path_key)
                     continue
                 if (isinstance(prior_shard, dict)
@@ -942,7 +948,7 @@ def build_streamed_model_identity(
                    if str(fingerprint["path"]) not in reusable_sha]
         seed = _read_source_checkpoint_digest_cache(Path(digest_cache_path))
         for fingerprint, entry in zip(
-                pending, _digest_cache_entries(seed, pending), strict=True):
+                pending, _digest_cache_entries(seed, pending, current_bytes=bool(row_files)), strict=True):
             if entry is not None:
                 path_key = str(fingerprint['path'])
                 reusable_sha[path_key] = str(entry['sha256'])
@@ -1092,7 +1098,7 @@ def live_streaming_runner_config(source_model: str | Path) -> dict[str, object]:
     else:
         staged = stage_text_only(source)
         multimodal = False
-    config = load_streaming_auto_config(source, staged, local_files_only=True)
+    config = load_streaming_auto_config(source, staged, local_files_only=True, trust_remote_code=profile.trust_remote_code)
     skeleton = build_streaming_skeleton(config, multimodal=multimodal)
     config_dict = skeleton.config.to_dict()
     if not isinstance(config_dict, dict):

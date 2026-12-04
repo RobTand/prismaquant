@@ -25595,7 +25595,7 @@ Set `PACT_SOLVE_RS` to its path, or install `pact-solve-rs` on `PATH`.
 On Linux, the adapter copies the executable into a memfd and seals it against writes and size changes.
 It hashes the sealed bytes and executes that descriptor only when the digest matches.
 
-The CLI reads one `prismaquant.pact_solve.request.v1` JSON object on stdin, up to 32 MiB.
+The CLI reads one `prismaquant.pact_solve.request.v1` JSON object on stdin, up to 256 MiB.
 Every named structure requires a JSON object. The `goal` field takes the string `"optimum"` or `"frontier"`. Tuples, vectors, and menus use arrays.
 An invalid request exits 2 with a `prismaquant.pact_solve.error.v1` diagnostic on stderr.
 Before allocating each folding table, the solver checks exit signatures times next choices times stored phases against the remaining share of the 1,048,576-cell ceiling.
@@ -25604,7 +25604,7 @@ The transition budget counts tuple, coverage, and search extensions. An option e
 The `prismaquant.pact_solve.result.v1` response contains whole-block choices, exact totals, refusal status and search counters.
 
 Checked signed integers promote to arbitrary precision on overflow. Dual prices use exact rational arithmetic.
-Bitsets track first-use identities. Mixed-radix assignment codes resolve ties in logical name order.
+Bitsets track first-use identities. Run-collapsed mixed-radix assignment codes resolve ties in logical name order.
 With uniform peaks, the four-dimensional skyline queries each nonempty left half in the same order of recursive cuts as Python.
 With varying peaks or more dimensions, both implementations count comparisons against retained predecessors.
 Native bounds include the incoming exit class in each dual suffix. The solver reprices every proposed incumbent before pruning.
@@ -32322,7 +32322,7 @@ artifacts exported before the rename.
 | deepseek_v4 | `deepseek_v4.py` | 170 | ✅ | `vllm_packed_moe` **(added R22)** | **CT** (CT) | `nvfp4_cb` declaration removed 2026-09-02 with the lane (§9.2). Until then it was declared by the exact Gridbook producer pin and carried a streaming CB exporter, W8A16 source passthrough, a top-level loader and a routed per-role LUT ABI; all of that is archived at `archive/gridbook_lane_2026-09-02/`, and the DSpark hybrid sidecar it fed is unreachable from here | `has_mtp → False`; three source-quantized DSpark stages are declared by the header-validated physical→construction overlay (§6.3), with no tensor rewrite. The experimental hybrid sidecar emits 27 physical K12 CB targets plus four physical W8A16 bases (`main_proj` and three grouped-BMM `wo_a`) with exact construction declarations. It remains non-shipping until the separately pinned Gridbook 0.8.6/v4 consumer is immutable and the sidecar clears load, memory, acceptance, and paired endpoint/throughput-evidence gates. |
 | hy_v3 | `hy_v3.py` | 180 | ✅ | `gguf` (overridden, L1) | CT, **gguf** (gguf) | `nvfp4_cb` declaration removed 2026-09-02 with the lane (§9.2) | `has_mtp → False`; MTP passthrough (its out-of-band CB scripts went with the lane) |
 | laguna (poolside S/XS 2.x) | `laguna.py` | 190 | ✅ | spec declares none (2026-09-02) | **CT** (CT) | 2026-09-02: this profile preferred `nvfp4_cb` and pinned it as its `default_serving_profile`; both went with the lane (§9.2), so it now derives its profile like every other. Drafter still separate | `has_mtp → False` |
-| qwen4_exp (Qwen3.8-Flash-Next and Qwen4-35B-A3B) | `qwen4_exp.py` | 200 | ✅ | ⚠ **spec declares none** | ⚠ **spec declares none** → accessor default CT | ⚠ none | `has_mtp → False`; `mtp_source_prefix "mtp."` + `mtp.` in `passthrough_prefixes` |
+| qwen4_exp (Qwen3.8-Flash-Next and Qwen4-35B-A3B) | `qwen4_exp.py` | 200 | ✅ | ⚠ **spec declares none** | ⚠ **spec declares none** → accessor default CT | ⚠ none | Qwen4 Exp: `has_mtp → False`. Qwen4 MoE probes its single MTP block. |
 | glm5_next (GLM-5.3-Flash 314B) | `glm5_next.py` | 210 | ✅ | `vllm_glm5_next_packed_moe` (extends `vllm_packed_moe`) | CT (CT) | ⚠ none | `has_mtp → False`; body-indexed nextn at layer 45, passthrough (hy_v3 route) |
 | default | `default.py` | — (terminal) | n/a by design | — | CT (default) | n/a | none |
 
@@ -32348,6 +32348,53 @@ can fuse into BF16 QKV. Quantized QKV with a BF16 indexer uses a separate indexe
 and [QSA construction](https://github.com/vllm-project/vllm/blob/dae9b505/vllm/models/qwen4_exp/nvidia/qsa.py#L919-L932).
 Transformers defines `Qwen4MoeTextExperts` and `Qwen4MoeTextTopKRouter` in its
 [Qwen4 MoE decoder](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L663-L722).
+
+### Qwen4 probe forward
+
+The streaming probe repeats each token embedding across the four residual streams.
+It passes the original token IDs to PLE and three position axes to QSA.
+The loader assigns row ranges to the PLE shards in numeric order. For each lookup it
+reads each distinct requested row once with `preadv`, then restores token order.
+The source files stay out of whole-file read-ahead, including files with other layer weights.
+Set `PRISMAQUANT_NGRAM_DIR` to the read-only directory with the checkpoint's verified
+`ngram.index.json` and safetensors to use an RDMA-mounted ramdisk. With the variable
+unset, reads use the original checkpoint files, including a checkpoint on local NVMe.
+On the staging host, run the following command from the PrismaQuant checkout
+`python -I tools/prismaquant_source_bootstrap.py run-module prismaquant.ngram_source CHECKPOINT NGRAM_DIR`
+before publishing the read-only replica. Save its successful JSON output as
+`NGRAM_DIR/row-binding.json`. The verifier compares every logical tensor with the
+checkpoint in 4 MiB chunks. The loader checks the source and replica file identities
+and records the content digest with probe and cost outputs. Adjacent requested rows
+share one read. The PLE table stays outside the quantizable parameter count.
+Before running stock cost on a fresh source, stage its full-shard digest cache
+on the CPU with `python -I tools/prismaquant_source_bootstrap.py run-module prismaquant.tessera_joint_aura identity --model CHECKPOINT --out NGRAM_DIR/source-digest-cache.json`.
+Use the same absolute checkpoint path in the cost container. For a local NVMe
+source, put the cache in the checkpoint root. The cost identity reuses verified
+shard digests and refuses uncovered shards before reading any weight payload.
+On the 64-token Qwen4-35B-A3B smoke (blocks 0 through 3), the reader fetched
+20,840 header bytes and 67,584 row bytes. The streaming prefetch read 29,614,358,040
+bytes from ordinary checkpoint shards 12 through 17 and 31 through 33. Evicting seven
+of those shards on the Spark released 24,617,275,392 bytes of clean file cache.
+Their pages returned during the same forward. With warm and cold files the respective
+cgroup peaks were 4,445,065,216 and 29,066,797,056 bytes. The cgroup excludes GB10
+GPU allocations and pages already charged to earlier readers. At the highest sample
+of cgroup usage, its file charge included about 1.79 GB of shared memory in each run.
+Anonymous memory sampled every 0.1 s stayed below 2.39 GB. Each run recorded a
+CUDA allocator peak of 4,054,889,472 bytes. Jobs `f6GiNp7Qo2w` and `f6Gj9j54sJf`
+used `submit-trace.sh` and `submit-cold.sh` under `/mnt/shared/flux-jobs/pq-qwen4-5774/`.
+Their `sparktrace/` and `sparkcold/` directories contain the payloads, profiler
+output, file reads and cgroup samples.
+The learned mixer reduces the four streams before the language model head.
+For Qwen4 MoE the MTP probe uses the residual before the final mixer. It joins the
+next embedding with four projected branches and runs the checkpoint's single indexed draft block.
+
+Joint AURA tracks the outputs of frozen projections even when their inputs come
+only from integer lookups. The residual and each PLE projection then receive
+their own cotangents in the same reverse pass.
+
+The Qwen4 GPU probe uses Transformers 5.26.0 and fla-core 0.6.1. Install those
+versions in a separate probe environment over the known-good Spark image.
+The gate environment pins Transformers 5.16.1 for its GLM source contract.
 
 The two 2026-08-26 additions are **enablement scaffolds, not export-ready lanes**. Neither has
 a vLLM class importable from the pinned serving stacks, so both return `vllm_architecture_class

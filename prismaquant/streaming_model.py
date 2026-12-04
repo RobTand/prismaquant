@@ -351,7 +351,7 @@ def _init_rotary_inplace(base_model: torch.nn.Module, device: torch.device,
         return
 
     # Single-rope path (the common case for Qwen / MiniMax / DSv3).
-    inv_freq, attention_scaling = rope_init_fn(cfg, device)
+    inv_freq, attention_scaling = rope_init_fn(cfg, device=device)
     rotary.register_buffer("inv_freq", inv_freq.to(
         dtype=torch.float32, device=device), persistent=False)
     if hasattr(rotary, "original_inv_freq"):
@@ -684,6 +684,7 @@ class StreamingContext:
                               else tuple(int(index) for index in source_layers))
         self.source_scope = source_scope
         self.install_resolvers = install_resolvers
+        self.row_files = frozenset()
         self.weight_shard = weight_shard
         self.weight_ckpt = weight_ckpt
         self.buffer_dtypes = _source_tensor_dtypes(model, dtype, concat_merger)
@@ -1140,6 +1141,7 @@ class StreamingContext:
         last, step, seen = getattr(self, "_read_ahead", (-1, 1, set()))
         if (L >= last) != (step > 0):
             step, seen = -step, set()
+        seen.update(self.row_files)
         self._read_ahead = (L, step, seen)
         read_ahead_source_files(self.weight_shard, self.layers_prefix,
                                range(L + step, self.num_layers if step > 0 else -1, step), seen)
@@ -1744,7 +1746,7 @@ def _build_streaming_context(model_path: str, *,
                           "module rewrite; PrismaQuant will apply weight_scale_inv "
                           "during layer loads", flush=True)
             if not original_material:
-                config = load_streaming_auto_config(model_path, staged)
+                config = load_streaming_auto_config(model_path, staged, trust_remote_code=_profile.trust_remote_code)
         skeleton = build_streaming_skeleton(config, multimodal=multimodal,
             log_prefix=log_prefix, attn_implementation=attn_implementation)
     skel_base, skel_layers = _get_layer_list(skeleton)
@@ -1793,6 +1795,13 @@ def _build_streaming_context(model_path: str, *,
             model_path, multimodal=multimodal, **authenticated,
             **({'profile': original_profile, 'config': original_config} if original_material else {}))
         fp4_source = declared_fp4_expert_dtype(model_path, **({'config': original_config} if original_material else {}))
+    profile = original_profile if original_material else _profile
+    row_files = frozenset()
+    if profile.file_backed_embedding and not source_snapshot_only:
+        from .row_embedding import bind_row_embeddings
+        row_files = bind_row_embeddings(
+            model_path, profile, model, weight_shard, weight_ckpt, device, dtype,
+            source_authentication=source_authentication)
     expert_packer = _build_expert_packer(model, weight_ckpt)
     concat_merger = _build_concat_merger(model, weight_ckpt)
     resident_demand = None
@@ -2006,6 +2015,7 @@ def _build_streaming_context(model_path: str, *,
             source_scope=None if scope is None else scope.name,
             **authenticated,
         )
+        context.row_files = row_files
         context._resident_source_demand = resident_demand
         return context
     except BaseException as error:

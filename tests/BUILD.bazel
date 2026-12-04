@@ -7577,6 +7577,26 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_qwen4_row_embedding_lib",
+    srcs = [
+        "test_qwen4_row_embedding.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/calibration_data",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/ngram_source",
+        "//:prismaquant/row_embedding",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tokenizers",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
 pq_py_test(
     name = "test_full_kl_corpus_digest_route_2630",
     path = "tests/test_full_kl_corpus_digest_route_2630.py",
@@ -15563,6 +15583,22 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_qwen4_row_embedding",
+    path = "tests/test_qwen4_row_embedding.py",
+    library = ":test_qwen4_row_embedding_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/kernels/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_tools_json_publication_bytes_2650_stage_a_packages_lib",
     srcs = [
@@ -18321,7 +18357,6 @@ pq_py_library(
         "//:prismaquant/expert_empirical_cost",
         "//:prismaquant/gpu_guard",
         "//:prismaquant/layer_streaming",
-        "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/streamed_model_identity",
         "@pq_pip//pytest",
         "@pq_pip//torch",

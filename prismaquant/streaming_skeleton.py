@@ -293,7 +293,7 @@ def _skeleton_config_and_class(config, *, multimodal: bool,
 
 
 def load_streaming_auto_config(source_model: str, staged_model: str, *,
-                               local_files_only: bool = False):
+                               local_files_only: bool = False, trust_remote_code: bool = True):
     """Keep stock HF config loading behind one streaming input boundary."""
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
@@ -304,7 +304,7 @@ def load_streaming_auto_config(source_model: str, staged_model: str, *,
 
     if active_policy() is None or Path(source_model).resolve() != Path(staged_model).resolve():
         return AutoConfig.from_pretrained(
-            staged_model, trust_remote_code=True, **options)
+            staged_model, trust_remote_code=trust_remote_code, **options)
 
     from prismaquant.staged_whole_file import read_staged_source_metadata_bytes
 
@@ -344,7 +344,8 @@ def _streaming_auto_model_options(config):
     from .staged_tier_policy import active_policy
 
     if active_policy() is None:
-        return {"trust_remote_code": True}
+        from .model_profiles import profile_from_config
+        return {"trust_remote_code": profile_from_config(config).trust_remote_code}
     auto_map = getattr(config, "auto_map", None) or {}
     if "AutoModelForCausalLM" in auto_map:
         raise RuntimeError(
@@ -364,6 +365,9 @@ def build_streaming_skeleton(config, *, multimodal: bool,
         config, multimodal=multimodal, log_prefix=log_prefix)
     attention_kwargs = ({"attn_implementation": attn_implementation}
                         if attn_implementation is not None else {})
+    if getattr(config, "model_type", None) in {"qwen4_moe", "qwen4_moe_text"}:
+        # The capture hooks identify each expert by its F.linear weight view.
+        attention_kwargs["experts_implementation"] = "eager"
     auto_options = (_streaming_auto_model_options(config)
                     if model_cls is AutoModelForCausalLM else {})
     with _mask_cuda_queries_during_meta_init(log_prefix):
