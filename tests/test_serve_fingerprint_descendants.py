@@ -326,19 +326,22 @@ def test_listener_census_requires_unfiltered_procfs(proc_mount_table, monkeypatc
     owner = proc / "101/fd"
     owner.mkdir()
     descriptor = owner / "3"
+    descriptor.symlink_to("socket:[10]")
     owner_stat = owner.stat()
     scandir = os.scandir
+    scanned_owner_fd = False
 
     @contextmanager
     def scan_owner(directory):
+        nonlocal scanned_owner_fd
         is_owner = isinstance(directory, int) and os.path.samestat(os.fstat(directory), owner_stat)
         if is_owner:
-            descriptor.symlink_to("socket:[10]")
+            scanned_owner_fd = True
         try:
             with scandir(directory) as entries:
                 yield entries
         finally:
-            if is_owner:
+            if is_owner and descriptor.is_symlink():
                 descriptor.unlink()
 
     monkeypatch.setattr(os, "scandir", scan_owner)
@@ -347,6 +350,7 @@ def test_listener_census_requires_unfiltered_procfs(proc_mount_table, monkeypatc
         assert serve_fingerprint.live_listener_process_tree(listener, proc_root=proc, mountinfo_path=table) == (
             {"listeners": [row]}, {101}, [101], {1: [101]},
         )
+        assert scanned_owner_fd
     else:
         with pytest.raises(ValueError, match="procfs visibility is restricted"):
             serve_fingerprint.live_listener_process_tree(listener, proc_root=proc, mountinfo_path=table)
