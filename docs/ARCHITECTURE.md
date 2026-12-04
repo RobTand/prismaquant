@@ -1106,7 +1106,8 @@ adds more than 250 net lines to `tests/*.py` unless one of its commits has a
 `Test-lines: <reason>` trailer. A queue draft has one or more commits on its
 first-parent path. Each has two parents and the subject "Merge of PR N" or
 "Merge of #N". The gate checks each draft PR separately. It checks any other
-range as one PR.
+range as one PR, counted from its merge-base with the base, so lines that `main`
+added or deleted after the branch point are not the PR's.
 250 is the PQ+T lead's number: 17 of 250 merges of 30 days were above it and held
 77 % of the net test growth.
 
