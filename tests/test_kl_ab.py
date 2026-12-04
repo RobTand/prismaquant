@@ -135,7 +135,7 @@ def test_residency_mode_moves_the_performance_stack_fingerprint(monkeypatch):
     so the allowlist projection is what is tested, not a literal."""
     import os
 
-    kwargs = {"pids": [os.getpid()], "launch_argv": ["vllm", "serve", "/m"]}
+    kwargs = {"pids": [os.getpid()], "launch_argv": ["vllm", "serve", "/m"], "source": "in_process"}
     monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
     resident = collect_manifest(**kwargs)
     monkeypatch.setenv("TESSERA_SERVE_MODE", "streamed")
@@ -186,8 +186,8 @@ def test_unreadable_maps_never_masquerade_as_nothing_resident():
     and that denial looks exactly like an empty extension list."""
     assert resident_extensions([999999999]) == []
 
-    blind = collect_manifest(pids=[999999999])
-    seeing = collect_manifest(pids=[__import__("os").getpid()])
+    blind = collect_manifest(pids=[999999999], source="in_process")
+    seeing = collect_manifest(pids=[__import__("os").getpid()], source="in_process")
     assert blind["resident_extensions"] == []
     assert blind["residency_readable"] is False
     assert seeing["residency_readable"] is True
@@ -201,6 +201,7 @@ def test_extra_annotations_cannot_overwrite_observed_manifest_fields():
         collect_manifest(
             pids=[__import__("os").getpid()],
             launch_argv=["vllm", "serve", "/m"],
+            source="in_process",
             extra={"image": "forged-image"},
         )
 
@@ -209,6 +210,7 @@ def test_namespaced_measurement_annotation_remains_supported():
     manifest = collect_manifest(
         pids=[__import__("os").getpid()],
         launch_argv=["vllm", "serve", "/m"],
+        source="in_process",
         extra={"measurement_tool": "test-tool"},
     )
     assert manifest["measurement_tool"] == "test-tool"

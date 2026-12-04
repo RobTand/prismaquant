@@ -1,21 +1,42 @@
 """Native smoke observations never construct original equality-measurement evidence."""
 import copy
+import errno
+import json
+import os
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import types
 
 import pytest
 
 from prismaquant.digests import bytes_sha256hex
 from prismaquant.shipcard import (
-    load_shipcard, open_shipcard, verify, write_shipcard,
+    _require_protected_path_chain, load_shipcard, open_shipcard, verify, write_shipcard,
 )
 from tests.graph_receipt_fixtures import graph_fixture
 
 
 @pytest.fixture
-def native_graph(tmp_path, monkeypatch):
+def protected_tmp(tmp_path):
+    try:
+        _require_protected_path_chain(tmp_path)
+    except ValueError:
+        with tempfile.TemporaryDirectory(prefix="pq-lv-", dir="/tmp") as directory:
+            root = Path(directory)
+            root.chmod(0o700)
+            _require_protected_path_chain(root)
+            yield root
+        return
+    yield tmp_path
+
+
+@pytest.fixture
+def native_graph(protected_tmp, monkeypatch):
+    tmp_path = protected_tmp
     from prismaquant import validate_native_export as native
 
     model = tmp_path / "native"
@@ -36,7 +57,10 @@ def native_graph(tmp_path, monkeypatch):
     config = types.SimpleNamespace(
         model_config=types.SimpleNamespace(model=str(model), max_model_len=8448),
         scheduler_config=types.SimpleNamespace(max_num_seqs=4),
-        parallel_config=types.SimpleNamespace(tensor_parallel_size=1),
+        parallel_config=types.SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1, data_parallel_rank=0,
+            nnodes=1, node_rank=0, placement_group=None,
+        ),
         speculative_config=None, compilation_config=Compilation(),
         kernel_config=types.SimpleNamespace(ir_op_priority={"rms_norm": ["native"]}),
     )
@@ -51,6 +75,24 @@ def native_graph(tmp_path, monkeypatch):
 
         def __init__(self, **kwargs):
             calls.append(copy.deepcopy(kwargs))
+            config.model_config.model = kwargs["model"]
+            config.model_config.tokenizer = kwargs["model"]
+            config.model_config.hf_config_path = None
+            tp = kwargs["tensor_parallel_size"]
+            config.parallel_config.tensor_parallel_size = tp
+            config.parallel_config.world_size = config.parallel_config.local_world_size = tp
+            config.parallel_config.distributed_executor_backend = kwargs["distributed_executor_backend"]
+            spec = kwargs["speculative_config"]
+            if spec is not None:
+                draft = spec.get("model")
+                method = spec.get("method", "draft_model")
+                config.speculative_config = types.SimpleNamespace(
+                    **{**spec, "method": "mtp" if method == "qwen3_5_mtp" else method},
+                    target_model_config=config.model_config,
+                    draft_model_config=types.SimpleNamespace(model=draft, tokenizer=kwargs["model"]) if draft else None,
+                )
+            else:
+                config.speculative_config = None
             if "compilation_config" in kwargs:
                 kwargs["compilation_config"]["mutated_by_engine"] = True
 
@@ -71,11 +113,349 @@ def native_graph(tmp_path, monkeypatch):
     args = types.SimpleNamespace(
         graph_receipt=producer["metrics"]["graph_receipt_path"],
         compilation_config='{"mode":3,"cudagraph_capture_sizes":[1,2]}',
-        max_model_len=9000, max_num_seqs=8, tensor_parallel_size=2,
+        max_model_len=9000, max_num_seqs=8, tensor_parallel_size=1,
         gpu_memory_utilization=0.5, max_new_tokens=16, prompt="native prompt",
         shipcard=str(model / "shipcard.json"), route_sweep_out=None,
     )
     return native, args, model, config, observed_ranks, calls
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("VLLM_MODEL_REDIRECT_PATH", "fixture"),
+    ("VLLM_DISTRIBUTED_EXECUTOR_BACKEND", "ray"),
+    ("RAY_ADDRESS", "auto"),
+    ("RAY_HEAD_IP", "192.0.2.1"),
+    ("RAY_PLACEMENT_GROUP_ID", "fixture"),
+    ("VLLM_RAY_BUNDLE_INDICES", "0,1"),
+    ("VLLM_DP_SIZE", "2"),
+])
+def test_native_smoke_refuses_load_environment(native_graph, monkeypatch, name, value):
+    native, args, model, _, _, calls = native_graph
+    monkeypatch.setenv(name, value)
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert not result["passed"] and not calls
+    assert name in result["detail"]
+
+
+@pytest.mark.parametrize(("tp", "backend"), [(1, "uni"), (2, "mp")])
+def test_native_smoke_requests_local_executor(native_graph, tp, backend):
+    native, args, model, _, _, calls = native_graph
+    args.tensor_parallel_size = tp
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert result["passed"], result
+    assert calls[0]["distributed_executor_backend"] == backend
+
+
+def test_native_smoke_refuses_external_draft(native_graph):
+    native, args, model, _, _, calls = native_graph
+    result = native._run_arm(args, model, {"model": str(model.parent / "other")}, enforce_eager=True)
+    assert not result["passed"] and not calls
+    assert "speculative model" in result["detail"]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_native_draft_uses_the_target_view(native_graph, explicit):
+    native, args, model, _, _, calls = native_graph
+    spec = {"num_speculative_tokens": 1}
+    if explicit:
+        spec["model"] = str(model)
+    result = native._run_arm(args, model, spec, enforce_eager=True)
+    assert result["passed"], result
+    assert calls[0]["speculative_config"]["model"] == calls[0]["model"] != str(model)
+    assert spec.get("model") == (str(model) if explicit else None)
+
+
+def test_native_uses_embedded_mtp(native_graph):
+    native, args, model, config, _, calls = native_graph
+    spec = {"method": "qwen3_5_mtp", "num_speculative_tokens": 1}
+    result = native._run_arm(args, model, spec, enforce_eager=True)
+    assert result["passed"], result
+    assert calls[0]["speculative_config"] == spec
+    assert config.speculative_config.method == "mtp"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("distributed_executor_backend", "ray"),
+    ("distributed_executor_backend", "external_launcher"),
+    ("placement_group", "fixture"),
+    ("nnodes", 2),
+    ("data_parallel_size", 2),
+    ("local_world_size", 0),
+    ("method", "ngram"),
+    ("method", "eagle"),
+    ("method", "unknown_mtp"),
+    ("num_speculative_tokens", 2),
+])
+def test_native_refuses_resolved_worker_or_mtp_mismatch(native_graph, monkeypatch, field, value):
+    native, args, model, config, _, _ = native_graph
+    engine = sys.modules["vllm"].LLM
+    original = engine.__init__
+
+    def load(self, **kwargs):
+        original(self, **kwargs)
+        target = config.speculative_config if field in {"method", "num_speculative_tokens"} else config.parallel_config
+        setattr(target, field, value)
+
+    monkeypatch.setattr(engine, "__init__", load)
+    monkeypatch.setattr(engine, "generate", lambda *a: pytest.fail("generation used an unverified engine"))
+    spec = {"method": "qwen3_5_mtp", "num_speculative_tokens": 1}
+    verdict = native._run_arm(args, model, spec, enforce_eager=True)
+    assert not verdict["passed"] and field in verdict["detail"]
+
+
+@pytest.mark.parametrize("field", [
+    "model", "tokenizer", "absent tokenizer", "empty tokenizer", "tokenizer alias", "hf_config_path",
+    "speculative_config", "draft", "method", "num_speculative_tokens", "missing",
+])
+def test_eager_refuses_unbound_engine_before_generation_and_route_sweep(native_graph, monkeypatch, field):
+    native, args, model, config, _, _ = native_graph
+    args.route_sweep_out = model.parent / "sweep.json"
+    foreign = model.parent / "other"
+    foreign.mkdir()
+    engine = sys.modules["vllm"].LLM
+    start = engine.__init__
+
+    def load(self, **kwargs):
+        start(self, **kwargs)
+        if field == "missing":
+            self.llm_engine = types.SimpleNamespace()
+        elif field == "speculative_config":
+            config.speculative_config = types.SimpleNamespace(model=str(foreign))
+        elif field == "draft":
+            config.speculative_config.draft_model_config.model = str(foreign)
+        elif field in {"method", "num_speculative_tokens"}:
+            setattr(config.speculative_config, field, "other" if field == "method" else 2)
+        elif field == "absent tokenizer":
+            del config.model_config.tokenizer
+        elif field == "empty tokenizer":
+            config.model_config.tokenizer = ""
+        elif field == "tokenizer alias":
+            alias = model.parent / "tokenizer-alias"
+            alias.symlink_to(kwargs["model"], target_is_directory=True)
+            config.model_config.tokenizer = str(alias)
+        else:
+            setattr(config.model_config, field, str(foreign))
+
+    monkeypatch.setattr(engine, "__init__", load)
+    monkeypatch.setattr(engine, "generate", lambda *args: pytest.fail("unbound generation"))
+    monkeypatch.setattr(engine, "apply_model", lambda *args: pytest.fail("unbound route sweep"))
+    spec = ({"model": str(model), "method": "draft_model", "num_speculative_tokens": 1}
+            if field in {"draft", "method", "num_speculative_tokens"} else None)
+    failed = native._run_arm(args, model, spec, enforce_eager=True)
+    assert not failed["passed"] and "resolved vLLM" in failed["detail"]
+    assert native._record_arm(args, model, spec, failed)
+    assert load_shipcard(args.shipcard)["slots"]["native_export.eager"]["passed"] is False
+    assert not args.route_sweep_out.exists()
+
+
+@pytest.mark.parametrize(("name", "config", "reason"), [
+    ("adapter_config.json", {}, "adapter_config.json"),
+    ("adapter_config.extra.json", {}, "adapter_config.extra.json"),
+    ("config.json", {"base_model_name_or_path": "fixture"}, "base_model_name_or_path"),
+    ("config.json", {"configuration_files": ["config.4.40.json"]}, "configuration_files"),
+    ("config.4.40.json", {"base_model_name_or_path": "fixture"}, "config.4.40.json"),
+    ("tokenizer_config.json", {"auto_map": {"AutoTokenizer": ["remote/repo--tokenizer.Test", None]}}, "auto_map"),
+    ("tokenizer_config.json", {"tokenizer_file": "../external.json"}, "tokenizer_file"),
+    ("generation_config.json", {"base_model_name_or_path": "fixture"}, "base_model_name_or_path"),
+    ("generation_config.json", {"vocab_file": "/external/vocab.json"}, "vocab_file"),
+])
+def test_native_refuses_checkpoint_config_redirects_before_engine_load(native_graph, name, config, reason):
+    native, args, model, _, _, calls = native_graph
+    (model / name).write_text(json.dumps(config))
+    failed = native._run_arm(args, model, None, enforce_eager=True)
+    assert not failed["passed"] and not calls
+    assert reason in failed["detail"]
+
+
+def test_native_accepts_local_config_references_and_resolved_draft(native_graph):
+    native, args, model, _, _, _ = native_graph
+    (model / "tokenizer.json").write_text("{}")
+    (model / "tokenizer_config.json").write_text('{"tokenizer_file":"tokenizer.json"}')
+    spec = {"model": str(model), "method": "draft_model", "num_speculative_tokens": 1}
+    result = native._run_arm(args, model, spec, enforce_eager=True)
+    assert result["passed"], result
+
+
+@pytest.mark.parametrize("changed_tree", ["source", "view"])
+def test_native_engine_uses_private_bytes_and_refuses_restored_changes(native_graph, monkeypatch, changed_tree):
+    from prismaquant import shipcard
+
+    native, args, model, _, _, _ = native_graph
+    engine = sys.modules["vllm"].LLM
+    generate = engine.generate
+    load = engine.__init__
+    original = (model / "model.safetensors").read_bytes()
+    observed = []
+    changed = set()
+    signature = shipcard.stat_signature
+
+    def changed_signature(info):
+        sig = signature(info)
+        # Keep the change observable on file systems with coarse timestamps.
+        return (*sig[:4], -1) if sig[:2] in changed else sig
+
+    monkeypatch.setattr(shipcard, "stat_signature", changed_signature)
+
+    def capture_path(self, **kwargs):
+        self.loaded = Path(kwargs["model"])
+        load(self, **kwargs)
+
+    def write_weight(self, prompts, params):
+        source_weight = model / "model.safetensors"
+        view_weight = self.loaded / source_weight.name
+        assert view_weight.stat().st_ino != source_weight.stat().st_ino
+        weights = source_weight if changed_tree == "source" else view_weight
+        before = weights.stat()
+        weights.chmod(0o600)
+        with weights.open("r+b") as handle:
+            handle.write(b"X" * len(original))
+        observed.append(view_weight.read_bytes())
+        weights.write_bytes(original)
+        weights.chmod(before.st_mode & 0o777)
+        os.utime(weights, ns=(before.st_atime_ns, before.st_mtime_ns))
+        changed.add((before.st_dev, before.st_ino))
+        assert weights.read_bytes() == original and weights.stat().st_mtime_ns == before.st_mtime_ns
+        return generate(self, prompts, params)
+
+    monkeypatch.setattr(engine, "__init__", capture_path)
+    monkeypatch.setattr(engine, "generate", write_weight)
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert observed == [original if changed_tree == "source" else b"X" * len(original)]
+    assert not result["passed"] and "checkpoint_identity" not in result
+    assert "load files changed" in result["detail"]
+
+
+def test_native_cli_refuses_external_fifo_shipcard(native_graph):
+    _, _, model, _, _, _ = native_graph
+    fifo = model.parent / "external.fifo"
+    os.mkfifo(fifo)
+    run = subprocess.run(
+        [sys.executable, "-m", "prismaquant.validate_native_export", "--model", str(model),
+         "--shipcard", str(fifo), "--no-flashinfer-upgrade"],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert run.returncode == 1
+    assert "shipcard is not a regular file" in run.stderr
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_native_engine_keeps_view_during_source_rename(native_graph, monkeypatch, eager):
+    native, args, model, _, _, calls = native_graph
+    engine = sys.modules["vllm"].LLM
+    start = engine.__init__
+    original = model.with_name("original")
+    expected = (model / "model.safetensors").read_bytes()
+
+    def load(self, **kwargs):
+        path = Path(kwargs["model"])
+        assert path != model
+        model.rename(original)
+        model.mkdir()
+        (model / "model.safetensors").write_bytes(b"replacement fixture weights")
+        try:
+            assert (path / "model.safetensors").read_bytes() == expected
+            start(self, **kwargs)
+        finally:
+            (model / "model.safetensors").unlink()
+            model.rmdir()
+            original.rename(model)
+
+    monkeypatch.setattr(engine, "__init__", load)
+    result = native._run_arm(args, model, None, enforce_eager=eager)
+    assert result["passed"], result
+    view_path = Path(calls[0]["model"])
+    assert not view_path.exists()
+
+
+@pytest.mark.parametrize("entry", ["symlink", "fifo", "nested weight", "manifest"])
+def test_native_smoke_refuses_unverified_files(native_graph, entry):
+    import json
+    import os
+    from prismaquant import shipcard
+
+    native, args, model, _, _, calls = native_graph
+    if entry == "symlink":
+        outside = model.with_name("outside")
+        outside.write_text("{}")
+        (model / "tokenizer.json").symlink_to(outside)
+    elif entry == "fifo":
+        os.mkfifo(model / "fifo")
+    elif entry == "nested weight":
+        (model / "subdir").mkdir()
+        (model / "subdir" / "extra.safetensors").write_bytes(b"fixture")
+    else:
+        path = model / shipcard.WEIGHT_CONTENT_MANIFEST_FILENAME
+        manifest = json.loads(path.read_bytes())
+        manifest["files"]["model.safetensors"]["sha256"] = "f" * 64
+        path.write_text(json.dumps(manifest))
+        assert load_shipcard(args.shipcard)["weight_stat_attestation"] == shipcard.weight_stat_attestation(model)
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert not result["passed"] and not calls
+
+
+def test_native_record_failure_prints_fail(native_graph, monkeypatch, capsys):
+    from prismaquant import shipcard
+
+    native, args, model, _, _, calls = native_graph
+    argv = ["validate", "--model", str(model), "--shipcard", args.shipcard,
+            "--no-flashinfer-upgrade"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert native.main() == 0
+    assert load_shipcard(args.shipcard)["slots"]["native_export.eager"]["passed"]
+    capsys.readouterr()
+    fill = shipcard.fill_slot
+
+    def fail_write(path, slot, record):
+        if record is not None:
+            raise OSError("fixture write failure")
+        return fill(path, slot, record)
+
+    monkeypatch.setattr(shipcard, "fill_slot", fail_write)
+    assert native.main() == 1
+    assert len(calls) == 2
+    assert load_shipcard(args.shipcard)["slots"]["native_export.eager"] is None
+    output = capsys.readouterr().out
+    assert "[validate] FAIL" in output and "[validate] PASS" not in output
+    assert "fixture write failure" in output
+
+
+@pytest.mark.parametrize("failure", ["copy", "final verification"])
+def test_native_cli_clears_both_arms_before_load_and_waits_to_publish(native_graph, monkeypatch, capsys, failure):
+    from prismaquant import shipcard
+
+    native, args, model, _, _, calls = native_graph
+    monkeypatch.setattr(sys, "argv", [
+        "validate", "--model", str(model), "--shipcard", args.shipcard, "--no-flashinfer-upgrade",
+        "--both-arms", "--graph-receipt", args.graph_receipt, "--compilation-config", args.compilation_config,
+    ])
+    slots = ("native_export.eager", "native_export.graph")
+    assert native.main() == 0
+    assert all(load_shipcard(args.shipcard)["slots"][slot]["passed"] for slot in slots)
+    capsys.readouterr()
+    original = native._run_arm
+
+    if failure == "copy":
+        def fail_copy(*args):
+            raise OSError(errno.ENOSPC, "fixture staging filesystem is full")
+
+        monkeypatch.setattr(shipcard, "_materialize_load_file", fail_copy)
+        reason = "fixture staging filesystem is full"
+    else:
+        def finish_arm(*arm_args, **kwargs):
+            verdict = original(*arm_args, **kwargs)
+            assert verdict["passed"], verdict
+            assert all(load_shipcard(args.shipcard)["slots"][slot] is None for slot in slots)
+            if not kwargs["enforce_eager"]:
+                (model / "tokenizer.json").write_text("{}")
+            return verdict
+
+        monkeypatch.setattr(native, "_run_arm", finish_arm)
+        reason = "load files changed"
+    assert native.main() == 1
+    assert len(calls) == (2 if failure == "copy" else 4)
+    assert all(load_shipcard(args.shipcard)["slots"][slot] is None for slot in slots)
+    output = capsys.readouterr()
+    assert reason in output.err and "[validate] PASS" not in output.out
 
 
 def test_graph_native_observes_actual_engine_without_original_equality_link(native_graph):
@@ -85,7 +465,7 @@ def test_graph_native_observes_actual_engine_without_original_equality_link(nati
     assert calls[0]["quantization"] == "compressed-tensors"
     assert calls[0]["compilation_config"] == {"mode": 3, "cudagraph_capture_sizes": [1, 2]}
     assert calls[0]["max_num_seqs"] == 8
-    assert calls[0]["tensor_parallel_size"] == 2
+    assert calls[0]["tensor_parallel_size"] == 1
     metrics = result["metrics"]
     assert metrics["serve_scope"]["max_model_len"] == 8448
     assert metrics["serve_scope"]["max_num_seqs"] == 4
@@ -101,6 +481,111 @@ def test_graph_native_observes_actual_engine_without_original_equality_link(nati
     problems = verify(load_shipcard(model / "shipcard.json"), model_dir=model,
                       required=["native_export.graph"])
     assert any("missing producer graph_observation linkage" in problem for problem in problems), problems
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_eager_verdict_keeps_loaded_checkpoint(native_graph, eager):
+    native, args, model, _, _, _ = native_graph
+    slot = "native_export.eager" if eager else "native_export.graph"
+    result = native._run_arm(args, model, None, enforce_eager=eager)
+    assert result["passed"], result
+    native._record_arm(args, model, None, result)
+    original = load_shipcard(args.shipcard)["slots"][slot]
+    assert original["weight_content_sha256"] == result["checkpoint_identity"]["weight_content_sha256"]
+    replacement = model.parent / "replacement"
+    replacement.mkdir()
+    shutil.copyfile(model / "config.json", replacement / "config.json")
+    old_weights = (model / "model.safetensors").read_bytes()
+    (replacement / "model.safetensors").write_bytes(b"x" * len(old_weights))
+    open_shipcard(replacement)
+    model.rename(model.parent / "retired")
+    replacement.rename(model)
+    native._record_arm(args, model, None, result)
+    card = load_shipcard(args.shipcard)
+    assert card["slots"][slot]["weight_content_sha256"] == original["weight_content_sha256"]
+    assert any("weight_content_sha256" in p for p in verify(card, model_dir=model, required=[slot]))
+
+
+@pytest.mark.parametrize("failure", ["load", "snapshot", "drift"])
+def test_failed_eager_smoke_revokes_previous_pass(native_graph, monkeypatch, failure):
+    native, args, model, _, _, _ = native_graph
+    slot = "native_export.eager"
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert result["passed"], result
+    native._record_arm(args, model, None, result)
+    assert verify(load_shipcard(args.shipcard), model_dir=model, required=[slot]) == []
+    config = model / "extra-config.json"
+
+    def fail_load(**kwargs):
+        if failure == "drift":
+            config.write_text("{}")
+        raise RuntimeError("fixture load failure")
+
+    monkeypatch.setattr(sys.modules["vllm"], "LLM", fail_load)
+    if failure == "snapshot":
+        weights = model / "model.safetensors"
+        weights.rename(model.parent / weights.name)
+    failed = native._run_arm(args, model, None, enforce_eager=True)
+    assert not failed["passed"]
+    native._record_arm(args, model, None, failed)
+    card = load_shipcard(args.shipcard)
+    if failure == "load":
+        assert card["slots"][slot]["passed"] is False
+        assert failed["checkpoint_identity"] == result["checkpoint_identity"]
+    else:
+        assert card["slots"][slot] is None
+        assert "checkpoint_identity" not in failed
+    config.unlink(missing_ok=True)
+    assert any(p.startswith(f"{slot}:") for p in verify(card, model_dir=model, required=[slot]))
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_smoke_refuses_checkpoint_drift_during_generation(native_graph, monkeypatch, eager):
+    native, args, model, _, _, _ = native_graph
+    engine = sys.modules["vllm"].LLM
+    generate = engine.generate
+
+    def replace_weights(self, prompts, params):
+        replacement = model / "replacement"
+        replacement.write_bytes(b"x" * (model / "model.safetensors").stat().st_size)
+        replacement.replace(model / "model.safetensors")
+        return generate(self, prompts, params)
+
+    monkeypatch.setattr(engine, "generate", replace_weights)
+    result = native._run_arm(args, model, None, enforce_eager=eager)
+    assert not result["passed"]
+    assert "load files changed during snapshot" in result["detail"]
+    assert "checkpoint_identity" not in result
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_sweep_write_checks_the_engine_load_snapshot(native_graph, monkeypatch, drift):
+    import json
+    from prismaquant import compressed_route_sweep
+
+    native, args, model, _, _, _ = native_graph
+    path = model.parent / "sweep.json"
+    args.route_sweep_out = str(path)
+    monkeypatch.setattr(native, "_install_route_sweep_hooks", lambda *a: {"forward": 1})
+    collected = []
+
+    def sweep(llm, *, load, prompt_ran):
+        assert prompt_ran and load["hooks_attached"] == {"forward": 1}
+        collected.append(llm)
+        if drift:
+            replacement = model / "replacement"
+            replacement.write_bytes(b"x" * (model / "model.safetensors").stat().st_size)
+            replacement.replace(model / "model.safetensors")
+        return {"schema": "prismaquant.compressed_route_sweep/1"}
+
+    monkeypatch.setattr(compressed_route_sweep, "sweep_via_apply_model", sweep)
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert collected and result["passed"] is (not drift)
+    if drift:
+        assert not path.exists()
+        assert "load files changed" in result["detail"]
+    else:
+        assert json.loads(path.read_bytes())["checkpoint_identity"] == result["checkpoint_identity"]
 
 
 @pytest.mark.parametrize("missing", ["receipt", "compilation", "config", "resolved", "operator", "ranks", "image", "source"])
@@ -126,8 +611,8 @@ def test_graph_native_missing_observations_refuse(native_graph, monkeypatch, mis
 
 
 def test_graph_native_rank_transport_disagreement_refuses(native_graph):
-    native, args, model, config, ranks, calls = native_graph
-    config.parallel_config.tensor_parallel_size = 2
+    native, args, model, _, ranks, _ = native_graph
+    args.tensor_parallel_size = 2
     ranks[0].update(tensor_parallel_size=2, fabric="socket")
     ranks.append({**ranks[0], "rank": 1, "fabric": "roce"})
     result = native._run_arm(args, model, None, enforce_eager=False)

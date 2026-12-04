@@ -36,7 +36,7 @@ def test_request_and_report_use_exact_json_profiles(monkeypatch):
         captured.append(request.data)
         return BytesIO(b'{"ok": true}')
 
-    monkeypatch.setattr(vqm.urllib.request, "urlopen", open_local)
+    monkeypatch.setattr(vqm, "open_direct_loopback", open_local)
     url = "http://localhost"
     payload = {"z": "é", "a": math.nan}
     rep = vqm.ValidationReport("model", url, "model", payload, [

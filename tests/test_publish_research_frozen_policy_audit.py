@@ -77,8 +77,8 @@ def publication_fixture(tmp_path, publication_license, ship_gate_contract):
             slot=slot, tool="test", metrics=metrics, spec_decode_detected=False,
             serve_fingerprint="f" * 64, **record_fields)
     digests = slots._snapshot_digests(shipcard.snapshot_checkpoint_identity(artifact, card=card))
-    for slot in slots.GOLD_SLOTS:
-        card["slots"][slot].update(digests)
+    for record in card["slots"].values():
+        record.update(digests)
     card["updated"] = card["created"]
     shipcard.write_shipcard(artifact / shipcard.SHIPCARD_FILENAME, card)
     return artifact

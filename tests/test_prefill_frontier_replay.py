@@ -332,6 +332,6 @@ def test_tessera_families_and_rates_reach_export_intake(tmp_path, monkeypatch, f
                                           hessian_path=capture, input_scales_path=scales)
     assert report["build"]["research_only"] is True
     assert report["build"]["certifies_placement"] is False
-    card = shipcard.build_shipcard(tmp_path, build=report["build"], lane="tessera")
+    card = shipcard.build_shipcard(model, build=report["build"], lane="tessera")
     assert shipcard._verify_build_block(card) == []
     assert card["build"]["prefill_frontier_replay"] == meta["prefill_frontier_replay"]

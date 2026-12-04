@@ -386,6 +386,99 @@ needs_engine = pytest.mark.skipif(not os.environ.get(shipcard_rs.ENGINE), reason
 
 
 @needs_engine
+def test_hidden_checkpoint_files_bind_load_snapshot_and_rust_identity(tmp_path, monkeypatch):
+    import tempfile
+
+    engine = os.environ[shipcard_rs.ENGINE]
+    monkeypatch.delenv(shipcard_rs.ENGINE)
+    monkeypatch.delenv(shipcard_rs.PIN)
+    try:
+        shipcard._require_protected_path_chain(tmp_path)
+    except ValueError:
+        with tempfile.TemporaryDirectory(prefix="pq-lv-", dir="/tmp") as directory:
+            os.chmod(directory, 0o700)
+            monkeypatch.setenv("PQ_LOAD_VIEW_DIR", directory)
+            return _run_hidden_checkpoint_files_parity(tmp_path, engine)
+    _run_hidden_checkpoint_files_parity(tmp_path, engine)
+
+
+def _run_hidden_checkpoint_files_parity(tmp_path, engine):
+    root = tmp_path / "checkpoint"
+    root.mkdir()
+    (root / "model.safetensors").write_bytes(b"regular shard")
+    (root / ".shipcard.extra.safetensors").write_bytes(b"hidden shard")
+    note = root / ".shipcard.note"
+    note.write_text('{"revision":1}')
+
+    def rust_reply(op, **options):
+        request = {"op": op, "root": str(root), "threads": 1, "int_max_str_digits": 0, **options}
+        run = subprocess.run([engine], input=json.dumps(request), text=True,
+                             capture_output=True, check=True, timeout=20)
+        return json.loads(run.stdout)
+
+    def rust_result(op, **options):
+        reply = rust_reply(op, **options)
+        assert reply["status"] == "ok", reply
+        return reply["result"]
+
+    manifest = rust_result("weight_manifest", exact={
+        "schema": shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA, "algorithm": "sha256",
+    })
+    assert manifest["files"][".shipcard.extra.safetensors"]["sha256"] == hashlib.sha256(b"hidden shard").hexdigest()
+    weight_digest = shipcard.canonical_json_sha256(manifest, where="Rust parity")
+    models = []
+    for revision in (1, 2):
+        note.write_text(json.dumps({"revision": revision}))
+        model_digest, = rust_result("identity", scopes=[[False] * 3])
+        models.append(model_digest)
+        with (
+            shipcard.open_verified_load_view(root) as view,
+            shipcard.open_checkpoint_snapshot(root, verify_weight_content=True) as source,
+        ):
+            for snapshot in (view.snapshot, source):
+                assert snapshot["model_sha"] == model_digest
+                assert snapshot["weight_content_sha256"] == weight_digest
+            assert (view.path / note.name).read_bytes() == note.read_bytes()
+    assert models[0] != models[1]
+    stage = root / "shipcard.json.tmpStage123"
+    stage.write_text("{}")
+    for reader in (shipcard.open_checkpoint_snapshot, shipcard.open_verified_load_view):
+        with pytest.raises(ValueError, match="shipcard publication incomplete"), reader(root):
+            pytest.fail("reader admitted a checkpoint with an incomplete publication")
+    assert rust_reply("identity", scopes=[[False] * 3]) == {
+        "status": "declined", "reason": f"{stage.name}: shipcard publication stage",
+    }
+
+
+@needs_engine
+@pytest.mark.parametrize("ext", ["safetensors", "pqcb", "gguf"])
+def test_python_and_rust_refuse_nested_weight_containers(tmp_path, monkeypatch, ext):
+    engine = os.environ[shipcard_rs.ENGINE]
+    monkeypatch.delenv(shipcard_rs.ENGINE)
+    monkeypatch.delenv(shipcard_rs.PIN)
+    (tmp_path / "model.safetensors").write_bytes(b"fixture weights")
+    nested = tmp_path / "subdir"
+    nested.mkdir()
+    path = nested / f"weights.{ext}"
+    path.write_bytes(b"nested fixture")
+    request = json.dumps({"op": "identity", "root": str(tmp_path), "threads": 1,
+                          "int_max_str_digits": 0, "scopes": [[False] * 3]}).encode()
+
+    def rust_identity():
+        result = subprocess.run([engine], input=request, capture_output=True, check=True, timeout=20)
+        return json.loads(result.stdout)
+
+    with pytest.raises(ValueError, match="nested weight container"):
+        shipcard.compute_model_sha(tmp_path)
+    with pytest.raises(ValueError, match="nested weight container"):
+        with shipcard.open_checkpoint_snapshot(tmp_path, verify_weight_content=True):
+            pytest.fail("snapshot admitted a nested weight file")
+    assert rust_identity() == {"status": "declined", "reason": f"nested weight container is unsupported: subdir/{path.name}"}
+    path.rename(tmp_path / path.name)
+    assert rust_identity() == {"status": "ok", "result": [shipcard.compute_model_sha(tmp_path)]}
+
+
+@needs_engine
 def test_engine_matches_interpreter_digit_limit_and_symlinked_roots(tmp_path, monkeypatch):
     pinned = {n: os.environ[n] for n in (shipcard_rs.ENGINE, shipcard_rs.PIN)}
     real = tmp_path / "real"

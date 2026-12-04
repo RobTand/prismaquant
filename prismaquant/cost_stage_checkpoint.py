@@ -28,7 +28,7 @@ from .digests import (  # noqa: F401 -- re-exported: one spelling
     canonical_json_sha256_normalized,
 )
 from .digests import bytes_sha256hex, text_sha256hex
-from .io_buffers import open_nofollow_directory as open_directory
+from .io_buffers import open_nofollow_directory as open_directory, rename_new_at
 
 
 MANIFEST_SCHEMA = "prismaquant.cost_stage_checkpoint.manifest.v1"
@@ -103,7 +103,7 @@ def atomic_write_bytes(path: Path, payload: bytes, *, writer_identities=None,
 
 
 def publish_new_bytes(path: Path, payload: bytes, *, nofollow: bool = False,
-                      writer_identities=None, writer_directories=None) -> bool:
+                      writer_identities=None, writer_directories=None, parent_fd=None) -> bool:
     """Publish ``payload`` at ``path`` as a NEW file; never replace one already there.
 
     ``os.link`` is the atomic no-clobber publication on one filesystem: the
@@ -117,7 +117,8 @@ def publish_new_bytes(path: Path, payload: bytes, *, nofollow: bool = False,
     With ``nofollow=True``, every parent is opened relative to its admitted
     directory descriptor with ``O_NOFOLLOW``. Staging, publication, cleanup and
     directory fsync all use that same descriptor, so a renamed/replaced parent
-    cannot redirect a write. The default keeps the existing path behavior.
+    cannot redirect a write. A caller can supply a verified ``parent_fd``.
+    It keeps ownership of the descriptor, and publication uses a no-replace rename.
 
     Returns ``True`` when this call created the file and ``False`` when one was
     already there.  ``False`` is neither success nor failure: it means somebody
@@ -125,15 +126,15 @@ def publish_new_bytes(path: Path, payload: bytes, *, nofollow: bool = False,
     they are the bytes it wanted.  A caller that reads ``False`` as success is
     trusting the name -- the defect this shape exists to make visible.
     """
-    directory_fd = None
+    directory_fd = parent_fd
     temporary = None
     owns_temporary = False
     try:
-        if writer_directories is not None or nofollow:
-            if writer_directories is not None:
-                directory_fd = open_directory(str(path.parent), identity=writer_directories[str(path.parent)])
-            else:
-                directory_fd = open_directory(str(path.parent), create=True)
+        if directory_fd is None and writer_directories is not None:
+            directory_fd = open_directory(str(path.parent), identity=writer_directories[str(path.parent)])
+        elif directory_fd is None and nofollow:
+            directory_fd = open_directory(str(path.parent), create=True)
+        if directory_fd is not None:
             target = path.name
             try:
                 os.stat(target, dir_fd=directory_fd, follow_symlinks=False)
@@ -164,17 +165,17 @@ def publish_new_bytes(path: Path, payload: bytes, *, nofollow: bool = False,
             handle.flush()
             os.fsync(handle.fileno())
             try:
-                if directory_fd is None:
+                if parent_fd is not None:
+                    rename_new_at(parent_fd, temporary, target)
+                elif directory_fd is None:
                     os.link(temporary, target)
                 else:
                     os.link(temporary, target, src_dir_fd=directory_fd,
                             dst_dir_fd=directory_fd, follow_symlinks=False)
             except FileExistsError:
                 return False
-            if nofollow or writer_directories is not None:
+            if parent_fd is None:
                 os.unlink(temporary, dir_fd=directory_fd)
-            else:
-                temporary.unlink()
             owns_temporary = False
             if directory_fd is None:
                 directory_fd = os.open(path.parent, os.O_RDONLY)
@@ -186,14 +187,11 @@ def publish_new_bytes(path: Path, payload: bytes, *, nofollow: bool = False,
         try:
             if owns_temporary:
                 try:
-                    if nofollow or writer_directories is not None:
-                        os.unlink(temporary, dir_fd=directory_fd)
-                    else:
-                        temporary.unlink()
+                    os.unlink(temporary, dir_fd=directory_fd)
                 except FileNotFoundError:
                     pass
         finally:
-            if directory_fd is not None:
+            if directory_fd is not None and parent_fd is None:
                 os.close(directory_fd)
 
 

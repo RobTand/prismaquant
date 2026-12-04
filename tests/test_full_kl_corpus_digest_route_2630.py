@@ -53,6 +53,10 @@ _BASE_OUTCOMES = {
 
 _BASE_FILES = {
     "prismaquant": {
+        "loopback_http.py": {
+            "bytes": 2285,
+            "sha256": "3dfd7182b80fa9bc6a15f076d9465efb33e20dfce30853f000fa452256fdecd6",
+        },
         "measurement_fidelity.py": {
             "bytes": 1198,
             "sha256": "98e3be45bd3495c7c727ef887524a3929ab228428bb37a45792c067f56b11f51",
@@ -94,8 +98,8 @@ _BASE_FILES = {
             "sha256": "b571e52aa7586213781b8798c9f1f330ceed0e4b226fdb98ec9d128cc54230cb",
         },
         "serve_fingerprint.py": {
-            "bytes": 127480,
-            "sha256": "80c31bafe0863df85486da945b1cfc38388cdecd57fdeae2785696849aba29c0",
+            "bytes": 150387,
+            "sha256": "34d79f686abb300bb589e579c4448696a43951092d8a9cdad14bbd8e991c7228",
         },
         "spec_decode_guard.py": {
             "bytes": 3733,

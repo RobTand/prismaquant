@@ -201,6 +201,21 @@ def test_gate_report_reads_shipcard_fill():
     assert all(r["advisory"] for r in rows)
 
 
+def test_compressed_serve_command_launches_checkpoint_binding():
+    spec = lane_spec_for_container("compressed-tensors")
+    cmd = spec.render_serve_command(
+        NAME="fixture", MODEL="/dqruns/model", SERVED_NAME="alias", MAXLEN="2048", UTIL="0.5",
+    )
+    start = cmd.index("python3")
+    mount = cmd.index("/home/rob/prismaquant:/repo:ro")
+    env = cmd.index("PYTHONPATH=/repo")
+    assert cmd[mount - 1] == "-v" and mount < start
+    assert cmd[env - 1] == "-e" and env < start
+    assert cmd[start:start + 6] == (
+        "python3", "-m", "prismaquant.serve_checkpoint", "/dqruns/model", "--served-model-name", "alias",
+    )
+
+
 def test_serve_command_placeholder_substitution_is_total():
     spec = lane_spec_for_container("gguf")
     cmd = spec.render_serve_command(LLAMA_CPP_DIR="/llama", MODEL="/m/a.gguf")

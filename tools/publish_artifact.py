@@ -1554,7 +1554,8 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        if card_route_census_evidence(frozen_card) and any(
+        scoped_census = "tessera_serving_scope_sha256" in (frozen_card.get("build") or {})
+        if (scoped_census or card_route_census_evidence(frozen_card)) and any(
             problem.startswith("route.census:") for problem in frozen_problems
         ):
             print("[publish] REFUSED: canonical route census evidence failed frozen replay", file=sys.stderr)
