@@ -565,6 +565,7 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
+        ":prismaquant/file_identity",
         ":prismaquant/mount_facts",
         ":prismaquant/staged_whole_file",
         "@pq_pip//safetensors",

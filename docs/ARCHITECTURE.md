@@ -31429,11 +31429,13 @@ To fill `ship_gate`, start vLLM through `python -m prismaquant.serve_checkpoint
 separate inode in a private directory. It uses a copy-on-write reflink where
 supported and copies the bytes otherwise. The files have mode `0400` and the
 directories have mode `0500` during the load. Set `PQ_LOAD_VIEW_DIR` to select
-a parent outside the checkpoint, on any filesystem. The path must use real
-directories with trusted owners. A writable ancestor needs the sticky bit and
-a trusted owner for its child. The launcher matches the open directory's
-`statx` mount ID to one Linux mountinfo row. It parses the table as bytes and
-decodes the kernel's path escapes. Direct load requires `squashfs`, `erofs`,
+a parent outside the checkpoint, on any filesystem. The launcher checks the
+parent and its ancestors for device and inode matches in the checkpoint tree.
+The path must use real directories with trusted owners. A writable ancestor
+needs the sticky bit and a trusted owner for its child. The launcher matches
+the open directory's `statx` mount ID to a row in the verified procfs mount
+table. It parses bytes from the verified descriptor and decodes the kernel's
+path escapes. Direct load requires `squashfs`, `erofs`,
 `iso9660`, or `cramfs`, with read-only mount and superblock flags and no nested
 mounts. The launcher checks the root and its entries before and after load. When a
 read-only mount needs a private view, the default parent is the system
@@ -31479,9 +31481,12 @@ It refuses a missing, unreadable, or incomplete table. It discovers the listener
 and their descendants in the current PID namespace. Procfs must expose its full
 process tree. The validator accepts an absent `hidepid`, `hidepid=0`, or
 `hidepid=off`, and requires `subset` to be absent. The manifest must match the
-listener owners and the complete process set. The validator reads PID directories,
-descriptor directories, and ancestry files through descriptors on the admitted
-procfs mount. An unreadable entry for a live PID invalidates the census.
+listener owners and the complete process set. The validator checks the
+filesystem type and mount ID of each descriptor it opens to read mountinfo.
+It checks the admitted procfs mount ID before it reads either TCP table,
+ancestry, process descriptors, the command line, or the environment. It also
+checks the namespace directory before it reads namespace links. An unreadable
+entry for a live PID invalidates the census.
 Before and after the load view check, the validator checks each serving process's
 mount namespace and filesystem root. The root device, inode, and mount ID must
 match the validator's root. The validator checks the live `vllm serve` command

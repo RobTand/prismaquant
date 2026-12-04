@@ -141,9 +141,10 @@ _MOUNTINFO = Path("/proc/self/mountinfo")
 
 
 def _mount_filesystem_type(path: str | Path) -> str | None:
+    from .file_identity import descriptor_mount_id
     from .mount_facts import find_mount
 
-    mount = find_mount(Path(path).resolve(), table=_MOUNTINFO)
+    mount = find_mount(Path(path).resolve(), table=_MOUNTINFO, read_mount_id=descriptor_mount_id)
     return None if mount is None else mount.filesystem
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 import errno
+from functools import partial
 import os
 from pathlib import Path
 
@@ -42,7 +43,7 @@ def test_server_discovery_keeps_descendants_with_generic_process_titles(monkeypa
 
 @pytest.mark.parametrize("defect", ["extra listener", "unreadable ipv4", "unreadable ipv6",
                                    "incomplete ipv4", "incomplete ipv6"])
-def test_strict_listener_session_requires_both_complete_tables(monkeypatch, defect):
+def test_strict_listener_session_requires_both_complete_tables(proc_mount_table, monkeypatch, defect):
     base_url = "http://127.0.0.1:8000"
     host = {"boot_id": "test-boot"}
     process = {"pid": 27, "pid_namespace": "test-pid-ns", "identity_sha256": "a" * 64}
@@ -52,27 +53,28 @@ def test_strict_listener_session_requires_both_complete_tables(monkeypatch, defe
     }}
     manifest["serve_session_id"] = serve_fingerprint.serve_session_fingerprint(manifest)
     monkeypatch.setattr(serve_fingerprint, "host_identity", lambda: host)
-    monkeypatch.setattr(serve_fingerprint, "_readlink", lambda _: process["pid_namespace"])
     monkeypatch.setattr(serve_fingerprint, "process_identities", lambda *args, **kw: [process])
-    header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
-    row = "0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 "
-    tcp = {"tcp": header + row + "10\n", "tcp6": header}
-
-    def read_tables(path, **kwargs):
-        value = tcp[path.name]
-        if value is None:
-            raise PermissionError(path)
-        return value
-
-    monkeypatch.setattr(Path, "read_text", read_tables)
+    proc, write = proc_mount_table
+    net = _write_tcp_tables(proc)
+    ns = net.parent / "ns"
+    ns.mkdir()
+    (ns / "pid").symlink_to(process["pid_namespace"])
+    monkeypatch.setattr(serve_fingerprint, "_admitted_procfs", partial(
+        serve_fingerprint._admitted_procfs, proc, mountinfo_path=write(),
+    ))
     assert serve_fingerprint.verify_live_listener_session(
         manifest, base_url=base_url, require_complete_listener_set=True) is None
     if defect == "extra listener":
-        tcp["tcp"] += row + "11\n"
+        with (net / "tcp").open("a") as table:
+            table.write(_TCP_ROW + "11\n")
         reason = "listener set"
     else:
-        path = "tcp6" if defect.endswith("ipv6") else "tcp"
-        tcp[path] = None if defect.startswith("unreadable") else tcp[path] + "0: truncated\n"
+        path = net / ("tcp6" if defect.endswith("ipv6") else "tcp")
+        if defect.startswith("unreadable"):
+            path.unlink()
+        else:
+            with path.open("a") as table:
+                table.write("0: truncated\n")
         reason = "required TCP table is unreadable or incomplete"
     assert reason in serve_fingerprint.verify_live_listener_session(
         manifest, base_url=base_url, require_complete_listener_set=True)
@@ -196,6 +198,22 @@ def _write_status(root: Path, pid: int, text: str) -> None:
     (directory / "stat").write_text(f"{pid} (fixture) S {parent} " + "0 " * 18)
 
 
+_TCP_HEADER = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
+_TCP_ROW = "0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 "
+
+
+def _write_tcp_tables(proc):
+    pid = os.getpid()
+    if not (proc / str(pid)).exists():
+        _write_status(proc, pid, "PPid: 1\n")
+        (proc / str(pid) / "fd").mkdir()
+    net = proc / str(pid) / "net"
+    net.mkdir()
+    (net / "tcp").write_text(_TCP_HEADER + _TCP_ROW + "10\n", encoding="ascii")
+    (net / "tcp6").write_text(_TCP_HEADER, encoding="ascii")
+    return net
+
+
 @pytest.fixture
 def proc_mount_table(tmp_path):
     proc = tmp_path / "proc"
@@ -222,7 +240,7 @@ def test_listener_census_requires_unfiltered_procfs(proc_mount_table, monkeypatc
     proc, write = proc_mount_table
     row = {"port": 8000, "address": "127.0.0.1", "socket_inode": "10"}
     listener = {"launch_port": 8000, "listeners": [{**row, "pids": [101]}]}
-    monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda: [row])
+    monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda **_: [row])
     _write_status(proc, 101, "PPid:\t1\n")
     owner = proc / "101/fd"
     owner.mkdir()
@@ -268,7 +286,7 @@ def test_listener_census_refuses_unverified_entries(proc_mount_table, monkeypatc
     proc, write = proc_mount_table
     row = {"port": 8000, "address": "127.0.0.1", "socket_inode": "10"}
     listener = {"launch_port": 8000, "listeners": [{**row, "pids": [101]}]}
-    monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda: [row])
+    monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda **_: [row])
     for pid, ppid in ((101, 1), (102, 101)):
         _write_status(proc, pid, f"PPid:\t{ppid}\n")
         (proc / str(pid) / "fd").mkdir()
@@ -288,6 +306,40 @@ def test_listener_census_refuses_unverified_entries(proc_mount_table, monkeypatc
         serve_fingerprint.live_listener_process_tree(
             listener, proc_root=proc, mountinfo_path=table, read_mount_id=mount_id,
         )
+
+
+@pytest.mark.parametrize("entry", ["net", "tcp", "tcp6"])
+@pytest.mark.parametrize("missing_id", [False, True])
+@pytest.mark.parametrize("pass_number", [1, 2], ids=["initial", "final"])
+def test_listener_census_checks_tcp_mounts_on_both_reads(proc_mount_table, entry, missing_id, pass_number):
+    proc, write = proc_mount_table
+    net = _write_tcp_tables(proc)
+    owner = os.getpid()
+    (net.parent / "fd/3").symlink_to("socket:[10]")
+    listener = {"launch_port": 8000, "listeners": [{"port": 8000, "socket_inode": "10", "pids": [owner]}]}
+    table = write()
+    observed = serve_fingerprint.live_listener_process_tree(listener, proc_root=proc, mountinfo_path=table)
+    assert observed[:3] == (
+        {"listeners": [{"family": "ipv4", "address": "127.0.0.1", "port": 8000, "socket_inode": "10"}]},
+        {owner}, [owner],
+    )
+    covered = (net if entry == "net" else net / entry).stat()
+    reads = 0
+
+    def read_mount_id(fd):
+        nonlocal reads
+        actual = descriptor_mount_id(fd)
+        if os.path.samestat(os.fstat(fd), covered):
+            reads += 1
+            if reads == pass_number:
+                return None if missing_id else actual + 1
+        return actual
+
+    with pytest.raises(ValueError, match=f"mount ID .* for {entry}$"):
+        serve_fingerprint.live_listener_process_tree(
+            listener, proc_root=proc, mountinfo_path=table, read_mount_id=read_mount_id,
+        )
+    assert reads == pass_number
 
 
 def test_descendant_census_is_transitive_and_ppid_fail_closed(tmp_path):
@@ -318,7 +370,7 @@ def test_listener_census_refuses_unobserved_live_processes(proc_mount_table, mon
     mountinfo = write()
     row = {"port": 8000, "address": "127.0.0.1", "socket_inode": "10"}
     listener = {"launch_port": 8000, "listeners": [{**row, "pids": [101]}]}
-    monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda: [row])
+    monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda **_: [row])
     _write_status(tmp_path, 101, "PPid:\t1\n")
     owner_fd = tmp_path / "101/fd"
     owner_fd.mkdir()

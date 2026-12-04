@@ -1,15 +1,20 @@
 """Kernel mount facts used by staged readers and portable source identity."""
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
+import errno
 import os
 from pathlib import Path
 import re
+import sys
 from types import MappingProxyType
 from typing import Mapping
 
 _MOUNT_ESCAPE = re.compile(rb"\\([0-3][0-7]{2})")
 MOUNTINFO_PATH = Path("/proc/self/mountinfo")
+_PROC_SUPER_MAGIC = 0x9FA0
 
 
 @dataclass(frozen=True)
@@ -27,20 +32,74 @@ def _decode_mount_path(path: bytes) -> str:
     return os.fsdecode(_MOUNT_ESCAPE.sub(lambda match: bytes([int(match[1], 8)]), path))
 
 
+def _filesystem_magic(fd: int) -> int:
+    import ctypes
+
+    if sys.platform != "linux":
+        raise OSError(errno.ENOSYS, "fstatfs requires Linux")
+    fstatfs = ctypes.CDLL(None, use_errno=True).fstatfs
+    fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    # Linux statfs starts with f_type, a native long. Reserve space for the entire struct.
+    fields = (ctypes.c_long * 32)()
+    if fstatfs(fd, fields) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fields[0]
+
+
+def _read_proc_mountinfo(root: Path, pid: str, proc_fd: int | None, read_mount_id) -> bytes:
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        def opened(path, flags, parent=None):
+            fd = os.open(path, flags, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+
+        if proc_fd is None:
+            proc_fd = opened(root, directory)
+        if _filesystem_magic(proc_fd) != _PROC_SUPER_MAGIC:
+            raise ValueError("mount table root is not procfs")
+        proc_mount_id = read_mount_id(proc_fd)
+        if not proc_mount_id:
+            raise ValueError("procfs mount ID is unavailable")
+        fd = proc_fd
+        for component, flags in ((pid, directory), ("mountinfo", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)):
+            fd = opened(component, flags, fd)
+            if _filesystem_magic(fd) != _PROC_SUPER_MAGIC or read_mount_id(fd) != proc_mount_id:
+                raise ValueError(f"mount table entry {component} is outside the procfs mount")
+        with open(fd, "rb", closefd=False) as stream:
+            return stream.read()
+
+
 def find_mount(
-    path: str | Path, *, table: str | Path = MOUNTINFO_PATH, mount_id: int | None = None,
+    path: str | Path, *, table: str | Path | None = None, mount_id: int | None = None,
+    proc_root: str | Path = "/proc", proc_fd: int | None = None,
+    read_mount_id: Callable[[int], int] | None = None,
 ) -> MountFacts | None:
-    """Require an exact mountinfo match when the caller supplies a kernel mount ID."""
+    """Read a mount table. Require a mount ID reader for live procfs."""
     target = "/" + os.path.abspath(path).lstrip("/")
     strict = mount_id is not None
     id_field = str(mount_id).encode() if strict else None
     try:
-        rows = Path(table).read_bytes().split(b"\n")
-    except OSError:
+        proc_path = Path("/" + os.path.abspath(proc_root).lstrip("/"))
+        table_path = proc_path / "self/mountinfo" if table is None else Path("/" + os.path.abspath(table).lstrip("/"))
+        live_root = proc_path if table_path.is_relative_to(proc_path) else Path("/proc")
+        if not strict and table_path == Path("/proc/self/mounts"):
+            data = table_path.read_bytes()
+        elif table_path.is_relative_to(live_root):
+            parts = table_path.relative_to(live_root).parts
+            if (read_mount_id is None or len(parts) != 2 or parts[1] != "mountinfo"
+                    or not re.fullmatch(r"self|[0-9]+", parts[0])):
+                return None
+            pid = str(os.getpid()) if parts[0] == "self" else parts[0]
+            data = _read_proc_mountinfo(live_root, pid, proc_fd if live_root == proc_path else None, read_mount_id)
+        else:
+            data = table_path.read_bytes()
+    except (OSError, ValueError):
         return None
     best = None
     has_nested_mounts = False
-    for row in rows:
+    for row in data.split(b"\n"):
         if not row:
             continue
         fields = row.split(b" ")

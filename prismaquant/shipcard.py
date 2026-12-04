@@ -502,8 +502,14 @@ def _load_entries(dir_fd: int):
         yield parent, name, rel, st
 
 
-def _load_signatures(dir_fd: int):
-    return {rel: stat_signature(st) for _, _, rel, st in _load_entries(dir_fd)}
+def _load_signatures(dir_fd: int, *, directories=None):
+    signatures = {}
+    for _, _, rel, info in _load_entries(dir_fd):
+        signature = stat_signature(info)
+        signatures[rel] = signature
+        if directories is not None and stat.S_ISDIR(info.st_mode):
+            directories.add(signature[:2])
+    return signatures
 
 
 def _walk_dir_fd_auxiliary(
@@ -1229,7 +1235,7 @@ def _check_load_directory(path: Path, identity):
 _LOAD_VIEW_LOCATION = "use a private 0700 PQ_LOAD_VIEW_DIR"
 
 
-def _require_protected_path_chain(path: Path, *, as_parent: bool = False) -> os.stat_result:
+def _require_protected_path_chain(path: Path, *, outside=None) -> os.stat_result:
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError(f"load view requires an absolute path through real directories: {path}")
     trusted = {0, os.geteuid()}
@@ -1238,9 +1244,11 @@ def _require_protected_path_chain(path: Path, *, as_parent: bool = False) -> os.
         info = component.lstat()
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError(f"load view path must use real directories at {component}. {_LOAD_VIEW_LOCATION}")
+        if outside is not None and (info.st_dev, info.st_ino) in outside:
+            raise ValueError(f"load view parent must be outside the checkpoint. {_LOAD_VIEW_LOCATION}")
         writable = bool(info.st_mode & 0o022)
         if (sticky_parent and info.st_uid not in trusted) or (
-            (component != path or as_parent)
+            (component != path or outside is not None)
             and (info.st_uid not in trusted or (writable and not info.st_mode & stat.S_ISVTX))
         ):
             raise ValueError(f"load view path permits an unsafe rename at {component}. {_LOAD_VIEW_LOCATION}")
@@ -1256,7 +1264,7 @@ def _is_immutable_load_mount(path: Path, fd: int) -> bool:
         mount_id = descriptor_mount_id(fd)
     except (OSError, ValueError):
         return False
-    mount = find_mount(path, table=MOUNTINFO_PATH, mount_id=mount_id)
+    mount = find_mount(path, table=MOUNTINFO_PATH, mount_id=mount_id, read_mount_id=descriptor_mount_id)
     return (mount is not None and mount.filesystem in IMMUTABLE_RO_FS_TYPES
             and mount.mount_read_only and mount.superblock_read_only and not mount.has_nested_mounts)
 
@@ -1379,7 +1387,8 @@ def open_verified_load_view(model_dir: str | os.PathLike, *, require_weight_mani
     try:
         _check_load_directory(source, source_identity)
         _require_no_shipcard_stages(source, dir_fd=source_fd)
-        source_files = _load_signatures(source_fd)
+        source_directories = {(source_identity["device"], source_identity["inode"])}
+        source_files = _load_signatures(source_fd, directories=source_directories)
         with ExitStack() as stack:
             path = source
             read_only = bool(os.fstatvfs(source_fd).f_flag & os.ST_RDONLY)
@@ -1388,9 +1397,7 @@ def open_verified_load_view(model_dir: str | os.PathLike, *, require_weight_mani
                 if not parent:
                     parent = gettempdir() if read_only else source.parent
                 parent = Path(parent).absolute()
-                _require_protected_path_chain(parent, as_parent=True)
-                if parent.is_relative_to(source):
-                    raise ValueError(f"load view parent must be outside the checkpoint. {_LOAD_VIEW_LOCATION}")
+                _require_protected_path_chain(parent, outside=source_directories)
                 path = stack.enter_context(_private_load_view(source_fd, source_files, parent))
 
             root_stat = stat_signature(path.lstat())

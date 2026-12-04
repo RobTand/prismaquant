@@ -2,6 +2,7 @@ import os
 
 import pytest
 
+from prismaquant import mount_facts
 from prismaquant.mount_facts import find_mount
 
 
@@ -66,3 +67,49 @@ def test_mountinfo_preserves_non_ascii_space_and_escaped_path_bytes(tmp_path):
     assert mount.filesystem == "squashfs"
     assert mount.has_nested_mounts
     assert find_mount(point + "/nested\u00a0mount/entry", table=table).filesystem == "tmpfs"
+
+
+@pytest.mark.parametrize("unverified", ["root", "pid", "mountinfo"])
+@pytest.mark.parametrize("failure", ["magic", "mount ID", "missing ID"])
+def test_live_mountinfo_requires_verified_descriptors(tmp_path, monkeypatch, unverified, failure):
+    proc = tmp_path / "proc"
+    pid = proc / str(os.getpid())
+    pid.mkdir(parents=True)
+    table = pid / "mountinfo"
+    table.write_bytes(b"50 1 8:1 / /stage ro - squashfs /dev/sda ro\n")
+    covered = {"root": proc, "pid": pid, "mountinfo": table}[unverified].stat()
+    monkeypatch.setattr(mount_facts, "_filesystem_magic", lambda fd: 0x9FA0)
+    assert find_mount("/stage/model", proc_root=proc, mount_id=50) is None
+    assert find_mount("/stage/model", proc_root=proc, mount_id=50, read_mount_id=lambda _: 100).filesystem == "squashfs"
+    if failure == "magic":
+        monkeypatch.setattr(mount_facts, "_filesystem_magic", lambda fd: (
+            0xEF53 if os.path.samestat(os.fstat(fd), covered) else 0x9FA0
+        ))
+
+    def read_mount_id(fd):
+        if failure != "magic" and os.path.samestat(os.fstat(fd), covered):
+            return None if failure == "missing ID" else 101
+        return 100
+
+    assert find_mount("/stage/model", proc_root=proc, table=table, mount_id=50, read_mount_id=read_mount_id) is None
+
+
+def test_live_mountinfo_parses_the_descriptor_it_verified(tmp_path, monkeypatch):
+    proc = tmp_path / "proc"
+    pid = proc / str(os.getpid())
+    pid.mkdir(parents=True)
+    table = pid / "mountinfo"
+    table.write_bytes(b"50 1 8:1 / /stage ro - squashfs /dev/sda ro\n"
+                      b"51 50 8:2 / /stage/model/nested rw - ext4 /dev/sdb rw\n")
+    original = table.stat()
+
+    def mount_id_after_path_replacement(fd):
+        if os.path.samestat(os.fstat(fd), original):
+            table.rename(pid / "original")
+            table.write_bytes(b"50 1 8:1 / /stage ro - squashfs /dev/sda ro\n")
+        return 100
+
+    monkeypatch.setattr(mount_facts, "_filesystem_magic", lambda fd: 0x9FA0)
+    assert find_mount("/stage/model", proc_root=proc, mount_id=50,
+                      read_mount_id=mount_id_after_path_replacement).has_nested_mounts
+    assert b"nested" not in table.read_bytes()

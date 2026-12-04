@@ -16,9 +16,20 @@ from urllib.error import HTTPError
 
 import pytest
 
-from prismaquant import file_identity, serve_checkpoint, shipcard, validate_quantized_model as vqm
+from prismaquant import file_identity, mount_facts, serve_checkpoint, shipcard, validate_quantized_model as vqm
 from tools import serve_fingerprint
 from tools.serve_fingerprint import verify_live_listener_session
+
+
+def _write_fixture_load_binding(directory, binding):
+    (directory / "environ").write_bytes(
+        f"{serve_checkpoint.CHECKPOINT_LOAD_ENV}={json.dumps(binding)}\0".encode(),
+    )
+    argv = (
+        ["/venv/bin/python3", "/venv/bin/vllm", *binding["vllm_argv"][1:]]
+        if directory.name == "27" else ["VLLM::EngineCore"]
+    )
+    (directory / "cmdline").write_bytes(os.fsencode("\0".join(argv) + "\0"))
 
 
 @pytest.fixture
@@ -45,34 +56,38 @@ def served_checkpoint(tmp_path, monkeypatch):
         view, ["--served-model-name", "any", "--distributed-executor-backend", "mp"],
     )
 
-    def process_environment(pid):
-        return {serve_checkpoint.CHECKPOINT_LOAD_ENV: json.dumps(binding)}
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    mount_namespace = tmp_path / "mount-namespace"
+    mount_namespace.touch()
+    for pid in {os.getpid(), 27, 28}:
+        directory = proc / str(pid)
+        (directory / "ns").mkdir(parents=True)
+        (directory / "ns/mnt").symlink_to(mount_namespace)
+        (directory / "ns/pid").symlink_to("pid:[fixture]")
+        (directory / "root").symlink_to("/")
+        _write_fixture_load_binding(directory, binding)
+    fd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        mount_id = file_identity.descriptor_mount_id(fd)
+    finally:
+        os.close(fd)
+    table = tmp_path / "mountinfo"
+    table.write_text(f"{mount_id} 1 0:1 / {proc} rw - proc proc rw\n")
+    admit = serve_fingerprint._admitted_procfs
 
-    monkeypatch.setattr(serve_fingerprint, "_read_process_environment", process_environment)
+    def admit_fixture(proc_root="/proc", *, mountinfo_path=None, read_mount_id=None):
+        return admit(proc, mountinfo_path=table, read_mount_id=read_mount_id)
+
+    monkeypatch.setattr(serve_fingerprint, "_admitted_procfs", admit_fixture)
     monkeypatch.setattr(serve_fingerprint, "verify_live_listener_session", lambda *a, **kw: None)
-    real_stat = os.stat
-    real_open = os.open
-
-    def same_filesystem(path, *args, **kwargs):
-        parts = Path(path).parts if isinstance(path, (str, Path)) else ()
-        if parts[:2] == ("/", "proc") and parts[2:3] in {("27",), ("28",)} and parts[3:] == ("ns", "mnt"):
-            path = Path("/proc/self/ns/mnt")
-        return real_stat(path, *args, **kwargs)
-
-    def same_root(path, *args, **kwargs):
-        if str(path) in {"/proc/27/root", "/proc/28/root"}:
-            path = "/proc/self/root"
-        return real_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "stat", same_filesystem)
-    monkeypatch.setattr(os, "open", same_root)
     row = {"port": 8000, "address": "0.0.0.0", "socket_inode": "10"}
-    monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda: [row])
+    monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda **_: [row])
     monkeypatch.setattr(serve_fingerprint, "_proc_pids", lambda **_: [27])
     monkeypatch.setattr(serve_fingerprint, "_read_process_ppid", lambda pid, **_: {27: 1}.get(pid, 27))
     monkeypatch.setattr(serve_fingerprint, "_process_socket_inodes", lambda pids, **_: ({"10": {27} & set(pids)}, []))
-    monkeypatch.setattr(serve_fingerprint, "_read_cmdline", lambda pid: (
-        ["/venv/bin/python3", "/venv/bin/vllm", *binding["vllm_argv"][1:]] if pid == 27 else ["VLLM::EngineCore"]
+    monkeypatch.setattr(serve_fingerprint, "_read_cmdline", lambda pid: serve_fingerprint._decode_cmdline(
+        (proc / str(pid) / "cmdline").read_bytes(),
     ))
     models = serve_fingerprint.models_endpoint_binding_from_bytes(
         json.dumps({"object": "list", "data": [{
@@ -134,6 +149,7 @@ def test_live_binding_refuses_valid_stats_for_different_checkpoint(served_checkp
         other_binding = serve_checkpoint.checkpoint_load_binding(other, binding["vllm_argv"][3:])
         for key in ("load_view_root", "load_view_dir_identity", "stat_sha256", "vllm_argv"):
             binding[key] = other_binding[key]
+        _write_fixture_load_binding(first.parent / "proc/27", binding)
         models = serve_fingerprint.models_endpoint_binding_from_bytes(
             json.dumps({"object": "list", "data": [{
                 **manifest["models_endpoint_binding"]["model"], "root": str(other.path), "created": 1,
@@ -293,7 +309,7 @@ def test_launcher_refuses_load_environment(tmp_path, monkeypatch, name):
 
 
 def test_live_binding_refuses_one_process_with_load_override(served_checkpoint, monkeypatch):
-    first, _, validate, manifest_path, binding = served_checkpoint
+    first, _, validate, manifest_path, _ = served_checkpoint
     assert validate(first) == 0
     manifest = json.loads(manifest_path.read_bytes())
     manifest["processes"].append({"pid": 28})
@@ -301,14 +317,29 @@ def test_live_binding_refuses_one_process_with_load_override(served_checkpoint, 
     monkeypatch.setattr(serve_fingerprint, "_proc_pids", lambda **_: [27, 28])
     assert validate(first) == 0
 
-    def environment(pid):
-        values = {serve_checkpoint.CHECKPOINT_LOAD_ENV: json.dumps(binding)}
-        if pid == 28:
-            values["VLLM_MODEL_REDIRECT_PATH"] = "fixture"
-        return values
-
-    monkeypatch.setattr(serve_fingerprint, "_read_process_environment", environment)
+    with (first.parent / "proc/28/environ").open("ab") as environ:
+        environ.write(b"VLLM_MODEL_REDIRECT_PATH=fixture\0")
     assert validate(first) == 1
+    assert shipcard.load_shipcard(first / "shipcard.json")["slots"]["ship_gate"] is None
+
+
+@pytest.mark.parametrize("entry", ["environ", "cmdline", "ns"])
+@pytest.mark.parametrize("missing_id", [False, True])
+def test_live_binding_refuses_process_entries_outside_procfs(served_checkpoint, monkeypatch, capsys, entry, missing_id):
+    first, _, validate, _, _ = served_checkpoint
+    assert validate(first) == 0
+    covered = (first.parent / "proc/27" / entry).stat()
+    real_mount_id = file_identity.descriptor_mount_id
+
+    def read_mount_id(fd):
+        actual = real_mount_id(fd)
+        if os.path.samestat(os.fstat(fd), covered):
+            return None if missing_id else actual + 1
+        return actual
+
+    monkeypatch.setattr(file_identity, "descriptor_mount_id", read_mount_id)
+    assert validate(first) == 1
+    assert f"procfs mount ID differs or is unavailable for {entry}" in capsys.readouterr().err
     assert shipcard.load_shipcard(first / "shipcard.json")["slots"]["ship_gate"] is None
 
 
@@ -323,25 +354,10 @@ def test_live_binding_checks_filesystem_view_of_each_worker(
     manifest_path.write_text(json.dumps(manifest))
     monkeypatch.setattr(serve_fingerprint, "_proc_pids", lambda **_: [27, 28])
     assert validate(first) == 0
-    stat_path = os.stat
-    open_path = os.open
-
-    def worker_stat(path, *args, **kwargs):
-        if path == Path(f"/proc/28/{field}"):
-            if unreadable:
-                raise PermissionError(errno.EACCES, "fixture")
-            return stat_path(first)
-        return stat_path(path, *args, **kwargs)
-
-    def worker_open(path, *args, **kwargs):
-        if field == "root" and path == Path("/proc/28/root"):
-            if unreadable:
-                raise PermissionError(errno.EACCES, "fixture")
-            path = first
-        return open_path(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "stat", worker_stat)
-    monkeypatch.setattr(os, "open", worker_open)
+    entry = first.parent / "proc/28" / field
+    entry.unlink()
+    if not unreadable:
+        entry.symlink_to(first)
     monkeypatch.setattr(shipcard, "load_view_stat_sha256", lambda *_: pytest.fail("read local load view"))
     assert validate(first) == 1
     reason = f"cannot read {label}" if unreadable else f"{label} differs"
@@ -364,14 +380,16 @@ def test_live_binding_requires_the_same_root_mount_at_both_checks(
     scans = 0
     worker_fd = None
 
-    def open_root(path, flags, *args, **kwargs):
+    worker_stat = (first.parent / "proc/28").stat()
+
+    def open_root(path, flags, *args, dir_fd=None, **kwargs):
         nonlocal scans, worker_fd
-        if str(path) == "/proc/28/root":
+        if path == "root" and dir_fd is not None and os.path.samestat(os.fstat(dir_fd), worker_stat):
             scans += 1
             assert flags & os.O_PATH and flags & os.O_DIRECTORY
-            worker_fd = real_open("/proc/self/root", flags)
+            worker_fd = real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
             return worker_fd
-        return real_open(path, flags, *args, **kwargs)
+        return real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
 
     real_mount_id = file_identity.descriptor_mount_id
     real_close = os.close
@@ -480,7 +498,7 @@ def test_live_binding_refuses_changed_launch_or_process_membership(served_checkp
             argv.append("--model-impl=fixture")
         else:
             argv[2] = str(second)
-        monkeypatch.setattr(serve_fingerprint, "_read_cmdline", lambda _: argv)
+        (first.parent / "proc/27/cmdline").write_bytes(os.fsencode("\0".join(argv) + "\0"))
         reason = "serve argv differs"
     elif change == "listener owner":
         monkeypatch.setattr(serve_fingerprint, "_proc_pids", lambda **_: [27, 29])
@@ -505,6 +523,7 @@ def test_backend_must_be_local_at_launch_and_live(served_checkpoint, monkeypatch
     flag = "--distributed-executor-backend"
     options = [f"{flag}={backend}"] if equals else [flag, backend]
     binding["vllm_argv"][-2:] = options
+    _write_fixture_load_binding(first.parent / "proc/27", binding)
     launches = []
     monkeypatch.setattr(serve_checkpoint, "_serve", lambda root, args, env: launches.append(args) or 0)
     if backend in {"mp", "uni"}:
@@ -523,6 +542,7 @@ def test_backend_must_be_local_at_launch_and_live(served_checkpoint, monkeypatch
 def test_live_binding_requires_explicit_backend(served_checkpoint, capsys):
     first, _, validate, _, binding = served_checkpoint
     del binding["vllm_argv"][-2:]
+    _write_fixture_load_binding(first.parent / "proc/27", binding)
     assert validate(first) == 1
     assert "no explicit local executor backend" in capsys.readouterr().err
 
@@ -717,6 +737,31 @@ def test_load_view_requires_protected_ancestors(tmp_path, monkeypatch, mode):
             assert shipcard.load_view_stat_sha256(view.path, view.snapshot["root_identity"]) == view.stat_sha256
 
 
+@pytest.mark.parametrize("case", ["double-slash", "alias of root", "alias of subdirectory"])
+def test_load_view_refuses_staging_parent_inside_source(tmp_path, monkeypatch, case):
+    root = tmp_path / "model"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    (root / "model.safetensors").write_bytes(b"fixture")
+    source = root
+    if case == "double-slash":
+        source = "//" + str(root).lstrip("/")
+        parent = nested
+    else:
+        alias = tmp_path / "alias"
+        parent = alias / "child"
+        parent.mkdir(parents=True)
+        identity = (root if case == "alias of root" else nested).stat()
+        real_lstat = Path.lstat
+        monkeypatch.setattr(Path, "lstat", lambda path: identity if path == alias else real_lstat(path))
+    monkeypatch.setenv("PQ_LOAD_VIEW_DIR", str(parent))
+    monkeypatch.setattr(shipcard, "TemporaryDirectory", lambda **_: pytest.fail("created a staging directory"))
+    with pytest.raises(ValueError, match="load view parent must be outside the checkpoint"):
+        with shipcard.open_verified_load_view(source):
+            pytest.fail("admitted the staging parent")
+    assert list(parent.iterdir()) == []
+
+
 def test_live_view_rechecks_ancestor_mode(served_checkpoint, capsys):
     first, _, validate, _, _ = served_checkpoint
     assert validate(first) == 0
@@ -785,6 +830,8 @@ def test_load_view_copies_across_devices_with_buffered_fallback(tmp_path, monkey
     ("squashfs", "ro", "ro", "duplicate ID", False),
     ("squashfs", "ro", "ro", "no statx ID", False),
     ("squashfs", "ro", "ro", "malformed", False),
+    ("squashfs", "ro", "ro", "unverified table magic", False),
+    ("squashfs", "ro", "ro", "unverified table ID", False),
 ])
 def test_direct_load_requires_a_verified_immutable_mount(
     tmp_path, monkeypatch, filesystem, mount_flags, superblock, mount_case, direct,
@@ -806,6 +853,22 @@ def test_direct_load_requires_a_verified_immutable_mount(
         mount_rows += row
     elif mount_case == "malformed":
         mount_rows += b"51 50 8:2 /\n"
+    if mount_case.startswith("unverified table"):
+        proc = tmp_path / "proc"
+        reader = proc / str(os.getpid())
+        reader.mkdir(parents=True)
+        mountinfo = reader / "mountinfo"
+        def read_table_mount_id(fd):
+            return 101 if mount_case.endswith("ID") and os.path.samestat(os.fstat(fd), mountinfo.stat()) else 100
+
+        def find_fixture_mount(path, *, table, mount_id, read_mount_id):
+            return mount_facts.find_mount(path, table=table, mount_id=mount_id,
+                                          proc_root=proc, read_mount_id=read_table_mount_id)
+
+        monkeypatch.setattr(shipcard, "find_mount", find_fixture_mount)
+        monkeypatch.setattr(mount_facts, "_filesystem_magic", lambda fd: (
+            0xEF53 if mount_case.endswith("magic") and os.path.samestat(os.fstat(fd), mountinfo.stat()) else 0x9FA0
+        ))
     mountinfo.write_bytes(mount_rows)
     monkeypatch.setattr(shipcard, "MOUNTINFO_PATH", mountinfo)
     original_fstatvfs = os.fstatvfs
