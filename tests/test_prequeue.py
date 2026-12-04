@@ -171,3 +171,46 @@ def test_cached_bazel_result_fails_prequeue():
     cached = receipt(True)
     assert (cached['cached_labels'], cached['executed_by_label']) == ([label], {label: 1})
     assert not prequeue.prequeue_result_passed(cached, 'test', [label], base, head)
+
+
+def test_finish_survives_a_transient_disconnect_and_keeps_its_source_checks(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from tools.ci import bbrun, prequeue
+
+    head, now, evidence = 'a' * 40, [0.0], {'head': 'a' * 40, 'returncode': 0}
+    monkeypatch.setattr(bbrun, 'time', SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)))
+
+    class Client:
+        key = 'prequeue-offline-key'
+
+        def __init__(self, source):
+            self.source, self.calls = source, []
+
+        def call(self, method, body, timeout=120, raw=False, strict=False):
+            self.calls.append(method)
+            if method == 'GetInvocation' and body.get('include_child_invocations'):
+                state = 'DISCONNECTED' if self.calls.count(method) == 1 else 'COMPLETE'
+                return {'invocation': [{'invocationStatus': state + '_INVOCATION_STATUS',
+                                        'success': True, 'bazelExitCode': 'OK'}]}
+            if method == 'GetInvocation':
+                return {'invocation': [{'commitSha': self.source,
+                                        'artifacts': [{'name': 'receipt.json', 'uri': 'bytestream://receipt'}]}]}
+            return {'GetExecution': {}, 'GetLog': {'log': {'contents': 'log\n'}},
+                    'GetFile': json.dumps(evidence).encode()}[method]
+
+    remote = prequeue.Remote(head, 'topic', tmp_path)
+    remote.client = Client(head)
+    assert remote.finish('shard-1', 'run', 'receipt.json') == (0, evidence)
+    assert remote.client.calls == ['GetInvocation', 'GetExecution', 'GetInvocation', 'GetLog',
+                                   'GetInvocation', 'GetFile']
+    assert now[0] == bbrun.RECONCILE_INTERVAL
+    remote.client = Client('b' * 40)
+    try:
+        remote.finish('shard-1', 'run', 'receipt.json')
+    except bbrun.RemoteError as error:
+        assert 'wrong source head' in str(error)
+    else:
+        raise AssertionError('a wrong source head passed')

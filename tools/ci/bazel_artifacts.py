@@ -54,8 +54,9 @@ class BuildBuddy:
         self.key, self.api = key, api
 
     def call(self, method, body, *, raw=False, timeout=120):
-        # BuildBuddy serves CancelExecutions on its RPC service, not on the public API.
-        base = 'https://app.buildbuddy.io/rpc/BuildBuddyService/' if method == 'CancelExecutions' else self.api
+        # BuildBuddy serves these on its RPC service, not on the public API.
+        base = ('https://app.buildbuddy.io/rpc/BuildBuddyService/'
+                if method in ('GetExecution', 'CancelExecutions') else self.api)
         request = urllib.request.Request(
             base + method, data=json.dumps(body).encode(),
             headers={'x-buildbuddy-api-key': self.key, 'Content-Type': 'application/json'})

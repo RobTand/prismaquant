@@ -50,7 +50,7 @@ def policy_formats(policy):
     return tuple(formats)
 
 
-def _static_activation_contract_for(fmt):
+def static_activation_contract_for(fmt):
     from .lane_declarations import format_family_for_name
     from .stock_formats import (
         FORMAT_ALIASES, REGISTRY, _refuse_unknown_format,
@@ -107,7 +107,7 @@ def derive_policy(original_prepared, *, formats=None, read_bound=None):
         formats = list(formats)
         _require(formats and formats == sorted(set(formats)), "policy formats must be a sorted unique list")
         for fmt in formats:
-            _require(_static_activation_contract_for(fmt) is not None,
+            _require(static_activation_contract_for(fmt) is not None,
                      f"policy may only price A4 formats; {fmt} is not A4")
         scope = {"schema": SCHEMA_V2, "formats": formats}
     # Only newly added routed A4 candidates change pricing semantics. Existing
@@ -431,7 +431,7 @@ def bind_joint_served_quantizer(formats_by_qname, *, context="joint Stage B acti
 
     served_override = _served_nvfp4_act_qdq_enabled()
     for fmt in sorted({fmt for formats in formats_by_qname.values() for fmt in formats}):
-        contract = _static_activation_contract_for(fmt)
+        contract = static_activation_contract_for(fmt)
         if contract is not None and (contract.measured_as_served or served_override):
             identity = bind_served_quantizer_identity(require=True, context=context)
             if contract.served_quantizer is not None and contract.served_quantizer != identity:

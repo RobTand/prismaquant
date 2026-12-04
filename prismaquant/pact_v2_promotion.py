@@ -90,11 +90,13 @@ class PactV2ServedValidation:
     fallback_dispatches: int
     verdict: str
     export_metadata_sha256: str | None = None
+    workload_dispatch_sha256: str | None = None
 
     @classmethod
     def parse(cls, raw: bytes) -> PactV2ServedValidation:
         document = _check.mapping(_validation_json(raw), where="receipt")
-        keys = _RECEIPT_FIELDS if "export_metadata_sha256" in document else _RECEIPT_FIELDS - {"export_metadata_sha256"}
+        optional = {"export_metadata_sha256", "workload_dispatch_sha256"}
+        keys = (_RECEIPT_FIELDS - optional) | (optional & document.keys())
         values = dict(_check.exact_mapping(document, keys=keys, where="receipt"))
         for name, allowed in (
             ("schema", (PACT_V2_SERVED_VALIDATION_SCHEMA,)), ("verdict", ("pass",)),
@@ -103,8 +105,8 @@ class PactV2ServedValidation:
             _check.require(values[name] in allowed, f"invalid {name}")
         for name in _DIGEST_FIELDS:
             _check.sha256(values[name], where=name)
-        if "export_metadata_sha256" in values:
-            _check.sha256(values["export_metadata_sha256"], where="export_metadata_sha256")
+        for name in optional & values.keys():
+            _check.sha256(values[name], where=name)
         _receipt_count(values["eval_window_count"], "eval_window_count", minimum=2)
         _receipt_count(values["native_dispatches"], "native_dispatches", minimum=1)
         _check.require(type(values["fallback_dispatches"]) is int and values["fallback_dispatches"] == 0,
@@ -132,7 +134,7 @@ class PactV2ServedValidation:
 _RECEIPT_FIELDS = frozenset(field.name for field in fields(PactV2ServedValidation))
 _SUMMARY_FIELDS = _RECEIPT_FIELDS - {
     "proposal_config_sha256", "serve_mode", "tessera_e4m3_decode_once", "eval_window_count",
-    "solver_resident_by_rank", "resident_cap_bytes", "verdict", "export_metadata_sha256",
+    "solver_resident_by_rank", "resident_cap_bytes", "verdict", "export_metadata_sha256", "workload_dispatch_sha256",
 }
 
 

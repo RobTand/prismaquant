@@ -403,6 +403,20 @@ def rate_axis_uniform_control_status(
     }
 
 
+def parse_tail_eta(value: float | str) -> float | str:
+    if isinstance(value, str) and value.strip().lower() == "auto":
+        return "auto"
+    if type(value) in (float, int, str):
+        try:
+            eta = float(value)
+        except (ValueError, OverflowError):
+            pass
+        else:
+            if math.isfinite(eta) and eta >= 0:
+                return eta
+    raise ValueError(f"--tail-eta requires 'auto' or a finite nonnegative number, got {value!r}")
+
+
 def tail_eta_auto(row: Mapping, column: str) -> tuple[float, str]:
     """Derived tail-veto slack for one incumbent row: `stderr(tail)/mean(tail)`.
 
@@ -664,8 +678,9 @@ def _frontier_from_rows(
     # hand back an empty frontier (the caller reports the reason).
     if tail_veto_inert_reason(rows, column) is not None:
         column = None
-    auto_eta = isinstance(tail_eta, str) and tail_eta.strip().lower() == "auto"
-    eta = 0.0 if auto_eta else float(tail_eta)
+    parsed_eta = parse_tail_eta(tail_eta)
+    auto_eta = parsed_eta == "auto"
+    eta = 0.0 if auto_eta else parsed_eta
     incumbent_tail: float | None = None
     incumbent_row: Mapping | None = None
     for row in rows:
@@ -1154,7 +1169,7 @@ def main(argv: Sequence[str] | None = None) -> int:
              "and uses the KL envelope alone.",
     )
     parser.add_argument(
-        "--tail-eta", type=str, default=DEFAULT_TAIL_ETA,
+        "--tail-eta", type=parse_tail_eta, default=DEFAULT_TAIL_ETA,
         help="Slack on the tail veto: a row is admitted when "
              "row[tail] <= incumbent[tail] * (1 + tail_eta). DEFAULT 'auto' "
              "DERIVES it (house rule 2) as the incumbent's between-repeat "
@@ -1226,16 +1241,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError("--validation-json must contain a results list")
 
     tail_veto = None if args.tail_veto == "none" else args.tail_veto
-    tail_eta_raw = str(args.tail_eta).strip()
-    tail_eta_auto_mode = tail_eta_raw.lower() == "auto"
-    if tail_eta_auto_mode:
-        tail_eta_arg: float | str = "auto"
-    else:
-        try:
-            tail_eta_arg = float(tail_eta_raw)
-        except ValueError:
-            parser.error(
-                f"--tail-eta must be a number or 'auto', got {args.tail_eta!r}")
+    tail_eta_arg = args.tail_eta
+    tail_eta_auto_mode = tail_eta_arg == "auto"
     source_cache: dict[str, object] = {}
     vetoed_rows: list[dict] = []
     diagnostic_rows = measured_rows(results, metric=args.metric, _source_cache=source_cache)
@@ -1306,6 +1313,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "eta": float(eta_value),
                 "source": eta_source,
             })
+    if any(isinstance(row, Mapping) and row.get("comparison_only") and row.get("path") == selected["path"] for row in results):
+        raise ValueError("mixed reference requires served PACT promotion")
     resolved_payload = selected.get("resolved_assignment_payload")
     served = PACT_V2_RECEIPT_PIN in selected
     if served:
