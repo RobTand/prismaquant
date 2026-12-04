@@ -1,0 +1,233 @@
+"""Contract v76-v78 regression checks: Order 6C regdirect, v77 FP16 stamps, v78 arithmetic identities."""
+from __future__ import annotations
+
+from copy import deepcopy
+import json
+
+import pytest
+from tessera import e4m3_operands, metadata
+from tessera.serving import contract as tessera_contract
+
+from prismaquant import lane_eligibility as lane
+from prismaquant import tessera_runtime_contract as runtime
+from prismaquant.activation_operators import FP8_T2
+from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
+
+
+def _installed_payload() -> dict:
+    return json.loads(runtime.contract_path().read_text(encoding="utf-8"))
+
+def _parse_table(payload: dict) -> lane.EligibilityTable:
+    return lane.eligibility_table_from_contract(payload, version="0.1.0", commit="fixture", sha256="fixture", path="fixture")
+
+def _parse_contract(payload: dict) -> runtime.TesseraContract:
+    return runtime._parse(payload, commit="fixture", sha="fixture", path="fixture")
+
+def _gfx1201_bf16_cell(payload: dict) -> dict:
+    base = deepcopy(next(c for c in payload["lane_eligibility"]["cells"]
+                         if c["family"] == "TESSERA_BF16_K1" and c["structure"] == "dense" and c["regime"] == "decode"))
+    base.update(
+        id="tessera_bf16_k1_dense_gfx1201_decode_resident", platform="gfx1201",
+        rungs_q256=[1024], run_tables=[[4]], arithmetic_identity="gfx1201.wmma.rne.v1:bf16",
+        runtime={"image": "registry.local/rocm/vllm@sha256:" + "a" * 64,
+                 "execution_modes": ["eager"], "vllm": "0.18.0", "torch": "2.10.0+rocm"},
+    )
+    base["evidence"]["arithmetic"] = {
+        "receipt": "docs/measurements/numerics/gfx1201_bf16_summary.json",
+        "sha256": "1" * 64, "scope": lane.ARITHMETIC_SCOPE,
+        "silicon_receipt": {
+            "schema": "tessera.rdna-wmma-arith-receipt.v1",
+            "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+            "receipt": "docs/measurements/numerics/gfx1201_wmma_live.json", "sha256": "2" * 64,
+        },
+    }
+    return base
+
+def _regdirect_payload(payload: dict) -> tuple[dict, dict]:
+    payload["lane_eligibility"]["platforms"]["sm_121"]["activation_contracts"]["TESSERA_E4M3_K1"].append(FP8_T2)
+    cell = deepcopy(next(c for c in payload["lane_eligibility"]["cells"]
+                         if c["family"] == "TESSERA_E4M3_K1" and c["structure"] == "routed_moe" and c["regime"] == "decode"))
+    cell.update(
+        id=f"tessera_e4m3_k1_routed_moe_sm121_decode_resident_{FP8_T2}",
+        activation_contract=FP8_T2, rungs_q256=[1024, 1536], run_tables=[[4], [6]],
+        executes=[{"symbol": "tessera::routed_regdirect_classes", "decoder": "native_routed_regdirect_e4m3_t2"}],
+    )
+    payload["lane_eligibility"]["cells"].append(cell)
+    return payload, cell
+
+
+def test_v78_pin_publishes_arithmetic_identities_and_order6c_extensions():
+    require_pinned_tessera_runtime()
+    payload = _installed_payload()
+    contract, table, pin = _parse_contract(payload), _parse_table(payload), load_tessera_serving_runtime_pin()
+    assert contract.contract_version == 78 and len(contract.cells) == 18 and len(contract.native_extensions) == 7
+    runtime.require_pin_native_extensions_match_contract(contract, pin)
+    assert {"tessera_regdirect_routed", "tessera_two_term_fp8_quant"} <= {e.module_name_prefix for e in pin.serving_native_extensions}
+    assert table.platform_arithmetic_identities("TESSERA_E2M1_K2", "sm_121") == ("sm_121.mma.mxf4nvf4.v1",)
+    assert table.platform_arithmetic_identities("TESSERA_E4M3_K1", "sm_121") == ()
+    assert table.platform_arithmetic_identities("TESSERA_BF16_K1", "gfx1151") == ("gfx1151.wmma.ones_complement.v1:bf16",)
+    assert table.platform_arithmetic_identities("TESSERA_BF16_K1", "gfx1201") == ("gfx1201.wmma.rne.v1:bf16",)
+    assert table.platform_arithmetic_identities("TESSERA_BF16_K1", "sm_90") == ()
+    assert table.platform_entries["gfx1201"].answer()["arithmetic_identities"]["TESSERA_BF16_K1"] == ["gfx1201.wmma.rne.v1:bf16"]
+    with pytest.raises(KeyError, match="UNKNOWN_FAMILY"):
+        table.platform_arithmetic_identities("UNKNOWN_FAMILY", "sm_121")
+
+
+def test_v76_regdirect_t2_in_plugin_launch_admits_and_blocks_bypasses(monkeypatch):
+    for reverse_rows in (False, True):
+        payload, cell = _regdirect_payload(_installed_payload())
+        if reverse_rows:
+            payload["native_extensions"] = list(reversed(payload["native_extensions"]))
+        table = _parse_table(payload)
+        parsed = next(c for c in table.cells if c.id == cell["id"])
+        assert [c.extension for c in lane.lane_claims_for_cell(parsed, table.lanes)] == ["tessera_regdirect_routed"]
+        admits, why, launches = lane.cell_rung_launches(parsed, 1024, table.lanes)
+        assert admits and not why and launches == (("tessera::routed_regdirect_classes", "native_routed_regdirect_e4m3_t2"),)
+        admits_hi, why_hi, launches_hi = lane.cell_rung_launches(parsed, 1536, table.lanes)
+        assert not admits_hi and not launches_hi and "tessera_regdirect_routed" in why_hi
+
+    for symbol, decoder, match in (
+        ("tessera::unexpected_symbol", "native_routed_regdirect_e4m3_t2", "tessera_regdirect_routed"),
+        ("tessera::routed_regdirect_classes", "torch_window", "native_routed_regdirect_e4m3_t2"),
+    ):
+        broken, cell = _regdirect_payload(_installed_payload())
+        cell["executes"] = [{"symbol": symbol, "decoder": decoder}]
+        with pytest.raises(lane.LaneEligibilityError, match=match):
+            _parse_table(broken)
+
+    # Bogus `tessera` extension prefix or missing `tessera_regdirect_routed` owner must still refuse.
+    for decoder, drop_owner, match in (
+        ("torch_window", False, "native_routed_regdirect_e4m3_t2"),
+        ("native_routed_regdirect_e4m3_t2", True, "tessera_regdirect_routed"),
+    ):
+        broken, cell = _regdirect_payload(_installed_payload())
+        cell["executes"] = [{"symbol": "tessera::routed_regdirect_classes", "decoder": decoder}]
+        broken["lane_eligibility"]["cells"] = [cell]
+        if drop_owner:
+            broken["native_extensions"] = [r for r in broken["native_extensions"] if r["module_name_prefix"] != "tessera_regdirect_routed"]
+        bogus = deepcopy(broken["native_extensions"][0])
+        bogus.update(module_name_prefix="tessera", filename_glob="tessera*.so", lane={"decoder": decoder})
+        broken["native_extensions"].append(bogus)
+        with pytest.raises(lane.LaneEligibilityError, match=match):
+            _parse_table(broken)
+
+    # Removing tessera_regdirect_routed must refuse even if the quantizer helper adds a weaker predicate.
+    weak_helper, _ = _regdirect_payload(_installed_payload())
+    weak_helper["native_extensions"] = [r for r in weak_helper["native_extensions"] if r["module_name_prefix"] != "tessera_regdirect_routed"]
+    helper = next(r for r in weak_helper["native_extensions"] if r["module_name_prefix"] == "tessera_two_term_fp8_quant")
+    helper["lane"]["requires"] = {"column_rates": [1, 2, 3, 4, 5, 6, 7, 8], "window_bits": [14], "body": "window", "plane": "channel"}
+    with pytest.raises(lane.LaneEligibilityError, match="tessera_regdirect_routed"):
+        _parse_table(weak_helper)
+
+    # Regdirect launch outside resident routed TESSERA_E4M3_K1 T=2 scope (dense BF16, routed T=1, streamed T=2) refuses.
+    for pick, extra in (
+        (lambda c: c["family"] == "TESSERA_BF16_K1" and c["structure"] == "dense", None),
+        (lambda c: c["family"] == "TESSERA_E4M3_K1" and c["structure"] == "routed_moe", None),
+        (None, ("requires_serve_flags", ["TESSERA_SERVE_MODE=streamed"])),
+    ):
+        if pick is not None:
+            broken = _installed_payload()
+            next(c for c in broken["lane_eligibility"]["cells"] if pick(c))["executes"] = [
+                {"symbol": "tessera::routed_regdirect_classes", "decoder": "native_routed_regdirect_e4m3_t2"}]
+        else:
+            broken, target = _regdirect_payload(_installed_payload())
+            target.update({extra[0]: extra[1], "id": f"tessera_e4m3_k1_routed_moe_sm121_decode_streamed_{FP8_T2}"})
+        with pytest.raises(lane.LaneEligibilityError, match="outside its resident routed"):
+            _parse_table(broken)
+
+    # Historical v76/early-v77 producer publishing the pair without REGDIRECT_T2_PLATFORM must fail closed.
+    from tessera import regdirect_launch
+    with monkeypatch.context() as mp:
+        mp.delattr(regdirect_launch, "REGDIRECT_T2_PLATFORM")
+        with pytest.raises(lane.LaneEligibilityError, match="REGDIRECT_T2_PLATFORM"):
+            _parse_table(_regdirect_payload(_installed_payload())[0])
+
+
+@pytest.mark.parametrize("mutation, match", [
+    (lambda p: p["sm_121"].__setitem__("compute_capability", [12, 0]), "names platform 'sm_120'"),
+    (lambda p: p["gfx1151"].__setitem__("gcn_arch", "gfx1201"), "names platform 'gfx1201'"),
+    (lambda p: p["gfx1201"]["arithmetic_identities"].pop("TESSERA_BF16_K1"), "must name every format family"),
+    (lambda p: p["gfx1151"]["arithmetic_identities"].__setitem__("TESSERA_BF16_K1", ["gfx1201.wmma.rne.v1:bf16"]), "distinct arithmetic identities"),
+    (lambda p: p["gfx1201"]["arithmetic_identities"].__setitem__("TESSERA_BF16_K1", ["gfx1201.wmma.rne.v1:bf16"] * 2), "distinct arithmetic identities"),
+    (lambda p: p["gfx1201"]["arithmetic_identities"].__setitem__("TESSERA_E4M3_K1", ["gfx1201.wmma.rne.v1:fp8_fp8"]), "unbacked family"),
+])
+def test_v78_platform_arithmetic_identities_and_arch_key_refusals(mutation, match):
+    payload = _installed_payload()
+    mutation(payload["lane_eligibility"]["platforms"])
+    with pytest.raises(lane.LaneEligibilityError, match=match):
+        _parse_table(payload)
+
+def test_pre_v72_platform_axis_still_enforces_arch_key_consistency():
+    payload = _installed_payload()
+    payload["contract_version"] = 60
+    payload["lane_eligibility"]["schema"] = lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V11
+    for entry in payload["lane_eligibility"]["platforms"].values():
+        entry.pop("activation_contracts", None); entry.pop("arithmetic_identities", None)
+    for row in payload["formats"]:
+        row.pop("activation_contracts", None)
+    for cell in payload["lane_eligibility"]["cells"]:
+        for launch in cell["executes"]:
+            launch.pop("rungs_q256", None)
+    payload["lane_eligibility"]["platforms"]["sm_121"]["compute_capability"] = [8, 6]
+    with pytest.raises(lane.LaneEligibilityError, match="names platform 'sm_86'"):
+        _parse_table(payload)
+
+def test_v78_producer_valid_sm121_arithmetic_drift_null_and_space_receipt():
+    base_payload = _installed_payload()
+    cell = next(c for c in base_payload["lane_eligibility"]["cells"] if c["family"] == "TESSERA_E2M1_K2")
+    cell["arithmetic_identity"] = "sm_121.mma.mxf4nvf4.v1"
+    cell["evidence"]["arithmetic"] = {
+        "receipt": "docs/measurements/numerics/sample report.json", "sha256": "1" * 64, "scope": lane.ARITHMETIC_SCOPE,
+        "silicon_receipt": {"schema": "tessera.fp4_mma_attestation.v1", "arithmetic_identity": "sm_121.mma.mxf4nvf4.v1",
+                            "receipt": "docs/measurements/numerics/sm121 live.json", "sha256": "2" * 64},
+    }
+    tessera_contract.validate_serving_contract(base_payload)
+    before = runtime.contract_answer(_parse_contract(base_payload))
+    for mutate in (
+        lambda c: c["evidence"]["arithmetic"].__setitem__("sha256", "3" * 64),
+        lambda c: c["evidence"]["arithmetic"]["silicon_receipt"].__setitem__("sha256", "4" * 64),
+        lambda c: c.__setitem__("arithmetic_identity", None),
+    ):
+        moved = deepcopy(base_payload)
+        mutate(next(c for c in moved["lane_eligibility"]["cells"] if c["id"] == cell["id"]))
+        tessera_contract.validate_serving_contract(moved)
+        assert any(cell["id"] in line for line in runtime._answer_drift(before, runtime.contract_answer(_parse_contract(moved))))
+
+def test_v78_non_sm121_cell_requires_arithmetic_identity_and_silicon_receipt():
+    payload = _installed_payload()
+    cell = _gfx1201_bf16_cell(payload)
+    payload["lane_eligibility"]["cells"].append(cell)
+    parsed = next(c for c in _parse_table(payload).cells if c.id == cell["id"])
+    assert parsed.arithmetic_identity == "gfx1201.wmma.rne.v1:bf16" and parsed.as_dict()["arithmetic_identity"] == "gfx1201.wmma.rne.v1:bf16"
+    assert parsed.evidence.arithmetic is not None and parsed.evidence.arithmetic.silicon_receipt.schema == "tessera.rdna-wmma-arith-receipt.v1"
+    for mutate, match in (
+        (lambda c, _p: c.pop("arithmetic_identity"), "arithmetic_identity is required"),
+        (lambda c, _p: c.__setitem__("arithmetic_identity", None), "arithmetic_identity is required"),
+        (lambda c, _p: c["evidence"]["arithmetic"].pop("silicon_receipt"), "silicon_receipt is required"),
+        (lambda c, _p: c["evidence"].pop("arithmetic"), "silicon_receipt is required"),
+        (lambda c, _p: c["evidence"]["arithmetic"]["silicon_receipt"].__setitem__("schema", "tessera.fp4_mma_attestation.v1"), "schema must be"),
+        (lambda c, _p: c["evidence"]["arithmetic"]["silicon_receipt"].__setitem__("receipt", "docs/measurements/other.md"), "numerics JSON receipt"),
+        (lambda c, _p: c["evidence"]["arithmetic"].__setitem__("scope", "unscoped"), "scope must be"),
+        (lambda _c, p: p["lane_eligibility"]["platforms"]["gfx1201"]["arithmetic_identities"].__setitem__("TESSERA_BF16_K1", []), "not declared in platforms"),
+    ):
+        broken = _installed_payload()
+        mutated = _gfx1201_bf16_cell(broken)
+        broken["lane_eligibility"]["cells"].append(mutated)
+        mutate(mutated, broken)
+        with pytest.raises(lane.LaneEligibilityError, match=match):
+            _parse_table(broken)
+
+def test_v77_platform_decoder_enforcement_and_producer_apis():
+    for structure, bad_decoder in (("dense", "native_window_gemm_f16"), ("routed_moe", "native_window_moe_compact_f16")):
+        broken = _installed_payload()
+        next(c for c in broken["lane_eligibility"]["cells"]
+             if c["family"] == "TESSERA_E4M3_K1" and c["structure"] == structure)["executes"][0]["decoder"] = bad_decoder
+        with pytest.raises(lane.LaneEligibilityError, match="does not match platform 'sm_121'"):
+            _parse_table(broken)
+    assert metadata.REGDIRECT_LIBRARY == "tessera_regdirect_routed"
+    assert metadata.routed_native_library("TESSERA_FP8", {"activation_contract": FP8_T2, "native_library": metadata.REGDIRECT_LIBRARY}, "test") == metadata.REGDIRECT_LIBRARY
+    with pytest.raises(ValueError, match="tessera_regdirect_routed"):
+        metadata.routed_native_library("TESSERA_FP8", {"activation_contract": FP8_T2, "native_library": "e4m3mma"}, "test")
+    assert e4m3_operands.decoder_matches_platform("native_window_gemm_f16", "sm_80") and e4m3_operands.decoder_matches_platform("native_window_moe_compact_f16", "sm_86")
+    assert not e4m3_operands.decoder_matches_platform("native_window_gemm_f16", "sm_121")
+    assert e4m3_operands.decoder_matches_platform("native_routed_regdirect_e4m3_t2", "sm_121") and not e4m3_operands.decoder_matches_platform("native_routed_regdirect_e4m3_t2", "sm_89")

@@ -272,7 +272,7 @@ def test_installed_pin_exports_real_bf16_source_names_not_visual_lowbit_claims(
     # Supply the reviewed pin for the producer stamp in its fresh subprocess.
     monkeypatch.setenv("TESSERA_GIT", resolve_tessera_dev_pin())
     pin = load_tessera_serving_runtime_pin()
-    assert pin.producer_commit == "130ae7679d7f699a3898a2ec98ee16fb04a6db7f"
+    assert pin.producer_commit == "304bcd597387a3c7f34f31c0901b9bb20d2ffea6"
     contract_path = packaged_contract_path()
     assert hashlib.sha256(contract_path.read_bytes()).hexdigest() == pin.contract_sha256
     contract = json.loads(contract_path.read_text())
