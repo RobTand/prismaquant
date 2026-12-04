@@ -311,7 +311,7 @@ def streaming_source_plan(model_path: str, *, layers_prefix: str,
     if root is None and _live_tree_head_extras(profile):
         from .streaming_skeleton import build_streaming_skeleton, load_streaming_auto_config
         config = load_streaming_auto_config(model_path, model_path, local_files_only=True,
-                                            **({"trust_remote_code": False} if profile.name == "qwen4_exp" else {}))
+                                            trust_remote_code=profile.trust_remote_code)
         root = build_streaming_skeleton(config,
             multimodal=construction_multimodal(profile, False))
     multimodal = construction_multimodal(profile, False)

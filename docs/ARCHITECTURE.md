@@ -32277,6 +32277,12 @@ The source files stay out of whole-file read-ahead, including files with other l
 Set `PRISMAQUANT_NGRAM_DIR` to the read-only directory with the checkpoint's verified
 `ngram.index.json` and safetensors to use an RDMA-mounted ramdisk. With the variable
 unset, reads use the original checkpoint files, including a checkpoint on local NVMe.
+On the staging host, run `python -m prismaquant.ngram_source CHECKPOINT NGRAM_DIR`
+before publishing the read-only replica. Save its successful JSON output as
+`NGRAM_DIR/row-binding.json`. The verifier compares every logical tensor with the
+checkpoint in 4 MiB chunks. The loader checks the source and replica file identities
+and records the content digest with probe and cost outputs. Adjacent requested rows
+share one read. The PLE table stays outside the quantizable parameter count.
 The learned mixer reduces the four streams before the language model head.
 For Qwen4 MoE the MTP probe uses the residual before the final mixer. It joins the
 next embedding with four projected branches and runs the checkpoint's single indexed draft block.

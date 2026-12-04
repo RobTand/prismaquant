@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import json
 import os
 from pathlib import Path
 import re
@@ -15,6 +14,8 @@ from .qwen3_5 import Qwen3_5Profile
 
 class Qwen4ExpProfile(ModelProfile):
     priority = 200
+    trust_remote_code = False
+    file_backed_embeddings = True
 
     @property
     def name(self) -> str:
@@ -54,12 +55,16 @@ class Qwen4ExpProfile(ModelProfile):
         if source_authentication is not None or policy_is_active():
             raise ValueError("Qwen4 embedding row reads require a file-backed checkpoint outside a sealed source window")
         directory = os.environ.get("PRISMAQUANT_NGRAM_DIR")
-        external = json.loads((Path(directory) / "ngram.index.json").read_text())["weight_map"] if directory else {}
+        if directory:
+            from ..ngram_source import open_replica
+            directory = Path(directory)
+            external, binding = open_replica(self._declared_model_path, directory)
+            model._prismaquant_ngram_source = {**binding, "directory": str(directory)}
         count = _read_config_value(self._declared_config, "split_ngram_parts")
         excluded = set()
         for table, embedding in tables:
             names = [table + ".weight"] if table + ".weight" in weight_shard else [
-                f"{table}.shard_{i}.weight" for i in range(count)]
+                f"{table}.shard_{i}.weight" for i in range(count or 0)]
             if set(names) != {key for key in weight_shard if key.startswith(table + ".")}:
                 raise ValueError(f"incomplete or extra embedding shards for {table}")
             parts = []
@@ -68,10 +73,7 @@ class Qwen4ExpProfile(ModelProfile):
                 path = weight_shard.pop(key)
                 excluded.add(path)
                 if directory:
-                    filename = external[name]
-                    if Path(filename).name != filename or not filename.endswith(".safetensors"):
-                        raise ValueError(f"invalid embedding filename for {name}")
-                    path = Path(directory) / filename
+                    path = directory / external[name]
                 parts.append((path, name))
             model.set_submodule(table, RowEmbedding(embedding.weight.shape, parts, device=device, dtype=dtype))
         return frozenset(excluded)

@@ -1157,6 +1157,8 @@ def compute_aura_cost_streamed(
             extra["streamed_boundary_storage"] = boundary_storage.identity
         if joint_activation:
             extra["joint_aura"] = joint_run_identity
+        if hasattr(runner.model, "_prismaquant_ngram_source"):
+            extra["ngram_source"] = runner.model._prismaquant_ngram_source
         extra["streamed_model_identity"] = exact_model_identity
         extra["streamed_formats_by_qname"] = {
             name: list(unit_formats[name]) for name in names
@@ -1360,6 +1362,8 @@ def compute_aura_cost_streamed(
             })
         if head is not None:
             payload["head_signed_weight_per_probe"] = head_signed.tolist()
+        if hasattr(runner.model, "_prismaquant_ngram_source"):
+            payload["provenance"]["ngram_source"] = runner.model._prismaquant_ngram_source
         return payload
 
     # Body checkpoints do not contain head scores.

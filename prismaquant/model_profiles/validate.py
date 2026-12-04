@@ -261,7 +261,7 @@ def _check_mtp(profile, cfg: dict, model_path: str) -> CheckResult:
                            True, "profile reports no MTP (skipped)")
     from transformers import AutoConfig
     try:
-        hf_cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+        hf_cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=profile.trust_remote_code)
     except Exception as e:
         return CheckResult("MTP module constructs + loads weights", False,
                            f"AutoConfig failed: {e}")

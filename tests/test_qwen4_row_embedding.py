@@ -26,7 +26,7 @@ def test_requested_rows_cross_shards_and_restore_order(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "preadv", observe)
     ids = torch.tensor([[6, 0, 6], [2, 5, 0]])
     torch.testing.assert_close(embedding(ids), table[ids].double(), rtol=0, atol=0)
-    assert reads == [16] * 4
+    assert sorted(reads) == [16, 16, 32]
     assert embedding.weight.untyped_storage().nbytes() == 0
     assert embedding(ids[:, :0]).shape == (2, 0, 4)
     with pytest.raises(IndexError):

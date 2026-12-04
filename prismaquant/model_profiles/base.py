@@ -105,6 +105,9 @@ class ModelProfile(ABC):
     #: preserving that function's documented insert-at-front contract.
     priority: int = 0
 
+    trust_remote_code = True
+    file_backed_embeddings = False
+
     def __init__(self) -> None:
         # Lazy-compiled derivations from the vLLM class. Computed on
         # first access so profile construction stays cheap.

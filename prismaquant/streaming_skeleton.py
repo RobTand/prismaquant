@@ -344,8 +344,8 @@ def _streaming_auto_model_options(config):
     from .staged_tier_policy import active_policy
 
     if active_policy() is None:
-        return {"trust_remote_code": getattr(config, "model_type", "") not in {
-            "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"}}
+        from .model_profiles import profile_from_config
+        return {"trust_remote_code": profile_from_config(config).trust_remote_code}
     auto_map = getattr(config, "auto_map", None) or {}
     if "AutoModelForCausalLM" in auto_map:
         raise RuntimeError(

@@ -297,7 +297,7 @@ def _dtype_from_name(name: str) -> torch.dtype:
 def load_calibration_tokenizer(staged, profile):
     from transformers import AutoTokenizer
 
-    if profile.name == "qwen4_exp":
+    if not profile.trust_remote_code:
         compat = Path(staged) / "tokenizer-compat"
         return AutoTokenizer.from_pretrained(
             compat if compat.is_dir() else staged, trust_remote_code=False, local_files_only=True)

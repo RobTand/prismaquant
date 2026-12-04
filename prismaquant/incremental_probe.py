@@ -897,6 +897,7 @@ def main():
         raise SystemExit(f"[incremental] FATAL: probe has no rows for body layers {missing}")
     calib_hash = calibration_data_hash(calib)
     meta = {
+        **({"ngram_source": ctx.model._prismaquant_ngram_source} if hasattr(ctx.model, "_prismaquant_ngram_source") else {}),
         "model": args.model, "dataset": args.dataset, "nsamples": int(calib.size(0)),
         "seqlen": int(args.seqlen), "calib_hash": calib_hash, "calib_hashes": [calib_hash],
         "dtype": args.dtype, "device_map": "streaming-layerwise",

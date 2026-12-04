@@ -1746,7 +1746,7 @@ def _build_streaming_context(model_path: str, *,
                           "module rewrite; PrismaQuant will apply weight_scale_inv "
                           "during layer loads", flush=True)
             if not original_material:
-                config = load_streaming_auto_config(model_path, staged, trust_remote_code=_profile.name != "qwen4_exp")
+                config = load_streaming_auto_config(model_path, staged, trust_remote_code=_profile.trust_remote_code)
         skeleton = build_streaming_skeleton(config, multimodal=multimodal,
             log_prefix=log_prefix, attn_implementation=attn_implementation)
     skel_base, skel_layers = _get_layer_list(skeleton)

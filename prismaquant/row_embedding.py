@@ -52,13 +52,20 @@ class RowEmbedding(nn.Module):
             if not 0 <= row < self.num_embeddings:
                 raise IndexError(f"embedding row {row} outside [0, {self.num_embeddings})")
             path, signature, start, first = self.parts[bisect_right(self.ends, row)]
-            reads[path, signature].append((i, start + (row - first) * row_bytes))
+            spans = reads[path, signature]
+            offset = start + (row - first) * row_bytes
+            if spans and spans[-1][1] == i and spans[-1][2] + (i - spans[-1][0]) * row_bytes == offset:
+                spans[-1] = (spans[-1][0], i + 1, spans[-1][2])
+            else:
+                spans.append((i, i + 1, offset))
         for (path, signature), requests in reads.items():
             with open(path, "rb", buffering=0) as source:
                 fd = source.fileno()
                 if file_stat_signature(os.fstat(fd)) != signature:
                     raise RuntimeError(f"embedding shard changed after binding: {path}")
                 os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
-                for i, offset in requests:
-                    _pread_into(fd, payload[i * row_bytes:(i + 1) * row_bytes], offset)
+                for begin, end, offset in requests:
+                    _pread_into(fd, payload[begin * row_bytes:end * row_bytes], offset)
+                if file_stat_signature(os.fstat(fd)) != signature:
+                    raise RuntimeError(f"embedding shard changed during lookup: {path}")
         return rows.to(ids.device, self.weight.dtype)[inverse.to(ids.device)]
