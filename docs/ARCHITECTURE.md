@@ -32277,14 +32277,15 @@ The source files stay out of whole-file read-ahead, including files with other l
 Set `PRISMAQUANT_NGRAM_DIR` to the read-only directory with the checkpoint's verified
 `ngram.index.json` and safetensors to use an RDMA-mounted ramdisk. With the variable
 unset, reads use the original checkpoint files, including a checkpoint on local NVMe.
-On the staging host, run `python -I -m prismaquant.ngram_source CHECKPOINT NGRAM_DIR`
+On the staging host, run the following command from the PrismaQuant checkout
+`python -I tools/prismaquant_source_bootstrap.py run-module prismaquant.ngram_source CHECKPOINT NGRAM_DIR`
 before publishing the read-only replica. Save its successful JSON output as
 `NGRAM_DIR/row-binding.json`. The verifier compares every logical tensor with the
 checkpoint in 4 MiB chunks. The loader checks the source and replica file identities
 and records the content digest with probe and cost outputs. Adjacent requested rows
 share one read. The PLE table stays outside the quantizable parameter count.
 Before running stock cost on a fresh source, stage its full-shard digest cache
-on the CPU with `python -I -m prismaquant.tessera_joint_aura identity --model CHECKPOINT --out NGRAM_DIR/source-digest-cache.json`.
+on the CPU with `python -I tools/prismaquant_source_bootstrap.py run-module prismaquant.tessera_joint_aura identity --model CHECKPOINT --out NGRAM_DIR/source-digest-cache.json`.
 Use the same absolute checkpoint path in the cost container. For a local NVMe
 source, put the cache in the checkpoint root. The cost identity reuses verified
 shard digests and refuses uncovered shards before reading any weight payload.
