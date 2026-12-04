@@ -664,3 +664,36 @@ def test_static_cost_uses_the_served_scale_and_calibration():
     for change in ({"input_global_scale":1.}, {"input_scales_sha256":"b"*64}):
         with pytest.raises(ValueError,match="B2 activation scale"):
             bind_static_costs(info, ["up"], {"up":{fmt:entry|change}}, scales)
+
+
+def test_solver_and_native_capture_specs_require_the_sparks(tmp_path):
+    from prismaquant.pact_campaign_jobs import jobs
+    source = tmp_path/"source"
+    source.mkdir()
+    evidence = write(tmp_path,"input.json",b"{}")
+    topo = write(tmp_path,"topology.json",codec.encoded({"blocks":[]}))
+    plan = write(tmp_path,"plan.json",codec.encoded(dict(model=str(source),shared_files={},
+                tensor_parallel=1,topology_sha256=topo["sha256"])))
+    for stage, inputs in [("solve", {"receipt":evidence,"scope":evidence,"schedule":evidence,"cases":{}}),
+                          ("capture-routes", {"fit_ids":evidence,"gate_ids":evidence})]:
+        out = tmp_path/stage
+        spec = dict(stage=stage,measurement=inputs,work_dir=str(tmp_path/"work"),plan_inputs=plan,topology=topo,
+                    image="local/fixture@sha256:"+"a"*64)
+        jobs(spec,tmp_path,out,out)
+        row, = campaign_json((out/"jobs.json").read_bytes())
+        assert row["placement"] == "aarch64"
+        assert row["flux_submit_args"] == ["--requires=aarch64"]
+        assert row["allowed_hosts"] == ["sparky","sparklina"] and "#5489" in row["placement_reason"]
+        assert row["argv"][3:5] == [stage,str(out/f"{stage}.json")]
+        if stage == "solve":
+            assert row["gpus"] == 0
+
+
+@pytest.mark.parametrize("stage", ["solve", "replay", "stage1", "stage2"])
+def test_campaign_refuses_dl380_measurement_before_opening_inputs(tmp_path, monkeypatch, capsys, stage):
+    from prismaquant.pact_campaign import main
+    monkeypatch.setattr("socket.gethostname", lambda: "dl380g10")
+    with pytest.raises(SystemExit) as exc:
+        main([stage, str(tmp_path/"unopened"), str(tmp_path/"out")])
+    assert exc.value.code == 2 and "#5489" in capsys.readouterr().err
+    assert not (tmp_path/"out").exists()

@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import socket
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .pact_campaign_io import campaign_label, pin, campaign_json, read_pin, require, write
+from .pact_campaign_io import SPARK_PLACEMENT, SPARK_STAGES, campaign_label, pin, campaign_json, read_pin, require, write
 from .pact_campaign_select import select
 from .pact_campaign_plan import export_plan, build_campaign_plan
 from .pact_campaign_offload import arm_view, body_source
@@ -89,6 +90,8 @@ def main(argv=None):
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args(argv)
+    if args.stage in SPARK_STAGES and socket.gethostname().split(".")[0] == "dl380g10":
+        parser.error(SPARK_PLACEMENT["placement_reason"])
     try:
         spec = campaign_json(args.spec.read_bytes())
         base = args.spec.resolve().parent

@@ -25652,6 +25652,9 @@ The binder counts them once across all phases and blocks.
 **PACT v2 campaigns (#5774).** Run
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT --workers 7`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.
+The generated solver and measurement jobs set Flux placement to `aarch64` (sparky or sparklina).
+PrismaQuant #5489 tracks a kernel hazard on dl380g10 in the Rust solver and residency mapping.
+The campaign refuses these stages on that host before opening their inputs.
 The driver prices the observed trace, solves and replays each cap, checks its wire
 and resident totals, admits the served proposals at 0 B per-rank tolerance, and
 runs the validated-frontier selector. The historical report retains the filenames
