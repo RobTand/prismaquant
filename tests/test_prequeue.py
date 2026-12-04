@@ -1,0 +1,173 @@
+from pathlib import Path
+
+
+def test_merge_queue_requires_prequeue():
+    config = Path('.mergify.yml').read_text()
+    admission = config.split('    queue_conditions:\n', 1)[1].split('    merge_conditions:', 1)[0]
+    assert '      - check-success = prequeue\n' in admission
+
+
+def test_status_follows_complete_uncached_gate_evidence(tmp_path):
+    import json
+
+    from tools.ci import bbrun, prequeue
+
+    base, head = 'b' * 40, 'a' * 40
+    first, second = '//tests:test_a', '//tests:test_b'
+    library = '//:support'
+    hosted = 'tests/test_hosted.py'
+    assignment = {'schema': 'prismaquant.gate_plan.v1', 'mode': 'full',
+                  'base_sha': base, 'head_sha': head, 'selected': [{'path': hosted}],
+                  'deselect': [hosted + '::test_other'], 'population': {'version': 'fixture'}}
+    plan = {
+        'schema': 'prismaquant.bazel-shards.v1', 'mode': 'pr', 'base': base, 'head': head,
+        'selection': 'fallback', 'reason': ['gate input'], 'hosted': ['//tests:test_hosted'],
+        'architectures': {'amd64': {'population': [first, second, library], 'tests': [first, second],
+                                    'shards': [[first, second], [library]]}},
+        'hosted_plan': {**assignment, 'shadow_selected': [{'path': 'tests/test_shadow.py'}],
+                        'population': {**assignment['population'], 'size': 2}},
+    }
+
+    class Executor:
+        def __init__(self, case):
+            self.case = case
+            self.commands, self.cancelled = [], []
+
+        def cancel(self, invocation):
+            self.cancelled.append(invocation)
+            if self.case == 'interrupt':
+                raise bbrun.RemoteError('cancel failed')
+
+        def start(self, mode, command):
+            self.commands.append((mode, command))
+            return str(len(self.commands))
+
+        def finish(self, name, invocation, filename):
+            assert invocation == {'plan': '1', 'shard-1': '2', 'shard-2': '3', 'hosted': '4'}[name]
+            if name == 'plan':
+                return 0, plan
+            if name == 'shard-1' and self.case == 'timeout':
+                raise bbrun.RemoteError('BuildBuddy run 2 did not finish')
+            if name == 'shard-1' and self.case == 'interrupt':
+                raise KeyboardInterrupt
+            if name == 'hosted':
+                return 0, {'schema': 'prismaquant.gate_result.v1', 'mode': 'full',
+                           'base_sha': base, 'head_sha': head, 'files': [hosted],
+                           'verdict': 'fail' if self.case == 'hosted' else 'pass', 'pytest_exit_code': 0}
+            labels = [first, second] if name == 'shard-1' else []
+            evidence = {'head': head, 'invocation': invocation, 'returncode': 0,
+                        'executed_by_label': dict.fromkeys(labels, 1), 'cached_labels': [],
+                        'statuses': dict.fromkeys(labels, 'PASSED')}
+            if name == 'shard-1':
+                if self.case == 'cached':
+                    evidence['cached_labels'].append(second)
+                if self.case == 'failed':
+                    evidence['statuses'][second] = 'FAILED'
+                if self.case == 'missing':
+                    del evidence['executed_by_label'][second]
+                if self.case == 'wrong-head':
+                    evidence['head'] = base
+            if name == 'shard-2' and self.case == 'build':
+                return 1, evidence
+            return 0, evidence
+
+    for case in ('pass', 'failed', 'cached', 'missing', 'wrong-head', 'hosted', 'build', 'timeout', 'interrupt'):
+        output = tmp_path / case
+        output.mkdir()
+        executor = Executor(case)
+        statuses = []
+
+        def post(tested, sha, state, invocation):
+            receipt = json.loads((output / 'receipt.json').read_text())
+            assert (receipt['base'], receipt['head'], receipt['state']) == (tested, sha, state)
+            statuses.append((tested, sha, state, invocation))
+
+        expected = 'success' if case == 'pass' else 'failure'
+        if case == 'interrupt':
+            try:
+                prequeue.prequeue(base, head, output, executor, post)
+            except KeyboardInterrupt:
+                # A failed cancellation must not replace the interrupt.
+                assert (sorted(executor.cancelled), statuses) == (['2', '3'], [])
+                continue
+            raise AssertionError('the interrupt did not reach the caller')
+        assert prequeue.prequeue(base, head, output, executor, post) == (case != 'pass')
+        assert statuses == [(base, head, expected, '1')]
+        # Only a run that did not finish is cancelled.
+        assert executor.cancelled == (['2'] if case == 'timeout' else [])
+        _, test, build, exception = executor.commands
+        assert test[0] == 'test' and test[1][-2:] == [first, second]
+        assert {'--noremote_accept_cached', '--nocache_test_results'} <= set(test[1])
+        assert build[0] == 'build' and build[1][-1] == library
+        assert json.loads(exception[1][-1]) == assignment
+
+
+def test_base_is_the_merge_base_with_origin_main(tmp_path, monkeypatch):
+    import itertools
+    import subprocess
+
+    from tools.ci import prequeue
+
+    base, narrow, head = 'b' * 40, 'c' * 40, 'a' * 40  # narrow: a later ancestor of head, such as HEAD~1
+    answers = {('rev-parse', 'HEAD'): head, ('status', '--porcelain', '--untracked-files=no'): '',
+               ('symbolic-ref', '--short', 'HEAD'): 'topic', ('fetch', '-q', 'origin', 'main'): '',
+               ('merge-base', 'origin/main', head): base, ('merge-base', narrow, head): narrow}
+    outputs, tested = itertools.count(), []
+
+    def git(*args):
+        if answers[args] is None:
+            raise subprocess.CalledProcessError(128, ['git', *args])
+        return answers[args]
+
+    def run(*argv):
+        tested.clear()
+        try:
+            code = prequeue.main([*argv, '--head', head, '--dry-run', '--output', str(tmp_path / str(next(outputs)))])
+        except SystemExit as stop:
+            code = stop.code
+        return code, tested[:]
+
+    monkeypatch.setattr(prequeue, 'worktree_git', git)
+    monkeypatch.setattr(prequeue, 'prequeue', lambda base, *_: tested.append(base) or 0)
+    assert run('--base', narrow) == (2, [])
+    assert run('--base', base) == (0, [base])
+    assert run() == (0, [base])
+    answers[('fetch', '-q', 'origin', 'main')] = None
+    assert run('--base', base) == (1, [])  # A stale origin/main is never the base.
+
+
+def test_status_names_the_tested_range(monkeypatch, capsys):
+    from tools.ci import prequeue
+
+    base, head = '0123456789ab' + 'b' * 28, 'fedcba987654' + 'a' * 28
+    posted = []
+    monkeypatch.setattr(prequeue.subprocess, 'run', lambda command, **_: posted.append(command))
+    prequeue.publish_status(base, head, 'success', 'invocation', dry_run=False)
+    assert 'description=PrismaQuant merge gate selection 0123456789ab..fedcba987654' in posted[0]
+    assert posted[0][posted[0].index('--method') + 2] == f'repos/RobTand/prismaquant/statuses/{head}'
+    prequeue.publish_status(base, head, 'failure', None, dry_run=True)
+    assert capsys.readouterr().out == 'Dry run: prequeue = failure (PrismaQuant merge gate selection 0123456789ab..fedcba987654)\n'
+    assert len(posted) == 1
+
+
+def test_cached_bazel_result_fails_prequeue():
+    import json
+
+    from tools.ci import bazel_gate, prequeue
+
+    base, head, label = 'b' * 40, 'a' * 40, '//tests:test_a'
+
+    def receipt(second_cached):
+        def result(shard, cached):
+            return {'id': {'testResult': {'label': label, 'shard': shard}},
+                    'testResult': {'status': 'PASSED', 'executionInfo': {'cachedRemotely': cached}}}
+        events = [{'id': {'started': {}}, 'started': {'uuid': 'invocation'}}, result(0, False), result(1, second_cached),
+                  {'id': {'testSummary': {'label': label}}, 'testSummary': {'overallStatus': 'PASSED'}}]
+        run = bazel_gate.bep_run('\n'.join(map(json.dumps, events)), returncode=0)
+        return {**run, 'head': head}
+
+    assert prequeue.prequeue_result_passed(receipt(False), 'test', [label], base, head)
+    # The label also has a fresh shard, so only the cached shard can fail the run.
+    cached = receipt(True)
+    assert (cached['cached_labels'], cached['executed_by_label']) == ([label], {label: 1})
+    assert not prequeue.prequeue_result_passed(cached, 'test', [label], base, head)

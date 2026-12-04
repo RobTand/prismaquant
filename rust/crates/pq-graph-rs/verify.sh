@@ -64,7 +64,7 @@ status() {
     printf '%s\n' "$rc" > "$receipt/$label.exit"
 }
 
-outputs=(BUILD.bazel tests/BUILD.bazel tools/ci/cycle_members.json)
+outputs=(BUILD.bazel tests/BUILD.bazel)
 python=(python3 -B tools/bazel/build_files.py)
 for snapshot in base head; do
     cd "$scratch/$snapshot"
@@ -93,7 +93,6 @@ for snapshot in base head; do
     sha256sum "${outputs[@]}" > "$receipt/committed.sha256"
     for engine in python rust; do
         mkdir "$receipt/$engine"
-        # The cycle manifest is a tracked input. Preserve it during emission.
         rm -- BUILD.bazel tests/BUILD.bazel
         if [[ $engine == python ]]; then
             "${python[@]}"
@@ -128,8 +127,7 @@ for snapshot in base head; do
     (
         cd "$receipt"
         sha256sum {python,rust}.graph.json {python,rust}.uncertain \
-            {python,rust}/BUILD.bazel {python,rust}/tests/BUILD.bazel \
-            {python,rust}/tools/ci/cycle_members.json | tee SHA256SUMS
+            {python,rust}/BUILD.bazel {python,rust}/tests/BUILD.bazel | tee SHA256SUMS
     )
 done
 

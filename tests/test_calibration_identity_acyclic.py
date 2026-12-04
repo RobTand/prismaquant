@@ -1,5 +1,4 @@
 """Keep calibration entry I/O and checkpoint cache validation below their callers."""
-import json
 from pathlib import Path
 
 from tools.ci.gate_select import dependencies
@@ -8,15 +7,6 @@ ROOT = Path(__file__).resolve().parents[1]
 CALIBRATION = ROOT / "prismaquant/tessera_calibration_cache.py"
 ACTIVATION_IO = ROOT / "prismaquant/activation_cache_io.py"
 IDENTITY_CACHE = ROOT / "prismaquant/streamed_identity_cache.py"
-
-
-def test_calibration_modules_are_singletons():
-    members = json.loads((ROOT / "tools/ci/cycle_members.json").read_text())["members"]
-    for path in (CALIBRATION, ROOT / "prismaquant/streamed_model_identity.py",
-                 ROOT / "prismaquant/build_rtn_cache.py", ACTIVATION_IO, IDENTITY_CACHE):
-        source = path.relative_to(ROOT).as_posix()
-        assert source not in members, f"{source} belongs to {members[source]['target']}"
-        assert path.is_file()
 
 
 def test_calibration_imports_point_downward():

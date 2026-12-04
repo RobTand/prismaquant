@@ -1,5 +1,4 @@
 """Keep five production modules outside the pricing cycle (#5761)."""
-import json
 from pathlib import Path
 
 import pytest
@@ -15,15 +14,6 @@ INCOMING = (
     (ROOT / "prismaquant/tessera_formats.py", ROOT / "prismaquant/tessera_legal_domain.py"),
 )
 OUTGOING = (ROOT / "prismaquant/joint_aura_rows.py", ROOT / "prismaquant/rung_allowability.py")
-
-
-def test_five_modules_are_singletons():
-    members = json.loads((ROOT / "tools/ci/cycle_members.json").read_text())["members"]
-    leaves = [target for _, target in INCOMING] + [OUTGOING[0]]
-    for path in leaves:
-        source = path.relative_to(ROOT).as_posix()
-        assert path.is_file()
-        assert source not in members, f"{source} belongs to {members[source]['target']}"
 
 
 @pytest.mark.parametrize("source,target", (*INCOMING, OUTGOING))

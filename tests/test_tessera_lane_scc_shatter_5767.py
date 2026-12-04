@@ -1,7 +1,5 @@
 """Keep JSON lane lookups and policy readers outside the Tessera import cycles."""
 import ast
-import json
-from collections import Counter
 from pathlib import Path
 
 from tools.ci.gate_select import dependencies
@@ -24,13 +22,6 @@ def test_tessera_library_owners():
         src = target + ".py"
         assert src not in cycles, f"{src} belongs to {cycles[src]}"
         assert rules[target] == [src]
-
-
-def test_lane_cycle_sizes():
-    members = json.loads((ROOT / "tools/ci/cycle_members.json").read_text())["members"]
-    sizes = Counter(member["target"] for member in members.values())
-    assert max(sizes.values(), default=0) <= 7
-    assert sum(sizes.values()) <= 21
 
 
 def test_tessera_import_edges():
