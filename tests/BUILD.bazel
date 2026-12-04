@@ -4988,6 +4988,9 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/format_registry_cycle",
+        "//:prismaquant/tessera_route_receipt",
+        "//:prismaquant/tessera_route_trace_gate",
+        "//:prismaquant/tessera_runtime_contract",
         "//:prismaquant/validate_quantized_model",
         "//:tools/__init__",
         "//:tools/publish_artifact",
@@ -40804,6 +40807,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/kl_ab",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
