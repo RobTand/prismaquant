@@ -328,3 +328,25 @@ def test_heldout_window_reads_full_teacher_vocabulary(tmp_path):
     assert arm["kl"] == pytest.approx(0.5 * log(2) + 0.5 * log(2 / 3))
     with pytest.raises(ValueError, match="teacher window digest"):
         score_window(probe([0.125, 0.125, 0.75]), tokens, None, dict(ref, sha256="0"*64))
+
+
+def test_deployed_qkvz_keeps_physical_wires_and_prices_the_two_checkpoint_projections():
+    from prismaquant.pact_campaign_plan import deployed
+
+    qkv, z = ("model.layers.1.linear_attn.in_proj_" + suffix for suffix in ("qkv", "z"))
+    owner = qkv + "z"
+    plan = dict(source_keys={k: k + ".weight" for k in (qkv, z)}, expert_units={}, fixed_members={})
+    topology = dict(blocks=[dict(module=owner, members=[qkv, z])], fixed_wire_manifest={})
+    roles = [
+        dict(tensor=k + ".weight", rows=rows, row_offset=offset, source_rows=total,
+             cols=2048, padding_rows=0, q256=1024, cached_blob_sha256=seal*64)
+        for k, rows, offset, total, seal in ((qkv, 2048, 0, 8192, "a"), (qkv, 2048, 2048, 8192, "b"),
+                                            (qkv, 4096, 4096, 8192, "c"), (z, 4096, 0, 4096, "d"))]
+    manifest = dict(modules={owner: dict(roles=roles, family="TESSERA_FP8", activation_contract="e4m3_per_row_unfloored_t2")})
+    modules, assignment = deployed(plan, topology, manifest)
+    assert set(assignment) == {qkv, z}
+    assert [r["rows"] for r in modules[owner]["roles"]] == [2048, 2048, 4096, 4096]
+    assert [r["rows"] for r in modules[owner]["source_roles"]] == [8192, 4096]
+    roles[1]["row_offset"] = 0
+    with pytest.raises(ValueError, match="invalid exported dense slices"):
+        deployed(plan, topology, manifest)
