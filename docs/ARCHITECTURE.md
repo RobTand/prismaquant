@@ -1212,6 +1212,8 @@ and the status description names the tested `base..head` range. `prequeue` is
 BuildBuddy evidence that the PR author runs. The batch draft's own `gate`
 result remains the merge verdict.
 See [the CI gate contract](ci_gate.md#test-selection-before-queue-admission).
+The queue checks up to two drafts at a time (`max_parallel_checks: 2`,
+PQ #5848), enabled after #5821 and #5838 warm the remote action cache.
 
 As of: 2026-12-02, closed-PR gate cancellation, PQ #5559. Source: `.github/workflows/cancel-closed-gate.yml`, `.github/workflows/gate.yml`.
 When a same-repository PR or Mergify draft closes, `cancel-closed-gate.yml`
