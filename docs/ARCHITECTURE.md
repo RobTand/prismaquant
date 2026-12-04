@@ -32277,7 +32277,7 @@ The source files stay out of whole-file read-ahead, including files with other l
 Set `PRISMAQUANT_NGRAM_DIR` to the read-only directory with the checkpoint's verified
 `ngram.index.json` and safetensors to use an RDMA-mounted ramdisk. With the variable
 unset, reads use the original checkpoint files, including a checkpoint on local NVMe.
-On the staging host, run `python -m prismaquant.ngram_source CHECKPOINT NGRAM_DIR`
+On the staging host, run `python -I -m prismaquant.ngram_source CHECKPOINT NGRAM_DIR`
 before publishing the read-only replica. Save its successful JSON output as
 `NGRAM_DIR/row-binding.json`. The verifier compares every logical tensor with the
 checkpoint in 4 MiB chunks. The loader checks the source and replica file identities
@@ -32288,11 +32288,14 @@ On the 64-token Qwen4-35B-A3B smoke (blocks 0 through 3), the reader fetched
 bytes from ordinary checkpoint shards 12 through 17 and 31 through 33. Evicting seven
 of those shards on the Spark released 24,617,275,392 bytes of clean file cache.
 Their pages returned during the same forward. With warm and cold files the respective
-cgroup peaks were 4,445,065,216 and 29,066,797,056 bytes. Anonymous memory stayed
-below 2.39 GB and the CUDA allocator peaked at 4,054,889,472 bytes in both runs.
-The Flux commands, profiler output, file reads and memory samples for jobs
-`f6GiNp7Qo2w` and `f6Gj9j54sJf` are under
-`/mnt/shared/flux-jobs/pq-qwen4-5774/{sparktrace,sparkcold}/`.
+cgroup peaks were 4,445,065,216 and 29,066,797,056 bytes. The cgroup excludes GB10
+GPU allocations and pages already charged to earlier readers. At the highest sample
+of cgroup usage, its file charge included about 1.79 GB of shared memory in each run.
+Anonymous memory sampled every 0.1 s stayed below 2.39 GB. Each run recorded a
+CUDA allocator peak of 4,054,889,472 bytes. Jobs `f6GiNp7Qo2w` and `f6Gj9j54sJf`
+used `submit-trace.sh` and `submit-cold.sh` under `/mnt/shared/flux-jobs/pq-qwen4-5774/`.
+Their `sparktrace/` and `sparkcold/` directories contain the payloads, profiler
+output, file reads and cgroup samples.
 The learned mixer reduces the four streams before the language model head.
 For Qwen4 MoE the MTP probe uses the residual before the final mixer. It joins the
 next embedding with four projected branches and runs the checkpoint's single indexed draft block.
