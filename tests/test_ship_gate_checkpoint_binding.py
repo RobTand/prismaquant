@@ -632,14 +632,14 @@ def test_live_view_rechecks_ancestor_mode(served_checkpoint, capsys):
         first.parent.chmod(0o700)
 
 
-def test_load_view_copies_across_devices_with_buffered_fallback(tmp_path, monkeypatch):
+@pytest.mark.parametrize("has_copy_range", [True, False])
+def test_load_view_copies_across_devices_with_buffered_fallback(tmp_path, monkeypatch, has_copy_range):
     root, parent = tmp_path / "checkpoint", tmp_path / "views"
     root.mkdir()
     parent.mkdir(mode=0o700)
     (root / "model.safetensors").write_bytes(b"fixture")
     monkeypatch.setenv("PQ_LOAD_VIEW_DIR", str(parent))
     open_dir = shipcard._open_artifact_directory
-    copy_range = os.copy_file_range
     copies = []
     destination_opened = False
 
@@ -654,19 +654,22 @@ def test_load_view_copies_across_devices_with_buffered_fallback(tmp_path, monkey
     def copy_then_refuse(src, dst, size):
         copies.append(size)
         if len(copies) == 1:
-            return copy_range(src, dst, 2)
+            return os.write(dst, os.read(src, 2))
         raise OSError(errno.EXDEV, "cross-device copy")
 
     with monkeypatch.context() as patch:
         patch.setattr(shipcard, "_open_artifact_directory", open_cross_device)
         patch.setattr(shipcard.fcntl, "ioctl", lambda *args: pytest.fail("cross-device reflink"))
-        patch.setattr(os, "copy_file_range", copy_then_refuse)
+        if has_copy_range:
+            patch.setattr(os, "copy_file_range", copy_then_refuse, raising=False)
+        else:
+            patch.delattr(os, "copy_file_range", raising=False)
 
         with shipcard.open_verified_load_view(root) as view:
             assert view.path.parent.parent == parent
             assert (view.path / "model.safetensors").read_bytes() == b"fixture"
             assert not os.path.samefile(view.path / "model.safetensors", root / "model.safetensors")
-    assert copies == [7, 5]
+    assert copies == ([7, 5] if has_copy_range else [])
     assert not list(parent.iterdir())
 
 

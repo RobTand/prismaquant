@@ -1311,15 +1311,18 @@ def _materialize_load_file(parent_fd, name, rel, expected, dest_fd, dest_device)
                     raise
         if not cloned:
             remaining = opened.st_size
-            try:
-                while remaining:
-                    copied = os.copy_file_range(src, dst, min(remaining, 16 << 20))
-                    if not copied:
-                        break
-                    remaining -= copied
-            except OSError as exc:
-                if exc.errno not in _COPY_FALLBACK_ERRORS:
-                    raise
+            copy_range = getattr(os, "copy_file_range", None)
+            if copy_range is not None:
+                try:
+                    while remaining:
+                        copied = copy_range(src, dst, min(remaining, 16 << 20))
+                        if not copied:
+                            break
+                        remaining -= copied
+                except OSError as exc:
+                    if exc.errno not in _COPY_FALLBACK_ERRORS:
+                        raise
+            if remaining:
                 with os.fdopen(os.dup(src), "rb") as reader, os.fdopen(os.dup(dst), "wb") as writer:
                     while remaining:
                         chunk = reader.read(min(remaining, 1 << 20))
