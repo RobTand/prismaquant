@@ -1,7 +1,6 @@
 """Exact PACT selection over a bound physical schedule and integer prices."""
 from __future__ import annotations
 
-from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -538,7 +537,7 @@ class _Projection:
                 ranks[opt_idx] = len(choices) - 1
             choices = tuple(choices)
             radix = len(choices)
-            runs.append((choices, stride))
+            runs.append(choices)
             if radix > 1:
                 block_codes = codes[block_idx]
                 for opt_idx, rank in enumerate(ranks):
@@ -548,25 +547,11 @@ class _Projection:
         self.runs = tuple(runs)
         self.option_codes = tuple(map(tuple, codes))
 
-    def encode(self, assignment):
-        by_name = dict(assignment)
-        code = 0
-        for choices, stride in self.runs:
-            if choices[0][0][0] not in by_name:
-                continue
-            key = tuple((name, by_name[name]) for name, _ in choices[0])
-            rank = bisect_left(choices, key)
-            if rank >= len(choices) or choices[rank] != key:
-                raise KeyError(key)
-            if rank:
-                code += rank * stride
-        return code
-
     def decode(self, code):
         if code < 0:
             raise ValueError(f"negative assignment code {code}")
         parts = []
-        for choices, _ in self.runs:
+        for choices in self.runs:
             radix = len(choices)
             if radix == 1:
                 parts.append(choices[0])

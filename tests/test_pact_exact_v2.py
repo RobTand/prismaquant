@@ -719,12 +719,12 @@ def test_run_collapsed_projection_matches_global_lex_order_with_interleaved_and_
     bound = plan(block0, block1, block2)
     proj = _Projection(bound)
 
-    assert [len(choices) for choices, _ in proj.runs] == [1, 1, 2, 2, 1, 2]
+    assert [len(choices) for choices in proj.runs] == [1, 1, 2, 2, 1, 2]
     encoded = []
-    for chosen in itertools.product(*bound.blocks):
-        full = tuple(sorted(pair for o in chosen for pair in o.assignment))
-        code = sum(proj.encode(o.assignment) for o in chosen)
-        assert code == proj.encode(full) and proj.decode(code) == full
+    for chosen in itertools.product(*(enumerate(menu) for menu in bound.blocks)):
+        full = tuple(sorted(pair for _, o in chosen for pair in o.assignment))
+        code = sum(proj.option_codes[b][opt_idx] for b, (opt_idx, _) in enumerate(chosen))
+        assert proj.decode(code) == full
         encoded.append((full, code))
     encoded.sort(key=lambda item: item[0])
     assert all(a[1] < b[1] for a, b in itertools.pairwise(encoded))
