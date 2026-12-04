@@ -8247,6 +8247,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/commingling_receipt",
+        "//:prismaquant/container_runtime_identity",
         "//:prismaquant/digests",
         "//:prismaquant/footprint",
         "//:prismaquant/kl_fisher",

@@ -17906,6 +17906,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_index",
+        ":prismaquant/digests",
         ":prismaquant/format_grids",
         ":prismaquant/joint_projection_backend",
         ":prismaquant/kernels/__init__",

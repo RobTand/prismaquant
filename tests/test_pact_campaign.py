@@ -941,14 +941,17 @@ def test_stage1_binds_registered_quantizer_before_calibration(tmp_path, monkeypa
 
 def test_static_cost_shards_require_one_registered_build(tmp_path):
     from prismaquant import nvfp4_activation_contract as owner
+    from prismaquant.container_runtime_identity import image_content_sha256
     from prismaquant.pact_campaign_prices import cost_table
 
     static = "TESSERA_E2M1_K2_R896"
     dynamic = "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
+    image_digest = image_content_sha256({"Os": "linux", "Architecture": "arm64", "Config": {},
+                                         "RootFS": {"Type": "layers", "Layers": ["sha256:" + "c" * 64]}})
     registered = owner.ServedQuantizerIdentity(
         backend=owner.SERVED_QUANTIZER_BACKEND_REGISTERED_OP, op=owner.SERVED_QUANTIZER_OP,
         platform="gb10", torch="2.14", torch_git="1" * 40, vllm="test",
-        image_content_sha256="c" * 64, dequant_kernel=owner.SERVED_QUANTIZER_DEQUANT_KERNEL).as_record()
+        image_content_sha256=image_digest, dequant_kernel=owner.SERVED_QUANTIZER_DEQUANT_KERNEL).as_record()
     receipt = SimpleNamespace(scope=SimpleNamespace(profile_sha256="a"*64, checkpoint_sha256="b"*64,
         routing_trace_sha256=None), evidence={"fit_ids":SimpleNamespace(sha256="d"*64)})
 
@@ -960,7 +963,8 @@ def test_static_cost_shards_require_one_registered_build(tmp_path):
         return write(tmp_path, label, codec.encoded(doc))
 
     inputs = [shard("attention", static, registered), shard("gate", dynamic, None)]
-    assert cost_table({"sensitivity":inputs}, tmp_path, receipt)["gate"][dynamic]["b2"] == 2.
+    costs = cost_table({"sensitivity":inputs}, tmp_path, receipt)
+    assert costs["attention"][static]["b2"] == costs["gate"][dynamic]["b2"] == 2.
     for label, record in (("absent", None), ("screen", registered | {"backend":owner.SERVED_QUANTIZER_BACKEND_MODEL}),
                           ("other_image", registered | {"image_content_sha256":"e"*64})):
         with pytest.raises(ValueError, match="registered served quantizer|different served quantizers"):
@@ -969,7 +973,10 @@ def test_static_cost_shards_require_one_registered_build(tmp_path):
                           ("other_kernel", registered | {"dequant_kernel":"a different kernel"})):
         with pytest.raises(ValueError, match="kernel"):
             cost_table({"sensitivity":[shard(label, static, record)]}, tmp_path, receipt)
-
+    for label, malformed in (("text", "not-a-digest"), ("blank", " "), ("nonhex", "g" * 64)):
+        pinned = shard(label, static, registered | {"image_content_sha256": malformed})
+        with pytest.raises(ValueError, match="image_content_sha256"):
+            cost_table({"sensitivity": [pinned]}, tmp_path, receipt)
 
 
 def test_export_binding_covers_every_body_shard(tmp_path):

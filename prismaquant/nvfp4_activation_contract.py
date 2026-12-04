@@ -20,6 +20,7 @@ claims no versioned fused contract.
 from __future__ import annotations
 
 from sys import modules as _modules
+from .digests import is_sha256hex
 from .format_grids import FP4_E2M1_MAX, FP8_E4M3_MAX, _E2M1_POSITIVE, _e2m1_positive_table
 from .native_render_policies import (
     FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY, LEGACY_INPUT_GLOBAL_SCALE_POLICY,
@@ -1905,6 +1906,8 @@ class ServedQuantizerIdentity:
             _validate_served_quantizer_identity(identity, context=context)
         except (TypeError, ServedQuantizerUnboundError) as exc:
             raise ValueError(str(exc)) from exc
+        if not is_sha256hex(identity.image_content_sha256):
+            raise ValueError(f"{context}: invalid image_content_sha256")
         if record != identity.as_record() or not all(isinstance(v, str) or k == "torch_git" and v is None
                                                      for k, v in record.items()):
             raise ValueError(f"incomplete or invalid {context}")
