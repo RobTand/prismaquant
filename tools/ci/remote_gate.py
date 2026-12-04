@@ -25,6 +25,7 @@ IMAGE = ('docker://gcr.io/flame-public/rbe-ubuntu24-04@sha256:'
 SCHEMA = 'prismaquant.bazel-gate.v1'
 RESULT = 'gate-result.json'
 GIT_SHA = r'[0-9a-f]{40}'
+POLL_RETRIES = 3
 
 
 def _require_git_sha(value):
@@ -131,9 +132,15 @@ def record_run(invocation):
             stream.write(invocation + '\n')
 
 
+def _check_poll_retries(retries):
+    if type(retries) is not int or retries < 0:
+        raise RemoteError('poll retries must be a non-negative integer')
+
+
 def submit_shards(client, requests, head, *, concurrency=1, clock=time.monotonic,
-                  sleep=time.sleep):
-    """Only a PR gate may admit up to six runs; drain each batch without retries."""
+                  sleep=time.sleep, poll_retries=POLL_RETRIES):
+    """Retry failed polls within each batch without retrying shard runs."""
+    _check_poll_retries(poll_retries)
     if type(concurrency) is not int or not 1 <= concurrency <= 6:
         raise RemoteError('shard concurrency must be between one and six')
     planned = [(request, json.loads(request['env']['PQ_BAZEL_SHARD']))
@@ -143,6 +150,7 @@ def submit_shards(client, requests, head, *, concurrency=1, clock=time.monotonic
     fail_fast, results = any(expected['mode'] == 'pr' for _, expected in planned), []
     for start in range(0, len(planned), concurrency):
         pending, error = [], None
+        poll_errors = {}
         batch = planned[start:start + concurrency]
         for request, expected in batch:
             try:
@@ -167,7 +175,8 @@ def submit_shards(client, requests, head, *, concurrency=1, clock=time.monotonic
                     invocation_id, expected, deadline = item
                     try:
                         with _evidence_phase('shard-await', invocation_id):
-                            record = poll_invocation(client, invocation_id, deadline, clock=clock)
+                            record = poll_invocation(client, invocation_id, deadline, clock=clock,
+                                                     errors=poll_errors, retries=poll_retries)
                         if record is None:
                             continue
                         pending.remove(item)
@@ -180,7 +189,8 @@ def submit_shards(client, requests, head, *, concurrency=1, clock=time.monotonic
                         break
                 else:
                     if pending:
-                        sleep(3)  # a shard's end reaches the verdict within 3 s, at about 2 reads/s
+                        deadline = min(due for _, _, due in pending)
+                        sleep(min(3, max(0, deadline - clock())))
         finally:
             cancel_runs(client, [invocation_id for invocation_id, _, _ in pending])
         if error:
@@ -211,7 +221,8 @@ def cancel_runs(client, invocation_ids):
               + invocation_id, flush=True)
 
 
-def run_manifest(client, args, manifest_uri, raw_manifest, *, inline_evidence=None, clock=time.monotonic):
+def run_manifest(client, args, manifest_uri, raw_manifest, *, inline_evidence=None,
+                 clock=time.monotonic, sleep=time.sleep):
     """Validate every partition before submitting any run, then join own results."""
 
     with _evidence_phase('manifest-validate'):
@@ -271,7 +282,8 @@ def run_manifest(client, args, manifest_uri, raw_manifest, *, inline_evidence=No
             requests = [shard_request(args, architecture, index, manifest_uri,
                 manifest_sha256, partition_digest(labels), require_execution=args.mode == 'main',
                 selection=document['selection']) for index, labels in enumerate(row['shards'])]
-            records = submit_shards(client, requests, args.head, concurrency=concurrency, clock=clock)
+            records = submit_shards(client, requests, args.head, concurrency=concurrency,
+                                    clock=clock, sleep=sleep)
         with _evidence_phase('shard-validate'):
             try:
                 results[architecture] = aggregate_shards(row['population'], row['shards'],
@@ -291,7 +303,7 @@ def run_manifest(client, args, manifest_uri, raw_manifest, *, inline_evidence=No
                                 for warning in result['budget_warnings']]}
 
 
-def run_gate(client, args, *, clock=time.monotonic):
+def run_gate(client, args, *, clock=time.monotonic, sleep=time.sleep):
     """Read this planner's complete, source-bound manifest before any test Run."""
     response = client.call('Run', run_request(args))
     invocation = response.get('invocationId', response.get('invocation_id'))
@@ -303,7 +315,7 @@ def run_gate(client, args, *, clock=time.monotonic):
         with _evidence_phase('plan-await', invocation, REFUSAL_DETAIL):
             record_run(invocation)
             record = await_invocation(client, invocation, clock() + args.timeout * 60,
-                                      interval=2, clock=clock)
+                                      interval=2, clock=clock, sleep=sleep)
     finally:
         if record is None:
             cancel_runs(client, [invocation])
@@ -344,7 +356,7 @@ def run_gate(client, args, *, clock=time.monotonic):
         except (ValueError, TypeError, KeyError, AttributeError):
             raise RemoteError('plan manifest is unavailable or malformed') from None
     result = run_manifest(client, args, artifacts['shard-manifest.json'], raw,
-                          inline_evidence=inline_evidence, clock=clock)
+                          inline_evidence=inline_evidence, clock=clock, sleep=sleep)
     result.update({'plan_invocation': invocation, 'hosted': manifest['hosted'],
                    'hosted_arm64': manifest['hosted_arm64']})
     return result
@@ -387,10 +399,21 @@ def succeeded(record):
             and record.get('success') is True and code in (None, 0, 'OK', 'SUCCESS'))
 
 
-def poll_invocation(client, invocation_id, deadline, *, clock=time.monotonic):
-    """The run's own terminal record, or None while it runs before its deadline."""
-    records = client.call('GetInvocation', {'selector': {'invocation_id': invocation_id},
-                                           'include_artifacts': True}).get('invocation', [])
+def poll_invocation(client, invocation_id, deadline, *, clock=time.monotonic, errors=None, retries=0):
+    """Return the run's terminal record, or None when the caller should poll again."""
+    try:
+        response = client.call('GetInvocation', {'selector': {'invocation_id': invocation_id},
+                                                 'include_artifacts': True})
+    except RemoteError:
+        if errors is None or retries <= 0:
+            raise
+        errors[invocation_id] = errors.get(invocation_id, 0) + 1
+        if errors[invocation_id] > retries or clock() >= deadline:
+            raise
+        return None
+    if errors is not None:
+        errors[invocation_id] = 0
+    records = response.get('invocation', [])
     if len(records) > 1:
         raise RemoteError('remote run evidence is ambiguous')
     record = records[0] if records else {}
@@ -408,8 +431,11 @@ def poll_invocation(client, invocation_id, deadline, *, clock=time.monotonic):
 
 
 def await_invocation(client, invocation_id, deadline, *, interval=15,
-                     clock=time.monotonic, sleep=time.sleep):
-    while (record := poll_invocation(client, invocation_id, deadline, clock=clock)) is None:
+                     clock=time.monotonic, sleep=time.sleep, retries=POLL_RETRIES):
+    _check_poll_retries(retries)
+    errors = {}
+    while (record := poll_invocation(client, invocation_id, deadline, clock=clock,
+                                     errors=errors, retries=retries)) is None:
         sleep(min(interval, max(0, deadline - clock())))
     return record
 
