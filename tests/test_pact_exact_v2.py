@@ -699,3 +699,91 @@ def test_twenty_glm53_blocks_match_a_separate_wire_indexed_reference():
     p, = result.points
     assert (Fraction(p.totals.loss, loss_scale), p.totals.wire, Fraction(p.totals.workload_ticks, ticks_per_ms),
             p.assignment) == truth
+
+
+def test_run_collapsed_projection_matches_global_lex_order_with_interleaved_and_constant_runs():
+    from prismaquant.pact_exact_v2 import _Projection
+
+    # Block 0 owns (a, b, e, h), block 1 owns (c, d, f, g), block 2 is single-option constant (i, j).
+    # Global sorted order interleaves blocks across 6 maximal runs; (c, d), (h), and (i, j) have radix 1.
+    block0 = [
+        option(("a", "b", "e", "h"), ("X", "Y", "Z", "K"), loss=1, wire=1),
+        option(("a", "b", "e", "h"), ("X", "X", "A", "K"), loss=1, wire=2),
+        option(("a", "b", "e", "h"), ("X", "Y", "A", "K"), loss=1, wire=1),
+    ]
+    block1 = [
+        option(("c", "d", "f", "g"), ("M", "N", "Q", "R"), loss=1, wire=2),
+        option(("c", "d", "f", "g"), ("M", "N", "P", "S"), loss=1, wire=1),
+    ]
+    block2 = [option(("i", "j"), ("C0", "C1"), loss=0, wire=0)]
+    bound = plan(block0, block1, block2)
+    proj = _Projection(bound)
+
+    assert [len(choices) for choices, _ in proj.runs] == [1, 1, 2, 2, 1, 2]
+    encoded = []
+    for chosen in itertools.product(*bound.blocks):
+        full = tuple(sorted(pair for o in chosen for pair in o.assignment))
+        code = sum(proj.encode(o.assignment) for o in chosen)
+        assert code == proj.encode(full) and proj.decode(code) == full
+        encoded.append((full, code))
+    encoded.sort(key=lambda item: item[0])
+    assert all(a[1] < b[1] for a, b in itertools.pairwise(encoded))
+    with pytest.raises(ValueError):
+        proj.decode(-1)
+    with pytest.raises(ValueError):
+        proj.decode(1 << 20)
+
+    # All-tied costs: compare() verifies Python exact solver (and Rust via differential.py) matches full lex oracle.
+    tied = plan(
+        [replace(o, loss=0, wire=0) for o in block0],
+        [replace(o, loss=0, wire=0) for o in block1],
+        block2,
+    )
+    assert compare(tied) == [((0, 0, 0, 0, 0), encoded[0][0])]
+    assert compare(bound, Caps(3, None, None, 0))
+
+
+def test_constant_only_runs_decode_faithfully_with_zero_bits():
+    from prismaquant.pact_exact_v2 import _Projection
+
+    bound = plan(
+        [option(("m0", "m1"), ("A", "B"))],
+        [option(("a0", "a1"), ("C", "D"))],
+    )
+    proj = _Projection(bound)
+    assert proj.option_codes == ((0,), (0,))
+    expected = (("a0", "C"), ("a1", "D"), ("m0", "A"), ("m1", "B"))
+    assert proj.decode(0) == expected
+    with pytest.raises(ValueError):
+        proj.decode(1)
+    assert compare(bound) == [((0, 0, 0, 0, 0), expected)]
+
+
+def test_qwen4_256_expert_scale_projection_and_exact_solve():
+    from prismaquant.pact_exact_v2 import _Projection
+
+    formats = ("TESSERA_E2M1_K1_R896", "TESSERA_E4M3_K1_R832", "TESSERA_BF16_K1_R1024")
+    blocks = []
+    for layer in range(40):
+        dense = tuple(f"model.layers.{layer:02d}.self_attn.{p}" for p in ("k_proj", "o_proj", "q_proj"))
+        blocks.append([option(dense, (fmt,) * 3, loss=2 - k, wire=100 * (k + 1), resident=(100 * (k + 1),))
+                       for k, fmt in enumerate(formats)])
+        routed = tuple(f"model.layers.{layer:02d}.mlp.experts.{e:03d}.{p}"
+                       for e in range(256) for p in ("down_proj", "gate_proj", "up_proj"))
+        blocks.append([option(routed, (fmt,) * len(routed), loss=10 * (2 - k), wire=1000 * (k + 1), resident=(1000 * (k + 1),))
+                       for k, fmt in enumerate(formats)])
+    assert sum(len(m[0].assignment) for m in blocks) == 30_840
+    fixed_resident = 43_750_000_000
+    bound = plan(*blocks, resident=(fixed_resident,))
+    proj = _Projection(bound)
+    assert len(proj.runs) == 80
+    max_code = sum(max(codes) for codes in proj.option_codes)
+    assert (max_code.bit_length() + 7) // 8 <= 256
+    chosen = [m[i % len(formats)] for i, m in enumerate(blocks)]
+    full = tuple(sorted(pair for o in chosen for pair in o.assignment))
+    assert proj.decode(sum(proj.option_codes[i][i % len(formats)] for i in range(80))) == full
+    # Tight wire cap admits only all-k=0 (40*100 + 40*1000 = 44_000).
+    result = solve(bound, Caps(44_000, (fixed_resident + 44_000,), None, 0))
+    assert result.status == "complete" and len(result.points) == 1
+    assert result.points[0].totals.resident_by_rank == (fixed_resident + 44_000,)
+    assert all(fmt == formats[0] for _, fmt in result.points[0].assignment)

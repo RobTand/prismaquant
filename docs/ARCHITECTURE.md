@@ -25595,7 +25595,7 @@ Set `PACT_SOLVE_RS` to its path, or install `pact-solve-rs` on `PATH`.
 On Linux, the adapter copies the executable into a memfd and seals it against writes and size changes.
 It hashes the sealed bytes and executes that descriptor only when the digest matches.
 
-The CLI reads one `prismaquant.pact_solve.request.v1` JSON object on stdin, up to 32 MiB.
+The CLI reads one `prismaquant.pact_solve.request.v1` JSON object on stdin, up to 256 MiB.
 Every named structure requires a JSON object. The `goal` field takes the string `"optimum"` or `"frontier"`. Tuples, vectors, and menus use arrays.
 An invalid request exits 2 with a `prismaquant.pact_solve.error.v1` diagnostic on stderr.
 Before allocating each folding table, the solver checks exit signatures times next choices times stored phases against the remaining share of the 1,048,576-cell ceiling.
@@ -25604,7 +25604,7 @@ The transition budget counts tuple, coverage, and search extensions. An option e
 The `prismaquant.pact_solve.result.v1` response contains whole-block choices, exact totals, refusal status and search counters.
 
 Checked signed integers promote to arbitrary precision on overflow. Dual prices use exact rational arithmetic.
-Bitsets track first-use identities. Mixed-radix assignment codes resolve ties in logical name order.
+Bitsets track first-use identities. Run-collapsed mixed-radix assignment codes resolve ties in logical name order.
 With uniform peaks, the four-dimensional skyline queries each nonempty left half in the same order of recursive cuts as Python.
 With varying peaks or more dimensions, both implementations count comparisons against retained predecessors.
 Native bounds include the incoming exit class in each dual suffix. The solver reprices every proposed incumbent before pruning.

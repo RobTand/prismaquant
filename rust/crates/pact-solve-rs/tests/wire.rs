@@ -130,7 +130,7 @@ fn goal_must_be_a_string() {
 
 #[test]
 fn oversized_frame_returns_a_structured_error() {
-    let out = run(io::repeat(b' ').take(32 * 1024 * 1024 + 1));
+    let out = run(io::repeat(b' ').take(256 * 1024 * 1024 + 1));
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     let error: Value = serde_json::from_slice(&out.stderr).unwrap();
