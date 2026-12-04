@@ -1218,7 +1218,7 @@ def assignment_serialization_sha256(
 ) -> str:
     """Canonical SHA-256 binding a byte budget to one exact assignment."""
     normalized = {
-        str(name): fr.canonical_format_name(str(fmt).strip().upper())
+        str(name): fr.canonical_format_name(fr.normalize_format_input(fmt))
         for name, fmt in assignment.items()
     }
     encoded = DIRECT_UTF8_LAX.encoded(normalized)
