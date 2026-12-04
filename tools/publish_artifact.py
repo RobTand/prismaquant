@@ -225,6 +225,7 @@ def check_shipcard(
     shipcard_path: Path,
     *,
     observed_weight_content: Mapping[str, Any] | None = None,
+    frozen_files: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Return ``(card, problems)``; malformed input is not forceable."""
     if not shipcard_path.is_file():
@@ -234,11 +235,17 @@ def check_shipcard(
         ]
     try:
         card = load_shipcard(shipcard_path)
-        structural = _shipcard_structure_problems(card, artifact_dir)
+        structural = _shipcard_structure_problems(
+            card, artifact_dir, frozen_files=frozen_files
+        )
         if structural:
             return None, structural
-        problems = verify(card, model_dir=artifact_dir,
-                          observed_weight_content=observed_weight_content)
+        problems = verify(
+            card,
+            model_dir=artifact_dir,
+            observed_weight_content=observed_weight_content,
+            frozen_files=frozen_files,
+        )
         problems.extend(_research_standing_problems(card))
     except Exception as exc:
         return None, [f"{shipcard_path} is not a readable shipcard: {exc!r}"]
@@ -253,6 +260,8 @@ def check_shipcard(
 def _shipcard_structure_problems(
     card: Mapping[str, Any],
     artifact_dir: Path,
+    *,
+    frozen_files: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[str]:
     """Separate malformed receipts from forceable evidence failures."""
     problems: list[str] = []
@@ -299,7 +308,9 @@ def _shipcard_structure_problems(
     try:
         missing = [
             slot
-            for slot in required_slots(card, model_dir=artifact_dir)
+            for slot in required_slots(
+                card, model_dir=artifact_dir, frozen_files=frozen_files
+            )
             if slot not in slots
         ]
     except Exception as exc:
@@ -869,28 +880,107 @@ def _freeze_artifact(
                 os.close(fd)
 
 
-def _verify_declared_weight_hashes(snapshot: _FrozenSnapshot) -> Mapping[str, Any] | None:
+def _read_frozen_entry_bytes(
+    entry: _FrozenEntry,
+    *,
+    max_bytes: int | None = None,
+) -> bytes:
+    """Read bytes directly from an inlined entry or held FD via ``os.pread``."""
+    if entry.content is not None:
+        if max_bytes is not None and len(entry.content) > max_bytes:
+            raise ValueError(
+                f"{entry.relative_path} exceeds {max_bytes // (1024 * 1024)} MiB"
+            )
+        return entry.content
+    if entry.fd is None:
+        raise ValueError(f"frozen entry {entry.relative_path} has neither bytes nor held fd")
+    st1 = os.fstat(entry.fd)
+    if not stat.S_ISREG(st1.st_mode):
+        raise ValueError(f"frozen entry {entry.relative_path} is not a regular file")
+    if max_bytes is not None and int(st1.st_size) > max_bytes:
+        raise ValueError(
+            f"{entry.relative_path} exceeds {max_bytes // (1024 * 1024)} MiB"
+        )
+    chunks: list[bytes] = []
+    offset = 0
+    while max_bytes is None or offset <= max_bytes:
+        to_read = (
+            SNAPSHOT_BLOCK_BYTES
+            if max_bytes is None
+            else min(SNAPSHOT_BLOCK_BYTES, max_bytes + 1 - offset)
+        )
+        chunk = os.pread(entry.fd, to_read, offset)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        offset += len(chunk)
+    if max_bytes is not None and offset > max_bytes:
+        raise ValueError(
+            f"{entry.relative_path} exceeds {max_bytes // (1024 * 1024)} MiB"
+        )
+    st2 = os.fstat(entry.fd)
+    if _file_state(st2) != _file_state(st1) or offset != int(st1.st_size):
+        raise ValueError(f"frozen entry {entry.relative_path} changed while reading")
+    return b"".join(chunks)
+
+
+def _frozen_file_views(snapshot: _FrozenSnapshot) -> dict[str, dict[str, Any]]:
+    """Build explicit held-FD / inlined file views for ``shipcard.verify`` (zero ``/proc/self/fd``)."""
+    from prismaquant.shipcard_slots import stat_signature
+
+    views: dict[str, dict[str, Any]] = {}
+    for entry in snapshot.entries:
+        sig = stat_signature(os.fstat(entry.fd)) if entry.fd is not None else None
+
+        def _check_entry(_entry: _FrozenEntry = entry, _sig=sig) -> bool:
+            if _entry.fd is None:
+                return True
+            try:
+                cur = os.fstat(_entry.fd)
+            except OSError:
+                return False
+            return stat.S_ISREG(cur.st_mode) and stat_signature(cur) == _sig
+
+        views[entry.relative_path] = {
+            "size": entry.size,
+            "sha256": entry.sha256,
+            "fd": entry.fd,
+            "stat": sig,
+            "read_bytes": lambda max_bytes=None, _e=entry: _read_frozen_entry_bytes(
+                _e, max_bytes=max_bytes
+            ),
+            "check_unchanged": _check_entry,
+        }
+    return views
+
+
+def _verify_declared_weight_hashes(
+    snapshot: _FrozenSnapshot,
+    *,
+    frozen_files: Mapping[str, Mapping[str, Any]] | None = None,
+) -> Mapping[str, Any] | None:
     """Bind frozen weight hashes to the artifact's immutable content claim."""
     from prismaquant.shipcard import read_weight_content_manifest
+    views = frozen_files if frozen_files is not None else _frozen_file_views(snapshot)
     try:
-        manifest = read_weight_content_manifest(snapshot.root)
+        manifest = read_weight_content_manifest(snapshot.root, frozen_files=views)
     except Exception as exc:
         raise FrozenSnapshotError(
             f"frozen weight content manifest is unreadable: {exc}"
         ) from exc
-    if manifest is None:
-        if tuple(snapshot.root.glob("*.safetensors")):
-            raise FrozenSnapshotError("native artifact carries no exact weight content manifest")
-        return
-    declared = manifest.get("files") if isinstance(manifest, Mapping) else None
-    if not isinstance(declared, Mapping):
-        raise FrozenSnapshotError("weight content manifest has no file map")
     observed = {
         entry.relative_path: entry
         for entry in snapshot.entries
         if PurePosixPath(entry.relative_path).parent == PurePosixPath(".")
         and entry.relative_path.endswith(".safetensors")
     }
+    if manifest is None:
+        if observed:
+            raise FrozenSnapshotError("native artifact carries no exact weight content manifest")
+        return None
+    declared = manifest.get("files") if isinstance(manifest, Mapping) else None
+    if not isinstance(declared, Mapping):
+        raise FrozenSnapshotError("weight content manifest has no file map")
     if set(declared) != set(observed):
         raise FrozenSnapshotError(
             "frozen safetensors set differs from weight content manifest"
@@ -1429,8 +1519,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[publish] ERROR: frozen {license_problem}; nothing was uploaded", file=sys.stderr)
             return 2
         frozen_card_path = snapshot.root / SHIPCARD_FILENAME
+        frozen_views = _frozen_file_views(snapshot)
         try:
-            observed_weight_content = _verify_declared_weight_hashes(snapshot)
+            observed_weight_content = _verify_declared_weight_hashes(
+                snapshot, frozen_files=frozen_views
+            )
         except FrozenSnapshotError as exc:
             print(f"[publish] REFUSED: {exc}", file=sys.stderr)
             return 1
@@ -1438,6 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
             snapshot.root,
             frozen_card_path,
             observed_weight_content=observed_weight_content,
+            frozen_files=frozen_views,
         )
         if frozen_card is None:
             print(

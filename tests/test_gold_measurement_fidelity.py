@@ -127,3 +127,33 @@ def test_invalid_ppl_geometry_refuses(fields):
     arguments.update(fields)
     with pytest.raises(ValueError):
         wikitext_ppl_fidelity(**arguments)
+
+
+def test_measure_vllm_full_kl_refuses_equal_length_weight_drift_while_scoring(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import tools.measure_vllm_full_kl as tool
+
+    torch = tool.torch
+
+    model = tmp_path / "ckpt"
+    model.mkdir()
+    (model / "config.json").write_text('{"model_type":"qwen3"}')
+    (model / "model.safetensors").write_bytes(b"weights-1")
+    out = tmp_path / "kl.json"
+    t_ids = torch.tensor([[[1, 2]]], dtype=torch.int32)
+    t_lps = torch.tensor([[[-0.1, -2.3]]], dtype=torch.float32)
+    payload = {
+        "score_positions": "all", "prompt_top_k": 2, "vocab_size": 100, "seqlen": 2,
+        "model": "ref", "corpus": {"corpus_sha256": "c" * 64},
+        "calib_ids": torch.tensor([[1, 2]], dtype=torch.int64),
+        "topk_ids": t_ids, "topk_lps": t_lps,
+    }
+    monkeypatch.setattr(tool, "_load_llm", lambda args, max_model_len: (
+        (model / "model.safetensors").write_bytes(b"weights-2"), object())[1])
+    monkeypatch.setattr(tool, "_measure_prompt_topk", lambda llm, prompts, *, top_k: (t_ids, t_lps))
+    monkeypatch.setattr(tool, "_provenance", lambda *a, **k: {})
+    args = SimpleNamespace(model=str(model), teacher_payload="t.pt", teacher_payload_sha256="a" * 64,
+                           output=str(out), quantization=None)
+    with pytest.raises(RuntimeError, match="candidate checkpoint changed while scoring"):
+        tool._student_all_positions(args, payload, teacher_evidence=None)
+    assert not out.exists()

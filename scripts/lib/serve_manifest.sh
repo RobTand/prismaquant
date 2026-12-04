@@ -17,15 +17,18 @@
 # Never fatal: a serve that came up must not be torn down because a JSON could
 # not be written. The refusal lives in the comparator, not here.
 #
-# Usage (after the READY probe):  write_serve_manifest "$NAME" "$MODEL" [image]
-#   NAME  = docker container name
-#   MODEL = artifact path AS SEEN INSIDE THE CONTAINER (manifest lands beside it)
+# Usage (after the READY probe):  write_serve_manifest "$NAME" "$MODEL" [image] [base_url]
+#   NAME     = docker container name
+#   MODEL    = artifact path AS SEEN INSIDE THE CONTAINER (manifest lands beside it)
+#   IMAGE    = serving container image tag (default: vllm-node:latest)
+#   BASE_URL = local server origin (default: http://127.0.0.1:${PORT:-8000})
 # ============================================================================
 
 write_serve_manifest() {
-  local name="$1" model="$2" image="${3:-vllm-node:latest}"
+  local name="$1" model="$2" image="${3:-vllm-node:latest}" base_url="${4:-http://127.0.0.1:${PORT:-8000}}"
   if docker exec "$name" python3 /repo/tools/serve_fingerprint.py write \
-       --out "${model}/serve_manifest.json" --image "$image" 2>&1; then
+       --out "${model}/serve_manifest.json" --image "$image" \
+       --base-url "$base_url" --artifact-dir "${model}" 2>&1; then
     echo "[serve] serve_manifest.json written beside the artifact"
   else
     echo "[serve] WARN serve_manifest.json NOT written — gold-lane results from"

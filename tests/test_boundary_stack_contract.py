@@ -313,3 +313,19 @@ def test_stack_binding_copies_nested_contract_and_manifest(bindings):
     declared["manifest"]["package_versions"]["vllm"] = "changed"
     assert proof["contract"]["roles"]["candidate"]["resident_extensions"] == ["sampling.so", "trtllm_utils.so"]
     assert proof["manifest"]["package_versions"] == {"vllm": "pinned"}
+
+
+def test_shipcard_slots_serve_manifest_fingerprint_parity_with_serve_fingerprint(bindings):
+    """Finding 4: pure-Python shipcard_slots helpers match tools.serve_fingerprint bit-for-bit."""
+    from prismaquant import shipcard_slots as ss
+
+    manifest = {
+        **bindings["candidate"]["paired_stack"]["manifest"],
+        "schema": "prismaquant.serve_manifest/1",
+        "collected_at": "2026-12-04T00:00:00Z",
+        "extra": {"producer_identity": {"measurement_tool": "measure_served_gold"}},
+    }
+    manifest["performance_stack_fingerprint"] = sf.performance_stack_fingerprint(manifest)
+    manifest["serve_fingerprint"] = sf.fingerprint(manifest)
+    assert ss._performance_stack_fingerprint(manifest) == sf.performance_stack_fingerprint(manifest)
+    assert ss._serve_manifest_fingerprint(manifest) == sf.fingerprint(manifest)

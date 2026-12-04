@@ -645,3 +645,18 @@ def test_parse_peer_argv_refuses_what_the_tables_cannot_spell(argv):
 
     with pytest.raises(ValueError):
         parse_headless_peer_argv(argv)
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_headless_peer_argv_names_the_staged_checkpoint_rank0_loads(monkeypatch, runner):
+    """Round 6 item 14: rank 0 and every headless peer load one staged checkpoint view."""
+    from tools.gold_engine_options import headless_peer_argv
+
+    module = importlib.import_module(runner)
+    seen = {}
+    monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(LLM=lambda **kw: seen.update(kw)))
+    monkeypatch.setattr(module, "refuse_if_spec_decode", lambda **kw: False)
+    args = _args()
+    args._staged_model_path = "/models/.pq-staged-ckpt-fixture"
+    module._load_llm(args, max_model_len=513) if runner.endswith("full_kl") else module._load_llm(args)
+    assert seen["model"] == headless_peer_argv(module._ENGINE_KWARGS, node_rank=1)[1] == args._staged_model_path
