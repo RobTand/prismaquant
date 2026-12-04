@@ -25,7 +25,9 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
     from .pact_campaign_io import campaign_label, pin, read_pin, require, write
 
-    from .pact_campaign_io import recorded_wave2c
+    from .pact_campaign_io import recorded_wave2c, require_spark_host
+    if spec.get("fill_control") is not None:
+        require_spark_host()
     historical = recorded_wave2c(replay_recipe) and {k:v for k,v in spec.items() if k not in ("prices", "frontier_summary")} == (
         replay_recipe["select"] | {"scope":replay_recipe["scope"]})
     tail_eta = parse_tail_eta(spec.get("tail_eta", "auto"))
@@ -121,32 +123,17 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                         f"{name}: control differs from measured uniform endpoint")
             else:
                 require(arm.get("tessera_serving_scope"), f"{name}: missing serving scope")
-        if arm["kind"] == "uniform":
-            assignment = read_pin(arm_dir, arm["assignment"])
-            require(assignment.keys() == roles.keys(), f"{name}: control population differs")
-            from .pact_campaign_plan import manifest_format
-            ref = artifact["manifest"]
-            evidence_ref = next((v for k,v in evidence.items() if k.startswith("manifest/") and v["sha256"] == ref["sha256"]), None)
-            manifest = read_pin(receipt_root, evidence_ref) if evidence_ref else read_pin(arm_dir, ref)
-            uniform = {manifest_format(info)[0] for info in manifest["modules"].values()}
-            require(set(assignment.values()) <= uniform, f"{name}: control differs from served formats")
-            if len(uniform) != 1:
-                require(historical, f"{name}: mixed reference requires served PACT promotion")
-                row["comparison_only"] = True
-            digest = assignment_serialization_sha256(assignment)
-            require(artifact["assignment_sha256"] == codec.sha256(assignment),
-                    f"{name}: control export differs")
-            rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest}
-            continue
-        require(arm["kind"] == "pact", f"{name}: unknown arm kind")
-        replay = arm["replay"]
-        case = solved["cases"][replay["case"]]
-        proposal = case["points"][replay["point_id"]]["proposal"]
-        receipt = arm["promotion_receipt"]
-        served = read_pin(arm_dir, receipt)
-        require(served["live_resident_bytes"] == resident and served["native_dispatches"] == arm["native_dispatches"]
-                and served["scope_digest"] == scope.digest() and served["assignment_sha256"] == artifact["assignment_sha256"],
-                f"{name}: receipt differs from the served arm")
+        require(arm["kind"] in ("pact", "uniform"), f"{name}: unknown arm kind")
+        served = arm
+        if arm["kind"] == "pact":
+            replay = arm["replay"]
+            case = solved["cases"][replay["case"]]
+            proposal = case["points"][replay["point_id"]]["proposal"]
+            receipt = arm["promotion_receipt"]
+            served = read_pin(arm_dir, receipt)
+            require(served["live_resident_bytes"] == resident and served["native_dispatches"] == arm["native_dispatches"]
+                    and served["scope_digest"] == scope.digest() and served["assignment_sha256"] == artifact["assignment_sha256"],
+                    f"{name}: receipt differs from the served arm")
         if not historical:
             from .pact_campaign_gold import dispatch_labels, workload_evidence, workload_phases
             from .pact_campaign_plan import deployed
@@ -158,14 +145,37 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                     and evidence["protocol"]["sha256"] == scope.protocol_sha256
                     and evidence["gate_ids"]["sha256"] == gate, f"{name}: workload inputs differ from scope")
             protocol = read_pin(receipt_root, evidence["protocol"])
-            modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), read_pin(arm_dir, artifact["manifest"]))
-            require(codec.sha256(measured) == served["assignment_sha256"], f"{name}: workload manifest differs")
+            manifest_path = artifact["manifest"]["path"]
+            require(Path(manifest_path).name == manifest_path, f"{name}: manifest must be beside the served arm")
+            manifest = read_pin(arm_dir, artifact["manifest"])
+            modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest)
+            require(codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
             labels = dispatch_labels({m: info["format"] for m, info in modules.items()}, scope.tensor_parallel)
-            frontier = read_pin(stage3, case["frontier"])
-            require(frontier["receipt_sha256"] == receipt_ref["sha256"], f"{name}: different workload receipt")
-            phases = workload_phases(frontier, scope)
+            phases = tuple(scope.phases)
+            if arm["kind"] == "pact":
+                frontier = read_pin(stage3, case["frontier"])
+                require(frontier["receipt_sha256"] == receipt_ref["sha256"], f"{name}: different workload receipt")
+                phases = workload_phases(frontier, scope)
             expected = workload_evidence(phases, protocol["gate_phases"], scope, labels, priced["cell_launch_agreement"])
             verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples))
+        if arm["kind"] == "uniform":
+            assignment = read_pin(arm_dir, arm["assignment"])
+            require(assignment.keys() == roles.keys(), f"{name}: control population differs")
+            from .pact_campaign_plan import manifest_format
+            if historical:
+                ref = artifact["manifest"]
+                evidence_ref = next((v for k,v in evidence.items() if k.startswith("manifest/") and v["sha256"] == ref["sha256"]), None)
+                manifest = read_pin(receipt_root, evidence_ref) if evidence_ref else read_pin(arm_dir, ref)
+            uniform = {manifest_format(info)[0] for info in manifest["modules"].values()}
+            require(set(assignment.values()) <= uniform, f"{name}: control differs from served formats")
+            if len(uniform) != 1:
+                require(historical, f"{name}: mixed reference requires served PACT promotion")
+                row["comparison_only"] = True
+            digest = assignment_serialization_sha256(assignment)
+            require(artifact["assignment_sha256"] == codec.sha256(assignment),
+                    f"{name}: control export differs")
+            rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest}
+            continue
         path = output / name / "admitted.json"
         path.parent.mkdir(parents=True)
         admit_served_pact_v2_proposal(pin(stage3, proposal).path, pin(arm_dir, receipt).path, path,

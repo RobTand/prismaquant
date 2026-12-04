@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .activation_operators import grid_activation_contract, requires_input_global_scale
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_io import bind_source, campaign_json, measured_environment, pin, read_pin, require, write
+from .pact_campaign_io import bind_source, campaign_json, measured_environment, pin, read_pin, require, write, require_spark_host
 from .pact_campaign_plan import producer_blocks
 from .pact_campaign_io import qualified_image, role_digest, wire_roles
 
@@ -32,6 +32,7 @@ def campaign_source(plan, spec, base, output):
 
 
 def wire_shard(spec, base, output, *, device="cuda"):
+    require_spark_host()
     from safetensors import safe_open
     from tessera.cached_unit import make_unit_record
     from tessera.export import ActivationSource, encode_linear_planes

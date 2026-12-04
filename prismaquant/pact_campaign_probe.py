@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_io import measured_environment, pin, pinned_snapshot, read_pin, require, write
+from .pact_campaign_io import measured_environment, pin, pinned_snapshot, read_pin, require, write, require_spark_host
 
 
 @contextmanager
@@ -56,9 +56,8 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
     from .kl_fisher import fisher_probe_scalar
     from .perturbed_x_cache import _activation_qdq
 
-    from .activation_operators import candidate_activation, requires_input_global_scale, resolve_activation_contract, weight_format
-    candidates = [(fmt, get_format(fmt), maxima if requires_input_global_scale(resolve_activation_contract(
-        weight_format(fmt).rsplit("_R", 1)[0], candidate_activation(fmt))) else {}) for fmt in formats]
+    specs = {fmt: get_format(fmt) for fmt in formats}
+    candidates = [(fmt, spec, maxima if spec.static_activation_contract else {}) for fmt, spec in specs.items()]
     totals, seen = {}, {}
     captured = []
     require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
@@ -119,6 +118,7 @@ def read_tensors(base, ref):
 
 
 def native_teacher(plan, spec, base, output, *, device="cuda"):
+    require_spark_host()
     import os
     import torch
     from .memory_management import CaptureMemoryGuard
@@ -191,6 +191,7 @@ def capture_routes(model, stacks, splits):
 
 
 def route_capture_job(spec, base, output):
+    require_spark_host()
     from safetensors.torch import save_file
 
     plan = read_pin(base, spec["plan_inputs"])
@@ -231,6 +232,7 @@ def source_activation_scales(plan, block, scales, device):
 
 
 def stage1(spec, base, output):
+    require_spark_host()
     import torch
     from safetensors import safe_open
     from .pact_campaign_wire import scored_wires, shard_roster
@@ -238,10 +240,11 @@ def stage1(spec, base, output):
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
     block, members, formats = shard_roster(plan, read_pin(base, spec["topology"]), spec)
+    from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
+    fixed = block["module"] in plan["fixed_members"]
+    static = {fmt for fmt in formats if not fixed and static_activation_contract_for(fmt)}
+    quantizer = bind_joint_served_quantizer({block["module"]: static}, context="PACT Stage 1 B2")
     fit = read_tensors(base, spec["fit_ids"])["input_ids"].long().cuda()
-    from .activation_operators import grid_activation_contract, requires_input_global_scale
-    static = {fmt for fmt in formats if requires_input_global_scale(grid_activation_contract(
-        plan["format_entries"][fmt]["grid"], plan["format_entries"][fmt].get("activation_contract")))}
     input_globals = {}
     maxima = {}
     if static:
@@ -275,7 +278,6 @@ def stage1(spec, base, output):
             dense[name] = modules[name]
             weights[name] = dense[name].weight
     trace_ref = spec.get("routing_traces")
-    fixed = block["module"] in plan["fixed_members"]
     if packed and not fixed:
         route_path = pin(base, trace_ref).path
         prefix = f"fit.layers.{block['layer_index']}."
@@ -296,7 +298,7 @@ def stage1(spec, base, output):
             if fmt in static:
                 cells[name][fmt].update(input_scales_sha256=spec["input_scales"]["sha256"],
                                         input_global_scale=input_globals[name])
-        cost = dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"], per_unit=cells, sequences_with_gradient=seen, total_seqs=len(fit), seq_len=fit.shape[1],
+        cost = dict(served_quantizer=quantizer, plan_inputs_sha256=spec["plan_inputs"]["sha256"], per_unit=cells, sequences_with_gradient=seen, total_seqs=len(fit), seq_len=fit.shape[1],
             k_probes=spec["k_probes"], seed_base=spec["seed_base"], fit_ids_sha256=spec["fit_ids"]["sha256"],
             weights_sha256=next(iter(source_files.values())) if len(source_files)==1 else codec.sha256(source_files),
             routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope="all", temperature=1.0,

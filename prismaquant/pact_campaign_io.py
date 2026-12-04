@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import os
 import re
+import socket
 
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
@@ -14,6 +15,22 @@ SPARK_STAGES = {"solve", "replay", "capture-routes", "stage1", "wire-shard", "ex
 SPARK_PLACEMENT = dict(placement="aarch64", flux_submit_args=["--requires=aarch64"],
                        allowed_hosts=["sparky", "sparklina"],
                        placement_reason="PrismaQuant #5489: the solver and residency mapping require a Spark.")
+
+
+SPARK_HOST_FILE = Path("/run/prismaquant/flux-hostname")
+
+
+def require_spark_host():
+    host = socket.gethostname().partition(".")[0]
+    if SPARK_HOST_FILE.exists():
+        readonly_files([SPARK_HOST_FILE])
+        physical = SPARK_HOST_FILE.read_text().strip().partition(".")[0]
+    else:
+        require(not any(p.exists() for p in (Path("/run/.containerenv"), Path("/.dockerenv"))),
+                SPARK_PLACEMENT["placement_reason"] + " Mount the host hostname file read-only.")
+        physical = host
+    require(host != "dl380g10" and physical in SPARK_PLACEMENT["allowed_hosts"],
+            SPARK_PLACEMENT["placement_reason"])
 
 
 def campaign_json(raw):
@@ -30,12 +47,16 @@ def pin(root, record):
     return PinnedFile(root / record["path"], record["sha256"])
 
 
-def read_pin(root, record):
+def pinned_bytes(root, record):
     source = pin(root, record)
     raw = source.path.read_bytes()
     if bytes_sha256hex(raw) != source.sha256:
         raise ValueError(f"SHA-256 mismatch for {source.path}")
-    return campaign_json(raw)
+    return raw
+
+
+def read_pin(root, record):
+    return campaign_json(pinned_bytes(root, record))
 
 
 def write(root, name, raw):

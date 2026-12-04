@@ -10,7 +10,7 @@ from .pact_campaign_io import catalog_record, pin, read_pin, require, role_diges
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
 
-def operative_scales(info):
+def operative_scales(info, physical=None):
     from .activation_operators import requires_input_global_scale
     if not requires_input_global_scale(info["contract"]):
         return
@@ -20,11 +20,38 @@ def operative_scales(info):
 
         grouped = defaultdict(list)
         for role in info["source_roles"]:
-            grouped[role["group"]].append(role["input_global_scale"])
+            grouped[role["group"]].append(role["input_global_scale"] if physical is None else physical[role["wire"]])
         require(grouped.keys() == {"w13", "w2"}, "incomplete routed activation scales")
         return {k:_static_input_global(torch.tensor(values,dtype=torch.float32), "cpu").item()
                 for k,values in grouped.items()}
-    return {"dense": info["input_global_scale"]}
+    return {"dense": info["input_global_scale"] if physical is None else physical[info["source_module"] + ".wire_bytes"]}
+
+
+def checkpoint_scales(checkpoint, mapping, modules):
+    from safetensors import safe_open
+    from tessera.serving_parts import wire_input_scale_key
+    from .activation_operators import requires_input_global_scale
+
+    expected = {name: info for name, info in modules.items() if requires_input_global_scale(info["contract"])}
+    files = defaultdict(dict)
+    for info in expected.values():
+        wires = ([r["wire"] for r in info["source_roles"]] if "source_layout" in info
+                 else [info["source_module"] + ".wire_bytes"])
+        for wire in wires:
+            key = wire_input_scale_key(wire)
+            files[mapping[key]][key] = wire
+    values = {}
+    for filename, keys in files.items():
+        with safe_open(checkpoint / filename, framework="pt", device="cpu") as shard:
+            for key, wire in keys.items():
+                require(shard.get_slice(key).get_dtype() == "F32", f"invalid activation scale dtype at {key}")
+                value = shard.get_tensor(key).item()
+                require(isfinite(value) and value > 0, f"invalid physical activation scale at {key}")
+                values[wire] = value
+    measured = {name: operative_scales(info, values) for name, info in expected.items()}
+    require(all(measured[name] == operative_scales(info) for name, info in expected.items()),
+            "physical activation scales differ from the served manifest")
+    return measured
 
 
 def frame_identity(info):
@@ -45,11 +72,13 @@ def bind_static_costs(info, units, costs, scale_ref):
 
 
 def cost_table(spec, base, receipt, *, replay_recipe=None):
+    from .joint_served_activation import static_activation_contract_for
+    from .native_execution_contract import require_registered_reference
     from .pact_campaign_io import recorded_wave2c
     historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
         k: replay_recipe[k] for k in ("scope", "receipt")})
     costs = defaultdict(dict)
-    protocol = None
+    protocol = quantizer = None
     for ref in spec["sensitivity"]:
         doc = read_pin(base, ref)
         require(doc.get("plan_inputs_sha256") == receipt.scope.profile_sha256 or historical and "plan_inputs_sha256" not in doc,
@@ -61,6 +90,13 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
                                          "token_scope", "probe_distribution", "temperature", "components"))
         require(protocol in (None, current), "B2 components used different probes")
         protocol = current
+        if not historical:
+            formats = {fmt for choices in doc["per_unit"].values() for fmt in choices}
+            if any(static_activation_contract_for(fmt) for fmt in formats):
+                registered = doc.get("served_quantizer")
+                require_registered_reference(registered)
+                require(quantizer in (None, registered), "B2 shards used different served quantizers")
+                quantizer = registered
         for unit, formats in doc["per_unit"].items():
             require(not costs[unit].keys() & formats.keys(), f"duplicate B2 prices for {unit}")
             costs[unit].update(formats)
@@ -197,6 +233,8 @@ def price(spec, base, output, *, replay_recipe=None):
                 rows, shape = local_geometry(info, inputs["rank_shapes"])
                 require(tuple(rows) == op.role_rows and shape[1] == op.columns, f"rank geometry differs for {key}")
                 identity = frame_identity(info)
+                require(identity["operative_scales"] == census.get("operative_scales", {}).get(module),
+                        f"physical activation scales differ from Stage 2 at {module}")
                 measured = proofs.setdefault(label, identity.copy())
                 require(all(measured[k] == v for k,v in identity.items()), "same frame has different producer roles or activation scales")
             roles = info["source_roles"] if planned else info["roles"]

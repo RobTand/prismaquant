@@ -2,7 +2,7 @@
 from fractions import Fraction
 
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_io import read_pin, require, write
+from .pact_campaign_io import read_pin, require, write, require_spark_host
 
 
 def served_weight_digest(checkpoint):
@@ -13,6 +13,7 @@ def served_weight_digest(checkpoint):
 
 
 def fill_control(spec, base, output, selected, arms):
+    require_spark_host()
     from tessera.uniform_control import main as verify_bytes
 
     from .shipcard_cli import main as shipcard

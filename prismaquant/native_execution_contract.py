@@ -134,15 +134,12 @@ def require_native_execution(inputs, preflight):
     return dict(execution)
 
 
-def require_reference_quantizer(data, activation, probe=None):
-    """Check the static reference stamp before comparing reuse axes."""
-    if not (activation.get('static_contract') or {}).get('measured_as_served'):
-        return None
+def require_registered_reference(reference):
+    """Verify the arithmetic and the build that produced a static A4 price."""
     from .nvfp4_activation_contract import (
         SERVED_QUANTIZER_BACKEND_REGISTERED_OP, SERVED_QUANTIZER_IDENTITY_SCHEMA,
-        SERVED_QUANTIZER_OP, served_quantizer_reuse_differences)
+        SERVED_QUANTIZER_OP)
 
-    reference = data.get('reference_served_quantizer')
     if (not isinstance(reference, dict)
             or reference.get('schema') != SERVED_QUANTIZER_IDENTITY_SCHEMA
             or reference.get('backend') != SERVED_QUANTIZER_BACKEND_REGISTERED_OP
@@ -151,6 +148,15 @@ def require_reference_quantizer(data, activation, probe=None):
             or not all(isinstance(reference.get(key), str) and reference[key]
                        for key in ('platform', 'torch', 'vllm', 'image_content_sha256'))):
         raise ValueError('static native references require their registered served quantizer identity')
+
+
+def require_reference_quantizer(data, activation, probe=None):
+    """Check the static reference stamp before comparing reuse axes."""
+    if not (activation.get('static_contract') or {}).get('measured_as_served'):
+        return None
+    from .nvfp4_activation_contract import served_quantizer_reuse_differences
+    reference = data.get('reference_served_quantizer')
+    require_registered_reference(reference)
     if probe is not None:
         actual = (probe.get('arithmetic') or {}).get('served_quantizer')
         if (not isinstance(actual, dict)

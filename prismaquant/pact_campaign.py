@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import argparse
-import socket
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .pact_campaign_io import SPARK_PLACEMENT, SPARK_STAGES, campaign_label, pin, campaign_json, read_pin, require, write
+from .pact_campaign_io import SPARK_STAGES, campaign_label, pin, campaign_json, read_pin, require, write, require_spark_host
 from .pact_campaign_select import select
 from .pact_campaign_plan import export_plan, build_campaign_plan
 from .pact_campaign_offload import arm_view, body_source
@@ -22,6 +21,7 @@ from .pact_v2_cli import proposal_bytes
 
 
 def solve_case(item, *, root, inputs):
+    require_spark_host()
     name, case = item
     name = campaign_label(name)
     original = dict(**inputs, workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
@@ -49,6 +49,7 @@ def solve_case(item, *, root, inputs):
 
 
 def solve_campaign(spec, base, output, workers, *, schedule_base=None):
+    require_spark_host()
     receipt = pin(base, spec["receipt"])
     scope = read_pin(base, spec["scope"])
     cases = spec["cases"]
@@ -66,6 +67,7 @@ def solve_campaign(spec, base, output, workers, *, schedule_base=None):
 
 def replay_campaign(spec, base, output, workers):
     """Link measured prices, solve, replay proofs, and served selection in one transaction."""
+    require_spark_host()
     def generated(name):
         path = output / name
         return dict(path=name, sha256=file_sha256hex(path))
@@ -90,9 +92,9 @@ def main(argv=None):
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args(argv)
-    if args.stage in SPARK_STAGES and socket.gethostname().split(".")[0] == "dl380g10":
-        parser.error(SPARK_PLACEMENT["placement_reason"])
     try:
+        if args.stage in SPARK_STAGES:
+            require_spark_host()
         spec = campaign_json(args.spec.read_bytes())
         base = args.spec.resolve().parent
         output = args.output.absolute()

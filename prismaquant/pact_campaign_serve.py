@@ -7,7 +7,7 @@ from statistics import mean
 import os
 
 from .pact_campaign_plan import deployed, local_geometry
-from .pact_campaign_io import qualified_image
+from .pact_campaign_io import qualified_image, require_spark_host
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, write
 from .pact_campaign_live import worker
@@ -27,7 +27,16 @@ def serving_options(plan, spec):
         trust_remote_code=False, **({"engram_config": {"disk_offload": True}} if plan["shared_files"] else {}))
 
 
+def measurement_manifest(checkpoint, digest, archive):
+    from .pact_campaign_io import campaign_json, pinned_bytes
+    name = "tessera_serving_manifest.json"
+    ref = dict(path=name, sha256=digest)
+    raw = pinned_bytes(checkpoint, ref)
+    return campaign_json(raw), write(archive, name, raw) if archive is not None else ref
+
+
 def measure_arm(stage, spec, base, output):
+    require_spark_host()
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
     from .pact_campaign_probe import read_tensors
     from vllm import LLM, SamplingParams
@@ -58,7 +67,7 @@ def measure_arm(stage, spec, base, output):
     from tessera.source_digest_cache import SourceDigestCache
     snapshot = SourceSnapshot(checkpoint, SourceDigestCache.fingerprint)
     from .pact_campaign_io import loader_inventory
-    loader_inventory(checkpoint, snapshot=snapshot, readonly=True)
+    loader_files = loader_inventory(checkpoint, snapshot=snapshot, readonly=True)
     snapshot.watch(checkpoint/"config.json")
     modules, assignment = {}, {}
     manifest_ref = None
@@ -88,11 +97,21 @@ def measure_arm(stage, spec, base, output):
         from .pact_campaign_io import readonly_files
         readonly_files([manifest_path])
         snapshot.watch(manifest_path)
-        manifest_ref = dict(path=manifest_path.name, sha256=spec["manifest_sha256"])
-        manifest = read_pin(checkpoint, manifest_ref)
+        manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
         modules, assignment = deployed(plan, topo, manifest)
         rank_frames = bind_export(checkpoint, plan, binding, modules=modules)
+        from .pact_campaign_prices import checkpoint_scales
+        scales = checkpoint_scales(checkpoint, loader_files, modules)
         require(assignment == read_pin(base, spec["assignment"]), "deployed assignment differs")
+    expected_order = None
+    if stage == "stage2":
+        placement = spec["placement"]
+        require(placement["layout"] == "uniform" or "execution_order" in placement,
+                "mixed measurement needs the bootstrap execution order")
+        if "execution_order" in placement:
+            from .pact_campaign_jobs import execution_order
+            expected_order = execution_order(spec | {"execution_order": placement["execution_order"]}, base,
+                                             {b["module"] for b in topo["blocks"]})
     for name, info in modules.items():
         info["fixed"] = name in topo["fixed_wire_manifest"]
         info["local_role_rows"], info["local_shape"] = local_geometry(info, plan["rank_shapes"])
@@ -139,6 +158,8 @@ def measure_arm(stage, spec, base, output):
             plan_inputs_sha256=spec["plan_inputs"]["sha256"], phases=spec["phases"], reps=spec["reps"])
         if "source_token_spans" in spec:
             measurement["source_token_spans_sha256"] = spec["source_token_spans"]["sha256"]
+        if expected_order is not None:
+            measurement["execution_order_sha256"] = placement["execution_order"]["sha256"]
         if "environment" in spec:
             measurement["environment"] = spec["environment"]
         traces = read_tensors(base, spec["routing_traces"]) if plan["stacks"] else {}
@@ -158,7 +179,8 @@ def measure_arm(stage, spec, base, output):
                 routes[name] = [traces[prefix+k][windows,:length].flatten(0,1).tolist() for k in ("topk_ids", "topk_weights")]
             captured, _ = forward(prompts, mode="capture", routes=routes)
             order = captured[0]["order"]
-            require(all(row["order"] == order for row in captured), "TP ranks observed different traces")
+            require(expected_order in (None, order) and all(row["order"] == order for row in captured),
+                    "execution order differs from bootstrap or across TP ranks")
             rng = Random(f"{spec['seed']}/{spec['arm']}/{phase}")
             draws = [defaultdict(list) for _ in ranks]
             for rep in range(spec["reps"]):
@@ -208,7 +230,7 @@ def measure_arm(stage, spec, base, output):
                     launches={ph:[rr[m]["symbol"],rr[m]["decoder"]] for ph,rr in records[r].items()})
             census = dict(**inventories[r], native_extensions=extensions[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
                 isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],
-                wire_container_bytes=wire, isolated=times[r], launch_records=records[r], runtime=runtime)
+                wire_container_bytes=wire, operative_scales=scales, isolated=times[r], launch_records=records[r], runtime=runtime)
             if degree > 1:
                 frames = rank_frames[r]
                 census["rank_frames_sha256"] = codec.sha256(frames)

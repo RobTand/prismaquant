@@ -5,7 +5,7 @@ import re
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_plan import producer_blocks
-from .pact_campaign_io import SPARK_PLACEMENT, placement_layout, qualified_image, wire_roles
+from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
 
 
@@ -72,6 +72,8 @@ def plan_placements(spec, base, output):
         require(placement_layout(families) == layout, f"{name}: layout differs from the selected families")
         arms[name] = dict(placement=dict(layout=layout),
                           assignment=write(output, f"{name}.json", codec.encoded(assignment)))
+        if "execution_order" in spec:
+            arms[name]["placement"]["execution_order"] = job_pins(spec["execution_order"], base)
     require(arms, "empty placement set")
     write(output, "placements.json", codec.encoded(arms))
 
@@ -90,12 +92,13 @@ def jobs(spec, base, output, published):
     stage = spec["stage"]
     root = Path(spec["work_dir"])
     require(root.is_absolute(), "work_dir must be absolute")
-    def job_row(name, job, **resources):
-        return dict(name=name, spec=job, hosts=1, **SPARK_PLACEMENT, **resources,
+    def job_row(name, job, mounts=(), **resources):
+        host_mount = dict(type="bind", source="/etc/hostname", destination=str(SPARK_HOST_FILE), options=["bind","ro"])
+        return dict(name=name, spec=job, hosts=1, mounts=[*mounts, host_mount], **SPARK_PLACEMENT, **resources,
                     argv=["python", "-m", "prismaquant.pact_campaign", stage, str(published/job["path"]), str(root/name)])
-    if stage == "solve":
-        job = write(output, "solve.json", codec.encoded(job_pins(spec["measurement"], base)))
-        write(output, "jobs.json", codec.encoded([job_row("solve", job, gpus=0)]))
+    if stage in ("solve", "select"):
+        job = write(output, f"{stage}.json", codec.encoded(job_pins(spec["measurement"], base)))
+        write(output, "jobs.json", codec.encoded([job_row(stage, job, gpus=0)]))
         return
     plan = read_pin(base, spec["plan_inputs"])
     topology = read_pin(base, spec["topology"])
@@ -132,9 +135,9 @@ def jobs(spec, base, output, published):
         if stage in ("wire-shard", "stage1", "capture-routes") or (stage == "stage4" and payload.get("kind") == "teacher"):
             source = Path(plan["model"]).resolve(strict=True)
             mount(source, source)
-            if stage in ("stage1", "capture-routes") and plan["shared_files"]:
-                replica, = {Path(row["source"]).parent for row in plan["shared_files"]["files"].values()}
-                mount(replica, replica)
+        if stage in ("stage1", "capture-routes", "stage2", "stage4") and plan["shared_files"]:
+            replica, = {Path(row["source"]).parent for row in plan["shared_files"]["files"].values()}
+            mount(replica, replica)
         if stage in ("export-arm", "stage2", "stage4") and plan["shared_files"]:
             view = payload["checkpoint_mounts"]
             target = Path(payload["body_source" if stage == "export-arm" else "checkpoint"])

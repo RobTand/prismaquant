@@ -216,7 +216,11 @@ def assemble_stage2(spec, base, output):
             inputs = census["measurement"]
             require(inputs.get("source_token_spans_sha256") == evidence.get("source_token_spans", {}).get("sha256"),
                     "different or missing source token spans contract")
-            layout = census["placement"]["layout"]
+            placement = census["placement"]
+            layout = placement["layout"]
+            order_digest = placement.get("execution_order", {}).get("sha256")
+            require((layout == "uniform" or order_digest) and inputs.get("execution_order_sha256") == order_digest,
+                    "different or missing bootstrap execution order")
             split = "gate" if layout == "alternating" else "fit"
             require(inputs["split"] == split and inputs["ids_sha256"] == evidence[split+"_ids"]["sha256"]
                     and inputs["source_files_sha256"] == spec["source_files"]["sha256"]

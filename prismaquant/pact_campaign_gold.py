@@ -244,7 +244,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     artifact = dict(weight_content_sha256=served_weight_digest(checkpoint),quantizable_params=priced["quantizable_params"],wire_bytes=wire,container_bytes=containers,
         payload_bpp=8*(wire-sum(priced["fixed_frames"].values()))/priced["quantizable_params"],
         wire_digests=digests, exported_wire_sha256=codec.sha256(digests), assignment_sha256=codec.sha256(assignment),
-        manifest=dict(manifest_ref,path=str(checkpoint/manifest_ref["path"])))
+        manifest=manifest_ref)
     dispatch = dict(gate_ids_sha256=gate, manifest_sha256=manifest_ref["sha256"], phases=coverage)
     artifact["workload_dispatch"] = dispatch
     if arm["kind"] == "pact":
@@ -269,13 +269,14 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                     for info in modules.values() for unit in info["member_order"] if unit in assignment}
         arm["tessera_serving_scope"] = scope_provenance(target, contexts)
         export_metadata = dict(tessera_serving_scope=arm["tessera_serving_scope"])
-        if hessian := read_pin(checkpoint,manifest_ref).get("tessera_hessian"):
+        if hessian := read_pin(output,manifest_ref).get("tessera_hessian"):
             arm["hessian"] = hessian
             export_metadata["tessera_hessian"] = hessian
         receipt["export_metadata_sha256"] = codec.sha256(export_metadata)
         arm.update(replay=dict(case=spec["case"],point_id=point["point_id"]),
                    promotion_receipt=write(output,"served_validation.json",codec.encoded(receipt)))
     else:
+        arm["workload_dispatch_sha256"] = codec.sha256(dispatch)
         endpoint = priced["uniform_endpoints"][spec["uniform_endpoint"]]
         require(arm["kind"] == "uniform" and endpoint["resident_by_rank"] == resident and endpoint["wire_bytes"] == wire
                 and all(modules[n]["format"] == f for n,f in endpoint["format_by_block"].items()), "uniform census differs")

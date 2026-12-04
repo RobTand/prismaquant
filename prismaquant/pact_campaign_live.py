@@ -75,19 +75,28 @@ class LiveProbe:
         return event
 
     def wrap(self, name, owner, original):
+        from inspect import signature
+        parameters = signature(original)
         def run(layer, x, *args, **kwargs):
             if not self.mode:
                 return original(layer, x, *args, **kwargs)
             require(layer is owner and name not in self.handles, f"duplicate native invocation at {name}")
-            if name in self.routes:
-                weights, ids, *rest = args
-                want_ids, want_weights = self.routes[name]
-                require(want_ids.shape == ids.shape and want_weights.shape == weights.shape, "route shape differs")
-                args = (want_weights.to(weights), want_ids.to(ids), *rest)
-            if self.mode == "capture":
-                self.inputs[name] = (original, layer, x.detach().clone(), args, kwargs)
+            operands = (layer, x, *args)
+            if name in self.routes or self.mode == "capture":
+                call = parameters.bind(*operands, **kwargs)
+                if name in self.routes:
+                    for key, wanted in zip(("topk_ids", "topk_weights"), self.routes[name], strict=True):
+                        actual = call.arguments[key]
+                        require(wanted.shape == actual.shape, "route shape differs")
+                        call.arguments[key] = wanted.to(actual)
+                if self.mode == "capture":
+                    def capture(value):
+                        return value.detach().clone() if self.torch.is_tensor(value) else value
+                    self.inputs[name] = (original, tuple(map(capture, call.args)),
+                                         {k:capture(v) for k,v in call.kwargs.items()})
+                operands, kwargs = call.args, call.kwargs
             start = self.event() if self.mode in ("joined", "left") else None
-            out = original(layer, x, *args, **kwargs)
+            out = original(*operands, **kwargs)
             self.handles[name] = (start, self.event()) if start is not None else None
             if self.mode == "capture":
                 self.outputs[name] = out.detach().clone()
@@ -144,10 +153,10 @@ class LiveProbe:
         self.torch.cuda.synchronize()
         events = {}
         for name in order:
-            method, owner, x, args, kwargs = self.inputs[name]
+            method, args, kwargs = self.inputs[name]
             self.torch.cuda._sleep(cycles)
             start = self.event()
-            out = method(owner, x, *args, **kwargs)
+            out = method(*args, **kwargs)
             events[name] = start, self.event()
             require(self.torch.equal(out, self.outputs[name]), f"isolated output differs at {name}")
         self.torch.cuda.synchronize()

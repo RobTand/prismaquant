@@ -5,7 +5,7 @@ import os
 import stat
 
 from .digests import DIRECT_ASCII_STRICT as codec, file_range_sha256hex, file_sha256hex
-from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, write
+from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, write, require_spark_host
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 
 from .pact_campaign_io import INDEX, loader_inventory, readonly_files
@@ -94,7 +94,10 @@ def bind_export(checkpoint, plan, binding, *, composed=True, modules=None):
     index = checkpoint/INDEX
     shared = plan["shared_files"] if composed else {}
     expected_index = binding["index_sha256" if composed else "body_index_sha256"]
-    require(mapping == binding["tensors"] | shared.get("weight_map", {})
+    require(binding["files"].keys() == set(binding["tensors"].values())
+            and binding["files"].keys().isdisjoint(shared.get("files", {}))
+            and binding["tensors"].keys().isdisjoint(shared.get("weight_map", {}))
+            and mapping == binding["tensors"] | shared.get("weight_map", {})
             and (file_sha256hex(index) if index.exists() else None) == expected_index
             and file_sha256hex(checkpoint/"config.json") == binding["config_sha256"]
             and all(file_sha256hex(checkpoint/name) == sha for name,sha in binding["files"].items()),
@@ -196,6 +199,7 @@ def arm_view(spec, base, output):
 
 def export_arm(spec, base, output):
     """Adopt the exact scored wires in a normal Tessera checkpoint export."""
+    require_spark_host()
     import errno
     import os
     from shutil import copyfile
