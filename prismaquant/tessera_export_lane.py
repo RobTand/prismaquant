@@ -1336,7 +1336,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
     """
     from .lane_eligibility import (
         SCOPED_LANE_SCHEMAS, QUALIFICATION_DEVICE_QUALIFIED, ROUTE_STATUS_BACKED,
-        ROUTE_STATUS_BACKED_WITH_SERVE_FLAG, ServingContext, cell_matches_serving_context,
+        ROUTE_STATUS_BACKED_WITH_SERVE_FLAG, cell_matches_serving_context,
         load_eligibility_table, load_published_formats, resolve_unit_route,
         unit_structural_facts,
     )
@@ -1346,8 +1346,10 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
         POPULATION_KEY, PROJECTION_KEY, ExpertProjectionError, carried_units,
         expand_stack_decision_assignment,
     )
-    from .tessera_serving_scope import ServingTarget, serving_scope_tp_degree, unit_structure_from_profile
-    from .activation_operators import candidate_activation, resolve_activation_contract
+    from .tessera_serving_scope import (
+        ServingTarget, require_unit_serving_context, serving_scope_tp_degree, unit_structure_from_profile,
+    )
+    from .activation_operators import candidate_activation
 
     path = packaged_contract_path()
     table = load_eligibility_table(contract_path=path)
@@ -1466,16 +1468,10 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
             if name != owner and name in by_unit and by_unit[name] != context_payload:
                 raise TesseraExportLaneError(
                     f"{name}: source serving context disagrees with packed decision {owner}")
-            if not isinstance(context_payload, Mapping):
-                raise TesseraExportLaneError(f"{name}: allocation is missing per-unit serving context")
-            recorded = ServingContext(**context_payload)
-            family = fmt.partition("@")[0].rsplit("_R", 1)[0]
-            selected_operator = resolve_activation_contract(family, operator)
-            if (recorded.activation_contract not in (None, selected_operator)
-                    or replace(recorded, activation_contract=operator) != expected):
-                raise TesseraExportLaneError(
-                    f"{name}: allocation context disagrees with the export target or source "
-                    f"structure: recorded={recorded.as_dict()}, expected={expected.as_dict()}")
+            try:
+                require_unit_serving_context(context_payload, expected, unit=name, fmt=fmt)
+            except (TypeError, ValueError) as exc:
+                raise TesseraExportLaneError(str(exc)) from exc
             rows, columns = geometry
             facts = unit_structural_facts(
                 name, fmt, is_routed_moe=structure == STRUCTURE_ROUTED_MOE,

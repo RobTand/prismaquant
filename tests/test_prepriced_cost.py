@@ -85,6 +85,21 @@ def test_valid_input_reports_exact_bytes_without_modifying_file(tmp_path, mode, 
     assert path.read_bytes() == original
 
 
+def test_prepriced_reconciles_explicit_tp_before_issuing_receipt(tmp_path, bf16_source):
+    payload = _payload(bf16_source)
+    payload["provenance"].update(tp_degree=2, tessera_serving_scope={"tp_degree": 1})
+    path = _write(tmp_path, payload)
+    with pytest.raises(ValueError, match="conflicting.*TP degree"):
+        _validate(bf16_source, path)
+    del payload["provenance"]["tessera_serving_scope"]["tp_degree"]
+    _write(tmp_path, payload)
+    assert _validate(bf16_source, path)["tp_degree"] == 2
+    payload["tp_degree"] = 2
+    _write(tmp_path, payload)
+    with pytest.raises(ValueError, match="unsupported.*TP degree"):
+        _validate(bf16_source, path)
+
+
 @pytest.mark.parametrize("condition", ["missing", "directory", "invalid-pickle", "schema", "empty", "errors-only"])
 def test_invalid_input_refuses_with_path(tmp_path, condition, bf16_source):
     path = _write(tmp_path, _payload(bf16_source))

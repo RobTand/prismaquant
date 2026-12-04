@@ -624,12 +624,13 @@ def test_packed_cotangent_is_checked_after_splitting():
 
 def test_selector_reopening_comparison_row_refuses_before_publication(tmp_path):
     from prismaquant.select_validated_frontier import main
+    from prismaquant.pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE
     source = tmp_path/"reference.json"
     source.write_text('{"q":"TESSERA_E4M3_K1_R1088","moe":"TESSERA_E4M3_K1_R896"}')
     from prismaquant.footprint import assignment_serialization_sha256
     digest = assignment_serialization_sha256(campaign_json(source.read_bytes()))
     validation=write(tmp_path,"validation",codec.encoded({"results":[dict(label="reference",path=str(source),
-        assignment_sha256=digest,bpp=4.0,kl=.1,comparison_only=True)]}))
+        assignment_sha256=digest,bpp=4.0,bpp_scope=PACT_V2_PAYLOAD_BPP_SCOPE,kl=.1,comparison_only=True)]}))
     with pytest.raises(ValueError, match="mixed reference"):
         main(["--validation-json",str(tmp_path/validation["path"]),"--mode","best-kl",
               "--output-layer-config",str(tmp_path/"selected"),"--output-assignment",str(tmp_path/"assignment"),
@@ -747,6 +748,24 @@ def test_stage4_plan_precedes_model_load(tmp_path):
     spec = dict(scope=write(tmp_path, "measured.json", codec.encoded(scope)),plan_inputs={"sha256":"f"*64})
     with pytest.raises(ValueError, match="plan differs"):
         stage4_scope(spec,tmp_path)
+
+
+def test_stage4_tp2_export_metadata_passes_promotion_gate():
+    from prismaquant.pact_campaign_gold import campaign_export_metadata
+    from prismaquant.pact_v2_promotion import _validate_export_metadata
+
+    scope = SimpleNamespace(tensor_parallel=2, execution_mode="eager")
+    assignment = {"q": "TESSERA_E4M3_K1_R1024"}
+    export = campaign_export_metadata(scope, image="local/vllm@sha256:" + "a" * 64, platform="sm_121",
+                                      modules={"q": {"member_order": ["q"]}}, assignment=assignment, manifest={})
+    assert export["tessera_serving_scope"]["tp_degree"] == 2
+    receipt = SimpleNamespace(export_metadata_sha256=codec.sha256(export),
+                              live_resident_bytes=[64, 64], serve_mode="resident")
+    _validate_export_metadata(export, receipt, assignment)
+    export["tessera_serving_scope"]["tp_degree"] = 1
+    receipt.export_metadata_sha256 = codec.sha256(export)
+    with pytest.raises(ValueError, match="TP degree differs from the served rank count"):
+        _validate_export_metadata(export, receipt, assignment)
 
 
 def test_workload_checks_batch_context_and_all_ranks():

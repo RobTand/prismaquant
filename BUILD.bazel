@@ -12596,6 +12596,7 @@ pq_py_library(
         ":prismaquant/serving_profiles",
         ":prismaquant/shape_runtime_prices",
         ":prismaquant/source_format_contracts",
+        ":prismaquant/tessera_serving_scope",
         ":prismaquant/visual_linears",
     ],
 )
@@ -14386,6 +14387,7 @@ pq_py_library(
         ":prismaquant/joint_aura_rows",
         ":prismaquant/lane_eligibility",
         ":prismaquant/measured_runtime_prices",
+        ":prismaquant/output_head",
         ":prismaquant/schemas",
         ":prismaquant/shape_runtime_prices",
         ":prismaquant/tessera_formats",
@@ -16472,6 +16474,7 @@ pq_py_library(
         ":prismaquant/source_prefetch",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_model",
+        ":prismaquant/tessera_serving_scope",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -17670,6 +17673,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
         ":prismaquant/lane_eligibility",
     ],
 )
@@ -18286,6 +18290,7 @@ pq_py_library(
         ":prismaquant/lane_declarations",
         ":prismaquant/lane_eligibility",
         ":prismaquant/layer_config",
+        ":prismaquant/output_head",
         ":prismaquant/pact_quality_types",
         ":prismaquant/rung_allowability",
         ":prismaquant/serving_profile_data",

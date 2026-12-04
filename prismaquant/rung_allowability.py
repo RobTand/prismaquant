@@ -22,6 +22,7 @@ from .allocator_contracts import _shape_from_stats
 from .digests import DIRECT_ASCII_SPACED_STRICT
 from .joint_aura_rows import JointCellCoordinateError, validate_joint_aura_entry
 from .lane_eligibility import _allowable_rung_tables
+from .output_head import is_lm_head_name
 from .schemas import exact_json_equals as _exact_json_equals, strict_json_loads
 from .dev_mode import seal_check
 
@@ -585,7 +586,11 @@ class RungAllowability:
             shape = shape[1:]
         if len(shape) != 2:
             return {"activation_contract": activation}
-        if tensor_parallel > 1:
+        if tensor_parallel > 1 and is_lm_head_name(unit, None):
+            from tessera.vocab_geometry import vocab_parallel_rows
+
+            local = (vocab_parallel_rows(shape[0], tensor_parallel), shape[1])
+        elif tensor_parallel > 1:
             from .shape_runtime_prices import ShapeRuntimeError, served_operator
             try:
                 operator = served_operator({unit: shape}, structure="dense",
@@ -1323,6 +1328,9 @@ def unit_allowability_scope(fmt, unit, stats, serving_context, rung_allowability
                  else serving_context.structure)
     # A research candidate carries the same wire for admission, rendering and byte pricing.
     wire = research_spec.bits_for_shape_fn.recipe if owner.scoped and research_spec is not None else None
+    source_tensor = stats.get("_tessera_tensor_name", unit)
+    if is_lm_head_name(source_tensor, None):
+        unit = source_tensor
     return owner.scope_for_unit(fmt, unit=unit, shape=_shape_from_stats(stats),
         structure=structure, m=m, tensor_parallel=tensor_parallel,
         routing=stats.get("routing"), wire=wire)

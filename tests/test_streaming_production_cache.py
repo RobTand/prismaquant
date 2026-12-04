@@ -589,6 +589,7 @@ def test_tessera_cache_menu_uses_the_assignment_tp_degree(tmp_path):
         "runtime_image": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
     }, "by_unit": {}}
     fmt = "TESSERA_E4M3_K1_R1024"
+    assignment = {"lm_head": fmt}
     path = tmp_path / "allocation.json"
 
     def write_config():
@@ -597,7 +598,11 @@ def test_tessera_cache_menu_uses_the_assignment_tp_degree(tmp_path):
         }))
 
     write_config()
-    assert fmt in _cache_head_formats(tmp_path, Glm5NextProfile(), path)
+    with pytest.raises(ValueError, match="missing per-unit serving context"):
+        _cache_head_formats(tmp_path, Glm5NextProfile(), path, assignment)
+    scope["by_unit"]["lm_head"] = scope["target"] | {"structure": "dense"}
+    write_config()
+    assert fmt in _cache_head_formats(tmp_path, Glm5NextProfile(), path, assignment)
     scope["tp_degree"] = 4
     write_config()
-    assert _cache_head_formats(tmp_path, Glm5NextProfile(), path) == frozenset()
+    assert _cache_head_formats(tmp_path, Glm5NextProfile(), path, assignment) == frozenset()

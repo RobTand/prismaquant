@@ -36,6 +36,7 @@ _DIGEST_FIELDS = (
 )
 _TAIL_FIELDS = frozenset({"kl_p95", "kl_p99", "kl_max"})
 _METRICS = {"bpp": "payload_bpp", "kl": "full_vocab_kl_mean", "kl_stderr": "full_vocab_kl_stderr", "ppl": "ppl"}
+PACT_V2_PAYLOAD_BPP_SCOPE = "tsrfuse1_quantizable_container_bytes"
 DECODE_METRICS = ("itl_p50_ms", "itl_p95_ms", "decode_tok_s", "decode_tok_per_j")
 WHOLE_MODEL_COUNTS = ("total_unique_params", "total_disk_bytes", "total_resident_bytes")
 ACCOUNTING_COUNTS = ("wire_bytes", "quantizable_params", "unquantizable_unique_params", "fixed_resident_bytes")

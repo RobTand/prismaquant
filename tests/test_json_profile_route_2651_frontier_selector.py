@@ -23,7 +23,7 @@ def test_resolved_assignment_payload_uses_direct_utf8_strict(tmp_path, monkeypat
     validation.write_text(json.dumps({"results": [{
         "label": "candidate",
         "path": source,
-        "bpp": 2.3,
+        "bpp": 2.3, "bpp_scope": "body_assignment_tensor_payload",
         "last_token_kl": 0.01,
         "assignment_sha256": identity,
         "resolved_assignment_payload": payload,

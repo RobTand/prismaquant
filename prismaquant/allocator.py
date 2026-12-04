@@ -2320,6 +2320,8 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             cost_data = pickle.load(f)
     validate_probe_payload(probe, args.probe)
     validate_cost_payload(cost_data, args.costs)
+    from .tessera_serving_scope import cost_input_tp_degree
+    tp_degree = cost_input_tp_degree(cost_data, requested=args.pact_tensor_parallel)
     require_no_research_exact_member_scalar(cost_data)
     from prismaquant.joint_aura_rows import prepare_joint_aura_identities
     prepare_joint_aura_identities(cost_data)
@@ -2403,9 +2405,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     from .output_head import native_output_head_formats
 
     head_formats = frozenset()
-    tp_degree = args.pact_tensor_parallel or 1
     if export_container == "tessera" and tessera_serving_target is not None:
-        tp_degree = args.pact_tensor_parallel or lane.allocation_price_tp_degree(cost_data)
         head_formats = lane.allocation_head_formats(
             probe_model_path, model_profile, tessera_serving_target.context("dense"),
             tensor_parallel=tp_degree,

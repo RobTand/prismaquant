@@ -116,7 +116,7 @@ def _assignment_from_json(payload, path, base=None) -> dict[str, str]:
     raw = payload.get("assignment")
     if not isinstance(raw, Mapping):
         raw = payload
-    metadata = set(assignment_standing_fields(payload)).union(_VALIDATION_SERVING_FIELDS) if raw is payload else ()
+    metadata = set(assignment_standing_fields(payload)).union(_VALIDATION_SERVING_FIELDS, {"tp_degree"}) if raw is payload else ()
     merged = {str(k): canonicalize_format(v) for k, v in (base or {}).items()}
     merged.update((str(k), canonicalize_format(v)) for k, v in raw.items()
                   if not is_layer_config_meta_key(k) and k not in metadata)
@@ -134,21 +134,46 @@ def _resolved_quantizable_population(payload, assignment, *, where):
 
 
 def _validation_serving_metadata(payload, *, where):
-    reserved = layer_config_metadata(payload)
+    for parent in ("assignment", "provenance"):
+        block = payload.get(parent)
+        if isinstance(block, Mapping) and {"tp_degree", "tessera_serving_scope"} & block.keys():
+            raise ValueError(f"{where}: unsupported TP degree or scope in {parent}")
+    return _merge_validation_serving_metadata(
+        payload, layer_config_metadata(payload), where=where, sources="between top-level and reserved metadata")
+
+
+def _merge_validation_serving_metadata(left, right, *, where, sources):
+    from .tessera_serving_scope import reconcile_explicit_tp
+
+    degree = reconcile_explicit_tp(left, right)
     resolved = {}
     for key in _VALIDATION_SERVING_FIELDS:
-        if key in payload and key in reserved and payload[key] != reserved[key]:
-            raise ValueError(f"{where}: {key} conflicts between top-level and reserved metadata")
-        if key in payload or key in reserved:
-            resolved[key] = reserved.get(key, payload.get(key))
+        if key in left and key in right:
+            values = (left[key], right[key])
+            if key == "tessera_serving_scope":
+                values = tuple({k: v for k, v in scope.items() if k != "tp_degree"} for scope in values)
+            if values[0] != values[1]:
+                raise ValueError(f"{where}: {key} conflicts {sources}")
+        if key in left or key in right:
+            resolved[key] = right.get(key, left.get(key))
+    if degree is not None:
+        resolved["tp_degree"] = degree
     return resolved
 
 
 def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *, base_metadata=None):
     """Bind the measured assignment and its source claims to the same file read."""
     payload = _load_json(path)
-    assignment = _assignment_from_json(payload, path, base_assignment)
     where = f"assignment {label!r} ({path})"
+    metadata = _merge_validation_serving_metadata(
+        base_metadata or {}, _validation_serving_metadata(payload, where=where),
+        where=where, sources="with the base assignment")
+    if (degree := metadata.pop("tp_degree", None)) is not None:
+        scope = metadata.get("tessera_serving_scope")
+        if scope is None:
+            raise ValueError(f"{where}: explicit TP degree requires tessera_serving_scope")
+        metadata["tessera_serving_scope"] = {**scope, "tp_degree": degree}
+    assignment = _assignment_from_json(payload, path, base_assignment)
     budget = whole_artifact_budget_from_assignment_payload(payload, where=where, assignment=assignment)
     population = _resolved_quantizable_population(payload, assignment, where=where)
     digest = assignment_serialization_sha256(assignment)
@@ -165,13 +190,8 @@ def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *
         row["artifact_byte_scope"] = "selection_upper_bound_tensor_payload_plus_operator_non_tensor_reserve"
     if population is not None:
         row["quantizable_population"] = resolved["quantizable_population"] = population
-    metadata = _validation_serving_metadata(payload, where=where)
-    base_metadata = base_metadata or {}
-    for key in _VALIDATION_SERVING_FIELDS:
-        if key in base_metadata and key in metadata and metadata[key] != base_metadata[key]:
-            raise ValueError(f"{where}: {key} conflicts with the base assignment")
-        if key in metadata or key in base_metadata:
-            row[key] = resolved[key] = metadata.get(key, base_metadata.get(key))
+    row.update(metadata)
+    resolved.update(metadata)
     standing = [*base_standing, *assignment_standing(payload)]
     if standing:
         resolved["source_standing"] = standing
@@ -190,9 +210,9 @@ def _parse_labeled_path(value: str) -> tuple[str, Path]:
 
 def _validation_assignments(base_path, candidates):
     payload = _load_json(base_path)
+    metadata = _validation_serving_metadata(payload, where=f"base assignment ({base_path})")
     base = _assignment_from_json(payload, base_path)
     standing = list(assignment_standing(payload))
-    metadata = _validation_serving_metadata(payload, where=f"base assignment ({base_path})")
     return base, [_resolved_assignment_row(label, str(path), base, standing, base_metadata=metadata)
                   for label, path in map(_parse_labeled_path, candidates)]
 
@@ -1275,6 +1295,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.model = str(resolve_source_checkpoint_path(
         args.model, local_files_only=args.local_files_only,
     ))
+    profile = detect_profile_with_warning(args.model, entrypoint="validate-kl")
+    bpp_by_row = {}
+    for assignment, row in assignments:
+        head_formats = fr.output_head_formats(
+            args.model, profile, export_container=row.get("export_container"),
+            tessera_scope=row.get("tessera_serving_scope"), assignment=assignment,
+        )
+        bpp_by_row[row["label"], row["path"]] = _assignment_bpp_details(
+            stats, assignment, specs_by_name, profile=profile, head_formats=head_formats,
+            where=f"assignment {row['label']!r} ({row['path']})",
+        )
     native_source = source_model_decode_contract(args.model) is not None
     if args.production_weight_cache:
         with Path(args.production_weight_cache).open("rb") as fh:
@@ -1308,23 +1339,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "validate_assignments_kl requires a CUDA-resident model. CPU/offload "
             f"device_map={args.device_map!r} is not allowed."
         )
-    profile = detect_profile_with_warning(
-        args.model,
-        entrypoint="validate-kl",
-    )
-    def assignment_bpp(assignment, row, head_formats):
-        return _assignment_bpp_details(
-            stats, assignment, specs_by_name, profile=profile, head_formats=head_formats,
-            where=f"assignment {row['label']!r} ({row['path']})",
-        )
-
-    bpp_by_row = {}
-    for assignment, row in assignments:
-        head_formats = fr.output_head_formats(
-            args.model, profile, export_container=row.get("export_container"),
-            tessera_scope=row.get("tessera_serving_scope"),
-        )
-        bpp_by_row[row["label"], row["path"]] = assignment_bpp(assignment, row, head_formats)
     staged, cleanup = stage_multimodal(args.model)
     if args.work_dir:
         work_root = Path(args.work_dir)

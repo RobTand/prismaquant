@@ -204,7 +204,8 @@ def test_kl_repeat_summary_single_repeat_tail_list_is_one_element():
     assert tail_eta_auto(summary, "kl_max") == (0.0, "single_repeat")
 
 
-def test_kl_body_overlay_keeps_the_base_head_lane(tmp_path):
+@pytest.mark.parametrize("head_context", ["valid", "missing", "target", "structure", "activation"])
+def test_kl_body_overlay_keeps_the_base_head_lane(tmp_path, head_context):
     import json
 
     import pytest
@@ -223,24 +224,64 @@ def test_kl_body_overlay_keeps_the_base_head_lane(tmp_path):
         "platform": "sm_121", "execution_mode": "eager", "residency": "resident",
         "runtime_image": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
     }, "by_unit": {}}
+    if head_context != "missing":
+        context = scope["target"] | {"structure": "dense"}
+        context.update({
+            "valid": {}, "target": {"platform": "sm_120"}, "structure": {"structure": "routed_moe"},
+            "activation": {"activation_contract": "e4m3_per_row_unfloored_t2"},
+        }[head_context])
+        scope["by_unit"]["lm_head"] = context
     metadata = {"export_container": "tessera", "tessera_serving_scope": scope}
     base, overlay = tmp_path / "base.json", tmp_path / "overlay.json"
     base.write_text(json.dumps({"lm_head": fmt, body: "FP8_E4M3", "__prismaquant__": metadata}))
     overlay.write_text(json.dumps({"assignment": {body: "BF16"}}))
     _, [(assignment, row)] = kl._validation_assignments(base, [str(overlay)])
-    formats = fr.output_head_formats(tmp_path, Glm5NextProfile(),
-        export_container=row["export_container"], tessera_scope=row["tessera_serving_scope"])
+    head_admission = dict(export_container=row["export_container"],
+                          tessera_scope=row["tessera_serving_scope"], assignment=assignment)
+    stats = {name: {"n_params": 16384, "in_features": 256, "out_features": 64} for name in assignment}
+    if head_context != "valid":
+        import pickle
+
+        probe, output = tmp_path / "probe.pkl", tmp_path / "kl.json"
+        probe.write_bytes(pickle.dumps({"stats": stats}))
+        argv = ["--model", str(tmp_path), "--probe", str(probe), "--base-assignment", str(base),
+                "--assignment", str(overlay), "--output", str(output), "--local-files-only",
+                "--formats", f"{fmt},BF16", "--production-weight-cache", str(tmp_path / "absent.pkl")]
+        with pytest.raises(ValueError, match="missing per-unit serving context|context disagrees"):
+            kl.main(argv)
+        assert not output.exists()
+        return
+    formats = fr.output_head_formats(tmp_path, Glm5NextProfile(), **head_admission)
     assert row["resolved_assignment_payload"]["tessera_serving_scope"] == scope
     assert assignment == {"lm_head": fmt, body: "BF16"}
-    stats = {name: {"n_params": 16384, "in_features": 256, "out_features": 64} for name in assignment}
     details = kl._assignment_bpp_details(stats, assignment, {f: fr.get_format(f) for f in assignment.values()},
         profile=Glm5NextProfile(), head_formats=formats)
     assert details["quantizable_entries"] == 2 and details["quantizable_params"] == 32768
     for key, conflicting in (("export_container", "compressed-tensors"),
                              ("tessera_serving_scope", {**scope, "tp_degree": 1})):
         overlay.write_text(json.dumps({"assignment": {body: "BF16"}, key: conflicting}))
-        with pytest.raises(ValueError, match=f"{key} conflicts with the base"):
+        with pytest.raises(ValueError, match="conflicting.*TP degree|export_container conflicts with the base"):
             kl._validation_assignments(base, [str(overlay)])
+
+
+def test_wrapped_overlay_refuses_conflicting_or_misplaced_tp(tmp_path):
+    from prismaquant.validate_assignments_kl import _validation_assignments
+
+    base, overlay = tmp_path / "base.json", tmp_path / "overlay.json"
+    base.write_text(json.dumps({"body": "BF16"}))
+    payload = {"assignment": {"body": "FP8_E4M3"}, "tp_degree": 2,
+               "__prismaquant__": {"tp_degree": 1, "tessera_serving_scope": {}}}
+    overlay.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="conflicting.*TP degree"):
+        _validation_assignments(base, [str(overlay)])
+    payload["__prismaquant__"]["tp_degree"] = 2
+    overlay.write_text(json.dumps(payload))
+    _, [(_, row)] = _validation_assignments(base, [str(overlay)])
+    assert row["resolved_assignment_payload"]["tessera_serving_scope"]["tp_degree"] == 2
+    payload["provenance"] = {"tp_degree": 2}
+    overlay.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="unsupported.*TP degree"):
+        _validation_assignments(base, [str(overlay)])
 
 
 @pytest.mark.parametrize("key,base_value,other_value", [
@@ -262,7 +303,7 @@ def test_overlay_resolves_both_serving_metadata_locations(tmp_path, key, base_va
             "assignment": {"body": "FP8_E4M3"}, key: top, "__prismaquant__": reserved,
         }))
         if error:
-            with pytest.raises(ValueError, match=f"{key} {error}"):
+            with pytest.raises(ValueError, match=f"{key} {error}|conflicting.*TP degree"):
                 _validation_assignments(base, [str(overlay)])
         else:
             _, [(assignment, row)] = _validation_assignments(base, [str(overlay)])

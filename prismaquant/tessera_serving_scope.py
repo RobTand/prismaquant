@@ -20,7 +20,7 @@ A row with none of the three is refused; nothing here guesses a structure.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import re
 from typing import Mapping
 
@@ -202,6 +202,54 @@ def serving_scope_tp_degree(scope: Mapping) -> int:
     if type(tp_degree) is not int or tp_degree < 1:
         raise ValueError("Tessera serving scope requires a positive integer TP degree")
     return tp_degree
+
+
+def reconcile_explicit_tp(*metadata: Mapping, requested: int | None = None) -> int | None:
+    """Check explicit degrees before the caller applies its legacy default."""
+    degrees = set()
+    if requested is not None:
+        degrees.add(serving_scope_tp_degree({"tp_degree": requested}))
+    for block in metadata:
+        scope = block.get("tessera_serving_scope", {})
+        if not isinstance(scope, Mapping):
+            raise ValueError("tessera_serving_scope must be an object")
+        target = scope.get("target")
+        units = scope.get("by_unit")
+        if ((isinstance(target, Mapping) and "tp_degree" in target)
+                or (isinstance(units, Mapping)
+                    and any(isinstance(unit, Mapping) and "tp_degree" in unit for unit in units.values()))):
+            raise ValueError("unsupported TP degree inside tessera_serving_scope target or unit context")
+        degrees.update(serving_scope_tp_degree(part) for part in (block, scope) if "tp_degree" in part)
+    if len(degrees) > 1:
+        raise ValueError(f"conflicting Tessera TP degrees: {sorted(degrees)}")
+    return next(iter(degrees), None)
+
+
+def cost_input_tp_degree(payload: Mapping, *, requested: int | None = None) -> int:
+    """Cost tables declare TP in provenance. The allocator CLI may also declare it."""
+    sources = (payload, payload.get("meta"), payload.get("__prismaquant__"))
+    if any(isinstance(block, Mapping) and {"tp_degree", "tessera_serving_scope"} & block.keys()
+           for block in sources):
+        raise ValueError("unsupported cost input TP degree or scope outside provenance")
+    provenance = payload.get("provenance") or {}
+    if not isinstance(provenance, Mapping):
+        raise ValueError("cost input provenance must be an object")
+    return reconcile_explicit_tp(provenance, requested=requested) or 1
+
+
+def require_unit_serving_context(recorded, expected: ServingContext, *, unit: str, fmt: str) -> None:
+    """Check that the recorded context agrees with the target and assigned format."""
+    from .activation_operators import resolve_activation_contract, weight_format
+
+    if not isinstance(recorded, Mapping):
+        raise ValueError(f"{unit}: allocation is missing per-unit serving context")
+    context = ServingContext(**recorded)
+    operator = resolve_activation_contract(weight_format(fmt).rsplit("_R", 1)[0], expected.activation_contract)
+    if (context.activation_contract not in (None, operator)
+            or replace(context, activation_contract=expected.activation_contract) != expected):
+        raise ValueError(
+            f"{unit}: allocation context disagrees with the export target or source "
+            f"structure: recorded={context.as_dict()}, expected={expected.as_dict()}")
 
 
 def scope_provenance(target: ServingTarget | None,

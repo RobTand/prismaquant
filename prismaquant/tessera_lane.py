@@ -277,20 +277,22 @@ def allocation_head_formats(model_path, profile, context, *, tensor_parallel=1):
     return tessera_output_head_formats(model_path, profile, context, tensor_parallel=tensor_parallel)
 
 
-def assignment_output_head_formats(model_path, profile, scope):
-    from .tessera_serving_scope import ServingTarget, serving_scope_tp_degree
+def assignment_output_head_formats(model_path, profile, scope, *, assignment=None):
+    from dataclasses import replace
+    from .activation_operators import candidate_activation
+    from .output_head import is_lm_head_name
+    from .tessera_serving_scope import ServingTarget, require_unit_serving_context, serving_scope_tp_degree
 
-    if scope is None:
-        return frozenset()
-    target = ServingTarget(**scope["target"])
-    return allocation_head_formats(model_path, profile, target.context("dense"),
-                                   tensor_parallel=serving_scope_tp_degree(scope))
-
-
-def allocation_price_tp_degree(cost_data):
-    from .tessera_serving_scope import serving_scope_tp_degree
-
-    return serving_scope_tp_degree(cost_data.get("provenance") or {})
+    context = None if scope is None else ServingTarget(**scope["target"]).context("dense")
+    for name, fmt in (assignment or {}).items():
+        if is_lm_head_name(name, profile) and is_tessera_format_name(fmt):
+            by_unit = (scope or {}).get("by_unit", {})
+            if context is None or not isinstance(by_unit, Mapping):
+                raise ValueError(f"{name}: allocation is missing per-unit serving context")
+            expected = replace(context, activation_contract=candidate_activation(fmt))
+            require_unit_serving_context(by_unit.get(name), expected, unit=name, fmt=fmt)
+    return (frozenset() if context is None else allocation_head_formats(
+        model_path, profile, context, tensor_parallel=serving_scope_tp_degree(scope)))
 
 
 def allocation_serving_target(args, *, target_platform):

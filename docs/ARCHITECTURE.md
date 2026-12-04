@@ -25220,9 +25220,11 @@ verified to supply the head's quantization config in stock vLLM. LFM2-MoE always
 omit the head's quantization config. On Tessera, the pinned producer checks
 the complete tensor inventory. The menu checks the global vocabulary for
 padding and checks the row shard at the assignment's TP degree against the
-pinned runtime contract. The format must match a qualified cell. The pipeline
-and allocator use the tensor parallel degree from the prepriced cost table.
-A serving scope without a degree means TP1.
+pinned runtime contract. Candidate and final allowability use the producer's
+vocabulary-parallel row count for the exact head. The format must match a qualified cell.
+Prepriced intake, direct allocation, and KL overlays compare explicit tensor
+parallel degrees before applying the TP1 default. Stage 4 promotion receipts,
+fixed MTP reselection, and frontier output preserve the measured serving degree.
 
 Streamed calibration collects a terminal head after the decoder layers.
 Selected pricing copies the terminal head from the resident source or reads
@@ -25233,7 +25235,12 @@ A tied head or a head the lane refuses stays in the fixed source footprint.
 KL validation, frontier selection, and shipcards record
 `body_and_head_assignment_tensor_payload` when the denominator includes the head.
 They record `body_assignment_tensor_payload` for body-only measurements.
-Production cache builds and KL validation use the same admission policy.
+Frontier selection uses the recorded parameter count to resolve a missing scope.
+It requires remeasurement when the count cannot identify the population.
+All comparison rows must use the same scope before the selector ranks them.
+PACT compares its measured container payloads on their own scope.
+The cache builder and KL validator check a quantized Tessera head's per-unit
+context before rendering or measurement. The exporter uses the same check.
 The non-head profile pin lift remains available for scoped campaigns.
 
 `allocator_solver.py`. Multi-choice knapsack DP over average-bits-per-parameter bins,

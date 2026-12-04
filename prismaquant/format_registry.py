@@ -163,14 +163,15 @@ def format_is_producer_eligible(name: str, *, context_by_unit=None) -> bool:
     return True
 
 
-def output_head_formats(model_path, profile, *, export_container=None, tessera_scope=None):
+def output_head_formats(model_path, profile, *, export_container=None, tessera_scope=None, assignment=None):
     """Resolve the head menu for a cache or validator reading an assignment."""
     if export_container == "gguf":
         return frozenset()
     if export_container == "tessera" or tessera_scope is not None:
         from .lane_spec import lane_plugin
 
-        return lane_plugin("tessera").assignment_output_head_formats(model_path, profile, tessera_scope)
+        return lane_plugin("tessera").assignment_output_head_formats(
+            model_path, profile, tessera_scope, assignment=assignment)
     from .output_head import native_output_head_formats
 
     return native_output_head_formats(model_path, profile)

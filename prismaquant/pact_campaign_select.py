@@ -8,7 +8,7 @@ from statistics import mean, stdev
 from .commingling_receipt import ComminglingScope
 from .digests import DIRECT_ASCII_STRICT as codec
 from .footprint import assignment_serialization_sha256
-from .pact_v2_promotion import admit_served_pact_v2_proposal, build_validated_frontier_row
+from .pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE, admit_served_pact_v2_proposal, build_validated_frontier_row
 from .select_validated_frontier import main as select_frontier, parse_tail_eta
 
 
@@ -174,7 +174,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             digest = assignment_serialization_sha256(assignment)
             require(artifact["assignment_sha256"] == codec.sha256(assignment),
                     f"{name}: control export differs")
-            rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest}
+            rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest,
+                                "bpp_scope": PACT_V2_PAYLOAD_BPP_SCOPE}
             continue
         path = output / name / "admitted.json"
         path.parent.mkdir(parents=True)

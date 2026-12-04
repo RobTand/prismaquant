@@ -2402,7 +2402,12 @@ def _validate_build_bpp(build: Mapping[str, Any]) -> None:
     if scope in (BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE) and population is not None:
         head = population.get("head") if isinstance(population, Mapping) else None
         params = head.get("params") if isinstance(head, Mapping) else None
-        if type(params) is not int or params < 0 or bool(params) != (scope == HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE):
+        body = population.get("body") if isinstance(population, Mapping) else None
+        count = claim.get("quantizable_params")
+        measured_body = (scope == BODY_ASSIGNMENT_BPP_SCOPE and isinstance(body, Mapping)
+                         and type(count) is int and count > 0 and count == body.get("params"))
+        if (type(params) is not int or params < 0
+                or not (measured_body or bool(params) == (scope == HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE))):
             raise ValueError("build.achieved_bpp.scope differs from the quantizable population")
 
 
@@ -3757,6 +3762,8 @@ def _allocator_achieved_bpp_claim(
             "source": f"layer_config.json:{selected_by}",
             "selected_label": meta.get("selected_label"),
             "scope": meta.get("selected_achieved_bits_scope", meta.get("achieved_bits_scope")),
+            **({"quantizable_params": meta["selected_bpp_quantizable_params"]}
+               if "selected_bpp_quantizable_params" in meta else {}),
             "note": (
                 "the bpp of the assignment this recipe actually holds, stamped "
                 "by the stage that selected it; it describes the recipe, not "

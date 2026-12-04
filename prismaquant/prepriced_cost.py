@@ -289,7 +289,7 @@ def validate_prepriced_cost(
     from .research_cost_acceptance import accepted_cost_provenance
     from .schemas import validate_cost_payload
     from .lane_spec import single_lane_hook
-    from .tessera_serving_scope import serving_scope_tp_degree
+    from .tessera_serving_scope import cost_input_tp_degree
 
     input_path = Path(path).absolute()
     source = _input_path(input_path)
@@ -307,7 +307,7 @@ def validate_prepriced_cost(
         provenance = payload.get("provenance")
         if not isinstance(provenance, Mapping):
             raise ValueError("provenance.cost_mode is unstamped; an explicit override requires its producer's mode")
-        tp_degree = serving_scope_tp_degree(provenance)
+        tp_degree = cost_input_tp_degree(payload)
         stamped = provenance.get("cost_mode")
         if not isinstance(stamped, str) or stamped not in COST_MODE_OBJECTIVE_CURRENCY:
             raise ValueError(

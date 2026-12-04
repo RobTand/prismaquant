@@ -144,6 +144,16 @@ def run_workload(phases, gate_coords, ids, scope, labels, checks, forward):
     return coverage, platforms
 
 
+def campaign_export_metadata(scope, *, image, platform, modules, assignment, manifest):
+    from .tessera_serving_scope import ServingTarget, scope_provenance
+
+    target = ServingTarget(platform, image, scope.execution_mode, "resident")
+    contexts = {unit: target.context("routed_moe" if "source_layout" in info else "dense")
+                for info in modules.values() for unit in info["member_order"] if unit in assignment}
+    return {"tessera_serving_scope": scope_provenance(target, contexts, tp_degree=scope.tensor_parallel),
+            **({"tessera_hessian": manifest["tessera_hessian"]} if manifest.get("tessera_hessian") else {})}
+
+
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales):
     from .kl_measurement import summarize_per_sequence_kl
     from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
@@ -262,16 +272,12 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             workload_dispatch_sha256=codec.sha256(dispatch),native_dispatches=native,fallback_dispatches=0,verdict="pass")
         proposal = read_pin(base,spec["proposal"])
         require(proposal["__prismaquant__"]["prefill_frontier_replay"]["point_id"] == point["point_id"], "different replay")
-        from .tessera_serving_scope import ServingTarget, scope_provenance
         platform, = platforms
-        target = ServingTarget(platform, spec["image"], runtime["execution_mode"], "resident")
-        contexts = {unit: target.context("routed_moe" if "source_layout" in info else "dense")
-                    for info in modules.values() for unit in info["member_order"] if unit in assignment}
-        arm["tessera_serving_scope"] = scope_provenance(target, contexts)
-        export_metadata = dict(tessera_serving_scope=arm["tessera_serving_scope"])
-        if hessian := read_pin(output,manifest_ref).get("tessera_hessian"):
+        export_metadata = campaign_export_metadata(scope, image=spec["image"], platform=platform,
+            modules=modules, assignment=assignment, manifest=read_pin(output, manifest_ref))
+        arm["tessera_serving_scope"] = export_metadata["tessera_serving_scope"]
+        if hessian := export_metadata.get("tessera_hessian"):
             arm["hessian"] = hessian
-            export_metadata["tessera_hessian"] = hessian
         receipt["export_metadata_sha256"] = codec.sha256(export_metadata)
         arm.update(replay=dict(case=spec["case"],point_id=point["point_id"]),
                    promotion_receipt=write(output,"served_validation.json",codec.encoded(receipt)))

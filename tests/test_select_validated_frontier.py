@@ -11,6 +11,7 @@ import math
 import pytest
 
 from prismaquant.footprint import assignment_serialization_sha256
+from prismaquant.layer_config import BODY_ASSIGNMENT_BPP_SCOPE as BODY_BPP
 from prismaquant.select_validated_frontier import (
     DEFAULT_TAIL_ETA,
     DEFAULT_TAIL_VETO,
@@ -62,7 +63,7 @@ def _with_verified_allocations(tmp_path, rows):
     assignment = {"model.layers.0.mlp.down_proj": "NVFP4"}
     path = tmp_path / "allocation.json"
     path.write_text(json.dumps({"assignment": assignment}))
-    return [row | dict(path=str(path), label=row.get("label", Path(row["path"]).stem),
+    return [dict(bpp_scope=BODY_BPP) | row | dict(path=str(path), label=row.get("label", Path(row["path"]).stem),
                        assignment_sha256=assignment_serialization_sha256(assignment)) for row in rows]
 
 
@@ -224,7 +225,7 @@ def test_comparison_scope_precedes_tail_veto(tmp_path, mode, scope):
 def test_whole_model_bpp_requires_explicit_totals(tmp_path):
     artifact = tmp_path / "artifact.json"
     artifact.write_text(json.dumps({"total_unique_params": 400, "total_disk_bytes": 280}))
-    measured, = measured_rows([dict(path=str(artifact), bpp=4.25, kl=.03, whole_artifact_upper_bound_bytes=900)])
+    measured, = measured_rows([dict(path=str(artifact), bpp=4.25, kl=.03, bpp_scope=BODY_BPP, whole_artifact_upper_bound_bytes=900)])
     assert measured["bpp"] == measured["quantizable_bpp"] == 4.25
     assert measured["whole_model_disk_bpp"] == 5.6
     assert measured["artifact_bytes"] == 900
@@ -240,7 +241,7 @@ def test_whole_model_bpp_requires_explicit_totals(tmp_path):
 def test_selector_checks_legacy_totals_against_model_accounting(tmp_path, counts, error):
     artifact = tmp_path / "artifact.json"
     artifact.write_text(json.dumps(dict(resident_by_rank=[40, 20], wire_bytes=40)))
-    row = dict(path=str(artifact), bpp=4.25, kl=.03, bpp_quantizable_params=80)
+    row = dict(path=str(artifact), bpp=4.25, kl=.03, bpp_scope=BODY_BPP, bpp_quantizable_params=80)
     totals = dict(total_resident_bytes=60, total_disk_bytes=40, total_unique_params=80)
     measured, = measured_rows([row | totals])
     assert measured["whole_model_disk_bpp"] == 4 and measured["whole_model_resident_bpp"] == 6
@@ -284,7 +285,7 @@ def test_resolved_payload_ignores_replaced_source_accounting(tmp_path):
     row = {
         "label": "resolved",
         "path": str(replaced),
-        "bpp": 4.5,
+        "bpp_scope": BODY_BPP, "bpp": 4.5,
         "last_token_kl": 0.10,
         "assignment_sha256": digest,
         "resolved_assignment_payload": resolved_payload,
@@ -474,7 +475,7 @@ def _validation_row(label, bpp, kl, predicted, basis=_ROW_ESTIMATE, path=None):
     mse = {"predicted_dloss_sum": predicted, "output_mse_sum": 1.0}
     if basis is not None:
         mse["predicted_dloss_basis"] = basis
-    return {"label": label, "path": str(path or f"{label}.json"), "bpp": bpp,
+    return {"label": label, "path": str(path or f"{label}.json"), "bpp_scope": BODY_BPP, "bpp": bpp,
             "last_token_kl": kl, "mse": mse}
 
 
@@ -613,7 +614,7 @@ def test_select_validated_frontier_cli_writes_layer_config(tmp_path):
         "results": [{
             "label": "candidate",
             "path": str(assignment_path),
-            "bpp": 5.0,
+            "bpp_scope": BODY_BPP, "bpp": 5.0,
             "last_token_kl": 0.01,
             "assignment_sha256": assignment_serialization_sha256(assignment),
             "format_counts": {"NVFP4": 1, "MXFP8_E4M3": 1, "BF16": 1},
@@ -632,6 +633,7 @@ def test_select_validated_frontier_cli_writes_layer_config(tmp_path):
     assert completed.returncode == 0, completed.stderr
 
     payload = json.loads(layer_config.read_text())
+    assert payload.pop("__prismaquant__")["selected_achieved_bits_scope"] == BODY_BPP
     assert set(payload) == {
         "model.layers.0.self_attn.q_proj",
         "model.layers.0.mlp.down_proj",
@@ -667,7 +669,7 @@ def test_selector_uses_validator_resolved_full_assignment_not_raw_delta(tmp_path
         "results": [{
             "label": "candidate",
             "path": str(raw_path),
-            "bpp": 2.3,
+            "bpp_scope": BODY_BPP, "bpp": 2.3,
             "last_token_kl": 0.01,
             "assignment_sha256": resolved["assignment_sha256"],
             "resolved_assignment_payload": resolved,
@@ -685,6 +687,74 @@ def test_selector_uses_validator_resolved_full_assignment_not_raw_delta(tmp_path
     assert emitted["assignment"] == resolved["assignment"]
     emitted_layer = json.loads(layer_config.read_text())
     assert set(emitted_layer) >= {body, visual}
+
+
+@pytest.fixture
+def measured_head_row(tmp_path):
+    source = tmp_path / "measured.json"
+    assignment = {"body": "FP8_E4M3", "lm_head": "BF16"}
+    scope = {"target": {"platform": "sm_121", "residency": "resident",
+                        "execution_mode": "eager", "runtime_image": "vllm@sha256:" + "a" * 64},
+             "by_unit": {}, "tp_degree": 2}
+    resolved = {
+        "schema": "prismaquant.validated_resolved_assignment.v1", "source_path": str(source),
+        "assignment": assignment, "export_container": "tessera", "tessera_serving_scope": scope,
+        "assignment_sha256": assignment_serialization_sha256(assignment),
+        "quantizable_population": {"body": {"params": 256}, "head": {"params": 256, "mode": "selectable"},
+                                   "selectable": {"params": 512}},
+    }
+    source.write_text(json.dumps({"assignment": assignment}))
+    return {"label": "legacy", "path": str(source), "assignment_sha256": resolved["assignment_sha256"],
+            "resolved_assignment_payload": resolved, "resolved_assignment_payload_sha256": _canonical_payload_sha256(resolved),
+            "bpp": 10.0, "bpp_quantizable_params": 256, "kl": .01}
+
+
+@pytest.mark.parametrize("conflict", [None, "tp", "container"])
+def test_selector_publishes_hash_bound_serving_scope(tmp_path, measured_head_row, conflict):
+    row = measured_head_row | {"export_container": "compressed-tensors", "tessera_serving_scope": {}}
+    selected = row["resolved_assignment_payload"]
+    scope = selected["tessera_serving_scope"]
+    recipe, assignment, summary = (tmp_path / f"{name}.json" for name in ("recipe", "assignment", "summary"))
+    validation = tmp_path / "validation.json"
+    validation.write_text(json.dumps({"results": [row]}))
+    args = _selector_args(validation, recipe, assignment, summary)
+    if conflict:
+        recipe.write_text(json.dumps(selected["assignment"] | {"__prismaquant__": {
+            "tessera_serving_scope": scope | {"tp_degree": 1} if conflict == "tp" else scope,
+            "export_container": "compressed-tensors" if conflict == "container" else "tessera",
+        }}))
+        original = recipe.read_bytes()
+        with pytest.raises(ValueError, match="destination.*conflict"):
+            main(args)
+        assert recipe.read_bytes() == original
+        assert not assignment.exists() and not summary.exists()
+    else:
+        assert main(args) == 0
+        meta = json.loads(recipe.read_text())["__prismaquant__"]
+        assert meta["export_container"] == "tessera"
+        assert meta["tessera_serving_scope"] == scope
+        assert meta["selected_achieved_bits"] == 10.0
+        assert meta["selected_achieved_bits_scope"] == "body_assignment_tensor_payload"
+        published = json.loads(assignment.read_text())
+        assert published["export_container"] == "tessera"
+        assert published["tessera_serving_scope"] == scope
+
+
+@pytest.mark.parametrize("params", [None, 384])
+def test_selector_refuses_unattributable_legacy_bpp(measured_head_row, params):
+    with pytest.raises(ValueError, match="remeasure"):
+        select_frontier_point([measured_head_row | {"bpp_quantizable_params": params}])
+
+
+@pytest.mark.parametrize("mode", ["lowest-bpp", "best-kl", "kneedle", "budget", "practical-knee",
+                                  "saturation", "latency-constrained", "best-tok-per-j"])
+def test_selector_refuses_mixed_bpp_populations_before_ranking(measured_head_row, mode):
+    head = measured_head_row | {"label": "head", "bpp": 13.0, "bpp_quantizable_params": 512, "kl": .02}
+    assert select_frontier_point([head])[0]["bpp_scope"] == "body_and_head_assignment_tensor_payload"
+    with pytest.raises(ValueError, match="common bpp"):
+        select_frontier_point([measured_head_row, head], mode=mode, budget_bytes=100)
+    with pytest.raises(ValueError, match="common bpp"):
+        measured_frontier([measured_head_row, head])
 
 
 def test_selector_rejects_spliced_resolved_assignment_payload(tmp_path):
@@ -753,7 +823,7 @@ def test_selector_carries_non_cb_whole_artifact_budget_to_layer_config(tmp_path)
         "results": [{
             "label": "candidate",
             "path": str(assignment_path),
-            "bpp": 4.5,
+            "bpp_scope": BODY_BPP, "bpp": 4.5,
             "last_token_kl": 0.01,
             "assignment_sha256": assignment_serialization_sha256(assignment),
         }],
@@ -783,7 +853,7 @@ def test_selector_refuses_a_retired_codebook_rung(tmp_path):
         "results": [{
             "label": "candidate_cb",
             "path": str(assignment_path),
-            "bpp": 2.3,
+            "bpp_scope": BODY_BPP, "bpp": 2.3,
             "last_token_kl": 0.01,
             "assignment_sha256": assignment_serialization_sha256(assignment),
         }],
@@ -855,7 +925,7 @@ def test_budget_selector_requires_reconciled_export_gate(
         "results": [{
             "label": case,
             "path": str(assignment_path),
-            "bpp": 4.5,
+            "bpp_scope": BODY_BPP, "bpp": 4.5,
             "last_token_kl": 0.01,
             "assignment_sha256": assignment_serialization_sha256(
                 assignment_payload["assignment"]
@@ -903,7 +973,7 @@ def test_budget_cli_tail_veto_inert_ignores_over_cap_tail_columns(tmp_path):
             {
                 "label": "fit",
                 "path": str(fit_path),
-                "bpp": 4.5,
+                "bpp_scope": BODY_BPP, "bpp": 4.5,
                 "last_token_kl": 0.02,
                 "assignment_sha256": digest,
                 "whole_artifact_upper_bound_bytes": 9_000,
@@ -911,7 +981,7 @@ def test_budget_cli_tail_veto_inert_ignores_over_cap_tail_columns(tmp_path):
             {
                 "label": "over",
                 "path": str(over_path),
-                "bpp": 5.0,
+                "bpp_scope": BODY_BPP, "bpp": 5.0,
                 "last_token_kl": 0.01,
                 "kl_max": 0.05,
                 "assignment_sha256": digest,
@@ -945,7 +1015,7 @@ def test_selector_drops_a_stale_cb_stamp_on_a_non_cb_assignment(tmp_path):
         "results": [{
             "label": "candidate",
             "path": str(assignment_path),
-            "bpp": 4.5,
+            "bpp_scope": BODY_BPP, "bpp": 4.5,
             "last_token_kl": 0.01,
             "assignment_sha256": assignment_serialization_sha256(assignment),
         }],
@@ -972,14 +1042,14 @@ def test_select_validated_frontier_diagnostics_include_dominated_rows(tmp_path):
     validation_path = tmp_path / "validation.json"
     validation_path.write_text(json.dumps({
         "results": [
-            {"label": "a", "path": str(assignment_paths["a"]), "bpp": 4.5,
+            {"label": "a", "path": str(assignment_paths["a"]), "bpp_scope": BODY_BPP, "bpp": 4.5,
              "assignment_sha256": assignment_sha256,
              "last_token_kl": 0.10, "mse": {"predicted_dloss_sum": 2.0}},
             # Dominated by a on both bpp and KL, but surrogate ranks it best.
-            {"label": "b", "path": str(assignment_paths["b"]), "bpp": 4.6,
+            {"label": "b", "path": str(assignment_paths["b"]), "bpp_scope": BODY_BPP, "bpp": 4.6,
              "assignment_sha256": assignment_sha256,
              "last_token_kl": 0.30, "mse": {"predicted_dloss_sum": 1.0}},
-            {"label": "c", "path": str(assignment_paths["c"]), "bpp": 5.0,
+            {"label": "c", "path": str(assignment_paths["c"]), "bpp_scope": BODY_BPP, "bpp": 5.0,
              "assignment_sha256": assignment_sha256,
              "last_token_kl": 0.05, "mse": {"predicted_dloss_sum": 3.0}},
         ],
@@ -1216,7 +1286,7 @@ def test_tail_veto_reports_missing_column_rather_than_admitting():
 
 def test_measured_rows_pass_through_tail_columns():
     results = [{
-        "label": "a", "path": "a.json", "bpp": 5.0, "kl_mean": 0.10,
+        "label": "a", "path": "a.json", "bpp_scope": BODY_BPP, "bpp": 5.0, "kl_mean": 0.10,
         "kl_p95": 0.3, "kl_p99": 0.5, "kl_max": 0.9,
         "nll_mean": 2.0, "nll_p99": 3.0,
     }]
@@ -1257,7 +1327,7 @@ def _write_validation(tmp_path, rows, columns=("kl_p99",)):
             "assignment": assignment,
         }))
         results.append({
-            "label": row["label"], "path": str(path), "bpp": row["bpp"],
+            "label": row["label"], "path": str(path), "bpp_scope": BODY_BPP, "bpp": row["bpp"],
             "last_token_kl": row["kl"],
             "assignment_sha256": assignment_serialization_sha256(assignment),
             **{c: row[c] for c in columns if c in row},
@@ -1424,7 +1494,7 @@ def _rate_axis_cli_fixture(tmp_path, *, formats):
             {
                 "label": "alloc_4.0",
                 "path": str(assignment_path),
-                "bpp": 4.0,
+                "bpp_scope": BODY_BPP, "bpp": 4.0,
                 "last_token_kl": 0.02,
                 "assignment_sha256": assignment_serialization_sha256(assignment),
                 "whole_artifact_upper_bound_bytes": _RECEIPT_CANDIDATE_BYTES,
@@ -1433,7 +1503,7 @@ def _rate_axis_cli_fixture(tmp_path, *, formats):
             {
                 "label": "alloc_5.0",
                 "path": str(assignment_path),
-                "bpp": 5.0,
+                "bpp_scope": BODY_BPP, "bpp": 5.0,
                 "last_token_kl": 0.015,
                 "assignment_sha256": assignment_serialization_sha256(assignment),
                 "whole_artifact_upper_bound_bytes": _RECEIPT_CANDIDATE_BYTES,

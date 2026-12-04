@@ -12,7 +12,7 @@ from prismaquant import select_validated_frontier as selector
 from prismaquant import tessera_export_lane as exporter
 from prismaquant import validate_assignments_kl as validator
 from prismaquant.footprint import assignment_serialization_sha256
-from prismaquant.layer_config import prefill_frontier_replay_claim
+from prismaquant.layer_config import BODY_ASSIGNMENT_BPP_SCOPE, prefill_frontier_replay_claim
 from prismaquant.tessera_serving_scope import ServingTarget
 
 META = "__prismaquant__"
@@ -134,7 +134,8 @@ def test_served_metrics_reach_saturation_and_r9(tmp_path, served, replayed):
     legacy_path = tmp_path / "legacy.json"
     legacy = {"model.legacy": "BF16"}
     legacy_path.write_bytes(_canonical(legacy))
-    identity = dict(path=str(legacy_path), assignment_sha256=assignment_serialization_sha256(legacy))
+    identity = dict(path=str(legacy_path), assignment_sha256=assignment_serialization_sha256(legacy),
+                    bpp_scope=promotion.PACT_V2_PAYLOAD_BPP_SCOPE)
     rows = [row, dict(label="tail-loss", bpp=5, kl=.028, kl_max=.60, **identity),
             dict(label="control", bpp=6.5, kl=.030, kl_stderr=.002, kl_max=.14, **identity)]
     expected = ["served", "control"]
@@ -543,7 +544,7 @@ def test_legacy_resolved_assignment_survives_source_replacement(tmp_path, served
     _, row = validator._resolved_assignment_row("legacy", str(path), {}, ())
     path.unlink()
     promotion.admit_served_pact_v2_proposal(**args)
-    row |= {"kl": .21, "bpp": 8}
+    row |= {"kl": .21, "bpp": 8, "bpp_scope": BODY_ASSIGNMENT_BPP_SCOPE}
     picked, _ = selector.select_frontier_point([row])
     assert picked["kl"] == .21 and picked["resolved_assignment_payload"]["assignment"] == legacy
     with pytest.raises(ValueError, match="payload does not match the identity"):
@@ -578,7 +579,8 @@ def test_unreadable_legacy_row_cannot_set_the_kl_budget(tmp_path):
     assignment = {"model.legacy": "BF16"}
     path.write_bytes(_canonical(assignment))
     valid = dict(path=str(path), assignment_sha256=assignment_serialization_sha256(assignment),
-                 bpp=8, kl=.1, decode_workload="B8", decode_tok_per_j=20, kl_max=.2)
+                 bpp=8, bpp_scope=BODY_ASSIGNMENT_BPP_SCOPE, kl=.1,
+                 decode_workload="B8", decode_tok_per_j=20, kl_max=.2)
     low = dict(path=str(tmp_path / "unreadable.json"), bpp=4, kl=.001, decode_workload="B8",
                decode_tok_per_j=5, kl_max=.1)
     options = dict(mode="best-tok-per-j", max_kl_delta=.01, tail_veto="kl_max")
