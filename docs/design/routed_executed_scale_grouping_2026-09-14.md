@@ -41,7 +41,7 @@ and size of the dloss change are not measured.
   contains a per-expert routed projection (`<parent>.experts.<e>.<leaf>`), and
   `None` for dense or native packed units. It raises for a per-expert name that
   `routed_moe_stage` cannot resolve to a `(module, stage)` group.
-- `tessera_menu.priced_static_scales` (allocator and sampled proposal) and
+- `joint_served_activation.priced_static_scales` (allocator and sampled proposal) and
   `tessera_materialization._static_scale_grouping` (selected-wire completion,
   scoped to static-contract selections) stamp through it.
 - `tessera_export_lane.require_priced_export_inputs` refuses an ungroupable

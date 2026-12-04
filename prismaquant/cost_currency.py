@@ -76,7 +76,7 @@ def campaign_currency_families():
     without importing the lane that stamps it. A test holds the declaration
     equal to the stamping module's constant.
     """
-    from .lane_spec import format_families
+    from .lane_declarations import format_families
 
     return tuple(family for family in format_families()
                  if family.cost_currency is not None)
@@ -159,7 +159,7 @@ def require_run_currency(cost_data: Mapping[str, Any]) -> dict[str, Any]:
     identity = ((provenance or {}).get("hessian") or {}).get("calibration_identity") or {}
     calibration = identity.get("calibration_input") or {}
     if calibration.get("schema") == VISION_CALIBRATION_SCHEMA:
-        from .lane_spec import format_family_by_id
+        from .lane_declarations import format_family_by_id
 
         family = format_family_by_id("tessera")
         if (not re.fullmatch(r"[0-9a-f]{64}", str(calibration.get("artifact_sha256")))

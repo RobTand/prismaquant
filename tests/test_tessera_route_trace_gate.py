@@ -26,7 +26,7 @@ import pytest
 from prismaquant import shipcard
 from prismaquant import tessera_route_trace_gate as gate
 from prismaquant.lane_shipcard import open_lane_shipcard
-from prismaquant.lane_spec import load_lane_spec
+from prismaquant.lane_declarations import load_lane_spec
 from prismaquant.shipcard import EXIT_NOT_VERIFIED
 from prismaquant.shipcard_cli import main as shipcard_cli
 

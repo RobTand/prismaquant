@@ -20,7 +20,7 @@ import pytest
 
 from prismaquant import allocator_solver as solver
 from prismaquant import format_registry as fr
-from prismaquant import lane_spec
+from prismaquant import lane_declarations, lane_spec
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -93,7 +93,7 @@ def test_a_licence_without_a_vocabulary_refuses(monkeypatch):
 
 
 def test_every_dp_hook_core_calls_exists_on_the_tessera_plugin():
-    family = lane_spec.format_family_by_id("tessera")
+    family = lane_declarations.format_family_by_id("tessera")
     for hook in ("promotion_class", "is_group_option", "group_option_name",
                  "fused_signature", "parse_format_name",
                  "rung_admission", "menu_mode_in_force",

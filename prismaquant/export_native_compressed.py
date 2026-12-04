@@ -3924,7 +3924,7 @@ def require_compressed_executes_derived_from_scheme() -> frozenset[str]:
     ``rationale`` field explains, it is never the value a gate reads. The
     export preflight runs this before any GPU render.
     """
-    from .lane_spec import load_lane_spec
+    from .lane_declarations import load_lane_spec
 
     derived = derive_executed_activation_formats()
     spec = load_lane_spec("compressed_tensors")

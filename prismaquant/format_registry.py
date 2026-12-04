@@ -210,9 +210,9 @@ def format_family_of(name: object):
     *prefix* test rather than a parse: a family-shaped name naming an illegal
     member is still the family's to refuse, with its own error, not the
     registry's KeyError about an unknown format. Returns a
-    ``lane_spec.LaneFormatFamily`` or ``None`` for a registry format.
+    ``lane_declarations.LaneFormatFamily`` or ``None`` for a registry format.
     """
-    from .lane_spec import format_family_for_name
+    from .lane_declarations import format_family_for_name
 
     return format_family_for_name(name)
 

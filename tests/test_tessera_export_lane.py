@@ -92,7 +92,7 @@ def tessera_repo(tmp_path, monkeypatch):
     something, and a hermetic something is what keeps the pin the only
     variable.
     """
-    from prismaquant.lane_spec import load_lane_spec
+    from prismaquant.lane_declarations import load_lane_spec
 
     from prismaquant import tessera_export_lane as _tel
 
@@ -243,7 +243,7 @@ def test_under_the_pinned_runtime_the_whole_preflight_passes(
 # ---------------------------------------------------------------------------
 def test_executes_is_derived_from_the_packaged_contract():
     """The value a gate reads is a READ of the runtime's table, not a copy."""
-    from prismaquant.lane_spec import load_lane_spec
+    from prismaquant.lane_declarations import load_lane_spec
 
     # The literal is DERIVED here too, by a second implementation, rather than
     # typed: a hand-written tuple re-stales every time the runtime publishes a

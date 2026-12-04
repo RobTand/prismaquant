@@ -41,15 +41,10 @@ if not (pathlib.Path(__file__).resolve().parents[1] / "tools").is_dir():
     pytest.skip("requires a repo checkout (tools/ scripts)",
                 allow_module_level=True)
 
-from prismaquant.lane_spec import (
-    LaneGate,
-    LaneProducerTool,
-    LaneSpec,
-    all_lane_specs,
-    lane_gate_report,
-    lane_spec_for_container,
-    load_lane_spec,
+from prismaquant.lane_declarations import (
+    LaneGate, LaneProducerTool, LaneSpec, all_lane_specs, lane_spec_for_container, load_lane_spec,
 )
+from prismaquant.lane_spec import lane_gate_report
 from prismaquant.lane_shipcard import (
     LaneShipcardError,
     open_lane_shipcard,
@@ -254,7 +249,7 @@ def test_a_lane_declaring_a_slot_the_shipcard_has_no_name_for_is_REFUSED(
     """
     import dataclasses
 
-    from prismaquant import lane_spec as lane_spec_mod
+    from prismaquant import lane_declarations
 
     real = lane_spec_for_container("tessera")
     bogus = dataclasses.replace(
@@ -265,7 +260,7 @@ def test_a_lane_declaring_a_slot_the_shipcard_has_no_name_for_is_REFUSED(
         ),
     )
     monkeypatch.setattr(
-        lane_spec_mod, "lane_spec_for_container", lambda _lane: bogus)
+        lane_declarations, "lane_spec_for_container", lambda _lane: bogus)
     with pytest.raises(KeyError, match="route.entropy"):
         lane_gate_slots("tessera")
 
@@ -564,7 +559,7 @@ def test_a_fourth_lane_slot_with_a_verifier_needs_no_roster_edit(monkeypatch):
 
     import prismaquant.shipcard as shipcard_mod
     from prismaquant import shipcard_slots
-    from prismaquant import lane_spec as lane_spec_mod
+    from prismaquant import lane_declarations
 
     verifiers = shipcard_slots.CORE_LANE_SLOTS
 
@@ -589,7 +584,7 @@ def test_a_fourth_lane_slot_with_a_verifier_needs_no_roster_edit(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        lane_spec_mod, "lane_spec_for_container", lambda _lane: bogus)
+        lane_declarations, "lane_spec_for_container", lambda _lane: bogus)
 
     assert "route.entropy" in lane_gate_slots("tessera")
     assert "route.entropy" in shipcard_mod.required_slots(

@@ -189,7 +189,7 @@ def test_window_replays_raw_full_config_trace(tmp_path, contract, damage):
 
 
 def test_lane_declares_existing_uniform_producer_and_fill_path():
-    from prismaquant.lane_spec import load_lane_spec
+    from prismaquant.lane_declarations import load_lane_spec
     gate = load_lane_spec("tessera").gate("uniform_control")
     assert gate is not None
     assert gate.shipcard_slot == "uniform_control"

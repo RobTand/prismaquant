@@ -334,7 +334,7 @@ def routed_static_scale_grouping(unit_names, *, profile=None) -> dict | None:
     group raises: it cannot be declared anything.
 
     The one producer of the declaration; the allocator
-    (``tessera_menu.priced_static_scales``) and selected-wire completion
+    (``joint_served_activation.priced_static_scales``) and selected-wire completion
     (``tessera_materialization``) both call it (#624).
     """
 

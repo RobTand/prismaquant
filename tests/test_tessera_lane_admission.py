@@ -465,7 +465,7 @@ def test_lane_spec_executes_is_derived_from_the_packaged_contract(packaged_contr
     principle-14 violation written into a principle-14 field. Each glob is a
     ``formats[]`` row's ``name_pattern`` with ``{k}`` replaced by ``*``.
     """
-    from prismaquant.lane_spec import load_lane_spec
+    from prismaquant.lane_declarations import load_lane_spec
 
     rows = packaged_contract["formats"]
     derived = {
@@ -626,7 +626,7 @@ def test_route_admission_refuses_a_drifted_a_side(tmp_path, monkeypatch, package
 
 
 def test_the_tessera_lane_is_declared_and_advisory():
-    from prismaquant.lane_spec import load_lane_spec
+    from prismaquant.lane_declarations import load_lane_spec
 
     spec = load_lane_spec("tessera")
     assert spec.runtime == "vllm+tessera_plugin"

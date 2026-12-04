@@ -591,7 +591,7 @@ def uniform_control_schemas() -> tuple[str, ...]:
     of what is taken on trust: every number in the block is replayed here from
     integers.
     """
-    from prismaquant.lane_spec import rate_axis_lanes
+    from prismaquant.lane_declarations import rate_axis_lanes
 
     return tuple(dict.fromkeys(
         family.uniform_control_schema

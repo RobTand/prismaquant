@@ -117,7 +117,7 @@ def _probe_producer_plan_tool(env: Mapping[str, str] | None,
     module, and :func:`request_expert_projection` also reads the help text to
     learn which options this installed producer carries (PQ #2229).
     """
-    from .lane_spec import load_lane_spec
+    from .lane_declarations import load_lane_spec
 
     for tool in load_lane_spec("tessera").campaign_tools:
         if tool.module == PRODUCER_PLAN_TOOL and tool.output_schema == PROJECTION_SCHEMA:

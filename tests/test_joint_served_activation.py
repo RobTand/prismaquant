@@ -71,7 +71,7 @@ def test_format_scoped_view_preserves_all_old_metadata_and_a8_identity(policy_fi
 
 
 def test_price_receipt_and_allocator_use_actual_group_scale(policy_fixture, monkeypatch):
-    from prismaquant.tessera_menu import priced_static_scales
+    from prismaquant.joint_served_activation import priced_static_scales
     bound, policy, cache, names = policy_fixture
     monkeypatch.setenv('PRISMAQUANT_PROD_ACT_SCALES', '0')
     cache.weights = {(n, FORMAT): '/synthetic' for n in names}

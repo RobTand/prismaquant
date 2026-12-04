@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant import lane_spec, shipcard, shipcard_cli, shipcard_slots
+from prismaquant import lane_declarations, lane_spec, shipcard, shipcard_cli, shipcard_slots
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -83,11 +83,11 @@ def test_a_fourth_lanes_plugin_replay_owns_its_slot(monkeypatch):
         return []
 
     _with_fourth_lane_verifiers(monkeypatch, {"route.entropy": verify_entropy})
-    real = lane_spec.lane_spec_for_container("tessera")
+    real = lane_declarations.lane_spec_for_container("tessera")
     bogus = dataclasses.replace(real, gates=real.gates + (
-        lane_spec.LaneGate(id="route.entropy", runner="true",
+        lane_declarations.LaneGate(id="route.entropy", runner="true",
                            shipcard_slot="route.entropy"),))
-    monkeypatch.setattr(lane_spec, "lane_spec_for_container", lambda _lane: bogus)
+    monkeypatch.setattr(lane_declarations, "lane_spec_for_container", lambda _lane: bogus)
 
     assert "route.entropy" in shipcard.lane_gate_slots("tessera")
     sha = "abc"
@@ -131,10 +131,10 @@ def test_a_world_without_the_lane_has_no_lane_fill_commands(monkeypatch):
 
 
 def test_the_rate_axis_facts_are_lane_data():
-    family = lane_spec.format_family_by_id("tessera")
+    family = lane_declarations.format_family_by_id("tessera")
     assert family.rate_axis
     assert family.uniform_control_schema == "tessera.uniform_control.v1"
-    assert lane_spec.load_lane_spec("tessera").quant_method == "tessera"
+    assert lane_declarations.load_lane_spec("tessera").quant_method == "tessera"
     assert shipcard_slots.uniform_control_schemas() == ("tessera.uniform_control.v1",)
     assert shipcard._is_rate_axis_artifact({"build": {"quant_method": "tessera"}})
     assert shipcard._is_rate_axis_artifact({"build": {"export_container": " Tessera "}})
@@ -143,27 +143,27 @@ def test_the_rate_axis_facts_are_lane_data():
 
 
 def test_no_rate_axis_lane_means_no_rate_axis_artifact(monkeypatch):
-    monkeypatch.setattr(lane_spec, "rate_axis_lanes", lambda: ())
+    monkeypatch.setattr(lane_declarations, "rate_axis_lanes", lambda: ())
     assert not shipcard._is_rate_axis_artifact({"build": {"quant_method": "tessera"}})
     assert shipcard_slots.uniform_control_schemas() == ()
 
 
 def test_a_rate_axis_family_must_name_its_control_schema():
     with pytest.raises(ValueError, match="uniform_control_schema"):
-        lane_spec.LaneFormatFamily.from_dict(
+        lane_declarations.LaneFormatFamily.from_dict(
             {"id": "x", "name_prefix": "X_", "rate_axis": True}, lane="x")
 
 
 def test_the_route_histogram_obligation_is_the_lanes_declaration(monkeypatch):
-    assert lane_spec.load_lane_spec("tessera").route_histogram_required
-    assert not lane_spec.load_lane_spec("compressed_tensors").route_histogram_required
+    assert lane_declarations.load_lane_spec("tessera").route_histogram_required
+    assert not lane_declarations.load_lane_spec("compressed_tensors").route_histogram_required
     assert shipcard._verify_route_histogram({"lane": "tessera", "build": {}})
     assert shipcard._verify_route_histogram(
         {"lane": "compressed-tensors", "build": {}}) == []
 
-    real = lane_spec.load_lane_spec("tessera")
+    real = lane_declarations.load_lane_spec("tessera")
     silent = dataclasses.replace(real, route_histogram_required=False)
-    monkeypatch.setattr(lane_spec, "lane_spec_for_container", lambda _lane: silent)
+    monkeypatch.setattr(lane_declarations, "lane_spec_for_container", lambda _lane: silent)
     assert shipcard._verify_route_histogram({"lane": "tessera", "build": {}}) == []
 
 
