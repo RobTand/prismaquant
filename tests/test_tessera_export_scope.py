@@ -299,7 +299,7 @@ def test_tessera_plan_cache_identity_changes_with_serving_target(key, value):
     assert value in after.values()
 
 
-def _run_format_policy(monkeypatch, capsys, *, body=FORMAT,
+def _run_format_policy(monkeypatch, capsys, tmp_path, *, body=FORMAT,
                      scoped=True, serialisable=True, cost_override="cost.pkl",
                      explicit_platform=True):
     """Execute the driver's real inline policy under CPU-only mocked formats."""
@@ -308,10 +308,12 @@ def _run_format_policy(monkeypatch, capsys, *, body=FORMAT,
     from prismaquant.model_profiles.qwen3 import Qwen3Profile
 
     monkeypatch.setattr(model_profiles, "detect_profile", lambda _: Qwen3Profile())
+    report = tmp_path / "prepriced.json"
+    report.write_text('{"tp_degree": 1}')
     for key, value in {
         "MODEL_PATH": "fixture", "PQ_ALLOW_PINNED": "",
         "PQ_EXPORT_CONTAINER": "tessera", "PQ_BODY_FORMATS": body,
-        "PQ_COST_PATH_OVERRIDE": cost_override,
+        "PQ_PREPRICED_COST_REPORT": str(report) if cost_override else "",
     }.items():
         monkeypatch.setenv(key, value)
 
@@ -338,19 +340,19 @@ def _run_format_policy(monkeypatch, capsys, *, body=FORMAT,
     return capsys.readouterr().out.splitlines()
 
 
-def test_actual_shell_body_defers_scoped_tessera_admission_to_per_unit_gate(monkeypatch, capsys):
-    lines = _run_format_policy(monkeypatch, capsys)
+def test_actual_shell_body_defers_scoped_tessera_admission_to_per_unit_gate(monkeypatch, capsys, tmp_path):
+    lines = _run_format_policy(monkeypatch, capsys, tmp_path)
     assert lines[0] == FORMAT
     assert lines[1] == ""
 
 
-def test_actual_shell_preserves_the_prepriced_tessera_menu_token(monkeypatch, capsys):
-    lines = _run_format_policy(monkeypatch, capsys, body="TESSERA,BF16")
+def test_actual_shell_preserves_the_prepriced_tessera_menu_token(monkeypatch, capsys, tmp_path):
+    lines = _run_format_policy(monkeypatch, capsys, tmp_path, body="TESSERA,BF16")
     assert lines[0] == "TESSERA,BF16"
 
 
-def test_actual_shell_binds_inherited_platform_to_plan_identity(monkeypatch, capsys):
-    lines = _run_format_policy(monkeypatch, capsys, explicit_platform=False)
+def test_actual_shell_binds_inherited_platform_to_plan_identity(monkeypatch, capsys, tmp_path):
+    lines = _run_format_policy(monkeypatch, capsys, tmp_path, explicit_platform=False)
     assert lines[2] == "sm_121"
     driver = (Path(__file__).parents[1] / "prismaquant" / "run-pipeline.sh").read_text()
     assert '"TESSERA_PLATFORM=$TESSERA_RESOLVED_PLATFORM"' in driver
@@ -360,9 +362,9 @@ def test_actual_shell_binds_inherited_platform_to_plan_identity(monkeypatch, cap
     {"scoped": False}, {"serialisable": False},
     {"body": "TESSERA", "cost_override": ""},
 ])
-def test_actual_shell_keeps_unbound_unwritable_and_uncosted_refusals(monkeypatch, capsys, kwargs):
+def test_actual_shell_keeps_unbound_unwritable_and_uncosted_refusals(monkeypatch, capsys, tmp_path, kwargs):
     with pytest.raises(SystemExit) as error:
-        _run_format_policy(monkeypatch, capsys, **kwargs)
+        _run_format_policy(monkeypatch, capsys, tmp_path, **kwargs)
     assert error.value.code == 2
 
 

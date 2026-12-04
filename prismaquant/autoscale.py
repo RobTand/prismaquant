@@ -541,7 +541,7 @@ def selected_anchor_resources(model_path, *, unit_shapes, counts, max_act_rows,
         **({'source_scope': source_scope} if source_scope is not None else {}))
     prefix = source['live_layer_prefix']
     body_units = [name for name in unit_shapes if name.startswith(prefix)]
-    layers = {str(int(name[len(prefix):].split('.', 1)[0])) for name in body_units}
+    layers = sorted({str(int(name[len(prefix):].split('.', 1)[0])) for name in body_units}, key=int)
     weights = sum(source['unit_source_weight_bytes'].values())
     widest_elements = max(math.prod(shape) for shape in unit_shapes.values())
     widest_weight = widest_elements*4
