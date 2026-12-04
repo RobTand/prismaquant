@@ -3,8 +3,12 @@
   "id": "qwen4_exp",
   "priority": 200,
   "match": {
-    "model_type": ["qwen4_exp", "qwen4_exp_text"],
-    "architectures": ["Qwen4Exp*"]
+    "model_type": ["qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"],
+    "architectures": ["Qwen4Exp*", "Qwen4Moe*"]
+  },
+  "pact": {
+    "dense_layer_end": 0,
+    "hidden_streams": 4
   },
   "staging": {
     "text_only_strip_keys": [
@@ -83,7 +87,7 @@
   ],
   "packed_experts": {
     "param_names": ["gate_up_proj", "down_proj"],
-    "module_class_names": ["Qwen4ExpTextExperts"],
+    "module_class_names": ["Qwen4ExpTextExperts", "Qwen4MoeTextExperts"],
     "projection_splits": {
       "gate_up_proj": ["gate_proj", "up_proj"]
     },
