@@ -205,17 +205,18 @@ def prequeue(base, head, output, remote, post):
     path = output / 'receipt.json'
     write_prequeue_json(path, receipt)
     print(f'Prequeue receipt: {path}', flush=True)
-    post(head, receipt['state'], runs.get('plan', {}).get('invocation'))
+    post(base, head, receipt['state'], runs.get('plan', {}).get('invocation'))
     return int(receipt['state'] != 'success')
 
 
-def publish_status(head, state, invocation, *, dry_run):
+def publish_status(base, head, state, invocation, *, dry_run):
+    # Readers check the tested range against the PR's merge base.
+    description = f'PrismaQuant merge gate selection {base[:12]}..{head[:12]}'
     if dry_run:
-        print(f'Dry run: prequeue = {state} on {head}', flush=True)
+        print(f'Dry run: prequeue = {state} ({description})', flush=True)
         return
     command = ['gh', 'api', '--method', 'POST', f'repos/{REPO}/statuses/{head}',
-               '-f', 'context=prequeue', '-f', 'state=' + state,
-               '-f', 'description=PrismaQuant merge gate selection']
+               '-f', 'context=prequeue', '-f', 'state=' + state, '-f', 'description=' + description]
     if invocation:
         command += ['-f', 'target_url=https://app.buildbuddy.io/invocation/' + invocation]
     subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
@@ -227,17 +228,21 @@ def main(argv=None):
         worker(*argv)
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--base', required=True)
+    parser.add_argument('--base', help='Default: the merge base of --head and origin/main, which is the only accepted value.')
     parser.add_argument('--head', required=True)
     parser.add_argument('--branch', help='Remote ref containing the head SHA. Default: current branch.')
     parser.add_argument('--output', type=Path, help='New directory for the receipt and logs.')
     parser.add_argument('--dry-run', action='store_true', help='Run all tests and print the status without posting it.')
     args = parser.parse_args(argv)
     try:
-        if (any(not re.fullmatch('[0-9a-f]{40}', sha) for sha in (args.base, args.head))
-                or worktree_git('rev-parse', 'HEAD') != args.head or worktree_git('merge-base', args.base, args.head) != args.base
+        if (not re.fullmatch('[0-9a-f]{40}', args.head) or worktree_git('rev-parse', 'HEAD') != args.head
                 or worktree_git('status', '--porcelain', '--untracked-files=no')):
-            parser.error('Use a clean checkout of --head and its full --base merge-base SHA')
+            parser.error('Use a clean checkout of the full --head SHA')
+        # A later ancestor would shrink the selection, so the queue's base is the only base.
+        worktree_git('fetch', '-q', 'origin', 'main')
+        base = worktree_git('merge-base', 'origin/main', args.head)
+        if args.base not in (None, base):
+            parser.error(f'--base must be {base}, the merge base of --head and origin/main')
         branch = args.branch or worktree_git('symbolic-ref', '--short', 'HEAD')
         if args.output is None:
             parent = Path(worktree_git('rev-parse', '--git-path', 'prequeue/' + args.head))
@@ -246,9 +251,8 @@ def main(argv=None):
         else:
             output = args.output.resolve()
             output.mkdir(parents=True)
-        return prequeue(args.base, args.head, output, Remote(args.head, branch, output),
-                        lambda head, state, invocation: publish_status(
-                            head, state, invocation, dry_run=args.dry_run))
+        return prequeue(base, args.head, output, Remote(args.head, branch, output),
+                        lambda *status: publish_status(*status, dry_run=args.dry_run))
     except ERRORS as error:
         print(f'Prequeue failed: {error}', file=sys.stderr)
         return 1

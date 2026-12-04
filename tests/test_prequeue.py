@@ -77,10 +77,10 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path):
         executor = Executor(case)
         statuses = []
 
-        def post(sha, state, invocation):
+        def post(tested, sha, state, invocation):
             receipt = json.loads((output / 'receipt.json').read_text())
-            assert (receipt['head'], receipt['base'], receipt['state']) == (sha, base, state)
-            statuses.append((sha, state, invocation))
+            assert (receipt['base'], receipt['head'], receipt['state']) == (tested, sha, state)
+            statuses.append((tested, sha, state, invocation))
 
         expected = 'success' if case == 'pass' else 'failure'
         if case == 'interrupt':
@@ -92,7 +92,7 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path):
                 continue
             raise AssertionError('the interrupt did not reach the caller')
         assert prequeue.prequeue(base, head, output, executor, post) == (case != 'pass')
-        assert statuses == [(head, expected, '1')]
+        assert statuses == [(base, head, expected, '1')]
         # Only a run that did not finish is cancelled.
         assert executor.cancelled == (['2'] if case == 'timeout' else [])
         _, test, build, exception = executor.commands
@@ -100,4 +100,52 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path):
         assert {'--noremote_accept_cached', '--nocache_test_results'} <= set(test[1])
         assert build[0] == 'build' and build[1][-1] == library
         assert json.loads(exception[1][-1]) == assignment
+
+
+def test_base_is_the_merge_base_with_origin_main(tmp_path, monkeypatch):
+    import itertools
+    import subprocess
+
+    from tools.ci import prequeue
+
+    base, narrow, head = 'b' * 40, 'c' * 40, 'a' * 40  # narrow: a later ancestor of head, such as HEAD~1
+    answers = {('rev-parse', 'HEAD'): head, ('status', '--porcelain', '--untracked-files=no'): '',
+               ('symbolic-ref', '--short', 'HEAD'): 'topic', ('fetch', '-q', 'origin', 'main'): '',
+               ('merge-base', 'origin/main', head): base, ('merge-base', narrow, head): narrow}
+    outputs, tested = itertools.count(), []
+
+    def git(*args):
+        if answers[args] is None:
+            raise subprocess.CalledProcessError(128, ['git', *args])
+        return answers[args]
+
+    def run(*argv):
+        tested.clear()
+        try:
+            code = prequeue.main([*argv, '--head', head, '--dry-run', '--output', str(tmp_path / str(next(outputs)))])
+        except SystemExit as stop:
+            code = stop.code
+        return code, tested[:]
+
+    monkeypatch.setattr(prequeue, 'worktree_git', git)
+    monkeypatch.setattr(prequeue, 'prequeue', lambda base, *_: tested.append(base) or 0)
+    assert run('--base', narrow) == (2, [])
+    assert run('--base', base) == (0, [base])
+    assert run() == (0, [base])
+    answers[('fetch', '-q', 'origin', 'main')] = None
+    assert run('--base', base) == (1, [])  # A stale origin/main is never the base.
+
+
+def test_status_names_the_tested_range(monkeypatch, capsys):
+    from tools.ci import prequeue
+
+    base, head = '0123456789ab' + 'b' * 28, 'fedcba987654' + 'a' * 28
+    posted = []
+    monkeypatch.setattr(prequeue.subprocess, 'run', lambda command, **_: posted.append(command))
+    prequeue.publish_status(base, head, 'success', 'invocation', dry_run=False)
+    assert 'description=PrismaQuant merge gate selection 0123456789ab..fedcba987654' in posted[0]
+    assert posted[0][posted[0].index('--method') + 2] == f'repos/RobTand/prismaquant/statuses/{head}'
+    prequeue.publish_status(base, head, 'failure', None, dry_run=True)
+    assert capsys.readouterr().out == 'Dry run: prequeue = failure (PrismaQuant merge gate selection 0123456789ab..fedcba987654)\n'
+    assert len(posted) == 1
 
