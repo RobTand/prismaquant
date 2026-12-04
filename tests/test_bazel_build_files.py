@@ -821,6 +821,12 @@ def test_rust_profile_pin_matches_the_python_proof(tmp_path):
     assert modules is not None
     assert set(re.findall(r'"([^"]+)"', modules[1])) == set(proof['serving_profile_static_modules'])
 
+    fields = re.search(r'let fields: [^=]+ = &\[(.*?)\];', graph, re.S)
+    assert fields is not None
+    rust_fields = ast.literal_eval('[' + fields[1].replace('&[', '[') + ']')
+    python_fields = [(section, list(keys)) for section, _, keys in build_files.SERVING_PROFILE_SPEC_FIELDS]
+    assert rust_fields == python_fields, 'Rust serving profile fields differ from Python'
+
 
 def test_profile_imports_declared_formats_and_validators(tmp_path):
     spec = {'description': 'pkg.description', 'detail': 'pkg.detail', 'schema': 'pkg.schema',
