@@ -81,7 +81,8 @@ def plan_jobs(plan, base, head):
         command = ['bazel', mode, '--config=remote', '--config=ci', '--jobs=16', '--keep_going',
                    '--noremote_accept_cached', '--build_metadata=COMMIT_SHA=' + head]
         if selected:
-            command += ['--nocache_test_results', '--flaky_test_attempts=1']
+            # The gate's test flags give the same action digest, so this fresh execution fills the cache the queue reads.
+            command += ['--flaky_test_attempts=1', '--zip_undeclared_test_outputs']
         jobs.append((f'shard-{index}', mode, command + targets, 'bazel-result.json', selected))
     # Keep the hosted assignment and omit the full plan's diagnostics from the remote command.
     assignment = {key: hosted[key] for key in ('schema', 'mode', 'base_sha', 'head_sha', 'selected', 'deselect')}
