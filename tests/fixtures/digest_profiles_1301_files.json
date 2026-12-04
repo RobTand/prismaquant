@@ -576,5 +576,5 @@
 "test_unit_path_site[number]#1": {"returned": "PosixPath('/root/units/6b51d431df5d7f141cbececcf79edf3dd861c3b4069f0b11661a3eefacbba918.pkl')"},
 "test_unit_path_site[surrogate]#0": {"cause": null, "raised": "builtins.UnicodeEncodeError", "text": "'utf-8' codec can't encode character '\\ud800' in position 1: surrogates not allowed"},
 "test_unit_path_site[surrogate]#1": {"cause": null, "raised": "builtins.UnicodeEncodeError", "text": "'utf-8' codec can't encode character '\\ud800' in position 1: surrogates not allowed"},
-"transition_rewrites_cli": {"stdout": "{\n \"a.py\": [\n  [\n   \"two\\n\",\n   \"TWO\\n\"\n  ]\n ]\n}\n", "stderr": "# sealed package sha256 f5f9a8a75a78ab06fde1e0c22ee0fd388e6fe41d5e983c54e641effafd0278fa\n# 1 rewritten files, 1 hunks, 1 new files\n"}
+"transition_rewrites_cli": {"stdout": "{\n \"a.py\": [\n  [\n   \"two\\n\",\n   \"TWO\\n\"\n  ]\n ]\n}\n", "stderr": "# rewrite JSON sha256 b0c1d9af83f3359d96ffbfbc260fa4b788fb41327cdc6d20580d480eda228ed5\n# sealed package sha256 f5f9a8a75a78ab06fde1e0c22ee0fd388e6fe41d5e983c54e641effafd0278fa\n# 1 rewritten files, 1 hunks, 1 new files\n"}
 }

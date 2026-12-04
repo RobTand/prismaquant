@@ -37,7 +37,8 @@ import sys
 from pathlib import Path
 
 _DIGEST_SOURCE = Path(__file__).resolve().parents[1] / "prismaquant/digests.py"
-LengthFramedSourceSha256 = runpy.run_path(str(_DIGEST_SOURCE))["LengthFramedSourceSha256"]
+_DIGESTS = runpy.run_path(str(_DIGEST_SOURCE))
+LengthFramedSourceSha256 = _DIGESTS["LengthFramedSourceSha256"]
 
 
 def _package_digest(files):
@@ -148,7 +149,9 @@ def main(argv=None):
     if digest != sealed_digest:
         raise SystemExit(f"generated table reconstructs {digest}, not the sealed {sealed_digest}")
 
-    print(json.dumps(rewrites, indent=1))
+    payload = (json.dumps(rewrites, indent=1) + "\n").encode("ascii")
+    sys.stdout.buffer.write(payload)
+    print(f"# rewrite JSON sha256 {_DIGESTS['bytes_sha256hex'](payload)}", file=sys.stderr)
     print(f"# sealed package sha256 {sealed_digest}", file=sys.stderr)
     print(f"# {len(rewrites)} rewritten files, "
           f"{sum(len(value) for value in rewrites.values())} hunks, "
