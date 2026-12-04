@@ -2869,14 +2869,17 @@ def load_text_model_under_work_root(
         resolve_source_checkpoint_path, source_model_decode_contract,
     )
 
+    from prismaquant.model_profiles import detect_profile
+
     source_root = resolve_source_checkpoint_path(model_path)
-    if source_model_decode_contract(source_root) is not None:
+    profile = detect_profile(str(source_root))
+    if profile.file_backed_embedding or source_model_decode_contract(source_root) is not None:
         from prismaquant.memory_management import CaptureMemoryGuard
         from prismaquant.streaming_model import load_resident_source_model
 
         if device_map not in (None, "cuda", device):
             raise ValueError(
-                f"native FP8 source loading requires a resident device, not "
+                f"source loading requires a resident device, not "
                 f"device_map={device_map!r}"
             )
         target = torch.device(device)
@@ -2892,7 +2895,7 @@ def load_text_model_under_work_root(
         "torch_dtype": dtype,
         "device_map": load_device_map,
         "low_cpu_mem_usage": False,
-        "trust_remote_code": True,
+        "trust_remote_code": profile.trust_remote_code,
     }
     try:
         model = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)

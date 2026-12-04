@@ -136,6 +136,7 @@ def test_multimodal_branch_uses_multimodal_staging_and_skeleton(
         return real_skeleton(config, multimodal=multimodal, **kwargs)
 
     class _MultimodalProfile:
+        trust_remote_code = False
         requires_multimodal_skeleton = lambda self: True  # noqa: E731
 
     monkeypatch.setattr(

@@ -589,8 +589,8 @@ class SignedJointProjectionLease:
                     self.terms[key] = self.terms.get(key, 0) + components
             return gradient
 
-        if output.requires_grad:
-            output.register_hook(project)
+        # A frozen projection of token-ID lookups still has a priced output cotangent.
+        output.requires_grad_(True).register_hook(project)
 
     def finish_probe(self):
         if not self.active:
@@ -890,10 +890,9 @@ class JointOperatorStatisticsLease(SignedJointProjectionLease):
                 self._observation_inputs.pop(id(inputs), None)
             return gradient
 
-        if output.requires_grad:
-            self._pending_backwards += 1
-            self._observation_inputs[id(inputs)] = inputs
-            output.register_hook(collect)
+        self._pending_backwards += 1
+        self._observation_inputs[id(inputs)] = inputs
+        output.requires_grad_(True).register_hook(collect)
 
     @torch.no_grad()
     def finish_observations(self):

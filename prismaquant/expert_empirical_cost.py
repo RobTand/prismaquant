@@ -1546,7 +1546,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     import os
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    from transformers import AutoTokenizer
+    from prismaquant.calibration_data import load_calibration_tokenizer
     from prismaquant.build_rtn_cache import stage_multimodal
     from prismaquant.model_profiles import detect_profile
     from prismaquant.streamed_model_identity import (
@@ -1560,15 +1560,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         build_source_model_binding(source_root, dtype=torch.bfloat16)
         if native_source else None
     )
-    staged, _cleanup = stage_multimodal(str(source_root))
+    # The streamed Qwen4 reader resolves the original index, including the row-only shards.
+    profile = detect_profile(str(source_root))
+    staged = str(source_root)
+    if not profile.file_backed_embedding:
+        staged, _cleanup = stage_multimodal(staged)
+        profile = detect_profile(staged)
     # Detection is the authority for routed-expert membership and also
     # installs any architecture-owned vendored modelling override. Resolve it
     # before constructing the model; a fallback-after-load would recreate the
     # silent wrong-topology failure this empirical path exists to prevent.
-    profile = detect_profile(staged)
-    local_only = Path(staged).exists()
-    tok = AutoTokenizer.from_pretrained(
-        staged, trust_remote_code=True, local_files_only=local_only)
+    tok = load_calibration_tokenizer(staged, profile)
     _log(f"loading {args.model} (staged={staged}) bf16 ...")
     from prismaquant.cost_streaming import build_streamed_causal_lm
 
@@ -1664,6 +1666,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if source_binding is not None:
         provenance["source_binding"] = source_binding
 
+    if hasattr(model, "_prismaquant_ngram_source"):
+        provenance["ngram_source"] = model._prismaquant_ngram_source
     provenance["boundary_identity"] = identity
     if args.capture_boundaries:
         capture.update(identity=identity, provenance=provenance)

@@ -124,6 +124,28 @@ def test_the_streamed_identity_seeds_from_the_digest_quantum(
     assert json.loads(cache.read_text())["identity"] == reference
 
 
+@pytest.mark.parametrize("replica", [False, True])
+def test_file_backed_table_requires_a_staged_source_identity(checkpoint, tmp_path, monkeypatch, replica):
+    root, shards = checkpoint
+    runner = _runner(shards)
+    expected = cs_identity.build_streamed_model_identity(runner, str(root))
+    directory = tmp_path if replica else root
+    if replica:
+        runner.model._prismaquant_ngram_source = {"directory": str(directory)}
+    runner.context.row_files = frozenset(shards.values())
+    with monkeypatch.context() as observe:
+        _payload_hashes(observe, refuse=True)
+        with pytest.raises(RuntimeError, match="would hash"):
+            cs_identity.build_streamed_model_identity(runner, str(root))
+    _identity_quantum(root, directory / "source-digest-cache.json")
+    _payload_hashes(monkeypatch, refuse=True)
+    cache = tmp_path / "resume.json"
+    assert cs_identity.build_streamed_model_identity(runner, str(root), identity_cache_path=cache) == expected
+    next(iter(shards.values())).write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="would hash"):
+        cs_identity.build_streamed_model_identity(runner, str(root), identity_cache_path=cache)
+
+
 def test_a_changed_shard_is_not_admitted_from_the_digest_cache(
         checkpoint, tmp_path, monkeypatch):
     root, shards = checkpoint
