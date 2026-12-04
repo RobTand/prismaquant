@@ -319,7 +319,7 @@ def checkout_snapshot(root, *, generated=True):
             yield os.fsencode(name)
             yield (root / name).read_bytes()
     tree = length_framed_bytes_sha256(frames(), prefix=b'working-checkout')
-    outputs = {str(Path(package) / 'BUILD.bazel') for package in ('', *build.PACKAGES)} | {build.CYCLE_FILE}
+    outputs = {str(Path(package) / 'BUILD.bazel') for package in ('', *build.PACKAGES)}
     if not generated:
         outputs.clear()
     return snapshot_record(root, cache, ['checkout', tree, generated], collect,

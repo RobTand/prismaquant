@@ -34,7 +34,6 @@ GATE_INPUTS = {
 BAZEL_DIFF_URL = 'https://github.com/Tinder/bazel-diff/releases/download/v42.0.0/bazel-diff_deploy.jar'
 BAZEL_DIFF_SHA256 = '0170b70fe2f24477ab056c11f5c3240d8b45a1dca5ab73ad252c096679c5500c'
 DURATIONS_PATH = 'tools/ci/gate_durations.json'
-CYCLE_PATH = 'tools/ci/cycle_members.json'  # tools/bazel/build_files.py writes it
 BUILD_LANGUAGE = {'BUILD', 'REPO', 'WORKSPACE'}  # with or without the .bazel suffix
 GENERATED_BUILD_FILES = {'BUILD.bazel', 'tests/BUILD.bazel'}
 # The direct path reads every main-repository target (rules and files); deps(//...) also fetches every external
@@ -248,53 +247,31 @@ def reverse_closure(consumers, modified, through=lambda node: True):
     return found
 
 
-def direct_impact(population, modified, members=None):
+def direct_impact(population, modified):
     """For each modified file: the rules that read it, their direct importers and the test-side rules above
     them (filegroups pass through), plus the tests named after it. A test-side file, or a file that no test
-    names or imports, keeps its whole reverse closure. A member of an import-cycle target counts its own
-    importers from `members` (CYCLE_PATH) and theirs, not the whole target's, unless the table gives a reason
-    (docs/bazel.md, "Selection"). Returns the impacted rules, the same with one import for members (the shadow),
-    and each modified member's rule."""
+    names or imports, keeps its whole reverse closure."""
     consumers, tests, groups = population['consumers'], set(population['tests']), set(population['filegroups'])
-    members = members or {}
 
     def climb(rules, through=groups.__contains__):
         return rules | reverse_closure(consumers, rules, lambda node: through(node) or node.startswith('//tests'))
 
-    def near(path, through, skip=None):
-        readers = consumers.get(path, set()) - {skip}
+    def near(path, through):
+        readers = set(consumers.get(path, ()))
         readers |= reverse_closure(consumers, readers, through)
         # A py_test's deps on product rules are programs it launches, not imports: its own library imports.
         return climb(readers | {rule for node in readers for rule in consumers.get(node, ())
                                 if rule not in tests or node.startswith('//tests')}, through)
 
-    def test_side(rules, programs=True):  # a py_test in the table names, launches or reads the member
-        return {rule for rule in rules if rule.startswith('//tests') and (programs or rule not in tests)}
-
-    impacted, shadow, rules = set(), set(), {}
+    impacted = set()
     for path in modified:
         name = 'test_' + Path(path).stem
         named = {label for label in tests if path.endswith('.py') and (label.split(':')[1] + '_').startswith(name + '_')}
-        member = members.get(path)
-        if member and not member['whole']:
-            one = test_side(member['importers'])
-            two = one | {rule for other in member['importers'] for rule in test_side(
-                members[other]['importers'] if other in members else consumers.get(other, ()), other in members)}
-            base = near(path, groups.__contains__, member['target']) | named
-            if (found := base | climb(two)) & tests:
-                impacted |= found
-                shadow |= base | climb(one)
-                rules[path] = f'module-level, cycle member: {len(found & tests)} tests'
-                continue
         if path.startswith('tests/') or path.endswith('conftest.py') or not near(path, lambda node: False) & tests:
-            found = reverse_closure(consumers, {path})
+            impacted |= reverse_closure(consumers, {path})
         else:
-            found = near(path, groups.__contains__) | named
-        impacted |= found
-        shadow |= found
-        if member:
-            rules[path] = f'whole target ({member["whole"] or "no test within two imports"}): {len(found & tests)} tests'
-    return impacted, shadow, rules
+            impacted |= near(path, groups.__contains__) | named
+    return impacted
 
 
 def query_revision(root, directory, architecture, *, bazel='bazel', runner=subprocess.run, expression=DEPS_QUERY):
@@ -468,14 +445,12 @@ def plan_revisions(root, directory, *, base, head, mode, java=None, jar=None,
                     path: (git('show', f'{base}:{path}') if status[path] == 'M' else '', git('show', f'{head}:{path}'))
                     for path in changed & GENERATED_BUILD_FILES})
                 closure = reverse_closure(consumers, inputs) | rule_tests
-                members = json.loads((root / CYCLE_PATH).read_text())['members']
-                impacted, shadow, rules = direct_impact(population, inputs, members) if DIRECT else (closure, closure, {})
+                impacted = direct_impact(population, inputs) if DIRECT else closure
                 required = rule_tests | (closure & (set(population['hosted']) | CLOSURE_TESTS))
                 excluded = set(population['excluded'])
                 eligible = tests - excluded
                 decision = {**gate_decision(changed, deleted, (impacted | required) - excluded, used_sources, tests),
-                            'closure': sorted(closure & eligible),
-                            **({'rules': rules, 'shadow_v1': sorted((shadow | required) & eligible)} if rules else {})}
+                            'closure': sorted(closure & eligible)}
             else:
                 if jar is None:
                     jar = bazel_diff_jar(directory)
@@ -551,7 +526,7 @@ def selection_manifest(decision, populations, *, hosted, base, head, mode,
                 'all_scopes': mode == 'main' or decision.get('all_scopes', decision['selection'] == 'fallback'),
                 'reason': list(decision.get('reason', ())),
                 # For the record's shadow checks
-                **{key: decision[key] for key in ('closure', 'rules', 'shadow_v1') if key in decision},
+                **({'closure': decision['closure']} if 'closure' in decision else {}),
                 'hosted': sorted(hosted if full else hosted & requested),
                 'hosted_arm64': sorted(hosted_arm64) if mode == 'main' else [],
                 'architectures': {}}

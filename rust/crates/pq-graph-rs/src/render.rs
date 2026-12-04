@@ -12,7 +12,6 @@ use crate::checkout::{Checkout, Output, Staged};
 use crate::graph::{Graph, git, optional, package, read};
 use crate::{Map, Set, basename};
 
-pub const CYCLES: &str = "tools/ci/cycle_members.json";
 const INPUTS: &str = "tools/bazel/test_inputs.bzl";
 const DURATIONS: &str = "tools/ci/gate_durations.json";
 const HEADER: &str =
@@ -571,10 +570,6 @@ pub fn outputs(root: &Path, graph: &Graph) -> Result<BTreeMap<&'static str, Stri
             "tests/BUILD.bazel",
             build("tests", packages.remove("tests").unwrap())?,
         ),
-        (
-            CYCLES,
-            json(&serde_json::json!({"members": {}, "schema": "prismaquant.cycle_members.v1"}))?,
-        ),
     ]))
 }
 
@@ -920,8 +915,6 @@ mod tests {
         fs::write(root.join("prismaquant/b.py"), "")?;
         fs::write(root.join("prismaquant/d.py"), "")?;
         let outputs = outputs(root, &Graph::read(root)?)?;
-        let cycle: serde_json::Value = serde_json::from_str(&outputs[CYCLES])?;
-        assert_eq!(cycle["members"], serde_json::json!({}));
         assert!(outputs["tests/BUILD.bazel"].contains("    shard_count = 3,"));
         write_generated(root, &outputs, false)?;
         git(root, &["add", "."])?;

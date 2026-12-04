@@ -3,7 +3,7 @@ import ast
 from pathlib import Path
 
 
-def test_small_cycle_members_have_singleton_components():
+def test_small_cycle_modules_have_singleton_components():
     root = Path(__file__).resolve().parents[1]
     expected = {
         root / "experiments/diagnose_exl3_grouped_down_replay.py",

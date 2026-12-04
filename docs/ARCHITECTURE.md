@@ -1114,7 +1114,6 @@ As of: 2026-12-04, singleton Bazel libraries, PQ #5814.
 Source: `tools/bazel/build_files.py` and `rust/crates/pq-graph-rs`.
 Each module has its own library. The generators refuse multi-module import
 cycles and list the shortest closed import path and each component's members.
-The gate still reads `tools/ci/cycle_members.json`, which has an empty members table.
 
 As of: 2026-11-17, gate direct selection, PQ #3940.
 Source: `tools/ci/bazel_selection.py`, based on main `a8cf69c5`. A modified-only PR
