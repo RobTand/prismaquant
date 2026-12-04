@@ -895,18 +895,32 @@ def test_direct_load_requires_a_verified_immutable_mount(
     original_fstatvfs = os.fstatvfs
     root_stat = root.stat()
 
-    def mount_id_for_root(fd):
-        assert os.path.samestat(os.fstat(fd), root_stat)
-        if mount_case == "no statx ID":
-            raise ValueError("statx did not return a mount ID")
-        return 999 if mount_case == "wrong ID" else 50
+    import ctypes
+
+    real_cdll = ctypes.CDLL
+
+    def fake_cdll(*args, **kwargs):
+        lib = real_cdll(*args, **kwargs)
+        real_statx = lib.statx
+        real_statx.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+
+        def fake_statx(fd, path, flags, mask, buf):
+            if os.path.samestat(os.fstat(fd), root_stat):
+                assert path == b"" and flags == 0x1000 and mask == 0x1000
+                out = buf._obj
+                out.stx_mask = 0 if mount_case == "no statx ID" else mask
+                out.stx_mnt_id = 999 if mount_case == "wrong ID" else 50
+                return 0
+            return real_statx(fd, path, flags, mask, buf)
+
+        return SimpleNamespace(statx=fake_statx, fstatfs=lib.fstatfs)
 
     def statvfs(fd):
         if os.path.samestat(os.fstat(fd), root_stat):
             return SimpleNamespace(f_flag=os.ST_RDONLY)
         return original_fstatvfs(fd)
 
-    monkeypatch.setattr(shipcard, "descriptor_mount_id", mount_id_for_root)
+    monkeypatch.setattr(ctypes, "CDLL", fake_cdll)
     monkeypatch.setattr(os, "fstatvfs", statvfs)
     staging = tmp_path / "staging"
     staging.mkdir(mode=0o700)

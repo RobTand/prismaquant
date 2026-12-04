@@ -139,3 +139,27 @@ def test_live_mountinfo_refuses_invalid_self(tmp_path, monkeypatch, target):
         return 101 if target == "123" and os.path.samestat(os.fstat(fd), link.lstat()) else 100
 
     assert find_mount("/stage/model", proc_root=proc, mount_id=50, read_mount_id=read_mount_id) is None
+
+
+def test_descriptor_mount_id_requires_statx_mnt_id_mask(tmp_path, monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert mount_facts.descriptor_mount_id(fd) > 0
+
+        def fake_statx(got_fd, path, flags, mask, buf):
+            assert got_fd == fd and path == b"" and flags == 0x1000 and mask == 0x1000
+            buf._obj.stx_mask = returned_mask
+            buf._obj.stx_mnt_id = 50
+            return 0
+
+        monkeypatch.setattr(ctypes, "CDLL", lambda *a, **kw: SimpleNamespace(statx=fake_statx))
+        returned_mask = 0x1000
+        assert mount_facts.descriptor_mount_id(fd) == 50
+        returned_mask = 0
+        with pytest.raises(ValueError, match="statx did not return a mount ID"):
+            mount_facts.descriptor_mount_id(fd)
+    finally:
+        os.close(fd)
