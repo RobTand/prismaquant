@@ -198,3 +198,42 @@ def test_kl_repeat_summary_single_repeat_tail_list_is_one_element():
 
     from prismaquant.select_validated_frontier import tail_eta_auto
     assert tail_eta_auto(summary, "kl_max") == (0.0, "single_repeat")
+
+
+def test_kl_body_overlay_keeps_the_base_head_lane(tmp_path):
+    import json
+
+    import pytest
+    import torch
+    from safetensors.torch import save_file
+    from prismaquant.model_profiles.glm5_next import Glm5NextProfile
+    from prismaquant import validate_assignments_kl as kl
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm5_next",
+        "vocab_size": 64, "hidden_size": 256, "tie_word_embeddings": False,
+    }))
+    save_file({"lm_head.weight": torch.zeros(64, 256)}, tmp_path / "model.safetensors")
+    fmt, body = "TESSERA_E4M3_K1_R1024", "model.language_model.layers.0.mlp.down_proj"
+    scope = {"tp_degree": 2, "target": {
+        "platform": "sm_121", "execution_mode": "eager", "residency": "resident",
+        "runtime_image": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
+    }, "by_unit": {}}
+    metadata = {"export_container": "tessera", "tessera_serving_scope": scope}
+    base, overlay = tmp_path / "base.json", tmp_path / "overlay.json"
+    base.write_text(json.dumps({"lm_head": fmt, body: "FP8_E4M3", "__prismaquant__": metadata}))
+    overlay.write_text(json.dumps({"assignment": {body: "BF16"}}))
+    _, [(assignment, row)] = kl._validation_assignments(base, [str(overlay)])
+    formats = fr.output_head_formats(tmp_path, Glm5NextProfile(),
+        export_container=row["export_container"], tessera_scope=row["tessera_serving_scope"])
+    assert row["resolved_assignment_payload"]["tessera_serving_scope"] == scope
+    assert assignment == {"lm_head": fmt, body: "BF16"}
+    stats = {name: {"n_params": 16384, "in_features": 256, "out_features": 64} for name in assignment}
+    details = kl._assignment_bpp_details(stats, assignment, {f: fr.get_format(f) for f in assignment.values()},
+        profile=Glm5NextProfile(), head_formats=formats)
+    assert details["quantizable_entries"] == 2 and details["quantizable_params"] == 32768
+    for key, conflicting in (("export_container", "compressed-tensors"),
+                             ("tessera_serving_scope", {**scope, "tp_degree": 1})):
+        overlay.write_text(json.dumps({"assignment": {body: "BF16"}, key: conflicting}))
+        with pytest.raises(ValueError, match=f"{key} conflicts with the base"):
+            kl._validation_assignments(base, [str(overlay)])

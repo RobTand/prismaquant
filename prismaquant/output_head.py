@@ -34,7 +34,8 @@ def config_declares_tied_embeddings(cfg: Any) -> bool:
 
 def checkpoint_config(model_path) -> dict:
     try:
-        return json.loads((Path(model_path) / "config.json").read_text())
+        config = json.loads((Path(model_path) / "config.json").read_text())
+        return config if isinstance(config, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -72,7 +73,9 @@ def independent_output_head(model_path, profile):
     if model_path is None:
         return None
     config = checkpoint_config(model_path)
-    if not config or config_declares_tied_embeddings(config):
+    text = config.get("text_config", config)
+    if (not isinstance(text, dict) or text.get("tie_word_embeddings") is not False
+            or config.get("tie_word_embeddings", False) is not False):
         return None
     shards = source_head_shards(model_path, profile)
     if sum(map(len, shards.values())) != 1:

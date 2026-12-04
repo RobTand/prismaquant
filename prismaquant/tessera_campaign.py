@@ -3177,6 +3177,7 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
     from . import tessera_calibration_cache as store
     from .routed_experts import refresh_packed_expert_projections
     from .tessera_menu import PARALLEL_NONE
+    from .output_head import is_lm_head_name
 
     capture = request if isinstance(request, CaptureRequest) else None
     targets = [*dense_targets, *expert_targets]
@@ -3199,7 +3200,8 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
     capture_unit_names = sorted(targets) if (capture is not None and capture.units) else None
     names_by_layer = {}
     for name in targets:
-        names_by_layer.setdefault(runner.layer_index_for_qname(name), []).append(name)
+        layer = None if head_formats and is_lm_head_name(name, profile) else runner.layer_index_for_qname(name)
+        names_by_layer.setdefault(layer, []).append(name)
     menus = expand_menus_for_targets(weights, targets, mode=mode, tp_degree=request.tp_degree,
         parallel_kind=PARALLEL_NONE, context_by_unit=context_by_unit,
         family_restriction=request.family_restriction,
@@ -3232,9 +3234,12 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
                                num_layers=runner.num_layers,
                                source_authentication=runner.context.source_authentication)
     layer_stop = runner.num_layers if quantum is None else quantum.stop
+    terminal_names = names_by_layer.get(None, ())
     if quantum is not None:
-        targets = [name for name in targets
-                   if quantum.start <= runner.layer_index_for_qname(name) < quantum.stop]
+        targets = [name for layer in range(quantum.start, quantum.stop)
+                   for name in names_by_layer.get(layer, ())]
+        if quantum.last:
+            targets.extend(terminal_names)
     writer = None
     if census is not None:
         # The capture reads its source once (PQ #1896): the runner reads
@@ -3293,7 +3298,7 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
 
     def visit(layer, forward_batch):
         names = names_by_layer.get(layer, [])
-        if bounded_capture:
+        if bounded_capture and layer is not None:
             # No loader allocation can race with growing capture tensors.
             runner.context.settle_prefetched_layers(range(
                 layer+1, min(layer_stop, layer+1+runner.prefetch_lookahead)))
@@ -3340,15 +3345,16 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
             want_hessian=writer is not None, profile=profile,
             forward_batch=forward_batch if guard is None else checked_forward,
             shared_packed_inputs=shared_capture,
-            on_forwards_complete=release_completed_source if shared_capture else None,
+            on_forwards_complete=release_completed_source if shared_capture and layer is not None else None,
             expected_shared_input_groups=expected_groups,
+            direct_input=layer is None,
             resource_check=None if guard is None else guard.check)
         collected = time.perf_counter()
         counts.update(rows)
         maxima.update(amax)
         if writer is not None:
             writer.write(acts=acts, hessians=hessians, counts=rows, maxima=amax)
-        if quantum is not None:
+        if quantum is not None and layer is not None:
             from .joint_run_progress import log_progress
             log_progress(layer - quantum.start + 1, "capture", unit="layers")
         flushed = time.perf_counter()
@@ -3370,11 +3376,12 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
 
     try:
         if quantum is None:
-            runner.visit_layer_batches(tokens, visit)
+            runner.visit_layer_batches(tokens, visit, tail_visitor=visit if terminal_names else None)
         else:
             with quantum.owner():
                 runner.visit_layer_batches(tokens, visit, start=quantum.frontier(),
-                    stop_layer=quantum.stop, boundary_consumer=quantum.boundary_consumer())
+                    stop_layer=quantum.stop, boundary_consumer=quantum.boundary_consumer(),
+                    tail_visitor=visit if terminal_names and quantum.last else None)
                 if set(counts) != set(targets) or any(value <= 0 for value in counts.values()):
                     raise RuntimeError('capture chain quantum did not observe every unit of its layers')
                 # The census checks hold per unit, so the quanta's union is the monolith's.
@@ -3383,7 +3390,7 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
                 fragment = quantum.complete(
                     witness=runner.context.source_selected_initialization_witness(
                         range(quantum.start, quantum.stop)),
-                    verified=writer.verify_entries(targets))
+                    verified=writer.verify_entries(targets), terminal_names=terminal_names)
     except BaseException:
         if guard is not None:
             from .cost_stage_checkpoint import atomic_write_bytes
@@ -4930,7 +4937,7 @@ def run_loaded_campaign(request: LoadedCensusRequest | LoadedPricingRequest, *,
         return campaign_checkpoint_identity(
             weights=weights, acts=acts, hessians=hessians, menus=menus, settings=checkpoint_settings,
             calibration_identity=hessian_identity,
-            serving_scope=(scope_provenance(serving_target, context_by_unit)
+            serving_scope=(scope_provenance(serving_target, context_by_unit, tp_degree=tp_degree)
                            if serving_target is not None else None),
             static_scales=static_scales, static_scale_policy=static_scale_policy,
             expert_projection=expert_projection,
@@ -6047,7 +6054,7 @@ def run_loaded_campaign(request: LoadedCensusRequest | LoadedPricingRequest, *,
             "stopped_early": bool(stopped_early),
             "wall_seconds": time.time() - started,
             "cache_dir": str(cache_dir),
-            **({"tessera_serving_scope": scope_provenance(serving_target, context_by_unit)}
+            **({"tessera_serving_scope": scope_provenance(serving_target, context_by_unit, tp_degree=tp_degree)}
                if serving_target is not None else {}),
             "wire_dir": str(wire_dir),
             "tessera_commit": os.environ.get("TESSERA_COMMIT", ""),

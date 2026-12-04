@@ -60,42 +60,6 @@ def test_a_head_token_cannot_lift_any_unit():
         tc.campaign_roster(_GLM_LINEARS, Glm5NextProfile(), allow_pinned="lm_head")
 
 
-@pytest.mark.parametrize("architecture,rows,tied,expected", [
-    ("Glm5NextForConditionalGeneration", 64, False, True),
-    ("Glm5NextForConditionalGeneration", 65, False, False),
-    ("Glm5NextForConditionalGeneration", 64, True, False),
-    ("Qwen4ExpForConditionalGeneration", 64, False, False),
-])
-def test_current_pin_head_producer_and_cell_admission(tmp_path, architecture, rows, tied, expected):
-    import torch
-    from safetensors.torch import save_file
-    from prismaquant.tessera_menu import tessera_output_head_formats
-    from prismaquant.model_profiles.qwen4_exp import Qwen4ExpProfile
-    from prismaquant.tessera_serving_scope import ServingTarget
-
-    (tmp_path / "config.json").write_text(json.dumps({
-        "architectures": [architecture], "vocab_size": rows, "hidden_size": 256,
-        "tie_word_embeddings": tied,
-    }))
-    save_file({"lm_head.weight": torch.zeros((rows, 256), dtype=torch.bfloat16)},
-              tmp_path / "model.safetensors")
-    profile = Glm5NextProfile() if architecture.startswith("Glm") else Qwen4ExpProfile()
-    context = ServingTarget(
-        platform="sm_121", execution_mode="eager", residency="resident",
-        runtime_image="vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
-    ).context("dense")
-    admitted = tessera_output_head_formats(tmp_path, profile, context)
-    if expected:
-        assert {"BF16", "TESSERA_E4M3_K1_R1024"} <= admitted
-        assert all(fmt == "BF16" or fmt.startswith("TESSERA_E4M3_") for fmt in admitted)
-        from dataclasses import replace
-
-        foreign = replace(context, runtime_image="vllm/vllm-openai@sha256:" + "a" * 64)
-        assert tessera_output_head_formats(tmp_path, profile, foreign) == frozenset()
-    else:
-        assert admitted == frozenset()
-
-
 def test_current_producer_body_plan_still_refuses_a_quantized_head(tmp_path):
     import torch
     from safetensors.torch import save_file

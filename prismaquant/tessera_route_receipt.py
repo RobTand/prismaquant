@@ -305,7 +305,7 @@ def _priced_projection_population(binding, build, formats):
     from .activation_operators import candidate_activation, checkpoint_method, resolve_activation_contract
     from .layer_config import canonicalize_assignment, layer_config_metadata, strip_weight
     from .lane_eligibility import ServingContext, resolve_payload_rung
-    from .tessera_serving_scope import ServingTarget
+    from .tessera_serving_scope import ServingTarget, serving_scope_tp_degree
     recipe = _object(parse_census_json(binding.get("layer_config_json"), where="layer_config_json"), "recipe")
     _require(build.get("layer_config_sha") == text_sha256hex(binding["layer_config_json"]),
              "exact recipe text differs from independent card.build.layer_config_sha")
@@ -315,10 +315,11 @@ def _priced_projection_population(binding, build, formats):
     selected = {name: fmt for name, fmt in assignment.items() if fmt.startswith("TESSERA_")}
     _require(bool(selected), "recipe has no Tessera-selected price units")
     scope = _object(layer_config_metadata(recipe).get("tessera_serving_scope"), "recipe serving scope")
-    _require(set(scope) == {"target", "by_unit"} and
+    _require(set(scope) - {"tp_degree"} == {"target", "by_unit"} and
              canonical_json_sha256_normalized(scope, where="Tessera serving scope") ==
              build.get("tessera_serving_scope_sha256") and scope["target"] == build.get("tessera_serving_target"),
              "recipe serving scope differs from independent card.build scope digest or target")
+    serving_scope_tp_degree(scope)
     target = ServingTarget(**_object(scope["target"], "scope.target"))
     contexts = _object(scope["by_unit"], "scope.by_unit")
     config = _object(parse_census_json(binding.get("config_json"), where="config_json"), "config")

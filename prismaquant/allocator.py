@@ -729,7 +729,7 @@ class _StockAllocationLane:
         raise LookupError("no lane provides unit structure")
 
     @staticmethod
-    def allocation_scope_meta(serving_target, context_by_unit) -> dict:
+    def allocation_scope_meta(serving_target, context_by_unit, *, tp_degree=1) -> dict:
         return {}
 
     @staticmethod
@@ -2400,23 +2400,25 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                                                  for fmt in requested_formats)
     ):
         export_container = "tessera"
-    head_names = {
-        name for name in stats.keys() | costs.keys()
-        if is_lm_head_name(name, model_profile)
-    }
     from .output_head import native_output_head_formats
 
     head_formats = frozenset()
-    if head_names and export_container == "tessera" and tessera_serving_target is not None:
+    tp_degree = 1
+    if export_container == "tessera" and tessera_serving_target is not None:
+        tp_degree = args.pact_tensor_parallel or lane.allocation_price_tp_degree(cost_data)
         head_formats = lane.allocation_head_formats(
             probe_model_path, model_profile, tessera_serving_target.context("dense"),
-            tensor_parallel=args.pact_tensor_parallel or 1,
+            tensor_parallel=tp_degree,
         )
-    elif head_names and export_container in (None, "compressed-tensors"):
+    elif export_container in (None, "compressed-tensors"):
         lane_profile = load_serving_profile(target_profile)
         if (getattr(lane_profile.export_lane, "id", None) == "compressed_tensors"
                 and _allowed_format(target_profile, model_profile.lm_head_name(), "FP8_E4M3")):
             head_formats = native_output_head_formats(probe_model_path, model_profile)
+    head_names = {
+        name for name in stats.keys() | costs.keys()
+        if is_lm_head_name(name, model_profile)
+    }
     allocation_excluded = [
         name for name in stats.keys() | costs.keys()
         if (name in head_names and not head_formats)
@@ -2424,6 +2426,8 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             and not any(token in name for token in allow_pinned))
     ]
     selectable_heads = head_names if head_formats else set()
+    if head_formats and not any(name in stats and costs.get(name) for name in selectable_heads):
+        raise ValueError(f"eligible output head {model_profile.lm_head_name()!r} requires probe and cost rows")
     if len(selectable_heads) > 1:
         raise ValueError(f"multiple allocation rows name the same output head: {sorted(selectable_heads)}")
     if allow_pinned:
@@ -3704,7 +3708,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                 assignment_expanded, candidates, target_profile,
                 context_by_unit=tessera_context_by_unit),
             **(lane.allocation_scope_meta(
-                    tessera_serving_target, tessera_context_by_unit)
+                    tessera_serving_target, tessera_context_by_unit, tp_degree=tp_degree)
                if tessera_serving_target is not None else {}),
             **({"export_container": export_container} if export_container is not None else {}),
             "target_profile_requested": args.target_profile,
@@ -4144,7 +4148,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                 table_identity=dict(pact_pricing.table_identity), scope=dict(vars(pact_scope)),
                 regime_m=args.pact_regime, tensor_parallel=args.pact_tensor_parallel,
                 serving_scope=lane.allocation_scope_meta(
-                    tessera_serving_target, tessera_context_by_unit)["tessera_serving_scope"])
+                    tessera_serving_target, tessera_context_by_unit, tp_degree=tp_degree)["tessera_serving_scope"])
             roster = set(fixed_format_assignment)
             for members in pact_option_members.values():
                 roster.update(members)
@@ -4628,7 +4632,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                 ),
                 "target_profile": target_profile,
                 **({"export_container": export_container} if export_container is not None else {}),
-                **(lane.allocation_scope_meta(tessera_serving_target, tessera_context_by_unit)
+                **(lane.allocation_scope_meta(tessera_serving_target, tessera_context_by_unit, tp_degree=tp_degree)
                    if tessera_serving_target is not None else {}),
                 "assignment": dict(sorted(assignment.items())),
                 **_quantizable_population_metadata(assignment),
@@ -5377,7 +5381,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                 chosen_info["assignment"], candidates, target_profile,
                 context_by_unit=tessera_context_by_unit),
             **(lane.allocation_scope_meta(
-                tessera_serving_target, tessera_context_by_unit)
+                tessera_serving_target, tessera_context_by_unit, tp_degree=tp_degree)
                if tessera_serving_target is not None else {}),
             # The lane's menu widths and reductions before the DP saw them (see
             # reduce_continuous_menu), its group knapsack and the runtime

@@ -252,7 +252,8 @@ def test_allocator_excludes_fixed_quantized_mtp_from_body_budget(tmp_path):
     assert layer_config["mtp.layers.0.mlp.down_proj"]["data_type"] == "nv_fp"
 
 
-def test_allocator_selects_fp8_head_with_fixed_nvfp4_mtp(tmp_path):
+@pytest.mark.parametrize("missing", [(), ("probe",), ("cost",), ("probe", "cost")])
+def test_allocator_selects_fp8_head_with_fixed_nvfp4_mtp(tmp_path, missing):
     import torch
     from safetensors.torch import save_file
 
@@ -275,20 +276,31 @@ def test_allocator_selects_fp8_head_with_fixed_nvfp4_mtp(tmp_path):
         head: {"FP8_E4M3": {"predicted_dloss": 3.0}, "BF16": {"predicted_dloss": 0.0}},
         mtp: {"NVFP4": {"predicted_dloss": 7.0}},
     }
+    if "probe" in missing:
+        del stats[head]
+    if "cost" in missing:
+        del costs[head]
     probe_path = tmp_path / "probe.pkl"
     probe_path.write_bytes(pickle.dumps({"stats": stats, "meta": {"model": str(model_dir)}}))
     cost_path = tmp_path / "cost.pkl"
     cost_path.write_bytes(pickle.dumps({
         "costs": costs, "formats": ["FP8_E4M3", "BF16", "NVFP4"]}))
     layer_config_path = tmp_path / "layer_config.json"
-    subprocess.run([
+    result = subprocess.run([
         sys.executable, "-m", "prismaquant.allocator",
         "--probe", str(probe_path), "--costs", str(cost_path),
         "--formats", "FP8_E4M3,BF16", "--mtp-format", "NVFP4",
         "--target-bits", "9.0", "--pareto-targets", "9.0",
         "--layer-config", str(layer_config_path), "--pareto-csv", str(tmp_path / "pareto.csv"),
-    ], check=True, cwd=Path(__file__).resolve().parents[1])
+    ], capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
 
+    if missing:
+        assert result.returncode != 0
+        assert "eligible output head 'lm_head' requires probe and cost rows" in result.stderr
+        assert not layer_config_path.exists()
+        return
+
+    assert result.returncode == 0, result.stdout + result.stderr
     config = json.loads(layer_config_path.read_text())
     assert config[head]["bits"] == 8
     assert config[mtp]["bits"] == 4

@@ -462,7 +462,7 @@ class StreamedCausalLM:
     def visit_layer_batches(self, input_batches, visitor, *, output_consumer=None,
                             boundary_storage=None, source_phase=None, forward_recovery=None,
                             batch_offset=0, start=None, stop_layer=None,
-                            boundary_consumer=None):
+                            boundary_consumer=None, tail_visitor=None):
         """Visit one resident source layer over the original ordered batches.
 
         The original visitor retains one current hidden tensor per batch. With
@@ -477,7 +477,8 @@ class StreamedCausalLM:
         on the in-memory path: ``start`` supplies each batch's hidden at its
         boundary, in the dtype it was stored in, and ``boundary_consumer(index,
         hidden)`` receives each batch's hidden after the last visited layer.
-        Nothing at or past ``stop_layer`` is read.
+        The optional tail visitor captures the resident output head after
+        the last decoder layer on the in-memory path.
         """
         if self._pinned_layer is not None:
             raise RuntimeError("layer-batch traversal cannot start with a pinned layer")
@@ -495,6 +496,9 @@ class StreamedCausalLM:
                              "and a frontier starts past layer 0")
         if output_consumer is not None and stop != self.num_layers:
             raise ValueError("tail logits need the last layer; a stopped traversal has none")
+        if tail_visitor is not None and (exact or stop != self.num_layers
+                                        or output_consumer is not None or boundary_consumer is not None):
+            raise ValueError("tail visitor needs exclusive use of the final in-memory boundary")
         bounded = stop != self.num_layers or start is not None
         if start is not None:
             from .joint_forward_resume import require_stateless_profile
@@ -716,6 +720,20 @@ class StreamedCausalLM:
                                 output_consumer(index, checked(self.tail_logits, batch, hidden))
                                 del hidden, cpu_hidden
                     return batches
+                if tail_visitor is not None:
+                    remaining = iter(states)
+
+                    def forward_tail(input_ids):
+                        state = next(remaining, None)
+                        if state is None or not torch.equal(input_ids.to(state[0].device), state[0]):
+                            raise RuntimeError("tail visitor changed calibration batch order or tokens")
+                        hidden = state[1]
+                        state[1] = None
+                        return self.tail_head_input(hidden)
+
+                    tail_visitor(None, forward_tail)
+                    if next(remaining, None) is not None:
+                        raise RuntimeError("tail visitor omitted calibration batches")
                 if output_consumer is not None:
                     for index, (ids, hidden, _pass_state) in enumerate(states):
                         _ids, positions, initial, embeddings, mask = self._prepare(ids)

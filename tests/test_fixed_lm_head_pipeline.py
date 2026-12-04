@@ -34,15 +34,36 @@ def test_deepseek_names_only_the_root_head():
     assert not is_lm_head_name("mtp.2.markov_head.head.weight", profile)
 
 
-@pytest.mark.parametrize("tied", [False, True])
-def test_native_head_admission_checks_the_checkpoint(tmp_path, tied):
+@pytest.mark.parametrize("model_type,architecture,tied,admitted", [
+    ("qwen3", "Qwen3ForCausalLM", False, True),
+    ("qwen3", "Qwen3ForCausalLM", None, False),
+    ("qwen3", "Qwen3ForCausalLM", True, False),
+    ("lfm2_moe", "Lfm2MoeForCausalLM", False, False),
+])
+def test_native_head_admission_checks_the_checkpoint(tmp_path, model_type, architecture, tied, admitted):
+    from prismaquant.output_head import independent_output_head
+
     (tmp_path / "config.json").write_text(json.dumps({
-        "model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"],
-        "tie_word_embeddings": tied,
+        "model_type": model_type, "architectures": [architecture],
+        **({"tie_word_embeddings": tied} if tied is not None else {}),
     }))
     save_file({"lm_head.weight": torch.zeros((64, 32), dtype=torch.bfloat16)},
               tmp_path / "model.safetensors")
-    expected = frozenset() if tied else {"FP8_E4M3", "BF16"}
+    profile = detect_profile(str(tmp_path))
+    assert profile.name == model_type
+    assert (independent_output_head(tmp_path, profile) is not None) == (tied is False)
+    expected = {"FP8_E4M3", "BF16"} if admitted else frozenset()
+    assert native_output_head_formats(tmp_path, profile) == expected
+
+
+@pytest.mark.parametrize("text", [{}, {"tie_word_embeddings": False}])
+def test_native_wrapper_needs_an_explicitly_untied_text_head(tmp_path, text):
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
+        "tie_word_embeddings": False, "text_config": text,
+    }))
+    save_file({"lm_head.weight": torch.zeros(64, 32)}, tmp_path / "model.safetensors")
+    expected = {"FP8_E4M3", "BF16"} if text else frozenset()
     assert native_output_head_formats(tmp_path, detect_profile(str(tmp_path))) == expected
 
 

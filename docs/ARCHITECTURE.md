@@ -4395,7 +4395,7 @@ honors an explicit head lift through `--allow-pinned` and
 the allocator/cache. The census records the actual lifted head and the existing
 scope check refuses its reuse as a body census. A missing requested head still
 refuses; embeddings stay excluded and unset head/attention rosters retain their
-previous behavior. The GLM profile continues to pin `lm_head`. This is a
+previous behavior. This scope used the GLM head pin in effect at the time. This is a
 research census/capture prerequisite, with no head price, joint projection,
 MTP acceptance or runtime/export admission claim. The current pinned producer
 head route, exact same-probe head costs and serving/export/accounting acceptance
@@ -23282,11 +23282,11 @@ Lane detail, defaults and proven results: §9. Export codecs: §6. Pipeline defa
 
 ### 1.2 Shipped artifact family
 
-bpp is over **quantizable body** parameters only (excludes `lm_head`, MTP/visual sidecars,
-and profile-pinned Linears) and labels are **not** comparable across accounting eras (§12).
-A fixed quantized `lm_head` stays outside that body denominator and the body's predicted
-Δloss, but its measured auxiliary Δloss and exact serialized payload are carried separately and
-its bytes count toward every whole-artifact budget (`allocator.py` `aux_fixed_*` fields).
+bpp counts quantizable parameters. This includes an independent `lm_head` when
+the target lane admits it and the probe and cost tables cover it. A fixed head,
+MTP, visual sidecars, and profile-pinned Linears contribute to the whole-artifact
+budget as applicable. Compare bpp between artifacts that use the same accounting
+scope (§12).
 conf-KL =
 confident-position KL-vs-BF16; ALL-KL = all positions. Comparative lane deltas belong to §9;
 the numbers below are each artifact's own readout.
@@ -25199,13 +25199,16 @@ Profiles resolve the exact output-head name in the checkpoint, recipe, and
 runtime. A nested MTP head is a separate tensor. Untied heads have no default
 profile pin. Tied heads stay at source precision until tessera#2434.
 
-On compressed-tensors, the native FP8 head candidate requires a stock vLLM
-route. DeepSeek V4 and V4.1 keep the head at source precision because their
-stock constructor omits the head's quantization config. On Tessera, the
-producer must accept the head, its format, and its unpadded vocabulary.
-The format must also match a qualified cell in the pinned serving contract.
+On compressed-tensors, the native FP8 head candidate requires an explicit
+untied declaration and a stock vLLM constructor that supplies the head's
+quantization config. LFM2-MoE always ties its head. DeepSeek V4 and V4.1
+omit the head's quantization config. On Tessera, the pinned producer checks
+the complete tensor inventory. The menu checks the global vocabulary for
+padding and checks the row shard at the assignment's TP degree against the
+pinned runtime contract. The format must match a qualified cell.
 
-The allocator filters the head menu before pricing. An admitted head enters
+Streamed calibration collects a terminal head after the decoder layers.
+The allocator requires probe and cost rows for every admitted head. An admitted head enters
 the selectable bpp numerator and denominator once, even when it selects BF16.
 A tied head or a head the lane refuses stays in the fixed source footprint.
 Production cache builds and KL validation use the same admission policy.

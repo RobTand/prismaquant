@@ -692,3 +692,68 @@ def test_export_binds_the_recorded_operator(case, monkeypatch, choice_t2, contex
         return
     result = export.require_assignment_scope(case.model, case.assignment, target=Target())
     assert {row["activation_contract"] for row in result["by_unit"][DENSE]["regime_routes"]} == {FP8_T2}
+
+
+@pytest.mark.parametrize("rows,tp,tied,conflict,expected", [
+    (64, 1, False, None, True),
+    (154880, 2, False, None, True),
+    (154879, 2, False, None, False),
+    (154880, 4, False, None, False),
+    (64, 1, True, None, False),
+    (64, 1, False, "lm_head.wire_bytes", False),
+    (64, 1, False, "language_model.lm_head.wire_bytes", False),
+    (64, 1, False, "unlisted", False),
+])
+def test_current_pin_head_producer_and_cell_admission(tmp_path, rows, tp, tied, conflict, expected):
+    import torch
+    from safetensors.torch import save_file
+    from prismaquant.model_profiles.glm5_next import Glm5NextProfile
+    from prismaquant.tessera_menu import tessera_output_head_formats
+    from prismaquant.tessera_serving_scope import ServingTarget, scope_provenance
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "architectures": ["Glm5NextForConditionalGeneration"],
+        "model_type": "glm5_next", "vocab_size": rows, "hidden_size": 256,
+        "tie_word_embeddings": tied, "num_hidden_layers": 1, "num_nextn_predict_layers": 0,
+    }))
+    tensors = {"lm_head.weight": torch.zeros((rows, 256), dtype=torch.bfloat16)}
+    if conflict == "unlisted":
+        tensors["lm_head.wire_bytes"] = torch.zeros(1, dtype=torch.uint8)
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+            "weight_map": {"lm_head.weight": "model.safetensors"},
+        }))
+    elif conflict:
+        save_file({conflict: torch.zeros(1, dtype=torch.uint8)}, tmp_path / "other.safetensors")
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+            "weight_map": {"lm_head.weight": "model.safetensors", conflict: "other.safetensors"},
+        }))
+    save_file(tensors, tmp_path / "model.safetensors")
+    profile = Glm5NextProfile()
+    target = ServingTarget(
+        platform="sm_121", execution_mode="eager", residency="resident",
+        runtime_image="vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
+    )
+    context = target.context("dense")
+    fmt = "TESSERA_E4M3_K1_R1024"
+    scope = scope_provenance(target, {"lm_head": context}, tp_degree=tp)
+    allocation = tmp_path / "layer_config.json"
+    allocation.write_text(json.dumps({
+        "lm_head": fmt, "__prismaquant__": {
+            "export_container": "tessera", "tessera_serving_scope": scope,
+        },
+    }))
+    admitted = tessera_output_head_formats(tmp_path, profile, context, tensor_parallel=tp)
+    if expected:
+        assert {"BF16", fmt} <= admitted
+        assert all(fmt == "BF16" or fmt.startswith("TESSERA_E4M3_") for fmt in admitted)
+        foreign = replace(context, runtime_image="vllm/vllm-openai@sha256:" + "a" * 64)
+        assert tessera_output_head_formats(tmp_path, profile, foreign) == frozenset()
+    else:
+        assert admitted == frozenset()
+    if tp > 1:
+        if expected:
+            report = export.require_assignment_scope(tmp_path, allocation, target=target)
+            assert report["tp_degree"] == tp and set(report["by_unit"]) == {"lm_head"}
+        else:
+            with pytest.raises(export.TesseraExportLaneError, match="output head refused"):
+                export.require_assignment_scope(tmp_path, allocation, target=target)

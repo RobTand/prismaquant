@@ -626,34 +626,31 @@ def tessera_output_head_formats(model_path, profile, context, *,
                                 tensor_parallel=1) -> frozenset[str]:
     """Intersect the pinned producer's head surface with native dense cells."""
     from pathlib import Path
-    from types import SimpleNamespace
-
     from .tessera_runtime_contract import installed_runtime_snapshot
     from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
 
-    from .output_head import independent_output_head
-
-    source = independent_output_head(model_path, profile) if context is not None else None
-    if source is None:
+    if model_path is None or context is None or profile.name != "glm5_next" or context.structure != "dense":
         return frozenset()
-    config, shards = source
     try:
         snapshot = installed_runtime_snapshot()
         snapshot.require_exact_pin()
         from tessera import export_serving as producer
-        from tessera.serving.head_geometry import require_head_geometry
+        from tessera.serving_parts import source_inventory
         from tessera.vocab_geometry import vocab_parallel_rows
 
-        # At this pin the producer owns a GLM-only source classifier. Its
-        # plan reader narrows the serving geometry to FP8 in the main loop.
-        rows, cols = producer._glm_head_shape(Path(model_path), shards, config)
-        owner = producer._glm_head_owner(config)
+        source = Path(model_path)
+        source_inventory(source)
+        head = profile.lm_head_name() + ".weight"
+        _, shapes, _, _ = producer.quantizable(source, selected=(head,))
+        rows, cols = shapes[head]
+        per_rank = vocab_parallel_rows(rows, tensor_parallel)
     except (AttributeError, ImportError, KeyError, OSError, SystemExit,
             TesseraServingRuntimePinError, ValueError):
         return frozenset()
 
-    layer = SimpleNamespace(org_vocab_size=rows, num_embeddings=rows,
-                            num_embeddings_padded=vocab_parallel_rows(rows, tensor_parallel))
+    if per_rank * tensor_parallel != rows:
+        return frozenset()
+    tp_facts = _tensor_parallel_facts(snapshot) if tensor_parallel > 1 else None
     admitted = set()
     for name in contract_attested_rung_names(snapshot):
         parsed = parse_tessera_format_name(name)
@@ -661,15 +658,12 @@ def tessera_output_head_formats(model_path, profile, context, *,
             continue
         family, rung = parsed
         grid = producer.grid_for(f"{family.base}x{family.arity}" if family.arity > 1 else family.base)
-        serving_family = producer.family_for(grid)
-        try:
-            require_head_geometry({"family": serving_family, "rows": rows}, owner, layer)
-            require_head_geometry({"family": serving_family, "rows": rows}, owner, layer,
-                                  families=(producer.FP8,))
-        except ValueError:
-            continue
-        if (snapshot_rung_admission(name, snapshot, serving_context=context).admitted
-                and tessera_shape_legal(family, rung, (rows, cols), structure=context.structure)[0]):
+        # The pinned producer's head plan accepts the FP8 wire family.
+        if (producer.family_for(grid) == producer.FP8
+                and snapshot_rung_admission(name, snapshot, serving_context=context).admitted
+                and _tp_legal(family, rung, (rows, cols), tp_degree=tensor_parallel,
+                              parallel_kind=PARALLEL_COLUMN, require_attested_world=True,
+                              unit=head, structure=context.structure, tp_facts=tp_facts)[0]):
             admitted.add(name)
     return frozenset(admitted | {"BF16"}) if admitted else frozenset()
 

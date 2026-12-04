@@ -1346,7 +1346,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
         POPULATION_KEY, PROJECTION_KEY, ExpertProjectionError, carried_units,
         expand_stack_decision_assignment,
     )
-    from .tessera_serving_scope import ServingTarget, unit_structure_from_profile
+    from .tessera_serving_scope import ServingTarget, serving_scope_tp_degree, unit_structure_from_profile
     from .activation_operators import candidate_activation, resolve_activation_contract
 
     path = packaged_contract_path()
@@ -1364,7 +1364,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
         if not isinstance(scope, Mapping):
             raise TesseraExportLaneError(
                 "allocation carries no tessera_serving_scope; re-allocate with an explicit target")
-        if set(scope) != {"target", "by_unit"} or not isinstance(scope["target"], Mapping):
+        if set(scope) - {"tp_degree"} != {"target", "by_unit"} or not isinstance(scope["target"], Mapping):
             raise TesseraExportLaneError(
                 "allocation tessera_serving_scope requires target and by_unit objects")
         recorded_target = ServingTarget(**scope["target"])
@@ -1373,6 +1373,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
                 "export target disagrees with the allocation target: "
                 f"export={target.as_dict()}, allocation={recorded_target.as_dict()}")
         target = require_serving_target(target, table=table)
+        tp_degree = serving_scope_tp_degree(scope)
         by_unit = scope["by_unit"]
         if not isinstance(by_unit, Mapping):
             raise TesseraExportLaneError("allocation scope.by_unit must be an object")
@@ -1437,7 +1438,8 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
 
         head = {name: fmt for name, fmt in assignment.items() if is_lm_head_name(name, profile)}
         if head:
-            formats_for_head = tessera_output_head_formats(model_path, profile, target.context("dense"))
+            formats_for_head = tessera_output_head_formats(
+                model_path, profile, target.context("dense"), tensor_parallel=tp_degree)
             if len(head) != 1 or any(fmt not in formats_for_head for fmt in head.values()):
                 raise TesseraExportLaneError(f"output head refused by pinned producer or serving contract: {head}")
         for name, fmt in sorted(selected.items()):
@@ -1504,6 +1506,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
                 }
             routes[name] = route.as_dict()
         report = {"target": target.as_dict(), "by_unit": routes,
+                  **({"tp_degree": tp_degree} if "tp_degree" in scope else {}),
                   "contract": table.provenance(),
                   # Which path produced the routed bytes, as the function that
                   # chose it answered -- never re-derived from what else is in

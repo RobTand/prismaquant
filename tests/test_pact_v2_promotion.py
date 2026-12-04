@@ -180,7 +180,8 @@ def test_both_clis_keep_receipt_and_export_standing(tmp_path, served, monkeypatc
     selected = {name for name, fmt in assigned.items() if fmt != "BF16"}
     runtime_sha256 = _preflight_fixture(tmp_path, monkeypatch, assigned)
     supplied = dict(tessera_hessian={"supplied": False}, tessera_serving_scope={
-        "target": TARGET, "by_unit": {name: TARGET | {"structure": "dense"} for name in selected},
+        "target": TARGET, "tp_degree": 2,
+        "by_unit": {name: TARGET | {"structure": "dense"} for name in selected},
     })
     served[1].update(runtime_contract_sha256=runtime_sha256, export_metadata_sha256=_sha(_canonical(supplied)))
     args = _write_inputs(tmp_path, *served) | {"expected_runtime_contract_sha256": runtime_sha256}
@@ -235,6 +236,8 @@ def test_both_clis_keep_receipt_and_export_standing(tmp_path, served, monkeypatc
     ({"tessera_hessian": {"supplied": True}}, "tessera_hessian requires a bound fit capture"),
     ({"tessera_hessian": {"supplied": False, "unknown": 1}}, "tessera_hessian contains unknown fields"),
     ({"tessera_serving_scope": {"target": TARGET, "by_unit": {}}}, "tessera_serving_scope omits a selected unit"),
+    ({"tessera_serving_scope": {"target": TARGET, "by_unit": {}, "tp_degree": 4}},
+     "tessera_serving_scope TP degree differs from the served rank count"),
 ])
 def test_receipt_pin_does_not_replace_export_schema_checks(tmp_path, served, supplied, error):
     served[1]["export_metadata_sha256"] = _sha(_canonical(supplied))

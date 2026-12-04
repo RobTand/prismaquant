@@ -570,3 +570,34 @@ def test_streamed_fill_keeps_one_weight_shard_and_two_scores(tmp_path, monkeypat
     for fmt in (base, t2):
         torch.testing.assert_close(cache.get("proj", fmt), expected, rtol=0, atol=0)
         assert cache.metadata["render_scores"]["records"][f"proj|{fmt}"]["format"] == fmt
+
+
+def test_tessera_cache_menu_uses_the_assignment_tp_degree(tmp_path):
+    import json
+
+    from safetensors.torch import save_file
+    from prismaquant.build_production_cache import _cache_head_formats
+    from prismaquant.model_profiles.glm5_next import Glm5NextProfile
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm5_next",
+        "vocab_size": 128, "hidden_size": 256, "tie_word_embeddings": False,
+    }))
+    save_file({"lm_head.weight": torch.zeros(128, 256)}, tmp_path / "model.safetensors")
+    scope = {"tp_degree": 2, "target": {
+        "platform": "sm_121", "execution_mode": "eager", "residency": "resident",
+        "runtime_image": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
+    }, "by_unit": {}}
+    fmt = "TESSERA_E4M3_K1_R1024"
+    path = tmp_path / "allocation.json"
+
+    def write_config():
+        path.write_text(json.dumps({
+            "lm_head": fmt, "__prismaquant__": {"export_container": "tessera", "tessera_serving_scope": scope},
+        }))
+
+    write_config()
+    assert fmt in _cache_head_formats(tmp_path, Glm5NextProfile(), path)
+    scope["tp_degree"] = 4
+    write_config()
+    assert _cache_head_formats(tmp_path, Glm5NextProfile(), path) == frozenset()

@@ -307,12 +307,16 @@ def streamed_calibration_resources(model_path, *, unit_shapes, counts,
                  for layer in range(layers)]
     loader_transient = min(prefetch_workers, cache_slots) * (
         max(pack_peak, default=0)+max(concat.values(), default=0))
-    h_by_layer, x_by_layer, unit_source_weight_bytes = {}, {}, {}
+    layer_by_unit, h_by_layer, x_by_layer, unit_source_weight_bytes = {}, {}, {}, {}
     total_h, total_x, widest_unit = 0, 0, 0
     for name, shape in unit_shapes.items():
-        if not name.startswith(live_prefix):
+        if name.startswith(live_prefix):
+            layer = int(name[len(live_prefix):].split('.', 1)[0])
+        elif scope is None and name in profile.output_head_names():
+            layer = None
+        else:
             raise ValueError(f'capture unit is outside the decoder source scope: {name}')
-        layer = int(name[len(live_prefix):].split('.', 1)[0])
+        layer_by_unit[name] = layer
         columns = int(shape[1])
         parameter_name = name+'.weight'
         if packed_pattern is not None and (packed_pattern.match(name) or
@@ -387,7 +391,7 @@ def streamed_calibration_resources(model_path, *, unit_shapes, counts,
         if len({counts[name] for name in members}) != 1:
             raise ValueError('shared capture siblings disagree on census input count')
         name = members[0]
-        layer = int(name[len(live_prefix):].split('.', 1)[0])
+        layer = layer_by_unit[name]
         columns = unit_shapes[name][1]
         h = columns*columns*4
         # The device buffer reserves max_act_rows even for a shorter draw.

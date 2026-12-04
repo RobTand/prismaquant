@@ -278,12 +278,19 @@ def allocation_head_formats(model_path, profile, context, *, tensor_parallel=1):
 
 
 def assignment_output_head_formats(model_path, profile, scope):
-    from .tessera_serving_scope import ServingTarget
+    from .tessera_serving_scope import ServingTarget, serving_scope_tp_degree
 
     if scope is None:
         return frozenset()
     target = ServingTarget(**scope["target"])
-    return allocation_head_formats(model_path, profile, target.context("dense"))
+    return allocation_head_formats(model_path, profile, target.context("dense"),
+                                   tensor_parallel=serving_scope_tp_degree(scope))
+
+
+def allocation_price_tp_degree(cost_data):
+    from .tessera_serving_scope import serving_scope_tp_degree
+
+    return serving_scope_tp_degree(cost_data.get("provenance") or {})
 
 
 def allocation_serving_target(args, *, target_platform):
@@ -338,11 +345,12 @@ def allocation_unit_context(serving_target, unit, profile):
     return serving_target.context(allocation_unit_structure(unit, profile))
 
 
-def allocation_scope_meta(serving_target, context_by_unit) -> dict:
+def allocation_scope_meta(serving_target, context_by_unit, *, tp_degree=1) -> dict:
     """The serving-scope block an allocation stamps when a target was named."""
     from .tessera_serving_scope import scope_provenance
 
-    return {"tessera_serving_scope": scope_provenance(serving_target, context_by_unit)}
+    return {"tessera_serving_scope": scope_provenance(
+        serving_target, context_by_unit, tp_degree=tp_degree)}
 
 
 def allocation_rung_allowability(args):

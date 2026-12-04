@@ -196,9 +196,17 @@ def restamp_unit_topology(payload: Mapping, profile, *, input_sha256: str | None
     return result, summary
 
 
+def serving_scope_tp_degree(scope: Mapping) -> int:
+    tp_degree = scope.get("tp_degree", 1)
+    if type(tp_degree) is not int or tp_degree < 1:
+        raise ValueError("Tessera serving scope requires a positive integer TP degree")
+    return tp_degree
+
+
 def scope_provenance(target: ServingTarget | None,
-                     contexts: Mapping[str, ServingContext] | None) -> dict:
+                     contexts: Mapping[str, ServingContext] | None, *, tp_degree: int = 1) -> dict:
     if target is None:
         return {}
     return {"target": target.as_dict(),
+            **({"tp_degree": tp_degree} if tp_degree != 1 else {}),
             "by_unit": {name: context.as_dict() for name, context in sorted((contexts or {}).items())}}

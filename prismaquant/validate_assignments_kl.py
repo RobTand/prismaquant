@@ -128,7 +128,7 @@ def _resolved_quantizable_population(payload, assignment, *, where):
     return population
 
 
-def _resolved_assignment_row(label, path: str, base_assignment, base_standing):
+def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *, base_metadata=None):
     """Bind the measured assignment and its source claims to the same file read."""
     payload = _load_json(path)
     assignment = _assignment_from_json(payload, path, base_assignment)
@@ -150,9 +150,12 @@ def _resolved_assignment_row(label, path: str, base_assignment, base_standing):
     if population is not None:
         row["quantizable_population"] = resolved["quantizable_population"] = population
     metadata = layer_config_metadata(payload) or payload
+    base_metadata = base_metadata or {}
     for key in ("export_container", "tessera_serving_scope"):
-        if key in metadata:
-            row[key] = metadata[key]
+        if key in base_metadata and key in metadata and metadata[key] != base_metadata[key]:
+            raise ValueError(f"{where}: {key} conflicts with the base assignment")
+        if key in metadata or key in base_metadata:
+            row[key] = resolved[key] = metadata.get(key, base_metadata.get(key))
     standing = [*base_standing, *assignment_standing(payload)]
     if standing:
         resolved["source_standing"] = standing
@@ -173,7 +176,8 @@ def _validation_assignments(base_path, candidates):
     payload = _load_json(base_path)
     base = _assignment_from_json(payload, base_path)
     standing = list(assignment_standing(payload))
-    return base, [_resolved_assignment_row(label, str(path), base, standing)
+    metadata = layer_config_metadata(payload) or payload
+    return base, [_resolved_assignment_row(label, str(path), base, standing, base_metadata=metadata)
                   for label, path in map(_parse_labeled_path, candidates)]
 
 

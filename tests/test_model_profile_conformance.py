@@ -185,6 +185,12 @@ def test_profile_names_are_unique():
     assert len(names) == len(set(names)), names
 
 
+def test_stock_output_head_constructor_admission(profile):
+    assert profile.compressed_tensors_output_head_reachable() == (profile.name in {
+        "qwen3", "qwen3_5", "qwen3_5_dense", "gemma4", "laguna", "minimax_m2",
+    })
+
+
 def test_registry_order_is_stable():
     """registry.py:47-50 documents these precedences in comments; assert
     them. Getting profile resolution wrong is how the fused-coherence bug
