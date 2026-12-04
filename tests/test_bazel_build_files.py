@@ -606,18 +606,26 @@ def test_generated_packages_hold_libraries_tests_and_shards(tmp_path):
 def test_an_import_cycle_across_packages_refuses_generation(tmp_path):
     sources = dict(SMALL, **{'prismaquant/core.py': 'import tests.helper\n',
                              'tests/helper.py': 'from prismaquant import core\n'})
-    with pytest.raises(build_files.GenerationError, match='crosses Bazel packages'):
+    with pytest.raises(build_files.GenerationError) as error:
         build_files.generate(tmp_path, write(tmp_path, sources))
+    assert str(error.value) == (
+        'import cycle: prismaquant/core.py -> tests/helper.py -> prismaquant/core.py\n'
+        'members: prismaquant/core.py, tests/helper.py'
+    )
 
 
 def test_an_import_cycle_in_one_package_refuses_generation(tmp_path):
     sources = dict(SMALL, **{
-        'prismaquant/a.py': 'def run():\n    from prismaquant import b\n',
-        'prismaquant/b.py': 'from prismaquant import a\n',
+        'prismaquant/a.py': 'from prismaquant import b\n',
+        'prismaquant/b.py': 'def run():\n    from prismaquant import c\n',
+        'prismaquant/c.py': 'from prismaquant import a, b\n',
     })
-    with pytest.raises(build_files.GenerationError,
-                       match=r'//:prismaquant/a_cycle: prismaquant/a\.py, prismaquant/b\.py'):
+    with pytest.raises(build_files.GenerationError) as error:
         build_files.generate(tmp_path, write(tmp_path, sources))
+    assert str(error.value) == (
+        'import cycle: prismaquant/b.py -> prismaquant/c.py -> prismaquant/b.py\n'
+        'members: prismaquant/a.py, prismaquant/b.py, prismaquant/c.py'
+    )
 
 
 def test_two_targets_with_one_name_refuse_generation():
