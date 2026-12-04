@@ -186,12 +186,13 @@ def _assignment_from_payload(
     # Entries may be format-name strings ({qname: "NVFP4"}) or AutoRound-style
     # dicts ({qname: {"data_type": "nv_fp", "bits": 4, ...}}); str().upper() on
     # a dict silently fabricates a garbage format name. Strings go through the
-    # registry canonicalizer (which keeps FP8_SOURCE & friends); dicts go
+    # registry canonicalizer (which keeps FP8_SOURCE & friends and preserves
+    # lowercase @activation_contract suffixes on lane-owned formats); dicts go
     # through the layer-config parser. Unknown names still fail loudly at
     # fr.get_format in _layer_config_from_assignment.
     return {
         str(name): (
-            fr.canonical_format_name(fmt.strip().upper())
+            fr.canonical_format_name(fr.normalize_format_input(fmt))
             if isinstance(fmt, str)
             else canonicalize_format(fmt)
         )
@@ -220,7 +221,7 @@ def _resolved_measured_assignment(row: Mapping) -> dict[str, str]:
 def _layer_config_from_assignment(assignment: Mapping[str, str]) -> dict:
     out = {}
     for name, fmt in sorted(assignment.items()):
-        out[str(name)] = fr.get_format(str(fmt).strip().upper()).autoround_config()
+        out[str(name)] = fr.get_format(str(fmt).strip()).autoround_config()
     return out
 
 

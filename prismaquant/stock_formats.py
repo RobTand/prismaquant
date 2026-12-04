@@ -368,8 +368,8 @@ def register_format(spec: FormatSpec) -> FormatSpec:
     return spec
 
 
-def canonical_format_name(name: str) -> str:
-    """The registry's own spelling of a requested format name.
+def canonical_stock_format_name(name: str) -> str:
+    """The registry's own spelling of a requested stock format name.
 
     Case is not part of a format's identity, and this function is where that
     is decided -- once, for every consumer.  The raw-then-upper probes below
@@ -408,13 +408,6 @@ def canonical_format_name(name: str) -> str:
         if registered.casefold() == folded:
             return registered
     return raw
-
-
-def aliases_for(name: str) -> tuple[str, ...]:
-    canonical = canonical_format_name(name)
-    aliases = [alias for alias, target in FORMAT_ALIASES.items()
-               if target == canonical]
-    return (canonical, *aliases)
 
 
 # -----------------------------------------------------------------------
@@ -1025,7 +1018,7 @@ register_format(_make_gguf_spec("IQ4_NL", 4, 32, 16))     # 18 B / 32 = 4.5
 
 def get_stock_format(name: str) -> FormatSpec:
     """Resolve a registered format without loading a lane plugin."""
-    canonical = canonical_format_name(name)
+    canonical = canonical_stock_format_name(name)
     if canonical not in REGISTRY:
         _refuse_unknown_format(name, canonical)
     return REGISTRY[canonical]

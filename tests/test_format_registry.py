@@ -335,6 +335,27 @@ def test_every_registered_name_resolves_through_an_upper_cased_spelling():
         fr.get_format("NOT_A_REGISTERED_FORMAT_pq218")
 
 
+def test_canonical_format_name_preserves_tessera_activation_contract_case(monkeypatch):
+    t2_nvfp4 = "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
+    t2_fp8 = "TESSERA_E4M3_K1_R1088@e4m3_per_row_unfloored_t2"
+    assert fr.canonical_format_name(t2_nvfp4) == t2_nvfp4
+    assert fr.canonical_format_name(t2_fp8) == t2_fp8
+    assert fr.canonical_format_name("tessera_e2m1_k2_r896@e2m1_group16_ue4m3_dynamic_t2") == t2_nvfp4
+    assert fr.canonical_format_name("tessera_e2m1_k2_r896") == "TESSERA_E2M1_K2_R896"
+    assert fr.aliases_for("tessera_e2m1_k2_r896@e2m1_group16_ue4m3_dynamic_t2") == (t2_nvfp4,)
+    assert fr.aliases_for("tessera_e4m3_k1_r1088@e4m3_per_row_unfloored_t2") == (t2_fp8,)
+    # Non-lane strings with '@' preserve legacy uppercasing.
+    assert fr.normalize_format_input(" external@profile ") == "EXTERNAL@PROFILE"
+    assert fr.normalize_format_input("  tessera_e2m1_k2_r896@e2m1_group16_ue4m3_dynamic_t2  ") == t2_nvfp4
+    # Invalid upper-cased activation contract is NOT silently coerced.
+    assert fr.canonical_format_name(t2_nvfp4.upper()) == t2_nvfp4.upper()
+    with pytest.raises(ValueError, match="activation_contract"):
+        fr.get_format(t2_nvfp4.upper())
+    # Rebinding canonical_format_name on format_registry reaches aliases_for.
+    monkeypatch.setattr(fr, "canonical_format_name", lambda _name: "FP8_E4M3")
+    assert fr.aliases_for("anything")[0] == "FP8_E4M3"
+
+
 def test_producer_format_list_filters_eligibility_and_family(monkeypatch):
     specs = [fr.FormatSpec(name, bits, 0, 0, "fp32", "int4", family=family,
                            producer_eligible=eligible)

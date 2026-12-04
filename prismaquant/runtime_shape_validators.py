@@ -5,7 +5,7 @@ backend probes here so allocator and serving-profile core stay config-driven.
 """
 from __future__ import annotations
 
-from .stock_formats import canonical_format_name
+from .stock_formats import canonical_stock_format_name as canonical_format_name
 
 
 # The rungs whose SERVED path is the FlashInfer/CUTLASS MXFP8 GEMM. An
