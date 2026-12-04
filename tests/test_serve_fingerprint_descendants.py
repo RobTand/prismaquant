@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant.file_identity import descriptor_mount_id
+from prismaquant.mount_facts import descriptor_mount_id
 import tools.serve_fingerprint as serve_fingerprint
 
 

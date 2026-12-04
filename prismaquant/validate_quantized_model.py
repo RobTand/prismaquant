@@ -1005,7 +1005,7 @@ def main(argv=None, *, verify_checkpoint=None) -> int:
                     help="Optional path to write the markdown report")
     ap.add_argument("--shipcard", default=None,
                     help="Fill the artifact's ship_gate slot. Use "
-                         "python -m prismaquant.serve_checkpoint validate.")
+                         "python -m tools.serve_fingerprint validate.")
     ap.add_argument("--artifact-dir", default=None,
                     help="Local artifact to check against the engine-load binding. Defaults "
                          "to --model-name when that is a directory, then to "

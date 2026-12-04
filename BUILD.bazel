@@ -565,7 +565,6 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
-        ":prismaquant/file_identity",
         ":prismaquant/mount_facts",
         ":prismaquant/staged_whole_file",
         "@pq_pip//safetensors",
@@ -5269,7 +5268,6 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/export_output_safety",
-        ":prismaquant/file_identity",
         ":prismaquant/lane_declarations",
         ":prismaquant/layer_config",
         ":prismaquant/mount_facts",
@@ -12872,11 +12870,11 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/checkpoint_identity",
         ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/file_identity",
         ":prismaquant/io_buffers",
         ":prismaquant/loopback_http",
         ":prismaquant/mount_facts",
         ":prismaquant/shipcard",
+        ":prismaquant/validate_quantized_model",
     ],
 )
 
@@ -13301,9 +13299,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/checkpoint_identity",
         ":prismaquant/shipcard",
-        ":prismaquant/validate_quantized_model",
-        ":tools/__init__",
-        ":tools/serve_fingerprint",
     ],
 )
 
@@ -14644,6 +14639,10 @@ pq_py_library(
     name = "prismaquant/mount_facts",
     srcs = [
         "prismaquant/mount_facts.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/file_identity",
     ],
 )
 

@@ -387,9 +387,23 @@ needs_engine = pytest.mark.skipif(not os.environ.get(shipcard_rs.ENGINE), reason
 
 @needs_engine
 def test_hidden_checkpoint_files_bind_load_snapshot_and_rust_identity(tmp_path, monkeypatch):
+    import tempfile
+
     engine = os.environ[shipcard_rs.ENGINE]
     monkeypatch.delenv(shipcard_rs.ENGINE)
     monkeypatch.delenv(shipcard_rs.PIN)
+    try:
+        shipcard._require_protected_path_chain(tmp_path)
+    except ValueError:
+        with tempfile.TemporaryDirectory(prefix="pq-lv-", dir="/tmp") as directory:
+            view_dir = Path(directory)
+            view_dir.chmod(0o700)
+            monkeypatch.setenv("PQ_LOAD_VIEW_DIR", str(view_dir))
+            return _run_hidden_checkpoint_files_parity(tmp_path, engine)
+    _run_hidden_checkpoint_files_parity(tmp_path, engine)
+
+
+def _run_hidden_checkpoint_files_parity(tmp_path, engine):
     root = tmp_path / "checkpoint"
     root.mkdir()
     (root / "model.safetensors").write_bytes(b"regular shard")

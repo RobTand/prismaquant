@@ -229,7 +229,9 @@ def test_hull_replay_and_export_intake_carry_the_research_standing(tmp_path, mon
                                           input_scales_path=case.scales)
     assert report["build"]["research_only"] is True
     assert report["build"]["certifies_placement"] is False
-    card = shipcard.build_shipcard(tmp_path, build=report["build"], lane="tessera")
+    exported = tmp_path / "exported"
+    exported.mkdir()
+    card = shipcard.build_shipcard(exported, build=report["build"], lane="tessera")
     # build.research_only is what the publish gate reads (PQ #1598).
     assert card["build"]["research_only"] is True
     assert card["build"]["prefill_frontier_replay"]["candidate_generator"] == \
@@ -244,7 +246,7 @@ def test_hull_replay_and_export_intake_carry_the_research_standing(tmp_path, mon
     other = json.loads(json.dumps(report["build"]))
     other["pact_selection"]["regime_m"] = M + 1
     with pytest.raises(Exception, match="pact_selection"):
-        shipcard.build_shipcard(tmp_path, build=other, lane="tessera")
+        shipcard.build_shipcard(exported, build=other, lane="tessera")
 
     # Publication refuses the research standing (PQ #1598); every slot is
     # closed, so the research stamp is the only thing it can refuse on.

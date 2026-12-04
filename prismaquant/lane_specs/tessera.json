@@ -66,9 +66,9 @@
     },
     {
       "id": "ship_gate.ppl_p99nll",
-      "runner": "python -m prismaquant.serve_checkpoint validate --base-url http://127.0.0.1:8000 --model-name <name> --artifact-dir <checkpoint-dir> --shipcard <shipcard.json> --serve-manifest <manifest.json>",
+      "runner": "python -m tools.serve_fingerprint validate --base-url http://127.0.0.1:8000 --model-name <name> --artifact-dir <checkpoint-dir> --shipcard <shipcard.json> --serve-manifest <manifest.json>",
       "shipcard_slot": "ship_gate",
-      "description": "Run serve_checkpoint validate inside the serving container in the same PID namespace as tools/serve_fingerprint.py. The validator requires the launch binding from serve_checkpoint. RobTand/tessera#2440 tracks that launcher change in tessera_plugin_served.sh."
+      "description": "Run tools.serve_fingerprint validate inside the serving container in the same PID namespace as the server. The validator requires the launch binding from serve_checkpoint. RobTand/tessera#2440 tracks that launcher change in tessera_plugin_served.sh."
     },
     {
       "id": "gold.kl",

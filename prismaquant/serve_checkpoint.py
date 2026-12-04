@@ -65,12 +65,6 @@ def _serve(model, vllm_args, env):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] == "validate":
-        from tools.serve_fingerprint import verify_live_checkpoint_load
-
-        from .validate_quantized_model import main as validate
-
-        return validate(argv[1:], verify_checkpoint=verify_live_checkpoint_load)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("vllm_args", nargs=argparse.REMAINDER)

@@ -7,6 +7,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -33,7 +34,22 @@ def _write_fixture_load_binding(directory, binding):
 
 
 @pytest.fixture
-def served_checkpoint(tmp_path, monkeypatch):
+def protected_tmp(tmp_path):
+    try:
+        shipcard._require_protected_path_chain(tmp_path)
+    except ValueError:
+        with tempfile.TemporaryDirectory(prefix="pq-lv-", dir="/tmp") as directory:
+            root = Path(directory)
+            root.chmod(0o700)
+            shipcard._require_protected_path_chain(root)
+            yield root
+        return
+    yield tmp_path
+
+
+@pytest.fixture
+def served_checkpoint(protected_tmp, monkeypatch):
+    tmp_path = protected_tmp
     base_url = "http://127.0.0.1:8000"
     answer = "The fixture generates a complete sentence."
     response = {"choices": [{"text": answer, "message": {"content": f"Reasoning</think>{answer}"},
@@ -74,7 +90,7 @@ def served_checkpoint(tmp_path, monkeypatch):
         _write_fixture_load_binding(directory, binding)
     fd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        mount_id = file_identity.descriptor_mount_id(fd)
+        mount_id = mount_facts.descriptor_mount_id(fd)
     finally:
         os.close(fd)
     table = tmp_path / "mountinfo"
@@ -107,7 +123,7 @@ def served_checkpoint(tmp_path, monkeypatch):
     def validate(root, *, check_view=False, serve_manifest=manifest_path):
         if check_view:
             view.check_unchanged()
-        return serve_checkpoint.main([
+        return serve_fingerprint.main([
             "validate", "--base-url", base_url, "--model-name", "any",
             "--artifact-dir", str(root), "--shipcard", str(root / "shipcard.json"),
             "--serve-manifest", str(serve_manifest),
@@ -331,7 +347,7 @@ def test_live_binding_refuses_process_entries_outside_procfs(served_checkpoint, 
     first, _, validate, _, _ = served_checkpoint
     assert validate(first) == 0
     covered = (first.parent / "proc/27" / entry).stat()
-    real_mount_id = file_identity.descriptor_mount_id
+    real_mount_id = mount_facts.descriptor_mount_id
 
     def read_mount_id(fd):
         actual = real_mount_id(fd)
@@ -339,7 +355,7 @@ def test_live_binding_refuses_process_entries_outside_procfs(served_checkpoint, 
             return None if missing_id else actual + 1
         return actual
 
-    monkeypatch.setattr(file_identity, "descriptor_mount_id", read_mount_id)
+    monkeypatch.setattr(mount_facts, "descriptor_mount_id", read_mount_id)
     assert validate(first) == 1
     assert f"procfs mount ID differs or is unavailable for {entry}" in capsys.readouterr().err
     assert shipcard.load_shipcard(first / "shipcard.json")["slots"]["ship_gate"] is None
@@ -393,7 +409,7 @@ def test_live_binding_requires_the_same_root_mount_at_both_checks(
             return worker_fd
         return real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
 
-    real_mount_id = file_identity.descriptor_mount_id
+    real_mount_id = mount_facts.descriptor_mount_id
     real_close = os.close
 
     def close_root(fd):
@@ -411,7 +427,7 @@ def test_live_binding_requires_the_same_root_mount_at_both_checks(
 
     monkeypatch.setattr(os, "open", open_root)
     monkeypatch.setattr(os, "close", close_root)
-    monkeypatch.setattr(file_identity, "descriptor_mount_id", read_mount_id)
+    monkeypatch.setattr(mount_facts, "descriptor_mount_id", read_mount_id)
     assert validate(first) == 1
     assert scans == (1 if checkpoint == "before" else 2)
     assert "filesystem root" in capsys.readouterr().err
@@ -646,7 +662,8 @@ def test_live_binding_refuses_invalid_root(served_checkpoint, monkeypatch, capsy
 
 
 @pytest.mark.parametrize("signum", [None, signal.SIGINT, signal.SIGTERM])
-def test_launcher_uses_private_view_and_cleans_up(tmp_path, monkeypatch, signum):
+def test_launcher_uses_private_view_and_cleans_up(protected_tmp, monkeypatch, signum):
+    tmp_path = protected_tmp
     root = tmp_path / "checkpoint"
     root.mkdir()
     (root / "config.json").write_text("{}")
@@ -712,7 +729,8 @@ def test_launcher_uses_private_view_and_cleans_up(tmp_path, monkeypatch, signum)
 
 
 @pytest.mark.parametrize("mode", [0o700, 0o755, 0o1777, 0o770, 0o775, 0o777])
-def test_load_view_requires_protected_ancestors(tmp_path, monkeypatch, mode):
+def test_load_view_requires_protected_ancestors(protected_tmp, monkeypatch, mode):
+    tmp_path = protected_tmp
     root, outer = tmp_path / "checkpoint", tmp_path / "outer"
     root.mkdir()
     (root / "model.safetensors").write_bytes(b"fixture")
@@ -737,7 +755,8 @@ def test_load_view_requires_protected_ancestors(tmp_path, monkeypatch, mode):
 
 
 @pytest.mark.parametrize("case", ["double-slash", "alias of root", "alias of subdirectory"])
-def test_load_view_refuses_staging_parent_inside_source(tmp_path, monkeypatch, case):
+def test_load_view_refuses_staging_parent_inside_source(protected_tmp, monkeypatch, case):
+    tmp_path = protected_tmp
     root = tmp_path / "model"
     nested = root / "nested"
     nested.mkdir(parents=True)
@@ -773,7 +792,8 @@ def test_live_view_rechecks_ancestor_mode(served_checkpoint, capsys):
 
 
 @pytest.mark.parametrize("has_copy_range", [True, False])
-def test_load_view_copies_across_devices_with_buffered_fallback(tmp_path, monkeypatch, has_copy_range):
+def test_load_view_copies_across_devices_with_buffered_fallback(protected_tmp, monkeypatch, has_copy_range):
+    tmp_path = protected_tmp
     root, parent = tmp_path / "checkpoint", tmp_path / "views"
     root.mkdir()
     parent.mkdir(mode=0o700)
@@ -833,8 +853,9 @@ def test_load_view_copies_across_devices_with_buffered_fallback(tmp_path, monkey
     ("squashfs", "ro", "ro", "unverified table ID", False),
 ])
 def test_direct_load_requires_a_verified_immutable_mount(
-    tmp_path, monkeypatch, filesystem, mount_flags, superblock, mount_case, direct,
+    protected_tmp, monkeypatch, filesystem, mount_flags, superblock, mount_case, direct,
 ):
+    tmp_path = protected_tmp
     root = tmp_path / "model\u00a0mount\twith\nback\\slash"
     root.mkdir(mode=0o755)
     (root / "model.safetensors").write_bytes(b"fixture")
@@ -927,7 +948,8 @@ def test_direct_load_requires_a_verified_immutable_mount(
         tmp_path.chmod(0o700)
 
 
-def test_launcher_forwards_sigterm_to_real_child_and_removes_view(tmp_path):
+def test_launcher_forwards_sigterm_to_real_child_and_removes_view(protected_tmp):
+    tmp_path = protected_tmp
     root = tmp_path / "checkpoint"
     root.mkdir()
     (root / "model.safetensors").write_bytes(b"fixture")

@@ -8,19 +8,35 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 import types
 
 import pytest
 
 from prismaquant.digests import bytes_sha256hex
 from prismaquant.shipcard import (
-    load_shipcard, open_shipcard, verify, write_shipcard,
+    _require_protected_path_chain, load_shipcard, open_shipcard, verify, write_shipcard,
 )
 from tests.graph_receipt_fixtures import graph_fixture
 
 
 @pytest.fixture
-def native_graph(tmp_path, monkeypatch):
+def protected_tmp(tmp_path):
+    try:
+        _require_protected_path_chain(tmp_path)
+    except ValueError:
+        with tempfile.TemporaryDirectory(prefix="pq-lv-", dir="/tmp") as directory:
+            root = Path(directory)
+            root.chmod(0o700)
+            _require_protected_path_chain(root)
+            yield root
+        return
+    yield tmp_path
+
+
+@pytest.fixture
+def native_graph(protected_tmp, monkeypatch):
+    tmp_path = protected_tmp
     from prismaquant import validate_native_export as native
 
     model = tmp_path / "native"

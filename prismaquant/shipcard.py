@@ -22,7 +22,7 @@ Base slots (required for every artifact):
 |---|---|
 | `native_export.eager` | `validate_native_export.py --shipcard` (eager arm) |
 | `native_export.graph` | `validate_native_export.py --shipcard --no-enforce-eager` |
-| `ship_gate` | `python -m prismaquant.serve_checkpoint validate ... --shipcard` |
+| `ship_gate` | `python -m tools.serve_fingerprint validate ... --shipcard` |
 | `gold.kl` | `python -m prismaquant.shipcard_cli fill --slot gold.kl --record <full_kl json>` |
 | `gold.ppl` | `python -m prismaquant.shipcard_cli fill --slot gold.ppl --record <ppl json>` |
 
@@ -91,8 +91,7 @@ from typing import Any, Callable, Iterable, Mapping
 from .source_read_plan import safetensors_prefix_length
 from .checkpoint_identity import check_checkpoint_load_config
 from .digests import IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex
-from .file_identity import descriptor_mount_id
-from .mount_facts import MOUNTINFO_PATH, find_mount
+from .mount_facts import MOUNTINFO_PATH, descriptor_mount_id, find_mount
 from . import shipcard_rs
 from .shipcard_evidence import is_route_census_evidence_file, route_census_evidence_name
 from .shipcard_slots import (

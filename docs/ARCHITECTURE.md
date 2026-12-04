@@ -30310,7 +30310,7 @@ and its metadata. Use `--score-positions all`; a final-position screen cannot cl
 | `task_suite` | `python -m prismaquant.task_suite --config FILE --output JSON` | Current HF-loadable artifact, tokenizer, tasks, sampling and explicit criteria |
 | `native_export.eager` | Lane eager producer; native compressed-tensors uses `validate_native_export --shipcard` | Actual eager generation record |
 | `native_export.graph` | Original equality producer record via `release_receipts --records-dir`; native load/generate smoke remains diagnostic | Producer-bound equality receipt, actual artifact/config identity, and observed serve scope |
-| `ship_gate` | `python -m prismaquant.serve_checkpoint validate --base-url URL --model-name NAME --artifact-dir DIR --shipcard CARD --serve-manifest FILE` | Numeric and boundary ledger from the bound live endpoint |
+| `ship_gate` | `python -m tools.serve_fingerprint validate --base-url URL --model-name NAME --artifact-dir DIR --shipcard CARD --serve-manifest FILE` | Numeric and boundary ledger from the bound live endpoint |
 | `gold.kl` | Runner-owned `measure_vllm_full_kl` student entry point | Stored teacher, metadata, all-position protocol and observed no-spec execution |
 | `gold.ppl` | Runner-owned `measure_vllm_wikitext_ppl` | Generic token payload and independent file hash |
 | `route.sweep`, when declared | `validate_native_export --route-sweep-out`, then `shipcard_cli fill-route-sweep` | Actual served sweep per configured rank |
@@ -31471,7 +31471,7 @@ manifest with a no-replace rename through the verified directory descriptor.
 For direct invocation, pass `--source-checkpoint`, `--out`, and `--base-url` to
 the `serve-fingerprint write` tool. The source path and the live load view can
 refer to different directories.
-Run `python -m prismaquant.serve_checkpoint validate` inside the serving container with
+Run `python -m tools.serve_fingerprint validate` inside the serving container with
 `--shipcard`, `--serve-manifest`, `--base-url`, and `--model-name`. Use
 `--artifact-dir` to give the source checkpoint path inside the container.
 The validator checks the live listener and the model endpoint before and

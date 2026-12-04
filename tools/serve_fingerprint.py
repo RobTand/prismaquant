@@ -2669,8 +2669,7 @@ def _listening_socket_inodes_for_port(port: int, **proc_options) -> set[str] | N
 
 @contextmanager
 def _admitted_procfs(proc_root="/proc", *, mountinfo_path=None, read_mount_id=None):
-    from prismaquant.file_identity import descriptor_mount_id
-    from prismaquant.mount_facts import find_mount, opened_proc_self
+    from prismaquant.mount_facts import descriptor_mount_id, find_mount, opened_proc_self
 
     if read_mount_id is None:
         read_mount_id = descriptor_mount_id
@@ -2864,7 +2863,7 @@ def listener_binding(
 
 def require_process_filesystem_view(pids, *, proc=None):
     """Require every serving process to resolve paths in the validator's filesystem view."""
-    from prismaquant.file_identity import descriptor_mount_id
+    from prismaquant.mount_facts import descriptor_mount_id
 
     flags = os.O_PATH | os.O_DIRECTORY
     with (_admitted_procfs() if proc is None else nullcontext(proc)) as (proc_fd, open_entry, self_pid_fd):
@@ -3406,6 +3405,12 @@ def _cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_validate(args: argparse.Namespace) -> int:
+    from prismaquant.validate_quantized_model import main as validate
+
+    return int(validate(args.validate_args, verify_checkpoint=verify_live_checkpoint_load))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__,
@@ -3456,6 +3461,13 @@ def main(argv: list[str] | None = None) -> int:
     p_show = sub.add_parser("show", help="pretty-print a manifest")
     p_show.add_argument("manifest")
     p_show.set_defaults(func=_cmd_show)
+
+    p_validate = sub.add_parser(
+        "validate", add_help=False,
+        help="run ship_gate validation bound to the live server checkpoint",
+    )
+    p_validate.add_argument("validate_args", nargs=argparse.REMAINDER)
+    p_validate.set_defaults(func=_cmd_validate)
 
     args = ap.parse_args(argv)
     return int(args.func(args))
