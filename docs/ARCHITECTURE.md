@@ -32283,6 +32283,11 @@ before publishing the read-only replica. Save its successful JSON output as
 checkpoint in 4 MiB chunks. The loader checks the source and replica file identities
 and records the content digest with probe and cost outputs. Adjacent requested rows
 share one read. The PLE table stays outside the quantizable parameter count.
+Before running stock cost on a fresh source, stage its full-shard digest cache
+on the CPU with `python -I -m prismaquant.tessera_joint_aura identity --model CHECKPOINT --out NGRAM_DIR/source-digest-cache.json`.
+Use the same absolute checkpoint path in the cost container. For a local NVMe
+source, put the cache in the checkpoint root. The cost identity reuses verified
+shard digests and refuses uncovered shards before reading any weight payload.
 On the 64-token Qwen4-35B-A3B smoke (blocks 0 through 3), the reader fetched
 20,840 header bytes and 67,584 row bytes. The streaming prefetch read 29,614,358,040
 bytes from ordinary checkpoint shards 12 through 17 and 31 through 33. Evicting seven
