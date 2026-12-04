@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import ast
 from glob import glob
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -731,6 +733,7 @@ def test_lane_plugin_reads_only_its_field_and_other_loaders_keep_all_data_names(
 
 PROFILE_LOADER = """from importlib import import_module
 from pathlib import Path
+import re
 specs = list((Path(__file__).parent / "serving_profile_specs").glob("*.json"))
 _LEGACY_RUNTIME_VALIDATORS = {"old": "pkg.legacy.check"}
 
@@ -802,6 +805,21 @@ def profile_deps(tmp_path, spec, names, source=PROFILE_LOADER, extra_files=()):
     files.update({loader: source, 'prismaquant/serving_profile_specs/test.json': spec})
     files.update(extra_files)
     return evidence(tmp_path, files).of(loader)[0]
+
+
+def test_rust_profile_pin_matches_the_python_proof(tmp_path):
+    loader = 'prismaquant/serving_profiles.py'
+    source = (ROOT / 'prismaquant/serving_profiles.py').read_bytes()
+    scan = (ROOT / 'rust/crates/pq-graph-rs/src/scan.rs').read_text()
+    pin = re.search(r'SERVING_PROFILE_SOURCE_SHA256: &str =\s*"([0-9a-f]{64})";', scan)
+    assert pin is not None
+    assert pin[1] == hashlib.sha256(source).hexdigest(), 'Rust serving profile source pin is stale'
+    proof = evidence(tmp_path, {loader: source.decode()}).syntax[loader]
+    assert proof['serving_profile_loaders']
+    graph = (ROOT / 'rust/crates/pq-graph-rs/src/graph.rs').read_text()
+    modules = re.search(r'SERVING_PROFILE_STATIC_MODULES: &\[&str\] = &\[([^]]*)\];', graph)
+    assert modules is not None
+    assert set(re.findall(r'"([^"]+)"', modules[1])) == set(proof['serving_profile_static_modules'])
 
 
 def test_profile_imports_declared_formats_and_validators(tmp_path):

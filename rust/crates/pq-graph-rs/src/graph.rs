@@ -27,6 +27,7 @@ const SYS_PATH: &str = "sys.path entry not followed";
 const DYNAMIC: &str = "dynamic import not followed";
 const SYNTAX: &str = "not parseable as Python";
 const PIP_MODULES: &str = "tools/bazel/pip_modules.json";
+const SERVING_PROFILE_STATIC_MODULES: &[&str] = &["prismaquant.runtime_shape_validators"];
 static DATA_MODULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"["']([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)(?::[\w.]+)?["']"#).unwrap()
 });
@@ -529,7 +530,7 @@ impl<'a> Evidence<'a> {
         let serving_profiles = proof.is_some_and(|fact| fact.serving_profile_loaders);
         let mut found = Bits::new();
         if serving_profiles {
-            found.union_with(&self.imports(["prismaquant.runtime_shape_validators"]));
+            found.union_with(&self.imports(SERVING_PROFILE_STATIC_MODULES.iter().copied()));
         }
         for file in self.catalog.labels(data) {
             if ![".json", ".toml", ".yaml", ".yml"]

@@ -59,6 +59,8 @@ struct Nodes<'a> {
     too_deep: bool,
 }
 
+const SERVING_PROFILE_SOURCE_SHA256: &str =
+    "85721954115f61aa3b5be1a729e2bc7d4c7ea2b9e82046295782558791456616";
 const MAX_DEPTH: usize = 128;
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -1076,8 +1078,7 @@ pub fn scan(path: &str, source: &str) -> Option<Facts> {
     // The Python call-chain check in #5800 proves the fields for this entire source.
     // Other source versions must use the general scan until their call chain is proved.
     facts.serving_profile_loaders = path == "prismaquant/serving_profiles.py"
-        && format!("{:x}", Sha256::digest(source.as_bytes()))
-            == "85721954115f61aa3b5be1a729e2bc7d4c7ea2b9e82046295782558791456616";
+        && format!("{:x}", Sha256::digest(source.as_bytes())) == SERVING_PROFILE_SOURCE_SHA256;
     facts.lane_plugins = path == "prismaquant/lane_spec.py"
         && facts.dynamic
         && dynamic.iter().all(|value| dotted(value) == "spec.plugin");
