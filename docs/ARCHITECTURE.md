@@ -1199,12 +1199,14 @@ Each draft checks up to 8 PRs on the newest main, in `queue` label order; a fail
 Bazel and hosted gate jobs run only on authenticated Mergify drafts or `gate-canary` PRs.
 Graph impact runs on every PR. The post-merge CPU suite remains on Python 3.12.
 
-As of: 2026-12-04, prequeue test selection, PQ #5821. Source: `tools/ci/prequeue.py`, `.mergify.yml`.
+As of: 2026-12-04, prequeue test selection, PQ #5821 and #5838. Source: `tools/ci/prequeue.py`, `.mergify.yml`.
 Queue admission requires a successful `prequeue` commit status on the original
 PR head. `tools/ci/prequeue.py` fetches `origin/main` and runs the Remote Bazel
 planner on that head and its merge base with `origin/main`. It refuses any other
 `--base`, because a later ancestor would select fewer tests. It runs the planned
-amd64 targets uncached on BuildBuddy and runs the full amd64 hosted exception
+amd64 targets uncached on BuildBuddy (`--noremote_accept_cached`, with the
+gate's test flags, so the fresh result is written to the remote action cache
+that the queue gate reads) and runs the full amd64 hosted exception
 assignment. It records both verdicts in a receipt with the base and head SHAs,
 and the status description names the tested `base..head` range. `prequeue` is
 BuildBuddy evidence that the PR author runs. The batch draft's own `gate`
@@ -25911,7 +25913,7 @@ Stage 1 job per shard in the native capture image,
 and one single-host Stage 2 or Stage 4 job per arm.
 For Qwen4 the environment record binds a capture image for the native HF
 forward and a serving image for the qualified vLLM cells. Job generation
-requires both immutable image digests. Each job checks its launch digest.
+requires the capture image digest for Stage 0. Later measurement stages require both image digests and the qualified serving image. Each job checks its launch digest.
 The capture job also checks the pinned Transformers, Torch and FLA versions.
 Qwen4 uses the verified `qwen4-5774-capture` image by its registry digest.
 The qualified vLLM serving digest comes from the Tessera construction census.
@@ -25923,8 +25925,16 @@ each routed layer on the fit and gate IDs. Pin its `routes.json` as `route_captu
 alongside `routing_traces`. Stage 1, Stage 2 and the Stage 2 join check the plan,
 topology, source files, capture image and both token populations before consuming
 the trace. Campaigns without a declared capture environment supply `capture_image`.
-Stage 1 checks native routing
-against the fit trace. Stage 2 replays the appropriate split and derives the
+Stage 0 `capture-hessians` runs one resident teacher in the capture image.
+The source recorder hashes the checkpoint shards through the descriptors used by the resident loader; `AutoConfig` bootstrap and `RowEmbedding` lookups rely on `ST_RDONLY` container mounts and stat fences while #2010 remains open (`tessera_campaign.py` keeps its automatic-capture refusal intact).
+The stage checks the pinned row replica through the final pass. It checks every routed stack against the fit indices and weights on each pass.
+Before the first pass, the stage checks free disk space for all entries. Each pass reserves memory for its shared inputs, work buffers, forward logits, and per-group write scratch.
+It accumulates unnormalized float32 input Gram matrices for the plan's dense and expert projections.
+`layers_per_pass` defaults to two. Each entry stores the first `max_act_rows` input rows (default one).
+Pin the resulting `hessian_capture.references.json` using `hessian_capture.pin.json` for `wire-shard` and `export-arm`.
+The wire producer checks the checkpoint file digests, fit file digest, window shape, and routed receipt and trace pins.
+The stage publishes all entries and pins in one directory rename. Keep the capture directory at its published path. The reference binds its manifest and census by absolute path and digest.
+Stage 1 checks native routing against the fit trace. Stage 2 replays the appropriate split and derives the
 fit histogram from the pinned route IDs. It checks expected scope fields
 against the census. Each worker hashes its mapped Tessera extensions. Stage 4
 checks their digests against the Stage 2 binaries for its rank. Qwen4 binds the text-only Triton MoE and lazy safetensors
