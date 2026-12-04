@@ -1268,8 +1268,12 @@ def _is_read_only_mount(path: Path, fd: int) -> bool:
 def _require_load_view_root(path: Path, fd: int, identity) -> None:
     info = _require_protected_path_chain(path)
     _check_load_directory(path, identity)
-    if not (info.st_uid == os.geteuid() and not info.st_mode & 0o077) and not _is_read_only_mount(path, fd):
-        raise ValueError(f"load view directory must be private or a read-only mount. {_LOAD_VIEW_LOCATION}")
+    if os.path.ismount(path):
+        if os.fstatvfs(fd).f_flag & os.ST_RDONLY:
+            return
+    elif info.st_uid == os.geteuid() and not info.st_mode & 0o077:
+        return
+    raise ValueError(f"load view directory must be private or a read-only mount. {_LOAD_VIEW_LOCATION}")
 
 
 def load_view_stat_sha256(path: Path, identity, *, expected_files=None) -> str:

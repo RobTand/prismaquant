@@ -37,6 +37,27 @@ def test_server_discovery_keeps_descendants_with_generic_process_titles(monkeypa
     assert serve_fingerprint.find_server_pids() == [27, 28, 29]
 
 
+def test_strict_listener_session_detects_an_unrecorded_listener(monkeypatch):
+    base_url = "http://127.0.0.1:8000"
+    host = {"boot_id": "test-boot"}
+    process = {"pid": 27, "pid_namespace": "test-pid-ns", "identity_sha256": "a" * 64}
+    manifest = {"host_identity": host, "processes": [process], "listener_binding": {
+        "base_url": base_url, "launch_host": "127.0.0.1", "launch_port": 8000,
+        "listeners": [{"port": 8000, "address": "127.0.0.1", "socket_inode": "10"}],
+    }}
+    manifest["serve_session_id"] = serve_fingerprint.serve_session_fingerprint(manifest)
+    monkeypatch.setattr(serve_fingerprint, "host_identity", lambda: host)
+    monkeypatch.setattr(serve_fingerprint, "_readlink", lambda _: process["pid_namespace"])
+    monkeypatch.setattr(serve_fingerprint, "process_identities", lambda *args, **kw: [process])
+    inodes = {"10"}
+    monkeypatch.setattr(serve_fingerprint, "_listening_socket_inodes_for_port", lambda _: inodes)
+    assert serve_fingerprint.verify_live_listener_session(
+        manifest, base_url=base_url, require_complete_listener_set=True) is None
+    inodes.add("11")
+    assert "listener set" in serve_fingerprint.verify_live_listener_session(
+        manifest, base_url=base_url, require_complete_listener_set=True)
+
+
 def test_stable_fingerprint_excludes_phase_but_binds_runtime_stack_fields():
     pre = {
         "attestation_phase": "pre",

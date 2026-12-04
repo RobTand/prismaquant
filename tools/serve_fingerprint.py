@@ -2561,6 +2561,7 @@ def verify_live_listener_session(
     manifest: Mapping[str, Any],
     *,
     base_url: str,
+    require_complete_listener_set: bool = False,
 ) -> str | None:
     """Verify `serve_session_id`, full listener origin, and live server session without `/proc/*/fd`."""
     session_id = manifest.get("serve_session_id")
@@ -2601,7 +2602,8 @@ def verify_live_listener_session(
         if isinstance(row, Mapping)
     }
     for row in processes:
-        if live_by_pid.get(row["pid"]) != row.get("identity_sha256"):
+        observed = live_by_pid.get(row["pid"])
+        if observed is None or observed != row.get("identity_sha256"):
             return (
                 f"live server PID {row['pid']} identity changed since serve_manifest.json "
                 "(server restarted or replaced)"
@@ -2621,6 +2623,8 @@ def verify_live_listener_session(
         return "live server session is unverifiable: /proc/net/tcp is unreadable"
     if not live_inodes & recorded_inodes:
         return f"recorded TCP listener socket on port {launch_port} is no longer bound"
+    if require_complete_listener_set and live_inodes != recorded_inodes:
+        return f"live TCP listener set on port {launch_port} differs from the serve manifest"
     return None
 
 

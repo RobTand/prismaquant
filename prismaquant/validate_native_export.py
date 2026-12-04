@@ -747,12 +747,6 @@ def main():
             ap.error(f"invalid --compilation-config: {exc}")
 
     arms = [True, False] if args.both_arms else [not args.no_enforce_eager]
-    if args.shipcard:
-        from .shipcard import fill_slot
-
-        for enforce_eager in arms:
-            fill_slot(args.shipcard, "native_export.eager" if enforce_eager else "native_export.graph", None)
-
     from .shipcard import open_verified_load_view
 
     model_dir = Path(args.model)
@@ -765,6 +759,11 @@ def main():
 
 
 def _validate_view(args, model_dir, arms, view):
+    if args.shipcard:
+        from .shipcard import fill_slot
+
+        for enforce_eager in arms:
+            fill_slot(args.shipcard, "native_export.eager" if enforce_eager else "native_export.graph", None)
     require_native_lane_artifact(view.path)
     target_profile = _resolve_validation_target_profile(view.path, args.target_profile)
     print(f"[validate] target profile: {target_profile}", flush=True)

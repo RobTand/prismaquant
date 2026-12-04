@@ -334,11 +334,16 @@ mod tests {
 
     #[test]
     fn nested_weight_files_decline_identity() {
-        let root = std::env::temp_dir().join(format!("pq-shipcard-rs-nested-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("pq-shipcard-rs-nested-{}", std::process::id()));
         std::fs::create_dir(&root).expect("create private test path");
         let nested = root.join("subdir");
         std::fs::create_dir(&nested).expect("mkdir");
-        let scopes = [Scope { native: false, readme: false, figures: false }];
+        let scopes = [Scope {
+            native: false,
+            readme: false,
+            figures: false,
+        }];
         let mut results = Vec::new();
         for suffix in ["safetensors", "pqcb", "gguf"] {
             let name = format!("weights.{suffix}");
@@ -351,7 +356,10 @@ mod tests {
         }
         std::fs::remove_dir_all(&root).expect("cleanup");
         for (name, nested, top) in results {
-            assert_eq!(nested.unwrap_err().0, format!("nested weight container is unsupported: subdir/{name}"));
+            assert_eq!(
+                nested.unwrap_err().0,
+                format!("nested weight container is unsupported: subdir/{name}")
+            );
             assert_eq!(top.expect("top-level file is supported").len(), 1);
         }
     }

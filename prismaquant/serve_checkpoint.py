@@ -75,7 +75,7 @@ def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, ch
         raise ValueError("invalid serve manifest")
     if manifest.get("served_model_name") != model_name:
         raise ValueError("serve manifest names a different served model")
-    session_error = verify_live_listener_session(manifest, base_url=base_url)
+    session_error = verify_live_listener_session(manifest, base_url=base_url, require_complete_listener_set=True)
     if session_error is not None:
         raise ValueError(session_error)
     pids = find_server_pids()
