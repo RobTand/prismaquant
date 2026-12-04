@@ -125,7 +125,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
 
 
 @pytest.mark.parametrize("change", ["none", "rank", "arm", "overlap", "coordinates", "crossed", "wire",
-                                    "span_overlap", "span_touch", "span_missing"])
+                                    "span_overlap", "span_touch", "span_missing", "valid_capture", "foreign_capture"])
 def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, change):
     from safetensors.torch import save
     from copy import deepcopy
@@ -138,7 +138,9 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     order = ["qkv", "out"]
     scope = receipt_fixture(tmp_path, ranks=2)["scope"] | {"fixed_launches": {"decode": []}}
     topo = put("topology.json",dict(blocks=[dict(module=n) for n in order]))
-    plan = put("plan.json",dict(tensor_parallel=2,topology_sha256=topo["sha256"],stacks={}))
+    routed = change.endswith("_capture")
+    stacks = {"experts": {"layer": 0, "experts": 2}} if routed else {}
+    plan = put("plan.json",dict(tensor_parallel=2,topology_sha256=topo["sha256"],stacks=stacks))
     def tokens(name, rows):
         metadata = {}
         if change.startswith("span_"):
@@ -163,6 +165,17 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         source_files_sha256=source_files["sha256"], plan_inputs_sha256=plan["sha256"], rank_frames=frames))
     inputs = dict(source_files_sha256=source_files["sha256"], split="fit", ids_sha256=fit["sha256"],routing_sha256=None,
         plan_inputs_sha256=plan["sha256"],phases={"decode":dict(windows=[0],context_length=1)},reps=8)
+    route_spec = {}
+    if routed:
+        image = "capture@sha256:"+"a"*64
+        capture_inputs = dict(plan_inputs=plan, topology=topo, source_files=source_files, fit_ids=fit, gate_ids=gate, image=image)
+        if change == "foreign_capture":
+            capture_inputs["topology"] = put("other-topology", {"blocks": list(reversed(order))})
+        trace = write(tmp_path, "trace", save({"fit.layers.0.topk_ids": torch.zeros(2,1,1,dtype=torch.long),
+                          "gate.layers.0.topk_ids": torch.full((2,1,1), int(change=="valid_capture"))}))
+        receipt = put("routes.json", dict(inputs=capture_inputs, routing_traces=trace))
+        route_spec = dict(route_capture=receipt, routing_traces=trace, capture_image=image)
+        inputs.update(routing_sha256=trace["sha256"], route_capture_sha256=receipt["sha256"])
     for rank in range(2):
         ops,backings={},[]
         prefix = f"rank{rank}/" if rank else ""
@@ -194,7 +207,12 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         refs["trials"].append(put(f"t{rank}",dict(census_sha256=refs["census"][-1]["sha256"], prime_cycles=2000,measurement=inputs,rows=samples)))
     spec = dict(plan_inputs=plan, topology=topo,fit_ids=fit,gate_ids=gate,
                 source_files=source_files, scope={"checkpoint_kind":"operator_fixture"},arms=dict(uniform=refs))
+    spec.update(route_spec)
     out = tmp_path/"result"
+    if change == "foreign_capture":
+        with pytest.raises(ValueError, match="capture.*topology"):
+            assemble_stage2(spec, tmp_path, out)
+        return
     if change == "rank":
         refs["trials"][0] = refs["trials"][1]
     if change in ("arm", "coordinates"):
@@ -252,15 +270,65 @@ def test_export_plan_uses_checkpoint_passthrough_and_contract_suffix(tmp_path):
         "model.ple.key_proj.weight":entry, "model.ple.value_proj.weight":entry, "model.indexer.weight":"PASSTHROUGH"}
 
 
+@pytest.mark.parametrize("field", ["topology", "plan_inputs", "source_files", "fit_ids", "gate_ids", "image", "routing_traces"])
+def test_capture_receipt_binds_each_identity(tmp_path, field):
+    from prismaquant.pact_campaign_io import captured_trace
+    keys = ("plan_inputs", "topology", "source_files", "fit_ids", "gate_ids")
+    pins = {k: write(tmp_path, k, k.encode()) for k in keys}
+    image = "capture@sha256:"+"a"*64
+    trace = write(tmp_path, "trace", b"observed expert IDs")
+    capture = dict(inputs=dict(pins, image=image), routing_traces=trace)
+    if field == "image":
+        capture["inputs"][field] = "capture@sha256:"+"b"*64
+    elif field == "routing_traces":
+        capture[field] = pins["fit_ids"]
+    else:
+        capture["inputs"][field] = trace
+    spec = dict(pins, routing_traces=trace, route_capture=write(tmp_path, "routes.json", codec.encoded(capture)))
+    with pytest.raises(ValueError, match="route capture has different"):
+        captured_trace({"environment":{"capture":{"image":image}}}, spec, tmp_path)
+
+
 def test_tp2_menu_reads_the_pinned_contract():
     from prismaquant.pact_campaign_plan import rank_shape
     shape = (2048,2048)
     fmt = "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2"
+    from tessera.serving.scheme import require_full_activation_k
     assert rank_shape(fmt,shape,2,"column","dense") == (1024,2048)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as runtime:
+        require_full_activation_k(fmt, "e4m3_per_row_unfloored_t2", True)
+    with pytest.raises(ValueError) as campaign:
         rank_shape(fmt,shape,2,"row","dense")
+    assert str(campaign.value) == str(runtime.value)
     with pytest.raises(ValueError):
         rank_shape("TESSERA_BF16_K1_R1024",shape,2,"column","dense")
+
+
+def test_tp_plan_records_the_plugin_verdict_and_removes_the_refused_rung(tmp_path, monkeypatch):
+    from prismaquant.pact_campaign_plan import build_campaign_plan
+    from tessera.serving.scheme import require_full_activation_k
+
+    model = tmp_path/"model"
+    model.mkdir()
+    write(model, "config.json", codec.encoded(dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"],
+                                                 num_hidden_layers=1, hidden_size=2048)))
+    name = "model.layers.0.self_attn.o_proj"
+    save_file({name+".weight":torch.zeros(2048,2048,dtype=torch.bfloat16)}, model/"model.safetensors")
+    profile = SimpleNamespace(tensor_parallel=SimpleNamespace(world_size=2, kind_for=lambda unit: "row"))
+    monkeypatch.setattr("prismaquant.serving_profile_data.load_serving_profile_metadata", lambda _: profile)
+    base = "TESSERA_E4M3_K1_R1024"
+    operator = "e4m3_per_row_unfloored_t2"
+    t2 = base+"@"+operator
+    spec = dict(model=str(model), lane="tessera", tensor_parallel=2, serving_profile="fixture",
+                fixed_resident_by_rank=write(tmp_path, "fixed.json", b"[0,0]"), candidate_formats={"dense":[base,t2]})
+    build_campaign_plan(spec, tmp_path, tmp_path/"plan")
+    plan = campaign_json((tmp_path/"plan/plan_inputs.json").read_bytes())
+    topology = campaign_json((tmp_path/"plan/topology.json").read_bytes())
+    with pytest.raises(ValueError) as refused:
+        require_full_activation_k(t2, operator, True)
+    assert plan["tp_activation_k"][t2] == {"full_k":None, "sharded_k":str(refused.value)}
+    assert plan["rank_shapes"][name] == [2048,1024]
+    assert topology["blocks"][0]["candidate_formats"] == [[base,base]]
 
 
 def test_placement_and_job_specs_run_outside_spec_directory(tmp_path, campaign_checkout):
@@ -579,7 +647,7 @@ def test_campaign_rejects_invalid_eta_before_reading_inputs(tmp_path, eta):
         select({"tail_eta":eta}, tmp_path, tmp_path)
 
 
-def test_rank_frames_bind_the_mounted_wire_and_role_order(tmp_path):
+def test_rank_frames_bind_the_mounted_wire_and_role_order(tmp_path, monkeypatch):
     from copy import deepcopy
     from tessera.export import encode_linear_planes
     from tessera.fused_frame import pack_fused
@@ -602,15 +670,28 @@ def test_rank_frames_bind_the_mounted_wire_and_role_order(tmp_path):
     plan = dict(shared_files={}, tensor_parallel=2, rank_shapes={"q":[16,256], "k":[16,256]})
     modules = {module:dict(source_roles=roles, member_order=["q","k"], source_module=module, roles=roles)}
     from prismaquant.pact_campaign_offload import read_rank_frame_receipt
-    frames = read_rank_frame_receipt(plan, modules, tmp_path)
+    campaign = {"image":"fixture@sha256:"+"a"*64, "plan_inputs":{"sha256": codec.sha256(plan)}}
+    import subprocess
+    original, replies = subprocess.run, []
+    def record(*args, **kwargs):
+        reply = original(*args, **kwargs)
+        replies.append(reply)
+        return reply
+    with monkeypatch.context() as patched:
+        patched.setattr(subprocess, "run", record)
+        frames = read_rank_frame_receipt(plan, modules, tmp_path, campaign)
+    with monkeypatch.context() as patched:
+        patched.setattr(subprocess, "run", lambda *a, **kw: replies[-1])
+        with pytest.raises(ValueError, match="different runtime request"):
+            read_rank_frame_receipt(plan, modules, tmp_path, campaign | {"image":"fixture@sha256:"+"b"*64})
     binding = dict(tensors={key:file.name}, index_sha256=None, config_sha256=config["sha256"],
                    files={file.name:file_sha256hex(file)}, rank_frames=frames)
     assert frames[0][module][key]["sha256"] != frames[1][module][key]["sha256"]
-    assert bind_export(tmp_path, plan, binding, modules=modules) == frames
+    assert bind_export(tmp_path, plan, binding, modules=modules, campaign=campaign) == frames
     forged = deepcopy(binding)
     forged["rank_frames"][0][module][key]["roles"].reverse()
     with pytest.raises(ValueError, match="served rank frames"):
-        bind_export(tmp_path, plan, forged, modules=modules)
+        bind_export(tmp_path, plan, forged, modules=modules, campaign=campaign)
 
 
 @pytest.mark.parametrize("loader", ["pt","auto"])
@@ -833,7 +914,7 @@ def test_source_scales_use_qwen_donor_names_and_both_routed_groups():
     plan = dict(source_keys={"a":prefix+"a.weight"},expert_units=units,stacks={"experts":{}})
     donor = {prefix+n+".input_global_scale":torch.tensor(v) for n,v in zip(("a","gate","up","down"),(2.,4.,2.,8.))}
     for module, names, expected in (("gdn", ["a"], {"a":2.}), ("experts", list(units), {"up":2.,"gate":2.,"down":8.})):
-        assert source_activation_scales(plan, dict(module=module,members=names), donor, "cpu") == expected
+        assert source_activation_scales(plan, dict(module=module,members=names), donor, "cpu", campaign={"image":"fixture"}) == expected
     static = dict(contract="e2m1_group16_ue4m3_static", roles=[{"wire":"unchanged"}])
     assert operative_scales(static | dict(input_global_scale=1.)) != operative_scales(static | dict(input_global_scale=2.))
     roles = [dict(group=g, input_global_scale=v) for g,v in (("w13",4.),("w13",2.),("w2",8.))]
@@ -1139,3 +1220,24 @@ def test_fresh_uniform_selection_requires_workload_in_addition_to_kl(tmp_path):
                 frontier_summary=put("solved", dict(inputs={"schedule":schedule})), mode="best-kl")
     with pytest.raises(ValueError, match="missing served workload coverage"):
         select(spec, tmp_path, tmp_path/"selection")
+
+def test_routed_scale_refuses_another_campaign_reply(monkeypatch):
+    import subprocess
+    from prismaquant.pact_campaign_probe import source_activation_scales
+
+    run = subprocess.run
+    replies = []
+    def deliver_first(command, **kwargs):
+        if not replies:
+            replies.append(run(command, **kwargs))
+        return replies[0]
+    monkeypatch.setattr(subprocess, "run", deliver_first)
+    def read(layer):
+        members = {f"layers.{layer}.{group}": {"tensor":f"layers.{layer}.{group}.weight", "group":group}
+                   for group in ("w13", "w2")}
+        plan = dict(stacks={"experts":{}}, expert_units=members, source_keys={})
+        scales = {name+".input_global_scale":torch.tensor(x) for name,x in zip(members,(2.,8.))}
+        return source_activation_scales(plan, dict(module="experts", members=list(members)), scales, "cpu", campaign={"image":"fixture", "plan_inputs":{"sha256":codec.sha256(plan)}})
+    assert read(2) == {"layers.2.w13":2., "layers.2.w2":8.}
+    with pytest.raises(ValueError, match="different runtime request"):
+        read(5)

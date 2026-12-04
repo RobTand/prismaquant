@@ -18737,7 +18737,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
-        ":prismaquant/digests",
         ":prismaquant/pact_campaign_io",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",

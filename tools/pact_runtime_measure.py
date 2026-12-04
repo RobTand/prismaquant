@@ -7,7 +7,7 @@ from statistics import mean
 import os
 
 from prismaquant.pact_campaign_plan import deployed, local_geometry
-from prismaquant.pact_campaign_io import qualified_image, require_spark_host
+from prismaquant.pact_campaign_io import captured_trace, qualified_image, require_spark_host, runtime_result, serve_runtime_request
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, write
 from tools.pact_runtime_live import worker
@@ -48,6 +48,7 @@ def measure_arm(stage, spec, base, output):
         qualified_image(plan, spec["image"])
     topo = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different measurement topology")
+    trace = captured_trace(plan, spec, base) if stage == "stage2" and plan["stacks"] else None
     runtime_pin = load_tessera_serving_runtime_pin()
     require_pinned_tessera_runtime(runtime_pin)
     require(os.environ["TESSERA_GIT"] == runtime_pin.commit and os.environ["TESSERA_SERVE_MODE"] == "resident"
@@ -100,7 +101,7 @@ def measure_arm(stage, spec, base, output):
         snapshot.watch(manifest_path)
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
         modules, assignment = deployed(plan, topo, manifest)
-        rank_frames = bind_export(checkpoint, plan, binding, modules=modules)
+        rank_frames = bind_export(checkpoint, plan, binding, modules=modules, campaign=spec)
         from tools.pact_runtime_scales import checkpoint_scales
         scales = checkpoint_scales(checkpoint, loader_files, modules)
         require(assignment == read_pin(base, spec["assignment"]), "deployed assignment differs")
@@ -124,8 +125,15 @@ def measure_arm(stage, spec, base, output):
     require(torch.cuda.device_count() >= degree, "all TP ranks must be on the same host")
     from prismaquant.pact_campaign_gold import dispatch_labels
     labels = dispatch_labels({m:v["format"] for m,v in modules.items()}, degree)
+    sequence = 0
+    campaign = codec.sha256(dict(stage=stage, spec=spec, base=str(base), output=str(output)))
     def call(action, **args):
-        return llm.apply_model(partial(worker, action=action, args=args))
+        nonlocal sequence
+        sequence += 1
+        request = dict(campaign_sha256=campaign, sequence=sequence, action=action, args=args)
+        replies = llm.apply_model(partial(worker, request=request))
+        require(len(replies) == degree, "incomplete live worker replies")
+        return [runtime_result(codec.sha256(dict(request, rank=r)), reply) for r, reply in enumerate(replies)]
     from prismaquant.pact_campaign_io import campaign_json
     config = campaign_json((checkpoint/"config.json").read_bytes())
     text_config = config.get("text_config", config)
@@ -155,7 +163,7 @@ def measure_arm(stage, spec, base, output):
         split = "gate" if spec["placement"]["layout"] == "alternating" else "fit"
         ids_ref = spec[split+"_ids"]
         ids = read_tensors(base, ids_ref)["input_ids"]
-        measurement = dict(source_files_sha256=spec["source_files"]["sha256"], split=split, ids_sha256=ids_ref["sha256"], routing_sha256=spec.get("routing_traces",{}).get("sha256"),
+        measurement = dict(source_files_sha256=spec["source_files"]["sha256"], split=split, ids_sha256=ids_ref["sha256"], routing_sha256=trace["sha256"] if trace else None,
             plan_inputs_sha256=spec["plan_inputs"]["sha256"], phases=spec["phases"], reps=spec["reps"])
         if "source_token_spans" in spec:
             measurement["source_token_spans_sha256"] = spec["source_token_spans"]["sha256"]
@@ -163,7 +171,9 @@ def measure_arm(stage, spec, base, output):
             measurement["execution_order_sha256"] = placement["execution_order"]["sha256"]
         if "environment" in spec:
             measurement["environment"] = spec["environment"]
-        traces = read_tensors(base, spec["routing_traces"]) if plan["stacks"] else {}
+        if trace:
+            measurement["route_capture_sha256"] = spec["route_capture"]["sha256"]
+        traces = read_tensors(base, trace) if trace else {}
         require(spec["reps"] >= 8 and spec["isolated_stream_prime_cycles"] > 0 and spec["phases"],
                 "missing phase, repetitions or stream prime")
         records = [{} for _ in ranks]
@@ -258,6 +268,7 @@ def route_capture_job(spec, base, output):
     measured_environment(plan, spec, "capture")
     topo = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different route topology")
+    require(spec["image"].endswith("@"+os.environ["PACT_IMAGE_DIGEST"]), "different route capture image")
     model, profile, _ = native_teacher(plan, spec, base, output)
     modules = {profile.live_to_recipe_name(n): m for n, m in model.named_modules()}
     stacks = {layout["layer"]: modules[name] for name, layout in plan["stacks"].items()}
@@ -271,15 +282,9 @@ def route_capture_job(spec, base, output):
 
 if __name__ == "__main__":
     import argparse
-    import sys
-    from prismaquant.pact_campaign_io import campaign_json
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=["capture-routes", "stage2", "stage4"])
     stage = parser.parse_args().stage
-    request = campaign_json(sys.stdin.buffer.read())
-    inputs = request["spec"], Path(request["base"]), Path(request["output"])
-    if stage == "capture-routes":
-        route_capture_job(*inputs)
-    else:
-        measure_arm(stage, *inputs)
+    run = route_capture_job if stage == "capture-routes" else partial(measure_arm, stage)
+    serve_runtime_request(lambda r: run(r["spec"], Path(r["base"]), Path(r["output"])))

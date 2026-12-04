@@ -25781,7 +25781,9 @@ Each row declares that checkout and its commit, a read-only mount at `/workspace
 The container launcher checks the mount against the source admitted by Flux before it starts the job.
 Stage 3 solves the caps in order in one process. The campaign invokes the mounted
 `tools.pact_runtime_*` commands for vLLM measurements, rank-local wire cuts, routed
-scale reductions and launch checks. The package binds their results to the measured receipts.
+scale reductions and launch checks. Each adapter returns the SHA-256 of its complete request.
+The campaign verifies that digest before using a reply. A TP plan records Tessera's
+`require_full_activation_k` verdict for each format with full and sharded K.
 The driver prices the observed trace, solves and replays each cap, checks its wire
 and resident totals, admits the served proposals at 0 B per-rank tolerance, and
 runs the validated-frontier selector. The historical report retains the filenames
@@ -25858,7 +25860,11 @@ The Qwen4 plan accepts a SHA-256-pinned `environment` file with these digests
 when they become available. `join-stage2` assembles their
 rank-local censuses and matched A/A trials into the commingling receipt.
 `capture-routes` records the native teacher's top-k indices and weights for
-each routed layer on the fit and gate IDs. Stage 1 checks native routing
+each routed layer on the fit and gate IDs. Pin its `routes.json` as `route_capture`
+alongside `routing_traces`. Stage 1, Stage 2 and the Stage 2 join check the plan,
+topology, source files, capture image and both token populations before consuming
+the trace. Campaigns without a declared capture environment supply `capture_image`.
+Stage 1 checks native routing
 against the fit trace. Stage 2 replays the appropriate split and derives the
 fit histogram from the pinned route IDs. It checks expected scope fields
 against the census. Each worker hashes its mapped Tessera extensions. Stage 4

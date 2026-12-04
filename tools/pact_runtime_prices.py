@@ -1,8 +1,7 @@
 """Check measured launches and operative scales with the installed Tessera runtime."""
 from pathlib import Path
-import sys
 
-from prismaquant.pact_campaign_io import campaign_json, require
+from prismaquant.pact_campaign_io import require, serve_runtime_request
 from prismaquant.pact_campaign_prices import assemble_prices
 from tools.pact_runtime_scales import operative_scales
 
@@ -50,6 +49,5 @@ def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured
 
 
 if __name__ == "__main__":
-    request = campaign_json(sys.stdin.buffer.read())
-    assemble_prices(request["spec"], Path(request["base"]), Path(request["output"]),
-                    launch_agreement, operative_scales, replay_recipe=request["replay_recipe"])
+    serve_runtime_request(lambda r: assemble_prices(r["spec"], Path(r["base"]), Path(r["output"]),
+                                                   launch_agreement, operative_scales, replay_recipe=r["replay_recipe"]))

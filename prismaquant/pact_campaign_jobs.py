@@ -227,7 +227,7 @@ def join_stage1(spec, base, output):
         root = pin(base, ref).path.resolve().parent
         inputs = shard["inputs"]
         require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
-        identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "routing_traces",
+        identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces",
                                             "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
         require(draw in (None, identity), "shards used different calibration or source")
         draw = identity

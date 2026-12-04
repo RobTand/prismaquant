@@ -190,7 +190,7 @@ def capture_routes(model, stacks, splits):
     return packed
 
 
-def source_activation_scales(plan, block, scales, device):
+def source_activation_scales(plan, block, scales, device, *, campaign):
     import torch
     from tessera.fused import shared_input_global_scale
     from tessera.serving_parts import source_input_scale_key
@@ -210,7 +210,8 @@ def source_activation_scales(plan, block, scales, device):
         if block["module"] not in plan["stacks"]:
             return dict.fromkeys(members, shared_input_global_scale(raw.tolist(), keys))
     receipt = runtime_command(["-m", "tools.pact_runtime_scales"],
-                              dict(groups=scales_by_group, device=str(device)), read_result=True)
+                              dict(groups=scales_by_group, device=str(device), block=block, plan_sha256=codec.sha256(plan),
+                                   campaign=campaign))
     require(receipt.keys() == groups.keys(), "incomplete routed scale receipt")
     return {member: receipt[group] for group, members in groups.items() for member in members}
 
@@ -233,7 +234,7 @@ def stage1(spec, base, output):
     maxima = {}
     if static:
         from .nvfp4_activation_contract import NVFP4_SERVED_ACTIVATION_CONTRACT as contract
-        input_globals = source_activation_scales(plan, block, read_tensors(base, spec["input_scales"]), "cuda")
+        input_globals = source_activation_scales(plan, block, read_tensors(base, spec["input_scales"]), "cuda", campaign=spec)
         maxima = {n: contract.input_global_scale_from_max_abs(1.0) / scale for n, scale in input_globals.items()}
     calibration = read_pin(base, spec["calibration"])
     from .tensor_digests import token_ids_int32_sha256
@@ -263,7 +264,8 @@ def stage1(spec, base, output):
             weights[name] = dense[name].weight
     trace_ref = spec.get("routing_traces")
     if packed and not fixed:
-        route_path = pin(base, trace_ref).path
+        from .pact_campaign_io import captured_trace
+        route_path = pin(base, captured_trace(plan, spec, base)).path
         prefix = f"fit.layers.{block['layer_index']}."
         with pinned_snapshot(route_path, trace_ref["sha256"], "routing trace", output) as path, safe_open(path, framework="pt", device="cpu") as f:
             trace = {k: f.get_tensor(prefix + k).cuda() for k in ("topk_ids", "topk_weights") if prefix + k in f.keys()}

@@ -157,6 +157,12 @@ def assemble_stage2(spec, base, output):
     topo = read_pin(base,spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different Stage 2 topology")
     blocks = {b["module"]:b for b in topo["blocks"]}
+    if plan["stacks"]:
+        from .pact_campaign_io import captured_trace
+        captured_trace(plan, spec, base)
+        copy("route_capture", spec["route_capture"])
+    else:
+        require("route_capture" not in spec and "routing_traces" not in spec, "routing evidence differs from topology")
     for key in ("fit_ids","gate_ids","routing_traces"):
         if key in spec:
             copy(key,spec[key])
@@ -213,6 +219,8 @@ def assemble_stage2(spec, base, output):
                         and census["rank_frames_sha256"] == codec.sha256(producer["rank_frames"][r])
                         and census["rank_wire_bytes"] == expected, "rank wire differs from producer manifest")
             inputs = census["measurement"]
+            require(inputs.get("route_capture_sha256") == evidence.get("route_capture", {}).get("sha256"),
+                    "different route capture in measured census")
             require(inputs.get("source_token_spans_sha256") == evidence.get("source_token_spans", {}).get("sha256"),
                     "different or missing source token spans contract")
             placement = census["placement"]
@@ -297,7 +305,6 @@ def assemble_stage2(spec, base, output):
         operators.update(ops)
         backings.extend(rows)
     histogram = {}
-    require(bool(plan["stacks"]) == ("routing_traces" in evidence), "routing evidence differs from topology")
     if plan["stacks"]:
         from safetensors.torch import load_file
         histogram = fit_histogram(plan, load_file(output/evidence["routing_traces"]["path"]), populations["fit"])

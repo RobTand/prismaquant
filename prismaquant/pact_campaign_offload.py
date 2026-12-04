@@ -88,14 +88,14 @@ def composed_index(body, mapping, shared):
     return dict(metadata=dict(total_size=payload+shared["payload_bytes"]), weight_map=mapping | shared["weight_map"])
 
 
-def read_rank_frame_receipt(plan, modules, checkpoint):
+def read_rank_frame_receipt(plan, modules, checkpoint, campaign):
     from .pact_campaign_io import runtime_command
 
     return runtime_command(["-m", "tools.pact_runtime_rank_frames"],
-                           dict(plan=plan, modules=modules, checkpoint=str(checkpoint)), read_result=True)
+                           dict(plan=plan, modules=modules, checkpoint=str(checkpoint), campaign=campaign))
 
 
-def bind_export(checkpoint, plan, binding, *, composed=True, modules=None):
+def bind_export(checkpoint, plan, binding, *, composed=True, modules=None, campaign=None):
     """Check the files that the loader will open against the completed export."""
     mapping = loader_inventory(checkpoint)
     index = checkpoint/INDEX
@@ -112,7 +112,8 @@ def bind_export(checkpoint, plan, binding, *, composed=True, modules=None):
     if shared:
         bind_shared_view(shared, checkpoint, mapping)
     if composed and plan["tensor_parallel"] > 1:
-        observed = read_rank_frame_receipt(plan, modules, checkpoint)
+        require(campaign is not None, "missing rank-frame campaign inputs")
+        observed = read_rank_frame_receipt(plan, modules, checkpoint, campaign)
         require(observed == binding["rank_frames"], "served rank frames or roles differ from producer")
         return observed
 
@@ -293,7 +294,7 @@ def export_arm(spec, base, output):
     if plan["tensor_parallel"] > 1:
         from .pact_campaign_plan import deployed
         modules, _ = deployed(plan, topology, campaign_json((checkpoint/"tessera_serving_manifest.json").read_bytes()))
-        rank_frames = read_rank_frame_receipt(plan, modules, checkpoint)
+        rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
     write(output, "export_binding.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
           source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, index_sha256=index_sha, body_index_sha256=exported["auxiliary_sha256"].get(INDEX),
           manifest_sha256=file_sha256hex(checkpoint/"tessera_serving_manifest.json"),

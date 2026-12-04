@@ -1,10 +1,8 @@
 """Read physical scales and reduce routed input groups with the serving kernel's loader."""
 from collections import defaultdict
 from math import isfinite
-import sys
 
-from prismaquant.digests import DIRECT_ASCII_STRICT as codec
-from prismaquant.pact_campaign_io import campaign_json, require
+from prismaquant.pact_campaign_io import require, serve_runtime_request
 
 
 def reduce_groups(groups, device):
@@ -56,5 +54,4 @@ def checkpoint_scales(checkpoint, mapping, modules):
 
 
 if __name__ == "__main__":
-    args = campaign_json(sys.stdin.buffer.read())
-    sys.stdout.buffer.write(codec.encoded(reduce_groups(args["groups"], args["device"])))
+    serve_runtime_request(lambda r: reduce_groups(r["groups"], r["device"]))

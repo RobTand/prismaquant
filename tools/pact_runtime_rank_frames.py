@@ -3,8 +3,8 @@ from collections import defaultdict
 from pathlib import Path
 import sys
 
-from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from prismaquant.pact_campaign_io import campaign_json, require
+from prismaquant.digests import bytes_sha256hex
+from prismaquant.pact_campaign_io import require, serve_runtime_request
 
 
 def producer_rank_frames(plan, modules, checkpoint):
@@ -64,7 +64,26 @@ def producer_rank_frames(plan, modules, checkpoint):
     return by_rank
 
 
+def measure_activation_k(operators):
+    from tessera.serving.scheme import require_full_activation_k
+
+    verdicts = {}
+    for fmt, operator in operators.items():
+        verdicts[fmt] = {}
+        for label, sharded in (("full_k", False), ("sharded_k", True)):
+            refusal = None
+            if operator is not None:
+                try:
+                    require_full_activation_k(fmt, operator, sharded)
+                except ValueError as exc:
+                    refusal = str(exc)
+            verdicts[fmt][label] = refusal
+    return verdicts
+
+
 if __name__ == "__main__":
-    args = campaign_json(sys.stdin.buffer.read())
-    frames = producer_rank_frames(args["plan"], args["modules"], Path(args["checkpoint"]))
-    sys.stdout.buffer.write(codec.encoded(frames))
+    if sys.argv[1:] == ["activation-k"]:
+        serve_runtime_request(lambda r: measure_activation_k(r["operators"]))
+    else:
+        require(len(sys.argv) == 1, "unknown rank-frame command")
+        serve_runtime_request(lambda r: producer_rank_frames(r["plan"], r["modules"], Path(r["checkpoint"])))

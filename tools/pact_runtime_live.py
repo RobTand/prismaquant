@@ -4,7 +4,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from prismaquant.pact_campaign_io import require
+from prismaquant.pact_campaign_io import require, runtime_reply
 
 
 class PrefixComplete(Exception):
@@ -214,7 +214,13 @@ class LiveProbe:
                     resident_cuda_bytes=sum(row["byte_count"] for row in by_storage.values()))
 
 
-def worker(model, action, args):
+def worker(model, request):
+    from vllm.distributed import get_tensor_model_parallel_rank
+    return runtime_reply(dict(request, rank=get_tensor_model_parallel_rank()),
+                         lambda: worker_action(model, request["action"], request["args"]))
+
+
+def worker_action(model, action, args):
     if action == "open":
         model._prismaquant_pact_probe = LiveProbe(model, **args)
         return model._prismaquant_pact_probe.rank

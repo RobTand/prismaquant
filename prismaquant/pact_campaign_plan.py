@@ -28,11 +28,25 @@ def format_entry(fmt):
     return result
 
 
-@lru_cache(maxsize=4096)
-def rank_shape(fmt, shape, degree, axis, structure):
-    from tessera.metadata import ACTIVATION_OPERATORS
-
+def activation_k_verdicts(formats, campaign):
     from .activation_operators import candidate_activation
+    from .pact_campaign_io import runtime_command
+    return runtime_command(["-m", "tools.pact_runtime_rank_frames", "activation-k"],
+                           dict(operators={fmt: candidate_activation(fmt) for fmt in formats}, campaign=campaign))
+
+
+def rank_shape(fmt, shape, degree, axis, structure, *, verdicts=None):
+    geometry = legal_rank_shape(fmt, shape, degree, axis, structure)
+    if verdicts is None:
+        verdicts = activation_k_verdicts([fmt], dict(shape=shape, degree=degree, axis=axis, structure=structure))
+    refusal = verdicts[fmt]["sharded_k" if degree > 1 and axis == "row" else "full_k"]
+    if refusal is not None:
+        raise ValueError(refusal)
+    return geometry
+
+
+@lru_cache(maxsize=4096)
+def legal_rank_shape(fmt, shape, degree, axis, structure):
     from .tessera_formats import parse_tessera_format_name
     from .tessera_menu import shard_shape, tessera_tp_legal
 
@@ -41,9 +55,6 @@ def rank_shape(fmt, shape, degree, axis, structure):
                                      structure=structure, require_attested_world=True)
     if not legal:
         raise ValueError(reason)
-    if operator := candidate_activation(fmt):
-        if degree > 1 and axis == "row" and ACTIVATION_OPERATORS[operator]["scale_scope"] == "per_term_per_row_full_logical_k":
-            raise ValueError(f"{fmt}: {operator} requires a full-logical-K TP collective for K-sharded input")
     return shard_shape(shape, degree, axis)
 
 
@@ -171,6 +182,10 @@ def build_campaign_plan(spec, base, output):
     fixed_entries, fixed_members = {}, {}
     require(manifest.keys() <= groups.keys(), "fixed frame absent from the checkpoint")
     rank_shapes = {}
+    if placement:
+        verdicts = activation_k_verdicts(entries, dict(spec=spec, config_sha256=bytes_sha256hex(config_bytes),
+                                         index_sha256=file_sha256hex(source_index) if source_index.exists() else None))
+
     fused = {g.target_suffix: g.member_suffixes for g in structure.fused_groups}
     layers = defaultdict(list)
     for group, weights in groups.items():
@@ -195,7 +210,7 @@ def build_campaign_plan(spec, base, output):
                 allowed = {}
                 for fmt in formats:
                     try:
-                        allowed[fmt] = rank_shape(fmt, source_shapes[unit], degree, axis, category)
+                        allowed[fmt] = rank_shape(fmt, source_shapes[unit], degree, axis, category, verdicts=verdicts)
                     except ValueError:
                         continue
                 formats = [fmt for fmt in formats if fmt in allowed]
@@ -233,6 +248,7 @@ def build_campaign_plan(spec, base, output):
         config_sha256=bytes_sha256hex(config_bytes), index_sha256=file_sha256hex(source_index) if source_index.exists() else None,
         producer_modules=producer_modules, runtime_modules={module: profile.to_vllm_internal_name(module) for module in groups},
         lane=lane.id, architectures=config["architectures"], engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
+        **({"tp_activation_k": verdicts} if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest))))
 

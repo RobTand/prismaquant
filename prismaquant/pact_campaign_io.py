@@ -67,6 +67,24 @@ def write(root, name, raw):
     return {"path": str(name), "sha256": bytes_sha256hex(raw), "byte_count": len(raw)}
 
 
+def captured_trace(plan, spec, base):
+    """Authenticate the capture inputs before a consumer opens the route tensor."""
+    require("route_capture" in spec and "routing_traces" in spec, "missing route capture receipt or trace")
+    capture = read_pin(base, spec["route_capture"])
+    inputs = capture["inputs"]
+    for key in ("topology", "plan_inputs", "source_files", "fit_ids", "gate_ids"):
+        require(inputs[key]["sha256"] == spec[key]["sha256"], f"route capture has different {key}")
+    planned = (plan.get("environment") or {}).get("capture", {}).get("image")
+    environment = spec.get("environment", {}).get("capture", {}).get("image")
+    image = spec.get("capture_image", environment or planned)
+    require(isinstance(image, str) and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image)
+            and planned in (None, image) and environment in (None, image) and inputs["image"] == image,
+            "route capture has different capture image")
+    trace = spec["routing_traces"]
+    require(capture["routing_traces"]["sha256"] == trace["sha256"], "route capture has different trace")
+    return trace
+
+
 def placement_layout(families):
     if len(set(families)) == 1:
         return "uniform"
@@ -176,13 +194,34 @@ def bind_source(plan, source, expected_files):
             and source["auxiliary_sha256"].get("model.safetensors.index.json") == plan["index_sha256"], "original body source identity differs")
 
 
-def runtime_command(argv, request, *, read_result=False):
-    """Send a campaign request to the measurement tool in the mounted checkout."""
+def runtime_reply(request, execute):
+    digest = codec.sha256(request)
+    return dict(request_sha256=digest, result=execute())
+
+
+def runtime_result(request_sha256, reply):
+    require(isinstance(reply, dict) and reply.keys() == {"request_sha256", "result"}
+            and reply["request_sha256"] == request_sha256, "reply belongs to a different runtime request")
+    return reply["result"]
+
+
+def runtime_command(argv, inputs):
+    """Bind the reply on the adapter's stdout to the exact command and inputs."""
     import subprocess
     import sys
 
-    result = subprocess.run([sys.executable, *argv], input=codec.encoded(request),
-                            stdout=subprocess.PIPE if read_result else None)
+    raw = codec.encoded(dict(argv=argv, inputs=inputs))
+    result = subprocess.run([sys.executable, *argv], input=raw, stdout=subprocess.PIPE)
     require(result.returncode == 0, f"{' '.join(argv)} exited {result.returncode}")
-    if read_result:
-        return campaign_json(result.stdout)
+    return runtime_result(bytes_sha256hex(raw), campaign_json(result.stdout))
+
+
+def serve_runtime_request(handler):
+    import sys
+
+    request = campaign_json(sys.stdin.buffer.read())
+    require(request["argv"] == ["-m", sys.modules["__main__"].__spec__.name, *sys.argv[1:]], "wrong runtime command")
+    # Preserve stdout for the reply. Model and native-library logs go to stderr.
+    with os.fdopen(os.dup(1), "wb") as reply:
+        os.dup2(2, 1)
+        reply.write(codec.encoded(runtime_reply(request, lambda: handler(request["inputs"]))))
