@@ -175,6 +175,8 @@ verdict (exit 75). It names no failed test.
 The controller submits each shard once. It retries a failed `GetInvocation`
 request up to three times per plan or shard within its deadline. A successful
 reply resets that run's count. Invalid evidence still fails the gate immediately.
+A disconnected status opens one 10-second reconciliation window per run; see
+[Test selection before queue admission](ci_gate.md#test-selection-before-queue-admission).
 
 TL3 keeps BuildBuddy priority if a fallback batch arrives while its queue is backed up; this cutover adds no scheduler.
 

@@ -1141,6 +1141,20 @@ with `wait_until: QUEUED`. It polls pending shards every 3 s within their
 58-minute deadlines. Each plan or shard can retry three consecutive failed
 `GetInvocation` requests. A successful reply resets that invocation's count.
 
+As of 2026-12-04: BuildBuddy disconnect reconciliation, PQ #5835.
+Source: `tools/ci/remote_gate.py`, `tools/ci/bbrun.py`, and `tools/ci/bazel_artifacts.py`.
+A disconnected status does not end a plan, shard, or `bbrun.py` wait at once.
+The first disconnected status opens one 10-second reconciliation window per
+invocation. The controller caps the window at the run's deadline. During the
+window, each run polls on its own every 2 seconds and reads `GetExecution` on
+the BuildBuddy RPC service. A single completed `RemoteBazelRun` execution of
+the same invocation with a nonzero RPC status or exit code fails the run at
+once. A partial status restores normal polling. A later disconnect continues
+the same window and does not open a new one. A complete status goes to the
+usual source, CAS, and receipt checks. When the window ends, the run fails as
+disconnected. `bbrun.py` exits 2, resumable, when its wait deadline comes
+before the window ends. Reconciliation submits no new `Run`.
+
 As of 2026-12-02: Remote Bazel PR runner count, PQ #5601.
 Source: `tools/ci/bazel_selection.py`, `tools/ci/bazel_gate.py`, and `tools/ci/remote_gate.py`.
 The planner uses the eligible test count and estimated test time to size
