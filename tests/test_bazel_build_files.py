@@ -732,6 +732,80 @@ def test_lane_plugin_reads_only_its_field_and_other_loaders_keep_all_data_names(
     assert found.of('prismaquant/lane_spec.py')[0] == expected
 
 
+PROFILE_LOADER = """from importlib import import_module
+from pathlib import Path
+specs = list((Path(__file__).parent / "serving_profile_specs").glob("*.json"))
+_LEGACY_RUNTIME_VALIDATORS = {"old": "pkg.legacy.check"}
+
+def _declared_format_source(path):
+    if ":" in path:
+        module_name, attr = path.split(":", 1)
+    else:
+        module_name, attr = path.rsplit(".", 1)
+    return getattr(import_module(module_name), attr)
+
+def _load_runtime_validator(callable_path):
+    module_name, attr = callable_path.split(":", 1)
+    return getattr(import_module(module_name), attr)
+"""
+
+
+def profile_deps(tmp_path, spec, names, source=PROFILE_LOADER):
+    loader = 'prismaquant/serving_profiles.py'
+    files = {f'pkg/{name}.py': '' for name in names.split()}
+    files.update({loader: source, 'prismaquant/serving_profile_specs/test.json': spec})
+    return evidence(tmp_path, files).of(loader)[0]
+
+
+def test_profile_imports_declared_formats_and_validators(tmp_path):
+    spec = {'description': 'pkg.description', 'detail': 'pkg.detail', 'schema': 'pkg.schema',
+            'export_lane': {'exporter': 'pkg.exporter', 'codec_formats_from': ['pkg.codec:FORMATS']},
+            'format_rules': [{'allow_formats_from': ['pkg.allow.FORMATS'], 'deny_formats_from': ['pkg.deny:F']}],
+            'shape_rules': [{'formats_from': ['pkg.shape:F']}], 'serving_lanes': [{'formats_from': ['pkg.lane.F']}],
+            'runtime_shape_validators': [{'callable': 'pkg.direct:fn'}, {'callable_path': 'pkg.path.fn'}, {'id': 'old'}]}
+    expected = 'codec allow deny shape lane direct path legacy'
+    deps = profile_deps(tmp_path, json.dumps(spec), expected + ' description detail schema exporter')
+    assert deps == {f'pkg/{name}.py' for name in expected.split()}
+
+
+@pytest.mark.parametrize('source', [
+    PROFILE_LOADER + 'def other(module_name): return import_module(module_name)',
+    PROFILE_LOADER + 'def other(other): return __import__(other)',
+    PROFILE_LOADER.replace('{"old": "pkg.legacy.check"}', 'dict(old="pkg.legacy.check")'),
+    PROFILE_LOADER.replace('callable_path.split(":", 1)', 'other.split(":", 1)'),
+])
+def test_unproven_profile_loaders_scan_all_fields(tmp_path, source):
+    assert 'pkg/exporter.py' in profile_deps(tmp_path, '{"export_lane":{"exporter":"pkg.exporter"}}', 'exporter', source)
+
+
+@pytest.mark.parametrize('spec', [
+    '["pkg.display"]', '{"detail":"pkg.display",',
+    *(json.dumps({'detail': 'pkg.display', **field}) for field in (
+        {'export_lane': []}, {'export_lane': {'codec_formats_from': 'pkg.codec:F'}},
+        {'format_rules': {}}, {'shape_rules': ['bad']}, {'serving_lanes': [{'formats_from': [4]}]},
+        {'runtime_shape_validators': [{'callable': {}}]})),
+])
+def test_malformed_profile_specs_scan_all_fields(tmp_path, spec):
+    assert 'pkg/display.py' in profile_deps(tmp_path, spec, 'display')
+
+
+def test_serving_profile_build_dependencies():
+    members = json.loads((ROOT / 'tools/ci/cycle_members.json').read_text())['members']
+    assert len(members) <= 9
+    libraries = {}
+    for node in ast.parse((ROOT / 'BUILD.bazel').read_text()).body:
+        if isinstance(node, ast.Expr) and build_files.leaf(node.value.func) == 'pq_py_library':
+            fields = {arg.arg: ast.literal_eval(arg.value) for arg in node.value.keywords}
+            libraries[fields['name']] = fields
+    assert 'prismaquant/allocator_candidates_cycle' not in libraries
+    for name in ('allocator_candidates', 'export_native_compressed', 'serving_profiles'):
+        target = 'prismaquant/' + name
+        assert libraries[target]['srcs'] == [target + '.py']
+    deps = set(libraries['prismaquant/serving_profiles']['deps'])
+    assert {':prismaquant/native_render_codec', ':prismaquant/gguf_formats', ':prismaquant/runtime_shape_validators'} <= deps
+    assert deps.isdisjoint({':prismaquant/export_native_compressed', ':prismaquant/export_gguf_direct'})
+
+
 def test_a_test_that_loads_a_module_by_path_depends_on_its_library(tmp_path):
     found = evidence(tmp_path, {
         'tests/test_audit.py': ('import importlib.util\nfrom pathlib import Path\n'
