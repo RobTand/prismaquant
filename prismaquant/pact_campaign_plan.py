@@ -103,7 +103,8 @@ _PERSISTENT_BUFFER_LEAVES = frozenset({
 
 
 def _registered_model_buffers(model, config):
-    """Discover persistent buffer names and embedding tie state on meta device when available."""
+    """Discover persistent buffer names, parameter names, and embedding tie state on meta device."""
+    params: set[str] = set()
     buffers: set[str] = set()
     tied = bool(config.get("tie_word_embeddings"))
     try:
@@ -113,6 +114,7 @@ def _registered_model_buffers(model, config):
         hf_config = AutoConfig.from_pretrained(model, local_files_only=True, trust_remote_code=False)
         with torch.device("meta"):
             meta_model = AutoModelForCausalLM.from_config(hf_config)
+        params = {name for name, _ in meta_model.named_parameters()}
         buffers = {name for name, _ in meta_model.named_buffers()}
         in_emb = meta_model.get_input_embeddings()
         out_emb = meta_model.get_output_embeddings()
@@ -120,12 +122,13 @@ def _registered_model_buffers(model, config):
             tied = in_emb.weight is out_emb.weight
     except Exception:
         pass
-    return buffers, tied
+    return params, buffers, tied
 
 
-def _unique_checkpoint_parameter_count(model, config, header):
+def _unique_checkpoint_parameter_count(model, config, header, *, quantized_sources=()):
     """Count unique registered model parameters, excluding serialized buffers and tied duplicates."""
-    registered_buffers, tied = _registered_model_buffers(model, config)
+    registered_params, registered_buffers, tied = _registered_model_buffers(model, config)
+    quantized_set = set(quantized_sources)
     embed_shapes = {
         tuple(row["shape"])
         for k, row in header.items()
@@ -133,12 +136,15 @@ def _unique_checkpoint_parameter_count(model, config, header):
     }
     total = 0
     for k, row in header.items():
-        if row.get("dtype") not in _FLOAT_PARAM_DTYPES:
+        if k in registered_buffers:
             continue
-        leaf = k.rsplit(".", 1)[-1]
-        if (k in registered_buffers or leaf in _PERSISTENT_BUFFER_LEAVES
-                or leaf.endswith("_inv_freq") or leaf.endswith("_original_inv_freq")):
-            continue
+        if k not in registered_params:
+            if row.get("dtype") not in _FLOAT_PARAM_DTYPES and k not in quantized_set:
+                continue
+            leaf = k.rsplit(".", 1)[-1]
+            if (leaf in _PERSISTENT_BUFFER_LEAVES
+                    or leaf.endswith("_inv_freq") or leaf.endswith("_original_inv_freq")):
+                continue
         if tied and (k == "lm_head.weight" or k.endswith(".lm_head.weight")) and tuple(row["shape"]) in embed_shapes:
             continue
         total += prod(row["shape"])
@@ -292,7 +298,9 @@ def build_campaign_plan(spec, base, output):
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
     fixed_source = {k: size for k, size in sizes.items() if k not in quantized_sources}
     # Count unique registered model parameters; serialized buffers remain in fixed_source_bytes.
-    unique_params = _unique_checkpoint_parameter_count(model, config, header)
+    unique_params = _unique_checkpoint_parameter_count(
+        model, config, header, quantized_sources=quantized_sources,
+    )
     quantizable_params = sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest)
     require(unique_params >= quantizable_params, "quantizable parameters exceed the checkpoint inventory")
     # Headers give a source estimate. Pricing replaces it with unique live storage on each rank.
