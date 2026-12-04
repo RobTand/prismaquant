@@ -52,5 +52,6 @@ def test_qwen4_wrapper_uses_the_runtime_hyper_connection_and_qsa_names():
     assert "language_model.model.hyper_connection_mixer.input_mix_weight_down" in ignore
     assert "language_model." + attn + "indexer.index_qk_proj" in ignore
     assert "language_model." + attn + "qkv_proj" not in ignore
-    assert any("language_model." + attn + "qkv_proj" in group["targets"]
-               for group in config["config_groups"].values())
+    import re
+    assert any(re.fullmatch(pattern.removeprefix("re:"), "language_model." + attn + "qkv_proj")
+               for group in config["config_groups"].values() for pattern in group["targets"])
