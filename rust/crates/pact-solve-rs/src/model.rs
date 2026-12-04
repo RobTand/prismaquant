@@ -396,7 +396,8 @@ pub struct Fold<'a> {
     pub edge_work: Vec<Vec<Vec<Z>>>,
     pub edge_ceiling: Vec<Z>,
     pub checkpoint_ceiling: Z,
-    digits: Vec<(String, Vec<String>)>,
+    run_radices: Vec<(usize, usize)>,
+    block_lookup: Vec<BTreeMap<Vec<usize>, usize>>,
 }
 fn extrema<'a>(rows: impl Iterator<Item = &'a Values>, mut f: impl FnMut(&Z, &Z) -> Z) -> Values {
     rows.fold(None, |row: Option<Values>, v| {
@@ -508,7 +509,6 @@ impl<'a> Fold<'a> {
             .unwrap();
         let mut offset = zeros(3 + ranks);
         offset[2] = req.weighted(&phase_floor);
-        let mut formats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let fixed = mask(&req.fixed_ids);
 
         let mut seen = Mask::zero();
@@ -517,9 +517,6 @@ impl<'a> Fold<'a> {
             let mut block_ids = Mask::zero();
             for o in menu {
                 block_ids |= mask(&o.needs);
-                for (k, v) in &o.assignment {
-                    formats.entry(k.clone()).or_default().insert(v.clone());
-                }
             }
             shared |= &seen & &block_ids;
             seen |= block_ids;
@@ -527,23 +524,86 @@ impl<'a> Fold<'a> {
         let families = (Mask::one() << req.families.len()) - 1u32;
         shared |= &families;
         let local = &seen - (&seen & &shared);
-        let digits: Vec<_> = formats
-            .into_iter()
-            .rev()
-            .map(|(k, fs)| (k, Vec::from_iter(fs)))
-            .collect();
-        let mut digit = BTreeMap::new();
-        let mut stride = BigUint::one();
-        for (k, fs) in &digits {
-            for (i, f) in fs.iter().enumerate() {
-                digit.insert((k, f), &stride * i);
+
+        let mut units: Vec<(&str, usize, usize)> = Vec::new();
+        for (block_idx, menu) in req.blocks.iter().enumerate() {
+            for (pos, (name, _)) in menu[0].assignment.iter().enumerate() {
+                units.push((name.as_str(), block_idx, pos));
             }
-            stride *= fs.len();
         }
+        units.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+        let mut start = 0;
+        while start < units.len() {
+            let block = units[start].1;
+            let p_start = units[start].2;
+            let mut end = start + 1;
+            while end < units.len() && units[end].1 == block {
+                end += 1;
+            }
+            let p_end = units[end - 1].2 + 1;
+            debug_assert_eq!(p_end - p_start, end - start);
+            spans.push((block, p_start, p_end));
+            start = end;
+        }
+
+        let mut codes: Vec<Vec<BigUint>> = req
+            .blocks
+            .iter()
+            .map(|m| vec![BigUint::zero(); m.len()])
+            .collect();
+        let mut block_sigs: Vec<Vec<Vec<usize>>> = req
+            .blocks
+            .iter()
+            .map(|m| vec![Vec::new(); m.len()])
+            .collect();
+        let mut run_radices: Vec<(usize, usize)> = Vec::new();
+        let mut stride = BigUint::one();
+        for &(block, p_start, p_end) in spans.iter().rev() {
+            let menu = &req.blocks[block];
+            let mut order: Vec<usize> = (0..menu.len()).collect();
+            order.sort_by(|&a, &b| {
+                menu[a].assignment[p_start..p_end].cmp(&menu[b].assignment[p_start..p_end])
+            });
+            let mut ranks = vec![0usize; menu.len()];
+            let mut radix = 0usize;
+            let mut prev: Option<&[(String, String)]> = None;
+            for opt_idx in order {
+                let slice = &menu[opt_idx].assignment[p_start..p_end];
+                if prev != Some(slice) {
+                    radix += 1;
+                    prev = Some(slice);
+                }
+                ranks[opt_idx] = radix - 1;
+            }
+            if radix <= 1 {
+                continue;
+            }
+            run_radices.push((block, radix));
+            for (opt_idx, &rank) in ranks.iter().enumerate() {
+                if rank != 0 {
+                    codes[block][opt_idx] += &stride * rank;
+                }
+                block_sigs[block][opt_idx].push(rank);
+            }
+            stride *= radix;
+        }
+        let block_lookup: Vec<BTreeMap<Vec<usize>, usize>> = block_sigs
+            .into_iter()
+            .map(|sigs| {
+                let mut map = BTreeMap::new();
+                for (opt_idx, sig) in sigs.into_iter().enumerate() {
+                    let prev = map.insert(sig, opt_idx);
+                    debug_assert!(prev.is_none(), "duplicate option signature in block");
+                }
+                map
+            })
+            .collect();
+
         let mut menus = Vec::new();
-        for menu in &req.blocks {
+        for (menu, block_codes) in req.blocks.iter().zip(codes) {
             let mut m = Vec::new();
-            for o in menu {
+            for (o, code) in menu.iter().zip(block_codes) {
                 let ids = mask(&o.needs);
                 let extra = req.charge(&(&ids & &local));
                 let mut sums = o.amounts.clone();
@@ -556,7 +616,7 @@ impl<'a> Fold<'a> {
                     peaks: o.peaks.clone(),
                     needs: ids & &shared,
                     exit: 0,
-                    code: o.assignment.iter().map(|(k, v)| &digit[&(k, v)]).sum(),
+                    code,
                 });
             }
             let mut floor = minima(m.iter().map(|o| &o.sums));
@@ -670,7 +730,8 @@ impl<'a> Fold<'a> {
             edge_work,
             edge_ceiling,
             checkpoint_ceiling,
-            digits,
+            run_radices,
+            block_lookup,
         })
     }
     pub fn first_use(&self, ids: &Mask) -> Values {
@@ -717,20 +778,17 @@ impl<'a> Fold<'a> {
         gaps
     }
     pub fn indices(&self, mut code: BigUint) -> Vec<usize> {
-        let mut assigned = BTreeMap::new();
-        for (name, fs) in &self.digits {
-            let (q, r) = code.div_rem(&BigUint::from(fs.len()));
+        let mut digits: Vec<Vec<usize>> = vec![Vec::new(); self.req.blocks.len()];
+        for &(block, radix) in &self.run_radices {
+            let (q, r) = code.div_rem(&BigUint::from(radix));
             code = q;
-            assigned.insert(name, &fs[r.to_usize().unwrap()]);
+            digits[block].push(r.to_usize().unwrap());
         }
-        self.req
-            .blocks
+        assert!(code.is_zero(), "invalid assignment code remainder");
+        self.block_lookup
             .iter()
-            .map(|m| {
-                m.iter()
-                    .position(|o| o.assignment.iter().all(|(k, v)| assigned[k] == v))
-                    .unwrap()
-            })
+            .zip(digits)
+            .map(|(lookup, sig)| lookup[&sig])
             .collect()
     }
     pub fn price(&self, chosen: &[usize]) -> Point {
@@ -813,5 +871,189 @@ mod tests {
         reserve_fold_table(512, 1024, 2, &mut room, 0).unwrap();
         assert_eq!(room, 0);
         assert!(reserve_fold_table(1, 1, 1, &mut room, 1).is_err());
+    }
+
+    fn make_raw(assignment: Vec<(String, String)>) -> Raw {
+        Raw {
+            assignment,
+            amounts: zeros(3),
+            phases: zeros(1),
+            peaks: zeros(2),
+            needs: vec![],
+            entry: vec![0],
+            exit: vec![0],
+        }
+    }
+
+    fn make_request(blocks: Vec<Vec<Raw>>, fixed_resident: i128) -> Request {
+        Request {
+            schema: "prismaquant.pact_solve.request.v1".into(),
+            goal: Goal::Optimum,
+            limits: Limits {
+                max_states: 100_000,
+                max_transitions: Z::Small(8_000_000),
+                max_dominance_checks: 8_000_000,
+                use_lagrangian: true,
+            },
+            caps: Caps {
+                wire: Z::Small(100_000_000_000),
+                latency: Z::Small(100_000_000_000),
+                resident: None,
+                placement: None,
+            },
+            placement: Placement {
+                fixed: zeros(1),
+                charge_activation: true,
+                non_step_peak: None,
+            },
+            blocks,
+            edges: vec![],
+            families: vec![],
+            prices: vec![],
+            fixed_ids: vec![],
+            fixed: Values::from_iter([ZERO, Z::Small(fixed_resident)]),
+            weights: vec![(Z::Small(1), Z::Small(1))],
+            checkpoints: vec![(vec![], zeros(1))],
+            tuple_extensions: ZERO,
+            baseline: None,
+        }
+    }
+
+    #[test]
+    fn run_collapsed_codes_match_global_lexicographic_order_with_interleaved_and_constant_runs() {
+        let block0 = vec![
+            make_raw(vec![
+                ("a".into(), "X".into()),
+                ("b".into(), "Y".into()),
+                ("e".into(), "Z".into()),
+                ("h".into(), "K".into()),
+            ]),
+            make_raw(vec![
+                ("a".into(), "X".into()),
+                ("b".into(), "X".into()),
+                ("e".into(), "A".into()),
+                ("h".into(), "K".into()),
+            ]),
+            make_raw(vec![
+                ("a".into(), "X".into()),
+                ("b".into(), "Y".into()),
+                ("e".into(), "A".into()),
+                ("h".into(), "K".into()),
+            ]),
+        ];
+        let block1 = vec![
+            make_raw(vec![
+                ("c".into(), "M".into()),
+                ("d".into(), "N".into()),
+                ("f".into(), "Q".into()),
+                ("g".into(), "R".into()),
+            ]),
+            make_raw(vec![
+                ("c".into(), "M".into()),
+                ("d".into(), "N".into()),
+                ("f".into(), "P".into()),
+                ("g".into(), "S".into()),
+            ]),
+        ];
+        let block2 = vec![make_raw(vec![
+            ("i".into(), "C0".into()),
+            ("j".into(), "C1".into()),
+        ])];
+        let req = make_request(vec![block0, block1, block2], 0);
+        req.validate().unwrap();
+        let mut budget = Budget::new(&req.limits, ZERO);
+        let fold = Fold::new(&req, &mut budget).unwrap();
+
+        // Non-constant runs: (a,b) in b0, (e) in b0, (f,g) in b1.
+        // Constant runs (c,d), (h), (i,j) contribute 0 bits.
+        assert_eq!(fold.run_radices, vec![(1, 2), (0, 2), (0, 2)]);
+
+        let mut all = Vec::new();
+        for i0 in 0..req.blocks[0].len() {
+            for i1 in 0..req.blocks[1].len() {
+                let code =
+                    &fold.menus[0][i0].code + &fold.menus[1][i1].code + &fold.menus[2][0].code;
+                assert_eq!(fold.indices(code.clone()), vec![i0, i1, 0]);
+                let mut full = Vec::new();
+                full.extend(req.blocks[0][i0].assignment.iter().cloned());
+                full.extend(req.blocks[1][i1].assignment.iter().cloned());
+                full.extend(req.blocks[2][0].assignment.iter().cloned());
+                full.sort();
+                all.push((full, code));
+            }
+        }
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        for pair in all.windows(2) {
+            assert!(pair[0].1 < pair[1].1);
+        }
+    }
+
+    #[test]
+    fn qwen4_scale_fold_uses_block_count_runs_and_compact_codes() {
+        let formats = [
+            "TESSERA_E2M1_K1_R896",
+            "TESSERA_E4M3_K1_R832",
+            "TESSERA_E4M3_K1_R1024",
+            "TESSERA_BF16_K1_R832",
+            "TESSERA_BF16_K1_R1024",
+        ];
+        let mut blocks = Vec::with_capacity(80);
+        for layer in 0..40 {
+            let dense_names = [
+                format!("model.layers.{layer:02}.self_attn.k_proj"),
+                format!("model.layers.{layer:02}.self_attn.o_proj"),
+                format!("model.layers.{layer:02}.self_attn.q_proj"),
+            ];
+            let dense_menu: Vec<Raw> = formats
+                .iter()
+                .map(|fmt| {
+                    make_raw(
+                        dense_names
+                            .iter()
+                            .map(|n| (n.clone(), (*fmt).into()))
+                            .collect(),
+                    )
+                })
+                .collect();
+            blocks.push(dense_menu);
+
+            let mut expert_names = Vec::with_capacity(256 * 3);
+            for expert in 0..256 {
+                for proj in ["down_proj", "gate_proj", "up_proj"] {
+                    expert_names.push(format!(
+                        "model.layers.{layer:02}.mlp.experts.{expert:03}.{proj}"
+                    ));
+                }
+            }
+            let moe_menu: Vec<Raw> = formats
+                .iter()
+                .map(|fmt| {
+                    make_raw(
+                        expert_names
+                            .iter()
+                            .map(|n| (n.clone(), (*fmt).into()))
+                            .collect(),
+                    )
+                })
+                .collect();
+            blocks.push(moe_menu);
+        }
+        let total_units: usize = blocks.iter().map(|m| m[0].assignment.len()).sum();
+        assert_eq!(total_units, 30_840);
+        let req = make_request(blocks, 43_750_000_000);
+        req.validate().unwrap();
+        let mut budget = Budget::new(&req.limits, ZERO);
+        let fold = Fold::new(&req, &mut budget).unwrap();
+
+        assert_eq!(fold.run_radices.len(), 80);
+        let chosen: Vec<usize> = (0..80).map(|i| i % formats.len()).collect();
+        let total_code: BigUint = fold
+            .menus
+            .iter()
+            .zip(&chosen)
+            .map(|(m, &c)| m[c].code.clone())
+            .sum();
+        assert!(total_code.bits().div_ceil(8) <= 256);
+        assert_eq!(fold.indices(total_code), chosen);
     }
 }
