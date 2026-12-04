@@ -78,13 +78,16 @@ def plan_placements(spec, base, output):
     write(output, "placements.json", codec.encoded(arms))
 
 
-def job_pins(value, base):
+def job_pins(value, base, *, directories=None):
     if isinstance(value, list):
-        return [job_pins(item, base) for item in value]
+        return [job_pins(item, base, directories=directories) for item in value]
     if isinstance(value, dict):
         if "path" in value and "sha256" in value:
-            return dict(value, path=str(pin(base, value).path.resolve()))
-        return {key: job_pins(item, base) for key, item in value.items()}
+            path = pin(base, value).path.resolve()
+            if directories is not None:
+                directories.add(path.parent)
+            return dict(value, path=str(path))
+        return {key: job_pins(item, base, directories=directories) for key, item in value.items()}
     return value
 
 
@@ -92,14 +95,16 @@ def jobs(spec, base, output, published):
     stage = spec["stage"]
     root = Path(spec["work_dir"])
     require(root.is_absolute(), "work_dir must be absolute")
-    def job_row(name, job, mounts=(), **resources):
-        host_mount = dict(type="bind", source="/etc/hostname", destination=str(SPARK_HOST_FILE), options=["bind","ro"])
-        return dict(name=name, spec=job, hosts=1, mounts=[*mounts, host_mount], **SPARK_PLACEMENT, **resources,
+    def job_row(name, job, **resources):
+        return dict(name=name, spec=job, hosts=1, **SPARK_PLACEMENT, **resources,
                     argv=["python3", "-m", "prismaquant.pact_campaign", stage, str(published/job["path"]), str(root/name)])
     if stage in ("solve", "select"):
         job = write(output, f"{stage}.json", codec.encoded(job_pins(spec["measurement"], base)))
         write(output, "jobs.json", codec.encoded([job_row(stage, job, gpus=0)]))
         return
+    from .flux_jobs import _source_identity
+    source = _source_identity(Path(__file__).resolve().parents[1])
+    checkout = dict(source=source["checkout"], target="/workspace", readonly=True, commit=source["commit"])
     plan = read_pin(base, spec["plan_inputs"])
     topology = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "job topology differs")
@@ -127,11 +132,12 @@ def jobs(spec, base, output, published):
     rows = []
     def add(name, inputs, ranks):
         require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
-        payload = job_pins(common | inputs, base)
+        directories = {published.resolve()}
+        payload = job_pins(common | inputs, base, directories=directories)
         job = write(output, f"{name}.json", codec.encoded(payload))
-        mounts = []
-        def mount(source, target):
-            mounts.append(dict(type="bind", source=str(source), destination=str(target), options=["bind","ro"]))
+        mounts = {}
+        def mount(source, target, readonly=True):
+            mounts[str(target)] = dict(source=str(source), target=str(target), readonly=readonly)
         if stage in ("wire-shard", "stage1", "capture-routes") or (stage == "stage4" and payload.get("kind") == "teacher"):
             source = Path(plan["model"]).resolve(strict=True)
             mount(source, source)
@@ -152,7 +158,25 @@ def jobs(spec, base, output, published):
         elif stage in ("export-arm", "stage2", "stage4") and not mounts:
             target = Path(plan["model"] if stage == "export-arm" else payload["checkpoint"]).resolve(strict=True)
             mount(target, target)
-        rows.append(job_row(name, job, image=image, tensor_parallel=ranks, mounts=mounts))
+        mount("/etc/hostname", SPARK_HOST_FILE)
+        for path in sorted(directories):
+            if str(path) not in mounts and path != root:
+                mount(path, path)
+        writable = {root}
+        if "source_digest_cache" in payload:
+            writable.add(Path(payload["source_digest_cache"]))
+        for path in sorted(writable):
+            require(path.is_absolute() and str(path) not in mounts
+                    and not Path(checkout["source"]).is_relative_to(path.resolve())
+                    and not path.resolve().is_relative_to(checkout["source"]),
+                    "writable campaign directory overlaps an input or checkout")
+            path.mkdir(parents=True, exist_ok=True)
+            mount(path, path, readonly=False)
+        launch = dict(container=dict(image=image, mounts=list(mounts.values())), checkout_mount=checkout,
+                      env=dict(PYTHONPATH=checkout["target"], PACT_IMAGE_DIGEST=image.split("@")[1]))
+        row = job_row(name, job, image=image, tensor_parallel=ranks)
+        row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", codec.text(launch), "--", *row["argv"]]
+        rows.append(row)
     if stage == "capture-routes":
         add("capture-routes", {}, 1)
     elif stage in ("stage1", "wire-shard"):

@@ -1265,10 +1265,8 @@ def resolve_platform(build: Mapping[str, Any] | None, requested: str | None) -> 
     fact. A #509 file does stamp its platform, and
     :func:`compare_route_traces` refuses one that differs from this answer.
     """
-    scope = (build or {}).get("tessera_serving_scope")
-    scoped = None
-    if isinstance(scope, Mapping) and isinstance(scope.get("target"), Mapping):
-        scoped = scope["target"].get("platform")
+    target = (build or {}).get("tessera_serving_target")
+    scoped = target.get("platform") if isinstance(target, Mapping) else None
     if requested and scoped and requested != scoped:
         raise TesseraRouteTraceError(
             f"requested platform {requested!r} differs from the card's scoped "
@@ -1276,6 +1274,6 @@ def resolve_platform(build: Mapping[str, Any] | None, requested: str | None) -> 
     platform = requested or scoped
     if not isinstance(platform, str) or not platform:
         raise TesseraRouteTraceError(
-            "no serving platform: the card carries no tessera_serving_scope "
-            "target and none was given; the trace does not say where it ran")
+            "no serving platform: the card carries no tessera_serving_target "
+            "and none was given; the trace does not say where it ran")
     return platform

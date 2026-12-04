@@ -15814,7 +15814,7 @@ replayed by `shipcard._verify_route_trace_record`).
   `scheme.family`, structure and activation contract. The contract is what the
   packaged contract's `lane_eligibility.platforms[<platform>].executes` says
   for the payload family whose `formats[].grid` equals the scheme's grid. The
-  platform is `card.build.tessera_serving_scope.target.platform`, or
+  platform is `card.build.tessera_serving_target.platform`, or
   `--platform`; when both are given they must agree.
 
 Agreement fills the slot. A difference exits 1 and names each contract with
@@ -25771,11 +25771,17 @@ A whole-option resident price from the tuple pruner already includes those backi
 The binder counts them once across all phases and blocks.
 
 **PACT v2 campaigns (#5774).** Run
-`python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT --workers 7`
+`python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.
 The generated solver and measurement jobs set Flux placement to `aarch64` (sparky or sparklina).
 PrismaQuant #5489 tracks a kernel hazard on dl380g10 in the Rust solver and residency mapping.
 The restricted CLI and Python entry points require a Spark host. Container jobs bind the host hostname file read-only so a private UTS hostname can identify the allocation. Selection with shipcard closure and direct checkpoint weight attestation also require a Spark. Generated jobs invoke the image's `python3` interpreter.
+Generate container rows from a clean, detached checkout with `python3 -B -m prismaquant.pact_campaign jobs`.
+Each row declares that checkout and its commit, a read-only mount at `/workspace`, and `PYTHONPATH=/workspace`.
+The container launcher checks the mount against the source admitted by Flux before it starts the job.
+Stage 3 solves the caps in order in one process. The campaign invokes the mounted
+`tools.pact_runtime_*` commands for vLLM measurements, rank-local wire cuts, routed
+scale reductions and launch checks. The package binds their results to the measured receipts.
 The driver prices the observed trace, solves and replays each cap, checks its wire
 and resident totals, admits the served proposals at 0 B per-rank tolerance, and
 runs the validated-frontier selector. The historical report retains the filenames
@@ -30616,13 +30622,25 @@ the lane plugin registers; the lane spec's `route.census` gate names this
 slot).
 For a scoped artifact, `fill-route-census --census <raw-v2.json>
 --layer-config <allocation.json> --model-dir <artifact>` retains the complete
-producer census as `route_census`, exact UTF-8 allocation/config/manifest
-texts as `census_binding`, and the derived `scoped_verdict`. The allocation's
-SHA256 and `__prismaquant__.tessera_serving_scope` must independently match
-`card.build.layer_config_sha` and `card.build.tessera_serving_scope`; audit
-paths are not identity. The raw producer's `checkpoint_sidecars` hashes must
-match the retained texts and the actual artifact files, so host/container
-checkpoint path aliases are valid but an artifact-free replay is not.
+producer census and exact UTF-8 allocation text in
+`shipcard.route-census-<sha256>.json`. The slot binds that file and the
+replayed verdict by SHA-256. It reads the config and serving manifest from
+the artifact and checks their bytes against the producer's
+`checkpoint_sidecars` seals. The allocation text and its canonical serving
+scope must match `card.build.layer_config_sha` and
+`card.build.tessera_serving_scope_sha256` respectively. The scope target
+must also match `card.build.tessera_serving_target`.
+The writer publishes the evidence file before the slot references it.
+The `shipcard.route-census-` prefix is reserved for this evidence.
+`model_sha` excludes these top-level files so a fill preserves checkpoint
+identity. Serve fingerprinting accepts retained census files outside the
+finalized inventory only when their SHA-256 matches their filenames.
+Verification checks the referenced file's digest and replays its
+observations against the checkpoint metadata. Engine-load weight identity is
+tracked in #5807. A fill preserves earlier evidence for other cards. The
+publisher includes only the census named by the canonical card and refuses
+an incomplete census stage. Frozen replay reads the census and checkpoint
+metadata through the held snapshot.
 
 The raw census must also carry `runtime_image_declaration` from Tessera's
 post-#132 launcher protocol. Its schema, source and environment-variable names

@@ -51,7 +51,24 @@ def test_frozen_independent_projection_b2_and_missing_cotangent():
         measure_b2(model, fit, {"ple": model.ple}, None, None, renders, (fmt,), {}, 2, 5774)
 
 
-def test_offload_split_source_and_arm_view(tmp_path):
+@pytest.fixture
+def campaign_checkout(tmp_path, monkeypatch):
+    import subprocess
+    from prismaquant import pact_campaign_jobs
+
+    checkout = tmp_path/"checkout"
+    checkout.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(checkout), *args], text=True).strip()
+    git("init", "-q")
+    git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
+        "commit", "-qm", "campaign checkout", "--allow-empty")
+    git("checkout", "--detach", "-q")
+    monkeypatch.setattr(pact_campaign_jobs, "__file__", str(checkout/"prismaquant"/"pact_campaign_jobs.py"))
+    return checkout, git("rev-parse", "HEAD")
+
+
+def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     src, shared, body, view = [tmp_path / k for k in ("src", "shared", "body", "view")]
     for d in (src, shared, body, view):
         d.mkdir()
@@ -89,11 +106,13 @@ def test_offload_split_source_and_arm_view(tmp_path):
         arms={"baseline":{"checkpoint":"/checkpoint"}}),tmp_path,tmp_path/"jobs",tmp_path/"jobs")
     job, = campaign_json((tmp_path/"jobs/jobs.json").read_bytes())
     assert job["name"] == "stage2-baseline" and job["argv"][-1] == str(tmp_path/"work/stage2-baseline")
-    assert {(m["source"], m["destination"],tuple(m["options"])) for m in job["mounts"]} == {
-        (str(path),"/checkpoint/"+name,("bind","ro")) for name,path in (
-            (idx,view/idx),("config.json",body/"config.json"),("mixed.safetensors",body/"mixed.safetensors"),(shard.name,shard))} | {
-                (str(shared), str(shared), ("bind","ro")),
-                ("/etc/hostname", "/run/prismaquant/flux-hostname", ("bind","ro"))}
+    launch = campaign_json(job["argv"][4].encode())
+    mounts = {m["target"]: (m["source"], m["readonly"]) for m in launch["container"]["mounts"]}
+    for name, path in [(idx,view/idx), ("config.json",body/"config.json"),
+                       ("mixed.safetensors",body/"mixed.safetensors"), (shard.name,shard)]:
+        assert mounts["/checkpoint/"+name] == (str(path), True)
+    assert mounts[str(shared)] == (str(shared), True)
+    assert mounts["/run/prismaquant/flux-hostname"] == ("/etc/hostname", True)
     # The serving head has the same shape and byte count after substitution.
     save_file(dict(weight=x.flip(0)), body/"mixed.safetensors")
     with pytest.raises(ValueError, match="body|passthrough"):
@@ -244,7 +263,7 @@ def test_tp2_menu_reads_the_pinned_contract():
         rank_shape("TESSERA_BF16_K1_R1024",shape,2,"column","dense")
 
 
-def test_placement_and_job_specs_run_outside_spec_directory(tmp_path):
+def test_placement_and_job_specs_run_outside_spec_directory(tmp_path, campaign_checkout):
     from prismaquant.pact_campaign import main
 
     dense, a, b = "dense", "moe.0", "moe.1"
@@ -331,7 +350,7 @@ def test_teacher_mount_and_split_tensor_contents(tmp_path, monkeypatch):
 
 def test_live_cell_requires_the_literal_qualified_image():
     from tessera.serving.contract import cached_serving_contract
-    from prismaquant.pact_campaign_prices import launch_agreement
+    from tools.pact_runtime_prices import launch_agreement
 
     phase = "decode"
     launch = ("tessera::fused_window_dense", "native_fused_window_dense_bf16")
@@ -565,7 +584,6 @@ def test_rank_frames_bind_the_mounted_wire_and_role_order(tmp_path):
     from tessera.export import encode_linear_planes
     from tessera.fused_frame import pack_fused
     from prismaquant.digests import bytes_sha256hex
-    from prismaquant.pact_campaign_wire import producer_rank_frames
     from prismaquant.pact_campaign_offload import bind_export
     from prismaquant.tessera_formats import get_tessera_family
 
@@ -583,7 +601,8 @@ def test_rank_frames_bind_the_mounted_wire_and_role_order(tmp_path):
     config = write(tmp_path, "config.json", b"{}")
     plan = dict(shared_files={}, tensor_parallel=2, rank_shapes={"q":[16,256], "k":[16,256]})
     modules = {module:dict(source_roles=roles, member_order=["q","k"], source_module=module, roles=roles)}
-    frames = producer_rank_frames(plan, modules, tmp_path)
+    from prismaquant.pact_campaign_offload import read_rank_frame_receipt
+    frames = read_rank_frame_receipt(plan, modules, tmp_path)
     binding = dict(tensors={key:file.name}, index_sha256=None, config_sha256=config["sha256"],
                    files={file.name:file_sha256hex(file)}, rank_frames=frames)
     assert frames[0][module][key]["sha256"] != frames[1][module][key]["sha256"]
@@ -596,7 +615,7 @@ def test_rank_frames_bind_the_mounted_wire_and_role_order(tmp_path):
 
 @pytest.mark.parametrize("loader", ["pt","auto"])
 def test_serving_only_opens_authenticated_safetensors(loader):
-    from prismaquant.pact_campaign_serve import serving_options
+    from tools.pact_runtime_measure import serving_options
     plan = dict(shared_files={}, tensor_parallel=1)
     with pytest.raises(ValueError, match="safetensors"):
         serving_options(plan, dict(checkpoint="/weights", engine_options=dict(load_format=loader)))
@@ -666,13 +685,13 @@ def test_static_cost_uses_the_served_scale_and_calibration():
     info = dict(format=fmt,contract="e2m1_group16_ue4m3_static",input_global_scale=2.0)
     scales = {"sha256":"a"*64}
     entry = dict(b2=0.125,input_global_scale=2.,input_scales_sha256=scales["sha256"])
-    bind_static_costs(info, ["up"], {"up":{fmt:entry}}, scales)
+    bind_static_costs(info, ["up"], {"up":{fmt:entry}}, scales, {"dense":2.})
     for change in ({"input_global_scale":1.}, {"input_scales_sha256":"b"*64}):
         with pytest.raises(ValueError,match="B2 activation scale"):
-            bind_static_costs(info, ["up"], {"up":{fmt:entry|change}}, scales)
+            bind_static_costs(info, ["up"], {"up":{fmt:entry|change}}, scales, {"dense":2.})
 
 
-def test_solver_and_native_capture_specs_require_the_sparks(tmp_path):
+def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_checkout):
     from prismaquant.pact_campaign_jobs import jobs
     source = tmp_path/"source"
     source.mkdir()
@@ -691,9 +710,17 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path):
         assert row["placement"] == "aarch64"
         assert row["flux_submit_args"] == ["--requires=aarch64"]
         assert row["allowed_hosts"] == ["sparky","sparklina"] and "#5489" in row["placement_reason"]
-        assert row["argv"][:5] == ["python3", "-m", "prismaquant.pact_campaign", stage, str(out/f"{stage}.json")]
-        if stage in ("solve", "select"):
+        argv = row["argv"]
+        if stage == "capture-routes":
+            checkout, commit = campaign_checkout
+            assert argv[:4] == ["python3", "-m", "tools.tessera_campaign_container", "--spec"]
+            launch = campaign_json(argv[4].encode())
+            assert launch["checkout_mount"] == dict(source=str(checkout), target="/workspace", readonly=True, commit=commit)
+            assert launch["env"]["PYTHONPATH"] == "/workspace" and argv[5] == "--"
+            argv = argv[6:]
+        else:
             assert row["gpus"] == 0
+        assert argv[:5] == ["python3", "-m", "prismaquant.pact_campaign", stage, str(out/f"{stage}.json")]
 
 
 @pytest.mark.parametrize("stage", ["solve", "replay", "stage1", "stage2"])
@@ -708,7 +735,7 @@ def test_campaign_refuses_dl380_measurement_before_opening_inputs(tmp_path, monk
 
 def test_whole_forward_records_only_boundary_events():
     from collections import Counter
-    from prismaquant.pact_campaign_live import LiveProbe
+    from tools.pact_runtime_live import LiveProbe
 
     probe = LiveProbe.__new__(LiveProbe)
     events = []
@@ -736,7 +763,7 @@ def test_whole_forward_records_only_boundary_events():
 
 
 def test_qwen_text_positions_check_each_channel_and_request():
-    from prismaquant.pact_campaign_live import LiveProbe
+    from tools.pact_runtime_live import LiveProbe
     probe = LiveProbe.__new__(LiveProbe)
     probe.mode, probe.prompts, probe.position_channels = "whole", [[7, 8], [9]], 3
     probe.event = lambda: None
@@ -799,7 +826,7 @@ def test_stage2_placements_follow_the_pinned_rank_trace(tmp_path):
 
 def test_source_scales_use_qwen_donor_names_and_both_routed_groups():
     from prismaquant.pact_campaign_probe import source_activation_scales
-    from prismaquant.pact_campaign_prices import frame_identity
+    from tools.pact_runtime_scales import operative_scales
     prefix = "model.language_model.layers.2."
     units = {n:dict(tensor=prefix+n+".weight", group=g) for n,g in
              (("gate","w13"),("up","w13"),("down","w2"))}
@@ -808,9 +835,9 @@ def test_source_scales_use_qwen_donor_names_and_both_routed_groups():
     for module, names, expected in (("gdn", ["a"], {"a":2.}), ("experts", list(units), {"up":2.,"gate":2.,"down":8.})):
         assert source_activation_scales(plan, dict(module=module,members=names), donor, "cpu") == expected
     static = dict(contract="e2m1_group16_ue4m3_static", roles=[{"wire":"unchanged"}])
-    assert frame_identity(static | dict(input_global_scale=1.)) != frame_identity(static | dict(input_global_scale=2.))
+    assert operative_scales(static | dict(input_global_scale=1.)) != operative_scales(static | dict(input_global_scale=2.))
     roles = [dict(group=g, input_global_scale=v) for g,v in (("w13",4.),("w13",2.),("w2",8.))]
-    assert frame_identity(static | dict(source_layout="packed", source_roles=roles))["operative_scales"] == {"w13":2., "w2":8.}
+    assert operative_scales(static | dict(source_layout="packed", source_roles=roles)) == {"w13":2., "w2":8.}
 
 
 def test_readonly_inventory_precedes_first_header_read(tmp_path):
@@ -992,7 +1019,7 @@ def test_export_binding_covers_every_body_shard(tmp_path):
 
 
 def test_served_manifest_outlives_the_container_path(tmp_path):
-    from prismaquant.pact_campaign_serve import measurement_manifest
+    from tools.pact_runtime_measure import measurement_manifest
     from prismaquant.pact_campaign_io import pinned_bytes
     raw = b'{ "modules": {} }\n'
     ref = write(tmp_path/"checkpoint", "tessera_serving_manifest.json", raw)
@@ -1006,7 +1033,7 @@ def test_served_manifest_outlives_the_container_path(tmp_path):
 
 @pytest.mark.parametrize("keyword", [False, True])
 def test_moe_capture_and_isolation_preserve_bound_arguments(keyword):
-    from prismaquant.pact_campaign_live import LiveProbe
+    from tools.pact_runtime_live import LiveProbe
     owner, shared = object(), object()
     ids, weights = torch.tensor([[1, 0]]), torch.tensor([[.75, .25]])
     x, shared_input = torch.tensor([1.]), torch.tensor([2.])
@@ -1030,7 +1057,7 @@ def test_moe_capture_and_isolation_preserve_bound_arguments(keyword):
 
 
 def test_physical_checkpoint_scales_match_dense_and_routed_groups(tmp_path):
-    from prismaquant.pact_campaign_prices import checkpoint_scales
+    from tools.pact_runtime_scales import checkpoint_scales
     from tessera.serving_parts import wire_input_scale_key
 
     static = "e2m1_group16_ue4m3_static"
@@ -1067,7 +1094,7 @@ def test_restricted_entry_points_require_spark_even_with_private_uts(tmp_path, m
         if host == "sparklina":
             io.require_spark_host()
             continue
-        for function, args in ((solve_campaign, ({},tmp_path,tmp_path,1)),
+        for function, args in ((solve_campaign, ({},tmp_path,tmp_path)),
                                (select, ({"fill_control":{}},tmp_path,tmp_path)),
                                (fill_control, ({},tmp_path,tmp_path,"selected",{})), (served_weight_digest, (tmp_path,))):
             with pytest.raises(ValueError, match="#5489"):

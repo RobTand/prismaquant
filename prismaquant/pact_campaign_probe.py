@@ -190,45 +190,29 @@ def capture_routes(model, stacks, splits):
     return packed
 
 
-def route_capture_job(spec, base, output):
-    require_spark_host()
-    from safetensors.torch import save_file
-
-    plan = read_pin(base, spec["plan_inputs"])
-    measured_environment(plan, spec, "capture")
-    topo = read_pin(base, spec["topology"])
-    require(plan["topology_sha256"] == spec["topology"]["sha256"], "different route topology")
-    model, profile, _ = native_teacher(plan, spec, base, output)
-    modules = {profile.live_to_recipe_name(n): m for n, m in model.named_modules()}
-    stacks = {layout["layer"]: modules[name] for name, layout in plan["stacks"].items()}
-    require(len(stacks) == len(plan["stacks"]) > 0, "route capture needs one expert stack per routed layer")
-    splits = {k: read_tensors(base, spec[k+"_ids"])["input_ids"].long().cuda() for k in ("fit", "gate")}
-    path = output / "routing_traces.safetensors"
-    save_file(capture_routes(model, stacks, splits), path)
-    write(output, "routes.json", codec.encoded(dict(inputs=spec, routing_traces={
-        "path": path.name, "sha256": file_sha256hex(path), "byte_count": path.stat().st_size})))
-
-
 def source_activation_scales(plan, block, scales, device):
     import torch
     from tessera.fused import shared_input_global_scale
     from tessera.serving_parts import source_input_scale_key
-    from tessera.serving.nvfp4_moe_route import _static_input_global
+    from .pact_campaign_io import runtime_command
 
     groups = defaultdict(dict)
     for name in block["members"]:
         unit = plan["expert_units"].get(name)
         tensor = unit["tensor"] if unit else plan["source_keys"][name]
         groups[unit["group"] if unit else block["module"]][name] = source_input_scale_key(tensor)
-    result = {}
-    for members in groups.values():
+    scales_by_group = {}
+    for group, members in groups.items():
         keys = list(dict.fromkeys(members.values()))
         raw = torch.stack([scales[k].reshape(()) for k in keys]).float()
         require(bool((torch.isfinite(raw) & (raw > 0)).all()), "invalid source activation scale")
-        scale = (_static_input_global(raw.to(device), device).item() if block["module"] in plan["stacks"]
-                 else shared_input_global_scale(raw.tolist(), keys))
-        result.update(dict.fromkeys(members, scale))
-    return result
+        scales_by_group[group] = raw.tolist()
+        if block["module"] not in plan["stacks"]:
+            return dict.fromkeys(members, shared_input_global_scale(raw.tolist(), keys))
+    receipt = runtime_command(["-m", "tools.pact_runtime_scales"],
+                              dict(groups=scales_by_group, device=str(device)), read_result=True)
+    require(receipt.keys() == groups.keys(), "incomplete routed scale receipt")
+    return {member: receipt[group] for group, members in groups.items() for member in members}
 
 
 def stage1(spec, base, output):

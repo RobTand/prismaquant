@@ -144,7 +144,7 @@ def run_workload(phases, gate_coords, ids, scope, labels, checks, forward):
     return coverage, platforms
 
 
-def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope):
+def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales):
     from .kl_measurement import summarize_per_sequence_kl
     from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
     from .pact_campaign_probe import read_tensors
@@ -236,7 +236,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     from .pact_campaign_prices import frame_identity
     for name, info in modules.items():
         frame = priced["frames"][f"{info['format']}/{name}"]
-        require(all(frame[key] == v for key,v in frame_identity(info).items()),
+        require(all(frame[key] == v for key,v in frame_identity(info, scales.get(name)).items()),
                 f"served roles or activation scales differ from priced wires at {name}")
     digests = audit_wires(checkpoint,modules)
     wire = sum(containers.values())

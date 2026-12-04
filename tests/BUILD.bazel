@@ -8260,18 +8260,21 @@ pq_py_library(
         "//:prismaquant/pact_campaign_gold",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_jobs",
-        "//:prismaquant/pact_campaign_live",
         "//:prismaquant/pact_campaign_offload",
         "//:prismaquant/pact_campaign_plan",
         "//:prismaquant/pact_campaign_prices",
         "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/pact_campaign_receipt",
         "//:prismaquant/pact_campaign_select",
-        "//:prismaquant/pact_campaign_serve",
         "//:prismaquant/pact_campaign_wire",
         "//:prismaquant/select_validated_frontier",
         "//:prismaquant/streaming_model",
         "//:prismaquant/tessera_formats",
+        "//:tools/__init__",
+        "//:tools/pact_runtime_live",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_scales",
         ":pact_v2_fixtures",
         ":priced_model_screen",
         "@pq_pip//numpy",
@@ -11907,6 +11910,20 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_student_t_lib",
+    srcs = [
+        "test_student_t.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/student_t",
+        "//:tools/__init__",
+        "//:tools/full_kl_teacher_payload",
+        "@pq_pip//pytest",
+    ],
+)
+
 filegroup(
     name = "files",
     srcs = glob(["**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -13897,6 +13914,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/digests",
         "//:prismaquant/footprint",
         "//:prismaquant/layer_config",
         "//:prismaquant/pact_v2_promotion",
@@ -19269,6 +19287,9 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -29933,10 +29954,13 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_operators",
+        "//:prismaquant/digests",
         "//:prismaquant/format_registry_cycle",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/shipcard_cli",
         "//:prismaquant/tessera_route_receipt",
+        "//:prismaquant/tessera_serving_scope",
+        ":graph_receipt_fixtures",
         "@pq_pip//pytest",
         "@pq_pip//tessera_quant",
     ],
@@ -37918,6 +37942,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_operators",
+        "//:prismaquant/digests",
         "//:prismaquant/format_registry_cycle",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/lane_shipcard",
@@ -40022,6 +40047,20 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_test(
+    name = "test_student_t",
+    path = "tests/test_student_t.py",
+    library = ":test_student_t_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_validation_cache_source_binding_audit_lib",
     srcs = [
@@ -41309,6 +41348,11 @@ pq_py_test(
         "//:tools/measure_wire_rehash_readers",
         "//:tools/nvfp4_served_qdq_bench",
         "//:tools/operating_point",
+        "//:tools/pact_runtime_live",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
         "//:tools/paired_trade_report_proof",
         "//:tools/pilot_existing_t4",
         "//:tools/pq_admitted_profile",

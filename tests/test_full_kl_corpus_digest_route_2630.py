@@ -70,8 +70,8 @@ _BASE_FILES = {
             "sha256": "c11176b862278e5e8248f4c6e417c7b27317808e7e475632d9d1c3c300d0f774",
         },
         "full_kl_teacher_payload.py": {
-            "bytes": 61785,
-            "sha256": "98376133fe93699f5288b06b13d780688dbb06687f325da142172de1070417ad",
+            "bytes": 58965,
+            "sha256": "c94302e61534b9afecf099f4e85c388f3eaf9c34bc2f70a26454f658134bb865",
         },
         "gold_engine_options.py": {
             "bytes": 18196,
@@ -94,8 +94,8 @@ _BASE_FILES = {
             "sha256": "b571e52aa7586213781b8798c9f1f330ceed0e4b226fdb98ec9d128cc54230cb",
         },
         "serve_fingerprint.py": {
-            "bytes": 126633,
-            "sha256": "1f559eabf94a97636bb55e81ca061502fae3ec2547ec58d8fcbcbc5cec286b4e",
+            "bytes": 127480,
+            "sha256": "80c31bafe0863df85486da945b1cfc38388cdecd57fdeae2785696849aba29c0",
         },
         "spec_decode_guard.py": {
             "bytes": 3733,

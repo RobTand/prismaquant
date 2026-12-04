@@ -104,11 +104,12 @@ def measured_environment(plan, spec, lane):
 
 
 def qualified_image(plan, image):
-    from tessera.serving.contract import cached_serving_contract, construction_entry
+    from tessera.export_serving import construction_entry
+    from .tessera_runtime_contract import packaged_contract_payload
     from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
     require_pinned_tessera_runtime()
-    contract = cached_serving_contract()
+    contract = packaged_contract_payload()
     census = construction_entry(plan["architectures"], contract)
     require(census and census["runtime"]["image"] == image, "serving image differs from the construction census")
     require(any(c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"
@@ -173,3 +174,15 @@ def loader_inventory(checkpoint, *, snapshot=None, readonly=False):
 def bind_source(plan, source, expected_files):
     require(source["files"] == expected_files and source["config_sha256"] == plan["config_sha256"]
             and source["auxiliary_sha256"].get("model.safetensors.index.json") == plan["index_sha256"], "original body source identity differs")
+
+
+def runtime_command(argv, request, *, read_result=False):
+    """Send a campaign request to the measurement tool in the mounted checkout."""
+    import subprocess
+    import sys
+
+    result = subprocess.run([sys.executable, *argv], input=codec.encoded(request),
+                            stdout=subprocess.PIPE if read_result else None)
+    require(result.returncode == 0, f"{' '.join(argv)} exited {result.returncode}")
+    if read_result:
+        return campaign_json(result.stdout)

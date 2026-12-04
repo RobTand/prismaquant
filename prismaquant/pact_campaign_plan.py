@@ -30,7 +30,7 @@ def format_entry(fmt):
 
 @lru_cache(maxsize=4096)
 def rank_shape(fmt, shape, degree, axis, structure):
-    from tessera.serving.scheme import require_full_activation_k
+    from tessera.metadata import ACTIVATION_OPERATORS
 
     from .activation_operators import candidate_activation
     from .tessera_formats import parse_tessera_format_name
@@ -42,7 +42,8 @@ def rank_shape(fmt, shape, degree, axis, structure):
     if not legal:
         raise ValueError(reason)
     if operator := candidate_activation(fmt):
-        require_full_activation_k(fmt, operator, degree > 1 and axis == "row")
+        if degree > 1 and axis == "row" and ACTIVATION_OPERATORS[operator]["scale_scope"] == "per_term_per_row_full_logical_k":
+            raise ValueError(f"{fmt}: {operator} requires a full-logical-K TP collective for K-sharded input")
     return shard_shape(shape, degree, axis)
 
 
@@ -272,10 +273,10 @@ def local_geometry(info, rank_shapes):
 
 def manifest_format(info):
     from .activation_operators import candidate_format
-    from tessera.serving import scheme
-    from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
+    from tessera.metadata import ROUTES
+    from tessera.export_serving import PAYLOAD_FAMILY_BY_ROUTE
 
-    contract = info.get("activation_contract") or scheme.ROUTES[info["family"]]["activation_contract"]
+    contract = info.get("activation_contract") or ROUTES[info["family"]]["activation_contract"]
     family = PAYLOAD_FAMILY_BY_ROUTE[info["family"]]
     fmt, = {candidate_format(f"{family}_R{r['q256']}", contract) for r in info["roles"]}
     return fmt, contract

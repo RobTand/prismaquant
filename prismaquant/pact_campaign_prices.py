@@ -10,56 +10,11 @@ from .pact_campaign_io import catalog_record, pin, read_pin, require, role_diges
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
 
-def operative_scales(info, physical=None):
-    from .activation_operators import requires_input_global_scale
-    if not requires_input_global_scale(info["contract"]):
-        return
-    if "source_layout" in info:
-        import torch
-        from tessera.serving.nvfp4_moe_route import _static_input_global
-
-        grouped = defaultdict(list)
-        for role in info["source_roles"]:
-            grouped[role["group"]].append(role["input_global_scale"] if physical is None else physical[role["wire"]])
-        require(grouped.keys() == {"w13", "w2"}, "incomplete routed activation scales")
-        return {k:_static_input_global(torch.tensor(values,dtype=torch.float32), "cpu").item()
-                for k,values in grouped.items()}
-    return {"dense": info["input_global_scale"] if physical is None else physical[info["source_module"] + ".wire_bytes"]}
+def frame_identity(info, scales):
+    return dict(roles_sha256=codec.sha256(info["roles"]), operative_scales=scales)
 
 
-def checkpoint_scales(checkpoint, mapping, modules):
-    from safetensors import safe_open
-    from tessera.serving_parts import wire_input_scale_key
-    from .activation_operators import requires_input_global_scale
-
-    expected = {name: info for name, info in modules.items() if requires_input_global_scale(info["contract"])}
-    files = defaultdict(dict)
-    for info in expected.values():
-        wires = ([r["wire"] for r in info["source_roles"]] if "source_layout" in info
-                 else [info["source_module"] + ".wire_bytes"])
-        for wire in wires:
-            key = wire_input_scale_key(wire)
-            files[mapping[key]][key] = wire
-    values = {}
-    for filename, keys in files.items():
-        with safe_open(checkpoint / filename, framework="pt", device="cpu") as shard:
-            for key, wire in keys.items():
-                require(shard.get_slice(key).get_dtype() == "F32", f"invalid activation scale dtype at {key}")
-                value = shard.get_tensor(key).item()
-                require(isfinite(value) and value > 0, f"invalid physical activation scale at {key}")
-                values[wire] = value
-    measured = {name: operative_scales(info, values) for name, info in expected.items()}
-    require(all(measured[name] == operative_scales(info) for name, info in expected.items()),
-            "physical activation scales differ from the served manifest")
-    return measured
-
-
-def frame_identity(info):
-    return dict(roles_sha256=codec.sha256(info["roles"]), operative_scales=operative_scales(info))
-
-
-def bind_static_costs(info, units, costs, scale_ref):
-    scales = operative_scales(info)
+def bind_static_costs(info, units, costs, scale_ref, scales):
     if scales is None:
         return
     served = ([scales[role["group"]] for role in info["source_roles"]] if "source_layout" in info
@@ -102,48 +57,7 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
     return costs
 
 
-def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured=False):
-    from tessera.serving import scheme
-    from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung, cell_executes, cell_matches_runtime
-
-    route = next(r for r, family in PAYLOAD_FAMILY_BY_ROUTE.items() if family == op.family)
-    m = scope.phases[phase].M
-    regime = scheme.regime_of_m(m)
-    pair = record["symbol"], record["decoder"]
-    require(op.launches[phase] == pair and record["state"] == "served" and record["reason"] is None,
-            f"unserved or different launch for {phase}/{fmt}")
-    allowed = scheme.launch_pairs(route, structure=op.structure, mode="resident", regime=regime, include_experimental=True)
-    require(pair in allowed or (op.structure == "routed_moe" and (scheme.moe_census_symbol_base(pair[0]), pair[1]) in allowed),
-            f"dispatcher differs at {phase}/{fmt}")
-    definition = next(f for f in contract["formats"] if f["family"] == op.family)
-    rung, = set(op.reference_rungs)
-    matched = [c["id"] for c in contract["lane_eligibility"]["cells"]
-               if c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"
-               and c["platform"] == record["platform"] and (c["structure"], c["family"], c["regime"]) == (op.structure, op.family, regime)
-               and cell_matches_runtime(c, image=image, execution_mode=scope.execution_mode)
-               and "TESSERA_SERVE_MODE=resident" in c.get("requires_serve_flags", ()) and not c.get("predicates")
-               and cell_covers_rung(c, rung, definition)
-               and ("@" not in fmt or c.get("activation_contract") == op.activation_contract)
-               and pair in cell_executes(c, q256=rung, entry=definition)]
-    result = dict(current_dispatcher_supported=True, strict_qualified_cell_match=bool(matched), cell_ids=matched)
-    if measured:
-        from tessera.serving.census import cell_launch_agreement
-
-        name, = op.modules
-        cells = [c for c in contract["lane_eligibility"]["cells"]
-                 if c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"]
-        agreement, problems = cell_launch_agreement(
-            {phase: {name: record}}, cells=cells, formats=contract["formats"], phase_regimes={phase: regime},
-            platform=record["platform"], rungs_by_module={name: rung}, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
-            structure=op.structure, runtime_image=image, execution_mode=scope.execution_mode,
-            activation_contract=op.activation_contract,
-            symbol_alias=scheme.moe_census_symbol_base if op.structure == "routed_moe" else None)
-        result.update(agreement=agreement, problems=problems, platform=record["platform"], raw_launch=pair,
-                      match_mode="literal_image_and_routed_alias" if op.structure == "routed_moe" else "literal_image_and_launch")
-    return result
-
-
-def price(spec, base, output, *, replay_recipe=None):
+def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, replay_recipe=None):
     source = pin(base, spec["receipt"])
     scope = read_pin(base, spec["scope"])
     receipt = load_commingling_penalties(source.path, expected_sha256=source.sha256, expected_scope=scope,
@@ -159,7 +73,7 @@ def price(spec, base, output, *, replay_recipe=None):
     contract = read_pin(base, spec["runtime_contract"])
     require(scope["contract_sha256"] == spec["runtime_contract"]["sha256"]
             and spec["image"].endswith("@" + scope["runtime_image_digest"]), "runtime contract or image differs")
-    from tessera.serving.contract import contract_path
+    from .tessera_runtime_contract import contract_path
     from .digests import file_sha256hex
     require(file_sha256hex(contract_path()) == scope["contract_sha256"], "installed runtime contract differs")
     costs = cost_table(spec, base, receipt, replay_recipe=replay_recipe)
@@ -231,9 +145,10 @@ def price(spec, base, output, *, replay_recipe=None):
             if planned:
                 rows, shape = local_geometry(info, inputs["rank_shapes"])
                 require(tuple(rows) == op.role_rows and shape[1] == op.columns, f"rank geometry differs for {key}")
-                identity = frame_identity(info)
-                require(identity["operative_scales"] == census.get("operative_scales", {}).get(module),
+                scales = census.get("operative_scales", {}).get(module)
+                require(operative_scales(info) == scales,
                         f"physical activation scales differ from Stage 2 at {module}")
+                identity = frame_identity(info, scales)
                 measured = proofs.setdefault(label, identity.copy())
                 require(all(measured[k] == v for k,v in identity.items()), "same frame has different producer roles or activation scales")
             roles = info["source_roles"] if planned else info["roles"]
@@ -251,7 +166,7 @@ def price(spec, base, output, *, replay_recipe=None):
                 require(local > 0 and rank_wire[label].setdefault(rank, local) == local, "fixed local wire differs")
                 continue
             if planned:
-                bind_static_costs(info, units, costs, catalog_doc.get("input_scales"))
+                bind_static_costs(info, units, costs, catalog_doc.get("input_scales"), scales)
             require(members.setdefault(module, units) == units, f"arm role orders differ at {module}")
             structures[module] = op.structure
             projected = defaultdict(int)

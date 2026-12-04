@@ -2,17 +2,14 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict
-from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .pact_campaign_io import SPARK_STAGES, campaign_label, pin, campaign_json, read_pin, require, write, require_spark_host
+from .pact_campaign_io import runtime_command, SPARK_STAGES, campaign_label, pin, campaign_json, read_pin, require, write, require_spark_host
 from .pact_campaign_select import select
 from .pact_campaign_plan import export_plan, build_campaign_plan
 from .pact_campaign_offload import arm_view, body_source
-from .pact_campaign_prices import price
 from .pact_campaign_report import report
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_exact_v2 import Limits
@@ -48,24 +45,26 @@ def solve_case(item, *, root, inputs):
     return name, {"status": doc["status"], "frontier": frontier, "points": points}
 
 
-def solve_campaign(spec, base, output, workers, *, schedule_base=None):
+def solve_campaign(spec, base, output, *, schedule_base=None):
     require_spark_host()
     receipt = pin(base, spec["receipt"])
     scope = read_pin(base, spec["scope"])
     cases = spec["cases"]
-    if not cases or workers < 1:
-        raise ValueError("specify cases and a positive worker count")
+    require(cases, "specify solve cases")
     inputs = dict(receipt=receipt, expected_scope=scope, schedule=pin(schedule_base or base, spec["schedule"]),
                   mode=scope["execution_mode"], goal=spec["goal"], limits=Limits(**spec["limits"]),
                   backend=spec.get("backend", "python"))
-    case = partial(solve_case, root=output, inputs=inputs)
-    with ProcessPoolExecutor(max_workers=min(workers, len(cases))) as pool:
-        results = dict(pool.map(case, cases.items()))
+    results = dict(solve_case(case, root=output, inputs=inputs) for case in cases.items())
     write(output, "stage3_frontier_summary.json", codec.encoded({
         "schema": "prismaquant.pact_campaign.frontier.v1", "inputs": spec, "cases": results}))
 
 
-def replay_campaign(spec, base, output, workers):
+def price(spec, base, output, *, replay_recipe=None):
+    runtime_command(["-m", "tools.pact_runtime_prices"],
+                    dict(spec=spec, base=str(base), output=str(output), replay_recipe=replay_recipe))
+
+
+def replay_campaign(spec, base, output):
     """Link measured prices, solve, replay proofs, and served selection in one transaction."""
     require_spark_host()
     def generated(name):
@@ -75,7 +74,7 @@ def replay_campaign(spec, base, output, workers):
     shared = {key: spec[key] for key in ("scope", "receipt")}
     price(shared | spec["price"], base, output / "prices", replay_recipe=spec)
     solve_campaign(shared | spec["solve"] | {"schedule": generated("prices/schedule.json")},
-          base, output / "solve", workers, schedule_base=output)
+          base, output / "solve", schedule_base=output)
     solved = generated("solve/stage3_frontier_summary.json")
     report(spec["report"] | {"prices": generated("prices/prices.json"), "solved": solved},
            output, output / "report", spec_base=base)
@@ -90,7 +89,6 @@ def main(argv=None):
     parser.add_argument("stage", choices=("wire-shard", "capture-routes", "placements", "jobs", "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan", "export-plan", "export-arm", "body-source", "arm-view", "price", "report", "solve", "select", "replay"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args(argv)
     try:
         if args.stage in SPARK_STAGES:
@@ -114,22 +112,19 @@ def main(argv=None):
             elif args.stage == "join-stage2":
                 from .pact_campaign_receipt import assemble_stage2
                 assemble_stage2(spec, base, staged)
-            elif args.stage in ("stage2", "stage4"):
-                from .pact_campaign_serve import measure_arm
-                measure_arm(args.stage, spec, base, staged)
+            elif args.stage in ("capture-routes", "stage2", "stage4"):
+                runtime_command(["-m", "tools.pact_runtime_measure", args.stage],
+                                dict(spec=spec, base=str(base), output=str(staged)))
             elif args.stage == "wire-shard":
                 from .pact_campaign_wire import wire_shard
                 wire_shard(spec, base, staged)
-            elif args.stage == "capture-routes":
-                from .pact_campaign_probe import route_capture_job
-                route_capture_job(spec, base, staged)
             elif args.stage == "stage1":
                 from .pact_campaign_probe import stage1
                 stage1(spec, base, staged)
             elif args.stage == "replay":
-                replay_campaign(spec, base, staged, args.workers)
+                replay_campaign(spec, base, staged)
             elif args.stage == "solve":
-                solve_campaign(spec, base, staged, args.workers)
+                solve_campaign(spec, base, staged)
             elif args.stage == "report":
                 report(spec, base, staged)
             elif args.stage == "price":

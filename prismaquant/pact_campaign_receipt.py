@@ -8,6 +8,7 @@ from .commingling_receipt import ComminglingScope, load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import campaign_label, campaign_json, placement_layout, pin, read_pin, require, write
 from .pact_v2_schedule_builder import assemble_commingling_receipt
+from .student_t import student_t_upper_tail
 
 
 def canonical_owners(row):
@@ -65,8 +66,6 @@ def combined_backings(censuses, phases, rank):
 
 @lru_cache(maxsize=32)
 def paired_critical_value(df):
-    from tools.full_kl_teacher_payload import student_t_upper_tail
-
     # The 97.5th percentile is below 3 for the required eight or more pairs.
     lo, hi = 0., 3.
     for _ in range(54):

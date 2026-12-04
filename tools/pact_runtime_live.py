@@ -4,7 +4,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from .pact_campaign_io import require
+from prismaquant.pact_campaign_io import require
 
 
 class PrefixComplete(Exception):
@@ -165,11 +165,11 @@ class LiveProbe:
     def extensions(self):
         """Hash each mapped Tessera kernel from the worker that issued its launch."""
         from fnmatch import fnmatchcase
-        from .digests import file_digest_sha256hex
+        from prismaquant.digests import file_digest_sha256hex
         import os
-        from tessera.serving.contract import cached_serving_contract
+        from prismaquant.tessera_runtime_contract import packaged_contract_payload
 
-        patterns = [row["filename_glob"] for row in cached_serving_contract()["native_extensions"]]
+        patterns = [row["filename_glob"] for row in packaged_contract_payload()["native_extensions"]]
         found = {}
         for line in Path("/proc/self/maps").read_text().splitlines():
             fields = line.split(None, 5)
@@ -225,7 +225,7 @@ def worker(model, action, args):
     elif action == "inventory":
         return probe.inventory(args["labels"][probe.rank])
     elif action == "logits":
-        from .pact_campaign_gold import score_window
+        from prismaquant.pact_campaign_gold import score_window
         return score_window(probe, **args)
     else:
         return getattr(probe, action)(**args)

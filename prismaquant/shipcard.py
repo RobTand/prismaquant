@@ -205,6 +205,25 @@ def __dir__() -> list[str]:
 #: Slots whose number is invalid if it was produced against a spec-decode serve.
 
 SHIPCARD_FILENAME = "shipcard.json"
+ROUTE_CENSUS_EVIDENCE_PREFIX = "shipcard.route-census-"
+_ROUTE_CENSUS_FILE = re.compile(r"shipcard\.route-census-[0-9a-f]{64}\.json(?:\.tmp[^/]*)?")
+
+
+def route_census_evidence_name(digest: str) -> str:
+    return f"{ROUTE_CENSUS_EVIDENCE_PREFIX}{digest}.json"
+
+
+def card_route_census_evidence(card: Mapping[str, Any]) -> str | None:
+    from .digests import is_sha256hex
+
+    slots = card.get("slots")
+    record = slots.get("route.census") if isinstance(slots, Mapping) else None
+    digest = record.get("census_evidence_sha256") if isinstance(record, Mapping) else None
+    return route_census_evidence_name(digest) if is_sha256hex(digest) else None
+
+
+def is_route_census_evidence_file(relative: str) -> bool:
+    return _ROUTE_CENSUS_FILE.fullmatch(relative) is not None
 
 
 SHIPCARD_RESERVED_BYTES = 256 * 1024
@@ -452,7 +471,7 @@ def _aux_entries(dir_fd: int, root: Path, excluded: set[str], *,
                                         allow_symlinks=allow_symlinks, prefix=rel)
             finally:
                 os.close(child_fd)
-        elif stat.S_ISREG(st.st_mode) and name not in excluded and (
+        elif stat.S_ISREG(st.st_mode) and name not in excluded and not is_route_census_evidence_file(rel) and (
                 PurePosixPath(name).suffix not in {".safetensors", ".pqcb"}):
             yield dir_fd, name, rel, st
 
@@ -517,7 +536,8 @@ def _identity_excluded(legacy_readme_hashed: bool, legacy_figures_hashed: bool) 
 def _auxiliary_files(root: Path, excluded: set[str]):
     for path in sorted(root.rglob("*")):
         _require_not_shipcard_stage(path, root)
-        if (path.is_file() and path.name not in excluded
+        if (not (path.parent == root and is_route_census_evidence_file(path.name))
+                and path.is_file() and path.name not in excluded
                 and path.suffix not in {".safetensors", ".pqcb"}):
             yield path
 
@@ -693,7 +713,8 @@ def _reference_model_sha(
         if frozen_files is not None:
             for rel, info in sorted(frozen_files.items()):
                 name = PurePosixPath(rel).name
-                if name in excluded or PurePosixPath(name).suffix in {".safetensors", ".pqcb"}:
+                if (name in excluded or is_route_census_evidence_file(rel)
+                        or PurePosixPath(name).suffix in {".safetensors", ".pqcb"}):
                     continue
                 if rel in absent_auxiliary:
                     raise ValueError(f"{rel} appeared during checkpoint snapshot")
@@ -1106,7 +1127,16 @@ def open_checkpoint_snapshot(
                                 )
             return drift
 
+        def read_artifact_file(name: str) -> bytes:
+            read = _read_top_file_bytes(
+                root, name, dir_fd=directory_fd, frozen_files=frozen_files, allow_symlinks=allow_symlinks,
+            )
+            if read is None:
+                raise FileNotFoundError(root / name)
+            return read[0]
+
         yield {
+            "read_artifact_file": read_artifact_file,
             "model_sha": accepted[0] if accepted else None,
             "accepted_model_shas": accepted,
             "weight_content_sha256": weight_content_sha256,
