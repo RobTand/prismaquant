@@ -418,7 +418,7 @@ def test_the_sub_cap_e2m1x2_wire_is_shape_dependent_too():
 # Packed MoE experts: one encoded unit per expert
 # ---------------------------------------------------------------------------
 # A routed-expert stack arrives at the accountant as ``(experts, out, in)``
-# (``allocator_solver._shape_from_stats``), and under a per-unit recipe the
+# (``allocator_contracts._shape_from_stats``), and under a per-unit recipe the
 # price depends on how many units that is.  It is E of them: the exporter
 # encodes per source tensor name, the trellis runs down rows within a column so
 # a fused stack could not be decoded one expert at a time, and the kernel lane
@@ -467,7 +467,7 @@ def test_a_packed_expert_stack_is_priced_as_one_unit_per_expert():
 def test_the_stats_shape_a_packed_expert_really_produces():
     """The shape under test is the one the pipeline builds, not one invented."""
 
-    from prismaquant.allocator_solver import _shape_from_stats
+    from prismaquant.allocator_contracts import _shape_from_stats
 
     entry = {
         "num_experts": GLM_EXPERTS,

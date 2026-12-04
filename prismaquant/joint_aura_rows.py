@@ -1,7 +1,8 @@
-"""Joint AURA scalar rows, sample identity custody and coordinate validation.
+"""Joint AURA scalar rows, sample identity custody, coordinate validation and paired assignment summaries.
 
-This owner validates recorded scientific data without importing a tensor
-runtime, loading a model or allocating a cache.
+This owner validates recorded scientific data and computes paired candidate or
+assignment summaries without importing a tensor runtime, loading a model or
+allocating a cache.
 """
 from __future__ import annotations
 
@@ -11,9 +12,10 @@ import json
 import math
 import re
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json_sha256_normalized
-from .dev_mode import seal_check
+from .dev_mode import dev_mode_enabled, dev_stamp, seal_check
 
 
+ASSIGNMENT_OBJECTIVES = ("additive", "joint_quadratic")
 JOINT_CURRENCY = "joint_aura_predicted_dloss"
 
 
@@ -773,3 +775,213 @@ class JointCellCoordinateError(ValueError):
     malformed row, so a caller can turn the coordinate mismatch into its own
     refusal while leaving malformed-evidence failures exactly as they were.
     """
+
+
+def paired_candidate_difference(entry_a: Mapping, entry_b: Mapping) -> dict:
+    """A minus B with common-probe covariance retained, conditional on calibration."""
+    if not validate_joint_aura_entry(entry_a) or not validate_joint_aura_entry(entry_b):
+        raise ValueError("paired joint AURA requires joint rows")
+    require_probe_alignment(entry_a, entry_b, where='paired candidate',
+        message='paired joint AURA probe alignment mismatch')
+    if uses_sequence_aggregation(entry_a["joint_operator_identity"]):
+        summary = _paired_assignment_moments([(entry_a, entry_b)], "additive")
+    else:
+        summary = paired_squared_probe_summary(entry_a["x2_per_probe"], entry_b["x2_per_probe"])
+    return {**summary, "probe_ids": list(entry_a["probe_ids"]),
+            "probe_identity_sha256": entry_a["probe_identity_sha256"],
+            "uncertainty_scope": "probe_sampling_conditional_on_fixed_calibration",
+            **(dev_stamp(timestamped=False) if dev_mode_enabled() else {})}
+
+
+def paired_squared_probe_summary(squared_a, squared_b) -> dict:
+    """Bare A-minus-B moments retaining common-probe covariance.
+
+    Callers own sample alignment and source admission. This arithmetic does not
+    publish a cost row, source identity, model-quality verdict or confidence
+    interval. Validated rows and explicitly historical raw-sample diagnostics
+    use the same operation order, including scaling after subtraction.
+    """
+    if (not isinstance(squared_a, (list, tuple)) or not isinstance(squared_b, (list, tuple))
+            or len(squared_a) != len(squared_b) or len(squared_a) < 2):
+        raise ValueError("paired squared probes require at least two aligned samples")
+    if any(isinstance(value, bool) or not isinstance(value, (int, float))
+           or not math.isfinite(value) or value < 0 for value in (*squared_a, *squared_b)):
+        raise ValueError("paired squared probes require finite nonnegative scalars")
+    values = [0.5 * (a - b) for a, b in zip(squared_a, squared_b)]
+    n = len(values)
+    mean = sum(values) / n
+    try:
+        variance = sum((value - mean)**2 for value in values) / (n - 1)
+        stderr = math.sqrt(variance / n)
+    except OverflowError as exc:
+        raise ValueError("paired squared probe moments overflow") from exc
+    if not math.isfinite(mean) or not math.isfinite(stderr):
+        raise ValueError("paired squared probe moments must be finite")
+    return {"mean_difference": mean, "paired_standard_error": stderr,
+            "difference_per_probe": values}
+
+
+def _validated_assignment(rows: Mapping, objective: str) -> dict:
+    if objective not in ASSIGNMENT_OBJECTIVES:
+        raise ValueError(f"unsupported joint AURA assignment objective: {objective!r}")
+    if not isinstance(rows, Mapping) or not rows:
+        raise ValueError("joint AURA assignment requires a nonempty unit roster")
+    if any(not isinstance(name, str) or not name for name in rows):
+        raise ValueError("joint AURA assignment requires named units")
+    ordered = {name: rows[name] for name in sorted(rows)}
+    reference = next(iter(ordered.values()))
+    for name, row in validated_assignment_rows(ordered):
+        if row["joint_operator_identity"]["qname"] != name:
+            raise ValueError(f"joint AURA assignment operator coordinate mismatch: {name}")
+        if row is not reference:
+            require_probe_alignment(row, reference, where=f'assignment {name}',
+                message='joint AURA assignment probe alignment mismatch')
+    return ordered
+
+
+def _assignment_metadata(rows: Mapping, objective: str) -> dict:
+    reference = next(iter(rows.values()))
+    identities = {name: row["joint_operator_identity_sha256"]
+                  for name, row in rows.items()}
+    return {
+        "objective": objective, "cost_currency": JOINT_CURRENCY,
+        "probe_ids": list(reference["probe_ids"]),
+        "probe_identity_sha256": reference["probe_identity_sha256"],
+        "operator_identity_sha256_by_unit": identities,
+        "assignment_identity_sha256": joint_identity_sha256(identities),
+        "uncertainty_scope": PROBE_UNCERTAINTY_SCOPE,
+        "measurement_status": "research",
+        **(dev_stamp(timestamped=False) if dev_mode_enabled() else {}),
+    }
+
+
+def _quadratic_sample(sample, objective):
+    return 0.5 * (math.fsum(x * x for x in sample) if objective == "additive"
+                  else math.fsum(sample) ** 2)
+
+
+def _sequence_samples(rows, price):
+    columns = [signed_sequence_probes(row["signed_per_probe"], row.get("sequence_attribution"))
+               for row in rows]
+    losses = [[price(sample) for sample in zip(*draw, strict=True)] for draw in zip(*columns, strict=True)]
+    return [math.fsum(draw) for draw in losses], row_uncertainty(losses)
+
+
+def signed_probe_quadratic_summary(columns, *, objective: str = "additive") -> dict:
+    """Quadratic moments of complete finite unit/probe columns, without pricing.
+
+    This owns only arithmetic. Raw diagnostic callers must authenticate their
+    measurements; assignment callers still require complete validated rows.
+    """
+    if objective not in ASSIGNMENT_OBJECTIVES:
+        raise ValueError(f"unsupported joint AURA assignment objective: {objective!r}")
+    columns = list(columns)
+    if (not columns or len(columns[0]) < 2
+            or any(len(column) != len(columns[0]) for column in columns)):
+        raise ValueError("joint AURA requires complete aligned unit/probe columns")
+    if any(not math.isfinite(value) for column in columns for value in column):
+        raise ValueError("joint AURA requires finite signed unit/probe columns")
+    values = [_quadratic_sample(sample, objective) for sample in zip(*columns)]
+    mean, stderr = sample_moments(values)
+    return {"mean": mean, "standard_error": stderr, "per_probe": values}
+
+
+def assignment_probe_summary(rows: Mapping, *, objective: str = "additive") -> dict:
+    """Summarize one complete assignment on validated, common signed probes.
+
+    The additive objective squares each unit's projection. The joint quadratic
+    objective sums unit projections before squaring. Per-sequence rows apply
+    the objective within each sequence and sum the results for each probe.
+    """
+    rows = _validated_assignment(rows, objective)
+    if uses_sequence_aggregation(next(iter(rows.values()))["joint_operator_identity"]):
+        values, uncertainty = _sequence_samples(rows.values(), lambda sample: _quadratic_sample(sample, objective))
+        mean, stderr = sample_moments(values)
+        moments = {"mean": mean, "standard_error": stderr, "per_probe": values, **uncertainty}
+    else:
+        moments = signed_probe_quadratic_summary(
+            (row["signed_per_probe"] for row in rows.values()), objective=objective)
+    return {"schema": "prismaquant.joint_aura.assignment_summary.v1",
+            **_assignment_metadata(rows, objective),
+            **moments}
+
+
+def paired_assignment_difference(
+    rows_a: Mapping, rows_b: Mapping, *, objective: str = "additive",
+    attribution_groups: Mapping | None = None,
+) -> dict:
+    """A minus B, retaining common-probe covariance conditional on calibration.
+
+    Both arms must name the complete same unit roster, including unchanged
+    units (which still contribute cross terms to ``joint_quadratic``). Each
+    candidate binds its own stored render/activation operator. Certified mode
+    requires matching probe/source metadata; dev mode stamps differences and
+    uses those samples unchanged. Numeric dimensions stay mandatory.
+    """
+    a, b = _validated_assignment(rows_a, objective), _validated_assignment(rows_b, objective)
+    if a.keys() != b.keys():
+        raise ValueError("paired joint AURA requires the same complete unit roster")
+    pairs = []
+    for name in a:
+        left, right = a[name], b[name]
+        operator_a, operator_b = left["joint_operator_identity"], right["joint_operator_identity"]
+        require_probe_alignment(left, right, where=f'paired assignment {name}',
+            message='paired joint AURA assignment probe alignment mismatch')
+        for field in ('shape', 'dtype', 'logical_bytes'):
+            if operator_a['source_weight'][field] != operator_b['source_weight'][field]:
+                raise ValueError(f'paired joint AURA source weight geometry mismatch: {name}')
+        seal_check('source weight identity', operator_a['source_weight'], operator_b['source_weight'],
+            where=f'paired assignment {name}',
+            same=joint_identity_sha256(operator_a['source_weight']) == joint_identity_sha256(operator_b['source_weight']),
+            refusal=lambda: ValueError(f'paired joint AURA source weight identity mismatch: {name}'))
+        if operator_a['format'] == operator_b['format']:
+            seal_check('operator identity', left['joint_operator_identity_sha256'],
+                right['joint_operator_identity_sha256'], where=f'paired assignment {name}',
+                refusal=lambda: ValueError(f'paired joint AURA changed operator identity for the same candidate: {name}'))
+        pairs.append((left, right))
+    moments = _paired_assignment_moments(pairs, objective)
+    metadata_a, metadata_b = _assignment_metadata(a, objective), _assignment_metadata(b, objective)
+    grouped = {}
+    if attribution_groups is not None:
+        if objective != "additive":
+            raise ValueError("paired attribution groups require the additive allocator currency")
+        for group, names in sorted(attribution_groups.items()):
+            names = sorted(names)
+            if not names or len(names) != len(set(names)) or any(name not in a for name in names):
+                raise ValueError(f"paired attribution group has invalid unit roster: {group}")
+            grouped[group] = {"members": names, **_paired_assignment_moments(
+                [(a[name], b[name]) for name in names], objective)}
+    return {
+        "schema": "prismaquant.joint_aura.paired_assignment_difference.v1",
+        "objective": objective, "cost_currency": JOINT_CURRENCY,
+        **moments, "probe_ids": metadata_a["probe_ids"],
+        "probe_identity_sha256": metadata_a["probe_identity_sha256"],
+        "assignment_a": metadata_a, "assignment_b": metadata_b,
+        "uncertainty_scope": PROBE_UNCERTAINTY_SCOPE, "measurement_status": "research",
+        **({"group_differences": grouped} if attribution_groups is not None else {}),
+        **(dev_stamp(timestamped=False) if dev_mode_enabled() else {}),
+    }
+
+
+def _paired_sample(sample, objective, *, squared=False):
+    """Price aligned A, B unit pairs. Keep signed terms until the final sum."""
+    if objective == "additive" and not squared:
+        sample = tuple(x * x for x in sample)
+    signed = (value if i % 2 == 0 else -value for i, value in enumerate(sample))
+    if objective == "additive":
+        return math.fsum(0.5 * value for value in signed)
+    return 0.5 * math.fsum(signed) * math.fsum(sample)
+
+
+def _paired_assignment_moments(pairs, objective):
+    rows = [row for pair in pairs for row in pair]
+    uncertainty = {}
+    if uses_sequence_aggregation(rows[0]["joint_operator_identity"]):
+        values, uncertainty = _sequence_samples(rows, lambda sample: _paired_sample(sample, objective))
+    else:
+        key = "x2_per_probe" if objective == "additive" else "signed_per_probe"
+        values = [_paired_sample(sample, objective, squared=True)
+                  for sample in zip(*(row[key] for row in rows))]
+    mean, stderr = sample_moments(values)
+    return {"mean_difference": mean, "paired_standard_error": stderr,
+            "difference_per_probe": values, **uncertainty}

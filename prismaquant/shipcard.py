@@ -2317,9 +2317,9 @@ def verify_research_route_override(build: Any) -> list[str]:
         problems.append("build.research_route_override.reason is empty")
     profile_id = override.get("profile")
     try:
-        from .serving_profiles import load_serving_profile
+        from .serving_profile_data import load_serving_profile_metadata
 
-        profile = load_serving_profile(profile_id)
+        profile = load_serving_profile_metadata(profile_id)
     except Exception as exc:  # unknown or unreadable profile
         problems.append(f"build.research_route_override.profile {profile_id!r} "
                         f"does not load: {exc}")

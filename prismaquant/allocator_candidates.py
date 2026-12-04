@@ -1,6 +1,7 @@
 """Candidate construction and coupled-candidate aggregation."""
 from __future__ import annotations
-from .rung_allowability import cost_entry_is_joint_aura, joint_row_binds_cell
+from .allocator_contracts import FormatApplicability, _shape_from_stats
+from .rung_allowability import cost_entry_is_joint_aura, joint_row_binds_cell, unit_allowability_scope
 
 from . import alloc_candidates_rs
 from . import priced_cell
@@ -39,7 +40,6 @@ from .activation_fair_pricing import calibrate as _calibrate_activation_pricing
 from .allocator_solver import (
     Candidate,
     PackedExpertRoleUnknown,
-    _shape_from_stats,
     predicted_dloss,
 )
 from .digests import DIRECT_UTF8_STRICT
@@ -135,14 +135,6 @@ def _passthrough_source_ok(
     if source_kind is None:
         return format_name == "BF16"
     return source_kind == required
-
-
-@dataclass(frozen=True)
-class FormatApplicability:
-    legal: bool
-    reason: str | None = None
-    detail: str = ""
-    provenance: dict[str, object] | None = None
 
 
 def _source_bpp_applicability(
@@ -274,22 +266,6 @@ def candidate_rung_admission(name, *, target_profile=None, serving_context=None,
     return family_hook(family, "rung_admission")(name, **scope)
 
 
-def unit_allowability_scope(fmt, unit, stats, serving_context, rung_allowability, *,
-                            m=None, tensor_parallel=1, research_spec=None):
-    """Use the shared owner for body, auxiliary and final scope."""
-    from .rung_allowability import owner_for_format
-    owner = owner_for_format(rung_allowability, fmt)
-    if owner is None:
-        return None
-    structure = (stats.get("_allowability_structure", stats.get("unit_structure")) if serving_context is None
-                 else serving_context.structure)
-    # A research candidate carries the same wire for admission, rendering and byte pricing.
-    wire = research_spec.bits_for_shape_fn.recipe if owner.scoped and research_spec is not None else None
-    return owner.scope_for_unit(fmt, unit=unit, shape=_shape_from_stats(stats),
-        structure=structure, m=m, tensor_parallel=tensor_parallel,
-        routing=stats.get("routing"), wire=wire)
-
-
 def require_assignment_rung_allowability(assignment, *, target_profile,
                                         context_by_unit=None, rung_allowability=None,
                                         allowability_scope_by_unit=None):
@@ -347,12 +323,6 @@ def _format_kernel_supports_shape(fmt_name: str, in_features: int,
         in_features=in_features,
         out_features=out_features,
     ).legal
-
-
-#: The reason string a tensor-parallel shard refusal carries.  New reasons flow
-#: through ``summarize_applicability_masks``'s ``summary`` and ``by_shape``
-#: unchanged, so a TP refusal is countable per format without touching it.
-TP_SHARD_REASON = "tensor_parallel_shard"
 
 
 def _tensor_parallel_applicability(
@@ -927,7 +897,7 @@ def price_paired_rate_trade(
     may prune on it (see ``_priced_trade_covers_complete_routed_layers``).
     The complete-assignment guards apply the rule before anything is served.
     """
-    from .joint_aura import paired_assignment_difference
+    from .joint_aura_rows import paired_assignment_difference
 
     if not math.isfinite(ucb_z) or ucb_z < 0:
         raise ValueError("paired rate trade ucb_z must be finite and nonnegative")

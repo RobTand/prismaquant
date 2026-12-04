@@ -22,7 +22,7 @@ import os
 from typing import Any, Mapping
 
 from . import footprint as fp, format_registry as fr, name_projection
-from .allocator_solver import _shape_from_stats
+from .allocator_contracts import _shape_from_stats
 from .checkpoint_read_traffic import (
     READ_CLASS_TABLE, READ_SCOPE, SCHEMA, STREAMED_CLASSES,
     CheckpointReadTraffic, ReadTrafficError, RoutingFactor,

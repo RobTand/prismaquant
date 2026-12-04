@@ -131,7 +131,7 @@ def test_packed_joint_microbatch_matches_independent_row_oracle():
 
 @pytest.mark.parametrize('consumer', ['candidate', 'assignment', 'mixed_assignment'])
 def test_joint_consumers_refuse_different_execution_partition(consumer):
-    from prismaquant.joint_aura import (
+    from prismaquant.joint_aura_rows import (
         paired_candidate_difference, paired_assignment_difference,
         assignment_probe_summary,
     )
@@ -151,7 +151,7 @@ def test_joint_consumers_refuse_different_execution_partition(consumer):
 
 def test_per_sequence_prices_against_fp64_fisher_and_kl_hessian(record_property):
     from prismaquant import format_registry as fr
-    from prismaquant.joint_aura import assignment_probe_summary, paired_assignment_difference, paired_candidate_difference
+    from prismaquant.joint_aura_rows import assignment_probe_summary, paired_assignment_difference, paired_candidate_difference
 
     model, _, runner, cache = _fixture()
     oracle = type(model)(model.state_dict()).double().eval()

@@ -23,7 +23,7 @@ from .allocator_candidates import (
 )
 from .allocator_solver import solve_with_promotion
 from .cluster_campaign import _atomic_write_new_bytes
-from .joint_aura import assignment_probe_summary
+from .joint_aura_rows import assignment_probe_summary
 from .tessera_formats import (family_q256_bounds, get_tessera_family,
                               parse_tessera_format_name, realisable_rungs)
 from .tessera_research_proposal import (

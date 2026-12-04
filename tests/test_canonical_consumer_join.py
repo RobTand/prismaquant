@@ -14,6 +14,8 @@ from types import MappingProxyType
 
 import pytest
 
+from prismaquant.allocator_contracts import FormatApplicability
+
 from _rung_allowability_producer import ExternalProducer
 from prismaquant import allocator
 from prismaquant.rung_allowability import RungAllowability, RungAllowabilityError
@@ -349,7 +351,7 @@ def test_body_builder_scopes_per_unit_shape(monkeypatch):
     whole = _owner("v3-whole.json", monkeypatch)
     monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "research")
     monkeypatch.setattr(candidates, "check_stats_format_applicability",
-                        lambda *a, **k: candidates.FormatApplicability(True))
+                        lambda *a, **k: FormatApplicability(True))
     spec = registry.get_format(f"{FAMILY}_R1024")
     stats = {"good": {"in_features": 8, "out_features": 4, "n_params": 32},
              "bad": {"in_features": 7, "out_features": 7, "n_params": 49}}
@@ -442,7 +444,7 @@ def test_body_prices_the_qualified_chord_and_exact_fractional_bytes(monkeypatch)
     from prismaquant import allocator_candidates as candidates, format_registry as registry
     owner = _cost_owner(monkeypatch)
     monkeypatch.setattr(candidates, "check_stats_format_applicability",
-                        lambda *a, **k: candidates.FormatApplicability(True))
+                        lambda *a, **k: FormatApplicability(True))
     stats = {"u": {"in_features": 8, "out_features": 4, "n_params": 32, "unit_structure": "dense"}}
     specs = [registry.get_format(f"{FAMILY}_R{rung}") for rung in (896, 1024)]
     costs = _body_costs()
@@ -511,7 +513,7 @@ def test_actual_pact_resources_use_reconciled_class_costs_and_exact_budget(monke
     from prismaquant import shape_runtime_prices as prices, pact_hull
     owner = _cost_owner(monkeypatch)
     monkeypatch.setattr(candidates, "check_stats_format_applicability",
-                        lambda *a, **k: candidates.FormatApplicability(True))
+                        lambda *a, **k: FormatApplicability(True))
     stats = {"u": {"in_features": 8, "out_features": 4, "n_params": 32, "unit_structure": "dense"}}
     specs = [registry.get_format(f"{FAMILY}_R{rung}") for rung in (896, 1024)]
     built = candidates.build_candidates(stats, _body_costs(), specs, target_profile="research",
@@ -615,7 +617,7 @@ def test_missing_qualified_chord_never_drops_the_actual_unit(monkeypatch):
     from prismaquant import allocator_candidates as candidates, format_registry as registry
     owner = _cost_owner(monkeypatch)
     monkeypatch.setattr(candidates, "check_stats_format_applicability",
-                        lambda *a, **k: candidates.FormatApplicability(True))
+                        lambda *a, **k: FormatApplicability(True))
     stats = {"u": {"in_features": 8, "out_features": 4, "n_params": 32, "unit_structure": "dense"}}
     fmt = f"{FAMILY}_R896"
     with pytest.raises(ValueError, match="canonical quality waits"):

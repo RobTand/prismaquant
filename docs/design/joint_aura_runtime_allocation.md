@@ -70,7 +70,7 @@ price; the explicitly requested diagnostics below remain available.
 
 ## Assignment diagnostics
 
-`joint_aura.assignment_probe_summary` and `paired_assignment_difference`
+`joint_aura_rows.assignment_probe_summary` and `paired_assignment_difference`
 consume complete joint rows keyed by unit. The paired helper requires the
 same nonempty unit roster in both arms, including unchanged units. Every row
 must pass the producer's identity and sample validator. Probe IDs and the full

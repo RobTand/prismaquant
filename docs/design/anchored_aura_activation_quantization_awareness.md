@@ -289,7 +289,7 @@ The exact target serving profile resolves every Candidate to:
 - compatibility/runtime pin; and
 - oracle mode and implementation digest.
 
-serving_profiles.ResolvedServingLane.activation_contract is the starting
+serving_profile_data.ResolvedServingLane.activation_contract is the starting
 point, but a free-form route string is not by itself a numerical contract.
 The new resolver maps the route to a typed, fingerprinted oracle. The mapping
 must be built before anchor selection so every anchor, panel cell, checkpoint,

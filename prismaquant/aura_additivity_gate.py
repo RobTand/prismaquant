@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from prismaquant.digests import INSERTION_ASCII_INDENT1_LAX
-from prismaquant.joint_aura import ASSIGNMENT_OBJECTIVES, assignment_probe_summary, paired_assignment_difference
+from prismaquant.joint_aura_rows import ASSIGNMENT_OBJECTIVES, assignment_probe_summary, paired_assignment_difference
 from prismaquant.joint_aura_rows import PROBE_UNCERTAINTY_SCOPE, validate_joint_aura_entry
 
 ZERO_COST_SOURCES = {"aura_passthrough_zero"}

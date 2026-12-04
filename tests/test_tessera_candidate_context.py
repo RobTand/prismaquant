@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from prismaquant.allocator_contracts import FormatApplicability
+
 import prismaquant.allocator_candidates as ac
 from prismaquant import format_registry as fr
 from prismaquant import tessera_menu as tm
@@ -209,7 +211,7 @@ def test_v5_scope_refusal_cannot_silently_remove_a_whole_unit(monkeypatch, specs
     ))
     monkeypatch.setattr(
         ac, "check_stats_format_applicability",
-        lambda *args, **kwargs: ac.FormatApplicability(True),
+        lambda *args, **kwargs: FormatApplicability(True),
     )
     with pytest.raises(ValueError, match="unit.a"):
         ac.build_candidates(
@@ -234,7 +236,7 @@ def test_legacy_explicit_context_refusal_cannot_remove_the_final_unit_choice(mon
     )
     monkeypatch.setattr(
         ac, "check_stats_format_applicability",
-        lambda *args, **kwargs: ac.FormatApplicability(True),
+        lambda *args, **kwargs: FormatApplicability(True),
     )
     monkeypatch.setattr(
         ac, "serialized_candidate_payload",

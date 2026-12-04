@@ -5,7 +5,6 @@ from unittest.mock import patch
 
 import pytest
 
-from prismaquant import joint_aura as joint
 from test_joint_aura_assignment_diagnostics import _row, UNIT_A, UNIT_B
 
 
@@ -27,7 +26,7 @@ def test_assignment_checks_equal_probes_once_and_keeps_caller_dicts(shared):
     probe = b["probe_identity"]
     rows = {UNIT_A: a, UNIT_B: b}
     with _source_validations() as validate:
-        assert joint.assignment_probe_summary(rows)["per_probe"] == [5, 4, 5]
+        assert joint_aura_rows.assignment_probe_summary(rows)["per_probe"] == [5, 4, 5]
         validate.assert_called_once_with(probe["source_model"], where="joint AURA row")
     assert b["probe_identity"] is probe and type(probe) is dict
     validating = joint_aura_rows.validated_assignment_rows(rows)
@@ -36,7 +35,7 @@ def test_assignment_checks_equal_probes_once_and_keeps_caller_dicts(shared):
     with pytest.raises(ValueError, match="source shard|probe identity"):
         list(validating)
     with pytest.raises(ValueError, match="source shard"):
-        joint.assignment_probe_summary(rows)
+        joint_aura_rows.assignment_probe_summary(rows)
 
 
 def test_shared_identity_validated_once_and_detached():

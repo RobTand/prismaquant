@@ -9,7 +9,8 @@ from . import format_registry as fr
 from .allocator_candidates import (
     expand_fused_sibling_assignment, expand_packed_group_assignment,
 )
-from .allocator_solver import _shape_from_stats, promote_serving_units
+from .allocator_contracts import _shape_from_stats
+from .allocator_solver import promote_serving_units
 from .footprint import AssignmentByteAccount
 
 if TYPE_CHECKING:

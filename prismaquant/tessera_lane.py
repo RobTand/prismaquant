@@ -151,8 +151,8 @@ def tensor_parallel_applicability(fmt: str, *, qname, target_profile,
     Tessera's own derivation. A name this family does not parse is legal here:
     the gate adds a refusal, it never invents one.
     """
-    from .allocator_candidates import FormatApplicability, TP_SHARD_REASON
-    from .serving_profiles import load_serving_profile
+    from .allocator_contracts import FormatApplicability, TP_SHARD_REASON
+    from .serving_profile_data import load_serving_profile_metadata
     from .tessera_menu import (
         MENU_ATTESTED, PARALLEL_NONE, TesseraMenuError, menu_mode,
         tessera_tp_legal,
@@ -162,7 +162,7 @@ def tensor_parallel_applicability(fmt: str, *, qname, target_profile,
     if not str(fmt).startswith("TESSERA_"):
         return FormatApplicability(True)
     try:
-        profile = load_serving_profile(target_profile)
+        profile = load_serving_profile_metadata(target_profile)
     except FileNotFoundError:
         # ``None`` is the research spelling and loads above.  A *string* that
         # names no profile is a typo, and a typo is not a research run: the
@@ -495,9 +495,9 @@ def prepare_quality_resolver(*, fit_scope, costs, stats, context_by_unit, rung_a
     """
     from collections import defaultdict
 
-    from .allocator_candidates import unit_allowability_scope
-    from .allocator_solver import _shape_from_stats
-    from .serving_profiles import load_serving_profile
+    from .rung_allowability import unit_allowability_scope
+    from .allocator_contracts import _shape_from_stats
+    from .serving_profile_data import load_serving_profile_metadata
     from .tessera_formats import parse_tessera_format_name, tessera_served_wire_recipe, tessera_serving_route
     from .tessera_menu import (
         MENU_ATTESTED, MENU_TOKEN, PARALLEL_NONE, _admission_runtime, _route_admission,
@@ -512,7 +512,7 @@ def prepare_quality_resolver(*, fit_scope, costs, stats, context_by_unit, rung_a
         parsed = parse_tessera_format_name(name)
         if parsed is not None:
             explicit[parsed[0].name].add(parsed[1])
-    profile = load_serving_profile(target_profile)
+    profile = load_serving_profile_metadata(target_profile)
     tp = profile.tensor_parallel.world_size if allowability_tensor_parallel is None else allowability_tensor_parallel
     mode = menu_mode(tessera_menu_mode)
     runtime = _admission_runtime()

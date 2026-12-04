@@ -60,9 +60,9 @@ if TYPE_CHECKING:
 
 from . import format_registry as fr
 from .assignment_space import AggregationPolicy, AssignmentSpace
+from .allocator_contracts import _shape_from_stats
 from .allocator_solver import (
     Candidate,
-    _shape_from_stats,
     compute_achieved,
     compute_assignment_predicted_dloss,
     legal_formats_from_candidates,
@@ -830,7 +830,7 @@ def _mtp_rung_attestation(serving_target, profile):
 def _final_allowability_scopes(assignment, context_by_unit, stats, rung_allowability, *,
                               m=None, tensor_parallel=1, research_specs=None):
     """Retain each final unit's exact scope, including fixed and auxiliary units."""
-    from .allocator_candidates import unit_allowability_scope
+    from .rung_allowability import unit_allowability_scope
     return {name: unit_allowability_scope(fmt, name, stats.get(name, {}),
                 None if context_by_unit is None else context_by_unit.get(name),
                 rung_allowability, m=m, tensor_parallel=tensor_parallel,

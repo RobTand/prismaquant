@@ -11,7 +11,7 @@ import inspect
 from functools import cache
 
 import prismaquant.aura_cost as aura
-from prismaquant.joint_aura import paired_candidate_difference
+from prismaquant.joint_aura_rows import paired_candidate_difference
 from prismaquant.joint_aura_rows import validate_joint_aura_entry
 from prismaquant.kl_fisher import fisher_probe_scalar
 from prismaquant.perturbed_x_cache import _activation_qdq
