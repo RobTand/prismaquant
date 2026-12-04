@@ -30520,7 +30520,9 @@ must also match `card.build.tessera_serving_target`.
 The writer publishes the evidence file before the slot references it.
 The `shipcard.route-census-` prefix is reserved for this evidence.
 `model_sha` excludes these top-level files so a fill preserves checkpoint
-identity. Verification checks the referenced file's digest and replays its
+identity. Serve fingerprinting accepts retained census files outside the
+finalized inventory only when their SHA-256 matches their filenames.
+Verification checks the referenced file's digest and replays its
 observations against the checkpoint metadata. Engine-load weight identity is
 tracked in #5807. A fill preserves earlier evidence for other cards. The
 publisher includes only the census named by the canonical card and refuses

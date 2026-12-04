@@ -1805,8 +1805,8 @@ def artifact_binding(
                 "--artifact-dir does not resolve to the artifact in the serve argv"
             )
     from prismaquant.shipcard import (
-        CARD_FIGURE_FILENAMES, SHIPCARD_FILENAME, card_route_census_evidence, compute_model_sha,
-        is_route_census_evidence_file, load_shipcard,
+        CARD_FIGURE_FILENAMES, _hash_regular_in_dir_fd, compute_model_sha,
+        is_route_census_evidence_file, route_census_evidence_name,
     )
 
     quant_path = resolved_root / "quant_config.json"
@@ -1847,13 +1847,22 @@ def artifact_binding(
             rel = path.relative_to(resolved_root).as_posix()
             if rel in documentation_names and rel not in file_bytes:
                 continue
-            observed[rel] = int(path.stat().st_size)
-    unlisted = observed.keys() - file_bytes.keys()
-    card_path = resolved_root / SHIPCARD_FILENAME
-    if any(is_route_census_evidence_file(name) for name in unlisted) and card_path.is_file():
-        census_name = card_route_census_evidence(load_shipcard(card_path))
-        if census_name in unlisted:
-            del observed[census_name]
+            if rel.endswith(".json") and is_route_census_evidence_file(rel):
+                fd = os.open(resolved_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    size, digest, _ = _hash_regular_in_dir_fd(fd, rel, where=str(resolved_root))
+                finally:
+                    os.close(fd)
+                if rel != route_census_evidence_name(digest):
+                    raise ValueError(
+                        "served artifact files differ from finalized inventory: "
+                        f"census evidence digest differs from filename: {rel}"
+                    )
+                if rel not in file_bytes:
+                    continue
+            else:
+                size = path.stat().st_size
+            observed[rel] = size
     if observed != file_bytes or sum(observed.values()) != inventory.get(
         "export_directory_bytes"
     ):
