@@ -499,6 +499,13 @@ RECIPE_LANE_METADATA_FIELDS = frozenset((
 ))
 
 
+def validate_assignment_metadata_location(payload: Mapping, path: str | None = None) -> None:
+    """An envelope keeps reserved metadata outside its assignment map."""
+    entries = payload.get("assignment")
+    if _is_mapping(entries) and LAYER_CONFIG_META_KEY in entries:
+        _fail(path, "assignment", f"{LAYER_CONFIG_META_KEY} belongs outside the assignment")
+
+
 def validate_layer_config_payload(payload, path: str | None = None):
     """Validate allocator/exporter layer_config JSON shape."""
     if not _is_mapping(payload):

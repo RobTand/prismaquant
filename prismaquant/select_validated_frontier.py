@@ -20,6 +20,7 @@ from prismaquant.layer_config import (
     PACT_V2_RECEIPT_PIN,
     PACT_V2_SERVED_VALIDATION_SCHEMA,
     RECIPE_SERVING_FIELDS,
+    RESOLVED_ASSIGNMENT_SCHEMA,
     SERVED_VALIDATION_KEY,
     assignment_standing,
     assignment_standing_fields,
@@ -627,7 +628,7 @@ def _row_surrogate(row: Mapping) -> dict:
             "surrogate_basis": mse.get("predicted_dloss_basis")}
 
 
-def _bind_served_row(row: Mapping, source) -> Mapping:
+def _bind_served_row(row: Mapping, source) -> tuple[Mapping, bool]:
     pin = row if PACT_V2_RECEIPT_PIN in row else next((
         standing for standing in assignment_standing(row)
         if standing.get("schema") == PACT_V2_SERVED_VALIDATION_SCHEMA
@@ -648,9 +649,14 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
                 declared = recipe_serving_metadata(row, base=declared)
         except ValueError as exc:
             raise ValueError(f"{message}: {exc}") from exc
-        if declared.get("tessera_serving_scope") != bound.get("tessera_serving_scope"):
+        if resolved is not None and resolved.get("schema") != RESOLVED_ASSIGNMENT_SCHEMA:
+            if (resolved.get("schema") != "prismaquant.validated_resolved_assignment.v1"
+                    or "tessera_serving_scope" not in bound):
+                raise ValueError(message)
+        scope = bound.get("tessera_serving_scope")
+        if declared.get("tessera_serving_scope") != scope:
             raise ValueError(message)
-        return row
+        return row, scope is not None
     if verified_standing is None:
         raise ValueError(_PROPOSAL_REFUSAL)
     for key in (PACT_V2_RECEIPT_PIN, "assignment_sha256"):
@@ -661,8 +667,8 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
         _resolved_measured_assignment(row) != _assignment_from_payload(source, where=str(row.get("path")), flat=True)
     ):
         raise ValueError("resolved measured assignment differs from the served PACT v2 assignment")
-    return {"label": row.get("label"), "path": row.get("path"), PACT_V2_RECEIPT_PIN: pin[PACT_V2_RECEIPT_PIN],
-            "assignment_sha256": receipt.assignment_sha256, **receipt.frontier_metrics()}
+    return ({"label": row.get("label"), "path": row.get("path"), PACT_V2_RECEIPT_PIN: pin[PACT_V2_RECEIPT_PIN],
+             "assignment_sha256": receipt.assignment_sha256, **receipt.frontier_metrics()}, False)
 
 
 def _report_observations(row: Mapping, source, bpp: float, count: int | None) -> dict:
@@ -700,13 +706,14 @@ def measured_rows(
     """Return finite measured KL/bpp rows sorted by bpp."""
     _refuse_proposal(results)
     rows: list[dict] = []
+    legacy_scope = tessera_scope = False
     for row in results:
         path = row.get("path")
         try:
             source = _read_cached_json(path, _source_cache) if path else None
         except (OSError, json.JSONDecodeError, UnicodeError, TypeError):
             source = None
-        row = _bind_served_row(row, source)
+        row, scoped = _bind_served_row(row, source)
         kl = _row_metric(row, metric)
         bpp = row.get("bpp")
         label = row.get("label")
@@ -718,8 +725,13 @@ def measured_rows(
             continue
         served = PACT_V2_RECEIPT_PIN in row
         digest = row.get("assignment_sha256")
-        if _verify_identity and not served and "resolved_assignment_payload" not in row:
-            digest = _legacy_measured_digest(row, source)
+        tessera_scope |= scoped
+        if not served and "resolved_assignment_payload" not in row:
+            legacy_scope |= row not in _campaign_controls
+            if _verify_identity:
+                digest = _legacy_measured_digest(row, source)
+        if legacy_scope and tessera_scope:
+            raise ValueError("legacy measured row cannot authenticate its Tessera serving scope; remeasure")
         scope, count = _measured_bpp_accounting(row, pact=served or row in _campaign_controls)
         rows.append({
             "label": str(label or Path(str(path)).stem),

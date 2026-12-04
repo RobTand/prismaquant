@@ -310,16 +310,16 @@ def test_selector_refuses_measured_v2_assignment_before_and_after_source_removal
     assert destination.read_bytes() == original and not (menu.root / "assignment.json").exists()
 
 
-def test_unmarked_resolved_assignment_keeps_legacy_bytes_and_selects_without_source(tmp_path, monkeypatch):
+def test_resolved_assignment_binds_unscoped_measurement_without_source(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     source = Path("legacy.json")
     source.write_text(json.dumps({"assignment": {"β": "nvfp4"}, LAYER_CONFIG_META_KEY: {"run": "legacy"}}))
     _, row = validator._resolved_assignment_row("legacy", str(source), {"a": "BF16"}, ())
     expected = ('{"assignment":{"a":"BF16","β":"NVFP4"},"assignment_sha256":"'
                 '2297e049855adefa8f8b6a972f11ab17e0e60aae4d83d258779b02c058609188",'
-                '"schema":"prismaquant.validated_resolved_assignment.v1","source_path":"legacy.json"}').encode()
+                '"schema":"prismaquant.validated_resolved_assignment.v2","source_path":"legacy.json"}').encode()
     assert DIRECT_UTF8_STRICT.encoded(row["resolved_assignment_payload"]) == expected
-    assert row["resolved_assignment_payload_sha256"] == "997cd1aa6b89fb31ba853d9261c86011d7c0b9abd9542aac1eb0dc0b88ddcc6c"
+    assert row["resolved_assignment_payload_sha256"] == bytes_sha256hex(expected)
     source.unlink()
     assert select_measured_row(tmp_path, row) == 0
     assert load_assignment(tmp_path / "selected.json") == {"a": "BF16", "β": "NVFP4"}

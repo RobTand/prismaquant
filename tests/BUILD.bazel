@@ -2311,6 +2311,7 @@ pq_py_library(
         "//:prismaquant/nvfp4_activation_contract",
         "//:prismaquant/production_weight_cache",
         "//:prismaquant/source_format_contracts",
+        "//:prismaquant/streamed_model_identity",
         "@pq_pip//compressed_tensors",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
@@ -10801,6 +10802,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
         "//:prismaquant/footprint",
+        "//:prismaquant/layer_config",
         "//:prismaquant/select_validated_frontier",
     ],
 )
@@ -38055,6 +38057,7 @@ pq_py_library(
         "//:prismaquant/format_registry",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/lane_shipcard",
+        "//:prismaquant/layer_config",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/glm5_next",
         "//:prismaquant/model_profiles/qwen3",

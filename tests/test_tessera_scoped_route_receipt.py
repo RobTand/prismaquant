@@ -221,6 +221,40 @@ def test_glm_checkpoint_head_resolves_unique_price_key(tmp_path, monkeypatch, al
         assert any("output head" in problem and "context" in problem for problem in problems)
 
 
+@pytest.mark.parametrize("operation", ["fill", "replay"])
+def test_glm_head_price_requires_head_owner(tmp_path, monkeypatch, operation):
+    owner = "model.layers.0.self_attn.o_proj"
+    head = "language_model.lm_head"
+    data = fixture(tmp_path, monkeypatch, structure="dense", owner=owner)
+    census, binding, build, root, _ = data
+    config, manifest, recipe = (json.loads(binding[key]) for key in
+                                ("config_json", "manifest_json", "layer_config_json"))
+    config.update(architectures=["Glm5NextForConditionalGeneration"], model_type="glm5_next")
+    config["quantization_config"]["config_groups"]["group_0"]["scheme"]["roles"] = [["lm_head", 128]]
+    manifest["modules"][owner]["roles"][0].update(tensor="lm_head.weight", role="lm_head")
+    for filename, payload in (("config.json", config), ("tessera_serving_manifest.json", manifest)):
+        text = _text(payload)
+        (root / filename).write_text(text)
+        census["checkpoint_sidecars"][filename] = _sha(text)
+    scope = recipe["__prismaquant__"]["tessera_serving_scope"]
+    recipe[head] = recipe.pop(owner)
+    scope["by_unit"][head] = scope["by_unit"].pop(owner)
+    binding["layer_config_json"] = _text(recipe)
+    build.update(layer_config_sha=_sha(binding["layer_config_json"]), **_scope_fields(scope))
+    if operation == "fill":
+        with pytest.raises(receipt.TesseraRouteReceiptError, match="output head owner"):
+            make(data)
+    else:
+        raw = canonical_json_bytes(
+            {"census": census, "layer_config_json": binding["layer_config_json"]}, where="fixture evidence")
+        digest = hashlib.sha256(raw).hexdigest()
+        _evidence_path(root, digest).write_bytes(raw)
+        problems = tessera_shipcard.verify_route_census_record(
+            "route.census", {"passed": True, "census_evidence_sha256": digest},
+            card={"build": build}, model_dir=root)
+        assert any("output head owner" in problem for problem in problems)
+
+
 def scoped_moe_fixture(tmp_path, monkeypatch):
     from prismaquant.tessera_serving_scope import ServingTarget, scope_provenance
 

@@ -46,6 +46,7 @@ from prismaquant.layer_config import (
     BODY_ASSIGNMENT_BPP_SCOPE,
     HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE,
     RECIPE_SERVING_FIELDS,
+    RESOLVED_ASSIGNMENT_SCHEMA,
     assignment_standing,
     assignment_standing_fields,
     canonicalize_format,
@@ -141,7 +142,7 @@ def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *
     budget = whole_artifact_budget_from_assignment_payload(payload, where=where, assignment=assignment)
     population = _resolved_quantizable_population(payload, assignment, where=where)
     digest = assignment_serialization_sha256(assignment)
-    resolved = {"schema": "prismaquant.validated_resolved_assignment.v1", "source_path": path,
+    resolved = {"schema": RESOLVED_ASSIGNMENT_SCHEMA, "source_path": path,
                 "assignment": dict(sorted(assignment.items())), "assignment_sha256": digest}
     row = {
         "label": label, "path": path, "assignment_hash": assignment_hash(assignment), "assignment_sha256": digest,

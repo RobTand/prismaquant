@@ -2554,11 +2554,13 @@ def materialize_tensors_streaming(
             hist[("head_passthrough", label)] += 1
 
     for name, p in model.named_parameters():
-        if p.is_meta:
-            continue  # only head/embed/norm/lm_head resident here
-        if name.startswith(layers_prefix):
-            continue
-        _emit_head_param(name, p)
+        if not p.is_meta and not name.startswith(layers_prefix):
+            _emit_head_param(name, p)
+
+    if layer_range is None and head_key is not None and not head_ignored and assignment[head_key] != "BF16":
+        head_name = profile.live_output_head_name()
+        if not {f"{head_name}.weight", f"{head_name}.weight_scale"} <= out.keys():
+            raise ValueError(f"quantized output head {head_key} did not emit its weight and scale")
 
     for mod_name, mod in model.named_modules():
         non_persistent = getattr(mod, "_non_persistent_buffers_set", set())

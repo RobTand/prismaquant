@@ -3,6 +3,7 @@ import json
 
 from prismaquant import digests, select_validated_frontier as selector
 from prismaquant.footprint import assignment_serialization_sha256
+from prismaquant.layer_config import RESOLVED_ASSIGNMENT_SCHEMA
 
 
 def test_resolved_assignment_payload_uses_direct_utf8_strict(tmp_path, monkeypatch):
@@ -10,7 +11,7 @@ def test_resolved_assignment_payload_uses_direct_utf8_strict(tmp_path, monkeypat
     assignment = {"model.layers.0.self_attn.q_proj": "NVFP4"}
     identity = assignment_serialization_sha256(assignment)
     payload = {
-        "schema": "prismaquant.validated_resolved_assignment.v1",
+        "schema": RESOLVED_ASSIGNMENT_SCHEMA,
         "source_path": source,
         "assignment": assignment,
         "assignment_sha256": identity,

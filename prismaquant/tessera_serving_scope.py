@@ -26,7 +26,8 @@ from typing import Mapping
 
 from .lane_declarations import layer_config_meta_prefixes
 from .lane_eligibility import ServingContext, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE
-from .schemas import LAYER_CONFIG_META_KEY, RECIPE_LANE_METADATA_FIELDS, RECIPE_SERVING_FIELDS
+from .schemas import (LAYER_CONFIG_META_KEY, RECIPE_LANE_METADATA_FIELDS, RECIPE_SERVING_FIELDS,
+                      validate_assignment_metadata_location)
 
 #: Row key of a structure stamped from the profile grammar, never by a producer.
 UNIT_STRUCTURE_KEY = "unit_structure"
@@ -231,6 +232,7 @@ def recipe_serving_metadata(payload: Mapping, *, base: Mapping | None = None, wh
     """Read serving fields from a recipe or envelope and reconcile an optional base recipe."""
     if not isinstance(payload, Mapping):
         raise ValueError(f"{where}: expected a recipe object")
+    validate_assignment_metadata_location(payload, where)
     reserved = payload.get(LAYER_CONFIG_META_KEY, {})
     if not isinstance(reserved, Mapping):
         raise ValueError(f"{where}: reserved metadata must be an object")

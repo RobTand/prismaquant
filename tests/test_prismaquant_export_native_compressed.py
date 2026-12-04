@@ -68,14 +68,19 @@ from prismaquant import format_registry as fr
 from prismaquant.layer_streaming import _dequant_fp8_block_weight
 
 
-@pytest.mark.parametrize("head,fmt,ignore", [
-    ("lm_head", "FP8_E4M3", []),
-    ("language_model.lm_head", "FP8_E4M3", []),
-    ("language_model.lm_head.weight", "FP8_E4M3", []),
-    ("language_model.lm_head", "BF16", []),
-    ("language_model.lm_head", "FP8_E4M3", ["--ignore", "lm_head"]),
+@pytest.mark.parametrize("head,fmt,ignore,source_head,cache_head", [
+    ("lm_head", "FP8_E4M3", [], "lm_head", None),
+    ("language_model.lm_head", "FP8_E4M3", [], "lm_head", None),
+    ("language_model.lm_head.weight", "FP8_E4M3", [], "lm_head", None),
+    ("language_model.lm_head", "BF16", [], "lm_head", None),
+    ("language_model.lm_head", "FP8_E4M3", ["--ignore", "lm_head"], "lm_head", None),
+    ("lm_head", "FP8_E4M3", [], "language_model.lm_head", None),
+    ("language_model.lm_head", "FP8_E4M3", [], "language_model.lm_head", None),
+    ("lm_head", "FP8_E4M3", [], "lm_head", "lm_head"),
+    ("language_model.lm_head", "FP8_E4M3", [], "lm_head", "lm_head"),
+    ("lm_head", "FP8_E4M3", [], "lm_head", "language_model.lm_head"),
 ])
-def test_untied_gemma4_head_export(tmp_path, monkeypatch, head, fmt, ignore):
+def test_untied_gemma4_head_export(tmp_path, monkeypatch, head, fmt, ignore, source_head, cache_head):
     import re
 
     from safetensors.torch import load_file, save_file
@@ -97,17 +102,33 @@ def test_untied_gemma4_head_export(tmp_path, monkeypatch, head, fmt, ignore):
         v.detach().to(torch.bfloat16).contiguous().clone()
         for k, v in model.state_dict().items()
     }
-    tensors["lm_head.weight"] = torch.ones(64, 32, dtype=torch.bfloat16)
+    head_weight = torch.ones_like(tensors.pop("lm_head.weight"))
+    tensors[source_head + ".weight"] = head_weight
     save_file(tensors, src / "model.safetensors")
     (src / "config.json").write_text(json.dumps({
         "model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
         "tie_word_embeddings": False, "text_config": cfg.to_dict(),
     }))
     recipe = tmp_path / "recipe.json"
-    recipe.write_text(json.dumps({head: fmt, "model.layers.0.self_attn.o_proj": "FP8_E4M3"}))
+    recipe.write_text(json.dumps({head: fmt} | ({} if cache_head else {"model.layers.0.self_attn.o_proj": "FP8_E4M3"})))
     out = tmp_path / "export"
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
-    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out), *ignore])
+    cache_args = []
+    expected = head_weight
+    if cache_head:
+        import pickle
+
+        from prismaquant.production_weight_cache import ProductionWeightCache
+        from prismaquant.streamed_model_identity import build_source_model_binding
+
+        expected = head_weight * 2
+        cache = ProductionWeightCache(weights={(cache_head, fmt): expected},
+            levers=enc.NativeRenderLevers.resolve().record(),
+            metadata={"source_binding": build_source_model_binding(src, dtype=torch.bfloat16)})
+        cache_path = tmp_path / "cache.pkl"
+        cache_path.write_bytes(pickle.dumps(cache))
+        cache_args = ["--production-weight-cache", str(cache_path), "--production-cache-lru-gb", "0"]
+    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out), *ignore, *cache_args])
     written = {k: v for shard in out.glob("*.safetensors") for k, v in load_file(shard).items()}
     quant = json.loads((out / "config.json").read_text())["quantization_config"]
     targets = [t for group in quant["config_groups"].values() for t in group["targets"]]
@@ -122,21 +143,16 @@ def test_untied_gemma4_head_export(tmp_path, monkeypatch, head, fmt, ignore):
         assert written["lm_head.weight"].dtype == torch.float8_e4m3fn
         scale = written["lm_head.weight_scale"]
         assert scale.shape == (64, 1) and scale.dtype == torch.float32
-        torch.testing.assert_close(written["lm_head.weight"].float() * scale, tensors["lm_head.weight"].float())
+        torch.testing.assert_close(written["lm_head.weight"].float() * scale, expected.float())
     else:
-        torch.testing.assert_close(written["lm_head.weight"], tensors["lm_head.weight"])
+        torch.testing.assert_close(written["lm_head.weight"], expected)
 
 
 @pytest.fixture(autouse=True)
-def _isolate_export_inputs():
-    saved = (_test_exporter._RENDER_LEVERS, _test_exporter._CACHED_ACTIVATIONS,
-             _test_exporter._INPUT_GLOBAL_SCALES)
-    _test_exporter._RENDER_LEVERS = None
-    _test_exporter._CACHED_ACTIVATIONS = None
-    _test_exporter._INPUT_GLOBAL_SCALES = None
-    yield
-    (_test_exporter._RENDER_LEVERS, _test_exporter._CACHED_ACTIVATIONS,
-     _test_exporter._INPUT_GLOBAL_SCALES) = saved
+def _isolate_export_inputs(monkeypatch):
+    for name in ("_RENDER_LEVERS", "_CACHED_ACTIVATIONS", "_INPUT_GLOBAL_SCALES",
+                 "_PRODUCTION_WEIGHT_CACHE", "_PRODUCTION_CACHE_FINGERPRINT"):
+        monkeypatch.setattr(_test_exporter, name, None)
 
 
 def _fpquant_gptq_factors_for_test(

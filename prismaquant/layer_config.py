@@ -15,6 +15,7 @@ from pathlib import Path
 from prismaquant.schemas import (
     LAYER_CONFIG_META_KEY, RECIPE_SERVING_FIELDS,
     refuse_retired_codebook_format,
+    validate_assignment_metadata_location,
     validate_layer_config_payload,
 )
 
@@ -26,6 +27,7 @@ def strip_weight(name: str) -> str:
 
 BODY_ASSIGNMENT_BPP_SCOPE = "body_assignment_tensor_payload"
 HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE = "body_and_head_assignment_tensor_payload"
+RESOLVED_ASSIGNMENT_SCHEMA = "prismaquant.validated_resolved_assignment.v2"
 PACT_V2_ASSIGNMENT_SCHEMA = "prismaquant.pact_v2_assignment.v1"
 PACT_V2_SERVED_VALIDATION_SCHEMA = "prismaquant.pact_v2_served_validation.v1"
 SERVED_VALIDATION_KEY = "pact_v2_served_validation"
@@ -365,6 +367,7 @@ def load_assignment(path: str | Path) -> dict[str, str]:
 
 def layer_config_entries(payload, *, where: str) -> Mapping:
     if isinstance(payload, Mapping):
+        validate_assignment_metadata_location(payload, where)
         if payload.get("schema") == "prismaquant.allocator.pareto_assignment.v2":
             payload = payload.get("assignment")
         else:

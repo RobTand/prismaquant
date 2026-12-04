@@ -27,6 +27,11 @@ class Gemma4Profile(ModelProfile):
     compressed_tensors_head_architectures = frozenset(("Gemma4ForConditionalGeneration",))
     priority = 140
 
+    def checkpoint_to_live_name(self, ckpt_key: str, *, multimodal: bool = False) -> str | None:
+        if ckpt_key == "language_model.lm_head.weight":
+            return "lm_head.weight"
+        return super().checkpoint_to_live_name(ckpt_key, multimodal=multimodal)
+
     @classmethod
     def matches(cls, model_type: str, architectures: list[str]) -> bool:
         return cls.claims_by_name(

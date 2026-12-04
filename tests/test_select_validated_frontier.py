@@ -11,7 +11,7 @@ import math
 import pytest
 
 from prismaquant.footprint import assignment_serialization_sha256
-from prismaquant.layer_config import BODY_ASSIGNMENT_BPP_SCOPE as BODY_BPP
+from prismaquant.layer_config import BODY_ASSIGNMENT_BPP_SCOPE as BODY_BPP, RESOLVED_ASSIGNMENT_SCHEMA
 from prismaquant.select_validated_frontier import (
     DEFAULT_TAIL_ETA,
     DEFAULT_TAIL_VETO,
@@ -281,7 +281,7 @@ def test_resolved_payload_ignores_replaced_source_accounting(tmp_path):
     }))
     assignment = {"layer": "BF16"}
     digest = assignment_serialization_sha256(assignment)
-    resolved_payload = {"assignment": assignment, "assignment_sha256": digest}
+    resolved_payload = {"schema": RESOLVED_ASSIGNMENT_SCHEMA, "assignment": assignment, "assignment_sha256": digest}
     row = {
         "label": "resolved",
         "path": str(replaced),
@@ -297,6 +297,7 @@ def test_resolved_payload_ignores_replaced_source_accounting(tmp_path):
     assert measured["artifact_bytes"] is None
 
     bound_payload = {
+        "schema": RESOLVED_ASSIGNMENT_SCHEMA,
         "assignment": assignment,
         "assignment_sha256": digest,
         "total_disk_bytes": 280,
@@ -657,7 +658,7 @@ def test_selector_uses_validator_resolved_full_assignment_not_raw_delta(tmp_path
     raw_path = tmp_path / "raw_delta.json"
     raw_path.write_text(json.dumps({"assignment": {body: "NVFP4"}}))
     resolved = {
-        "schema": "prismaquant.validated_resolved_assignment.v1",
+        "schema": RESOLVED_ASSIGNMENT_SCHEMA,
         "source_path": str(raw_path),
         "assignment": assignment,
     }
@@ -809,7 +810,9 @@ def test_unbound_legacy_tp_cannot_set_the_kl_baseline(tmp_path, measured_head_ro
                   bpp=5, kl=.001, decode_tok_per_j=1) | metrics
     valid = measured_head_row | metrics | {"decode_tok_per_j": 2}
     source.write_text(json.dumps(body))
-    assert select_frontier_point([legacy, valid], mode="best-kl")[0]["label"] == "unsigned-tp2"
+    assert select_frontier_point([legacy], mode="best-kl")[0]["label"] == "unsigned-tp2"
+    with pytest.raises(ValueError, match="authenticate.*remeasure"):
+        select_frontier_point([legacy, valid], mode="best-kl")
     if location == "row":
         legacy["tessera_serving_scope"] = scope
     else:
@@ -826,21 +829,23 @@ def test_unbound_legacy_tp_cannot_set_the_kl_baseline(tmp_path, measured_head_ro
     assert all(not path.exists() for path in (recipe, picked, summary))
 
 
-@pytest.mark.parametrize("binding", ["main-writer", "no-tp", "wrong-tp", "tp2"])
+@pytest.mark.parametrize("binding", ["main-writer", "source-moved", "path-redirect", "base-tp2",
+                                    "no-tp", "wrong-tp", "tp2"])
 def test_resolved_source_tp_must_be_bound_before_kl_baseline(tmp_path, measured_head_row, binding):
     source = tmp_path / "historic-layer-config.json"
     assignment = {"old": "BF16"}
     scope = measured_head_row["resolved_assignment_payload"]["tessera_serving_scope"]
     population = {"body": {"params": 256}, "head": {"mode": "fixed"}}
     digest = assignment_serialization_sha256(assignment)
-    source.write_text(json.dumps(assignment | {"__prismaquant__": {
+    scoped_recipe = assignment | {"__prismaquant__": {
         "quantizable_population": population, "assignment_sha256": digest,
         "tessera_serving_scope": scope, "export_container": "tessera",
-    }}))
+    }}
+    source.write_text(json.dumps(scoped_recipe))
     # The main validator signed this payload without the source scope or bpp scope.
     resolved = {"schema": "prismaquant.validated_resolved_assignment.v1", "source_path": str(source),
                 "assignment": assignment, "assignment_sha256": digest, "quantizable_population": population}
-    if binding != "main-writer":
+    if binding in ("no-tp", "wrong-tp", "tp2"):
         bound_scope = {k: v for k, v in scope.items() if k != "tp_degree"}
         if binding != "no-tp":
             bound_scope["tp_degree"] = 2 if binding == "tp2" else 1
@@ -850,6 +855,16 @@ def test_resolved_source_tp_must_be_bound_before_kl_baseline(tmp_path, measured_
                     resolved_assignment_payload_sha256=_canonical_payload_sha256(resolved),
                     quantizable_population=population, bpp=16, bpp_quantizable_params=256,
                     kl_mean=.001, decode_tok_per_j=1, decode_workload="B1")
+    if binding == "source-moved":
+        source.rename(tmp_path / "archived.json")
+    elif binding == "path-redirect":
+        redirected = tmp_path / "redirected.json"
+        redirected.write_text(json.dumps(assignment))
+        historic["path"] = str(redirected)
+    elif binding == "base-tp2":
+        (tmp_path / "base.json").write_text(json.dumps(scoped_recipe))
+        source.write_text(json.dumps({"assignment": {}, "__prismaquant__": {
+            "quantizable_population": population, "assignment_sha256": digest}}))
     valid = measured_head_row | dict(label="bound", decode_tok_per_j=2, decode_workload="B1")
     rows = [historic, valid]
     validation, recipe, pick, summary = (tmp_path / n for n in ("kl", "recipe", "pick", "summary"))
@@ -889,6 +904,7 @@ def test_frontier_refuses_unbound_serving_metadata_before_any_write(tmp_path, me
         Path(row["path"]).write_text(json.dumps(resolved["assignment"] | {"__prismaquant__": {
             "tessera_serving_scope": resolved["tessera_serving_scope"], "export_container": "tessera"}}))
     else:
+        resolved["schema"] = RESOLVED_ASSIGNMENT_SCHEMA
         resolved.pop("tessera_serving_scope")
         resolved["export_container"] = "compressed-tensors"
         row["resolved_assignment_payload_sha256"] = _canonical_payload_sha256(resolved)

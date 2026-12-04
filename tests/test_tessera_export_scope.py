@@ -162,9 +162,15 @@ def test_pinned_body_export_enforces_tp_ceiling(pinned_body, tp):
     {"serving_lane_provenance": {
         "schema": "prismaquant.serving_lane_provenance.v1", "target_profile": "other-profile",
     }},
+    {"fixed_resource_scope": {"scope": "shape-only"}},
+    {"population": {"stack_decisions": {DENSE: ["other.weight"]}}},
+    {"mtp_selection": {"mtp_expert_wires": {"mtp.layers.0.proj": "receipt"}}},
+    {"unexpected": 0},
+    {},
 ])
-def test_pareto_nested_serving_metadata_refused_at_intake(pinned_body, nested):
+def test_pareto_nested_serving_metadata_refused_at_intake(pinned_body, nested, monkeypatch):
     from prismaquant.build_production_cache import _cache_recipe_intake
+    from prismaquant.layer_config import layer_config_entries
     from prismaquant.tessera_serving_scope import recipe_serving_metadata, scope_provenance
 
     target, path = pinned_body
@@ -179,13 +185,18 @@ def test_pareto_nested_serving_metadata_refused_at_intake(pinned_body, nested):
 
     payload["assignment"]["__prismaquant__"] = nested
     path.write_text(json.dumps(payload))
-    with pytest.raises(ValueError, match="unsupported TP degree.*assignment"):
+    reason = "assignment.*__prismaquant__"
+    with pytest.raises(ValueError, match=reason):
         recipe_serving_metadata(payload)
+    with pytest.raises(ValueError, match=reason):
+        layer_config_entries(payload, where=str(path))
     for mode in ("assignment", "format-menu"):
-        with pytest.raises(ValueError, match="unsupported TP degree.*assignment"):
+        with pytest.raises(ValueError, match=reason):
             _cache_recipe_intake(path, mode)
-    with pytest.raises(export.TesseraExportLaneError, match="unsupported TP degree.*assignment"):
+    with pytest.raises(export.TesseraExportLaneError, match=reason):
         export.require_assignment_scope(path.parent, path, target=target)
+    with pytest.raises(export.TesseraExportLaneError, match=reason):
+        export.preflight(path.parent, assignment_path=path, target=target)
 
 
 def test_selected_export_units_resolve_their_own_structure(case):

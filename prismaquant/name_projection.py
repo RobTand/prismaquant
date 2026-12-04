@@ -174,11 +174,16 @@ def production_cache_name_candidates(name: str) -> tuple[str, ...]:
 
     Leaf removal and the historical multimodal prefix projection each apply
     to the original name; combining them would admit an additional cache key.
+    The output head aliases represent one unit in either spelling.
     """
     names = [name]
-    if name.endswith(".weight"):
-        names.append(strip_weight_leaf(name))
-    if name.startswith("model.language_model."):
+    unit = strip_weight_leaf(name)
+    if unit != name:
+        names.append(unit)
+    if unit in ("lm_head", "language_model.lm_head"):
+        alias = "language_model.lm_head" if unit == "lm_head" else "lm_head"
+        names.extend((alias, alias + ".weight"))
+    elif name.startswith("model.language_model."):
         names.append("model." + name[len("model.language_model."):])
     return tuple(dict.fromkeys(names))
 

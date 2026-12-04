@@ -25222,6 +25222,9 @@ On compressed-tensors, the native FP8 head candidate requires an explicit
 untied declaration and one checkpoint architecture that the profile has
 verified to supply the head's quantization config in stock vLLM. A single
 recipe alias selects the checkpoint weight and scale and the same serving target.
+Gemma4 maps either physical checkpoint head name to the same live parameter.
+Both recipe names resolve to the same source-bound production cache entry.
+Export requires the quantized head weight and scale before it writes the serving config.
 The exporter refuses duplicate aliases and uses `ignore` for a head kept at source precision.
 LFM2-MoE always ties its head. DeepSeek V4 and V4.1
 omit the head's quantization config. On Tessera, the pinned producer checks
@@ -25231,21 +25234,23 @@ pinned runtime contract. Candidate and final allowability use the producer's
 vocabulary-parallel row count for the checkpoint head, including when the
 recipe names a serving alias. The format must match a qualified cell.
 One recipe reader reconciles the container, TP degree, and Tessera scope in
-top-level and reserved metadata. It refuses serving fields inside the
-assignment of a Pareto v2 envelope. This includes lane provenance in reserved metadata.
+top-level and reserved metadata. An assignment map in a Pareto v2 envelope
+contains format choices. The reader refuses a nested `__prismaquant__` block.
 Allocator, cache, KL, frontier, and export use these checks.
 Prepriced cost intake applies the same conflict rules to cost provenance.
 Direct allocation uses one TP degree for body and MTP. Frontier publication
-validates the final recipe before it writes files. Before ranking or choosing a
-KL baseline, the frontier requires remeasurement if the measurement payload omits
-or conflicts with the source recipe's Tessera serving scope or explicit TP degree.
+validates the final recipe before it writes files. The v2 resolved assignment
+digest covers serving metadata from both the base and candidate recipes.
+Before ranking or choosing a KL baseline, the frontier requires remeasurement
+for v1 resolved rows without bound serving scope and rows with conflicting scope.
+Comparisons with Tessera scope require scope-bound rows.
 It derives the exact body or head-inclusive
 parameter count from the bound population and bpp scope when the count is
 absent. Only verified PACT receipts and verified campaign controls can use
 the PACT bpp scope. Export and shipcard route census check each selected
-unit against the pinned family TP limit. Route census fill and replay match
-the GLM checkpoint head to one recipe alias. The head price and its serving
-context must use the same alias that the profile declares.
+unit against the pinned family TP limit. Route census fill and replay bind
+the GLM checkpoint head to the `language_model.lm_head` serving owner.
+The head price and serving context must use the same recipe alias.
 Multi-rank receipts must cover each rank in both phases.
 
 Streamed calibration collects a terminal head after the decoder layers.

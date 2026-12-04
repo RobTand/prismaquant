@@ -2697,7 +2697,8 @@ def preflight(model_path: str | Path, *, target=None,
     if assignment_path is not None:
         try:
             allocation = json.loads(Path(assignment_path).read_bytes())
-            allocation_meta = layer_config_metadata(allocation) | recipe_serving_metadata(allocation, where=str(assignment_path))
+            serving = recipe_serving_metadata(allocation, where=str(assignment_path))
+            allocation_meta = layer_config_metadata(allocation) | serving
             prefill_frontier_replay_claim(allocation_meta)
         except ValueError as exc:
             raise TesseraExportLaneError(str(exc)) from exc

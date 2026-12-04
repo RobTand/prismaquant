@@ -327,7 +327,8 @@ def _priced_projection_population(binding, build, formats):
     contexts = _object(scope["by_unit"], "scope.by_unit")
     config = _object(parse_census_json(binding.get("config_json"), where="config_json"), "config")
     head_unit = GLM5_NEXT_CHECKPOINT_HEAD
-    if is_glm5_next(config.get("model_type"), config.get("architectures")):
+    glm_head = is_glm5_next(config.get("model_type"), config.get("architectures"))
+    if glm_head:
         head_aliases = {GLM5_NEXT_CHECKPOINT_HEAD, GLM5_NEXT_SERVING_HEAD}
         head_units = head_aliases & assignment.keys()
         _require(len(head_units) <= 1, f"ambiguous output head aliases in recipe: {sorted(head_units)}")
@@ -378,7 +379,9 @@ def _priced_projection_population(binding, build, formats):
                          role.get("source_slice") == {"expert": role["expert"], "selector": "whole", "transpose": False},
                          f"{owner}: packed/aggregate source projection is unsupported")
             unit = strip_weight(source)
-            if unit == GLM5_NEXT_CHECKPOINT_HEAD:
+            if glm_head and (unit == GLM5_NEXT_CHECKPOINT_HEAD or owner == GLM5_NEXT_SERVING_HEAD):
+                _require(unit == GLM5_NEXT_CHECKPOINT_HEAD and owner == GLM5_NEXT_SERVING_HEAD
+                         and structure == "dense", f"{owner}: output head owner differs from the checkpoint head")
                 unit = head_unit
             _require(unit in selected and unit not in by_unit, f"{owner}: unpriced or duplicate source projection {unit}")
             context = ServingContext(**_object(contexts.get(unit), f"scope.by_unit.{unit}"))
