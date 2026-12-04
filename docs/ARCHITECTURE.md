@@ -26841,7 +26841,7 @@ column — their realisable set is unchanged at any TP degree; row-parallel ones
 128-column one with a **far** smaller realisable set: 3060 → **17** rungs on
 `[3072, 1024]` (3060 at TP≤4). Packed experts are whole units under expert
 parallelism. The degree and the kind come from the serving profile's
-`tensor_parallel` block (`serving_profiles.TensorParallelSpec`, enumerated regex
+`tensor_parallel` block (`serving_profile_data.TensorParallelSpec`, enumerated regex
 rules — no name heuristics), the granularity from **one** function,
 `tessera_menu.tessera_shard_granularity`, which asks
 `tessera.layout.shard_granularity` (since Tessera `f3e7d0a`) by handing it the

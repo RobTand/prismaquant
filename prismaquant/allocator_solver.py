@@ -136,7 +136,7 @@ class Candidate:
     # The CONCRETE serving-lane route this candidate would ride (ultraplan
     # P5b): activation contract, whether the consumer's fused mid-M kernel
     # actually instantiates this rung, and the fallback route when it does
-    # not. ``serving_profiles.ResolvedServingLane``; None where the target
+    # not. ``serving_profile_data.ResolvedServingLane``; None where the target
     # profile declares no lane for the format. Also kept out of solver logic:
     # this is route provenance. The opt-in runtime solver reads its separate
     # measured resource table, never a speed inferred from this lane label.

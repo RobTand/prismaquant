@@ -1,7 +1,8 @@
-"""Joint AURA scalar rows, sample identity custody and coordinate validation.
+"""Joint AURA scalar rows, sample identity custody, coordinate validation and paired assignment summaries.
 
-This owner validates recorded scientific data without importing a tensor
-runtime, loading a model or allocating a cache.
+This owner validates recorded scientific data and computes paired candidate or
+assignment summaries without importing a tensor runtime, loading a model or
+allocating a cache.
 """
 from __future__ import annotations
 
