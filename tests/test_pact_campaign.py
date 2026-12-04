@@ -1318,7 +1318,9 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     monkeypatch.setattr(selection, "build_validated_frontier_row", lambda *args, **kwargs: {
         "label": "pact", "bpp": 1., "kl": 0., "kl_stderr": 0., "kl_max": 0.,
         "kl_p95": 0., "kl_p99": 0., "ppl": 1., **({} if historical else {"quantizable_params": 64})})
-    def publish_summary(argv):
+    def publish_summary(argv, *, _campaign_controls):
+        control, = _campaign_controls
+        assert control["label"] == "control"
         row = {"label": "pact", "bpp": 1.0, "quantizable_bpp": 1.0}
         (output / "selection.json").write_text(json.dumps({"selected": row, "practical_knee": row, "frontier": [row]}))
         return 0

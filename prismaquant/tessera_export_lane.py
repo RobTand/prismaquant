@@ -1349,6 +1349,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
         load_eligibility_table, load_published_formats, resolve_unit_route,
         unit_structural_facts,
     )
+    from .tessera_runtime_contract import pinned_tensor_parallel_limits, tp_world_admission
     from .layer_config import canonicalize_assignment, layer_config_entries, layer_config_metadata
     from .model_profiles import detect_profile
     from .tessera_expert_projection import (
@@ -1447,6 +1448,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
         attested = {**(projection["geometry"] if projection is not None else {}),
                     **(mtp_projection["geometry"] if mtp_projection is not None else {})}
         formats = load_published_formats(contract_path=path)
+        limits = pinned_tensor_parallel_limits() if tp_degree > 1 and selected else None
         routes = {}
         admitted_research: dict[str, dict] = {}
         for name, fmt in sorted(selected.items()):
@@ -1484,6 +1486,9 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
                 # aggregation remains the producer's job, not a local guess.
                 role_split=False, in_features=columns, out_features=rows,
                 published_formats=formats)
+            legal, reason = tp_world_admission(facts.payload_family, tp_degree, limits)
+            if not legal:
+                raise TesseraExportLaneError(f"{name}: {reason}")
             if name not in attested:
                 predicated = [cell.id for cell in table.cells
                               if cell.family == facts.payload_family and cell.covers_rung(facts)

@@ -18,6 +18,7 @@ from prismaquant.pipeline import stage_settings_projection
 
 IMAGE = "example/runtime@sha256:" + "a" * 64
 OTHER_IMAGE = "example/other@sha256:" + "b" * 64
+PINNED_IMAGE = "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14"
 DENSE = "model.layers.0.self_attn.o_proj"
 EXPERT = "model.layers.0.mlp.experts.0.down_proj"
 FORMAT = "TESSERA_E4M3_K1_R1024"
@@ -129,6 +130,55 @@ def _save(case):
 
 def _scope(case):
     return case.payload["__prismaquant__"]["tessera_serving_scope"]
+
+
+@pytest.fixture
+def pinned_body(tmp_path):
+    from prismaquant.tessera_serving_scope import ServingTarget
+
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}')
+    (tmp_path / "model.safetensors").write_bytes(_source_header((DENSE,), width=256))
+    target = ServingTarget(platform="sm_121", runtime_image=PINNED_IMAGE,
+                           execution_mode="eager", residency="resident")
+    return target, tmp_path / "recipe.json"
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_pinned_body_export_enforces_tp_ceiling(pinned_body, tp):
+    target, path = pinned_body
+    scope = {"target": target.as_dict(), "by_unit": {DENSE: target.context("dense").as_dict()}, "tp_degree": tp}
+    path.write_text(json.dumps({DENSE: FORMAT, "tessera_serving_scope": scope}))
+    if tp == 4:
+        with pytest.raises(export.TesseraExportLaneError, match="tp4_unattested: .*TESSERA_E4M3_K1 up to world size 2"):
+            export.require_assignment_scope(path.parent, path, target=target)
+    else:
+        report = export.require_assignment_scope(path.parent, path, target=target)
+        assert report["tp_degree"] == tp
+        assert report["by_unit"][DENSE]["route_status"] == "backed_with_serve_flag"
+
+
+def test_pareto_nested_serving_metadata_refused_at_intake(pinned_body):
+    from prismaquant.build_production_cache import _cache_recipe_intake
+    from prismaquant.tessera_serving_scope import recipe_serving_metadata, scope_provenance
+
+    target, path = pinned_body
+    scope = scope_provenance(target, {DENSE: target.context("dense")}, tp_degree=2)
+    payload = {"schema": "prismaquant.allocator.pareto_assignment.v2", "assignment": {DENSE: FORMAT},
+               "export_container": "tessera", "tessera_serving_scope": scope}
+    path.write_text(json.dumps(payload))
+    assert export.require_assignment_scope(path.parent, path, target=target)["tp_degree"] == 2
+    for mode in ("assignment", "format-menu"):
+        assert _cache_recipe_intake(path, mode)[1]["tessera_serving_scope"] == scope
+
+    payload["assignment"]["__prismaquant__"] = {"export_container": "compressed_tensors", "tp_degree": 4}
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="unsupported TP degree.*assignment"):
+        recipe_serving_metadata(payload)
+    for mode in ("assignment", "format-menu"):
+        with pytest.raises(ValueError, match="unsupported TP degree.*assignment"):
+            _cache_recipe_intake(path, mode)
+    with pytest.raises(export.TesseraExportLaneError, match="unsupported TP degree.*assignment"):
+        export.require_assignment_scope(path.parent, path, target=target)
 
 
 def test_selected_export_units_resolve_their_own_structure(case):
@@ -767,7 +817,7 @@ def test_current_pin_head_producer_and_cell_admission(tmp_path, rows, tp, tied, 
     profile = Glm5NextProfile()
     target = ServingTarget(
         platform="sm_121", execution_mode="eager", residency="resident",
-        runtime_image="vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
+        runtime_image=PINNED_IMAGE,
     )
     context = target.context("dense")
     fmt = "TESSERA_E4M3_K1_R1024"

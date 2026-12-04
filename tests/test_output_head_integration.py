@@ -138,9 +138,12 @@ def test_tp2_lm_head_requires_rank_local_v3_cell(tmp_path, monkeypatch, unit, qu
             allocator_candidates.require_assignment_rung_allowability(assignment, **final)
 
 
-@pytest.mark.parametrize("admitted,legacy", [(False, False), (True, False), (True, True)],
-                         ids=["body-only", "head-included", "legacy-body-with-selectable-head"])
-def test_selected_bpp_scope_survives_measured_frontier_publication(tmp_path, admitted, legacy):
+@pytest.mark.parametrize("admitted,head_measured,missing", [
+    (False, False, None), (True, True, None), (True, False, "bpp_scope"),
+    (True, False, "bpp_quantizable_params"), (True, True, "bpp_quantizable_params"),
+], ids=["body-only", "head-included", "legacy-body-with-selectable-head",
+        "derive-body-count", "derive-head-inclusive-count"])
+def test_selected_bpp_scope_survives_measured_frontier_publication(tmp_path, admitted, head_measured, missing):
     from prismaquant import format_registry as fr
     from prismaquant import select_validated_frontier as frontier
     from prismaquant import validate_assignments_kl as validator
@@ -157,7 +160,6 @@ def test_selected_bpp_scope_survives_measured_frontier_publication(tmp_path, adm
     }}))
     stats = {name: {"n_params": 256, "in_features": 16, "out_features": 16} for name in assignment}
     _, row = validator._resolved_assignment_row("candidate", str(source), {}, [])
-    head_measured = admitted and not legacy
     details = validator._assignment_bpp_details(
         stats, assignment, {"BF16": fr.get_format("BF16")},
         head_formats=frozenset(("BF16", "FP8_E4M3")) if head_measured else frozenset(),
@@ -165,14 +167,20 @@ def test_selected_bpp_scope_survives_measured_frontier_publication(tmp_path, adm
     row = validator._measured_assignment_row(row, {"kl_mean": .01}, details,
         read_gb_per_token=None, kl_scope="full_sequence", mode="hooks", replay_runs=[])
     scope = "body_and_head_assignment_tensor_payload" if head_measured else "body_assignment_tensor_payload"
-    assert row["bpp_scope"] == scope and row["bpp_quantizable_params"] == (512 if head_measured else 256)
-    if legacy:
-        del row["bpp_scope"]
+    count = 512 if head_measured else 256
+    assert row["bpp_scope"] == scope and row["bpp_quantizable_params"] == count
+    rows = [row]
+    if missing == "bpp_quantizable_params":
+        rows.append(row | {"label": "control", "kl_mean": .02})
+    if missing:
+        del row[missing]
     validation, recipe = tmp_path / "validation.json", tmp_path / "layer_config.json"
-    validation.write_text(json.dumps({"results": [row]}))
+    validation.write_text(json.dumps({"results": rows}))
     assert frontier.main(["--validation-json", str(validation), "--mode", "best-kl",
         "--output-layer-config", str(recipe), "--output-assignment", str(tmp_path / "selected.json"),
         "--output-summary", str(tmp_path / "summary.json")]) == 0
+    selected = json.loads((tmp_path / "selected.json").read_text())["selected"]
+    assert selected["label"] == "candidate" and selected["quantizable_params"] == count
     assert json.loads(recipe.read_text())["__prismaquant__"]["selected_achieved_bits_scope"] == scope
     model = tmp_path / "exported"
     model.mkdir()
@@ -184,6 +192,7 @@ def test_selected_bpp_scope_survives_measured_frontier_publication(tmp_path, adm
     write_shipcard(path, card)
     published = load_shipcard(path)
     assert published["build"]["achieved_bpp"]["scope"] == scope
+    assert published["build"]["achieved_bpp"]["quantizable_params"] == count
     assert published["build"]["quantizable_population"] == population
     assert not any("achieved_bpp" in problem for problem in verify(published, model_dir=model, required=()))
     if head_measured:

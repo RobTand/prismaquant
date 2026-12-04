@@ -5,6 +5,14 @@ import json
 from pathlib import Path
 from typing import Any
 
+GLM5_NEXT_CHECKPOINT_HEAD = "lm_head"
+GLM5_NEXT_SERVING_HEAD = "language_model.lm_head"
+
+
+def is_glm5_next(model_type, architectures) -> bool:
+    return model_type in ("glm5_next", "glm5_next_text") or any(
+        arch.startswith("Glm5Next") for arch in architectures or ())
+
 
 def _cfg_sections(cfg: Any) -> list[Any]:
     """The config and its text sub-config (VL wrappers declare the tie on

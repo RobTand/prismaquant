@@ -763,11 +763,9 @@ def test_selector_refuses_mixed_bpp_populations_before_ranking(measured_head_row
 
 
 def test_lowest_bpp_refuses_unknown_denominator_against_measured_control(tmp_path):
-    from prismaquant.pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE
-
     source = tmp_path / "assignment.json"
     source.write_text('{"body":"BF16"}')
-    common = {"path": str(source), "bpp_scope": PACT_V2_PAYLOAD_BPP_SCOPE, "kl": .5,
+    common = {"path": str(source), "bpp_scope": BODY_BPP, "kl": .5,
               "assignment_sha256": assignment_serialization_sha256({"body": "BF16"})}
     known = common | {"label": "known", "bpp": 4.2, "quantizable_params": 512}
     unknown = common | {"label": "unknown", "bpp": 4.1}
@@ -799,6 +797,41 @@ def test_body_scope_cannot_claim_the_head_inclusive_count(measured_head_row, fie
     assert select_frontier_point([row | {"bpp_scope": BODY_BPP, field: 256}])[0]["quantizable_params"] == 256
     with pytest.raises(ValueError, match="differ from the quantizable population"):
         select_frontier_point([row | {"bpp_scope": BODY_BPP, field: 512}], mode="lowest-bpp")
+
+
+@pytest.mark.parametrize("location", ["row", "source", "degree"])
+def test_unbound_legacy_tp_cannot_set_the_kl_baseline(tmp_path, measured_head_row, location):
+    body = {"old": "BF16"}
+    scope = measured_head_row["resolved_assignment_payload"]["tessera_serving_scope"]
+    source = tmp_path / "legacy.json"
+    metrics = dict(bpp_scope=BODY_BPP, bpp_quantizable_params=256, decode_workload="B1")
+    legacy = dict(path=str(source), label="unsigned-tp2", assignment_sha256=assignment_serialization_sha256(body),
+                  bpp=5, kl=.001, decode_tok_per_j=1) | metrics
+    valid = measured_head_row | metrics | {"decode_tok_per_j": 2}
+    source.write_text(json.dumps(body))
+    assert select_frontier_point([legacy, valid], mode="best-kl")[0]["label"] == "unsigned-tp2"
+    if location == "row":
+        legacy["tessera_serving_scope"] = scope
+    else:
+        metadata = {"tessera_serving_scope": scope} if location == "source" else {"tp_degree": 2}
+        source.write_text(json.dumps(body | {"__prismaquant__": metadata}))
+    for rank in (measured_rows, measured_frontier, select_frontier_point):
+        with pytest.raises(ValueError, match="authenticate.*remeasure"):
+            rank([legacy, valid])
+    validation, recipe, picked, summary = (tmp_path / name for name in ("kl", "recipe", "picked", "summary"))
+    validation.write_text(json.dumps({"results": [legacy, valid]}))
+    with pytest.raises(ValueError, match="authenticate.*remeasure"):
+        main(_selector_args(validation, recipe, picked, summary, "--max-kl-delta", "0.01",
+                            "--decode-workload", "B1", mode="best-tok-per-j"))
+    assert all(not path.exists() for path in (recipe, picked, summary))
+
+
+def test_ordinary_kl_cannot_claim_pact_bpp_scope(measured_head_row):
+    from prismaquant.pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE
+
+    row = measured_head_row | {"bpp_scope": PACT_V2_PAYLOAD_BPP_SCOPE, "bpp_quantizable_params": 17}
+    with pytest.raises(ValueError, match="PACT bpp scope requires a verified receipt or campaign control"):
+        select_frontier_point([row])
 
 
 @pytest.mark.parametrize("legacy", [False, True])

@@ -15040,7 +15040,6 @@ pq_py_test(
         "//:prismaquant/allocator",
         "//:prismaquant/aura_additivity_gate",
         "//:prismaquant/aura_cost",
-        "//:prismaquant/build_production_cache",
         "//:prismaquant/expert_empirical_cost",
         "//:prismaquant/export_gguf",
         "//:prismaquant/export_native_compressed",
@@ -38049,6 +38048,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_operators",
+        "//:prismaquant/build_production_cache",
         "//:prismaquant/digests",
         "//:prismaquant/format_registry",
         "//:prismaquant/lane_eligibility",

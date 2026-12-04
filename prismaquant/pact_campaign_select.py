@@ -56,6 +56,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     roles = {unit: op.structure for op in scope.operators.values() for module in op.modules
              if module in priced["members"] for unit in priced["members"][module]}
     rows, arms = {}, {}
+    controls = []
     promoted = 0
     for ref in spec["arms"]:
         arm = read_pin(base, ref)
@@ -178,6 +179,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                     f"{name}: control export differs")
             rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest,
                                 "bpp_scope": PACT_V2_PAYLOAD_BPP_SCOPE}
+            controls.append(rows[name])
             continue
         path = output / name / "admitted.json"
         path.parent.mkdir(parents=True)
@@ -199,7 +201,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     if ack := spec.get("acknowledge_outstanding_uniform_control"):
         flags += ["--acknowledge-outstanding-uniform-control", ack]
     with chdir(output):
-        if select_frontier(flags):
+        if select_frontier(flags, _campaign_controls=controls):
             raise ValueError("frontier selection failed")
     summary_path = output / "selection.json"
     if historical:

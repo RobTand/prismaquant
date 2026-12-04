@@ -131,13 +131,14 @@ def test_served_metrics_reach_saturation_and_r9(tmp_path, served, replayed):
                        **{PIN: _sha(args["served_validation_receipt"].read_bytes())}, **METRICS)
     measured, = selector.measured_rows([row | {"last_token_kl": 0, "bpp": 1, "kl_max": .01}])
     assert {k: measured[k] for k in METRICS} == METRICS
-    legacy_path = tmp_path / "legacy.json"
-    legacy = {"model.legacy": "BF16"}
-    legacy_path.write_bytes(_canonical(legacy))
-    identity = dict(path=str(legacy_path), assignment_sha256=assignment_serialization_sha256(legacy),
-                    bpp_scope=promotion.PACT_V2_PAYLOAD_BPP_SCOPE)
-    rows = [row, dict(label="tail-loss", bpp=5, kl=.028, kl_max=.60, **identity),
-            dict(label="control", bpp=6.5, kl=.030, kl_stderr=.002, kl_max=.14, **identity)]
+    rows = [row]
+    for label, bpp, kl, kl_max in (("tail-loss", 5, .028, .60), ("control", 6.5, .030, .14)):
+        comparison = tmp_path / label
+        comparison.mkdir()
+        metrics = dict(payload_bpp=bpp, full_vocab_kl_mean=kl, kl_tail=receipt["kl_tail"] | {"kl_max": kl_max})
+        inputs = _write_inputs(comparison, proposal, receipt | metrics, frontier)
+        promotion.admit_served_pact_v2_proposal(**inputs)
+        rows.append(_frontier_row(inputs, label=label))
     expected = ["served", "control"]
     assert [r["label"] for r in selector.measured_frontier(rows, tail_veto="kl_max")] == expected
     selected, frontier = selector.select_frontier_point(rows, mode="saturation", tail_veto="kl_max")

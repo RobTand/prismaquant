@@ -25228,13 +25228,19 @@ pinned runtime contract. Candidate and final allowability use the producer's
 vocabulary-parallel row count for the checkpoint head, including when the
 recipe names a serving alias. The format must match a qualified cell.
 One recipe reader reconciles the container, TP degree, and Tessera scope in
-top-level and reserved metadata. It also reads the allocator's Pareto v2
-envelope. Allocator, cache, KL, frontier, and export use these checks.
+top-level and reserved metadata. It refuses serving fields inside the
+assignment of a Pareto v2 envelope, including in its reserved metadata.
+Allocator, cache, KL, frontier, and export use these checks.
 Prepriced cost intake applies the same conflict rules to cost provenance.
 Direct allocation uses one TP degree for body and MTP. Frontier publication
-validates the final recipe before it writes files. Legacy scoped measurements
-require remeasurement if they lack a hash-bound scope. Shipcard route census
-fill and replay check each priced unit against the pinned family TP limit.
+validates the final recipe before it writes files. Before ranking, the
+frontier requires remeasurement for legacy rows with an unbound scope or TP
+degree in the row or source. It derives the exact body or head-inclusive
+parameter count from the bound population and bpp scope when the count is
+absent. Only verified PACT receipts and verified campaign controls can use
+the PACT bpp scope. Export and shipcard route census check each selected
+unit against the pinned family TP limit. Route census fill and replay match
+the GLM checkpoint head to its unique recipe alias and refuse dual aliases.
 Multi-rank receipts must cover each rank in both phases.
 
 Streamed calibration collects a terminal head after the decoder layers.

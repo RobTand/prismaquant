@@ -176,6 +176,7 @@ from __future__ import annotations
 import re
 
 from ..glm_fused_ownership import glm_fused_ownership_provider
+from ..output_head import GLM5_NEXT_CHECKPOINT_HEAD, GLM5_NEXT_SERVING_HEAD, is_glm5_next
 from .base import ModelProfile, _read_config_alias_with_fallback
 
 # Body-indexed nextn/MTP block. transformers refuses these keys
@@ -249,9 +250,7 @@ class Glm5NextProfile(ModelProfile):
     @classmethod
     def matches(cls, model_type: str | None,
                 architectures: list[str] | None) -> bool:
-        return cls.claims_by_name(
-            model_type, architectures,
-            frozenset({"glm5_next", "glm5_next_text"}), ("Glm5Next",))
+        return is_glm5_next(model_type, architectures)
 
     @property
     def name(self) -> str:
@@ -382,8 +381,8 @@ class Glm5NextProfile(ModelProfile):
             return "language_model.model." + name[len("model.language_model."):]
         if name.startswith(_VISUAL_PREFIX):
             return "visual." + name[len(_VISUAL_PREFIX):]
-        if name == "lm_head" or name.startswith("lm_head."):
-            return "language_model." + name
+        if name == GLM5_NEXT_CHECKPOINT_HEAD or name.startswith(GLM5_NEXT_CHECKPOINT_HEAD + "."):
+            return GLM5_NEXT_SERVING_HEAD + name.removeprefix(GLM5_NEXT_CHECKPOINT_HEAD)
         if name.startswith("model."):
             # Recipe-space non-layer members (embed_tokens, norm) live
             # under ``model.`` and map like the body does.

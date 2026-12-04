@@ -7034,6 +7034,7 @@ pq_py_library(
         ":prismaquant/glm_source_derivative",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
+        ":prismaquant/output_head",
         ":prismaquant/walk_claims",
     ],
 )
@@ -10047,6 +10048,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/lane_eligibility",
         ":prismaquant/layer_config",
+        ":prismaquant/output_head",
         ":prismaquant/tessera_runtime_contract",
         ":prismaquant/tessera_serving_scope",
         "@pq_pip//tessera_quant",

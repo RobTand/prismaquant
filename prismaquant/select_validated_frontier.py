@@ -43,6 +43,7 @@ from .pact_v2_promotion import (
 )
 
 _PROPOSAL_REFUSAL = "proposal-only PACT frontiers require served validation before selection"
+_MIXED_REFERENCE_REFUSAL = "mixed reference requires served PACT promotion"
 _DECODE_MODES = ("latency-constrained", "best-tok-per-j")
 
 
@@ -257,29 +258,38 @@ def _legacy_measured_digest(row: Mapping, source) -> str:
     return digest
 
 
-def _measured_bpp_accounting(row: Mapping) -> tuple[str, int | None]:
+def _measured_bpp_accounting(row: Mapping, *, pact: bool) -> tuple[str, int | None]:
     scope = row.get("bpp_scope")
     fields = [row[key] for key in ("quantizable_params", "bpp_quantizable_params") if key in row]
     if any(type(value) is not int or value <= 0 for value in fields) or len(set(fields)) > 1:
         raise ValueError("invalid or conflicting measured quantizable_params; remeasure")
     count = fields[0] if fields else None
-    if scope == PACT_V2_PAYLOAD_BPP_SCOPE or PACT_V2_RECEIPT_PIN in row:
+    if pact:
         return PACT_V2_PAYLOAD_BPP_SCOPE, count
+    if scope == PACT_V2_PAYLOAD_BPP_SCOPE:
+        if row.get("comparison_only"):
+            raise ValueError(_MIXED_REFERENCE_REFUSAL)
+        raise ValueError("measured PACT bpp scope requires a verified receipt or campaign control")
     if "bpp_scope" in row and scope not in (BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE):
         raise ValueError("measured bpp scope is unknown")
     measured = row.get("resolved_assignment_payload", row)
     population = measured.get("quantizable_population")
     if population is not None:
         body, head = quantizable_population_counts(population)
-        if count is not None:
-            possible = {body: BODY_ASSIGNMENT_BPP_SCOPE}
-            if head:
-                possible[body + head] = HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE
-            if count not in possible or scope not in (None, possible[count]):
-                raise ValueError("measured quantizable_params differ from the quantizable population; remeasure")
-            return possible[count], count
-        if scope == HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE and not head:
+        possible = {BODY_ASSIGNMENT_BPP_SCOPE: body}
+        if head:
+            possible[HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE] = body + head
+        if scope is not None and scope not in possible:
             raise ValueError("measured bpp scope differs from the quantizable population; remeasure")
+        if count is not None:
+            for basis, params in possible.items():
+                if count == params and scope in (None, basis):
+                    return basis, count
+            raise ValueError("measured quantizable_params differ from the quantizable population; remeasure")
+        if scope is not None:
+            if measured is row:
+                raise ValueError("legacy bpp denominator is unbound; remeasure")
+            return scope, possible[scope]
     if scope is not None:
         return scope, count
     raise ValueError(f"{row.get('label') or row.get('path')}: cannot establish measured bpp scope; remeasure")
@@ -629,8 +639,15 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
             _resolved_measured_assignment(row)
         elif receipt is not None:
             raise ValueError("PACT v2 frontier row requires a receipt and assignment SHA-256")
-        elif "tessera_serving_scope" in row:
-            raise ValueError("legacy measured row cannot authenticate its Tessera serving scope; remeasure")
+        else:
+            message = "legacy measured row cannot authenticate its Tessera serving scope; remeasure"
+            for payload in _accounting_payloads(row, source):
+                try:
+                    metadata = recipe_serving_metadata(payload)
+                except ValueError as exc:
+                    raise ValueError(f"{message}: {exc}") from exc
+                if "tessera_serving_scope" in metadata:
+                    raise ValueError(message)
         return row
     if verified_standing is None:
         raise ValueError(_PROPOSAL_REFUSAL)
@@ -676,6 +693,7 @@ def measured_rows(
     metric: str = "kl",
     _source_cache: dict[str, object] | None = None,
     _verify_identity: bool = False,
+    _campaign_controls: Sequence[Mapping] = (),
 ) -> list[dict]:
     """Return finite measured KL/bpp rows sorted by bpp."""
     _refuse_proposal(results)
@@ -700,7 +718,7 @@ def measured_rows(
         digest = row.get("assignment_sha256")
         if _verify_identity and not served and "resolved_assignment_payload" not in row:
             digest = _legacy_measured_digest(row, source)
-        scope, count = _measured_bpp_accounting(row)
+        scope, count = _measured_bpp_accounting(row, pact=served or row in _campaign_controls)
         rows.append({
             "label": str(label or Path(str(path)).stem),
             "path": str(path),
@@ -1300,7 +1318,7 @@ def _select_measured_frontier(
     return frontier[idx], frontier
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapping] = ()) -> int:
     parser = argparse.ArgumentParser(
         description="Select a measured-kneedle assignment from validate_assignments_kl output",
     )
@@ -1427,7 +1445,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     tail_eta_auto_mode = tail_eta_arg == "auto"
     source_cache: dict[str, object] = {}
     vetoed_rows: list[dict] = []
-    diagnostic_rows = measured_rows(results, metric=args.metric, _source_cache=source_cache, _verify_identity=True)
+    diagnostic_rows = measured_rows(results, metric=args.metric, _source_cache=source_cache,
+                                    _verify_identity=True, _campaign_controls=_campaign_controls)
     selected, frontier = _select_measured_frontier(
         diagnostic_rows,
         mode=args.mode,
@@ -1499,7 +1518,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "source": eta_source,
             })
     if any(isinstance(row, Mapping) and row.get("comparison_only") and row.get("path") == selected["path"] for row in results):
-        raise ValueError("mixed reference requires served PACT promotion")
+        raise ValueError(_MIXED_REFERENCE_REFUSAL)
     resolved_payload = selected.get("resolved_assignment_payload")
     served = PACT_V2_RECEIPT_PIN in selected
     selected_payload = dict(resolved_payload) if isinstance(resolved_payload, Mapping) else source_cache[selected["path"]]
@@ -1562,8 +1581,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     # resolved serving profile from there (re-vet R11), and dropping it would
     # re-open the allocator/export profile split this run just closed.
     serving = recipe_serving_metadata(selected_payload, where="selected assignment")
-    if not served and resolved_payload is None and "tessera_serving_scope" in serving:
-        raise ValueError("legacy measured assignment cannot authenticate its Tessera serving scope; remeasure")
     carried = _destination_metadata_for_assignment(
         layer_config_path, assignment, serving=serving, served=served)
     if not served:

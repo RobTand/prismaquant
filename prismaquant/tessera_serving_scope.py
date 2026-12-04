@@ -233,10 +233,12 @@ def recipe_serving_metadata(payload: Mapping, *, base: Mapping | None = None, wh
     reserved = payload.get(LAYER_CONFIG_META_KEY, {})
     if not isinstance(reserved, Mapping):
         raise ValueError(f"{where}: reserved metadata must be an object")
-    for parent in ("assignment", "provenance", "meta"):
-        block = payload.get(parent)
-        if isinstance(block, Mapping) and RECIPE_SERVING_FIELDS & block.keys():
-            raise ValueError(f"{where}: unsupported TP degree, scope or export container in {parent}")
+    for parent in ("assignment", "provenance", "meta", LAYER_CONFIG_META_KEY):
+        block = reserved.get(LAYER_CONFIG_META_KEY) if parent == LAYER_CONFIG_META_KEY else payload.get(parent)
+        while isinstance(block, Mapping):
+            if RECIPE_SERVING_FIELDS & block.keys():
+                raise ValueError(f"{where}: unsupported TP degree, scope or export container in {parent}")
+            block = block.get(LAYER_CONFIG_META_KEY)
     metadata = (payload, reserved, base or {})
     degree = reconcile_explicit_tp(*metadata)
     resolved = {}

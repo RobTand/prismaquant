@@ -172,6 +172,38 @@ def make(data):
         layer_config_json=binding["layer_config_json"], build=build, model_dir=model_dir)
 
 
+@pytest.mark.parametrize("alias", ["lm_head", "language_model.lm_head", "both"])
+def test_glm_checkpoint_head_resolves_unique_price_key(tmp_path, monkeypatch, alias):
+    owner = "language_model.lm_head"
+    data = fixture(tmp_path, monkeypatch, structure="dense", owner=owner)
+    census, binding, build, root, _ = data
+    config, manifest, recipe = (json.loads(binding[key]) for key in
+                                ("config_json", "manifest_json", "layer_config_json"))
+    config.update(architectures=["Glm5NextForConditionalGeneration"], model_type="glm5_next")
+    manifest["modules"][owner]["roles"][0]["tensor"] = "lm_head.weight"
+    for key, filename, payload in (("config_json", "config.json", config),
+                                    ("manifest_json", "tessera_serving_manifest.json", manifest)):
+        binding[key] = _text(payload)
+        (root / filename).write_text(binding[key])
+        census["checkpoint_sidecars"][filename] = _sha(binding[key])
+    scope = recipe["__prismaquant__"]["tessera_serving_scope"]
+    if alias == "lm_head":
+        recipe[alias] = recipe.pop(owner)
+        scope["by_unit"][alias] = scope["by_unit"].pop(owner)
+    elif alias == "both":
+        recipe["lm_head"] = "BF16"
+    binding["layer_config_json"] = _text(recipe)
+    build.update(layer_config_sha=_sha(binding["layer_config_json"]), **_scope_fields(scope))
+    if alias == "both":
+        with pytest.raises(receipt.TesseraRouteReceiptError, match="ambiguous output head aliases"):
+            make(data)
+    else:
+        record = make(data)
+        assert record["passed"] and record["served_routes"] == ["TESSERA_FP8"]
+        assert tessera_shipcard.verify_route_census_record(
+            "route.census", record, card={"build": build}, model_dir=root) == []
+
+
 def scoped_moe_fixture(tmp_path, monkeypatch):
     from prismaquant.tessera_serving_scope import ServingTarget, scope_provenance
 
